@@ -187,9 +187,9 @@ impl Workbench {
             let token = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
             let html = document(kind, dark, zh, &token);
             let title = if zh {
-                "Kettu · 文件预览"
+                "Oinas · 文件预览"
             } else {
-                "Kettu · File preview"
+                "Oinas · File preview"
             };
             frame_window::open(title.into(), html, token, zh)
         });

@@ -38,7 +38,7 @@ export class AlreadyRunning extends Error {
     super(
       pid === null
         ? 'Something already listens on the control socket'
-        : `A Kettu daemon is already running on this data folder (pid ${pid})`,
+        : `An Oinas daemon is already running on this data folder (pid ${pid})`,
     )
     this.name = 'AlreadyRunning'
   }

@@ -316,7 +316,7 @@ class PageReader {
       default:
         return bad(
           `${path}.type`,
-          `is ${JSON.stringify(o.type)?.slice(0, 60)}, no block Kettu draws`,
+          `is ${JSON.stringify(o.type)?.slice(0, 60)}, no block Oinas draws`,
         )
     }
   }

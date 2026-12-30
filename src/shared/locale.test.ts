@@ -60,6 +60,18 @@ describe.each([
     }
   }
 
+  it('distinguishes Oinas from upstream Kettu and its services', () => {
+    const settings = catalog('settings')
+    expect(catalog('onboarding')['welcome.title']).toContain('Oinas')
+    expect(catalog('session')['newSession.greeting.first']).toContain('Oinas')
+    expect(catalog('star')['button.inBrowser']).toContain('Ariember/Oinas')
+    expect(settings['hosts.page.kettu.name']).toBe('Oinas')
+    expect(settings['account.name']).toBe(english ? 'Kettu account' : 'Kettu 账号')
+    for (const name of ['Oinas', 'GPUI', 'Kettu', 'Electron']) {
+      expect(settings['about.version.description']).toContain(name)
+    }
+  })
+
   it('uses the shared unsaved changes prompt and keeps artifact navigation labels', () => {
     const common = catalog('common')
     expect(common['unsaved.title']).toBe(

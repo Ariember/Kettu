@@ -251,7 +251,7 @@ export class FileAccessTools {
     if (!this.deps.isDesktopApp) {
       return resultPayload(
         'not_applicable',
-        'Interactive macOS file access prompts are only available in the Kettu desktop app, not in the macOS daemon.',
+        'Interactive macOS file access prompts are only available in the Oinas desktop app, not in the macOS daemon.',
         { reason: 'daemon' },
       )
     }
@@ -317,7 +317,7 @@ export class FileAccessTools {
       if (initialStatus === 'granted') {
         return resultPayload(
           'granted',
-          'Full Disk Access is already enabled for Kettu. Retry accessing the path(s).',
+          'Full Disk Access is already enabled for Oinas. Retry accessing the path(s).',
         )
       }
 
@@ -533,7 +533,7 @@ export class FileAccessTools {
     if (info.outcome === 'granted') {
       return resultPayload(
         'granted',
-        'Full Disk Access is now enabled for Kettu. Retry accessing the original path(s).',
+        'Full Disk Access is now enabled for Oinas. Retry accessing the original path(s).',
       )
     }
     if (info.outcome === 'copied' && info.copied && info.copied.length > 0) {

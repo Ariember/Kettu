@@ -400,7 +400,7 @@ impl Workbench {
         let root = div()
             .id("kob-root")
             .role(gpui::Role::Dialog)
-            .aria_label(t.tr("Set up Kettu", "设置 Kettu"))
+            .aria_label(t.tr("Set up Oinas", "设置 Oinas"))
             .track_focus(&focus)
             .key_context("Onboarding")
             .capture_key_down(cx.listener(Self::on_onboarding_key_down))
@@ -784,7 +784,7 @@ impl Workbench {
             .child(div().mb(px(24.)).child(brand_icon(48.0, true, t)))
             .child(title_h1(
                 32.0,
-                t.tr("Welcome to Kettu", "欢迎使用 Kettu"),
+                t.tr("Welcome to Oinas", "欢迎使用 Oinas"),
                 t,
             ))
             .child(
@@ -1141,7 +1141,7 @@ impl Workbench {
                     .child(div().mb(px(11.)).child(steps_bar(2, step_count, t)))
                     .child(title_h1(
                         27.0,
-                        t.tr("How will you use Kettu?", "你想怎么用 Kettu？"),
+                        t.tr("How will you use Oinas?", "你想怎么用 Oinas？"),
                         t,
                     ))
                     .child(
@@ -1374,8 +1374,8 @@ impl Workbench {
                         .line_height(relative(1.55))
                         .text_color(t.c("shell-row"))
                         .child(t.tr(
-                            "Kettu found these commands on your PATH. The preview does not run them or access your sign-ins.",
-                            "Kettu 在 PATH 里找到了这些命令。预览版不会运行它们或读取登录状态。",
+                            "Oinas found these commands on your PATH. The preview does not run them or access your sign-ins.",
+                            "Oinas 在 PATH 里找到了这些命令。预览版不会运行它们或读取登录状态。",
                         )),
                 )
                 .child(
@@ -1430,7 +1430,7 @@ impl Workbench {
             })
             .child(primary_lg_button(
                 "kob-agents-finish",
-                t.tr("Start using Kettu", "开始使用 Kettu"),
+                t.tr("Start using Oinas", "开始使用 Oinas"),
                 Some("ArrowRight01Icon"),
                 !none,
                 None,
@@ -1494,7 +1494,7 @@ impl Workbench {
                             .font_weight(crate::ui::ui_medium(t))
                             .text_color(t.c("shell-ink"))
                             .truncate()
-                            .child(t.tr("Kettu is free and open source", "Kettu 免费开源")),
+                            .child(t.tr("Oinas is free and open source", "Oinas 免费开源")),
                     )
                     .child(
                         div()
@@ -1522,8 +1522,8 @@ impl Workbench {
                     .active(|s| s.bg(t.c("bg-selected")))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let msg = this.theme.tr(
-                            "Isolated preview mode: external browser and GitHub CLI actions are disabled (github.com/Ariember/Kettu).",
-                            "隔离预览模式：不启动外部浏览器或 GitHub CLI 操作（github.com/Ariember/Kettu）。",
+                            "Isolated preview mode: external browser and GitHub CLI actions are disabled (github.com/Ariember/Oinas).",
+                            "隔离预览模式：不启动外部浏览器或 GitHub CLI 操作（github.com/Ariember/Oinas）。",
                         );
                         this.notice(msg, cx);
                     }))
@@ -2821,7 +2821,7 @@ fn render_fox_stage(g: BoardGeom, t: Theme) -> AnyElement {
                 .text_size(g.s(14.0))
                 .font_weight(crate::ui::ui_medium(t))
                 .text_color(t.c("shell-ink"))
-                .child(t.tr("Hi, I'm Kettu", "你好，我是 Kettu")),
+                .child(t.tr("Hi, I'm Oinas", "你好，我是 Oinas")),
         )
         .children(
             chips
@@ -2859,8 +2859,8 @@ fn render_no_agents_stage(g: BoardGeom, t: Theme) -> AnyElement {
                         .line_height(relative(1.2))
                         .text_color(t.c("shell-ink"))
                         .child(t.tr(
-                            "Kettu doesn't run models itself",
-                            "Kettu 自己不跑模型",
+                            "Oinas doesn't run models itself",
+                            "Oinas 自己不跑模型",
                         )),
                 )
                 .child(

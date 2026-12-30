@@ -256,8 +256,8 @@ impl Workbench {
         chat_ent.update(cx, |st, cx| st.set_value(String::new(), window, cx));
         self.notice(
             self.theme.tr(
-                "Bot daemon turns require a connected Kettu host (currently in isolated preview mode).",
-                "Bot 常驻调度对话需要连接 Kettu 主机服务（当前为隔离预览模式）。",
+                "Bot daemon turns require a connected Oinas host (currently in isolated preview mode).",
+                "Bot 常驻调度对话需要连接 Oinas 主机服务（当前为隔离预览模式）。",
             ),
             cx,
         );
@@ -307,7 +307,7 @@ impl Workbench {
             vec![
                 (
                     PreviewBotTab::BuiltIn,
-                    t.tr("Build in Kettu", "在 Kettu 里建"),
+                    t.tr("Build in Oinas", "在 Oinas 里建"),
                     None,
                 ),
                 (
@@ -429,8 +429,8 @@ impl Workbench {
                         |this, _, cx| {
                             this.notice(
                                 this.theme.tr(
-                                    "Connect to a live Kettu host to link external accounts.",
-                                    "连接外部账号需要先接入本机 Kettu 服务。",
+                                    "Connect to a live Oinas host to link external accounts.",
+                                    "连接外部账号需要先接入本机 Oinas 服务。",
                                 ),
                                 cx,
                             );
@@ -1348,8 +1348,8 @@ impl Workbench {
                             .text_size(px(12.0))
                             .text_color(t.c("text-tertiary"))
                             .child(t.tr(
-                                "Only lists servers saved in Kettu.",
-                                "只列 Kettu 保管的服务器。",
+                                "Only lists servers saved in Oinas.",
+                                "只列 Oinas 保管的服务器。",
                             )),
                     ),
             );

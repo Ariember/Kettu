@@ -49,7 +49,7 @@ pub(super) fn render_new_bot_header(
             vec![
                 (
                     NewBotKind::BuiltIn,
-                    t.tr("Build in Kettu", "在 Kettu 里建"),
+                    t.tr("Build in Oinas", "在 Oinas 里建"),
                     None,
                 ),
                 (
@@ -653,7 +653,7 @@ impl Workbench {
                         )
                     } else {
                         t.tr(
-                            "Stored only on this computer; Kettu never sends it to a server.",
+                            "Stored only on this computer; Oinas never sends it to a server.",
                             "仅保存在这台电脑上，不经过 Kettu 服务器。",
                         )
                     },

@@ -455,8 +455,8 @@ fn status_card(wt: &WorktreeSnapshot, t: Theme) -> Div {
             t.c("warning-tint"),
             t.c("warning").opacity(0.32),
             t.tr(
-                "The worktree folder was deleted outside Kettu",
-                "工作树的文件夹在 Kettu 之外被删掉了",
+                "The worktree folder was deleted outside Oinas",
+                "工作树的文件夹在 Oinas 之外被删掉了",
             ),
             t.tr(
                 "Your next message recreates it from the session's branch.",
@@ -732,8 +732,8 @@ fn remove_confirm_card(
                 .text_size(px(11.5))
                 .text_color(t.c("text-secondary"))
                 .child(t.tr(
-                    "The conversation stays in Kettu; only the worktree folder (and merged branch if chosen) is removed.",
-                    "会话记录会保留在 Kettu 中；仅删除工作树目录（及所选的已合并分支）。",
+                    "The conversation stays in Oinas; only the worktree folder (and merged branch if chosen) is removed.",
+                    "会话记录会保留在 Oinas 中；仅删除工作树目录（及所选的已合并分支）。",
                 )),
         )
         .child(

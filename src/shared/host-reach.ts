@@ -25,16 +25,16 @@ export function hostStateText(host: HostReach): string {
 
 /** Why paired computers are missing from an answer or cannot be told apart from unknown ones. */
 export const HOSTS_UNANSWERED =
-  'Kettu cannot ask about paired computers right now, because the app on this computer is not answering. Try again in a moment.'
+  'Oinas cannot ask about paired computers right now, because the app on this computer is not answering. Try again in a moment.'
 
 /** Why the app does not answer once macOS suspended its main process, and what helps. */
 export const APP_PAUSED =
-  'macOS paused Kettu on this computer because memory ran out. Once memory is free again, resume Kettu there, or restart it if it stays paused.'
+  'macOS paused Oinas on this computer because memory ran out. Once memory is free again, resume Oinas there, or restart it if it stays paused.'
 
 /** `HOSTS_UNANSWERED`, or that macOS paused the app when that is why. */
 export function hostsUnansweredText(paused: boolean): string {
   return paused
-    ? `Kettu cannot ask about paired computers right now. ${APP_PAUSED}`
+    ? `Oinas cannot ask about paired computers right now. ${APP_PAUSED}`
     : HOSTS_UNANSWERED
 }
 

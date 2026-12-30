@@ -3555,7 +3555,7 @@ export async function verifyLiveHosts(HostsService, pairingLink, initialPart) {
               name: selfName,
               kind: 'desktop',
               platform: 'win32',
-              model: 'Kettu Desktop',
+              model: 'Oinas Desktop',
               addedAt: 1_700_000_000_000,
               lastConnectedAt: 1_700_000_900_000,
               account: null,

@@ -1872,9 +1872,9 @@ fn ensure_window_class_registered() -> Result<HINSTANCE, &'static str> {
 fn create_frame_window(title: &str, zh: bool) -> Result<HWND, &'static str> {
     let hinstance = ensure_window_class_registered()?;
     let fallback_title = if zh {
-        "Kettu 插件页面"
+        "Oinas 插件页面"
     } else {
-        "Kettu Plugin View"
+        "Oinas Plugin View"
     };
     let effective = if title.trim().is_empty() {
         fallback_title

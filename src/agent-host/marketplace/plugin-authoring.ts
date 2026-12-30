@@ -41,7 +41,7 @@ export const AUTHORING_TOOLS: Tool[] = [
     description:
       'Writes a working Kettu plugin to start from into a new or empty folder: its manifest, a ' +
       'script with a view and an action, a test, AGENTS.md with how to go on, and the types and ' +
-      'test harness of this version of Kettu. In a folder that already holds a plugin it only ' +
+      'test harness of this version of Oinas. In a folder that already holds a plugin it only ' +
       'writes the types and harness again. Use it when the user asks for a Kettu plugin.',
     inputSchema: {
       type: 'object',
@@ -103,7 +103,7 @@ export const AUTHORING_TOOLS: Tool[] = [
     description:
       "Returns an installed plugin's state, what it still needs and the end of its log. For a " +
       'plugin loaded from a folder, `view` also asks for what that view shows now and `action` ' +
-      'runs that Search action, and the answer is what Kettu would show or why it would not. Both ' +
+      'runs that Search action, and the answer is what Oinas would show or why it would not. Both ' +
       'need a session that may act without asking.',
     inputSchema: {
       type: 'object',
@@ -235,7 +235,7 @@ export class PluginAuthoring {
     return done(
       again
         ? `${root} holds a plugin already, so its files were left alone. The types and test ` +
-            'harness in node_modules/@kettuai/plugin-api are now those of this version of Kettu.'
+            'harness in node_modules/@kettuai/plugin-api are now those of this version of Oinas.'
         : `Wrote the plugin "${name}" to ${root}. Read AGENTS.md there, and the guide it links, ` +
             'before you change it. When it is ready to try, call install_extension with kind ' +
             `plugin and source ${root}, then ${CHECK_PLUGIN}; after each change, ${RELOAD_PLUGIN}.`,

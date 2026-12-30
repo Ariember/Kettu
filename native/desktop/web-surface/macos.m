@@ -517,9 +517,9 @@ static void *KettuReaderThreadMain(void *arg) {
   }
 
   if (config->title && config->title[0] != '\0') {
-    _initialTitle = [NSString stringWithUTF8String:config->title] ?: @"Kettu";
+    _initialTitle = [NSString stringWithUTF8String:config->title] ?: @"Oinas";
   } else {
-    _initialTitle = @"Kettu";
+    _initialTitle = @"Oinas";
   }
   if (config->document && config->document[0] != '\0') {
     _initialDocument = [NSString stringWithUTF8String:config->document];

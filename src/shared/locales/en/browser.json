@@ -20,14 +20,14 @@
       "sites": "Sites",
       "import": "Import"
     },
-    "lead": "Kettu copies the sign-ins of the sites you pick into its own browser, so agents find you signed in there. Passwords, passkeys, history and bookmarks stay where they are.",
+    "lead": "Oinas copies the sign-ins of the sites you pick into its own browser, so agents find you signed in there. Passwords, passkeys, history and bookmarks stay where they are.",
     "browsers": "Browsers",
     "sites_one": "{{count}} site with sign-ins",
     "sites_other": "{{count}} sites with sign-ins",
     "unavailable": {
       "safari": "Safari keeps its sign-ins where only apps with Full Disk Access can read them. Not supported yet.",
       "windowsLocked": "{{browser}} locks its sign-ins to itself on Windows, so no other app can read them.",
-      "linuxKeyring": "{{browser}} keeps the key to its sign-ins in the system keyring, which Kettu can’t read."
+      "linuxKeyring": "{{browser}} keeps the key to its sign-ins in the system keyring, which Oinas can’t read."
     },
     "externalGuide": {
       "windowsTitle": "Use Desktop extension or Chrome direct on Windows",
@@ -55,7 +55,7 @@
       "banking": "Banking",
       "sso": "Signs you in to other sites"
     },
-    "google": "{{browser}} ties Google’s sign-in to this computer. Sign in to Google in Kettu’s browser once instead.",
+    "google": "{{browser}} ties Google’s sign-in to this computer. Sign in to Google in Oinas’s browser once instead.",
     "more_one": "{{count}} more site",
     "more_other": "{{count}} more sites",
     "used": {
@@ -71,7 +71,7 @@
     "bring_other": "Bring {{count}} sites",
     "unlock": {
       "title": "macOS asks for your Mac password",
-      "body": "Enter it in the window macOS shows and choose Allow. Kettu reads the sign-ins of the {{count}} sites you picked and nothing else.",
+      "body": "Enter it in the window macOS shows and choose Allow. Oinas reads the sign-ins of the {{count}} sites you picked and nothing else.",
       "bodyOne": "Enter it in the window macOS shows and choose Allow. Only this site’s sign-in is read.",
       "always": "Always Allow would let any app on this Mac read {{browser}}’s sign-ins without asking."
     },
@@ -90,18 +90,18 @@
     "done": {
       "title_one": "{{count}} site signed in",
       "title_other": "{{count}} sites signed in",
-      "body": "Agents find you signed in on them in Kettu’s browser. If a site signs you out later, sign in there or bring it again.",
+      "body": "Agents find you signed in on them in Oinas’s browser. If a site signs you out later, sign in there or bring it again.",
       "note": "Bring more any time from Settings › Browser.",
       "none": "Nothing came over",
-      "noneBody": "{{browser}} has no sign-in for these sites any more. Sign in to them in Kettu’s browser."
+      "noneBody": "{{browser}} has no sign-in for these sites any more. Sign in to them in Oinas’s browser."
     },
     "denied": {
       "title": "{{browser}}’s sign-ins stayed locked",
-      "body": "macOS was told Deny, so nothing came over. Try again and choose Allow, or sign in to each site in Kettu’s browser."
+      "body": "macOS was told Deny, so nothing came over. Try again and choose Allow, or sign in to each site in Oinas’s browser."
     },
     "failed": {
       "title": "Couldn’t read {{browser}}’s sign-ins",
-      "body": "Nothing came over. Try again, or sign in to the site in Kettu’s browser."
+      "body": "Nothing came over. Try again, or sign in to the site in Oinas’s browser."
     },
     "actions": {
       "continue": "Next",
@@ -110,7 +110,7 @@
       "close": "Close",
       "done": "Done",
       "tryAgain": "Try again",
-      "signInHere": "Sign in in Kettu"
+      "signInHere": "Sign in in Oinas"
     },
     "signedIn": "Signed in to {{site}} with {{browser}}’s sign-in",
     "chip": "Use sign-in from {{browser}}",
@@ -193,7 +193,7 @@
     "fits": "Fits the panel"
   },
   "notice": {
-    "downloadBlocked": "Downloads are blocked in Kettu's browser",
+    "downloadBlocked": "Downloads are blocked in Oinas's browser",
     "formResubmit": "Allowed {{origin}}. Submit the form again to send your data.",
     "loadFailed": "This page did not load: {{error}}",
     "mediaRangeUnsupported": "Cannot play local media: this server doesn’t support HTTP Range (206) requests.",
@@ -259,13 +259,13 @@
     "agentTab": "{{agent}}’s tab"
   },
   "external": {
-    "engineBuiltin": "Kettu built-in",
+    "engineBuiltin": "Oinas built-in",
     "engineExtension": "Browser extension",
     "engineChrome": "Chrome direct",
     "defaultTag": "Default",
     "profileOffline": "That browser profile is no longer connected.",
     "switchLabel": "Session browser",
-    "switchToBuiltin": "Switch back to Kettu built-in",
+    "switchToBuiltin": "Switch back to Oinas built-in",
     "switchToChrome": "Use desktop Chrome",
     "importTabs": "Share tab",
     "pickTabs": "Pick tabs…",
@@ -298,9 +298,9 @@
     "youHoldingHint": "{{agent}} is waiting without aborting the turn. Hand back when you finish.",
     "asksTitle": "{{agent}} asked you to complete a step in Chrome",
     "offlineTitle": "Desktop Chrome is not connected",
-    "offlineHint": "Open Chrome 144+ with remote debugging enabled, test the connection, or switch this session back to Kettu’s built-in browser.",
+    "offlineHint": "Open Chrome 144+ with remote debugging enabled, test the connection, or switch this session back to Oinas’s built-in browser.",
     "extensionOfflineTitle": "Browser extension is not connected",
-    "extensionOfflineHint": "Open Chrome or Edge with Kettu Browser Connector enabled, register the Native Messaging host in settings, or switch back to Kettu’s built-in browser.",
+    "extensionOfflineHint": "Open Chrome or Edge with Kettu Browser Connector enabled, register the Native Messaging host in settings, or switch back to Oinas’s built-in browser.",
     "kettuGroupBadge": "Kettu group",
     "retryExtension": "Re-check extension",
     "downloadExtension": "Download extension",

@@ -406,7 +406,7 @@ pub(super) fn render(
             .child(note(
                 t,
                 t.tr(
-                    "Kettu applies supported theme colors, font sizes and corner radii here. Other valid CSS rules are saved for export.",
+                    "Oinas applies supported theme colors, font sizes and corner radii here. Other valid CSS rules are saved for export.",
                     "本机可应用支持的主题颜色、字号和圆角。其他通过校验的 CSS 规则会保留在导出的主题包中。",
                 ),
             ))

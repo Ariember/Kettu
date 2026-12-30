@@ -3969,8 +3969,8 @@ fn render_agent_cli_update_row(
 
 fn task_method_label(method: &str, t: Theme) -> &'static str {
     match method {
-        "copy" => t.tr("Kettu-managed package", "Kettu 托管包"),
-        "archive" => t.tr("Kettu-managed archive", "Kettu 托管发行包"),
+        "copy" => t.tr("Oinas-managed package", "Oinas 托管包"),
+        "archive" => t.tr("Oinas-managed archive", "Oinas 托管发行包"),
         "npm" => "npm",
         "brew" => "Homebrew",
         "winget" => "WinGet",
@@ -4008,7 +4008,7 @@ fn render_agent_task_notice_card(
 
     let title = if running {
         if is_update {
-            t.tr("Updating Kettu-managed CLI…", "正在更新 Kettu 托管 CLI…")
+            t.tr("Updating Oinas-managed CLI…", "正在更新 Oinas 托管 CLI…")
         } else {
             t.tr("Installing CLI…", "正在安装 CLI…")
         }
@@ -4347,8 +4347,8 @@ pub(super) fn render_agent_task_confirm_card(this: &Workbench, cx: &mut Context<
                         .text_size(px(t.ui - 1.))
                         .text_color(t.c("shell-muted"))
                         .child(t.tr(
-                            "No Kettu-managed or safe package-manager install route is offered by this host.",
-                            "当前主机未提供 Kettu 托管或受管包管理器安装方式，请按官方方式安装后再重新检测。",
+                            "No Oinas-managed or safe package-manager install route is offered by this host.",
+                            "当前主机未提供 Oinas 托管或受管包管理器安装方式，请按官方方式安装后再重新检测。",
                         )),
                 );
             } else {
@@ -4430,8 +4430,8 @@ pub(super) fn render_agent_task_confirm_card(this: &Workbench, cx: &mut Context<
                     )
                 } else if route.managed_by_kettu {
                     t.tr(
-                        "Installs into Kettu’s managed folder without changing your login, credentials or system PATH.",
-                        "安装到 Kettu 托管目录，不修改现有登录、凭据或系统 PATH。",
+                        "Installs into Oinas’s managed folder without changing your login, credentials or system PATH.",
+                        "安装到 Oinas 托管目录，不修改现有登录、凭据或系统 PATH。",
                     )
                 } else {
                     t.tr(
@@ -4671,8 +4671,8 @@ pub(super) fn render_agent_task_confirm_card(this: &Workbench, cx: &mut Context<
                         .text_size(px(t.ui - 1.))
                         .text_color(t.c("shell-muted"))
                         .child(t.tr(
-                            "No Kettu-managed update is currently eligible for this agent.",
-                            "该智能体当前没有可由 Kettu 直接执行的托管更新。",
+                            "No Oinas-managed update is currently eligible for this agent.",
+                            "该智能体当前没有可由 Oinas 直接执行的托管更新。",
                         )),
                 );
             } else if let Some(fp) = plan.fingerprint.clone() {
@@ -4691,13 +4691,13 @@ pub(super) fn render_agent_task_confirm_card(this: &Workbench, cx: &mut Context<
                 };
                 let impact = if plan.downgrade {
                     t.tr(
-                        "Switches Kettu’s managed copy to the recommended version; running sessions stay unaffected and login is untouched.",
-                        "将 Kettu 托管副本切换至兼容版本；运行中的会话和登录状态不受影响。",
+                        "Switches Oinas’s managed copy to the recommended version; running sessions stay unaffected and login is untouched.",
+                        "将 Oinas 托管副本切换至兼容版本；运行中的会话和登录状态不受影响。",
                     )
                 } else {
                     t.tr(
-                        "Installs side-by-side in Kettu’s managed folder; running sessions keep going, new sessions use the new version, and failure keeps the current version.",
-                        "并排安装到 Kettu 托管目录；运行中的会话不受影响，新会话使用新版本，失败时保留当前版本且不改动登录。",
+                        "Installs side-by-side in Oinas’s managed folder; running sessions keep going, new sessions use the new version, and failure keeps the current version.",
+                        "并排安装到 Oinas 托管目录；运行中的会话不受影响，新会话使用新版本，失败时保留当前版本且不改动登录。",
                     )
                 };
                 let facts = col()

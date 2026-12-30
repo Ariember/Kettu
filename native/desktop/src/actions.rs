@@ -972,8 +972,8 @@ impl Workbench {
             .list
             .set_follow_mode(self.settings.follow_mode());
         let reply=self.theme.tr(
-                "**Local preview**\n\nThis conversation runs in memory. No request was sent to a model and no project files were changed.\n\nUse the test host to exercise streaming, tools and approvals with Kettu’s Fake agent.",
-                "**本地预览**\n\n这段对话保存在内存中，没有发送给模型，也没有改动项目文件。\n\n切换到测试主机后，可以用 Kettu 的模拟智能体验证流式输出、工具调用和审批。"
+                "**Local preview**\n\nThis conversation runs in memory. No request was sent to a model and no project files were changed.\n\nUse the test host to exercise streaming, tools and approvals with Oinas’s Fake agent.",
+                "**本地预览**\n\n这段对话保存在内存中，没有发送给模型，也没有改动项目文件。\n\n切换到测试主机后，可以用 Oinas 的模拟智能体验证流式输出、工具调用和审批。"
             );
         cx.spawn(async move |view, cx| {
             let mut chars = reply.chars().peekable();

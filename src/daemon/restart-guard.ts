@@ -80,7 +80,7 @@ export function formatRestartWarning(
   const hasKnownWork = report.sessions.length > 0 || report.terminals.length > 0
   const lines: string[] = hasKnownWork
     ? [
-        `${verb} the Kettu daemon will stop the following active work:`,
+        `${verb} the Oinas daemon will stop the following active work:`,
         ...formatBoundedList(
           report.sessions.map(formatSessionItem),
           `Active sessions (${report.sessions.length})`,
@@ -95,7 +95,7 @@ export function formatRestartWarning(
         ),
       ]
     : [
-        `${verb} the Kettu daemon may stop running work: could not verify active sessions or terminals (busy probe timed out or was unavailable).`,
+        `${verb} the Oinas daemon may stop running work: could not verify active sessions or terminals (busy probe timed out or was unavailable).`,
       ]
 
   if (hasKnownWork && incomplete) {

@@ -40,7 +40,7 @@
       "noImages": "{{agent}} 暂不支持在侧聊中接收图片附件",
       "imageGone": "附带的图片已不可用，请重新添加",
       "invalidImage": "不支持或已损坏的图片附件",
-      "cannotHold": "Kettu 没法让 {{agent}} 只看不改，它的侧聊按主对话的权限来",
+      "cannotHold": "Oinas 没法让 {{agent}} 只看不改，它的侧聊按主对话的权限来",
       "nothingYet": "这个侧聊里还没有内容",
       "noDigest": "没能汇总这个侧聊",
       "notOne": "这不是侧聊",
@@ -64,8 +64,8 @@
     "noForkPoint": "无法从这条回复另开会话",
     "forkTitle": "{{title}}（副本）",
     "forkTitleNumbered": "{{title}}（副本 {{n}}）",
-    "alreadyInSession": "这个会话已经属于 Kettu 里的一个会话",
-    "heldOutside": "这个会话还开在终端里。先在那边输入 /exit 再试，或者复制一份在 Kettu 里接着做。",
+    "alreadyInSession": "这个会话已经属于 Oinas 里的一个会话",
+    "heldOutside": "这个会话还开在终端里。先在那边输入 /exit 再试，或者复制一份在 Oinas 里接着做。",
     "cannotList": "{{agent}} 无法列出它的会话",
     "notInAgent": "{{agent}} 在这个文件夹里没有这个会话，它可能已被删除。",
     "configBetweenTurns": "{{option}} 只能在两轮对话之间更改",
@@ -75,8 +75,8 @@
     "promptTooLarge": "这条消息连同附件超过 20 MB，请移除一些再发送。",
     "attachmentGone": "{{name}} 已不可用，请移除后重新添加。",
     "attachmentMissing": "有一个附件已不可用，请移除后重新添加。",
-    "attachmentUnreadable": "Kettu 无法读取 {{name}}。",
-    "attachmentDenied": "Kettu 没有读取 {{name}} 的权限。",
+    "attachmentUnreadable": "Oinas 无法读取 {{name}}。",
+    "attachmentDenied": "Oinas 没有读取 {{name}} 的权限。",
     "otherConfigFolder": "这个会话是在配置目录 {{path}} 下开始的，它的智能体已不再使用这个目录，所以无法在这里继续。",
     "agyLoadFallbackFailed": "{{agent}} 无法恢复这个会话，自动通过 session/load 重新加载也失败了：{{reason}}",
     "topLevelOnly": "只有顶层会话可以置顶",
@@ -93,11 +93,11 @@
       "description": "{{agent}} 没能切到「先问你」，所以 {{from}} 发来的一条消息没有在这里运行。"
     },
     "worktreeInterrupted": "工作树的准备被中断了。可以重新运行，或者跳过直接继续。",
-    "externalWorktreeProtected": "这个会话使用的是外部 Git 工作树，并非由 Kettu 创建，因此不会被自动清理、移除或修改。",
+    "externalWorktreeProtected": "这个会话使用的是外部 Git 工作树，并非由 Oinas 创建，因此不会被自动清理、移除或修改。",
     "importCwdMissing": "原工作目录 {{path}} 在磁盘上已不存在。请指定替代目录，或以对话副本方式导入。",
     "importTooLarge": "这个会话太大，无法导入：压缩的历史解开后超过 1 GB。",
     "importUnreadable": "这个会话的压缩历史已损坏，无法读取。",
-    "unregisteredConfigDir": "该会话来自尚未在 Kettu 中注册的独立 {{agent}} 配置目录（{{path}}）。可先将其注册为独立智能体，或切换其他智能体继续。",
+    "unregisteredConfigDir": "该会话来自尚未在 Oinas 中注册的独立 {{agent}} 配置目录（{{path}}）。可先将其注册为独立智能体，或切换其他智能体继续。",
     "importedResumableTitle": "已导入 {{agent}} 可续接会话",
     "importedResumableDescription": "更早的对话正文保存在 {{agent}} 内部。发送下一条消息即可原地续接该会话。",
     "importedReplicaTitle": "已导入 {{agent}} 历史对话副本",
@@ -149,7 +149,7 @@
     "noWorktreeToRemove": "这个会话没有可以删除的工作树",
     "noAttachments": "这台电脑不接收附件",
     "noEntry": "这一项已不在这个会话里",
-    "earlierUnreadable": "Kettu 暂时没能读取这个会话更早的消息，请稍后再试。",
+    "earlierUnreadable": "Oinas 暂时没能读取这个会话更早的消息，请稍后再试。",
     "noRequestRecord": "这个会话没有可读的请求记录",
     "noAttachment": "这个会话里没有这个附件",
     "noQueued": "这条消息已不在队列里",
@@ -259,7 +259,7 @@
       "permission": {
         "gone": "这个授权请求已不再等待回答",
         "answered": "这个授权请求已经回答过了",
-        "notRelayable": "这个授权请求只能在 Kettu 里回答"
+        "notRelayable": "这个授权请求只能在 Oinas 里回答"
       }
     },
     "restart": {
@@ -276,7 +276,7 @@
     "pluginHeld": "{{plugin}} 拦下了这条消息",
     "toolLoopAborted": {
       "title": "已中止重复工具调用循环",
-      "description": "连续 {{count}} 次调用相同的 `{{tool}}` 且结果完全一致（上限 {{cap}} 次），Kettu 已自动中止本轮。"
+      "description": "连续 {{count}} 次调用相同的 `{{tool}}` 且结果完全一致（上限 {{cap}} 次），Oinas 已自动中止本轮。"
     },
     "commitsSaved": {
       "title_other": "保留了已删除工作树的 {{count}} 个提交",
@@ -284,14 +284,14 @@
     },
     "worktreeKept": {
       "title": "工作树已保留",
-      "uncommitted": "{{path}} 里有未提交的改动，Kettu 没有清理它。",
-      "unpushed": "{{path}} 里有既没推送也没合并的提交，Kettu 没有清理它。",
-      "unknown": "Kettu 无法确认 {{path}} 里是否还有未保存的工作，没有清理它。",
-      "turn": "这项工作结束后会话又继续了，Kettu 没有清理 {{path}}。"
+      "uncommitted": "{{path}} 里有未提交的改动，Oinas 没有清理它。",
+      "unpushed": "{{path}} 里有既没推送也没合并的提交，Oinas 没有清理它。",
+      "unknown": "Oinas 无法确认 {{path}} 里是否还有未保存的工作，没有清理它。",
+      "turn": "这项工作结束后会话又继续了，Oinas 没有清理 {{path}}。"
     },
     "sessionGone": {
       "title": "{{agent}} 里已经没有这个会话了",
-      "description": "Kettu 新开了一个 {{agent}} 会话，并带上这里保存的对话继续。"
+      "description": "Oinas 新开了一个 {{agent}} 会话，并带上这里保存的对话继续。"
     },
     "historyUnavailable": {
       "title": "更早的历史记录不可用",
@@ -327,7 +327,7 @@
       "network": "无法连接下载服务器。请检查网络或代理后重试。",
       "integrity": "下载的文件与签名校验值不一致，未安装。",
       "untrusted": "下载内容的签名校验未通过，未安装。",
-      "not_found": "此版本的 Kettu 没有适用于这台电脑的协议转换组件。",
+      "not_found": "此版本的 Oinas 没有适用于这台电脑的协议转换组件。",
       "invalid": "协议转换组件不支持这台电脑。",
       "io": "无法保存协议转换组件。请检查磁盘空间后重试。",
       "unknown": "下载时出错，请稍后重试。"
@@ -371,7 +371,7 @@
       "title": "思考强度已从 {{from}} 降至 {{to}}",
       "titleChanged": "思考强度已从 {{from}} 调整为 {{to}}",
       "titleCleared": "思考强度 {{from}} 当前不可用",
-      "description": "该模型当前不再提供 {{from}} 档位。如果后续恢复提供，Kettu 会自动还原为 {{from}}。"
+      "description": "该模型当前不再提供 {{from}} 档位。如果后续恢复提供，Oinas 会自动还原为 {{from}}。"
     },
     "pendingModelSwitchFailed": {
       "title": "未能切换到预约的模型",
@@ -398,11 +398,11 @@
       "description": "自你上一条消息以来，工作回报已连续自动唤醒这个 Bot {{count}} 次。发一条消息即可恢复自动回报。"
     },
     "diskFull": {
-      "title": "磁盘已满，Kettu 无法保存这个会话",
-      "description": "请在这台电脑上腾出空间。在此之前对话保留在内存中，有空间后 Kettu 会自动保存。"
+      "title": "磁盘已满，Oinas 无法保存这个会话",
+      "description": "请在这台电脑上腾出空间。在此之前对话保留在内存中，有空间后 Oinas 会自动保存。"
     },
     "threadNotSaved": {
-      "title": "Kettu 目前无法保存这个会话",
+      "title": "Oinas 目前无法保存这个会话",
       "description": "未能读取磁盘上已保存的对话，为避免覆盖旧历史，新消息暂存在内存中；恢复读取后会自动合并保存。"
     },
     "stopped": {
@@ -418,7 +418,7 @@
     },
     "cancelUnconfirmed": {
       "title": "{{agent}} 没有确认取消",
-      "description": "Kettu 已在 {{seconds}} 秒后结束本轮对话，智能体可能仍在后台完成工作。"
+      "description": "Oinas 已在 {{seconds}} 秒后结束本轮对话，智能体可能仍在后台完成工作。"
     },
     "botReportStalled": {
       "title": "{{agent}} 未响应工作汇报",
@@ -457,15 +457,15 @@
     "mcp": {
       "copy": {
         "title": "{{agent}} 还在运行它自己的 {{server}}",
-        "description": "你在市场里对 {{server}} 的设置（比如关掉的工具）管不到 {{agent}} 自己配置里的那一份（{{names}}），Kettu 也关不掉它。想只用 Kettu 的，请在 {{agent}} 的配置里删掉它。"
+        "description": "你在市场里对 {{server}} 的设置（比如关掉的工具）管不到 {{agent}} 自己配置里的那一份（{{names}}），Oinas 也关不掉它。想只用 Oinas 的，请在 {{agent}} 的配置里删掉它。"
       },
       "missing": "这个会话里没有 {{server}}",
       "key": "它需要的值还没有填。在市场里打开这个服务器的页面填好，然后重启会话。",
       "signIn": "它需要你登录。在市场里打开这个服务器的页面登录，然后重启会话。",
       "failed": "{{server}} 没有连上",
       "workflowFallback": {
-        "title": "{{agent}} 未连上 Kettu MCP",
-        "description": "本会话未能通过 HTTP 连上 Kettu MCP，因此无法调用 report_step 上报步骤。{{agent}} 后续新建会话已切换为 stdio 桥接，请重试该步骤以开启新会话。"
+        "title": "{{agent}} 未连上 Oinas MCP",
+        "description": "本会话未能通过 HTTP 连上 Oinas MCP，因此无法调用 report_step 上报步骤。{{agent}} 后续新建会话已切换为 stdio 桥接，请重试该步骤以开启新会话。"
       },
       "held": {
         "title_other": "{{server}} 有 {{count}} 个工具被拦下",
@@ -478,11 +478,11 @@
     },
     "fullAccessNotCarried": {
       "title": "没有带上完全访问",
-      "description": "这个会话在 Kettu 外面是完全访问。Kettu 不以完全访问接上会话，这里改成了「{{mode}}」。"
+      "description": "这个会话在 Oinas 外面是完全访问。Oinas 不以完全访问接上会话，这里改成了「{{mode}}」。"
     },
     "updateResumed": {
       "title": "更新重启后已自动继续",
-      "description": "此会话因 Kettu 更新重启而被中断，重启后已自动继续执行。"
+      "description": "此会话因 Oinas 更新重启而被中断，重启后已自动继续执行。"
     },
     "updateResumeBlocked": {
       "title": "更新重启后未能自动继续",
@@ -596,7 +596,7 @@
   "routines": {
     "busy": "此定时任务已经有一个运行正在工作",
     "storage": "无法保存计划时间。定时任务将在保存成功后重试。",
-    "stopping": "Kettu 正在退出",
+    "stopping": "Oinas 正在退出",
     "noRun": "没有这个运行",
     "notFound": "没有这个定时任务",
     "unnamed": "定时任务",
@@ -606,7 +606,7 @@
     "runAt": "运行时间：{{time}}",
     "chatBlocked": "这个渠道不能把结果发到这个会话，请重新选择。",
     "chatGone": "Bot 已经不能往这个会话发消息，请重新选择。",
-    "resultCut": "后面的内容已截断，请在 Kettu 里打开会话查看完整结果。",
+    "resultCut": "后面的内容已截断，请在 Oinas 里打开会话查看完整结果。",
     "needsApproval": "{{name}} 需要批准",
     "noScopeMode": "{{agent}} 没有提供符合这组权限的模式",
     "modeFailed": "{{agent}} 无法设置符合这组权限的模式",
@@ -676,7 +676,7 @@
     "failedToStart": "{{agent}} 启动失败",
     "notAvailable": "{{agent}} 不可用",
     "cliGone": "{{path}} 不见了，可能是 {{agent}} 正在更新。{{reason}}",
-    "cliRestart": "{{agent}} 现在在 {{path}}，重启 Kettu 后才能使用。",
+    "cliRestart": "{{agent}} 现在在 {{path}}，重启 Oinas 后才能使用。",
     "cannotInstall": "无法安装 {{agent}}",
     "notInstalled": "{{agent}} 未安装。",
     "busyInstalling": "{{agent}} 正在安装或启动",
@@ -684,10 +684,10 @@
     "stillRunning": "{{agent}} 未能停止，仍在运行，请等它退出后再试",
     "noLogout": "{{agent}} 不支持退出登录",
     "agyLocalLogoutFailed": "无法删除 {{agent}} 的本地登录凭据文件（{{detail}}）。本地凭据可能仍留在磁盘上，请解决文件权限或占用问题后重试退出登录。",
-    "agyLocalLogoutFailedAfterRemote": "{{agent}} 已完成远端退出，但 Kettu 无法删除本地登录凭据文件（{{detail}}）。本地凭据可能仍留在磁盘上，请解决文件权限或占用问题后重试退出登录。",
-    "agyLocalLogoutFailedWithRemote": "{{agent}} 退出登录失败（{{remoteError}}），且 Kettu 无法删除本地登录凭据文件（{{detail}}）。本地凭据可能仍留在磁盘上，请解决文件权限或占用问题后重试退出登录。",
-    "agyRemoteLogoutFailedAfterLocal": "Kettu 已删除 {{agent}} 的本地登录凭据文件，但运行中的进程退出登录失败（{{remoteError}}）。",
-    "noClearCredentials": "{{agent}} 不支持通过 Kettu 清除本地凭据",
+    "agyLocalLogoutFailedAfterRemote": "{{agent}} 已完成远端退出，但 Oinas 无法删除本地登录凭据文件（{{detail}}）。本地凭据可能仍留在磁盘上，请解决文件权限或占用问题后重试退出登录。",
+    "agyLocalLogoutFailedWithRemote": "{{agent}} 退出登录失败（{{remoteError}}），且 Oinas 无法删除本地登录凭据文件（{{detail}}）。本地凭据可能仍留在磁盘上，请解决文件权限或占用问题后重试退出登录。",
+    "agyRemoteLogoutFailedAfterLocal": "Oinas 已删除 {{agent}} 的本地登录凭据文件，但运行中的进程退出登录失败（{{remoteError}}）。",
+    "noClearCredentials": "{{agent}} 不支持通过 Oinas 清除本地凭据",
     "credentialsNotExpired": "{{agent}} 当前未处于凭据失效状态，无法执行清理",
     "agyIsolationTooOld": "当前 Google Antigravity 版本（{{version}}）不支持多账号隔离登录（需要 agy {{minVersion}} 或更高版本）。请先升级 agy，避免串号写入系统钥匙串。",
     "agyOnly": "{{agent}} 不是 Google Antigravity 智能体",
@@ -696,13 +696,13 @@
     "signInCancelled": "{{agent}} 的登录已取消。",
     "geminiAccountMoved": "Gemini CLI 不再支持个人 Google 账号：Google 已把它们转到 Google Antigravity。这个账号请在 Google Antigravity 里使用；Gemini CLI 仍可用于 Gemini Code Assist Standard 或 Enterprise，以及付费的 Gemini API 或 Vertex AI key。",
     "noOptions": "{{agent}} 在 {{seconds}} 秒内没有给出模型",
-    "noModelsKept": "Kettu 还没见过 {{agent}} 的模型",
+    "noModelsKept": "Oinas 还没见过 {{agent}} 的模型",
     "pinsFull": "最多置顶 {{count}} 个模型，请先取消置顶一个",
-    "keychainRefused": "没有授权 Kettu 从钥匙串读取 {{agent}} 的登录，所以暂时读不到用量，10 分钟后会再问一次。",
+    "keychainRefused": "没有授权 Oinas 从钥匙串读取 {{agent}} 的登录，所以暂时读不到用量，10 分钟后会再问一次。",
     "noLimits": "{{agent}} 在 {{seconds}} 秒内没有给出套餐限额",
     "noResets": "{{agent}} 的这个登录没有可用的重置卡",
     "resetSignInExpired": "{{agent}} 的登录已过期，没有使用重置卡。请先运行一次让它续期，再重试。",
-    "unreadableLimits": "Kettu 没能从 {{agent}} 的 {{command}} 回复里读出套餐限额",
+    "unreadableLimits": "Oinas 没能从 {{agent}} 的 {{command}} 回复里读出套餐限额",
     "antigravitySignedOut": "{{agent}} 已登出。请重新登录后再读取套餐限额。",
     "antigravityTokenRefreshFailed": "{{agent}} 的刷新令牌被 Google 拒绝（{{detail}}）。该 refresh_token 可能与本地 agy 使用的 OAuth Client ID 不一致或已被撤销，请改用应用内 Google 登录重新获取凭据。",
     "antigravityLimitsFailed": "{{agent}} 没能读出套餐限额：{{error}}",
@@ -715,7 +715,7 @@
     "accountReadTimeout": "{{agent}} 在读取账号时超过 {{seconds}} 秒没有应答，已将其停止。",
     "startUnresponsive": "{{agent}} 在启动过程中停止工作：{{reason}}",
     "initializeFailed": "{{agent}} 初始化失败：{{reason}}",
-    "hostStopping": "{{agent}} 没有启动：Kettu 正在停止。",
+    "hostStopping": "{{agent}} 没有启动：Oinas 正在停止。",
     "noNpm": "在 PATH 中找不到 npm。",
     "incompleteInstall": "{{name}} 的安装不完整。",
     "exit": {
@@ -726,7 +726,7 @@
     },
     "exited": "{{exit}}。",
     "exitedBeforeReady": "{{exit}}，未能就绪。",
-    "stoppedTooOften_other": "{{detail}} 它在五分钟内停止了 {{count}} 次，在你重试之前 Kettu 不会再启动它。",
+    "stoppedTooOften_other": "{{detail}} 它在五分钟内停止了 {{count}} 次，在你重试之前 Oinas 不会再启动它。",
     "installFailed": "无法安装 {{agent}}。{{message}}",
     "sdkInstallFailed": "已找到你的 {{command}}，但没能安装驱动 {{agent}} 的 SDK。{{message}}",
     "runningFallback": "正在使用 {{fallback}}：{{version}} 安装失败。{{message}}",
@@ -767,7 +767,7 @@
       "noArchive": "{{agent}} 没有可下载的压缩包"
     },
     "reportTimeout": "{{command}} 没有在 {{seconds}} 秒内完成",
-    "unreadableReport": "{{agent}} 的 {{command}} 没有返回 Kettu 能读取的报告",
+    "unreadableReport": "{{agent}} 的 {{command}} 没有返回 Oinas 能读取的报告",
     "removed": "这个智能体已删除，这个会话无法继续。",
     "pluginGone": "添加这个智能体的插件已关闭或移除。重新开启插件即可继续，也可以把这个会话切换到其他智能体。",
     "providerBusy": "有一个厂商账号正在更改",
@@ -777,7 +777,7 @@
       "busy": "{{agent}} 正在安装或更新，等它完成后才能卸载。"
     },
     "unknown": "未知的智能体 {{agent}}",
-    "notInstalledStopping": "{{agent}} 没有安装：Kettu 正在停止。",
+    "notInstalledStopping": "{{agent}} 没有安装：Oinas 正在停止。",
     "noAdapter": "{{agent}} 没有可安装的适配器。",
     "program": {
       "timedOutMinutes": "{{name}} 没有在 {{minutes}} 分钟内完成。",
@@ -798,10 +798,10 @@
     "providersFailed": "无法读取 OpenCode 的厂商。请检查已安装的 OpenCode 版本，然后重试。",
     "noSignInMethod": "{{agent}} 没有登录方式 {{method}}",
     "signInInTerminal": "{{method}} 要在终端里运行，请改用它的命令",
-    "noApiKey": "{{agent}} 不通过 Kettu 设置 API key",
-    "noSettings": "Kettu 不编辑 {{agent}} 的设置",
-    "noAutoCompact": "Kettu 不编辑 {{agent}} 的自动压缩设置",
-    "noSite": "Kettu 不编辑 {{agent}} 的站点设置",
+    "noApiKey": "{{agent}} 不通过 Oinas 设置 API key",
+    "noSettings": "Oinas 不编辑 {{agent}} 的设置",
+    "noAutoCompact": "Oinas 不编辑 {{agent}} 的自动压缩设置",
+    "noSite": "Oinas 不编辑 {{agent}} 的站点设置",
     "noConfigFolder": "{{agent}} 没有配置文件夹",
     "noSettingsFile": "{{agent}} 没有设置文件",
     "noProgram": "{{name}} 已安装，但没有可运行的程序。",
@@ -830,11 +830,11 @@
     "nodeMissing": "{{agent}} 需要 Node.js，但在 PATH 中找不到 node。",
     "nodeUnreadable": "{{agent}} 需要 Node.js，但 `{{path}} --version` 出错：{{reason}}",
     "printedNothing": "没有任何输出。",
-    "nodeToInstall": "Kettu 用 npm 安装 {{agent}}，这需要 Node.js，但在 PATH 中找不到 node。",
+    "nodeToInstall": "Oinas 用 npm 安装 {{agent}}，这需要 Node.js，但在 PATH 中找不到 node。",
     "nodeOutdated": "{{agent}} 需要 Node.js {{required}} 或更高版本，当前安装的是 {{installed}}。",
     "uvOutdated": "{{agent}} 需要 uv {{required}} 或更高版本，当前安装的是 {{installed}}。请用 `uv self update` 更新，或用安装它的工具更新。",
     "uvxNotInstalled": "{{agent}} 尚未安装。请在「设置 › Harness」中安装。",
-    "npmMissing": "Kettu 用 npm 安装 {{agent}}，但在 PATH 中找不到 npm。{{hint}}",
+    "npmMissing": "Oinas 用 npm 安装 {{agent}}，但在 PATH 中找不到 npm。{{hint}}",
     "programUnusable": "为 {{agent}} 选择的程序（{{path}}）无法运行。",
     "programGone": "之前为 {{agent}} 选的文件已经不在：{{path}}。请在「设置 › Harness」中重新选择。",
     "programGoneFound": "之前为 {{agent}} 选的文件已经不在：{{path}}。在 PATH 中找到了 {{found}}。你可以改用它，或在「设置 › Harness」中重新选择。",
@@ -842,9 +842,9 @@
     "programDesktopAppCommand": "为 {{agent}} 选择的程序（{{path}}）是桌面应用，请改选 {{command}} 命令行程序。",
     "commandMissing": "在 PATH 中找不到 {{command}}。{{hint}}",
     "scriptMissing": "{{script}} 不存在。",
-    "noRouter": "{{agent}} 要经 Kettu 的会话路由运行，但这个版本的 Kettu 缺少它。请重新安装 Kettu。",
+    "noRouter": "{{agent}} 要经 Oinas 的会话路由运行，但这个版本的 Oinas 缺少它。请重新安装 Oinas。",
     "antigravityInstallNotice": "官方安装程序会把 agy 装到 ~/.local/bin，并在你的 Shell 配置文件里把它加入 PATH。",
-    "opencodeInstallNotice": "Kettu 运行的是 OpenCode 2。OpenCode 1 用同一个命令，所以安装前请先卸载用 Homebrew 或 npm 装的 OpenCode 1；用安装脚本装会直接替换它。",
+    "opencodeInstallNotice": "Oinas 运行的是 OpenCode 2。OpenCode 1 用同一个命令，所以安装前请先卸载用 Homebrew 或 npm 装的 OpenCode 1；用安装脚本装会直接替换它。",
     "geminiAudience": "Gemini CLI 供 Gemini Code Assist Standard 和 Enterprise、Code Assist for GitHub 以及付费的 Gemini API 或 Vertex AI key 使用。自 2026 年 6 月 18 日起，Google 把个人 Google 账号（免费版和 Google AI Pro、Ultra）转到了 Google Antigravity。",
     "hermesInstallNotice": "官方安装程序会修改你的 Shell 配置文件，将 ~/.local/bin 加入 PATH。安装包含 ACP，会跳过浏览器和 computer-use 组件。",
     "crowMacosMcpNoteTitle": "macOS 已知问题：默认 crow-mcp 服务器启动失败",
@@ -882,7 +882,7 @@
     "cliWindowsShimNpm": "{{detail}}这一份是用 npm 装的，也可以运行 `{{command}}` 更新，新版自带原生程序。",
     "cliFailed": "{{agent}} 无法读取它的程序的版本：{{reason}}",
     "cliOutdated": "{{agent}} 需要 {{command}} {{required}} 或更高版本，当前安装的是 {{installed}}。请在「设置 › Harness」中更新。",
-    "notInstalledByKettu": "{{agent}} 不由 Kettu 安装。",
+    "notInstalledByKettu": "{{agent}} 不由 Oinas 安装。",
     "why": {
       "chosenGone": "之前选的文件已经不在：{{path}}",
       "chosenUnusable": "{{path}} 不存在或不可执行",
@@ -891,13 +891,13 @@
       "needsShell": "{{path}} 只能经 Shell 运行",
       "windowsShim": "{{path}} 是 Windows 脚本垫片，Windows 下需要原生版 {{exe}}",
       "versionUnread": "{{command}} --version 出错：{{reason}}",
-      "noRouter": "这个版本的 Kettu 缺少会话路由"
+      "noRouter": "这个版本的 Oinas 缺少会话路由"
     }
   },
   "environment": {
-    "inherited": "Kettu 启动后对环境变量的修改，点「重新加载环境」后生效。",
+    "inherited": "Oinas 启动后对环境变量的修改，点「重新加载环境」后生效。",
     "registryFailed": "无法从 Windows 读取环境变量（{{error}}），沿用现有环境。",
-    "fallback": "无法读取 {{shell}} 的环境（{{error}}），智能体将使用 Kettu 启动时的环境。",
+    "fallback": "无法读取 {{shell}} 的环境（{{error}}），智能体将使用 Oinas 启动时的环境。",
     "shellTimeout": "登录 Shell 在 {{seconds}} 秒内没有响应",
     "signal": "信号 {{signal}}",
     "exitCode": "退出码 {{code}}",
@@ -954,10 +954,10 @@
       "permission": "你的账号没有合并权限：{{reason}}",
       "unconfirmed": "没有收到结果，不能确定是否已合并。请先查看 PR 状态，再决定是否重试",
       "running": "这个 PR 正在合并",
-      "notUser": "只有你本人能在 Kettu 窗口或已配对的设备上合并 PR"
+      "notUser": "只有你本人能在 Oinas 窗口或已配对的设备上合并 PR"
     },
     "discussions": {
-      "notUser": "只有你本人能在 Kettu 窗口或已配对的设备上回复或解决讨论",
+      "notUser": "只有你本人能在 Oinas 窗口或已配对的设备上回复或解决讨论",
       "notFound": "这条讨论不属于当前 PR",
       "stale": "PR 在你查看之后有变化，请刷新后再试",
       "failed": "没能更新这条 PR 讨论"
@@ -1105,7 +1105,7 @@
     "outsideRoot": "工作树的文件夹超出了它的根目录",
     "namesTaken": "从 {{first}} 到 {{last}} 的名称都已被占用",
     "changedSinceInspected": "检查之后，这个工作树又有了变化",
-    "unsavedCommits": "工作树里有不在它自己分支上的提交，删除可能会丢掉它们。请用最新版本的 Kettu 重新查看。",
+    "unsavedCommits": "工作树里有不在它自己分支上的提交，删除可能会丢掉它们。请用最新版本的 Oinas 重新查看。",
     "notOfProject": "这个文件夹不是该项目的工作树",
     "branchGone": "分支 {{branch}} 已不存在",
     "setupStopped": "已停止",
@@ -1287,11 +1287,11 @@
     },
     "mcpBlocked": {
       "title": "{{agent}} 未加载任何 MCP 工具",
-      "description": "Kettu 已向 {{agent}} 传入 MCP 服务，但 {{agent}} 未建立任何 MCP 连接。如果该账号属于 Google Workspace 组织，可能是管理员策略禁用了 MCP——请在 Gemini 管理控制台（gemini.admin.google.com › Browser and MCP）开启 MCP Servers 后重启会话。"
+      "description": "Oinas 已向 {{agent}} 传入 MCP 服务，但 {{agent}} 未建立任何 MCP 连接。如果该账号属于 Google Workspace 组织，可能是管理员策略禁用了 MCP——请在 Gemini 管理控制台（gemini.admin.google.com › Browser and MCP）开启 MCP Servers 后重启会话。"
     },
     "agentsLinked": {
       "title": "这个项目自己的规则、插件和技能在此工作树中不生效",
-      "description": "{{agent}} 不会读取以链接方式放进来的 .agents 文件夹。新建工作树时，Kettu 会把 .agents 复制过去，除非它超过 500 个文件或 10 MB，或者本身是指向项目外的链接。可以直接在项目文件夹中开始会话，或精简 .agents 后在新的工作树中开始会话。"
+      "description": "{{agent}} 不会读取以链接方式放进来的 .agents 文件夹。新建工作树时，Oinas 会把 .agents 复制过去，除非它超过 500 个文件或 10 MB，或者本身是指向项目外的链接。可以直接在项目文件夹中开始会话，或精简 .agents 后在新的工作树中开始会话。"
     }
   },
   "grok": {
@@ -1776,7 +1776,7 @@
       "bigmodelDescription": "在浏览器中登录智谱 BigModel 订阅账号（`zcode login bigmodel`）。",
       "terminalZai": "在终端中登录 Z.AI",
       "terminalBigmodel": "在终端中登录 BigModel",
-      "terminalDescription": "直接在终端运行 `zcode login`。默认 ZCode 实例与 ZCode 桌面端共用 `~/.zcode` 凭据目录，如需独立多账号请在 Kettu 中新增 ZCode 实例。"
+      "terminalDescription": "直接在终端运行 `zcode login`。默认 ZCode 实例与 ZCode 桌面端共用 `~/.zcode` 凭据目录，如需独立多账号请在 Oinas 中新增 ZCode 实例。"
     },
     "mode": {
       "name": "模式",
@@ -1805,7 +1805,7 @@
     "loginFailed": "ZCode 登录失败。",
     "loginCancelled": "ZCode 登录已取消。",
     "loginTimedOut": "ZCode 授权超时，请重试登录。",
-    "secureStorageUnavailable": "ZCode 无法访问系统凭据存储（CREDENTIAL_SECURE_STORAGE_UNAVAILABLE）。请先解锁系统钥匙串后重试，或配置 ZCODE_CREDENTIAL_SECRET_FILE，或在 Kettu 中新增隔离的 ZCode 实例。",
+    "secureStorageUnavailable": "ZCode 无法访问系统凭据存储（CREDENTIAL_SECURE_STORAGE_UNAVAILABLE）。请先解锁系统钥匙串后重试，或配置 ZCODE_CREDENTIAL_SECRET_FILE，或在 Oinas 中新增隔离的 ZCode 实例。",
     "modelNotSelected": "ZCode 尚未选择默认模型。请重新登录 ZCode，或在 ZCode 中选择默认模型后重试。"
   },
   "opencode": {
@@ -1868,7 +1868,7 @@
       },
       "fullAccess": {
         "name": "完全访问",
-        "description": "本会话内 Kettu 不再拦截工具授权"
+        "description": "本会话内 Oinas 不再拦截工具授权"
       }
     },
     "plan": {
@@ -1897,7 +1897,7 @@
       },
       "fullAccess": {
         "name": "完全访问",
-        "description": "Kettu 不再拦截工具调用（你自装的 Pi 扩展仍正常运行）"
+        "description": "Oinas 不再拦截工具调用（你自装的 Pi 扩展仍正常运行）"
       }
     },
     "plan": {
@@ -2002,12 +2002,12 @@
       "missing": "找不到更新日志：无法定位 pi 的安装包。"
     },
     "permissions": {
-      "requiresExtension": "需要 Pi {{version}} 或更高版本，Kettu 才能强制执行工具权限。",
-      "disabled": "Pi 的 Kettu 权限模式未开启。请在「设置 › 智能体 › Pi」中开启后再切换模式。"
+      "requiresExtension": "需要 Pi {{version}} 或更高版本，Oinas 才能强制执行工具权限。",
+      "disabled": "Pi 的 Oinas 权限模式未开启。请在「设置 › 智能体 › Pi」中开启后再切换模式。"
     },
     "provider": {
       "requiresExtension": "需要 Pi {{version}} 或更高版本，才能使用自定义模型服务商。",
-      "extensionUnavailable": "Kettu 的 Pi 扩展未能加载，无法启用自定义模型服务商。",
+      "extensionUnavailable": "Oinas 的 Pi 扩展未能加载，无法启用自定义模型服务商。",
       "noModel": "自定义模型服务商 {{provider}} 未为 Pi 配置可用模型。",
       "modelUnavailable": "Pi 中未注册来自 {{provider}} 的自定义模型 {{model}}。请检查模型服务商配置后重试。",
       "activationFailed": "Pi 无法切换到来自 {{provider}} 的自定义模型 {{model}}：{{reason}}",
@@ -2099,7 +2099,7 @@
     "fileTooLarge": "文件太大",
     "noArtifact": "没有产物 {{id}}",
     "noVersion": "{{id}} 没有版本 {{version}}",
-    "newerType": "{{id}} 由更新版本的 Kettu 制作，更新 Kettu 后才能打开。",
+    "newerType": "{{id}} 由更新版本的 Oinas 制作，更新 Oinas 后才能打开。",
     "notDeleted": "{{id}} 不在最近删除中",
     "noThread": "{{id}} 里没有评论 {{thread}}",
     "noComment": "评论 {{thread}} 里没有第 {{comment}} 条消息",
@@ -2108,9 +2108,9 @@
     "commentsFull": "评论 {{thread}} 已满 {{count}} 条，不能再回复",
     "changedSince": "{{id}} 已是版本 {{head}}，自版本 {{base}} 起 {{changed}} 有改动",
     "canvasInvalid": "{{id}} 的 {{file}} 无效：{{reason}}",
-    "canvasUnsaved": "{{id}} 上用户最新的改动还没能保存，所以没有写入新的内容。Kettu 会继续尝试保存，请稍后再试。",
+    "canvasUnsaved": "{{id}} 上用户最新的改动还没能保存，所以没有写入新的内容。Oinas 会继续尝试保存，请稍后再试。",
     "canvasUnsavedRefused": "{{id}} 上用户最新的改动无法保存，所以没有写入新的内容。请先按画布上的提示处理，再试一次。",
-    "canvasUnsavedRead": "{{id}} 上用户最新的改动还没能保存，最新版本里没有这些改动。Kettu 会继续尝试保存，请稍后再读；也可以读取版本 {{version}}，查看没有这些改动的内容。",
+    "canvasUnsavedRead": "{{id}} 上用户最新的改动还没能保存，最新版本里没有这些改动。Oinas 会继续尝试保存，请稍后再读；也可以读取版本 {{version}}，查看没有这些改动的内容。",
     "canvasUnsavedReadRefused": "{{id}} 上用户最新的改动无法保存，最新版本里没有这些改动。用户可以按画布上的提示处理；也可以读取版本 {{version}}，查看没有这些改动的内容。",
     "pptxNoBytes": "导出 PowerPoint 没有得到任何内容",
     "importedFrom": "从 {{file}} 导入",
@@ -2155,7 +2155,7 @@
   "tasks": {
     "notFound": "没有这个需求",
     "noStep": "这个需求里没有这一步",
-    "heldAtStart": "Kettu 带着这个需求连续两次没能启动，所以先暂停了这一步。点「重试」继续。",
+    "heldAtStart": "Oinas 带着这个需求连续两次没能启动，所以先暂停了这一步。点「重试」继续。",
     "cannotStep": "{{agent}} 不能做 工作流 的步骤",
     "missingRole": "{{role}}（{{steps}}）",
     "missingRoleStepOn": "{{host}} 上的 {{step}}",
@@ -2256,8 +2256,8 @@
       "workflowName": "名字“{{name}}”里没有可用来给条目取名的拉丁字母或数字。请用英文命名，其他语言写在 locales 下。",
       "readmeTooLong": "它超过了 {{count}} 个字符，这是条目介绍文字的上限。",
       "badVersion": "“{{version}}”不是 1.0.0 这样的版本号。",
-      "serverNotRunnable": "它没有给出 Kettu 能运行的包或 https 远程地址。",
-      "notBundle": "它不是 Kettu 能读的 MCP 包。",
+      "serverNotRunnable": "它没有给出 Oinas 能运行的包或 https 远程地址。",
+      "notBundle": "它不是 Oinas 能读的 MCP 包。",
       "bundleNoManifest": "它没有 manifest.json。",
       "secret": {
         "found": "第 {{line}} 行看起来像 {{what}}。请删掉它；如果是真的，还要把它作废。",
@@ -2282,7 +2282,7 @@
       "harnessPlugin": "这是 {{harness}} 的插件，Kettu 市场收的是 Kettu 插件，请先把它转换成 Kettu 插件。原来的文件夹不会被改动。",
       "manyBundles": "文件夹里有不止一个 MCP 包，只留一个。",
       "fileTooLarge": "它超过了 {{mb}} MB，这是一个版本的上限。",
-      "unknownFolder": "Kettu 认不出这个文件夹是什么。技能要有 SKILL.md，工作流要有 workflow.yaml，MCP 服务器要有 server.json，插件要有 plugin.json。",
+      "unknownFolder": "Oinas 认不出这个文件夹是什么。技能要有 SKILL.md，工作流要有 workflow.yaml，MCP 服务器要有 server.json，插件要有 plugin.json。",
       "manifestTooLarge": "它太大了，不像是清单文件。",
       "aboutTooLong": "描述超过了 {{count}} 个字符。",
       "manifestName": "最上层的文件不能叫 manifest，请改名。",
@@ -2324,10 +2324,10 @@
         "description": "还差英文的一句话简介。其他语言都回落到英文，写在 .kettu/listing.json 的 locales.en 里。"
       },
       "long": {
-        "name": "名称（{{language}}）超了 {{over}} 个字符，列表里一行放不下。请改短，Kettu 不会截断。",
-        "nameWide": "名称（{{language}}）超了 {{over}} 个字，列表里一行放不下。请改短，Kettu 不会截断。",
-        "description": "一句话简介（{{language}}）超了 {{over}} 个字符，列表里一行放不下。请改短，Kettu 不会截断。",
-        "descriptionWide": "一句话简介（{{language}}）超了 {{over}} 个字，列表里一行放不下。请改短，Kettu 不会截断。"
+        "name": "名称（{{language}}）超了 {{over}} 个字符，列表里一行放不下。请改短，Oinas 不会截断。",
+        "nameWide": "名称（{{language}}）超了 {{over}} 个字，列表里一行放不下。请改短，Oinas 不会截断。",
+        "description": "一句话简介（{{language}}）超了 {{over}} 个字符，列表里一行放不下。请改短，Oinas 不会截断。",
+        "descriptionWide": "一句话简介（{{language}}）超了 {{over}} 个字，列表里一行放不下。请改短，Oinas 不会截断。"
       },
       "versionNotRelease": "这里写的版本是 {{version}}，release 却是 {{tag}}，两边要改成一样。"
     }
@@ -2341,28 +2341,28 @@
     "withdrawn": "发布者撤回了这个版本。再试一次会拿到当前版本。",
     "failed": "连不上 Kettu 市场：{{reason}}",
     "mismatch": "{{path}} 和 Kettu 市场给的校验值对不上，所以什么都没装。",
-    "badPath": "Kettu 市场给了一个 Kettu 不会写入的文件 {{path}}，所以什么都没装。",
+    "badPath": "Kettu 市场给了一个 Oinas 不会写入的文件 {{path}}，所以什么都没装。",
     "tooLarge": "这个版本超过了一个版本的大小上限，所以什么都没装。",
     "otherKind": "这一项是另一种东西。",
     "noWorkflow": "这一项没有 UTF-8 文本的 workflow.yaml，所以什么都没装。",
-    "needsKettu": "这个工作流需要 Kettu {{needed}} 或更新版本，当前是 Kettu {{current}}。请先更新 Kettu 再安装。",
+    "needsKettu": "这个工作流需要 Oinas {{needed}} 或更新版本，当前是 Oinas {{current}}。请先更新 Oinas 再安装。",
     "notListing": "这不是 Kettu 市场里的条目"
   },
   "plugins": {
     "invalid": "这个插件装不了：{{reason}}",
     "noManifest": "它的顶层没有 plugin.json。",
-    "notJson": "它的 plugin.json 不是 Kettu 能读的 JSON 对象。",
-    "schema": "它的 plugin.json 用的插件格式版本 Kettu 读不了（{{schema}}）。",
+    "notJson": "它的 plugin.json 不是 Oinas 能读的 JSON 对象。",
+    "schema": "它的 plugin.json 用的插件格式版本 Oinas 读不了（{{schema}}）。",
     "field": "它的 plugin.json 里 {{field}} 不合规。",
-    "format": "它是按 Kettu 插件内容的第 {{version}} 版写的，这个 Kettu 只读第 {{reads}} 版。更新 Kettu 后再装。",
-    "kettuVersion": "它需要 Kettu {{range}}，现在是 Kettu {{version}}。",
-    "api": "它的脚本要插件 API 的第 {{version}} 版，这个 Kettu 没有。",
-    "permission": "它要一项 Kettu 不认识的权限：{{permission}}。",
+    "format": "它是按 Oinas 插件内容的第 {{version}} 版写的，这个 Oinas 只读第 {{reads}} 版。更新 Oinas 后再装。",
+    "kettuVersion": "它需要 Oinas {{range}}，现在是 Oinas {{version}}。",
+    "api": "它的脚本要插件 API 的第 {{version}} 版，这个 Oinas 没有。",
+    "permission": "它要一项 Oinas 不认识的权限：{{permission}}。",
     "noScript": "它的脚本 {{path}} 不在包里。",
-    "viewKind": "它的视图 {{id}} 是 {{kind}}，这个 Kettu 画不了。它能画：{{kinds}}。",
+    "viewKind": "它的视图 {{id}} 是 {{kind}}，这个 Oinas 画不了。它能画：{{kinds}}。",
     "viewsNeedScript": "它的视图 {{view}} 没有脚本给它数据，包里需要一个脚本。",
     "viewEntry": "它的视图 {{view}} 要用 entry 写明页面的 HTML 文件，文件要在 ./{{folder}} 里。",
-    "viewFallback": "它的视图 {{view}} 要用 fallback 写明插件另一个由 Kettu 绘制的视图，给显示不了插件自制页面的应用用。",
+    "viewFallback": "它的视图 {{view}} 要用 fallback 写明插件另一个由 Oinas 绘制的视图，给显示不了插件自制页面的应用用。",
     "viewNoFile": "包里没有视图 {{view}} 的页面 {{path}}。",
     "viewFiles": "{{folder}} 里的文件加起来超过了 {{mb}} MB。",
     "actionsNeedScript": "它的操作 {{action}} 没有脚本来执行，包里需要一个脚本。",
@@ -2391,9 +2391,9 @@
     "nativeMissing": "它申请了 native 权限，却没有在 native.programs 里写任何程序。",
     "zipNested": "plugin.json 在文件夹 {{folder}} 里。请单独压缩这个文件夹，再选择新的 .zip。",
     "zipSeveral": "里面有 {{total}} 个插件：{{folders}}。请选择只含一个插件的 .zip。",
-    "zipEmpty": "这个 .zip 里没有 Kettu 能添加的内容。插件的 plugin.json 要在 .zip 的顶层，或者在顶层唯一的文件夹里。",
+    "zipEmpty": "这个 .zip 里没有 Oinas 能添加的内容。插件的 plugin.json 要在 .zip 的顶层，或者在顶层唯一的文件夹里。",
     "jsonInvalid": "无法将 {{file}} 解析为 JSON（第 {{line}} 行）。",
-    "jsonUnrecognized": "{{file}} 不是可识别的 Kettu 扩展。请选择 theme.json、server.json，或包含 plugin.json 的文件夹或 .zip。",
+    "jsonUnrecognized": "{{file}} 不是可识别的 Oinas 扩展。请选择 theme.json、server.json，或包含 plugin.json 的文件夹或 .zip。",
     "jsonPluginFile": "请选择包含 {{file}} 的文件夹或 .zip 压缩包，而不是单独选择该文件。",
     "nativePathPublished": "它的程序用 path 指向作者文件夹里的文件。发布的插件只能用 Release 里的文件。",
     "unsafePath": "它写了一个包外面的路径：{{path}}。",
@@ -2401,7 +2401,7 @@
     "tooLarge": "它超过了 {{files}} 个文件或 {{mb}} MB。",
     "noPlugin": "{{url}} 里没有 plugin.json",
     "noPlan": "这次检查的结果已经不在了，请重新检查这个插件。",
-    "plainPage": "更新这台设备上的 Kettu，就能看到和电脑上一样的页面。",
+    "plainPage": "更新这台设备上的 Oinas，就能看到和电脑上一样的页面。",
     "notFound": "没有安装这个插件。",
     "notDevelopment": "只有从文件夹添加的插件能重新加载。",
     "noUpdate": "这个插件没有等着的更新。",
@@ -2430,7 +2430,7 @@
     },
     "noChannel": "这个插件没有渠道 {{channel}}。",
     "noSecret": "这个插件没有密钥 {{key}}。",
-    "secretNotKept": "Kettu 没能保存这个密钥，请再试一次。",
+    "secretNotKept": "Oinas 没能保存这个密钥，请再试一次。",
     "network": {
       "timeoutDirect": "直连 {{host}} 超时（未检测到可用代理）。如需代理访问，请开启系统代理或在「设置 › 高级」中配置代理。",
       "timeoutProxy": "通过代理 {{proxy}} 连接 {{host}} 超时，请检查代理是否运行正常或在「设置 › 高级」中调整代理配置。",
@@ -2445,7 +2445,7 @@
       "missing": "{{url}} 已经没有这个文件了。请告诉插件的作者。",
       "status": "GitHub 返回了 {{status}}，请稍后再试。",
       "moved": "它的 GitHub 仓库改了名或搬了家，插件里写的地址不再算数。要由作者用新地址发布一个版本。",
-      "elsewhere": "GitHub 把下载转到了 {{host}}，Kettu 不从那里下载程序。",
+      "elsewhere": "GitHub 把下载转到了 {{host}}，Oinas 不从那里下载程序。",
       "mismatch": "文件和插件里写的不一样：大小或 SHA-256 对不上，没有留下。",
       "notArchive": "压缩包读不出来。",
       "unsafePath": "压缩包里的 {{path}} 会落到插件的文件夹外面，或者不是普通文件。",
@@ -2458,7 +2458,7 @@
       "notOpened": "macOS 没有打开它：{{reason}}",
       "macRefused": "macOS 拦下了它，因为它没有经过 Apple 检查。要允许它，打开「系统设置 › 隐私与安全性」，点它旁边的「仍要打开」，再回来重新启动。",
       "macAsked": "macOS 问过要不要打开它，但没有得到同意。重新启动一次，选「打开」。",
-      "down": "它一分钟内自己退出了三次，Kettu 不再启动它。",
+      "down": "它一分钟内自己退出了三次，Oinas 不再启动它。",
       "scriptFailed": "它跟着插件的脚本启动，而脚本没有加载成功：{{reason}}"
     },
     "fromPlugin": "它是插件 {{plugin}} 带来的，跟着插件一起移除。",
@@ -2467,55 +2467,55 @@
     "warn": {
       "unknownField": "plugin.json 里有插件格式没有定义的字段 {{field}}，已忽略。",
       "extensions": "plugin.json 的 extensions 不是对象，已忽略。",
-      "kettuField": "sh.kettu 这一项里有这个 Kettu 不认识的字段 {{field}}，已忽略。",
-      "event": "sh.kettu 这一项里有这个 Kettu 不认识的事件 {{event}}，已忽略。",
+      "kettuField": "sh.kettu 这一项里有这个 Oinas 不认识的字段 {{field}}，已忽略。",
+      "event": "sh.kettu 这一项里有这个 Oinas 不认识的事件 {{event}}，已忽略。",
       "eventPermission": "没有带上事件 {{event}}：它需要权限 {{permission}}，而插件没有申请。",
-      "settingField": "设置 {{setting}} 有一个这个 Kettu 不认识的字段：{{field}}。已忽略。",
-      "viewField": "视图 {{view}} 有一个这个 Kettu 不认识的字段：{{field}}。已忽略。",
-      "viewIcon": "视图 {{view}} 用了一个这个 Kettu 没有的图标。已略去。",
+      "settingField": "设置 {{setting}} 有一个这个 Oinas 不认识的字段：{{field}}。已忽略。",
+      "viewField": "视图 {{view}} 有一个这个 Oinas 不认识的字段：{{field}}。已忽略。",
+      "viewIcon": "视图 {{view}} 用了一个这个 Oinas 没有的图标。已略去。",
       "backgroundPermission": "没有带上后台运行：它需要权限 background，而插件没有申请。",
       "toolsPermission": "没有带上工具：它们需要权限 tools，而插件没有申请。",
-      "actionField": "操作 {{action}} 有一个这个 Kettu 不认识的字段：{{field}}。已忽略。",
-      "actionIcon": "操作 {{action}} 用了一个这个 Kettu 没有的图标。已略去。",
-      "slot": "没有带上 {{entry}}：这个 Kettu 没有叫 {{slot}} 的位置。",
+      "actionField": "操作 {{action}} 有一个这个 Oinas 不认识的字段：{{field}}。已忽略。",
+      "actionIcon": "操作 {{action}} 用了一个这个 Oinas 没有的图标。已略去。",
+      "slot": "没有带上 {{entry}}：这个 Oinas 没有叫 {{slot}} 的位置。",
       "slotField": "{{entry}} 有一个在它的位置上没有作用的字段：{{field}}。已忽略。",
-      "slotWhen": "{{entry}} 有一个这个 Kettu 不认识的条件：{{name}}。已忽略。",
+      "slotWhen": "{{entry}} 有一个这个 Oinas 不认识的条件：{{name}}。已忽略。",
       "slotOf": "没有带上 {{entry}}：它是 {{other}} 的另一个入口，而 {{other}} 没有带上。",
-      "slotIcon": "{{entry}} 用了一个这个 Kettu 没有的图标。已略去。",
+      "slotIcon": "{{entry}} 用了一个这个 Oinas 没有的图标。已略去。",
       "slotIconFile": "没有带上图标 {{path}}：{{reason}}",
       "mentionsPermission": "没有带上 @ 引用来源：它们需要权限 prompt.attach，而插件没有申请。",
-      "refField": "{{id}} 有一个这个 Kettu 不认识的字段 {{field}}。已忽略。",
-      "refIcon": "{{id}} 用了一个这个 Kettu 没有的图标。已略去。",
-      "channelField": "渠道 {{channel}} 有一个这个 Kettu 不认识的字段：{{field}}。已忽略。",
-      "syncBackendField": "云同步存储后端 {{id}} 有一个这个 Kettu 不认识的字段：{{field}}。已忽略。",
-      "memoryBackendField": "记忆后端 {{id}} 有一个这个 Kettu 不认识的字段：{{field}}。已忽略。",
-      "quotaSourceField": "额度数据源 {{id}} 有一个这个 Kettu 不认识的字段：{{field}}。已忽略。",
-      "nativeField": "native 里有一个这个 Kettu 不认识的字段：{{field}}。已忽略。",
+      "refField": "{{id}} 有一个这个 Oinas 不认识的字段 {{field}}。已忽略。",
+      "refIcon": "{{id}} 用了一个这个 Oinas 没有的图标。已略去。",
+      "channelField": "渠道 {{channel}} 有一个这个 Oinas 不认识的字段：{{field}}。已忽略。",
+      "syncBackendField": "云同步存储后端 {{id}} 有一个这个 Oinas 不认识的字段：{{field}}。已忽略。",
+      "memoryBackendField": "记忆后端 {{id}} 有一个这个 Oinas 不认识的字段：{{field}}。已忽略。",
+      "quotaSourceField": "额度数据源 {{id}} 有一个这个 Oinas 不认识的字段：{{field}}。已忽略。",
+      "nativeField": "native 里有一个这个 Oinas 不认识的字段：{{field}}。已忽略。",
       "nativeNeverStarts": "程序永远不会启动：native.start 是 demand，而插件没有脚本来启动它。改成 auto，或者加一个脚本。",
       "item": "没有带上 {{path}}：{{reason}}",
       "server": "没有带上 MCP 服务器 {{name}}：{{reason}}",
       "cwd": "MCP 服务器 {{name}} 要在 {{cwd}} 里启动，智能体会在会话的文件夹里启动它。",
-      "hooks": "这个插件的 hooks 在 Kettu 里不运行。"
+      "hooks": "这个插件的 hooks 在 Oinas 里不运行。"
     },
     "reason": {
       "entry": "它不符合插件格式",
       "schema": "它用的插件格式版本和 plugin.json 不一样",
-      "name": "它的名字 Kettu 不接受：只能用字母、数字、点、连字符和下划线",
+      "name": "它的名字 Oinas 不接受：只能用字母、数字、点、连字符和下划线",
       "duplicate": "另一项也叫 {{name}}",
       "noFile": "它没有 {{file}}",
       "type": "它只能是 {{types}} 之一",
       "tooLarge": "它太大了",
       "command": "它的命令只能是一个程序的名字，或包里以 ./ 开头的路径",
       "url": "它的网址只能是 https 地址，或这台电脑上的 http 地址",
-      "unknownFolder": "Kettu 不认识这个文件夹",
+      "unknownFolder": "Oinas 不认识这个文件夹",
       "secretUnknown": "它引用了密钥设置 {{key}}，但这个插件没有声明它。在 plugin.json 的设置里加上它，类型写 secret",
       "secretType": "它把设置 {{key}} 当作密钥引用，但这个设置不是密钥。在 plugin.json 里把它的类型写成 secret",
-      "secretForm": "它引用密钥的写法 Kettu 不认识。写成 {{form}}，key 换成这个插件自己的密钥设置的 key",
+      "secretForm": "它引用密钥的写法 Oinas 不认识。写成 {{form}}，key 换成这个插件自己的密钥设置的 key",
       "secretPlace": "只有 env 或 headers 的值里可以引用密钥，写成 {{form}}",
       "icon": {
         "missing": "包里没有这个文件",
         "tooLarge": "它超过 {{kb}} KB",
-        "notSvg": "它不是 Kettu 能读的 SVG 文件",
+        "notSvg": "它不是 Oinas 能读的 SVG 文件",
         "notShapes": "它里面有 {{what}}，图标只能用基本图形",
         "noSize": "它没有写明宽高的 viewBox",
         "colours": "它用了不止一种颜色",
@@ -2524,8 +2524,8 @@
     },
     "convert": {
       "refused": "这个插件转换不了：{{reason}}",
-      "badManifest": "{{path}} 不是 Kettu 能读的 JSON 对象。",
-      "noName": "它没有 Kettu 能用的名字。",
+      "badManifest": "{{path}} 不是 Oinas 能读的 JSON 对象。",
+      "noName": "它没有 Oinas 能用的名字。",
       "unreadable": "转换出来的包读不出来：{{reason}}",
       "noFolder": "{{path}} 旁边找不到没被占用的文件夹名。",
       "notHarness": "{{path}} 里没有 Claude Code 或 Codex 的插件。",
@@ -2535,28 +2535,28 @@
         "badVersion": "它的版本号 {{version}} 不是 1.2.3 这样的写法，Kettu 插件从 1.0.0 开始。",
         "skillName": "它的 front matter 里没有 name，已按文件夹名补上 {{name}}，条目需要它。",
         "serverFields": "没有带上 {{fields}}，Kettu 插件的 MCP 服务器里没有它们的位置。",
-        "serverEnv": "它引用了环境变量 {{vars}}。Kettu 不会代为填入，会按原样交给服务器。",
+        "serverEnv": "它引用了环境变量 {{vars}}。Oinas 不会代为填入，会按原样交给服务器。",
         "commandFields": "没有带上 {{fields}}，Kettu 命令里没有它们的位置。",
-        "commandShell": "它的 !`命令` 行在 Claude Code 里会运行 shell 命令，在 Kettu 里只会当作文字交给智能体。",
-        "pluginRoot": "它用 {{variable}} 指插件的文件夹，Kettu 只在 MCP 服务器里替换它。",
+        "commandShell": "它的 !`命令` 行在 Claude Code 里会运行 shell 命令，在 Oinas 里只会当作文字交给智能体。",
+        "pluginRoot": "它用 {{variable}} 指插件的文件夹，Oinas 只在 MCP 服务器里替换它。",
         "roleAgent": "它建议用 Claude Code，因为它写的模型是 Claude Code 的。",
         "roleFields": "没有带上 {{fields}}，Kettu 角色里没有它们的位置。",
-        "bin": "bin 文件夹带过来了，但 Kettu 不会把它加到智能体的 PATH 里。"
+        "bin": "bin 文件夹带过来了，但 Oinas 不会把它加到智能体的 PATH 里。"
       },
       "left": {
-        "hookCommand": "Kettu 不会在智能体的事件上运行插件的 shell 命令。",
-        "hookBeforeTool": "Kettu 不会在工具调用之前拦住它（只有部分智能体拦得住），也不运行插件的 shell 命令。",
-        "hookModel": "Kettu 不运行需要问模型或智能体的 hook。",
-        "hookWeb": "Kettu 不运行要访问网址的 hook。",
-        "hookOther": "Kettu 不运行这种 hook。",
+        "hookCommand": "Oinas 不会在智能体的事件上运行插件的 shell 命令。",
+        "hookBeforeTool": "Oinas 不会在工具调用之前拦住它（只有部分智能体拦得住），也不运行插件的 shell 命令。",
+        "hookModel": "Oinas 不运行需要问模型或智能体的 hook。",
+        "hookWeb": "Oinas 不运行要访问网址的 hook。",
+        "hookOther": "Oinas 不运行这种 hook。",
         "hookMore": "另外还有 {{count}} 个 hook，原因相同。",
-        "hookScript": "只有 hook 用到这个文件，而 Kettu 不运行 hook。",
-        "lsp": "Kettu 不为智能体运行语言服务器。",
-        "outputStyles": "Kettu 没有输出样式。",
-        "apps": "应用是 Codex 的，Kettu 没有对应的东西。",
-        "settings": "Kettu 不应用插件自带的默认设置。",
+        "hookScript": "只有 hook 用到这个文件，而 Oinas 不运行 hook。",
+        "lsp": "Oinas 不为智能体运行语言服务器。",
+        "outputStyles": "Oinas 没有输出样式。",
+        "apps": "应用是 Codex 的，Oinas 没有对应的东西。",
+        "settings": "Oinas 不应用插件自带的默认设置。",
         "serverEntry": "它不是 MCP 服务器的配置。",
-        "serverType": "它的类型不是 Kettu 能运行的 stdio、http 或 sse。",
+        "serverType": "它的类型不是 Oinas 能运行的 stdio、http 或 sse。",
         "serverNone": "它既没有命令，也没有网址。",
         "nameTaken": "另一项也叫 {{name}}。",
         "nameTakenFile": "这个名字是 Kettu 插件自己的文件占着的。"
@@ -2598,19 +2598,19 @@
     "notZip": "它不是 zip 压缩包。",
     "tooMany": "它的文件数超过了一个包的上限。",
     "tooLarge": "它解开后超过了一个包的大小上限。",
-    "unsafePath": "它带了一个 Kettu 不会写入的路径 {{path}}。",
+    "unsafePath": "它带了一个 Oinas 不会写入的路径 {{path}}。",
     "notFile": "{{path}} 是链接或别的不是普通文件的东西。",
     "noManifest": "它没有能读的 manifest.json。",
     "field": "它的 manifest 里 {{field}} 不对。",
     "noEntry": "它里面没有 {{path}}。",
-    "variable": "{{where}} 用了 Kettu 不认识的 {{variable}}。",
+    "variable": "{{where}} 用了 Oinas 不认识的 {{variable}}。",
     "platform": "它只能在 {{platforms}} 上运行。",
-    "node": "它要 Node.js {{range}}，Kettu 带的是 {{version}}。",
+    "node": "它要 Node.js {{range}}，Oinas 带的是 {{version}}。",
     "needsPython": "它要 Python 3，这台电脑上没有。从 https://www.python.org 安装后再试。",
     "needsUv": "它要 uv，这台电脑上没有。从 https://docs.astral.sh/uv 安装后再试。",
     "needsCommand": "它要 {{command}}，这台电脑上没有。",
     "secretArg": "它会把 {{title}} 这个密钥放到命令行上，这台电脑的其他用户能看到。",
-    "mixed": "它的 {{name}} 变量把要填的值和别的文字混在一起，Kettu 没法存进钥匙串。",
+    "mixed": "它的 {{name}} 变量把要填的值和别的文字混在一起，Oinas 没法存进钥匙串。",
     "missing": "请填写 {{title}}。",
     "badValue": "{{title}} 的值不对。",
     "expired": "这次安装等得太久了。再点一次安装。",
@@ -2618,7 +2618,7 @@
     "downloadFailed": "下载这个包失败：{{reason}}",
     "tooBig": "这个包超过 {{mb}} MB，什么都没装。",
     "mismatch": "这个包和它的校验值对不上，什么都没装。",
-    "outside": "Kettu 不会运行这个包文件夹以外的路径 {{path}}。",
+    "outside": "Oinas 不会运行这个包文件夹以外的路径 {{path}}。",
     "changed": "下载时这个条目有了新版本，请再点一次安装。",
     "notHttps": "不是 https 连接"
   },
@@ -2650,7 +2650,7 @@
     "folderChildSkills_other": "{{folder}} 里没有 {{file}}，但包含 {{count}} 个技能子目录，请选择包含 {{file}} 的具体子目录",
     "noFile": "这个技能没有 {{file}}",
     "outside": "技能引用了它自己文件夹之外的文件：{{path}}",
-    "link": "技能里有一个链接，Kettu 不会复制链接：{{path}}",
+    "link": "技能里有一个链接，Oinas 不会复制链接：{{path}}",
     "tooManyFiles": "技能的文件超过了 {{count}} 个",
     "tooLarge": "技能超过了 {{mb}} MB",
     "tooLargeDetail": "技能大小为 {{size}}，超过了 {{mb}} MB 上限（最大文件：{{files}}）",
@@ -2669,7 +2669,7 @@
     }
   },
   "marketPlugins": {
-    "removed": "Kettu 不再管理 Claude Code 和 Codex 的插件，请在 Claude Code 或 Codex 里管理。",
+    "removed": "Oinas 不再管理 Claude Code 和 Codex 的插件，请在 Claude Code 或 Codex 里管理。",
     "pluginListNotJson": "Claude Code 的插件列表不是 JSON",
     "pluginListNotObject": "Claude Code 的插件列表格式不对",
     "claudeFailed": "claude 运行失败"
@@ -2717,7 +2717,7 @@
   },
   "attachment": {
     "notText": "{{name}} 不是 UTF-8 文本",
-    "grantExpired": "Kettu 已经不能读取这个文件了，请重新添加。",
+    "grantExpired": "Oinas 已经不能读取这个文件了，请重新添加。",
     "folderMissing": "找不到文件夹 {{name}}。",
     "notFolder": "{{name}} 不是文件夹。",
     "fileMissing": "找不到文件 {{name}}。",
@@ -2840,8 +2840,8 @@
     "notYaml": "不是有效的 YAML：{{reason}}",
     "noAliases": "不允许使用 YAML 别名",
     "notAWorkflow": "这不是工作流文件",
-    "noMcp": "Kettu 里没有安装 MCP 服务器“{{name}}”",
-    "noSkill": "Kettu 里没有安装技能“{{name}}”",
+    "noMcp": "Oinas 里没有安装 MCP 服务器“{{name}}”",
+    "noSkill": "Oinas 里没有安装技能“{{name}}”",
     "unreadable": "无法读取：{{reason}}",
     "fileGone": "文件已经不在了",
     "pluginOff": "它的插件 {{plugin}} 关着"
@@ -2923,10 +2923,10 @@
     "unknownAnswer": "{{vendor}} 返回了无法识别的内容",
     "refusedAccount": "{{vendor}} 拒绝了读取账号的请求",
     "noApiKeyUsage": "用 API key 登录时，暂时读不到 {{vendor}} 的用量",
-    "otherServer": "{{vendor}} 登录的服务器 Kettu 读不了",
+    "otherServer": "{{vendor}} 登录的服务器 Oinas 读不了",
     "noFactoryKey": "{{vendor}} 没有可用来读取套餐的 FACTORY_API_KEY",
     "storedUnreadable": "读不了已保存的登录",
-    "endpointNotListed": "{{vendor}} 的用量地址不在 Kettu 允许访问的名单里",
+    "endpointNotListed": "{{vendor}} 的用量地址不在 Oinas 允许访问的名单里",
     "unreachable": "连不上 {{vendor}}",
     "notAccepted": "{{vendor}} 不接受已保存的登录",
     "answered": "{{vendor}} 返回了 {{status}}",
@@ -2951,7 +2951,7 @@
     }
   },
   "modelRequest": {
-    "noRecord": "这个智能体没有 Kettu 能读取的记录",
+    "noRecord": "这个智能体没有 Oinas 能读取的记录",
     "noSessionFile": "这个会话没有可读取的会话文件",
     "noRollout": "这个会话没有可读取的 rollout 文件",
     "noClineMessages": "Cline 没有保存这个会话的消息",
@@ -2977,10 +2977,10 @@
     "hostStatus": "{{host}} 返回了 {{status}}",
     "refused": "服务拒绝了这次登录：{{reason}}",
     "registrationForbidden": "{{host}} 拒绝了 OAuth 客户端注册（HTTP 403），该服务器可能仅允许白名单内的客户端连接。",
-    "noAuthServer": "服务器没有给出 Kettu 能读懂的授权服务器",
+    "noAuthServer": "服务器没有给出 Oinas 能读懂的授权服务器",
     "noPkce": "授权服务器不支持 S256 的 PKCE",
     "timedOut": "登录没有在五分钟内完成",
-    "noApp": "Kettu 没有在这个服务上注册应用",
+    "noApp": "Oinas 没有在这个服务上注册应用",
     "noDevice": "这个服务不支持设备登录",
     "deviceNotStarted": "服务没能开始设备登录：{{reason}}",
     "deviceNoCode": "服务没能开始设备登录：没有给出验证码",
@@ -2990,22 +2990,22 @@
     "noMetadata": "读不到授权服务器的元数据",
     "renewRefused": "服务拒绝为 token 续期：{{reason}}",
     "renewExpired": "token 已过期，无法续期",
-    "noServer": "Kettu 里没有这个需要登录的服务器",
+    "noServer": "Oinas 里没有这个需要登录的服务器",
     "noLogin": "该浏览器登录已失效或不存在",
     "landing": {
-      "done": "访问令牌已安全保存在这台电脑的 Kettu 中。可以关闭这个标签页，回到 Kettu 继续工作。",
-      "cancelled": "你未授予访问权限，Kettu 没有保存任何凭据。可以关闭这个标签页，需要时再回到 Kettu 重新连接。",
-      "failed": "登录没有完成。可以关闭这个标签页，回到 Kettu 重试。",
-      "expired": "这次授权已经完成、超过五分钟未继续，或来自另一轮登录。请关闭这个标签页，在 Kettu 中重新发起连接。",
+      "done": "访问令牌已安全保存在这台电脑的 Oinas 中。可以关闭这个标签页，回到 Oinas 继续工作。",
+      "cancelled": "你未授予访问权限，Oinas 没有保存任何凭据。可以关闭这个标签页，需要时再回到 Oinas 重新连接。",
+      "failed": "登录没有完成。可以关闭这个标签页，回到 Oinas 重试。",
+      "expired": "这次授权已经完成、超过五分钟未继续，或来自另一轮登录。请关闭这个标签页，在 Oinas 中重新发起连接。",
       "badgeSuccess": "已连接",
       "badgeCancelled": "已取消",
       "badgeFailed": "连接失败",
       "badgeExpired": "已失效",
-      "titleSuccess": "已登录 · Kettu",
-      "titleSuccessNamed": "已连接到 {{name}} · Kettu",
-      "titleCancelled": "已取消授权 · Kettu",
-      "titleFailed": "未能完成连接 · Kettu",
-      "titleExpired": "链接已失效 · Kettu",
+      "titleSuccess": "已登录 · Oinas",
+      "titleSuccessNamed": "已连接到 {{name}} · Oinas",
+      "titleCancelled": "已取消授权 · Oinas",
+      "titleFailed": "未能完成连接 · Oinas",
+      "titleExpired": "链接已失效 · Oinas",
       "headingSuccess": "已登录",
       "headingSuccessNamed": "已连接到 {{name}}",
       "headingCancelled": "已取消登录",
@@ -3021,9 +3021,9 @@
       "factReason": "原因",
       "factNext": "下一步",
       "expiredReason": "state 校验未通过或回调已关闭",
-      "expiredNext": "回到 Kettu 重新点击「连接」",
+      "expiredNext": "回到 Oinas 重新点击「连接」",
       "closeTab": "关闭这个标签页",
-      "shortcutHint": "或直接按 ⌘W / Ctrl+W 返回 Kettu",
+      "shortcutHint": "或直接按 ⌘W / Ctrl+W 返回 Oinas",
       "closeHint": "浏览器未允许脚本自动关闭标签页，按 ⌘W（Windows 按 Ctrl+W）即可。",
       "copyError": "复制错误摘要",
       "copied": "已复制",
@@ -3043,13 +3043,13 @@
     "folderRefused": "这个项目不能使用该文件夹。",
     "folderInterrupted": "更换中断了，所有内容都已退回原样。可以再试一次。",
     "folderFile": "没能写入这个文件：{{file}}（{{reason}}）。请关闭正在使用它的程序；如果它被锁定或设为只读，先解除，再试一次。",
-    "folderSpace": "磁盘空间不够，还差 {{size}}。更换完成前，Kettu 会保留被替换文件的副本，改动数据库也要占用一些空间。",
-    "folderStuck": "更换项目文件夹时中断，这个文件还没能放回原样：{{file}}（{{reason}}）。请关闭正在使用它的程序；如果它被锁定或设为只读，先解除，再重试。原来的内容都有备份，放回之前 Kettu 不会打开数据，以免损坏。",
+    "folderSpace": "磁盘空间不够，还差 {{size}}。更换完成前，Oinas 会保留被替换文件的副本，改动数据库也要占用一些空间。",
+    "folderStuck": "更换项目文件夹时中断，这个文件还没能放回原样：{{file}}（{{reason}}）。请关闭正在使用它的程序；如果它被锁定或设为只读，先解除，再重试。原来的内容都有备份，放回之前 Oinas 不会打开数据，以免损坏。",
     "folderDiskFull": "磁盘满了。请腾出一些空间，再试一次。",
-    "folderStuckFull": "更换项目文件夹还没有完成，因为磁盘满了。请腾出一些空间，再重试。数据没有丢失，更换结束之前 Kettu 不会打开数据。",
-    "folderHalf": "更换项目文件夹还没有完成，这个文件暂时改不了：{{file}}（{{reason}}）。请关闭正在使用它的程序；如果它被锁定或设为只读，先解除，再重试。其他数据已经换到新文件夹，所以这个文件改好之前 Kettu 不会打开数据。",
+    "folderStuckFull": "更换项目文件夹还没有完成，因为磁盘满了。请腾出一些空间，再重试。数据没有丢失，更换结束之前 Oinas 不会打开数据。",
+    "folderHalf": "更换项目文件夹还没有完成，这个文件暂时改不了：{{file}}（{{reason}}）。请关闭正在使用它的程序；如果它被锁定或设为只读，先解除，再重试。其他数据已经换到新文件夹，所以这个文件改好之前 Oinas 不会打开数据。",
     "folderRequestUnreadable": "无法读取待处理的项目文件夹更换请求 {{file}}（{{reason}}）。请求已保留，请检查文件能否访问后重试。",
-    "folderDamaged": "更换项目文件夹时中断，记录进度的文件读不出来：{{file}}。可能只有一部分数据换到了新文件夹，所以 Kettu 不会打开数据。请反馈这个问题，不要删除这个文件旁边的任何内容，原来的内容保存在那里。",
+    "folderDamaged": "更换项目文件夹时中断，记录进度的文件读不出来：{{file}}。可能只有一部分数据换到了新文件夹，所以 Oinas 不会打开数据。请反馈这个问题，不要删除这个文件旁边的任何内容，原来的内容保存在那里。",
     "conflictsWithDirectScratch": "{{path}} 与当前直用的无项目会话默认目录存在路径重叠，请先在「设置 › 存储」更改该目录或开启“为每个会话创建独立 scratch-* 子目录”。",
     "nameTooLong": "项目名称最多 {{max}} 个字符",
     "repositoryOutsideProject": "请选择当前项目内的文件夹",
@@ -3093,35 +3093,35 @@
   },
   "migration": {
     "helperNotTrusted": "下载到的迁移助手没有 Kettu 的签名，所以没有运行。请稍后再试，或换个网络。",
-    "helperTooOld": "只能下载到旧版迁移助手（{{version}}，Kettu 需要 {{min}} 或更新）。请稍后再试。",
+    "helperTooOld": "只能下载到旧版迁移助手（{{version}}，Oinas 需要 {{min}} 或更新）。请稍后再试。",
     "helperUnreachable": "迁移助手下载失败：{{reason}}。请检查网络或代理后重试。",
     "historyMissing": "读不到它的任何消息。",
     "helperAddressNotHttps": "迁移脚本只能从 https 地址下载。请检查 KETTU_MIGRATE_BASE_URL。",
-    "packageGone": "Kettu 已无法读取所选的包。请重新选择文件或文件夹，再导入。",
+    "packageGone": "Oinas 已无法读取所选的包。请重新选择文件或文件夹，再导入。",
     "severalBots": "这个包里不止一个 Bot，分别在这些文件夹中：{{folders}}。请逐个文件夹导入。",
     "botTooManyMemories": "这个 Bot 包里的记忆文件太多（上限 {{max}} 个）。请删掉多余的文件后再试。",
     "botTooManyRoutines": "这个 Bot 包里的定时任务太多（上限 {{max}} 个）。请删掉多余的任务后再试。",
     "botTooManySkills": "这个 Bot 包里的技能太多（上限 {{max}} 个）。请删掉多余的技能后再试。",
-    "isolatedHistoryMissing": "无法从 {{path}} 读取历史记录，Kettu 中没有智能体使用这个目录。请先把该目录添加为智能体，再重新迁移。",
+    "isolatedHistoryMissing": "无法从 {{path}} 读取历史记录，Oinas 中没有智能体使用这个目录。请先把该目录添加为智能体，再重新迁移。",
     "folderMissing": "它的文件夹已不存在：{{path}}",
-    "noAgent": "Kettu 中没有启用的智能体。请先启用一个，再重新导入。",
+    "noAgent": "Oinas 中没有启用的智能体。请先启用一个，再重新导入。",
     "workspaceNotInPackage": "这个包里没有它的工作区文件。要带上这些文件，请导入它自己的文件夹或 .zip。",
     "workspaceNotRestored": "无法恢复它的工作区文件：{{reason}}",
     "workspaceFull": "工作区文件超过总大小上限，此文件及之后的文件未导入。",
     "workspaceTooManyFiles": "工作区最多导入 {{max}} 个文件，此文件未导入。",
     "fileTooLarge": "文件超过 {{mb}} MB。",
-    "scheduleUnsupported": "Kettu 不支持它的定时规则：{{schedule}}",
-    "scriptProjectMissing": "它所属的项目不在 Kettu 中：{{path}}",
-    "scriptInvalid": "Kettu 无法保存这个脚本：{{reason}}"
+    "scheduleUnsupported": "Oinas 不支持它的定时规则：{{schedule}}",
+    "scriptProjectMissing": "它所属的项目不在 Oinas 中：{{path}}",
+    "scriptInvalid": "Oinas 无法保存这个脚本：{{reason}}"
   },
   "bot": {
     "external": {
       "noWork": "{{name}} 是另一个服务里的账号，不能在这里跑任务。可以给它发消息，或者把活交给它。",
       "staysHere": "{{name}} 只能在这台电脑上连着它自己的账号。想用别的账号，再连一个就行。",
-      "noNewChat": "这个账号没有别的对话能从 Kettu 里打开。",
+      "noNewChat": "这个账号没有别的对话能从 Oinas 里打开。",
       "job": {
         "paused": "{{name}} 已暂停，现在不收消息。",
-        "signedOut": "{{name}} 要重新登录后才能收消息，请在 Kettu 里重新登录。",
+        "signedOut": "{{name}} 要重新登录后才能收消息，请在 Oinas 里重新登录。",
         "unreachable": "现在连不上 {{name}}，过一会儿再试。",
         "textOnly": "目前只能把文字交给 {{name}}。",
         "files": "它做好的文件留在账号里：{{names}}",
@@ -3144,7 +3144,7 @@
     "groups": {
       "tooMany": "每台电脑最多创建 {{max}} 个 Bot 分组",
       "missing": "未找到该 Bot 分组",
-      "newer": "这些 Bot 分组由更新版本的 Kettu 保存。请在分组所在的电脑上更新 Kettu 后再修改。",
+      "newer": "这些 Bot 分组由更新版本的 Oinas 保存。请在分组所在的电脑上更新 Oinas 后再修改。",
       "notSaved": "无法保存更改，Bot 分组已恢复原样。"
     },
     "export": {
@@ -3155,7 +3155,7 @@
       "tooLargeHere": "这个 Bot 的对话、记忆和工作区加起来超过 {{mb}} MB，从别的电脑导出不了，请在它住的那台电脑上导出。"
     },
     "move": {
-      "targetNeedsUpdate": "请先把 {{name}} 上的 Kettu 更新到 {{version}} 或更高版本，再把 Bot 搬过去。两边都没有改动。",
+      "targetNeedsUpdate": "请先把 {{name}} 上的 Oinas 更新到 {{version}} 或更高版本，再把 Bot 搬过去。两边都没有改动。",
       "unverifiedKept": "「{{name}}」已搬到 {{host}}，但对方未返回文件核对结果。本机原目录保留在 {{path}}。",
       "verifyFailedKept": "「{{name}}」已搬到 {{host}}，但文件核对不一致（{{detail}}）。本机原目录保留在 {{path}}。",
       "unsupportedEntry": "无法搬运不支持的文件类型「{{path}}」，已保留本机原目录。",
@@ -3163,7 +3163,7 @@
       "symlinkFailed": "无法创建符号链接「{{path}}」：{{reason}}。"
     },
     "work": {
-      "resumeNeedsUpdate": "这项工作没有接着做。先把 {{name}} 上的 Kettu 更新到 {{version}} 或更高版本，再重新运行。",
+      "resumeNeedsUpdate": "这项工作没有接着做。先把 {{name}} 上的 Oinas 更新到 {{version}} 或更高版本，再重新运行。",
       "startedTitle": "{{bot}} 开始了等待中的活",
       "startedBody": "{{host}} 上线了，「{{title}}」已开始。",
       "deliveryStuckTitle": "{{bot}} 的交付等你处理",
@@ -3187,7 +3187,7 @@
         "agent_unusable": "给它选的智能体现在用不了。",
         "start_failed": "没能开始。",
         "grant_gone": "{{bot}} 已经不能用 {{project}} 了。",
-        "host_outdated": "会话所在电脑上的 Kettu 太旧，要先更新。",
+        "host_outdated": "会话所在电脑上的 Oinas 太旧，要先更新。",
         "expired": "有一次等了 24 小时还没轮到，没有做。",
         "no_mode": "会话现在的智能体没法先问你，这次没有做。"
       }
@@ -3207,23 +3207,23 @@
       "badField": "{{field}} 不对。",
       "reply": {
         "pairInPrivate": "请在和我的私聊里发 /pair。",
-        "pair_none": "现在没有配对码。在 Kettu 里这个 Bot 的「入口」拿一个。",
-        "pair_wrong": "配对码不对。在 Kettu 里看一下再试。",
-        "pair_voided": "输错太多次，这个配对码已经作废。在 Kettu 里重新拿一个。",
+        "pair_none": "现在没有配对码。在 Oinas 里这个 Bot 的「入口」拿一个。",
+        "pair_wrong": "配对码不对。在 Oinas 里看一下再试。",
+        "pair_voided": "输错太多次，这个配对码已经作废。在 Oinas 里重新拿一个。",
         "paired": "绑定好了。这个账号发的消息，{{name}} 都当作你说的。",
         "pairedShared": "绑定好了，可以在这里叫你的 Bot 了。",
-        "notPaired": "这个账号还没绑定。在 Kettu 里拿一个 6 位码，发 /pair <码>。",
+        "notPaired": "这个账号还没绑定。在 Oinas 里拿一个 6 位码，发 /pair <码>。",
         "onlyOwner": "只有主人能叫我。",
-        "newGone": "想从头开始，在 Kettu 里归档这段对话，下一条消息就开一段新的。",
+        "newGone": "想从头开始，在 Oinas 里归档这段对话，下一条消息就开一段新的。",
         "whichBot": "消息开头写上其中一个：{{handles}}",
-        "groupAsking": "等主人在 Kettu 里同意",
+        "groupAsking": "等主人在 Oinas 里同意",
         "received": "收到",
         "paused": "{{name}} 停着",
         "privateOnly": "{{name}} 只接私聊",
-        "unreachable": "现在叫不到 {{name}}，到 Kettu 里看看。",
+        "unreachable": "现在叫不到 {{name}}，到 Oinas 里看看。",
         "unavailable": "{{name}} 暂时用不了，已经告诉主人了。",
         "unansweredTitle": "{{channel}} 上的消息没人回",
-        "hostOutdated": "对方电脑上的 Kettu 版本太旧，消息没有送达",
+        "hostOutdated": "对方电脑上的 Oinas 版本太旧，消息没有送达",
         "hostOffline": "对方电脑不在线",
         "grantGone": "这项工作不能再在原来的地方继续了",
         "notHandled": "这次没能处理。",
@@ -3231,11 +3231,11 @@
           "offline": "对方电脑不在线，你的消息还在等。等它回来就继续。",
           "unchecked": "你的消息还在等：暂时查不到它接着的那项工作，会继续再试。"
         },
-        "waitingOwner": "在等主人在 Kettu 里决定",
-        "more": "放不下的部分在 Kettu 里看全文。",
-        "failed": "没做完，到 Kettu 里看看。",
+        "waitingOwner": "在等主人在 Oinas 里决定",
+        "more": "放不下的部分在 Oinas 里看全文。",
+        "failed": "没做完，到 Oinas 里看看。",
         "failedOutside": "这次没做完，已经告诉主人了。",
-        "interrupted": "这次没做完：处理期间 Kettu 重启了好几次。再发一条消息就会重新开始。",
+        "interrupted": "这次没做完：处理期间 Oinas 重启了好几次。再发一条消息就会重新开始。",
         "failedTitle": "{{chat}} 里有一条没做完",
         "done": "做完了。",
         "nothing": "智能体没有返回内容。",
@@ -3253,7 +3253,7 @@
         "status": {
           "gone": "这个 Bot 已经没了。",
           "paused": "暂停中",
-          "waiting": "在 Kettu 里等你",
+          "waiting": "在 Oinas 里等你",
           "running": "在做",
           "idle": "空闲",
           "work": "在做：{{active}} 件活、{{chats}} 段对话 · 等你：{{waiting}} 件",
@@ -3274,7 +3274,7 @@
     "addressChanged": "这个服务商的地址刚刚又变了，请核对后重试。",
     "keyUnconfirmed": "{{name}} 的地址变了，已保存的 key 暂不使用。请到「设置 › 模型服务商」确认或重新填写 key。",
     "unreadable": "未能读取 providers.json，在能够读取它之前不会保存模型服务商更改。",
-    "newer": "providers.json 来自更高版本的 Kettu，本次运行不会保存模型服务商更改。"
+    "newer": "providers.json 来自更高版本的 Oinas，本次运行不会保存模型服务商更改。"
   },
   "reminders": {
     "title": "该看「{{title}}」了",

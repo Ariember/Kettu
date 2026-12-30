@@ -1784,7 +1784,7 @@ fn ensure_window_class_registered() -> Result<HINSTANCE, &'static str> {
 
 fn create_hidden_capture_window(width: i32, height: i32) -> Result<HWND, &'static str> {
     let hinstance = ensure_window_class_registered()?;
-    let title_wide = to_wide_null("Kettu Offscreen Capture");
+    let title_wide = to_wide_null("Oinas Offscreen Capture");
     // Hidden borderless popup window (no WS_VISIBLE, never passed to ShowWindow) so
     // client rect matches exact capture dimensions without flashing any UI on screen.
     // SAFETY: Valid registered class, NUL-terminated UTF-16 title, no parent.
@@ -1810,9 +1810,9 @@ fn create_hidden_capture_window(width: i32, height: i32) -> Result<HWND, &'stati
 fn create_frame_window(title: &str, zh: bool) -> Result<HWND, &'static str> {
     let hinstance = ensure_window_class_registered()?;
     let fallback_title = if zh {
-        "Kettu 产物交互视图"
+        "Oinas 产物交互视图"
     } else {
-        "Kettu Artifact View"
+        "Oinas Artifact View"
     };
     let effective = if title.trim().is_empty() {
         fallback_title

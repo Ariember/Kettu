@@ -43,7 +43,7 @@ export function assertBotAgentUsable(
   if (settings.mcp.kettu.off.includes(agentId)) {
     throw botChangeError(
       'agent_unusable',
-      invalidParams(`Kettu MCP server is turned off for ${agentId}. Enable it to run a Bot.`),
+      invalidParams(`Oinas MCP server is turned off for ${agentId}. Enable it to run a Bot.`),
     )
   }
   const status = agents.find((a) => a.id === agentId)

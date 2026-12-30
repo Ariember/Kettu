@@ -34,7 +34,7 @@ describe('a page a plugin answers', () => {
     ])
     expect(blocks.map((block) => block.type)).toEqual(['heading', 'tabs', 'divider'])
     expect(blocks[1]).toMatchObject({ tabs: [{ blocks: [{ type: 'heading', text: 'In' }] }] })
-    expect(left[0]).toBe('blocks[1].type is "marquee", no block Kettu draws')
+    expect(left[0]).toBe('blocks[1].type is "marquee", no block Oinas draws')
     expect(left).toHaveLength(12)
   })
 

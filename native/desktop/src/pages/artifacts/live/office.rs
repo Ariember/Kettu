@@ -41,7 +41,7 @@ fn save_back_ledger(format: &str, zh: bool) -> (Vec<&'static str>, Vec<&'static 
             vec![
                 "图片和数据透视表",
                 "数据验证、条件格式和宏",
-                "Kettu 读不了的图表",
+                "Oinas 读不了的图表",
             ],
             vec!["值、公式、样式、合并、列宽、冻结、筛选和图表"],
         ),
@@ -49,7 +49,7 @@ fn save_back_ledger(format: &str, zh: bool) -> (Vec<&'static str>, Vec<&'static 
             vec![
                 "Pictures and pivot tables",
                 "Data validation, conditional formatting and macros",
-                "Charts Kettu cannot read",
+                "Charts Oinas cannot read",
             ],
             vec!["Values, formulas, styles, merges, widths, freeze panes, filters and charts"],
         ),
@@ -500,8 +500,8 @@ impl Workbench {
                     .when(office.stopped.as_deref() == Some("changed"), |el| {
                         el.child(pill_badge(
                             t.tr(
-                                "Stopped: changed outside Kettu",
-                                "已停止：文件在 Kettu 之外被改过",
+                                "Stopped: changed outside Oinas",
+                                "已停止：文件在 Oinas 之外被改过",
                             ),
                             t.c("settings-warn-bg"),
                             t.c("settings-warn-ink"),
@@ -582,9 +582,9 @@ impl Workbench {
             any = true;
             let file = path.rsplit('/').next().unwrap_or(&path).to_owned();
             let title = if t.zh {
-                format!("{file} 在 Kettu 之外被改过，已停止同步")
+                format!("{file} 在 Oinas 之外被改过，已停止同步")
             } else {
-                format!("{file} changed outside Kettu; syncing stopped")
+                format!("{file} changed outside Oinas; syncing stopped")
             };
             out = out.child(notice_banner(
                 "Alert02Icon",
@@ -630,12 +630,12 @@ impl Workbench {
             let desc = if confirm.changed {
                 if t.zh {
                     format!(
-                        "Kettu 打开它或上次存回之后，它又被改过。用版本 {} 替换会丢掉那些修改。",
+                        "Oinas 打开它或上次存回之后，它又被改过。用版本 {} 替换会丢掉那些修改。",
                         confirm.version
                     )
                 } else {
                     format!(
-                        "This file changed outside Kettu since it was opened or last saved. Replacing it with v{} will overwrite those changes.",
+                        "This file changed outside Oinas since it was opened or last saved. Replacing it with v{} will overwrite those changes.",
                         confirm.version
                     )
                 }

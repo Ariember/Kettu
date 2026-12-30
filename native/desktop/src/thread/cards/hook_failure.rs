@@ -1201,8 +1201,8 @@ pub(crate) fn hook_failed_label(t: Theme) -> &'static str {
 /// Localized provenance line shown at the top of an expanded hook failure card (`session:tool.hookOrigin`).
 pub(crate) fn hook_origin_notice(t: Theme) -> &'static str {
     t.tr(
-        "This hook comes from the agent’s own settings, not from Kettu.",
-        "这个 Hook 来自智能体自己的设置，不是 Kettu 的。",
+        "This hook comes from the agent’s own settings, not from Oinas.",
+        "这个 Hook 来自智能体自己的设置，不是 Oinas 的。",
     )
 }
 

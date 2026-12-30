@@ -684,11 +684,11 @@ pub(crate) fn refusal_message(refusal: &ProjectMoveRefusal, t: Theme) -> String 
             let size = format_bytes(*missing);
             if t.zh {
                 format!(
-                    "磁盘空间不够，还差 {size}。更换完成前，Kettu 会保留被替换文件的副本，改动数据库也要占用一些空间。"
+                    "磁盘空间不够，还差 {size}。更换完成前，Oinas 会保留被替换文件的副本，改动数据库也要占用一些空间。"
                 )
             } else {
                 format!(
-                    "The disk is {size} short. Kettu keeps a copy of the files it replaces until the change is done, and its databases need some room to change."
+                    "The disk is {size} short. Oinas keeps a copy of the files it replaces until the change is done, and its databases need some room to change."
                 )
             }
         }
@@ -1951,8 +1951,8 @@ impl Workbench {
                                 .text_color(t.c("shell-muted"))
                                 .whitespace_normal()
                                 .child(t.tr(
-                                    "Kettu points this project at the new folder. No file on disk is moved or deleted.",
-                                    "Kettu 会把这个项目改到新的文件夹。磁盘上的文件不移动，也不删除。",
+                                    "Oinas points this project at the new folder. No file on disk is moved or deleted.",
+                                    "Oinas 会把这个项目改到新的文件夹。磁盘上的文件不移动，也不删除。",
                                 )),
                         )
                         .child(path_box(t.tr("Now", "现在"), project_path, t))
@@ -1968,8 +1968,8 @@ impl Workbench {
                             .text_color(t.c("shell-muted"))
                             .whitespace_normal()
                             .child(t.tr(
-                                "The change starts once every running session, Routine and script on this computer has ended, and nothing new runs meanwhile. Kettu's background service then restarts once.",
-                                "这台电脑上所有正在运行的会话、定时任务和脚本结束后才会开始更换，等待时不接受新的运行。更换时 Kettu 的后台会重启一次。",
+                                "The change starts once every running session, Routine and script on this computer has ended, and nothing new runs meanwhile. Oinas's background service then restarts once.",
+                                "这台电脑上所有正在运行的会话、定时任务和脚本结束后才会开始更换，等待时不接受新的运行。更换时 Oinas 的后台会重启一次。",
                             )),
                     );
 
@@ -2298,8 +2298,8 @@ impl Workbench {
                                     .text_color(t.c("shell-ink"))
                                     .whitespace_normal()
                                     .child(t.tr(
-                                        "Kettu's background service is restarting. If this is interrupted, the next start finishes it or puts everything back.",
-                                        "Kettu 的后台正在重启。如果中途断开，下次启动会继续完成，或者全部退回。",
+                                        "Oinas's background service is restarting. If this is interrupted, the next start finishes it or puts everything back.",
+                                        "Oinas 的后台正在重启。如果中途断开，下次启动会继续完成，或者全部退回。",
                                     )),
                             ),
                     )
@@ -2582,7 +2582,7 @@ fn append_counts_sections(mut body: Div, counts: &ProjectMoveCounts, t: Theme) -
             "其他电脑上对这个项目的引用，比如那里的 Bot 授权，要在那台电脑上重新选",
         ),
         t.tr(
-            "What you allowed the hooks and MCP servers of the old folder; Kettu asks again",
+            "What you allowed the hooks and MCP servers of the old folder; Oinas asks again",
             "旧文件夹里的钩子和 MCP 服务器得到的许可，到新文件夹会重新询问",
         ),
     ];
@@ -2614,13 +2614,13 @@ fn append_counts_sections(mut body: Div, counts: &ProjectMoveCounts, t: Theme) -
         let count = counts.worktrees.len();
         let note = if t.zh {
             format!(
-                "有 {count} 个会话在用 git 工作树。如果仓库已经搬到新文件夹，工作树可能连不上它；到新文件夹里运行 git worktree repair，并在后面写上工作树的路径。Kettu 不会自动运行它。"
+                "有 {count} 个会话在用 git 工作树。如果仓库已经搬到新文件夹，工作树可能连不上它；到新文件夹里运行 git worktree repair，并在后面写上工作树的路径。Oinas 不会自动运行它。"
             )
         } else if count == 1 {
-            "1 session uses a git worktree. If the repository was moved to the new folder, the worktree may have lost it; run git worktree repair in the new folder, followed by the worktree's path. Kettu does not run it for you.".to_owned()
+            "1 session uses a git worktree. If the repository was moved to the new folder, the worktree may have lost it; run git worktree repair in the new folder, followed by the worktree's path. Oinas does not run it for you.".to_owned()
         } else {
             format!(
-                "{count} sessions use git worktrees. If the repository was moved to the new folder, they may have lost it; run git worktree repair in the new folder, followed by the worktrees' paths. Kettu does not run it for you."
+                "{count} sessions use git worktrees. If the repository was moved to the new folder, they may have lost it; run git worktree repair in the new folder, followed by the worktrees' paths. Oinas does not run it for you."
             )
         };
         body = body.child(
@@ -2642,11 +2642,11 @@ fn append_counts_sections(mut body: Div, counts: &ProjectMoveCounts, t: Theme) -
         let joined = counts.agents_unsure.join(t.tr(", ", "、"));
         let note = if t.zh {
             format!(
-                "{joined} 不一定能从新文件夹接上它自己的历史。接不上时，Kettu 会开始新的对话，并带上这里保存的记录。"
+                "{joined} 不一定能从新文件夹接上它自己的历史。接不上时，Oinas 会开始新的对话，并带上这里保存的记录。"
             )
         } else {
             format!(
-                "{joined} may not find its own history from the new folder. If so, Kettu starts a new conversation and hands over the one saved here."
+                "{joined} may not find its own history from the new folder. If so, Oinas starts a new conversation and hands over the one saved here."
             )
         };
         body = body.child(

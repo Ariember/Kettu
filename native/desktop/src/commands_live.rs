@@ -29,7 +29,7 @@ pub(crate) enum CommandSource {
 impl CommandSource {
     pub(crate) fn label(&self, t: Theme) -> SharedString {
         match self {
-            Self::Kettu => t.tr("Kettu", "Kettu").into(),
+            Self::Kettu => t.tr("Oinas", "Oinas").into(),
             Self::User => t.tr("Yours", "我的").into(),
             Self::Plugin(title) => {
                 if title.is_empty() {

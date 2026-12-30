@@ -355,7 +355,7 @@ describe.skipIf(!currentSystem.supported)(
       )
       expect(ok.status).toBe(0)
       expect(ok.stdout).toContain(`Using verified local package ${currentSystem.file}`)
-      expect(ok.stdout).toContain('Installed the Kettu daemon 0.2.0')
+      expect(ok.stdout).toContain('Installed the Oinas daemon 0.2.0')
       expect(existsSync(path.join(fixture.home, '.local', 'bin', 'kettu'))).toBe(true)
 
       // Missing KETTU_CHECKSUMS must fail cleanly.
@@ -463,7 +463,7 @@ describe.skipIf(!currentSystem.supported)(
 
       expect(result).not.toBeNull()
       expect(result!.code).toBe(0)
-      expect(result!.stdout).toContain('Installed the Kettu daemon 0.2.0')
+      expect(result!.stdout).toContain('Installed the Oinas daemon 0.2.0')
       expect(existsSync(path.join(fixture.home, '.local', 'bin', 'kettu'))).toBe(true)
 
       // Both remote temp dir and local staging dir must be completely cleaned up.

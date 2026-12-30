@@ -591,7 +591,7 @@ export async function verifyLiveRemoteCalls({
       const legacyBlocked = await mock.waitBot(103)
       assert.equal(legacyBlocked.ok, false)
       assert.equal(legacyBlocked.code, 'failed')
-      assert.match(legacyBlocked.message, /Upgrade Kettu/i)
+      assert.match(legacyBlocked.message, /Upgrade Oinas/i)
       assert.equal(legacyCreateCalled, false)
 
       // 3d. Secret redaction in remote RPC errors.

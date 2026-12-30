@@ -139,7 +139,7 @@ export function checkIcon(data: Uint8Array, type: MarketIconType): IconCheck {
     return {
       ok: false,
       reason: isMarkup(data)
-        ? 'is an SVG or other markup file, which Kettu does not read as an icon'
+        ? 'is an SVG or other markup file, which Oinas does not read as an icon'
         : 'is not a PNG, WebP or JPEG image',
     }
   }
@@ -148,7 +148,7 @@ export function checkIcon(data: Uint8Array, type: MarketIconType): IconCheck {
   }
   const size = iconSize(data, found)
   if (!size)
-    return { ok: false, reason: `has no size Kettu can read in its ${NAMES[found]} header` }
+    return { ok: false, reason: `has no size Oinas can read in its ${NAMES[found]} header` }
   const { width, height } = size
   if (width !== height) return { ok: false, reason: `is ${width} x ${height} px, not square` }
   if (width < min || width > max) {
@@ -178,7 +178,7 @@ export function checkPreviewImage(data: Uint8Array, type: MarketIconType): IconC
     return {
       ok: false,
       reason: isMarkup(data)
-        ? 'is an SVG or other markup file, which Kettu does not read as an image'
+        ? 'is an SVG or other markup file, which Oinas does not read as an image'
         : 'is not a PNG, WebP or JPEG image',
     }
   }
@@ -187,7 +187,7 @@ export function checkPreviewImage(data: Uint8Array, type: MarketIconType): IconC
   }
   const size = iconSize(data, found)
   if (!size)
-    return { ok: false, reason: `has no size Kettu can read in its ${NAMES[found]} header` }
+    return { ok: false, reason: `has no size Oinas can read in its ${NAMES[found]} header` }
   const { width, height } = size
   if (width < 1 || height < 1 || width > max || height > max) {
     return {

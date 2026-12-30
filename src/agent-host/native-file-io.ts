@@ -242,7 +242,7 @@ export function translateFileIoError(error: unknown): Error {
       case 'changed_since_read':
         return new HostError('conflict', t('files.changedSinceRead', { path: subject }))
       case 'changed_outside':
-        return new HostError('conflict', `${subject} changed outside Kettu since it was opened`)
+        return new HostError('conflict', `${subject} changed outside Oinas since it was opened`)
       case 'already_exists':
         return new HostError('conflict', t('files.alreadyExists', { path: subject }))
       case 'too_many_copies':

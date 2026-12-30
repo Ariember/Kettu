@@ -889,8 +889,8 @@ impl Workbench {
                 err
             } else if cli_loaded && cli_cmd.is_none() {
                 t.tr(
-                    "This build of Kettu has no command line.",
-                    "这个版本的 Kettu 不带命令行。",
+                    "This build of Oinas has no command line.",
+                    "这个版本的 Oinas 不带命令行。",
                 )
                 .to_owned()
             } else {
@@ -1086,8 +1086,8 @@ impl Workbench {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(t.c("text-primary"))
                                             .child(t.tr(
-                                                "Expose Kettu MCP to external local agents",
-                                                "对外开放 Kettu 内置 MCP",
+                                                "Expose Oinas MCP to external local agents",
+                                                "对外开放 Oinas 内置 MCP",
                                             )),
                                     )
                                     .child(status_pill(
@@ -1109,8 +1109,8 @@ impl Workbench {
                                     .text_size(px(12.))
                                     .text_color(t.c("text-secondary"))
                                     .child(t.tr(
-                                        "Let external MCP clients on this computer orchestrate Kettu sessions, artifacts, memory, browser, devices, and terminals.",
-                                        "允许本机其他 MCP 客户端（如 Claude Desktop、Cursor 或终端助手）编排 Kettu 会话、产物、记忆、浏览器、设备与终端。",
+                                        "Let external MCP clients on this computer orchestrate Oinas sessions, artifacts, memory, browser, devices, and terminals.",
+                                        "允许本机其他 MCP 客户端（如 Claude Desktop、Cursor 或终端助手）编排 Oinas 会话、产物、记忆、浏览器、设备与终端。",
                                     )),
                             ),
                     )

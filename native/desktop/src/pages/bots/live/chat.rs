@@ -427,7 +427,7 @@ impl Workbench {
                 )
             } else if is_channel_chat {
                 pill_badge(
-                    t.tr("Channel chat · Kettu-internal replies", "渠道对话 · 仅留在 Kettu"),
+                    t.tr("Channel chat · Oinas-internal replies", "渠道对话 · 仅留在 Oinas"),
                     t.c("info-tint"),
                     t.c("info"),
                 )
@@ -841,19 +841,19 @@ impl Workbench {
                         .unwrap_or("Group");
                     if t.zh {
                         format!(
-                            "群聊「{group_name}」· 在这里发送的消息与回答仅留在 Kettu 内部用于跟进讨论，不会主动对外发送到外部渠道群聊。"
+                            "群聊「{group_name}」· 在这里发送的消息与回答仅留在 Oinas 内部用于跟进讨论，不会主动对外发送到外部渠道群聊。"
                         )
                         .into()
                     } else {
                         format!(
-                            "Group \"{group_name}\" · Messages sent here stay inside Kettu for private follow-up and are never posted out to the external channel."
+                            "Group \"{group_name}\" · Messages sent here stay inside Oinas for private follow-up and are never posted out to the external channel."
                         )
                         .into()
                     }
                 } else {
                     t.tr(
-                        "Messages sent here stay inside Kettu for private follow-up and are never posted out to the external channel.",
-                        "在这里发送的消息与回答仅留在 Kettu 内部用于跟进讨论，不会主动对外发送到外部渠道群聊。",
+                        "Messages sent here stay inside Oinas for private follow-up and are never posted out to the external channel.",
+                        "在这里发送的消息与回答仅留在 Oinas 内部用于跟进讨论，不会主动对外发送到外部渠道群聊。",
                     )
                     .into()
                 };
@@ -1351,8 +1351,8 @@ impl Workbench {
                     .text_color(t.c("text-tertiary"))
                     .child(if active_chat.is_some_and(|c| c.kind == "channel") {
                         t.tr(
-                            "Replies in this channel chat remain local to Kettu. Drop files or paste images above.",
-                            "此渠道对话中的发言仅保留在 Kettu 内部，支持拖拽文件、粘贴图片与暂存草稿。",
+                            "Replies in this channel chat remain local to Oinas. Drop files or paste images above.",
+                            "此渠道对话中的发言仅保留在 Oinas 内部，支持拖拽文件、粘贴图片与暂存草稿。",
                         )
                     } else {
                         t.tr(

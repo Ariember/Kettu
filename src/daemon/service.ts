@@ -258,8 +258,8 @@ export function systemdUnit(command: ServiceCommand): string {
     .map(([name, value]) => systemdEnvWord(`${name}=${value}`))
     .join(' ')
   return `[Unit]
-Description=Kettu daemon
-Documentation=https://github.com/Ariember/Kettu
+Description=Oinas daemon
+Documentation=https://github.com/Ariember/Oinas
 
 [Service]
 Type=simple

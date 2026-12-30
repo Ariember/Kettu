@@ -44,7 +44,7 @@ export function chooseCloseBehavior(choice: CloseBehavior, settings: CloseSettin
   if (!closeBehaviorAvailable(choice, settings)) {
     throw new Error(
       choice === 'quit'
-        ? 'closing the window cannot quit Kettu while remote access is on.'
+        ? 'closing the window cannot quit Oinas while remote access is on.'
         : 'the window cannot hide while the tray icon is turned off.',
     )
   }

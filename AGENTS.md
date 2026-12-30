@@ -8,7 +8,7 @@ This repository is an independently maintained fork of Kettu. The project owner 
 
 Choose branches for development, commits and releases according to each task's requirements. Check the current branch and `git status --short` before editing, preserve existing work and review the diff before handing it back.
 
-Kettu is a workbench for terminal coding agents. The [native desktop](./native/desktop) uses Rust and GPUI. See [README.md](./README.md), [ROADMAP.md](./ROADMAP.md) and [the desktop guide](./docs/gpui-desktop.md).
+Oinas is a workbench for terminal coding agents. The [native desktop](./native/desktop) uses Rust and GPUI. See [README.md](./README.md), [ROADMAP.md](./ROADMAP.md) and [the desktop guide](./docs/gpui-desktop.md).
 
 ### Native desktop work
 
@@ -17,7 +17,7 @@ Kettu is a workbench for terminal coding agents. The [native desktop](./native/d
 - Keep the demo and `--test-host` isolated. Real service access must be explicit. Let the host own credentials and persisted sessions, surface connection failures and never substitute a simulated answer for a failed request.
 - Keep I/O and expensive parsing off the UI thread. Virtualize long lists, preserve scroll anchors across updates and respect native input methods, keyboard focus and accessibility preferences.
 
-Kettu is only a GUI: it implements no agent. It drives Claude Code through the Claude Agent SDK, Codex through `codex app-server`, DeepSeek Harness through its SDK interface, Pi through its RPC mode, OpenCode through its own server and Cline through Cline's SDK, the last two with the Agent Client Protocol (ACP) as their fallback, and every other agent over ACP.
+Oinas is only a GUI: it implements no agent. It drives Claude Code through the Claude Agent SDK, Codex through `codex app-server`, DeepSeek Harness through its SDK interface, Pi through its RPC mode, OpenCode through its own server and Cline through Cline's SDK, the last two with the Agent Client Protocol (ACP) as their fallback, and every other agent over ACP.
 
 ## Engineering rules
 
@@ -52,9 +52,9 @@ Plugins' scripts run in the plugin host on QuickJS compiled to WebAssembly (`qui
 
 Computer use runs Cua Driver's `cua-driver` program (MIT) as a child of the agent host, in its direct MCP mode with its usage reports and update checks off. It is no npm dependency: `tools/install/cua-driver.mjs` fetches the pinned release for the target into `resources/cua-driver/`, checked by SHA-256, and the app ships it in its resources.
 
-Claude Code's `@anthropic-ai/claude-agent-sdk` is never a dependency: Kettu installs it into its data folder on first use and loads it at runtime, because the SDK's license grants no right to redistribute it. Codex's `@openai/codex` is not one either: Kettu runs the user's own `codex`. The repository holds only its own types for the parts of the SDK it uses, and lint rejects a value import of the package.
+Claude Code's `@anthropic-ai/claude-agent-sdk` is never a dependency: Oinas installs it into its data folder on first use and loads it at runtime, because the SDK's license grants no right to redistribute it. Codex's `@openai/codex` is not one either: Oinas runs the user's own `codex`. The repository holds only its own types for the parts of the SDK it uses, and lint rejects a value import of the package.
 
-Cline's `@cline/sdk` is no dependency either: the `cline` package Kettu installs into its data folder brings it, and a process of Kettu's own (`src/agent-host/cline/cline-host.ts`) loads it from there, so the SDK always has its CLI's version. It is Cline's preferred interface: a version outside the range the catalog takes it on that the harness compatibility manifest does not let through, one the manifest holds back, or a start over it that fails, runs `cline --acp` instead.
+Cline's `@cline/sdk` is no dependency either: the `cline` package Oinas installs into its data folder brings it, and a process of Oinas's own (`src/agent-host/cline/cline-host.ts`) loads it from there, so the SDK always has its CLI's version. It is Cline's preferred interface: a version outside the range the catalog takes it on that the harness compatibility manifest does not let through, one the manifest holds back, or a start over it that fails, runs `cline --acp` instead.
 
 ## Architecture
 

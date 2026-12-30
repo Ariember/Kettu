@@ -33,7 +33,7 @@ const listed = (items: readonly PlanItem[]): string[] =>
 
 function stalePlanNote(items: readonly PlanItem[]): string {
   return block([
-    `A note from Kettu, not from the user: the plan has not been updated for ${STALE_PLAN_CALLS} tool calls.`,
+    `A note from Oinas, not from the user: the plan has not been updated for ${STALE_PLAN_CALLS} tool calls.`,
     'The user follows your progress by it. It says:',
     ...listed(items),
     'If that is out of date, update it now with the plan tool you set it with, then carry on. Do not reply to this note.',
@@ -53,7 +53,7 @@ export function unfinishedPlan(thread: ThreadState, entryId: string | null): str
     if (entry?.kind !== 'plan') continue
     if (!unfinished(entry.items)) return null
     return block([
-      'A note from Kettu, not from the user: your plan from the last turn has unfinished steps:',
+      'A note from Oinas, not from the user: your plan from the last turn has unfinished steps:',
       ...listed(entry.items),
       'If the message below continues that work, go on with this plan and set it again with its current state. If not, leave it and plan anew where the work needs a plan.',
     ])

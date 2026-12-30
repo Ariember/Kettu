@@ -48,7 +48,7 @@ export interface ResolvedStepTitle extends FormattedStepTitle {
 }
 
 const WORKFLOW_STEP_SYSTEM_PROMPT_RE =
-  /^(?:You are doing one (?:remote )?step (?:of a task that Kettu runs through|on host )|The (?:remote )?step "[^"]+" starts again \(round \d+\))/i
+  /^(?:You are doing one (?:remote )?step (?:of a task that (?:Kettu|Oinas) runs through|on host )|The (?:remote )?step "[^"]+" starts again \(round \d+\))/i
 
 export interface WorkflowStepFallbackTitleInput {
   taskTitle?: string | null

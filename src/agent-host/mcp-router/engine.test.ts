@@ -2453,10 +2453,10 @@ describe('held-tool refusal guidance (#12663)', () => {
     const addedErr = answerError(projectClient.answer(1))
     const changedErr = answerError(projectClient.answer(2))
     expect(addedErr).toBe(
-      "The tool new_tool of proj-db is new; the user must accept it in this session's MCP panel in Kettu before agents can use it",
+      "The tool new_tool of proj-db is new; the user must accept it in this session's MCP panel in Oinas before agents can use it",
     )
     expect(changedErr).toBe(
-      "The tool edited_tool of proj-db changed since the user accepted it; the user must accept the change in this session's MCP panel in Kettu before agents can use it",
+      "The tool edited_tool of proj-db changed since the user accepted it; the user must accept the change in this session's MCP panel in Oinas before agents can use it",
     )
     expect(addedErr).not.toContain('Marketplace')
     expect(changedErr).not.toContain('Marketplace')
@@ -2480,10 +2480,10 @@ describe('held-tool refusal guidance (#12663)', () => {
     const addedErr = answerError(client.answer(1))
     const changedErr = answerError(client.answer(2))
     expect(addedErr).toBe(
-      "The tool new_tool of fake is new; the user must accept it in Kettu's Marketplace before agents can use it",
+      "The tool new_tool of fake is new; the user must accept it in Oinas's Marketplace before agents can use it",
     )
     expect(changedErr).toBe(
-      "The tool edited_tool of fake changed since the user accepted it; the user must accept the change in Kettu's Marketplace before agents can use it",
+      "The tool edited_tool of fake changed since the user accepted it; the user must accept the change in Oinas's Marketplace before agents can use it",
     )
   })
 })

@@ -1588,7 +1588,7 @@ describe('classifyTurnError (#7359)', () => {
     })
     expect(
       classifyTurnError(
-        'Kettu-managed permission modes are turned off for Pi. Turn them on in Settings › Agents › Pi to switch modes.',
+        'Oinas-managed permission modes are turned off for Pi. Turn them on in Settings › Agents › Pi to switch modes.',
       ),
     ).toEqual({ kind: 'generic', allowAccountSwitch: false })
     expect(classifyTurnError('AI credits balance is too low. Please top up.')).toEqual({

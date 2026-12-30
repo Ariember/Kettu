@@ -852,7 +852,7 @@ describe('classifyExternalChromeError (#4212)', () => {
   it('classifies common Chrome direct-connection errors into stable locale keys', () => {
     expect(
       classifyExternalChromeError(
-        'External Chrome is not connected. Open Chrome 144+, enable remote debugging at chrome://inspect/#remote-debugging, or switch this session back to Kettu built-in browser.',
+        'External Chrome is not connected. Open Chrome 144+, enable remote debugging at chrome://inspect/#remote-debugging, or switch this session back to Oinas built-in browser.',
       ),
     ).toBe('notConnected')
     expect(classifyExternalChromeError('External Chrome is not connected.')).toBe('notConnected')

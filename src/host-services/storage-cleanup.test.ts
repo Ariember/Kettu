@@ -99,13 +99,13 @@ describe('storage-cleanup', () => {
     // Differential baseline files must remain untouched
     writeSized(path.join(updaterCache, 'update.zip'), 'keep-diff-zip')
     writeSized(path.join(updaterCache, 'current.blockmap'), 'keep-blockmap')
-    const staleDmg = writeSized(path.join(dmgFolder, 'Kettu-0.1.50-arm64.dmg'), 'd'.repeat(400))
+    const staleDmg = writeSized(path.join(dmgFolder, 'Oinas-0.1.50-arm64.dmg'), 'd'.repeat(400))
     const stalePart = writeSized(
       path.join(dmgFolder, 'Kettu-0.1.60-arm64.dmg.part'),
       'p'.repeat(90),
     )
     // Newer completed DMG must NOT be counted as stale
-    writeSized(path.join(dmgFolder, 'Kettu-0.2.0-arm64.dmg'), 'keep-newer-dmg')
+    writeSized(path.join(dmgFolder, 'Oinas-0.2.0-arm64.dmg'), 'keep-newer-dmg')
 
     // Search index (active + obsolete) and protected threads.db
     const searchActive = writeSized(path.join(userDataPath, 'state', INDEX_FILE), 's'.repeat(600))
@@ -490,7 +490,7 @@ describe('storage-cleanup', () => {
 
     const pendingInfo = path.join(updaterCache, 'pending', 'update-info.json')
     const lockedPendingZip = path.join(updaterCache, 'pending', 'Kettu-0.1.50-arm64-mac.zip')
-    const removableDmg = path.join(dmgFolder, 'Kettu-0.1.50-arm64.dmg')
+    const removableDmg = path.join(dmgFolder, 'Oinas-0.1.50-arm64.dmg')
     const lockedDmg = path.join(dmgFolder, 'Kettu-0.1.49-arm64.dmg')
     const pendingInfoBytes = writeSized(
       pendingInfo,

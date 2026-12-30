@@ -392,8 +392,8 @@ impl Workbench {
                 if show_palette_toast && state.is_starred() {
                     self.notice(
                         self.theme.tr(
-                            "Starred Ariember/Kettu on GitHub.",
-                            "已在 GitHub 上为 Ariember/Kettu 点 Star。",
+                            "Starred Ariember/Oinas on GitHub.",
+                            "已在 GitHub 上为 Ariember/Oinas 点 Star。",
                         ),
                         cx,
                     );
@@ -438,8 +438,8 @@ impl Workbench {
         let prompt = window.prompt(
             PromptLevel::Info,
             t.tr(
-                "Star Ariember/Kettu on GitHub?",
-                "在 GitHub 上给 Ariember/Kettu 点 Star？",
+                "Star Ariember/Oinas on GitHub?",
+                "在 GitHub 上给 Ariember/Oinas 点 Star？",
             ),
             Some(t.tr(
                 "Use the signed-in GitHub CLI account on this computer.",
@@ -486,13 +486,13 @@ impl Workbench {
         let disabled = done || state.pending.is_some();
         let hint = if browser || state.snapshot.is_none_or(|s| s.gh != Some(true)) {
             t.tr(
-                "Opens Ariember/Kettu on GitHub in your browser",
-                "在浏览器里打开 GitHub 上的 Ariember/Kettu",
+                "Opens Ariember/Oinas on GitHub in your browser",
+                "在浏览器里打开 GitHub 上的 Ariember/Oinas",
             )
         } else {
             t.tr(
-                "Stars Ariember/Kettu with your GitHub CLI, without opening the browser",
-                "用这台电脑上的 GitHub CLI 给 Ariember/Kettu 点 Star，不会打开浏览器",
+                "Stars Ariember/Oinas with your GitHub CLI, without opening the browser",
+                "用这台电脑上的 GitHub CLI 给 Ariember/Oinas 点 Star，不会打开浏览器",
             )
         };
         let label = if busy {
@@ -589,7 +589,7 @@ impl Workbench {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(t.c("shell-muted"))
                                 .child(icon("GithubIcon", 13., t.c("shell-muted")))
-                                .child("Ariember/Kettu"),
+                                .child("Ariember/Oinas"),
                         )
                         .when(!done, |el| {
                             el.child(
@@ -619,8 +619,8 @@ impl Workbench {
                     div()
                         .text_size(px(12.5))
                         .font_weight(text_medium(t.tr(
-                            "If you like Kettu, give it a star.",
-                            "喜欢 Kettu 的话，给它点一颗 Star 吧。",
+                            "If you like Oinas, give it a star.",
+                            "喜欢 Oinas 的话，给它点一颗 Star 吧。",
                         )))
                         .text_color(if done {
                             t.c("success")
@@ -631,8 +631,8 @@ impl Workbench {
                             t.tr("Thanks for the star!", "谢谢你的 Star！")
                         } else {
                             t.tr(
-                                "If you like Kettu, give it a star.",
-                                "喜欢 Kettu 的话，给它点一颗 Star 吧。",
+                                "If you like Oinas, give it a star.",
+                                "喜欢 Oinas 的话，给它点一颗 Star 吧。",
                             )
                         }),
                 )
@@ -691,7 +691,7 @@ impl Workbench {
                 .child(if done {
                     t.tr("Thank you for the star!", "谢谢你的 Star！")
                 } else {
-                    t.tr("Kettu is free and open source.", "Kettu 免费开源。")
+                    t.tr("Oinas is free and open source.", "Oinas 免费开源。")
                 })
                 .child(btn)
                 .when(!done, |el| {

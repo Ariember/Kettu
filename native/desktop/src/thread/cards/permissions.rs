@@ -936,8 +936,8 @@ pub(super) fn authorization(
 
     let notice = if allow_option.is_some() {
         Some(t.tr(
-            "Continues in your system browser. Kettu doesn't see what you enter there.",
-            "允许后将在系统浏览器中继续。你在浏览器中填写的内容 Kettu 看不到。",
+            "Continues in your system browser. Oinas doesn't see what you enter there.",
+            "允许后将在系统浏览器中继续。你在浏览器中填写的内容 Oinas 看不到。",
         ))
     } else if deny_option.is_some() {
         Some(if origin.is_some() {

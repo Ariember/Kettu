@@ -336,7 +336,7 @@ export async function dispatchRemoteBotSession(params: {
     return {
       ok: false,
       code: 'failed',
-      message: `Remote computer "${hostLabel}" is running an older version of Kettu that does not enforce Bot permission scopes. Upgrade Kettu on "${hostLabel}" before dispatching work there.`,
+      message: `Remote computer "${hostLabel}" is running an older version of Oinas that does not enforce Bot permission scopes. Upgrade Oinas on "${hostLabel}" before dispatching work there.`,
     }
   }
   let authorizedRoots: string[] | undefined
@@ -352,7 +352,7 @@ export async function dispatchRemoteBotSession(params: {
       return {
         ok: false,
         code: 'failed',
-        message: `Remote computer "${hostLabel}" is running an older version of Kettu that does not verify Bot authorized root containment for subdirectories. Upgrade Kettu on "${hostLabel}" before dispatching work there.`,
+        message: `Remote computer "${hostLabel}" is running an older version of Oinas that does not verify Bot authorized root containment for subdirectories. Upgrade Oinas on "${hostLabel}" before dispatching work there.`,
       }
     }
     authorizedRoots = call.authorizedRoots
@@ -450,7 +450,7 @@ export async function dispatchRemoteBotSession(params: {
       return {
         ok: false,
         code: 'failed',
-        message: `Remote computer "${hostLabel}" rejected Bot authorized root parameters (${error.message}). Upgrade Kettu on "${hostLabel}" to enforce Bot directory containment.`,
+        message: `Remote computer "${hostLabel}" rejected Bot authorized root parameters (${error.message}). Upgrade Oinas on "${hostLabel}" to enforce Bot directory containment.`,
       }
     }
     if (
@@ -464,7 +464,7 @@ export async function dispatchRemoteBotSession(params: {
       return {
         ok: false,
         code: 'failed',
-        message: `Remote computer "${hostLabel}" rejected Bot scope parameters (${error.message}). Upgrade Kettu on "${hostLabel}" to enforce Bot permissions.`,
+        message: `Remote computer "${hostLabel}" rejected Bot scope parameters (${error.message}). Upgrade Oinas on "${hostLabel}" to enforce Bot permissions.`,
       }
     }
     return botRemoteErrorAnswer(error)
@@ -1202,7 +1202,7 @@ export async function listRemoteHostBots(params: {
 function remoteHandoffNeedsUpdate(hosts: readonly HostStatus[], hostId: string): string {
   const target = hosts.find((item) => item.id === hostId)
   const hostLabel = target ? hostDisplayName(target) : hostId
-  return `Remote computer "${hostLabel}" is running an older version of Kettu that does not support cross-host Bot handoffs. Upgrade Kettu on "${hostLabel}" and try again.`
+  return `Remote computer "${hostLabel}" is running an older version of Oinas that does not support cross-host Bot handoffs. Upgrade Oinas on "${hostLabel}" and try again.`
 }
 
 /** 穷尽检查兜底：保证编译期已覆盖全部 BotRemoteCall 分支，运行期遇未知形态安全返回失败。 */

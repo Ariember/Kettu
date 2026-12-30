@@ -1367,7 +1367,7 @@ export class RemoteHub {
       // Disable background auto-heal discovery; relay discovery is explicit-only.
       autoHealMs: null,
       ...(this.options.relayPreference ? { relayPreference: this.options.relayPreference() } : {}),
-      name: () => normalizeDeviceName(hostName()) ?? 'Kettu',
+      name: () => normalizeDeviceName(hostName()) ?? 'Oinas',
       openMainPort: (hostId) => this.openMainPort(hostId),
       hostPortClosed: (hostId) => this.handleHostPortClosed(hostId),
       ...this.relayClientOptions(),

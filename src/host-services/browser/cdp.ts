@@ -770,10 +770,10 @@ export function checkAgentNavigation(url: string): string {
   }
   if (parsed.href === 'about:blank') return parsed.href
   if (isNeverOpened(parsed)) {
-    throw new ToolFailure('not_allowed', `${parsed.protocol} pages never open in Kettu.`)
+    throw new ToolFailure('not_allowed', `${parsed.protocol} pages never open in Oinas.`)
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new ToolFailure('not_allowed', `${parsed.protocol} pages never open in Kettu.`)
+    throw new ToolFailure('not_allowed', `${parsed.protocol} pages never open in Oinas.`)
   }
   return parsed.href
 }

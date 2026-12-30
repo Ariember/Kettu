@@ -450,7 +450,7 @@ export class AgentFolderDraft {
       }
     }
     if (harness === 'claude-code' && wanted === (await resolved(this.root))) {
-      throw new SettingsError(t('agents.folderTaken', { agent: 'Kettu' }))
+      throw new SettingsError(t('agents.folderTaken', { agent: 'Oinas' }))
     }
     // An Antigravity agent's files go in `.gemini` of its folder, the default agent's in the home's.
     if (harness === 'antigravity' && wanted === (await resolved(this.homeDir))) {

@@ -209,7 +209,7 @@ export async function relayInstallOverWsl(options: RelayWslInstallOptions): Prom
     return {
       code: 1,
       stdout: '',
-      stderr: `kettu install: The Kettu daemon has no package for WSL system (${desc})\n`,
+      stderr: `kettu install: The Oinas daemon has no package for WSL system (${desc})\n`,
       problem: null,
     }
   }

@@ -194,10 +194,10 @@ describe('SshSecretsStore read-only degradation', () => {
     expect(store.readOnlyReason()).toBe('newer')
     expect(store.isPlainText()).toBe(false)
     expect(store.pushPayload()).toEqual({ byId: {}, plainText: false })
-    expect(warnings.some((line) => line.includes('newer version of Kettu'))).toBe(true)
+    expect(warnings.some((line) => line.includes('newer version of Oinas'))).toBe(true)
 
     await expect(store.set('cred-1', { password: 'nope' })).rejects.toThrow(
-      /newer version of Kettu/,
+      /newer version of Oinas/,
     )
     await expect(store.delete('cred-1')).rejects.toMatchObject({ code: 'unavailable' })
     await expect(store.prune(new Set(['cred-1']))).rejects.toMatchObject({ code: 'unavailable' })

@@ -303,8 +303,8 @@ pub(crate) fn permission_display(perm: &LivePluginPermission, t: Theme) -> (Stri
         "bots.bridge" => (
             "Bridge Bot channels",
             "桥接 Bot 通道",
-            "Connects external messaging platforms to Kettu Bots.",
-            "将外部消息平台接入 Kettu Bot 会话。",
+            "Connects external messaging platforms to Oinas Bots.",
+            "将外部消息平台接入 Oinas Bot 会话。",
         ),
         "network.custom" => (
             "Connect to custom endpoints",
@@ -319,10 +319,10 @@ pub(crate) fn permission_display(perm: &LivePluginPermission, t: Theme) -> (Stri
             "在本机启动 HTTP 监听以接收回调或外部请求。",
         ),
         "kettu.connector" => (
-            "Use Kettu connector",
-            "使用 Kettu 连接器",
-            "Accesses privileged Kettu connector capabilities.",
-            "调用受保护的 Kettu 连接器能力。",
+            "Use Oinas connector",
+            "使用 Oinas 连接器",
+            "Accesses privileged Oinas connector capabilities.",
+            "调用受保护的 Oinas 连接器能力。",
         ),
         "remote.hosts" => (
             "Read paired hosts",
@@ -363,8 +363,8 @@ pub(crate) fn permission_display(perm: &LivePluginPermission, t: Theme) -> (Stri
         "projects.add" => (
             "Request adding projects",
             "请求添加项目目录",
-            "Prompts you to register a local folder as a Kettu project.",
-            "向你发起确认以将本地目录添加为 Kettu 项目。",
+            "Prompts you to register a local folder as an Oinas project.",
+            "向你发起确认以将本地目录添加为 Oinas 项目。",
         ),
         "background" => (
             "Run in background",
@@ -425,9 +425,9 @@ fn render_adds_section(adds: &[LivePluginPreviewGroup], t: Theme) -> Option<Div>
             .child(
                 div()
                     .text_size(px(12.5))
-                    .font_weight(text_medium(t.tr("Adds to Kettu", "将添加到本机")))
+                    .font_weight(text_medium(t.tr("Adds to Oinas", "将添加到本机")))
                     .text_color(t.c("shell-muted"))
-                    .child(t.tr("Adds to Kettu", "将添加到本机")),
+                    .child(t.tr("Adds to Oinas", "将添加到本机")),
             )
             .children(adds.iter().map(|group| {
                 let lbl = adds_group_label(&group.label, t);
@@ -1050,8 +1050,8 @@ pub(crate) fn render_plugin_preview_sections(preview: &LivePluginInstallPreview,
         if preview.has_ignored_hooks {
             notes.push(
                 t.tr(
-                    "Portable hooks declared in this package are ignored by Kettu.",
-                    "该包中声明的便携钩子在 Kettu 中不会运行。",
+                    "Portable hooks declared in this package are ignored by Oinas.",
+                    "该包中声明的便携钩子在 Oinas 中不会运行。",
                 )
                 .to_owned(),
             );

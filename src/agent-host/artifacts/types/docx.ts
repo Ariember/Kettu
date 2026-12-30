@@ -497,7 +497,7 @@ export async function documentDocx(
   const children = converter.blocks(markdown.parse(text).topNode)
   const document = new Document({
     title,
-    creator: 'Kettu',
+    creator: 'Oinas',
     styles: {
       default: { document: { paragraph: { spacing: { after: 120, line: 276 } } } },
     },

@@ -409,8 +409,8 @@ impl Workbench {
                             .text_size(px(12.5))
                             .text_color(t.c("shell-muted"))
                             .child(t.tr(
-                                "Bring MCP servers and skills already configured in Claude Code, Codex, Cursor, and other agents into Kettu.",
-                                "将 Claude Code、Codex、Cursor 等智能体里已有的 MCP 服务器与技能一次性导入 Kettu 统一管理。",
+                                "Bring MCP servers and skills already configured in Claude Code, Codex, Cursor, and other agents into Oinas.",
+                                "将 Claude Code、Codex、Cursor 等智能体里已有的 MCP 服务器与技能一次性导入 Oinas 统一管理。",
                             )),
                     ),
             )

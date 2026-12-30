@@ -180,8 +180,8 @@ fn empty(failed: bool, t: Theme, cx: &mut Context<Workbench>) -> Div {
             "Activity01Icon",
             t.tr("No requests yet", "还没有请求"),
             t.tr(
-                "Turns show here as Kettu exchanges messages with the agent, from now on.",
-                "从现在起，Kettu 和这个智能体收发消息时，每一轮会列在这里。",
+                "Turns show here as Oinas exchanges messages with the agent, from now on.",
+                "从现在起，Oinas 和这个智能体收发消息时，每一轮会列在这里。",
             ),
         )
     };
@@ -252,11 +252,11 @@ fn inset(edge: Hsla) -> Vec<BoxShadow> {
 fn acp_heading(count: u64, latest: bool, t: Theme) -> String {
     match (t.zh, latest, count) {
         (true, true, _) => format!("最近 {count} 轮 · 更早的没有保留"),
-        (true, false, _) => format!("{count} 轮 · Kettu 这次启动以来的消息"),
+        (true, false, _) => format!("{count} 轮 · Oinas 这次启动以来的消息"),
         (false, true, 1) => "Latest turn · earlier ones no longer kept".into(),
         (false, true, _) => format!("Latest {count} turns · earlier ones no longer kept"),
-        (false, false, 1) => "1 turn · messages since Kettu started".into(),
-        (false, false, _) => format!("{count} turns · messages since Kettu started"),
+        (false, false, 1) => "1 turn · messages since Oinas started".into(),
+        (false, false, _) => format!("{count} turns · messages since Oinas started"),
     }
 }
 
@@ -280,8 +280,8 @@ fn note(t: Theme, local: bool) -> Div {
             "Counts come from the agent’s log. Some agents report one record per turn. Raw messages and tool inputs stay private.",
             "统计来自智能体日志，部分智能体仅按轮次记录。此处不显示消息原文和工具输入。",
         ) } else { t.tr(
-            "This agent speaks ACP, which reports each turn rather than each request to the model, and rarely any tokens. Kettu shows the messages it exchanged since it started. Earlier turns are not kept.",
-            "这个智能体走 ACP，只报每一轮，不报每次请求，也很少报 token。这里是 Kettu 这次启动以来和它收发的消息，更早的轮没有留下。",
+            "This agent speaks ACP, which reports each turn rather than each request to the model, and rarely any tokens. Oinas shows the messages it exchanged since it started. Earlier turns are not kept.",
+            "这个智能体走 ACP，只报每一轮，不报每次请求，也很少报 token。这里是 Oinas 这次启动以来和它收发的消息，更早的轮没有留下。",
         ) }))
 }
 
@@ -782,7 +782,7 @@ fn request_detail(request: &Row, width: f32, app: &Workbench, cx: &mut Context<W
         body = body.child(
             section(
                 t.tr("Raw", "原文").to_owned(),
-                t.tr("JSON-RPC as Kettu exchanged it", "Kettu 收发的 JSON-RPC"),
+                t.tr("JSON-RPC as Oinas exchanged it", "Oinas 收发的 JSON-RPC"),
                 t,
             )
             .child(json::block(app, cx)),

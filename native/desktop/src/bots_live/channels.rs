@@ -1215,7 +1215,7 @@ impl Workbench {
                                 .to_owned(),
                             "sent" => t.tr("Reply sent to the group.", "已发送回复到群里。").to_owned(),
                             "kept" => t
-                                .tr("Reply kept in Kettu.", "回复已仅留在 Kettu。")
+                                .tr("Reply kept in Oinas.", "回复已仅留在 Oinas。")
                                 .to_owned(),
                             "already_answered" => t
                                 .tr(

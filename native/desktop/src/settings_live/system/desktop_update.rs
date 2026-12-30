@@ -21,7 +21,7 @@ use gpui_component::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-const RELEASES_BASE: &str = "https://github.com/Ariember/Kettu/releases";
+const RELEASES_BASE: &str = "https://github.com/Ariember/Oinas/releases";
 const BETA_VOTE_REASON_MAX: usize = 2000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -263,21 +263,21 @@ fn source_display_name(
     has_mirrors: bool,
 ) -> String {
     match resolved_source_id {
-        Some("github") => "GitHub · Ariember/Kettu".to_owned(),
+        Some("github") => "GitHub · Ariember/Oinas".to_owned(),
         Some(id) => {
             if t.zh {
-                format!("镜像源 {id} · Ariember/Kettu")
+                format!("镜像源 {id} · Ariember/Oinas")
             } else {
-                format!("Mirror ({id}) · Ariember/Kettu")
+                format!("Mirror ({id}) · Ariember/Oinas")
             }
         }
         None if effective_source == "auto" && has_mirrors => t
             .tr(
-                "Ariember/Kettu mirrors → GitHub",
-                "Ariember/Kettu 镜像源（失败回退 GitHub）",
+                "Ariember/Oinas mirrors → GitHub",
+                "Ariember/Oinas 镜像源（失败回退 GitHub）",
             )
             .to_owned(),
-        None => "GitHub · Ariember/Kettu".to_owned(),
+        None => "GitHub · Ariember/Oinas".to_owned(),
     }
 }
 
@@ -914,8 +914,8 @@ impl Workbench {
                         .replace("{{version}}", ver);
                     let detail = if snap.development {
                         t.tr(
-                                "Development build · Open Ariember/Kettu releases to download the installer.",
-                                "当前为开发版本 · 可前往 Ariember/Kettu 发布页下载安装包。",
+                                "Development build · Open Ariember/Oinas releases to download the installer.",
+                                "当前为开发版本 · 可前往 Ariember/Oinas 发布页下载安装包。",
                             )
                             .to_owned()
                     } else if snap.mode == "install" {
@@ -930,8 +930,8 @@ impl Workbench {
                         }
                     } else {
                         t.tr(
-                            "Open Ariember/Kettu releases on GitHub to download this version.",
-                            "请前往 Ariember/Kettu 的 GitHub 发布页下载该版本。",
+                            "Open Ariember/Oinas releases on GitHub to download this version.",
+                            "请前往 Ariember/Oinas 的 GitHub 发布页下载该版本。",
                         )
                         .to_owned()
                     };
@@ -989,8 +989,8 @@ impl Workbench {
                                 .to_owned(),
                             _ if cfg!(target_os = "windows") => t
                                 .tr(
-                                    "SHA-256 verified. Launching the setup wizard will close Kettu so files can be updated.",
-                                    "SHA-256 校验通过。启动安装程序时将关闭 Kettu 以完成覆盖更新。",
+                                    "SHA-256 verified. Launching the setup wizard will close Oinas so files can be updated.",
+                                    "SHA-256 校验通过。启动安装程序时将关闭 Oinas 以完成覆盖更新。",
                                 )
                                 .to_owned(),
                             _ if cfg!(target_os = "macos") => {
@@ -1023,14 +1023,14 @@ impl Workbench {
                             _ => {
                                 if snap.effective_source == "auto" && snap.has_mirrors {
                                     t.tr(
-                                        "Could not reach configured Ariember/Kettu release sources or GitHub. Check your network or proxy settings.",
-                                        "无法连接到已配置的 Ariember/Kettu 更新源或 GitHub，请检查网络或代理设置。",
+                                        "Could not reach configured Ariember/Oinas release sources or GitHub. Check your network or proxy settings.",
+                                        "无法连接到已配置的 Ariember/Oinas 更新源或 GitHub，请检查网络或代理设置。",
                                     )
                                     .to_owned()
                                 } else {
                                     t.tr(
-                                        "Could not reach Ariember/Kettu on GitHub. Check your network or proxy settings.",
-                                        "无法连接到 GitHub 上的 Ariember/Kettu，请检查网络或代理设置。",
+                                        "Could not reach Ariember/Oinas on GitHub. Check your network or proxy settings.",
+                                        "无法连接到 GitHub 上的 Ariember/Oinas，请检查网络或代理设置。",
                                     )
                                     .to_owned()
                                 }
@@ -1069,8 +1069,8 @@ impl Workbench {
                     } else if snap.development {
                         let mut info = t
                             .tr(
-                                "You can still check Ariember/Kettu releases manually.",
-                                "你仍可手动检查 Ariember/Kettu 的最新发行版。",
+                                "You can still check Ariember/Oinas releases manually.",
+                                "你仍可手动检查 Ariember/Oinas 的最新发行版。",
                             )
                             .to_owned();
                         if let Some(suffix) = skipped_suffix {
@@ -1824,7 +1824,7 @@ mod tests {
         assert!(!snap.skipped);
         assert_eq!(
             release_page_url(snap.target.as_deref()),
-            "https://github.com/Ariember/Kettu/releases/tag/v0.1.1"
+            "https://github.com/Ariember/Oinas/releases/tag/v0.1.1"
         );
 
         let mut installed = valid.clone();
@@ -1848,11 +1848,11 @@ mod tests {
 
         assert_eq!(
             release_page_url(Some("0.0.0")),
-            "https://github.com/Ariember/Kettu/releases"
+            "https://github.com/Ariember/Oinas/releases"
         );
         assert_eq!(
             release_page_url(Some("../escape")),
-            "https://github.com/Ariember/Kettu/releases"
+            "https://github.com/Ariember/Oinas/releases"
         );
     }
 

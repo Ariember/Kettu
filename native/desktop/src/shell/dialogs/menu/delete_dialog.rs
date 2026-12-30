@@ -563,14 +563,14 @@ fn dialog_description(dialog: &DeleteDialogState, t: Theme) -> String {
         }
     } else if dialog.targets.len() > 1 {
         t.tr(
-            "This permanently deletes the selected sessions from Kettu.",
-            "这将从 Kettu 中永久删除所选会话。",
+            "This permanently deletes the selected sessions from Oinas.",
+            "这将从 Oinas 中永久删除所选会话。",
         )
         .to_owned()
     } else {
         t.tr(
-            "This permanently deletes this session from Kettu.",
-            "这将从 Kettu 中永久删除此会话。",
+            "This permanently deletes this session from Oinas.",
+            "这将从 Oinas 中永久删除此会话。",
         )
         .to_owned()
     }

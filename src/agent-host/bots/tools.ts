@@ -358,7 +358,7 @@ const BOT_FIELDS_SCHEMA: Record<string, object> = {
     maxItems: BOT_MAX_GRANTS,
     description:
       'Everything the Bot may touch, each at a level: projects, folders and whole computers on ' +
-      'any paired computer, and Kettu-managed SSH servers (level "exec" only; SSH grants give ' +
+      'any paired computer, and Oinas-managed SSH servers (level "exec" only; SSH grants give ' +
       'full access on the server). Replaces the whole list. Agents, MCP servers, skills, network ' +
       'and the browser are not grants.',
   },
@@ -407,7 +407,7 @@ const BOT_FIELDS_SCHEMA: Record<string, object> = {
 export const BOT_TOOLS: Tool[] = [
   {
     name: LIST_BOTS,
-    title: 'List Kettu Bots',
+    title: 'List Oinas Bots',
     description:
       'Lists all visible Bots on this Home Host and paired online hosts with their ids, ' +
       '@handles, host, avatars, agents, models, efforts, status, managed targets and active ' +
@@ -427,7 +427,7 @@ export const BOT_TOOLS: Tool[] = [
   },
   {
     name: GET_BOT,
-    title: 'Inspect a Kettu Bot',
+    title: 'Inspect an Oinas Bot',
     description:
       'Reads one Bot configuration (agent, model, effort, description, avatar, grants, limits, ' +
       'status counts, and optionally ROLE.md) by id or @handle before calling update_bot. ' +
@@ -456,7 +456,7 @@ export const BOT_TOOLS: Tool[] = [
       'start_session to an ungranted target asks with the same card. Nothing is disclosed or ' +
       'changed until the user answers. If this call returns saying the user has not answered ' +
       'yet, call it again with the exact same arguments to keep waiting for the same card, or ' +
-      'end your turn and wait for Kettu to report the answer.',
+      'end your turn and wait for Oinas to report the answer.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -497,10 +497,10 @@ export const BOT_TOOLS: Tool[] = [
     title: 'Register a local folder as a project',
     description:
       'Proposes adding an existing unregistered local folder (such as a newly cloned or created ' +
-      'repository) to Kettu sidebar projects and granting this Bot project-level access (or ' +
+      'repository) to Oinas sidebar projects and granting this Bot project-level access (or ' +
       'inheriting its existing computer-level grant). Applies at once in Full access and Auto; ' +
       'otherwise waits for an interactive confirmation card from the user. Rejects ' +
-      'system roots, home/secret directories, Kettu internal directories, and path traversal.',
+      'system roots, home/secret directories, Oinas internal directories, and path traversal.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -537,7 +537,7 @@ export const BOT_TOOLS: Tool[] = [
     name: UNREGISTER_PROJECT,
     title: 'Unregister local sidebar project(s)',
     description:
-      'Proposes removing one or more currently registered local projects from Kettu sidebar ' +
+      'Proposes removing one or more currently registered local projects from Oinas sidebar ' +
       'projects (and optionally removing matching standalone local project grants on this Bot). ' +
       'Applies at once in Full access and Auto, leaving a line in the thread; otherwise waits ' +
       'for an interactive confirmation card from the user. It NEVER deletes ' +
@@ -638,7 +638,7 @@ export const BOT_TOOLS: Tool[] = [
         },
         requestId: {
           type: 'string',
-          description: 'Pending request id reported by Kettu.',
+          description: 'Pending request id reported by Oinas.',
         },
         optionId: {
           type: 'string',
@@ -686,7 +686,7 @@ export const BOT_TOOLS: Tool[] = [
         },
         requestId: {
           type: 'string',
-          description: 'Pending request id reported by Kettu.',
+          description: 'Pending request id reported by Oinas.',
         },
         title: {
           type: 'string',
@@ -709,7 +709,7 @@ export const BOT_TOOLS: Tool[] = [
     name: HANDOFF_TO_BOT,
     title: 'Hand off work to a Bot',
     description:
-      'Hands one job from the current session or Bot chat to another Kettu Bot on this computer ' +
+      'Hands one job from the current session or Bot chat to another Oinas Bot on this computer ' +
       'or a paired online host (by botId or @handle, with optional host to disambiguate matching ' +
       'handles), like a ticket: the Bot works with its own role, memory and space, and only this ' +
       "job's answer and the files it hands back come back here, as a report that wakes this " +
@@ -895,7 +895,7 @@ export const BOT_TOOLS: Tool[] = [
     name: CREATE_BOT,
     title: 'Create a Bot',
     description:
-      'Proposes creating a new Kettu Bot on this Home Host ONLY when the user explicitly asks ' +
+      'Proposes creating a new Oinas Bot on this Home Host ONLY when the user explicitly asks ' +
       'for one, for a recurring role (run one-off work in a work session instead). Works only ' +
       "in a turn started by the user's own message in a Bot's main chat or a top-level user " +
       'session; routines, webhooks, external messages, handed-off work and work sessions cannot ' +
@@ -957,7 +957,7 @@ export const BOT_TOOLS: Tool[] = [
     title: 'Report a change ready to deliver',
     description:
       "For a Bot's work session that changed code in its own worktree. Call it once the checks " +
-      'pass, and again each time a delivery step moves. Kettu shows the delivery card in the chat ' +
+      'pass, and again each time a delivery step moves. Oinas shows the delivery card in the chat ' +
       'that handed the work out; its answer says what to do next, such as leaving the change in ' +
       'the worktree when the role file says nothing about delivering this project.',
     inputSchema: {
@@ -2585,7 +2585,7 @@ export class BotTools {
       const removedDesc =
         applied.removedProjects.map((p) => `${p.name} (${p.path})`).join(', ') || '(none)'
       const parts = [
-        `Removed ${applied.removedProjects.length} project(s) from Kettu sidebar projects on "${applied.hostName}": ${removedDesc}. Local files on disk and existing session history were preserved.`,
+        `Removed ${applied.removedProjects.length} project(s) from Oinas sidebar projects on "${applied.hostName}": ${removedDesc}. Local files on disk and existing session history were preserved.`,
       ]
       if (applied.removedGrantCount > 0) {
         parts.push(
@@ -2633,7 +2633,7 @@ export class BotTools {
         const removedDesc =
           applied.removedProjects.map((p) => `${p.name} (${p.path})`).join(', ') || '(none)'
         const parts = [
-          `User confirmed removing ${applied.removedProjects.length} project(s) from Kettu sidebar projects on "${applied.hostName}": ${removedDesc}. Local files on disk and existing session history were preserved.`,
+          `User confirmed removing ${applied.removedProjects.length} project(s) from Oinas sidebar projects on "${applied.hostName}": ${removedDesc}. Local files on disk and existing session history were preserved.`,
         ]
         if (applied.removedGrantCount > 0) {
           parts.push(
@@ -3848,7 +3848,7 @@ export class BotTools {
         return okResult(
           `Still waiting for the user to answer the confirmation card for "${job.name}". ` +
             'Call this tool again with the exact same arguments to keep waiting without creating a second card. ' +
-            'If your turn ends first, the card stays open and Kettu will tell you once the user answers.',
+            'If your turn ends first, the card stays open and Oinas will tell you once the user answers.',
           { outcome: 'waiting' },
         )
       }

@@ -464,7 +464,7 @@ impl Workbench {
             self.notice(failed, cx);
             return;
         };
-        let dialog = cx.prompt_for_new_path(&home, Some("kettu-report.zip"));
+        let dialog = cx.prompt_for_new_path(&home, Some("oinas-report.zip"));
         cx.spawn(async move |this, cx| {
             let saved = match dialog.await {
                 Ok(Ok(None)) => return,
@@ -523,7 +523,7 @@ impl Workbench {
         }
         let choice = window.prompt(
             PromptLevel::Warning,
-            t.tr("Restart Kettu?", "重启 Kettu？"),
+            t.tr("Restart Oinas?", "重启 Oinas？"),
             Some(t.tr(
                 "Restarting closes all windows. Unsaved changes in other windows will be lost.",
                 "重启会关闭所有窗口，其他窗口中未保存的修改将丢失。",

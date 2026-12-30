@@ -1512,7 +1512,7 @@ pub(super) fn preview_choice_trigger(
 ) -> Stateful<Div> {
     let label: SharedString = shown
         .map(|entry| SharedString::from(entry.title.clone()))
-        .unwrap_or_else(|| SharedString::from(t.tr("Kettu preview", "原生预览")));
+        .unwrap_or_else(|| SharedString::from(t.tr("Oinas preview", "原生预览")));
     let active_plugin = shown.is_some();
 
     row()
@@ -1592,7 +1592,7 @@ pub(super) fn preview_choice_menu(
             row()
                 .id("live-preview-choice-kettu")
                 .role(Role::Button)
-                .aria_label(t.tr("Kettu preview", "Kettu 原生预览"))
+                .aria_label(t.tr("Oinas preview", "Oinas 原生预览"))
                 .focusable()
                 .tab_stop(true)
                 .focus_visible(|s| s.border_1().border_color(t.c("focus-ring-color")))
@@ -1624,7 +1624,7 @@ pub(super) fn preview_choice_menu(
                         .truncate()
                         .text_size(px(12.))
                         .text_color(t.c("text-primary"))
-                        .child(t.tr("Kettu preview", "Kettu 原生预览")),
+                        .child(t.tr("Oinas preview", "Oinas 原生预览")),
                 ),
         );
 

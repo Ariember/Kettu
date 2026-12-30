@@ -331,7 +331,7 @@ describe('what an agent may use of a server', () => {
     const client = await agentClient(`${access.origin}${serverPath(echo.id)}`, access.token)
     expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual(['where'])
     await expect(client.callTool({ name: 'erase', arguments: {} })).rejects.toThrow(
-      /turned off in Kettu/,
+      /turned off in Oinas/,
     )
     expect(calls.map((call) => [call.outcome.tool, call.outcome.result])).toEqual([
       ['erase', 'refused'],
@@ -507,7 +507,7 @@ describe('a remote Streamable HTTP server', () => {
 })
 
 describe('a remote server that needs sign-in', () => {
-  it('answers the agent with an error that says to sign in in Kettu, never an HTTP 401', async () => {
+  it('answers the agent with an error that says to sign in in Oinas, never an HTTP 401', async () => {
     const remote = await streamableServer('fresh')
     const notes: MarketServer = {
       id: 'manual:notes',
@@ -537,7 +537,7 @@ describe('a remote server that needs sign-in', () => {
     })
     expect(answer.status).not.toBe(401)
     expect(await answer.text()).toContain(
-      "notes needs sign-in; sign in to it in Kettu's Marketplace",
+      "notes needs sign-in; sign in to it in Oinas's Marketplace",
     )
     expect(remote.seen).toHaveLength(0)
   })
@@ -759,7 +759,7 @@ describe("a terminal's bridge", () => {
     const { origin } = await terminal(true, [echo, off])
     const answer = await bridge(origin, 'resting', auth).ended
     expect(answer).toMatch(/^HTTP\/1\.1 403 /)
-    expect(answer).toContain('"resting" is turned off. Turn it on in Kettu (Marketplace')
+    expect(answer).toContain('"resting" is turned off. Turn it on in Oinas (Marketplace')
   })
 
   it.each([
@@ -769,7 +769,7 @@ describe("a terminal's bridge", () => {
   ])('never fails %s, and says why there are no tools', async (_, from) => {
     const { origin, logs } = await terminal(true, [remote, off])
     for (const [name, why] of [
-      ['bogus', 'Kettu 0.0.0 has no MCP server named "bogus". Available: remote.'],
+      ['bogus', 'Oinas 0.0.0 has no MCP server named "bogus". Available: remote.'],
       ['resting', '"resting" is turned off.'],
     ] as const) {
       const line = bridge(origin, name, { ...auth, ...from })

@@ -300,7 +300,7 @@ fn reason_title(reason: InterruptionReason, t: Theme) -> &'static str {
     match reason {
         InterruptionReason::Update => t.tr("Interrupted by update restart", "应用更新重启时已中断"),
         InterruptionReason::Crash => {
-            t.tr("Interrupted by unexpected exit", "Kettu 异常退出时已中断")
+            t.tr("Interrupted by unexpected exit", "Oinas 异常退出时已中断")
         }
         InterruptionReason::Restart => t.tr("Interrupted by restart", "应用重启时已中断"),
     }

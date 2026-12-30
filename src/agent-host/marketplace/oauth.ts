@@ -606,7 +606,7 @@ export async function browserLogin(options: BrowserOptions): Promise<BrowserLogi
   })
   try {
     const clientMetadata: OAuthClientMetadata & { application_type: string } = {
-      client_name: 'Kettu',
+      client_name: 'Oinas',
       redirect_uris: [back.redirectUrl],
       grant_types: ['authorization_code', 'refresh_token'],
       response_types: ['code'],

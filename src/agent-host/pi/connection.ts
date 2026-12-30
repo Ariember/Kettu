@@ -652,7 +652,7 @@ export class PiConnection implements AgentConnection {
         this.extension = await piExtension(dir)
       } catch (error) {
         // Unwritten, pi runs by itself, only without Kettu's tools.
-        this.hooks.log('warn', `Could not write Kettu's extension: ${(error as Error).message}`)
+        this.hooks.log('warn', `Could not write Oinas's extension: ${(error as Error).message}`)
       }
     }
     const tools = this.extension !== null
@@ -3415,7 +3415,7 @@ export class PiConnection implements AgentConnection {
       if (dialog.answered) return
       dialog.answered = true
       // A plugin that fails lets the tool go on; this is a check that was cut off.
-      proc.rpc.answer(request.id, { value: 'Kettu could not finish checking this tool call' })
+      proc.rpc.answer(request.id, { value: 'Oinas could not finish checking this tool call' })
     } finally {
       session.dialogs.delete(request.id)
     }

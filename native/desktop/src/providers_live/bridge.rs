@@ -170,8 +170,8 @@ pub(crate) fn safe_bridge_reason(t: Theme, code: &str) -> &'static str {
             "尚未安装官方签名的协议转换组件。",
         ),
         "version_mismatch" => t.tr(
-            "Installed protocol bridge version does not match this Kettu build. Reinstall to update.",
-            "已安装的协议转换组件版本与当前 Kettu 不匹配，请重新安装。",
+            "Installed protocol bridge version does not match this Oinas build. Reinstall to update.",
+            "已安装的协议转换组件版本与当前 Oinas 不匹配，请重新安装。",
         ),
         "signature_invalid" | "verification_failed" | "untrusted_binary" => t.tr(
             "Official signature or digest verification failed. The component was blocked for safety.",

@@ -345,8 +345,8 @@ impl Workbench {
                     .text_size(px(t.ui - 2.))
                     .text_color(t.c("shell-muted"))
                     .child(t.tr(
-                        "From the server, not from Kettu",
-                        "以下文字来自服务器，不是 Kettu 写的",
+                        "From the server, not from Oinas",
+                        "以下文字来自服务器，不是 Oinas 写的",
                     )),
             );
         if !ask.title.is_empty() {
@@ -450,8 +450,8 @@ impl Workbench {
                     .text_size(px(t.ui - 1.5))
                     .text_color(t.c("shell-muted"))
                     .child(t.tr(
-                        "Your answer goes to this server once. Kettu does not save it or show it to an agent.",
-                        "你填的内容只发给这台服务器一次，Kettu 不保存，也不会给智能体看。",
+                        "Your answer goes to this server once. Oinas does not save it or show it to an agent.",
+                        "你填的内容只发给这台服务器一次，Oinas 不保存，也不会给智能体看。",
                     )),
             )
             .child(

@@ -184,7 +184,7 @@ pub(crate) fn suggested_name_stem(title: &str) -> String {
             | "LPT9"
     );
     if stem.is_empty() || reserved {
-        "Kettu".into()
+        "Oinas".into()
     } else {
         stem.to_owned()
     }
@@ -610,7 +610,7 @@ mod tests {
     #[test]
     fn export_cannot_overwrite_an_existing_file() {
         assert_eq!(suggested_name("..\\../A/B?"), "AB.md");
-        assert_eq!(suggested_name("NUL"), "Kettu.md");
+        assert_eq!(suggested_name("NUL"), "Oinas.md");
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("t.md");
         save(&file, "first").unwrap();

@@ -114,7 +114,7 @@ function isDirectoryError(error: unknown): boolean {
 
 class ExternalChangeConflictError extends HostError {
   constructor(file: string) {
-    super('conflict', `${file} changed outside Kettu`)
+    super('conflict', `${file} changed outside Oinas`)
   }
 }
 
@@ -1362,7 +1362,7 @@ export class ArtifactProjectFiles {
       const now = await this.deps.stamp(project, link.path)
       if (shouldWrite && !shouldWrite()) return false
       if (!sameStamp(expectedStamp, now)) {
-        throw new HostError('conflict', `${link.path} changed outside Kettu since it was opened`)
+        throw new HostError('conflict', `${link.path} changed outside Oinas since it was opened`)
       }
     }
     const csv = link.format === 'csv'
@@ -1381,7 +1381,7 @@ export class ArtifactProjectFiles {
       const now = await this.deps.stamp(project, link.path)
       if (shouldWrite && !shouldWrite()) return false
       if (!sameStamp(expectedStamp, now)) {
-        throw new HostError('conflict', `${link.path} changed outside Kettu since it was opened`)
+        throw new HostError('conflict', `${link.path} changed outside Oinas since it was opened`)
       }
     }
     const stamp = await this.deps.write(project, link.path, bytes, true, expectedStamp)

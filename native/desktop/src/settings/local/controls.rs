@@ -10,14 +10,14 @@ use crate::{
 
 pub(super) const KETTU_APP_VERSION: &str = env!("KETTU_APP_VERSION");
 pub(super) const CONTACT_EMAIL: &str = "hello@kettu.sh";
-pub(super) const SOURCE_URL: &str = "https://github.com/Ariember/Kettu";
-const DOCS_URL: &str = "https://github.com/Ariember/Kettu#readme";
+pub(super) const SOURCE_URL: &str = "https://github.com/Ariember/Oinas";
+const DOCS_URL: &str = "https://github.com/Ariember/Oinas#readme";
 pub(super) const GITHUB_CLI_URL: &str = "https://cli.github.com";
-pub(super) const RELEASES_URL: &str = "https://github.com/Ariember/Kettu/releases";
+pub(super) const RELEASES_URL: &str = "https://github.com/Ariember/Oinas/releases";
 pub(super) const BUG_ISSUE_URL: &str =
-    "https://github.com/Ariember/Kettu/issues/new?template=bug.yml";
+    "https://github.com/Ariember/Oinas/issues/new?template=bug.yml";
 pub(super) const FEATURE_ISSUE_URL: &str =
-    "https://github.com/Ariember/Kettu/issues/new?template=feature.yml";
+    "https://github.com/Ariember/Oinas/issues/new?template=feature.yml";
 pub(super) const X_URL: &str = "https://x.com/KettuAI";
 pub(super) const WECHAT_URL: &str = "https://www.kettu.sh/community/";
 pub(super) const WECHAT_URL_ZH: &str = "https://www.kettu.sh/zh-CN/community/";
@@ -105,7 +105,7 @@ pub(super) fn diagnostics(zh: bool, dark: bool, status: ServiceStatus) -> String
     };
     let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
     format!(
-        "Kettu {KETTU_APP_VERSION}\nPlatform: {os}/{arch}\nRuntime: Rust + GPUI\nLanguage: {language}\nTheme: {theme}\nLocal service: {service}"
+        "Oinas {KETTU_APP_VERSION}\nPlatform: {os}/{arch}\nRuntime: Rust + GPUI\nLanguage: {language}\nTheme: {theme}\nLocal service: {service}"
     )
 }
 
@@ -198,7 +198,7 @@ pub(super) fn app_hero_card(this: &Workbench, subtitle: String, actions: Vec<Any
                         .line_height(px(18.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.c("shell-strong"))
-                        .child("Kettu"),
+                        .child("Oinas"),
                 )
                 .child(
                     div()
@@ -266,7 +266,7 @@ mod tests {
             assert_eq!(
                 diagnostics(true, true, status),
                 format!(
-                    "Kettu {KETTU_APP_VERSION}\nPlatform: {os}/{arch}\nRuntime: Rust + GPUI\nLanguage: zh-CN\nTheme: dark\nLocal service: {code}"
+                    "Oinas {KETTU_APP_VERSION}\nPlatform: {os}/{arch}\nRuntime: Rust + GPUI\nLanguage: zh-CN\nTheme: dark\nLocal service: {code}"
                 )
             );
             assert!(diagnostics(false, false, status).contains("\nLanguage: en\nTheme: light\n"));
@@ -304,8 +304,8 @@ mod tests {
         assert_eq!(community_url(true), WECHAT_URL_ZH);
         assert_eq!(community_url(false), WECHAT_URL);
         for rejected in [
-            "http://github.com/Ariember/Kettu",
-            "https://github.com/Ariember/Kettu?token=secret",
+            "http://github.com/Ariember/Oinas",
+            "https://github.com/Ariember/Oinas?token=secret",
             "https://example.com/",
             "file:///etc/passwd",
             "javascript:alert(1)",

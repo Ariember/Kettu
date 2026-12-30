@@ -319,8 +319,8 @@ fn render_host_setup_card(env: &DeviceEnvironment, t: Theme) -> Div {
                 .line_height(px(17.0))
                 .text_color(t.c("text-secondary"))
                 .child(t.tr(
-                    "Kettu does not install these itself; install missing tools locally and Kettu will detect them automatically.",
-                    "Kettu 不替你安装这些工具；在本机安装后会自动检测。",
+                    "Oinas does not install these itself; install missing tools locally and Oinas will detect them automatically.",
+                    "Oinas 不替你安装这些工具；在本机安装后会自动检测。",
                 )),
         )
         .child(
@@ -444,8 +444,8 @@ fn render_device_problems_card(device: &DeviceEntry, t: Theme) -> Div {
                 .line_height(px(17.0))
                 .text_color(t.c("text-secondary"))
                 .child(t.tr(
-                    "Kettu checks again as you go.",
-                    "你做完一步，Kettu 会自动重新检查。",
+                    "Oinas checks again as you go.",
+                    "你做完一步，Oinas 会自动重新检查。",
                 )),
         );
 
@@ -1637,8 +1637,8 @@ impl Workbench {
         let app_disabled = busy || state.appearance_loading || current_app.is_none();
         let disconnect_sub = if device.booted_by_host {
             t.tr(
-                "Kettu started it, so it shuts down",
-                "它是 Kettu 启动的，会一起关机",
+                "Oinas started it, so it shuts down",
+                "它是 Oinas 启动的，会一起关机",
             )
         } else if virtual_dev {
             t.tr("It stays on", "它会继续开着")

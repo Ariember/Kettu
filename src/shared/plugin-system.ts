@@ -181,7 +181,7 @@ export function withoutDesktop(call: unknown): PluginSystemAnswer {
     : {
         ok: false,
         error:
-          'Kettu runs without a desktop on this computer, so it has no notifications, clipboard, ' +
+          'Oinas runs without a desktop on this computer, so it has no notifications, clipboard, ' +
           'shortcuts or apps to open things with; system.available() tells beforehand',
       }
 }

@@ -1516,8 +1516,8 @@ impl Workbench {
                                     .text_size(px(12.))
                                     .text_color(t.c("shell-muted"))
                                     .child(t.tr(
-                                        "Import into Kettu to share with all agents.",
-                                        "导入至 Kettu 托管库后可供全部智能体使用。",
+                                        "Import into Oinas to share with all agents.",
+                                        "导入至 Oinas 托管库后可供全部智能体使用。",
                                     )),
                             ),
                     )
@@ -1686,7 +1686,7 @@ impl Workbench {
                             .text_size(px(12.))
                             .text_color(t.c("shell-muted"))
                             .child(t.tr(
-                                "Symlinks enabled Kettu skills into each terminal CLI's skills folder without overwriting your own files.",
+                                "Symlinks enabled Oinas skills into each terminal CLI's skills folder without overwriting your own files.",
                                 "将已启用的托管技能以受管软链同步到对应终端 CLI 的 skills 目录，绝不覆盖用户自有文件。",
                             )),
                     ),
@@ -1702,7 +1702,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Div {
         let t = self.theme;
-        let heading = t.tr("Built into Kettu", "Kettu 内置技能");
+        let heading = t.tr("Built into Oinas", "Oinas 内置技能");
         let mut card = card_surface(t).w_full();
         for (idx, item) in builtin.iter().enumerate() {
             let open_name = item.name.clone();

@@ -1,4 +1,4 @@
-// Desktop application updater for Ariember/Kettu native GPUI releases.
+// Desktop application updater for Ariember/Oinas native GPUI releases.
 // All release endpoints, asset names, SHA-256 verification and installer launches stay on the
 // local host. No URL, repository, filesystem path, or raw error string crosses the UI pipe.
 import { execFile, spawn } from 'node:child_process'
@@ -140,7 +140,7 @@ export interface DesktopUpdateMirrorSource {
   /** Sanitized source identifier (`^[a-z0-9-]{1,32}$`), never `'github'`. */
   id: string
   /**
-   * HTTPS base URL hosting Ariember/Kettu native GPUI releases:
+   * HTTPS base URL hosting Ariember/Oinas native GPUI releases:
    * - stable metadata: `<baseUrl>/latest.json`
    * - beta metadata: `<baseUrl>/releases.json`
    * - versioned assets: `<baseUrl>/download/v<version>/<fileName>`
@@ -273,7 +273,7 @@ export interface DesktopUpdatesOptions {
   fetch?: Fetch
   /** Optional host runtime hooks for busy queries, update-resume capture, and beta verification. */
   runtime?: DesktopUpdatesRuntime | (() => DesktopUpdatesRuntime | null)
-  /** Optional Ariember/Kettu native release mirrors tried before GitHub when `updates.source === 'auto'`. */
+  /** Optional Ariember/Oinas native release mirrors tried before GitHub when `updates.source === 'auto'`. */
   mirrors?: readonly DesktopUpdateMirrorSource[]
   /** Returns true when no active work blocks an automatic restart under `updates.automatic === 'restart'`. */
   canAutoRestart?: () => Promise<boolean> | boolean
@@ -313,7 +313,7 @@ interface CandidateRelease {
 
 interface ResolvedEndpoint {
   id: string
-  /** Null for GitHub Releases; validated HTTPS base URL for Ariember/Kettu native mirrors. */
+  /** Null for GitHub Releases; validated HTTPS base URL for Ariember/Oinas native mirrors. */
   mirrorBaseUrl: string | null
 }
 
@@ -327,17 +327,17 @@ export function desktopInstallerAsset(
   if (!normalized) return null
   switch (`${platform}-${arch}`) {
     case 'win32-x64':
-      return `Kettu-${normalized}-x64-setup.exe`
+      return `Oinas-${normalized}-x64-setup.exe`
     case 'win32-arm64':
-      return `Kettu-${normalized}-arm64-setup.exe`
+      return `Oinas-${normalized}-arm64-setup.exe`
     case 'darwin-arm64':
-      return `Kettu-${normalized}-arm64.dmg`
+      return `Oinas-${normalized}-arm64.dmg`
     case 'darwin-x64':
-      return `Kettu-${normalized}-x64.dmg`
+      return `Oinas-${normalized}-x64.dmg`
     case 'linux-x64':
-      return `Kettu-${normalized}-amd64.deb`
+      return `Oinas-${normalized}-amd64.deb`
     case 'linux-arm64':
-      return `Kettu-${normalized}-arm64.deb`
+      return `Oinas-${normalized}-arm64.deb`
     default:
       return null
   }
@@ -584,7 +584,7 @@ function allowedGithubDownloadUrl(raw: string, redirected: boolean): boolean {
   if (redirected) return ASSET_REDIRECT_HOSTS.has(url.hostname)
   return (
     url.origin === 'https://github.com' &&
-    url.pathname.startsWith('/Ariember/Kettu/releases/download/')
+    url.pathname.startsWith('/Ariember/Oinas/releases/download/')
   )
 }
 
@@ -1600,7 +1600,7 @@ export class DesktopUpdates {
     }
   }
 
-  // ---- Cross-version release notes (Ariember/Kettu GitHub + cache + mirror fallback) ----
+  // ---- Cross-version release notes (Ariember/Oinas GitHub + cache + mirror fallback) ----
 
   private async loadNotesCache(): Promise<Map<string, CachedReleaseNotesEntry>> {
     if (this.notesCacheEntries) return this.notesCacheEntries
@@ -1700,7 +1700,7 @@ export class DesktopUpdates {
     const headers: Record<string, string> = {
       Accept: 'application/vnd.github+json',
       'X-GitHub-Api-Version': '2022-11-28',
-      'User-Agent': `Kettu/${this.current} (${this.platform}; ${this.arch})`,
+      'User-Agent': `Oinas/${this.current} (${this.platform}; ${this.arch})`,
     }
     if (cached?.etag && !refresh) headers['If-None-Match'] = cached.etag
     try {
@@ -1757,7 +1757,7 @@ export class DesktopUpdates {
         const response = await this.fetchImpl(url, {
           headers: {
             Accept: 'application/json',
-            'User-Agent': `Kettu/${this.current} (${this.platform}; ${this.arch})`,
+            'User-Agent': `Oinas/${this.current} (${this.platform}; ${this.arch})`,
           },
           redirect: 'error',
           credentials: 'omit',
@@ -1876,7 +1876,7 @@ export class DesktopUpdates {
           headers: {
             Accept: 'application/vnd.github+json',
             'X-GitHub-Api-Version': '2022-11-28',
-            'User-Agent': `Kettu/${this.current} (${this.platform}; ${this.arch})`,
+            'User-Agent': `Oinas/${this.current} (${this.platform}; ${this.arch})`,
           },
           redirect: 'error',
           credentials: 'omit',
@@ -2351,7 +2351,7 @@ export class DesktopUpdates {
       throw new Error('disallowed_api_url')
     }
     const headers: Record<string, string> = {
-      'User-Agent': `Kettu/${this.current} (${this.platform}; ${this.arch})`,
+      'User-Agent': `Oinas/${this.current} (${this.platform}; ${this.arch})`,
     }
     if (!endpoint.mirrorBaseUrl) {
       headers.Accept = 'application/vnd.github+json'
@@ -2393,7 +2393,7 @@ export class DesktopUpdates {
     for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
       const response = await this.fetchImpl(currentUrl, {
         headers: {
-          'User-Agent': `Kettu/${this.current} (${this.platform}; ${this.arch})`,
+          'User-Agent': `Oinas/${this.current} (${this.platform}; ${this.arch})`,
         },
         redirect: 'manual',
         credentials: 'omit',

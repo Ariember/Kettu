@@ -175,7 +175,7 @@ export function synthesizeAutoFixPrompt(
       '2. Run relevant verification commands (typecheck, lint, and affected tests) and confirm they pass.',
       '3. Keep edits minimal and scoped to the PR changes.',
       `4. Do NOT switch branches, touch \`.git\`, commit or push directly to protected branches (\`${safeBaseBranch}\`, \`main\`, \`master\`), and NEVER run \`git push --force\` or \`--force-with-lease\`.`,
-      '5. Kettu will verify branch ancestry, commit, and push your verified changes back to the PR head branch when this turn finishes.',
+      '5. Oinas will verify branch ancestry, commit, and push your verified changes back to the PR head branch when this turn finishes.',
     ].join('\n'),
   )
 

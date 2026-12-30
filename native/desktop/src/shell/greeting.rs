@@ -355,7 +355,7 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(
             Moment::First.lines(),
-            &[("Hi, I’m Kettu", "你好，我是 Kettu")]
+            &[("Hi, I’m Oinas", "你好，我是 Oinas")]
         );
         assert_eq!(Moment::Weekend.lines().len(), 2);
         assert_eq!(Moment::Evening.lines().len(), 3);

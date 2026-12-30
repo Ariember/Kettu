@@ -86,7 +86,7 @@ export function systemDomain(parts: () => PluginHostParts): PluginDomain {
     if (outside.take(pluginId) !== null) return
     if (portId === null) {
       throw new Error(
-        'Kettu opens something only for the user: call it within 5 seconds of a click in the ' +
+        'Oinas opens something only for the user: call it within 5 seconds of a click in the ' +
           "plugin's view, action or slot or on its notification, or of its shortcut, once for each",
       )
     }

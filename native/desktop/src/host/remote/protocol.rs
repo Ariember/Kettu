@@ -49,9 +49,9 @@ pub(crate) fn sanitize_host_label(name: &str, host_id: &str) -> String {
 pub(crate) fn format_window_title(name: &str, host_id: &str, zh: bool) -> String {
     let label = sanitize_host_label(name, host_id);
     if zh {
-        format!("{label} · 远端 · Kettu")
+        format!("{label} · 远端 · Oinas")
     } else {
-        format!("{label} · Remote · Kettu")
+        format!("{label} · Remote · Oinas")
     }
 }
 
@@ -667,11 +667,11 @@ mod tests {
         }
         assert_eq!(
             format_window_title("Prod\u{202E}\nBox", "host-1", false),
-            "Prod Box · Remote · Kettu"
+            "Prod Box · Remote · Oinas"
         );
         assert_eq!(
             format_window_title("", "host-1", true),
-            "host-1 · 远端 · Kettu"
+            "host-1 · 远端 · Oinas"
         );
         assert_eq!(
             format_sidebar_host_name("Dev", "host-1", true),

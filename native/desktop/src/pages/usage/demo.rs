@@ -14,10 +14,10 @@ const TODAY: [usize; 24] = [
 ];
 const TODAY_VOLUME: usize = 10;
 const MODELS: [(&str, &str, &str, usize); 4] = [
-    ("codex", "gpt-5.4", "Kettu", 84),
+    ("codex", "gpt-5.4", "Oinas", 84),
     ("codex", "gpt-5.4-mini", "Workbench", 6),
     ("claude-code", "claude-sonnet-4-6", "Docs", 7),
-    ("claude-code", "claude-opus-4-6", "Kettu", 3),
+    ("claude-code", "claude-opus-4-6", "Oinas", 3),
 ];
 
 impl crate::Workbench {

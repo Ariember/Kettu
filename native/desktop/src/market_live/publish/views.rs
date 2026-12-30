@@ -321,8 +321,8 @@ impl Workbench {
                 "Tick02Icon",
                 t.tr("2. Automatic checks before upload", "2. 上传前自动检查与预览"),
                 t.tr(
-                    "Kettu validates manifests, scans for secrets, and previews what installs will add.",
-                    "Kettu 会校验清单、扫描敏感凭据，并完整预览安装后将添加的内容。",
+                    "Oinas validates manifests, scans for secrets, and previews what installs will add.",
+                    "Oinas 会校验清单、扫描敏感凭据，并完整预览安装后将添加的内容。",
                 ),
             ),
             (

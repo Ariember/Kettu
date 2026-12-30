@@ -555,8 +555,8 @@ fn clear_browsing_data(this: &Workbench, cx: &mut Context<Workbench>) -> Statefu
             this.settings.request_confirmation(
                 t.setting("browser.clearData.dialogTitle"),
                 t.tr(
-                    "Kettu will forget previously opened sites on this computer. Your saved link choices and system browser data will remain unchanged.",
-                    "Kettu 将清除本机的站点访问记录，保留已记住的链接打开方式和系统浏览器数据。",
+                    "Oinas will forget previously opened sites on this computer. Your saved link choices and system browser data will remain unchanged.",
+                    "Oinas 将清除本机的站点访问记录，保留已记住的链接打开方式和系统浏览器数据。",
                 ),
                 t.setting("browser.clearData.confirm"),
                 window,
@@ -850,8 +850,8 @@ pub(in crate::settings) fn browser(this: &mut Workbench, cx: &mut Context<Workbe
             "Delete02Icon",
             t.setting("browser.clearData.name"),
             t.tr(
-                "Sites opened from Kettu on this computer, used for first-visit confirmation.",
-                "本机从 Kettu 打开过的站点，用于首次访问确认。",
+                "Sites opened from Oinas on this computer, used for first-visit confirmation.",
+                "本机从 Oinas 打开过的站点，用于首次访问确认。",
             ),
             clear_browsing_data(this, cx),
         )))

@@ -116,7 +116,7 @@ export function parseDeliveryReport(o: Record<string, unknown>): BotDeliveryRepo
   const steps: BotDeliveryStep[] = []
   for (const raw of (o.steps as unknown[] | undefined) ?? []) {
     const kind = (raw as { kind?: unknown } | null)?.kind
-    if (kind === 'cleanup') return 'Kettu cleans up the worktree itself; leave cleanup out.'
+    if (kind === 'cleanup') return 'Oinas cleans up the worktree itself; leave cleanup out.'
     const step = parseBotDeliveryStep(raw)
     if (!step || !isBotDeliveryStepKind(kind)) {
       return 'Each step needs kind (push, pr, ci or merge) and state (todo, running, done or failed).'
@@ -381,13 +381,13 @@ export function deliveryNextText(delivery: BotDelivery): string {
   if (delivery.empty) {
     return (
       'Recorded. The worktree holds no change, so there is nothing to deliver: push nothing, ' +
-      'open no pull request and merge nothing. End your turn with a short note; Kettu removes ' +
+      'open no pull request and merge nothing. End your turn with a short note; Oinas removes ' +
       'the worktree.'
     )
   }
   if (botDeliveryMerged(delivery)) {
     return (
-      'Recorded. The change is merged; Kettu removes the worktree itself. End your turn with a ' +
+      'Recorded. The change is merged; Oinas removes the worktree itself. End your turn with a ' +
       'short note.'
     )
   }
@@ -427,7 +427,7 @@ export function deliveryNextText(delivery: BotDelivery): string {
   return (
     'Recorded. Now deliver as the rule says, with git and gh, within your level. Call ' +
     'report_delivery again with the same summary and checks each time a step moves (running, ' +
-    'done or failed), with the pull request number once it is open. Kettu removes the worktree ' +
+    'done or failed), with the pull request number once it is open. Oinas removes the worktree ' +
     'itself after the merge; do not remove it.' +
     hold
   )
@@ -450,28 +450,28 @@ function baseDeliveryActionText(action: BotDeliveryAction, delivery: BotDelivery
   switch (action) {
     case 'push_pr':
       return (
-        `[Kettu] The user chose to push this change and open a pull request into ${base}. ` +
+        `[Oinas] The user chose to push this change and open a pull request into ${base}. ` +
         'Push the branch and open the pull request with git and gh, report each step with ' +
         'report_delivery (push, then pr with its number), and do not merge it.'
       )
     case 'merge': {
       const pr = botDeliveryPr(delivery)
       return pr !== null
-        ? `[Kettu] The user chose to merge pull request #${pr} into ${base}. Merge it the way ` +
+        ? `[Oinas] The user chose to merge pull request #${pr} into ${base}. Merge it the way ` +
             'this project merges, with git and gh, and report each step with report_delivery ' +
-            `(keeping PR #${pr}, then merge). Kettu removes the worktree afterwards.`
-        : `[Kettu] The user chose to merge this change into ${base}. Merge it the way this ` +
+            `(keeping PR #${pr}, then merge). Oinas removes the worktree afterwards.`
+        : `[Oinas] The user chose to merge this change into ${base}. Merge it the way this ` +
             'project merges, with git and gh, and report each step with report_delivery (push, then ' +
-            'merge). Kettu removes the worktree afterwards.'
+            'merge). Oinas removes the worktree afterwards.'
     }
     case 'hold':
       return (
-        '[Kettu] The user asked you to hold this change before merging. Do not merge it; ' +
+        '[Oinas] The user asked you to hold this change before merging. Do not merge it; ' +
         'finish any step before the merge, report it with report_delivery, and stop.'
       )
     case 'continue':
       return (
-        '[Kettu] The user lets the merge go ahead: carry on delivering as the rule says and ' +
+        '[Oinas] The user lets the merge go ahead: carry on delivering as the rule says and ' +
         'report each step with report_delivery.'
       )
     case 'discard':
@@ -823,7 +823,7 @@ const WORK_RULES_CLOSE_TAG = '</kettu-bot-work-rules>'
 const LEGACY_BOT_WORK_HEADER_RE =
   /^<kettu-bot-work>\r?\nYou are doing work for Kettu Bot "([^"\r\n]+)" \(@([^)\r\n]+)\)\. This session changes code in its own git worktree(?: on branch ([^\r\n;]+))?;/
 const MODERN_BOT_WORK_HEADER_RE =
-  /^<kettu-bot-work>\r?\nYou are an execution work session running a task dispatched by Kettu Bot "([^"\r\n]+)" \(@([^)\r\n]+)\)/
+  /^<kettu-bot-work>\r?\nYou are an execution work session running a task dispatched by (?:Kettu|Oinas) Bot "([^"\r\n]+)" \(@([^)\r\n]+)\)/
 
 export { isBotWorkRulesContext }
 
@@ -834,7 +834,7 @@ function buildWorkRulesContextBlock(params: {
 }): string {
   return [
     WORK_RULES_OPEN_TAG,
-    `You are an execution work session running a task dispatched by Kettu Bot "${params.botName}" (@${params.botHandle}).`,
+    `You are an execution work session running a task dispatched by Oinas Bot "${params.botName}" (@${params.botHandle}).`,
     "Execute the assigned task directly in this workspace, following the task prompt, the project's own rules, your granted permissions, and the explicit work rules below. Do not act as the Bot's main coordinator, do not triage or re-dispatch this task to another session, and do not start sub-sessions unless the assigned task explicitly asks you to.",
     `\n${WORK_RULES_HEADING}\n${params.workRules}`,
     WORK_RULES_CLOSE_TAG,
@@ -967,14 +967,14 @@ export function deliveryContext(params: {
   const deliveryRules = extractWorkDeliveryRules(params.role)
   return [
     '<kettu-bot-work>',
-    `You are an execution work session running a task dispatched by Kettu Bot "${params.botName}" (@${params.botHandle}) in an isolated git worktree${params.branch ? ` on branch ${params.branch}` : ''}.`,
+    `You are an execution work session running a task dispatched by Oinas Bot "${params.botName}" (@${params.botHandle}) in an isolated git worktree${params.branch ? ` on branch ${params.branch}` : ''}.`,
     "Execute the assigned task directly in this workspace, following the task prompt, the project's own rules, and your granted permissions. Do not act as the Bot's main coordinator, do not triage or re-dispatch this task to another session, and do not start sub-sessions unless the assigned task explicitly asks you to.",
-    `If the assigned task is read-only, investigative, or requires no code changes, do not edit files, do not commit, and do not call ${REPORT_DELIVERY}; return your findings directly and Kettu will remove the unchanged worktree.`,
+    `If the assigned task is read-only, investigative, or requires no code changes, do not edit files, do not commit, and do not call ${REPORT_DELIVERY}; return your findings directly and Oinas will remove the unchanged worktree.`,
     deliveryRules || workRules
       ? 'Only if the assigned task changes code or files: keep every change in this worktree and commit it. Before delivering, run the checks named in the task or the delivery rules below (when none are named, run the type check, the tests related to your change, and the build that this project has). When a check fails, do not deliver: keep fixing, or say where you are stuck.'
       : 'Only if the assigned task changes code or files: keep every change in this worktree and commit it. Before delivering, run the checks named in the task (when none are named, run the type check, the tests related to your change, and the build that this project has). When a check fails, do not deliver: keep fixing, or say where you are stuck.',
     `Once the checks pass for a code change, call ${REPORT_DELIVERY} once with a one-line summary of what was done, the checks you ran with their results, how long they took, the git delivery workflow rule for this project in one line (pass null when rules only cover tests, builds, or reviews, ask to wait for manual user merge, or the task says not to push or merge), and the git delivery steps that rule asks for (push, pr, ci, merge) in order. Its answer tells you what to do next.`,
-    'When no delivery rule applies to this project, leave the change committed in the worktree, do not push it, and stop: the user chooses. Pushing, opening pull requests, and merging use the user’s own git and gh, within your level; Kettu removes the worktree after the merge.',
+    'When no delivery rule applies to this project, leave the change committed in the worktree, do not push it, and stop: the user chooses. Pushing, opening pull requests, and merging use the user’s own git and gh, within your level; Oinas removes the worktree after the merge.',
     workRules ? `\n${WORK_RULES_HEADING}\n${workRules}` : '',
     deliveryRules ? `\n${DELIVERY_RULES_HEADING}\n${deliveryRules}` : '',
     '</kettu-bot-work>',

@@ -11,7 +11,7 @@
     "antigravity": "Antigravity's session file",
     "pi": "Pi's session file",
     "omp": "OMP's session file",
-    "acp": "messages since Kettu started"
+    "acp": "messages since Oinas started"
   },
   "totals": {
     "requests": "Requests",
@@ -106,15 +106,15 @@
   },
   "unavailable": {
     "title": "Not available for this agent yet",
-    "text": "Kettu can't read this agent's record of its sessions yet."
+    "text": "Oinas can't read this agent's record of its sessions yet."
   },
   "error": {
     "title": "Couldn't read the requests",
     "retry": "Retry"
   },
   "acp": {
-    "note": "This agent speaks ACP, which reports each turn rather than each request to the model, and rarely any tokens. Kettu shows the messages it exchanged since it started; earlier turns are not kept.",
-    "empty": "Turns show here as Kettu exchanges messages with the agent, from now on.",
+    "note": "This agent speaks ACP, which reports each turn rather than each request to the model, and rarely any tokens. Oinas shows the messages it exchanged since it started; earlier turns are not kept.",
+    "empty": "Turns show here as Oinas exchanges messages with the agent, from now on.",
     "turns": "Turns",
     "messages": "Messages",
     "tools": "Tools",
@@ -126,13 +126,13 @@
     "groups_one": "Messages · {{count}}",
     "groups_other": "Messages · {{count}}",
     "grouped": "grouped by kind",
-    "raw": "JSON-RPC as Kettu exchanged it",
+    "raw": "JSON-RPC as Oinas exchanged it",
     "cut": "partial",
     "dropped_one": "The first message of this turn is no longer kept. The counts and messages here leave it out.",
     "dropped_other": "The first {{count}} messages of this turn are no longer kept. The counts and messages here leave them out.",
     "summaryLatest_one": "Latest turn · earlier ones no longer kept",
     "summaryLatest_other": "Latest {{count}} turns · earlier ones no longer kept",
-    "summary_one": "{{count}} turn · messages since Kettu started",
-    "summary_other": "{{count}} turns · messages since Kettu started"
+    "summary_one": "{{count}} turn · messages since Oinas started",
+    "summary_other": "{{count}} turns · messages since Oinas started"
   }
 }

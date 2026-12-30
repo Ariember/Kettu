@@ -1448,17 +1448,17 @@ export class Link {
     const name = this.instance.options.serverName
     const offered = sharedMethod(request.method) && request.method !== 'ping'
     if (offered && this.policy.serverOff() && !(request.method in EMPTY_LISTS)) {
-      return `${name} is turned off for this session in Kettu`
+      return `${name} is turned off for this session in Oinas`
     }
     if (request.method !== 'tools/call') return null
     const tool = request.params?.name
     if (typeof tool !== 'string') return null
-    if (this.policy.toolOff(tool)) return `The tool ${tool} of ${name} is turned off in Kettu`
+    if (this.policy.toolOff(tool)) return `The tool ${tool} of ${name} is turned off in Oinas`
     const held = this.policy.heldCall?.(tool) ?? null
     if (held === 'added' || held === 'changed') {
       const where = this.instance.options.serverId.startsWith(PROJECT_SERVER)
-        ? "this session's MCP panel in Kettu"
-        : "Kettu's Marketplace"
+        ? "this session's MCP panel in Oinas"
+        : "Oinas's Marketplace"
       return held === 'added'
         ? `The tool ${tool} of ${name} is new; the user must accept it in ${where} before agents can use it`
         : `The tool ${tool} of ${name} changed since the user accepted it; the user must accept the change in ${where} before agents can use it`

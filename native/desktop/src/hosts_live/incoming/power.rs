@@ -241,7 +241,7 @@ mod platform {
                 command.args([
                     "--what=idle",
                     "--mode=block",
-                    "--who=Kettu",
+                    "--who=Oinas",
                     "--why=Remote access",
                 ]);
                 command

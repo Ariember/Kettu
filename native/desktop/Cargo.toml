@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.100"
 license = "AGPL-3.0-only"
 publish = false
-description = "Kettu desktop workbench in GPUI"
+description = "Oinas desktop workbench in GPUI"
 
 [features]
 bundled-host = []

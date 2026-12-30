@@ -78,7 +78,7 @@ export function daemonSettingsStatusField(
   }
   if (settings.readOnly) {
     return {
-      settingsWarning: 'newer version of Kettu (read-only; changes cannot be saved)',
+      settingsWarning: 'newer version of Oinas (read-only; changes cannot be saved)',
     }
   }
   if (settings.cannotSaveReason) {
@@ -106,6 +106,6 @@ export async function stoppedSettingsWarning(dataPath: string): Promise<string |
     case 'invalid':
       return 'invalid settings.json (changes cannot be saved)'
     case 'newer-version':
-      return 'newer version of Kettu (read-only; changes cannot be saved)'
+      return 'newer version of Oinas (read-only; changes cannot be saved)'
   }
 }

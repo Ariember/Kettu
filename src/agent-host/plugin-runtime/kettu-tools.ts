@@ -275,7 +275,7 @@ export class KettuTools {
     need(context.permissions, rule.permission, `"${name}"`)
     if (!this.deps.service.toolsForPlugins().some((tool) => tool.name === name)) {
       throw new Error(
-        `"${name}" is not available: the user turned it off in Kettu, or this computer does not ` +
+        `"${name}" is not available: the user turned it off in Oinas, or this computer does not ` +
           'have what it needs. tools.list() gives the tools that are available now.',
       )
     }
@@ -397,6 +397,6 @@ export class KettuTools {
       return typeof value === 'string' ? proxyTarget(value) : null
     }
     if (typeof value !== 'string') return 'as the default'
-    return value === 'builtin' ? 'Kettu' : (this.deps.memoryBackend(value) ?? value)
+    return value === 'builtin' ? 'Oinas' : (this.deps.memoryBackend(value) ?? value)
   }
 }

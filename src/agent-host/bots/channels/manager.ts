@@ -1454,8 +1454,8 @@ export class BotChannelManager {
       {
         title: `Waiting for approval · ${req.projectName}`,
         body:
-          'An action requires your approval in Kettu (Desktop or Mobile). ' +
-          'Open Kettu to review and confirm.',
+          'An action needs your approval. ' +
+          'Open Oinas on desktop or Kettu on mobile to review and confirm.',
         status: 'waiting_user',
       },
     )

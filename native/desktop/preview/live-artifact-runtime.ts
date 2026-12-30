@@ -99,7 +99,7 @@ export class LiveArtifactRuntime {
 
     if (!isRuntimeAnswer(message.answer)) {
       safeCancelOnHost(entry.host, entry.requestId)
-      this.settle(entry.requestId, errorAnswer(entry.header, 'failed', 'Kettu could not answer.'))
+      this.settle(entry.requestId, errorAnswer(entry.header, 'failed', 'Oinas could not answer.'))
       return true
     }
 
@@ -113,7 +113,7 @@ export class LiveArtifactRuntime {
           safeCancelOnHost(entry.host, entry.requestId)
           this.settle(
             entry.requestId,
-            errorAnswer(entry.header, 'failed', 'Kettu could not deliver the stream event.'),
+            errorAnswer(entry.header, 'failed', 'Oinas could not deliver the stream event.'),
           )
         }
       }
@@ -137,12 +137,12 @@ export class LiveArtifactRuntime {
   ): Promise<RuntimeAnswer> {
     const header = messageHeader(message)
     if (!host || typeof host.artifactRuntime !== 'function') {
-      return Promise.resolve(errorAnswer(header, 'failed', 'Kettu cannot answer right now.'))
+      return Promise.resolve(errorAnswer(header, 'failed', 'Oinas cannot answer right now.'))
     }
 
     // Switching to a new AgentHost cancels and settles every pending request from the prior host.
     if (this.activeHost !== null && this.activeHost !== host) {
-      this.failAll('Kettu stopped before it answered.')
+      this.failAll('Oinas stopped before it answered.')
     }
     this.activeHost = host
 
@@ -210,7 +210,7 @@ export class LiveArtifactRuntime {
       try {
         host.artifactRuntime(requestId, artifactId, message)
       } catch {
-        this.settle(requestId, errorAnswer(header, 'failed', 'Kettu cannot answer right now.'))
+        this.settle(requestId, errorAnswer(header, 'failed', 'Oinas cannot answer right now.'))
       }
     })
   }
@@ -236,7 +236,7 @@ export class LiveArtifactRuntime {
 
   /** Cancels and settles every pending request and clears timers and host binding. */
   close(): void {
-    this.failAll('Kettu stopped before it answered.')
+    this.failAll('Oinas stopped before it answered.')
     this.activeHost = null
   }
 

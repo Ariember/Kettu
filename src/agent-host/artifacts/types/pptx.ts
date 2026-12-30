@@ -525,7 +525,7 @@ export async function slidesPptx(
   const pptx = new PptxGenJS()
   pptx.layout = deck.aspect === '4:3' ? 'LAYOUT_4x3' : 'LAYOUT_16x9'
   pptx.title = deck.title ?? title
-  pptx.author = 'Kettu'
+  pptx.author = 'Oinas'
   const builder = new Builder(
     pptx,
     DECK_PALETTES[deck.theme ?? 'light'],

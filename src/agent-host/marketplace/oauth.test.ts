@@ -225,7 +225,7 @@ describe('browserLogin', () => {
       resource: MCP,
     })
     expect(seen.registration).toMatchObject({
-      client_name: 'Kettu',
+      client_name: 'Oinas',
       token_endpoint_auth_method: 'none',
       application_type: 'native',
       redirect_uris: [redirect],

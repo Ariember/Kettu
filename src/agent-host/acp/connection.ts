@@ -1253,7 +1253,7 @@ export class AcpConnection implements AgentConnection {
       env: hooks.env,
       log: (message) => hooks.log('warn', message),
     })
-    const app = client({ name: 'Kettu' })
+    const app = client({ name: 'Oinas' })
       .onNotification(methods.client.session.update, (ctx) => {
         this.openAsks.ended(ctx.params.sessionId, ctx.params.update)
         this.deliver(ctx.params.sessionId, ctx.params.update)
@@ -2743,14 +2743,14 @@ export class AcpConnection implements AgentConnection {
       return
     }
     if (this.unregistered.has(sessionId)) {
-      this.hooks.ignored(sessionId, 'update for a session Kettu closed')
+      this.hooks.ignored(sessionId, 'update for a session Oinas closed')
       return
     }
     const now = Date.now()
     for (const [id, entry] of this.pending) {
       if (now - entry.at > PENDING_TTL_MS) {
         this.pending.delete(id)
-        this.hooks.ignored(id, `${entry.updates.length} updates for a session Kettu does not have`)
+        this.hooks.ignored(id, `${entry.updates.length} updates for a session Oinas does not have`)
       }
     }
     let entry = this.pending.get(sessionId)
@@ -3220,7 +3220,7 @@ export class AcpConnection implements AgentConnection {
         methods.agent.initialize,
         {
           protocolVersion: PROTOCOL_VERSION,
-          clientInfo: { name: 'Kettu', title: 'Kettu', version: appVersion },
+          clientInfo: { name: 'Oinas', title: 'Oinas', version: appVersion },
           clientCapabilities: v1ClientCapabilities(this.hooks.agentId),
         },
         signal ? { cancellationSignal: signal } : undefined,

@@ -16,7 +16,7 @@ export const TOOL_CLOSED = {
   plugins: 'a plugin does not change what plugins may do',
   stays: 'what it adds would stay after the plugin is gone',
   agent: 'it only does something for the agent of a session, in its own turn or conversation',
-  unknown: 'Kettu has not opened it to plugins',
+  unknown: 'Oinas has not opened it to plugins',
 } as const
 
 export type ToolClosedReason = keyof typeof TOOL_CLOSED

@@ -222,7 +222,7 @@ const CURRENT_BROWSER_TARGET = object(
     },
     browserName: {
       type: ['string', 'null'],
-      description: 'Browser display name (e.g. Google Chrome), or null for Kettu built-in.',
+      description: 'Browser display name (e.g. Google Chrome), or null for Oinas built-in.',
     },
     mode: {
       type: 'string',
@@ -271,7 +271,7 @@ const EXTERNAL_BROWSER_TARGET = object(
     },
     activeTabs: {
       type: 'integer',
-      description: 'Number of active Kettu-attached or Kettu-grouped tabs in this target.',
+      description: 'Number of active Oinas-attached or Oinas-grouped tabs in this target.',
     },
     current: {
       type: 'boolean',
@@ -317,7 +317,7 @@ export const BROWSER_TOOLS: Tool[] = [
     title: 'Browser targets',
     description:
       'Lists this session’s effective browser engine, currently bound target, whether this session ' +
-      'is an isolated Bot work session restricted to Kettu’s built-in browser, and all connected ' +
+      'is an isolated Bot work session restricted to Oinas’s built-in browser, and all connected ' +
       'external desktop browser profiles (Chrome, Edge, Brave, Arc, Dia, Vivaldi, Chromium via ' +
       'extension or Chrome direct) with their IDs, profile names, connection mode, extension ' +
       'version, online status, default external target flag and active tab count.',
@@ -331,12 +331,12 @@ export const BROWSER_TOOLS: Tool[] = [
       defaultEngine: {
         type: 'string',
         enum: [...BROWSER_ENGINE_ENUM],
-        description: 'Global default browser engine configured in Kettu Settings.',
+        description: 'Global default browser engine configured in Oinas Settings.',
       },
       isolated: {
         type: 'boolean',
         description:
-          'True when this is an isolated Bot work session restricted to Kettu built-in browser.',
+          'True when this is an isolated Bot work session restricted to Oinas built-in browser.',
       },
       currentTarget: CURRENT_BROWSER_TARGET,
       targets: {
@@ -353,10 +353,10 @@ export const BROWSER_TOOLS: Tool[] = [
     description:
       'Switches this session’s bound browser target to a connected external desktop browser ' +
       'profile (matched by target ID, profile name or display name from browser_targets), back to ' +
-      'Kettu’s built-in browser ("builtin"), to the global default external target ("default"), or ' +
+      'Oinas’s built-in browser ("builtin"), to the global default external target ("default"), or ' +
       'to Chrome direct ("autoconnect"). The first switch to another external browser profile in a ' +
       'session asks the user to confirm unless in Full access; isolated Bot work sessions stay ' +
-      'locked to Kettu’s built-in browser and cannot switch to external targets.',
+      'locked to Oinas’s built-in browser and cannot switch to external targets.',
     inputSchema: object(
       {
         target: {
@@ -383,7 +383,7 @@ export const BROWSER_TOOLS: Tool[] = [
       isolated: {
         type: 'boolean',
         description:
-          'True when this is an isolated Bot work session restricted to Kettu built-in browser.',
+          'True when this is an isolated Bot work session restricted to Oinas built-in browser.',
       },
       currentTarget: CURRENT_BROWSER_TARGET,
     }),

@@ -268,7 +268,7 @@
     "leaveConfirm": "断开",
     "afterTitle": "收到以后",
     "whichChat": "进哪个对话",
-    "whichChatHint": "私聊来的都进这一段，在对话条里带 {{channel}} 的标；和在 Kettu 里说一样，{{name}} 的人格、记忆和授权都在",
+    "whichChatHint": "私聊来的都进这一段，在对话条里带 {{channel}} 的标；和在 Oinas 里说一样，{{name}} 的人格、记忆和授权都在",
     "privateChat": "{{channel}} 私聊",
     "agentModel": "智能体和模型",
     "agentModelHint": "开这段对话时用；开出来以后在它的托盘里单独换",
@@ -300,17 +300,17 @@
     "project": "项目",
     "projectHint": "群的对话改这个项目时在这里开工作会话；不选就在 {{name}} 的工作区里做",
     "projectNone": "{{name}} 的工作区",
-    "whereFoot": "每个群的对话都照这里的项目和级别上限；要更高的级别，只能在 Kettu 里批。",
+    "whereFoot": "每个群的对话都照这里的项目和级别上限；要更高的级别，只能在 Oinas 里批。",
     "replyTitle": "做完怎么回群里",
     "recommended": "推荐",
     "reviewFirst": "先给我看",
-    "reviewFirstHint": "回帖留在 Kettu，进「需要你的」，你点了才发到群里",
+    "reviewFirstHint": "回帖留在 Oinas，进「需要你的」，你点了才发到群里",
     "autoReply": "自动回帖",
     "autoReplyHint": "做完直接发到群里",
-    "kettuOnly": "只留在 Kettu",
+    "kettuOnly": "只留在 Oinas",
     "kettuOnlyHint": "群里只看到一句「收到」，结果不回去",
     "replyLength": "回复写多少",
-    "replyLengthHint": "放不下的截断，写明在 Kettu 里看全文",
+    "replyLengthHint": "放不下的截断，写明在 Oinas 里看全文",
     "lengths": {
       "summary": "简明摘要",
       "full": "全文"
@@ -362,7 +362,7 @@
     },
     "answersTitle": "回复",
     "reviewAsked": "「先问你」的人问的，回复先给我看",
-    "keepAnswers": "回复只留在 Kettu",
+    "keepAnswers": "回复只留在 Oinas",
     "keepAnswersHint": "群里只看到一句「收到」；你自己的私聊照常回复",
     "answersFoot": "你问的，和「直接做」的人问的，答完就发回去。",
     "where": "在哪做",
@@ -453,7 +453,7 @@
       "system_directory": "高危系统目录禁止授权给 Bot。",
       "home_directory": "不能直接授权用户主目录根，请选择具体子目录。",
       "secret_directory": "密钥与凭据目录（如 .ssh、.aws、.gnupg、Keychains）禁止授权给 Bot。",
-      "kettu_data_directory": "不能授权 Kettu 内部配置或数据目录。",
+      "kettu_data_directory": "不能授权 Oinas 内部配置或数据目录。",
       "not_found": "目标目录不存在，请检查路径是否正确。",
       "not_directory": "该路径指向的是文件而不是文件夹。",
       "host_offline": "远程电脑当前离线，暂时无法校验目录。",
@@ -723,8 +723,8 @@
     "fromOthers": "别的 Bot 交活给 {{name}}",
     "outsideFoot": "外部来的活（群聊、Webhook、别人的评论）总是拦下，不能转给任何 Bot。",
     "accept": "你在场时，别的 Bot 能交活过来",
-    "acceptHint": "你在 Kettu 里说「交给 {{name}}」，{{bots}} 就能直接交过来，只收回这件的结果。",
-    "acceptHintAny": "你在 Kettu 里说「交给 {{name}}」，别的 Bot 就能直接交过来，只收回这件的结果。",
+    "acceptHint": "你在 Oinas 里说「交给 {{name}}」，{{bots}} 就能直接交过来，只收回这件的结果。",
+    "acceptHintAny": "你在 Oinas 里说「交给 {{name}}」，别的 Bot 就能直接交过来，只收回这件的结果。",
     "private": "私密",
     "privateSwitch": "设为私密 Bot",
     "privateHint": "别的 Bot 看不到 {{name}}，也交不了活；只接你的私聊，群、评论和 Webhook 不再接。",
@@ -804,11 +804,11 @@
     "online": "{{platform}} · 在线",
     "offline": "离线 · 上线后能用",
     "unanswered": "暂时问不到",
-    "paused": "暂时问不到：内存不足，macOS 暂停了 Kettu",
+    "paused": "暂时问不到：内存不足，macOS 暂停了 Oinas",
     "added": "已添加",
     "noProjects": "这台电脑还没有项目",
     "noMatch": "没有匹配的",
-    "noSsh": "{{home}} 上还没有 Kettu 保管的 SSH 服务器。",
+    "noSsh": "{{home}} 上还没有 Oinas 保管的 SSH 服务器。",
     "openSsh": "在设置 › SSH 服务器里添加",
     "chooseFolder": "选一个不是项目的文件夹…",
     "folderComputer": "电脑",
@@ -821,7 +821,7 @@
     "loadFailed": "没能读取电脑和项目列表。",
     "noComputers": "暂时没有可用电脑",
     "removeNamed": "移除 {{name}}",
-    "sshFrom": "{{home}} 上 Kettu 保管的服务器",
+    "sshFrom": "{{home}} 上 Oinas 保管的服务器",
     "access": {
       "read": "读",
       "write": "写"
@@ -831,7 +831,7 @@
     "newServer": "添加新服务器",
     "sshAll": "全权",
     "sshFull": "加了就能登录、执行任何命令",
-    "sshGone": "这台服务器已经从 Kettu 里删掉了",
+    "sshGone": "这台服务器已经从 Oinas 里删掉了",
     "sshRemove": "不再给 {{bot}} 用 {{name}}"
   },
   "create": {
@@ -860,7 +860,7 @@
     "auto": "自动",
     "places": "项目和电脑",
     "ssh": "SSH 服务器",
-    "sshNote": "只列 Kettu 保管的服务器。",
+    "sshNote": "只列 Oinas 保管的服务器。",
     "footNote": "入口和 Webhook 建好后在它的「设置 › 入口与触发」里加",
     "cancel": "取消",
     "create": "创建",
@@ -916,7 +916,7 @@
     "showWorkInProjects": "默认在项目列表展示工作会话",
     "showWorkInProjectsHint": "默认关闭（仅 Bot 私有可见，不打扰外部项目侧边栏）。开启后，{{name}} 在授权项目内新建的工作会话将默认展示在外部项目列表并允许你直接协作接管。",
     "sshServers": "SSH 服务器",
-    "sshNote": "从这里移除只是不再给 {{name}} 用，服务器还留在 Kettu 里。新服务器在设置 › SSH 服务器里加。",
+    "sshNote": "从这里移除只是不再给 {{name}} 用，服务器还留在 Oinas 里。新服务器在设置 › SSH 服务器里加。",
     "noGrants": "还没有授权",
     "noGrantsHint": "加之前，{{name}} 动任何项目都会先来问你。",
     "noSshGrants": "还没有授权 SSH 服务器",
@@ -1163,7 +1163,7 @@
     "webhookProjectNone": "{{name}} 的工作区",
     "webhookDoneTitle": "做完通知哪里",
     "webhookCallbackLine": "结果用同一个密钥签名",
-    "webhookCallbackNone": "不通知，结果留在 Kettu 里",
+    "webhookCallbackNone": "不通知，结果留在 Oinas 里",
     "webhookCallbackFailed": "结果没发出去",
     "webhookCauses": {
       "bad_signature": "签名或密钥不对",
@@ -1176,7 +1176,7 @@
       "queue_full": "Bot 排满了",
       "bad_key": "key 不符合要求",
       "host_offline": "会话所在的电脑不在线",
-      "host_outdated": "会话所在电脑上的 Kettu 太旧，要先更新",
+      "host_outdated": "会话所在电脑上的 Oinas 太旧，要先更新",
       "no_mode": "这个智能体没有合适的权限模式",
       "too_many": "超过了每分钟的上限",
       "daily_limit": "到了今天的上限",
@@ -1442,9 +1442,9 @@
     "groupReply": {
       "review_first": "回帖先给你看",
       "auto": "做完自动回帖",
-      "kettu_only": "结果只留在 Kettu"
+      "kettu_only": "结果只留在 Oinas"
     },
-    "placeholderChannel": "在「{{title}}」里接着说…在这里说的，回答只留在 Kettu",
+    "placeholderChannel": "在「{{title}}」里接着说…在这里说的，回答只留在 Oinas",
     "deleteStaysBot": "「{{name}}」的记忆、工作区和授权",
     "deleteStaysWork": "已派发的工作会话，不会中止",
     "accessHints": {
@@ -1458,7 +1458,7 @@
     "channelAnswers": {
       "review_first": "「先问你」的人问的，回复先给你看",
       "auto": "答完就发回去",
-      "kettu_only": "回复只留在 Kettu"
+      "kettu_only": "回复只留在 Oinas"
     }
   },
   "panel": {
@@ -2022,7 +2022,7 @@
     "emptyOn": "现在用的是电脑里已装的",
     "emptyOff": "现在没有带任何技能和 MCP",
     "also": "也用电脑里已装的",
-    "alsoOn_other": "Kettu 和 {{agent}} 里装的 {{count}} 个，以后新装的也算",
+    "alsoOn_other": "Oinas 和 {{agent}} 里装的 {{count}} 个，以后新装的也算",
     "alsoOff_other": "关着，只用上面这 {{count}} 个",
     "alsoOffNone": "关着，上面加了什么就用什么",
     "agentStays": "{{agent}} 自己装的关不掉，会一直带着",
@@ -2046,7 +2046,7 @@
     "added": "装好了 {{name}}",
     "onlyFor": "只给「{{name}}」用",
     "failed": "没能改好：{{error}}",
-    "oldKettu": "这台电脑上的 Kettu 版本太旧",
+    "oldKettu": "这台电脑上的 Oinas 版本太旧",
     "oldKettuHint": "更新以后，才能给「{{name}}」单独加。",
     "notCarried_other": "{{host}} 上没有 {{names}}，这件活没带上",
     "card": {
@@ -2078,11 +2078,11 @@
       "dots": "你的 ChatGPT 账号"
     },
     "connect": {
-      "own": "在 Kettu 里建",
+      "own": "在 Oinas 里建",
       "external": "连接外部账号",
       "choose": "选一个账号",
       "chooseNote": "连上就直接进它的主对话。跟它说话，就是跟你在那边的账号说话。",
-      "kept": "登录信息只存在这台电脑上，不经过 Kettu 的服务器。",
+      "kept": "登录信息只存在这台电脑上，不经过 Oinas 的服务器。",
       "what": {
         "muse": "接着聊你 Muse 里的对话，也能开新的",
         "cue": "接着聊你 cue 里的对话",
@@ -2103,7 +2103,7 @@
       "programLater": "登录时下载，4 MB",
       "programNone": "这台电脑用不了",
       "signIn": "登录信息",
-      "signInNote": "只存在这台电脑上，不经过 Kettu 的服务器",
+      "signInNote": "只存在这台电脑上，不经过 Oinas 的服务器",
       "signInApart": "和别的账号分开存，互不影响",
       "can": "你能做什么",
       "canMuse": "接着聊 Muse 里的对话、开新对话，批准它要做的事",
@@ -2133,7 +2133,7 @@
       "duplicateNote": "它就是侧栏里的「{{name}}」。要加另一个，请换个账号登录。",
       "open": "打开 {{name}}",
       "otherAccount": "换个账号登录",
-      "olderHost": "那台电脑上的 Kettu 版本太旧，更新后才能连接外部账号。"
+      "olderHost": "那台电脑上的 Oinas 版本太旧，更新后才能连接外部账号。"
     },
     "failed": {
       "signed_out": "没有登录成功，请再试一次。",
@@ -2157,17 +2157,17 @@
       "menu": "断开连接…",
       "title": "断开「{{name}}」？",
       "note": "{{service}} 里的对话不会动，以后还能再连。",
-      "goes": "会从 Kettu 删掉",
+      "goes": "会从 Oinas 删掉",
       "signIn": "这台电脑上的<b>登录信息</b>",
-      "chats_other": "<b>{{count}} 个对话</b>在 Kettu 里的副本",
+      "chats_other": "<b>{{count}} 个对话</b>在 Oinas 里的副本",
       "confirm": "断开"
     },
     "chats": {
-      "open": "在 Kettu 里打开的",
+      "open": "在 Oinas 里打开的",
       "others": "{{name}} 里的其他对话",
       "older_other": "显示更早的 {{count}} 段",
       "mainHint": "别处 @{{handle}} 会发到这里",
-      "archiveNote": "归档只是在 Kettu 里收起来，{{name}} 里的对话不动。"
+      "archiveNote": "归档只是在 Oinas 里收起来，{{name}} 里的对话不动。"
     },
     "composer": {
       "say": "发消息给 {{name}}…",
@@ -2239,11 +2239,11 @@
       },
       "subs": {
         "role": "名字、代号和颜色，用来分清几个 {{service}} 账号。",
-        "agent": "Kettu 怎么连到你的 {{service}} 账号。",
+        "agent": "Oinas 怎么连到你的 {{service}} 账号。",
         "bots": "别的 Bot 能不能把活交给 {{name}}。",
         "notifications": "{{name}} 什么时候提醒你。",
         "computer": "{{name}} 连在哪台电脑上。",
-        "lifecycle": "先停一停，或者把 {{name}} 从 Kettu 拿掉。"
+        "lifecycle": "先停一停，或者把 {{name}} 从 Oinas 拿掉。"
       },
       "color": "颜色",
       "colorNote": "头像的底色，在它出现的地方都一样",
@@ -2262,7 +2262,7 @@
         "dots": "Codex 的 ChatGPT 登录"
       },
       "throughNote": {
-        "muse": "开源（MIT），运行在 {{host}} 上，随 Kettu 一起更新",
+        "muse": "开源（MIT），运行在 {{host}} 上，随 Oinas 一起更新",
         "cue": "用你生成的 key，存在 {{host}} 的钥匙串里",
         "dots": "实验功能，OpenAI 改版后可能用不了"
       },
@@ -2280,7 +2280,7 @@
         "cue": "交活的内容会发到你的 cue 账号，结果只回到交活的那个 Bot",
         "dots": "交活的内容会发到你的 ChatGPT 账号，结果只回到交活的那个 Bot"
       },
-      "oneWay": "{{name}} 只回复交给它的活，不会主动找 Kettu 里的 Bot。",
+      "oneWay": "{{name}} 只回复交给它的活，不会主动找 Oinas 里的 Bot。",
       "allowed": "不用再问的",
       "allowedNote": "你点过「以后都可以」的 Bot，交活时不再问你。",
       "allowedAt": "{{when}} 允许的",
@@ -2300,9 +2300,9 @@
       "homeStays": "不能搬到别的电脑。想在另一台上用，就在那台上再连一次。",
       "paused": "暂停了",
       "pausedNote": "恢复以后，这段时间里的消息会补上",
-      "pauseNote": "Kettu 不再收发消息，{{name}} 那边照常",
+      "pauseNote": "Oinas 不再收发消息，{{name}} 那边照常",
       "disconnect": "断开连接",
-      "disconnectNote": "从 Kettu 拿掉，{{name}} 里的对话不动",
+      "disconnectNote": "从 Oinas 拿掉，{{name}} 里的对话不动",
       "disconnectOpen": "断开…"
     }
   }

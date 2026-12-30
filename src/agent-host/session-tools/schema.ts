@@ -397,7 +397,7 @@ export const SESSION_TOOLS: Tool[] = [
             paused: {
               type: 'boolean',
               description:
-                'True when it cannot be asked because macOS paused Kettu on this computer for lack of memory.',
+                'True when it cannot be asked because macOS paused Oinas on this computer for lack of memory.',
             },
             self: { type: 'boolean' },
             working_sessions: { type: ['integer', 'null'] },

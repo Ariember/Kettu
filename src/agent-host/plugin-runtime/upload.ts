@@ -108,7 +108,7 @@ export function networkUpload(
         throw new Error('fields go only with a form, which file.field names the file in')
       }
       if (field !== undefined && given['content-type'] !== undefined) {
-        throw new Error('The header "content-type" of a form is set by Kettu')
+        throw new Error('The header "content-type" of a form is set by Oinas')
       }
       const file = options.files.read(pluginId, input.file.handle)
       if (!file) {

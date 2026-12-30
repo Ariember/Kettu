@@ -2845,7 +2845,7 @@ describe('stop_session', () => {
       { timeZone: 'Asia/Shanghai' },
     )
     expect(withRetryShanghai).toBe(
-      'Kettu: the turn (round 1) you asked the Codex session child-1 for failed (reason: usage_limit; retry after 2026-12-20T18:30:00+08:00). Read its reply with get_session.',
+      'Oinas: the turn (round 1) you asked the Codex session child-1 for failed (reason: usage_limit; retry after 2026-12-20T18:30:00+08:00). Read its reply with get_session.',
     )
 
     const withRetryUtc = reportText(
@@ -2857,12 +2857,12 @@ describe('stop_session', () => {
       { timeZone: 'UTC' },
     )
     expect(withRetryUtc).toBe(
-      'Kettu: the turn (round 1) you asked the Codex session child-1 for failed (reason: rate_limit; retry after 2026-12-20T10:30:00Z). Read its reply with get_session.',
+      'Oinas: the turn (round 1) you asked the Codex session child-1 for failed (reason: rate_limit; retry after 2026-12-20T10:30:00Z). Read its reply with get_session.',
     )
 
     const reasonOnly = reportText('Claude Code', 'child-2', null, 2, { reason: 'out_of_credit' })
     expect(reasonOnly).toBe(
-      'Kettu: the turn (round 2) you asked the Claude Code session child-2 for failed (reason: out_of_credit). Read its reply with get_session.',
+      'Oinas: the turn (round 2) you asked the Claude Code session child-2 for failed (reason: out_of_credit). Read its reply with get_session.',
     )
 
     // Non-allowlisted or unclassifiable failure falls back cleanly with zero prose injected.
@@ -2875,7 +2875,7 @@ describe('stop_session', () => {
       { timeZone: 'UTC' },
     )
     expect(spoofed).toBe(
-      'Kettu: the turn (round 1) you asked the Codex session child-3 for failed. Read its reply with get_session.',
+      'Oinas: the turn (round 1) you asked the Codex session child-3 for failed. Read its reply with get_session.',
     )
 
     // Non-failed stop reasons ignore any failure metadata completely.
@@ -2883,7 +2883,7 @@ describe('stop_session', () => {
       reportText('Codex', 'child-4', 'cancelled', 1, { reason: 'usage_limit', retryAt }),
     ).not.toContain('usage_limit')
     expect(reportText('Codex', 'child-4', 'refusal', 1, { reason: 'auth_required' })).toBe(
-      'Kettu: the turn (round 1) you asked the Codex session child-4 for ended in a refusal. Read its reply with get_session.',
+      'Oinas: the turn (round 1) you asked the Codex session child-4 for ended in a refusal. Read its reply with get_session.',
     )
 
     // Cross-host report uses the exact same allowlisted summary and timezone-explicit retry time.
@@ -2900,7 +2900,7 @@ describe('stop_session', () => {
       { timeZone: 'Asia/Shanghai' },
     )
     expect(crossHost).toBe(
-      'Kettu: the turn (round 1) you asked the Codex session remote-1 on host "Linux Box" (host-linux) for failed (reason: usage_limit; retry after 2026-12-20T18:30:00+08:00). Read its reply with get_session(host: "host-linux", id: "remote-1").',
+      'Oinas: the turn (round 1) you asked the Codex session remote-1 on host "Linux Box" (host-linux) for failed (reason: usage_limit; retry after 2026-12-20T18:30:00+08:00). Read its reply with get_session(host: "host-linux", id: "remote-1").',
     )
 
     const crossHostUnclassified = crossHostReportText({
@@ -2913,7 +2913,7 @@ describe('stop_session', () => {
       failure: null,
     })
     expect(crossHostUnclassified).toBe(
-      'Kettu: the turn (round 1) you asked the Codex session remote-2 on host "Linux Box" (host-linux) for failed. Read its reply with get_session(host: "host-linux", id: "remote-2").',
+      'Oinas: the turn (round 1) you asked the Codex session remote-2 on host "Linux Box" (host-linux) for failed. Read its reply with get_session(host: "host-linux", id: "remote-2").',
     )
   })
 })
@@ -4305,7 +4305,7 @@ describe('list_agents limits', () => {
 
     const old = await listed(limitTools({ oldRemote: true }).t, { limits: true, host: 'box' })
     expect(old.content.agents[0]).not.toHaveProperty('limits')
-    expect(old.content.limits_note).toContain('older Kettu')
+    expect(old.content.limits_note).toContain('older Oinas')
   })
 
   it('follows the sessions a session was started from back to a channel', () => {
@@ -11188,7 +11188,7 @@ describe('start_session detach mode and depth-1 boundary (#7787)', () => {
       host_id: 'host-remote',
     })
     expect(text(remoteRes)).toContain('independent top-level session')
-    expect(text(remoteRes)).not.toContain('Kettu will report back')
+    expect(text(remoteRes)).not.toContain('Oinas will report back')
   })
 
   it('allows user-taken-over derived and manual child sessions to call start_session(detach: true) only on direct user turns while keeping max depth 1 for non-detached starts', async () => {
@@ -12769,7 +12769,7 @@ describe('Bot work effective permission reporting (#7709)', () => {
     })
     const claudeText = text(claudeOut)
     expect(claudeText).toContain('Read-only (read-only')
-    expect(claudeText).toContain('Kettu Bot ceiling')
+    expect(claudeText).toContain('Oinas Bot ceiling')
     expect(claudeText).toContain('level=read, scope=read, requested=read-only')
     expect(claudeText).toContain('native agent mode: Ask before edits / default')
 
@@ -12790,7 +12790,7 @@ describe('Bot work effective permission reporting (#7709)', () => {
     })
     expect('native_mode' in (codexOut.structuredContent as Record<string, unknown>)).toBe(false)
     expect(text(codexOut)).toContain(
-      'Kettu Bot ceiling: level=read, scope=read, requested=read-only',
+      'Oinas Bot ceiling: level=read, scope=read, requested=read-only',
     )
 
     // 3. Writable Bot work (`commands`): preserves native mode and reports permission grant ceiling.
@@ -13040,7 +13040,7 @@ describe('Bot work effective permission reporting (#7709)', () => {
       },
     })
     expect(text(out)).toContain('Read-only (read-only')
-    expect(text(out)).toContain('Kettu Bot ceiling')
+    expect(text(out)).toContain('Oinas Bot ceiling')
   })
 })
 
@@ -13662,7 +13662,7 @@ describe('pending waiting requests and active work visibility (#8042)', () => {
     // Idle child (no pending work) keeps exact existing report text unchanged.
     expect(summarizeReportPendingWork('child-1', [])).toBeNull()
     expect(reportText('Codex', 'child-1', 'end_turn', 1, null, { pendingWork: null })).toBe(
-      'Kettu: the turn (round 1) you asked the Codex session child-1 for has ended. Read its reply with get_session.',
+      'Oinas: the turn (round 1) you asked the Codex session child-1 for has ended. Read its reply with get_session.',
     )
   })
 

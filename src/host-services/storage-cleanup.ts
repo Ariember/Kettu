@@ -50,7 +50,7 @@ const ROTATED_LOG_RE = /^.+\.[1-9]\d*\.log(?:\.gz)?$/
 const SEARCH_INDEX_FILE_RE = /^search-([1-9]\d*)\.db(?:-wal|-shm)?$/
 
 // Matches versioned desktop update packages.
-const VERSION_IN_FILENAME_RE = /Kettu-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-/
+const VERSION_IN_FILENAME_RE = /(?:Oinas|Kettu)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-/
 const UPDATE_INSTALLER_EXT_RE = /\.(?:dmg|zip|exe|AppImage|nupkg|blockmap)$/i
 const PARTIAL_EXT_RE = /\.(?:part|tmp)$/i
 

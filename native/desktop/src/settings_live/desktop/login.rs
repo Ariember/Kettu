@@ -20,6 +20,7 @@ fn verify(enabled: bool, registered: bool) -> io::Result<()> {
 #[cfg(windows)]
 const RUN_KEY: windows_sys::core::PCWSTR =
     windows_sys::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+// Windows tracks the user's startup approval by value name across upgrades.
 #[cfg(windows)]
 const VALUE_NAME: windows_sys::core::PCWSTR = windows_sys::core::w!("Kettu GPUI");
 
@@ -123,12 +124,12 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn login_uses_quoted_package_executable_without_profile_or_agent_arguments() {
-        let exe = std::path::Path::new(r"C:\Program Files\Kettu\Kettu.exe");
+        let exe = std::path::Path::new(r"C:\Program Files\Oinas\Oinas.exe");
         let command = login_command(exe).unwrap();
         assert_eq!(
             String::from_utf16(&command).unwrap(),
-            "\"C:\\Program Files\\Kettu\\Kettu.exe\" --live --opened-at-login\0"
+            "\"C:\\Program Files\\Oinas\\Oinas.exe\" --live --opened-at-login\0"
         );
-        assert!(login_command(std::path::Path::new("Kettu.exe")).is_err());
+        assert!(login_command(std::path::Path::new("Oinas.exe")).is_err());
     }
 }

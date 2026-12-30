@@ -265,8 +265,8 @@ impl Workbench {
             "Publish new artifacts to your Kettu account?",
             "把新建的产物发布到你的 Kettu 账号？",
         );
-        let body=t.tr("Kettu publishes each new artifact privately to your Kettu account, so only you can open it when signed in. It uses your cloud storage. Pages on Kettu follow their artifact’s latest version, including pages you open to an access code or to everyone. You can change this in Settings › Sharing.",
-            "Kettu 会把每个新建的产物以私有方式发布到你的 Kettu 账号，只有你登录后能打开，并占用云端存储。发布到 Kettu 的页面会跟着产物的最新版本更新，包括你改成访问码或公开的页面。你可以随时在设置 › 分享里改。");
+        let body=t.tr("Oinas publishes each new artifact privately to your Kettu account, so only you can open it when signed in. It uses your cloud storage. Pages on Kettu follow their artifact’s latest version, including pages you open to an access code or to everyone. You can change this in Settings › Sharing.",
+            "Oinas 会把每个新建的产物以私有方式发布到你的 Kettu 账号，只有你登录后能打开，并占用云端存储。发布到 Kettu 的页面会跟着产物的最新版本更新，包括你改成访问码或公开的页面。你可以随时在设置 › 分享里改。");
         let result = window.prompt(
             PromptLevel::Warning,
             title,

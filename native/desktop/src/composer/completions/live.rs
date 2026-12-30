@@ -80,8 +80,8 @@ impl Feedback {
                 "请选择智能体以加载命令。",
             ),
             Self::CommandsArchived => t.tr(
-                "Archived session: showing Kettu commands only.",
-                "已归档会话：仅显示 Kettu 命令。",
+                "Archived session: showing Oinas commands only.",
+                "已归档会话：仅显示 Oinas 命令。",
             ),
             Self::CommandsAgentFailed => t.tr(
                 "Couldn’t load agent commands. Click to retry.",

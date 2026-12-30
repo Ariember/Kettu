@@ -637,7 +637,7 @@ export class LiveRemoteCalls {
       } catch {
         raw = ''
       }
-      const hostId = normalizeDeviceName(raw) ?? (raw.trim() || 'Kettu')
+      const hostId = normalizeDeviceName(raw) ?? (raw.trim() || 'Oinas')
       return Promise.resolve({
         hostId,
         accessToken: null,

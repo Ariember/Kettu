@@ -53,7 +53,7 @@ describe('daemon settings-guard (#11701)', () => {
     expect(() =>
       requireWritableDaemonSettings({
         cannotSaveReason:
-          'settings.json comes from a newer version of Kettu; changes were not saved.',
+          'settings.json comes from a newer version of Oinas; changes were not saved.',
       }),
     ).toThrow(ControlError)
 
@@ -97,7 +97,7 @@ describe('daemon settings-guard (#11701)', () => {
       unread: false,
       readOnly: true,
       cannotSaveReason:
-        'settings.json comes from a newer version of Kettu; changes were not saved.',
+        'settings.json comes from a newer version of Oinas; changes were not saved.',
     })
     expect(newerField?.settingsWarning).toMatch(/newer version.*cannot be saved/i)
 

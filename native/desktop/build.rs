@@ -60,9 +60,9 @@ fn compile_assets(out: &Path, refs: &Path) -> io::Result<BTreeSet<PathBuf>> {
 
 fn main() -> io::Result<()> {
     let package: serde_json::Value =
-        serde_json::from_slice(&fs::read("../../package.json").expect("Kettu package manifest"))
+        serde_json::from_slice(&fs::read("../../package.json").expect("Oinas package manifest"))
             .expect("Invalid package.json");
-    let version = package["version"].as_str().expect("Kettu version");
+    let version = package["version"].as_str().expect("Oinas version");
     assert!(!version.trim().is_empty() && !version.contains(['\r', '\n']));
     println!("cargo:rustc-env=KETTU_APP_VERSION={version}");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
@@ -136,7 +136,7 @@ fn main() -> io::Result<()> {
         println!("cargo:rerun-if-changed=../../build/icon.ico");
         embed_resource::compile("kettu.rc", embed_resource::NONE)
             .manifest_required()
-            .expect("Could not embed the Kettu window icon");
+            .expect("Could not embed the Oinas window icon");
     }
     Ok(())
 }

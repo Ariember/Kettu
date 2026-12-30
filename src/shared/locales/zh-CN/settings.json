@@ -63,7 +63,7 @@
   "general": {
     "language": {
       "name": "语言",
-      "description": "菜单、设置和 Kettu 自身的提示。智能体仍用你写给它的语言回复。",
+      "description": "菜单、设置和 Oinas 自身的提示。智能体仍用你写给它的语言回复。",
       "keywords": "语言 中文 英文 翻译 language locale chinese english",
       "systemNamed": "跟随系统（{{name}}）"
     },
@@ -145,7 +145,7 @@
     },
     "toolLoopAbortCap": {
       "name": "重复工具调用硬熔断",
-      "description": "连续重复相同工具调用且结果不变时，Kettu 会先注入一次纠偏提示；开启此处可在达到上限后自动中止回合。",
+      "description": "连续重复相同工具调用且结果不变时，Oinas 会先注入一次纠偏提示；开启此处可在达到上限后自动中止回合。",
       "keywords": "工具 循环 死循环 熔断 围栏 重复 调用 中止 上限 tool loop guardrail abort cap codex pi",
       "off": "关闭（仅纠偏提示）",
       "option": "连续 {{count}} 次相同调用后中止"
@@ -200,20 +200,20 @@
     },
     "closeWindow": {
       "name": "关闭窗口时",
-      "description": "只要不退出 Kettu，会话和定时任务就会继续运行。",
-      "quit": "退出 Kettu",
+      "description": "只要不退出 Oinas，会话和定时任务就会继续运行。",
+      "quit": "退出 Oinas",
       "hide": "隐藏到通知区域",
       "hideLinux": "隐藏到系统托盘",
       "minimize": "最小化到任务栏",
-      "remoteNote": "远程访问开启时关闭窗口不会退出 Kettu，以保持设备可连。",
+      "remoteNote": "远程访问开启时关闭窗口不会退出 Oinas，以保持设备可连。",
       "trayNote": "在“外观”中打开通知区域图标后，才能隐藏到通知区域。",
       "trayNoteLinux": "在“外观”中打开系统托盘图标后，才能隐藏到系统托盘。",
       "keywords": "关闭 窗口 退出 隐藏 最小化 任务栏 托盘 通知区域 后台 继续运行 close window quit minimize taskbar tray background"
     },
     "openAtLogin": {
       "name": "开机自启动",
-      "description": "登录系统时自动启动 Kettu，让定时任务和远程访问等后台功能保持运行。",
-      "approval": "请在“系统设置”>“通用”>“登录项”中允许 Kettu。",
+      "description": "登录系统时自动启动 Oinas，让定时任务和远程访问等后台功能保持运行。",
+      "approval": "请在“系统设置”>“通用”>“登录项”中允许 Oinas。",
       "unavailable": "仅在已安装的应用中可用。",
       "keywords": "开机自启动 开机启动 自动启动 自动打开 登录时打开 登录时启动 登录项 定时任务 autostart auto-start launch startup boot login routine"
     },
@@ -221,9 +221,9 @@
       "nameMac": "显示菜单栏图标",
       "nameWindows": "显示通知区域图标",
       "nameLinux": "显示系统托盘图标",
-      "descriptionMac": "在顶部菜单栏显示 Kettu 图标和快捷面板。",
-      "descriptionWindows": "在通知区域显示 Kettu 图标；关闭后，隐藏到托盘的窗口改为最小化。",
-      "descriptionLinux": "在系统托盘显示 Kettu 图标；关闭后，隐藏到托盘的窗口改为最小化。",
+      "descriptionMac": "在顶部菜单栏显示 Oinas 图标和快捷面板。",
+      "descriptionWindows": "在通知区域显示 Oinas 图标；关闭后，隐藏到托盘的窗口改为最小化。",
+      "descriptionLinux": "在系统托盘显示 Oinas 图标；关闭后，隐藏到托盘的窗口改为最小化。",
       "keywords": "菜单栏 托盘 系统托盘 通知区域 状态栏 图标 隐藏 移除 显示 menu bar tray icon"
     },
     "outlineSummaries": {
@@ -493,8 +493,8 @@
         "not-json": "不是 JSON 文件",
         "not-theme": "不是 Kettu 主题",
         "not-package": "不是有效的主题包",
-        "newer-format": "需要更新版本的 Kettu",
-        "newer-kettu": "需要 Kettu {{version}} 或更新的版本",
+        "newer-format": "需要更新版本的 Oinas",
+        "newer-kettu": "需要 Oinas {{version}} 或更新的版本",
         "reserved-name": "名称与内置主题相同",
         "missing-variant": "缺少 {{variant}} 变体",
         "invalid-field": "{{path}} 无效",
@@ -532,27 +532,27 @@
     },
     "appIcon": {
       "name": "应用图标",
-      "description": "显示在程序坞和 Kettu 内；需同步到访达请开启下方选项。",
-      "descriptionWindows": "显示在任务栏、窗口和 Kettu 应用内。",
-      "descriptionLinux": "显示在任务栏、窗口和 Kettu 内；部分桌面环境需重启生效。",
+      "description": "显示在程序坞和 Oinas 内；需同步到访达请开启下方选项。",
+      "descriptionWindows": "显示在任务栏、窗口和 Oinas 应用内。",
+      "descriptionLinux": "显示在任务栏、窗口和 Oinas 内；部分桌面环境需重启生效。",
       "syncBundleTitle": "同时同步到访达与应用中心",
       "syncBundleDescription": "让访达、应用中心、聚焦搜索和通知也显示所选图标。会修改应用包签名元数据，更新后自动补刷，关闭后还原。",
       "syncBundleKeywords": "访达 应用中心 启动台 应用程序 安装包 图标 同步 finder applications launchpad spotlight app bundle icon",
       "bundleUnwritableTitle": "无法写入应用包图标，当前仅在程序坞生效",
-      "bundleUnwritableHint": "Kettu.app 所在位置不可写（如磁盘映像），请先移到「应用程序」再试。",
+      "bundleUnwritableHint": "Oinas.app 所在位置不可写（如磁盘映像），请先移到「应用程序」再试。",
       "bundleFailedTitle": "未能更新应用包图标，当前仅在程序坞生效",
-      "bundleFailedHint": "系统未接受本次应用包图标写入，可尝试重新切换开关或重启 Kettu 后再试。",
+      "bundleFailedHint": "系统未接受本次应用包图标写入，可尝试重新切换开关或重启 Oinas 后再试。",
       "legacyDockPinTitle": "退出后若恢复默认图标，请重新固定到程序坞",
-      "legacyDockPinHint": "旧版程序坞固定项不支持换图标：右键程序坞中的 Kettu 取消「在程序坞中保留」，再重新固定即可。",
+      "legacyDockPinHint": "旧版程序坞固定项不支持换图标：右键程序坞中的 Oinas 取消「在程序坞中保留」，再重新固定即可。",
       "recheckDockPin": "重新检测",
-      "keywords": "应用图标 图标 程序坞 任务栏 窗口 标志 app icon dock taskbar kettu 墨黑 素纸 扁平橙 叠纸黑 叠纸白 折纸 origami 暖杏 雪夜 松青 靛蓝 玫红 卷尾狐 curled 暖橙 夜橙 白狐 墨狐",
+      "keywords": "应用图标 图标 程序坞 任务栏 窗口 标志 app icon dock taskbar oinas kettu 墨黑 素纸 扁平橙 叠纸黑 叠纸白 折纸 origami 暖杏 雪夜 松青 靛蓝 玫红 卷尾狐 curled 暖橙 夜橙 白狐 墨狐",
       "groups": {
         "classic": "经典",
         "origami": "折纸",
         "curled": "卷尾狐"
       },
       "options": {
-        "kettu": "Kettu",
+        "kettu": "Oinas",
         "ink": "墨黑",
         "paper": "素纸",
         "orange-flat": "扁平橙",
@@ -750,13 +750,13 @@
       "keywords": "动画 动效 失焦 后台 暂停 性能 省电 显卡 animation focus blur background performance battery"
     },
     "trustInKettuLook": {
-      "name": "审批和登录一直用 Kettu 的样子",
+      "name": "审批和登录一直用 Oinas 的样子",
       "description": "关闭后，主题也会调整审批、登录、安装和删除界面的样式。",
       "keywords": "主题 审批 权限 登录 弹窗 安全 信任 默认样式 theme approval sign in dialog"
     },
     "alwaysOnTop": {
       "name": "窗口置顶",
-      "description": "让 Kettu 主窗口始终悬浮在其他应用之上。按 {{shortcut}} 可随时切换。",
+      "description": "让 Oinas 主窗口始终悬浮在其他应用之上。按 {{shortcut}} 可随时切换。",
       "keywords": "窗口置顶 置顶 悬浮 固定 顶层 图钉 always on top pin float window topmost"
     },
     "sidebarStyle": {
@@ -896,7 +896,7 @@
         "proseLabel": "回复",
         "prose": "The quick fox 2026 — 回复正文与 English 123 混排效果。",
         "codeLabel": "代码",
-        "code": "const font = \"Kettu\"; // 代码注释 0123 !== => {}"
+        "code": "const font = \"Oinas\"; // 代码注释 0123 !== => {}"
       },
       "ui": {
         "name": "界面字体",
@@ -1050,7 +1050,7 @@
       "keywords": "bot 工作会话 后台 静默 静音 子会话 bot_work"
     },
     "updates": {
-      "name": "Kettu 更新",
+      "name": "Oinas 更新",
       "description": "新版本下载好了，或者要你动手更新。每个版本只提醒一次。",
       "keywords": "更新 版本 升级 update"
     },
@@ -1072,9 +1072,9 @@
       "how": "“{{kind}}”怎么显示",
       "when": {
         "always": "始终",
-        "alwaysHint": "Kettu 窗口位于前台时也显示。",
+        "alwaysHint": "Oinas 窗口位于前台时也显示。",
         "background": "仅后台",
-        "backgroundHint": "仅在没有 Kettu 窗口位于前台时显示。"
+        "backgroundHint": "仅在没有 Oinas 窗口位于前台时显示。"
       },
       "sound": "提示音",
       "sameSound": "与“回合完成”相同"
@@ -1096,9 +1096,9 @@
         "name": "提示音触发时机",
         "description": "默认仅在后台时播放，也可设为始终播放。",
         "background": "仅后台时触发",
-        "backgroundHint": "仅在没有 Kettu 窗口位于前台时播放。",
+        "backgroundHint": "仅在没有 Oinas 窗口位于前台时播放。",
         "always": "始终播放",
-        "alwaysHint": "Kettu 位于前台时也播放提示音。"
+        "alwaysHint": "Oinas 位于前台时也播放提示音。"
       },
       "scenarios": {
         "approval": "需要审批 / 弹窗确认",
@@ -1151,7 +1151,7 @@
       },
       "failed": {
         "crashed": "灵动岛一分钟内连续退出了三次，已经停下。系统通知照旧。",
-        "protocol": "这个版本的灵动岛和 Kettu 对不上。系统通知照旧。",
+        "protocol": "这个版本的灵动岛和 Oinas 对不上。系统通知照旧。",
         "missing": "这个版本没有带灵动岛。系统通知照旧。",
         "untrusted": "灵动岛二进制签名校验未通过，已拒绝运行。系统通知照旧。"
       }
@@ -1164,7 +1164,7 @@
       "mismatchBadge": "包含系统已关闭项",
       "mismatchNote": "仍会发送系统通知已关闭的：{{kinds}}。"
     },
-    "footer": "仅在 Kettu 不在前台时发系统通知；在前台时于窗口内提示。",
+    "footer": "仅在 Oinas 不在前台时发系统通知；在前台时于窗口内提示。",
     "groups": {
       "preview": "预览",
       "when": "提醒我",
@@ -1176,7 +1176,7 @@
     "testUnsupported": "这个系统不显示通知",
     "sent": "已发送",
     "previewTitle": "Claude Code 需要授权",
-    "previewBody": "kettu · 运行 {{command}}",
+    "previewBody": "Oinas · 运行 {{command}}",
     "previewTime": "现在"
   },
   "account": {
@@ -1202,17 +1202,17 @@
       "account-page": "这台电脑已在账号页面上被退出登录。",
       "admin": "Kettu 支持团队结束了这台电脑上的登录。",
       "disabled": "你的 Kettu 账号已被停用。如需帮助，请联系 hello@kettu.sh。",
-      "reused": "登录凭据被使用了两次，为保护你的账号，Kettu 已退出登录。",
+      "reused": "登录凭据被使用了两次，为保护你的账号，Oinas 已退出登录。",
       "expired": "登录已过期，请重新登录。",
       "invalid": "登录已失效，比如账号已被删除。"
     },
     "failures": {
       "timeout": "10 分钟内没有在浏览器中完成登录。",
-      "network": "Kettu 连不上账号服务。请检查网络或代理后重试。",
+      "network": "Oinas 连不上账号服务。请检查网络或代理后重试。",
       "service": "账号服务没能完成登录，请重试。",
       "disabled": "这个 Kettu 账号已被停用。如需帮助，请联系 hello@kettu.sh。",
       "device-limit": "这个账号的设备已满。请先在官网登出一台，再重新登录。",
-      "local": "Kettu 没能在浏览器中打开登录页面。"
+      "local": "Oinas 没能在浏览器中打开登录页面。"
     },
     "plainText": "此系统没有钥匙串，登录信息会以不加密的方式保存。",
     "devices": {
@@ -1273,9 +1273,9 @@
       "connectionName": "桌面浏览器连接",
       "connectionDescription": "通过 Kettu 浏览器扩展或 Chrome 144+ 远程调试连接。",
       "keywords": "浏览器 引擎 外部 chrome edge brave arc 扩展 下载 安装 官网 直连 远程调试 cdp native messaging",
-      "warning": "允许新会话中的智能体直接操作你的桌面浏览器，而非隔离的 Kettu 内置浏览器。",
+      "warning": "允许新会话中的智能体直接操作你的桌面浏览器，而非隔离的 Oinas 内置浏览器。",
       "modes": {
-        "builtin": "Kettu 内置",
+        "builtin": "Oinas 内置",
         "extension": "桌面扩展",
         "autoconnect": "Chrome 直连"
       },
@@ -1335,7 +1335,7 @@
       "notInstalled": "未检测到",
       "chromiumNote": "支持 Chrome、Edge、Brave、Arc、Dia 等 Chromium 浏览器；Firefox 和 Safari 请用内置浏览器或「带来登录」。",
       "modeDescriptions": {
-        "builtin": "Kettu 独立内置浏览器窗口，Cookie 与登录态与日常浏览器隔离。",
+        "builtin": "Oinas 独立内置浏览器窗口，Cookie 与登录态与日常浏览器隔离。",
         "extension": "通过 Kettu 浏览器扩展直接操作你日常使用的 Chromium 浏览器标签页。",
         "autoconnect": "通过内置远程调试通道直接连接 Chrome 144+。"
       }
@@ -1369,14 +1369,14 @@
       "button": "带来登录…",
       "from": "来自 {{browser}} · {{profile}} · {{date}}",
       "remove": "移除",
-      "removed": "Kettu 的浏览器已退出 {{site}}",
+      "removed": "Oinas 的浏览器已退出 {{site}}",
       "removeFailed": "无法移除 {{site}}：{{reason}}",
       "showAll": "显示全部 {{count}} 个网站",
       "showFewer": "收起"
     },
     "clearData": {
       "name": "清除浏览数据",
-      "description": "Kettu 浏览器的登录、cookie、存储和缓存，包括从其他浏览器带来的。",
+      "description": "Oinas 浏览器的登录、cookie、存储和缓存，包括从其他浏览器带来的。",
       "keywords": "browser cookies cache storage site data privacy 浏览器 Cookie 缓存 数据",
       "button": "清除…",
       "dialogTitle": "清除浏览数据？",
@@ -1395,8 +1395,8 @@
     },
     "proxy": {
       "name": "内置浏览器代理",
-      "description": "仅作用于 Kettu 内置浏览器。",
-      "catalogDescription": "独立设置 Kettu 内置浏览器代理，不影响智能体、npx 与更新。可设为 \"follow\"（跟随全局）、\"direct\"（不使用代理）或自定义代理 URL（如 http://127.0.0.1:8899）。",
+      "description": "仅作用于 Oinas 内置浏览器。",
+      "catalogDescription": "独立设置 Oinas 内置浏览器代理，不影响智能体、npx 与更新。可设为 \"follow\"（跟随全局）、\"direct\"（不使用代理）或自定义代理 URL（如 http://127.0.0.1:8899）。",
       "keywords": "代理 网络 浏览器 内置浏览器 抓包 直连 whistle charles mitmproxy proxy http https socks5 network direct bypass",
       "follow": "跟随全局",
       "direct": "不使用代理",
@@ -1476,7 +1476,7 @@
       },
       "readOnlyHostLine": "由主机 {{host}} 本机控制，当前状态：{{state}}",
       "readOnlyGenericLine": "由对应主机本机控制，当前状态：{{state}}",
-      "readOnlyBanner": "更新该主机上的 Kettu 后，即可在此直接远程管理端口隧道与文件收件箱。",
+      "readOnlyBanner": "更新该主机上的 Oinas 后，即可在此直接远程管理端口隧道与文件收件箱。",
       "active": {
         "name": "当前活跃隧道",
         "empty": "当前无活跃端口隧道",
@@ -1540,13 +1540,13 @@
     },
     "none": {
       "title": "Computer use 需要桌面应用",
-      "body": "操作桌面应用由 Kettu 桌面应用来做，而 {{host}} 上运行的 Kettu 不带桌面应用。",
-      "bodyGeneric": "操作桌面应用由 Kettu 桌面应用来做，而这台主机上运行的 Kettu 不带桌面应用。"
+      "body": "操作桌面应用由 Oinas 桌面应用来做，而 {{host}} 上运行的 Oinas 不带桌面应用。",
+      "bodyGeneric": "操作桌面应用由 Oinas 桌面应用来做，而这台主机上运行的 Oinas 不带桌面应用。"
     },
     "older": {
       "title": "无法查看 Computer use 状态",
-      "body": "更新 {{host}} 上的 Kettu 后，就可以在这里查看它的 Computer use 状态、权限和始终允许的应用。",
-      "bodyGeneric": "更新这台主机上的 Kettu 后，就可以在这里查看它的 Computer use 状态、权限和始终允许的应用。"
+      "body": "更新 {{host}} 上的 Oinas 后，就可以在这里查看它的 Computer use 状态、权限和始终允许的应用。",
+      "bodyGeneric": "更新这台主机上的 Oinas 后，就可以在这里查看它的 Computer use 状态、权限和始终允许的应用。"
     },
     "enabled": {
       "name": "允许智能体使用这台电脑",
@@ -1569,7 +1569,7 @@
     },
     "stopShortcut": {
       "name": "在任何地方停止",
-      "description": "在任何应用里停止使用电脑，Kettu 在后台时也行，那时屏幕顶部会显示一枚标签。",
+      "description": "在任何应用里停止使用电脑，Oinas 在后台时也行，那时屏幕顶部会显示一枚标签。",
       "keywords": "快捷键 全局 停止 电脑 computer use shortcut",
       "change": "更改快捷键",
       "recording": "按下新的快捷键",
@@ -1577,15 +1577,15 @@
       "invalidMac": "用 Control、Option、Command、Shift 中的两个或更多，加一个键。",
       "invalid": "用 Ctrl、Alt、Shift 中的两个或更多，加一个键。"
     },
-    "blocked": "密码管理器、终端、系统设置、浏览器和 Kettu 自己永远不会被使用。网页请在 Kettu 的浏览器里打开。",
+    "blocked": "密码管理器、终端、系统设置、浏览器和 Oinas 自己永远不会被使用。网页请在 Oinas 的浏览器里打开。",
     "noDriver": "这个版本没有带 Cua Driver，智能体无法使用电脑。在开发目录里运行 pnpm fetch:cua-driver。",
     "accessibility": {
       "name": "辅助功能",
-      "description": "让 Kettu 读取应用的窗口，并在里面点击和输入。"
+      "description": "让 Oinas 读取应用的窗口，并在里面点击和输入。"
     },
     "screenRecording": {
       "name": "屏幕录制",
-      "description": "让 Kettu 截取应用窗口的画面。"
+      "description": "让 Oinas 截取应用窗口的画面。"
     },
     "permission": {
       "granted": "已允许",
@@ -1597,7 +1597,7 @@
       "none": "无需授权",
       "unavailable": "未能读取 {{host}} 的权限状态。",
       "unavailableGeneric": "未能读取这台主机的权限状态。",
-      "note": "这两项权限由 macOS 授予 Kettu。允许屏幕录制后如果截图仍然失败，请退出并重新打开 Kettu。"
+      "note": "这两项权限由 macOS 授予 Oinas。允许屏幕录制后如果截图仍然失败，请退出并重新打开 Oinas。"
     },
     "windows": {
       "name": "Windows",
@@ -1610,7 +1610,7 @@
       "gnome": "{{desktop}}（Wayland）：截图前会先问你，输入需要 Cua 的 GNOME 辅助程序。",
       "kde": "{{desktop}}（Wayland）：目前只能读取应用，不能操作。",
       "wayland": "{{desktop}}（Wayland）：截图前会先问你，部分输入可能无效。",
-      "none": "没有找到 Kettu 可用的图形桌面。"
+      "none": "没有找到 Oinas 可用的图形桌面。"
     },
     "allowedApps": {
       "none": "还没有应用",
@@ -1633,9 +1633,9 @@
       "idPlaceholderLinux": "可执行文件名（如 bank）",
       "namePlaceholder": "显示名称（可选）",
       "alreadyBlocked": "该应用已在禁止操作的应用名单中。",
-      "builtinNote": "内置禁止名单（密码管理器、终端、系统设置、浏览器和 Kettu）不可移除；加入此处会同时取消始终允许并立即停止操作。",
-      "older": "更新 {{host}} 上的 Kettu 后，才能管理禁止操作的应用。",
-      "olderGeneric": "更新这台主机上的 Kettu 后，才能管理禁止操作的应用。"
+      "builtinNote": "内置禁止名单（密码管理器、终端、系统设置、浏览器和 Oinas）不可移除；加入此处会同时取消始终允许并立即停止操作。",
+      "older": "更新 {{host}} 上的 Oinas 后，才能管理禁止操作的应用。",
+      "olderGeneric": "更新这台主机上的 Oinas 后，才能管理禁止操作的应用。"
     }
   },
   "advanced": {
@@ -1693,7 +1693,7 @@
     },
     "logs": {
       "name": "日志",
-      "description": "Kettu 做过什么，保留 14 天，密钥已隐去，不含对话内容。",
+      "description": "Oinas 做过什么，保留 14 天，密钥已隐去，不含对话内容。",
       "keywords": "日志 排查 调试 log debug"
     },
     "detailedRecords": {
@@ -1712,20 +1712,20 @@
     },
     "debugMode": {
       "name": "调试模式",
-      "description": "只在一次运行里打开这台电脑上的调试端口，方便开发者查看 Kettu 运行时的情况。",
+      "description": "只在一次运行里打开这台电脑上的调试端口，方便开发者查看 Oinas 运行时的情况。",
       "descriptionOn": "下次重启前一直开着。这些端口也写在日志文件夹的 debug-ports.json 里。",
       "keywords": "调试 开发者工具 devtools inspector cdp 端口",
       "restart": "以调试模式重启…",
       "restartNormally": "正常重启",
       "restarting": "正在重启…",
       "restarted": "正在正常重启 {{host}}…",
-      "restartedGeneric": "正在正常重启 Kettu…",
+      "restartedGeneric": "正在正常重启 Oinas…",
       "off": "已关闭",
       "on": "已打开",
       "localOnly": "调试模式只能在 {{host}} 上打开。",
       "localOnlyGeneric": "调试模式只能在这台电脑本机上打开。",
-      "restartOnHost": "请在 {{host}} 上重启 Kettu 以关闭调试模式。",
-      "restartOnHostGeneric": "请在该电脑上重启 Kettu 以关闭调试模式。",
+      "restartOnHost": "请在 {{host}} 上重启 Oinas 以关闭调试模式。",
+      "restartOnHostGeneric": "请在该电脑上重启 Oinas 以关闭调试模式。",
       "cdp": "DevTools Protocol",
       "pipe": "经管道",
       "cdpFailed": "没有打开，端口可能被占用",
@@ -1733,16 +1733,16 @@
       "copy": "复制 {{name}}",
       "confirm": {
         "title": "以调试模式重启？",
-        "body": "Kettu 会打开没有任何认证的调试端口，直到下次重启。",
+        "body": "Oinas 会打开没有任何认证的调试端口，直到下次重启。",
         "action": "重启",
-        "warning": "本机任何程序（包括会话里的智能体）都能操控 Kettu、替你回答授权请求，也能连上内置浏览器里已登录的网站。"
+        "warning": "本机任何程序（包括会话里的智能体）都能操控 Oinas、替你回答授权请求，也能连上内置浏览器里已登录的网站。"
       }
     },
     "restart": {
-      "name": "重启 Kettu",
-      "description": "退出并重新打开 Kettu，保留窗口、会话、草稿和所有数据。",
-      "keywords": "重启 重新启动 重开 restart relaunch reboot kettu",
-      "button": "重启 Kettu"
+      "name": "重启 Oinas",
+      "description": "退出并重新打开 Oinas，保留窗口、会话、草稿和所有数据。",
+      "keywords": "重启 重新启动 重开 restart relaunch reboot oinas kettu",
+      "button": "重启 Oinas"
     },
     "scratchRoot": {
       "name": "无项目会话默认目录",
@@ -1811,13 +1811,13 @@
       }
     },
     "removeSessions": {
-      "name": "从 Kettu 中移除所有会话",
+      "name": "从 Oinas 中移除所有会话",
       "description": "清空列表。智能体自己的对话记录会保留。",
       "keywords": "删除 清除 清空 delete clear",
       "button": "移除所有会话…",
       "dialogTitle_other": "移除全部 {{count}} 个会话？",
       "dialogDescription": "侧边栏会变空；智能体各自的对话记录还在，之后可以在侧边栏项目菜单里重新导入。",
-      "removed": "已从 Kettu 中移除所有会话",
+      "removed": "已从 Oinas 中移除所有会话",
       "confirm_other": "移除 {{count}} 个会话"
     },
     "groups": {
@@ -1851,7 +1851,7 @@
       "pending": "正在读取你的环境…",
       "loginShell": "{{ago}}从登录 Shell（{{shell}}）读取，耗时 {{ms}} ms。",
       "loginShellPlain": "已从登录 Shell 读取。",
-      "inherited": "继承自 Kettu 的启动方式。",
+      "inherited": "继承自 Oinas 的启动方式。",
       "fallback": "正在使用备用 PATH。",
       "reload": "重新加载环境",
       "reloaded": "已重新加载环境",
@@ -1901,7 +1901,7 @@
       "harness-does-not-offer": "此智能体未提供套餐用量读取方式。",
       "administrator-managed": "套餐用量由管理员管理。",
       "model-provider-managed": "套餐用量由你的模型服务商管理。",
-      "not-yet-supported": "Kettu 暂时还不能读取这个智能体的套餐用量。",
+      "not-yet-supported": "Oinas 暂时还不能读取这个智能体的套餐用量。",
       "console-managed": "用这种方式登录时，用量在 Google AI Studio 或 Google Cloud 里查看。",
       "region-unavailable": "当前地区不可用。"
     },
@@ -1938,12 +1938,12 @@
       "keywords": "常用模型 模型菜单 首页 更多模型 顺序 排序 置顶 自定义 自动",
       "reset": "恢复自动",
       "full": "最多 {{count}} 个，先关掉一个再选。",
-      "fullOldHost": "最多 {{count}} 个，先关掉一个再选。这台电脑的 Kettu 版本较旧，更新后最多可选 {{max}} 个。",
+      "fullOldHost": "最多 {{count}} 个，先关掉一个再选。这台电脑的 Oinas 版本较旧，更新后最多可选 {{max}} 个。",
       "move": "移动{{name}}"
     },
     "piPermissionModes": {
       "name": "注入权限模式",
-      "description": "开启后为 Pi 交互会话注入 Kettu 权限模式（默认、接受编辑、自动、计划、完全访问）。",
+      "description": "开启后为 Pi 交互会话注入 Oinas 权限模式（默认、接受编辑、自动、计划、完全访问）。",
       "keywords": "pi 权限 模式 原生 纯净 注入 计划 工具 拦截 开关"
     },
     "startMode": {
@@ -2008,7 +2008,7 @@
     "proxy": {
       "name": "代理",
       "description": "仅作用于这个智能体（含安装与更新）。",
-      "catalogDescription": "单独设置这个智能体的代理，包括它的安装和更新，不影响 Kettu、其他智能体与 npx。可设为 \"follow\"（跟随全局）、\"direct\"（不使用代理）或自定义代理 URL（如 http://proxy.example.com:8080）。",
+      "catalogDescription": "单独设置这个智能体的代理，包括它的安装和更新，不影响 Oinas、其他智能体与 npx。可设为 \"follow\"（跟随全局）、\"direct\"（不使用代理）或自定义代理 URL（如 http://proxy.example.com:8080）。",
       "keywords": "代理 网络 智能体 直连 绕过 proxy http https socks5 network direct bypass",
       "follow": "跟随全局",
       "direct": "不使用代理",
@@ -2061,8 +2061,8 @@
         "kettuThreshold": "回合结束后上下文达到此比例时自动发送 /compact（默认 85%）。"
       },
       "off": "关闭",
-      "older": "{{host}} 需要升级到 Kettu {{version}} 或更高版本才能修改此项。",
-      "olderGeneric": "这台电脑需要升级到 Kettu {{version}} 或更高版本才能修改此项。",
+      "older": "{{host}} 需要升级到 Oinas {{version}} 或更高版本才能修改此项。",
+      "olderGeneric": "这台电脑需要升级到 Oinas {{version}} 或更高版本才能修改此项。",
       "perModel": "可以给所有模型设一个，也可以给某个模型另设。",
       "range": "范围是 {{min}} 到 {{max}}",
       "use": "使用 {{value}}",
@@ -2108,7 +2108,7 @@
     "usageUpdated": "{{ago}}读取",
     "refreshUsage": "重新读取套餐用量",
     "versionGroup": "版本",
-    "ownInstaller": "由它自己的安装程序更新，不经过 Kettu。",
+    "ownInstaller": "由它自己的安装程序更新，不经过 Oinas。",
     "update": {
       "mark": "{{names}} 有可用更新",
       "check": "检查更新",
@@ -2157,11 +2157,11 @@
       "installing": "正在安装…",
       "cancel": "取消安装",
       "failed": "安装失败，重试",
-      "missingLineAdapter": "尚未安装。点“安装”，Kettu 会把它的适配器装进自己的数据目录。",
-      "missingLineSdk": "尚未安装。点“安装”，Kettu 会把它的 SDK 装进自己的数据目录。",
+      "missingLineAdapter": "尚未安装。点“安装”，Oinas 会把它的适配器装进自己的数据目录。",
+      "missingLineSdk": "尚未安装。点“安装”，Oinas 会把它的 SDK 装进自己的数据目录。",
       "title": "安装 {{name}}",
-      "body": "Kettu 在后台装好它，装完这一页会直接变成已安装的状态。",
-      "adapterBody": "Kettu 会把 {{package}} 装进自己的数据目录，用你的 Node.js 运行。",
+      "body": "Oinas 在后台装好它，装完这一页会直接变成已安装的状态。",
+      "adapterBody": "Oinas 会把 {{package}} 装进自己的数据目录，用你的 Node.js 运行。",
       "notFound": "未找到",
       "progressTitle": "正在安装 {{name}}",
       "failedTitle": "安装失败",
@@ -2172,23 +2172,23 @@
     "default": "默认",
     "footerBefore": "要用别的程序，先到 ",
     "footerAfter": " 里安装。",
-    "registrationNote": "首次启动和在 Kettu 里安装的 Harness 会自动添加；其他请手动添加。",
+    "registrationNote": "首次启动和在 Oinas 里安装的 Harness 会自动添加；其他请手动添加。",
     "onHarness": "运行于 {{harness}}",
     "openHarness": "到 Harness 里打开 {{harness}}",
     "mcpServers": {
       "limit": {
-        "copy": "{{agent}} 自身配置里的同名服务器 Kettu 无法关闭，市场里关掉的工具仍可能经那边可用。",
-        "alias": "若 {{agent}} 自身配置用别的名字配了同一服务器，Kettu 无法关闭那一份。",
-        "extension": "若 {{agent}} 装了其他 MCP 扩展，Kettu 无法关闭其自身配置里的服务器。"
+        "copy": "{{agent}} 自身配置里的同名服务器 Oinas 无法关闭，市场里关掉的工具仍可能经那边可用。",
+        "alias": "若 {{agent}} 自身配置用别的名字配了同一服务器，Oinas 无法关闭那一份。",
+        "extension": "若 {{agent}} 装了其他 MCP 扩展，Oinas 无法关闭其自身配置里的服务器。"
       },
       "name": "MCP 服务器",
-      "description": "Kettu 自带的服务器，以及你安装的服务器。在市场中管理。",
+      "description": "Oinas 自带的服务器，以及你安装的服务器。在市场中管理。",
       "open": "打开市场"
     },
     "openHarnessButton": "打开",
     "harness": "Harness",
     "signInRow": "登录",
-    "signInRowHint": "由 Harness 自己在终端里登录，Kettu 不经手凭据。",
+    "signInRowHint": "由 Harness 自己在终端里登录，Oinas 不经手凭据。",
     "signInAgain": "在终端中重新登录",
     "antigravity": {
       "addDescription": "每个智能体拥有专属隔离目录、登录态与额度，互不串扰。",
@@ -2261,7 +2261,7 @@
     },
     "empty": {
       "title": "还没有智能体",
-      "description": "添加第一个智能体开始使用。如果它的 Harness 还没安装，Kettu 会先帮你安装。",
+      "description": "添加第一个智能体开始使用。如果它的 Harness 还没安装，Oinas 会先帮你安装。",
       "installed": "已经有可用的 Harness。选择一个，沿用现有的配置，或创建独立的配置。",
       "keywords": "空 首次 设置 Harness 安装 添加"
     },
@@ -2272,7 +2272,7 @@
       "title": "移除 {{name}}？",
       "body": "移除后不能再用它开新会话，也不能继续它的会话。",
       "trash": "同时把它的配置目录移到废纸篓",
-      "trashHint": "目录是 Kettu 建的，里面有它的登录凭据和会话记录，可以从废纸篓放回。",
+      "trashHint": "目录是 Oinas 建的，里面有它的登录凭据和会话记录，可以从废纸篓放回。",
       "keepsFolder": "它的配置目录是你选的，原样保留。",
       "keepsDefault": "它使用终端里 {{name}} 的配置，这不会改动；Harness 也不会被卸载。",
       "buttonEllipsis": "移除…",
@@ -2320,7 +2320,7 @@
       "folderDefault": "沿用现有的配置",
       "folderDefaultHint": "终端里的 {{name}} 也使用这个目录，账号和设置是同一份。",
       "folderNew": "新建一个",
-      "folderNewHint": "Kettu 在你的主目录下的 .kettu/agents 里新建，加好后登录。",
+      "folderNewHint": "Oinas 在你的主目录下的 .kettu/agents 里新建，加好后登录。",
       "folderExisting": "用已有的",
       "folderExistingHint": "选择一个，与它共用设置和登录。",
       "choose": "选择…",
@@ -2380,22 +2380,22 @@
       "key": "API key",
       "model": "模型",
       "modelPlaceholder": "可选，留空用 {{name}} 的默认",
-      "noteClaude": "存入此智能体目录的 settings.json，Kettu 不留副本；终端运行 {{command}} 也共用。",
-      "noteCodex": "经 codex login 保存，Kettu 不留副本；如需其他服务商请在目录的 config.toml 配置。",
-      "noteCodebuddy": "存入此智能体目录的 settings.json，Kettu 不留副本。国际站于 codebuddy.ai/profile/keys、国内站于 copilot.tencent.com/profile 创建。",
-      "noteDeepSeek": "保存在 DeepSeek Harness 自己的配置目录中，Kettu 不留副本。",
-      "noteGlm": "存入配置目录的 credentials.json，Kettu 不留副本。在 z.ai/manage-apikey/apikey-list 创建；环境变量 Z_AI_API_KEY 优先。",
+      "noteClaude": "存入此智能体目录的 settings.json，Oinas 不留副本；终端运行 {{command}} 也共用。",
+      "noteCodex": "经 codex login 保存，Oinas 不留副本；如需其他服务商请在目录的 config.toml 配置。",
+      "noteCodebuddy": "存入此智能体目录的 settings.json，Oinas 不留副本。国际站于 codebuddy.ai/profile/keys、国内站于 copilot.tencent.com/profile 创建。",
+      "noteDeepSeek": "保存在 DeepSeek Harness 自己的配置目录中，Oinas 不留副本。",
+      "noteGlm": "存入配置目录的 credentials.json，Oinas 不留副本。在 z.ai/manage-apikey/apikey-list 创建；环境变量 Z_AI_API_KEY 优先。",
       "baseUrlOptional": "Base URL（可选）",
       "modelOptional": "模型（可选）",
-      "envSet": "已设置。Kettu 保存它，只在 {{name}} 启动时交给它。"
+      "envSet": "已设置。Oinas 保存它，只在 {{name}} 启动时交给它。"
     },
     "needsSignInLine": "需要你登录",
     "needsProviderLine": "未配置模型服务商",
     "signInPill": "登录",
     "addProviderPill": "配置服务商",
     "notCreatedLine": "尚未创建。",
-    "createdByKettu": "由 Kettu 创建",
-    "chosenInKettu": "在 Kettu 中选定",
+    "createdByKettu": "由 Oinas 创建",
+    "chosenInKettu": "在 Oinas 中选定",
     "setByLine": "由 {{env}} 设定",
     "color": {
       "name": "颜色",
@@ -2441,7 +2441,7 @@
       "noMatches": "没有匹配的厂商。",
       "key": {
         "title": "{{name}} 的 API key",
-        "description": "key 由 OpenCode 保存。Kettu 仅用它向对应厂商查询用量。",
+        "description": "key 由 OpenCode 保存。Oinas 仅用它向对应厂商查询用量。",
         "label": "API key",
         "save": "保存 key"
       },
@@ -2470,7 +2470,7 @@
       "stopped": "登录还没结束，终端就停止了。",
       "copied": "没能打开终端，已复制登录命令。{{reason}}",
       "copyFailed": "没能打开终端，也没能复制登录命令。{{reason}}",
-      "hostTooOld": "请先更新那台电脑上的 Kettu，再从这里登录。"
+      "hostTooOld": "请先更新那台电脑上的 Oinas，再从这里登录。"
     },
     "idle": {
       "group": "空闲会话",
@@ -2666,13 +2666,13 @@
       "title": "自定义模型网关",
       "unlisted": "还没读到网关的模型列表，菜单里先用 {{agent}} 自带的模型。",
       "fromFile": "地址和 key 读自 {{file}}。",
-      "fromFileUntouched": "地址和 key 读自 {{file}}，Kettu 不改这个文件。",
+      "fromFileUntouched": "地址和 key 读自 {{file}}，Oinas 不改这个文件。",
       "fromEnvironment": "地址和 key 来自环境变量。"
     },
     "modelProviders": {
       "models_other": "{{count}} 个模型",
       "unread": "{{name}} 启动过一次后显示。",
-      "hint": "点「添加厂商」在终端打开 {{name}}，用 /login 登录或配置 API key；Kettu 不接触凭据。",
+      "hint": "点「添加厂商」在终端打开 {{name}}，用 /login 登录或配置 API key；Oinas 不接触凭据。",
       "title": "模型服务商",
       "sectionSubtitle": "打开后，它的模型就出现在 {{agent}} 的模型菜单里",
       "pickButton": "选 API",
@@ -2708,7 +2708,7 @@
       "setApiKey": "填写 API Key",
       "replaceApiKey": "更换 API Key",
       "convertedBadge": "经转换",
-      "conversionFootnote": "经转换：接口和 {{agent}} 不一样，由 Kettu 在本机转换后使用。",
+      "conversionFootnote": "经转换：接口和 {{agent}} 不一样，由 Oinas 在本机转换后使用。",
       "bridge": {
         "downloading": "正在下载协议转换组件… {{percent}}%",
         "verifying": "正在校验协议转换组件…",
@@ -2718,13 +2718,13 @@
           "network": "无法连接下载服务器。请检查网络或代理后重试。",
           "integrity": "下载的文件与签名校验值不一致，未安装。",
           "untrusted": "下载内容的签名校验未通过，未安装。",
-          "not_found": "此版本的 Kettu 没有适用于这台电脑的协议转换组件。",
+          "not_found": "此版本的 Oinas 没有适用于这台电脑的协议转换组件。",
           "invalid": "协议转换组件不支持这台电脑。",
           "io": "无法保存协议转换组件。请检查磁盘空间后重试。",
           "unknown": "下载时出错，请稍后重试。"
         }
       },
-      "convertToggleLabel": "接口对不上时由 Kettu 转换",
+      "convertToggleLabel": "接口对不上时由 Oinas 转换",
       "convertToggleHint": "{{agent}}（{{agentProto}}）与 {{provider}}（{{providerProto}}）协议不同，关闭后不可用。",
       "incompatNoEndpoint": "{{name}} 需要 {{needs}} 协议，这个 API 还没填地址。",
       "incompatProtocol": "{{name}} 只接 {{needs}}，这个 API 只有 {{has}} 地址。",
@@ -2737,7 +2737,7 @@
       "followSessionModel": "跟随会话所选模型",
       "contextAuto": "跟随模型默认",
       "save": "保存",
-      "bindingDescription": "Kettu 中的会话将按 {{protocol}} 协议直连该 API 接口。",
+      "bindingDescription": "Oinas 中的会话将按 {{protocol}} 协议直连该 API 接口。",
       "bindingDescriptionGeneric": "设置这个 API 在该智能体里的模型、上下文长度与终端配置。",
       "terminalTitle": "也写进终端配置",
       "terminalWriteLabel": "写进终端配置",
@@ -2748,7 +2748,7 @@
       "disconnect": "从 {{name}} 断开",
       "factProtocol": "协议",
       "importLocalNoKey": "本机反代（免密钥）",
-      "importMatchedTitle": "已与 Kettu 里的「{{name}}」匹配",
+      "importMatchedTitle": "已与 Oinas 里的「{{name}}」匹配",
       "importMatchedHint": "导入后直接用这个服务商，不会重复创建。",
       "officialRow": {
         "officialTitle": "官方账号",
@@ -2770,7 +2770,7 @@
       "reading": "正在读取模型服务商…",
       "readFailed": {
         "title": "无法读取模型服务商",
-        "tooOld": "那台电脑上的 Kettu 版本太旧，无法在这里显示。请先在那台电脑上更新。"
+        "tooOld": "那台电脑上的 Oinas 版本太旧，无法在这里显示。请先在那台电脑上更新。"
       },
       "expandAccount": "展开管理",
       "collapseAccount": "收起",
@@ -2791,7 +2791,7 @@
       },
       "reason": {
         "upstream": "上游限制",
-        "kettu": "Kettu 尚未接入"
+        "kettu": "Oinas 尚未接入"
       },
       "items": {
         "steering": "运行中插入消息",
@@ -2815,7 +2815,7 @@
         "agyForkHistoryFallback": "支持原生整会话分叉（agy 1.5.23+）；历史消息点分叉自动降级为上下文延续",
         "agyForkMinVersion": "需要 Antigravity CLI 1.5.23 或更高版本",
         "agyRewindMinVersion": "需要 Antigravity CLI 1.5.28 或更高版本（通过原生按轮次分叉实现）",
-        "agyRewindViaFork": "通过原生按轮次会话分叉实现（需 agy 1.5.28+）；文件改动仍由 Kettu 撤销本轮处理",
+        "agyRewindViaFork": "通过原生按轮次会话分叉实现（需 agy 1.5.28+）；文件改动仍由 Oinas 撤销本轮处理",
         "clineModelRequestsOnly": "支持单会话模型请求记录；用量页历史统计尚未接入",
         "clineSdkOnly": "仅在 Cline SDK 模式下可用（ACP 回退或已压缩会话不支持）",
         "codexEstimatesOnly": "仅估算 Skills 与 MCP 定义占用，无完整分类构成",
@@ -2825,10 +2825,10 @@
         "limitsAdministratorManaged": "套餐用量由管理员统一管理",
         "limitsHarnessDoesNotOffer": "上游未提供套餐用量读取接口",
         "limitsModelProviderManaged": "套餐用量由各模型服务商自行管理",
-        "limitsNotYetSupported": "Kettu 尚未接入该智能体的套餐用量读取",
+        "limitsNotYetSupported": "Oinas 尚未接入该智能体的套餐用量读取",
         "limitsVendorDisallows": "厂商不允许第三方应用读取套餐用量",
         "noSilentSessionDelete": "上游不支持静默删除临时侧边会话",
-        "piExtensionRequired": "通过 Kettu 的 Pi 扩展接入（需 Pi 1.0 及以上）",
+        "piExtensionRequired": "通过 Oinas 的 Pi 扩展接入（需 Pi 1.0 及以上）",
         "sideChatHiddenCopyOnly": "通过隐藏会话携带对话摘要副本回答",
         "zcodeMcpMinVersion": "需要 ZCode CLI 0.16.9 或更高版本"
       },
@@ -2859,7 +2859,7 @@
   },
   "about": {
     "version": {
-      "description": "面向 Claude Code、Codex、opencode 和 Pi 的桌面工作台。",
+      "description": "为区别于上游 Kettu 的 Electron 版，GPUI 版更名为 Oinas。",
       "line": "版本 {{version}} · {{system}}",
       "hostLine": "主机 · 版本 {{version}} · {{system}}",
       "hostLineNamed": "{{host}} · 版本 {{version}} · {{system}}"
@@ -2879,14 +2879,14 @@
       "downloadProgress": "下载进度",
       "ready": "{{version}} 已下载，可以安装",
       "available": "{{version}} 已发布",
-      "movesFirst": "Kettu 无法在当前位置更新，「更新」会先把它移到“应用程序”文件夹。",
-      "movesFirstDisk": "Kettu 不在这台 Mac 的启动磁盘上，直接更新一旦失败，应用可能会丢失。「更新」会先把它移到“应用程序”文件夹。",
-      "moving": "正在把 Kettu 移到“应用程序”…",
+      "movesFirst": "Oinas 无法在当前位置更新，「更新」会先把它移到“应用程序”文件夹。",
+      "movesFirstDisk": "Oinas 不在这台 Mac 的启动磁盘上，直接更新一旦失败，应用可能会丢失。「更新」会先把它移到“应用程序”文件夹。",
+      "moving": "正在把 Oinas 移到“应用程序”…",
       "failed": "无法检查更新",
       "githubUnreachable": "连不上 GitHub",
       "githubUnreachableDetail": "现在只从 GitHub 检查更新。把下载来源改回「自动」，就能同时使用 Kettu 的下载服务。",
       "githubUnreachableLocal": "本地模式下只从 GitHub 检查更新。",
-      "moveFailed": "无法把 Kettu 移到“应用程序”",
+      "moveFailed": "无法把 Oinas 移到“应用程序”",
       "offDevelopment": "开发版本中不提供更新",
       "offPackageManager": "更新由你的包管理器安装",
       "check": "检查更新",
@@ -2894,10 +2894,10 @@
       "restart": "重启以更新",
       "update": "更新",
       "download": "下载",
-      "downloadDetail": "Kettu 会下载安装程序并打开它，把 Kettu 拖到“应用程序”即可更新。",
+      "downloadDetail": "Oinas 会下载安装程序并打开它，把 Oinas 拖到“应用程序”即可更新。",
       "whatsNew": "更新内容",
-      "none": "这台电脑上的 Kettu 不在这里更新",
-      "noneDetail": "这台电脑上的 Kettu 按安装它的方式更新。",
+      "none": "这台电脑上的 Oinas 不在这里更新",
+      "noneDetail": "这台电脑上的 Oinas 按安装它的方式更新。",
       "readyDetail": "重启后完成更新。你的会话会回来。",
       "readyWaiting_other": "{{count}} 个会话完成后会自己重启。",
       "readyWaitingSoon": "马上会自己重启。",
@@ -2908,8 +2908,8 @@
       "stopSkipping": "取消跳过",
       "skippedNote": "已跳过，有更新的版本时再提醒",
       "skippedVersion": "已跳过 {{version}}",
-      "skippedInstalls": "已跳过，但系统已准备好这个更新，退出 Kettu 时仍会安装",
-      "discardedInstalls": "系统已准备好 {{version}}，无法撤销，退出 Kettu 时仍会安装"
+      "skippedInstalls": "已跳过，但系统已准备好这个更新，退出 Oinas 时仍会安装",
+      "discardedInstalls": "系统已准备好 {{version}}，无法撤销，退出 Oinas 时仍会安装"
     },
     "channel": {
       "name": "更新模式",
@@ -2984,7 +2984,7 @@
     }
   },
   "pages": {
-    "general": "界面语言、Kettu 怎么启动，以及窗口的行为。",
+    "general": "界面语言、Oinas 怎么启动，以及窗口的行为。",
     "conversation": "输入框、消息怎么显示、会话标题、看板和问答。",
     "conversation_web": "输入框、消息显示、标题、看板和问答；部分选项作用于 {{host}}。",
     "appearance": "主题、颜色模式、缩放和文字大小。改动立即生效。",
@@ -3001,9 +3001,9 @@
     "git": "顶栏的分支与更改、PR 和它的检查结果；检查没过时，AutoFix 会自己修。",
     "advanced": "网络代理和诊断。",
     "advanced_web": "{{host}} 的网络代理和诊断。",
-    "updates": "管理各台电脑的 Kettu 和智能体更新，以及更新偏好。",
-    "updates_web": "查看 {{host}} 的 Kettu 版本与更新状态。",
-    "about": "Kettu 的版本、代码仓库和联系方式。",
+    "updates": "管理各台电脑的 Oinas 和智能体更新，以及更新偏好。",
+    "updates_web": "查看 {{host}} 的 Oinas 版本与更新状态。",
+    "about": "Oinas 的版本、代码仓库和联系方式。",
     "archived": "从侧边栏移走但仍保留。恢复项目、工作流或会话即可放回原处。",
     "artifacts": "页面要读取项目文件或向你的智能体提问时会先问你。只保存自己数据的页面不会问。",
     "sharing": "把产物发布为链接，可发到 Kettu 或你自己的 Cloudflare。",
@@ -3016,13 +3016,13 @@
     "providers_web": "管理 {{host}} 上的第三方 API 和本机反代，密钥加密保存在 {{host}}。",
     "memory": "智能体记下的关于你和各个项目的事，存在这台电脑上，交给每个智能体。",
     "memory_web": "智能体记下的关于你和各个项目的事，存在 {{host}} 上，交给那里的每个智能体。",
-    "hosts": "这台电脑连接的、运行 Kettu 的其他电脑。它们的会话会显示在侧边栏中。",
+    "hosts": "这台电脑连接的、运行 Oinas 的其他电脑。它们的会话会显示在侧边栏中。",
     "devices": "智能体不用先问就能使用的模拟器和手机。",
     "ssh-servers": "智能体能登录上去执行命令的服务器。",
     "computer-use": "让智能体读取并操作这台电脑上的桌面应用，同一时间只用一个应用、只给一个会话。",
     "computer-use_web": "让智能体读取并操作 {{host}} 上的桌面应用，同一时间只用一个应用、只给一个会话。",
-    "system-permissions": "macOS 授予 Kettu 的系统权限，智能体和终端会继承。",
-    "system-permissions_web": "macOS 在 {{host}} 上授予 Kettu 的系统权限，智能体和终端会继承。",
+    "system-permissions": "macOS 授予 Oinas 的系统权限，智能体和终端会继承。",
+    "system-permissions_web": "macOS 在 {{host}} 上授予 Oinas 的系统权限，智能体和终端会继承。",
     "project-config": "各项目本地配置、技能、Hook 与 MCP 的授权记录。",
     "project-config_web": "{{host}} 上各项目本地配置、技能、Hook 与 MCP 的授权记录。",
     "workflows": "让智能体按步骤把一件事做完。",
@@ -3031,8 +3031,8 @@
     "bots_web": "{{host}} 上的 Bot，以及它们开的工作会话。",
     "devtools": "智能体用到的 Git、工作树和终端。",
     "devtools_web": "{{host}} 上智能体用到的 Git、工作树和终端。",
-    "permissions": "Kettu 和智能体在这台电脑上能做什么，以及哪些不用先问就能用。",
-    "permissions_web": "Kettu 和智能体在 {{host}} 上能做什么，以及哪些不用先问就能用。",
+    "permissions": "Oinas 和智能体在这台电脑上能做什么，以及哪些不用先问就能用。",
+    "permissions_web": "Oinas 和智能体在 {{host}} 上能做什么，以及哪些不用先问就能用。",
     "migration": "从其他工具只读导入项目、会话和 Bot，不迁移凭据。",
     "migration_web": "在 {{host}} 上只读导入项目、会话和 Bot，不迁移凭据。",
     "storage": "会话、导入、用量记录、磁盘清理和数据文件夹。",
@@ -3152,7 +3152,7 @@
     "builtinMcp": {
       "group": "内置能力",
       "name": "在智能体中启用产物",
-      "description": "在「Kettu 内置能力」管理产物工具；关闭同步停用内置技能，对新会话生效。",
+      "description": "在「Oinas 内置能力」管理产物工具；关闭同步停用内置技能，对新会话生效。",
       "keywords": "关闭产物 禁用 产物 mcp 工具 技能 kettu-artifacts 内置能力 开关 精简编码 disable artifacts builtin",
       "enabled": "已开启",
       "disabled": "已关闭",
@@ -3229,7 +3229,7 @@
       "connected": "已连接",
       "remove": "移除",
       "removeTitle": "移除 Cloudflare 账号？",
-      "removeBody": "Kettu 会删掉保存的 API token；已发布的页面仍在线，要取消发布得重新连上这个账号。",
+      "removeBody": "Oinas 会删掉保存的 API token；已发布的页面仍在线，要取消发布得重新连上这个账号。",
       "removed": "已移除 Cloudflare 账号",
       "plainText": "此系统没有钥匙串，token 会以不加密的方式保存。",
       "dashboard": "在 Cloudflare 中选择子域名",
@@ -3258,7 +3258,7 @@
     },
     "none": {
       "title": "分享要用桌面应用",
-      "body": "发布产物由 Kettu 桌面应用来做，而 {{host}} 上运行的 Kettu 不带桌面应用。"
+      "body": "发布产物由 Oinas 桌面应用来做，而 {{host}} 上运行的 Oinas 不带桌面应用。"
     },
     "unlinked": {
       "title": "没有关联到产物",
@@ -3298,7 +3298,7 @@
       "placeholder": "主机名：{{hostname}}"
     },
     "hostname": "主机名：{{hostname}}",
-    "version": "Kettu {{version}}",
+    "version": "Oinas {{version}}",
     "via": {
       "direct": "直连",
       "directAt": "直连 · {{address}}",
@@ -3399,8 +3399,8 @@
     "sshUpdates": {
       "group": "SSH 守护进程",
       "autoUpdate": {
-        "name": "随 Kettu 桌面版自动更新远程 SSH 守护进程",
-        "description": "Kettu 桌面版更新后自动同步已连接的 SSH 电脑。有会话或终端在运行时会等它们结束后再重启。",
+        "name": "随 Oinas 桌面版自动更新远程 SSH 守护进程",
+        "description": "Oinas 桌面版更新后自动同步已连接的 SSH 电脑。有会话或终端在运行时会等它们结束后再重启。",
         "keywords": "ssh 守护进程 自动更新 同步 远程 电脑 版本"
       }
     },
@@ -3415,8 +3415,8 @@
       "offlineSince": "离线 · {{ago}}",
       "disconnected": "已手动断开",
       "removed": "已被移除",
-      "update_client": "要更新这台电脑的 Kettu",
-      "update_host": "要更新它上面的 Kettu",
+      "update_client": "要更新这台电脑的 Oinas",
+      "update_host": "要更新它上面的 Oinas",
       "other_account": "另一个账号",
       "relay": {
         "unreachable": "离线 · 连不上 Kettu 中继",
@@ -3438,7 +3438,7 @@
         "host_unknown": "离线 · 尚未信任 SSH 主机密钥",
         "host_changed": "离线 · SSH 主机密钥已变更",
         "forwarding": "离线 · SSH 服务端未开启端口转发",
-        "refused": "离线 · 远端 Kettu 服务未运行"
+        "refused": "离线 · 远端 Oinas 服务未运行"
       }
     },
     "note": "要让其他设备连这台电脑，请到<link>远程控制</link>；「添加电脑…」用于连其他电脑。",
@@ -3451,7 +3451,7 @@
     "add": {
       "button": "添加电脑…",
       "title": "添加电脑",
-      "hint": "在对方 Kettu 打开 设置 › 远程控制 › 添加设备（或运行 <code>kettu pair</code>），粘贴配对链接或 8 位配对码（<code>kettu pair --code</code>）。",
+      "hint": "在对方 Oinas 打开 设置 › 远程控制 › 添加设备（或运行 <code>kettu pair</code>），粘贴配对链接或 8 位配对码（<code>kettu pair --code</code>）。",
       "label": "配对链接或 8 位配对码",
       "placeholder": "K7M9-P4X2 或 https://kettu.sh/pair#…",
       "add": "添加",
@@ -3460,7 +3460,7 @@
       "confirmTitle": "在那台电脑上确认",
       "confirmBody": "已连上，正在等那台电脑上点添加。确认之后才算添加，别人拿到这个链接也连不进来。",
       "confirmBodyCode": "确认那台电脑上显示相同的 6 位验证码后再点击添加。在那之前不会完成添加。",
-      "invalid": "请输入有效的 8 位配对码（如 K7M9-P4X2）或完整的 Kettu 配对链接。",
+      "invalid": "请输入有效的 8 位配对码（如 K7M9-P4X2）或完整的 Oinas 配对链接。",
       "code_not_found": "这个配对码无效、已过期或已被使用。请在对方电脑的“添加设备”里重新生成，或运行 kettu pair --code。",
       "code_rate_limited": "配对码尝试次数过多，请稍后再试。",
       "void": "这个配对码已经失效：过期了、用过了，或者那台电脑换了新码。在那台电脑上点添加设备，换一个新码再粘贴。",
@@ -3472,8 +3472,8 @@
       "self": "这是本机自己的配对码。要让别的设备连这台电脑，在那台设备上扫码或粘贴。",
       "other_host": "这个配对链接属于另一台电脑，不是 {{name}}。请在 {{name}} 上打开添加设备，粘贴那里的链接。",
       "device_limit": "这个账号的设备数已达上限。请先登出一台不再使用的设备，然后再试。",
-      "update_client": "这台电脑的 Kettu 太旧，连不了那台电脑。更新 Kettu 后再试。",
-      "update_host": "那台电脑上的 Kettu 太旧，这台电脑连不了。在那台电脑上更新 Kettu 后再试。",
+      "update_client": "这台电脑的 Oinas 太旧，连不了那台电脑。更新 Oinas 后再试。",
+      "update_host": "那台电脑上的 Oinas 太旧，这台电脑连不了。在那台电脑上更新 Oinas 后再试。",
       "retry": "重试",
       "newLink": "粘贴新链接",
       "added": "已添加 {{name}}",
@@ -3494,13 +3494,13 @@
       "ssh": {
         "label": "SSH 地址",
         "placeholder": "lin@dev-box",
-        "note": "Kettu 使用你的 ssh 配置，从不读取或保存你的密钥。",
+        "note": "Oinas 使用你的 ssh 配置，从不读取或保存你的密钥。",
         "connect": "连接",
         "steps": {
           "label": "进度",
           "connecting": "经 SSH 登录",
-          "installing": "安装 Kettu {{version}}",
-          "updating": "把 Kettu 从 {{from}} 更新到 {{to}}",
+          "installing": "安装 Oinas {{version}}",
+          "updating": "把 Oinas 从 {{from}} 更新到 {{to}}",
           "adding": "添加这台电脑",
           "opening": "打开加密通道",
           "done": "已完成",
@@ -3511,14 +3511,14 @@
         "errors": {
           "missing": "这台电脑上没有 ssh 程序。装上 OpenSSH 客户端后再试。",
           "unreachable": "连不上 {{target}}。检查地址，并确认这台电脑能连到那台机器，比如 VPN 已经连上。",
-          "auth": "{{target}} 拒绝登录。Kettu 仅支持免密密钥（带口令密钥请先 <code>ssh-add</code>）。请先在终端确认 <code>{{command}}</code> 能直接登录。",
+          "auth": "{{target}} 拒绝登录。Oinas 仅支持免密密钥（带口令密钥请先 <code>ssh-add</code>）。请先在终端确认 <code>{{command}}</code> 能直接登录。",
           "host_unknown": "这台电脑还不认识 {{target}} 的主机密钥。先在终端里用 <code>{{command}}</code> 连一次，核对指纹并接受，再回来重试。",
           "host_changed": "{{target}} 的主机密钥和这台电脑记下的不一样：可能有人在截取连接，也可能那台机器重装过。先问清楚，在终端里改好 known_hosts 再试。",
-          "forwarding": "{{target}} 的 SSH 服务器不转发连接，而 Kettu 需要它。在那台机器的服务器配置里用 <code>AllowTcpForwarding</code> 允许后再试。",
-          "unsupported": "{{target}} 运行的是 {{system}}，Kettu 没有它的 daemon。daemon 支持 x64 和 arm64 的 Linux，以及 Apple 芯片的 Mac。",
-          "noShell": "{{target}} 上没有 POSIX shell，装不了 Kettu。daemon 支持 x64 和 arm64 的 Linux，以及 Apple 芯片的 Mac。",
-          "install": "在 {{target}} 上安装 Kettu 失败。",
-          "not_running": "{{target}} 上装了 Kettu，但它的 daemon 没在运行。在那台机器上运行 <code>kettu service install</code> 或 <code>kettu run</code> 后再试。",
+          "forwarding": "{{target}} 的 SSH 服务器不转发连接，而 Oinas 需要它。在那台机器的服务器配置里用 <code>AllowTcpForwarding</code> 允许后再试。",
+          "unsupported": "{{target}} 运行的是 {{system}}，Oinas 没有它的 daemon。daemon 支持 x64 和 arm64 的 Linux，以及 Apple 芯片的 Mac。",
+          "noShell": "{{target}} 上没有 POSIX shell，装不了 Oinas。daemon 支持 x64 和 arm64 的 Linux，以及 Apple 芯片的 Mac。",
+          "install": "在 {{target}} 上安装 Oinas 失败。",
+          "not_running": "{{target}} 上装了 Oinas，但它的 daemon 没在运行。在那台机器上运行 <code>kettu service install</code> 或 <code>kettu run</code> 后再试。",
           "failed": "没能添加 {{target}}。"
         },
         "config": {
@@ -3570,8 +3570,8 @@
         "steps": {
           "waking": "正在唤醒 WSL 发行版…",
           "connecting": "正在检测 WSL 环境…",
-          "installing": "安装 Kettu {{version}}",
-          "updating": "把 Kettu 从 {{from}} 更新到 {{to}}",
+          "installing": "安装 Oinas {{version}}",
+          "updating": "把 Oinas 从 {{from}} 更新到 {{to}}",
           "adding": "关联这台电脑",
           "opening": "打开加密通道"
         },
@@ -3595,9 +3595,9 @@
           "missing": "这台电脑尚未安装 WSL。请在 PowerShell 运行 <code>wsl --install</code> 安装后再试。",
           "wsl1Inline": "需要 WSL 2。请在 PowerShell 运行 <code>wsl --set-version {{distro}} 2</code> 升级。",
           "uninitialized": "{{distro}} 尚未完成首次初始化。请先在终端里打开它创建 Linux 用户名后再试。",
-          "unsupported": "{{distro}} 暂不支持 Kettu daemon（需要 x64/arm64 Linux 且 glibc 2.28+，暂不支持 Alpine 等 musl 系统）。",
-          "install": "在 {{distro}} 中安装 Kettu 失败。",
-          "notRunning": "{{distro}} 中已安装 Kettu，但 daemon 未能启动。请在 WSL 中运行 <code>kettu status</code> 查看日志。",
+          "unsupported": "{{distro}} 暂不支持 Oinas daemon（需要 x64/arm64 Linux 且 glibc 2.28+，暂不支持 Alpine 等 musl 系统）。",
+          "install": "在 {{distro}} 中安装 Oinas 失败。",
+          "notRunning": "{{distro}} 中已安装 Oinas，但 daemon 未能启动。请在 WSL 中运行 <code>kettu status</code> 查看日志。",
           "failed": "未能添加 {{distro}}。"
         }
       },
@@ -3639,37 +3639,37 @@
       "updateRelay": {
         "button": "更新中继…",
         "title": "更新 {{name}} 的中继",
-        "hint": "在 {{name}} 的 Kettu 里打开 设置 › 远程控制 › 添加设备，或在上面运行 <code>kettu pair</code>，把显示的链接粘贴到这里。这会更新 {{name}} 的中继和地址，不用先移除。",
+        "hint": "在 {{name}} 的 Oinas 里打开 设置 › 远程控制 › 添加设备，或在上面运行 <code>kettu pair</code>，把显示的链接粘贴到这里。这会更新 {{name}} 的中继和地址，不用先移除。",
         "submit": "更新"
       },
       "sshTarget": "SSH 地址",
-      "sshNote": "Kettu 用你自己的 SSH 配置和 agent 连 {{name}}，和在终端里运行 ssh {{target}} 一样。",
+      "sshNote": "Oinas 用你自己的 SSH 配置和 agent 连 {{name}}，和在终端里运行 ssh {{target}} 一样。",
       "wsl": {
         "distro": "WSL 发行版",
         "modeSystemd": "systemd 服务守护",
-        "modeDirect": "由 Kettu 直接托管（无 systemd）",
+        "modeDirect": "由 Oinas 直接托管（无 systemd）",
         "wake": "唤醒并连接",
         "disconnect": "断开",
         "updating": "正在 WSL 中更新到 {{version}}…",
-        "otherHost": "{{distro}} 中的 Kettu daemon 主机密钥与 {{name}} 不一致。",
-        "note": "经 wsl.exe 加密桥接并保活 {{distro}}；退出或断开仅释放 Kettu 句柄，绝不执行 wsl --shutdown。",
+        "otherHost": "{{distro}} 中的 Oinas daemon 主机密钥与 {{name}} 不一致。",
+        "note": "经 wsl.exe 加密桥接并保活 {{distro}}；退出或断开仅释放 Oinas 句柄，绝不执行 wsl --shutdown。",
         "startup": {
           "name": "启动方式",
-          "on_launch": "随 Kettu 启动",
+          "on_launch": "随 Oinas 启动",
           "on_demand": "连接时唤醒",
           "manual": "仅手动",
           "hint": {
-            "on_launch": "打开 Kettu 时自动唤醒并连接，关闭所有 WSL 终端后仍保持在线。",
+            "on_launch": "打开 Oinas 时自动唤醒并连接，关闭所有 WSL 终端后仍保持在线。",
             "on_demand": "启动时不唤醒以节省内存；切换到该主机或点击唤醒后自动拉起并保活。",
             "manual": "不自动唤醒；始终保持待机，直到手动点击「唤醒并连接」。"
           }
         },
         "failed": {
-          "update": "没能在 {{distro}} 中更新 Kettu。",
+          "update": "没能在 {{distro}} 中更新 Oinas。",
           "wake": "没能唤醒并连接 {{distro}}。",
           "disconnect": "没能断开 {{distro}}。",
           "startup": "没能保存 {{distro}} 的启动方式。",
-          "uninstall": "没能从 {{distro}} 卸载 Kettu。"
+          "uninstall": "没能从 {{distro}} 卸载 Oinas。"
         }
       },
       "self": "这台电脑在 {{name}} 上",
@@ -3711,27 +3711,27 @@
         "action": "再次添加…"
       },
       "update_client": {
-        "title": "要更新这台电脑的 Kettu",
-        "body": "{{name}} 上的 Kettu 不再接受这台电脑的版本。这台电脑的 Kettu 更新后会自动重连。"
+        "title": "要更新这台电脑的 Oinas",
+        "body": "{{name}} 上的 Oinas 不再接受这台电脑的版本。这台电脑的 Oinas 更新后会自动重连。"
       },
       "update_host": {
-        "title": "要更新 {{name}} 上的 Kettu",
-        "body": "{{name}} 上的 Kettu 太旧，读不懂这台电脑说的。在它上面更新 Kettu 后会自动连上。"
+        "title": "要更新 {{name}} 上的 Oinas",
+        "body": "{{name}} 上的 Oinas 太旧，读不懂这台电脑说的。在它上面更新 Oinas 后会自动连上。"
       },
       "other_account": {
         "title": "{{name}} 属于另一个账号",
         "body": "这台电脑属于另一个 Kettu 账号，用那个账号登录后才能用。"
       },
       "kettu": {
-        "name": "Kettu",
+        "name": "Oinas",
         "older": "{{version}}，比这台电脑旧",
         "update": "更新到 {{version}}",
         "updating": "正在经 SSH 更新到 {{version}}…",
         "waitingIdle": "正在等待活跃会话与终端结束后更新到 {{version}}",
-        "failedTitle": "没能把 {{name}} 上的 Kettu 更新到 {{version}}",
-        "foreground": "{{name}} 上的 Kettu 正在前台运行且未安装服务，无法经 SSH 自动重启。请在那台机器上运行 <code>kettu update</code> 后重启 <code>kettu run</code>，或先停掉它再运行 <code>kettu service install</code>。",
-        "confirmTitle": "更新 {{name}} 上的 Kettu？",
-        "confirmBody": "更新到 {{version}} 要重启那里的 Kettu，下面这些会被停掉：",
+        "failedTitle": "没能把 {{name}} 上的 Oinas 更新到 {{version}}",
+        "foreground": "{{name}} 上的 Oinas 正在前台运行且未安装服务，无法经 SSH 自动重启。请在那台机器上运行 <code>kettu update</code> 后重启 <code>kettu run</code>，或先停掉它再运行 <code>kettu service install</code>。",
+        "confirmTitle": "更新 {{name}} 上的 Oinas？",
+        "confirmBody": "更新到 {{version}} 要重启那里的 Oinas，下面这些会被停掉：",
         "confirmBackgroundWarning": "内置终端启动的后台进程也会一起终止。",
         "confirmCgroupWarning": "重启会立即终止这些进程，含 nohup / setsid 启动的。",
         "confirm": "更新",
@@ -3743,11 +3743,11 @@
         "reconnect": "立即重连",
         "startup": {
           "name": "连接方式",
-          "on_launch": "随 Kettu 启动",
+          "on_launch": "随 Oinas 启动",
           "on_demand": "连接时唤醒",
           "manual": "仅手动",
           "hint": {
-            "on_launch": "打开 Kettu 时自动建立 SSH 连接，断线后自动重试重连。",
+            "on_launch": "打开 Oinas 时自动建立 SSH 连接，断线后自动重试重连。",
             "on_demand": "启动时不连，交互或派发任务时自动唤醒，空闲后回到待机。",
             "manual": "仅手动点击「连接」时建立连接，任务中途断线时短暂重连。"
           }
@@ -3761,15 +3761,15 @@
         "change": "修改…",
         "targetPort": "{{target}} · 端口 {{port}}",
         "changeTitle": "{{name}} 的 SSH 地址",
-        "changeBody": "Kettu 会先经新地址登录，确认那里是 {{name}} 上的 Kettu 才换。",
-        "pickBody": "从你的 SSH 配置里挑一台；保存时 Kettu 会确认它连到的是 {{name}}。",
+        "changeBody": "Oinas 会先经新地址登录，确认那里是 {{name}} 上的 Oinas 才换。",
+        "pickBody": "从你的 SSH 配置里挑一台；保存时 Oinas 会确认它连到的是 {{name}}。",
         "fromConfig": "从 SSH 配置里挑…",
         "backToForm": "回到地址",
         "use": "用这台",
         "useAlias": "用 {{alias}}",
         "current": "现在用的",
         "checking": "正在登录 {{target}}，确认它连到的是 {{name}}…",
-        "otherAddress": "{{target}} 连到的是另一台机器，不是 {{name}}：那里的 Kettu 是另一个身份，或者根本没装。地址没有改；要用那台机器，请从添加电脑加它。",
+        "otherAddress": "{{target}} 连到的是另一台机器，不是 {{name}}：那里的 Oinas 是另一个身份，或者根本没装。地址没有改；要用那台机器，请从添加电脑加它。",
         "otherHost": "{{target}} 现在连到的是另一台机器，不是 {{name}}，所以那里什么都没动。如果 {{name}} 换了地址，先修改它的 SSH 地址。",
         "busy": "{{name}} 上正在做别的改动，等它做完再试。",
         "terminal": "{{command}}，在 {{project}} 的终端里",
@@ -3778,21 +3778,21 @@
         "backgroundProcessPid": "{{command}}（PID {{pid}}，后台进程）",
         "backgroundProcessProject": "{{command}}（PID {{pid}}，{{project}} 后台进程）",
         "failed": {
-          "update": "没能更新 {{name}} 上的 Kettu。",
+          "update": "没能更新 {{name}} 上的 Oinas。",
           "address": "没能登录 {{target}}，地址没有改。",
           "reconnect": "连不上 {{name}}。",
           "disconnect": "没能断开 {{name}}。",
           "startup": "没能保存 {{name}} 的连接方式。",
           "idleTimeout": "没能保存 {{name}} 的空闲自动断开设置。",
-          "uninstall": "没能从 {{name}} 卸载 Kettu。"
+          "uninstall": "没能从 {{name}} 卸载 Oinas。"
         }
       },
       "uninstall": {
-        "option": "同时从 {{name}} 卸载 Kettu",
+        "option": "同时从 {{name}} 卸载 Oinas",
         "optionHint": "停掉并移除它的服务，删掉程序；智能体自己的登录（比如 ~/.claude）和你的项目都不动。",
         "data": "同时删掉它的会话和设置",
-        "dataHint": "删掉 {{name}} 上的 {{folder}} 和日志，也就是那里 Kettu 的会话、设置和身份。",
-        "body": "会从 {{name}} 卸载 Kettu，这台电脑也不再记着它；和它配对的其他设备也连不上它了。",
+        "dataHint": "删掉 {{name}} 上的 {{folder}} 和日志，也就是那里 Oinas 的会话、设置和身份。",
+        "body": "会从 {{name}} 卸载 Oinas，这台电脑也不再记着它；和它配对的其他设备也连不上它了。",
         "turnsSingle": "这一轮正在 {{name}} 上运行，会被停掉：",
         "turns_other": "这些轮次正在 {{name}} 上运行，会被停掉：",
         "activeWork": "以下正在 {{name}} 上运行的会话、内置终端或后台进程会被停掉：",
@@ -3802,9 +3802,9 @@
         "confirm": "卸载并移除",
         "working": "正在卸载…",
         "removeOnly": "只移除，不卸载",
-        "foreign": "{{name}} 上的 {{path}} 不是 Kettu 的安装脚本装的，所以那里的 Kettu 没有动。",
-        "running": "{{name}} 上还有一个 Kettu daemon 在服务之外运行，比如用 kettu run 起的。它的服务已经移除；在那台机器上停掉这个 daemon 后再试。",
-        "failed": "没能从 {{name}} 卸载 Kettu。",
+        "foreign": "{{name}} 上的 {{path}} 不是 Oinas 的安装脚本装的，所以那里的 Oinas 没有动。",
+        "running": "{{name}} 上还有一个 Oinas daemon 在服务之外运行，比如用 kettu run 起的。它的服务已经移除；在那台机器上停掉这个 daemon 后再试。",
+        "failed": "没能从 {{name}} 卸载 Oinas。",
         "title": "卸载并移除 {{name}}？",
         "retry": "重试卸载"
       },
@@ -3879,7 +3879,7 @@
       "reverse": "也让 {{name}} 用这台电脑",
       "reverseAdded": "{{name}} 也能用这台电脑了。",
       "reverseFailed": "没能让 {{name}} 用这台电脑。还想这样的话，在设置 › 电脑里添加它。",
-      "reverseUnsupported": "{{name}} 上的 Kettu 没有窗口，用不了别的电脑。",
+      "reverseUnsupported": "{{name}} 上的 Oinas 没有窗口，用不了别的电脑。",
       "pairAll": {
         "title": "连接 {{count}} 台电脑",
         "intro": "稍后这里和每台电脑上会显示一个验证码。",
@@ -3943,7 +3943,7 @@
       "batteryPowerCharging": "电池充电 {{watts}}",
       "batteryPowerDischarging": "电池放电 {{watts}}",
       "batteryPowerIdle": "电池功率 {{watts}}",
-      "old": "更新 {{name}} 上的 Kettu 后，这里才能显示它的负载。",
+      "old": "更新 {{name}} 上的 Oinas 后，这里才能显示它的负载。",
       "note": "仅在查看时读取 {{name}} 的各项总数，端到端加密传给你的设备，不留存也不经过 Kettu 服务器。"
     }
   },
@@ -3971,7 +3971,7 @@
       },
       "readOnlyHostLine": "由主机 {{host}} 本机控制，当前状态：{{state}}",
       "readOnlyGenericLine": "由对应主机本机控制，当前状态：{{state}}",
-      "readOnlyBanner": "更新该主机上的 Kettu 后，即可在此直接远程管理端口隧道与文件收件箱。",
+      "readOnlyBanner": "更新该主机上的 Oinas 后，即可在此直接远程管理端口隧道与文件收件箱。",
       "active": {
         "name": "当前活跃隧道",
         "empty": "当前无活跃端口隧道",
@@ -4019,7 +4019,7 @@
       "confirm": {
         "name": "接收前弹窗确认",
         "description": "每次有设备发来文件前弹窗显示文件名、大小与来源设备，确认后才落盘。",
-        "noApp": "这台电脑上的 Kettu 没有应用界面，没人能回答：开启后会拒绝所有文件。"
+        "noApp": "这台电脑上的 Oinas 没有应用界面，没人能回答：开启后会拒绝所有文件。"
       },
       "minFree": {
         "name": "最低剩余磁盘空间保护",
@@ -4090,7 +4090,7 @@
       "cannotListenHint": {
         "port_in_use": "这个端口被别的程序占用了。换个端口，或者关掉那个程序再重试。",
         "not_permitted": "系统不让在这个端口监听。换个端口，或者再重试。",
-        "other": "这台电脑上有东西挡住了 Kettu 在这个端口监听。换个端口，或者再重试。",
+        "other": "这台电脑上有东西挡住了 Oinas 在这个端口监听。换个端口，或者再重试。",
         "address_missing": "这台电脑上现在没有：{{targets}}。恢复后会自动开始监听，不会改成监听全部地址。",
         "nothing_picked": "没有选要监听的网卡或地址。"
       },
@@ -4099,7 +4099,7 @@
       "plainTextKey": "这台电脑的密钥存在只有当前用户能读的文件里，因为系统没有钥匙串。",
       "serviceKey": "这台电脑的密钥存在只有当前用户能读的文件里，因为开机就启动的服务不能指望钥匙串已经解锁。",
       "offLine": "已关闭",
-      "firewall": "内网里的设备会直接连到这台电脑，所以系统可能会问一次是否允许 Kettu 接受传入连接。",
+      "firewall": "内网里的设备会直接连到这台电脑，所以系统可能会问一次是否允许 Oinas 接受传入连接。",
       "relay": "在哪都连得上",
       "ownRelay": "经 {{host}}",
       "relaysBoth": "经 Kettu 中继与 {{host}}",
@@ -4118,16 +4118,16 @@
       "keywords": "远程桌面 远控 投屏 屏幕 共享 控制 手机 remote desktop screen",
       "connected_other": "现在有 {{count}} 台设备连着。",
       "stop": "在任何地方停止：",
-      "noProgram": "这个版本的 Kettu 不能共享这台电脑的屏幕。",
+      "noProgram": "这个版本的 Oinas 不能共享这台电脑的屏幕。",
       "needsRemote": "远程访问还没打开，你的设备暂时连不上这台电脑。",
       "screenRecording": {
         "name": "屏幕录制",
-        "description": "让你的设备看到这台电脑的屏幕，由 macOS 授予 Kettu。",
+        "description": "让你的设备看到这台电脑的屏幕，由 macOS 授予 Oinas。",
         "keywords": "远程桌面 权限 屏幕录制 隐私 macos"
       },
       "accessibility": {
         "name": "辅助功能",
-        "description": "让你的设备移动指针和输入文字，由 macOS 授予 Kettu。",
+        "description": "让你的设备移动指针和输入文字，由 macOS 授予 Oinas。",
         "keywords": "远程桌面 权限 辅助功能 隐私 键盘 鼠标 macos"
       },
       "quality": {
@@ -4436,12 +4436,12 @@
         "proxy": "无法通过当前代理刷新账号凭证，Kettu 中继已断连。请检查 设置 › 高级 › 代理；同一网络里的设备仍可直连。",
         "keychain": "系统安全存储暂时无法解密已保存的登录凭据，导致账号凭证无法刷新、Kettu 中继断连。请解锁系统钥匙串后重试，或在 设置 › 账号 中重新登录。"
       },
-      "conflict": "另一份 Kettu 在用这个身份",
-      "conflictHint": "另一份 Kettu 正以这台电脑的身份登录中继，比如用复制来的数据文件夹启动的那份。退出它之后再重试。",
+      "conflict": "另一份 Oinas 在用这个身份",
+      "conflictHint": "另一份 Oinas 正以这台电脑的身份登录中继，比如用复制来的数据文件夹启动的那份。退出它之后再重试。",
       "errorHint": {
-        "unreachable": "自己网络里的设备仍可直连。Kettu 会继续重试。",
-        "refused": "中继拒绝了登录。Kettu 稍后会再试；退出账号再登录也行。",
-        "busy": "现在连接太多。Kettu 稍后会再试。"
+        "unreachable": "自己网络里的设备仍可直连。Oinas 会继续重试。",
+        "refused": "中继拒绝了登录。Oinas 稍后会再试；退出账号再登录也行。",
+        "busy": "现在连接太多。Oinas 稍后会再试。"
       },
       "signInHint": "登录 Kettu 账号后，在哪都连得上这台电脑。直连照样能用。",
       "group": "中继",
@@ -4466,7 +4466,7 @@
           "short": "自己的中继",
           "description": "在你自己的服务器上运行的中继，不需要 Kettu 账号。",
           "descriptionLocal": "在你自己的服务器上运行的中继，什么都不发给 Kettu。",
-          "older": "把这台电脑上的 Kettu 更新后才能用自己的中继。"
+          "older": "把这台电脑上的 Oinas 更新后才能用自己的中继。"
         },
         "off": {
           "name": "不用中继",
@@ -4478,8 +4478,8 @@
         "switch": "校验通过后启用。在线设备立即同步，离线设备下次内网重连或粘贴新配对链接时更新。",
         "own": "自建中继可以单独使用，也可以与 Kettu 中继同时开启。你的 Kettu 账号照旧把这台电脑的通知发到 iPhone。",
         "dual": "双中继同时开启时，生成的二维码与配对链接会自动同时携带 Kettu 中继与自建中继信息。",
-        "pinned": "电脑、iPhone、iPad 和 Android 手机上的 Kettu 应用都能连。浏览器没法按指纹认证书，要用有域名的中继。",
-        "local": "本地模式下 Kettu 不向自己的服务发送任何东西。中继是你自己的，所以照用。",
+        "pinned": "电脑上的 Oinas 和 iPhone、iPad、Android 手机上的 Kettu 都能连。浏览器没法按指纹认证书，要用有域名的中继。",
+        "local": "本地模式下，Oinas 不向 Kettu 的服务发送任何内容。中继是你自己的，所以照用。",
         "switch_web": "校验通过后启用。在线设备立即同步，离线设备下次连上 {{host}} 或粘贴新配对链接时更新。",
         "own_web": "自建中继可以单独使用，也可以与 Kettu 中继同时开启。你的 Kettu 账号照旧把 {{host}} 的通知发到 iPhone。",
         "multi": "同一局域网内的设备始终优先直连。在线设备会立刻同步最新中继组合；离线设备在下次重连时自动更新。",
@@ -4547,7 +4547,7 @@
           "certificate": "{{host}} 的证书无效。只有 IP 地址的中继会打印带证书指纹的链接。",
           "certificatePinned": "它的证书和指纹对不上。粘贴中继现在打印的链接。",
           "not_kettu": "这个地址不像 Kettu 的中继。",
-          "protocol": "这个中继的协议版本不同。请更新中继或 Kettu。",
+          "protocol": "这个中继的协议版本不同。请更新中继或 Oinas。",
           "no_access_key": "这个中继不收访问密钥。请在服务器上更新 kettu-relay。",
           "key_refused": "中继拒绝了这个密钥。在中继上运行",
           "key_refusedEnd": "会打印带当前密钥的链接。",
@@ -4925,15 +4925,15 @@
         "computerAlso": "它连到这台电脑的连接也会断开，大约 30 秒后可以再连上。要彻底不让它连，请在 设置 › 远程控制 里移除它。",
         "self": "你正在用这一台，不能在这里断开。",
         "elsewhere": "只有在 {{name}} 上才能断开这台设备。",
-        "old": "只有在 {{name}} 上才能断开这台设备，而且那边的 Kettu 要先更新到 {{version}} 或更高版本。",
+        "old": "只有在 {{name}} 上才能断开这台设备，而且那边的 Oinas 要先更新到 {{version}} 或更高版本。",
         "failed": "没能断开，请稍后再试。",
         "deviceDone": "你断开了它。大约 30 秒后可以再连上，开着的 App 会自己连回来。",
-        "computerDone": "你断开了它。重新连接或重启 Kettu 后，这台电脑才会再连它。"
+        "computerDone": "你断开了它。重新连接或重启 Oinas 后，这台电脑才会再连它。"
       }
     }
   },
   "usage": {
-    "cleared": "已清除 Kettu 的记录"
+    "cleared": "已清除 Oinas 的记录"
   },
   "harnesses": {
     "broken": {
@@ -4966,26 +4966,26 @@
     "missingLine": "未安装。点“安装”查看 {{name}} 官方文档里的安装方式。",
     "install": {
       "title": "安装 {{name}}",
-      "body": "选一种 {{vendor}} 官方安装方式，Kettu 会在后台安装并重新检测 {{name}}。",
-      "bodyPlain": "选一种文档里的安装方式，Kettu 会在后台运行它，装好后重新检测 {{name}}。",
-      "bodyOne": "Kettu 会按 {{vendor}} 官方方式在后台安装并重新检测 {{name}}。",
-      "bodyOnePlain": "Kettu 会按文档里的方式在后台安装 {{name}}，装好后重新检测它。",
+      "body": "选一种 {{vendor}} 官方安装方式，Oinas 会在后台安装并重新检测 {{name}}。",
+      "bodyPlain": "选一种文档里的安装方式，Oinas 会在后台运行它，装好后重新检测 {{name}}。",
+      "bodyOne": "Oinas 会按 {{vendor}} 官方方式在后台安装并重新检测 {{name}}。",
+      "bodyOnePlain": "Oinas 会按文档里的方式在后台安装 {{name}}，装好后重新检测它。",
       "setupBody": "按下面的要求安装 {{name}}，完成后重新加载环境以检测它。",
       "guide": "安装指南",
       "method": "装法",
       "recommended": "推荐",
       "runs": "要运行的",
       "downloads": "要下载的",
-      "downloadBody": "Kettu 会为这台电脑下载并安装这个文件。",
+      "downloadBody": "Oinas 会为这台电脑下载并安装这个文件。",
       "copy": "复制命令",
       "ownTerminal": "也能复制到你自己的终端里运行，装好后回来点“重新加载环境”。",
       "open": "安装…",
-      "cliBody": "Kettu 只用你自己装的 {{command}}，不带一份。按厂商文档里的一种方式装上它。",
-      "bodyCopy": "Kettu 替你装一份 {{name}}，用你的 Node.js 运行。你自己装了 {{command}} 时，Kettu 会先用你的。",
-      "bodyCopyPlain": "Kettu 替你装一份 {{name}}，用你的 Node.js 运行。",
-      "bodyUvx": "Kettu 会用 uv 把 {{name}} 下载到 uv 缓存里，装好后就能运行。",
-      "copyRoute": "Kettu 替你装一份",
-      "usesYours": "装的是你自己的 {{command}}，装好后 Kettu 先用它",
+      "cliBody": "Oinas 只用你自己装的 {{command}}，不带一份。按厂商文档里的一种方式装上它。",
+      "bodyCopy": "Oinas 替你装一份 {{name}}，用你的 Node.js 运行。你自己装了 {{command}} 时，Oinas 会先用你的。",
+      "bodyCopyPlain": "Oinas 替你装一份 {{name}}，用你的 Node.js 运行。",
+      "bodyUvx": "Oinas 会用 uv 把 {{name}} 下载到 uv 缓存里，装好后就能运行。",
+      "copyRoute": "Oinas 替你装一份",
+      "usesYours": "装的是你自己的 {{command}}，装好后 Oinas 先用它",
       "needsFirst": "先装好它需要的，再重新加载环境。",
       "factWhat": "安装",
       "factVersion": "版本",
@@ -5005,36 +5005,36 @@
       "needsUv": "uv {{version}} 或以上",
       "foundVersion": "找到的是 {{version}}"
     },
-    "cliOutdated": "你的 {{name}} {{current}} 比 Kettu 要的旧，更新后才能用。",
-    "cliOutdatedManual": "你的 {{name}} {{current}} 比 Kettu 要的旧（至少 {{minimum}}）。按你装它的方式更新，然后点“再检查一次”。",
+    "cliOutdated": "你的 {{name}} {{current}} 比 Oinas 要的旧，更新后才能用。",
+    "cliOutdatedManual": "你的 {{name}} {{current}} 比 Oinas 要的旧（至少 {{minimum}}）。按你装它的方式更新，然后点“再检查一次”。",
     "startFailedTitle": "{{name}} 没能启动",
     "recheck": "再检查一次",
     "sdkOnFirstUse": "SDK 首次使用时安装",
     "cliUpdateBody": "你装的是 {{current}}。更新按你装 {{name}} 的方式运行，命令在下面。",
     "cliUpdateBodySdk": "你装的是 {{current}}。更新按你装 {{name}} 的方式运行，Claude Agent SDK 一并换成对应的版本；命令在下面。",
     "reinstall": "{{name}}",
-    "reinstallBody": "删掉 Kettu 装的这一份，重新安装。",
+    "reinstallBody": "删掉 Oinas 装的这一份，重新安装。",
     "programName": "{{command}}",
     "installedWith": "你自己装的 · {{method}}",
     "programSdk": "你自己装的，由 SDK 运行。",
-    "programOwn": "你自己装的，由 Kettu 运行。",
-    "programKettu": "Kettu 装的，在 Kettu 的数据目录里。",
-    "programChosen": "你选的，由 Kettu 运行。",
-    "programUnused": "你自己装的，Kettu 没有用它。",
-    "programKettuCopy": "运行的是 Kettu 装的那份。",
+    "programOwn": "你自己装的，由 Oinas 运行。",
+    "programKettu": "Oinas 装的，在 Oinas 的数据目录里。",
+    "programChosen": "你选的，由 Oinas 运行。",
+    "programUnused": "你自己装的，Oinas 没有用它。",
+    "programKettuCopy": "运行的是 Oinas 装的那份。",
     "unused": {
-      "range": "你的 {{command}} {{version}} 超出 Kettu 支持的 {{range}}。",
-      "manifest": "Kettu 的检查表明你的 {{command}} {{version}} 用不了。",
+      "range": "你的 {{command}} {{version}} 超出 Oinas 支持的 {{range}}。",
+      "manifest": "Oinas 的检查表明你的 {{command}} {{version}} 用不了。",
       "from": "{{version}} 及以上",
-      "kettuRuns": "正在用 Kettu 装的 {{version}}。",
-      "install": "安装 Kettu 的那份就能用 {{name}}。"
+      "kettuRuns": "正在用 Oinas 装的 {{version}}。",
+      "install": "安装 Oinas 的那份就能用 {{name}}。"
     },
-    "packageGroup": "Kettu 装的包",
-    "sdkLine": "{{version}} · 装在 Kettu 的数据目录，不含 CLI",
-    "adapterLine": "{{version}} · 装在 Kettu 的数据目录",
-    "sdkNote": "Kettu 不带 {{name}}，只装驱动它的 SDK；更新只在 {{range}} 之内。",
-    "adapterNote": "Kettu 经这个适配器运行 {{name}}，用你的 Node.js。",
-    "programNote": "就是 {{name}} 本身，Kettu 用你的 Node.js 运行它。",
+    "packageGroup": "Oinas 装的包",
+    "sdkLine": "{{version}} · 装在 Oinas 的数据目录，不含 CLI",
+    "adapterLine": "{{version}} · 装在 Oinas 的数据目录",
+    "sdkNote": "Oinas 不带 {{name}}，只装驱动它的 SDK；更新只在 {{range}} 之内。",
+    "adapterNote": "Oinas 经这个适配器运行 {{name}}，用你的 Node.js。",
+    "programNote": "就是 {{name}} 本身，Oinas 用你的 Node.js 运行它。",
     "usedBy": "在用它的",
     "listSeparator": "、",
     "manageAgents": "在智能体里管理",
@@ -5045,13 +5045,13 @@
       "off": "停在当前版本，ACP Registry 列出新版本时提示更新。",
       "updated": "{{ago}}从 {{from}} 更新到 {{to}}",
       "wentBack": "{{ago}}从 {{from}} 换回 {{to}}：ACP Registry 撤回了 {{from}}",
-      "onKettu": "后台安装 Kettu 推荐版本，不影响运行中会话，下次启动生效。",
-      "offKettu": "停在当前版本，Kettu 检查后推荐新版本时提示更新。",
+      "onKettu": "后台安装 Oinas 推荐版本，不影响运行中会话，下次启动生效。",
+      "offKettu": "停在当前版本，Oinas 检查后推荐新版本时提示更新。",
       "onSdk": "后台更新驱动 SDK，不改动你的 {{command}}；下次启动生效。",
       "offSdk": "停在当前 SDK 版本并提示更新；你的 {{command}} 需单独更新。",
-      "wentBackBroken": "{{ago}}从 {{from}} 换回 {{to}}：Kettu 检查发现 {{from}} 和这个版本的 Kettu 不能一起用",
-      "wentBackManifest": "{{ago}}从 {{from}} 换回 {{to}}：Kettu 检查后推荐 {{to}}",
-      "wentBackBundled": "{{ago}}从 {{from}} 换回 {{to}}：这个版本的 Kettu 自带的是 {{to}}",
+      "wentBackBroken": "{{ago}}从 {{from}} 换回 {{to}}：Oinas 检查发现 {{from}} 和这个版本的 Oinas 不能一起用",
+      "wentBackManifest": "{{ago}}从 {{from}} 换回 {{to}}：Oinas 检查后推荐 {{to}}",
+      "wentBackBundled": "{{ago}}从 {{from}} 换回 {{to}}：这个版本的 Oinas 自带的是 {{to}}",
       "noChecksum": "这个版本没有校验值，不能自动更新。手动更新时不做这项校验，照常安装。"
     },
     "switchBack": {
@@ -5059,23 +5059,23 @@
       "title": "ACP Registry 撤回了 {{name}} {{current}}",
       "body": "现列出 {{version}}。换回时并行安装，不影响运行中会话，{{name}} 下次启动生效。",
       "button": "换回 {{version}}",
-      "lineBroken": "Kettu 检查后推荐用 {{version}} 替换这个版本",
-      "lineManifest": "Kettu 检查后现在推荐 {{version}}",
-      "lineBundled": "这个版本的 Kettu 自带的是 {{version}}",
-      "titleBroken": "{{name}} {{current}} 和这个版本的 Kettu 不能一起用",
-      "titleKettu": "Kettu 撤回了 {{name}} {{current}}",
-      "bodyKettu": "Kettu 现推荐 {{version}}。换回时并行安装，不影响运行中会话，{{name}} 下次启动生效。"
+      "lineBroken": "Oinas 检查后推荐用 {{version}} 替换这个版本",
+      "lineManifest": "Oinas 检查后现在推荐 {{version}}",
+      "lineBundled": "这个版本的 Oinas 自带的是 {{version}}",
+      "titleBroken": "{{name}} {{current}} 和这个版本的 Oinas 不能一起用",
+      "titleKettu": "Oinas 撤回了 {{name}} {{current}}",
+      "bodyKettu": "Oinas 现推荐 {{version}}。换回时并行安装，不影响运行中会话，{{name}} 下次启动生效。"
     },
     "failedVersion": {
       "title": "{{name}} {{version}} 没能启动",
-      "body": "Kettu 已退回 {{runs}}，不会再自动安装 {{version}}。",
-      "bodyNone": "Kettu 不会再自动安装 {{version}}。"
+      "body": "Oinas 已退回 {{runs}}，不会再自动安装 {{version}}。",
+      "bodyNone": "Oinas 不会再自动安装 {{version}}。"
     },
     "versionWarning": {
-      "brokenTitle": "{{name}} {{version}} 和 Kettu 不能一起用",
-      "unsupportedTitle": "{{name}} {{version}} 不在 Kettu 能用的版本里（{{supported}}）",
-      "bodyUpdate": "Kettu 检查发现这个版本有问题，更新到 {{update}} 就能解决。",
-      "bodyRecommended": "Kettu 检查通过的是 {{recommended}}。按你安装 {{name}} 的方式装这个版本，再检查一次。",
+      "brokenTitle": "{{name}} {{version}} 和 Oinas 不能一起用",
+      "unsupportedTitle": "{{name}} {{version}} 不在 Oinas 能用的版本里（{{supported}}）",
+      "bodyUpdate": "Oinas 检查发现这个版本有问题，更新到 {{update}} 就能解决。",
+      "bodyRecommended": "Oinas 检查通过的是 {{recommended}}。按你安装 {{name}} 的方式装这个版本，再检查一次。",
       "bodyOther": "按你安装 {{name}} 的方式换一个版本，再检查一次。",
       "pillBroken": "不能用",
       "pillUnsupported": "版本不支持"
@@ -5087,10 +5087,10 @@
     },
     "uninstall": {
       "name": "卸载 {{name}}",
-      "description": "删除 Kettu 为它安装的包；你自己的程序、登录和配置都保留。",
+      "description": "删除 Oinas 为它安装的包；你自己的程序、登录和配置都保留。",
       "button": "卸载…",
       "title": "卸载 {{name}}？",
-      "body": "Kettu 会删掉为它装的包，并移除你在这里添加的智能体；正在运行的回合会停掉。",
+      "body": "Oinas 会删掉为它装的包，并移除你在这里添加的智能体；正在运行的回合会停掉。",
       "program": "同时用这条命令卸载程序",
       "confirm": "卸载",
       "keepsSessions": "这些智能体的会话，仍可查看",
@@ -5115,10 +5115,10 @@
         "disabled": "已禁用",
         "installed": "已安装"
       },
-      "clientUiInline": "原生客户端 UI 面板不会在 Kettu 中渲染",
-      "nativeUiNote": "依赖 DeepSeek Harness 原生客户端 UI 的插件面板不会在 Kettu 中渲染。",
+      "clientUiInline": "原生客户端 UI 面板不会在 Oinas 中渲染",
+      "nativeUiNote": "依赖 DeepSeek Harness 原生客户端 UI 的插件面板不会在 Oinas 中渲染。",
       "otherProfilesGroup": "仅安装在其他 Profile",
-      "otherProfilesHint": "以下插件安装在其他 DeepSeek Harness Profile 中，当前 Kettu 使用的 {{profile}} Profile 尚未安装。",
+      "otherProfilesHint": "以下插件安装在其他 DeepSeek Harness Profile 中，当前 Oinas 使用的 {{profile}} Profile 尚未安装。",
       "warningsGroup": "插件加载警告与失败",
       "warningGeneric": "Profile 配置",
       "warningKind": {
@@ -5140,7 +5140,7 @@
     "forgotten_other": "{{plugin}} 删除了 {{count}} 条记忆",
     "switch": {
       "name": "使用记忆",
-      "on": "开启后各智能体会话共用 Kettu 记忆，并关闭各自原生记忆。",
+      "on": "开启后各智能体会话共用 Oinas 记忆，并关闭各自原生记忆。",
       "off": "已关上：各智能体回到自己原来的记忆，由各自的 Harness 保存。",
       "offBotOn": "已关上：普通会话回到各 Harness 自己的记忆；下方 Bot 记忆仍保持开启。",
       "keywords": "记忆 打开 关闭 自动记忆 memory auto memory"
@@ -5155,10 +5155,10 @@
     "providers": {
       "keywords": "记忆 后端 存储 路由 插件 内置 memory backend provider routing",
       "rowName": "记忆提供方",
-      "noPluginsDesc": "当前使用 Kettu 内置（Markdown 文件）。安装插件可接入外部记忆服务。",
+      "noPluginsDesc": "当前使用 Oinas 内置（Markdown 文件）。安装插件可接入外部记忆服务。",
       "browsePlugins": "浏览记忆插件",
       "builtin": "内置（本地 Markdown）",
-      "builtinOption": "Kettu 内置（Markdown）",
+      "builtinOption": "Oinas 内置（Markdown）",
       "inherit": "跟随默认后端",
       "followDefault": "跟随默认（{{name}}）",
       "configurePlugin": "配置插件",
@@ -5212,16 +5212,16 @@
     },
     "degraded": {
       "needsSetupTitle": "{{provider}} 需要先完成设置",
-      "needsSetupBody": "请先完成该插件的必填配置，Kettu 才能读写这一层记忆。你的本地 Markdown 文件保持完好。",
+      "needsSetupBody": "请先完成该插件的必填配置，Oinas 才能读写这一层记忆。你的本地 Markdown 文件保持完好。",
       "disabledTitle": "{{provider}} 已停用",
-      "disabledBody": "请在市场中重新启用该插件，或将这一层切回 Kettu 内置存储。你的本地 Markdown 文件保持完好。",
+      "disabledBody": "请在市场中重新启用该插件，或将这一层切回 Oinas 内置存储。你的本地 Markdown 文件保持完好。",
       "missingTitle": "{{provider}} 尚未安装",
-      "missingBody": "安装该插件即可恢复访问这一层记忆，或将其切回 Kettu 内置存储。你的本地 Markdown 文件保持完好。",
+      "missingBody": "安装该插件即可恢复访问这一层记忆，或将其切回 Oinas 内置存储。你的本地 Markdown 文件保持完好。",
       "errorTitle": "{{provider}} 暂时不可用",
-      "errorBody": "请检查该插件的运行状态与配置，或将这一层切回 Kettu 内置存储。你的本地 Markdown 文件保持完好。",
+      "errorBody": "请检查该插件的运行状态与配置，或将这一层切回 Oinas 内置存储。你的本地 Markdown 文件保持完好。",
       "openPluginSettings": "前往插件设置",
-      "switchToBuiltin": "切回 Kettu 内置",
-      "switchedBuiltinToast": "已将{{layer}}切回 Kettu 内置"
+      "switchToBuiltin": "切回 Oinas 内置",
+      "switchedBuiltinToast": "已将{{layer}}切回 Oinas 内置"
     },
     "global": {
       "group": "全局"
@@ -5256,7 +5256,7 @@
       "agents_other": "{{count}} 个智能体",
       "found_other": "在 {{agents}} 里找到 {{count}} 条记忆",
       "foundSome_other": "在智能体自己的记忆里找到 {{count}} 条",
-      "hint": "把它们导入 Kettu 的记忆，每个智能体都能用上。原来的记忆保持不变。",
+      "hint": "把它们导入 Oinas 的记忆，每个智能体都能用上。原来的记忆保持不变。",
       "button": "导入…",
       "title": "导入智能体的记忆",
       "body": "智能体各自记下的项目记忆，将导入对应项目，原文件不变。",
@@ -5288,7 +5288,7 @@
       "remove": {
         "button": "删除…",
         "title": "删除「{{title}}」？",
-        "body": "它会从 Kettu 的记忆里删掉，智能体之后不会再拿到它。",
+        "body": "它会从 Oinas 的记忆里删掉，智能体之后不会再拿到它。",
         "confirm": "删除",
         "done": "已删除"
       },
@@ -5352,7 +5352,7 @@
     "agent": {
       "account": "登录",
       "followAgent": "跟随智能体",
-      "kettuMcp": "Kettu 的 MCP 服务"
+      "kettuMcp": "Oinas 的 MCP 服务"
     },
     "harness": {
       "program": "程序",
@@ -5366,12 +5366,12 @@
       "cloud": "Kettu 的账号、中继、推送、分享到 Kettu 和问题报告会跟着开或关。",
       "computer": "智能体将能读取并操作这台电脑上的应用。",
       "passwords": "智能体将可以在终端、网页和设备里输入密码和验证码。",
-      "strictPermissions": "会改变 Kettu 是否对非危险操作放行或弹出确认卡片。",
-      "toolLoopAbortCap": "会改变 Kettu 是否在连续相同工具调用达到上限后自动中止当前回合。",
+      "strictPermissions": "会改变 Oinas 是否对非危险操作放行或弹出确认卡片。",
+      "toolLoopAbortCap": "会改变 Oinas 是否在连续相同工具调用达到上限后自动中止当前回合。",
       "agentOff": "停用的智能体会停下正在运行的对话，也不再开始新会话。",
       "startMode": "这个智能体的新会话会直接以这个模式开始。",
-      "piPermissionModes": "会改变 Kettu 是否为 Pi 的交互会话注入权限模式与工具拦截。",
-      "kettuMcp": "关掉后，这个智能体就没有 Kettu 的工具和随附的说明了。",
+      "piPermissionModes": "会改变 Oinas 是否为 Pi 的交互会话注入权限模式与工具拦截。",
+      "kettuMcp": "关掉后，这个智能体就没有 Oinas 的工具和随附的说明了。",
       "remote": "配对的设备将能连接这台电脑、使用它的会话。",
       "direct": "同一网络、VPN 或转发的端口上的设备将能直接连到这台电脑。",
       "terminal": "配对的设备将能在这台电脑上运行任何命令。",
@@ -5379,10 +5379,10 @@
       "relay": "会改变设备从别的网络经哪个中继连到这台电脑。",
       "proxy": "智能体、npx 和更新都会经过这个代理。",
       "agentProxy": "这个智能体的网络请求会按此代理策略路由。",
-      "browserProxy": "Kettu 内置浏览器的网络请求会按此代理策略路由。",
-      "source": "会改变 Kettu 下载更新的来源。",
+      "browserProxy": "Oinas 内置浏览器的网络请求会按此代理策略路由。",
+      "source": "会改变 Oinas 下载更新的来源。",
       "startedLimits": "智能体将能开更多会话，也会多用你的套餐。",
-      "idleCompact": "Kettu 会自动压缩空闲的会话，会用掉一些额度，早期细节会变成摘要。"
+      "idleCompact": "Oinas 会自动压缩空闲的会话，会用掉一些额度，早期细节会变成摘要。"
     }
   },
   "fonts": {
@@ -5460,8 +5460,8 @@
     "edit": {
       "hostKeyUnchecked": "尚未检测。",
       "trustedInKnownHosts": "已在 {{path}} 中信任。",
-      "trustedInKettuKnownHosts": "已在 Kettu 的 known_hosts 中信任。",
-      "trustedInKettu": "已在 Kettu 中固定。"
+      "trustedInKettuKnownHosts": "已在 Oinas 的 known_hosts 中信任。",
+      "trustedInKettu": "已在 Oinas 中固定。"
     },
     "time": {
       "justNow": "刚刚",
@@ -5814,7 +5814,7 @@
       "timeoutTitle": "连接超时",
       "timeoutDetail": "10 秒内没有响应。检查网络或代理设置；公司网关可能需要先连 VPN。",
       "notRunningTitle": "{{name}} 未运行",
-      "notRunningDetail": "本机地址拒绝连接。先启动 {{name}}，Kettu 会在它起来后自动连上。",
+      "notRunningDetail": "本机地址拒绝连接。先启动 {{name}}，Oinas 会在它起来后自动连上。",
       "genericTitle": "连接失败",
       "genericDetail": "服务器返回 {{status}}。",
       "actionRetry": "重新测试",
@@ -5899,10 +5899,10 @@
       "group": "在配置文件里发现",
       "stripLead": "在 {{agents}} 配置中发现",
       "stripCount": "{{names}}（{{count}} 个）。",
-      "stripTail": "Kettu 不会改动这些文件。",
+      "stripTail": "Oinas 不会改动这些文件。",
       "agentStrip": "在配置文件里发现 {{count}} 个服务商（{{names}}）。",
       "importButton": "导入…",
-      "description": "在智能体配置里发现的服务商。导入后由 Kettu 管理，不修改原文件。",
+      "description": "在智能体配置里发现的服务商。导入后由 Oinas 管理，不修改原文件。",
       "keywords": "导入 配置文件 settings.json config.toml env model_providers",
       "fieldInFile": "{{path}} 的 {{field}}",
       "recognized": "认出是{{preset}}",
@@ -5920,7 +5920,7 @@
         "model": "模型",
         "modelWithField": "{{model}}（{{field}}）",
         "nameLabel": "名称",
-        "readOnlyNote": "导入后由 Kettu 管理，不修改原配置文件。",
+        "readOnlyNote": "导入后由 Oinas 管理，不修改原配置文件。",
         "confirm": "导入"
       }
     },
@@ -5960,7 +5960,7 @@
         "noResponsesForCodex": "{{name}} 没有这种接口，Codex 接不了。",
         "notConfigured": "—",
         "followPreset": "跟随预设更新",
-        "followPresetDesc": "地址、推荐模型和价格随 Kettu 的预设清单更新；你改过的不会被盖掉。"
+        "followPresetDesc": "地址、推荐模型和价格随 Oinas 的预设清单更新；你改过的不会被盖掉。"
       },
       "balance": {
         "group": "余额",
@@ -6094,7 +6094,7 @@
         "errorEndpoint": "导入链接中的接口地址无效（仅支持 http / https 且不能含账号密码）。",
         "errorMissingTarget": "导入链接缺少预设 ID 或接口地址。",
         "errorTooLong": "导入链接过长，无法解析。",
-        "errorUnknownPreset": "未找到预设「{{preset}}」，请更新 Kettu 或使用自定义地址添加。"
+        "errorUnknownPreset": "未找到预设「{{preset}}」，请更新 Oinas 或使用自定义地址添加。"
       },
       "stepOf": "第 {{step}} 步，共 {{total}} 步",
       "pickTitle": "添加 API",
@@ -6127,7 +6127,7 @@
       "endpointPlaceholder": "https://api.example.com/v1",
       "removeEndpoint": "去掉",
       "addEndpoint": "再加一种接口",
-      "endpointsHint": "地址写到版本号为止，比如 /v1，路径由 Kettu 按接口补。",
+      "endpointsHint": "地址写到版本号为止，比如 /v1，路径由 Oinas 按接口补。",
       "endpointsLocalHint": "127.0.0.1 / localhost 按本机反代处理：API key 可选，跳过余额查询。",
       "localKeyPlaceholder": "可选（若本机反代需要令牌请填写）",
       "authModeLabel": "认证方式",
@@ -6492,7 +6492,7 @@
       "cancel": "取消",
       "gate": {
         "title": "确认来自其他电脑的可执行配置",
-        "description": "这 {{count}} 项涉及在本机运行外部命令、原生程序或自动化流程，Kettu 不会自动激活它们。勾选信任的条目后才会在这台电脑启用。",
+        "description": "这 {{count}} 项涉及在本机运行外部命令、原生程序或自动化流程，Oinas 不会自动激活它们。勾选信任的条目后才会在这台电脑启用。",
         "empty": "当前没有待本机确认的可执行配置。",
         "kindMcp": "本地 MCP 命令",
         "kindPlugin": "插件",
@@ -6661,8 +6661,8 @@
         "keywords": "停止 取消 中断 会话 esc escape 双击 语音 浮窗 输入法 快捷键 stop cancel"
       },
       "toggleWindow": {
-        "name": "呼出或隐藏 Kettu",
-        "description": "在任意应用中将 Kettu 主窗口呼出到最前；窗口已聚焦时再次按下可快速隐藏。",
+        "name": "呼出或隐藏 Oinas",
+        "description": "在任意应用中将 Oinas 主窗口呼出到最前；窗口已聚焦时再次按下可快速隐藏。",
         "keywords": "全局 快捷键 热键 呼出 唤起 隐藏 切换 主窗口 global shortcut toggle window"
       },
       "captureArea": {
@@ -6672,7 +6672,7 @@
       },
       "captureAreaGlobal": {
         "name": "在后台时也生效",
-        "description": "其他应用在前台时也能按下快捷键，截完会带着截图回到 Kettu。"
+        "description": "其他应用在前台时也能按下快捷键，截完会带着截图回到 Oinas。"
       },
       "newSession": {
         "name": "新建会话",
@@ -6692,7 +6692,7 @@
       },
       "settings": {
         "name": "打开设置",
-        "description": "打开 Kettu 设置窗口。"
+        "description": "打开 Oinas 设置窗口。"
       },
       "toggleSidebar": {
         "name": "显示或隐藏侧边栏",
@@ -6773,7 +6773,7 @@
       "conflictBuiltin": "与内置快捷键“{{name}}”冲突，请改用其他按键。",
       "conflictStopShortcut": "与 Computer use 紧急停止快捷键冲突，请改用其他按键。",
       "conflictStopSession": "与“停止运行中的会话”快捷键冲突，请改用其他按键。",
-      "conflictToggleWindow": "与全局“呼出或隐藏 Kettu”快捷键冲突，请改用其他按键。",
+      "conflictToggleWindow": "与全局“呼出或隐藏 Oinas”快捷键冲突，请改用其他按键。",
       "conflictCaptureArea": "与“截取区域到输入框”快捷键冲突。"
     },
     "filterPlaceholder": "筛选快捷键…",
@@ -6858,8 +6858,8 @@
     "checkFailed": "无法确认迁移功能是否可用。",
     "unavailable": {
       "pill": "暂未开放",
-      "source": "这个版本的 Kettu 还不能从 {{tool}} 迁移。",
-      "source_web": "{{host}} 上的 Kettu 版本还不能从 {{tool}} 迁移。",
+      "source": "这个版本的 Oinas 还不能从 {{tool}} 迁移。",
+      "source_web": "{{host}} 上的 Oinas 版本还不能从 {{tool}} 迁移。",
       "instead": "其他工具迁移暂未开放；可先直接打开项目文件夹，或导入迁移包与本机 CLI 会话。",
       "instead_web": "{{host}} 暂未开放其他工具迁移；可先打开项目文件夹，或导入迁移包与 CLI 会话。"
     },
@@ -6922,7 +6922,7 @@
       "emptyTitle": "未在 {{tool}} 中发现可迁移内容",
       "emptyDescription": "所选目录中没有检测到项目、历史会话、Bot 或仓库初始化脚本。",
       "unreadableTitle": "读不出 {{tool}} 的数据",
-      "unreadableDescription": "这个版本的 {{tool}} 可能换了存储方式。Kettu 不用升级就能获得新的支持，过几天再试一次。详情：{{reason}}",
+      "unreadableDescription": "这个版本的 {{tool}} 可能换了存储方式。Oinas 不用升级就能获得新的支持，过几天再试一次。详情：{{reason}}",
       "willMigrateHeading": "将迁移（开关决定要带来的内容）",
       "autoDeduplicated": "已自动去重",
       "projectsCount_other": "{{count}} 个项目",
@@ -6934,7 +6934,7 @@
       "sessionsNativePill": "{{count}} 原生热接续",
       "sessionsReplicaPill": "{{count}} 副本续聊",
       "sessionsAlreadyImported": "（{{count}} 条已导入，将跳过）",
-      "sessionsDesc": "保留原始执行目录用于续接，绝不纳入 Kettu 自动清理范围",
+      "sessionsDesc": "保留原始执行目录用于续接，绝不纳入 Oinas 自动清理范围",
       "sessionsToggleLabel": "迁移历史会话",
       "botsCount": "{{count}} 个 Bot：{{names}}",
       "botsRoutinesPausedPill": "{{count}} 条定时默认暂停",
@@ -6951,8 +6951,8 @@
       "confirmMigration": "确认迁移",
       "applyFailedTitle": "写入迁移数据失败",
       "doneTitle": "已完成从 {{tool}} 迁移",
-      "doneSubtitle": "所选数据已导入 Kettu。",
-      "doneSubtitleCacheCleared": "所选数据已导入 Kettu，本地缓存已清理。",
+      "doneSubtitle": "所选数据已导入 Oinas。",
+      "doneSubtitleCacheCleared": "所选数据已导入 Oinas，本地缓存已清理。",
       "receiptProjects": "新增项目",
       "receiptSessions": "导入历史会话",
       "receiptSessionsDetail": "{{count}} 条（{{native}} 热接续 · {{replica}} 副本）",
@@ -6964,7 +6964,7 @@
       "receiptSkippedValue": "{{count}} 项",
       "receiptCount": "{{count}} 个",
       "receiptNotImported": "{{count}} 个未导入",
-      "receiptExisting": "{{count}} 个已在 Kettu 中",
+      "receiptExisting": "{{count}} 个已在 Oinas 中",
       "receiptRepeated_other": "{{count}} 个在这次迁移中重复",
       "skipReasons": {
         "credential": "包含或指向登录凭据，未导入。",

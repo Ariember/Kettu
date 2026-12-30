@@ -175,7 +175,7 @@
     "stopSchedulePersistedGuidanceShort": "Cancel in chat",
     "stopSchedulePersistedGuidance": "Direct cancel isn't supported. Ask the agent in chat to cancel this task.",
     "stopScheduleQuotaGuidanceShort": "Quota reached · restart session",
-    "stopScheduleQuotaGuidance": "Usage limit reached, so Kettu can't ask the agent to cancel. Restart the session to stop it, or cancel once usage resets.",
+    "stopScheduleQuotaGuidance": "Usage limit reached, so Oinas can't ask the agent to cancel. Restart the session to stop it, or cancel once usage resets.",
     "stopScheduleQuotaGuidanceAt": "Usage limit reached. Restart the session to stop it, or ask the agent to cancel after {{time}}.",
     "stopScheduleQuotaPersistedShort": "Cancel after usage resets",
     "stopScheduleQuotaPersisted": "Usage limit reached. Ask the agent to cancel once usage resets.",

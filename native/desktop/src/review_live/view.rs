@@ -178,7 +178,7 @@ fn action_label(review: &Review, decision: ReviewDecision, t: Theme) -> &'static
         ReviewDecision::None => t.tr("None of these", "都不选"),
         ReviewDecision::Change => t.tr("Change", "应用修改"),
         ReviewDecision::Keep => match review.kind {
-            ReviewKind::BotChannelReply => t.tr("Keep in Kettu", "仅留在 Kettu"),
+            ReviewKind::BotChannelReply => t.tr("Keep in Oinas", "仅留在 Oinas"),
             _ => t.tr("Don't change", "保持不变"),
         },
         ReviewDecision::Remember => match review.op.as_deref() {
@@ -2618,7 +2618,7 @@ pub(crate) fn render_card(
         if cfg.can_reopen {
             let a = anchor.clone();
             let d = review.digest.clone();
-            let lbl = t.tr("Reopen Kettu", "重新打开 Kettu");
+            let lbl = t.tr("Reopen Oinas", "重新打开 Oinas");
             fa_bar = fa_bar.child(
                 row()
                     .id(("rv-fa-reopen", base_key | 1))

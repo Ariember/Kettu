@@ -297,7 +297,7 @@ impl Workbench {
                 "host-ssh-version",
                 rows,
                 false,
-                "Kettu",
+                "Oinas",
                 Some(&host.version),
                 updates,
             ));

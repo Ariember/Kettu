@@ -71,17 +71,17 @@ export function installerArtifact(target, version) {
   }
   switch (target) {
     case 'win32-x64':
-      return `Kettu-${version}-x64-setup.exe`
+      return `Oinas-${version}-x64-setup.exe`
     case 'win32-arm64':
-      return `Kettu-${version}-arm64-setup.exe`
+      return `Oinas-${version}-arm64-setup.exe`
     case 'darwin-arm64':
-      return `Kettu-${version}-arm64.dmg`
+      return `Oinas-${version}-arm64.dmg`
     case 'darwin-x64':
-      return `Kettu-${version}-x64.dmg`
+      return `Oinas-${version}-x64.dmg`
     case 'linux-x64':
-      return `Kettu-${version}-amd64.deb`
+      return `Oinas-${version}-amd64.deb`
     case 'linux-arm64':
-      return `Kettu-${version}-arm64.deb`
+      return `Oinas-${version}-arm64.deb`
     default:
       throw new Error(`Unknown desktop target: ${target}`)
   }
@@ -115,7 +115,7 @@ export function uploadRelease(env, files, run) {
   if (previous?.assets.some((name) => !files.includes(name))) {
     throw new Error('The draft has other assets. Review it or choose another version.')
   }
-  const notes = NOTES?.trim() || 'Install Kettu using the installer for your platform.'
+  const notes = NOTES?.trim() || 'Install Oinas using the installer for your platform.'
   const signing = files.some((name) => name.endsWith('.dmg'))
     ? 'Desktop installers are unsigned. The macOS app is ad-hoc signed and not notarized.'
     : 'Desktop installers are unsigned.'
@@ -123,7 +123,7 @@ export function uploadRelease(env, files, run) {
     '--target',
     GITHUB_SHA,
     '--title',
-    'Kettu ' + VERSION,
+    'Oinas ' + VERSION,
     '--notes',
     `Independent desktop build from ${env.GITHUB_REPOSITORY}. ${signing}\n\n${notes}`,
     '--prerelease=' + (CHANNEL === 'beta'),

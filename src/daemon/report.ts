@@ -14,7 +14,7 @@ const RELAY_ERRORS: Record<string, string> = {
   too_many: 'too many connections',
   unreachable: 'it cannot be reached',
   no_answer: 'it stopped answering',
-  replaced: 'another copy of Kettu signed in as this computer',
+  replaced: 'another copy of Oinas signed in as this computer',
 }
 
 function relayLine({ connection }: RelayStatus): string {
@@ -25,7 +25,7 @@ function relayLine({ connection }: RelayStatus): string {
       return 'connected'
     case 'conflict':
       return (
-        'stopped: another copy of Kettu signs in as this computer; ' +
+        'stopped: another copy of Oinas signs in as this computer; ' +
         'Retry in Settings › Remote control, or restart the daemon'
       )
     case 'retrying':
@@ -94,7 +94,7 @@ export function runningReport(status: DaemonStatus, account: string): string {
       : status.remoteHosts.total === 0
         ? '0'
         : `${status.remoteHosts.online} online / ${status.remoteHosts.total} total`
-  return `Kettu daemon ${status.version} ${state} (pid ${status.pid})
+  return `Oinas daemon ${status.version} ${state} (pid ${status.pid})
 ${rows([
   ['Data folder', status.dataPath],
   ...(status.settingsWarning ? ([['Settings', status.settingsWarning]] as [string, string][]) : []),
@@ -164,7 +164,7 @@ export function stoppedReport(
       'in this data folder. Check `journalctl --user -u kettu` or set KETTU_DAEMON_DATA to\n' +
       "the running service's data folder rather than reinstalling the service.\n"
     : ''
-  return `Kettu daemon is not running
+  return `Oinas daemon is not running
 ${rows(entries)}
 ${note}`
 }

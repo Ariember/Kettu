@@ -141,7 +141,7 @@ export type ToolLoopDecision =
 /** One-time corrective steer text injected when consecutive identical tool calls repeat in a loop. */
 export function toolLoopNudgeMessage(toolLabel: string, count: number): string {
   return (
-    `[Kettu guardrail] You have called \`${toolLabel}\` ${count} times in a row with the same arguments and received the same result each time. ` +
+    `[Oinas guardrail] You have called \`${toolLabel}\` ${count} times in a row with the same arguments and received the same result each time. ` +
     'Stop repeating this call. Either call a different tool with different arguments, or explain the issue clearly to the user and finish the turn.'
   )
 }

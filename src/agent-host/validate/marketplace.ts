@@ -177,7 +177,7 @@ export function marketServerId(o: Fields): string {
     !/^manual:[0-9a-f-]{36}$/.test(id) &&
     !(id.startsWith('kettu:') && LISTING_ID.test(id.slice('kettu:'.length)))
   ) {
-    throw invalidParams('serverId is not a server Kettu keeps')
+    throw invalidParams('serverId is not a server Oinas keeps')
   }
   return id
 }

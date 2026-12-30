@@ -35,11 +35,11 @@
     "url": "Enter an address that starts with https:// or http://"
   },
   "image": "Picture not available",
-  "newerKettu": "This view needs a newer Kettu to show.",
+  "newerKettu": "This view needs a newer Oinas to show.",
   "custom": {
     "by": "Page by the plugin {{plugin}}",
     "frame": "{{view}}, a page by {{plugin}}",
-    "standsIn": "The plugin’s own page can’t be shown here, so this is its plain view. The Kettu app shows the page itself.",
+    "standsIn": "The plugin’s own page can’t be shown here, so this is its plain view. The Oinas app shows the page itself.",
     "reload": "Reload page",
     "noAnswer": "The plugin couldn’t handle that",
     "stopped": {
@@ -51,8 +51,8 @@
     },
     "stoppedText": {
       "failed": "It may be too large for this computer, or something blocked it.",
-      "hung": "It was closed so it can’t slow Kettu down.",
-      "flood": "It sent the plugin more messages than Kettu allows.",
+      "hung": "It was closed so it can’t slow Oinas down.",
+      "flood": "It sent the plugin more messages than Oinas allows.",
       "focus": "It kept taking the keyboard while you typed somewhere else.",
       "left": "A plugin’s page can’t open another address or load itself again."
     }
@@ -68,7 +68,7 @@
     "timeout": "The plugin took too long to answer",
     "unavailable": "Plugins aren’t running right now",
     "failed": "The plugin couldn’t show this view",
-    "invalid": "The plugin sent something Kettu can’t show",
+    "invalid": "The plugin sent something Oinas can’t show",
     "request_failed": "Couldn’t load this view"
   },
   "actionError": {
@@ -78,7 +78,7 @@
     "timeout": "{{label}} didn’t finish: the plugin took too long to answer",
     "unavailable": "{{label}} didn’t run: plugins aren’t running right now",
     "failed": "{{label}} didn’t work",
-    "invalid": "{{label}} got an answer Kettu can’t use",
+    "invalid": "{{label}} got an answer Oinas can’t use",
     "request_failed": "{{label}} didn’t run"
   },
   "slots": {
@@ -104,7 +104,7 @@
     "fromPlugins": "From plugins",
     "showCall": "Show the call",
     "showCard": "Show the card",
-    "ownPreview": "Kettu",
+    "ownPreview": "Oinas",
     "previewWith": "Show with",
     "draftChanged": "{{label}} is done, but the draft has changed",
     "draftKept": "Your draft was left as it is. Replace all of it with the answer?",

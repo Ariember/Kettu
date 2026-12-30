@@ -400,15 +400,15 @@ const REMOTE_DOWNLOAD_FAILURE_PATTERNS = [
 ]
 
 const NON_DOWNLOAD_INSTALL_PATTERNS = [
-  /Installed the Kettu daemon/i,
+  /Installed the (?:Kettu|Oinas) daemon/i,
   /Could not set up the service/i,
   /service is not set up/i,
-  /cannot run the Kettu daemon/i,
+  /cannot run the (?:Kettu|Oinas) daemon/i,
   /needs glibc/i,
   /systems with musl/i,
   /Apple silicon/i,
-  /is not the Kettu daemon's/i,
-  /links to .+, not to a Kettu daemon/i,
+  /is not the (?:Kettu|Oinas) daemon's/i,
+  /links to .+, not to (?:a Kettu|an Oinas) daemon/i,
 ]
 
 /**
@@ -637,7 +637,7 @@ export async function relayInstallOverSsh(options: RelayInstallOptions): Promise
     return {
       code: 1,
       stdout: '',
-      stderr: `kettu install: The Kettu daemon has no package for remote system (${desc})\n`,
+      stderr: `kettu install: The Oinas daemon has no package for remote system (${desc})\n`,
       problem: null,
     }
   }
@@ -724,7 +724,7 @@ export async function relayInstallOverSsh(options: RelayInstallOptions): Promise
     }
     remoteDir = path.posix.dirname(remoteArchive)
 
-    log?.('info', `Remote package verified over SSH; installing Kettu daemon v${version}`)
+    log?.('info', `Remote package verified over SSH; installing Oinas daemon v${version}`)
     const script = localArchiveInstallRun(version, checksums, remoteArchive, remoteDir)
     const install = await runSsh(program, address, script, { timeoutMs, signal })
     if (install && install.problem === null && install.code !== null && install.code !== 255) {

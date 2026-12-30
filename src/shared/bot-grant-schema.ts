@@ -48,7 +48,7 @@ const NAME_FIELD_SCHEMA = {
 
 const SERVER_ID_FIELD_SCHEMA = {
   type: 'string' as const,
-  description: 'Kettu-managed SSH server id.',
+  description: 'Oinas-managed SSH server id.',
 }
 
 const OPTIONAL_DISPLAY_FIELDS: ReadonlySet<string> = new Set(['hostName', 'name'])
@@ -79,7 +79,7 @@ export const BOT_GRANT_VARIANT_SPECS: readonly BotGrantVariantSpec[] = [
   {
     kind: 'ssh',
     description:
-      'Full access to one Kettu-managed SSH server (runs commands; read-only SSH grants are not supported).',
+      'Full access to one Oinas-managed SSH server (runs commands; read-only SSH grants are not supported).',
     required: ['kind', 'serverId', 'level'],
     optional: ['name'],
     levels: BOT_SSH_INPUT_GRANT_LEVELS,

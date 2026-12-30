@@ -1009,7 +1009,7 @@ describe('an agent given the tiered list', () => {
     }
     const unknown = await viaTiered(service, { tool: 'no_such_tool', arguments: {} })
     expect(unknown.isError).toBe(true)
-    expect(texts(unknown)).toContain('no_such_tool is not a Kettu tool this session can use')
+    expect(texts(unknown)).toContain('no_such_tool is not an Oinas tool this session can use')
   })
 
   it('lets only a tiered entry run the gateway without the agent asking', async () => {
@@ -1124,7 +1124,7 @@ describe('an agent that drops tools past a budget of its own', () => {
     for (const tool of ['report_step', 'no_such_tool', GATEWAY_TOOL]) {
       const result = await viaGateway(service, { tool, arguments: {} })
       expect(result.isError).toBe(true)
-      expect(texts(result)).toContain(`${tool} is not a Kettu tool this session can use`)
+      expect(texts(result)).toContain(`${tool} is not an Oinas tool this session can use`)
     }
     const odd = await viaGateway(service, { tool: 'list_agents', arguments: [] })
     expect(odd.isError).toBe(true)
@@ -2431,7 +2431,7 @@ describe('workflow step report_step exposure across FolderGrant, gateway/tiered,
         },
       )
       expect(userBlockedGateway.result?.isError).toBe(true)
-      expect(texts(userBlockedGateway.result!)).toContain('not a Kettu tool this session can use')
+      expect(texts(userBlockedGateway.result!)).toContain('not an Oinas tool this session can use')
 
       const stepBlockedTerminal = await postJsonRpc<CallToolResult>(
         stepSrv.url,
@@ -2950,7 +2950,7 @@ describe('browser_targets 与 browser_select_target 工具目录、审批门禁�
           return {
             error: {
               code: 'not_allowed' as const,
-              message: 'Isolated Bot work sessions are restricted to Kettu built-in browser.',
+              message: 'Isolated Bot work sessions are restricted to Oinas built-in browser.',
             },
           }
         }
@@ -4340,7 +4340,7 @@ describe('内置 MCP 与内置 Skills 彻底关闭后的上下文裁剪 (#6109)'
       })
     ).json()) as { result: CallToolResult }
     expect(callGuideRes.result.isError).toBe(true)
-    expect(texts(callGuideRes.result)).toBe('No Kettu guide topics are currently enabled.')
+    expect(texts(callGuideRes.result)).toBe('No Oinas guide topics are currently enabled.')
   })
 
   it('单独关闭内置 Skill 或单工具时，同步裁剪 read_kettu_guide 主题、跨主题指引与 memoryAccessFor', async () => {

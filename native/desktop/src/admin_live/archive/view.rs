@@ -1257,11 +1257,11 @@ pub(in crate::admin_live) fn project_sessions(
             format!("Remove {}?", project.name)
         };
         let mut detail = match (t.zh, review.sessions) {
-            (true, 0) => "它在 Kettu 里没有会话。".to_owned(),
-            (true, n) => format!("它的 {n} 个会话会从 Kettu 里去掉。"),
-            (false, 0) => "It has no sessions in Kettu. ".to_owned(),
-            (false, 1) => "Its session leaves Kettu. ".to_owned(),
-            (false, n) => format!("Its {n} sessions leave Kettu. "),
+            (true, 0) => "它在 Oinas 里没有会话。".to_owned(),
+            (true, n) => format!("它的 {n} 个会话会从 Oinas 里去掉。"),
+            (false, 0) => "It has no sessions in Oinas. ".to_owned(),
+            (false, 1) => "Its session leaves Oinas. ".to_owned(),
+            (false, n) => format!("Its {n} sessions leave Oinas. "),
         };
         if review.running > 0 {
             detail.push_str(&match (t.zh, review.running) {

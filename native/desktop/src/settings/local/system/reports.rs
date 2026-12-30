@@ -505,7 +505,7 @@ fn submitted(this: &Workbench, id: &str, cx: &mut Context<Workbench>) -> Div {
                             return;
                         }
                         if let Ok(mut url) =
-                            url::Url::parse("https://github.com/Ariember/Kettu/issues/new")
+                            url::Url::parse("https://github.com/Ariember/Oinas/issues/new")
                         {
                             url.query_pairs_mut()
                                 .append_pair("template", "bug.yml")

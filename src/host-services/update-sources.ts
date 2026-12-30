@@ -55,7 +55,7 @@ export const GITHUB_SOURCE: UpdateSource = { id: 'github', url: RELEASES_URL }
 
 export const BUILT_IN_SOURCES: SourceList = {
   serial: 0,
-  // This fork publishes releases on Ariember/Kettu GitHub Releases rather than upstream download.kettu.sh.
+  // This fork publishes releases on Ariember/Oinas GitHub Releases rather than upstream download.kettu.sh.
   sources: [GITHUB_SOURCE],
   connectTimeoutSeconds: 10,
   stallSeconds: 15,
@@ -414,7 +414,7 @@ export function highestGitHubReleaseVersion(items: readonly unknown[]): string |
 
 /** What the updater's requests say they are, which tells the service an update from a download. */
 export function updaterUserAgent(version: string, platform: string, arch: string): string {
-  return `Kettu/${version} (${platform}; ${arch})`
+  return `Oinas/${version} (${platform}; ${arch})`
 }
 
 /** A check that no source could answer; `githubUnreachable` when GitHub, the only one, did not. */

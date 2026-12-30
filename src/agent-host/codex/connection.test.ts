@@ -201,7 +201,7 @@ describe('the handshake', () => {
     expect(server.requests[0]).toEqual({
       method: 'initialize',
       params: {
-        clientInfo: { name: 'Kettu', title: 'Kettu', version: '1.2.3' },
+        clientInfo: { name: 'Oinas', title: 'Oinas', version: '1.2.3' },
         capabilities: {
           experimentalApi: true,
           requestAttestation: false,
@@ -2364,7 +2364,7 @@ describe('approvals', () => {
     await until(() => t.requests[0]!.signal.aborted)
   })
 
-  it('never approves for a session Kettu does not have', async () => {
+  it('never approves for a session Oinas does not have', async () => {
     const { server } = await connect()
     const { answer } = server.request('item/commandExecution/requestApproval', {
       threadId: 'elsewhere',
@@ -4683,7 +4683,7 @@ describe('limits and subagents', () => {
         agentNickname: 'Ghost',
       },
     })
-    await until(() => ignored.includes('update for a session Kettu closed'))
+    await until(() => ignored.includes('update for a session Oinas closed'))
   })
 
   it('expires buffered parent subagent effects after the pending TTL elapses', async () => {
@@ -4709,7 +4709,7 @@ describe('limits and subagents', () => {
         },
       })
       await until(() =>
-        ignored.some((entry) => entry.includes('for a session Kettu does not have')),
+        ignored.some((entry) => entry.includes('for a session Oinas does not have')),
       )
 
       const staleParent = threadTarget()

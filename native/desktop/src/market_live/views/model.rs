@@ -1370,8 +1370,8 @@ pub(crate) fn view_error_title(code: &str, t: Theme) -> &'static str {
         "unavailable" => t.tr("Plugins aren't running right now", "插件现在没有运行"),
         "failed" => t.tr("The plugin couldn't show this view", "插件没能显示这个视图"),
         "invalid" => t.tr(
-            "The plugin sent something Kettu can't show",
-            "插件给的内容 Kettu 显示不了",
+            "The plugin sent something Oinas can't show",
+            "插件给的内容 Oinas 显示不了",
         ),
         _ => t.tr("Couldn't load this view", "没能加载这个视图"),
     }
@@ -1425,9 +1425,9 @@ pub(crate) fn action_error_text(code: &str, label: &str, detail: Option<&str>, t
         }
         "invalid" => {
             if t.zh {
-                format!("“{label}”得到的回答 Kettu 用不了")
+                format!("“{label}”得到的回答 Oinas 用不了")
             } else {
-                format!("{label} got an answer Kettu can't use")
+                format!("{label} got an answer Oinas can't use")
             }
         }
         _ => {
@@ -2057,15 +2057,15 @@ pub(crate) fn frame_stopped_copy(reason: &str, t: Theme) -> (&'static str, &'sta
         "hung" => (
             t.tr("The page stopped answering", "页面没有响应"),
             t.tr(
-                "It was closed so it can't slow Kettu down.",
-                "已把它关掉，免得拖慢 Kettu。",
+                "It was closed so it can't slow Oinas down.",
+                "已把它关掉，免得拖慢 Oinas。",
             ),
         ),
         "flood" => (
             t.tr("The page was stopped", "页面已被停止"),
             t.tr(
-                "It sent the plugin more messages than Kettu allows.",
-                "它发给插件的消息超过了 Kettu 允许的量。",
+                "It sent the plugin more messages than Oinas allows.",
+                "它发给插件的消息超过了 Oinas 允许的量。",
             ),
         ),
         "focus" => (

@@ -80,27 +80,27 @@ const SCHEDULE_RESUME_PROMPT =
 
 function interruptedWorkPrompt(interrupted: SessionInterrupted): string {
   if (interrupted.waitingForUser) {
-    return 'Kettu restarted while this session was waiting for user approval or input. Review the current workspace state, avoid repeating any already-completed side effects, and tell me what still needs confirmation or continue from where you left off.'
+    return 'Oinas restarted while this session was waiting for user approval or input. Review the current workspace state, avoid repeating any already-completed side effects, and tell me what still needs confirmation or continue from where you left off.'
   }
   if (interrupted.waitingBackground) {
     const waitedOn = interrupted.scheduled
       ? 'background work or its next scheduled run'
       : 'background tasks or subagents'
     if (interrupted.reason === 'update') {
-      return `Kettu restarted to install an update while this session was waiting on ${waitedOn}. Check the current workspace and background work state, avoid repeating any already-completed side effects, and restart or continue any unfinished work.`
+      return `Oinas restarted to install an update while this session was waiting on ${waitedOn}. Check the current workspace and background work state, avoid repeating any already-completed side effects, and restart or continue any unfinished work.`
     }
     if (interrupted.reason === 'crash') {
-      return `Kettu exited unexpectedly while this session was waiting on ${waitedOn}. Check the current workspace and background work state, avoid repeating any already-completed side effects, and restart or continue any unfinished work.`
+      return `Oinas exited unexpectedly while this session was waiting on ${waitedOn}. Check the current workspace and background work state, avoid repeating any already-completed side effects, and restart or continue any unfinished work.`
     }
-    return `Kettu restarted while this session was waiting on ${waitedOn}. Check the current workspace and background work state, avoid repeating any already-completed side effects, and restart or continue any unfinished work.`
+    return `Oinas restarted while this session was waiting on ${waitedOn}. Check the current workspace and background work state, avoid repeating any already-completed side effects, and restart or continue any unfinished work.`
   }
   if (interrupted.reason === 'update') {
-    return 'Kettu restarted to install an update while you were working. Review the current workspace state to avoid repeating any already-completed side effects, then continue the task from where you left off.'
+    return 'Oinas restarted to install an update while you were working. Review the current workspace state to avoid repeating any already-completed side effects, then continue the task from where you left off.'
   }
   if (interrupted.reason === 'crash') {
-    return 'Kettu exited unexpectedly while you were working. Review the current workspace state to avoid repeating any already-completed side effects, then continue the task from where you left off.'
+    return 'Oinas exited unexpectedly while you were working. Review the current workspace state to avoid repeating any already-completed side effects, then continue the task from where you left off.'
   }
-  return 'Kettu restarted while you were working. Review the current workspace state to avoid repeating any already-completed side effects, then continue the task from where you left off.'
+  return 'Oinas restarted while you were working. Review the current workspace state to avoid repeating any already-completed side effects, then continue the task from where you left off.'
 }
 
 /**

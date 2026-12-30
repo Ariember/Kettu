@@ -3146,7 +3146,7 @@ export class ClaudeConnection implements AgentConnection {
       return
     }
     if (this.unregistered.has(sessionId)) {
-      this.context.hooks.ignored(sessionId, 'update for a session Kettu closed')
+      this.context.hooks.ignored(sessionId, 'update for a session Oinas closed')
       return
     }
     const now = Date.now()
@@ -3155,7 +3155,7 @@ export class ClaudeConnection implements AgentConnection {
         this.pending.delete(id)
         this.context.hooks.ignored(
           id,
-          `${entry.items.length} updates for a session Kettu does not have`,
+          `${entry.items.length} updates for a session Oinas does not have`,
         )
       }
     }
@@ -4515,7 +4515,7 @@ export class ClaudeConnection implements AgentConnection {
     } else {
       const fields = formFields(request.requestedSchema ?? {})
       if (!fields) {
-        this.context.hooks.ignored(session.id, `a form from ${server} that Kettu cannot show`)
+        this.context.hooks.ignored(session.id, `a form from ${server} that Oinas cannot show`)
         return { action: 'decline' }
       }
       elicitation = { kind: 'form', server, message: request.message, fields }

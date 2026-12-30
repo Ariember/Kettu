@@ -104,7 +104,7 @@ function checkHostBridge({ document: html, bridgeToken }) {
   reload()
   assert.equal(frame.srcdoc, '')
   assert.equal(button.disabled, true)
-  assert.match(banner.textContent, /Could not reach Kettu/)
+  assert.match(banner.textContent, /Could not reach Oinas/)
 }
 
 // The file viewer uses the same native frame window, requesting one byte range per live event.

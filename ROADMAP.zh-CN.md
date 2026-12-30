@@ -1,10 +1,10 @@
 # 路线图
 
-Kettu 现在有什么、接下来做什么。版本没有固定的发布日期：功能完成后马上发版，较小的修复随下一版一起发布，所以这里的先后顺序比时间更可靠。每一项都链接到对应的 Issue，你可以在那里关注进展，或者告诉我们你的需求；每个版本发布的全部内容（包括各项修复）见[发布说明](https://github.com/KettuAI/Kettu/releases)。[English](./ROADMAP.md)
+Oinas 桌面版的开发进度和后续计划。部分功能沿用上游 Kettu，相关链接指向上游 Issue。各版本的实际变更见 [Oinas 发布说明](https://github.com/Ariember/Oinas/releases)。[English](./ROADMAP.md)
 
 ## 现在已有
 
-[v0.1.13](https://github.com/KettuAI/Kettu/releases/tag/v0.1.13) 中：
+上游 [Kettu v0.1.13](https://github.com/KettuAI/Kettu/releases/tag/v0.1.13) 中：
 
 - 48 个 Agent，Claude Code、Codex、OpenCode、Pi 等，用你自己的安装、账号和设置；暂时不用的可以关掉，会话不会丢；两轮之间可以把会话交给另一个 Agent
 - 并行的会话、子 Agent 和从任意回复分出的分叉，由 Kettu 创建和清理的 Git worktree，窗口最多分成九格，侧边栏标出哪个会话在干活、在等你或已做完
@@ -76,4 +76,4 @@ Kettu 现在有什么、接下来做什么。版本没有固定的发布日期�
 - [ ] 设备经 NAT 穿透直接连到你的电脑（[#1527](https://github.com/KettuAI/Kettu/issues/1527)）
 - [ ] 更多 Agent 改用自己的接口而不是 ACP：先是 GitHub Copilot、Cursor、OMP、Muse Code 和 Amp（[#2021](https://github.com/KettuAI/Kettu/issues/2021)），再是 Kilo Code、Qoder 和 Factory Droid（[#2022](https://github.com/KettuAI/Kettu/issues/2022)）
 
-还缺什么？[提一个 Issue](https://github.com/KettuAI/Kettu/issues/new/choose)，告诉我们你需要什么。
+还缺什么？[提一个 Issue](https://github.com/Ariember/Oinas/issues/new/choose)，告诉我们你需要什么。

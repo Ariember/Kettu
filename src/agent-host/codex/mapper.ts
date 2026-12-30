@@ -960,7 +960,7 @@ export class ThreadMapper {
         out.effects.push({
           kind: 'ignored',
           variant: `item ${(item as { type: string }).type}`,
-          detail: 'not shown by Kettu',
+          detail: 'not shown by Oinas',
         })
     }
   }

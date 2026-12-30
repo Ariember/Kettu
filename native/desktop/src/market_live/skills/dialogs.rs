@@ -1668,8 +1668,8 @@ impl Workbench {
                             .line_height(px(18.5))
                             .text_color(t.c("shell-muted"))
                             .child(t.tr(
-                                "Agents will stop receiving this skill. Kettu keeps its files briefly so you can undo right away.",
-                                "智能体将不再加载该技能。Kettu 会短暂保留其文件，你可立即撤销卸载。",
+                                "Agents will stop receiving this skill. Oinas keeps its files briefly so you can undo right away.",
+                                "智能体将不再加载该技能。Oinas 会短暂保留其文件，你可立即撤销卸载。",
                             )),
                     ),
             )

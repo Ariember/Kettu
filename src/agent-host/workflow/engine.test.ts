@@ -10031,7 +10031,7 @@ steps:
     // 5. A computer that takes no such messages -> stuck(start_failed) with its reason, both for a
     // reminder and for a step that goes on in its session.
     {
-      const message = 'Update Kettu on mac-mini to 0.1.43 or later, then try again.'
+      const message = 'Update Oinas on mac-mini to 0.1.43 or later, then try again.'
       const { h, createdIds, setInspect } = await makeRemoteHarness({
         onSend: async () => ({ ok: false, code: 'failed', message }),
       })
@@ -11709,7 +11709,7 @@ steps:
       next: { kind: 'start', steps: ['second'] },
     })
     expect(toolText(startRes)).toBe(
-      'Report accepted. Kettu started the next step: second. You are done.',
+      'Report accepted. Oinas started the next step: second. You are done.',
     )
 
     h.engine.close()
@@ -11922,7 +11922,7 @@ steps:
       'waiting',
     )
     expect(toolText(spRes)).toBe(
-      'Report accepted. Kettu started the next step: front. ' +
+      'Report accepted. Oinas started the next step: front. ' +
         'Next step approve is waiting for user input before the task can continue. ' +
         'Your step is done.',
     )
@@ -11963,7 +11963,7 @@ steps:
       },
     })
     expect(toolText(sbRes)).toBe(
-      'Report accepted. Kettu started the next step: front. ' +
+      'Report accepted. Oinas started the next step: front. ' +
         'Next step back has not started yet and is waiting: agent codex is disabled. ' +
         'User intervention is required before it can start. Your step is done.',
     )
@@ -12004,7 +12004,7 @@ steps:
       },
     })
     expect(toolText(sjRes)).toBe(
-      'Report accepted. Kettu started the next step: front. ' +
+      'Report accepted. Oinas started the next step: front. ' +
         'Next step join has not started yet and is waiting for other parallel branches to finish before starting (no user action needed). ' +
         'Your step is done.',
     )
@@ -12041,7 +12041,7 @@ steps:
     expect((wpRes.structuredContent as { next: Record<string, unknown> }).next).not.toHaveProperty(
       'started',
     )
-    expect(toolText(wpRes)).not.toContain('Kettu started')
+    expect(toolText(wpRes)).not.toContain('Oinas started')
     expect(toolText(wpRes)).toContain('Next step front has not started yet and is waiting')
     expect(toolText(wpRes)).toContain('Next step approve is waiting for user input')
     await h.engine.cancel(wpTask.id)
@@ -12075,7 +12075,7 @@ steps:
         person: ['approve'],
       },
     })
-    expect(toolText(threeRes)).toContain('Kettu started the next step: front.')
+    expect(toolText(threeRes)).toContain('Oinas started the next step: front.')
     expect(toolText(threeRes)).toContain('target host "mini" is offline')
     expect(toolText(threeRes)).toContain('Next step approve is waiting for user input')
     await h.engine.cancel(threeTask.id)
@@ -12112,7 +12112,7 @@ steps:
       },
     })
     expect(toolText(pickedRes)).toBe(
-      'Picked. Kettu started the next step: front. ' +
+      'Picked. Oinas started the next step: front. ' +
         'Next step approve is waiting for user input before the task can continue. ' +
         'Your step is done.',
     )
@@ -12146,7 +12146,7 @@ steps:
         needsUser: true,
       },
     })
-    expect(toolText(brkRes)).not.toContain('Kettu started')
+    expect(toolText(brkRes)).not.toContain('Oinas started')
     expect(toolText(brkRes)).toContain(
       'Next steps front, back have not started yet and are waiting',
     )

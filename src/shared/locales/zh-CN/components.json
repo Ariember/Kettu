@@ -86,7 +86,7 @@
     "stop": "停用",
     "trust": "也会画审批和登录",
     "packHint": "只带组件，不改你的配色。",
-    "problem": "这一块仍由 Kettu 来画：{{reason}}（{{file}}:{{line}}）",
+    "problem": "这一块仍由 Oinas 来画：{{reason}}（{{file}}:{{line}}）",
     "reasons": {
       "syntax": "“{{detail}}”无法识别",
       "unknown-tag": "模板里不能用 <{{detail}}>",
@@ -121,7 +121,7 @@
     "inside": "位于",
     "fields": "数据字段",
     "actions": "动作",
-    "parts": "由 Kettu 绘制的部分",
+    "parts": "由 Oinas 绘制的部分",
     "copyTemplate": "复制模板",
     "copyStyle": "复制样式",
     "copyAll": "复制给智能体",

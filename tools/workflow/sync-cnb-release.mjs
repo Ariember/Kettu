@@ -516,7 +516,7 @@ export async function syncReleaseToCnb(options) {
   }
   const releaseTitle = cnbTitlePrefix
     ? `${cnbTitlePrefix}${version}`
-    : ghRelease.name || `Kettu ${version}`
+    : ghRelease.name || `Oinas ${version}`
   const targetCommitish = cnbTargetCommitish || ghRelease.target_commitish || 'main'
 
   console.log(
@@ -777,7 +777,7 @@ export async function syncReleaseToCnb(options) {
 
     // 7. 匿名公网直链验收（清单、签名/校验和、latest 路径与 HTTP 206 Range）
     if (verifyPublic) {
-      const ua = `Kettu/${version} (darwin; arm64)`
+      const ua = `Oinas/${version} (darwin; arm64)`
       const base = `${cnbWebBase}/${cnbRepo}/-/releases`
       const probeNames = ['latest-mac.yml', 'latest-mac.yml.sig', 'sha256sums.txt'].filter((n) =>
         localPaths.has(n),
@@ -967,7 +967,7 @@ if (import.meta.main) {
   const version = (process.env.RELEASE_VERSION || process.argv[2] || '').replace(/^v/, '')
   // 优先读取 SOURCE_GITHUB_REPO，避免 GitHub Actions 强行将只读内置变量 GITHUB_REPOSITORY 覆盖为当前仓库
   const githubRepo =
-    process.env.SOURCE_GITHUB_REPO || process.env.GITHUB_REPOSITORY || 'Ariember/Kettu'
+    process.env.SOURCE_GITHUB_REPO || process.env.GITHUB_REPOSITORY || 'Ariember/Oinas'
   const githubToken = process.env.GH_TOKEN || process.env.GITHUB_TOKEN || ''
   const cnbRepo = process.env.CNB_REPO || ''
   const cnbToken = process.env.CNB_TOKEN || ''

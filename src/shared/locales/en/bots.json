@@ -288,7 +288,7 @@
     "leaveConfirm": "Disconnect",
     "afterTitle": "When a message comes",
     "whichChat": "Which chat",
-    "whichChatHint": "Everything from the private chat goes into this one, marked with {{channel}} on the chat strip; as when you talk in Kettu, {{name}}’s persona, memory and grants all apply",
+    "whichChatHint": "Everything from the private chat goes into this one, marked with {{channel}} on the chat strip; as when you talk in Oinas, {{name}}’s persona, memory and grants all apply",
     "privateChat": "{{channel}} private chat",
     "agentModel": "Agent and model",
     "agentModelHint": "Used when the chat opens; after that, change it in the chat’s own tray",
@@ -320,17 +320,17 @@
     "project": "Project",
     "projectHint": "A group’s chat starts work sessions here to change this project; with none, it works in {{name}}’s workspace",
     "projectNone": "{{name}}’s workspace",
-    "whereFoot": "Every group’s chat keeps to this project and cap; a higher level can only be approved in Kettu.",
+    "whereFoot": "Every group’s chat keeps to this project and cap; a higher level can only be approved in Oinas.",
     "replyTitle": "How replies go back to the group",
     "recommended": "Recommended",
     "reviewFirst": "Show me first",
-    "reviewFirstHint": "The reply stays in Kettu under Needs you, and goes to the group once you send it",
+    "reviewFirstHint": "The reply stays in Oinas under Needs you, and goes to the group once you send it",
     "autoReply": "Reply on its own",
     "autoReplyHint": "Posted to the group as soon as it is done",
-    "kettuOnly": "Keep in Kettu",
+    "kettuOnly": "Keep in Oinas",
     "kettuOnlyHint": "The group only sees “Received.”; the result does not go back",
     "replyLength": "How much to write",
-    "replyLengthHint": "What does not fit is cut, saying the rest is in Kettu",
+    "replyLengthHint": "What does not fit is cut, saying the rest is in Oinas",
     "lengths": {
       "summary": "A short summary",
       "full": "In full"
@@ -384,7 +384,7 @@
     },
     "answersTitle": "Answers",
     "reviewAsked": "Show me answers to “Ask you first” people before sending them",
-    "keepAnswers": "Keep answers in Kettu",
+    "keepAnswers": "Keep answers in Oinas",
     "keepAnswersHint": "Groups only see “Received.” Your own private chat still gets answers",
     "answersFoot": "You and “Act without asking” people are answered right away.",
     "where": "Where it works",
@@ -480,7 +480,7 @@
       "system_directory": "Protected system directories cannot be authorized for a Bot.",
       "home_directory": "Cannot authorize the entire home directory root. Choose a specific subfolder.",
       "secret_directory": "Secret and credential directories (such as .ssh, .aws, .gnupg, Keychains) cannot be authorized.",
-      "kettu_data_directory": "Kettu internal configuration and data directories cannot be authorized.",
+      "kettu_data_directory": "Oinas internal configuration and data directories cannot be authorized.",
       "not_found": "Folder not found on the target computer.",
       "not_directory": "That path is a file, not a folder.",
       "host_offline": "The remote computer is offline and cannot verify folders right now.",
@@ -755,8 +755,8 @@
     "fromOthers": "Other Bots handing work to {{name}}",
     "outsideFoot": "Work that came from outside (group chats, webhooks, other people’s comments) is always held back and cannot be passed to any Bot.",
     "accept": "Other Bots can hand work over while you are present",
-    "acceptHint": "When you say “hand it to {{name}}” in Kettu, {{bots}} can hand it straight over and get back only that job’s result.",
-    "acceptHintAny": "When you say “hand it to {{name}}” in Kettu, other Bots can hand it straight over and get back only that job’s result.",
+    "acceptHint": "When you say “hand it to {{name}}” in Oinas, {{bots}} can hand it straight over and get back only that job’s result.",
+    "acceptHintAny": "When you say “hand it to {{name}}” in Oinas, other Bots can hand it straight over and get back only that job’s result.",
     "private": "Private",
     "privateSwitch": "Make this Bot private",
     "privateHint": "Other Bots cannot see {{name}} or hand it work; it only takes your private chats, not groups, comments or webhooks.",
@@ -840,11 +840,11 @@
     "online": "{{platform}} · Online",
     "offline": "Offline · usable once online",
     "unanswered": "Can't check right now",
-    "paused": "Can't check: macOS paused Kettu, out of memory",
+    "paused": "Can't check: macOS paused Oinas, out of memory",
     "added": "Added",
     "noProjects": "No projects on this computer yet",
     "noMatch": "Nothing matches",
-    "noSsh": "Kettu holds no SSH servers on {{home}} yet.",
+    "noSsh": "Oinas holds no SSH servers on {{home}} yet.",
     "openSsh": "Add it in Settings › SSH servers",
     "chooseFolder": "Choose a folder that isn't a project…",
     "folderComputer": "Computer",
@@ -858,7 +858,7 @@
     "loadFailed": "Couldn’t read computers and projects.",
     "noComputers": "No computers available",
     "removeNamed": "Remove {{name}}",
-    "sshFrom": "Servers Kettu holds on {{home}}",
+    "sshFrom": "Servers Oinas holds on {{home}}",
     "access": {
       "read": "Read",
       "write": "Write"
@@ -869,7 +869,7 @@
     "newServer": "Add a new server",
     "sshAll": "full access",
     "sshFull": "Once added it can sign in and run any command",
-    "sshGone": "This server was removed from Kettu",
+    "sshGone": "This server was removed from Oinas",
     "sshRemove": "Stop {{bot}} using {{name}}"
   },
   "create": {
@@ -898,7 +898,7 @@
     "auto": "Automatic",
     "places": "Projects and computers",
     "ssh": "SSH servers",
-    "sshNote": "Only servers Kettu holds are listed.",
+    "sshNote": "Only servers Oinas holds are listed.",
     "footNote": "Add entries and webhooks in its Settings › Triggers & Collab once it is created",
     "cancel": "Cancel",
     "create": "Create",
@@ -954,7 +954,7 @@
     "showWorkInProjects": "Show work sessions in project list by default",
     "showWorkInProjectsHint": "Off by default: {{name}}'s work sessions stay private inside {{name}}'s view and hidden from project sidebars. Turn on to show them under their projects by default and let you collaborate directly.",
     "sshServers": "SSH servers",
-    "sshNote": "Removing a server here only stops {{name}} using it; Kettu keeps the server. Add new servers in Settings › SSH servers.",
+    "sshNote": "Removing a server here only stops {{name}} using it; Oinas keeps the server. Add new servers in Settings › SSH servers.",
     "noGrants": "Nothing granted yet",
     "noGrantsHint": "Until you add one, {{name}} asks before it touches any project.",
     "noSshGrants": "No SSH servers granted",
@@ -1206,7 +1206,7 @@
     "webhookProjectNone": "{{name}}'s workspace",
     "webhookDoneTitle": "Where to send the result",
     "webhookCallbackLine": "Signed with the same secret",
-    "webhookCallbackNone": "Nowhere, results stay in Kettu",
+    "webhookCallbackNone": "Nowhere, results stay in Oinas",
     "webhookCallbackFailed": "The result could not be sent",
     "webhookCauses": {
       "bad_signature": "Wrong signature or secret",
@@ -1219,7 +1219,7 @@
       "queue_full": "The Bot’s line is full",
       "bad_key": "Its key is not valid",
       "host_offline": "The computer its session is on is offline",
-      "host_outdated": "Kettu on its session’s computer is too old. Update it there",
+      "host_outdated": "Oinas on its session’s computer is too old. Update it there",
       "no_mode": "Its agent has no fitting permission mode",
       "too_many": "More than its limit a minute",
       "daily_limit": "Today’s limit is reached",
@@ -1496,9 +1496,9 @@
     "groupReply": {
       "review_first": "replies shown to you first",
       "auto": "replies posted when done",
-      "kettu_only": "results kept in Kettu"
+      "kettu_only": "results kept in Oinas"
     },
-    "placeholderChannel": "Carry on in “{{title}}”… What you say here is answered only in Kettu",
+    "placeholderChannel": "Carry on in “{{title}}”… What you say here is answered only in Oinas",
     "deleteStaysBot": "“{{name}}”’s memory, workspace, and grants",
     "deleteStaysWork": "Dispatched work sessions, which keep running",
     "accessHints": {
@@ -1512,7 +1512,7 @@
     "channelAnswers": {
       "review_first": "answers to “Ask you first” people are shown to you before they go out",
       "auto": "answers go out when done",
-      "kettu_only": "answers kept in Kettu"
+      "kettu_only": "answers kept in Oinas"
     }
   },
   "panel": {
@@ -2108,8 +2108,8 @@
     "emptyOn": "It uses what is installed on the computer",
     "emptyOff": "It has no skills or MCP servers now",
     "also": "Also use what’s installed on the computer",
-    "alsoOn_one": "{{count}} item in Kettu and {{agent}}, and whatever is installed later",
-    "alsoOn_other": "{{count}} items in Kettu and {{agent}}, and whatever is installed later",
+    "alsoOn_one": "{{count}} item in Oinas and {{agent}}, and whatever is installed later",
+    "alsoOn_other": "{{count}} items in Oinas and {{agent}}, and whatever is installed later",
     "alsoOff_one": "Off: it uses only the {{count}} above",
     "alsoOff_other": "Off: it uses only the {{count}} above",
     "alsoOffNone": "Off: it uses only what is added above",
@@ -2134,7 +2134,7 @@
     "added": "{{name}} is ready",
     "onlyFor": "Only for “{{name}}”",
     "failed": "Couldn’t change it: {{error}}",
-    "oldKettu": "Kettu on this computer is too old",
+    "oldKettu": "Oinas on this computer is too old",
     "oldKettuHint": "Update it to give “{{name}}” its own.",
     "notCarried_one": "{{host}} doesn’t have {{names}}, so this work ran without it",
     "notCarried_other": "{{host}} doesn’t have {{names}}, so this work ran without them",
@@ -2168,11 +2168,11 @@
       "dots": "Your ChatGPT account"
     },
     "connect": {
-      "own": "Build in Kettu",
+      "own": "Build in Oinas",
       "external": "Connect an account",
       "choose": "Choose an account",
       "chooseNote": "Its main chat opens as soon as you are connected. Talking to it here is talking to your account there.",
-      "kept": "Your sign-in stays on this computer and never passes through Kettu's servers.",
+      "kept": "Your sign-in stays on this computer and never passes through Oinas's servers.",
       "what": {
         "muse": "Go on with your Muse chats, or start new ones",
         "cue": "Go on with your cue chats",
@@ -2194,7 +2194,7 @@
       "programLater": "Downloads at sign-in, 4 MB",
       "programNone": "Not for this computer",
       "signIn": "Sign-in",
-      "signInNote": "Stays on this computer and never passes through Kettu's servers",
+      "signInNote": "Stays on this computer and never passes through Oinas's servers",
       "signInApart": "Kept apart from your other accounts",
       "can": "What you can do",
       "canMuse": "Go on with your Muse chats, start new ones and approve what it wants to do",
@@ -2224,7 +2224,7 @@
       "duplicateNote": "It is \"{{name}}\" in the sidebar. To add another one, sign in with a different account.",
       "open": "Open {{name}}",
       "otherAccount": "Use another account",
-      "olderHost": "Kettu on that computer is too old. Update it to connect an account there."
+      "olderHost": "Oinas on that computer is too old. Update it to connect an account there."
     },
     "failed": {
       "signed_out": "You were not signed in. Try again.",
@@ -2248,19 +2248,19 @@
       "menu": "Disconnect…",
       "title": "Disconnect \"{{name}}\"?",
       "note": "Your chats at {{service}} stay as they are, and you can connect again later.",
-      "goes": "Removed from Kettu",
+      "goes": "Removed from Oinas",
       "signIn": "The <b>sign-in</b> on its computer",
-      "chats_one": "Kettu's copy of <b>{{count}} chat</b>",
-      "chats_other": "Kettu's copies of <b>{{count}} chats</b>",
+      "chats_one": "Oinas's copy of <b>{{count}} chat</b>",
+      "chats_other": "Oinas's copies of <b>{{count}} chats</b>",
       "confirm": "Disconnect"
     },
     "chats": {
-      "open": "Open in Kettu",
+      "open": "Open in Oinas",
       "others": "Other conversations in {{name}}",
       "older_one": "Show {{count}} older conversation",
       "older_other": "Show {{count}} older conversations",
       "mainHint": "@{{handle}} elsewhere sends here",
-      "archiveNote": "Archiving only puts a conversation away in Kettu. It stays in {{name}}."
+      "archiveNote": "Archiving only puts a conversation away in Oinas. It stays in {{name}}."
     },
     "composer": {
       "say": "Message {{name}}…",
@@ -2303,7 +2303,7 @@
     },
     "panel": {
       "receive": "Messages it sends on its own",
-      "receiveNote": "Kettu tells you when it writes to you",
+      "receiveNote": "Oinas tells you when it writes to you",
       "open": {
         "muse": "Open in Muse",
         "cue": "Open in Manus",
@@ -2332,11 +2332,11 @@
       },
       "subs": {
         "role": "The name, handle and color that tell your {{service}} accounts apart.",
-        "agent": "How Kettu reaches your {{service}} account.",
+        "agent": "How Oinas reaches your {{service}} account.",
         "bots": "Whether other Bots can hand work to {{name}}.",
         "notifications": "When {{name}} lets you know.",
         "computer": "The computer {{name}} is connected on.",
-        "lifecycle": "Hold {{name}} for a while, or take it out of Kettu."
+        "lifecycle": "Hold {{name}} for a while, or take it out of Oinas."
       },
       "color": "Color",
       "colorNote": "The ground of its avatar, the same wherever it shows",
@@ -2355,7 +2355,7 @@
         "dots": "The ChatGPT sign-in of Codex"
       },
       "throughNote": {
-        "muse": "Open source (MIT), runs on {{host}}, updated with Kettu",
+        "muse": "Open source (MIT), runs on {{host}}, updated with Oinas",
         "cue": "With the key you made, kept in the keychain of {{host}}",
         "dots": "An experiment, which a change at OpenAI may break"
       },
@@ -2373,7 +2373,7 @@
         "cue": "The work is sent to your cue account, and the result goes back only to the Bot that handed it over",
         "dots": "The work is sent to your ChatGPT account, and the result goes back only to the Bot that handed it over"
       },
-      "oneWay": "{{name}} only answers the work it is given. It never turns to the Bots in Kettu.",
+      "oneWay": "{{name}} only answers the work it is given. It never turns to the Bots in Oinas.",
       "allowed": "Allowed without asking",
       "allowedNote": "Bots you chose “Always allow” for hand work over without asking you.",
       "allowedAt": "Allowed {{when}}",
@@ -2393,9 +2393,9 @@
       "homeStays": "It cannot move. To use it on another computer, connect the account there.",
       "paused": "Paused",
       "pausedNote": "Once resumed, the messages from this time are filled in",
-      "pauseNote": "Kettu stops sending and receiving; {{name}} itself goes on",
+      "pauseNote": "Oinas stops sending and receiving; {{name}} itself goes on",
       "disconnect": "Disconnect",
-      "disconnectNote": "Takes it out of Kettu; the chats in {{name}} stay",
+      "disconnectNote": "Takes it out of Oinas; the chats in {{name}} stay",
       "disconnectOpen": "Disconnect…"
     }
   }

@@ -101,7 +101,7 @@ fn close_prompt_copy(
         )
     } else {
         (
-            t.tr("Quit Kettu?", "退出 Kettu？"),
+            t.tr("Quit Oinas?", "退出 Oinas？"),
             detail(reason, t),
             t.tr("Quit", "退出"),
         )
@@ -221,7 +221,7 @@ impl Workbench {
             let (title, detail, confirm) = close_prompt_copy(remote, reason, t);
             let (title, confirm) = if restart.is_some() {
                 (
-                    t.tr("Restart Kettu?", "重启 Kettu？"),
+                    t.tr("Restart Oinas?", "重启 Oinas？"),
                     t.tr("Restart", "重启"),
                 )
             } else {
@@ -532,7 +532,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_close_prompt_avoids_quitting_kettu_copy_in_both_languages() {
+    fn remote_close_prompt_avoids_quitting_the_app_in_both_languages() {
         for reason in [
             Warning::Unsaved,
             Warning::Writing,
@@ -541,10 +541,10 @@ mod tests {
         ] {
             let (en_title, en_detail, en_confirm) = close_prompt_copy(true, reason, theme(false));
             let (zh_title, zh_detail, zh_confirm) = close_prompt_copy(true, reason, theme(true));
-            assert!(!en_title.contains("Kettu"));
+            assert!(!en_title.contains("Oinas"));
             assert!(!en_title.contains("Quit"));
             assert_eq!(en_confirm, "Close");
-            assert!(!zh_title.contains("Kettu"));
+            assert!(!zh_title.contains("Oinas"));
             assert!(!zh_title.contains("退出"));
             assert_eq!(zh_confirm, "关闭");
             assert!(!en_detail.is_empty());

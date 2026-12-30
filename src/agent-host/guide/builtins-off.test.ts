@@ -90,7 +90,7 @@ describe('what an agent is told with every built-in tool off', () => {
     const planOnly = await hostWith(KETTU_BUILTIN_GROUPS.filter((group) => group !== 'plan'))
     expect(planOnly.builtinsOff('s1')).toBe(false)
     const guide = planOnly.guidePrompt(true, 'all', 'marker', true, 's1')
-    expect(guide).toContain("Kettu's own tools are on the kettu MCP server")
+    expect(guide).toContain("Oinas's own tools are on the kettu MCP server")
     expect(guide).toContain(PLAN_PROMPT)
     expect(guide).toContain(SUGGEST_MARKER_PROMPT)
     expect(await instructionsOf(planOnly)).toContain('these are its tools')
@@ -148,13 +148,13 @@ describe('what an agent is told with every built-in tool off', () => {
       memory: false,
     }
     const withSkills = guidePrompt(flags, true, 'all')
-    expect(withSkills).toContain('a visible terminal tab in Kettu')
+    expect(withSkills).toContain('a visible terminal tab in Oinas')
     expect(withSkills).not.toContain('a terminal (')
     expect(withSkills).toContain('Use your own shell for ordinary one-shot commands')
     expect(withSkills).toContain('they do not need the kettu-terminals skill.')
 
     const withGuideTool = guidePrompt(flags, false, 'all')
-    expect(withGuideTool).toContain('a visible terminal tab in Kettu')
+    expect(withGuideTool).toContain('a visible terminal tab in Oinas')
     expect(withGuideTool).toContain('Use your own shell for ordinary one-shot commands')
     expect(withGuideTool).toContain('they do not need the terminals topic of read_kettu_guide.')
 

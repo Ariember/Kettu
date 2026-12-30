@@ -48,8 +48,8 @@ export const LINUX_SLEEP_INHIBITOR_COMMANDS = [
   'elogind-inhibit',
 ] as const
 
-const DEFAULT_INHIBITOR_WHO = 'Kettu'
-const DEFAULT_INHIBITOR_WHY = 'Prevent system sleep while Kettu tasks or remote access are active'
+const DEFAULT_INHIBITOR_WHO = 'Oinas'
+const DEFAULT_INHIBITOR_WHY = 'Prevent system sleep while Oinas tasks or remote access are active'
 const MAX_STDERR_BYTES = 512
 const DEFAULT_RETRY_BACKOFF_MS = [5_000, 30_000, 300_000] as const
 const STABLE_INHIBITOR_MS = 60_000

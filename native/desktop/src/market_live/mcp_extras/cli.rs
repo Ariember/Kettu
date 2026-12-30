@@ -376,8 +376,8 @@ impl Workbench {
                     .text_size(px(12.))
                     .text_color(t.c("text-tertiary"))
                     .child(t.tr(
-                        "This build of Kettu has no command line.",
-                        "这个版本的 Kettu 不带命令行。",
+                        "This build of Oinas has no command line.",
+                        "这个版本的 Oinas 不带命令行。",
                     )),
             );
         }
@@ -388,8 +388,8 @@ impl Workbench {
                     .text_size(px(11.5))
                     .text_color(t.c("text-tertiary"))
                     .child(t.tr(
-                        "Commands only reach sessions started from the command line, never your other sessions, and cannot use Full access. Turning this off stops them at once. Kettu does not change your PATH or shell settings.",
-                        "命令只能操作由命令行新建的会话，碰不到你的其他会话，也不能使用完全访问。关闭后命令立刻不可用。Kettu 不会改动系统 PATH 或 shell 配置。",
+                        "Commands only reach sessions started from the command line, never your other sessions, and cannot use Full access. Turning this off stops them at once. Oinas does not change your PATH or shell settings.",
+                        "命令只能操作由命令行新建的会话，碰不到你的其他会话，也不能使用完全访问。关闭后命令立刻不可用。Oinas 不会改动系统 PATH 或 shell 配置。",
                     )),
             ));
         }
@@ -518,8 +518,8 @@ impl Workbench {
                         .text_size(px(12.))
                         .text_color(t.c("text-secondary"))
                         .child(t.tr(
-                            "Paste a command into a terminal, or call it from your own tools, while Kettu is running.",
-                            "Kettu 运行时，把命令粘贴到终端，或在你自己的工具里调用。",
+                            "Paste a command into a terminal, or call it from your own tools, while Oinas is running.",
+                            "Oinas 运行时，把命令粘贴到终端，或在你自己的工具里调用。",
                         )),
                 );
 
@@ -600,8 +600,8 @@ impl Workbench {
                 .text_size(px(11.5))
                 .text_color(t.c("text-tertiary"))
                 .child(t.tr(
-                    "Commands only reach sessions started from the command line, never your other sessions, and cannot use Full access. Turning this off stops them at once. Kettu does not change your PATH or shell settings.",
-                    "命令只能操作由命令行新建的会话，碰不到你的其他会话，也不能使用完全访问。关闭后命令立刻不可用。Kettu 不会改动系统 PATH 或 shell 配置。",
+                    "Commands only reach sessions started from the command line, never your other sessions, and cannot use Full access. Turning this off stops them at once. Oinas does not change your PATH or shell settings.",
+                    "命令只能操作由命令行新建的会话，碰不到你的其他会话，也不能使用完全访问。关闭后命令立刻不可用。Oinas 不会改动系统 PATH 或 shell 配置。",
                 )),
         ))
     }

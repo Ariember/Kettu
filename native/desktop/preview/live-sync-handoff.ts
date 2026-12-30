@@ -118,7 +118,7 @@ export class PairedKeyHandoff {
     if (!current() || !device || device.kind !== 'desktop' || !code || !/^\d{3} \d{3}$/.test(code))
       return false
     if (device.account && device.account !== source.accountId) return false
-    const name = nameOf(device.name) || 'Kettu'
+    const name = nameOf(device.name) || 'Oinas'
     const details: WireHandoff = {
       direction: 'incoming',
       code,
@@ -189,7 +189,7 @@ export class PairedKeyHandoff {
       if (!online) continue
       const generation = this.hub.settingsGeneration(id)
       if (generation !== null && this.hub.client().hostRouteInfo(id).supportsDataLane)
-        peers.push({ id, name: nameOf(name) || 'Kettu', generation })
+        peers.push({ id, name: nameOf(name) || 'Oinas', generation })
       if (peers.length === 128) break
     }
     return peers

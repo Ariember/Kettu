@@ -76,9 +76,9 @@ impl TraySummary {
     /// Short sanitized tooltip (always fits Windows `NOTIFYICONDATAW::szTip`).
     pub(super) fn tooltip(&self) -> String {
         if self.running == 0 && self.waiting == 0 {
-            "Kettu".to_owned()
+            "Oinas".to_owned()
         } else {
-            format!("Kettu · {}", self.state_line())
+            format!("Oinas · {}", self.state_line())
         }
     }
 }
@@ -282,13 +282,13 @@ mod tests {
         assert_eq!(format_state_line(2, 1, false), "2 running · 1 waiting");
 
         let idle = TraySummary::default();
-        assert_eq!(idle.tooltip(), "Kettu");
+        assert_eq!(idle.tooltip(), "Oinas");
         let active = TraySummary {
             running: 1,
             waiting: 2,
             ..TraySummary::default()
         };
-        assert_eq!(active.tooltip(), "Kettu · 1 running · 2 waiting");
+        assert_eq!(active.tooltip(), "Oinas · 1 running · 2 waiting");
         assert!(active.tooltip().encode_utf16().count() < 128);
     }
 }

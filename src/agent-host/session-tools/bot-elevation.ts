@@ -107,7 +107,7 @@ export function formatSwitchAgentToolResult(params: {
     const reportNote = external
       ? ' Use get_session or read_session_history to check progress and read the reply.'
       : reported
-        ? ' Kettu will report back when its turn ends; do not poll in a loop.'
+        ? ' Oinas will report back when its turn ends; do not poll in a loop.'
         : ''
     followUpNote =
       outcome.delivery.delivered === 'queued'

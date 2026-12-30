@@ -81,7 +81,7 @@ async function assemble(dir) {
   )
   const binary = join(metadata.target_directory, 'release', 'kettu-desktop' + suffix)
   const { version } = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'))
-  if (run(binary, ['--version']).trim() !== 'Kettu GPUI ' + version + ' (standalone)') {
+  if (run(binary, ['--version']).trim() !== 'Oinas GPUI ' + version + ' (standalone)') {
     throw new Error('Build the bundled-host release with pnpm package:gpui first')
   }
   const runtime = join(dir, 'runtime')
@@ -107,7 +107,7 @@ async function assemble(dir) {
       join(root, 'native/host-kernel/Cargo.toml'),
     ]),
   )
-  await copyFile(binary, join(dir, 'Kettu' + suffix))
+  await copyFile(binary, join(dir, 'Oinas' + suffix))
   for (const name of ['LICENSE', 'LICENSE-EXCEPTION']) {
     await copyFile(join(root, name), join(dir, name))
   }
@@ -149,10 +149,10 @@ await mkdir(dist, { recursive: true })
 const stage = await mkdtemp(join(dist, '.gpui-'))
 try {
   await assemble(stage)
-  const name = 'Kettu-GPUI-' + target
+  const name = 'Oinas-GPUI-' + target
   const final = join(dist, name + ((await exists(join(dist, name))) ? '-' + stage.slice(-6) : ''))
   await rename(stage, final)
-  process.stdout.write('Packaged ' + join(final, 'Kettu' + suffix) + '\n')
+  process.stdout.write('Packaged ' + join(final, 'Oinas' + suffix) + '\n')
 } catch (error) {
   await rm(stage, { recursive: true, force: true, maxRetries: 3 })
   throw error

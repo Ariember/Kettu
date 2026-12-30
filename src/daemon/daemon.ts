@@ -1956,7 +1956,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       log,
     })
     log.info(
-      `Kettu daemon ${options.version} running (pid ${process.pid}), data in ${options.dataPath}`,
+      `Oinas daemon ${options.version} running (pid ${process.pid}), data in ${options.dataPath}`,
     )
 
     throwIfStartupAborted(options.signal)

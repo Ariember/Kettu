@@ -647,7 +647,7 @@ export function verifyReleaseManifest(
     return {
       ok: false,
       reason: 'version_mismatch',
-      message: `清单版本 ${raw.kettuVersion} 与当前 Kettu 版本 ${options.expectedKettuVersion} 不匹配`,
+      message: `清单版本 ${raw.kettuVersion} 与当前 Oinas 版本 ${options.expectedKettuVersion} 不匹配`,
     }
   }
 

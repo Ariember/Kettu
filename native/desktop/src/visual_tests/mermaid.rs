@@ -17,8 +17,8 @@ fn samples(t: Theme) -> [Sample; 4] {
             name: "flowchart",
             title: t.tr("Architecture flowchart", "系统架构流程图"),
             question: t.tr(
-                "Draw the request lifecycle of Kettu's native desktop and host services.",
-                "画一下 Kettu 桌面端与后台服务的请求流转架构图。",
+                "Draw the request lifecycle of Oinas's native desktop and host services.",
+                "画一下 Oinas 桌面端与后台服务的请求流转架构图。",
             ),
             reply: t.tr(
                 concat!(

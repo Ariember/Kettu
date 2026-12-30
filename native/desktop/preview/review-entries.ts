@@ -2035,7 +2035,7 @@ function projectComputerSetup(
     op: canEnable ? 'enable' : 'os_setup',
     summary: pending
       ? canEnable
-        ? 'Turn on Computer use in Kettu to continue, or decline.'
+        ? 'Turn on Computer use in Oinas to continue, or decline.'
         : 'Grant the required OS permissions in Settings, or decline this request.'
       : `Setup ${entry.outcome ?? ''}`,
     rows,
@@ -2179,7 +2179,7 @@ function projectFileAccess(
       ? canPickSingleFile
         ? 'Share a read-only copy of this file, verify Full Disk Access after granting it in macOS Settings, or decline.'
         : isMacOs
-          ? 'Grant Full Disk Access in macOS System Settings, then check access or reopen Kettu.'
+          ? 'Grant Full Disk Access in macOS System Settings, then check access or reopen Oinas.'
           : 'macOS Full Disk Access controls are only available on macOS; you can still check access or decline.'
       : `File access ${entry.dismissed ? 'dismissed' : (entry.outcome ?? '')}`,
     rows,
@@ -2194,7 +2194,7 @@ function projectFileAccess(
             isMacOs,
           },
           warning: isMacOs
-            ? 'Full Disk Access is a macOS System Settings permission. After turning it on, check access or reopen Kettu so macOS applies it.'
+            ? 'Full Disk Access is a macOS System Settings permission. After turning it on, check access or reopen Oinas so macOS applies it.'
             : 'Full Disk Access is specific to macOS System Settings and cannot be granted directly on this OS.',
         }
       : {}),

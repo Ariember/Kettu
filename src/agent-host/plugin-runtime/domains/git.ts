@@ -138,7 +138,7 @@ export function gitDomain(parts: () => GitDomainParts): PluginDomain {
     const [site, state] = status.remote.github ? ['GitHub', gh.state] : ['GitLab', glab?.state]
     if (state === 'ready') return null
     throw new Error(
-      `The user is not signed in to ${site} in Kettu, so its pull requests are not known`,
+      `The user is not signed in to ${site} in Oinas, so its pull requests are not known`,
     )
   }
 

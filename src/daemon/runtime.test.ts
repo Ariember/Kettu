@@ -570,7 +570,7 @@ describeUnix('resolveServiceInstallTarget', () => {
   it('stoppedReport keeps its original output when no active systemd service hint is passed', () => {
     const report = stoppedReport('0.1.83', '/home/alice/.local/share/kettu', 'not signed in')
     expect(report).toBe(
-      'Kettu daemon is not running\n' +
+      'Oinas daemon is not running\n' +
         'Version:     0.1.83\n' +
         'Data folder: /home/alice/.local/share/kettu\n' +
         'Account:     not signed in\n',

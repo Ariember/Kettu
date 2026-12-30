@@ -212,6 +212,7 @@ describe('workflow-step-title', () => {
   it('detects raw workflow system prompt slices and never exposes them as dynamic suffixes (#6823)', () => {
     const polluted = 'You are doing one step of a task that Kettu runs through the'
     expect(isWorkflowStepSystemPromptTitle(polluted)).toBe(true)
+    expect(isWorkflowStepSystemPromptTitle(polluted.replace('Kettu', 'Oinas'))).toBe(true)
     expect(
       isWorkflowStepSystemPromptTitle(
         'You are doing one remote step on host "builder" for the workflow "Ship".',

@@ -1224,7 +1224,7 @@ fn connections(
                     .child(secondary_btn_small(
                         t,
                         SharedString::from(format!("bot-reply-keep-{index}-{i}")),
-                        t.tr("Keep in Kettu", "留在 Kettu"),
+                        t.tr("Keep in Oinas", "留在 Oinas"),
                         None,
                         cx,
                         move |this, _, cx| {
@@ -1349,7 +1349,7 @@ fn connections(
             let modes = [
                 ("review_first", t.tr("Review first", "先审核")),
                 ("auto", t.tr("Send now", "直接发送")),
-                ("kettu_only", t.tr("Keep in Kettu", "仅留在 Kettu")),
+                ("kettu_only", t.tr("Keep in Oinas", "仅留在 Oinas")),
             ];
             let mode = modes
                 .iter()

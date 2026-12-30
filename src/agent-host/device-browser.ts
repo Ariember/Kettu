@@ -37,7 +37,7 @@ const ERROR_CODES = new Set([
 
 /** What an agent is told when the desktop app its session's browser is in is not connected. */
 export const BROWSER_GONE =
-  "The browser is unavailable: the Kettu desktop app this session's browser opens in is offline, " +
+  "The browser is unavailable: the Oinas desktop app this session's browser opens in is offline, " +
   'not connected to this host now. Ask the user to check the page themselves, or try again once they are back.'
 
 /** What main or a desktop app answered a browser call: its result, or the error that refused it. */
@@ -338,7 +338,7 @@ export class DeviceBrowserCalls {
       return Promise.resolve({
         error: {
           code: 'not_allowed',
-          message: 'That port is Kettu’s own service on this host, which pages may not open.',
+          message: 'That port is Oinas’s own service on this host, which pages may not open.',
         },
       })
     }
@@ -351,7 +351,7 @@ export class DeviceBrowserCalls {
           return Promise.resolve({
             error: {
               code: 'not_allowed',
-              message: 'That port is Kettu’s own service on this host, which pages may not open.',
+              message: 'That port is Oinas’s own service on this host, which pages may not open.',
             },
           })
         }

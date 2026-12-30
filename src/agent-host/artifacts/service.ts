@@ -2024,12 +2024,12 @@ export class ArtifactService {
       if (name === EXTERNAL_MCP_SERVER_NAME) {
         if (req.headers[BRIDGE_SESSION_HEADER] !== undefined) {
           if (this.deps.router) return this.deps.router.upgradeEmpty(socket, head, name)
-          return deny(403, 'Kettu is already provided inside Kettu sessions')
+          return deny(403, 'Oinas is already provided inside Oinas sessions')
         }
         if (!this.externalConfig.enabled) {
           return deny(
             403,
-            'External Kettu MCP is disabled. Enable it in Kettu (Marketplace -> Installed -> Kettu) or run `kettu mcp on`.',
+            'External Oinas MCP is disabled. Enable it in Oinas (Marketplace -> Installed -> Oinas) or run `kettu mcp on`.',
           )
         }
         void this.upgradeExternalBridge(
@@ -2055,8 +2055,8 @@ export class ArtifactService {
     }
     if (name === SERVICE_NAME && req.headers[BRIDGE_AGENT_HEADER] === undefined) {
       const entry = this.grantEntryOf(req.headers.authorization)
-      if (!entry) return deny(401, 'Kettu does not know this token; reconnect the server')
-      if (!entry.grant.own) return deny(403, "Kettu's own server is off for this agent")
+      if (!entry) return deny(401, 'Oinas does not know this token; reconnect the server')
+      if (!entry.grant.own) return deny(403, "Oinas's own server is off for this agent")
       entry.grant.connected = true
       void this.sessionBridges.open({
         socket,
@@ -2072,7 +2072,7 @@ export class ArtifactService {
     const router = this.deps.router
     if (!router) return deny(404, 'Not found')
     const caller = this.routerCaller(req.headers.authorization)
-    if (!caller) return deny(401, 'Kettu does not know this token; reconnect the server')
+    if (!caller) return deny(401, 'Oinas does not know this token; reconnect the server')
     router.upgrade(socket, head, caller, name)
   }
 
@@ -2152,7 +2152,7 @@ export class ArtifactService {
     const path = (req.url ?? '').split('?')[0]!
     if (path !== SERVICE_PATH) return refuse(res, 404, 'Not found')
     if (!this.externalConfig.enabled || !this.externalConfig.httpEnabled) {
-      return refuse(res, 403, 'External Kettu MCP HTTP endpoint is disabled')
+      return refuse(res, 403, 'External Oinas MCP HTTP endpoint is disabled')
     }
     if (!this.isExternalToken(req.headers.authorization)) {
       return refuse(res, 401, 'A valid external MCP bearer token is required', {
@@ -2404,7 +2404,7 @@ export class ArtifactService {
   private externalMcpServer(sdk: Sdk, caller: Caller): Server {
     const { CallToolRequestSchema, ErrorCode, ListToolsRequestSchema, McpError } = sdk
     const server = new sdk.Server(
-      { name: SERVICE_NAME, title: 'Kettu', version: this.deps.appVersion },
+      { name: SERVICE_NAME, title: 'Oinas', version: this.deps.appVersion },
       {
         capabilities: { tools: { listChanged: true } },
         instructions: externalInstructions(this.guideFlags),
@@ -2420,7 +2420,7 @@ export class ArtifactService {
     })
     server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
       if (!this.externalConfig.enabled) {
-        throw new McpError(ErrorCode.InvalidRequest, 'External Kettu MCP has been turned off.')
+        throw new McpError(ErrorCode.InvalidRequest, 'External Oinas MCP has been turned off.')
       }
       const flags = this.guideFlags
       const { name, arguments: input } = request.params
@@ -2428,7 +2428,7 @@ export class ArtifactService {
       if (!allowed.has(name)) {
         throw new McpError(
           ErrorCode.MethodNotFound,
-          `Tool "${name}" is not available over external Kettu MCP.`,
+          `Tool "${name}" is not available over external Oinas MCP.`,
         )
       }
       const signal = this.combineRequestSignal(extra.signal)
@@ -2531,7 +2531,7 @@ export class ArtifactService {
       return refuse(res, 401, 'A session token is required', { 'WWW-Authenticate': 'Bearer' })
     }
     const { key: grantKey, grant } = entry
-    if (!grant.own) return refuse(res, 403, "Kettu's own server is off for this agent")
+    if (!grant.own) return refuse(res, 403, "Oinas's own server is off for this agent")
     grant.connected = true
     const sessionId = req.headers['mcp-session-id']
     if (typeof sessionId === 'string') {
@@ -2696,7 +2696,7 @@ export class ArtifactService {
           sessionScopeNote,
         })
     const server = new sdk.Server(
-      { name: SERVICE_NAME, title: 'Kettu', version: this.deps.appVersion },
+      { name: SERVICE_NAME, title: 'Oinas', version: this.deps.appVersion },
       {
         capabilities: { tools: { listChanged: true } },
         ...(instructions ? { instructions } : {}),
@@ -2934,12 +2934,12 @@ export class ArtifactService {
         content: [
           {
             type: 'text',
-            text: `Tool "${name}" is disabled in Kettu built-in MCP settings.`,
+            text: `Tool "${name}" is disabled in Oinas built-in MCP settings.`,
           },
         ],
         structuredContent: {
           code: 'disabled',
-          message: `Tool "${name}" is disabled in Kettu built-in MCP settings.`,
+          message: `Tool "${name}" is disabled in Oinas built-in MCP settings.`,
         },
         isError: true,
       }
@@ -3201,7 +3201,7 @@ export class ArtifactService {
     if (computer && isComputerToolName(name)) {
       if (!this.computerOn) {
         const message =
-          'Computer use is disabled in Kettu settings. Turn on “Allow agents to use this computer” in Settings › Permissions › Computer use first.'
+          'Computer use is disabled in Oinas settings. Turn on “Allow agents to use this computer” in Settings › Permissions › Computer use first.'
         return {
           content: [{ type: 'text', text: message }],
           structuredContent: { code: 'unavailable', message },

@@ -13968,7 +13968,7 @@ export class BotManager {
       answerNow({ status: 'rejected', reason }, { answer: { status: 'rejected', reason }, cause })
     const secret = this.deps.webhooks?.secret(hook.id) ?? null
     if (hook.authMode !== 'none' && !secret) {
-      return refuse('no_secret', 'This entry has no secret; make a new one in Kettu.')
+      return refuse('no_secret', 'This entry has no secret; make a new one in Oinas.')
     }
     const now = this.now()
     const auth = checkWebhookAuth(call, secret, now, {

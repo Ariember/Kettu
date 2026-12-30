@@ -657,7 +657,7 @@ export function startRemoteHost(
   const clientForwards = new PluginForwardsManager({
     openDataStream,
     isBlockedLocalPort: isBlockedForwardPort,
-    pluginNameOf: () => 'Kettu',
+    pluginNameOf: () => 'Oinas',
     viaOfHost: (hostId) => {
       const entry = client?.list().find((host) => host.id === hostId)
       return entry?.connection.state === 'online' && 'address' in entry.connection
@@ -1057,7 +1057,7 @@ export function startRemoteHost(
               ownRelayOnly: ownRelays.length > 0 && !anyCloudEnabled(),
               clientInfo: {
                 kind: 'daemon' as const,
-                name: (hostName || systemName || 'Kettu Daemon').slice(0, 100),
+                name: (hostName || systemName || 'Oinas Daemon').slice(0, 100),
                 os: daemonInfo!.os,
                 arch: daemonInfo!.arch,
                 version: appVersion,

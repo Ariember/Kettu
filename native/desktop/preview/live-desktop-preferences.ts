@@ -155,7 +155,16 @@ export function desktopDriver(
       platform === 'win32' ? 'cua-driver.exe' : 'cua-driver',
     ),
     selfPid: process.ppid,
-    selfIds: ['sh.kettu.app', 'kettu', 'kettu.exe', 'kettu-desktop', 'kettu-desktop.exe'],
+    selfIds: [
+      'sh.kettu.app',
+      'sh.kettu.gpui',
+      'oinas',
+      'oinas.exe',
+      'kettu',
+      'kettu.exe',
+      'kettu-desktop',
+      'kettu-desktop.exe',
+    ],
   }
 }
 

@@ -28,7 +28,7 @@ function checkSlides(draft: ContentDraft): string[] {
 }
 
 const GUIDANCE =
-  'A slide deck is JSON in slides.json, with its pictures under images/. Kettu shows it a slide ' +
+  'A slide deck is JSON in slides.json, with its pictures under images/. Oinas shows it a slide ' +
   'at a time, presents it full screen, lets the user edit its text and move its parts, and ' +
   'exports it to PowerPoint ' +
   '(.pptx) and PDF. To make one: write slides.json as {"title": "...", "slides": [...]}, each ' +
@@ -39,12 +39,12 @@ const GUIDANCE =
   'then call create_artifact_from_type with type slides. To ' +
   'change it, read_artifact and update_artifact as for any artifact: edits on slides.json for a ' +
   'few words, or the whole file in files. Hard rules: a deck holds only slides.json and pictures ' +
-  'under images/; text is plain, with no Markdown or HTML; Kettu lays the slides out, so use the ' +
+  'under images/; text is plain, with no Markdown or HTML; Oinas lays the slides out, so use the ' +
   'layouts and give no positions, sizes or colors of your own; keep the boxes and elements a ' +
   'slide already has, which the user placed or a PowerPoint file brought in; embedded diagrams ' +
   'must belong to the same project; every write is ' +
   'checked, and a refusal names the field to fix. To bring in a PowerPoint file, give it alone in ' +
-  'files as a .pptx with source, and Kettu converts it into slides.json and pictures. The ' +
+  'files as a .pptx with source, and Oinas converts it into slides.json and pictures. The ' +
   'references deck, layouts, elements, images and diagrams give the detail.'
 
 const DECK =
@@ -60,7 +60,7 @@ const DECK =
   'line each, one idea per slide; start with a title slide and use section slides between parts.'
 
 const LAYOUT_EXAMPLES: Record<(typeof SLIDE_LAYOUTS)[number], string> = {
-  title: '{"layout": "title", "title": "Kettu", "subtitle": "Q3 review · October 2026"}',
+  title: '{"layout": "title", "title": "Oinas", "subtitle": "Q3 review · October 2026"}',
   section: '{"layout": "section", "title": "Results", "subtitle": "What changed this quarter"}',
   bullets:
     '{"layout": "bullets", "title": "Why now", "bullets": ["Teams ship weekly", {"text": "Costs ' +

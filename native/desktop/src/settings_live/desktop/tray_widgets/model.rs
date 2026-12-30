@@ -109,8 +109,8 @@ impl BuiltinKind {
         match (self, zh) {
             (Self::NewSession, false) => "New session",
             (Self::NewSession, true) => "新建会话",
-            (Self::OpenKettu, false) => "Open Kettu",
-            (Self::OpenKettu, true) => "打开 Kettu",
+            (Self::OpenKettu, false) => "Open Oinas",
+            (Self::OpenKettu, true) => "打开 Oinas",
             (Self::Pages, false) => "Quick pages",
             (Self::Pages, true) => "常用页面",
             (Self::Remote, false) => "Remote access",

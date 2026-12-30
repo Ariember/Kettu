@@ -170,7 +170,7 @@ export function verifyReviewGenUiWindow(
   assert.ok(builtDarkZh.document.includes('<html lang="zh-CN" data-theme="dark">'))
   assert.ok(builtDarkZh.document.includes('保存并关闭'))
   assert.ok(builtDarkZh.document.includes('取消'))
-  assert.ok(builtDarkZh.document.includes('Kettu'))
+  assert.ok(builtDarkZh.document.includes('Oinas'))
   assert.ok(builtDarkZh.document.includes('--bg-app: #141416;'))
   assert.ok(builtDarkZh.document.includes('--bg-surface: #212124;'))
   assert.ok(builtDarkZh.document.includes('sandbox="allow-scripts"'))
@@ -513,7 +513,7 @@ export function verifyReviewGenUiWindow(
   // 5. Missing native bridge: displays safe localized error without touching globals/storage/URL/console/network.
   const rtNoBridgeZh = bootParentShell(builtDarkZh.document, { withBridge: false })
   assert.equal(rtNoBridgeZh.statusEl.getAttribute('data-tone'), 'error')
-  assert.ok(rtNoBridgeZh.statusEl.textContent.includes('未检测到 Kettu 原生桥接'))
+  assert.ok(rtNoBridgeZh.statusEl.textContent.includes('未检测到 Oinas 原生桥接'))
   rtNoBridgeZh.clickSave()
   rtNoBridgeZh.clickCancel()
   rtNoBridgeZh.dispatchMessage({
@@ -533,7 +533,7 @@ export function verifyReviewGenUiWindow(
 
   const rtNoBridgeEn = bootParentShell(builtLightEn.document, { withBridge: false })
   assert.equal(rtNoBridgeEn.statusEl.getAttribute('data-tone'), 'error')
-  assert.ok(rtNoBridgeEn.statusEl.textContent.includes('Kettu native bridge is unavailable'))
+  assert.ok(rtNoBridgeEn.statusEl.textContent.includes('Oinas native bridge is unavailable'))
   assert.deepEqual(rtNoBridgeEn.forbiddenAccess, [])
 
   // Bridge postMessage runtime exception stays visible and does not leak raw error text.
@@ -690,8 +690,8 @@ export function verifyReviewGenUiWindow(
     theme: 'light',
     locale: 'en',
   }).document
-  assert.ok(enDoc.includes('returns directly to Kettu'))
-  assert.ok(!enDoc.includes('return to Kettu for confirmation'))
+  assert.ok(enDoc.includes('returns directly to Oinas'))
+  assert.ok(!enDoc.includes('return to Oinas for confirmation'))
 
   // Settled read-only GenUI HTML window omits Save button, ignores child submit/dismiss/saveState,
   // and emits cancel on Close.

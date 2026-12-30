@@ -48,9 +48,9 @@ pub(super) fn open(
 ) -> Result<(WindowGuard, EventRx), &'static str> {
     crate::web_surface::open(
         if zh {
-            "Kettu · 交互卡片"
+            "Oinas · 交互卡片"
         } else {
-            "Kettu · Interactive card"
+            "Oinas · Interactive card"
         }
         .into(),
         document,

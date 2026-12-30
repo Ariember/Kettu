@@ -48,8 +48,8 @@ const {
 
 const sha256 = (data) => createHash('sha256').update(data).digest('hex')
 
-assert.equal(desktopInstallerAsset('win32', 'x64', '0.1.1'), 'Kettu-0.1.1-x64-setup.exe')
-assert.equal(desktopInstallerAsset('win32', 'arm64', '0.1.1'), 'Kettu-0.1.1-arm64-setup.exe')
+assert.equal(desktopInstallerAsset('win32', 'x64', '0.1.1'), 'Oinas-0.1.1-x64-setup.exe')
+assert.equal(desktopInstallerAsset('win32', 'arm64', '0.1.1'), 'Oinas-0.1.1-arm64-setup.exe')
 assert.equal(desktopInstallerAsset('win32', 'ia32', '0.1.1'), null)
 
 const { include } = releasePlan({
@@ -65,8 +65,8 @@ for (const { target } of include) {
 
 const installerBytes = Buffer.from('synthetic-nsis-installer-payload-v0.1.1')
 const installerHash = sha256(installerBytes)
-const checksumsText = `${'0'.repeat(64)}  Kettu-0.1.1-arm64-setup.exe\n${installerHash}  Kettu-0.1.1-x64-setup.exe\n`
-assert.equal(parseSha256ForAsset(checksumsText, 'Kettu-0.1.1-x64-setup.exe'), installerHash)
+const checksumsText = `${'0'.repeat(64)}  Oinas-0.1.1-arm64-setup.exe\n${installerHash}  Oinas-0.1.1-x64-setup.exe\n`
+assert.equal(parseSha256ForAsset(checksumsText, 'Oinas-0.1.1-x64-setup.exe'), installerHash)
 assert.equal(parseSha256ForAsset(checksumsText, 'missing.exe'), null)
 
 const profile = await mkdtemp(join(tmpdir(), 'kettu-desktop-updates-'))
@@ -96,47 +96,47 @@ try {
   const mockFetch = async (url, init) => {
     calls.push(url)
     assert.equal(init.credentials, 'omit')
-    if (url === 'https://api.github.com/repos/Ariember/Kettu/releases/latest') {
+    if (url === 'https://api.github.com/repos/Ariember/Oinas/releases/latest') {
       return Response.json({
         tag_name: 'v0.1.1',
         draft: false,
         prerelease: false,
         assets: [
-          { name: 'Kettu-0.1.1-x64-setup.exe', digest: `sha256:${installerHash}` },
+          { name: 'Oinas-0.1.1-x64-setup.exe', digest: `sha256:${installerHash}` },
           { name: 'sha256sums.txt' },
         ],
       })
     }
-    if (url === 'https://api.github.com/repos/Ariember/Kettu/releases?per_page=10') {
+    if (url === 'https://api.github.com/repos/Ariember/Oinas/releases?per_page=10') {
       return Response.json([
         {
           tag_name: 'v0.2.0',
           draft: true,
           prerelease: true,
-          assets: [{ name: 'Kettu-0.2.0-x64-setup.exe' }, { name: 'sha256sums.txt' }],
+          assets: [{ name: 'Oinas-0.2.0-x64-setup.exe' }, { name: 'sha256sums.txt' }],
         },
         {
           tag_name: 'v0.1.2-beta.1',
           draft: false,
           prerelease: true,
-          assets: [{ name: 'Kettu-0.1.2-beta.1-x64-setup.exe' }, { name: 'sha256sums.txt' }],
+          assets: [{ name: 'Oinas-0.1.2-beta.1-x64-setup.exe' }, { name: 'sha256sums.txt' }],
         },
         {
           tag_name: 'v0.1.1',
           draft: false,
           prerelease: false,
           assets: [
-            { name: 'Kettu-0.1.1-x64-setup.exe', digest: `sha256:${installerHash}` },
+            { name: 'Oinas-0.1.1-x64-setup.exe', digest: `sha256:${installerHash}` },
             { name: 'sha256sums.txt' },
           ],
         },
       ])
     }
-    if (url === 'https://github.com/Ariember/Kettu/releases/download/v0.1.1/sha256sums.txt') {
+    if (url === 'https://github.com/Ariember/Oinas/releases/download/v0.1.1/sha256sums.txt') {
       return new Response(checksumsText, { status: 200 })
     }
     if (
-      url === 'https://github.com/Ariember/Kettu/releases/download/v0.1.1/Kettu-0.1.1-x64-setup.exe'
+      url === 'https://github.com/Ariember/Oinas/releases/download/v0.1.1/Oinas-0.1.1-x64-setup.exe'
     ) {
       return new Response(null, { status: 302, headers: { location: redirectUrl } })
     }
@@ -195,7 +195,7 @@ try {
   assert.equal(afterCheck.mode, 'install')
   assert.equal(afterCheck.canDownload, true)
   assert.equal(afterCheck.checked, true)
-  assert.deepEqual(calls, ['https://api.github.com/repos/Ariember/Kettu/releases/latest'])
+  assert.deepEqual(calls, ['https://api.github.com/repos/Ariember/Oinas/releases/latest'])
 
   // Download requires matching revision and confirmed === true.
   await assert.rejects(
@@ -230,7 +230,7 @@ try {
     revision: ready.revision,
   })
   assert.equal(revealed.length, 1)
-  assert(revealed[0].endsWith('Kettu-0.1.1-x64-setup.exe'))
+  assert(revealed[0].endsWith('Oinas-0.1.1-x64-setup.exe'))
 
   // Tampering with the downloaded file before install must fail TOCTOU re-hash check!
   const downloadedPath = revealed[0]
@@ -298,13 +298,13 @@ try {
             tag_name: 'v0.1.1',
             draft: false,
             prerelease: false,
-            assets: [{ name: 'Kettu-0.1.1-x64-setup.exe' }, { name: 'sha256sums.txt' }],
+            assets: [{ name: 'Oinas-0.1.1-x64-setup.exe' }, { name: 'sha256sums.txt' }],
           })
         }
         if (url.endsWith('/sha256sums.txt')) return new Response(checksumsText, { status: 200 })
         return new Response(null, {
           status: 302,
-          headers: { location: 'https://evil.example/Kettu-0.1.1-x64-setup.exe' },
+          headers: { location: 'https://evil.example/Oinas-0.1.1-x64-setup.exe' },
         })
       },
     })
@@ -322,7 +322,7 @@ try {
     await rm(badRedirectProfile, { recursive: true, force: true })
   }
 
-  // 4. Dev build (0.0.0) can check Ariember/Kettu in link mode, never allows install.
+  // 4. Dev build (0.0.0) can check Ariember/Oinas in link mode, never allows install.
   const devUpdater = new DesktopUpdates({
     profile,
     settings: {
@@ -355,9 +355,9 @@ try {
     let downloadRequests = 0
     const v012Bytes = Buffer.from('synthetic-nsis-installer-payload-v0.1.2')
     const v012Hash = sha256(v012Bytes)
-    const v012Sums = `${v012Hash}  Kettu-0.1.2-x64-setup.exe\n`
+    const v012Sums = `${v012Hash}  Oinas-0.1.2-x64-setup.exe\n`
     const skipFetch = async (url) => {
-      if (url === 'https://api.github.com/repos/Ariember/Kettu/releases/latest') {
+      if (url === 'https://api.github.com/repos/Ariember/Oinas/releases/latest') {
         const ver = remoteTag.slice(1)
         const hash = ver === '0.1.2' ? v012Hash : installerHash
         return Response.json({
@@ -365,7 +365,7 @@ try {
           draft: false,
           prerelease: false,
           assets: [
-            { name: `Kettu-${ver}-x64-setup.exe`, digest: `sha256:${hash}` },
+            { name: `Oinas-${ver}-x64-setup.exe`, digest: `sha256:${hash}` },
             { name: 'sha256sums.txt' },
           ],
         })
@@ -373,11 +373,11 @@ try {
       if (url.endsWith('/v0.1.1/sha256sums.txt'))
         return new Response(checksumsText, { status: 200 })
       if (url.endsWith('/v0.1.2/sha256sums.txt')) return new Response(v012Sums, { status: 200 })
-      if (url.endsWith('/v0.1.1/Kettu-0.1.1-x64-setup.exe')) {
+      if (url.endsWith('/v0.1.1/Oinas-0.1.1-x64-setup.exe')) {
         downloadRequests += 1
         return new Response(installerBytes, { status: 200 })
       }
-      if (url.endsWith('/v0.1.2/Kettu-0.1.2-x64-setup.exe')) {
+      if (url.endsWith('/v0.1.2/Oinas-0.1.2-x64-setup.exe')) {
         downloadRequests += 1
         return new Response(v012Bytes, { status: 200 })
       }
@@ -588,18 +588,18 @@ try {
           draft: false,
           prerelease: false,
           assets: [
-            { name: 'Kettu-0.1.1-x64-setup.exe', digest: `sha256:${installerHash}` },
+            { name: 'Oinas-0.1.1-x64-setup.exe', digest: `sha256:${installerHash}` },
             { name: 'sha256sums.txt' },
           ],
         })
       }
       if (url === `${mirrorBase}/download/v0.1.1/sha256sums.txt`) {
         const text = failMirrorChecksum
-          ? `${'f'.repeat(64)}  Kettu-0.1.1-x64-setup.exe\n`
+          ? `${'f'.repeat(64)}  Oinas-0.1.1-x64-setup.exe\n`
           : checksumsText
         return new Response(text, { status: 200 })
       }
-      if (url === `${mirrorBase}/download/v0.1.1/Kettu-0.1.1-x64-setup.exe`) {
+      if (url === `${mirrorBase}/download/v0.1.1/Oinas-0.1.1-x64-setup.exe`) {
         if (slowMirrorDownload) {
           return await new Promise((resolve, reject) => {
             const timer = setTimeout(() => {
@@ -616,24 +616,24 @@ try {
         }
         return new Response(installerBytes, { status: 200 })
       }
-      if (url === 'https://api.github.com/repos/Ariember/Kettu/releases/latest') {
+      if (url === 'https://api.github.com/repos/Ariember/Oinas/releases/latest') {
         if (failGithubMeta) return new Response('rate limited', { status: 503 })
         return Response.json({
           tag_name: 'v0.1.1',
           draft: false,
           prerelease: false,
           assets: [
-            { name: 'Kettu-0.1.1-x64-setup.exe', digest: `sha256:${installerHash}` },
+            { name: 'Oinas-0.1.1-x64-setup.exe', digest: `sha256:${installerHash}` },
             { name: 'sha256sums.txt' },
           ],
         })
       }
-      if (url === 'https://github.com/Ariember/Kettu/releases/download/v0.1.1/sha256sums.txt') {
+      if (url === 'https://github.com/Ariember/Oinas/releases/download/v0.1.1/sha256sums.txt') {
         return new Response(checksumsText, { status: 200 })
       }
       if (
         url ===
-        'https://github.com/Ariember/Kettu/releases/download/v0.1.1/Kettu-0.1.1-x64-setup.exe'
+        'https://github.com/Ariember/Oinas/releases/download/v0.1.1/Oinas-0.1.1-x64-setup.exe'
       ) {
         return new Response(installerBytes, { status: 200 })
       }
@@ -1037,7 +1037,7 @@ try {
     let failGithub = false
     const notesMirror = 'https://mirror.ariember.example/kettu'
     const notesFetch = async (url) => {
-      if (url === 'https://api.github.com/repos/Ariember/Kettu/releases?per_page=50&page=1') {
+      if (url === 'https://api.github.com/repos/Ariember/Oinas/releases?per_page=50&page=1') {
         listCalls += 1
         if (failGithub) return new Response('offline', { status: 503 })
         return Response.json([
@@ -1078,7 +1078,7 @@ try {
           },
         ])
       }
-      if (url === 'https://api.github.com/repos/Ariember/Kettu/releases/tags/v0.1.3') {
+      if (url === 'https://api.github.com/repos/Ariember/Oinas/releases/tags/v0.1.3') {
         singleCalls += 1
         if (failGithub) return new Response('offline', { status: 503 })
         return Response.json({

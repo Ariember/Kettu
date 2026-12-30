@@ -501,7 +501,7 @@ pub(super) fn rows(
             }
             Some(LiveSharedAccountState::Clear) => (
                 t.tr(
-                    "Shared sign-in matches the account Kettu expects.",
+                    "Shared sign-in matches the account Oinas expects.",
                     "共享登录账号与当前一致。",
                 )
                 .to_owned(),

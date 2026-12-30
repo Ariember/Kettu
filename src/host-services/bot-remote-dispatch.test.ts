@@ -137,7 +137,7 @@ describe('dispatchRemoteBotSession', () => {
       expect(res.ok).toBe(false)
       if (!res.ok) {
         expect(res.code).toBe('failed')
-        expect(res.message).toMatch(/upgrade kettu/i)
+        expect(res.message).toMatch(/upgrade oinas/i)
         expect(res.message).toContain('Linux Build Box')
       }
     }
@@ -166,7 +166,7 @@ describe('dispatchRemoteBotSession', () => {
     expect(res.ok).toBe(false)
     if (!res.ok) {
       expect(res.code).toBe('failed')
-      expect(res.message).toMatch(/upgrade kettu/i)
+      expect(res.message).toMatch(/upgrade oinas/i)
     }
   })
 
@@ -706,7 +706,7 @@ describe('dispatchRemoteBotSession', () => {
     expect(errRes.ok).toBe(false)
     if (!errRes.ok) {
       expect(errRes.message).toContain('repositories')
-      expect(errRes.message).not.toContain('Upgrade Kettu')
+      expect(errRes.message).not.toContain('Upgrade Oinas')
     }
   })
 
@@ -767,7 +767,7 @@ describe('dispatchRemoteBotSession', () => {
     expect(badBaseRes.ok).toBe(false)
     if (!badBaseRes.ok) {
       expect(badBaseRes.message).toContain('nope')
-      expect(badBaseRes.message).not.toContain('Upgrade Kettu')
+      expect(badBaseRes.message).not.toContain('Upgrade Oinas')
     }
   })
 })
@@ -1596,7 +1596,7 @@ describe('handleBotRemoteCall exhaustive dispatcher', () => {
     })
     expect(outdated).toMatchObject({ ok: false, code: 'outdated' })
     if (!outdated.ok) {
-      expect(outdated.message).toMatch(/older version of Kettu/i)
+      expect(outdated.message).toMatch(/older version of Oinas/i)
     }
 
     // Explicit <kettu-bot-work-rules> context is forwarded even on non-worktree remote dispatches (#11661).
@@ -1757,7 +1757,7 @@ describe('handleBotRemoteCall exhaustive dispatcher', () => {
     expect(answer).toEqual({
       ok: false,
       code: 'outdated',
-      message: expect.stringContaining(`Update Kettu on ${hostDisplayName(host)} to 0.1.43`),
+      message: expect.stringContaining(`Update Oinas on ${hostDisplayName(host)} to 0.1.43`),
     })
     expect(callHost.mock.calls.map(([, method]) => method)).toEqual(['sessions.toolSend'])
   })
@@ -2222,7 +2222,7 @@ describe('handleBotRemoteCall exhaustive dispatcher', () => {
     expect(olderHost.ok).toBe(false)
     if (!olderHost.ok) {
       expect(olderHost.code).toBe('failed')
-      expect(olderHost.message).toMatch(/upgrade kettu/i)
+      expect(olderHost.message).toMatch(/upgrade oinas/i)
       expect(olderHost.message).toContain('Linux Build Box')
     }
     expect(callHost).not.toHaveBeenCalled()
@@ -2280,7 +2280,7 @@ describe('handleBotRemoteCall exhaustive dispatcher', () => {
     expect(rejectedParam.ok).toBe(false)
     if (!rejectedParam.ok) {
       expect(rejectedParam.code).toBe('failed')
-      expect(rejectedParam.message).toMatch(/upgrade kettu/i)
+      expect(rejectedParam.message).toMatch(/upgrade oinas/i)
     }
 
     const retryFrom = vi

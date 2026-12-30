@@ -1,8 +1,8 @@
 // @ts-check
 // Build and verify the native desktop installer for the current platform and architecture:
-//   - Windows: NSIS setup executable (Kettu-<version>-<arch>-setup.exe)
-//   - macOS:   DMG containing ad-hoc signed Kettu.app (Kettu-<version>-<arch>.dmg)
-//   - Linux:   Debian package installing into /opt/Kettu (Kettu-<version>-<debArch>.deb)
+//   - Windows: NSIS setup executable (Oinas-<version>-<arch>-setup.exe)
+//   - macOS:   DMG containing ad-hoc signed Oinas.app (Oinas-<version>-<arch>.dmg)
+//   - Linux:   Debian package installing into /opt/Oinas (Oinas-<version>-<debArch>.deb)
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import {
@@ -36,7 +36,7 @@ assert.equal(target, process.argv[2], 'The runner must match the desktop target'
 
 const root = resolve(import.meta.dirname, '../..')
 const dist = join(root, 'dist')
-const pkgName = `Kettu-GPUI-${target}`
+const pkgName = `Oinas-GPUI-${target}`
 const { version } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
 assert.match(version, /^\d+\.\d+\.\d+$/, `Expected X.Y.Z version, got ${version}`)
 
@@ -107,7 +107,7 @@ function verifyInstalledLayout({ executable, noticesDir, runtime }) {
     encoding: 'utf8',
     windowsHide: true,
   })
-  assert.equal(output.trim(), `Kettu GPUI ${version} (standalone)`)
+  assert.equal(output.trim(), `Oinas GPUI ${version} (standalone)`)
 
   const nodeTarget = execFileSync(
     join(runtime, 'node' + suffix),
@@ -163,14 +163,14 @@ function buildWindowsInstaller() {
 
   // Smoke-test silent install and silent uninstall in a clean temp directory.
   const stage = mkdtempSync(join(tmpdir(), 'kettu-win-install-'))
-  const installDir = join(stage, 'Kettu')
+  const installDir = join(stage, 'Oinas')
   try {
     // In NSIS, /D=<dir> must be the final argument and unquoted.
     execFileSync(outFile, ['/S', `/D=${installDir}`], { windowsHide: true })
     assertNoElectron(installDir)
     assert(statSync(join(installDir, 'Uninstall.exe')).isFile(), 'Expected Uninstall.exe')
     verifyInstalledLayout({
-      executable: join(installDir, 'Kettu.exe'),
+      executable: join(installDir, 'Oinas.exe'),
       noticesDir: installDir,
       runtime: join(installDir, 'runtime'),
     })
@@ -178,7 +178,7 @@ function buildWindowsInstaller() {
     execFileSync(join(installDir, 'Uninstall.exe'), ['/S', `_?=${installDir}`], {
       windowsHide: true,
     })
-    assert(!existsSync(join(installDir, 'Kettu.exe')), 'Uninstaller should remove Kettu.exe')
+    assert(!existsSync(join(installDir, 'Oinas.exe')), 'Uninstaller should remove Oinas.exe')
   } finally {
     rmSync(stage, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
   }
@@ -188,7 +188,7 @@ function buildWindowsInstaller() {
 function buildMacIcns(outIcns) {
   const work = mkdtempSync(join(tmpdir(), 'kettu-icns-'))
   try {
-    const iconset = join(work, 'Kettu.iconset')
+    const iconset = join(work, 'Oinas.iconset')
     mkdirSync(iconset)
     const iconsDir = join(root, 'build', 'icons')
     /** @type {Array<[string, string]>} */
@@ -220,15 +220,15 @@ function buildMacInstaller() {
   let mounted = false
   try {
     const dmgRoot = join(stage, 'dmg')
-    const appDir = join(dmgRoot, 'Kettu.app')
+    const appDir = join(dmgRoot, 'Oinas.app')
     const contentsDir = join(appDir, 'Contents')
     const macosDir = join(contentsDir, 'MacOS')
     const resourcesDir = join(contentsDir, 'Resources')
     mkdirSync(macosDir, { recursive: true })
     mkdirSync(resourcesDir, { recursive: true })
 
-    copyFileSync(join(sourceDir, 'Kettu'), join(macosDir, 'Kettu'))
-    chmodSync(join(macosDir, 'Kettu'), 0o755)
+    copyFileSync(join(sourceDir, 'Oinas'), join(macosDir, 'Oinas'))
+    chmodSync(join(macosDir, 'Oinas'), 0o755)
     cpSync(join(sourceDir, 'runtime'), join(resourcesDir, 'runtime'), {
       recursive: true,
       verbatimSymlinks: true,
@@ -236,7 +236,7 @@ function buildMacInstaller() {
     for (const file of ['LICENSE', 'LICENSE-EXCEPTION', 'rust-notices.txt']) {
       copyFileSync(join(sourceDir, file), join(resourcesDir, file))
     }
-    buildMacIcns(join(resourcesDir, 'Kettu.icns'))
+    buildMacIcns(join(resourcesDir, 'Oinas.icns'))
 
     const plist = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -245,17 +245,17 @@ function buildMacInstaller() {
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
   <key>CFBundleDisplayName</key>
-  <string>Kettu</string>
+  <string>Oinas</string>
   <key>CFBundleExecutable</key>
-  <string>Kettu</string>
+  <string>Oinas</string>
   <key>CFBundleIconFile</key>
-  <string>Kettu</string>
+  <string>Oinas</string>
   <key>CFBundleIdentifier</key>
   <string>sh.kettu.app</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>Kettu</string>
+  <string>Oinas</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -332,7 +332,7 @@ function buildMacInstaller() {
 
     execFileSync(
       'hdiutil',
-      ['create', '-volname', 'Kettu', '-srcfolder', dmgRoot, '-ov', '-format', 'UDZO', outFile],
+      ['create', '-volname', 'Oinas', '-srcfolder', dmgRoot, '-ov', '-format', 'UDZO', outFile],
       { stdio: 'inherit' },
     )
     const stat = statSync(outFile)
@@ -344,7 +344,7 @@ function buildMacInstaller() {
       stdio: 'inherit',
     })
     mounted = true
-    const mountedApp = join(mount, 'Kettu.app')
+    const mountedApp = join(mount, 'Oinas.app')
     execFileSync('codesign', ['--verify', '--deep', '--strict', mountedApp], { stdio: 'inherit' })
     const originalDriver = join(sourceDir, 'runtime/cua-driver/cua-driver')
     if (existsSync(originalDriver)) {
@@ -362,10 +362,10 @@ function buildMacInstaller() {
       ),
       'Expected kettu URL scheme in Info.plist',
     )
-    assert(statSync(join(mountedApp, 'Contents/Resources/Kettu.icns')).isFile())
+    assert(statSync(join(mountedApp, 'Contents/Resources/Oinas.icns')).isFile())
     assert.equal(readlinkSync(join(mount, 'Applications')), '/Applications')
     verifyInstalledLayout({
-      executable: join(mountedApp, 'Contents/MacOS/Kettu'),
+      executable: join(mountedApp, 'Contents/MacOS/Oinas'),
       noticesDir: join(mountedApp, 'Contents/Resources'),
       runtime: join(mountedApp, 'Contents/Resources/runtime'),
     })
@@ -403,7 +403,7 @@ function linuxDependencies(stage, optDir) {
     'dpkg-shlibdeps',
     [
       '-O',
-      join(optDir, 'Kettu'),
+      join(optDir, 'Oinas'),
       ...['node', 'kettu-host.node', ...unixHelpers].map((name) => join(runtime, name)),
       ...(existsSync(driver) ? [driver] : []),
     ],
@@ -432,7 +432,7 @@ function buildLinuxInstaller() {
   try {
     const pkgRoot = join(stage, 'debian', 'kettu')
     const debianDir = join(pkgRoot, 'DEBIAN')
-    const optDir = join(pkgRoot, 'opt', 'Kettu')
+    const optDir = join(pkgRoot, 'opt', 'Oinas')
     const binDir = join(pkgRoot, 'usr', 'bin')
     const appsDir = join(pkgRoot, 'usr', 'share', 'applications')
     mkdirSync(debianDir, { recursive: true })
@@ -441,16 +441,16 @@ function buildLinuxInstaller() {
     mkdirSync(appsDir, { recursive: true })
 
     cpSync(sourceDir, optDir, { recursive: true, verbatimSymlinks: true })
-    chmodSync(join(optDir, 'Kettu'), 0o755)
+    chmodSync(join(optDir, 'Oinas'), 0o755)
     chmodSync(join(optDir, 'runtime', 'node'), 0o755)
     chmodSync(join(optDir, 'runtime', 'kettu-web-surface'), 0o755)
-    symlinkSync('/opt/Kettu/Kettu', join(binDir, 'kettu'))
+    symlinkSync('/opt/Oinas/Oinas', join(binDir, 'oinas'))
 
     const desktopEntry = `[Desktop Entry]
-Name=Kettu
+Name=Oinas
 Comment=Desktop workbench for terminal coding agents
-Exec=/opt/Kettu/Kettu %U
-Icon=kettu
+Exec=/opt/Oinas/Oinas %U
+Icon=oinas
 Terminal=false
 Type=Application
 Categories=Development;IDE;
@@ -463,21 +463,22 @@ StartupWMClass=${appId}
     for (const size of ['16', '24', '32', '48', '64', '128', '256', '512']) {
       const targetIconDir = join(pkgRoot, 'usr/share/icons/hicolor', `${size}x${size}`, 'apps')
       mkdirSync(targetIconDir, { recursive: true })
-      copyFileSync(join(iconsSrc, `${size}x${size}.png`), join(targetIconDir, 'kettu.png'))
+      copyFileSync(join(iconsSrc, `${size}x${size}.png`), join(targetIconDir, 'oinas.png'))
     }
 
     const dependencies = linuxDependencies(stage, optDir)
     const installedSizeKiB = Math.max(1, Math.ceil(directorySizeBytes(pkgRoot) / 1024))
+    // Keep the package ID so dpkg upgrades older GPUI installations in place.
     const control = `Package: kettu
 Version: ${version}
 Section: devel
 Priority: optional
 Architecture: ${debArch}
 Maintainer: Ariember <353203063+Ariember@users.noreply.github.com>
-Homepage: https://github.com/Ariember/Kettu
+Homepage: https://github.com/Ariember/Oinas
 Installed-Size: ${installedSizeKiB}
 Depends: ${dependencies}
-Description: Kettu desktop workbench for terminal coding agents
+Description: Oinas desktop workbench for terminal coding agents
  Native Rust + GPUI desktop workbench with bundled local agent host runtime.
 `
     writeFileSync(join(debianDir, 'control'), control, 'utf8')
@@ -502,18 +503,18 @@ Description: Kettu desktop workbench for terminal coding agents
     const extracted = join(stage, 'extracted')
     mkdirSync(extracted)
     execFileSync('dpkg-deb', ['-x', outFile, extracted], { stdio: 'inherit' })
-    const installedOpt = join(extracted, 'opt', 'Kettu')
+    const installedOpt = join(extracted, 'opt', 'Oinas')
     assertNoElectron(installedOpt)
-    assert.equal(readlinkSync(join(extracted, 'usr/bin/kettu')), '/opt/Kettu/Kettu')
+    assert.equal(readlinkSync(join(extracted, 'usr/bin/oinas')), '/opt/Oinas/Oinas')
     const desktopFile = join(extracted, 'usr/share/applications', `${appId}.desktop`)
     execFileSync('desktop-file-validate', [desktopFile], { stdio: 'inherit' })
     assert(
       readFileSync(desktopFile, 'utf8').includes('MimeType=x-scheme-handler/kettu;'),
       'Expected the kettu URL scheme handler in the desktop entry',
     )
-    assert(statSync(join(extracted, 'usr/share/icons/hicolor/512x512/apps/kettu.png')).isFile())
+    assert(statSync(join(extracted, 'usr/share/icons/hicolor/512x512/apps/oinas.png')).isFile())
     verifyInstalledLayout({
-      executable: join(installedOpt, 'Kettu'),
+      executable: join(installedOpt, 'Oinas'),
       noticesDir: installedOpt,
       runtime: join(installedOpt, 'runtime'),
     })

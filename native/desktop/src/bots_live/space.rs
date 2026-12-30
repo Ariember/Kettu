@@ -33,8 +33,8 @@ impl Workbench {
                 "Folder01Icon",
                 t.tr("Bot Space unavailable", "Bot 空间暂不可用"),
                 t.tr(
-                    "Connect to the Kettu host to browse Bot files, manage Bot memories, handle task deliveries, or import and export Bots.",
-                    "连接 Kettu 主机后，即可浏览 Bot 工作区文件、读写 Bot 记忆、处理交付与归档任务，或执行导入导出与迁移。",
+                    "Connect to the Oinas host to browse Bot files, manage Bot memories, handle task deliveries, or import and export Bots.",
+                    "连接 Oinas 主机后，即可浏览 Bot 工作区文件、读写 Bot 记忆、处理交付与归档任务，或执行导入导出与迁移。",
                 ),
                 t,
             )

@@ -20,8 +20,8 @@ type Reason = 'compaction' | 'resume'
 
 const REMINDER = [
   '<kettu-tools>',
-  'A note from Kettu, not from the user: this conversation was compacted or reopened. ' +
-    `Kettu's tools still work, and ${SSH_LIST_SERVERS} lists the servers the user lets you use. ` +
+  'A note from Oinas, not from the user: this conversation was compacted or reopened. ' +
+    `Oinas's tools still work, and ${SSH_LIST_SERVERS} lists the servers the user lets you use. ` +
     'Do not reply to this note.',
   '</kettu-tools>',
 ].join('\n')
@@ -69,7 +69,7 @@ export class ToolReminders {
     const due = this.due.get(live)
     const given = this.host.given(live.id)
     this.host.log(
-      `Session ${live.id} (${live.record.agentId}): a turn starts with Kettu's tools ` +
+      `Session ${live.id} (${live.record.agentId}): a turn starts with Oinas's tools ` +
         `${given && given.groups.length > 0 ? given.groups.join(', ') : 'none'}; ` +
         (due?.told ? `reminded of them after a ${due.reason}` : 'no reminder of them'),
     )

@@ -872,8 +872,8 @@ pub(crate) fn problem_detail(code: &str, t: Theme) -> &'static str {
             "解锁设备，在关于这台电脑的提示上点“信任”。",
         ),
         "ddi-not-mounted" => t.tr(
-            "Kettu mounts the developer disk image while the device is unlocked; keep it unlocked.",
-            "设备解锁时 Kettu 会挂载开发者磁盘映像，请保持解锁。",
+            "Oinas mounts the developer disk image while the device is unlocked; keep it unlocked.",
+            "设备解锁时 Oinas 会挂载开发者磁盘映像，请保持解锁。",
         ),
         "usb-required" => t.tr(
             "Connect the device with a USB cable to see and control its screen.",
@@ -884,8 +884,8 @@ pub(crate) fn problem_detail(code: &str, t: Theme) -> &'static str {
             "在此直接点按需要 iOS 27；更早版本仅支持智能体操作。",
         ),
         "runner-unsigned" => t.tr(
-            "Sign in to Xcode with your Apple ID so Kettu can sign the automation app.",
-            "在 Xcode 中登录 Apple ID，Kettu 才能为自动化应用签名。",
+            "Sign in to Xcode with your Apple ID so Oinas can sign the automation app.",
+            "在 Xcode 中登录 Apple ID，Oinas 才能为自动化应用签名。",
         ),
         "runner-untrusted" => t.tr(
             "On the device, trust the developer in Settings > General > VPN & Device Management.",

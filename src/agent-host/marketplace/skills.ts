@@ -447,7 +447,7 @@ export function opencodeEnv(env: Env, roots: readonly string[], log?: LogFn): En
       if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new Error()
       config = parsed as Record<string, unknown>
     } catch {
-      log?.('warn', 'OPENCODE_CONFIG_CONTENT is not a JSON object; OpenCode gets no Kettu skills')
+      log?.('warn', 'OPENCODE_CONFIG_CONTENT is not a JSON object; OpenCode gets no Oinas skills')
       return env
     }
   }
@@ -2054,7 +2054,7 @@ export class MarketSkillsService {
       try {
         await writeKettuSkills(this.kettuRoot, flags, this.handedOwn)
       } catch (error) {
-        this.deps.log('warn', `Could not write Kettu's own skills: ${(error as Error).message}`)
+        this.deps.log('warn', `Could not write Oinas's own skills: ${(error as Error).message}`)
       }
     }
     try {
@@ -2186,7 +2186,7 @@ export class MarketSkillsService {
       return
     }
     await mkdir(path.join(folder, '.claude-plugin'), { recursive: true })
-    const manifest = `${JSON.stringify({ name: 'kettu', description: "Kettu's skills", version: '1.0.0' }, null, 2)}\n`
+    const manifest = `${JSON.stringify({ name: 'kettu', description: "Oinas's skills", version: '1.0.0' }, null, 2)}\n`
     await writeFile(path.join(folder, '.claude-plugin', 'plugin.json'), manifest)
     const links = path.join(folder, 'skills')
     await mkdir(links, { recursive: true })

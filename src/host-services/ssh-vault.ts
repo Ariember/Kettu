@@ -319,7 +319,7 @@ export class SshVault {
     if (read.kind === 'ok') {
       const version = (read.value as { version?: unknown } | null)?.version
       if (typeof version === 'number' && version > VERSION) {
-        throw new Error('ssh-servers.json is from a newer version of Kettu.')
+        throw new Error('ssh-servers.json is from a newer version of Oinas.')
       }
       const parsed = parseVaultFile(read.value)
       if (parsed) {

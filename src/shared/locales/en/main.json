@@ -118,7 +118,7 @@
     "terminalsRunning_one": "{{count}} terminal is running: {{names}}.",
     "terminalsRunning_other": "{{count}} terminals are running: {{names}}.",
     "stopsForUpdate": "They stop for the restart. Your sessions and drafts come back after it.",
-    "waitsForUpdate": "Kettu can wait for them and restart by itself once they finish, or restart now and stop them. Your sessions and drafts come back after it.",
+    "waitsForUpdate": "Oinas can wait for them and restart by itself once they finish, or restart now and stop them. Your sessions and drafts come back after it.",
     "stops": "Quitting stops them.",
     "untitledSession": "Untitled session",
     "listSeparator": ", ",
@@ -135,7 +135,7 @@
     "losesOnClose": "Closing the window loses them.",
     "stopAndQuit": "Stop them and quit",
     "keepRunning": "Keep running",
-    "keepsRunning": "Kettu can keep them running in the background. You’ll see them when you open Kettu again."
+    "keepsRunning": "Oinas can keep them running in the background. You’ll see them when you open Oinas again."
   },
   "pageGone": {
     "title": "{{name}}’s window could not load",
@@ -146,7 +146,7 @@
   "notifications": {
     "stillRunning_one": "Replied, {{count}} background task still running · {{body}}",
     "stillRunning_other": "Replied, {{count}} background tasks still running · {{body}}",
-    "testTitle": "Kettu",
+    "testTitle": "Oinas",
     "testBody": "Notifications are on. This is how an agent that needs you will reach you.",
     "onHost": "{{host}} · {{title}}",
     "fromPlugin": "{{plugin}} · {{title}}",
@@ -175,7 +175,7 @@
     "relayConnected": "Reachable from anywhere through the Kettu relay",
     "relayConnecting": "Connecting to the Kettu relay",
     "relayFailed": "Cannot reach the Kettu relay",
-    "relayConflict": "Another copy of Kettu uses this computer’s identity",
+    "relayConflict": "Another copy of Oinas uses this computer’s identity",
     "relaySignedOut": "Sign in to reach this computer from anywhere",
     "open": "Open {{name}}",
     "newSession": "New session",
@@ -187,10 +187,10 @@
     "debugMode": "Debug mode is on"
   },
   "agents": {
-    "folderTaken": "This folder already belongs to {{agent}}. Choose another one, or let Kettu make a new one."
+    "folderTaken": "This folder already belongs to {{agent}}. Choose another one, or let Oinas make a new one."
   },
   "account": {
-    "browserFailed": "Kettu couldn’t finish signing in. Go back to Kettu to see why and try again."
+    "browserFailed": "Oinas couldn’t finish signing in. Go back to Oinas to see why and try again."
   },
   "canvasOverview": {
     "zoomIn": "Zoom in",
@@ -267,8 +267,8 @@
     "ended": "The connection to the host ended"
   },
   "hostAdmin": {
-    "settingsUnread": "Kettu couldn’t read its settings on this computer, so changes can’t be saved. Restart Kettu there to try again.",
-    "starting": "Kettu is starting",
+    "settingsUnread": "Oinas couldn’t read its settings on this computer, so changes can’t be saved. Restart Oinas there to try again.",
+    "starting": "Oinas is starting",
     "deviceNeedsName": "A device needs a name",
     "notProgram": "“{{path}}” is not a program that can be run",
     "desktopAppProgram": "“{{path}}” is a desktop app, not a command-line program",
@@ -303,12 +303,12 @@
     "notOn": "Remote access is not on",
     "resetFailed": "The remote host did not reset",
     "noAdmin": "This host takes no such calls",
-    "messageNeedsUpdate": "Nothing was sent: Kettu on {{name}} is too old to keep who a message comes from and what it may do. Update Kettu on {{name}} to {{version}} or later, then try again.",
-    "moveNeedsUpdate": "Update Kettu on {{name}} to {{version}} or later before moving a Bot there. Nothing was changed.",
-    "resumeUnsure": "Kettu on {{name}} did not answer when it was asked to go on with this work, and it is too old to say whether it does. Look at the work's session first. Then resume the work, or stop it and run it again to start over. From {{version}} on, Kettu finds this out by itself."
+    "messageNeedsUpdate": "Nothing was sent: Oinas on {{name}} is too old to keep who a message comes from and what it may do. Update Oinas on {{name}} to {{version}} or later, then try again.",
+    "moveNeedsUpdate": "Update Oinas on {{name}} to {{version}} or later before moving a Bot there. Nothing was changed.",
+    "resumeUnsure": "Oinas on {{name}} did not answer when it was asked to go on with this work, and it is too old to say whether it does. Look at the work's session first. Then resume the work, or stop it and run it again to start over. From {{version}} on, Oinas finds this out by itself."
   },
   "island": {
-    "openToAllow": "Open the request in Kettu to allow it",
+    "openToAllow": "Open the request in Oinas to allow it",
     "notWaiting": "Not a request that waits",
     "answerPending": "An answer to it is already on its way",
     "notConnected": "Not connected",
@@ -376,7 +376,7 @@
     "nothingToDownload": "There is no update to download",
     "nothingReady": "No update is ready to install",
     "readOnlyVolume": "The app is in an Applications folder on a read-only volume",
-    "moveByHand": "Kettu is in an Applications folder on another disk. Quit it, move it in Finder to Applications on this Mac’s startup disk, then update.",
+    "moveByHand": "Oinas is in an Applications folder on another disk. Quit it, move it in Finder to Applications on this Mac’s startup disk, then update.",
     "stalled": "The download made no progress for {{seconds}} s",
     "noDiskImage": "This update has no installer for this Mac",
     "diskImageMismatch": "The downloaded installer does not match the release’s checksum",
@@ -390,8 +390,8 @@
     "releaseNotesTimeout": "Timed out while loading release notes from GitHub.",
     "releaseNotesFailed": "Could not load release notes: {{reason}}",
     "windowsLockedFilesTitle": "Cannot install update",
-    "windowsLockedFilesSingle": "Cannot update Kettu because {{file}} is in use by {{process}}. Close it and try again.",
-    "windowsLockedFilesMultiple": "Cannot update Kettu because application files are in use by other processes: {{items}}. Close them and try again.",
+    "windowsLockedFilesSingle": "Cannot update Oinas because {{file}} is in use by {{process}}. Close it and try again.",
+    "windowsLockedFilesMultiple": "Cannot update Oinas because application files are in use by other processes: {{items}}. Close them and try again.",
     "windowsLockedFilesItem": "{{file}} ({{process}})",
     "windowsLockedFilesMore": "… and {{count}} more",
     "windowsLockedFilesDetail": "Locked files:\n{{lines}}\n\nClose these processes and click Retry to continue.",
@@ -403,16 +403,16 @@
     "valueTooLarge": "The value of “{{name}}” is over {{bytes}} bytes",
     "valueNul": "The value of “{{name}}” holds a NUL character",
     "valueLineBreak": "The value of “{{name}}” holds a line break, which a header cannot",
-    "unreadable": "Kettu could not read its keys file",
-    "newer": "The keys were saved by a newer version of Kettu",
+    "unreadable": "Oinas could not read its keys file",
+    "newer": "The keys were saved by a newer version of Oinas",
     "undecryptable": "This system cannot decrypt the keys now",
     "cannotEncrypt": "This system cannot encrypt keys, so none are kept",
     "noServer": "This server is no longer installed"
   },
   "settings": {
-    "tooManyServers": "Kettu keeps at most {{max}} servers",
-    "ownRelayUnset": "Choose your own relay with Use this relay first, so Kettu can check it.",
-    "tooManySkills": "Kettu keeps at most {{max}} skills",
+    "tooManyServers": "Oinas keeps at most {{max}} servers",
+    "ownRelayUnset": "Choose your own relay with Use this relay first, so Oinas can check it.",
+    "tooManySkills": "Oinas keeps at most {{max}} skills",
     "repeatedServer": "“{{name}}” repeats another server’s name",
     "repeatedSkill": "“{{name}}” repeats another skill’s name",
     "pluginItem": "“{{name}}” came with a plugin and leaves only with it. Remove the plugin instead.",
@@ -434,8 +434,8 @@
       "enableFailed": "Could not turn on Open at login ({{reason}}).",
       "enableRejected": "Could not turn on Open at login. The system did not apply the change.",
       "disableFailed": "Could not turn off Open at login ({{reason}}).",
-      "disableStillActive": "Could not turn off Open at login; Kettu is still set to start at login ({{reason}}).",
-      "disableStillActiveRejected": "Could not turn off Open at login; Kettu is still set to start at login.",
+      "disableStillActive": "Could not turn off Open at login; Oinas is still set to start at login ({{reason}}).",
+      "disableStillActiveRejected": "Could not turn off Open at login; Oinas is still set to start at login.",
       "reasons": {
         "permissionDenied": "permission denied",
         "readOnly": "read-only file system",
@@ -451,12 +451,12 @@
     "noProfile": "That browser profile is not on this computer"
   },
   "daemon": {
-    "noTrash": "This computer has no trash that Kettu can use.",
+    "noTrash": "This computer has no trash that Oinas can use.",
     "noAccount": "The daemon cannot use an account: KETTU_ACCOUNT_URL is not valid.",
     "notSignedIn": "The daemon is not signed in to a Kettu account."
   },
   "fileAccess": {
-    "openTitle": "Allow Kettu to read this file",
+    "openTitle": "Allow Oinas to read this file",
     "openButton": "Allow"
   },
   "computer": {

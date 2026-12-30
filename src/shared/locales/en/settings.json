@@ -64,7 +64,7 @@
   "general": {
     "language": {
       "name": "Language",
-      "description": "Menus, settings and Kettu’s own messages. Agents keep replying in the language you write to them.",
+      "description": "Menus, settings and Oinas’s own messages. Agents keep replying in the language you write to them.",
       "keywords": "language locale chinese english translation",
       "systemNamed": "System ({{name}})"
     },
@@ -146,7 +146,7 @@
     },
     "toolLoopAbortCap": {
       "name": "Stop repeating tool loops",
-      "description": "Kettu nudges an agent once when identical tool calls repeat in a loop. Opt in here to stop the turn automatically after a hard cap.",
+      "description": "Oinas nudges an agent once when identical tool calls repeat in a loop. Opt in here to stop the turn automatically after a hard cap.",
       "keywords": "tool loop guardrail repeat stuck abort cap circuit breaker codex pi",
       "off": "Off (nudge only)",
       "option": "Stop after {{count}} identical calls"
@@ -201,20 +201,20 @@
     },
     "closeWindow": {
       "name": "When you close the window",
-      "description": "Sessions and routines keep running unless Kettu quits.",
-      "quit": "Quit Kettu",
+      "description": "Sessions and routines keep running unless Oinas quits.",
+      "quit": "Quit Oinas",
       "hide": "Hide to notification area",
       "hideLinux": "Hide to system tray",
       "minimize": "Minimize to taskbar",
-      "remoteNote": "Closing the window won’t quit Kettu while remote access is on so devices can stay connected.",
+      "remoteNote": "Closing the window won’t quit Oinas while remote access is on so devices can stay connected.",
       "trayNote": "Turn on the notification area icon in Appearance to hide the window there.",
       "trayNoteLinux": "Turn on the system tray icon in Appearance to hide the window there.",
       "keywords": "close window quit exit hide minimize taskbar tray notification area background keep running"
     },
     "openAtLogin": {
       "name": "Open at login",
-      "description": "Start Kettu automatically when you log in, so routines and background services stay ready.",
-      "approval": "Allow Kettu in System Settings › General › Login Items.",
+      "description": "Start Oinas automatically when you log in, so routines and background services stay ready.",
+      "approval": "Allow Oinas in System Settings › General › Login Items.",
       "unavailable": "Available in the installed app.",
       "keywords": "login startup launch start autostart auto-start auto boot routine"
     },
@@ -222,9 +222,9 @@
       "nameMac": "Show menu bar icon",
       "nameWindows": "Show notification area icon",
       "nameLinux": "Show system tray icon",
-      "descriptionMac": "Show Kettu’s icon and quick panel in the menu bar.",
-      "descriptionWindows": "Show Kettu in the notification area. When off, hiding on close minimizes to the taskbar instead.",
-      "descriptionLinux": "Show Kettu in the system tray. When off, hiding on close minimizes to the taskbar instead.",
+      "descriptionMac": "Show Oinas’s icon and quick panel in the menu bar.",
+      "descriptionWindows": "Show Oinas in the notification area. When off, hiding on close minimizes to the taskbar instead.",
+      "descriptionLinux": "Show Oinas in the system tray. When off, hiding on close minimizes to the taskbar instead.",
       "keywords": "menu bar menubar status bar tray notification area icon hide remove show"
     },
     "outlineSummaries": {
@@ -478,7 +478,7 @@
       "replaceDescription": "Replaces the installed theme with files from “{{name}}”.",
       "replace": "Replace",
       "removeTitle": "Uninstall theme {{name}}?",
-      "removeDescription": "Installed files will be deleted; if it’s active, Kettu switches back to the default theme.",
+      "removeDescription": "Installed files will be deleted. If this theme is active, Oinas switches back to the Kettu theme.",
       "removeConfirm": "Uninstall",
       "removed": "Uninstalled theme {{name}}",
       "loadFailed": "The theme “{{id}}” couldn’t load",
@@ -495,8 +495,8 @@
         "not-json": "it isn’t a JSON file",
         "not-theme": "it isn’t a Kettu theme",
         "not-package": "it is not a valid theme package",
-        "newer-format": "it needs a newer version of Kettu",
-        "newer-kettu": "it needs Kettu {{version}} or later",
+        "newer-format": "it needs a newer version of Oinas",
+        "newer-kettu": "it needs Oinas {{version}} or later",
         "reserved-name": "its name is the built-in theme’s",
         "missing-variant": "it has no {{variant}} variant",
         "invalid-field": "{{path}} isn’t valid",
@@ -534,27 +534,27 @@
     },
     "appIcon": {
       "name": "App icon",
-      "description": "Shown in the Dock and inside Kettu. Opt in below to also update Finder and Applications.",
-      "descriptionWindows": "Shown on the taskbar, window and inside Kettu.",
-      "descriptionLinux": "Shown on the Dock, taskbar, and inside Kettu. Some desktops need a restart to refresh.",
+      "description": "Shown in the Dock and inside Oinas. Opt in below to also update Finder and Applications.",
+      "descriptionWindows": "Shown on the taskbar, window and inside Oinas.",
+      "descriptionLinux": "Shown on the Dock, taskbar, and inside Oinas. Some desktops need a restart to refresh.",
       "syncBundleTitle": "Also sync to Finder and Applications",
       "syncBundleDescription": "Show the chosen icon in Finder, Applications, Spotlight, and notifications. Modifies app bundle metadata (breaks strict codesign), reapplies after updates, and resets when off.",
       "syncBundleKeywords": "finder applications launchpad spotlight app bundle icon sync",
       "bundleUnwritableTitle": "Could not write the app bundle icon — Dock only",
-      "bundleUnwritableHint": "Kettu.app is not writable (for example, inside a disk image). Move it to Applications and try again.",
+      "bundleUnwritableHint": "Oinas.app is not writable (for example, inside a disk image). Move it to Applications and try again.",
       "bundleFailedTitle": "Could not update the app bundle icon — Dock only",
-      "bundleFailedHint": "macOS did not accept the app bundle icon update. Try toggling this option again or restarting Kettu.",
-      "legacyDockPinTitle": "Re-pin Kettu to the Dock to keep this icon after quitting",
-      "legacyDockPinHint": "Old Dock pins don’t pick up custom icons. Right-click Kettu in the Dock, uncheck Options › Keep in Dock, then pin again.",
+      "bundleFailedHint": "macOS did not accept the app bundle icon update. Try toggling this option again or restarting Oinas.",
+      "legacyDockPinTitle": "Re-pin Oinas to the Dock to keep this icon after quitting",
+      "legacyDockPinHint": "Old Dock pins don’t pick up custom icons. Right-click Oinas in the Dock, uncheck Options › Keep in Dock, then pin again.",
       "recheckDockPin": "Re-check",
-      "keywords": "app icon dock taskbar window logo kettu ink paper orange flat sheets origami warm night sage indigo rose curled fox tail snow",
+      "keywords": "app icon dock taskbar window logo oinas kettu ink paper orange flat sheets origami warm night sage indigo rose curled fox tail snow",
       "groups": {
         "classic": "Classic",
         "origami": "Origami",
         "curled": "Curled Fox"
       },
       "options": {
-        "kettu": "Kettu",
+        "kettu": "Oinas",
         "ink": "Ink",
         "paper": "Paper",
         "orange-flat": "Orange Flat",
@@ -752,13 +752,13 @@
       "keywords": "animation focus blur unfocused inactive window pause performance battery gpu"
     },
     "trustInKettuLook": {
-      "name": "Keep approvals and sign-in in Kettu's look",
+      "name": "Keep approvals and sign-in in Oinas's look",
       "description": "When off, themes also style approvals, sign-in, install, and delete screens.",
       "keywords": "theme approval permission sign in dialog secure trust protected default look"
     },
     "alwaysOnTop": {
       "name": "Always on top",
-      "description": "Keep the Kettu window above other apps. {{shortcut}} toggles it from anywhere.",
+      "description": "Keep the Oinas window above other apps. {{shortcut}} toggles it from anywhere.",
       "keywords": "always on top pin float window topmost sticky overlay"
     },
     "sidebarStyle": {
@@ -898,7 +898,7 @@
         "proseLabel": "Reply",
         "prose": "The quick fox 2026 — 回复正文与 English 123 混排效果。",
         "codeLabel": "Code",
-        "code": "const font = \"Kettu\"; // 代码注释 0123 !== => {}"
+        "code": "const font = \"Oinas\"; // 代码注释 0123 !== => {}"
       },
       "ui": {
         "name": "Interface font",
@@ -1052,7 +1052,7 @@
       "keywords": "bot work background session silent mute subtask"
     },
     "updates": {
-      "name": "Kettu updates",
+      "name": "Oinas updates",
       "description": "A new version downloaded, or one waiting for a step of yours. Once per version.",
       "keywords": "update version upgrade"
     },
@@ -1074,16 +1074,16 @@
       "how": "How {{kind}} shows",
       "when": {
         "always": "Always",
-        "alwaysHint": "Shows even while a Kettu window is in front.",
+        "alwaysHint": "Shows even while an Oinas window is in front.",
         "background": "Background",
-        "backgroundHint": "Shows only while no Kettu window is in front."
+        "backgroundHint": "Shows only while no Oinas window is in front."
       },
       "sound": "Sound",
       "sameSound": "Same as a finished turn"
     },
     "toastDuration": {
       "name": "In-app notice duration",
-      "description": "How long in-window session notices stay visible while Kettu is focused.",
+      "description": "How long in-window session notices stay visible while Oinas is focused.",
       "keywords": "in-app notice toast duration timeout stay dismiss manual",
       "6s": "6 seconds (default)",
       "15s": "15 seconds",
@@ -1096,11 +1096,11 @@
       "keywords": "audio sound chime tone alert preview muted background approval bot subtask routine error",
       "timing": {
         "name": "When to play sounds",
-        "description": "Play only while no Kettu window is in front, or always.",
+        "description": "Play only while no Oinas window is in front, or always.",
         "background": "Background only",
-        "backgroundHint": "Play only when no Kettu window is in front.",
+        "backgroundHint": "Play only when no Oinas window is in front.",
         "always": "Always play",
-        "alwaysHint": "Play even while a Kettu window is in front."
+        "alwaysHint": "Play even while an Oinas window is in front."
       },
       "scenarios": {
         "approval": "Needs approval / prompts",
@@ -1153,7 +1153,7 @@
       },
       "failed": {
         "crashed": "The Dynamic Island stopped after it quit three times within a minute. Notifications show as before.",
-        "protocol": "This build’s Dynamic Island does not match Kettu. Notifications show as before.",
+        "protocol": "This build’s Dynamic Island does not match Oinas. Notifications show as before.",
         "missing": "This build has no Dynamic Island. Notifications show as before.",
         "untrusted": "The Dynamic Island binary failed signature verification. Notifications show as before."
       }
@@ -1166,7 +1166,7 @@
       "mismatchBadge": "Extra notices on",
       "mismatchNote": "Still sends {{kinds}}, which are off in system notifications above."
     },
-    "footer": "System notifications appear only while Kettu is in the background; foreground alerts show in-window.",
+    "footer": "System notifications appear only while Oinas is in the background; foreground alerts show in-window.",
     "groups": {
       "preview": "Preview",
       "when": "Notify me",
@@ -1178,7 +1178,7 @@
     "testUnsupported": "This system does not show notifications",
     "sent": "Sent",
     "previewTitle": "Claude Code needs your approval",
-    "previewBody": "kettu · run {{command}}",
+    "previewBody": "Oinas · run {{command}}",
     "previewTime": "now"
   },
   "account": {
@@ -1204,17 +1204,17 @@
       "account-page": "This computer was signed out from your account page.",
       "admin": "Kettu’s support team ended this computer’s sign-in.",
       "disabled": "Your Kettu account is disabled. Contact hello@kettu.sh for help.",
-      "reused": "A sign-in token was used twice, so Kettu was signed out to protect your account.",
+      "reused": "A sign-in token was used twice, so Oinas was signed out to protect your account.",
       "expired": "The sign-in expired. Sign in again to go on.",
       "invalid": "The sign-in is no longer valid, for example because the account was deleted."
     },
     "failures": {
       "timeout": "The sign-in wasn’t finished in the browser within 10 minutes.",
-      "network": "Kettu couldn’t reach the account service. Check your connection or proxy, then try again.",
+      "network": "Oinas couldn’t reach the account service. Check your connection or proxy, then try again.",
       "service": "The account service couldn’t finish the sign-in. Try again.",
       "disabled": "This Kettu account is disabled. Contact hello@kettu.sh for help.",
       "device-limit": "This account’s devices are full. Sign one out on the website, then sign in again.",
-      "local": "Kettu couldn’t open the sign-in page in your browser."
+      "local": "Oinas couldn’t open the sign-in page in your browser."
     },
     "plainText": "This system has no keyring, so the sign-in is stored without the system’s encryption.",
     "devices": {
@@ -1276,9 +1276,9 @@
       "connectionName": "Desktop browser connection",
       "connectionDescription": "Connect via the Kettu browser extension or Chrome 144+ remote debugging.",
       "keywords": "browser engine external chrome edge brave arc extension download website install autoconnect remote debugging cdp native messaging",
-      "warning": "Allows agents in new sessions to use your desktop browser instead of Kettu’s isolated built-in browser.",
+      "warning": "Allows agents in new sessions to use your desktop browser instead of Oinas’s isolated built-in browser.",
       "modes": {
-        "builtin": "Kettu built-in",
+        "builtin": "Oinas built-in",
         "extension": "Desktop extension",
         "autoconnect": "Chrome direct"
       },
@@ -1338,7 +1338,7 @@
       "notInstalled": "Not detected",
       "chromiumNote": "Supports Chromium browsers (Chrome, Edge, Brave, Arc, Dia, Vivaldi). Use Built-in or Bring sign-ins for Firefox and Safari.",
       "modeDescriptions": {
-        "builtin": "Isolated Kettu browser window. Cookies and logins stay separate from your everyday browser.",
+        "builtin": "Isolated Oinas browser window. Cookies and logins stay separate from your everyday browser.",
         "extension": "Control tabs in your everyday Chromium browser through the Kettu browser extension.",
         "autoconnect": "Connect directly to Chrome 144+ over its built-in remote debugging channel."
       }
@@ -1372,14 +1372,14 @@
       "button": "Bring sign-ins…",
       "from": "From {{browser}} · {{profile}} · {{date}}",
       "remove": "Remove",
-      "removed": "Signed Kettu’s browser out of {{site}}",
+      "removed": "Signed Oinas’s browser out of {{site}}",
       "removeFailed": "Couldn’t remove {{site}}: {{reason}}",
       "showAll": "Show all {{count}} sites",
       "showFewer": "Show fewer"
     },
     "clearData": {
       "name": "Clear browsing data",
-      "description": "Sign-ins, cookies, storage and cache of Kettu’s browser, the ones brought from other browsers too.",
+      "description": "Sign-ins, cookies, storage and cache of Oinas’s browser, the ones brought from other browsers too.",
       "keywords": "browser cookies cache storage site data privacy",
       "button": "Clear…",
       "dialogTitle": "Clear browsing data?",
@@ -1398,8 +1398,8 @@
     },
     "proxy": {
       "name": "Browser proxy",
-      "description": "Applies only to Kettu’s built-in browser.",
-      "catalogDescription": "Configure a proxy for Kettu’s built-in browser independently from agents, npx, and updates. Accepts \"follow\" (follow global), \"direct\" (no proxy), or a custom proxy URL such as http://127.0.0.1:8899.",
+      "description": "Applies only to Oinas’s built-in browser.",
+      "catalogDescription": "Configure a proxy for Oinas’s built-in browser independently from agents, npx, and updates. Accepts \"follow\" (follow global), \"direct\" (no proxy), or a custom proxy URL such as http://127.0.0.1:8899.",
       "keywords": "proxy http https socks5 network built-in browser direct bypass whistle charles mitmproxy",
       "follow": "Follow global",
       "direct": "No proxy",
@@ -1479,7 +1479,7 @@
       },
       "readOnlyHostLine": "Controlled locally on {{host}}. Current status: {{state}}",
       "readOnlyGenericLine": "Controlled locally on that host. Current status: {{state}}",
-      "readOnlyBanner": "Update Kettu on that host to manage port tunnels and the file inbox remotely.",
+      "readOnlyBanner": "Update Oinas on that host to manage port tunnels and the file inbox remotely.",
       "active": {
         "name": "Active tunnels",
         "empty": "No active port tunnels",
@@ -1543,13 +1543,13 @@
     },
     "none": {
       "title": "Computer use needs the desktop app",
-      "body": "Kettu’s desktop app drives desktop apps, and {{host}} runs Kettu without it.",
-      "bodyGeneric": "Kettu’s desktop app drives desktop apps, and this host runs Kettu without it."
+      "body": "Oinas’s desktop app drives desktop apps, and {{host}} runs Oinas without it.",
+      "bodyGeneric": "Oinas’s desktop app drives desktop apps, and this host runs Oinas without it."
     },
     "older": {
       "title": "Computer use state is not available",
-      "body": "Update Kettu on {{host}} to view its Computer use status, permissions and allowed apps here.",
-      "bodyGeneric": "Update Kettu on this host to view its Computer use status, permissions and allowed apps here."
+      "body": "Update Oinas on {{host}} to view its Computer use status, permissions and allowed apps here.",
+      "bodyGeneric": "Update Oinas on this host to view its Computer use status, permissions and allowed apps here."
     },
     "enabled": {
       "name": "Let agents use this computer",
@@ -1572,7 +1572,7 @@
     },
     "stopShortcut": {
       "name": "Stop from anywhere",
-      "description": "Stops using the computer from any app, also while Kettu is in the background, where a label shows at the top of the screen.",
+      "description": "Stops using the computer from any app, also while Oinas is in the background, where a label shows at the top of the screen.",
       "keywords": "shortcut hotkey keyboard global stop computer use",
       "change": "Change the shortcut",
       "recording": "Press the new shortcut",
@@ -1580,15 +1580,15 @@
       "invalidMac": "Use two or more of Control, Option, Command and Shift with a key.",
       "invalid": "Use two or more of Ctrl, Alt and Shift with a key."
     },
-    "blocked": "Password managers, terminals, system settings, browsers and Kettu itself are never used. Web pages open in Kettu’s browser.",
+    "blocked": "Password managers, terminals, system settings, browsers and Oinas itself are never used. Web pages open in Oinas’s browser.",
     "noDriver": "This build carries no Cua Driver, so agents cannot use the computer. In a development checkout, run pnpm fetch:cua-driver.",
     "accessibility": {
       "name": "Accessibility",
-      "description": "Lets Kettu read apps’ windows and click and type in them."
+      "description": "Lets Oinas read apps’ windows and click and type in them."
     },
     "screenRecording": {
       "name": "Screen Recording",
-      "description": "Lets Kettu take screenshots of apps’ windows."
+      "description": "Lets Oinas take screenshots of apps’ windows."
     },
     "permission": {
       "granted": "Allowed",
@@ -1600,7 +1600,7 @@
       "none": "Nothing to allow",
       "unavailable": "Could not read permissions from {{host}}.",
       "unavailableGeneric": "Could not read permissions from this host.",
-      "note": "macOS asks for these for Kettu. If screenshots still fail after allowing Screen Recording, quit and reopen Kettu."
+      "note": "macOS asks for these for Oinas. If screenshots still fail after allowing Screen Recording, quit and reopen Oinas."
     },
     "windows": {
       "name": "Windows",
@@ -1613,7 +1613,7 @@
       "gnome": "{{desktop}} on Wayland: screenshots ask you first, and input needs Cua’s GNOME helper.",
       "kde": "{{desktop}} on Wayland: apps can be read but not driven yet.",
       "wayland": "{{desktop}} on Wayland: screenshots ask you first, and some input may not work.",
-      "none": "No graphical desktop was found for Kettu."
+      "none": "No graphical desktop was found for Oinas."
     },
     "allowedApps": {
       "none": "No apps yet",
@@ -1636,9 +1636,9 @@
       "idPlaceholderLinux": "Executable name (e.g. bank)",
       "namePlaceholder": "Display name (optional)",
       "alreadyBlocked": "This app is already in Blocked apps.",
-      "builtinNote": "Built-in blocked apps (password managers, terminals, system settings, browsers, Kettu) stay blocked. Adding an app revokes Always allowed and stops active control.",
-      "older": "Update Kettu on {{host}} to manage blocked apps.",
-      "olderGeneric": "Update Kettu on this host to manage blocked apps."
+      "builtinNote": "Built-in blocked apps (password managers, terminals, system settings, browsers, Oinas) stay blocked. Adding an app revokes Always allowed and stops active control.",
+      "older": "Update Oinas on {{host}} to manage blocked apps.",
+      "olderGeneric": "Update Oinas on this host to manage blocked apps."
     }
   },
   "advanced": {
@@ -1696,7 +1696,7 @@
     },
     "logs": {
       "name": "Logs",
-      "description": "What Kettu did, kept for 14 days, with keys masked and no conversation content.",
+      "description": "What Oinas did, kept for 14 days, with keys masked and no conversation content.",
       "keywords": "log files debug troubleshoot"
     },
     "detailedRecords": {
@@ -1716,20 +1716,20 @@
     },
     "debugMode": {
       "name": "Debug mode",
-      "description": "Opens debugging ports on this computer for one run, so a developer can look into Kettu while it works.",
-      "descriptionOn": "On until Kettu restarts. The ports are also listed in debug-ports.json in the logs folder.",
+      "description": "Opens debugging ports on this computer for one run, so a developer can look into Oinas while it works.",
+      "descriptionOn": "On until Oinas restarts. The ports are also listed in debug-ports.json in the logs folder.",
       "keywords": "debug developer tools devtools inspector cdp port",
       "restart": "Restart in debug mode…",
       "restartNormally": "Restart normally",
       "restarting": "Restarting…",
       "restarted": "Restarting {{host}} normally…",
-      "restartedGeneric": "Restarting Kettu normally…",
+      "restartedGeneric": "Restarting Oinas normally…",
       "off": "Off",
       "on": "On",
       "localOnly": "Debug mode can only be turned on from {{host}}.",
       "localOnlyGeneric": "Debug mode can only be turned on on the computer itself.",
-      "restartOnHost": "Restart Kettu on {{host}} to turn debug mode off.",
-      "restartOnHostGeneric": "Restart Kettu on the computer itself to turn debug mode off.",
+      "restartOnHost": "Restart Oinas on {{host}} to turn debug mode off.",
+      "restartOnHostGeneric": "Restart Oinas on the computer itself to turn debug mode off.",
       "cdp": "DevTools Protocol",
       "pipe": "Over a pipe",
       "cdpFailed": "Not open; the port may be taken",
@@ -1737,16 +1737,16 @@
       "copy": "Copy {{name}}",
       "confirm": {
         "title": "Restart in debug mode?",
-        "body": "Kettu opens unauthenticated debugging ports until the next restart.",
+        "body": "Oinas opens unauthenticated debugging ports until the next restart.",
         "action": "Restart",
-        "warning": "Any program on this computer (including agents in sessions) can control Kettu, answer permission requests for you, and access signed-in sites in the built-in browser."
+        "warning": "Any program on this computer (including agents in sessions) can control Oinas, answer permission requests for you, and access signed-in sites in the built-in browser."
       }
     },
     "restart": {
-      "name": "Restart Kettu",
-      "description": "Quit and start Kettu again. Your windows, sessions, drafts and data stay as they are.",
-      "keywords": "restart relaunch reboot kettu app desktop",
-      "button": "Restart Kettu"
+      "name": "Restart Oinas",
+      "description": "Quit and start Oinas again. Your windows, sessions, drafts and data stay as they are.",
+      "keywords": "restart relaunch reboot oinas kettu app desktop",
+      "button": "Restart Oinas"
     },
     "scratchRoot": {
       "name": "No-project session folder",
@@ -1816,14 +1816,14 @@
       }
     },
     "removeSessions": {
-      "name": "Remove all sessions from Kettu",
+      "name": "Remove all sessions from Oinas",
       "description": "Clears the list. Agents keep their own transcripts.",
       "keywords": "delete clear",
       "button": "Remove all sessions…",
       "dialogTitle_one": "Remove {{count}} session?",
       "dialogTitle_other": "Remove all {{count}} sessions?",
       "dialogDescription": "Clears the sidebar. Agents keep their own transcripts, which you can re-import from each project’s sidebar menu.",
-      "removed": "Every session is removed from Kettu",
+      "removed": "Every session is removed from Oinas",
       "confirm_one": "Remove {{count}} session",
       "confirm_other": "Remove {{count}} sessions"
     },
@@ -1858,7 +1858,7 @@
       "pending": "Reading your environment…",
       "loginShell": "Read from your login shell ({{shell}}) {{ago}} in {{ms}} ms.",
       "loginShellPlain": "Read from your login shell.",
-      "inherited": "Inherited from how Kettu was started.",
+      "inherited": "Inherited from how Oinas was started.",
       "fallback": "Using a fallback PATH.",
       "reload": "Reload environment",
       "reloaded": "Environment reloaded",
@@ -1910,7 +1910,7 @@
       "harness-does-not-offer": "This agent does not offer a plan usage read.",
       "administrator-managed": "An administrator manages this plan usage.",
       "model-provider-managed": "Your model provider manages this plan usage.",
-      "not-yet-supported": "Kettu does not read this agent's plan usage yet.",
+      "not-yet-supported": "Oinas does not read this agent's plan usage yet.",
       "console-managed": "With this sign-in, its usage is in Google AI Studio or Google Cloud.",
       "region-unavailable": "Not available in your region."
     },
@@ -1947,12 +1947,12 @@
       "keywords": "favorite models model menu first page more models order reorder pin customize automatic",
       "reset": "Reset to automatic",
       "full": "Up to {{count}}. Turn one off to choose another.",
-      "fullOldHost": "Up to {{count}}. Turn one off to choose another. This computer runs an older Kettu; update it to choose up to {{max}}.",
+      "fullOldHost": "Up to {{count}}. Turn one off to choose another. This computer runs an older Oinas; update it to choose up to {{max}}.",
       "move": "Move {{name}}"
     },
     "piPermissionModes": {
       "name": "Permission modes",
-      "description": "Inject Kettu’s permission modes (Default, Accept edits, Auto, Plan, Full access) into interactive Pi sessions.",
+      "description": "Inject Oinas’s permission modes (Default, Accept edits, Auto, Plan, Full access) into interactive Pi sessions.",
       "keywords": "pi permission mode native pure inject plan tool gate"
     },
     "startMode": {
@@ -2017,7 +2017,7 @@
     "proxy": {
       "name": "Proxy",
       "description": "Applies only to this agent, including install and updates.",
-      "catalogDescription": "Override the proxy for this agent, including installing and updating it, without affecting Kettu, other agents, or npx. Set \"follow\" (follow global), \"direct\" (no proxy), or a custom proxy URL such as http://proxy.example.com:8080.",
+      "catalogDescription": "Override the proxy for this agent, including installing and updating it, without affecting Oinas, other agents, or npx. Set \"follow\" (follow global), \"direct\" (no proxy), or a custom proxy URL such as http://proxy.example.com:8080.",
       "keywords": "proxy network http https socks5 direct bypass agent no proxy",
       "follow": "Follow global",
       "direct": "No proxy",
@@ -2070,8 +2070,8 @@
         "kettuThreshold": "Automatically send /compact after a turn once context reaches this share (default 85%)."
       },
       "off": "Off",
-      "older": "{{host}} needs Kettu {{version}} or later to change this.",
-      "olderGeneric": "This computer needs Kettu {{version}} or later to change this.",
+      "older": "{{host}} needs Oinas {{version}} or later to change this.",
+      "olderGeneric": "This computer needs Oinas {{version}} or later to change this.",
       "perModel": "Set one for all models, and a different one for a model if you like.",
       "range": "From {{min}} to {{max}}",
       "use": "Use {{value}}",
@@ -2117,7 +2117,7 @@
     "usageUpdated": "Read {{ago}}",
     "refreshUsage": "Read plan usage again",
     "versionGroup": "Version",
-    "ownInstaller": "Updated by its own installer, not by Kettu.",
+    "ownInstaller": "Updated by its own installer, not by Oinas.",
     "update": {
       "mark": "Update available: {{names}}",
       "check": "Check for updates",
@@ -2168,11 +2168,11 @@
       "installing": "Installing…",
       "cancel": "Cancel install",
       "failed": "Install failed, retry",
-      "missingLineAdapter": "Not installed yet. Install puts its adapter in Kettu’s data folder.",
-      "missingLineSdk": "Not installed yet. Install puts its SDK in Kettu’s data folder.",
+      "missingLineAdapter": "Not installed yet. Install puts its adapter in Oinas’s data folder.",
+      "missingLineSdk": "Not installed yet. Install puts its SDK in Oinas’s data folder.",
       "title": "Install {{name}}",
-      "body": "Kettu installs it in the background; when it is done, this page shows it as installed.",
-      "adapterBody": "Kettu installs {{package}} into its own data folder and runs it on your Node.js.",
+      "body": "Oinas installs it in the background; when it is done, this page shows it as installed.",
+      "adapterBody": "Oinas installs {{package}} into its own data folder and runs it on your Node.js.",
       "notFound": "not found",
       "progressTitle": "Installing {{name}}",
       "failedTitle": "Install failed",
@@ -2183,23 +2183,23 @@
     "default": "Default",
     "footerBefore": "To use another program, install it in ",
     "footerAfter": ".",
-    "registrationNote": "Harnesses found on first launch or installed in Kettu are added automatically; add others here.",
+    "registrationNote": "Harnesses found on first launch or installed in Oinas are added automatically; add others here.",
     "onHarness": "on {{harness}}",
     "openHarness": "Open {{harness}} in Harnesses",
     "mcpServers": {
       "limit": {
-        "copy": "Kettu cannot disable servers in {{agent}}’s own config, so tools turned off in Marketplace may stay reachable there.",
-        "alias": "If {{agent}}’s own config registers the same server under another name, Kettu cannot disable that copy.",
-        "extension": "If {{agent}} has another MCP extension installed, Kettu cannot disable servers in its own config."
+        "copy": "Oinas cannot disable servers in {{agent}}’s own config, so tools turned off in Marketplace may stay reachable there.",
+        "alias": "If {{agent}}’s own config registers the same server under another name, Oinas cannot disable that copy.",
+        "extension": "If {{agent}} has another MCP extension installed, Oinas cannot disable servers in its own config."
       },
       "name": "MCP servers",
-      "description": "Kettu’s own server and the ones you install. Manage them in Marketplace.",
+      "description": "Oinas’s own server and the ones you install. Manage them in Marketplace.",
       "open": "Open Marketplace"
     },
     "openHarnessButton": "Open",
     "harness": "Harness",
     "signInRow": "Sign-in",
-    "signInRowHint": "The harness signs in itself, in a terminal; Kettu never sees the credentials.",
+    "signInRowHint": "The harness signs in itself, in a terminal; Oinas never sees the credentials.",
     "signInAgain": "Sign in again in terminal",
     "antigravity": {
       "addDescription": "Each agent gets its own isolated directory, sign-in state and quota.",
@@ -2232,11 +2232,11 @@
       "folderProbing": "Checking folder…",
       "folderHasToken": "Existing sign-in detected · {{email}}",
       "folderHasTokenUnknown": "Existing Antigravity token detected (ready to use).",
-      "folderEmpty": "Empty folder: Kettu will initialize an isolated environment here.",
+      "folderEmpty": "Empty folder: Oinas will initialize an isolated environment here.",
       "signInButton": "Sign in to Google…",
       "switchAccountButton": "Switch account…",
-      "signInHintFile": "Sign in inside Kettu to store an independent OAuth token in this folder.",
-      "signInHintKeychain": "Sign in inside Kettu to update this computer's default Antigravity keyring sign-in.",
+      "signInHintFile": "Sign in inside Oinas to store an independent OAuth token in this folder.",
+      "signInHintKeychain": "Sign in inside Oinas to update this computer's default Antigravity keyring sign-in.",
       "terminalRow": "Isolated terminal command",
       "terminalRowHint": "Run agy in an external terminal scoped strictly to this account's folder and file token.",
       "openTerminalButton": "Open terminal",
@@ -2272,7 +2272,7 @@
     },
     "empty": {
       "title": "No agents yet",
-      "description": "Add your first agent to get started. If its harness is not installed, Kettu helps you install it first.",
+      "description": "Add your first agent to get started. If its harness is not installed, Oinas helps you install it first.",
       "installed": "An installed harness is ready. Choose one and use the configuration you already use, or create a separate one.",
       "keywords": "empty first setup harness install add"
     },
@@ -2283,7 +2283,7 @@
       "title": "Remove {{name}}?",
       "body": "You won’t be able to start new sessions or continue its sessions after removing it.",
       "trash": "Also move its config folder to Trash",
-      "trashHint": "Created by Kettu, holding its sign-in and session transcripts. You can restore it from Trash.",
+      "trashHint": "Created by Oinas, holding its sign-in and session transcripts. You can restore it from Trash.",
       "keepsFolder": "You picked its folder, so it stays as it is.",
       "keepsDefault": "It uses {{name}}’s configuration in your terminal, which stays as it is. The harness is not uninstalled.",
       "buttonEllipsis": "Remove…",
@@ -2333,7 +2333,7 @@
       "folderDefault": "Use the configuration you already use",
       "folderDefaultHint": "{{name}} in a terminal uses this folder too, so they share the same account and settings.",
       "folderNew": "A new folder",
-      "folderNewHint": "Kettu creates it under .kettu/agents in your home folder; sign in once the agent is added.",
+      "folderNewHint": "Oinas creates it under .kettu/agents in your home folder; sign in once the agent is added.",
       "folderExisting": "A folder you already use",
       "folderExistingHint": "Choose one to share its settings and sign-in.",
       "choose": "Choose…",
@@ -2395,22 +2395,22 @@
       "key": "API key",
       "model": "Model",
       "modelPlaceholder": "Optional; {{name}}’s default when empty",
-      "noteClaude": "Saved by Claude Code in this agent’s settings.json (Kettu keeps no copy); {{command}} in a terminal uses it too.",
-      "noteCodex": "Saved via codex login (Kettu keeps no copy). Configure other providers in this folder’s config.toml.",
-      "noteCodebuddy": "Saved in this agent’s settings.json (Kettu keeps no copy). Create keys at codebuddy.ai/profile/keys (Intl) or copilot.tencent.com/profile (China).",
-      "noteDeepSeek": "Saved in DeepSeek Harness’s own config folder; Kettu keeps no copy.",
-      "noteGlm": "Saved in credentials.json (Kettu keeps no copy). Create a Coding Plan key at z.ai/manage-apikey/apikey-list; Z_AI_API_KEY overrides it.",
+      "noteClaude": "Saved by Claude Code in this agent’s settings.json (Oinas keeps no copy); {{command}} in a terminal uses it too.",
+      "noteCodex": "Saved via codex login (Oinas keeps no copy). Configure other providers in this folder’s config.toml.",
+      "noteCodebuddy": "Saved in this agent’s settings.json (Oinas keeps no copy). Create keys at codebuddy.ai/profile/keys (Intl) or copilot.tencent.com/profile (China).",
+      "noteDeepSeek": "Saved in DeepSeek Harness’s own config folder; Oinas keeps no copy.",
+      "noteGlm": "Saved in credentials.json (Oinas keeps no copy). Create a Coding Plan key at z.ai/manage-apikey/apikey-list; Z_AI_API_KEY overrides it.",
       "baseUrlOptional": "Base URL (optional)",
       "modelOptional": "Model (optional)",
-      "envSet": "Set. Kettu keeps it and passes it only to {{name}} when it starts."
+      "envSet": "Set. Oinas keeps it and passes it only to {{name}} when it starts."
     },
     "needsSignInLine": "Needs you to sign in",
     "needsProviderLine": "Needs a model provider",
     "signInPill": "Sign in",
     "addProviderPill": "Add provider",
     "notCreatedLine": "Not created yet.",
-    "createdByKettu": "created by Kettu",
-    "chosenInKettu": "chosen in Kettu",
+    "createdByKettu": "created by Oinas",
+    "chosenInKettu": "chosen in Oinas",
     "setByLine": "set by {{env}}",
     "color": {
       "name": "Color",
@@ -2456,7 +2456,7 @@
       "noMatches": "No provider matches.",
       "key": {
         "title": "API key for {{name}}",
-        "description": "OpenCode stores the key. Kettu uses it only to read usage from this provider.",
+        "description": "OpenCode stores the key. Oinas uses it only to read usage from this provider.",
         "label": "API key",
         "save": "Save key"
       },
@@ -2485,7 +2485,7 @@
       "stopped": "The terminal stopped before the sign-in ended.",
       "copied": "Couldn’t open a terminal, so the sign-in command was copied. {{reason}}",
       "copyFailed": "Couldn’t open a terminal or copy the sign-in command. {{reason}}",
-      "hostTooOld": "Update Kettu on that computer to sign in from here."
+      "hostTooOld": "Update Oinas on that computer to sign in from here."
     },
     "idle": {
       "group": "Idle sessions",
@@ -2683,14 +2683,14 @@
       "title": "Custom model gateway",
       "unlisted": "The gateway has not listed its models yet, so the menu shows the ones {{agent}} brings.",
       "fromFile": "The address and key come from {{file}}.",
-      "fromFileUntouched": "The address and key come from {{file}}, which Kettu leaves as it is.",
+      "fromFileUntouched": "The address and key come from {{file}}, which Oinas leaves as it is.",
       "fromEnvironment": "The address and key come from environment variables."
     },
     "modelProviders": {
       "models_one": "{{count}} model",
       "models_other": "{{count}} models",
       "unread": "Shows once {{name}} has started.",
-      "hint": "Add provider opens {{name}} in a terminal to sign in with /login or set an API key. Kettu never sees credentials.",
+      "hint": "Add provider opens {{name}} in a terminal to sign in with /login or set an API key. Oinas never sees credentials.",
       "title": "Model providers",
       "sectionSubtitle": "Turn on the ones to use in {{agent}}",
       "pickButton": "Choose providers",
@@ -2713,7 +2713,7 @@
       "discoveredDetailPointsTo": "pointing to",
       "importButton": "Import",
       "pickTitle": "Choose providers for {{name}}",
-      "pickDescription": "Pick from providers already added to Kettu, then choose each provider’s main and fast models for this agent.",
+      "pickDescription": "Pick from providers already added to Oinas, then choose each provider’s main and fast models for this agent.",
       "libraryEmpty": "No model providers have been added yet. Click below to add one now.",
       "localTag": "Local proxy",
       "modelCount": "{{count}} models",
@@ -2727,19 +2727,19 @@
       "setApiKey": "Set API key",
       "replaceApiKey": "Replace API key",
       "convertedBadge": "Converted",
-      "conversionFootnote": "Converted: its interface differs from {{agent}}’s, so Kettu converts on this computer.",
+      "conversionFootnote": "Converted: its interface differs from {{agent}}’s, so Oinas converts on this computer.",
       "bridge": {
         "downloading": "Downloading the protocol converter… {{percent}}%",
         "verifying": "Checking the protocol converter…",
         "failedTitle": "Couldn't download the protocol converter",
         "retry": "Retry",
         "reason": {
-          "network": "Kettu couldn't reach the download server. Check your network or proxy, then retry.",
+          "network": "Oinas couldn't reach the download server. Check your network or proxy, then retry.",
           "integrity": "The downloaded file didn't match its signed checksum, so it wasn't installed.",
           "untrusted": "The download's signature couldn't be verified, so it wasn't installed.",
-          "not_found": "This version of Kettu has no protocol converter for this computer.",
+          "not_found": "This version of Oinas has no protocol converter for this computer.",
           "invalid": "The protocol converter doesn't run on this computer.",
-          "io": "Kettu couldn't save the protocol converter. Check free disk space, then retry.",
+          "io": "Oinas couldn't save the protocol converter. Check free disk space, then retry.",
           "unknown": "Something went wrong while downloading. Retry in a moment."
         }
       },
@@ -2756,18 +2756,18 @@
       "followSessionModel": "Follow session model",
       "contextAuto": "Model default",
       "save": "Save",
-      "bindingDescription": "Sessions inside Kettu connect directly over {{protocol}} using this provider’s endpoint and key.",
+      "bindingDescription": "Sessions inside Oinas connect directly over {{protocol}} using this provider’s endpoint and key.",
       "bindingDescriptionGeneric": "Configure models, context window and terminal config for this provider.",
       "terminalTitle": "Also write to terminal config",
       "terminalWriteLabel": "Write to terminal config",
       "terminalWriteInlineHint": "Also applies when running {{cmd}} directly in a terminal (encrypted backup saved first)",
       "terminalDescBefore": "Update",
-      "terminalDescAfter": "so running this agent directly in your terminal uses this provider too. Kettu saves an encrypted backup before each change.",
-      "terminalDirectHint": "Writes endpoint and credentials to the config file so terminals work even with Kettu closed. Encrypted backup saved and restored on off.",
+      "terminalDescAfter": "so running this agent directly in your terminal uses this provider too. Oinas saves an encrypted backup before each change.",
+      "terminalDirectHint": "Writes endpoint and credentials to the config file so terminals work even with Oinas closed. Encrypted backup saved and restored on off.",
       "disconnect": "Disconnect from {{name}}",
       "factProtocol": "Protocol",
       "importLocalNoKey": "Local proxy (no key needed)",
-      "importMatchedTitle": "Matches “{{name}}” already in Kettu",
+      "importMatchedTitle": "Matches “{{name}}” already in Oinas",
       "importMatchedHint": "Importing binds directly to this provider without creating a duplicate.",
       "officialRow": {
         "officialTitle": "Official account",
@@ -2789,7 +2789,7 @@
       "reading": "Reading model providers…",
       "readFailed": {
         "title": "Couldn’t read the model providers",
-        "tooOld": "Kettu on that computer is too old to show them here. Update it there."
+        "tooOld": "Oinas on that computer is too old to show them here. Update it there."
       },
       "expandAccount": "Manage",
       "collapseAccount": "Collapse",
@@ -2810,7 +2810,7 @@
       },
       "reason": {
         "upstream": "Upstream limit",
-        "kettu": "Not yet in Kettu"
+        "kettu": "Not yet in Oinas"
       },
       "items": {
         "steering": "Mid-turn steering",
@@ -2834,7 +2834,7 @@
         "agyForkHistoryFallback": "Native fork at session end (agy 1.5.23+); earlier-message fork carries truncated context",
         "agyForkMinVersion": "Requires Antigravity CLI 1.5.23 or later",
         "agyRewindMinVersion": "Requires Antigravity CLI 1.5.28 or later (native per-turn forking)",
-        "agyRewindViaFork": "Uses native per-turn session forking (requires agy 1.5.28+); file edits still use Kettu's turn undo",
+        "agyRewindViaFork": "Uses native per-turn session forking (requires agy 1.5.28+); file edits still use Oinas's turn undo",
         "clineModelRequestsOnly": "Session model requests are tracked; Usage page history is not wired yet",
         "clineSdkOnly": "Available in Cline SDK mode only (not on ACP fallback or compacted sessions)",
         "codexEstimatesOnly": "Skills and MCP definition estimates only; no full category breakdown",
@@ -2844,10 +2844,10 @@
         "limitsAdministratorManaged": "Managed by an administrator",
         "limitsHarnessDoesNotOffer": "The harness does not expose plan usage",
         "limitsModelProviderManaged": "Managed by each model provider",
-        "limitsNotYetSupported": "Plan usage reader is not integrated in Kettu yet",
+        "limitsNotYetSupported": "Plan usage reader is not integrated in Oinas yet",
         "limitsVendorDisallows": "Vendor does not allow third-party apps to read plan usage",
         "noSilentSessionDelete": "Harness cannot delete temporary side-chat sessions silently",
-        "piExtensionRequired": "Wired through Kettu's Pi extension (requires Pi 1.0+)",
+        "piExtensionRequired": "Wired through Oinas's Pi extension (requires Pi 1.0+)",
         "sideChatHiddenCopyOnly": "Answers in a hidden session with a copied conversation summary",
         "zcodeMcpMinVersion": "Requires ZCode CLI 0.16.9 or newer"
       },
@@ -2878,7 +2878,7 @@
   },
   "about": {
     "version": {
-      "description": "A desktop workbench for Claude Code, Codex, opencode and Pi.",
+      "description": "We named this GPUI fork Oinas to distinguish it from Kettu’s Electron app.",
       "line": "Version {{version}} · {{system}}",
       "hostLine": "Host · Version {{version}} · {{system}}",
       "hostLineNamed": "{{host}} · Version {{version}} · {{system}}"
@@ -2900,14 +2900,14 @@
       "downloadProgress": "Download progress",
       "ready": "{{version}} is ready to install",
       "available": "{{version}} is out",
-      "movesFirst": "Kettu can’t update where it is, so Update moves it to Applications first.",
-      "movesFirstDisk": "Kettu isn’t on this Mac’s startup disk, and a failed update there could leave you without the app. Update moves it to Applications first.",
-      "moving": "Moving Kettu to Applications…",
+      "movesFirst": "Oinas can’t update where it is, so Update moves it to Applications first.",
+      "movesFirstDisk": "Oinas isn’t on this Mac’s startup disk, and a failed update there could leave you without the app. Update moves it to Applications first.",
+      "moving": "Moving Oinas to Applications…",
       "failed": "Couldn’t check for updates",
       "githubUnreachable": "Couldn’t reach GitHub",
       "githubUnreachableDetail": "Updates come only from GitHub now. Set Download source to Automatic to use Kettu’s download service too.",
       "githubUnreachableLocal": "In Local mode, updates come only from GitHub.",
-      "moveFailed": "Couldn’t move Kettu to Applications",
+      "moveFailed": "Couldn’t move Oinas to Applications",
       "offDevelopment": "Updates are off in development builds",
       "offPackageManager": "Updates are installed by your package manager",
       "check": "Check for updates",
@@ -2915,10 +2915,10 @@
       "restart": "Restart to update",
       "update": "Update",
       "download": "Download",
-      "downloadDetail": "Kettu downloads the installer and opens it. Drag Kettu to Applications to update.",
+      "downloadDetail": "Oinas downloads the installer and opens it. Drag Oinas to Applications to update.",
       "whatsNew": "What’s new",
-      "none": "Kettu on this computer is not updated from here",
-      "noneDetail": "Kettu on this computer is updated the way it was installed.",
+      "none": "Oinas on this computer is not updated from here",
+      "noneDetail": "Oinas on this computer is updated the way it was installed.",
       "readyDetail": "Restart to finish. Your sessions come back.",
       "readyWaiting_one": "Restarts by itself once {{count}} working session finishes.",
       "readyWaiting_other": "Restarts by itself once {{count}} working sessions finish.",
@@ -2930,8 +2930,8 @@
       "stopSkipping": "Stop skipping",
       "skippedNote": "Skipped · you’ll hear about the next version",
       "skippedVersion": "{{version}} is skipped",
-      "skippedInstalls": "Skipped, but already prepared: it installs when Kettu quits",
-      "discardedInstalls": "{{version}} was already prepared by macOS and will install when Kettu quits"
+      "skippedInstalls": "Skipped, but already prepared: it installs when Oinas quits",
+      "discardedInstalls": "{{version}} was already prepared by macOS and will install when Oinas quits"
     },
     "channel": {
       "name": "Update mode",
@@ -3006,7 +3006,7 @@
     }
   },
   "pages": {
-    "general": "Interface language, how Kettu starts, and window behavior.",
+    "general": "Interface language, how Oinas starts, and window behavior.",
     "conversation": "The composer, how messages show, session titles, the board and questions.",
     "conversation_web": "Composer, message display, titles, board, and questions; host options apply to {{host}}.",
     "appearance": "Theme, color mode, zoom and text size. Changes apply at once.",
@@ -3023,9 +3023,9 @@
     "git": "The top bar’s branch and changes, pull requests and their checks; AutoFix repairs failing checks automatically.",
     "advanced": "Network proxy and diagnostics.",
     "advanced_web": "Network proxy and diagnostics on {{host}}.",
-    "updates": "Manage Kettu and agent updates across your computers.",
-    "updates_web": "View Kettu version and update status on {{host}}.",
-    "about": "Kettu’s version, repository and how to reach us.",
+    "updates": "Manage Oinas and agent updates across your computers.",
+    "updates_web": "View Oinas version and update status on {{host}}.",
+    "about": "Oinas’s version, repository and how to reach us.",
     "archived": "Off the sidebar but kept. Restore a project, workflow or session to put it back where it was.",
     "artifacts": "Pages ask before they read project files or ask your agent. Pages that only keep their own data don’t ask.",
     "sharing": "Publish artifacts as links via Kettu or your own Cloudflare account.",
@@ -3038,13 +3038,13 @@
     "providers_web": "Third-party APIs and local proxies on {{host}}. API keys stay encrypted on {{host}}.",
     "memory": "What agents learn about you and about each project, kept on this computer and handed to every agent.",
     "memory_web": "What agents learn about you and about each project, kept on {{host}} and handed to every agent there.",
-    "hosts": "Other computers running Kettu that this one connects to. Their sessions show up in your sidebar.",
+    "hosts": "Other computers running Oinas that this one connects to. Their sessions show up in your sidebar.",
     "devices": "Simulators and phones agents may use without asking.",
     "ssh-servers": "Servers your agents can sign in to and run commands on.",
     "computer-use": "Lets agents read and drive the desktop apps of this computer, one app and one session at a time.",
     "computer-use_web": "Lets agents read and drive the desktop apps on {{host}}, one app and one session at a time.",
-    "system-permissions": "macOS permissions granted to Kettu, inherited by its agents and terminals.",
-    "system-permissions_web": "macOS permissions granted to Kettu on {{host}}, inherited by its agents and terminals.",
+    "system-permissions": "macOS permissions granted to Oinas, inherited by its agents and terminals.",
+    "system-permissions_web": "macOS permissions granted to Oinas on {{host}}, inherited by its agents and terminals.",
     "project-config": "Allow or skip decisions for each project’s local settings, skills, hooks, and MCP servers.",
     "project-config_web": "Allow or skip decisions for each project’s local settings, skills, hooks, and MCP servers on {{host}}.",
     "workflows": "Let agents work through multi-step tasks.",
@@ -3053,8 +3053,8 @@
     "bots_web": "The Bots on {{host}} and the work sessions they start.",
     "devtools": "The Git, worktrees and terminal agents work with.",
     "devtools_web": "The Git, worktrees and terminal agents work with on {{host}}.",
-    "permissions": "What Kettu and its agents may do on this computer, and what they may use without asking.",
-    "permissions_web": "What Kettu and its agents may do on {{host}}, and what they may use without asking.",
+    "permissions": "What Oinas and its agents may do on this computer, and what they may use without asking.",
+    "permissions_web": "What Oinas and its agents may do on {{host}}, and what they may use without asking.",
     "migration": "Read-only import of projects, sessions, and Bots from other tools; never migrates credentials.",
     "migration_web": "Read-only import on {{host}} for projects, sessions, and Bots; never migrates credentials.",
     "storage": "Sessions, imports, usage records, disk cleanup, and the data folder.",
@@ -3183,7 +3183,7 @@
     "builtinMcp": {
       "group": "Built-in capabilities",
       "name": "Enable Artifacts for agents",
-      "description": "Manage Artifacts tools in Kettu built-in capabilities. Turning off also disables the built-in skill for new sessions.",
+      "description": "Manage Artifacts tools in Oinas built-in capabilities. Turning off also disables the built-in skill for new sessions.",
       "keywords": "disable artifacts enable turn off mcp tools skill kettu-artifacts built-in capabilities coding preset",
       "enabled": "Enabled",
       "disabled": "Disabled",
@@ -3209,7 +3209,7 @@
     "allow": "Allow",
     "reset": "Reset",
     "allowedToast": "Allowed project config for “{{name}}”",
-    "resetToast": "Reset project config decisions for “{{name}}”. Kettu will ask again next time.",
+    "resetToast": "Reset project config decisions for “{{name}}”. Oinas will ask again next time.",
     "loading": "Loading project config permissions",
     "loadFailed": "Could not read project config permissions: {{error}}",
     "retry": "Try again",
@@ -3262,7 +3262,7 @@
       "connected": "Connected",
       "remove": "Remove",
       "removeTitle": "Remove Cloudflare account?",
-      "removeBody": "Kettu deletes the saved API token. Published pages stay live; connect this account again to unpublish them.",
+      "removeBody": "Oinas deletes the saved API token. Published pages stay live; connect this account again to unpublish them.",
       "removed": "The Cloudflare account is removed",
       "plainText": "This system has no keyring, so the token is stored without the system’s encryption.",
       "dashboard": "Choose a subdomain in Cloudflare",
@@ -3291,7 +3291,7 @@
     },
     "none": {
       "title": "Sharing needs the desktop app",
-      "body": "Kettu’s desktop app publishes artifacts, and {{host}} runs Kettu without it."
+      "body": "Oinas’s desktop app publishes artifacts, and {{host}} runs Oinas without it."
     },
     "unlinked": {
       "title": "Not linked to an artifact",
@@ -3331,7 +3331,7 @@
       "placeholder": "Hostname: {{hostname}}"
     },
     "hostname": "Hostname: {{hostname}}",
-    "version": "Kettu {{version}}",
+    "version": "Oinas {{version}}",
     "via": {
       "direct": "Direct",
       "directAt": "Direct · {{address}}",
@@ -3434,8 +3434,8 @@
     "sshUpdates": {
       "group": "SSH daemons",
       "autoUpdate": {
-        "name": "Automatically update remote SSH daemon with Kettu Desktop",
-        "description": "Keep connected SSH hosts in sync when Kettu Desktop updates. Restarts wait until running sessions and terminals finish.",
+        "name": "Automatically update remote SSH daemon with Oinas Desktop",
+        "description": "Keep connected SSH hosts in sync when Oinas Desktop updates. Restarts wait until running sessions and terminals finish.",
         "keywords": "ssh daemon auto update sync remote host automatic version"
       }
     },
@@ -3450,8 +3450,8 @@
       "offlineSince": "Offline · {{ago}}",
       "disconnected": "Disconnected",
       "removed": "Removed",
-      "update_client": "Update Kettu here",
-      "update_host": "Update Kettu on it",
+      "update_client": "Update Oinas here",
+      "update_host": "Update Oinas on it",
       "other_account": "Another account",
       "relay": {
         "unreachable": "Offline · cannot reach the Kettu relay",
@@ -3473,7 +3473,7 @@
         "host_unknown": "Offline · SSH host key not trusted",
         "host_changed": "Offline · SSH host key changed",
         "forwarding": "Offline · SSH port forwarding disabled",
-        "refused": "Offline · remote Kettu daemon is not running"
+        "refused": "Offline · remote Oinas daemon is not running"
       }
     },
     "note": "To let other devices reach this computer, open <link>Remote control</link>. Use “Add computer…” to connect to other computers.",
@@ -3497,7 +3497,7 @@
       "confirmTitle": "Confirm on that host",
       "confirmBody": "Connected, and waiting for Add on the host. Nothing is added until then, and anyone else with this link cannot get in.",
       "confirmBodyCode": "Check that the host shows this same 6-digit code before choosing Add there. Nothing is added until then.",
-      "invalid": "Enter a valid 8-character pairing code (such as K7M9-P4X2) or a full Kettu pairing link.",
+      "invalid": "Enter a valid 8-character pairing code (such as K7M9-P4X2) or a full Oinas pairing link.",
       "code_not_found": "This pairing code is invalid, expired, or has already been used. Get a new code in Add device, or run kettu pair --code on the host.",
       "code_rate_limited": "Too many pairing code attempts. Wait a moment and try again.",
       "void": "This pairing code no longer works: it expired, was used, or the host made a new one. Click Add device on the host for a new code and paste that.",
@@ -3509,8 +3509,8 @@
       "self": "This is this computer’s own pairing code. To connect another device to this computer, scan or paste it on that device.",
       "other_host": "This pairing link is for a different computer, not {{name}}. Open Add device on {{name}} and paste that link instead.",
       "device_limit": "Your account has reached its device limit. Sign out a device you no longer use, then try again.",
-      "update_client": "Kettu on this computer is too old for this host. Update it and try again.",
-      "update_host": "Kettu on the host is too old for this computer. Update it there and try again.",
+      "update_client": "Oinas on this computer is too old for this host. Update it and try again.",
+      "update_host": "Oinas on the host is too old for this computer. Update it there and try again.",
       "retry": "Retry",
       "newLink": "Paste a new link",
       "added": "Added {{name}}",
@@ -3531,13 +3531,13 @@
       "ssh": {
         "label": "SSH address",
         "placeholder": "lin@dev-box",
-        "note": "Kettu uses your ssh setup and never reads or stores your keys.",
+        "note": "Oinas uses your ssh setup and never reads or stores your keys.",
         "connect": "Connect",
         "steps": {
           "label": "Progress",
           "connecting": "Log in over SSH",
-          "installing": "Install Kettu {{version}}",
-          "updating": "Update Kettu from {{from}} to {{to}}",
+          "installing": "Install Oinas {{version}}",
+          "updating": "Update Oinas from {{from}} to {{to}}",
           "adding": "Add this computer",
           "opening": "Open the encrypted channel",
           "done": "done",
@@ -3548,14 +3548,14 @@
         "errors": {
           "missing": "This computer has no ssh program. Install the OpenSSH client and try again.",
           "unreachable": "Could not reach {{target}}. Check the address, and that this computer can reach the machine, such as over your VPN.",
-          "auth": "{{target}} rejected login. Kettu uses key auth only (add passphrase keys via <code>ssh-add</code>). Verify <code>{{command}}</code> works without a password in a terminal.",
+          "auth": "{{target}} rejected login. Oinas uses key auth only (add passphrase keys via <code>ssh-add</code>). Verify <code>{{command}}</code> works without a password in a terminal.",
           "host_unknown": "This computer does not know {{target}}’s host key yet. Connect once in a terminal with <code>{{command}}</code>, check the fingerprint and accept it, then try again.",
           "host_changed": "{{target}}’s host key is not the one this computer knows: someone may be intercepting the connection, or the machine was set up again. Check with whoever runs it and fix your known hosts in a terminal before you try again.",
-          "forwarding": "{{target}}’s SSH server does not forward connections, which Kettu needs. Allow it there with <code>AllowTcpForwarding</code> in the server’s config and try again.",
-          "unsupported": "Kettu has no daemon for {{system}}, which {{target}} runs. It runs on Linux on x64 and arm64, and on Macs with Apple silicon.",
-          "noShell": "{{target}} has no POSIX shell, so Kettu cannot be installed on it. The daemon runs on Linux on x64 and arm64, and on Macs with Apple silicon.",
-          "install": "Installing Kettu on {{target}} failed.",
-          "not_running": "Kettu is installed on {{target}}, but its daemon is not running. Run <code>kettu service install</code> there, or <code>kettu run</code>, and try again.",
+          "forwarding": "{{target}}’s SSH server does not forward connections, which Oinas needs. Allow it there with <code>AllowTcpForwarding</code> in the server’s config and try again.",
+          "unsupported": "Oinas has no daemon for {{system}}, which {{target}} runs. It runs on Linux on x64 and arm64, and on Macs with Apple silicon.",
+          "noShell": "{{target}} has no POSIX shell, so Oinas cannot be installed on it. The daemon runs on Linux on x64 and arm64, and on Macs with Apple silicon.",
+          "install": "Installing Oinas on {{target}} failed.",
+          "not_running": "Oinas is installed on {{target}}, but its daemon is not running. Run <code>kettu service install</code> there, or <code>kettu run</code>, and try again.",
           "failed": "Could not add {{target}}."
         },
         "config": {
@@ -3607,8 +3607,8 @@
         "steps": {
           "waking": "Waking WSL distribution…",
           "connecting": "Checking WSL environment…",
-          "installing": "Install Kettu {{version}}",
-          "updating": "Update Kettu from {{from}} to {{to}}",
+          "installing": "Install Oinas {{version}}",
+          "updating": "Update Oinas from {{from}} to {{to}}",
           "adding": "Link this computer",
           "opening": "Open encrypted channel"
         },
@@ -3632,9 +3632,9 @@
           "missing": "WSL is not installed on this computer. Install it in PowerShell with <code>wsl --install</code> and try again.",
           "wsl1Inline": "Requires WSL 2. Upgrade in PowerShell with <code>wsl --set-version {{distro}} 2</code>.",
           "uninitialized": "{{distro}} has not finished its first-time Linux user setup. Open it once in a terminal, create a user, and try again.",
-          "unsupported": "{{distro}} is not supported by the Kettu daemon (requires x64/arm64 Linux with glibc 2.28+, musl/Alpine is unsupported).",
-          "install": "Installing Kettu inside {{distro}} failed.",
-          "notRunning": "Kettu is installed in {{distro}}, but its daemon did not start. Run <code>kettu status</code> in WSL to inspect its log.",
+          "unsupported": "{{distro}} is not supported by the Oinas daemon (requires x64/arm64 Linux with glibc 2.28+, musl/Alpine is unsupported).",
+          "install": "Installing Oinas inside {{distro}} failed.",
+          "notRunning": "Oinas is installed in {{distro}}, but its daemon did not start. Run <code>kettu status</code> in WSL to inspect its log.",
           "failed": "Could not add {{distro}}."
         }
       },
@@ -3676,37 +3676,37 @@
       "updateRelay": {
         "button": "Update relay…",
         "title": "Update {{name}}’s relay",
-        "hint": "In Kettu on {{name}}, open Settings › Remote control › Add device, or run <code>kettu pair</code> on it, and paste the link here. This updates {{name}}’s relay and addresses without removing it.",
+        "hint": "In Oinas on {{name}}, open Settings › Remote control › Add device, or run <code>kettu pair</code> on it, and paste the link here. This updates {{name}}’s relay and addresses without removing it.",
         "submit": "Update"
       },
       "sshTarget": "SSH address",
-      "sshNote": "Kettu reaches {{name}} with your own SSH config and agent, as ssh {{target}} does in a terminal.",
+      "sshNote": "Oinas reaches {{name}} with your own SSH config and agent, as ssh {{target}} does in a terminal.",
       "wsl": {
         "distro": "WSL distribution",
         "modeSystemd": "systemd service",
-        "modeDirect": "managed directly by Kettu (no systemd)",
+        "modeDirect": "managed directly by Oinas (no systemd)",
         "wake": "Wake & connect",
         "disconnect": "Disconnect",
         "updating": "Updating to {{version}} in WSL…",
-        "otherHost": "The Kettu daemon inside {{distro}} has a different host key than {{name}}.",
-        "note": "Connects to {{distro}} via wsl.exe and stays alive while open. Quitting or disconnecting only releases Kettu’s handle and never runs wsl --shutdown.",
+        "otherHost": "The Oinas daemon inside {{distro}} has a different host key than {{name}}.",
+        "note": "Connects to {{distro}} via wsl.exe and stays alive while open. Quitting or disconnecting only releases Oinas’s handle and never runs wsl --shutdown.",
         "startup": {
           "name": "Startup behavior",
           "on_launch": "On launch",
           "on_demand": "On demand",
           "manual": "Manual",
           "hint": {
-            "on_launch": "Automatically wakes and connects when Kettu starts, and stays alive after WSL terminals close.",
+            "on_launch": "Automatically wakes and connects when Oinas starts, and stays alive after WSL terminals close.",
             "on_demand": "Stays idle at launch to save memory; wakes and stays alive when you switch to it or click Wake.",
             "manual": "Never wakes automatically; stays offline until you explicitly click Wake & connect."
           }
         },
         "failed": {
-          "update": "Could not update Kettu inside {{distro}}.",
+          "update": "Could not update Oinas inside {{distro}}.",
           "wake": "Could not wake and connect {{distro}}.",
           "disconnect": "Could not disconnect {{distro}}.",
           "startup": "Could not save startup setting for {{distro}}.",
-          "uninstall": "Could not uninstall Kettu from {{distro}}."
+          "uninstall": "Could not uninstall Oinas from {{distro}}."
         }
       },
       "self": "This computer on {{name}}",
@@ -3748,27 +3748,27 @@
         "action": "Add again…"
       },
       "update_client": {
-        "title": "Update Kettu on this computer",
-        "body": "Kettu on {{name}} no longer takes this computer’s version. It connects again once Kettu here is updated."
+        "title": "Update Oinas on this computer",
+        "body": "Oinas on {{name}} no longer takes this computer’s version. It connects again once Oinas here is updated."
       },
       "update_host": {
-        "title": "Update Kettu on {{name}}",
-        "body": "Kettu on {{name}} is too old for this computer. It connects once Kettu there is updated."
+        "title": "Update Oinas on {{name}}",
+        "body": "Oinas on {{name}} is too old for this computer. It connects once Oinas there is updated."
       },
       "other_account": {
         "title": "{{name}} belongs to another account",
         "body": "This computer belongs to another Kettu account. Sign in with that account to use it."
       },
       "kettu": {
-        "name": "Kettu",
+        "name": "Oinas",
         "older": "{{version}}, older than this computer",
         "update": "Update to {{version}}",
         "updating": "Updating to {{version}} over SSH…",
         "waitingIdle": "Will update to {{version}} once running sessions and terminals finish",
-        "failedTitle": "Could not update Kettu on {{name}} to {{version}}",
-        "foreground": "Kettu on {{name}} is running in the foreground without a service, so it cannot be restarted over SSH. Run <code>kettu update</code> there and restart <code>kettu run</code>, or stop it and run <code>kettu service install</code>.",
-        "confirmTitle": "Update Kettu on {{name}}?",
-        "confirmBody": "Updating to {{version}} restarts Kettu there and stops the following:",
+        "failedTitle": "Could not update Oinas on {{name}} to {{version}}",
+        "foreground": "Oinas on {{name}} is running in the foreground without a service, so it cannot be restarted over SSH. Run <code>kettu update</code> there and restart <code>kettu run</code>, or stop it and run <code>kettu service install</code>.",
+        "confirmTitle": "Update Oinas on {{name}}?",
+        "confirmBody": "Updating to {{version}} restarts Oinas there and stops the following:",
         "confirmBackgroundWarning": "Background processes started from built-in terminals will also be stopped.",
         "confirmCgroupWarning": "Restarting stops these processes right away, including ones started with nohup or setsid.",
         "confirm": "Update",
@@ -3784,7 +3784,7 @@
           "on_demand": "On demand",
           "manual": "Manual",
           "hint": {
-            "on_launch": "Automatically connects over SSH when Kettu starts and retries if the connection drops.",
+            "on_launch": "Automatically connects over SSH when Oinas starts and retries if the connection drops.",
             "on_demand": "Stays in standby at launch; wakes on use or dispatch and disconnects when idle.",
             "manual": "Connects only when you click Connect; briefly reconnects if a turn drops."
           }
@@ -3798,15 +3798,15 @@
         "change": "Change…",
         "targetPort": "{{target}} · port {{port}}",
         "changeTitle": "SSH address of {{name}}",
-        "changeBody": "Kettu logs in at the new address first, and keeps it only when it reaches Kettu on {{name}} there.",
-        "pickBody": "Pick a machine of your SSH config; Kettu checks it reaches {{name}} when you save.",
+        "changeBody": "Oinas logs in at the new address first, and keeps it only when it reaches Oinas on {{name}} there.",
+        "pickBody": "Pick a machine of your SSH config; Oinas checks it reaches {{name}} when you save.",
         "fromConfig": "Pick from SSH config…",
         "backToForm": "Back to the address",
         "use": "Use",
         "useAlias": "Use {{alias}}",
         "current": "Current",
         "checking": "Logging in at {{target}} to check it reaches {{name}}…",
-        "otherAddress": "{{target}} reaches another machine, not {{name}}: Kettu there has another identity, or there is none. The address stays as it was; to use that machine too, add it from Add host.",
+        "otherAddress": "{{target}} reaches another machine, not {{name}}: Oinas there has another identity, or there is none. The address stays as it was; to use that machine too, add it from Add host.",
         "otherHost": "{{target}} now reaches another machine, not {{name}}, so nothing was changed there. If {{name}} moved, change its SSH address first.",
         "busy": "Something else is being changed on {{name}}. Try again once it is done.",
         "terminal": "{{command}}, in a terminal of {{project}}",
@@ -3815,21 +3815,21 @@
         "backgroundProcessPid": "{{command}} (PID {{pid}}, background)",
         "backgroundProcessProject": "{{command}} (PID {{pid}}, background in {{project}})",
         "failed": {
-          "update": "Could not update Kettu on {{name}}.",
+          "update": "Could not update Oinas on {{name}}.",
           "address": "Could not log in at {{target}}. The address stays as it was.",
           "reconnect": "Could not reach {{name}}.",
           "disconnect": "Could not disconnect {{name}}.",
           "startup": "Could not save connection mode for {{name}}.",
           "idleTimeout": "Could not save idle auto-disconnect for {{name}}.",
-          "uninstall": "Could not uninstall Kettu from {{name}}."
+          "uninstall": "Could not uninstall Oinas from {{name}}."
         }
       },
       "uninstall": {
-        "option": "Also uninstall Kettu from {{name}}",
+        "option": "Also uninstall Oinas from {{name}}",
         "optionHint": "Stops and removes its service and deletes the program. Agents’ own sign-ins, such as ~/.claude, and your projects stay.",
         "data": "Also delete its sessions and settings",
-        "dataHint": "Deletes {{folder}} and the logs on {{name}}, with the sessions, settings and identity of Kettu there.",
-        "body": "Uninstalls Kettu from {{name}} and removes it from this computer. Other devices paired with it will also lose access.",
+        "dataHint": "Deletes {{folder}} and the logs on {{name}}, with the sessions, settings and identity of Oinas there.",
+        "body": "Uninstalls Oinas from {{name}} and removes it from this computer. Other devices paired with it will also lose access.",
         "turnsSingle": "This turn runs on {{name}} and stops:",
         "turns_one": "This turn runs on {{name}} and stops:",
         "turns_other": "These turns run on {{name}} and stop:",
@@ -3840,9 +3840,9 @@
         "confirm": "Uninstall and remove",
         "working": "Uninstalling…",
         "removeOnly": "Remove without uninstalling",
-        "foreign": "{{path}} on {{name}} was not installed by Kettu’s install script, so Kettu there was left as it is.",
-        "running": "A Kettu daemon still runs on {{name}} outside its service, as kettu run does. Its service was removed; stop that daemon there and try again.",
-        "failed": "Could not uninstall Kettu from {{name}}.",
+        "foreign": "{{path}} on {{name}} was not installed by Oinas’s install script, so Oinas there was left as it is.",
+        "running": "An Oinas daemon still runs on {{name}} outside its service, as kettu run does. Its service was removed; stop that daemon there and try again.",
+        "failed": "Could not uninstall Oinas from {{name}}.",
         "title": "Uninstall and remove {{name}}?",
         "retry": "Retry uninstall"
       },
@@ -3917,7 +3917,7 @@
       "reverse": "Also let {{name}} use this computer",
       "reverseAdded": "{{name}} can use this computer too.",
       "reverseFailed": "Could not let {{name}} use this computer. You can still add it in Settings › Computers.",
-      "reverseUnsupported": "{{name}} runs Kettu without a window, so it cannot use other computers.",
+      "reverseUnsupported": "{{name}} runs Oinas without a window, so it cannot use other computers.",
       "pairAll": {
         "title": "Connect to {{count}} computers",
         "intro": "A code shows here and on each computer in a moment.",
@@ -3984,7 +3984,7 @@
       "batteryPowerCharging": "Battery charging {{watts}}",
       "batteryPowerDischarging": "Battery discharging {{watts}}",
       "batteryPowerIdle": "Battery {{watts}}",
-      "old": "Update Kettu on {{name}} to see its load here.",
+      "old": "Update Oinas on {{name}} to see its load here.",
       "note": "Totals for {{name}} are read only while you look, sent end-to-end encrypted to your devices, never stored or seen by Kettu."
     }
   },
@@ -4012,7 +4012,7 @@
       },
       "readOnlyHostLine": "Controlled locally on {{host}}. Current status: {{state}}",
       "readOnlyGenericLine": "Controlled locally on that host. Current status: {{state}}",
-      "readOnlyBanner": "Update Kettu on that host to manage port tunnels and the file inbox remotely.",
+      "readOnlyBanner": "Update Oinas on that host to manage port tunnels and the file inbox remotely.",
       "active": {
         "name": "Active tunnels",
         "empty": "No active port tunnels",
@@ -4060,7 +4060,7 @@
       "confirm": {
         "name": "Ask before receiving files",
         "description": "Show the file name, size and sending device before writing incoming files to disk.",
-        "noApp": "This computer runs Kettu without the app, so nobody can answer: while this is on, it declines every file."
+        "noApp": "This computer runs Oinas without the app, so nobody can answer: while this is on, it declines every file."
       },
       "minFree": {
         "name": "Minimum free disk space guard",
@@ -4132,8 +4132,8 @@
       "cannotListenHint": {
         "port_in_use": "Another program is using this port. Pick another port, or close that program and retry.",
         "not_permitted": "The system did not allow listening on this port. Pick another port, or retry.",
-        "other": "Something on this computer kept Kettu from listening on this port. Pick another port, or retry.",
-        "address_missing": "Not on this computer now: {{targets}}. Kettu listens again by itself once it is back, and never on all addresses instead.",
+        "other": "Something on this computer kept Oinas from listening on this port. Pick another port, or retry.",
+        "address_missing": "Not on this computer now: {{targets}}. Oinas listens again by itself once it is back, and never on all addresses instead.",
         "nothing_picked": "No interface or address is picked to listen on."
       },
       "changePort": "Change port",
@@ -4141,7 +4141,7 @@
       "plainTextKey": "This computer’s key is kept in a file only your user can read, because the system has no keyring.",
       "serviceKey": "This computer’s key is kept in a file only your user can read, because a service that starts with the computer cannot count on an unlocked keyring.",
       "offLine": "Off",
-      "firewall": "Devices on your local network connect to it directly, so the system may ask once whether Kettu can accept incoming connections.",
+      "firewall": "Devices on your local network connect to it directly, so the system may ask once whether Oinas can accept incoming connections.",
       "relay": "reachable from anywhere",
       "ownRelay": "through {{host}}",
       "relaysBoth": "via Kettu relay & {{host}}",
@@ -4161,16 +4161,16 @@
       "connected_one": "{{count}} device is connected.",
       "connected_other": "{{count}} devices are connected.",
       "stop": "Stop from anywhere:",
-      "noProgram": "This build of Kettu cannot share this computer’s screen.",
+      "noProgram": "This build of Oinas cannot share this computer’s screen.",
       "needsRemote": "Remote access is off, so your devices cannot reach this computer yet.",
       "screenRecording": {
         "name": "Screen Recording",
-        "description": "Shows this screen on your devices. macOS asks for it for Kettu.",
+        "description": "Shows this screen on your devices. macOS asks for it for Oinas.",
         "keywords": "remote desktop permission screen recording macos privacy"
       },
       "accessibility": {
         "name": "Accessibility",
-        "description": "Lets your devices move the pointer and type. macOS asks for it for Kettu.",
+        "description": "Lets your devices move the pointer and type. macOS asks for it for Oinas.",
         "keywords": "remote desktop permission accessibility macos privacy keyboard mouse"
       },
       "quality": {
@@ -4245,7 +4245,7 @@
         "keywords": "listen bind address interface network card nic tailscale vpn ipv4 ipv6 firewall",
         "all": "All addresses",
         "picked": "Only picked",
-        "pick": "Pick at least one. Until you do, Kettu listens on all addresses.",
+        "pick": "Pick at least one. Until you do, Oinas listens on all addresses.",
         "keepOne": "At least one stays picked. To listen everywhere, choose All addresses.",
         "full": "You can pick up to {{count}}.",
         "whole": "All its addresses, also after they change",
@@ -4257,7 +4257,7 @@
           "not_permitted": "Not allowed",
           "other": "Not listening"
         },
-        "waiting": "Kettu does not listen on what is not there now, and starts by itself once it is back."
+        "waiting": "Oinas does not listen on what is not there now, and starts by itself once it is back."
       },
       "found": {
         "name": "Addresses devices try",
@@ -4325,7 +4325,7 @@
       "copied": "Copied",
       "waiting": "Waiting for a device to scan…",
       "qr": "Pairing QR code",
-      "failed": "Kettu could not make a code: {{message}}",
+      "failed": "Oinas could not make a code: {{message}}",
       "newCode": "New code",
       "ends": {
         "expired": {
@@ -4484,12 +4484,12 @@
         "proxy": "Account tokens could not be refreshed through the current proxy, so the Kettu relay cannot connect. Check Settings › Advanced › Proxy; devices on your own network can still connect directly.",
         "keychain": "The system keychain could not decrypt your saved sign-in right now, so account tokens cannot refresh and the Kettu relay cannot connect. Unlock your system keychain and retry, or sign in again in Settings › Account."
       },
-      "conflict": "Another copy of Kettu uses this identity",
-      "conflictHint": "Another copy of Kettu signs in to the relay as this computer, as one started from a copied data folder. Quit it, then retry.",
+      "conflict": "Another copy of Oinas uses this identity",
+      "conflictHint": "Another copy of Oinas signs in to the relay as this computer, as one started from a copied data folder. Quit it, then retry.",
       "errorHint": {
-        "unreachable": "Devices on your own network can still connect directly. Kettu keeps trying.",
-        "refused": "The relay refused the sign-in. Kettu tries again in a moment; signing out and in again also helps.",
-        "busy": "Too many connections for now. Kettu tries again in a moment."
+        "unreachable": "Devices on your own network can still connect directly. Oinas keeps trying.",
+        "refused": "The relay refused the sign-in. Oinas tries again in a moment; signing out and in again also helps.",
+        "busy": "Too many connections for now. Oinas tries again in a moment."
       },
       "signInHint": "Sign in to your Kettu account to reach this computer from anywhere. Direct connections still work.",
       "group": "Relay",
@@ -4514,7 +4514,7 @@
           "short": "Your own",
           "description": "A relay you run on your own server. No Kettu account needed.",
           "descriptionLocal": "A relay you run on your own server. Nothing goes to Kettu.",
-          "older": "Update Kettu on this computer to use a relay of your own."
+          "older": "Update Oinas on this computer to use a relay of your own."
         },
         "off": {
           "name": "No relay",
@@ -4526,8 +4526,8 @@
         "switch": "Verified before switching. Online devices update immediately; offline ones update on next local reconnect or new pairing link.",
         "own": "Your own relay works alone or alongside the Kettu relay. Your Kettu account still sends this computer’s notifications to your iPhone.",
         "dual": "With both relays on, generated QR codes and pairing links automatically carry both Kettu relay and own relay routes.",
-        "pinned": "The Kettu apps on computers, iPhones, iPads and Android phones reach it. Browsers can’t check a pinned certificate, so they need a relay with a domain.",
-        "local": "In Local mode Kettu sends nothing to its own services. Your relay is yours, so it stays.",
+        "pinned": "Oinas on desktop and Kettu on iPhones, iPads and Android phones can reach it. Browsers can’t check a pinned certificate, so they need a relay with a domain.",
+        "local": "In Local mode, Oinas sends nothing to Kettu’s services. Your relay is yours, so it stays.",
         "switch_web": "Verified before switching. Online devices update immediately; offline ones update when reconnecting to {{host}} or via a new pairing link.",
         "own_web": "Your own relay works alone or alongside the Kettu relay. Your Kettu account still sends {{host}}’s notifications to your iPhone.",
         "multi": "Devices on your local network always connect directly first. Online devices receive relay updates immediately; offline devices follow next time they reconnect.",
@@ -4601,7 +4601,7 @@
           "certificate": "The certificate of {{host}} isn’t valid. A relay at an IP address prints a link with its certificate’s pin.",
           "certificatePinned": "Its certificate is not the pinned one. Paste the link the relay prints now.",
           "not_kettu": "This address doesn’t answer as a Kettu relay.",
-          "protocol": "This relay speaks another version of the relay protocol. Update the relay, or Kettu.",
+          "protocol": "This relay speaks another version of the relay protocol. Update the relay, or Oinas.",
           "no_access_key": "This relay takes no access key. Update kettu-relay on the server.",
           "key_refused": "The relay refused this key. On the relay,",
           "key_refusedEnd": "prints the link with its current key.",
@@ -5004,15 +5004,15 @@
         "computerAlso": "Its own connection to this computer ends too, and can come back after about 30 seconds. To keep it out for good, remove it in Settings › Remote control.",
         "self": "You are using this one now, so it cannot be disconnected here.",
         "elsewhere": "Only {{name}} itself can disconnect this device.",
-        "old": "Only {{name}} itself can disconnect this device, once Kettu there is updated to {{version}} or later.",
+        "old": "Only {{name}} itself can disconnect this device, once Oinas there is updated to {{version}} or later.",
         "failed": "It could not be disconnected. Try again in a moment.",
         "deviceDone": "You disconnected it. It can connect again after about 30 seconds, and an open app does so on its own.",
-        "computerDone": "You disconnected it. This computer connects to it again once you reconnect it or restart Kettu."
+        "computerDone": "You disconnected it. This computer connects to it again once you reconnect it or restart Oinas."
       }
     }
   },
   "usage": {
-    "cleared": "Kettu’s record is cleared"
+    "cleared": "Oinas’s record is cleared"
   },
   "harnesses": {
     "broken": {
@@ -5046,26 +5046,26 @@
     "missingLine": "Not installed. Install shows the ways {{name}}’s maker documents.",
     "install": {
       "title": "Install {{name}}",
-      "body": "Pick a documented {{vendor}} install method; Kettu runs it in the background and re-detects {{name}}.",
-      "bodyPlain": "Pick one of the documented ways; Kettu runs it in the background and detects {{name}} again when it is done.",
-      "bodyOne": "Kettu installs {{name}} in the background via {{vendor}}’s documented method, then re-detects it.",
-      "bodyOnePlain": "Kettu installs {{name}} the way its maker documents, in the background, and detects it again when it is done.",
+      "body": "Pick a documented {{vendor}} install method; Oinas runs it in the background and re-detects {{name}}.",
+      "bodyPlain": "Pick one of the documented ways; Oinas runs it in the background and detects {{name}} again when it is done.",
+      "bodyOne": "Oinas installs {{name}} in the background via {{vendor}}’s documented method, then re-detects it.",
+      "bodyOnePlain": "Oinas installs {{name}} the way its maker documents, in the background, and detects it again when it is done.",
       "setupBody": "Complete the requirements below to install {{name}}, then reload the environment to detect it.",
       "guide": "Installation guide",
       "method": "Install with",
       "recommended": "Recommended",
       "runs": "Runs",
       "downloads": "Downloads",
-      "downloadBody": "Kettu downloads and installs this file for your computer.",
+      "downloadBody": "Oinas downloads and installs this file for your computer.",
       "copy": "Copy command",
       "ownTerminal": "You can also run it in your own terminal, then come back and reload the environment.",
       "open": "Install…",
-      "cliBody": "Kettu runs your own {{command}}, and brings none. Install it one of the ways its maker documents.",
-      "bodyCopy": "Kettu installs a copy of {{name}} for you and runs it on your Node.js. If you install {{command}} yourself, Kettu uses yours first.",
-      "bodyCopyPlain": "Kettu installs a copy of {{name}} for you and runs it on your Node.js.",
-      "bodyUvx": "Kettu fetches {{name}} into uv’s cache with uv so it is ready to run.",
-      "copyRoute": "Kettu installs a copy",
-      "usesYours": "Installs your own {{command}}, which Kettu then uses first",
+      "cliBody": "Oinas runs your own {{command}}, and brings none. Install it one of the ways its maker documents.",
+      "bodyCopy": "Oinas installs a copy of {{name}} for you and runs it on your Node.js. If you install {{command}} yourself, Oinas uses yours first.",
+      "bodyCopyPlain": "Oinas installs a copy of {{name}} for you and runs it on your Node.js.",
+      "bodyUvx": "Oinas fetches {{name}} into uv’s cache with uv so it is ready to run.",
+      "copyRoute": "Oinas installs a copy",
+      "usesYours": "Installs your own {{command}}, which Oinas then uses first",
       "needsFirst": "Install what it needs first, then reload the environment.",
       "factWhat": "Installs",
       "factVersion": "Version",
@@ -5085,36 +5085,36 @@
       "needsUv": "uv {{version}} or later",
       "foundVersion": "found {{version}}"
     },
-    "cliOutdated": "Your {{name}} {{current}} is older than Kettu needs; update it to use it.",
-    "cliOutdatedManual": "Your {{name}} {{current}} is older than Kettu needs (at least {{minimum}}). Update it the way you installed it, then check again.",
+    "cliOutdated": "Your {{name}} {{current}} is older than Oinas needs; update it to use it.",
+    "cliOutdatedManual": "Your {{name}} {{current}} is older than Oinas needs (at least {{minimum}}). Update it the way you installed it, then check again.",
     "startFailedTitle": "{{name}} could not start",
     "recheck": "Check again",
     "sdkOnFirstUse": "SDK installs on first use",
     "cliUpdateBody": "You have {{current}}. The update runs the way you installed {{name}}; the command shows below.",
     "cliUpdateBodySdk": "You have {{current}}. The update runs the way you installed {{name}}, and moves Claude Agent SDK to the version that matches; the command shows below.",
     "reinstall": "{{name}}",
-    "reinstallBody": "Delete Kettu’s install and install it again.",
+    "reinstallBody": "Delete Oinas’s install and install it again.",
     "programName": "{{command}}",
     "installedWith": "Your own · {{method}}",
     "programSdk": "Your own, which the SDK runs.",
-    "programOwn": "Your own, which Kettu runs.",
-    "programKettu": "Installed by Kettu, in Kettu’s data folder.",
-    "programChosen": "Picked by you, which Kettu runs.",
-    "programUnused": "Your own, which Kettu does not run.",
-    "programKettuCopy": "Kettu’s own copy runs.",
+    "programOwn": "Your own, which Oinas runs.",
+    "programKettu": "Installed by Oinas, in Oinas’s data folder.",
+    "programChosen": "Picked by you, which Oinas runs.",
+    "programUnused": "Your own, which Oinas does not run.",
+    "programKettuCopy": "Oinas’s own copy runs.",
     "unused": {
-      "range": "Your {{command}} {{version}} is outside {{range}}, the versions Kettu runs.",
-      "manifest": "Kettu’s checks say your {{command}} {{version}} does not work.",
+      "range": "Your {{command}} {{version}} is outside {{range}}, the versions Oinas runs.",
+      "manifest": "Oinas’s checks say your {{command}} {{version}} does not work.",
       "from": "{{version}} or later",
-      "kettuRuns": "Kettu’s own copy, {{version}}, runs instead.",
-      "install": "Install Kettu’s own copy to use {{name}}."
+      "kettuRuns": "Oinas’s own copy, {{version}}, runs instead.",
+      "install": "Install Oinas’s own copy to use {{name}}."
     },
-    "packageGroup": "Installed by Kettu",
-    "sdkLine": "{{version}} · in Kettu’s data folder, without the CLI",
-    "adapterLine": "{{version}} · in Kettu’s data folder",
-    "sdkNote": "Kettu brings no {{name}}, only the SDK that drives it; updates stay within {{range}}.",
-    "adapterNote": "The adapter Kettu runs {{name}} through, on your Node.js.",
-    "programNote": "{{name}} itself, which Kettu runs on your Node.js.",
+    "packageGroup": "Installed by Oinas",
+    "sdkLine": "{{version}} · in Oinas’s data folder, without the CLI",
+    "adapterLine": "{{version}} · in Oinas’s data folder",
+    "sdkNote": "Oinas brings no {{name}}, only the SDK that drives it; updates stay within {{range}}.",
+    "adapterNote": "The adapter Oinas runs {{name}} through, on your Node.js.",
+    "programNote": "{{name}} itself, which Oinas runs on your Node.js.",
     "usedBy": "Used by",
     "listSeparator": ", ",
     "manageAgents": "Manage in Agents",
@@ -5125,13 +5125,13 @@
       "off": "Stays on the version it runs, and offers each new version the ACP Registry lists.",
       "updated": "Updated from {{from}} to {{to}} {{ago}}",
       "wentBack": "Went back from {{from}} to {{to}} {{ago}}: the ACP Registry withdrew {{from}}",
-      "onKettu": "Installs Kettu’s recommended version in the background; takes effect on next start.",
-      "offKettu": "Stays on the version it runs, and offers each new version Kettu's checks recommend.",
+      "onKettu": "Installs Oinas’s recommended version in the background; takes effect on next start.",
+      "offKettu": "Stays on the version it runs, and offers each new version Oinas's checks recommend.",
       "onSdk": "Updates the SDK in the background without touching your {{command}}; takes effect on next start.",
       "offSdk": "Keeps the current SDK and notifies on updates; update your {{command}} separately.",
-      "wentBackBroken": "Went back from {{from}} to {{to}} {{ago}}: Kettu's checks found {{from}} does not work with this version of Kettu",
-      "wentBackManifest": "Went back from {{from}} to {{to}} {{ago}}: Kettu's checks recommend {{to}}",
-      "wentBackBundled": "Went back from {{from}} to {{to}} {{ago}}: this version of Kettu comes with {{to}}",
+      "wentBackBroken": "Went back from {{from}} to {{to}} {{ago}}: Oinas's checks found {{from}} does not work with this version of Oinas",
+      "wentBackManifest": "Went back from {{from}} to {{to}} {{ago}}: Oinas's checks recommend {{to}}",
+      "wentBackBundled": "Went back from {{from}} to {{to}} {{ago}}: this version of Oinas comes with {{to}}",
       "noChecksum": "This version has no checksum, so it can’t update automatically. Updating by hand installs it without that check."
     },
     "switchBack": {
@@ -5139,23 +5139,23 @@
       "title": "The ACP Registry withdrew {{name}} {{current}}",
       "body": "Now lists {{version}}. Installs alongside without disrupting running sessions; {{name}} uses it on next start.",
       "button": "Switch back to {{version}}",
-      "lineBroken": "Kettu's checks recommend {{version}} in place of this version",
-      "lineManifest": "Kettu's checks recommend {{version}} now",
-      "lineBundled": "This version of Kettu comes with {{version}}",
-      "titleBroken": "{{name}} {{current}} does not work with this version of Kettu",
-      "titleKettu": "Kettu withdrew {{name}} {{current}}",
-      "bodyKettu": "Kettu now recommends {{version}}. Installs alongside without disrupting running sessions; {{name}} uses it on next start."
+      "lineBroken": "Oinas's checks recommend {{version}} in place of this version",
+      "lineManifest": "Oinas's checks recommend {{version}} now",
+      "lineBundled": "This version of Oinas comes with {{version}}",
+      "titleBroken": "{{name}} {{current}} does not work with this version of Oinas",
+      "titleKettu": "Oinas withdrew {{name}} {{current}}",
+      "bodyKettu": "Oinas now recommends {{version}}. Installs alongside without disrupting running sessions; {{name}} uses it on next start."
     },
     "failedVersion": {
       "title": "{{name}} {{version}} did not start",
-      "body": "Kettu went back to {{runs}} and will not install {{version}} by itself again.",
-      "bodyNone": "Kettu will not install {{version}} by itself again."
+      "body": "Oinas went back to {{runs}} and will not install {{version}} by itself again.",
+      "bodyNone": "Oinas will not install {{version}} by itself again."
     },
     "versionWarning": {
-      "brokenTitle": "{{name}} {{version}} does not work with Kettu",
-      "unsupportedTitle": "{{name}} {{version}} is outside the versions Kettu works with ({{supported}})",
-      "bodyUpdate": "Kettu's checks found a problem with this version. Updating to {{update}} fixes it.",
-      "bodyRecommended": "Kettu's checks passed {{recommended}}. Install that version the way you installed {{name}}, then detect again.",
+      "brokenTitle": "{{name}} {{version}} does not work with Oinas",
+      "unsupportedTitle": "{{name}} {{version}} is outside the versions Oinas works with ({{supported}})",
+      "bodyUpdate": "Oinas's checks found a problem with this version. Updating to {{update}} fixes it.",
+      "bodyRecommended": "Oinas's checks passed {{recommended}}. Install that version the way you installed {{name}}, then detect again.",
       "bodyOther": "Install another version the way you installed {{name}}, then detect again.",
       "pillBroken": "Does not work",
       "pillUnsupported": "Unsupported"
@@ -5167,10 +5167,10 @@
     },
     "uninstall": {
       "name": "Uninstall {{name}}",
-      "description": "Removes what Kettu installed for it. Your own program and configuration stay.",
+      "description": "Removes what Oinas installed for it. Your own program and configuration stay.",
       "button": "Uninstall…",
       "title": "Uninstall {{name}}?",
-      "body": "Kettu deletes the packages it installed for {{name}} and removes agents you added for it. Any running turns stop.",
+      "body": "Oinas deletes the packages it installed for {{name}} and removes agents you added for it. Any running turns stop.",
       "program": "Also uninstall the program with this command",
       "confirm": "Uninstall",
       "keepsSessions": "Sessions from those agents, still readable",
@@ -5195,10 +5195,10 @@
         "disabled": "Disabled",
         "installed": "Installed"
       },
-      "clientUiInline": "Native UI panel not shown in Kettu",
-      "nativeUiNote": "Plugins that rely on DeepSeek Harness native client UI panels are not rendered in Kettu.",
+      "clientUiInline": "Native UI panel not shown in Oinas",
+      "nativeUiNote": "Plugins that rely on DeepSeek Harness native client UI panels are not rendered in Oinas.",
       "otherProfilesGroup": "Installed in other profiles",
-      "otherProfilesHint": "These plugins are installed in other DeepSeek Harness profiles and are not installed in Kettu’s active {{profile}} profile.",
+      "otherProfilesHint": "These plugins are installed in other DeepSeek Harness profiles and are not installed in Oinas’s active {{profile}} profile.",
       "warningsGroup": "Plugin warnings & load failures",
       "warningGeneric": "Profile configuration",
       "warningKind": {
@@ -5221,7 +5221,7 @@
     "forgotten_other": "{{plugin}} removed {{count}} memories",
     "switch": {
       "name": "Use memory",
-      "on": "Every agent uses Kettu memory in its sessions, with each harness’s own memory turned off.",
+      "on": "Every agent uses Oinas memory in its sessions, with each harness’s own memory turned off.",
       "off": "Off: each agent goes back to its own memory, as its harness keeps it.",
       "offBotOn": "Off: regular sessions go back to each harness’s own memory. Bot memory stays on below.",
       "keywords": "memory on off auto memory"
@@ -5236,10 +5236,10 @@
     "providers": {
       "keywords": "memory backend provider storage routing plugin builtin markdown",
       "rowName": "Memory provider",
-      "noPluginsDesc": "Using Kettu built-in (Markdown files). Install a plugin to connect an external memory service.",
+      "noPluginsDesc": "Using Oinas built-in (Markdown files). Install a plugin to connect an external memory service.",
       "browsePlugins": "Browse memory plugins",
       "builtin": "Built-in (Local Markdown)",
-      "builtinOption": "Kettu built-in (Markdown)",
+      "builtinOption": "Oinas built-in (Markdown)",
       "inherit": "Follow default backend",
       "followDefault": "Follow default ({{name}})",
       "configurePlugin": "Configure plugin",
@@ -5294,16 +5294,16 @@
     },
     "degraded": {
       "needsSetupTitle": "{{provider}} needs setup",
-      "needsSetupBody": "Finish configuring this plugin before Kettu can read or write this memory layer. Your local Markdown files are untouched.",
+      "needsSetupBody": "Finish configuring this plugin before Oinas can read or write this memory layer. Your local Markdown files are untouched.",
       "disabledTitle": "{{provider}} is disabled",
-      "disabledBody": "Turn this plugin back on in Marketplace, or switch this layer back to Kettu built-in. Your local Markdown files are untouched.",
+      "disabledBody": "Turn this plugin back on in Marketplace, or switch this layer back to Oinas built-in. Your local Markdown files are untouched.",
       "missingTitle": "{{provider}} is not installed",
-      "missingBody": "Install this plugin to restore access to this layer, or switch back to Kettu built-in. Your local Markdown files are untouched.",
+      "missingBody": "Install this plugin to restore access to this layer, or switch back to Oinas built-in. Your local Markdown files are untouched.",
       "errorTitle": "{{provider}} is unavailable",
-      "errorBody": "Check the plugin’s status and settings, or switch this layer back to Kettu built-in. Your local Markdown files are untouched.",
+      "errorBody": "Check the plugin’s status and settings, or switch this layer back to Oinas built-in. Your local Markdown files are untouched.",
       "openPluginSettings": "Open plugin settings",
-      "switchToBuiltin": "Switch back to Kettu built-in",
-      "switchedBuiltinToast": "Switched {{layer}} back to Kettu built-in"
+      "switchToBuiltin": "Switch back to Oinas built-in",
+      "switchedBuiltinToast": "Switched {{layer}} back to Oinas built-in"
     },
     "global": {
       "group": "Global"
@@ -5343,10 +5343,10 @@
       "found_other": "Found {{count}} memories in {{agents}}",
       "foundSome_one": "Found {{count}} memory in the agents’ own memory",
       "foundSome_other": "Found {{count}} memories in the agents’ own memory",
-      "hint": "Copy them into Kettu’s memory so every agent can use them. The originals stay as they are.",
+      "hint": "Copy them into Oinas’s memory so every agent can use them. The originals stay as they are.",
       "button": "Import…",
       "title": "Import agents’ memories",
-      "body": "Memories agents saved for your Kettu projects. Imported into each project without changing originals.",
+      "body": "Memories agents saved for your Oinas projects. Imported into each project without changing originals.",
       "sources": "By agent and project",
       "source": "{{agent}} · {{project}}",
       "entries_one": "{{count}} entry",
@@ -5359,8 +5359,8 @@
       "scanFailed": "The agents’ memories could not be read: {{error}}",
       "imported_one": "Imported {{count}} memory",
       "imported_other": "Imported {{count}} memories",
-      "importedSkipped_one": "Imported {{count}} memory and skipped {{skipped}} already in Kettu’s memory",
-      "importedSkipped_other": "Imported {{count}} memories and skipped {{skipped}} already in Kettu’s memory",
+      "importedSkipped_one": "Imported {{count}} memory and skipped {{skipped}} already in Oinas’s memory",
+      "importedSkipped_other": "Imported {{count}} memories and skipped {{skipped}} already in Oinas’s memory",
       "targetProviders": "Target providers",
       "targetReadOnly": "{{provider}} is read-only and cannot accept imported entries.",
       "targetUnavailable": "{{provider}} is unavailable ({{state}}). Configure it or switch back to built-in first."
@@ -5378,7 +5378,7 @@
       "remove": {
         "button": "Delete…",
         "title": "Delete “{{title}}”?",
-        "body": "Removes it from Kettu’s memory; agents won’t receive it anymore.",
+        "body": "Removes it from Oinas’s memory; agents won’t receive it anymore.",
         "confirm": "Delete",
         "done": "Deleted"
       },
@@ -5443,7 +5443,7 @@
     "agent": {
       "account": "Signed in",
       "followAgent": "Follow the agent",
-      "kettuMcp": "Kettu’s MCP server"
+      "kettuMcp": "Oinas’s MCP server"
     },
     "harness": {
       "program": "Program",
@@ -5457,12 +5457,12 @@
       "cloud": "Kettu’s account, relay, push, sharing to Kettu and problem reports go on or off with it.",
       "computer": "Agents will be able to read and operate the apps on this computer.",
       "passwords": "Agents will be able to type passwords and codes into terminals, pages and devices.",
-      "strictPermissions": "Changes whether Kettu asks for confirmation before non-dangerous actions or lets them proceed directly.",
-      "toolLoopAbortCap": "Changes whether Kettu automatically stops a turn after consecutive identical tool calls repeat past a cap.",
+      "strictPermissions": "Changes whether Oinas asks for confirmation before non-dangerous actions or lets them proceed directly.",
+      "toolLoopAbortCap": "Changes whether Oinas automatically stops a turn after consecutive identical tool calls repeat past a cap.",
       "agentOff": "A turned-off agent stops its running turns and starts no more sessions.",
       "startMode": "New sessions of this agent will start in this mode without asking.",
-      "piPermissionModes": "Changes whether Kettu injects its permission modes and tool gate into Pi’s interactive sessions.",
-      "kettuMcp": "Without it, this agent loses Kettu’s tools and the guide that comes with them.",
+      "piPermissionModes": "Changes whether Oinas injects its permission modes and tool gate into Pi’s interactive sessions.",
+      "kettuMcp": "Without it, this agent loses Oinas’s tools and the guide that comes with them.",
       "remote": "Paired devices will be able to connect to this computer and use its sessions.",
       "direct": "Devices on the same network, a VPN or a forwarded port will reach this computer directly.",
       "terminal": "Paired devices will be able to run any command on this computer.",
@@ -5470,10 +5470,10 @@
       "relay": "Changes which relay your devices reach this computer through from other networks.",
       "proxy": "Agents, npx and updates will go through this proxy.",
       "agentProxy": "This agent’s network traffic will be routed using this proxy setting.",
-      "browserProxy": "Kettu’s built-in browser traffic will be routed using this proxy setting.",
-      "source": "Changes where Kettu downloads its updates from.",
+      "browserProxy": "Oinas’s built-in browser traffic will be routed using this proxy setting.",
+      "source": "Changes where Oinas downloads its updates from.",
       "startedLimits": "Agents will be able to start more sessions and use more of your plan.",
-      "idleCompact": "Kettu will compact idle sessions on its own, which uses some of your quota and turns early details into a summary."
+      "idleCompact": "Oinas will compact idle sessions on its own, which uses some of your quota and turns early details into a summary."
     }
   },
   "fonts": {
@@ -5551,8 +5551,8 @@
     "edit": {
       "hostKeyUnchecked": "Not checked yet.",
       "trustedInKnownHosts": "Trusted in {{path}}.",
-      "trustedInKettuKnownHosts": "Trusted in Kettu’s known hosts.",
-      "trustedInKettu": "Pinned in Kettu."
+      "trustedInKettuKnownHosts": "Trusted in Oinas’s known hosts.",
+      "trustedInKettu": "Pinned in Oinas."
     },
     "time": {
       "justNow": "just now",
@@ -5756,7 +5756,7 @@
       "lookingForKeys": "Looking in ~/.ssh…",
       "noKeysFound": "No key found in ~/.ssh",
       "noKeysHint": "Choose a key file or paste a private key.",
-      "keyHint": "The key file stays where it is; Kettu reads it when connecting.",
+      "keyHint": "The key file stays where it is; Oinas reads it when connecting.",
       "passphrase": "Passphrase",
       "passphraseHint": "This key has a passphrase. It is kept in the keychain.",
       "agentSystem": "The system's ssh-agent",
@@ -5927,7 +5927,7 @@
       "timeoutTitle": "Connection timed out",
       "timeoutDetail": "No response within 10 seconds. Check your network or proxy settings; company gateways may require a VPN.",
       "notRunningTitle": "{{name}} is not running",
-      "notRunningDetail": "Connection refused on localhost. Start {{name}} first; Kettu will reconnect automatically once it is up.",
+      "notRunningDetail": "Connection refused on localhost. Start {{name}} first; Oinas will reconnect automatically once it is up.",
       "genericTitle": "Connection failed",
       "genericDetail": "The server returned HTTP {{status}}.",
       "actionRetry": "Test again",
@@ -6017,10 +6017,10 @@
       "group": "Found in config files",
       "stripLead": "Found in {{agents}} config:",
       "stripCount": "{{names}} ({{count}}).",
-      "stripTail": "Kettu leaves those files untouched.",
+      "stripTail": "Oinas leaves those files untouched.",
       "agentStrip": "Found {{count}} provider(s) in config files ({{names}}).",
       "importButton": "Import…",
-      "description": "Found in agent config files. Importing lets Kettu manage them without modifying those files.",
+      "description": "Found in agent config files. Importing lets Oinas manage them without modifying those files.",
       "keywords": "import config settings.json config.toml env model_providers",
       "fieldInFile": "{{field}} in {{path}}",
       "recognized": "Recognized as {{preset}}",
@@ -6038,7 +6038,7 @@
         "model": "Model",
         "modelWithField": "{{model}} ({{field}})",
         "nameLabel": "Name",
-        "readOnlyNote": "Managed by Kettu after import; original config files stay untouched.",
+        "readOnlyNote": "Managed by Oinas after import; original config files stay untouched.",
         "confirm": "Import"
       }
     },
@@ -6078,7 +6078,7 @@
         "noResponsesForCodex": "{{name}} does not expose this endpoint, so Codex cannot connect.",
         "notConfigured": "—",
         "followPreset": "Follow preset updates",
-        "followPresetDesc": "Endpoints, recommended models and pricing update with Kettu’s preset list; your edits are preserved."
+        "followPresetDesc": "Endpoints, recommended models and pricing update with Oinas’s preset list; your edits are preserved."
       },
       "balance": {
         "group": "Balance",
@@ -6149,7 +6149,7 @@
       "routeLabel": "Route",
       "addressLabel": "Address",
       "addressPlaceholder": "http://127.0.0.1:8317 or https://api.example.com/v1",
-      "addressAutoDetectHint": "One base address is enough; Kettu detects which interfaces it has.",
+      "addressAutoDetectHint": "One base address is enough; Oinas detects which interfaces it has.",
       "localPresetAddressHint": "Changing the host or port updates the protocol endpoints below; adjust individual protocols in Advanced.",
       "customNamePlaceholder": "Magpie / Company gateway",
       "nameRequired": "Enter a name.",
@@ -6215,7 +6215,7 @@
         "errorEndpoint": "The link contains an invalid endpoint URL (only http and https without credentials are allowed).",
         "errorMissingTarget": "The import link is missing a preset ID or endpoint address.",
         "errorTooLong": "The import link is too long to parse.",
-        "errorUnknownPreset": "Preset “{{preset}}” was not found. Update Kettu or add it with a custom address."
+        "errorUnknownPreset": "Preset “{{preset}}” was not found. Update Oinas or add it with a custom address."
       },
       "stepOf": "Step {{step}} of {{total}}",
       "pickTitle": "Add provider",
@@ -6248,7 +6248,7 @@
       "endpointPlaceholder": "https://api.example.com/v1",
       "removeEndpoint": "Remove",
       "addEndpoint": "Add another endpoint",
-      "endpointsHint": "Stop at the version segment such as /v1; Kettu appends the protocol path.",
+      "endpointsHint": "Stop at the version segment such as /v1; Oinas appends the protocol path.",
       "endpointsLocalHint": "127.0.0.1 / localhost runs as a local proxy: API key is optional and balance checks are skipped.",
       "localKeyPlaceholder": "Optional (enter token if your local proxy requires one)",
       "authModeLabel": "Authentication",
@@ -6618,7 +6618,7 @@
       "cancel": "Cancel",
       "gate": {
         "title": "Approve executable configs from other computers",
-        "description": "These {{count}} item(s) run external commands, native binaries or automated workflows on this computer. Kettu never activates them automatically—check the ones you trust.",
+        "description": "These {{count}} item(s) run external commands, native binaries or automated workflows on this computer. Oinas never activates them automatically—check the ones you trust.",
         "empty": "No executable configs are waiting for local approval.",
         "kindMcp": "Local MCP command",
         "kindPlugin": "Plugin",
@@ -6752,7 +6752,7 @@
       "inApp": "In app"
     },
     "global": {
-      "groupDescription": "Works from any app even while Kettu is in the background. Off by default.",
+      "groupDescription": "Works from any app even while Oinas is in the background. Off by default.",
       "notSet": "Not set",
       "clear": "Clear",
       "clearTitle": "Disable global shortcut",
@@ -6788,8 +6788,8 @@
         "keywords": "stop cancel turn esc escape double voice input overlay interrupt shortcut"
       },
       "toggleWindow": {
-        "name": "Show or hide Kettu",
-        "description": "Bring Kettu’s main window to the front from any app, or hide it when already focused.",
+        "name": "Show or hide Oinas",
+        "description": "Bring Oinas’s main window to the front from any app, or hide it when already focused.",
         "keywords": "global shortcut hotkey toggle show hide summon bring front window"
       },
       "captureArea": {
@@ -6799,7 +6799,7 @@
       },
       "captureAreaGlobal": {
         "name": "Also in the background",
-        "description": "The shortcut works while another app is in front, then brings Kettu forward with the picture."
+        "description": "The shortcut works while another app is in front, then brings Oinas forward with the picture."
       },
       "newSession": {
         "name": "New session",
@@ -6900,7 +6900,7 @@
       "conflictBuiltin": "Conflicts with built-in shortcut “{{name}}”. Pick another shortcut.",
       "conflictStopShortcut": "Conflicts with the Computer use emergency stop shortcut.",
       "conflictStopSession": "Conflicts with the “Stop running session” shortcut.",
-      "conflictToggleWindow": "Conflicts with the global “Show or hide Kettu” shortcut.",
+      "conflictToggleWindow": "Conflicts with the global “Show or hide Oinas” shortcut.",
       "conflictCaptureArea": "Conflicts with the “Capture an area to the composer” shortcut."
     },
     "filterPlaceholder": "Filter shortcuts…",
@@ -6985,8 +6985,8 @@
     "checkFailed": "Couldn’t check whether migration is available.",
     "unavailable": {
       "pill": "Not available yet",
-      "source": "This version of Kettu can’t migrate from {{tool}} yet.",
-      "source_web": "The version of Kettu on {{host}} can’t migrate from {{tool}} yet.",
+      "source": "This version of Oinas can’t migrate from {{tool}} yet.",
+      "source_web": "The version of Oinas on {{host}} can’t migrate from {{tool}} yet.",
       "instead": "Migrating from other tools isn’t open yet. Open a project folder directly, or import a migration bundle or local CLI sessions.",
       "instead_web": "Migrating from other tools isn’t open on {{host}} yet. Open a project folder, or import a bundle or CLI sessions."
     },
@@ -7049,7 +7049,7 @@
       "emptyTitle": "Nothing to migrate from {{tool}}",
       "emptyDescription": "No projects, sessions, Bots, or init scripts were found in the selected directory.",
       "unreadableTitle": "Could not read the data of {{tool}}",
-      "unreadableDescription": "This version of {{tool}} may store it in a new way. Kettu gets support for that without an update of its own, so try again in a few days. Details: {{reason}}",
+      "unreadableDescription": "This version of {{tool}} may store it in a new way. Oinas gets support for that without an update of its own, so try again in a few days. Details: {{reason}}",
       "willMigrateHeading": "Will migrate (switches choose what to bring)",
       "autoDeduplicated": "Auto-deduplicated",
       "projectsCount_one": "{{count}} project",
@@ -7063,7 +7063,7 @@
       "sessionsNativePill": "{{count}} native resume",
       "sessionsReplicaPill": "{{count}} seed replica",
       "sessionsAlreadyImported": "({{count}} already imported, will skip)",
-      "sessionsDesc": "Preserves original working directories for resume; never added to Kettu auto-cleanup.",
+      "sessionsDesc": "Preserves original working directories for resume; never added to Oinas auto-cleanup.",
       "sessionsToggleLabel": "Migrate sessions",
       "botsCount": "{{count}} Bots: {{names}}",
       "botsRoutinesPausedPill": "{{count}} routines paused by default",
@@ -7080,7 +7080,7 @@
       "confirmMigration": "Confirm migration",
       "applyFailedTitle": "Migration failed",
       "doneTitle": "Migration from {{tool}} complete",
-      "doneSubtitle": "Selected data has been imported into Kettu.",
+      "doneSubtitle": "Selected data has been imported into Oinas.",
       "doneSubtitleCacheCleared": "Selected data imported and local migrator cache cleared.",
       "receiptProjects": "Projects added",
       "receiptSessions": "Sessions imported",
@@ -7093,7 +7093,7 @@
       "receiptSkippedValue": "{{count}}",
       "receiptCount": "{{count}}",
       "receiptNotImported": "{{count}} not imported",
-      "receiptExisting": "{{count}} already in Kettu",
+      "receiptExisting": "{{count}} already in Oinas",
       "receiptRepeated_one": "{{count}} duplicate in this migration",
       "receiptRepeated_other": "{{count}} duplicates in this migration",
       "skipReasons": {

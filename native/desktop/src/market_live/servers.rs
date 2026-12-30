@@ -742,8 +742,8 @@ impl Workbench {
                     } else {
                         self.notice(
                             t.tr(
-                                "This server does not advertise Kettu OAuth — configure headers/keys or sign in through an agent.",
-                                "该服务器未声明 Kettu 支持的 OAuth 登录方式，请配置请求头/密钥或在智能体中登录。",
+                                "This server does not advertise an OAuth flow supported by Oinas — configure headers/keys or sign in through an agent.",
+                                "该服务器未声明 Oinas 支持的 OAuth 登录方式，请配置请求头/密钥或在智能体中登录。",
                             ),
                             cx,
                         );

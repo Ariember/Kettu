@@ -216,8 +216,8 @@ pub(crate) fn safe_reason_message(t: Theme, code: &str) -> &'static str {
             "缺少系统录屏或辅助功能权限，请在系统设置中授权后再试。",
         ),
         "version_mismatch" => t.tr(
-            "Installed Remote Desktop component version does not match this Kettu build. Reinstall before sharing.",
-            "已安装的远程桌面组件版本与当前 Kettu 不匹配，请重新安装后再共享。",
+            "Installed Remote Desktop component version does not match this Oinas build. Reinstall before sharing.",
+            "已安装的远程桌面组件版本与当前 Oinas 不匹配，请重新安装后再共享。",
         ),
         "signature_invalid" | "verification_failed" | "untrusted_binary" => t.tr(
             "Official signature verification failed. The component was blocked for safety.",

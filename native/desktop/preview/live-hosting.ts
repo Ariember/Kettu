@@ -1143,7 +1143,7 @@ export class HostingService {
   }
 
   private get computerName(): string {
-    return this.remote.name ?? normalizeDeviceName((this.options.hostName ?? hostname)()) ?? 'Kettu'
+    return this.remote.name ?? normalizeDeviceName((this.options.hostName ?? hostname)()) ?? 'Oinas'
   }
 
   private buildBody(): SnapshotBody {
@@ -2131,7 +2131,7 @@ export class HostingService {
         },
       },
       info: () => ({
-        name: 'Kettu',
+        name: 'Oinas',
         version: current.server.options.host.version,
         system:
           current.server.options.host.systemName ||

@@ -86,14 +86,14 @@ export function reportText(
   if (stopReason === 'cancelled') {
     if (pendingSummary !== '') {
       return (
-        `Kettu: ${turnLabel} you asked the ${agent} session ${sessionId} for was stopped (cancelled; partial/incomplete), ` +
+        `Oinas: ${turnLabel} you asked the ${agent} session ${sessionId} for was stopped (cancelled; partial/incomplete), ` +
         `and it is not idle: it still has ${pendingSummary}. ` +
         'Do not treat it as completed or modify shared files until remaining work ends or you stop it with stop_session (cascade: true); ' +
         'inspect with get_session if relevant.'
       )
     }
     return (
-      `Kettu: ${turnLabel} you asked the ${agent} session ${sessionId} for was stopped (cancelled; partial/incomplete). ` +
+      `Oinas: ${turnLabel} you asked the ${agent} session ${sessionId} for was stopped (cancelled; partial/incomplete). ` +
       'Do not treat it as completed or start duplicate follow-up work unless needed; inspect with get_session if relevant.'
     )
   }
@@ -107,14 +107,14 @@ export function reportText(
           : 'ended at a limit'
   if (pendingSummary !== '') {
     return (
-      `Kettu: ${turnLabel} you asked the ${agent} session ${sessionId} for ${how}, ` +
+      `Oinas: ${turnLabel} you asked the ${agent} session ${sessionId} for ${how}, ` +
       `but it is not idle: it still has ${pendingSummary}. ` +
       'Do not assume it is finished or modify shared files until that resolves or you stop it with stop_session (cascade: true). ' +
       'Read its reply with get_session.'
     )
   }
   return (
-    `Kettu: ${turnLabel} you asked the ${agent} session ${sessionId} for ${how}. ` +
+    `Oinas: ${turnLabel} you asked the ${agent} session ${sessionId} for ${how}. ` +
     'Read its reply with get_session.'
   )
 }
@@ -144,7 +144,7 @@ export function crossHostReportText(
   if (params.stopReason === 'cancelled') {
     if (pendingSummary !== '') {
       return (
-        `Kettu: ${turnLabel} you asked the ${params.targetAgentName} session ${params.targetSessionId} ` +
+        `Oinas: ${turnLabel} you asked the ${params.targetAgentName} session ${params.targetSessionId} ` +
         `on host "${params.targetHostName}" (${params.targetHostId}) for was stopped (cancelled; partial/incomplete), ` +
         `and it is not idle: it still has ${pendingSummary}. ` +
         'Do not treat it as completed or modify shared files until remaining work ends or you stop it with ' +
@@ -153,7 +153,7 @@ export function crossHostReportText(
       )
     }
     return (
-      `Kettu: ${turnLabel} you asked the ${params.targetAgentName} session ${params.targetSessionId} ` +
+      `Oinas: ${turnLabel} you asked the ${params.targetAgentName} session ${params.targetSessionId} ` +
       `on host "${params.targetHostName}" (${params.targetHostId}) for was stopped (cancelled; partial/incomplete). ` +
       'Do not treat it as completed or start duplicate follow-up work unless needed; inspect with ' +
       `get_session(host: "${params.targetHostId}", id: "${params.targetSessionId}") if relevant.`
@@ -169,7 +169,7 @@ export function crossHostReportText(
           : 'ended at a limit'
   if (pendingSummary !== '') {
     return (
-      `Kettu: ${turnLabel} you asked the ${params.targetAgentName} session ${params.targetSessionId} ` +
+      `Oinas: ${turnLabel} you asked the ${params.targetAgentName} session ${params.targetSessionId} ` +
       `on host "${params.targetHostName}" (${params.targetHostId}) for ${how}, ` +
       `but it is not idle: it still has ${pendingSummary}. ` +
       'Do not assume it is finished or modify shared files until that resolves or you stop it with ' +
@@ -178,7 +178,7 @@ export function crossHostReportText(
     )
   }
   return (
-    `Kettu: ${turnLabel} you asked the ${params.targetAgentName} session ${params.targetSessionId} ` +
+    `Oinas: ${turnLabel} you asked the ${params.targetAgentName} session ${params.targetSessionId} ` +
     `on host "${params.targetHostName}" (${params.targetHostId}) for ${how}. ` +
     `Read its reply with get_session(host: "${params.targetHostId}", id: "${params.targetSessionId}").`
   )
@@ -191,7 +191,7 @@ export function crossHostReportText(
 export function combineReportTexts(texts: readonly string[]): string {
   if (texts.length <= 1) return texts[0] ?? ''
   return [
-    `Kettu: ${texts.length} sessions you started have finished. Read their replies with get_session:`,
+    `Oinas: ${texts.length} sessions you started have finished. Read their replies with get_session:`,
     ...texts.map((text, index) => `${index + 1}. ${text}`),
   ].join('\n')
 }

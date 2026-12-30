@@ -2013,7 +2013,7 @@ impl Workbench {
                 let parts = split_branch_template_prefix(&template);
                 let slug = self.composer.worktree.slug.clone();
                 let prefix_placeholder = self.theme.tr("prefix", "前缀");
-                let slug_placeholder = self.theme.tr("named for you", "由 Kettu 起名");
+                let slug_placeholder = self.theme.tr("named for you", "由 Oinas 起名");
                 self.composer.worktree.prefix_input.update(cx, |s, cx| {
                     s.set_placeholder(prefix_placeholder, window, cx);
                     s.set_value(parts.prefix, window, cx);
@@ -2769,7 +2769,7 @@ impl Workbench {
                 if let Some(branch) = named {
                     format!("为 {count} 个仓库从 {base} 切出新分支 {branch}")
                 } else {
-                    format!("为 {count} 个仓库从 {base} 切出新分支，发出时由 Kettu 起名。")
+                    format!("为 {count} 个仓库从 {base} 切出新分支，发出时由 Oinas 起名。")
                 }
             } else if let Some(branch) = named {
                 format!("Starts {count} repos on {branch}, cut from {base}.")
@@ -2855,7 +2855,7 @@ impl Workbench {
                     div()
                         .min_w_0()
                         .truncate()
-                        .child("切出新分支，发出时由 Kettu 起名。"),
+                        .child("切出新分支，发出时由 Oinas 起名。"),
                 );
             }
         } else if let Some(branch) = named {
@@ -2896,7 +2896,7 @@ impl Workbench {
                 div()
                     .min_w_0()
                     .truncate()
-                    .child(". Kettu names it when you send."),
+                    .child(". Oinas names it when you send."),
             );
         }
 
@@ -4572,10 +4572,10 @@ impl Workbench {
                 ))
         } else {
             let text = if t.zh {
-                format!("可以不填。不填时 Kettu 按第一条消息起英文名，比如 {example}。")
+                format!("可以不填。不填时 Oinas 按第一条消息起英文名，比如 {example}。")
             } else {
                 format!(
-                    "Optional. Leave it empty and Kettu names the branch from your first message, in English, such as {example}."
+                    "Optional. Leave it empty and Oinas names the branch from your first message, in English, such as {example}."
                 )
             };
             div()
@@ -5172,7 +5172,7 @@ mod tests {
         };
         let picked =
             resolve_picked_worktree_branch("kettu/feat-archived", Some(&action), &[], 0, "/repo")
-                .expect("rediscovered archived Kettu worktree");
+                .expect("rediscovered archived Oinas worktree");
         assert_eq!(picked.open_session_idx, None);
         assert_eq!(picked.target_project.as_deref(), Some("/repo"));
         assert_eq!(

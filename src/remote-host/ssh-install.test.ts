@@ -26,7 +26,7 @@ const release = keyPair()
 const stranger = keyPair()
 
 const DOWNLOADS = 'https://download.kettu.sh'
-const GITHUB = 'https://github.com/Ariember/Kettu/releases'
+const GITHUB = 'https://github.com/Ariember/Oinas/releases'
 
 const SUMS = `${'c'.repeat(64)}  kettu-daemon-linux-x64.tar.gz\n`
 const signed = (key = release.privateKey) =>
@@ -55,7 +55,7 @@ describe('the script the desktop app runs to install the daemon over SSH', () =>
     ])
   })
 
-  it('ignores upstream download.kettu.sh by default and takes Ariember/Kettu GitHub releases', async () => {
+  it('ignores upstream download.kettu.sh by default and takes Ariember/Oinas GitHub releases', async () => {
     const { deps } = requests({
       [DOWNLOADS]: place(signed(stranger.privateKey)),
       [GITHUB]: place(signed()),
@@ -75,7 +75,7 @@ describe('the script the desktop app runs to install the daemon over SSH', () =>
     expect(script).toContain(`${RELEASES_ENV}=${mirror}`)
   })
 
-  it('fails when Ariember/Kettu GitHub releases serves no valid signed checksums', async () => {
+  it('fails when Ariember/Oinas GitHub releases serves no valid signed checksums', async () => {
     const { deps } = requests({
       [DOWNLOADS]: place(signed()),
       [GITHUB]: place({}),
@@ -195,7 +195,7 @@ describe.skipIf(!system.supported)('the install script with checksums given', ()
     const script = installRun('0.2.0', given, { [RELEASES_ENV]: t.releases })
     const run = sh(script, [], t.home, {})
     expect(run.status).toBe(0)
-    expect(run.stdout).toContain('Installed the Kettu daemon 0.2.0')
+    expect(run.stdout).toContain('Installed the Oinas daemon 0.2.0')
     expect(t.linked()).toBe(true)
   })
 
@@ -254,7 +254,7 @@ describe.skipIf(!system.supported)('the install script with checksums given', ()
     })
     expect(run.status).toBe(0)
     expect(run.stdout).toContain(`Using verified local package ${t.file}`)
-    expect(run.stdout).toContain('Installed the Kettu daemon 0.2.0')
+    expect(run.stdout).toContain('Installed the Oinas daemon 0.2.0')
     expect(t.linked()).toBe(true)
   })
 
@@ -272,7 +272,7 @@ describe.skipIf(!system.supported)('the install script with checksums given', ()
       })
       expect(run.status).toBe(0)
       expect(run.stderr).toContain('falling back to download')
-      expect(run.stdout).toContain('Installed the Kettu daemon 0.2.0')
+      expect(run.stdout).toContain('Installed the Oinas daemon 0.2.0')
       expect(existsSync(path.join(home, '.local', 'bin', 'kettu'))).toBe(true)
     }
   })

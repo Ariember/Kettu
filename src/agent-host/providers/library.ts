@@ -486,7 +486,7 @@ export class ProviderLibrary implements ProviderLibraryService {
       const backup = await this.unreadable.lose()
       this.log(
         'error',
-        `providers.json could not be read (${reason}); the original is kept as ${path.basename(backup)} and Kettu started from an empty provider list`,
+        `providers.json could not be read (${reason}); the original is kept as ${path.basename(backup)} and Oinas started from an empty provider list`,
       )
       return true
     } catch (error) {

@@ -1,4 +1,4 @@
-# 参与 Kettu 贡献
+# 参与 Oinas 贡献
 
 [English](./CONTRIBUTING.md)
 
@@ -8,15 +8,15 @@
 
 ### 发布桌面版
 
-1. 把验证过的提交推到 `main`，打开 [Actions → Release](https://github.com/Ariember/Kettu/actions/workflows/release.yml)，点击 **Run workflow**，选择 `main`。
+1. 把验证过的提交推到 `main`，打开 [Actions → Release](https://github.com/Ariember/Oinas/actions/workflows/release.yml)，点击 **Run workflow**，选择 `main`。
 2. 在 `version` 填入新版本号，例如 `1.2.3`。工作流只在构建目录中设置版本号，发布时为该提交打上 `v1.2.3` 标签。只想试打包时，留空版本号并保持 `publish` 未勾选，在运行记录里下载构建产物。
 3. 按下表选择 `target`，默认是 `win32-x64`。选择 `all` 同时构建六个安装包，选择 `full-signed` 还会附带协议桥和已签名的插件清单。`channel` 选正式版 `stable` 或预发布版 `beta`，发布说明 `notes` 可留空。
-4. 运行工作流。默认生成[发布草稿](https://github.com/Ariember/Kettu/releases)，核对安装包和 `sha256sums.txt` 后点击 **Publish release**。如需测试和上传成功后自动发布，在启动时勾选 `publish`。
+4. 运行工作流。默认生成[发布草稿](https://github.com/Ariember/Oinas/releases)，核对安装包和 `sha256sums.txt` 后点击 **Publish release**。如需测试和上传成功后自动发布，在启动时勾选 `publish`。
 
 | 桌面系统 | x64 目标     | ARM64 目标     | 安装包                   |
 | -------- | ------------ | -------------- | ------------------------ |
 | Windows  | `win32-x64`  | `win32-arm64`  | NSIS `.exe`              |
-| macOS    | `darwin-x64` | `darwin-arm64` | 包含 Kettu.app 的 `.dmg` |
+| macOS    | `darwin-x64` | `darwin-arm64` | 包含 Oinas.app 的 `.dmg` |
 | Linux    | `linux-x64`  | `linux-arm64`  | amd64 或 arm64 的 `.deb` |
 
 每个目标都在对应系统和架构的运行器上构建并检查安装包。可通过仓库变量 `MACOS_INTEL_RUNNER`（Intel）、`MACOS_RUNNER`（Apple 芯片）、`LINUX_RUNNER`（x64）或 `LINUX_ARM_RUNNER`（ARM64）指定运行器标签。自托管 Linux 运行器需要预装 [gpui-linux-deps.sh](./tools/workflow/gpui-linux-deps.sh) 列出的依赖。

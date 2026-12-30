@@ -274,7 +274,7 @@ pub(crate) fn builtin_group_meta(id: &str, t: Theme) -> BuiltinGroupMeta {
             icon: "Settings02Icon",
             title: t.tr("Settings", "设置"),
             desc: t.tr(
-                "Find and change Kettu's settings, only when you ask",
+                "Find and change Oinas's settings, only when you ask",
                 "帮你找设置、改设置，你开口才会动",
             ),
             guide_skill: Some("kettu-settings"),
@@ -874,9 +874,9 @@ impl Workbench {
 
         let computer = self.installed_computer_word();
         let subtitle = if t.zh {
-            format!("{computer} 上，智能体和 Kettu 能用的东西都在这里。")
+            format!("{computer} 上，智能体和 Oinas 能用的东西都在这里。")
         } else {
-            format!("Everything your agents and Kettu can use on {computer}.")
+            format!("Everything your agents and Oinas can use on {computer}.")
         };
 
         let has_multiple_computers = !self.is_remote_workspace()
@@ -1056,8 +1056,8 @@ impl Workbench {
         if builtin_error {
             return col().w_full().child(self.render_live_market_notice(
                 t.tr(
-                    "Could not read Kettu MCP status",
-                    "无法读取 Kettu 内置 MCP 状态",
+                    "Could not read Oinas MCP status",
+                    "无法读取 Oinas 内置 MCP 状态",
                 ),
                 t.tr(
                     "Retry to query the built-in MCP server on this host.",
@@ -1074,7 +1074,7 @@ impl Workbench {
                     div()
                         .text_size(px(13. * scale))
                         .text_color(t.c("text-secondary"))
-                        .child(t.tr("Loading built-in capabilities…", "正在加载 Kettu 内置能力…")),
+                        .child(t.tr("Loading built-in capabilities…", "正在加载 Oinas 内置能力…")),
                 ),
             );
         };
@@ -1163,8 +1163,8 @@ impl Workbench {
                             .text_size(px(13. * scale))
                             .text_color(t.c("attention"))
                             .child(t.tr(
-                                "Kettu's built-in server is not running.",
-                                "Kettu 内置服务器未运行。",
+                                "Oinas's built-in server is not running.",
+                                "Oinas 内置服务器未运行。",
                             )),
                     )
                     .child(
@@ -1917,7 +1917,7 @@ impl Workbench {
                     .into_any_element()
                 });
                 stack = stack.child(
-                    installed_shelf(t.tr("Built in", "Kettu 内置"), None, end, first_shelf, t)
+                    installed_shelf(t.tr("Built in", "Oinas 内置"), None, end, first_shelf, t)
                         .child(self.render_live_builtin_parts_list(preview, cx)),
                 );
             }
@@ -2884,8 +2884,8 @@ impl Workbench {
         let themes_cnt: usize = 0;
 
         let subtitle = t.tr(
-            "Everything your agents and Kettu can use on this computer.",
-            "这台电脑上，智能体和 Kettu 能用的东西都在这里。",
+            "Everything your agents and Oinas can use on this computer.",
+            "这台电脑上，智能体和 Oinas 能用的东西都在这里。",
         );
 
         let count_for = |f: InstalledFilter| -> Option<usize> {
@@ -3030,7 +3030,7 @@ impl Workbench {
                     .into_any_element(),
                 );
                 stack.child(
-                    installed_shelf(t.tr("Built in", "Kettu 内置"), None, end, first, t).child(
+                    installed_shelf(t.tr("Built in", "Oinas 内置"), None, end, first, t).child(
                         self.render_demo_builtin_list(
                             &demo_groups[..BUILTIN_GROUPS_FIRST.min(total)],
                             cx,
@@ -3742,7 +3742,7 @@ mod tests {
         locked.locked = true;
         let builtin = LiveBuiltinMcp {
             name: "kettu".into(),
-            title: "Kettu".into(),
+            title: "Oinas".into(),
             running: true,
             has_error: false,
             tools_count: 3,

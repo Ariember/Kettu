@@ -1146,13 +1146,13 @@ export function carriedContext(
       : `${range(picked[0]!.number, picked[picked.length - 1]!.number)}`
   const parts = [
     options.side
-      ? `Below is the conversation of a Kettu session with ${owners} as Kettu kept it, ` +
+      ? `Below is the conversation of an Oinas session with ${owners} as Oinas kept it, ` +
         `${carried} of ${all.length}, oldest first; its last turn may still be running.`
       : options.historyTool === false
         ? `You are taking over this session from ${owners}. Below is the earlier ` +
           `conversation, ${carried} of ${all.length}, oldest first.`
-        : `You are taking over this Kettu session from ${owners}. Below is the earlier ` +
-          `conversation as Kettu kept it, ${carried} of ${all.length}, oldest first.`,
+        : `You are taking over this Oinas session from ${owners}. Below is the earlier ` +
+          `conversation as Oinas kept it, ${carried} of ${all.length}, oldest first.`,
   ]
   if (keepsFirst) {
     parts.push(

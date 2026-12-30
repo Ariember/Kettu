@@ -250,7 +250,7 @@ export function serverCommand(
 ): ServerCommand | string {
   const { spec } = server
   if (spec.type !== 'stdio') return `${server.name} is not a command`
-  if (spec.runtime === 'node' && !node) return `${server.name} needs Kettu's Node.js`
+  if (spec.runtime === 'node' && !node) return `${server.name} needs Oinas's Node.js`
   const waits = missingSecrets(server, keys.get(server.id))
   if (waits.length > 0) return waitingText(server, waits)
   const values = filled(server, keys.get(server.id), { env, platform })

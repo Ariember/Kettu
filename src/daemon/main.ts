@@ -1216,7 +1216,7 @@ async function run(
     const running = await statusOf(installSocket)
     if (running && !running.service) {
       throw new Failure(
-        `A Kettu daemon runs in the foreground on this data folder (pid ${running.pid}); ` +
+        `An Oinas daemon runs in the foreground on this data folder (pid ${running.pid}); ` +
           'stop it before installing the service',
       )
     }
@@ -1255,7 +1255,7 @@ async function run(
       if (isWslLinux(process.platform, process.env, procVersion)) {
         out(
           'Note: WSL 2 may stop idle distributions once all Windows WSL terminals close. ' +
-            'Add this distribution in Kettu for Windows (Add computer › WSL) for automatic wake ' +
+            'Add this distribution in Oinas for Windows (Add computer › WSL) for automatic wake ' +
             'and keepalive, or set vmIdleTimeout=-1 in %USERPROFILE%\\.wslconfig for standalone headless use.\n',
         )
       }
@@ -1414,7 +1414,7 @@ async function run(
       const running = target.running !== undefined ? target.running : await statusOf(socket)
       if (running && !running.service) {
         throw new Failure(
-          `A Kettu daemon runs in the foreground on this data folder (pid ${running.pid}); ` +
+          `An Oinas daemon runs in the foreground on this data folder (pid ${running.pid}); ` +
             `stop it and start it again with kettu run${command.debug ? ' --debug' : ''}`,
         )
       }

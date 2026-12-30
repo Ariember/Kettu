@@ -1158,10 +1158,10 @@ impl Workbench {
             ],
             SideRoute::Fork => [
                 if t.zh {
-                    format!("{effective_name} 把这个会话复制一份来答，Kettu 答完就删掉这份副本")
+                    format!("{effective_name} 把这个会话复制一份来答，Oinas 答完就删掉这份副本")
                 } else {
                     format!(
-                        "{effective_name} forks this session to answer, and Kettu removes the fork after"
+                        "{effective_name} forks this session to answer, and Oinas removes the fork after"
                     )
                 },
                 t.tr(
@@ -1189,11 +1189,11 @@ impl Workbench {
                 [
                     if t.zh {
                         format!(
-                            "{subject} 没有自带的侧问，也不能复制会话，Kettu 开一个用完即删的临时会话来答"
+                            "{subject} 没有自带的侧问，也不能复制会话，Oinas 开一个用完即删的临时会话来答"
                         )
                     } else {
                         format!(
-                            "{subject} has no side question or fork of its own: Kettu opens a temporary session to answer and removes it after"
+                            "{subject} has no side question or fork of its own: Oinas opens a temporary session to answer and removes it after"
                         )
                     },
                     t.tr(
@@ -1441,7 +1441,7 @@ impl Workbench {
                     .text_color(t.c("text-secondary"))
                     .child(t.tr(
                         "Its temporary sessions are not removed cleanly and would stay in its own history. Another agent can answer, given this session's conversation.",
-                        "它开的临时会话现在删不干净，会留在它自己的会话历史里。可以换一个智能体来答，Kettu 带上这个会话的对话。",
+                        "它开的临时会话现在删不干净，会留在它自己的会话历史里。可以换一个智能体来答，Oinas 带上这个会话的对话。",
                     )),
             )
             .child(

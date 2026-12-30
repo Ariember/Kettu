@@ -1014,7 +1014,7 @@ export class LiveDesktopCalls {
       return
     }
     const timer = setTimeout(() => {
-      settle(false, 'Timed out waiting to reopen Kettu.')
+      settle(false, 'Timed out waiting to reopen Oinas.')
     }, this.fileAccessReopenTimeoutMs)
     timer.unref?.()
     const task = Promise.resolve()
@@ -1023,11 +1023,11 @@ export class LiveDesktopCalls {
         (res) => {
           if (this.closed) return settle(false, FILE_ACCESS_UNAVAILABLE)
           if (res?.ok === true) return settle(true)
-          settle(false, sanitizeFileAccessError(res?.error, 'Could not reopen Kettu.'))
+          settle(false, sanitizeFileAccessError(res?.error, 'Could not reopen Oinas.'))
         },
         (error) => {
           if (this.closed) return settle(false, FILE_ACCESS_UNAVAILABLE)
-          settle(false, sanitizeFileAccessError(error, 'Could not reopen Kettu.'))
+          settle(false, sanitizeFileAccessError(error, 'Could not reopen Oinas.'))
         },
       )
       .finally(() => {

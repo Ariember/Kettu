@@ -3822,7 +3822,7 @@ impl Workbench {
         self.live_review
             .report_dialog_open
             .insert(dialog_key.clone());
-        let dialog = cx.prompt_for_new_path(&home, Some("kettu-report.zip"));
+        let dialog = cx.prompt_for_new_path(&home, Some("oinas-report.zip"));
         cx.spawn(async move |this, cx| {
             enum SaveOutcome {
                 Cancelled,
@@ -4318,8 +4318,8 @@ impl Workbench {
                             )
                         } else {
                             self.theme.tr(
-                                "Requested Kettu reopen to apply Full Disk Access.",
-                                "已请求重新打开 Kettu 使完全磁盘访问权限生效。",
+                                "Requested Oinas reopen to apply Full Disk Access.",
+                                "已请求重新打开 Oinas 使完全磁盘访问权限生效。",
                             )
                         };
                         self.notice(msg, cx);

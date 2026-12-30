@@ -17155,7 +17155,7 @@ describe('sessions.retry error recovery and subagent guard', () => {
         interrupted: { at: Date.now() - 1000, reason: 'update' as const, fromVersion: '0.1.57' },
         expectedEvent: { kind: 'resumed' as const, reason: 'update' as const, version: '0.1.58' },
         expectedText:
-          'Kettu restarted to install an update while you were working. Review the current workspace state to avoid repeating any already-completed side effects, then continue the task from where you left off.',
+          'Oinas restarted to install an update while you were working. Review the current workspace state to avoid repeating any already-completed side effects, then continue the task from where you left off.',
       },
       {
         id: 'sess-update-no-ver',
@@ -17163,7 +17163,7 @@ describe('sessions.retry error recovery and subagent guard', () => {
         interrupted: { at: Date.now() - 1000, reason: 'update' as const },
         expectedEvent: { kind: 'resumed' as const, reason: 'update' as const },
         expectedText:
-          'Kettu restarted to install an update while you were working. Review the current workspace state to avoid repeating any already-completed side effects, then continue the task from where you left off.',
+          'Oinas restarted to install an update while you were working. Review the current workspace state to avoid repeating any already-completed side effects, then continue the task from where you left off.',
       },
       {
         id: 'sess-restart-bg',
@@ -17180,7 +17180,7 @@ describe('sessions.retry error recovery and subagent guard', () => {
           version: '0.1.58',
         },
         expectedText:
-          'Kettu restarted while this session was waiting on background tasks or subagents. Check the current workspace and background work state, avoid repeating any already-completed side effects, and restart or continue any unfinished work.',
+          'Oinas restarted while this session was waiting on background tasks or subagents. Check the current workspace and background work state, avoid repeating any already-completed side effects, and restart or continue any unfinished work.',
       },
       {
         id: 'sess-crash-user',
@@ -17197,7 +17197,7 @@ describe('sessions.retry error recovery and subagent guard', () => {
           version: '0.1.58',
         },
         expectedText:
-          'Kettu restarted while this session was waiting for user approval or input. Review the current workspace state, avoid repeating any already-completed side effects, and tell me what still needs confirmation or continue from where you left off.',
+          'Oinas restarted while this session was waiting for user approval or input. Review the current workspace state, avoid repeating any already-completed side effects, and tell me what still needs confirmation or continue from where you left off.',
       },
     ]
 
@@ -29908,7 +29908,7 @@ describe('mid-message Bot @handle mention guidance (#4433)', () => {
     await vi.waitFor(() => expect(sentPrompts).toHaveLength(5))
     const noMcpBlocks = sentPrompts[4]!.blocks as Array<{ type: string; text?: string }>
     expect(noMcpBlocks).toHaveLength(2)
-    expect(noMcpBlocks[0]!.text).toContain('Kettu MCP tools are not connected')
+    expect(noMcpBlocks[0]!.text).toContain('Oinas MCP tools are not connected')
     expect(noMcpBlocks[0]!.text).toContain('NEVER call `start_session` or `invoke_subagent`')
     expect(noMcpBlocks[1]).toEqual({ type: 'text', text: '让 @auditor 跑下检查' })
     kettuMcpActive = true

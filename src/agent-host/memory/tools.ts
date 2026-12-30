@@ -102,7 +102,7 @@ export const MEMORY_TOOLS: Tool[] = [
     name: LIST_MEMORIES_TOOL,
     title: 'List memories',
     description:
-      "Lists or searches entries of Kettu's memory with their ids and when each was last updated, " +
+      "Lists or searches entries of Oinas's memory with their ids and when each was last updated, " +
       `${LIST_PAGE} per layer at a time: pass query for keyword matching or semantic recall ` +
       '(when supported by the layer backend), inspect entries omitted from the session index, or ' +
       'page through a full layer.',
@@ -131,7 +131,7 @@ export const MEMORY_TOOLS: Tool[] = [
     name: READ_MEMORY_TOOL,
     title: 'Read a memory',
     description:
-      "Reads an entry of Kettu's memory in full by layer (the heading it is listed under) and id " +
+      "Reads an entry of Oinas's memory in full by layer (the heading it is listed under) and id " +
       '(the text in brackets before its line); there is no slug or name argument.',
     inputSchema: {
       type: 'object',
@@ -146,7 +146,7 @@ export const MEMORY_TOOLS: Tool[] = [
     name: REMEMBER_TOOL,
     title: 'Remember',
     description:
-      "Saves one fact that will help a later session, by the rules with Kettu's memory index; " +
+      "Saves one fact that will help a later session, by the rules with Oinas's memory index; " +
       'never secrets or work logs. Saved at once with Undo in interactive sessions (when ' +
       'supported by the backend), or proposed when approval is required.',
     inputSchema: {
@@ -167,7 +167,7 @@ export const MEMORY_TOOLS: Tool[] = [
     name: UPDATE_MEMORY_TOOL,
     title: 'Update a memory',
     description:
-      "Changes an entry of Kettu's memory about the same fact: give only changed fields. Saved " +
+      "Changes an entry of Oinas's memory about the same fact: give only changed fields. Saved " +
       'with Undo (when supported by the backend), or proposed when approval is required.',
     inputSchema: {
       type: 'object',
@@ -182,7 +182,7 @@ export const MEMORY_TOOLS: Tool[] = [
     name: FORGET_MEMORY_TOOL,
     title: 'Forget a memory',
     description:
-      "Removes a stale or duplicate entry of Kettu's memory. Removed with Undo (when supported " +
+      "Removes a stale or duplicate entry of Oinas's memory. Removed with Undo (when supported " +
       'by the backend), or proposed when approval is required.',
     inputSchema: {
       type: 'object',
@@ -440,7 +440,7 @@ export class MemoryTools {
       if (!globalProjectOn && !botOn) {
         throw new MemoryError(
           'off',
-          "Kettu's memory is turned off. Do not use the memory tools in this session.",
+          "Oinas's memory is turned off. Do not use the memory tools in this session.",
         )
       }
       const o = args(name, input)
@@ -491,7 +491,7 @@ export class MemoryTools {
           'off',
           service.enabled
             ? 'Bot memory is turned off. Use project or global memory instead.'
-            : "Kettu's memory is turned off. Do not use the memory tools in this session.",
+            : "Oinas's memory is turned off. Do not use the memory tools in this session.",
         )
       }
       return
@@ -501,7 +501,7 @@ export class MemoryTools {
         'off',
         hasBot && botEnabled
           ? 'Global and project memory are turned off; only layer "bot" is enabled in this session.'
-          : "Kettu's memory is turned off. Do not use the memory tools in this session.",
+          : "Oinas's memory is turned off. Do not use the memory tools in this session.",
       )
     }
   }
@@ -636,7 +636,7 @@ export class MemoryTools {
     if (caller.external) {
       throw new MemoryError(
         'invalid',
-        'Writing to global memory requires confirmation in a Kettu session. Use layer "project" instead.',
+        'Writing to global memory requires confirmation in an Oinas session. Use layer "project" instead.',
       )
     }
     const outcome = this.deps.proposed(caller.sessionId, proposal)

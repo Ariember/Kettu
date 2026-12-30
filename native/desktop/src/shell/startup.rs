@@ -695,7 +695,7 @@ impl Workbench {
                 .id("startup")
                 .track_focus(&self.focus)
                 .role(Role::Status)
-                .aria_label(t.tr("Starting Kettu…", "正在启动 Kettu…"))
+                .aria_label(t.tr("Starting Oinas…", "正在启动 Oinas…"))
                 .relative()
                 .when(HAS_CAPTION_BUTTONS, |el| {
                     el.child(self.onboarding_title_bar(window, cx))

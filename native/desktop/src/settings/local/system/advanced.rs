@@ -673,8 +673,8 @@ fn diagnostics_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
             false,
             t.setting("advanced.restart.name"),
             Some(t.tr(
-                "Quit and start Kettu again. Save open files and drafts before restarting.",
-                "退出并重新启动 Kettu。请先保存打开的文件和草稿。",
+                "Quit and start Oinas again. Save open files and drafts before restarting.",
+                "退出并重新启动 Oinas。请先保存打开的文件和草稿。",
             )),
             secondary_btn(
                 t,

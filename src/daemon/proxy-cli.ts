@@ -192,7 +192,7 @@ export function buildLiveProxyReport(
   if (settings.readOnly) {
     return {
       ...report,
-      warning: 'settings.json comes from a newer version of Kettu; changes are not saved.',
+      warning: 'settings.json comes from a newer version of Oinas; changes are not saved.',
     }
   }
   if (settings.cannotSaveReason) {
@@ -356,7 +356,7 @@ export async function runProxyCommand(
           return {
             report,
             text,
-            warning: `settings.json comes from a newer version of Kettu (${inspected.problems.join('; ')}); showing fallback proxy settings where unrecognized.`,
+            warning: `settings.json comes from a newer version of Oinas (${inspected.problems.join('; ')}); showing fallback proxy settings where unrecognized.`,
             exitCode: 1,
           }
         }
@@ -364,7 +364,7 @@ export async function runProxyCommand(
           report,
           text,
           warning:
-            'settings.json comes from a newer version of Kettu; some settings may not be recognized.',
+            'settings.json comes from a newer version of Oinas; some settings may not be recognized.',
         }
       }
       return { report, text, ...(report.warning ? { warning: report.warning } : {}) }

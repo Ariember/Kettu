@@ -208,7 +208,7 @@ export function dualInitializeParams(
   appVersion: string,
   agentId?: AgentId,
 ): Record<string, unknown> {
-  const info = { name: 'Kettu', title: 'Kettu', version: appVersion }
+  const info = { name: 'Oinas', title: 'Oinas', version: appVersion }
   return {
     protocolVersion: 2,
     info,
@@ -534,7 +534,7 @@ export class DualAcpConnection implements AgentConnection {
       }
     }
 
-    const v1Info = { name: 'Kettu', title: 'Kettu', version: appVersion }
+    const v1Info = { name: 'Oinas', title: 'Oinas', version: appVersion }
     const v1Caps = v1ClientCapabilities(this.hooks.agentId)
     const v2Caps = v2ClientCapabilities(this.hooks.agentId)
 

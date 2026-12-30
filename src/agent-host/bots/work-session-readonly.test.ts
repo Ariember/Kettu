@@ -1815,7 +1815,7 @@ describe('SessionManager Bot work session ownership and read-only rules (#3901)'
         .join('\n')
       expect(getSessionText).toContain('Read-only (read-only')
       expect(getSessionText).toContain(
-        'Kettu Bot ceiling: level=read, scope=read, requested=read-only',
+        'Oinas Bot ceiling: level=read, scope=read, requested=read-only',
       )
       expect(getSessionText).toContain('native agent mode: Ask before edits / default')
 
@@ -4935,7 +4935,7 @@ describe('BotTools work-request MCP tools and shared schema (#3901)', () => {
         (e) =>
           e.kind === 'user' &&
           e.content.some(
-            (block) => block.type === 'text' && block.text.includes('Kettu: the turn (round'),
+            (block) => block.type === 'text' && block.text.includes('Oinas: the turn (round'),
           ),
       )
       expect(genericReportEntries).toEqual([])
@@ -5322,7 +5322,7 @@ describe('BotTools work-request MCP tools and shared schema (#3901)', () => {
         })
         expect(oldHostReq.status).toBe('failed')
         expect(oldHostReq.sessionId).toBeNull()
-        expect(oldHostReq.error).toMatch(/upgrade kettu/i)
+        expect(oldHostReq.error).toMatch(/upgrade oinas/i)
         expect(remoteCallHost).not.toHaveBeenCalled()
       } finally {
         await homeMgr.dispose()

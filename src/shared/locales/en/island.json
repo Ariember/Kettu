@@ -23,11 +23,11 @@
     "waited": "Waiting {{time}}",
     "plan": "{{step}} of {{total}}",
     "offline": "Offline",
-    "answerInKettu": "Answer in Kettu",
+    "answerInKettu": "Answer in Oinas",
     "answered": "Answered",
     "answeredElsewhere": "Already answered somewhere else",
     "answerFailed": "Could not answer: {{message}}",
-    "openKettu": "Open Kettu",
+    "openKettu": "Open Oinas",
     "open": "Open",
     "untitled": "New session",
     "group": {
@@ -39,7 +39,7 @@
     "idle_other": "{{count}} more idle sessions",
     "moreWaiting_one": "{{count}} more waiting",
     "moreWaiting_other": "{{count}} more waiting",
-    "openInKettu": "Open in Kettu",
+    "openInKettu": "Open in Oinas",
     "whole": {
       "show": "Show full content",
       "readOn": "Read to the end to allow"
@@ -65,10 +65,10 @@
     "newSession": "New session",
     "empty": {
       "title": "No sessions yet",
-      "body": "Start one in Kettu and it shows here."
+      "body": "Start one in Oinas and it shows here."
     },
     "moreSessions": "{{count}} more sessions",
-    "viewInKettu": "View in Kettu",
+    "viewInKettu": "View in Oinas",
     "row": {
       "stuck": "No result for {{time}}"
     },
@@ -137,7 +137,7 @@
     "step": "Needs you to do a step",
     "decision_one": "Decision · {{count}} option",
     "decision_other": "Decision · {{count}} options",
-    "other": "Waits for you in Kettu",
+    "other": "Waits for you in Oinas",
     "originDecision": {
       "session": "Allow for this session",
       "project": "Always allow in this project",
@@ -162,10 +162,10 @@
     }
   },
   "notice": {
-    "appReady": "Kettu {{version}} is ready",
+    "appReady": "Oinas {{version}} is ready",
     "appReadyNote": "Sessions resume",
     "restart": "Restart",
-    "appAvailable": "Kettu {{version}} is available",
+    "appAvailable": "Oinas {{version}} is available",
     "update": "Update",
     "agentOne": "{{name}} has an update",
     "agentTwo": "{{first}} and {{second}} have updates",
@@ -178,10 +178,10 @@
   },
   "pop": {
     "replied": "Replied",
-    "appReady": "Kettu {{version}} is ready",
+    "appReady": "Oinas {{version}} is ready",
     "appReadyBody": "Restart to update; sessions resume",
-    "appAvailable": "Kettu {{version}} is available",
-    "appAvailableBody": "Update it in Kettu",
+    "appAvailable": "Oinas {{version}} is available",
+    "appAvailableBody": "Update it in Oinas",
     "limitNearUsed": "{{limit}} limit {{percent}}% used",
     "limitNearLeft": "{{limit}} limit {{percent}}% left"
   }

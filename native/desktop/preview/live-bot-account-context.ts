@@ -67,7 +67,7 @@ function resolveHostId(file: SettingsFile | null, readHostName: () => string): s
   } catch {
     raw = ''
   }
-  return normalizeDeviceName(raw) ?? (raw.trim() || 'Kettu')
+  return normalizeDeviceName(raw) ?? (raw.trim() || 'Oinas')
 }
 
 function normalizeOwnRelayUrl(raw: string | undefined | null): string | null {

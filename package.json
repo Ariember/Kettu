@@ -1,15 +1,15 @@
 {
-  "name": "kettu",
-  "productName": "Kettu",
+  "name": "oinas",
+  "productName": "Oinas",
   "version": "0.0.0",
   "private": true,
-  "description": "A beautifully crafted desktop workbench for terminal coding agents.",
+  "description": "A native Rust and GPUI workbench for terminal coding agents, forked from Kettu.",
   "author": "Amigoer",
   "license": "AGPL-3.0-only",
-  "homepage": "https://github.com/Ariember/Kettu",
+  "homepage": "https://github.com/Ariember/Oinas",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Ariember/Kettu.git"
+    "url": "https://github.com/Ariember/Oinas.git"
   },
   "packageManager": "pnpm@10.11.1",
   "engines": {

@@ -16,7 +16,7 @@ describe('bugIssueUrl', () => {
 
   it('fills in only the version and system, under ids the form has', () => {
     const url = new URL(bugIssueUrl(info))
-    expect(url.origin + url.pathname).toBe('https://github.com/Ariember/Kettu/issues/new')
+    expect(url.origin + url.pathname).toBe('https://github.com/Ariember/Oinas/issues/new')
     expect(Object.fromEntries(url.searchParams)).toEqual({
       template: 'bug.yml',
       version: info.version,

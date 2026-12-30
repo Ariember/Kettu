@@ -111,7 +111,7 @@ async function loadKey(
   if (read.kind === 'ok') {
     const version = (read.value as { version?: unknown } | null)?.version
     if (typeof version === 'number' && version > VERSION) {
-      throw new Error(`remote/${name} is from a newer version of Kettu`)
+      throw new Error(`remote/${name} is from a newer version of Oinas`)
     }
   }
   const file = read.kind === 'ok' ? parseFile(read.value) : null

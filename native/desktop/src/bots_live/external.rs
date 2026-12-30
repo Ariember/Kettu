@@ -649,8 +649,8 @@ pub(crate) fn external_connect_failure_label(
         }
         "unsupported_op" => t
             .tr(
-                "Kettu on that computer is too old. Update it to connect an account there.",
-                "那台电脑上的 Kettu 版本太旧，更新后才能连接外部账号。",
+                "Oinas on that computer is too old. Update it to connect an account there.",
+                "那台电脑上的 Oinas 版本太旧，更新后才能连接外部账号。",
             )
             .to_owned(),
         _ => {

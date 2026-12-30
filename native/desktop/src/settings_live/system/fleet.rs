@@ -385,7 +385,7 @@ impl Workbench {
             let Some(app) = &snapshot.app else {
                 return;
             };
-            format!("Kettu · {}", app.description(t))
+            format!("Oinas · {}", app.description(t))
         };
         let title = format!("{} · {}", host.name, cmd.label(t));
         let prompt = window.prompt(

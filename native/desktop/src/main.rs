@@ -750,7 +750,7 @@ fn main() -> ExitCode {
         } else {
             "development"
         };
-        println!("Kettu GPUI {} ({build})", env!("KETTU_APP_VERSION"));
+        println!("Oinas GPUI {} ({build})", env!("KETTU_APP_VERSION"));
         return ExitCode::SUCCESS;
     }
     if args
@@ -758,7 +758,7 @@ fn main() -> ExitCode {
         .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
     {
         println!(
-            "Kettu GPUI desktop {}\n\n  --local | --live | --demo | --empty | --welcome | --history | --permissions\n  --light | --dark    --en | --zh    --size WIDTHxHEIGHT    --reduce-motion\n  --safe-theme | --safe-mode   Start with the built-in theme.\n  --version           Print the app version and build type.\n\n--local asks on first connection and resumes a configured profile. --live connects immediately to local agents in a separate GPUI profile.",
+            "Oinas GPUI desktop {}\n\n  --local | --live | --demo | --empty | --welcome | --history | --permissions\n  --light | --dark    --en | --zh    --size WIDTHxHEIGHT    --reduce-motion\n  --safe-theme | --safe-mode   Start with the built-in theme.\n  --version           Print the app version and build type.\n\n--local asks on first connection and resumes a configured profile. --live connects immediately to local agents in a separate GPUI profile.",
             env!("KETTU_APP_VERSION")
         );
         if cfg!(feature = "bundled-host") {
@@ -862,7 +862,7 @@ fn main() -> ExitCode {
         #[cfg(windows)]
         cx.set_text_rendering_mode(gpui::TextRenderingMode::Grayscale);
         if let Err(error) = ui::register_fonts(cx) {
-            eprintln!("Could not load Kettu fonts: {error}");
+            eprintln!("Could not load Oinas fonts: {error}");
             exit.set(ExitCode::FAILURE);
             cx.quit();
             return;
@@ -902,7 +902,7 @@ fn main() -> ExitCode {
             window_bounds: Some(bounds),
             window_min_size: Some(size(px(640.), px(600.))),
             titlebar: Some(TitlebarOptions {
-                title: Some("Kettu · GPUI".into()),
+                title: Some("Oinas · GPUI".into()),
                 appears_transparent: true,
                 traffic_light_position: Some(point(px(18.), px(27.))),
             }),
@@ -954,7 +954,7 @@ fn main() -> ExitCode {
         });
         cx.spawn(async move |cx| {
             if let Err(err) = opening.await {
-                eprintln!("Kettu could not open a GPUI window: {err:#}");
+                eprintln!("Oinas could not open a GPUI window: {err:#}");
                 exit.set(ExitCode::FAILURE);
                 cx.update(|cx| cx.quit());
                 return;

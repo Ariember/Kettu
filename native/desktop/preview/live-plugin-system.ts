@@ -343,7 +343,7 @@ export class LivePluginSystem {
 
     const settle = this.createSettler(host, message.callId)
     if (this.closed) {
-      settle({ ok: false, error: 'Kettu is closing' })
+      settle({ ok: false, error: 'Oinas is closing' })
       return true
     }
 
@@ -352,7 +352,7 @@ export class LivePluginSystem {
       .then(
         (answer) => {
           if (this.closed) {
-            settle({ ok: false, error: 'Kettu is closing' })
+            settle({ ok: false, error: 'Oinas is closing' })
             return
           }
           settle(answer)
@@ -403,7 +403,7 @@ export class LivePluginSystem {
       this.pending.delete(key)
       sendPluginSystemResult(host, callId, answer)
     }
-    this.pending.set(key, () => settle({ ok: false, error: 'Kettu is closing' }))
+    this.pending.set(key, () => settle({ ok: false, error: 'Oinas is closing' }))
     return settle
   }
 }

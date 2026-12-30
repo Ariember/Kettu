@@ -59,7 +59,7 @@ function checkDocument(draft: ContentDraft): string[] {
 }
 
 const GUIDANCE =
-  'A document is Markdown in document.md, with its pictures under images/. Kettu shows it in a ' +
+  'A document is Markdown in document.md, with its pictures under images/. Oinas shows it in a ' +
   'reading layout, the user types straight into it there, and it exports to Word (.docx), PDF and ' +
   'Markdown. ' +
   'To make one: write the whole text as Markdown in document.md, starting with one # heading; ' +
@@ -74,7 +74,7 @@ const GUIDANCE =
   'a refusal says what to fix. The references markdown, images and diagrams give the detail.'
 
 const MARKDOWN =
-  'document.md is CommonMark with GitHub tables, strikethrough and task lists. Kettu shows ' +
+  'document.md is CommonMark with GitHub tables, strikethrough and task lists. Oinas shows ' +
   'headings # to ######, paragraphs, *emphasis*, **strong**, ~~strikethrough~~, `code`, links, ' +
   'bullet, numbered and task lists (nested by indenting), > quotes, fenced code blocks with a ' +
   "language for colors, tables, --- rules and pictures, a picture's title in quotes as its caption. " +

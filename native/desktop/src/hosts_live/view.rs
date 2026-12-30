@@ -401,10 +401,10 @@ fn host_state_badge(t: Theme, host: &HostItem) -> (&'static str, PillTone) {
         HostConnState::Stopped => match host.stop_reason {
             Some(StopReason::Removed) => (t.tr("Removed", "已被移除"), PillTone::Warning),
             Some(StopReason::UpdateClient) => {
-                (t.tr("Update Kettu here", "需更新本机"), PillTone::Warning)
+                (t.tr("Update Oinas here", "需更新本机"), PillTone::Warning)
             }
             Some(StopReason::UpdateHost) => {
-                (t.tr("Update Kettu there", "需更新对方"), PillTone::Warning)
+                (t.tr("Update Oinas there", "需更新对方"), PillTone::Warning)
             }
             Some(StopReason::OtherAccount) => {
                 (t.tr("Another account", "另一个账号"), PillTone::Warning)
@@ -428,18 +428,18 @@ fn ssh_step_text(t: Theme, pairing: &PairingState) -> String {
         Some(SshStep::Installing) => {
             let ver = pairing.ssh_version.as_deref().unwrap_or("");
             if t.zh {
-                format!("正在远端安装 Kettu {ver}…")
+                format!("正在远端安装 Oinas {ver}…")
             } else {
-                format!("Installing Kettu {ver}…")
+                format!("Installing Oinas {ver}…")
             }
         }
         Some(SshStep::Updating) => {
             let from = pairing.ssh_from_version.as_deref().unwrap_or("");
             let to = pairing.ssh_version.as_deref().unwrap_or("");
             if t.zh {
-                format!("正在将远端 Kettu 从 {from} 更新到 {to}…")
+                format!("正在将远端 Oinas 从 {from} 更新到 {to}…")
             } else {
-                format!("Updating Kettu from {from} to {to}…")
+                format!("Updating Oinas from {from} to {to}…")
             }
         }
         Some(SshStep::Adding) => t
@@ -1029,14 +1029,14 @@ fn render_ssh_confirm_banner(
     };
     let detail = if t.zh {
         format!(
-            "Kettu 将通过 SSH 登录 {}{}，并在未安装或版本过旧时自动安装或更新 Kettu 守护进程，然后建立加密连接。{}",
+            "Oinas 将通过 SSH 登录 {}{}，并在未安装或版本过旧时自动安装或更新 Oinas 守护进程，然后建立加密连接。{}",
             targets,
             port_note.as_deref().unwrap_or(""),
             key_note,
         )
     } else {
         format!(
-            "Kettu will log in to {}{} over SSH and may install or update the Kettu daemon there before opening an encrypted channel.{key_note}",
+            "Oinas will log in to {}{} over SSH and may install or update the Oinas daemon there before opening an encrypted channel.{key_note}",
             targets,
             port_note.as_deref().unwrap_or(""),
         )

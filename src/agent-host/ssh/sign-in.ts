@@ -17,11 +17,11 @@ import {
 export type SshSignInFailure = Exclude<SshSignInEnd, 'done' | 'closed'>
 
 const REASONS: Record<SshSignInFailure, string> = {
-  away: 'nobody is at a Kettu window to do it now',
+  away: 'nobody is at an Oinas window to do it now',
   cancelled: 'the user did not complete it',
   timeout: 'it was not completed in time',
   rejected: 'the server did not accept it',
-  unsupported: 'the server asks for it in a way Kettu cannot show',
+  unsupported: 'the server asks for it in a way Oinas cannot show',
 }
 
 /** A connection that stopped because only the user can sign in; its text holds none of theirs. */

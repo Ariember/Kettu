@@ -113,16 +113,16 @@ for (const conclusion of ['failure', 'cancelled', 'skipped']) {
   )
 }
 
-const files = ['Kettu-1.2.3-x64-setup.exe', 'sha256sums.txt']
+const files = ['Oinas-1.2.3-x64-setup.exe', 'sha256sums.txt']
 assert.deepEqual(
   all.include.map((entry) => [entry.target, installerArtifact(entry.target, '1.2.3')]),
   [
-    ['win32-x64', 'Kettu-1.2.3-x64-setup.exe'],
-    ['win32-arm64', 'Kettu-1.2.3-arm64-setup.exe'],
-    ['darwin-arm64', 'Kettu-1.2.3-arm64.dmg'],
-    ['darwin-x64', 'Kettu-1.2.3-x64.dmg'],
-    ['linux-x64', 'Kettu-1.2.3-amd64.deb'],
-    ['linux-arm64', 'Kettu-1.2.3-arm64.deb'],
+    ['win32-x64', 'Oinas-1.2.3-x64-setup.exe'],
+    ['win32-arm64', 'Oinas-1.2.3-arm64-setup.exe'],
+    ['darwin-arm64', 'Oinas-1.2.3-arm64.dmg'],
+    ['darwin-x64', 'Oinas-1.2.3-x64.dmg'],
+    ['linux-x64', 'Oinas-1.2.3-amd64.deb'],
+    ['linux-arm64', 'Oinas-1.2.3-arm64.deb'],
   ],
 )
 assert.throws(() => installerArtifact('invalid', '1.2.3'), /target/)
@@ -139,6 +139,8 @@ uploadRelease(env, files, record())
 assert.equal(calls.length, 2)
 assert.deepEqual(calls[1].slice(0, 4), ['release', 'create', 'v1.2.3', '--draft'])
 assert(calls[1].includes(env.GITHUB_SHA))
+assert.equal(calls[1][calls[1].indexOf('--title') + 1], 'Oinas 1.2.3')
+assert(calls[1].some((arg) => arg.includes('Install Oinas')))
 assert(calls[1].includes('--prerelease=false'))
 assert.deepEqual(
   calls[1].slice(-2),

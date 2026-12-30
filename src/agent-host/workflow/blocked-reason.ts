@@ -27,7 +27,7 @@ export function formatBlockedWaitReason(blocked: BlockedReason): string {
         case 'effort':
           return `the selected effort for agent ${blocked.agentId} is unavailable`
         case 'no_kettu':
-          return `agent ${blocked.agentId} does not have Kettu MCP enabled`
+          return `agent ${blocked.agentId} does not have Oinas MCP enabled`
         case 'not_ready':
           return `agent ${blocked.agentId} is not ready`
         default: {

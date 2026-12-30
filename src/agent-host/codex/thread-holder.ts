@@ -13,10 +13,10 @@ export type ThreadHolder = 'this-run' | 'last-run' | 'other-kettu' | 'external' 
 const KINDS: ThreadHolder[] = ['this-run', 'last-run', 'other-kettu', 'external', 'unknown']
 
 const SAID: Record<ThreadHolder, string> = {
-  'this-run': 'a process this run of Kettu started',
-  'last-run': 'a process the last run of this Kettu left',
-  'other-kettu': 'another Kettu',
-  external: 'a program outside Kettu',
+  'this-run': 'a process this run of Oinas started',
+  'last-run': 'a process the last run of this Oinas left',
+  'other-kettu': 'another Oinas',
+  external: 'a program outside Oinas',
   unknown: 'a process that could not be identified',
 }
 
@@ -52,7 +52,7 @@ const isAppServer = (row: ProcessRow): boolean => /\sapp-server(?:\s|$)/.test(ro
 function isKettu({ command = '' }: ProcessRow): boolean {
   const program = command.split(' --')[0]!.trim()
   return (
-    /(?:^|[\\/])kettu(?: helper(?: \([a-z]+\))?)?(?:\.exe)?$/i.test(program) ||
+    /(?:^|[\\/])(?:oinas|kettu)(?: helper(?: \([a-z]+\))?)?(?:\.exe)?$/i.test(program) ||
     /\s--user-data-dir=.*[\\/]Kettu(?: Dev)?(?=\s--|$)/.test(command) ||
     /[\\/]kettu[\\/]daemon[\\/]agent-host\.c?js(?:\s|$)/.test(command)
   )

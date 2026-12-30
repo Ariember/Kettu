@@ -9,7 +9,7 @@
     "readyDesc": "通过端到端加密通道查看并操控 {{host}} 的桌面画面。",
     "activeDesc_other": "当前有 {{count}} 台设备正在连接。",
     "enableLocalHint": "需在该电脑本机开启",
-    "updateLocalHint": "需先在该电脑更新 Kettu",
+    "updateLocalHint": "需先在该电脑更新 Oinas",
     "permissionLocalHint": "需先在该电脑授予屏幕录制与辅助功能权限",
     "offlineHint": "请先连接到该电脑",
     "checking": "正在检查可用性…"
@@ -91,7 +91,7 @@
       "timeout": "P2P 直连协商超时，两端未能建立直接通道。",
       "iceFailed": "无法在当前设备与目标主机之间建立 P2P 直连。",
       "rateLimited": "短时间内 P2P 重试次数过多，请稍后再试。",
-      "unsupported": "主机或客户端暂不支持 WebRTC P2P，请升级两端 Kettu 或切换其他直连方式。",
+      "unsupported": "主机或客户端暂不支持 WebRTC P2P，请升级两端 Oinas 或切换其他直连方式。",
       "guidanceTitle": "可用连接方式：",
       "guidanceLan": "连接至同一局域网，或通过 VPN 建立直连。",
       "guidanceIpv6": "若双方网络支持，可启用 IPv6 直连。",
@@ -123,9 +123,9 @@
     },
     "screenSaver": {
       "title": "对方电脑正在运行屏幕保护程序",
-      "viewOnly": "当前连接为只读，因此 Kettu 不会关闭它。关闭上方的“只读”即可让它退出，也可以等它结束，画面会自动出现。",
-      "protected": "退出它需要在那台电脑上登录，因此 Kettu 无法关闭它。有人在那边登录后，画面会自动出现。",
-      "active": "Kettu 未能关闭它。它结束后，画面会自动出现。"
+      "viewOnly": "当前连接为只读，因此 Oinas 不会关闭它。关闭上方的“只读”即可让它退出，也可以等它结束，画面会自动出现。",
+      "protected": "退出它需要在那台电脑上登录，因此 Oinas 无法关闭它。有人在那边登录后，画面会自动出现。",
+      "active": "Oinas 未能关闭它。它结束后，画面会自动出现。"
     },
     "closed": {
       "host_disconnected": "宿主机已断开远程桌面连接。",
@@ -160,7 +160,7 @@
     },
     "empty": {
       "title": "连上你的另一台电脑",
-      "summary": "在另一台 Mac 或 Windows 电脑上装好 Kettu 并配对，就能在这里看到它的屏幕，随时接着用。"
+      "summary": "在另一台 Mac 或 Windows 电脑上装好 Oinas 并配对，就能在这里看到它的屏幕，随时接着用。"
     },
     "out": {
       "enableLocal": "要先在那台电脑上打开远程桌面",

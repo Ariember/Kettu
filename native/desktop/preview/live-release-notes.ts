@@ -183,7 +183,7 @@ export class InstalledReleaseNotes {
         return project(cached, locale, false)
       const headers = new Headers({
         Accept: 'application/vnd.github+json',
-        'User-Agent': 'Kettu/' + version,
+        'User-Agent': 'Oinas/' + version,
       })
       if (cached?.etag && !data.refresh) headers.set('If-None-Match', cached.etag)
       let entry: CachedReleaseNotesEntry

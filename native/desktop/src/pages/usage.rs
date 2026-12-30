@@ -150,8 +150,8 @@ impl Workbench {
                     .whitespace_normal()
                     .text_color(t.c("shell-muted"))
                     .child(t.tr(
-                        "Kettu counts the tokens of every turn it runs from now on. To include what the agents used before, and in a terminal, count from their logs on this computer.",
-                        "从现在起，Kettu 会记下它运行的每一轮对话的 token。要算上安装前和在终端里的使用，可以从本机的智能体日志统计。",
+                        "Oinas counts the tokens of every turn it runs from now on. To include what the agents used before, and in a terminal, count from their logs on this computer.",
+                        "从现在起，Oinas 会记下它运行的每一轮对话的 token。要算上安装前和在终端里的使用，可以从本机的智能体日志统计。",
                     )),
             )
             .child(

@@ -181,7 +181,7 @@ describe('外部 MCP 双通道服务（Streamable HTTP + stdio 桥接）', () =>
       'Kettu-Cwd': '/repo',
     })
     expect(res.status).toBe(403)
-    expect(res.body).toContain('External Kettu MCP is disabled')
+    expect(res.body).toContain('External Oinas MCP is disabled')
     res.socket.destroy()
   })
 
@@ -262,7 +262,7 @@ describe('外部 MCP 双通道服务（Streamable HTTP + stdio 桥接）', () =>
 
     // 3. 硬调被屏蔽工具必须被服务端拒绝
     await expect(client.callTool({ name: 'change_settings', arguments: {} })).rejects.toThrow(
-      /not available over external Kettu MCP/,
+      /not available over external Oinas MCP/,
     )
 
     expect([...names].filter((name) => /merge/i.test(name))).toEqual([])

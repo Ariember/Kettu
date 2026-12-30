@@ -7,7 +7,7 @@ import { constants as fsConstants } from 'node:fs'
 import { access, lstat } from 'node:fs/promises'
 import path from 'node:path'
 
-export const TRASH_UNAVAILABLE = 'This computer has no trash that Kettu can use.'
+export const TRASH_UNAVAILABLE = 'This computer has no trash that Oinas can use.'
 export const INVALID_TRASH_PATHS = 'Not a list of absolute paths.'
 export const TRASH_FAILED = 'Could not move the item to the system trash.'
 export const TRASH_TIMED_OUT = 'Moving the item to the system trash timed out.'

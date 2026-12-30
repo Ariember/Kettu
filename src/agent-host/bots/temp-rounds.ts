@@ -148,7 +148,7 @@ export class TempRounds {
   /** Why nothing of the Bot may be cleared now. */
   private holdOf(botId: string, folders: readonly string[]): string | null {
     const { storage, requests, handoffs } = this.host
-    if (this.host.stopped()) return 'Kettu is about to stop'
+    if (this.host.stopped()) return 'Oinas is about to stop'
     if (!storage.requests.readWhole) return 'the list of work did not read whole'
     for (const request of requests.values()) {
       if (request.botId !== botId || request.archivedAt !== null) continue

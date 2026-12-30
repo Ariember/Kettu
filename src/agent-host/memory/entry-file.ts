@@ -29,7 +29,7 @@ export function isMemoryIndexFile(name: string): boolean {
 
 /** The line every generated index has held under its heading since the first one. */
 export const MEMORY_INDEX_NOTE =
-  'Kettu writes this list from the entry files beside it; change those, not this file.'
+  'Oinas writes this list from the entry files beside it; change those, not this file.'
 
 /** Whether a file is an index Kettu generated, and not a `MEMORY.md` someone wrote. */
 export function isGeneratedMemoryIndex(name: string, text: string): boolean {

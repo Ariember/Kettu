@@ -164,8 +164,8 @@ impl Workbench {
                 self.render_live_notice_card(
                     t.tr("The usage could not be read", "无法读取用量"),
                     t.tr(
-                        "The usage database cannot be read. Restart Kettu to recover.",
-                        "无法读取用量数据库，请重启 Kettu 后重试。",
+                        "The usage database cannot be read. Restart Oinas to recover.",
+                        "无法读取用量数据库，请重启 Oinas 后重试。",
                     ),
                     Some(("live-usage-retry-unavail", t.tr("Retry", "重试"), false)),
                     cx,
@@ -529,8 +529,8 @@ impl Workbench {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(t.c("text-primary"))
                                     .child(t.tr(
-                                        "Only counting Kettu sessions right now",
-                                        "当前仅统计 Kettu 内的用量记录",
+                                        "Only counting Oinas sessions right now",
+                                        "当前仅统计 Oinas 内的用量记录",
                                     )),
                             )
                             .child(
@@ -615,18 +615,18 @@ impl Workbench {
                 let scope = self.live_usage.scope;
                 vec![
                     PickerItem {
-                        label: t.tr("Logs + Kettu", "日志 + Kettu").into(),
+                        label: t.tr("Logs + Oinas", "日志 + Oinas").into(),
                         desc: Some(t.tr(
-                            "Kettu and each agent’s own logs",
-                            "Kettu 和各智能体自己的日志",
+                            "Oinas and each agent’s own logs",
+                            "Oinas 和各智能体自己的日志",
                         )),
                         mark: None,
                         selected: scope == LiveScope::Computer,
                         value: Some("computer".into()),
                     },
                     PickerItem {
-                        label: t.tr("Kettu only", "仅 Kettu").into(),
-                        desc: Some(t.tr("Only turns run in Kettu", "只算 Kettu 运行的轮次")),
+                        label: t.tr("Oinas only", "仅 Oinas").into(),
+                        desc: Some(t.tr("Only turns run in Oinas", "只算 Oinas 运行的轮次")),
                         mark: None,
                         selected: scope == LiveScope::Kettu,
                         value: Some("kettu".into()),
@@ -1291,8 +1291,8 @@ impl Workbench {
         }
         if from_computer {
             let source_label = match scope {
-                LiveScope::Computer => t.tr("Logs + Kettu", "日志 + Kettu"),
-                LiveScope::Kettu => t.tr("Kettu only", "仅 Kettu"),
+                LiveScope::Computer => t.tr("Logs + Oinas", "日志 + Oinas"),
+                LiveScope::Kettu => t.tr("Oinas only", "仅 Oinas"),
             };
             toolbar = toolbar.child(
                 picker_btn(
@@ -5325,9 +5325,9 @@ fn render_live_footnote(
     if !kettu_agents.is_empty() {
         let joined = kettu_agents.join(if t.zh { "、" } else { ", " });
         if t.zh {
-            right_parts.push(format!("{joined} 按 Kettu 的记录统计"));
+            right_parts.push(format!("{joined} 按 Oinas 的记录统计"));
         } else {
-            right_parts.push(format!("{joined} from Kettu’s record"));
+            right_parts.push(format!("{joined} from Oinas’s record"));
         }
     }
     let zone = local_utc_offset_label(snapshot.today);
@@ -5407,13 +5407,13 @@ impl Workbench {
                     .text_color(t.c("shell-muted"))
                     .child(if from_computer {
                         t.tr(
-                            "Kettu counts the tokens of every turn it runs from now on.",
-                            "从现在起，Kettu 会记下它运行的每一轮对话的 token。",
+                            "Oinas counts the tokens of every turn it runs from now on.",
+                            "从现在起，Oinas 会记下它运行的每一轮对话的 token。",
                         )
                     } else {
                         t.tr(
-                            "Kettu counts the tokens of every turn it runs from now on. To include earlier use and work outside Kettu, read this computer’s agent logs.",
-                            "从现在起，Kettu 会记下它运行的每一轮对话的 token。要算上安装前和在终端里的使用，可以从本机的智能体日志统计。",
+                            "Oinas counts the tokens of every turn it runs from now on. To include earlier use and work outside Oinas, read this computer’s agent logs.",
+                            "从现在起，Oinas 会记下它运行的每一轮对话的 token。要算上安装前和在终端里的使用，可以从本机的智能体日志统计。",
                         )
                     }),
             )

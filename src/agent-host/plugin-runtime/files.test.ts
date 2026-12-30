@@ -241,7 +241,7 @@ describe('network.download', () => {
 
     await expect(call.run(ctx, [url, { method: 'POST' }])).rejects.toThrow(/GET/)
     await expect(call.run(ctx, [url, { body: 'x' }])).rejects.toThrow(/no body/)
-    await expect(call.run(ctx, [url, { headers: { Host: 'x' } }])).rejects.toThrow(/set by Kettu/)
+    await expect(call.run(ctx, [url, { headers: { Host: 'x' } }])).rejects.toThrow(/set by Oinas/)
     await expect(call.run(ctx, [url, { timeoutMs: 999 }])).rejects.toThrow(/timeoutMs/)
 
     const res = (await call.run(ctx, [url, { headers: { Authorization: 'Bearer t' } }])) as {

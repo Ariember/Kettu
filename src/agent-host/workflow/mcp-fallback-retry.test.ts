@@ -279,7 +279,7 @@ describe('workflow step MCP connection failure and fresh-session stdio retry (#1
       byUser: false,
       mcpDisconnected: true,
       error:
-        'Kettu MCP did not connect over HTTP in this session, so report_step was unavailable. Future sessions on qwen will use the stdio bridge; retry this step to open a fresh session.',
+        'Oinas MCP did not connect over HTTP in this session, so report_step was unavailable. Future sessions on qwen will use the stdio bridge; retry this step to open a fresh session.',
     })
     await settle()
 
@@ -672,7 +672,7 @@ describe('workflow step MCP connection failure and fresh-session stdio retry (#1
     const thread1 = await sessions.open(round1.sessionId!)
     expect(
       thread1.entries.some(
-        (e) => e.kind === 'notice' && e.title.includes('Qwen Code did not connect to Kettu MCP'),
+        (e) => e.kind === 'notice' && e.title.includes('Qwen Code did not connect to Oinas MCP'),
       ),
     ).toBe(true)
 

@@ -1,4 +1,4 @@
-# A native desktop interface for Kettu
+# Oinas native desktop
 
 Development and releases on `main` · [Roadmap](../ROADMAP.md) · [简体中文路线图](../ROADMAP.zh-CN.md) · [Remaining desktop work](../ROADMAP.md#native-desktop-interface-on-main)
 

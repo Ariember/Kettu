@@ -2701,7 +2701,7 @@ export class AgentManager {
       slot.init = null
       slot.initRecord = null
     }
-    this.deps.diagnostics.event(h.def.id, 'uninstall', 'removed what Kettu installed')
+    this.deps.diagnostics.event(h.def.id, 'uninstall', 'removed what Oinas installed')
     h.latest = h.skipped = h.cliSkipped = h.task = h.detection = null
     h.installedCli = h.ran = h.stay = h.failed = h.moved = null
     if (!program) return { command: null, error: null }

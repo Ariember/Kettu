@@ -272,7 +272,7 @@ impl Workbench {
         let t = self.theme;
         let prompt = window.prompt(
             PromptLevel::Warning,
-            t.tr("Capture this Kettu window?", "截取当前 Kettu 窗口？"),
+            t.tr("Capture this Oinas window?", "截取当前 Oinas 窗口？"),
             Some(t.tr(
                 "The preview may show personal information. Review it before adding it to your local archive.",
                 "预览可能显示个人信息。请检查后再加入本地压缩包。",

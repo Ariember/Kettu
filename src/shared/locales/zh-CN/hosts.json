@@ -31,7 +31,7 @@
     "forwardEnded": "那台电脑上的连接已断开",
     "uploadsBusy": "一台设备同时最多上传 {{max}} 个文件",
     "uploadTooLarge": "上传的文件最大 {{max}} 字节",
-    "noFiles": "这台电脑不接收文件，请先更新它上面的 Kettu",
+    "noFiles": "这台电脑不接收文件，请先更新它上面的 Oinas",
     "streamShort": "那台电脑发来的数据没传完就中断了",
     "streamGivenUp": "那台电脑中止了这次传输",
     "fileShort": "文件变短了，读不满 {{size}} 字节",
@@ -39,11 +39,11 @@
     "archiveFileGrew": "有文件在打包时增长到了 4 GiB 以上，请重新下载。",
     "sshTooSlow": "ssh：命令耗时太久，已被停止",
     "pageNotFound": "找不到这个页面。",
-    "pageUnreadable": "Kettu 读不了这个文件。",
+    "pageUnreadable": "Oinas 读不了这个文件。",
     "uploadUnwritable": "没能写入上传的文件",
     "uploadStalled": "上传的文件 {{seconds}} 秒没有收到新数据",
     "uploadUnclaimed": "上传的文件 {{seconds}} 秒内没有被任何请求用到",
-    "pageNoWebClient": "这个 Kettu 没有网页版。"
+    "pageNoWebClient": "这个 Oinas 没有网页版。"
   },
   "terminal": {
     "notAllowed": "这台电脑不允许设备使用它的终端",
@@ -92,7 +92,7 @@
     "notRunning": "这个设备没有在运行",
     "notOpenHere": "这个设备没有在这个会话里打开",
     "roomLimit": "这个会话已经打开了 {{limit}} 个设备，请先关闭一个。",
-    "notInstalled": "Kettu 没有随附 {{name}}",
+    "notInstalled": "Oinas 没有随附 {{name}}",
     "simulatorStreamSlow": "模拟器的画面一直没有启动",
     "simulatorStreamFailed": "模拟器的画面没能启动",
     "simulatorNotStarted": "模拟器的画面还没有启动",

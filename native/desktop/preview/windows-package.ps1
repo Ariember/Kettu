@@ -33,7 +33,7 @@ function Get-DesktopHostProcess([int]$OwnerId) {
 }
 
 function Test-PackagedWindow([switch]$Live) {
-    $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $copy 'Kettu.exe'))
+    $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $copy 'Oinas.exe'))
     $start.WorkingDirectory = $work
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
@@ -143,13 +143,13 @@ function Test-PackagedWindow([switch]$Live) {
     }
 }
 
-foreach ($file in 'Kettu.exe', 'runtime/node.exe', 'runtime/desktop.cjs') {
+foreach ($file in 'Oinas.exe', 'runtime/node.exe', 'runtime/desktop.cjs') {
     if (-not (Test-Path -LiteralPath (Join-Path $Package $file) -PathType Leaf)) {
         throw "The packaged directory is missing $file."
     }
 }
 $work = [IO.Directory]::CreateTempSubdirectory('gpui-package-').FullName
-$copy = Join-Path $work 'Kettu 本地版'
+$copy = Join-Path $work 'Oinas 本地版'
 $profileParent = Join-Path $work 'test profile'
 $state = Join-Path $profileParent 'Kettu GPUI Dev/state'
 try {

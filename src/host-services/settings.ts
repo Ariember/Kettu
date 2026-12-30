@@ -267,7 +267,7 @@ function parseValidatedExternalDisk(
   const parsed = parseSettingsFile(read.value)
   if (parsed.readOnly) {
     throw nonRetryableSettingsError(
-      'settings.json comes from a newer version of Kettu; changes were not saved.',
+      'settings.json comes from a newer version of Oinas; changes were not saved.',
     )
   }
   if (parsed.problems.length > 0) {
@@ -607,7 +607,7 @@ export class SettingsStore {
           rawAppearance.codeSize !== settings.appearance.codeSize))
     if (read.kind === 'failed') {
       log.error(
-        `Could not read ${path}: ${read.reason}; it stays as it is, and Kettu runs with the ` +
+        `Could not read ${path}: ${read.reason}; it stays as it is, and Oinas runs with the ` +
           'default settings and saves no change of them until it reads',
       )
       const store = new SettingsStore(settings, false, userDataPath, savedListen, false, locked)
@@ -684,7 +684,7 @@ export class SettingsStore {
       }
       if (inspected.kind === 'newer-version') {
         throw new SettingsError(
-          'settings.json comes from a newer version of Kettu; changes were not saved.',
+          'settings.json comes from a newer version of Oinas; changes were not saved.',
         )
       }
       if (inspected.kind === 'invalid') {
@@ -718,7 +718,7 @@ export class SettingsStore {
   get cannotSaveReason(): string | null {
     if (this.unread) return 'Could not read settings.json; changes were not saved.'
     if (this.readOnlyFile) {
-      return 'settings.json comes from a newer version of Kettu; changes were not saved.'
+      return 'settings.json comes from a newer version of Oinas; changes were not saved.'
     }
     if (!this.writer) return 'settings.json cannot be written; changes were not saved.'
     return null

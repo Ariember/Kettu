@@ -144,7 +144,7 @@ export class SealedBlobStore {
 
   async sealText(text: string): Promise<string> {
     const key = this.getKey()
-    if (!key) throw new Error('Kettu cannot keep a sealed backup on this computer now')
+    if (!key) throw new Error('Oinas cannot keep a sealed backup on this computer now')
     const id = randomUUID()
     await mkdir(this.folder, { recursive: true, mode: 0o700 })
     const file = path.join(this.folder, `${id}.bin`)
@@ -156,7 +156,7 @@ export class SealedBlobStore {
   async unsealText(id: string): Promise<string> {
     if (!BLOB_ID_RE.test(id)) throw new Error('Invalid sealed backup id')
     const key = this.getKey()
-    if (!key) throw new Error('Kettu cannot open its sealed backups on this computer now')
+    if (!key) throw new Error('Oinas cannot open its sealed backups on this computer now')
     return unseal(key, await readFile(path.join(this.folder, `${id}.bin`)))
   }
 
@@ -304,7 +304,7 @@ export class SealedConfigBackups {
 
   private assertWritableLedger(): void {
     if (this.deps.ledger.readOnly) {
-      throw new Error('The config backup record is from a newer version of Kettu and is read-only')
+      throw new Error('The config backup record is from a newer version of Oinas and is read-only')
     }
     if (this.ledgerUnreadable) {
       throw new Error('Could not read the config backup record; refusing to modify config')
@@ -354,7 +354,7 @@ export class SealedConfigBackups {
     if (this.deps.key()) return
     if (this.deps.ensureKey) await this.deps.ensureKey()
     if (!this.deps.key()) {
-      throw new Error('Kettu cannot keep a sealed backup on this computer now')
+      throw new Error('Oinas cannot keep a sealed backup on this computer now')
     }
   }
 

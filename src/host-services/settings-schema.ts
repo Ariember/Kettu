@@ -1243,7 +1243,7 @@ function parseDisabledGroups(raw: unknown, path: string): KettuBuiltinGroup[] | 
   for (let i = 0; i < raw.length; i++) {
     const item = raw[i]
     if (!isKettuBuiltinGroup(item)) {
-      return `"${path}[${i}]" must be a known Kettu built-in group`
+      return `"${path}[${i}]" must be a known Oinas built-in group`
     }
     if (!seen.has(item)) {
       seen.add(item)
@@ -2558,7 +2558,7 @@ export function validateSettingsPatch(raw: unknown): SettingsPatch {
           }
           if ('autoCompactThreshold' in entry) {
             if (!takesKettuAutoCompact(harnessId)) {
-              problems.push(`"agents.${harnessId}" has no Kettu auto-compact threshold`)
+              problems.push(`"agents.${harnessId}" has no Oinas auto-compact threshold`)
             } else if (
               entry.autoCompactThreshold !== null &&
               !isAgyAutoCompactThreshold(entry.autoCompactThreshold)
@@ -3523,7 +3523,7 @@ export function parseSettingsFile(raw: unknown): LoadedSettings {
         }
         if (entry.autoCompactThreshold !== undefined) {
           const problem = !takesKettuAutoCompact(harnessId)
-            ? `"agents.${harnessId}" has no Kettu auto-compact threshold`
+            ? `"agents.${harnessId}" has no Oinas auto-compact threshold`
             : isAgyAutoCompactThreshold(entry.autoCompactThreshold)
               ? null
               : `"agents.${harnessId}.autoCompactThreshold" must be false or a whole percent from ${AGY_AUTO_COMPACT_SPEC.min} to ${AGY_AUTO_COMPACT_SPEC.max}`

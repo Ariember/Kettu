@@ -779,7 +779,7 @@ export class LiveNative {
     const configured = this.settings.snapshot().remote.name?.trim()
     if (configured) return configured
     const raw = (this.options.hostName ?? hostname)()
-    return normalizeDeviceName(raw) ?? 'Kettu'
+    return normalizeDeviceName(raw) ?? 'Oinas'
   }
 
   private resolveLocale(): Locale {
@@ -3342,7 +3342,7 @@ export class LiveNative {
           reason: checked.reason,
           error: new NativePluginError(
             code,
-            'The protocol converter manifest entry does not match this Kettu build.',
+            'The protocol converter manifest entry does not match this Oinas build.',
           ),
         }
       }

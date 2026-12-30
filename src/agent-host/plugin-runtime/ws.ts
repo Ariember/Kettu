@@ -101,7 +101,7 @@ function parseHeaders(raw: unknown): Record<string, string> {
       throw new Error(`Header "${name.slice(0, 100)}" is invalid`)
     }
     if (FORBIDDEN_HEADERS.has(name.toLowerCase())) {
-      throw new Error(`Header "${name}" is managed by Kettu`)
+      throw new Error(`Header "${name}" is managed by Oinas`)
     }
     out[name] = value
   }

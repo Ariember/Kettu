@@ -302,7 +302,7 @@ export class PluginProjectAddService implements PluginProjectsDeps {
       }
 
       if (this.deps.interactivePorts().length === 0) {
-        throw new Error('No Kettu client is connected to confirm adding this project')
+        throw new Error('No Oinas client is connected to confirm adding this project')
       }
 
       const plugin = this.deps.pluginInfo(pluginId)
@@ -386,7 +386,7 @@ export class PluginProjectAddService implements PluginProjectsDeps {
   /** Applies the user's answer to a pending confirmation card; the first answer wins everywhere. */
   async answer(requestId: string, allow: boolean, portId: string): Promise<void> {
     if (this.deps.isInteractivePort && !this.deps.isInteractivePort(portId)) {
-      throw new HostError('forbidden', 'Only a connected Kettu client may confirm adding a project')
+      throw new HostError('forbidden', 'Only a connected Oinas client may confirm adding a project')
     }
     const entry = this.pending.get(requestId)
     if (!entry || entry.answering) {
@@ -485,7 +485,7 @@ export class PluginProjectAddService implements PluginProjectsDeps {
       clearTimeout(entry.timer)
       this.rejectWaiters(
         entry,
-        new Error('No Kettu client remained connected to confirm adding this project'),
+        new Error('No Oinas client remained connected to confirm adding this project'),
       )
     }
   }

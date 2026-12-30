@@ -134,7 +134,7 @@ export async function readAccount(
   if (read.kind === 'ok') {
     const version = (read.value as { version?: unknown } | null)?.version
     if (typeof version === 'number' && version > VERSION) {
-      warn(`${path} is from a newer version of Kettu; signed out until signing in again`)
+      warn(`${path} is from a newer version of Oinas; signed out until signing in again`)
       return null
     }
   }

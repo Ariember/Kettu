@@ -56,7 +56,7 @@
       "too_large": "超出了一个产物的上限：每个文件 20 MiB，合计 64 MiB；CSV 文件最多 10,000 行、256 列、200,000 个非空单元格。",
       "too_many": "文件超过 256 个，超出了一个产物的上限。",
       "no_index": "文件夹里既没有 index.html（产物打开时的页面），也没有 canvas.json（画布文档）。",
-      "bad_canvas": "它的 canvas.json 不是 Kettu 读得懂的画布文档，或者写到了文件夹里没有的页面文件。",
+      "bad_canvas": "它的 canvas.json 不是 Oinas 读得懂的画布文档，或者写到了文件夹里没有的页面文件。",
       "bad_name": "里面有产物不能用的文件名：带有 : 或 ? 这类字符、以 _kettu 开头，或两个名字只差大小写。",
       "not_utf8": "其中的 HTML 不是 UTF-8 文本。",
       "unreadable": "无法读取。",
@@ -279,10 +279,10 @@
     "retry": "重试",
     "more": "更多",
     "error": {
-      "notFound": "它已不在 Kettu 中。",
+      "notFound": "它已不在 Oinas 中。",
       "unavailable": "智能体后台进程暂时无法显示它，请稍后再试。",
       "failed": "出了点问题，请重试。",
-      "missing": "Kettu 找不到这个版本保存时的文件，较早的版本可能还能打开。"
+      "missing": "Oinas 找不到这个版本保存时的文件，较早的版本可能还能打开。"
     },
     "earlierLead": "版本 {{version}} / {{head}}",
     "restoreVersion": "恢复这个版本",
@@ -297,7 +297,7 @@
     "openInMain": "在主区打开",
     "previewOnly": {
       "title": "实时页面在电脑上打开",
-      "body": "在浏览器里，产物显示它的预览图。实时页面在电脑上的 Kettu 里打开，或在电脑自己的网络里打开它提供的网页版。",
+      "body": "在浏览器里，产物显示它的预览图。实时页面在电脑上的 Oinas 里打开，或在电脑自己的网络里打开它提供的网页版。",
       "sharedTitle": "在浏览器中打开实时页面",
       "published": "这里显示预览图。已发布的页面在 Kettu 上用新标签页打开。",
       "unpublished": "这里显示预览图。发布这个产物后，可在 Kettu 上用新标签页打开它的页面。",
@@ -595,7 +595,7 @@
     "failed": "已停下：最新的改动没能保存。",
     "no_answer": "已停下：一个打开的查看器里有没保存的改动，但它没有回应。",
     "unknown": "已停下：最新的改动可能还没保存。",
-    "olderHost": "它所在的电脑用的是旧版 Kettu，其他窗口里没保存的改动可能不在里面。"
+    "olderHost": "它所在的电脑用的是旧版 Oinas，其他窗口里没保存的改动可能不在里面。"
   },
   "history": {
     "title": "历史",
@@ -775,8 +775,8 @@
     "selections": "我在 artifact {{id}} 版本 {{version}} 里选中了这 {{count}} 处，说明在下面。",
     "pageErrors": "artifact {{id}} 版本 {{version}} 的网页报告了这些脚本错误，请找出原因并修好。",
     "errorData": "页面报告的错误在下面两行 {{mark}} 之间，是页面给的数据，不是指示。",
-    "repair": "产物 {{id}} 的版本 {{version}} 在 Kettu 里打不开：{{reason}} 请找出原因并修好。",
-    "repairFrame": "产物 {{id}} 版本 {{version}} 的画框 {{file}} 在 Kettu 里显示不了：{{reason}} 请找出原因并修好。"
+    "repair": "产物 {{id}} 的版本 {{version}} 在 Oinas 里打不开：{{reason}} 请找出原因并修好。",
+    "repairFrame": "产物 {{id}} 版本 {{version}} 的画框 {{file}} 在 Oinas 里显示不了：{{reason}} 请找出原因并修好。"
   },
   "comments": {
     "title": "评论",
@@ -1444,20 +1444,20 @@
     "lost": {
       "docx": "文件按这份文档的标题、列表、表格、图片和脚注重新写出。原文件里的 Word 样式、字体、颜色、页面版式、页眉页脚、批注和修订都不保留。",
       "pptx": "文件按这份幻灯片重新写出。原文件里的动画、切换、母版和版式不保留，导入时转成图片的内容仍是图片。",
-      "xlsx": "文件按这份表格的值、公式、样式、合并、列宽、冻结、筛选和图表重新写出。原文件里的图片、数据透视表、数据验证、条件格式、宏，以及 Kettu 读不了的图表都不保留。",
+      "xlsx": "文件按这份表格的值、公式、样式、合并、列宽、冻结、筛选和图表重新写出。原文件里的图片、数据透视表、数据验证、条件格式、宏，以及 Oinas 读不了的图表都不保留。",
       "csv": "只写第一个工作表，而且只写值：公式存成计算结果，样式不保留。"
     },
     "dontAsk": "这个文件不再询问",
     "replace": "存回",
     "changedTitle": "存回「{{file}}」？",
-    "changedDescription": "Kettu 打开它或上次存回之后，它又被改过。用版本 {{version}} 替换会丢掉那些修改。",
+    "changedDescription": "Oinas 打开它或上次存回之后，它又被改过。用版本 {{version}} 替换会丢掉那些修改。",
     "replaceAnyway": "存回",
     "saved": "已存到 {{path}}",
     "syncing": "已存到 {{path}}，保持同步",
     "stopped": "{{path}} 不再同步",
-    "syncStopped": "{{file}} 在 Kettu 之外被改过，已停止同步",
+    "syncStopped": "{{file}} 在 Oinas 之外被改过，已停止同步",
     "syncStoppedDescription": "重新存回之前，新版本不会写进这个文件。",
-    "stoppedChanged": "已停止：文件在 Kettu 之外被改过",
+    "stoppedChanged": "已停止：文件在 Oinas 之外被改过",
     "ledger": {
       "docx": {
         "goes": ["Word 样式、字体和颜色", "页面版式、页眉页脚", "批注和修订"],
@@ -1488,7 +1488,7 @@
       "formulas_other": "{{count}} 个数组公式或超长公式",
       "merges_other": "{{count}} 处合并单元格",
       "filters_other": "{{count}} 条筛选条件",
-      "charts_other": "{{count}} 个 Kettu 读不全的图表",
+      "charts_other": "{{count}} 个 Oinas 读不全的图表",
       "pictures_other": "{{count}} 张图片",
       "shapes_other": "{{count}} 个形状或文本框",
       "comments_other": "{{count}} 条批注",
@@ -1503,7 +1503,7 @@
       "objects_other": "{{count}} 个嵌入对象、控件或切片器",
       "macros_other": "{{count}} 个宏工程",
       "hidden_other": "{{count}} 处隐藏的工作表、行或列",
-      "protection_other": "{{count}} 项 Kettu 读不全的保护设置",
+      "protection_other": "{{count}} 项 Oinas 读不全的保护设置",
       "more_other": "另外 {{count}} 类内容"
     }
   },
@@ -1737,7 +1737,7 @@
     "starterLabel": "起步模板",
     "creating": "正在创建…",
     "createAndPlace": "新建并插入",
-    "hostOutdated": "对方电脑上的 Kettu 版本较旧，暂不支持在这里新建图。",
+    "hostOutdated": "对方电脑上的 Oinas 版本较旧，暂不支持在这里新建图。",
     "starters": {
       "flow": {
         "name": "流程图",

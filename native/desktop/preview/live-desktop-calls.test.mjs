@@ -1808,7 +1808,7 @@ export async function verifyLiveDesktopCalls({
           if (trashMode === 'throw') throw new Error(`trash boom ${CANARY}`)
           if (trashMode === 'bad-string') return `bad\nerror`
           if (trashMode === 'bad-type') return undefined
-          if (trashMode === 'fail') return 'This computer has no trash that Kettu can use.'
+          if (trashMode === 'fail') return 'This computer has no trash that Oinas can use.'
           return null
         },
         revealPath: async (target, isDirectory, signal) => {
@@ -1934,7 +1934,7 @@ export async function verifyLiveDesktopCalls({
       callId: 1053,
       paths: [validFilePath],
     })
-    assert.equal(await fileMock.waitTrash(1053), 'This computer has no trash that Kettu can use.')
+    assert.equal(await fileMock.waitTrash(1053), 'This computer has no trash that Oinas can use.')
 
     revealMode = 'throw'
     fileActionCalls.handle(fileMock.host, {

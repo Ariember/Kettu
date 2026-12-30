@@ -266,8 +266,8 @@ fn connector(this: &Workbench, data: &Snapshot, cx: &mut Context<Workbench>) -> 
     };
     let hint = match data.issue {
         Some(Issue::Occupied) => t.tr(
-            "Another copy of Kettu is using the connector. Close it and try again.",
-            "另一个 Kettu 实例正在使用连接器，请关闭后重试。",
+            "Another copy of Oinas is using the connector. Close it and try again.",
+            "另一个 Oinas 实例正在使用连接器，请关闭后重试。",
         ),
         Some(Issue::Registration) => t.tr(
             "Registration failed. Check the desktop installation and permissions.",

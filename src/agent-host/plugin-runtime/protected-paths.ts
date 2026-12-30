@@ -85,7 +85,7 @@ const FRESH_MS = 5_000
 /** Looking at a project on a drive that does not answer never holds up the others. */
 const PROJECT_MS = 2_000
 export const PROTECTED_MESSAGE =
-  "is not open to plugins: it is in Kettu's own data, or where the computer, a browser, an agent or a tool keeps keys and sign-ins"
+  "is not open to plugins: it is in Oinas's own data, or where the computer, a browser, an agent or a tool keeps keys and sign-ins"
 export const STARTS_MESSAGE =
   'cannot be changed by a file call: the system, a shell, Git or an agent runs what is in it. A plugin that needs to change it uses process.run'
 export const DECIDES_MESSAGE =

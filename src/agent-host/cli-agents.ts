@@ -248,7 +248,7 @@ export function cliAgentsCommand(options: {
 }
 
 const DISABLED_MESSAGE =
-  'Local CLI agent control is disabled. In the Kettu app, turn on "Command line" under Marketplace > Installed > Built into Kettu; on a daemon, run `kettu agents on`.'
+  'Local CLI agent control is disabled. In the Oinas app, turn on "Command line" under Marketplace > Installed > Built into Oinas; on a daemon, run `kettu agents on`.'
 
 /** Handles local `/cli/agents` RPC requests with strict opt-in gating and CLI ownership checks. */
 export class CliAgentsService {
@@ -518,7 +518,7 @@ export class CliAgentsService {
     if (matches.length > 1) {
       throw new CliAgentsError(
         'invalid',
-        `Session id "${id}" matched multiple CLI sessions; pass the exact Kettu session id.`,
+        `Session id "${id}" matched multiple CLI sessions; pass the exact Oinas session id.`,
       )
     }
     throw new CliAgentsError('not_found', `Session "${id}" was not found.`)

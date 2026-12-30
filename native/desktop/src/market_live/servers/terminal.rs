@@ -46,8 +46,8 @@ impl Workbench {
                                 .text_size(px(12.5))
                                 .text_color(t.c("shell-muted"))
                                 .child(t.tr(
-                                    "Share Kettu's MCP servers with CLI agents and desktop apps via Kettu's bridge, with automatic encrypted backups before writing.",
-                                    "通过 Kettu 桥接向本机命令行智能体与其他桌面应用同步 MCP 服务器；修改任何配置前都会先预览差异并自动备份。",
+                                    "Share Oinas's MCP servers with CLI agents and desktop apps via Oinas's bridge, with automatic encrypted backups before writing.",
+                                    "通过 Oinas 桥接向本机命令行智能体与其他桌面应用同步 MCP 服务器；修改任何配置前都会先预览差异并自动备份。",
                                 )),
                         ),
                 )
@@ -139,7 +139,7 @@ impl Workbench {
                         format!("{} external change(s)", item.changed)
                     }
                 } else if item.on {
-                    t.tr("Using Kettu MCP", "已接入 Kettu MCP").to_owned()
+                    t.tr("Using Oinas MCP", "已接入 Oinas MCP").to_owned()
                 } else if t.zh {
                     format!("自有 {} 项服务", item.own)
                 } else {
@@ -342,14 +342,14 @@ impl Workbench {
                             .text_color(t.c("shell-muted"))
                             .child(if t.zh {
                                 format!(
-                                    "将修改 {} 个配置文件（写入前自动加密备份），导入 {} 项已有服务，写入 {} 项 Kettu MCP 桥接。",
+                                    "将修改 {} 个配置文件（写入前自动加密备份），导入 {} 项已有服务，写入 {} 项 Oinas MCP 桥接。",
                                     plan.files.len(),
                                     plan.imports.len(),
                                     plan.entries.len()
                                 )
                             } else {
                                 format!(
-                                    "Updates {} config file(s) (backed up first), imports {} existing server(s), and adds {} Kettu MCP bridge entry(ies).",
+                                    "Updates {} config file(s) (backed up first), imports {} existing server(s), and adds {} Oinas MCP bridge entry(ies).",
                                     plan.files.len(),
                                     plan.imports.len(),
                                     plan.entries.len()
@@ -504,13 +504,13 @@ impl Workbench {
                             .text_color(t.c("shell-muted"))
                             .child(if t.zh {
                                 format!(
-                                    "将恢复 {} 项原有服务，并移除 {} 项 Kettu 写入的桥接条目。",
+                                    "将恢复 {} 项原有服务，并移除 {} 项 Oinas 写入的桥接条目。",
                                     plan.back.len(),
                                     plan.removed.len()
                                 )
                             } else {
                                 format!(
-                                    "Restores {} original entry(ies) and removes {} Kettu bridge entry(ies).",
+                                    "Restores {} original entry(ies) and removes {} Oinas bridge entry(ies).",
                                     plan.back.len(),
                                     plan.removed.len()
                                 )
@@ -655,7 +655,7 @@ impl Workbench {
                                     .child(
                                         button_base(
                                             ("srv-drift-kettu", idx),
-                                            t.tr("Restore Kettu", "恢复 Kettu"),
+                                            t.tr("Restore Oinas", "恢复 Oinas"),
                                             None,
                                             if !keep_file {
                                                 BtnVariant::SolidInk

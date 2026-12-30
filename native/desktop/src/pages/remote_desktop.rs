@@ -154,8 +154,8 @@ impl Workbench {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.notice(
                                 this.theme.tr(
-                                    "Local preview: pairing another computer requires a connected Kettu host.",
-                                    "本地预览：配对添加电脑需要接入 Kettu 远程主机服务。",
+                                    "Local preview: pairing another computer requires a connected Oinas host.",
+                                    "本地预览：配对添加电脑需要接入 Oinas 远程主机服务。",
                                 ),
                                 cx,
                             );
@@ -241,8 +241,8 @@ impl Workbench {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.notice(
                                 this.theme.tr(
-                                    "Local preview: pairing another computer requires a connected Kettu host.",
-                                    "本地预览：配对添加电脑需要接入 Kettu 远程主机服务。",
+                                    "Local preview: pairing another computer requires a connected Oinas host.",
+                                    "本地预览：配对添加电脑需要接入 Oinas 远程主机服务。",
                                 ),
                                 cx,
                             );

@@ -847,7 +847,7 @@ export class MemoryService {
       return { layer: 'bot', bot: { id: scope.botId, name } }
     }
     const known = this.knownProject(scope.project)
-    if (!known) throw new MemoryError('not_found', `Kettu has no project at ${scope.project}.`)
+    if (!known) throw new MemoryError('not_found', `Oinas has no project at ${scope.project}.`)
     const key = needPortableKey
       ? await resolvePortableProjectKey(
           known,

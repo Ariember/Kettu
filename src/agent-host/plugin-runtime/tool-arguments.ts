@@ -131,7 +131,7 @@ function refuseClosedSetting(id: unknown): void {
   if (!reason) return
   throw new Error(
     `"${String(id)}" is closed to plugins: ${TOOL_CLOSED[reason]}. Only the user changes it, in ` +
-      'Kettu.',
+      'Oinas.',
   )
 }
 

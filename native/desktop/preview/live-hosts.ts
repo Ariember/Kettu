@@ -145,7 +145,7 @@ export type {
   WorkspacePageResponse,
 }
 
-const DEVICE_MODEL = 'Kettu Desktop'
+const DEVICE_MODEL = 'Oinas Desktop'
 
 const LIST_KEYS = new Set(['action'])
 const PAIR_KEYS = new Set(['action', 'link'])

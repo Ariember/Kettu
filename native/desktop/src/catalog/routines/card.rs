@@ -189,8 +189,8 @@ impl Grid {
                     .pt(px(18.))
                     .pb(px(self.pad_bottom))
                     .child(div().text_size(px(12.)).text_color(t.c("text-tertiary")).child(t.tr(
-                        "Routines run only while Kettu is open. They pause when an agent has less than 10% of a plan limit left.",
-                        "定时任务只在 Kettu 打开时运行。智能体距离套餐限额不到 10% 时，定时任务会暂停。",
+                        "Routines run only while Oinas is open. They pause when an agent has less than 10% of a plan limit left.",
+                        "定时任务只在 Oinas 打开时运行。智能体距离套餐限额不到 10% 时，定时任务会暂停。",
                     )))
                     .into_any_element();
             }

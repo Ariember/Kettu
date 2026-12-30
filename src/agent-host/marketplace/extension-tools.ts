@@ -218,7 +218,7 @@ export const EXTENSION_TOOLS: Tool[] = [
     title: 'Switch or configure installed extensions',
     description:
       'Atomically turns installed plugins or skills on/off, changes their target agents, or ' +
-      'switches the active Kettu color theme (1 to 20 changes per call). ' +
+      'switches the active Oinas color theme (1 to 20 changes per call). ' +
       `${PROMPT_INJECTION_GUARD} ` +
       'Applies directly with inline Undo in interactive sessions when Strict permissions is off; ' +
       'otherwise waits for a confirmation card. Enabling a plugin never applies a held permission ' +
@@ -1698,7 +1698,7 @@ export class ExtensionTools {
     if (alwaysAsk && pluginOfCaller(sessionId) !== null) {
       discard?.()
       throw new Refusal(
-        'Nothing was done: Kettu asks the user before it adds this skill, and a plugin has no ' +
+        'Nothing was done: Oinas asks the user before it adds this skill, and a plugin has no ' +
           'session to ask them in. Only they add it, in the Marketplace.',
       )
     }
@@ -2081,7 +2081,7 @@ export class ExtensionTools {
           }
           if (builtin.disabledByGroup) {
             throw new Refusal(
-              `Built-in skill "${builtin.name}" is disabled because its Kettu built-in MCP group is turned off.`,
+              `Built-in skill "${builtin.name}" is disabled because its Oinas built-in MCP group is turned off.`,
             )
           }
           const dedup = `builtin_skill:${builtin.name}:enabled`

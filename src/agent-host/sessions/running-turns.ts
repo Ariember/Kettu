@@ -17,7 +17,7 @@ const UNSURE_NOTE =
   'The last message may not have reached you before that. If the conversation so far lacks it, it follows here and is yours to work on. If you already have it, ignore this copy and do nothing twice.'
 
 const EARLIER_NOTE =
-  'Kettu was restarted while the message below was worked on, and it may not have reached you. If the conversation so far has it already, ignore this copy and do nothing twice. A newer message follows it.'
+  'Oinas was restarted while the message below was worked on, and it may not have reached you. If the conversation so far has it already, ignore this copy and do nothing twice. A newer message follows it.'
 
 export interface RunningTurnsHost {
   readonly live: ReadonlyMap<string, Live>

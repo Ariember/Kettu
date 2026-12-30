@@ -120,11 +120,11 @@ const MOBILE_TABLET_UA =
 
 const EXTERNAL_UNAVAILABLE =
   'External Chrome is not connected. Open Chrome 144+, enable remote debugging at ' +
-  'chrome://inspect/#remote-debugging, or switch this session back to Kettu built-in browser.'
+  'chrome://inspect/#remote-debugging, or switch this session back to Oinas built-in browser.'
 
 const EXTENSION_UNAVAILABLE =
   'Kettu browser extension is not connected. Install Kettu Browser Connector in Chrome or Edge ' +
-  '(or open your browser profile), or switch this session to Chrome direct / Kettu built-in browser.'
+  '(or open your browser profile), or switch this session to Chrome direct / Oinas built-in browser.'
 
 export class ExternalBrowserManager {
   // Chrome 144+ DevToolsActivePort direct-connection state.
@@ -509,7 +509,7 @@ export class ExternalBrowserManager {
     if (!this.isIsolated(sessionId)) return
     throw new ToolFailure(
       'not_allowed',
-      'Isolated Bot sessions cannot control your desktop browser. Use Kettu built-in browser instead.',
+      'Isolated Bot sessions cannot control your desktop browser. Use Oinas built-in browser instead.',
     )
   }
 
@@ -680,7 +680,7 @@ export class ExternalBrowserManager {
         const currentTarget = builtinBrowserTarget(options.builtinOnline)
         return {
           result: {
-            text: 'This isolated Bot work session is already locked to Kettu built-in browser.',
+            text: 'This isolated Bot work session is already locked to Oinas built-in browser.',
             value: {
               switched: false,
               engine: 'builtin',
@@ -694,7 +694,7 @@ export class ExternalBrowserManager {
         error: {
           code: 'not_allowed',
           message:
-            'Isolated Bot work sessions are restricted to Kettu built-in browser and cannot switch to an external desktop browser.',
+            'Isolated Bot work sessions are restricted to Oinas built-in browser and cannot switch to an external desktop browser.',
         },
       }
     }
@@ -706,7 +706,7 @@ export class ExternalBrowserManager {
       if (prevEngine === 'builtin') {
         return {
           result: {
-            text: 'This session is already bound to Kettu built-in browser.',
+            text: 'This session is already bound to Oinas built-in browser.',
             value: {
               switched: false,
               engine: 'builtin',
@@ -723,7 +723,7 @@ export class ExternalBrowserManager {
       }).teardown
       return {
         result: {
-          text: 'Switched this session to Kettu built-in browser. Subsequent browser_* calls will use the built-in browser.',
+          text: 'Switched this session to Oinas built-in browser. Subsequent browser_* calls will use the built-in browser.',
           value: {
             switched: true,
             engine: 'builtin',
@@ -918,7 +918,7 @@ export class ExternalBrowserManager {
   /** Switches a session between Kettu built-in, Kettu extension, and Chrome 144+ direct. */
   setSessionEngine(sessionId: string, engine: SessionBrowserEngine): ExternalBrowserSessionState {
     if (this.isIsolated(sessionId) && engine !== 'builtin') {
-      throw new Error('Isolated Bot sessions must use Kettu built-in browser')
+      throw new Error('Isolated Bot sessions must use Oinas built-in browser')
     }
     return this.transitionSessionTarget(sessionId, {
       engine,
@@ -930,7 +930,7 @@ export class ExternalBrowserManager {
   /** Switches a session directly to a specific connected browser extension profile (user-initiated). */
   setSessionExtensionInstance(sessionId: string, instanceId: string): ExternalBrowserSessionState {
     if (this.isIsolated(sessionId)) {
-      throw new Error('Isolated Bot sessions must use Kettu built-in browser')
+      throw new Error('Isolated Bot sessions must use Oinas built-in browser')
     }
     const conn = this.extensionServer.getConnection(instanceId)
     if (!conn || !conn.alive) {
@@ -3559,9 +3559,9 @@ export class ExternalBrowserManager {
           : null
     const agentName =
       sid && this.focusedSession?.sessionId === sid
-        ? (this.focusedSession.agentName ?? this.deps.agentLabel?.(sid) ?? 'Kettu Agent')
+        ? (this.focusedSession.agentName ?? this.deps.agentLabel?.(sid) ?? 'Oinas Agent')
         : sid
-          ? (this.deps.agentLabel?.(sid) ?? 'Kettu Agent')
+          ? (this.deps.agentLabel?.(sid) ?? 'Oinas Agent')
           : null
 
     const tabControls: ExtensionTabControlPayload[] = []
@@ -3586,8 +3586,8 @@ export class ExternalBrowserManager {
         this.focusedSession?.sessionId === candidate.sessionId
           ? (this.focusedSession.agentName ??
             this.deps.agentLabel?.(candidate.sessionId) ??
-            'Kettu Agent')
-          : (this.deps.agentLabel?.(candidate.sessionId) ?? 'Kettu Agent')
+            'Oinas Agent')
+          : (this.deps.agentLabel?.(candidate.sessionId) ?? 'Oinas Agent')
       tabControls.push({
         tabId: parsed.tabId,
         sessionId: candidate.sessionId,
@@ -4226,7 +4226,7 @@ export class ExternalBrowserManager {
         {
           kind: control.kind,
           agentName:
-            control.kind === 'idle' ? '' : this.deps.agentLabel?.(sessionId) || 'Kettu Agent',
+            control.kind === 'idle' ? '' : this.deps.agentLabel?.(sessionId) || 'Oinas Agent',
           reason: control.kind === 'asks' ? control.ask.reason : null,
           locale,
         },
@@ -4252,7 +4252,7 @@ export class ExternalBrowserManager {
 
     const script = buildExternalOverlayScript({
       kind: control.kind,
-      agentName: this.deps.agentLabel?.(sessionId) || 'Kettu Agent',
+      agentName: this.deps.agentLabel?.(sessionId) || 'Oinas Agent',
       reason: control.kind === 'asks' ? control.ask.reason : null,
       locale,
       theme,
@@ -5523,7 +5523,7 @@ export class ExternalBrowserManager {
       extId,
       {
         kind: control.kind,
-        agentName: this.deps.agentLabel?.(session.sessionId) || 'Kettu Agent',
+        agentName: this.deps.agentLabel?.(session.sessionId) || 'Oinas Agent',
         reason: control.kind === 'asks' ? control.ask.reason : null,
         locale: this.overlayLocale(),
       },

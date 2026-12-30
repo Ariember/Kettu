@@ -903,7 +903,7 @@ export function noCapability(message: { id: string; kind: string }): RuntimeAnsw
     v: RUNTIME_VERSION,
     id: message.id,
     ok: false,
-    error: { code: 'unsupported', message: 'Kettu offers no such capability here' },
+    error: { code: 'unsupported', message: 'Oinas offers no such capability here' },
   }
 }
 

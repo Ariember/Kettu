@@ -548,7 +548,7 @@ fn system(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
                             ghost_btn(
                                 t,
                                 "perm-sys-fda-reveal-app",
-                                t.tr("Show Kettu.app", "显示 Kettu.app"),
+                                t.tr("Show Oinas.app", "显示 Oinas.app"),
                                 cx,
                                 |this, _, cx| {
                                     if !busy(this) {

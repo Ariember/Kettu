@@ -777,7 +777,7 @@ export function checkPick(
     // Allow Auto to explicitly reuse the starting session's custom/gateway model.
     line('model', true)
   } else if (agent.models === null) {
-    line('model', false, `Kettu does not know ${agent.name}'s models yet; leave model out.`)
+    line('model', false, `Oinas does not know ${agent.name}'s models yet; leave model out.`)
   } else {
     const listed = agent.models.map((m) => m.value)
     line(

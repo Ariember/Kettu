@@ -14,8 +14,8 @@ export const ERROR_CHARS = REPORT_ERROR_MAX
 export const REPORTS_PER_DAY = 3
 
 const REPORT_GUIDANCE =
-  'Only for problems with Kettu itself: a Kettu tool failing or returning something wrong, an ' +
-  'error of the Kettu app or host, or the user saying something in Kettu is wrong or asking you ' +
+  'Only for problems with Oinas itself: an Oinas tool failing or returning something wrong, an ' +
+  'error of the Oinas app or host, or the user saying something in Oinas is wrong or asking you ' +
   "to report it. Never for bugs in the user's project, outages or limits of your model " +
   "provider, or your own mistakes. Write in the user's language so they can read what is sent. " +
   'Leave out secrets, and quote only the lines of code or conversation the report needs. ' +
@@ -24,7 +24,7 @@ const REPORT_GUIDANCE =
 export const REPORT_TOOLS: Tool[] = [
   {
     name: REPORT_TOOL,
-    title: 'Report a problem with Kettu',
+    title: 'Report a problem with Oinas',
     description: `Drafts a problem report for the Kettu team, which the user reviews and sends. ${REPORT_GUIDANCE}`,
     inputSchema: {
       type: 'object',
@@ -45,7 +45,7 @@ export const REPORT_TOOLS: Tool[] = [
         error: {
           type: 'string',
           maxLength: ERROR_CHARS,
-          description: 'The error text as Kettu returned it, if there was one.',
+          description: 'The error text as Oinas returned it, if there was one.',
         },
       },
       required: ['title', 'details'],

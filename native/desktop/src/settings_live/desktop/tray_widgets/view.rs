@@ -456,7 +456,7 @@ impl Workbench {
         } else {
             "Ctrl+O"
         };
-        let label = t.tr("Open Kettu", "打开 Kettu");
+        let label = t.tr("Open Oinas", "打开 Oinas");
         let inner = match size {
             WidgetSize::S1x1 => col()
                 .w_full()
@@ -469,7 +469,7 @@ impl Workbench {
                     div()
                         .text_size(px(t.ui - 2.))
                         .text_color(t.c("text-secondary"))
-                        .child("Kettu"),
+                        .child("Oinas"),
                 ),
             _ => row()
                 .w_full()

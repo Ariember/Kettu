@@ -2,15 +2,15 @@
   "sessionChange": {
     "archive": {
       "running": "正在归档…",
-      "notFound": "{{agent}} 那边没有找到这个会话，只在 Kettu 里归档了。"
+      "notFound": "{{agent}} 那边没有找到这个会话，只在 Oinas 里归档了。"
     },
     "unarchive": {
       "running": "正在恢复…",
-      "notFound": "{{agent}} 那边没有找到这个会话，只在 Kettu 里恢复了。"
+      "notFound": "{{agent}} 那边没有找到这个会话，只在 Oinas 里恢复了。"
     },
     "delete": {
       "running": "正在删除…",
-      "notFound": "{{agent}} 那边没有找到这个会话，只在 Kettu 里删除了。"
+      "notFound": "{{agent}} 那边没有找到这个会话，只在 Oinas 里删除了。"
     }
   },
   "nav": {
@@ -135,7 +135,7 @@
       "openSettings": "打开设置",
       "showShortcuts": "显示快捷键",
       "toggleSidebar": "显示或隐藏侧边栏",
-      "starKettu": "在 GitHub 上 Star Kettu",
+      "starKettu": "在 GitHub 上 Star Oinas",
       "gitCommit": "提交…",
       "gitCommitAndPush": "提交并推送…",
       "gitFetch": "抓取",
@@ -334,8 +334,8 @@
       "noSessions": "项目会从侧边栏隐藏，随时可以在 设置 › 已归档 里恢复",
       "running_other": "正在运行的 {{count}} 个会话会先停下",
       "runningWork": "归档会停止以下正在运行的工作：",
-      "runningWorkUnknown": "Kettu 没能确认这里是否还有正在运行的工作。归档会停止仍在运行的工作。",
-      "runningWorkPartialUnknown": "Kettu 没能检查全部会话，其他正在运行的工作也可能会停止。",
+      "runningWorkUnknown": "Oinas 没能确认这里是否还有正在运行的工作。归档会停止仍在运行的工作。",
+      "runningWorkPartialUnknown": "Oinas 没能检查全部会话，其他正在运行的工作也可能会停止。",
       "folderStays": "文件夹和文件不会删",
       "folderStaysOn": "{{host}} 上的文件夹和文件不会删",
       "separator": "；",
@@ -349,7 +349,7 @@
     "remove": {
       "title": "移除「{{name}}」？",
       "sessions_other": "<b>{{count}} 个会话</b>和它们的记录，含已归档的",
-      "noSessions": "它在 Kettu 里没有会话。",
+      "noSessions": "它在 Oinas 里没有会话。",
       "running_other": "正在运行的 <b>{{count}} 个</b>会先停下",
       "folderStays": "文件夹和里面的文件，留在这台电脑上",
       "folderStaysOn": "文件夹和里面的文件，留在 {{host}} 上",
@@ -369,7 +369,7 @@
       "changing": "正在更换文件夹…",
       "title": "更换「{{name}}」的文件夹？",
       "checking": "正在查看哪些内容要一起改…",
-      "body": "Kettu 会把这个项目改到新的文件夹。磁盘上的文件不移动，也不删除。",
+      "body": "Oinas 会把这个项目改到新的文件夹。磁盘上的文件不移动，也不删除。",
       "from": "现在",
       "to": "换成",
       "follows": "一起改",
@@ -389,10 +389,10 @@
       "messages": "消息和提示词里写到的旧路径",
       "paired": "其他电脑上对这个项目的引用，比如那里的 Bot 授权，要在那台电脑上重新选",
       "trust": "旧文件夹里的钩子和 MCP 服务器得到的许可，到新文件夹会重新询问",
-      "worktrees_other": "有 {{count}} 个会话在用 git 工作树。如果仓库已经搬到新文件夹，工作树可能连不上它；到新文件夹里运行 <code>git worktree repair</code>，并在后面写上工作树的路径。Kettu 不会自动运行它。",
+      "worktrees_other": "有 {{count}} 个会话在用 git 工作树。如果仓库已经搬到新文件夹，工作树可能连不上它；到新文件夹里运行 <code>git worktree repair</code>，并在后面写上工作树的路径。Oinas 不会自动运行它。",
       "worktreesMore_other": "还有 {{count}} 个",
-      "agents": "{{agents}} 不一定能从新文件夹接上它自己的历史。接不上时，Kettu 会开始新的对话，并带上这里保存的记录。",
-      "restart": "{{host}}上所有正在运行的会话、定时任务和脚本结束后才会开始更换，等待时不接受新的运行。更换时 Kettu 的后台会重启一次。",
+      "agents": "{{agents}} 不一定能从新文件夹接上它自己的历史。接不上时，Oinas 会开始新的对话，并带上这里保存的记录。",
+      "restart": "{{host}}上所有正在运行的会话、定时任务和脚本结束后才会开始更换，等待时不接受新的运行。更换时 Oinas 的后台会重启一次。",
       "thisComputer": "这台电脑",
       "confirm": "更换文件夹",
       "starting": "正在开始…",
@@ -407,7 +407,7 @@
       },
       "refusedTitle": "不能换成这个文件夹",
       "refused": {
-        "space": "磁盘空间不够，还差 {{size}}。更换完成前，Kettu 会保留被替换文件的副本，改动数据库也要占用一些空间。",
+        "space": "磁盘空间不够，还差 {{size}}。更换完成前，Oinas 会保留被替换文件的副本，改动数据库也要占用一些空间。",
         "missing": "找不到这个文件夹，或它不是文件夹。",
         "same": "这就是项目现在的文件夹。",
         "inside": "新文件夹在项目现在的文件夹里面。请选择外面的文件夹。",
@@ -429,7 +429,7 @@
       "cancelChange": "取消更换",
       "keepWaiting": "在后台等待",
       "movingTitle": "正在更换文件夹",
-      "movingBody": "Kettu 的后台正在重启。如果中途断开，下次启动会继续完成，或者全部退回。",
+      "movingBody": "Oinas 的后台正在重启。如果中途断开，下次启动会继续完成，或者全部退回。",
       "cancelFailed": "已经开始更换，不能取消了。",
       "doneTitle": "文件夹已更换",
       "doneBody": "「{{name}}」现在使用这个文件夹：",
@@ -467,7 +467,7 @@
     "movedInto": "已将「{{project}}」移入分组「{{group}}」",
     "alreadyIn": "「{{project}}」已在分组「{{group}}」中",
     "openedPinned": "「{{project}}」已在分组「{{group}}」中，取消置顶前显示在「置顶」里",
-    "unsupported": "那台电脑不支持项目分组，请先更新它的 Kettu"
+    "unsupported": "那台电脑不支持项目分组，请先更新它的 Oinas"
   },
   "prs": {
     "count_other": "{{count}} 个 PR",
@@ -505,7 +505,7 @@
     "markRead": "标为已读",
     "unreadBlocked": {
       "offline": "{{host}} 没有连上",
-      "outdated": "更新 {{host}} 上的 Kettu 后，才能把正在看的标为未读"
+      "outdated": "更新 {{host}} 上的 Oinas 后，才能把正在看的标为未读"
     },
     "fork": "复制为新会话",
     "openPullRequest": "打开 PR #{{number}}",
@@ -535,25 +535,25 @@
     "atStakeWorktreeBranch_other": "它的工作树 <name>{{name}}</name>（分支 <name>{{branch}}</name>）里有 <files>{{count}} 个未提交的文件</files>。",
     "inWorktree": "它在工作树 <name>{{name}}</name>（分支 <name>{{branch}}</name>）里工作。删除会话不会删掉工作树，除非你选择删除。",
     "atStakeFolder_other": "它的文件夹 <name>{{name}}</name> 有 <files>{{count}} 个未提交的文件</files>。",
-    "atStakeUnknown": "Kettu 没能检查它的文件夹 <name>{{name}}</name> 里有没有未提交的文件。",
+    "atStakeUnknown": "Oinas 没能检查它的文件夹 <name>{{name}}</name> 里有没有未提交的文件。",
     "archiveInstead": "改为归档",
     "archiveRunningTitle": "停止工作并归档？",
     "archiveRunningBody": "归档能撤销，但下面这些工作会停下，撤销也不会恢复：",
     "archiveRunningConfirm": "停止并归档",
     "archiveUnknownTitle": "归档会话？",
-    "archiveUnknownBody": "Kettu 没能确认这里是否还有工作在运行；如果有，归档会停止它们，撤销也不会恢复。",
+    "archiveUnknownBody": "Oinas 没能确认这里是否还有工作在运行；如果有，归档会停止它们，撤销也不会恢复。",
     "archiveUnknownConfirm": "归档",
-    "archivePartialUnknown": "Kettu 没能检查所有电脑，别处运行的工作也可能停止。",
+    "archivePartialUnknown": "Oinas 没能检查所有电脑，别处运行的工作也可能停止。",
     "archiveTreeTitle": "归档「{{title}}」？",
     "archiveTreeTitleCount_other": "归档 {{count}} 个会话？",
     "archiveSubList_other": "它下面有 {{count}} 个子会话：",
     "archiveSubListCount_other": "它们下面有 {{count}} 个子会话：",
     "archiveStopsAll": "全部归档会停掉子会话正在跑的工作，撤销也不会恢复。",
     "archiveStopsBoth": "归档会停掉正在跑的工作，撤销也不会恢复。",
-    "archiveStopsAllAndUnknown": "全部归档会停掉子会话正在跑的工作，且 Kettu 没能检查全部会话的状态。撤销也不会恢复。",
-    "archiveStopsBothAndUnknown": "归档会停掉正在跑的工作，且 Kettu 没能检查所有电脑的状态。撤销也不会恢复。",
-    "archiveUnknownAll": "Kettu 没能确认子会话是否还有正在运行的工作。全部归档会停止仍在运行的工作，撤销也不会恢复。",
-    "archiveUnknownBoth": "Kettu 没能确认这里是否还有正在运行的工作。归档会停止仍在运行的工作，撤销也不会恢复。",
+    "archiveStopsAllAndUnknown": "全部归档会停掉子会话正在跑的工作，且 Oinas 没能检查全部会话的状态。撤销也不会恢复。",
+    "archiveStopsBothAndUnknown": "归档会停掉正在跑的工作，且 Oinas 没能检查所有电脑的状态。撤销也不会恢复。",
+    "archiveUnknownAll": "Oinas 没能确认子会话是否还有正在运行的工作。全部归档会停止仍在运行的工作，撤销也不会恢复。",
+    "archiveUnknownBoth": "Oinas 没能确认这里是否还有正在运行的工作。归档会停止仍在运行的工作，撤销也不会恢复。",
     "archiveAll": "全部归档",
     "archiveAllStop": "停止并全部归档",
     "archiveAllAnyway": "全部归档",
@@ -561,8 +561,8 @@
     "archiveAloneButton": "只归档这个会话",
     "archiveAloneCount_other": "只归档这 {{count}} 个",
     "deleteStops": "删除会停止以下内容：",
-    "deleteWorkUnknown": "Kettu 没能确认这里是否还有正在运行的工作。删除会停止仍在运行的工作。",
-    "deleteWorkPartialUnknown": "Kettu 没能检查所有电脑，其他正在运行的工作也可能会停止。",
+    "deleteWorkUnknown": "Oinas 没能确认这里是否还有正在运行的工作。删除会停止仍在运行的工作。",
+    "deleteWorkPartialUnknown": "Oinas 没能检查所有电脑，其他正在运行的工作也可能会停止。",
     "open": "打开",
     "forkFromHere": "从这里另开会话",
     "runItWith": "换个智能体来做",
@@ -587,7 +587,7 @@
     "archivedSome": "{{total}} 个会话中已归档 {{done}} 个。{{error}}",
     "deleteCount": "删除 {{count}} 个…",
     "moreFor": "{{title}} 的更多操作",
-    "deleteKeepsAppCopy": "{{agent}} 自己保留的那份，Kettu 删不掉。",
+    "deleteKeepsAppCopy": "{{agent}} 自己保留的那份，Oinas 删不掉。",
     "botBadgeFallback": "Bot",
     "botWorkTooltip": "由 {{bot}} 执行",
     "draft": "草稿",
@@ -620,7 +620,7 @@
     "started": "开始时间：{{date}}",
     "exportedAt": "导出时间：{{date}}",
     "you": "你",
-    "fromKettu": "来自 Kettu",
+    "fromKettu": "来自 Oinas",
     "from": "来自 {{title}}",
     "fromParent": "来自父会话",
     "attachments": "附件",
@@ -697,7 +697,7 @@
     "selectShown": "选中已显示的 {{count}} 个",
     "selectMatching": "选中匹配的 {{count}} 个",
     "nothingLeft": "这里没有还能导入的会话。",
-    "inKettu": "{{count}} 个已在 Kettu 里",
+    "inKettu": "{{count}} 个已在 Oinas 里",
     "autoAddToSidebar": "导入时自动加入侧边栏",
     "groupCount_other": "{{count}} 条",
     "earlierVersion": "较早的版本",
@@ -761,7 +761,7 @@
     "modeNative": "原生续接",
     "modeResumable": "占位续接（--resume）",
     "modeReplica": "历史副本导入",
-    "unregisteredConfigHint": "该 {{agent}} 会话位于独立配置目录（{{dir}}），尚未在 Kettu 中注册为独立智能体。",
+    "unregisteredConfigHint": "该 {{agent}} 会话位于独立配置目录（{{dir}}），尚未在 Oinas 中注册为独立智能体。",
     "registerAsAgent": "注册为独立智能体",
     "registeredConfigDir": "已将「{{name}}」注册为独立智能体",
     "registerConfigDirFailed": "无法注册独立配置目录",
@@ -1162,7 +1162,7 @@
       "local": "本地",
       "worktree": "新工作树",
       "remove": "移除项目",
-      "removeHint": "会删除它在 Kettu 里的会话，磁盘上的文件不动。",
+      "removeHint": "会删除它在 Oinas 里的会话，磁盘上的文件不动。",
       "removeButton": "移除…"
     },
     "folders": {
@@ -1231,7 +1231,7 @@
         "type": "改动类型",
         "issue": "issue 号"
       },
-      "unknownPart": "Kettu 不认识 {{part}}。",
+      "unknownPart": "Oinas 不认识 {{part}}。",
       "badBranch": "Git 不接受这样的分支名。",
       "copy": "要复制的文件",
       "copyHint": "一行一个，相对项目的路径",
@@ -1244,7 +1244,7 @@
       "botsHint": "同时运行的会话可能互相覆盖改动。",
       "unread": "读不到工作树设置",
       "forbidden": "只有这台电脑的主人能在这里改这些设置，除非主人允许已配对的设备使用终端。",
-      "unsupported": "请更新这台电脑上的 Kettu 后再配置工作树设置。"
+      "unsupported": "请更新这台电脑上的 Oinas 后再配置工作树设置。"
     }
   },
   "remoteOffer": {
@@ -1342,7 +1342,7 @@
     "hint": "扩展设置已更改，重启会话后生效",
     "waiting": "这一轮结束后会重启会话",
     "running": "正在重启会话…",
-    "oldHost": "那台电脑上的 Kettu 需要更新到 0.1.97 或更高版本，才能重启会话。",
+    "oldHost": "那台电脑上的 Oinas 需要更新到 0.1.97 或更高版本，才能重启会话。",
     "unsupported": "{{agent}} 不支持恢复会话，因此无法重启。",
     "continueInNew": "用新会话继续",
     "refusedTitle": "无法重启“{{title}}”",

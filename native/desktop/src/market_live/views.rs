@@ -4452,8 +4452,8 @@ impl Workbench {
                                 .text_size(px(13.))
                                 .text_color(t.c("shell-muted"))
                                 .child(t.tr(
-                                    "This view needs a newer Kettu to show.",
-                                    "这个视图需要更新的 Kettu 才能显示。",
+                                    "This view needs a newer Oinas to show.",
+                                    "这个视图需要更新的 Oinas 才能显示。",
                                 )),
                         ),
                 };

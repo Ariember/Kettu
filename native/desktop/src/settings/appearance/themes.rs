@@ -271,12 +271,12 @@ fn theme_error_text(t: Theme, code: &str) -> &'static str {
             "该文件夹或压缩包不包含有效的 Kettu 主题包。",
         ),
         "newer-format" => t.tr(
-            "This theme uses a newer format not supported by this version of Kettu.",
-            "此主题使用了更新的格式版本，当前 Kettu 不支持。",
+            "This theme uses a newer format not supported by this version of Oinas.",
+            "此主题使用了更新的格式版本，当前 Oinas 不支持。",
         ),
         "newer-kettu" => t.tr(
-            "This theme requires a newer version of Kettu.",
-            "此主题需要更新版本的 Kettu。",
+            "This theme requires a newer version of Oinas.",
+            "此主题需要更新版本的 Oinas。",
         ),
         "reserved-name" => t.tr(
             "The theme name \"Kettu\" is reserved and cannot be used.",
@@ -386,9 +386,9 @@ pub(super) fn theme_error_detail(
         && let Some(ver) = required_version.filter(|v| !v.is_empty())
     {
         return if t.zh {
-            format!("此主题需要 Kettu {ver} 或更高版本。")
+            format!("此主题需要 Oinas {ver} 或更高版本。")
         } else {
-            format!("This theme requires Kettu {ver} or newer.")
+            format!("This theme requires Oinas {ver} or newer.")
         };
     }
     if let Some(info) = detail.filter(|v| !v.is_empty()) {

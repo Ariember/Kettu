@@ -198,18 +198,18 @@ fn release_settings(this: &Workbench, group: Div, cx: &mut Context<Workbench>) -
     } else if live {
         if source == Source::Github {
             t.tr(
-                "Download native Ariember/Kettu releases directly from GitHub Releases and verify with sha256sums.txt.",
-                "直接从 GitHub Releases 下载 Ariember/Kettu 原生发行版，并通过 sha256sums.txt 校验。",
+                "Download native Ariember/Oinas releases directly from GitHub Releases and verify with sha256sums.txt.",
+                "直接从 GitHub Releases 下载 Ariember/Oinas 原生发行版，并通过 sha256sums.txt 校验。",
             )
         } else if has_mirrors {
             t.tr(
-                "Prefer configured Ariember/Kettu native mirrors and fall back to GitHub Releases automatically. Every installer is verified with sha256sums.txt.",
-                "优先使用已配置的 Ariember/Kettu 原生镜像源，失败时自动回退到 GitHub Releases；所有安装包均做 sha256sums.txt 校验。",
+                "Prefer configured Ariember/Oinas native mirrors and fall back to GitHub Releases automatically. Every installer is verified with sha256sums.txt.",
+                "优先使用已配置的 Ariember/Oinas 原生镜像源，失败时自动回退到 GitHub Releases；所有安装包均做 sha256sums.txt 校验。",
             )
         } else {
             t.tr(
-                "Automatically select Ariember/Kettu native release sources (currently GitHub Releases with sha256sums.txt verification; never installs upstream Electron builds).",
-                "自动选择 Ariember/Kettu 原生更新源（当前使用 GitHub Releases 并做 sha256sums.txt 校验，不会安装上游 Electron 版本）。",
+                "Automatically select Ariember/Oinas native release sources (currently GitHub Releases with sha256sums.txt verification; never installs upstream Electron builds).",
+                "自动选择 Ariember/Oinas 原生更新源（当前使用 GitHub Releases 并做 sha256sums.txt 校验，不会安装上游 Electron 版本）。",
             )
         }
     } else if source == Source::Github {
@@ -229,7 +229,7 @@ fn release_settings(this: &Workbench, group: Div, cx: &mut Context<Workbench>) -
             .text_size(px(t.ui))
             .text_color(t.c("shell-muted"))
             .child(if live {
-                "GitHub · Ariember/Kettu"
+                "GitHub · Ariember/Oinas"
             } else {
                 options[source as usize].1
             })

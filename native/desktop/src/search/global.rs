@@ -366,7 +366,7 @@ impl GlobalAction {
             Self::OpenSettings => t.tr("Open Settings", "打开设置"),
             Self::ShowShortcuts => t.tr("Show keyboard shortcuts", "显示快捷键"),
             Self::ToggleSidebar => t.tr("Toggle sidebar", "显示或隐藏侧边栏"),
-            Self::StarKettu => t.tr("Star Kettu on GitHub", "在 GitHub 上 Star Kettu"),
+            Self::StarKettu => t.tr("Star Oinas on GitHub", "在 GitHub 上 Star Oinas"),
         }
     }
 

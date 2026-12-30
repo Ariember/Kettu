@@ -1,9 +1,9 @@
 #!/bin/sh
-# Installs the Kettu daemon for this user, without root:
+# Installs the Oinas daemon for this user, without root:
 #
 #   curl -fsSL https://kettu.sh/install | sh
 #
-# It downloads the package for this system from Kettu's download service, or from Kettu's GitHub
+# It downloads the package for this system from Kettu's download service, or from this fork's GitHub
 # releases when that fails, checks it against the checksums from the same place, unpacks it into
 # ~/.local/share/kettu/versions/<version> (or ~/.local/share/kettu/versions/current on macOS so
 # LaunchAgent permissions stay stable across upgrades), links ~/.local/bin/kettu to it and sets up
@@ -22,8 +22,8 @@
 # install locally without re-downloading; if missing or invalid, it falls back to remote download.
 set -eu
 
-github=https://github.com/Ariember/Kettu/releases
-github_api=https://api.github.com/repos/Ariember/Kettu/releases?per_page=10
+github=https://github.com/Ariember/Oinas/releases
+github_api=https://api.github.com/repos/Ariember/Oinas/releases?per_page=10
 wanted=''
 channel='stable'
 service=1
@@ -93,24 +93,24 @@ esac
 case $(uname -s) in
   Linux) os=linux ;;
   Darwin) os=darwin ;;
-  *) fail 'The Kettu daemon runs on Linux and macOS' ;;
+  *) fail 'The Oinas daemon runs on Linux and macOS' ;;
 esac
 case $(uname -m) in
   x86_64 | amd64) arch=x64 ;;
   aarch64 | arm64) arch=arm64 ;;
-  *) fail "The Kettu daemon has no package for $(uname -m) processors" ;;
+  *) fail "The Oinas daemon has no package for $(uname -m) processors" ;;
 esac
 if [ "$os" = darwin ] && [ "$arch" = x64 ]; then
   # A shell under Rosetta reports x86_64 on Apple silicon.
   if [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || true)" = 1 ]; then
     arch=arm64
   else
-    fail 'The Kettu daemon runs on Macs with Apple silicon'
+    fail 'The Oinas daemon runs on Macs with Apple silicon'
   fi
 fi
 if [ "$os" = linux ]; then
   case $(ldd --version 2>&1 || true) in
-    *musl*) fail 'The Kettu daemon needs glibc; systems with musl, such as Alpine, are not supported' ;;
+    *musl*) fail 'The Oinas daemon needs glibc; systems with musl, such as Alpine, are not supported' ;;
   esac
 fi
 
@@ -217,20 +217,20 @@ if [ -L "$link" ]; then
   previous=$(readlink "$link")
   case $previous in
     */../* | */.. | */./* | */.)
-      fail "$link links to $previous, not to a Kettu daemon; move it and run this again"
+      fail "$link links to $previous, not to an Oinas daemon; move it and run this again"
       ;;
     "$versions"/*/bin/kettu)
       previous=${previous%/bin/kettu}
       ;;
     /*/kettu/versions/[0-9]*.[0-9]*.[0-9]*/bin/kettu | /*/kettu/versions/current/bin/kettu)
-      # Upgrade in place when an existing Kettu install lives under a different XDG_DATA_HOME.
+      # Upgrade in place when an existing Oinas install lives under a different XDG_DATA_HOME.
       previous=${previous%/bin/kettu}
       versions=${previous%/*}
       ;;
-    *) fail "$link links to $previous, not to a Kettu daemon; move it and run this again" ;;
+    *) fail "$link links to $previous, not to an Oinas daemon; move it and run this again" ;;
   esac
 elif [ -e "$link" ]; then
-  fail "$link is not the Kettu daemon's; move it and run this again"
+  fail "$link is not the Oinas daemon's; move it and run this again"
 fi
 
 mkdir -p "$versions"
@@ -374,8 +374,8 @@ package=$work/kettu-daemon-$os-$arch
 [ -x "$package/bin/kettu" ] || fail "$file holds no bin/kettu; nothing was installed"
 if ! version=$("$package/bin/kettu" --version 2>&1); then
   printf '%s\n' "$version" >&2
-  if [ "$os" = linux ]; then say 'The Kettu daemon needs glibc 2.28 or later.' >&2; fi
-  fail 'This computer cannot run the Kettu daemon; nothing was installed'
+  if [ "$os" = linux ]; then say 'The Oinas daemon needs glibc 2.28 or later.' >&2; fi
+  fail 'This computer cannot run the Oinas daemon; nothing was installed'
 fi
 case $version in
   [0-9]*.[0-9]*.[0-9]*) ;;
@@ -416,7 +416,7 @@ activate() {
 }
 
 say_installed() {
-  say "Installed the Kettu daemon $version in $target"
+  say "Installed the Oinas daemon $version in $target"
   case :$PATH: in
     *:"$bin":*) ;;
     *)
@@ -463,7 +463,7 @@ if [ "$service" = 1 ]; then
     say_installed
     say 'Next steps:'
     say '  • Connect from your phone (Linux-only): run `kettu login`, then `kettu pair`.'
-    say '  • Connect from Kettu Desktop: open Settings › Computers › Add computer › SSH.'
+    say '  • Connect from Oinas Desktop: open Settings › Computers › Add computer › SSH.'
   else
     after_status=''
     if [ -n "$previous" ]; then
@@ -471,7 +471,7 @@ if [ "$service" = 1 ]; then
     fi
     # service install may exit non-zero after starting the new service, e.g. when enable-linger fails.
     case $after_status in
-      "Kettu daemon $version is running as a service"*)
+      "Kettu daemon $version is running as a service"*|"Oinas daemon $version is running as a service"*)
         if [ "$after_status" != "$before_status" ]; then
           activate
           say_installed

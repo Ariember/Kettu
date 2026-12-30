@@ -288,7 +288,7 @@ export function sentHeaders(value: unknown, any = false): Record<string, string>
       throw new Error(`The header "${name.slice(0, 100)}" is not a name and a string`)
     }
     if (FORBIDDEN_HEADERS.has(name.toLowerCase())) {
-      throw new Error(`The header "${name}" is set by Kettu`)
+      throw new Error(`The header "${name}" is set by Oinas`)
     }
     out[name.toLowerCase()] = text
   }

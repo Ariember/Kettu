@@ -70,9 +70,9 @@ const VALUE_CHARS = 2048
 export const SETTINGS_TOOLS: Tool[] = [
   {
     name: FIND_SETTINGS,
-    title: "Find Kettu's settings",
+    title: "Find Oinas's settings",
     description:
-      "Finds rows of Kettu's Settings page by words in any language, matched as the page's own " +
+      "Finds rows of Oinas's Settings page by words in any language, matched as the page's own " +
       'search matches them, with each row’s place, name in the user’s language and in English, ' +
       'current value, the values it takes and whether you may change it. Without words it lists ' +
       'every section and its rows. These are the settings of the computer this session runs on. ' +
@@ -92,9 +92,9 @@ export const SETTINGS_TOOLS: Tool[] = [
   },
   {
     name: OPEN_SETTINGS,
-    title: 'Open Kettu’s Settings at a row',
+    title: 'Open Oinas’s Settings at a row',
     description:
-      'Opens Settings at a row in the Kettu window that shows this session, and flashes it, as ' +
+      'Opens Settings at a row in the Oinas window that shows this session, and flashes it, as ' +
       'a search result does: for a row you may not change, such as a sign-in, a secret, a path ' +
       'or an action, so the user does it there. With no desktop window showing this session it ' +
       'opens nothing and says so; then tell the user where the row is.',
@@ -115,9 +115,9 @@ export const SETTINGS_TOOLS: Tool[] = [
   },
   {
     name: CHANGE_SETTINGS,
-    title: "Change Kettu's settings",
+    title: "Change Oinas's settings",
     description:
-      "Changes one or several rows of Kettu's settings, all of them or none, only when the user " +
+      "Changes one or several rows of Oinas's settings, all of them or none, only when the user " +
       'asked for it. Ordinary settings apply at once in interactive user sessions (outside ' +
       'read-only or plan mode) and the thread shows a line the user can undo; read-only/plan ' +
       'sessions, delegated/background/external sessions, and high-risk security boundary rows ' +
@@ -476,7 +476,7 @@ export class SettingsTools {
     }
     const head = words
       ? `${rows.length} row${rows.length === 1 ? '' : 's'} match "${words}".`
-      : `Every row of Kettu's Settings on this computer, by section.`
+      : `Every row of Oinas's Settings on this computer, by section.`
     return {
       content: [{ type: 'text', text: [head, ...lines].join('\n') }],
       structuredContent: { message: head, rows: listed.map((row) => row.found) },
@@ -769,7 +769,7 @@ export class SettingsTools {
     const where = row.entry.section === 'marketplace' ? place : `Settings › ${place}`
     const text = opened
       ? `Opened ${where} in the window that shows this session.`
-      : `No Kettu desktop window shows this session now, so nothing opened. Tell the user it is in ${where}.`
+      : `No Oinas desktop window shows this session now, so nothing opened. Tell the user it is in ${where}.`
     return reply(text, { opened, place })
   }
 
@@ -777,7 +777,7 @@ export class SettingsTools {
     const direct = this.deps.gate?.(caller.sessionId, 'settings.change') === 'allow'
     if (this.deps.isBotWork?.(caller.sessionId) && !direct) {
       throw new Refusal(
-        'A Bot work session cannot change Kettu settings or show settings confirmation cards. ' +
+        'A Bot work session cannot change Oinas settings or show settings confirmation cards. ' +
           'Report the requested setting change back to the Bot main conversation so it can handle it with the user.',
       )
     }
@@ -945,7 +945,7 @@ export class SettingsTools {
     } catch (error) {
       const message = (error as Error).message
       this.deps.settle(sessionId, entryId, { kind: 'failed', message })
-      throw new Refusal(`The user pressed Change, but Kettu could not apply it: ${message}`)
+      throw new Refusal(`The user pressed Change, but Oinas could not apply it: ${message}`)
     }
     this.deps.settle(sessionId, entryId, { kind: 'changed' })
     return changedResult(
@@ -1025,7 +1025,7 @@ function changedResult(
 function stillWaiting(job: CardJob): CallToolResult {
   const rows = `${job.count} setting${job.count === 1 ? '' : 's'}`
   const text = job.confirmed
-    ? `The user pressed Change and Kettu is applying it. Call change_settings again with the same changes for the outcome.`
+    ? `The user pressed Change and Oinas is applying it. Call change_settings again with the same changes for the outcome.`
     : `The user has not answered the card to change ${rows} yet, and nothing changed. Call change_settings again with the same changes to keep waiting on the same card; it shows no second one.`
   return reply(text, { waiting: true, confirmed: job.confirmed })
 }

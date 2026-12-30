@@ -70,7 +70,7 @@ export function formatDaemonStartLine(
       .join(', ')
   }
   return redact(
-    `Kettu daemon ${summary.version} listening on ${listen} (control: ${summary.controlSocket}), data in ${summary.dataPath}\n`,
+    `Oinas daemon ${summary.version} listening on ${listen} (control: ${summary.controlSocket}), data in ${summary.dataPath}\n`,
   )
 }
 
@@ -79,7 +79,7 @@ export function formatDaemonStopLine(
   reason: string,
   redact: (text: string) => string = redactLogText,
 ): string {
-  return redact(`Kettu daemon stopped (${reason})\n`)
+  return redact(`Oinas daemon stopped (${reason})\n`)
 }
 
 export interface TrimServiceOutputLogOptions {

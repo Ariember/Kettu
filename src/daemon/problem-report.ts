@@ -99,10 +99,10 @@ export async function inspectReportSettings(dataPath: string): Promise<Inspected
       status: 'newer-version',
       usingDefaults: false,
       ...(inspected.problems.length > 0 ? { partialDefaults: true } : {}),
-      note: 'settings.json comes from a newer version of Kettu; unrecognized entries in this report may use default values.',
+      note: 'settings.json comes from a newer version of Oinas; unrecognized entries in this report may use default values.',
     },
     warning:
-      'settings.json comes from a newer version of Kettu; some settings in the report may be defaults',
+      'settings.json comes from a newer version of Oinas; some settings in the report may be defaults',
   }
 }
 

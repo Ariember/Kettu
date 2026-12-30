@@ -385,7 +385,7 @@ export function renderOAuthLanding(options: OAuthLandingOptions): OAuthLandingRe
     `<link rel="icon" type="image/svg+xml" href="${FOX_DATA_URI}">`,
     `<title>${escapeHtml(pageTitle)}</title>`,
     `<style>${STYLE}</style></head><body>`,
-    `<header><div class="brand"><img src="${FOX_DATA_URI}" alt=""><span>Kettu</span></div>`,
+    `<header><div class="brand"><img src="${FOX_DATA_URI}" alt=""><span>Oinas</span></div>`,
     `<span class="pill ${options.kind}">${escapeHtml(badge)}</span></header>`,
     `<main><div class="col"><div class="head">`,
     `<div class="status-row">${nineDotsSvg(options.kind)}${serviceChip}</div>`,
@@ -402,7 +402,7 @@ export function renderOAuthLanding(options: OAuthLandingOptions): OAuthLandingRe
     `</div>`,
     `<p id="close-hint" class="hint">${closeHint}</p>`,
     `</div></main>`,
-    `<footer><span>Kettu</span><span class="dot"></span><span class="mono-foot">127.0.0.1</span><span class="dot"></span><span>${footerNote}</span></footer>`,
+    `<footer><span>Oinas</span><span class="dot"></span><span class="mono-foot">127.0.0.1</span><span class="dot"></span><span>${footerNote}</span></footer>`,
     `<script nonce="${nonce}">${script}</script>`,
     '</body></html>',
   ].join('')

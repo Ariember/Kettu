@@ -1048,7 +1048,7 @@ describe('daemon foreground/service startup and exit formatting (#10958)', () =>
         redact,
       ),
     ).toBe(
-      'Kettu daemon 0.1.109 listening on *:4567 (control: ~/kettu-data/control.sock), data in ~/kettu-data\n',
+      'Oinas daemon 0.1.109 listening on *:4567 (control: ~/kettu-data/control.sock), data in ~/kettu-data\n',
     )
 
     expect(
@@ -1065,7 +1065,7 @@ describe('daemon foreground/service startup and exit formatting (#10958)', () =>
         redact,
       ),
     ).toBe(
-      'Kettu daemon 0.1.109 listening on eth0:4567, [::1]:4567 (control: ~/kettu-data/control.sock), data in ~/kettu-data\n',
+      'Oinas daemon 0.1.109 listening on eth0:4567, [::1]:4567 (control: ~/kettu-data/control.sock), data in ~/kettu-data\n',
     )
 
     expect(
@@ -1084,10 +1084,10 @@ describe('daemon foreground/service startup and exit formatting (#10958)', () =>
     ).toContain('direct off (no listen addresses)')
 
     expect(formatDaemonStopLine('received SIGTERM', redact)).toBe(
-      'Kettu daemon stopped (received SIGTERM)\n',
+      'Oinas daemon stopped (received SIGTERM)\n',
     )
     expect(formatDaemonStopLine('failed with Bearer secret-token-1234', redact)).toBe(
-      'Kettu daemon stopped (failed with Bearer <redacted>)\n',
+      'Oinas daemon stopped (failed with Bearer <redacted>)\n',
     )
   })
 })

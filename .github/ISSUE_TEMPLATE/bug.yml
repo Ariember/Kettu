@@ -10,11 +10,8 @@ body:
         For mobile-only issues, please file directly in [KettuAI/ios](https://github.com/KettuAI/ios/issues/new/choose), [KettuAI/android](https://github.com/KettuAI/android/issues/new/choose), or [KettuAI/harmonyos](https://github.com/KettuAI/harmonyos/issues/new/choose).
         仅限移动端的问题，请直接前往 [KettuAI/ios](https://github.com/KettuAI/ios/issues/new/choose)、[KettuAI/android](https://github.com/KettuAI/android/issues/new/choose) 或 [KettuAI/harmonyos](https://github.com/KettuAI/harmonyos/issues/new/choose) 提交。
 
-        In Kettu, **Report a Problem…** fills in this form for you.
-        在 Kettu 里用「报告问题…」，会自动帮你填好这张表。
-
-        Link GitHub to your Kettu account on [kettu.sh](https://www.kettu.sh/account/sign-in/) and you earn points when this issue is accepted.
-        在 [kettu.sh](https://www.kettu.sh/account/sign-in/) 的账号里绑定 GitHub，这条 issue 被采纳后你会得到积分。
+        In Oinas, **Report a Problem…** fills in this form for you.
+        在 Oinas 里用「报告问题…」，会自动帮你填好这张表。
   - type: textarea
     id: what-happened
     attributes:
@@ -39,7 +36,7 @@ body:
   - type: input
     id: version
     attributes:
-      label: Kettu version · 版本
+      label: Oinas version · 版本
       description: Settings › About, in the app you used · 在出问题的应用里看 设置 › 关于
       placeholder: 0.1.38
     validations:

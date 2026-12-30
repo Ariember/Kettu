@@ -39,7 +39,7 @@ export const DECISION_TOOLS: Tool[] = [
     description:
       'Posts a visual decision card with 2-4 options (each with an artifact canvas frame, a ' +
       'project image, or sandboxed HTML preview) so the user can compare and pick in the thread ' +
-      'or Inbox. Returns immediately by default; Kettu sends the answer back to this ' +
+      'or Inbox. Returns immediately by default; Oinas sends the answer back to this ' +
       'session. Pass id to post a new version (version +1) or id with withdraw: true to withdraw.',
     inputSchema: {
       type: 'object',
@@ -581,7 +581,7 @@ export class DecisionTools {
       }
       return reply(
         `Posted version v${updated.version} of decision "${title}" (${updated.entryId}). ` +
-          'The card is waiting for the user; Kettu will send their choice back to this session.',
+          'The card is waiting for the user; Oinas will send their choice back to this session.',
         { id: updated.entryId, version: updated.version, status: 'waiting' },
       )
     }
@@ -610,7 +610,7 @@ export class DecisionTools {
     }
     return reply(
       `Posted decision "${title}" (${created.entryId}). ` +
-        'The user will pick an option and Kettu will send their answer back to this session. ' +
+        'The user will pick an option and Oinas will send their answer back to this session. ' +
         'You can end your turn now or continue with work that does not depend on this choice.',
       { id: created.entryId, version: created.version, status: 'waiting' },
     )

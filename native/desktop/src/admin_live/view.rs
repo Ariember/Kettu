@@ -362,8 +362,8 @@ pub(super) fn render_unavailable(this: &Workbench, cx: &mut Context<Workbench>) 
         "Settings01Icon",
         t.tr("Local service unavailable", "本机服务不可用"),
         t.tr(
-            "Connect to the local Kettu service to view these settings.",
-            "连接本机 Kettu 服务后即可查看这些设置。",
+            "Connect to the local Oinas service to view these settings.",
+            "连接本机 Oinas 服务后即可查看这些设置。",
         ),
         action,
     )

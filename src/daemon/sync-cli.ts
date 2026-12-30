@@ -125,7 +125,7 @@ export function syncInitReport(
   const lines = [
     'Initialized E2EE cloud sync with a new 256-bit master key.',
     '',
-    'Save this recovery code in a password manager. Kettu cannot recover it for you:',
+    'Save this recovery code in a password manager. Oinas cannot recover it for you:',
     `  ${recovery.recoveryCode}`,
     `  Fingerprint: ${recovery.fingerprint}`,
     '',

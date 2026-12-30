@@ -1215,7 +1215,7 @@ function projectBuiltinMcp(
     : []
   return {
     name: safeTokenLabel(server.name, 40) ?? 'kettu',
-    title: sanitizeText(server.title, 80) || 'Kettu',
+    title: sanitizeText(server.title, 80) || 'Oinas',
     running: server.running === true,
     hasError: Boolean(server.error),
     toolsCount: tools.length,

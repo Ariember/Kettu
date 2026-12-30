@@ -16,7 +16,7 @@ use serde_json::json;
 
 // These are Cloudflare's fixed account links from shared/sharing.ts. No pasted
 // value or artifact URL is accepted as a navigation target.
-const CREATE_TOKEN: &str = "https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%5D&accountId=%2A&zoneId=all&name=Kettu";
+const CREATE_TOKEN: &str = "https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%5D&accountId=%2A&zoneId=all&name=Oinas";
 const DASHBOARD: &str = "https://dash.cloudflare.com/";
 
 fn label(t: Theme, text: &str) -> Div {

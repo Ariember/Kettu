@@ -761,7 +761,7 @@ export class WorkflowSuggestions {
       else {
         problems.push({
           at: 'tools',
-          message: `${kind === 'mcp' ? 'MCP server' : 'Skill'} "${ref}" is neither installed in Kettu nor one the Kettu Marketplace installs`,
+          message: `${kind === 'mcp' ? 'MCP server' : 'Skill'} "${ref}" is neither installed in Oinas nor one the Kettu Marketplace installs`,
         })
       }
     }

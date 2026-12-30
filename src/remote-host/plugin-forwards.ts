@@ -299,7 +299,7 @@ export class PluginForwardsManager {
       if (this.options.isBlockedLocalPort?.(requestedLocalPort)) {
         throw new PortRequestError({
           code: 'forbidden',
-          message: `Local port ${requestedLocalPort} is reserved by Kettu`,
+          message: `Local port ${requestedLocalPort} is reserved by Oinas`,
         })
       }
     }

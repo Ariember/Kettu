@@ -70,8 +70,8 @@ const DEFAULT_WIDTH_PX: i32 = 920;
 const DEFAULT_HEIGHT_PX: i32 = 720;
 const MIN_WIDTH_PX: i32 = 420;
 const MIN_HEIGHT_PX: i32 = 320;
-const TITLE_EN: &str = "Kettu Interactive Card";
-const TITLE_ZH: &str = "Kettu \u{4ea4}\u{4e92}\u{5361}\u{7247}";
+const TITLE_EN: &str = "Oinas Interactive Card";
+const TITLE_ZH: &str = "Oinas \u{4ea4}\u{4e92}\u{5361}\u{7247}";
 const WINDOW_CLASS_NAME: PCWSTR = w!("KettuGenUiIsolatedCardWindow");
 
 // Chromium engine arguments scoped strictly to this isolated InPrivate WebView2

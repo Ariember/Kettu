@@ -246,7 +246,7 @@ impl InstalledFilter {
             Self::Plugins => t.tr("Plugins", "插件"),
             Self::Themes => t.tr("Appearance", "外观"),
             Self::Cards => t.tr("Cards", "卡片"),
-            Self::Builtin => t.tr("Built in", "Kettu 内置"),
+            Self::Builtin => t.tr("Built in", "Oinas 内置"),
         }
     }
 

@@ -438,8 +438,8 @@ impl Workbench {
         cx: &mut gpui::Context<Self>,
     ) -> Div {
         let description = t.tr(
-            "A routine sends a prompt to an agent on a schedule, each run in a session of its own, while Kettu is open.",
-            "定时任务在 Kettu 打开时按计划把提示词发给智能体，每次运行都在一个单独的会话里。",
+            "A routine sends a prompt to an agent on a schedule, each run in a session of its own, while Oinas is open.",
+            "定时任务在 Oinas 打开时按计划把提示词发给智能体，每次运行都在一个单独的会话里。",
         );
         let mut run = window.text_style().to_run(description.len());
         run.font = self.settings.ui_font();

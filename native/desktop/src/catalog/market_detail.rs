@@ -637,7 +637,7 @@ impl Workbench {
         let t = self.theme;
         let width = layout.pane;
         let agents_snap = self.catalog.builtin_kettu_agents;
-        let use_hdr = t.tr("Use Kettu's tools in", "在各智能体中使用 Kettu 的工具");
+        let use_hdr = t.tr("Use Oinas's tools in", "在各智能体中使用 Oinas 的工具");
 
         div()
             .id("catalog-builtin-kettu-scroll")
@@ -661,7 +661,7 @@ impl Workbench {
                         .child(
                             row()
                                 .justify_between()
-                                .child(self.market_breadcrumb("builtin-back", layout, "Kettu", |this, _, cx| {
+                                .child(self.market_breadcrumb("builtin-back", layout, "Oinas", |this, _, cx| {
                                     this.catalog.market_view = MarketSubView::Directory;
                                     cx.notify();
                                 }, cx))
@@ -684,7 +684,7 @@ impl Workbench {
                                                         .text_size(px(22.))
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(t.c("shell-strong"))
-                                                        .child("Kettu"),
+                                                        .child("Oinas"),
                                                 )
                                                 .child(status_pill(
                                                     t,
@@ -698,8 +698,8 @@ impl Workbench {
                                                 .line_height(px(20.))
                                                 .text_color(t.c("shell-muted"))
                                                 .child(t.tr(
-                                                    "Artifacts, sessions and the browser are offered to every agent through Kettu's own server.",
-                                                    "产物、会话和浏览器都通过 Kettu 自带的服务器提供给每个智能体。",
+                                                    "Artifacts, sessions and the browser are offered to every agent through Oinas's own server.",
+                                                    "产物、会话和浏览器都通过 Oinas 自带的服务器提供给每个智能体。",
                                                 )),
                                         ),
                                 ),

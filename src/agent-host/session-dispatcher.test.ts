@@ -359,7 +359,7 @@ describe('SessionDispatcher remote follow-up tracking (#5985)', () => {
   })
 
   it('tells the sender why another computer did not take its message', async () => {
-    const message = 'Update Kettu on Far to 0.1.43 or later, then try again.'
+    const message = 'Update Oinas on Far to 0.1.43 or later, then try again.'
     const env = await createDispatcher({
       bridge: async (call) =>
         call.kind === 'inspect_session'

@@ -43,8 +43,8 @@ export function botWorkStarted(
 ): string {
   const { requestId, targetHostName: host } = outcome
   const back = report
-    ? 'Kettu will report back when it finishes.'
-    : 'Kettu reports back only if it fails, expires or needs an answer; read_bot_work shows its result.'
+    ? 'Oinas will report back when it finishes.'
+    : 'Oinas reports back only if it fails, expires or needs an answer; read_bot_work shows its result.'
   if (outcome.status === 'waiting_host') {
     return (
       `Target computer "${host}" is offline. Saved request ${requestId} for "${title}" on ${place} ` +

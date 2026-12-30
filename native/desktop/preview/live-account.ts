@@ -480,8 +480,8 @@ export class AccountService {
       resetAvatarRetry: () => this.avatars.resetRetryState(),
       failureText: () =>
         this.ctx.locale() === 'zh-CN'
-          ? '登录失败，请返回 Kettu 重试。'
-          : 'Sign-in failed. Return to Kettu and try again.',
+          ? '登录失败，请返回 Oinas 重试。'
+          : 'Sign-in failed. Return to Oinas and try again.',
       changed: (status) => {
         if (this.account !== account) return
         if (status.state !== 'signing-in') {

@@ -135,7 +135,7 @@ export function formatWorkflowCompletionReport(
       .map((round) => round.stepId),
   ).size
   const lines: string[] = [
-    `Kettu: Workflow "${view.workflowName}" (task "${view.title}", id: ${view.id}) ${statusLabel} after ${ranSteps} step${ranSteps === 1 ? '' : 's'}.`,
+    `Oinas: Workflow "${view.workflowName}" (task "${view.title}", id: ${view.id}) ${statusLabel} after ${ranSteps} step${ranSteps === 1 ? '' : 's'}.`,
   ]
 
   if (view.permission !== undefined && view.permission !== null) {

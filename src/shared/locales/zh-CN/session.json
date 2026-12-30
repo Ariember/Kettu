@@ -132,11 +132,11 @@
     "hookFailed": "Hook 失败",
     "hookName": "{{event}} Hook",
     "hookNameMatcher": "{{event}} Hook（{{matcher}}）",
-    "hookOrigin": "这个 Hook 来自智能体自己的设置，不是 Kettu 的。"
+    "hookOrigin": "这个 Hook 来自智能体自己的设置，不是 Oinas 的。"
   },
   "kettuTool": {
-    "read_kettu_guide": "读取 Kettu 指南",
-    "call_kettu_tool": "查看 Kettu 工具",
+    "read_kettu_guide": "读取 Oinas 指南",
+    "call_kettu_tool": "查看 Oinas 工具",
     "create_artifact": "创建产物",
     "read_artifact": "读取产物",
     "update_artifact": "更新产物",
@@ -496,8 +496,8 @@
   "projectMcp": {
     "where": "来自项目的 .mcp.json；使用后它们在这台电脑上以你的权限运行。",
     "whereFiles": "来自项目的 {{files}}；使用后它们在这台电脑上以你的权限运行，在那之前这个会话照常工作，不用它们。",
-    "selfRunSingle": "使用后 {{names}} 由 {{agent}} 自己运行，Kettu 看不到它的调用和工具变化。",
-    "selfRun_other": "使用后 {{names}} 由 {{agent}} 自己运行，Kettu 看不到它们的调用和工具变化。",
+    "selfRunSingle": "使用后 {{names}} 由 {{agent}} 自己运行，Oinas 看不到它的调用和工具变化。",
+    "selfRun_other": "使用后 {{names}} 由 {{agent}} 自己运行，Oinas 看不到它们的调用和工具变化。",
     "everything": "这个项目会运行或改动的",
     "kind": {
       "server": "MCP 服务器",
@@ -590,7 +590,7 @@
     "edit": "修改…",
     "attached": {
       "title": "一起带上",
-      "about": "Kettu 的版本和你的系统",
+      "about": "Oinas 的版本和你的系统",
       "logs": "最近 1 小时的日志和操作记录",
       "ids": "这个会话和智能体"
     },
@@ -676,9 +676,9 @@
     "noWindowHint": "它一读取或操作某个窗口，那个窗口就会显示在这里。",
     "starting": "正在显示窗口…",
     "hiddenHint": "它被最小化、隐藏了，或在另一个桌面上。显示它之后就能在这里看到。",
-    "failed": "Kettu 无法显示这个窗口",
-    "noPermission": "Kettu 需要屏幕录制权限才能显示窗口",
-    "noPermissionHint": "在系统设置里允许，然后退出并重新打开 Kettu。",
+    "failed": "Oinas 无法显示这个窗口",
+    "noPermission": "Oinas 需要屏幕录制权限才能显示窗口",
+    "noPermissionHint": "在系统设置里允许，然后退出并重新打开 Oinas。",
     "allow": "打开系统设置",
     "retry": "重试",
     "elsewhere": "只有在智能体使用其应用的那台电脑上才能显示窗口。",
@@ -706,12 +706,12 @@
     },
     "accessibility": {
       "title": "允许辅助功能",
-      "body": "Kettu 靠它读取窗口、点击和输入。系统设置会打开“辅助功能”，在列表里打开 Kettu 旁边的开关，再回到这里。",
+      "body": "Oinas 靠它读取窗口、点击和输入。系统设置会打开“辅助功能”，在列表里打开 Oinas 旁边的开关，再回到这里。",
       "pane": "辅助功能"
     },
     "screen-recording": {
       "title": "允许屏幕录制",
-      "body": "Kettu 靠截图看清窗口里的内容。系统设置会打开“屏幕录制”，在列表里打开 Kettu 旁边的开关，再回到这里。",
+      "body": "Oinas 靠截图看清窗口里的内容。系统设置会打开“屏幕录制”，在列表里打开 Oinas 旁边的开关，再回到这里。",
       "pane": "屏幕录制"
     },
     "open": "打开系统设置",
@@ -720,7 +720,7 @@
     "goesOn": "做完会自动继续。",
     "notNow": "不用了",
     "elsewhere": "要在{{host}}上完成设置",
-    "elsewhereBody": "开关和系统权限只能在那台电脑的 Kettu 里打开。设置好后，{{agent}} 会自动继续。",
+    "elsewhereBody": "开关和系统权限只能在那台电脑的 Oinas 里打开。设置好后，{{agent}} 会自动继续。",
     "thatComputer": "运行它的那台电脑",
     "fromWorkSession": "由任务「{{title}}」发起",
     "outcome": {
@@ -758,41 +758,41 @@
       "protected": "macOS 受保护位置"
     },
     "morePaths_other": "以及另外 {{count}} 个",
-    "whyWithMode": "这是 macOS 系统隐私保护，和 {{agent}} 的权限模式无关：<b>{{mode}}</b> 决定 Kettu 允许 {{agent}} 做什么；macOS 决定 Kettu 能打开哪些文件。",
-    "whyGeneric": "这是 macOS 系统隐私保护，和 {{agent}} 的权限模式无关：macOS 决定 Kettu 能打开哪些文件。",
+    "whyWithMode": "这是 macOS 系统隐私保护，和 {{agent}} 的权限模式无关：<b>{{mode}}</b> 决定 Oinas 允许 {{agent}} 做什么；macOS 决定 Oinas 能打开哪些文件。",
+    "whyGeneric": "这是 macOS 系统隐私保护，和 {{agent}} 的权限模式无关：macOS 决定 Oinas 能打开哪些文件。",
     "option": {
       "fdaTitle": "开启完全磁盘访问权限",
       "recommended": "推荐",
-      "fdaSummary": "在系统设置里开启一次，之后 Kettu 里的所有智能体和终端都能直接访问这类文件。",
+      "fdaSummary": "在系统设置里开启一次，之后 Oinas 里的所有智能体和终端都能直接访问这类文件。",
       "singleTitle": "仅允许这一个文件",
-      "singleSummary": "在访达中选中它。Kettu 会把它复制到本次会话供 {{agent}} 读取，修改不会写回原文件。"
+      "singleSummary": "在访达中选中它。Oinas 会把它复制到本次会话供 {{agent}} 读取，修改不会写回原文件。"
     },
     "fdaRequiredNote": "写入文件或读取文件夹需要开启“完全磁盘访问权限”。",
     "step1": {
       "pane": "完全磁盘访问权限",
       "waitingInSettings": "正在等待你在系统设置中开启",
-      "title": "在完全磁盘访问权限里打开 Kettu",
-      "body": "系统设置会打开 <b>隐私与安全性 › 完全磁盘访问权限</b>，请打开 Kettu 旁的开关。不在列表里？把下方图标拖进去。",
-      "pickLaterNote": "如果 macOS 弹窗询问是否退出并重新打开，请先选“以后”——Kettu 会自动检测。",
+      "title": "在完全磁盘访问权限里打开 Oinas",
+      "body": "系统设置会打开 <b>隐私与安全性 › 完全磁盘访问权限</b>，请打开 Oinas 旁的开关。不在列表里？把下方图标拖进去。",
+      "pickLaterNote": "如果 macOS 弹窗询问是否退出并重新打开，请先选“以后”——Oinas 会自动检测。",
       "dragIntoList": "拖进列表",
-      "dragTitle": "拖动 Kettu 图标到“完全磁盘访问权限”列表中"
+      "dragTitle": "拖动 Oinas 图标到“完全磁盘访问权限”列表中"
     },
     "step2": {
-      "title": "已打开 Kettu？重新打开 Kettu 以完成",
-      "body": "重新打开 Kettu 后，macOS 会生效完全磁盘访问权限。这个任务会接着刚才的位置继续。",
-      "bodyWithOther_other": "重新打开 Kettu 后，macOS 会生效完全磁盘访问权限。这个任务会接着刚才的位置继续，另外 {{count}} 个正在运行的会话也会恢复。"
+      "title": "已打开 Oinas？重新打开 Oinas 以完成",
+      "body": "重新打开 Oinas 后，macOS 会生效完全磁盘访问权限。这个任务会接着刚才的位置继续。",
+      "bodyWithOther_other": "重新打开 Oinas 后，macOS 会生效完全磁盘访问权限。这个任务会接着刚才的位置继续，另外 {{count}} 个正在运行的会话也会恢复。"
     },
     "actions": {
       "continue": "继续",
       "openSettings": "打开系统设置",
       "openAgain": "再打开一次",
-      "reopen": "重新打开 Kettu",
+      "reopen": "重新打开 Oinas",
       "notNow": "暂不",
       "later": "稍后"
     },
     "done": {
       "fdaOn": "已开启完全磁盘访问权限",
-      "fdaReopened": "已开启完全磁盘访问权限 · 已重新打开 Kettu",
+      "fdaReopened": "已开启完全磁盘访问权限 · 已重新打开 Oinas",
       "copied": "已复制 {{name}} · 只读副本",
       "fileFallback": "文件",
       "declined": "未允许",
@@ -908,7 +908,7 @@
   },
   "userEntry": {
     "device": "从 {{device}} 发送",
-    "kettu": "Kettu",
+    "kettu": "Oinas",
     "commandFrom": "来自 {{source}}",
     "commandFromYours": "来自你的命令",
     "showSent": "查看发出的内容",
@@ -930,7 +930,7 @@
       "timeout": "插件响应超时",
       "unavailable": "插件当时没有运行",
       "failed": "插件没能给出内容",
-      "invalid": "插件返回了 Kettu 无法使用的内容",
+      "invalid": "插件返回了 Oinas 无法使用的内容",
       "too_large": "这条消息里插件添加的内容已经达到上限"
     }
   },
@@ -953,17 +953,17 @@
     },
     "workStall_other": "还在运行，但已 {{count}} 分钟没有动静",
     "resumed": {
-      "cut": "电脑断开过，Kettu 让它从断开的地方接着做",
-      "background": "电脑断开时后台还有活，Kettu 让它检查后台的活并接着做",
-      "released": "重新发起，Kettu 让它从停下的地方接着做"
+      "cut": "电脑断开过，Oinas 让它从断开的地方接着做",
+      "background": "电脑断开时后台还有活，Oinas 让它检查后台的活并接着做",
+      "released": "重新发起，Oinas 让它从停下的地方接着做"
     },
     "resumeDivider": {
       "label": "{{prefix}} · {{suffix}}",
       "prefix": {
-        "update": "Kettu 已更新到 {{version}}",
-        "updateBare": "Kettu 更新重启过",
-        "restart": "Kettu 重启过",
-        "crash": "Kettu 异常退出过",
+        "update": "Oinas 已更新到 {{version}}",
+        "updateBare": "Oinas 更新重启过",
+        "restart": "Oinas 重启过",
+        "crash": "Oinas 异常退出过",
         "retry": "重试上一轮"
       },
       "suffix": {
@@ -971,7 +971,7 @@
         "background": "检查后台任务后继续",
         "user": "重新确认后继续"
       },
-      "sentToAgent": "Kettu 发给它的内容"
+      "sentToAgent": "Oinas 发给它的内容"
     },
     "decisionAnswer": {
       "pick": "你选了 {{label}}",
@@ -988,7 +988,7 @@
       "withNote": "来自收件箱的回复：{{note}}",
       "bare": "来自收件箱的回复"
     },
-    "fileAccessReopened": "Kettu 已获得完全磁盘访问权限并重新打开 · 接着刚才的任务",
+    "fileAccessReopened": "Oinas 已获得完全磁盘访问权限并重新打开 · 接着刚才的任务",
     "fileAccessAllowed": "已允许读取 {{label}}，接着刚才的任务"
   },
   "sessionReport": {
@@ -1356,7 +1356,7 @@
     "attachment": "附件",
     "from": "来自 {{device}}",
     "fromSession": "来自 {{title}}",
-    "fromKettu": "来自 Kettu",
+    "fromKettu": "来自 Oinas",
     "attachments_other": "{{count}} 个附件",
     "sendNow": "立即发送",
     "steer": "立即插入当前对话",
@@ -1405,9 +1405,9 @@
     "reportProblem": "报告问题",
     "install": "安装…",
     "installing": "正在安装…",
-    "accessStale": "Kettu 的 macOS 文件访问权限已失效，重启 Kettu 即可恢复。",
-    "restartKettu": "重启 Kettu",
-    "accessMissing": "macOS 阻止了对此位置的访问。请为 Kettu 开启“完全磁盘访问权限”，然后重试。",
+    "accessStale": "Oinas 的 macOS 文件访问权限已失效，重启 Oinas 即可恢复。",
+    "restartKettu": "重启 Oinas",
+    "accessMissing": "macOS 阻止了对此位置的访问。请为 Oinas 开启“完全磁盘访问权限”，然后重试。",
     "openPrivacySettings": "打开隐私设置"
   },
   "pending": {
@@ -1461,7 +1461,7 @@
         "back": "好久不见"
       },
       "named": "{{hello}}，{{name}}",
-      "first": "你好，我是 Kettu",
+      "first": "你好，我是 Oinas",
       "lines": {
         "morning": ["今天从哪儿开始？", "先做哪件事？"],
         "afternoon": ["接着做点什么？", "适合啃块硬骨头"],
@@ -1496,7 +1496,7 @@
       "windowResets": "{{limit}} {{value}} · {{reset}}",
       "valueUsed": "已用 {{percent}}%",
       "valueLeft": "剩余 {{percent}}%",
-      "setsUpLong": "{{agent}} 会在首次使用时自动配置：Kettu 会为它安装适配器，适配器运行你的 {{command}}。",
+      "setsUpLong": "{{agent}} 会在首次使用时自动配置：Oinas 会为它安装适配器，适配器运行你的 {{command}}。",
       "updateOnHost": "在 {{host}} 上更新 {{agent}} 后才能用。",
       "updateTo": "更新到 {{version}}",
       "updating": "正在更新…",
@@ -1516,21 +1516,21 @@
       "noMatch": "没有匹配的智能体或模型",
       "checking": "正在检查 {{agent}} 的模型…",
       "prepareFailed": "{{agent}} 无法打开会话：{{error}}",
-      "versionBroken": "Kettu 检查发现你的 {{command}} {{version}} 和它不能一起用。",
-      "versionUnsupported": "你的 {{command}} {{version}} 不在 Kettu 能用的版本里（{{supported}}）。",
-      "versionOnHost": "在 {{host}} 上把 {{agent}} 换成 Kettu 能用的版本。",
+      "versionBroken": "Oinas 检查发现你的 {{command}} {{version}} 和它不能一起用。",
+      "versionUnsupported": "你的 {{command}} {{version}} 不在 Oinas 能用的版本里（{{supported}}）。",
+      "versionOnHost": "在 {{host}} 上把 {{agent}} 换成 Oinas 能用的版本。",
       "howToChange": "更换方法…"
     },
     "startNotice": {
       "model": {
         "not_offered": "{{agent}} 已不再提供 {{wanted}}，将使用 {{actual}} 启动。",
         "refused": "{{agent}} 没有接受 {{wanted}}，将使用 {{actual}} 启动。",
-        "replaced": "{{agent}} 的默认模型已在 Kettu 之外改为 {{actual}}，将使用它启动，而不是 {{wanted}}。"
+        "replaced": "{{agent}} 的默认模型已在 Oinas 之外改为 {{actual}}，将使用它启动，而不是 {{wanted}}。"
       },
       "option": {
         "not_offered": "{{agent}} 已不再提供 {{option}} {{wanted}}，将使用 {{actual}} 启动。",
         "refused": "{{agent}} 没有接受 {{option}} {{wanted}}，将使用 {{actual}} 启动。",
-        "replaced": "{{agent}} 的默认 {{option}} 已在 Kettu 之外改为 {{actual}}，将使用它启动，而不是 {{wanted}}。"
+        "replaced": "{{agent}} 的默认 {{option}} 已在 Oinas 之外改为 {{actual}}，将使用它启动，而不是 {{wanted}}。"
       },
       "noOption": "{{agent}} 当前配置不支持 {{option}}，已忽略 {{wanted}}。",
       "noSwitch": "{{agent}} 当前配置不支持 {{option}}，无法开启。",
@@ -1628,8 +1628,8 @@
       "failed": "启动失败",
       "needsUpdate": "{{problem}} · 点击更新",
       "needsFix": "{{problem}} · 点击解决",
-      "versionBroken": "{{version}} 和 Kettu 不能一起用",
-      "versionUnsupported": "{{version}} 不在 Kettu 能用的版本里",
+      "versionBroken": "{{version}} 和 Oinas 不能一起用",
+      "versionUnsupported": "{{version}} 不在 Oinas 能用的版本里",
       "limitUsed": "已用 {{limit}}限额的 {{percent}}%",
       "limitLeft": "{{limit}}限额剩余 {{percent}}%",
       "limitReached": "已达 {{limit}}限额",
@@ -1693,7 +1693,7 @@
         "pi": "小巧、可扩展的终端智能体。"
       },
       "found": "已在这台电脑上找到",
-      "outdated": "你的 {{name}} {{current}} 比 Kettu 要的旧，更新后才能用。",
+      "outdated": "你的 {{name}} {{current}} 比 Oinas 要的旧，更新后才能用。",
       "redetect": "重新检测"
     },
     "workflow": {
@@ -1711,7 +1711,7 @@
       "findMore": "在市场里找更多工作流…",
       "addFromMarketplace": "去市场添加一个工作流",
       "worktreeHint": "需求在自己的工作树和分支上进行。",
-      "worktreeNote": "需求在自己的工作树里进行，从 <base>{{base}}</base> 切出新分支，发出时由 Kettu 起名。",
+      "worktreeNote": "需求在自己的工作树里进行，从 <base>{{base}}</base> 切出新分支，发出时由 Oinas 起名。",
       "textOnly": "需求只能是文字：去掉附件后再发出。",
       "attachmentsDisabled": "工作流启动仅支持纯文本，暂不支持添加图片或文件附件。",
       "stepAgents": "请选择一个已启用的智能体来执行工作流步骤。",
@@ -1756,8 +1756,8 @@
       "pinnedStepTooltip": "已单独固定该步智能体与模型",
       "inspectorStepTitle": "第 {{index}} 步 · {{title}}",
       "speedNotOffered": "这个模型或账号不提供「{{speed}}」，此步骤会按标准速度运行。",
-      "speedOlderFast": "那台电脑上的 Kettu 版本太旧，工作流还不支持「{{speed}}」，此步骤会按快速运行。",
-      "speedOlderStandard": "那台电脑上的 Kettu 版本太旧，工作流还不支持「{{speed}}」，此步骤会按标准速度运行。",
+      "speedOlderFast": "那台电脑上的 Oinas 版本太旧，工作流还不支持「{{speed}}」，此步骤会按快速运行。",
+      "speedOlderStandard": "那台电脑上的 Oinas 版本太旧，工作流还不支持「{{speed}}」，此步骤会按标准速度运行。",
       "stepFollowOption": "跟随任务",
       "stepPinOption": "单独指定",
       "stepFollowCurrentLabel": "当前跟随任务所选模型：",
@@ -1846,7 +1846,7 @@
         "unchecked": "无法确认 {{host}} 上的角色",
         "why": {
           "offline": "这台电脑离线。",
-          "unsupported": "这台电脑上的 Kettu 版本太旧，不支持检查。",
+          "unsupported": "这台电脑上的 Oinas 版本太旧，不支持检查。",
           "failed": "没有连上这台电脑。"
         },
         "startAnyway": "仍然可以启动：再点一次「启动」。"
@@ -1856,8 +1856,8 @@
   "signIn": {
     "title": "登录 {{agent}}",
     "providerTitle": "为 {{agent}} 配置模型服务商",
-    "description": "{{agent}} 需要先登录才能启动。Kettu 不会获取你的凭据。",
-    "providerDescription": "{{agent}} 需要至少配置一个模型服务商才能启动。Kettu 不会获取你的凭据。",
+    "description": "{{agent}} 需要先登录才能启动。Oinas 不会获取你的凭据。",
+    "providerDescription": "{{agent}} 需要至少配置一个模型服务商才能启动。Oinas 不会获取你的凭据。",
     "descriptionWithKey": "{{agent}} 需要先登录才能启动。",
     "noMethods": "{{agent}} 没有说明登录方式。请在它自己的命令行中登录，然后重试。",
     "apiKey": "API key",
@@ -1944,7 +1944,7 @@
     "sessionNotFoundOnHost": "在 {{host}} 上找不到此会话。它可能已被删除，或该电脑仍在同步中。",
     "sessionNotFoundBody": "找不到此会话。它可能已被删除，或所属电脑仍在同步中。",
     "hostUnknownTitle": "无法确定此会话属于哪台电脑",
-    "hostUnknownBody": "为避免打开错误的会话，Kettu 不会悄悄回退到本机。请确认配对电脑已连接后重试。",
+    "hostUnknownBody": "为避免打开错误的会话，Oinas 不会悄悄回退到本机。请确认配对电脑已连接后重试。",
     "stopped": "{{agent}} 已停止",
     "couldNotContinue": "{{agent}} 无法继续此会话。",
     "signInToContinue": "登录 {{agent}} 以继续",
@@ -1973,7 +1973,7 @@
       "titleUpdate": "应用更新重启时已中断",
       "titleRestart": "应用重启时已中断",
       "titleHost": "后台重启时已中断",
-      "titleCrash": "Kettu 异常退出时已中断",
+      "titleCrash": "Oinas 异常退出时已中断",
       "note": "确认进度后再继续执行",
       "noteWaiting": "退出前在等你确认或输入",
       "noteScheduled": "循环或定时任务已暂停，继续后恢复",
@@ -2001,9 +2001,9 @@
     "cancelFailed": "没能取消自动继续"
   },
   "remoteCompat": {
-    "hostTooOld": "那台电脑上的 Kettu 需要升级到 {{version}} 或更高版本才能使用此功能，请更新后重试。",
-    "hostTooOldNamed": "请将「{{host}}」上的 Kettu 更新到 {{version}} 或更高版本后再使用此功能。",
-    "hostTooOldNamedVersion": "「{{host}}」当前运行的是 Kettu {{currentVersion}}，暂不支持此功能。请将「{{host}}」上的 Kettu 更新到 {{version}} 或更高版本。"
+    "hostTooOld": "那台电脑上的 Oinas 需要升级到 {{version}} 或更高版本才能使用此功能，请更新后重试。",
+    "hostTooOldNamed": "请将「{{host}}」上的 Oinas 更新到 {{version}} 或更高版本后再使用此功能。",
+    "hostTooOldNamedVersion": "「{{host}}」当前运行的是 Oinas {{currentVersion}}，暂不支持此功能。请将「{{host}}」上的 Oinas 更新到 {{version}} 或更高版本。"
   },
   "continueTurn": {
     "continue": "继续",
@@ -2077,7 +2077,7 @@
     "continuePrompt": "继续",
     "emptyReply": {
       "title": "智能体没有返回内容。",
-      "hostTooOld": "那台电脑上的 Kettu 版本太旧，无法重新发送，请先在那边更新。"
+      "hostTooOld": "那台电脑上的 Oinas 版本太旧，无法重新发送，请先在那边更新。"
     },
     "outOfCredit": {
       "details": "详情",
@@ -2186,7 +2186,7 @@
     "copyMarkdown": "复制为 Markdown",
     "copyReference": "复制引用",
     "firstVisit": "首次访问",
-    "firstVisitNote": "你还没有从 Kettu 打开过这个站点。会话浏览器打开它之后才会显示它的图标。",
+    "firstVisitNote": "你还没有从 Oinas 打开过这个站点。会话浏览器打开它之后才会显示它的图标。",
     "defaultBrowser": "默认浏览器",
     "yourBrowser": "默认浏览器",
     "sessionBrowser": "会话浏览器",
@@ -2446,7 +2446,7 @@
     "sentTo": "发给 {{server}}",
     "decline": "拒绝",
     "submit": "提交",
-    "opensInBrowser": "在浏览器中打开。你在那里填的内容 Kettu 看不到。",
+    "opensInBrowser": "在浏览器中打开。你在那里填的内容 Oinas 看不到。",
     "open": "打开 {{site}}",
     "finishIn": "在浏览器中完成 {{site}} 上的操作",
     "opened": "已打开 {{site}}",
@@ -2516,7 +2516,7 @@
     "sameBranch": "同名分支",
     "plainFolderShareHint": "仓库外的顶层文件通过链接共享，修改会影响所有会话。",
     "selectAtLeastOneRepo": "请至少选择一个仓库以创建工作树。",
-    "noteMultiAuto_other": "为 {{count}} 个仓库创建任务文件夹并切出同名新分支，发出时由 Kettu 起名。",
+    "noteMultiAuto_other": "为 {{count}} 个仓库创建任务文件夹并切出同名新分支，发出时由 Oinas 起名。",
     "noteMultiNamed_other": "为 {{count}} 个仓库创建任务文件夹并切出 <branch/>。",
     "localWorks": "在项目文件夹里的 <name>{{branch}}</name> 上工作",
     "localHint": "这个项目的别的会话改的是同一批文件。选新工作树，这个会话就有自己的分支和文件夹。",
@@ -2548,8 +2548,8 @@
     "prefixHint": "点击修改分支前缀",
     "prefixSaveFailed": "没能保存分支前缀：{{message}}",
     "prefixForbidden": "只有这台电脑的主人能修改分支前缀，除非主人允许已配对的设备使用终端。",
-    "namedForYou": "由 Kettu 起名",
-    "nameHelp": "可以不填。不填时 Kettu 按第一条消息起英文名，比如 <code>{{example}}</code>。",
+    "namedForYou": "由 Oinas 起名",
+    "nameHelp": "可以不填。不填时 Oinas 按第一条消息起英文名，比如 <code>{{example}}</code>。",
     "branchInvalid": "Git 不接受这个分支名：不能有空格、..、~ ^ : ? * [ \\ 这些字符，也不能以 - 开头。",
     "templateReading": "正在读取项目的分支模板…",
     "templateFailed": "没能读到项目的分支模板：{{message}}",
@@ -2557,8 +2557,8 @@
     "probeFailedWithReason": "启动工作树前没能确认 Git 状态：{{message}}",
     "fallbackNotRepo": "这个文件夹不是 Git 仓库，已在本地工作区启动会话。",
     "fallbackUnborn": "这个仓库还没有提交，已在本地工作区启动会话。",
-    "noteAuto": "从 <base/> 切出新分支，发出时由 Kettu 起名。",
-    "noteAutoAt": "从 <base/> 的 <oid/> 切出新分支，发出时由 Kettu 起名。",
+    "noteAuto": "从 <base/> 切出新分支，发出时由 Oinas 起名。",
+    "noteAutoAt": "从 <base/> 的 <oid/> 切出新分支，发出时由 Oinas 起名。",
     "noteNamed": "从 <base/> 切出新分支 <branch/>。",
     "noteNamedAt": "从 <base/> 的 <oid/> 切出新分支 <branch/>。",
     "branch": "分支",
@@ -2578,7 +2578,7 @@
     "failedWaits": "第一条消息会等工作树准备好再发给智能体。",
     "retry": "重试",
     "skip": "跳过并继续",
-    "missingTitle": "工作树的文件夹在 Kettu 之外被删掉了",
+    "missingTitle": "工作树的文件夹在 Oinas 之外被删掉了",
     "removedTitle": "工作树的文件夹已删除",
     "recreate": "下一条消息会按分支 <branch/> 重建",
     "goneTitle": "原工作树和分支已删除",
@@ -2858,7 +2858,7 @@
         "wait_other": "{{steps}}在等其他分支。",
         "person_other": "{{steps}}在等你。"
       },
-      "showDetails": "Kettu 的回复",
+      "showDetails": "Oinas 的回复",
       "hideDetails": "收起"
     },
     "delivery": {
@@ -2885,7 +2885,7 @@
       "title": "填好了，去看一下",
       "version": "{{name}} {{version}} 填好了，去看一下",
       "text": "智能体把条目填好了。打开发布页，看看别人会看到什么，想改的就地改，在那里发布。",
-      "old": "这张卡片来自旧版 Kettu，请到「市场 › 发布」里找它。",
+      "old": "这张卡片来自旧版 Oinas，请到「市场 › 发布」里找它。",
       "look": "去看一下"
     },
     "kind": {
@@ -2938,7 +2938,7 @@
     "stepsBy": "步骤由谁做",
     "worksWith": "适用于",
     "minKettu": "最低版本",
-    "minKettuWorkflowParallel": "Kettu {{version}} 或更新版本（设置了 limits.parallel，更旧的版本无法读取）",
+    "minKettuWorkflowParallel": "Oinas {{version}} 或更新版本（设置了 limits.parallel，更旧的版本无法读取）",
     "runs": "会运行",
     "changes": "改动",
     "change": {
@@ -3000,7 +3000,7 @@
       "deleteLater": "没有删除",
       "expired": "没有及时回答",
       "ended": "这一轮先结束了",
-      "interrupted": "市场回复之前 Kettu 停止了"
+      "interrupted": "市场回复之前 Oinas 停止了"
     },
     "fromTask": {
       "label": "改了什么",
@@ -3071,12 +3071,12 @@
     "cost": "{{agent}} 读不到主对话的缓存，第一问要重读约 {{tokens}} token，追问就不用了。",
     "costUnknown": "{{agent}} 读不到主对话的缓存，第一问要重读整段对话，追问就不用了。",
     "old": {
-      "title": "那台电脑上的 Kettu 要更新",
+      "title": "那台电脑上的 Oinas 要更新",
       "body": "它现在的版本还没有这样的侧聊。"
     },
     "none": {
       "title": "{{agent}} 不支持侧聊",
-      "body": "它的对话在它自己的服务里，Kettu 分不出来。"
+      "body": "它的对话在它自己的服务里，Oinas 分不出来。"
     },
     "apart": {
       "title": "{{agent}} 分不出侧聊",
@@ -3189,9 +3189,9 @@
   },
   "settingsChange": {
     "title_other": "修改 {{count}} 项设置",
-    "whoMac": "{{agent}} 想修改这台 Mac 上 Kettu 的设置",
-    "whoComputer": "{{agent}} 想修改这台电脑上 Kettu 的设置",
-    "whoOther": "{{agent}} 想修改 {{computer}} 上 Kettu 的设置",
+    "whoMac": "{{agent}} 想修改这台 Mac 上 Oinas 的设置",
+    "whoComputer": "{{agent}} 想修改这台电脑上 Oinas 的设置",
+    "whoOther": "{{agent}} 想修改 {{computer}} 上 Oinas 的设置",
     "rows": "要修改的项",
     "alwaysAsks": "这一项会放宽权限，非完全访问模式下需要你确认。",
     "view": "在设置中查看",
@@ -3212,7 +3212,7 @@
     "row": "{{what}}：{{from}} → {{to}}"
   },
   "routineChange": {
-    "outside": "这个请求来自 Kettu 外部。",
+    "outside": "这个请求来自 Oinas 外部。",
     "held_read": "不管上面的权限怎么写，它运行时只能读取。",
     "held_write": "它运行时最多只能读取和修改文件。",
     "held_commands": "它运行时最多只能读取、修改文件和运行命令。",
@@ -3284,11 +3284,11 @@
     "command": "命令",
     "address": "地址",
     "runs": "运行",
-    "runsCommand": "由 Kettu 在这台电脑上、每个会话的文件夹里启动",
+    "runsCommand": "由 Oinas 在这台电脑上、每个会话的文件夹里启动",
     "runsRemote_streamable-http": "远程，经 HTTP",
     "runsRemote_sse": "远程，经 SSE",
     "signIn": "登录",
-    "signInOAuth": "由 Kettu 用 OAuth 登录",
+    "signInOAuth": "由 Oinas 用 OAuth 登录",
     "signInHeaders": "用下面的 header",
     "signInNone": "不用登录",
     "signInUnknown": "检查后才知道",
@@ -3382,7 +3382,7 @@
     "mcpPermissionsNote": "其包含的 MCP 服务器将以你的本机权限运行。",
     "nativeNote": "原生插件在脚本沙箱之外运行原生程序。",
     "externalSourceNote": "来自未经审核的外部来源，请确认后再安装。",
-    "hooksNote": "此插件的可移植 hooks 不会在 Kettu 中运行。",
+    "hooksNote": "此插件的可移植 hooks 不会在 Oinas 中运行。",
     "kind_plugin": "插件",
     "kind_skill": "Skill",
     "kind_theme": "主题",
@@ -3589,7 +3589,7 @@
     "audience": "群里的人都看得到 · 以「{{name}}」发",
     "audienceNoName": "群里的人都看得到",
     "editNote": "改的是要发出去的这一份，{{name}} 的会话里不变",
-    "keep": "只留在 Kettu",
+    "keep": "只留在 Oinas",
     "edit": "改一下",
     "send": "发出",
     "cancel": "取消",
@@ -3599,7 +3599,7 @@
     "sentGroup": "已发到 <b>{{place}}</b> · {{time}}",
     "sentOwner": "已发到 <b>{{place}}</b> · 你 {{time}} 点了发出",
     "sentEdited": "已发到 <b>{{place}}</b> · 你 {{time}} 改过后发出",
-    "kept": "回帖只留在 Kettu，没发到 <b>{{place}}</b>",
+    "kept": "回帖只留在 Oinas，没发到 <b>{{place}}</b>",
     "keptEmpty": "智能体没有返回内容，没有发到 <b>{{place}}</b>",
     "failed": "没发到 <b>{{place}}</b>",
     "files_other": "带 {{count}} 个文件",

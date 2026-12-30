@@ -161,7 +161,7 @@ export class ComputerToolsRouter {
     if (!this.enabled()) {
       return failure(
         'unavailable',
-        'Computer use is disabled in Kettu settings. Turn on “Allow agents to use this computer” in Settings › Permissions › Computer use first.',
+        'Computer use is disabled in Oinas settings. Turn on “Allow agents to use this computer” in Settings › Permissions › Computer use first.',
         'host_disabled',
       )
     }
@@ -198,7 +198,7 @@ export class ComputerToolsRouter {
       if (!this.deps.local) {
         return failure(
           'unavailable',
-          'Computer use is not available on this host: it runs in the Kettu desktop app.',
+          'Computer use is not available on this host: it runs in the Oinas desktop app.',
           'host_disabled',
         )
       }

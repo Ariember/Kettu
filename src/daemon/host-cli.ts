@@ -27,8 +27,8 @@ const FAILURES: Record<HostPairingFailure, string> = {
   unreachable: 'Could not reach the host.',
   wrong_account: 'This computer is signed in to another Kettu account than the host.',
   signed_out: 'Sign in with `kettu login` to reach this host through the Kettu relay.',
-  update_client: 'Update Kettu on this computer to connect to this host.',
-  update_host: 'Update Kettu on that host to connect to it.',
+  update_client: 'Update Oinas on this computer to connect to this host.',
+  update_host: 'Update Oinas on that host to connect to it.',
   busy: 'The host is answering another pairing request right now; try again shortly.',
   cooling_down: 'The host paused new account pairing requests after repeated rejections.',
   host_offline: 'The host is offline or not discoverable right now.',
@@ -42,16 +42,16 @@ const FAILURES: Record<HostPairingFailure, string> = {
   ssh_host_unknown: 'Unknown SSH host key; run ssh once in a terminal to verify its fingerprint.',
   ssh_host_changed: 'The SSH host key changed; check your known_hosts before retrying.',
   ssh_forwarding: 'The SSH server refused TCP forwarding.',
-  ssh_unsupported: 'That machine platform is not supported by the Kettu daemon.',
-  ssh_install: 'Installing or updating the Kettu daemon over SSH failed.',
-  ssh_not_running: 'Kettu is installed there, but the daemon is not running.',
+  ssh_unsupported: 'That machine platform is not supported by the Oinas daemon.',
+  ssh_install: 'Installing or updating the Oinas daemon over SSH failed.',
+  ssh_not_running: 'Oinas is installed there, but the daemon is not running.',
   ssh_failed: 'Adding the host over SSH failed.',
   wsl_missing: 'wsl.exe is not available on this computer.',
   wsl_unsupported_version: 'This WSL distribution uses WSL 1; upgrade it to WSL 2 first.',
   wsl_uninitialized: 'This WSL distribution has not finished first-time Linux user setup.',
-  wsl_unsupported: 'This WSL distribution is not supported by the Kettu daemon.',
-  wsl_install: 'Installing or updating the Kettu daemon inside WSL failed.',
-  wsl_not_running: 'Kettu is installed in this WSL distribution, but its daemon is not running.',
+  wsl_unsupported: 'This WSL distribution is not supported by the Oinas daemon.',
+  wsl_install: 'Installing or updating the Oinas daemon inside WSL failed.',
+  wsl_not_running: 'Oinas is installed in this WSL distribution, but its daemon is not running.',
   wsl_failed: 'Adding the local WSL distribution failed.',
 }
 
@@ -169,9 +169,9 @@ function sshStepLine(step: SshStep): string {
     case 'connecting':
       return 'Connecting over SSH…'
     case 'installing':
-      return `Installing Kettu ${step.version} on the remote machine…`
+      return `Installing Oinas ${step.version} on the remote machine…`
     case 'updating':
-      return `Updating Kettu from ${step.from} to ${step.to}…`
+      return `Updating Oinas from ${step.from} to ${step.to}…`
     case 'adding':
       return 'Registering this computer on the remote daemon…'
     case 'opening':
@@ -311,7 +311,7 @@ export function pairHostDiscovered(
     client.close()
     terminal.error(
       'Pairing needs a person to compare a code. Run `kettu hosts pair` yourself in a terminal on this computer, ' +
-        'or add the computer from the Kettu app in Settings > Computers > Add computer.',
+        'or add the computer from the Oinas app in Settings > Computers > Add computer.',
     )
     return Promise.resolve(1)
   }

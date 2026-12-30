@@ -357,7 +357,7 @@ export class HostingRelays {
         name:
           entry.names?.[this.options.locale()] ||
           entry.name ||
-          (entry.id === 'main' ? 'Kettu' : entry.id),
+          (entry.id === 'main' ? 'Oinas' : entry.id),
         state: entry.connection.state,
         rtt: entry.rtt == null ? null : Math.round(entry.rtt),
       }))

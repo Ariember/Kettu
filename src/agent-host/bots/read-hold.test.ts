@@ -355,7 +355,7 @@ async function startHost(agentId: AgentId = 'codex', refuses: string[] = []) {
         }
       }
       if (call.kind === 'send_session' && far.outdated) {
-        return { ok: false, code: 'outdated', message: 'Update Kettu on Far.' }
+        return { ok: false, code: 'outdated', message: 'Update Oinas on Far.' }
       }
       return { ok: true, data: null }
     },

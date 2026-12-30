@@ -20,13 +20,13 @@
       "sites": "网站",
       "import": "导入"
     },
-    "lead": "Kettu 把你选的网站的登录复制到自己的浏览器里，智能体在那里打开它们时就是登录状态。密码、passkey、历史记录和书签都留在原处。",
+    "lead": "Oinas 把你选的网站的登录复制到自己的浏览器里，智能体在那里打开它们时就是登录状态。密码、passkey、历史记录和书签都留在原处。",
     "browsers": "浏览器",
     "sites_other": "{{count}} 个网站有登录",
     "unavailable": {
       "safari": "Safari 把登录放在只有拥有完全磁盘访问权限的 App 才能读的地方，暂不支持。",
       "windowsLocked": "{{browser}} 在 Windows 上把登录锁给自己，其他 App 读不到。",
-      "linuxKeyring": "{{browser}} 把登录的钥匙放在系统钥匙环里，Kettu 读不到。"
+      "linuxKeyring": "{{browser}} 把登录的钥匙放在系统钥匙环里，Oinas 读不到。"
     },
     "externalGuide": {
       "windowsTitle": "Windows 上请改用「桌面扩展」或「Chrome 直连」",
@@ -54,7 +54,7 @@
       "banking": "银行",
       "sso": "用来登录其他网站"
     },
-    "google": "{{browser}} 把 Google 的登录绑在这台电脑上。在 Kettu 的浏览器里登录一次 Google 就好。",
+    "google": "{{browser}} 把 Google 的登录绑在这台电脑上。在 Oinas 的浏览器里登录一次 Google 就好。",
     "more_other": "另外 {{count}} 个网站",
     "used": {
       "today": "今天用过",
@@ -68,7 +68,7 @@
     "bring_other": "带来 {{count}} 个网站",
     "unlock": {
       "title": "macOS 会要你的 Mac 密码",
-      "body": "在 macOS 弹出的窗口里输入密码，然后选“允许”。Kettu 只读你选的 {{count}} 个网站的登录，别的都不读。",
+      "body": "在 macOS 弹出的窗口里输入密码，然后选“允许”。Oinas 只读你选的 {{count}} 个网站的登录，别的都不读。",
       "bodyOne": "在 macOS 弹出的窗口里输入密码，然后选“允许”。只读这一个网站的登录。",
       "always": "选“始终允许”的话，这台 Mac 上的任何 App 以后都能不经询问读到 {{browser}} 的登录。"
     },
@@ -86,18 +86,18 @@
     "from": "来自 {{browser}} · {{profile}}",
     "done": {
       "title_other": "已登录 {{count}} 个网站",
-      "body": "智能体在 Kettu 的浏览器里打开这些网站时就是登录状态。以后某个网站把你登出了，就在那里登录，或者再带来一次。",
+      "body": "智能体在 Oinas 的浏览器里打开这些网站时就是登录状态。以后某个网站把你登出了，就在那里登录，或者再带来一次。",
       "note": "随时可以在设置 › 浏览器里带来更多。",
       "none": "什么都没带过来",
-      "noneBody": "{{browser}} 里已经没有这些网站的登录了。请在 Kettu 的浏览器里登录它们。"
+      "noneBody": "{{browser}} 里已经没有这些网站的登录了。请在 Oinas 的浏览器里登录它们。"
     },
     "denied": {
       "title": "{{browser}} 的登录没有解锁",
-      "body": "macOS 没有放行，什么都没带过来。再试一次并选“允许”，或者在 Kettu 的浏览器里逐个登录。"
+      "body": "macOS 没有放行，什么都没带过来。再试一次并选“允许”，或者在 Oinas 的浏览器里逐个登录。"
     },
     "failed": {
       "title": "读不到 {{browser}} 的登录",
-      "body": "什么都没带过来。再试一次，或者在 Kettu 的浏览器里登录这个网站。"
+      "body": "什么都没带过来。再试一次，或者在 Oinas 的浏览器里登录这个网站。"
     },
     "actions": {
       "continue": "下一步",
@@ -106,7 +106,7 @@
       "close": "关闭",
       "done": "完成",
       "tryAgain": "再试一次",
-      "signInHere": "在 Kettu 里登录"
+      "signInHere": "在 Oinas 里登录"
     },
     "signedIn": "已用 {{browser}} 里的登录登录 {{site}}",
     "chip": "使用 {{browser}} 里的登录",
@@ -188,7 +188,7 @@
     "fits": "跟随面板"
   },
   "notice": {
-    "downloadBlocked": "Kettu 的浏览器会拦截下载",
+    "downloadBlocked": "Oinas 的浏览器会拦截下载",
     "formResubmit": "已允许 {{origin}}。请重新提交表单以发送数据。",
     "loadFailed": "此页面未能加载：{{error}}",
     "mediaRangeUnsupported": "无法播放本地媒体：该服务器不支持 HTTP Range（206）分段请求。",
@@ -253,13 +253,13 @@
     "agentTab": "{{agent}} 的标签页"
   },
   "external": {
-    "engineBuiltin": "Kettu 内置",
+    "engineBuiltin": "Oinas 内置",
     "engineExtension": "桌面扩展",
     "engineChrome": "Chrome 直连",
     "defaultTag": "默认",
     "profileOffline": "该浏览器 Profile 已断开连接。",
     "switchLabel": "当前会话浏览器",
-    "switchToBuiltin": "切回 Kettu 内置浏览器",
+    "switchToBuiltin": "切回 Oinas 内置浏览器",
     "switchToChrome": "切换至桌面 Chrome",
     "importTabs": "引入标签",
     "pickTabs": "选取标签…",
@@ -292,9 +292,9 @@
     "youHoldingHint": "{{agent}} 正在等待，不会中断当前回合。操作完成后点击交还继续。",
     "asksTitle": "{{agent}} 请你在 Chrome 中完成这一步",
     "offlineTitle": "未检测到在线的桌面 Chrome",
-    "offlineHint": "请确认 Chrome 144+ 已开启远程调试并完成授权，或直接切回 Kettu 内置浏览器继续任务。",
+    "offlineHint": "请确认 Chrome 144+ 已开启远程调试并完成授权，或直接切回 Oinas 内置浏览器继续任务。",
     "extensionOfflineTitle": "未检测到在线的 Kettu 浏览器扩展",
-    "extensionOfflineHint": "请确认 Chrome 或 Edge 已启用 Kettu 浏览器连接器扩展，并在设置中注册 Native Messaging 宿主，或先切回 Kettu 内置浏览器。",
+    "extensionOfflineHint": "请确认 Chrome 或 Edge 已启用 Kettu 浏览器连接器扩展，并在设置中注册 Native Messaging 宿主，或先切回 Oinas 内置浏览器。",
     "kettuGroupBadge": "Kettu 标签组",
     "retryExtension": "重新检测扩展",
     "downloadExtension": "下载扩展",

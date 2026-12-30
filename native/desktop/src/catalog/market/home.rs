@@ -97,8 +97,8 @@ pub(super) fn kind_line(kind: MarketKindFilter, t: Theme) -> &'static str {
             "让任务分步执行，在你指定的环节停下来等你。",
         ),
         MarketKindFilter::Plugins => t.tr(
-            "Add features to Kettu, such as replying in Telegram.",
-            "为 Kettu 增加功能，比如在 Telegram 里回复消息。",
+            "Add features to Oinas, such as replying in Telegram.",
+            "为 Oinas 增加功能，比如在 Telegram 里回复消息。",
         ),
         MarketKindFilter::All => kind.subtitle(t),
     }

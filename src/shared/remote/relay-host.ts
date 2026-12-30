@@ -526,7 +526,7 @@ class Control {
         (at) => now - at < this.timings.conflictWindowMs,
       )
       if (this.replacedAt.length >= this.timings.conflicts) {
-        this.options.log('warn', 'Another copy of Kettu signs in to the relay as this host')
+        this.options.log('warn', 'Another copy of Oinas signs in to the relay as this host')
         return this.set({ state: 'conflict' })
       }
       return this.wait({ state: 'retrying', error }, this.timings.refusedMs)

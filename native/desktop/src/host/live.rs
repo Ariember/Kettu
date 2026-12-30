@@ -1343,8 +1343,8 @@ pub(crate) fn label(reason: &str, t: Theme) -> &'static str {
         "select_project" => t.tr("Choose a project to start.", "请选择一个本地项目。"),
         "select_agent" => t.tr("Choose a local agent.", "请选择本机智能体。"),
         "missing_runtime" => t.tr(
-            "Could not start the bundled host. Keep Kettu and its runtime folder together.",
-            "无法启动随附的本机服务，请将 Kettu 与 runtime 文件夹放在一起。",
+            "Could not start the bundled host. Keep Oinas and its runtime folder together.",
+            "无法启动随附的本机服务，请将 Oinas 与 runtime 文件夹放在一起。",
         ),
         "Could not start the Node agent host" => t.tr(
             "Install Node.js and check your PATH.",

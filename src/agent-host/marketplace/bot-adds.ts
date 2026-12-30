@@ -18,7 +18,7 @@ export type BotAddTarget = Pick<BotToolReceipt, 'id' | 'name'>
 export const EVERYONE_ARG = {
   type: 'boolean',
   description:
-    "In a Kettu Bot's session it is for that Bot alone; pass true only when the user asked for " +
+    "In an Oinas Bot's session it is for that Bot alone; pass true only when the user asked for " +
     'every session to get it. Elsewhere it changes nothing.',
 }
 

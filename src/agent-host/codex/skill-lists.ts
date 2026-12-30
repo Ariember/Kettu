@@ -173,7 +173,7 @@ export class SkillLists {
     } catch (error) {
       if (this.deps.isClosed()) throw error
       // A Codex without the request runs without Kettu's skills.
-      this.deps.log(`Could not give Codex Kettu's skills: ${(error as Error).message}`)
+      this.deps.log(`Could not give Codex Oinas's skills: ${(error as Error).message}`)
     }
   }
 

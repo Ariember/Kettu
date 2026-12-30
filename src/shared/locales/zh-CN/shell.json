@@ -61,16 +61,16 @@
     "show": "在文件夹中显示"
   },
   "unread": {
-    "settings": "Kettu 没能读取你的设置",
-    "settingsKept": "设置文件没有改动。Kettu 暂时使用默认设置，这期间的更改不会保存。",
-    "files": "Kettu 有几个文件没能读取",
-    "filesKept": "这些文件没有改动。Kettu 暂时不使用它们，也不会往里保存：{{files}}",
-    "read": "Kettu 又能读取这些文件了"
+    "settings": "Oinas 没能读取你的设置",
+    "settingsKept": "设置文件没有改动。Oinas 暂时使用默认设置，这期间的更改不会保存。",
+    "files": "Oinas 有几个文件没能读取",
+    "filesKept": "这些文件没有改动。Oinas 暂时不使用它们，也不会往里保存：{{files}}",
+    "read": "Oinas 又能读取这些文件了"
   },
   "openProjectFailed": "无法打开项目：{{error}}",
   "launch": {
     "loadFailed": "无法加载你的项目",
-    "starting": "正在启动 Kettu…"
+    "starting": "正在启动 Oinas…"
   },
   "shortcuts": {
     "title": "键盘快捷键",
@@ -85,7 +85,7 @@
     "toggleSidebar": "显示或隐藏侧边栏",
     "toggleSidePanel": "显示或隐藏侧边面板",
     "toggleAlwaysOnTop": "切换窗口置顶",
-    "toggleWindow": "呼出或隐藏 Kettu",
+    "toggleWindow": "呼出或隐藏 Oinas",
     "back": "后退",
     "forward": "前进",
     "history": "显示所有历史记录",
@@ -99,7 +99,7 @@
     "newBrowserTab": "新建浏览器标签页",
     "devTools": "切换浏览器开发者工具",
     "close": "关闭标签或离开会话",
-    "quit": "退出 Kettu",
+    "quit": "退出 Oinas",
     "previousSession": "上一个会话",
     "nextSession": "下一个会话",
     "focusPane": "切到第 1–9 个窗格",

@@ -1521,7 +1521,7 @@ static bool kettu_setup_window_and_webview(KettuApp *app) {
     gtk_window_set_title(GTK_WINDOW(app->window),
                          (app->initial_title && app->initial_title[0] != '\0')
                              ? app->initial_title
-                             : "Kettu");
+                             : "Oinas");
     gtk_window_set_default_size(GTK_WINDOW(app->window),
                                 (gint)app->surface_width,
                                 (gint)app->surface_height);
@@ -1608,7 +1608,7 @@ int main(int argc, char *argv[]) {
   }
 
   app->initial_title =
-      (config.title && config.title[0] != '\0') ? g_strdup(config.title) : g_strdup("Kettu");
+      (config.title && config.title[0] != '\0') ? g_strdup(config.title) : g_strdup("Oinas");
   app->initial_document = g_strdup(config.document);
   app->bootstrap_script =
       (config.bootstrap && config.bootstrap[0] != '\0') ? g_strdup(config.bootstrap) : NULL;

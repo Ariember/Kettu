@@ -263,15 +263,15 @@ fn build_reason(cfg: &ProjectMcpConfig, agent: &str, named: &str, t: Theme) -> S
                 reason.push(' ');
                 if t.zh {
                     reason.push_str(&format!(
-                        "使用后 {names} 由 {agent} 自己运行，Kettu 看不到它的调用和工具变化。"
+                        "使用后 {names} 由 {agent} 自己运行，Oinas 看不到它的调用和工具变化。"
                     ));
                 } else if cfg.self_run.len() == 1 {
                     reason.push_str(&format!(
-                        "{agent} runs {names} itself once used, so Kettu shows no calls or tool changes for it."
+                        "{agent} runs {names} itself once used, so Oinas shows no calls or tool changes for it."
                     ));
                 } else {
                     reason.push_str(&format!(
-                        "{agent} runs {names} itself once used, so Kettu shows no calls or tool changes for them."
+                        "{agent} runs {names} itself once used, so Oinas shows no calls or tool changes for them."
                     ));
                 }
             }

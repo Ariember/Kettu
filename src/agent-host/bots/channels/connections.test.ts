@@ -584,7 +584,7 @@ describe('Per-Bot channel connections', () => {
     expect(replies()).toHaveLength(1)
     expect(replies()[0]).toMatchObject({
       chatId: 'group-1',
-      payload: { status: 'waiting_user', body: 'Waiting for my owner to agree in Kettu.' },
+      payload: { status: 'waiting_user', body: 'Waiting for my owner to agree in Oinas.' },
     })
     // The group is told once; a later mention waits in place of the first.
     await mention('and the logs')

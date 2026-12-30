@@ -2194,8 +2194,8 @@ impl Workbench {
                         .text_size(px(12.0))
                         .text_color(t.c("text-tertiary"))
                         .child(t.tr(
-                            "Only lists servers saved in Kettu.",
-                            "只列 Kettu 保管的服务器。",
+                            "Only lists servers saved in Oinas.",
+                            "只列 Oinas 保管的服务器。",
                         )),
                 )
             });

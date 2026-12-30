@@ -489,7 +489,7 @@ impl Workbench {
             .child(div().mb(px(24.)).child(brand_icon(48.0, true, t)))
             .child(title_h1(
                 32.0,
-                t.tr("Welcome to Kettu", "欢迎使用 Kettu"),
+                t.tr("Welcome to Oinas", "欢迎使用 Oinas"),
                 t,
             ))
             .child(
@@ -758,7 +758,7 @@ impl Workbench {
                 if saving {
                     t.tr("Saving…", "保存中…")
                 } else {
-                    t.tr("Start using Kettu", "开始使用 Kettu")
+                    t.tr("Start using Oinas", "开始使用 Oinas")
                 },
                 Some("ArrowRight01Icon"),
                 !saving,

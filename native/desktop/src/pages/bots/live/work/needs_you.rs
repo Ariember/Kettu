@@ -875,7 +875,7 @@ impl Workbench {
                 action_btn(
                     ("ny-ch-reply-keep", idx),
                     None,
-                    t.tr("Keep in Kettu", "留在 Kettu"),
+                    t.tr("Keep in Oinas", "留在 Oinas"),
                     false,
                     t,
                 )

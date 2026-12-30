@@ -991,7 +991,7 @@ impl Workbench {
                         }
                         self.notice(
                             self.theme
-                                .tr("Removed project from Kettu.", "已从 Kettu 移除该项目。"),
+                                .tr("Removed project from Oinas.", "已从 Oinas 移除该项目。"),
                             cx,
                         );
                         self.close_live_worktree_info(cx);
@@ -2162,8 +2162,8 @@ pub(super) fn render(
                         .text_size(px(11.5))
                         .text_color(t.c("text-secondary"))
                         .child(t.tr(
-                            "Its sessions in Kettu will be removed and running sessions will stop. Your folder on disk stays untouched.",
-                            "该项目在 Kettu 中的会话会被移除并停止运行中的会话，但磁盘上的本地目录不会被删除。",
+                            "Its sessions in Oinas will be removed and running sessions will stop. Your folder on disk stays untouched.",
+                            "该项目在 Oinas 中的会话会被移除并停止运行中的会话，但磁盘上的本地目录不会被删除。",
                         )),
                 )
                 .child(

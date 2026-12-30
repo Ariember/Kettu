@@ -166,8 +166,8 @@ fn failure_banner_copy(
             Some("protocol") => (
                 t.tr("Incompatible plugin version", "插件版本不兼容"),
                 t.tr(
-                    "The installed binary is not compatible with this Kettu build. Reinstall to fetch a matching signed release.",
-                    "已安装的二进制与当前 Kettu 版本不兼容，请重新安装匹配的签名版本。",
+                    "The installed binary is not compatible with this Oinas build. Reinstall to fetch a matching signed release.",
+                    "已安装的二进制与当前 Oinas 版本不兼容，请重新安装匹配的签名版本。",
                 ),
                 t.tr("Reinstall", "重新安装"),
                 false,
@@ -184,8 +184,8 @@ fn failure_banner_copy(
             _ => (
                 t.tr("Signature verification failed", "签名校验失败"),
                 t.tr(
-                    "Kettu refused to run this plugin because its signature or integrity check could not be verified.",
-                    "因签名或完整性校验未通过，Kettu 已拒绝启动该插件。",
+                    "Oinas refused to run this plugin because its signature or integrity check could not be verified.",
+                    "因签名或完整性校验未通过，Oinas 已拒绝启动该插件。",
                 ),
                 t.tr("Reinstall", "重新安装"),
                 false,
@@ -945,8 +945,8 @@ impl Workbench {
                 .text_size(px(12.5))
                 .text_color(t.c("shell-muted"))
                 .child(t.tr(
-                    "Listed directly from Claude Code and Codex. Kettu no longer modifies harness-owned plugins; manage them in Claude Code or Codex.",
-                    "直接读取自 Claude Code 与 Codex 的已有插件。Kettu 仅列出而不修改智能体自带插件，请在对应智能体中管理。",
+                    "Listed directly from Claude Code and Codex. Oinas no longer modifies harness-owned plugins; manage them in Claude Code or Codex.",
+                    "直接读取自 Claude Code 与 Codex 的已有插件。Oinas 仅列出而不修改智能体自带插件，请在对应智能体中管理。",
                 )),
         );
 
@@ -1360,8 +1360,8 @@ impl Workbench {
             } else {
                 plugin.update_notes.clone().unwrap_or_else(|| {
                     t.tr(
-                        "Update this plugin in place without upgrading Kettu.",
-                        "无需升级 Kettu 主程序即可原地更新该插件。",
+                        "Update this plugin in place without upgrading Oinas.",
+                        "无需升级 Oinas 主程序即可原地更新该插件。",
                     )
                     .to_owned()
                 })
@@ -2100,7 +2100,7 @@ impl Workbench {
             .child(settings_row(
                 t.tr("Update alerts", "更新提醒"),
                 t.tr(
-                    "Show Kettu update alerts in the island.",
+                    "Show Oinas update alerts in the island.",
                     "在灵动岛中显示更新通知。",
                 ),
                 div().child(

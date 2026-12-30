@@ -32,7 +32,7 @@ export function externalMcpReport(
   platform: Platform = toPlatform(process.platform),
 ): string {
   const lines: string[] = []
-  lines.push(`External Kettu MCP: ${status.enabled ? 'on' : 'off'}`)
+  lines.push(`External Oinas MCP: ${status.enabled ? 'on' : 'off'}`)
   if (status.pending) {
     const portMode = status.configuredPort === 0 ? 'auto' : String(status.configuredPort)
     lines.push(`Local HTTP: ${status.httpEnabled ? 'on' : 'off'} (configured port: ${portMode})`)

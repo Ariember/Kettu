@@ -86,7 +86,7 @@
     "stop": "Stop using",
     "trust": "Also draws approvals and sign-in",
     "packHint": "Brings components only. Your colors stay.",
-    "problem": "Kettu draws this part itself: {{reason}} ({{file}}:{{line}})",
+    "problem": "Oinas draws this part itself: {{reason}} ({{file}}:{{line}})",
     "reasons": {
       "syntax": "“{{detail}}” does not read",
       "unknown-tag": "<{{detail}}> is not an element a template can use",
@@ -122,7 +122,7 @@
     "inside": "Inside",
     "fields": "Fields",
     "actions": "Actions",
-    "parts": "Parts Kettu draws",
+    "parts": "Parts Oinas draws",
     "copyTemplate": "Copy template",
     "copyStyle": "Copy style",
     "copyAll": "Copy for an agent",

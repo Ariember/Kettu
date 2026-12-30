@@ -880,7 +880,7 @@ export class IslandBridge {
       this.readyTimer = null
       if (message.protocol !== ISLAND_PROTOCOL) {
         this.deps.log.error(
-          `The island speaks protocol ${message.protocol}, Kettu ${ISLAND_PROTOCOL}; it stays off`,
+          `The island speaks protocol ${message.protocol}, Oinas ${ISLAND_PROTOCOL}; it stays off`,
         )
         this.fail('protocol')
         return

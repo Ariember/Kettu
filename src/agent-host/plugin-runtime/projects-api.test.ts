@@ -536,7 +536,7 @@ describe('PluginProjectAddService validation, safety, and confirmation lifecycle
     // 1. Headless daemon with zero connected clients refuses immediately.
     const headless = createHarness({ homeDir: path.join(baseDir, 'home'), ports: [] })
     await expect(headless.service.add('p0123456789ab', { path: repoDir })).rejects.toThrow(
-      'No Kettu client',
+      'No Oinas client',
     )
     headless.service.dispose()
 
@@ -559,7 +559,7 @@ describe('PluginProjectAddService validation, safety, and confirmation lifecycle
     await vi.waitFor(() => expect(h.service.pendingAsks()).toHaveLength(1))
     h.ports.delete('port-1')
     h.service.portClosed()
-    await expect(p2).rejects.toThrow('No Kettu client remained')
+    await expect(p2).rejects.toThrow('No Oinas client remained')
     expect(h.service.pendingAsks()).toHaveLength(0)
     h.service.dispose()
   })

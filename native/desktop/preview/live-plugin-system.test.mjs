@@ -592,7 +592,7 @@ export async function verifyLivePluginSystem(mod, osMod) {
       callId: 14,
       call: { kind: 'abilities' },
     })
-    assert.deepEqual(await waitFor(14), { ok: false, error: 'Kettu is closing' })
+    assert.deepEqual(await waitFor(14), { ok: false, error: 'Oinas is closing' })
   }
 
   // 4. Real filesystem open-file checks: allows regular text inside root, blocks outside/symlink/exe/cmd/js.
@@ -712,7 +712,7 @@ export async function verifyLivePluginSystem(mod, osMod) {
     assert.equal(results.length, 1)
     assert.deepEqual(results[0], {
       callId: 501,
-      answer: { ok: false, error: 'Kettu is closing' },
+      answer: { ok: false, error: 'Oinas is closing' },
     })
     releaseRead('late-value')
     await closing

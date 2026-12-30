@@ -86,7 +86,7 @@ function empty(added: AddedExtensions): boolean {
 }
 
 function refused(what: string, why: string): HostError {
-  return new HostError('invalid_params', `Kettu does not take ${what}: ${why}`)
+  return new HostError('invalid_params', `Oinas does not take ${what}: ${why}`)
 }
 
 /** A server the script gives, checked as one of its package's `mcp.json` is. */

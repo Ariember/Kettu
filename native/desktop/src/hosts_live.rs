@@ -782,12 +782,12 @@ pub(crate) fn pairing_failure_message(t: Theme, reason: &str) -> &'static str {
             "该配对链接需要经 Kettu 中继连接，请先登录 Kettu 账号后再试。",
         ),
         "update_client" => t.tr(
-            "Kettu on this computer is too old for that remote computer. Update here and try again.",
-            "本机 Kettu 版本过旧，请更新后再试。",
+            "Oinas on this computer is too old for that remote computer. Update here and try again.",
+            "本机 Oinas 版本过旧，请更新后再试。",
         ),
         "update_host" => t.tr(
-            "Kettu on the remote computer is too old. Update it there and try again.",
-            "对方电脑上的 Kettu 版本过旧，请先更新对方后再试。",
+            "Oinas on the remote computer is too old. Update it there and try again.",
+            "对方电脑上的 Oinas 版本过旧，请先更新对方后再试。",
         ),
         "busy" => t.tr(
             "That computer is currently approving another device. Try again shortly.",
@@ -834,16 +834,16 @@ pub(crate) fn pairing_failure_message(t: Theme, reason: &str) -> &'static str {
             "远端 SSH 服务器禁用了端口转发，请开启 AllowTcpForwarding 后重试。",
         ),
         "ssh_unsupported" => t.tr(
-            "That system or CPU architecture has no supported Kettu daemon package.",
-            "目标机器的系统或架构暂不支持安装 Kettu 守护进程。",
+            "That system or CPU architecture has no supported Oinas daemon package.",
+            "目标机器的系统或架构暂不支持安装 Oinas 守护进程。",
         ),
         "ssh_install" => t.tr(
-            "Installing or updating Kettu on the remote machine failed.",
-            "在远端机器上安装或更新 Kettu 失败。",
+            "Installing or updating Oinas on the remote machine failed.",
+            "在远端机器上安装或更新 Oinas 失败。",
         ),
         "ssh_not_running" => t.tr(
-            "Kettu is installed there, but its daemon is not running. Start the daemon and try again.",
-            "远端已安装 Kettu 但守护进程未运行，请先启动守护进程后重试。",
+            "Oinas is installed there, but its daemon is not running. Start the daemon and try again.",
+            "远端已安装 Oinas 但守护进程未运行，请先启动守护进程后重试。",
         ),
         "wsl_missing" => t.setting("hosts.add.wsl.errors.missing"),
         "wsl_uninitialized" => t.tr(
@@ -851,16 +851,16 @@ pub(crate) fn pairing_failure_message(t: Theme, reason: &str) -> &'static str {
             "该 WSL 发行版尚未完成首次 Linux 用户初始化。",
         ),
         "wsl_unsupported" => t.tr(
-            "This WSL distribution is not supported by the Kettu daemon.",
-            "该 WSL 发行版暂不支持运行 Kettu 守护进程。",
+            "This WSL distribution is not supported by the Oinas daemon.",
+            "该 WSL 发行版暂不支持运行 Oinas 守护进程。",
         ),
         "wsl_install" => t.tr(
-            "Installing Kettu inside WSL failed.",
-            "在 WSL 中安装 Kettu 失败。",
+            "Installing Oinas inside WSL failed.",
+            "在 WSL 中安装 Oinas 失败。",
         ),
         "wsl_not_running" => t.tr(
-            "Kettu is installed in WSL, but its daemon did not start.",
-            "WSL 中已安装 Kettu 但守护进程未能启动。",
+            "Oinas is installed in WSL, but its daemon did not start.",
+            "WSL 中已安装 Oinas 但守护进程未能启动。",
         ),
         _ => t.tr(
             "Could not add the remote computer.",

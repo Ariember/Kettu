@@ -26,15 +26,15 @@ function checkDiagram(draft: ContentDraft): string[] {
 }
 
 const GUIDANCE =
-  `A diagram is JSON in ${DIAGRAM_FILE}: pages of nodes and the edges between them. Kettu draws ` +
+  `A diagram is JSON in ${DIAGRAM_FILE}: pages of nodes and the edges between them. Oinas draws ` +
   'it in the theme, places the nodes and leads the edges around them, lets the user comment on a ' +
   'node, presents it page by page and exports it as PNG, SVG and Mermaid. Choose a diagram for ' +
   'boxes and arrows: a flow, swimlanes, a system and its parts, states, a mind map. Choose a ' +
   'canvas instead for designed screens or free drawing, a sheet for charts of numbers, and a ' +
   'document for prose. To make one, call create_artifact_from_type with type diagram and either ' +
-  'files diagram.mmd, a Mermaid flowchart alone, which Kettu turns into diagram.json (read the ' +
+  'files diagram.mmd, a Mermaid flowchart alone, which Oinas turns into diagram.json (read the ' +
   `mermaid reference), or files ${DIAGRAM_FILE} (read the format reference). Give no x, y, w or ` +
-  'h: Kettu places every node that has none. To change one, read_artifact first, then ' +
+  'h: Oinas places every node that has none. To change one, read_artifact first, then ' +
   `update_artifact with edits on ${DIAGRAM_FILE}, where each node and edge is one line, the whole ` +
   'file in files, or a whole page as Mermaid. Keep the id of every node that stays, also when its ' +
   'words change: a node with the same id keeps its place to the pixel, and only new ones are ' +
@@ -57,9 +57,9 @@ const FORMAT =
   `listed, and one never stands in another. color is ${DIAGRAM_COLORS.join(', ')}; use one only ` +
   'where it means something. An edge takes from and to, nodes of its page, and optionally text; ' +
   `route: ${EDGE_ROUTES.join(', ')} (elbow by default); arrow: ${EDGE_ARROWS.join(', ')} (end by ` +
-  `default); dashed: true; color; fromSide and toSide: ${SIDES.join(', ')}, which Kettu picks when ` +
+  `default); dashed: true; color; fromSide and toSide: ${SIDES.join(', ')}, which Oinas picks when ` +
   'left out. Ids are 1 to 64 letters of any script, digits, _ or -, each its own on its page; a ' +
-  'new line in text is "\\n". x, y, w and h are where Kettu or the user placed a node, in pixels ' +
+  'new line in text is "\\n". x, y, w and h are where Oinas or the user placed a node, in pixels ' +
   'from the top left. ' +
   `Limits: ${L.pages} pages, ${L.nodes} nodes and ${L.edges} edges on a page, ${L.allNodes} nodes ` +
   `and ${L.allEdges} edges in all, ${L.text} characters in a node, ${L.note} in a note, ` +

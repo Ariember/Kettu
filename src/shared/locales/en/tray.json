@@ -1,7 +1,7 @@
 {
   "label": "Menu bar panel",
   "newSession": "New session",
-  "openKettu": "Open Kettu",
+  "openKettu": "Open Oinas",
   "remote": {
     "title": "Remote access",
     "off": "Off",
@@ -23,8 +23,8 @@
       "noneOnline": "Remote access is on · No device online",
       "noDevices": "Remote access is on · No devices yet",
       "connecting": "Connecting to the Kettu relay…",
-      "relayFailed": "Cannot reach the Kettu relay. Devices on your own network can still connect directly. Kettu keeps trying.",
-      "conflict": "Another copy of Kettu signs in to the relay as this computer, as one started from a copied data folder. Quit it, then retry.",
+      "relayFailed": "Cannot reach the Kettu relay. Devices on your own network can still connect directly. Oinas keeps trying.",
+      "conflict": "Another copy of Oinas signs in to the relay as this computer, as one started from a copied data folder. Quit it, then retry.",
       "failed": "Remote access could not start: the system could not unlock this computer’s key. Click to try again."
     },
     "turnOn": "Turn remote access on",
@@ -39,7 +39,7 @@
     "failed": "Stopped · Retry",
     "hint": {
       "crashed": "The Dynamic Island stopped after it quit three times within a minute. Notifications show as before.",
-      "protocol": "This build’s Dynamic Island does not match Kettu. Notifications show as before.",
+      "protocol": "This build’s Dynamic Island does not match Oinas. Notifications show as before.",
       "missing": "This build has no Dynamic Island. Notifications show as before."
     },
     "turnOn": "Turn the Dynamic Island on",
@@ -158,7 +158,7 @@
       "desc": "Start a new session (⌘N)"
     },
     "open-kettu": {
-      "name": "Open Kettu",
+      "name": "Open Oinas",
       "desc": "Bring the main window forward (⌘O)"
     },
     "pages": {
@@ -277,11 +277,11 @@
   "hostSilent": {
     "title": "Background not responding",
     "body": "Sessions and limits don't update for now",
-    "open": "Open Kettu"
+    "open": "Open Oinas"
   },
   "settings": "Settings…",
-  "restart": "Restart Kettu",
+  "restart": "Restart Oinas",
   "restartShort": "Restart",
-  "quit": "Quit Kettu",
+  "quit": "Quit Oinas",
   "quitShort": "Quit"
 }

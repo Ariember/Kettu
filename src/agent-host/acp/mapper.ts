@@ -1389,7 +1389,7 @@ export function mapSessionUpdate(
       out.effects.push({
         kind: 'ignored',
         variant: (update as { sessionUpdate: string }).sessionUpdate,
-        detail: 'not shown by Kettu',
+        detail: 'not shown by Oinas',
       })
   }
   return out

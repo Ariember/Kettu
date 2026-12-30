@@ -266,9 +266,9 @@ export class PluginSystem {
 
   /** Answers one call of the host; `value` is not trusted to be one. */
   async run(value: unknown): Promise<PluginSystemAnswer> {
-    if (this.disposed) return { ok: false, error: 'Kettu is closing' }
+    if (this.disposed) return { ok: false, error: 'Oinas is closing' }
     const call = pluginSystemCall(value)
-    if (!call) return { ok: false, error: 'Kettu refused it: that is not something it does.' }
+    if (!call) return { ok: false, error: 'Oinas refused it: that is not something it does.' }
     try {
       return { ok: true, value: await this.answer(call) }
     } catch (error) {
@@ -315,7 +315,7 @@ export class PluginSystem {
       case 'open-url': {
         const safeUrl = openableUrl(call.url)
         if (!safeUrl) {
-          throw new Error('Kettu refused it: that is not something it does.')
+          throw new Error('Oinas refused it: that is not something it does.')
         }
         await deps.openUrl(safeUrl)
         return null
@@ -324,7 +324,7 @@ export class PluginSystem {
         await deps.openFile(call.path, call.root).catch(() => {
           log.warn('Did not open a file for a plugin')
           throw new Error(
-            'Kettu cannot open that: it takes a file that exists inside the folder, and never a ' +
+            'Oinas cannot open that: it takes a file that exists inside the folder, and never a ' +
               'program, a script or a folder',
           )
         })
@@ -443,7 +443,7 @@ export class PluginSystem {
       }) !== null ||
       (own.toggleWindow !== '' &&
         shortcutsEquivalentOnPlatform(shortcut, own.toggleWindow, platform))
-    if (conflict) throw new Error(`Kettu uses ${shortcut} itself. Let the user pick another one`)
+    if (conflict) throw new Error(`Oinas uses ${shortcut} itself. Let the user pick another one`)
     const accelerator = toElectronAccelerator(shortcut, platform)
     const holder = this.held.get(accelerator)
     if (holder?.pluginId === pluginId) return
@@ -471,7 +471,7 @@ export class PluginSystem {
     if (!done) throw new Error(taken)
     if (this.disposed || epoch !== this.shortcutEpoch || pending.cancelled) {
       await this.freeRegistered(accelerator)
-      if (this.disposed) throw new Error('Kettu is closing')
+      if (this.disposed) throw new Error('Oinas is closing')
       return
     }
     this.held.set(accelerator, { pluginId, shortcut })

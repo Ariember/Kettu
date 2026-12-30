@@ -100,7 +100,7 @@ impl Workbench {
             .filter(|d| target.rpc_args() == Some((&d.kind, &d.id)))
             .and_then(|d| d.detail.as_ref());
         let label = match target {
-            LiveDetailTarget::BuiltinKettu => Some("Kettu"),
+            LiveDetailTarget::BuiltinKettu => Some("Oinas"),
             LiveDetailTarget::RemoteDesktop => Some(self.theme.tr("Remote Desktop", "远程桌面")),
             LiveDetailTarget::InstalledPlugin(id) => match detail {
                 Some(LiveDetailPayload::Plugin { plugin, .. }) => Some(plugin.title.as_str()),
@@ -534,8 +534,8 @@ impl Workbench {
                                     .line_height(px(20.))
                                     .text_color(t.c("shell-muted"))
                                     .child(t.tr(
-                                        "Built-in Kettu MCP server providing artifacts, sessions, memory and controlled tools to local agents.",
-                                        "Kettu 内置 MCP 服务器，为本机智能体提供产物、会话、记忆与受控工具能力。",
+                                        "Built-in Oinas MCP server providing artifacts, sessions, memory and controlled tools to local agents.",
+                                        "Oinas 内置 MCP 服务器，为本机智能体提供产物、会话、记忆与受控工具能力。",
                                     )),
                             ),
                     ),
@@ -4430,11 +4430,11 @@ impl Workbench {
             let layers = plugin.active_memory_layers.join(", ");
             let mem_warn = if t.zh {
                 format!(
-                    "注意：此插件当前正为以下记忆层提供存储：{layers}。卸载后这些记忆层将恢复为 Kettu 内置存储。"
+                    "注意：此插件当前正为以下记忆层提供存储：{layers}。卸载后这些记忆层将恢复为 Oinas 内置存储。"
                 )
             } else {
                 format!(
-                    "Warning: this plugin currently backs active memory layers ({layers}). Uninstalling reverts those layers to Kettu's built-in memory store."
+                    "Warning: this plugin currently backs active memory layers ({layers}). Uninstalling reverts those layers to Oinas's built-in memory store."
                 )
             };
             card = card.child(

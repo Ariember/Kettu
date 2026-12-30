@@ -1,4 +1,4 @@
-; Kettu GPUI Windows Installer (NSIS 3, per-user, Unicode)
+; Oinas GPUI Windows Installer (NSIS 3, per-user, Unicode)
 Unicode True
 ManifestDPIAware true
 RequestExecutionLevel user
@@ -6,6 +6,8 @@ SetCompressor /SOLID lzma
 
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
+!include "LogicLib.nsh"
+!include "Win\COM.nsh"
 
 !ifndef APP_VERSION
   !define APP_VERSION "0.0.0"
@@ -26,10 +28,14 @@ SetCompressor /SOLID lzma
   !error "ICON_FILE must be defined"
 !endif
 
-!define APP_NAME "Kettu"
-!define APP_EXE "Kettu.exe"
-!define PUBLISHER "Kettu"
-!define REPO_URL "https://github.com/Ariember/Kettu"
+!define APP_NAME "Oinas"
+!define APP_EXE "${APP_NAME}.exe"
+!define PUBLISHER "${APP_NAME}"
+!define REPO_URL "https://github.com/Ariember/Oinas"
+!define LEGACY_NAME "Kettu"
+!define LEGACY_UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${LEGACY_NAME}"
+!define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
+!define RUN_VALUE "${LEGACY_NAME} GPUI"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
 !define APP_KEY "Software\${APP_NAME}"
 !define PROTOCOL_SCHEME "kettu"
@@ -65,6 +71,44 @@ VIAddVersionKey "LegalCopyright" "Copyright (c) Kettu Contributors (AGPL-3.0-onl
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
+; Only upgrade this fork's GPUI installation. The Electron app also uses the old name.
+Var LegacyDir
+Function .onInit
+  ReadRegStr $0 HKCU "${LEGACY_UNINST_KEY}" "URLInfoAbout"
+  ReadRegStr $1 HKCU "${LEGACY_UNINST_KEY}" "InstallLocation"
+  ${If} $0 == "https://github.com/Ariember/${LEGACY_NAME}"
+  ${AndIf} $1 != ""
+  ${AndIf} ${FileExists} "$1\runtime\desktop.cjs"
+  ${AndIf} ${FileExists} "$1\${LEGACY_NAME}.exe"
+    StrCpy $LegacyDir "$1"
+    ReadRegStr $0 HKCU "${APP_KEY}" "InstallDir"
+    ${If} $0 == ""
+    ${AndIf} $INSTDIR == "$LOCALAPPDATA\Programs\${APP_NAME}"
+      StrCpy $INSTDIR "$LegacyDir"
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
+; An Electron shortcut can have the same name. Check its target without resolving it.
+!macro DeleteLegacyShortcut path target
+  !insertmacro ComHlpr_CreateInProcInstance ${CLSID_ShellLink} ${IID_IShellLink} r0 ""
+  ${If} $0 P<> 0
+    ${IUnknown::QueryInterface} $0 '("${IID_IPersistFile}",.r1)'
+    ${If} $1 P<> 0
+      ${IPersistFile::Load} $1 '("${path}",${STGM_READ}).r2'
+      ${If} $2 = 0
+        ${IShellLink::GetPath} $0 '(.r3,${NSIS_MAX_STRLEN},0,4).r2'
+        ${If} $2 = 0
+        ${AndIf} $3 == "${target}"
+          Delete "${path}"
+        ${EndIf}
+      ${EndIf}
+      ${IUnknown::Release} $1 ""
+    ${EndIf}
+    ${IUnknown::Release} $0 ""
+  ${EndIf}
+!macroend
+
 Section "${APP_NAME}" SecMain
   SectionIn RO
   ; Remove any previous runtime copy so upgrades never leave stale worker files behind.
@@ -74,6 +118,25 @@ Section "${APP_NAME}" SecMain
   File /r "${SOURCE_DIR}\*.*"
 
   WriteUninstaller "$INSTDIR\Uninstall.exe"
+
+  ${If} $INSTDIR == $LegacyDir
+    ; Keep the value name so a startup item disabled in Task Manager stays disabled.
+    ReadRegStr $0 HKCU "${RUN_KEY}" "${RUN_VALUE}"
+    ${If} $0 == '"$INSTDIR\${LEGACY_NAME}.exe" --live --opened-at-login'
+      WriteRegStr HKCU "${RUN_KEY}" "${RUN_VALUE}" '"$INSTDIR\${APP_EXE}" --live --opened-at-login'
+    ${EndIf}
+    !insertmacro DeleteLegacyShortcut "$DESKTOP\${LEGACY_NAME}.lnk" "$INSTDIR\${LEGACY_NAME}.exe"
+    !insertmacro DeleteLegacyShortcut "$SMPROGRAMS\${LEGACY_NAME}\${LEGACY_NAME}.lnk" "$INSTDIR\${LEGACY_NAME}.exe"
+    !insertmacro DeleteLegacyShortcut "$SMPROGRAMS\${LEGACY_NAME}\Uninstall ${LEGACY_NAME}.lnk" "$INSTDIR\Uninstall.exe"
+    Delete "$INSTDIR\${LEGACY_NAME}.exe"
+    RMDir "$SMPROGRAMS\${LEGACY_NAME}"
+    DeleteRegKey HKCU "${LEGACY_UNINST_KEY}"
+    ReadRegStr $0 HKCU "Software\${LEGACY_NAME}" "InstallDir"
+    ${If} $0 == $LegacyDir
+      DeleteRegValue HKCU "Software\${LEGACY_NAME}" "InstallDir"
+      DeleteRegKey /ifempty HKCU "Software\${LEGACY_NAME}"
+    ${EndIf}
+  ${EndIf}
 
   ; Start Menu and Desktop shortcuts.
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"

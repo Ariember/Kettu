@@ -61,7 +61,7 @@ class LateLists<T> {
 const STOPPED = {
   ok: false,
   code: 'offline',
-  message: 'Kettu stopped before the remote host answered.',
+  message: 'Oinas stopped before the remote host answered.',
 } as const
 
 export class BridgeCalls {

@@ -2871,7 +2871,7 @@ export class DshConnection implements AgentConnection {
       case 'user-question/ask':
         return this.ask(session, proc, params as QuestionRequest, signal)
       default:
-        throw new RpcError(-32601, `Kettu does not answer ${method}`)
+        throw new RpcError(-32601, `Oinas does not answer ${method}`)
     }
   }
 

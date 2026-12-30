@@ -31,7 +31,7 @@
     "forwardEnded": "The connection on the host ended",
     "uploadsBusy": "A device may have at most {{max}} uploads at once",
     "uploadTooLarge": "An upload is at most {{max}} bytes",
-    "noFiles": "This host takes no files; update Kettu on it",
+    "noFiles": "This host takes no files; update Oinas on it",
     "streamShort": "A stream from the host ended short",
     "streamGivenUp": "The host gave up a stream",
     "fileShort": "The file ended before its {{size}} bytes",
@@ -39,11 +39,11 @@
     "archiveFileGrew": "A file grew past 4 GiB while it was being packed. Download it again.",
     "sshTooSlow": "ssh: the command took too long and was stopped",
     "pageNotFound": "Not found.",
-    "pageUnreadable": "Kettu could not read this file.",
+    "pageUnreadable": "Oinas could not read this file.",
     "uploadUnwritable": "An upload could not be written",
     "uploadStalled": "An upload got no bytes for {{seconds}} s",
     "uploadUnclaimed": "An upload was not named by a request for {{seconds}} s",
-    "pageNoWebClient": "This Kettu has no web client."
+    "pageNoWebClient": "This Oinas has no web client."
   },
   "terminal": {
     "notAllowed": "This computer does not allow devices to use its terminal",
@@ -92,7 +92,7 @@
     "notRunning": "The device is not running",
     "notOpenHere": "This device is not open in this session",
     "roomLimit": "This session already has {{limit}} devices open. Close one first.",
-    "notInstalled": "{{name}} is not installed with Kettu",
+    "notInstalled": "{{name}} is not installed with Oinas",
     "simulatorStreamSlow": "The simulator stream did not start",
     "simulatorStreamFailed": "The simulator stream could not start",
     "simulatorNotStarted": "The simulator stream has not started",

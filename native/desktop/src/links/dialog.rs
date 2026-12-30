@@ -572,8 +572,8 @@ pub(super) fn render(app: &Workbench, prompt: &Prompt, cx: &mut Context<Workbenc
                 )
             } else {
                 t.tr(
-                    "You haven’t opened this site from Kettu before.",
-                    "你还没有从 Kettu 打开过这个站点。",
+                    "You haven’t opened this site from Oinas before.",
+                    "你还没有从 Oinas 打开过这个站点。",
                 )
             };
             d.child(

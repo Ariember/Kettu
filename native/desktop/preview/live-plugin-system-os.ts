@@ -416,7 +416,7 @@ export const DARWIN_NOTIFY_SCRIPT = [
   'const payload = JSON.parse(raw);',
   'const app = Application.currentApplication();',
   'app.includeStandardAdditions = true;',
-  'app.displayNotification(String(payload.body || ""), { withTitle: String(payload.title || "Kettu") });',
+  'app.displayNotification(String(payload.body || ""), { withTitle: String(payload.title || "Oinas") });',
   '"KETTU_NOTIFY_OK";',
 ].join('\n')
 
@@ -648,7 +648,7 @@ export const WINDOWS_PLUGIN_SYSTEM_WORKER_SCRIPT = [
   '        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_INFO;',
   '        nid.uCallbackMessage = WM_APP_TRAY;',
   '        nid.hIcon = _icon;',
-  '        nid.szTip = "Kettu";',
+  '        nid.szTip = "Oinas";',
   '        nid.szInfoTitle = Truncate(title, 63);',
   '        nid.szInfo = Truncate(string.IsNullOrEmpty(body) ? " " : body, 255);',
   '        nid.dwInfoFlags = NIIF_NONE | NIIF_NOSOUND;',
@@ -1651,7 +1651,7 @@ export function createLivePluginSystemOs(
           '/org/freedesktop/Notifications',
           '--method',
           'org.freedesktop.Notifications.Notify',
-          'Kettu',
+          'Oinas',
           '0',
           '',
           formattedTitle,

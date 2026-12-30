@@ -1,4 +1,4 @@
-# Contributing to Kettu
+# Contributing to Oinas
 
 [简体中文](./CONTRIBUTING.zh-CN.md)
 
@@ -8,15 +8,15 @@ Use `main` for all development, commits, pull requests and releases, including R
 
 ### Desktop releases
 
-1. Push the tested commit to `main`. Open [Actions → Release](https://github.com/Ariember/Kettu/actions/workflows/release.yml), select **Run workflow** and choose `main`.
+1. Push the tested commit to `main`. Open [Actions → Release](https://github.com/Ariember/Oinas/actions/workflows/release.yml), select **Run workflow** and choose `main`.
 2. Enter a new `version` such as `1.2.3`. The workflow sets the version in the build checkout and targets that commit with `v1.2.3`. Leave it empty with `publish` unchecked to test the build and download the run's artifacts.
 3. Choose a `target` from the table below. The default is `win32-x64`. Choose `all` for all six installers or `full-signed` to also include the protocol bridge and its signed manifest. Choose `stable` or `beta` (prerelease) and optionally fill in `notes`.
-4. Run the workflow. By default, review the installers and `sha256sums.txt` in the [release draft](https://github.com/Ariember/Kettu/releases), then select **Publish release**. Check `publish` when starting the run to publish automatically after the tests and uploads succeed.
+4. Run the workflow. By default, review the installers and `sha256sums.txt` in the [release draft](https://github.com/Ariember/Oinas/releases), then select **Publish release**. Check `publish` when starting the run to publish automatically after the tests and uploads succeed.
 
 | Desktop | x64 target   | ARM64 target   | Installer                 |
 | ------- | ------------ | -------------- | ------------------------- |
 | Windows | `win32-x64`  | `win32-arm64`  | NSIS `.exe`               |
-| macOS   | `darwin-x64` | `darwin-arm64` | `.dmg` with Kettu.app     |
+| macOS   | `darwin-x64` | `darwin-arm64` | `.dmg` with Oinas.app     |
 | Linux   | `linux-x64`  | `linux-arm64`  | `.deb` for amd64 or arm64 |
 
 Each target builds and checks its installer on a matching runner. To override the runner labels, set the repository variables `MACOS_INTEL_RUNNER` (Intel), `MACOS_RUNNER` (Apple silicon), `LINUX_RUNNER` (x64) or `LINUX_ARM_RUNNER` (ARM64). Self-hosted Linux runners need the packages listed in [gpui-linux-deps.sh](./tools/workflow/gpui-linux-deps.sh).
@@ -115,7 +115,7 @@ Settings › Account and `kettu login` sign in to a Kettu account on `https://ww
 
 A host signed in to a Kettu account notifies its paired iOS devices that ask for it through the push gateway at `https://push.kettu.sh`: each notification is sealed to the device's key and the request signed with the host's, as `src/shared/remote/push.ts` describes. `KETTU_PUSH_URL` points the app or the daemon at another gateway, such as one running locally.
 
-`tools/daemon/install.sh` and `tools/daemon/uninstall.sh` are used when installing or removing Kettu's daemon on remote SSH hosts.
+`tools/daemon/install.sh` and `tools/daemon/uninstall.sh` are used when installing or removing Oinas's daemon on remote SSH hosts.
 
 What is planned next is in the [roadmap](./ROADMAP.md).
 

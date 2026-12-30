@@ -498,7 +498,7 @@ impl Workbench {
                 if !owned.is_empty() {
                     body = body.child(self.render_session_tabs_section(
                         row_id,
-                        t.tr("Kettu tabs", "Kettu 标签页"),
+                        t.tr("Oinas tabs", "Oinas 标签页"),
                         &owned,
                         s.agent_tab.as_deref(),
                         s.control.kind == ControlKind::Agent,

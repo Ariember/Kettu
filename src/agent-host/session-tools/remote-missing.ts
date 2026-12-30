@@ -91,7 +91,7 @@ export function formatStopToolResult(
   }
   const failed =
     remoteFailed.length > 0
-      ? ` NOT stopped, and Kettu will not try again: ${remoteFailed
+      ? ` NOT stopped, and Oinas will not try again: ${remoteFailed
           .map((item) => `"${item.title}" [${item.id} on "${item.hostName}"]: ${item.reason}`)
           .join('; ')}`
       : ''

@@ -678,8 +678,8 @@ impl Workbench {
                                 .text_size(px(11.5))
                                 .text_color(t.c("text-secondary"))
                                 .child(t.tr(
-                                    "This host runs an older Kettu build that does not report live load.",
-                                    "该主机运行较旧版本的 Kettu，暂不支持实时负载上报。",
+                                    "This host runs an older Oinas build that does not report live load.",
+                                    "该主机运行较旧版本的 Oinas，暂不支持实时负载上报。",
                                 )),
                         ),
                 );

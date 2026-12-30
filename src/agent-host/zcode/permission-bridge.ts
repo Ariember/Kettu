@@ -257,7 +257,7 @@ export async function evaluateZCodePreToolUse(
   if (!blockedByStepPaths && ctx.autoAllowedTools.has(input.toolName)) {
     const pluginDenied = await runPluginPrecheck()
     if (pluginDenied) return pluginDenied
-    return allowOutput('Allowed by Kettu session policy')
+    return allowOutput('Allowed by Oinas session policy')
   }
 
   // Respect ZCode's native yolo / guarded modes (guarded keeps its own single-use safety guard),

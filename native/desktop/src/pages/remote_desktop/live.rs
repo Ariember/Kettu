@@ -1085,8 +1085,8 @@ pub(super) fn p2p_reason_label(reason: Option<&str>, t: Theme) -> &'static str {
             "短时间内 P2P 重试次数过多，请稍后再试。",
         ),
         Some("unsupported") => t.tr(
-            "Direct P2P is unavailable on this host or client. Update Kettu on both sides or use another direct path.",
-            "主机或客户端暂不支持 WebRTC P2P，请升级两端 Kettu 或切换其他直连方式。",
+            "Direct P2P is unavailable on this host or client. Update Oinas on both sides or use another direct path.",
+            "主机或客户端暂不支持 WebRTC P2P，请升级两端 Oinas 或切换其他直连方式。",
         ),
         Some("ice_failed") => t.tr(
             "Could not establish a direct P2P path between this device and the host.",
@@ -1122,8 +1122,8 @@ pub(super) fn viewer_error_label(err: &RdViewerError, t: Theme) -> &'static str 
             "等待远端电脑响应超时。",
         ),
         "binary_unsupported" => t.tr(
-            "This host does not support the binary Remote Desktop Data Lane. Update Kettu on the host computer.",
-            "该主机不支持远程桌面二进制数据通道，请升级远端电脑上的 Kettu。",
+            "This host does not support the binary Remote Desktop Data Lane. Update Oinas on the host computer.",
+            "该主机不支持远程桌面二进制数据通道，请升级远端电脑上的 Oinas。",
         ),
         "unsupported_codec" => t.tr(
             "The host did not negotiate a JPEG stream supported by the native viewer.",

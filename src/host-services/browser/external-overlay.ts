@@ -43,7 +43,7 @@ export function buildExternalOverlayScript(state: ExternalOverlayState): string 
 
     if (!globalThis.__kettuExternalOverlayInit) {
       globalThis.__kettuExternalOverlayInit = true;
-      let current = { kind: 'idle', agentName: 'Kettu Agent', reason: '', locale: '', theme: null };
+      let current = { kind: 'idle', agentName: 'Oinas Agent', reason: '', locale: '', theme: null };
       let injectingDepth = 0;
       let lastHeartbeat = Date.now();
       let watchdogTimer = null;
@@ -112,7 +112,7 @@ export function buildExternalOverlayScript(state: ExternalOverlayState): string 
       };
 
       const copy = () => {
-        const name = current.agentName || 'Kettu Agent';
+        const name = current.agentName || 'Oinas Agent';
         if (isZhLocale()) {
           return {
             usingSuffix: ' 正在操作此标签',
@@ -736,7 +736,7 @@ export function buildExternalOverlayScript(state: ExternalOverlayState): string 
         if (current.kind === 'agent') {
           refs.text.textContent = '';
           const b = document.createElement('b');
-          b.textContent = current.agentName || 'Kettu Agent';
+          b.textContent = current.agentName || 'Oinas Agent';
           refs.text.appendChild(b);
           refs.text.appendChild(document.createTextNode(c.usingSuffix));
           refs.btn.className = 'k-btn';

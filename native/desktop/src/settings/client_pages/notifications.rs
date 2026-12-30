@@ -433,7 +433,7 @@ fn island_row(this: &Workbench, cx: &mut Context<Workbench>) -> Stateful<Div> {
         }
     } else if enabled {
         t.tr(
-            "Show the floating in-window activity island for background sessions while Kettu is focused.",
+            "Show the floating in-window activity island for background sessions while Oinas is focused.",
             "窗口位于前台时，以悬浮活动岛显示后台会话与任务提醒。",
         )
     } else {

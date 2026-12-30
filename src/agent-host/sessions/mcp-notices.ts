@@ -104,7 +104,7 @@ export function mcpNote(
   if (lines.length === 0) return null
   return [
     '<kettu-mcp>',
-    'A note from Kettu, not from the user: you do not have these MCP servers or tools now:',
+    'A note from Oinas, not from the user: you do not have these MCP servers or tools now:',
     ...lines,
     'If the work needs one, tell the user which and why. Do not look for it or reach the server another way. Otherwise do not mention this note.',
     '</kettu-mcp>',
@@ -178,7 +178,7 @@ function agyBlockedNotice(
   const agent = deps.agents.name(agentId)
   deps.diagnostics.log(
     'warn',
-    `Session ${live.id} (${agentId}): Antigravity completed a turn without connecting to Kettu HTTP MCP`,
+    `Session ${live.id} (${agentId}): Antigravity completed a turn without connecting to Oinas HTTP MCP`,
   )
   return {
     severity: 'warning',

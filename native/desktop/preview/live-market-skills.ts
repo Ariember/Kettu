@@ -1679,7 +1679,7 @@ export class MarketSkills {
         official: true,
         trust: 'official',
         sourceKind: 'builtin',
-        sourceLabel: 'Built into Kettu',
+        sourceLabel: 'Built into Oinas',
         version: null,
         license: null,
         allowedTools: tools,

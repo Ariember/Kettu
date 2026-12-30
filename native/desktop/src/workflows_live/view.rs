@@ -50,7 +50,7 @@ impl Workbench {
                     "连接本机服务后即可查看和管理工作流",
                 ),
                 t.tr(
-                    "Live workflows never fall back to demo items. Start Kettu in live mode to read your workflow library.",
+                    "Live workflows never fall back to demo items. Start Oinas in live mode to read your workflow library.",
                     "真实工作流页面不会回退为演示数据。请在实时服务模式下连接本机主机后查看工作流库。",
                 ),
                 cx,

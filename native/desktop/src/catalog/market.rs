@@ -709,8 +709,8 @@ impl Workbench {
                     .line_height(px(18.5))
                     .text_color(t.c("shell-muted"))
                     .child(t.tr(
-                        "Publishing packages or accessing private listings requires a signed-in Kettu host session.",
-                        "向市场发布扩展包或访问私有条目需要已登录的 Kettu 本机宿主会话。",
+                        "Publishing packages or accessing private listings requires a signed-in Oinas host session.",
+                        "向市场发布扩展包或访问私有条目需要已登录的 Oinas 本机宿主会话。",
                     )),
             )
     }
@@ -1295,7 +1295,7 @@ impl Workbench {
             (
                 t.tr("Nothing here yet", "此分类暂时为空"),
                 t.tr(
-                    "Connect a Kettu host to browse the live catalog.",
+                    "Connect an Oinas host to browse the live catalog.",
                     "连接本机服务后即可浏览实时扩展目录。",
                 )
                 .to_owned(),
@@ -1456,9 +1456,9 @@ impl Workbench {
 
     pub(crate) fn report_host_unavailable(&mut self, action: &str, cx: &mut gpui::Context<Self>) {
         let msg = if self.theme.zh {
-            format!("“{action}”需要连接本机 Kettu 服务。")
+            format!("“{action}”需要连接本机 Oinas 服务。")
         } else {
-            format!("“{action}” requires a connected local Kettu host.")
+            format!("“{action}” requires a connected local Oinas host.")
         };
         self.notice(msg, cx);
     }

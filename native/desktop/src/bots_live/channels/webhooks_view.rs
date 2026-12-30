@@ -138,7 +138,7 @@ fn render_made_secret_card(made: &MadeSecret, t: Theme, cx: &mut Context<Workben
         },
         "none" => t
             .tr(
-                "Incoming calls are not checked against this secret; Kettu uses it only for callback signatures.",
+                "Incoming calls are not checked against this secret; Oinas uses it only for callback signatures.",
                 "来电不校验此密钥；仅配置了回调地址时用于结果签名。",
             )
             .to_owned(),
@@ -1478,8 +1478,8 @@ fn render_webhook_setup(
     } else {
         let cb_text = hook.callback_display.clone().unwrap_or_else(|| {
             t.tr(
-                "None · the result stays in Kettu",
-                "没设 · 结果只留在 Kettu",
+                "None · the result stays in Oinas",
+                "没设 · 结果只留在 Oinas",
             )
             .to_owned()
         });

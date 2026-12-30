@@ -12,7 +12,7 @@ import type { NativePluginLogger } from '../native-plugins/host'
 
 export const EMPTY_U8 = new Uint8Array(0)
 
-export const NO_PROGRAM_MESSAGE = 'This build of Kettu cannot share this computer’s screen'
+export const NO_PROGRAM_MESSAGE = 'This build of Oinas cannot share this computer’s screen'
 
 export const SILENT_LOG: NativePluginLogger = {
   info: () => {},

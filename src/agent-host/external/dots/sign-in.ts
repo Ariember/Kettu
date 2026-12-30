@@ -257,7 +257,7 @@ export class CodexSignIn {
       await rpc.request(
         'initialize',
         {
-          clientInfo: { name: 'kettu', title: 'Kettu', version: '1' },
+          clientInfo: { name: 'kettu', title: 'Oinas', version: '1' },
           capabilities: { experimentalApi: true },
         },
         CALL_MS,

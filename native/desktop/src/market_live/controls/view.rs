@@ -4138,7 +4138,7 @@ impl Workbench {
                         div()
                             .text_size(px(13.))
                             .text_color(t.c("shell-ink"))
-                            .child(t.tr("Starts with Kettu", "随 Kettu 启动")),
+                            .child(t.tr("Starts with Oinas", "随 Oinas 启动")),
                     )
                     .child(status_pill(
                         t,

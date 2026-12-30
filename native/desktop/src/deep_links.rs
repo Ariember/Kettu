@@ -64,8 +64,8 @@ impl DeepLinkFailure {
         match self {
             Self::SessionNotFound => t.tr("Session not found.", "未找到该会话。"),
             Self::ProjectNotFound => t.tr(
-                "That project is not registered in Kettu.",
-                "该项目尚未添加到 Kettu。",
+                "That project is not registered in Oinas.",
+                "该项目尚未添加到 Oinas。",
             ),
             Self::ProjectAmbiguous => t.tr(
                 "Multiple registered projects match that link.",

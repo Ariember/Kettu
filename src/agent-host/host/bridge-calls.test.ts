@@ -109,7 +109,7 @@ describe('BridgeCalls', () => {
     await vi.advanceTimersByTimeAsync(HOST_BRIDGE_DISCOVERY_TIMEOUT_MS)
     const laptop = await asked
     expect(laptop).toMatchObject({ online: true, stale: true, paused: true })
-    expect(() => requireReachable(laptop)).toThrow(/macOS paused Kettu/)
+    expect(() => requireReachable(laptop)).toThrow(/macOS paused Oinas/)
     const answer = await work
     expect(answer).toMatchObject({ ok: false, code: 'timeout', paused: true })
     expect(answer.ok ? '' : stillAway('Laptop', answer.message).message).toMatch(/macOS paused/)
@@ -124,7 +124,7 @@ describe('BridgeCalls', () => {
 
   it('says it of a computer it never got to know, too', async () => {
     const { dispatcher } = setUp({ flags: SUSPENDED })
-    const asked = expect(dispatcher.resolveHost('Laptop')).rejects.toThrow(/macOS paused Kettu/)
+    const asked = expect(dispatcher.resolveHost('Laptop')).rejects.toThrow(/macOS paused Oinas/)
     await vi.advanceTimersByTimeAsync(HOST_BRIDGE_DISCOVERY_TIMEOUT_MS)
     await asked
   })

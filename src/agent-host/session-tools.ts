@@ -1193,7 +1193,7 @@ export class SessionTools {
       hostLabel: remoteHost.name,
       limits: withLimits ? catalog.limits : undefined,
       note: old
-        ? `"${remoteHost.name}" runs an older Kettu that does not share plan limits; update it there.`
+        ? `"${remoteHost.name}" runs an older Oinas that does not share plan limits; update it there.`
         : refused,
     })
   }
@@ -1218,7 +1218,7 @@ export class SessionTools {
         if (!this.deps.agentOptions(agentId)) {
           throw new SessionToolError(
             'not_allowed',
-            `Kettu could not read the models of ${name}: ${(error as Error).message.replace(/\.$/, '')}. ` +
+            `Oinas could not read the models of ${name}: ${(error as Error).message.replace(/\.$/, '')}. ` +
               'Leave model and effort out, or try again.',
           )
         }
@@ -1228,7 +1228,7 @@ export class SessionTools {
     if (!options) {
       throw new SessionToolError(
         'not_allowed',
-        `Kettu has not read the models of ${name} yet; it may need the user to sign in. ` +
+        `Oinas has not read the models of ${name} yet; it may need the user to sign in. ` +
           'Leave model and effort out.',
       )
     }
@@ -2824,7 +2824,7 @@ export class SessionTools {
     }
     if (detach && external) {
       throw notAllowed(
-        'detach: true is only allowed during a direct user prompt inside a Kettu user session, not external MCP clients.',
+        'detach: true is only allowed during a direct user prompt inside an Oinas user session, not external MCP clients.',
       )
     }
 
@@ -3189,7 +3189,7 @@ export class SessionTools {
           : '') +
         loweredNote +
         (held
-          ? ' Kettu could not set every value it starts with, so its first message waits for ' +
+          ? ' Oinas could not set every value it starts with, so its first message waits for ' +
             'the user in that session, and no report comes until they send it.'
           : detach
             ? ' It runs as an independent top-level session with no parent or report link.'
@@ -3549,7 +3549,7 @@ export class SessionTools {
       ? (outcome.branch
           ? ` Note: worktree: false was overridden because this project does not let Bots work on its current branch, so write-capable work isolates in a git worktree (branch: ${outcome.branch}).`
           : ' Note: worktree: false was overridden because this project does not let Bots work on its current branch, so write-capable work isolates in a git worktree.') +
-        ` The user can allow it on "${outcome.targetHostName}" with the switch "Let Bots work on the current branch" in Project settings > Worktree settings (off by default; a computer that is offline or runs an older Kettu counts as off).` +
+        ` The user can allow it on "${outcome.targetHostName}" with the switch "Let Bots work on the current branch" in Project settings > Worktree settings (off by default; a computer that is offline or runs an older Oinas counts as off).` +
         ' Otherwise, to run directly in the project folder, use a read-only grant, an authorized extra folder, or a regular user session.'
       : ''
     const baseMessage = botWorkStarted(outcome, dispatchTitle, targetPlace, params.report)
@@ -3855,7 +3855,7 @@ export class SessionTools {
         ? 'It runs as an independent top-level session with no parent or report link.'
         : external
           ? 'Use get_session or read_session_history to check progress and read the reply.'
-          : 'Kettu will report back when its turn ends; do not poll in a loop.') +
+          : 'Oinas will report back when its turn ends; do not poll in a loop.') +
       replaced.textNote +
       artifactHint
     return result(text, {

@@ -433,12 +433,12 @@ impl Workbench {
         // Security note: keys and sign-ins never copy across.
         let note = if t.zh {
             format!(
-                "密钥和登录信息不会复制过去。Kettu 会在 {} 上逐个询问。",
+                "密钥和登录信息不会复制过去。Oinas 会在 {} 上逐个询问。",
                 to.name
             )
         } else {
             format!(
-                "Keys and sign-ins never copy across. Kettu asks for each one on {}.",
+                "Keys and sign-ins never copy across. Oinas asks for each one on {}.",
                 to.name
             )
         };
@@ -1557,12 +1557,12 @@ impl Workbench {
             "mcp" if target.requires_oauth => {
                 if t.zh {
                     format!(
-                        "{} 上的新会话将不再带上它，Kettu 也会在 {} 上退出它的登录并清除令牌。",
+                        "{} 上的新会话将不再带上它，Oinas 也会在 {} 上退出它的登录并清除令牌。",
                         target.host_name, target.host_name
                     )
                 } else {
                     format!(
-                        "New sessions on {} won't include it, and Kettu will sign out and clear its tokens on {}.",
+                        "New sessions on {} won't include it, and Oinas will sign out and clear its tokens on {}.",
                         target.host_name, target.host_name
                     )
                 }

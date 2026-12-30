@@ -1458,7 +1458,7 @@ fn render_merge_section(
     if merge.unsupported {
         return sec.child(hint(
             t.tr(
-                "Merging from Kettu is not supported by this host version.",
+                "Merging from Oinas is not supported by this host version.",
                 "当前宿主版本暂不支持直接合并。",
             ),
             t,

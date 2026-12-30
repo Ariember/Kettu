@@ -329,7 +329,7 @@ export class ClineConnection implements AgentConnection {
     const { nodeRuntime, clineHostPath, env, spec } = this.context
     const bin = this.binEntry
     if (!nodeRuntime || !clineHostPath || !bin) {
-      throw new ClineSdkUnavailable('Kettu has no process to run the SDK in')
+      throw new ClineSdkUnavailable('Oinas has no process to run the SDK in')
     }
     // Tell the host which startup variables to drop before the SDK runs any commands.
     const own = {
@@ -840,7 +840,7 @@ export class ClineConnection implements AgentConnection {
         this.signIn?.openLink((params as OpenUrlParams).url)
         return {}
       default:
-        throw new RpcError(-32601, `Kettu does not answer ${method}`)
+        throw new RpcError(-32601, `Oinas does not answer ${method}`)
     }
   }
 

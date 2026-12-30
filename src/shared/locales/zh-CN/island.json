@@ -23,11 +23,11 @@
     "waited": "已等 {{time}}",
     "plan": "{{step}}/{{total}}",
     "offline": "离线",
-    "answerInKettu": "在 Kettu 中回答",
+    "answerInKettu": "在 Oinas 中回答",
     "answered": "已回答",
     "answeredElsewhere": "已在别处回答",
     "answerFailed": "没能回答：{{message}}",
-    "openKettu": "打开 Kettu",
+    "openKettu": "打开 Oinas",
     "open": "打开",
     "untitled": "新会话",
     "group": {
@@ -37,7 +37,7 @@
     },
     "idle_other": "还有 {{count}} 个会话闲着",
     "moreWaiting_other": "还有 {{count}} 个在等",
-    "openInKettu": "在 Kettu 中打开",
+    "openInKettu": "在 Oinas 中打开",
     "whole": {
       "show": "显示完整内容",
       "readOn": "看完全部内容后才能允许"
@@ -63,10 +63,10 @@
     "newSession": "新建会话",
     "empty": {
       "title": "还没有会话",
-      "body": "在 Kettu 里开始第一个，它会出现在这里。"
+      "body": "在 Oinas 里开始第一个，它会出现在这里。"
     },
     "moreSessions": "还有 {{count}} 个会话",
-    "viewInKettu": "在 Kettu 中查看",
+    "viewInKettu": "在 Oinas 中查看",
     "row": {
       "stuck": "{{time}}没有结果"
     },
@@ -133,7 +133,7 @@
     "fileAccess": "需要 macOS 文件访问权限",
     "step": "需要你操作一步",
     "decision_other": "方案待选 · {{count}} 个选项",
-    "other": "在 Kettu 里等你处理",
+    "other": "在 Oinas 里等你处理",
     "originDecision": {
       "session": "本会话内允许",
       "project": "在本项目中始终允许",
@@ -158,10 +158,10 @@
     }
   },
   "notice": {
-    "appReady": "Kettu {{version}} 已就绪",
+    "appReady": "Oinas {{version}} 已就绪",
     "appReadyNote": "会话会自动恢复",
     "restart": "重启",
-    "appAvailable": "Kettu {{version}} 可以更新了",
+    "appAvailable": "Oinas {{version}} 可以更新了",
     "update": "更新",
     "agentOne": "{{name}} 有更新",
     "agentTwo": "{{first}} 和 {{second}} 有更新",
@@ -174,10 +174,10 @@
   },
   "pop": {
     "replied": "已回复",
-    "appReady": "Kettu {{version}} 已就绪",
+    "appReady": "Oinas {{version}} 已就绪",
     "appReadyBody": "重启后更新，会话会自动恢复",
-    "appAvailable": "Kettu {{version}} 可以更新了",
-    "appAvailableBody": "在 Kettu 里更新",
+    "appAvailable": "Oinas {{version}} 可以更新了",
+    "appAvailableBody": "在 Oinas 里更新",
     "limitNearUsed": "{{limit}}限额已用 {{percent}}%",
     "limitNearLeft": "{{limit}}限额剩余 {{percent}}%"
   }

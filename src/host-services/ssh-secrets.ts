@@ -42,7 +42,7 @@ function readOnlyMessage(reason: SshSecretsReadOnlyReason): string {
     case 'unreadable':
       return 'Could not read ssh-secrets.json; existing SSH credentials are read-only to prevent data loss.'
     case 'newer':
-      return 'ssh-secrets.json was saved by a newer version of Kettu; existing SSH credentials are read-only to prevent data loss.'
+      return 'ssh-secrets.json was saved by a newer version of Oinas; existing SSH credentials are read-only to prevent data loss.'
     case 'undecryptable':
       return 'Could not decrypt SSH credentials from the system keychain; existing SSH credentials are read-only to prevent data loss.'
   }
@@ -182,7 +182,7 @@ export class SshSecretsStore {
     const version = raw.version
     if (typeof version === 'number' && version > VERSION) {
       options.log.warn(
-        `${options.file} comes from a newer version of Kettu; SSH credentials are read-only this run`,
+        `${options.file} comes from a newer version of Oinas; SSH credentials are read-only this run`,
       )
       const plainText =
         raw.encrypted === true

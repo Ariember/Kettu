@@ -22,7 +22,7 @@ export interface Absence {
 
 const NAMES_SHOWN = 40
 const NAME_CHARS = 64
-const WHERE = 'in Kettu (Marketplace -> Installed)'
+const WHERE = 'in Oinas (Marketplace -> Installed)'
 
 /** Text from the request, on one line whatever is in it. */
 function quoted(text: string): string {
@@ -49,7 +49,7 @@ export function absenceOf(
     const missing =
       name.trim() === ''
         ? 'No MCP server was named.'
-        : `Kettu ${version} has no MCP server named ${quoted(name)}.`
+        : `Oinas ${version} has no MCP server named ${quoted(name)}.`
     return { text: `${missing} ${available(servers, asker.kettu)}`, refuse: 404 }
   }
   if (!named.some((server) => server.on)) {
@@ -57,7 +57,7 @@ export function absenceOf(
   }
   if (asker.session) return null
   const text = asker.agent
-    ? `Kettu does not give ${quoted(name)} to ${quoted(asker.agent)} here, so it has no tools. Choose who gets it ${WHERE}.`
+    ? `Oinas does not give ${quoted(name)} to ${quoted(asker.agent)} here, so it has no tools. Choose who gets it ${WHERE}.`
     : `${quoted(name)} is given to agents only, so it has no tools here. Name the agent with --agent.`
   return { text, refuse: null }
 }

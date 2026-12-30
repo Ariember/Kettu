@@ -130,7 +130,7 @@ fn menu_items(summary: &TraySummary) -> Vec<(TrayAction, &'static str, &'static 
         ("Tray panel", "快捷面板")
     };
     vec![
-        (TrayAction::Show, "Open Kettu", "打开 Kettu"),
+        (TrayAction::Show, "Open Oinas", "打开 Oinas"),
         (TrayAction::TogglePanel, panel_labels.0, panel_labels.1),
         (TrayAction::NewSession, "New session", "新建会话"),
         (TrayAction::Sound, "Sound", "提示音"),
@@ -140,7 +140,7 @@ fn menu_items(summary: &TraySummary) -> Vec<(TrayAction, &'static str, &'static 
         (TrayAction::Marketplace, "Marketplace", "市场"),
         (TrayAction::CheckUpdates, "Check for updates", "检查更新"),
         (TrayAction::Settings, "Settings", "设置"),
-        (TrayAction::Quit, "Quit Kettu", "退出 Kettu"),
+        (TrayAction::Quit, "Quit Oinas", "退出 Oinas"),
     ]
 }
 

@@ -27,7 +27,7 @@ use std::{
 };
 
 const APP_IDENTITY_ID: &str = "sh.kettu.gpui";
-const APP_IDENTITY_NAME: &str = "Kettu";
+const APP_IDENTITY_NAME: &str = "Oinas";
 const TEST_NOTIFICATION_TAG: &str = "kettu.test";
 // Tags identify only a live notification. Slot indices and device identifiers
 // can be reused after a reconnect and must never identify a new destination.
@@ -127,12 +127,12 @@ fn plan_delivery(
 /// Generic localized copy without session titles, paths, prompts or secrets.
 fn copy(kind: Kind, zh: bool) -> (&'static str, &'static str) {
     match (kind, zh) {
-        (Kind::Permission, false) => ("Kettu", "An agent is waiting for your approval."),
-        (Kind::Permission, true) => ("Kettu", "智能体正在等待你的授权。"),
-        (Kind::TurnDone, false) => ("Kettu", "A background session finished its turn."),
-        (Kind::TurnDone, true) => ("Kettu", "后台会话已完成本轮回复。"),
-        (Kind::Failure, false) => ("Kettu", "A session stopped with an error."),
-        (Kind::Failure, true) => ("Kettu", "会话运行出错并已停止。"),
+        (Kind::Permission, false) => ("Oinas", "An agent is waiting for your approval."),
+        (Kind::Permission, true) => ("Oinas", "智能体正在等待你的授权。"),
+        (Kind::TurnDone, false) => ("Oinas", "A background session finished its turn."),
+        (Kind::TurnDone, true) => ("Oinas", "后台会话已完成本轮回复。"),
+        (Kind::Failure, false) => ("Oinas", "A session stopped with an error."),
+        (Kind::Failure, true) => ("Oinas", "会话运行出错并已停止。"),
     }
 }
 
@@ -150,10 +150,10 @@ fn review_actions(permission: bool, zh: bool) -> Vec<gpui::SystemNotificationAct
 
 fn test_copy(zh: bool) -> (&'static str, &'static str) {
     if zh {
-        ("Kettu", "通知已开启。智能体需要你时，会这样提醒你。")
+        ("Oinas", "通知已开启。智能体需要你时，会这样提醒你。")
     } else {
         (
-            "Kettu",
+            "Oinas",
             "Notifications are on. This is how an agent that needs you will reach you.",
         )
     }
@@ -920,7 +920,7 @@ mod tests {
         for kind in [Kind::Permission, Kind::TurnDone, Kind::Failure] {
             for zh in [false, true] {
                 let (title, body) = copy(kind, zh);
-                assert_eq!(title, "Kettu");
+                assert_eq!(title, "Oinas");
                 assert!(!body.is_empty());
             }
         }

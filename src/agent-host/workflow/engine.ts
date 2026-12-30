@@ -3454,7 +3454,7 @@ export class TaskEngine implements TaskSessionHooks {
       `Changed files are not checked against allowed_paths: ${
         checked
           ? 'the paired computer has no record of the files before the step, as outside Git'
-          : 'the paired computer runs a Kettu that cannot report them'
+          : 'the paired computer runs an Oinas that cannot report them'
       }: task=${task.id} step=${round.stepId} host=${hostId}`,
     )
     return null
@@ -4361,7 +4361,7 @@ export class TaskEngine implements TaskSessionHooks {
       round,
       'start_failed',
       error?.trim() ||
-        'Kettu MCP did not connect over HTTP in this session, so report_step was unavailable. Future sessions on this agent will use the stdio bridge; retry this step to open a fresh session.',
+        'Oinas MCP did not connect over HTTP in this session, so report_step was unavailable. Future sessions on this agent will use the stdio bridge; retry this step to open a fresh session.',
     )
     this.save(task)
     this.pump()
@@ -4883,7 +4883,7 @@ export class TaskEngine implements TaskSessionHooks {
       }
       const hostId = round.hostId!
       const hostName = round.hostName ?? hostId
-      const coordinatorName = remote.selfHostName() || remote.selfHostId() || 'Kettu'
+      const coordinatorName = remote.selfHostName() || remote.selfHostId() || 'Oinas'
       round.startedAt = this.now()
       return {
         task,
@@ -5623,7 +5623,7 @@ export class TaskEngine implements TaskSessionHooks {
       sessionId: task.from?.sessionId ?? task.id,
       title: task.title,
       hostId,
-      hostName: this.deps.remote?.selfHostName() || hostId || 'Kettu',
+      hostName: this.deps.remote?.selfHostName() || hostId || 'Oinas',
       report: false,
       ...(task.outside ? { outside: true as const } : {}),
     }
@@ -7642,7 +7642,7 @@ export class TaskEngine implements TaskSessionHooks {
       const { reason, detail } = round.stuck
       const outsideText =
         reason === 'paths_outside'
-          ? `This step changed files outside its allowed_paths:\n${detail ?? ''}\n\nUndo those changes before you report the step again; Kettu checks the files once more.`
+          ? `This step changed files outside its allowed_paths:\n${detail ?? ''}\n\nUndo those changes before you report the step again; Oinas checks the files once more.`
           : null
       round.stuck = null
       delete round.awaitingUser

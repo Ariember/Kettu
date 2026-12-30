@@ -10,7 +10,7 @@ export const CLI_AGENTS_STARTER = 'external:cli'
 export const CLI_AGENTS_PATH = '/cli/agents'
 
 /** Default display label recorded as the sender title for sessions driven by the local CLI. */
-export const CLI_AGENTS_DEFAULT_LABEL = 'Kettu CLI'
+export const CLI_AGENTS_DEFAULT_LABEL = 'Oinas CLI'
 
 /** Default and upper-bound timeout (seconds) for `kettu agents wait`. */
 export const CLI_AGENTS_DEFAULT_TIMEOUT_SEC = 300

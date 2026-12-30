@@ -48,7 +48,7 @@ export class PluginFiles {
   assertRoom(pluginId: string): void {
     if (this.heldBy(pluginId).count >= PLUGIN_FILES_HELD_MAX) {
       throw new Error(
-        `A plugin may hold at most ${PLUGIN_FILES_HELD_MAX} downloaded files; hand them to Kettu ` +
+        `A plugin may hold at most ${PLUGIN_FILES_HELD_MAX} downloaded files; hand them to Oinas ` +
           'or let them expire first',
       )
     }
@@ -65,7 +65,7 @@ export class PluginFiles {
     if (this.heldBy(pluginId).bytes + bytes.byteLength > PLUGIN_FILES_HELD_BYTES) {
       throw new Error(
         `A plugin may hold at most ${PLUGIN_FILES_HELD_BYTES / 1024 / 1024} MB of downloaded ` +
-          'files; hand them to Kettu or let them expire first',
+          'files; hand them to Oinas or let them expire first',
       )
     }
     const handle = `pf_${randomBytes(24).toString('base64url')}`

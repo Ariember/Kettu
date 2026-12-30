@@ -417,7 +417,7 @@ export class LiveFileAccess {
         await this.clearReopenFn(this.userDataPath).catch(() => {})
         return {
           ok: false,
-          error: 'Restart Kettu manually to apply Full Disk Access.',
+          error: 'Restart Oinas manually to apply Full Disk Access.',
         }
       }
       return { ok: true }
@@ -425,7 +425,7 @@ export class LiveFileAccess {
       await this.clearReopenFn(this.userDataPath).catch(() => {})
       return {
         ok: false,
-        error: sanitizeFileAccessError(error, 'Could not reopen Kettu.'),
+        error: sanitizeFileAccessError(error, 'Could not reopen Oinas.'),
       }
     }
   }

@@ -128,7 +128,7 @@ export class ReleaseNotesHighlightLoader {
     this.cacheDir = options.cacheDir
     this.resolveSources = options.resolveSources
     this.fetchImpl = options.fetch ?? ((url, init) => fetch(url, init))
-    this.userAgent = options.userAgent ?? 'Kettu'
+    this.userAgent = options.userAgent ?? 'Oinas'
     this.maxBytes = Math.max(1, options.maxBytes ?? RELEASE_HIGHLIGHT_MAX_BYTES)
     this.cacheLimit = Math.max(1, options.cacheLimit ?? RELEASE_HIGHLIGHT_CACHE_LIMIT)
     this.now = options.now ?? (() => Date.now())

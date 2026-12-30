@@ -202,9 +202,9 @@ async function check() {
       step = 'standalone runtime'
       // Node resolves dependencies relative to its entry and walks up to
       // node_modules. Test a relocated copy outside this checkout.
-      const destination = join(root, 'Kettu 本地版')
+      const destination = join(root, 'Oinas 本地版')
       const runtime = join(destination, 'runtime')
-      const name = process.platform === 'win32' ? 'Kettu.exe' : 'Kettu'
+      const name = process.platform === 'win32' ? 'Oinas.exe' : 'Oinas'
       await mkdir(destination)
       await cp(resolve(args[1], name), join(destination, name))
       const cli = (arg) =>
@@ -216,7 +216,7 @@ async function check() {
         })
       const version = cli('--version')
       assert.equal(version.status, 0)
-      assert.match(version.stdout.trim(), /^Kettu GPUI \S+ \(standalone\)$/)
+      assert.match(version.stdout.trim(), /^Oinas GPUI \S+ \(standalone\)$/)
       assert.equal(cli('--test-host').status, 2)
       await cp(resolve(args[1], 'runtime'), runtime, { recursive: true })
       executable = join(runtime, process.platform === 'win32' ? 'node.exe' : 'node')

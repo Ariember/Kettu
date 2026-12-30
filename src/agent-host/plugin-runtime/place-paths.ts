@@ -45,7 +45,7 @@ export function fileError(error: unknown, shown: string): Error {
       return new FileError(`There is already something at ${at}`)
     case 'EACCES':
     case 'EPERM':
-      return new FileError(`The system does not let Kettu use ${at}`)
+      return new FileError(`The system does not let Oinas use ${at}`)
     case 'ELOOP':
       return new FileError(`${at} is a link that leads nowhere`)
     case 'EROFS':

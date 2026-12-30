@@ -397,7 +397,7 @@ export class PluginListener {
         throw new Error(`The header "${name.slice(0, 100)}" is not a name and text`)
       }
       if (OWN_HEADERS.test(key) || CORS_HEADERS.test(key)) {
-        throw new Error(`The header "${name}" is set by Kettu`)
+        throw new Error(`The header "${name}" is set by Oinas`)
       }
       sent[key] = text as string | string[]
     }

@@ -826,7 +826,7 @@ export class ExtensionServer {
         reason: 'desktop_shutdown',
         exitCode: null,
       })
-      conn.close('Kettu desktop shutting down')
+      conn.close('Oinas desktop shutting down')
     }
     // Also close clients which never completed the authentication handshake.
     for (const socket of this.sockets) socket.destroy()

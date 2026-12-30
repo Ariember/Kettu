@@ -14,7 +14,7 @@ import { signedRelease, type SignedRelease } from './signed-release'
 /** Names the one place to download releases from, laid out as GitHub's, as for install.sh. */
 export const RELEASES_ENV = 'KETTU_RELEASES_URL'
 export const DOWNLOADS = 'https://download.kettu.sh'
-export const RELEASES = 'https://github.com/Ariember/Kettu/releases'
+export const RELEASES = 'https://github.com/Ariember/Oinas/releases'
 /** Holds the checksums `kettu update` verified, which the install script then takes as they are. */
 export const CHECKSUMS_ENV = 'KETTU_CHECKSUMS'
 /** 指向调用方预下载并校验通过的本地安装包路径，供 install.sh 本地解压安装。 */
@@ -40,7 +40,7 @@ const REQUEST_TIMEOUT_MS = 20_000
 const MAX_GITHUB_RELEASES_BODY = 1024 * 1024
 const GITHUB_BETA_RELEASES_URL = `${GITHUB_RELEASES_LIST_API_URL}?per_page=10`
 
-/** Ariember/Kettu GitHub releases by default, or only the place `pinned` names. */
+/** Ariember/Oinas GitHub releases by default, or only the place `pinned` names. */
 export function releaseSources(pinned: string | undefined): string[] {
   const one = pinned?.trim()
   return one ? [one] : [RELEASES]
@@ -63,7 +63,7 @@ export function daemonPackageFile(platform: NodeJS.Platform, arch: string): stri
     (platform === 'linux' && (arch === 'x64' || arch === 'arm64')) ||
     (platform === 'darwin' && arch === 'arm64')
   if (!supported) {
-    throw new UpdateError(`The Kettu daemon has no package for ${platform}-${arch}`)
+    throw new UpdateError(`The Oinas daemon has no package for ${platform}-${arch}`)
   }
   return `kettu-daemon-${platform}-${arch}.tar.gz`
 }
@@ -86,7 +86,7 @@ export function checksumForFile(checksums: string, fileName: string): string | n
 
 /** What `kettu update`'s requests say they are, which tells the service an update from a download. */
 export function daemonUserAgent(version: string, platform: string, arch: string): string {
-  return `Kettu-daemon/${version} (${platform}; ${arch})`
+  return `Oinas-daemon/${version} (${platform}; ${arch})`
 }
 
 /**
@@ -307,13 +307,13 @@ export async function update(deps: UpdateDeps): Promise<number> {
   }
   const { version: latest, release, source } = await latestRelease(deps)
   if (release === null) {
-    deps.write(`The Kettu daemon ${deps.version} is up to date.\n`)
+    deps.write(`The Oinas daemon ${deps.version} is up to date.\n`)
     return 0
   }
   if (deps.beforeInstall && !(await deps.beforeInstall(latest))) {
     return 1
   }
-  deps.write(`Updating the Kettu daemon from ${deps.version} to ${latest}\n`)
+  deps.write(`Updating the Oinas daemon from ${deps.version} to ${latest}\n`)
   let staged: { stageDir: string; filePath: string } | null = null
   try {
     if (deps.downloadPackage) {

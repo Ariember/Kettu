@@ -174,6 +174,10 @@ if (import.meta.main) {
     runnerImport(path.join(import.meta.dirname, 'live-desktop-preferences.ts'), opts),
     runnerImport(path.join(import.meta.dirname, 'live-settings.ts'), opts),
   ])
+  const { selfIds } = prefsMod.desktopDriver()
+  for (const id of ['oinas.exe', 'oinas', 'sh.kettu.gpui', 'kettu.exe']) {
+    assert.ok(selfIds.includes(id), id)
+  }
   await verify({
     DesktopPreferences: prefsMod.DesktopPreferences,
     isDesktopPreferenceAction: prefsMod.isDesktopPreferenceAction,

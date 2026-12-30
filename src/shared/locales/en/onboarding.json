@@ -1,18 +1,18 @@
 {
-  "label": "Getting started with Kettu",
+  "label": "Getting started with Oinas",
   "steps": "{{at}} of {{count}}",
   "back": "Back",
   "continue": "Continue",
   "welcome": {
-    "title": "Welcome to Kettu",
+    "title": "Welcome to Oinas",
     "lead": "A beautiful home for the coding agents you already use: Claude Code, Codex, OpenCode and Pi, side by side.",
     "start": "Get started",
     "fine": "Free and open source. Your work stays on this computer.",
-    "hello": "Hi, I'm Kettu",
+    "hello": "Hi, I'm Oinas",
     "language": "Language"
   },
   "choose": {
-    "title": "How will you use Kettu?",
+    "title": "How will you use Oinas?",
     "lead": "Everything on this computer works either way. You can change this later in Settings.",
     "account": {
       "name": "With a Kettu account",
@@ -58,13 +58,13 @@
     "foundTitle": "Found your agents",
     "unstartedTitle": "{{agent}} couldn't start",
     "unstartedTitleAll": "Your agents couldn't start",
-    "unstartedLead": "Kettu found it on this computer, but it didn't start. Try again, or skip for now and check Settings › Agents later.",
-    "unstartedLeadAll": "Kettu found these on this computer, but none of them started. Try again, or skip for now and check Settings › Agents later.",
+    "unstartedLead": "Oinas found it on this computer, but it didn't start. Try again, or skip for now and check Settings › Agents later.",
+    "unstartedLeadAll": "Oinas found these on this computer, but none of them started. Try again, or skip for now and check Settings › Agents later.",
     "unstartedHint": "It gave no reason.",
-    "lead": "Kettu found these on this computer and uses the sign-ins you already have in the terminal.",
+    "lead": "Oinas found these on this computer and uses the sign-ins you already have in the terminal.",
     "ready": "Ready",
     "note": "Add or remove agents any time in Settings › Agents.",
-    "start": "Start using Kettu",
+    "start": "Start using Oinas",
     "noneTitle": "Add your first agent",
     "noneLead": "Install one here, or install it in your terminal and come back to re-detect.",
     "failedTitle": "Couldn't read your agents",
@@ -76,7 +76,7 @@
     "loading": "Looking for agents on this computer…"
   },
   "stage": {
-    "noModels": "Kettu doesn't run models itself",
+    "noModels": "Oinas doesn't run models itself",
     "noModelsHint": "It drives the coding agents you install, signed in with your own accounts.",
     "phone": "iPhone",
     "phoneHint": "Sessions, notifications",

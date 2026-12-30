@@ -204,7 +204,7 @@ impl Workbench {
                 let _ = this.update(cx, |this, cx| {
                     let message = if report == Playback::Fallback {
                         this.theme.tr(
-                            "The theme sound failed. Kettu played the built-in sound instead.",
+                            "The theme sound failed. Oinas played the built-in sound instead.",
                             "主题提示音播放失败，已改用内置提示音。",
                         )
                     } else {

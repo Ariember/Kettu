@@ -86,6 +86,7 @@ describe('threadHolder', () => {
   })
 
   it.each([
+    '/Applications/Oinas.app/Contents/MacOS/Oinas',
     HELPER.replace('/Applications/', '/Users/someone/Applications/'),
     '/x/Electron Helper --type=utility --user-data-dir=/Users/someone/Library/Kettu Dev --lang=en',
     '/home/someone/.local/share/kettu/node/bin/node /home/someone/kettu/daemon/agent-host.cjs',
@@ -129,7 +130,7 @@ describe('threadHolder', () => {
   it('ends no process and says no path, command or pid', async () => {
     const { control, find } = await setUp([...BASE, row(400, 1, '-zsh'), row(401, 400, APP_SERVER)])
     const text = holderText(THREAD, await find([401]))
-    expect(text).toBe(`Codex thread ${THREAD} is held by a program outside Kettu (external)`)
+    expect(text).toBe(`Codex thread ${THREAD} is held by a program outside Oinas (external)`)
     expect(control.kill).not.toHaveBeenCalled()
     expect(control.taskkill).not.toHaveBeenCalled()
   })

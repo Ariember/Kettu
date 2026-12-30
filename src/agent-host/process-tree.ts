@@ -85,7 +85,7 @@ export interface ExpectedWindowsProcess {
 }
 
 /** What a quit aborts a tool's run with, so that the run's stop gets the quit's limits too. */
-export const QUIT_REASON = new Error('Kettu is quitting')
+export const QUIT_REASON = new Error('Oinas is quitting')
 
 export interface ProcessControl {
   platform: Platform

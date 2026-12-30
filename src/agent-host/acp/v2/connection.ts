@@ -728,7 +728,7 @@ export class AcpV2Connection implements AgentConnection {
         pollMs: hooks.agyStreamRetryPollMs,
       })
     }
-    const app = client({ name: 'Kettu' })
+    const app = client({ name: 'Oinas' })
       .onNotification(methods.client.session.update, (ctx) => {
         this.deliver(ctx.params.sessionId, ctx.params.update)
       })
@@ -1592,7 +1592,7 @@ export class AcpV2Connection implements AgentConnection {
     }
 
     if (this.unregistered.has(sessionId)) {
-      this.hooks.ignored(sessionId, 'update for a session Kettu closed')
+      this.hooks.ignored(sessionId, 'update for a session Oinas closed')
       return
     }
 
@@ -1600,7 +1600,7 @@ export class AcpV2Connection implements AgentConnection {
     for (const [id, entry] of this.pending) {
       if (now - entry.at > PENDING_TTL_MS) {
         this.pending.delete(id)
-        this.hooks.ignored(id, `${entry.updates.length} updates for a session Kettu does not have`)
+        this.hooks.ignored(id, `${entry.updates.length} updates for a session Oinas does not have`)
       }
     }
     let entry = this.pending.get(sessionId)
@@ -2218,7 +2218,7 @@ export class AcpV2Connection implements AgentConnection {
         methods.agent.initialize,
         {
           protocolVersion: PROTOCOL_VERSION,
-          info: { name: 'Kettu', title: 'Kettu', version: appVersion },
+          info: { name: 'Oinas', title: 'Oinas', version: appVersion },
           capabilities: v2ClientCapabilities(this.hooks.agentId),
         },
         signal ? { cancellationSignal: signal } : undefined,

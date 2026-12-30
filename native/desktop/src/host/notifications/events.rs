@@ -339,12 +339,12 @@ impl Workbench {
                 let tag = host.notifications.other_targets.post(Target::Updates);
                 let body = match stage {
                     Some(UpdateStage::Available) => self.theme.tr(
-                        "A new version of Kettu is available.",
-                        "Kettu 有新版本可用。",
+                        "A new version of Oinas is available.",
+                        "Oinas 有新版本可用。",
                     ),
                     Some(UpdateStage::Ready) | None => self.theme.tr(
-                        "A new version of Kettu is ready to install.",
-                        "Kettu 新版本已就绪，可以安装。",
+                        "A new version of Oinas is ready to install.",
+                        "Oinas 新版本已就绪，可以安装。",
                     ),
                 };
                 ensure_app_identity(cx);

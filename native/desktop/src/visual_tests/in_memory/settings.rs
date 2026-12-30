@@ -355,8 +355,8 @@ fn about_links_open_the_corresponding_issue_templates() {
                 assert_eq!(
                     app.links.intercepted.as_ref().unwrap(),
                     &[
-                        "https://github.com/Ariember/Kettu/issues/new?template=bug.yml",
-                        "https://github.com/Ariember/Kettu/issues/new?template=feature.yml"
+                        "https://github.com/Ariember/Oinas/issues/new?template=bug.yml",
+                        "https://github.com/Ariember/Oinas/issues/new?template=feature.yml"
                     ]
                 )
             });

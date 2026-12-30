@@ -63,8 +63,8 @@ beforeEach(async () => {
 })
 afterEach(() => rm(folder, { recursive: true, force: true }))
 
-describe('the identity of a commit Kettu makes', { timeout: GIT_TEST_MS }, () => {
-  const kettu = 'Kettu <kettu@localhost>'
+describe('the identity of a commit Oinas makes', { timeout: GIT_TEST_MS }, () => {
+  const oinas = 'Oinas <oinas@localhost>'
   const env = {
     GIT_AUTHOR_NAME: 'Env',
     GIT_AUTHOR_EMAIL: 'env@example.com',
@@ -76,18 +76,18 @@ describe('the identity of a commit Kettu makes', { timeout: GIT_TEST_MS }, () =>
     GIT_COMMITTER_EMAIL: 'env@example.com',
   }
   it.each<[string, string[], Record<string, string>, string]>([
-    ['nothing is configured', NO_GUESS, {}, both(kettu)],
+    ['nothing is configured', NO_GUESS, {}, both(oinas)],
     [
       'only a name is configured',
       [...NO_GUESS, '\tname = Alice'],
       {},
-      both('Alice <kettu@localhost>'),
+      both('Alice <oinas@localhost>'),
     ],
     [
       'only an email is configured',
       [...NO_GUESS, '\temail = alice@example.com'],
       {},
-      both('Kettu <alice@example.com>'),
+      both('Oinas <alice@example.com>'),
     ],
     [
       'both are configured',
@@ -100,7 +100,7 @@ describe('the identity of a commit Kettu makes', { timeout: GIT_TEST_MS }, () =>
       'the environment gives the committer alone',
       NO_GUESS,
       committerOnly,
-      `${kettu}|Env <env@example.com>`,
+      `${oinas}|Env <env@example.com>`,
     ],
   ])('merges when %s, and writes no config', async (_when, config, extra, expected) => {
     const text = `${config.join('\n')}\n`
@@ -146,7 +146,7 @@ describe('the identity of a commit Kettu makes', { timeout: GIT_TEST_MS }, () =>
       prNumber: 5,
     })
 
-    expect(people()).toBe(both(kettu))
+    expect(people()).toBe(both(oinas))
     expect(git(origin, 'rev-parse', 'feature')).toBe(git(repo, 'rev-parse', 'HEAD'))
   })
 })

@@ -1,7 +1,7 @@
 {
   "label": "菜单栏面板",
   "newSession": "新建会话",
-  "openKettu": "打开 Kettu",
+  "openKettu": "打开 Oinas",
   "remote": {
     "title": "远程访问",
     "off": "已关闭",
@@ -20,8 +20,8 @@
       "noneOnline": "远程访问已打开 · 没有设备在线",
       "noDevices": "远程访问已打开 · 还没有设备",
       "connecting": "正在连接 Kettu 中继…",
-      "relayFailed": "连不上 Kettu 中继。自己网络里的设备仍可直连。Kettu 会继续重试。",
-      "conflict": "另一份 Kettu 正以这台电脑的身份登录中继，比如用复制来的数据文件夹启动的那份。退出它之后再重试。",
+      "relayFailed": "连不上 Kettu 中继。自己网络里的设备仍可直连。Oinas 会继续重试。",
+      "conflict": "另一份 Oinas 正以这台电脑的身份登录中继，比如用复制来的数据文件夹启动的那份。退出它之后再重试。",
       "failed": "远程访问没能打开：系统没能解开这台电脑的密钥。点按重试。"
     },
     "turnOn": "打开远程访问",
@@ -36,7 +36,7 @@
     "failed": "已停止 · 重试",
     "hint": {
       "crashed": "灵动岛一分钟内连续退出了三次，已经停下。系统通知照旧。",
-      "protocol": "这个版本的灵动岛和 Kettu 对不上。系统通知照旧。",
+      "protocol": "这个版本的灵动岛和 Oinas 对不上。系统通知照旧。",
       "missing": "这个版本没有带灵动岛。系统通知照旧。"
     },
     "turnOn": "打开灵动岛",
@@ -150,7 +150,7 @@
       "desc": "打开主窗口并新建会话 (⌘N)"
     },
     "open-kettu": {
-      "name": "打开 Kettu",
+      "name": "打开 Oinas",
       "desc": "快速唤起主窗口 (⌘O)"
     },
     "pages": {
@@ -269,11 +269,11 @@
   "hostSilent": {
     "title": "后台没有响应",
     "body": "会话和限额暂时不更新",
-    "open": "打开 Kettu"
+    "open": "打开 Oinas"
   },
   "settings": "设置…",
-  "restart": "重启 Kettu",
+  "restart": "重启 Oinas",
   "restartShort": "重启",
-  "quit": "退出 Kettu",
+  "quit": "退出 Oinas",
   "quitShort": "退出"
 }

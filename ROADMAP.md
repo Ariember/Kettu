@@ -1,10 +1,10 @@
 # Roadmap
 
-What Kettu has and what comes next. Releases have no fixed dates: a feature ships as soon as it is done, and smaller fixes with the next release, so the order here is firmer than the timing. Each item links to its issue, where you can follow it or tell us what you need; the [release notes](https://github.com/KettuAI/Kettu/releases) list everything that shipped, fixes included. [简体中文](./ROADMAP.zh-CN.md)
+Progress and plans for the Oinas desktop app. Some features come from Kettu and link to upstream issues. See the [Oinas releases](https://github.com/Ariember/Oinas/releases) for changes in each build. [简体中文](./ROADMAP.zh-CN.md)
 
 ## Available now
 
-In [v0.1.13](https://github.com/KettuAI/Kettu/releases/tag/v0.1.13):
+In [upstream Kettu v0.1.13](https://github.com/KettuAI/Kettu/releases/tag/v0.1.13):
 
 - 48 agents, Claude Code, Codex, OpenCode, Pi and more, with your own installs, accounts and settings, each turned off without losing its sessions, and a session handed to another agent between turns
 - Parallel sessions, subagents and forks from any reply, Git worktrees Kettu creates and cleans up, and up to nine panes, with the sidebar showing which session is working, waiting for you or done
@@ -76,4 +76,4 @@ The host includes session reminders, project folder changes, bot groups, workflo
 - [ ] Devices connecting to your computers directly through NAT traversal ([#1527](https://github.com/KettuAI/Kettu/issues/1527))
 - [ ] More agents on their own interfaces instead of ACP: GitHub Copilot, Cursor, OMP, Muse Code and Amp ([#2021](https://github.com/KettuAI/Kettu/issues/2021)), then Kilo Code, Qoder and Factory Droid ([#2022](https://github.com/KettuAI/Kettu/issues/2022))
 
-Missing something? [Open an issue](https://github.com/KettuAI/Kettu/issues/new/choose) and tell us what you need.
+Missing something? [Open an issue](https://github.com/Ariember/Oinas/issues/new/choose) and tell us what you need.

@@ -3850,8 +3850,8 @@ impl Workbench {
                             .theme
                             .tr("Manual MCP server disabled.", "已停用该手动 MCP 服务器。"),
                         ManualMcpOperation::Remove => self.theme.tr(
-                            "Manual MCP server removed from Kettu.",
-                            "已从 Kettu 移除该手动 MCP 服务器。",
+                            "Manual MCP server removed from Oinas.",
+                            "已从 Oinas 移除该手动 MCP 服务器。",
                         ),
                     },
                     cx,
@@ -3922,8 +3922,8 @@ impl Workbench {
             ReceiveOutcome::BuiltinRetried => {
                 self.notice(
                     self.theme.tr(
-                        "Built-in Kettu MCP server retried.",
-                        "已重试内置 Kettu MCP 服务。",
+                        "Built-in Oinas MCP server retried.",
+                        "已重试内置 Oinas MCP 服务。",
                     ),
                     cx,
                 );
@@ -4010,7 +4010,7 @@ mod tests {
                 "mcp": {
                     "builtin": {
                         "name": "kettu",
-                        "title": "Kettu",
+                        "title": "Oinas",
                         "running": true,
                         "hasError": false,
                         "toolsCount": 1,
@@ -4490,7 +4490,7 @@ mod tests {
             target: LiveDetailTarget::BuiltinKettu,
         };
         let detail = json!({"kind":"builtin-kettu","id":"kettu","detail":{
-            "kind":"builtin-kettu","builtin":{"name":"kettu","title":"Kettu","running":true}
+            "kind":"builtin-kettu","builtin":{"name":"kettu","title":"Oinas","running":true}
         }});
         state.detail_pending = Some(pending(1));
         let _ = state.apply_response(0, 1, 0, Ok(detail.clone()));

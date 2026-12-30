@@ -270,8 +270,8 @@ pub(crate) fn localize_tunnel_error(t: Theme, code: &str) -> &'static str {
             t.tr("Invalid port or target address.", "端口号或目标地址无效。")
         }
         "unsupported" | "unsupported_op" => t.tr(
-            "Update Kettu on that host to manage port tunnels remotely.",
-            "请先更新对方电脑上的 Kettu 以远程管理端口隧道。",
+            "Update Oinas on that host to manage port tunnels remotely.",
+            "请先更新对方电脑上的 Oinas 以远程管理端口隧道。",
         ),
         _ => t.tr(
             "Could not complete the port tunnel request.",

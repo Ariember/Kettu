@@ -132,15 +132,15 @@ const WORKFLOW_FIELD = {
   minLength: 1,
   maxLength: WORKFLOW_FILE_BYTES,
   description:
-    'Instead of path, the whole workflow.yaml of a task’s workflow Kettu asked you to publish, ' +
-    'with from_task: Kettu keeps it in that task’s folder, so write no file of your own.',
+    'Instead of path, the whole workflow.yaml of a task’s workflow Oinas asked you to publish, ' +
+    'with from_task: Oinas keeps it in that task’s folder, so write no file of your own.',
 } as const
 
 const FROM_TASK_FIELD = {
   type: 'string',
   maxLength: TASK_ID_CHARS,
   description:
-    'For a workflow made general from the one a task ran on, that task’s id, as Kettu gave it ' +
+    'For a workflow made general from the one a task ran on, that task’s id, as Oinas gave it ' +
     'when it asked you to publish: the card compares the two.',
 } as const
 
@@ -164,7 +164,7 @@ export const MARKET_TOOLS: Tool[] = [
       'workflow.yaml the workflow format refuses, too many files or a secret in a file. A ' +
       'Claude Code or Codex plugin is not published as it is: convert it with ' +
       'marketplace_convert. Fix the problems, then check again. Pass path, or for a task’s ' +
-      'workflow Kettu asked you to publish, workflow and from_task.',
+      'workflow Oinas asked you to publish, workflow and from_task.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -182,7 +182,7 @@ export const MARKET_TOOLS: Tool[] = [
     description:
       'Turns the Claude Code or Codex plugin in a folder into a Kettu plugin and writes it to a ' +
       'new folder next to it, leaving the original as it is. Skills are copied as they are, MCP ' +
-      'servers are written in the standard form, commands become Kettu commands and agents ' +
+      'servers are written in the standard form, commands become Oinas commands and agents ' +
       'become roles. Hooks do not come over: the result names each one left out and why, and ' +
       'so it does anything else it could not carry. Then check the new folder with ' +
       'marketplace_check and publish it; the user reviews what was converted in the publish ' +
@@ -221,7 +221,7 @@ export const MARKET_TOOLS: Tool[] = [
       'user it waits for review, and do not publish it again. An MCP server takes the version ' +
       'in its manifest; a skill or a workflow gets 1.0.0 first, then the next patch version ' +
       'unless you pass one. For a new version, write short notes on what changed. Pass path, or ' +
-      'for a task’s workflow Kettu asked you to publish, workflow and from_task.',
+      'for a task’s workflow Oinas asked you to publish, workflow and from_task.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -489,7 +489,7 @@ function targetOf(o: Record<string, unknown>): Target {
   const given = text(o, 'path', PATH_CHARS, false)
   const fromTask = text(o, 'from_task', TASK_ID_CHARS, false)
   if (fromTask !== null && !TASK_ID.test(fromTask)) {
-    throw invalid('from_task must be a task id as Kettu gave it.')
+    throw invalid('from_task must be a task id as Oinas gave it.')
   }
   const workflow = o.workflow
   if (workflow === undefined || workflow === null) {
@@ -503,7 +503,7 @@ function targetOf(o: Record<string, unknown>): Target {
   if (Buffer.byteLength(workflow, 'utf8') > WORKFLOW_FILE_BYTES) {
     throw invalid(`workflow must be at most ${WORKFLOW_FILE_BYTES / 1024} KB.`)
   }
-  if (fromTask === null) throw invalid('workflow needs from_task, the task Kettu asked about.')
+  if (fromTask === null) throw invalid('workflow needs from_task, the task Oinas asked about.')
   return { path: null, workflow, fromTask }
 }
 
@@ -933,7 +933,7 @@ export class MarketTools {
     if (!folder) {
       throw new Refusal(
         'not_found',
-        `Kettu has no workflow of task ${target.fromTask} to publish. Pass the task id Kettu gave ` +
+        `Oinas has no workflow of task ${target.fromTask} to publish. Pass the task id Oinas gave ` +
           'when it asked you to publish.',
       )
     }
@@ -1114,7 +1114,7 @@ export class MarketTools {
       if (check.kind === 'workflow') lines.push(...workflowLines(check.adds))
       if (check.minKettuVersion) {
         lines.push(
-          `Needs Kettu ${check.minKettuVersion} or later (sets limits.parallel); older versions cannot read this workflow.`,
+          `Needs Oinas ${check.minKettuVersion} or later (sets limits.parallel); older versions cannot read this workflow.`,
         )
       }
       if (check.plugin) lines.push(...pluginLines(check.plugin))
@@ -1140,7 +1140,7 @@ export class MarketTools {
       } else if (plan.mine) {
         lines.push('It would be a new listing.')
       } else if (plan.mineError) {
-        lines.push(`Kettu could not read the user’s listings: ${plan.mineError}`)
+        lines.push(`Oinas could not read the user’s listings: ${plan.mineError}`)
       }
     }
     if (problems.length > 0) {
@@ -1242,7 +1242,7 @@ export class MarketTools {
     if (!plan.mine) {
       throw new Refusal(
         'refused',
-        `Nothing was uploaded: ${plan.mineError ?? 'Kettu could not read the user’s listings.'}`,
+        `Nothing was uploaded: ${plan.mineError ?? 'Oinas could not read the user’s listings.'}`,
       )
     }
     const prepared = await this.askOf(plan, args.visibility, args.notes, args)
@@ -2297,7 +2297,7 @@ function stillWaiting(job: CardJob): CallToolResult {
         : `The user has not answered the card to unlist ${job.name} yet, and it stays listed. ${again} to keep waiting on the same card; it shows no second one.`
   return {
     content: [
-      { type: 'text', text: `${text} If your turn ends first, Kettu tells you the outcome.` },
+      { type: 'text', text: `${text} If your turn ends first, Oinas tells you the outcome.` },
     ],
     structuredContent: { waiting: true, confirmed: job.confirmed },
   }

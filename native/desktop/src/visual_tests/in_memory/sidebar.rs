@@ -173,7 +173,7 @@ fn sidebar_account_quota_goes_to_its_setting_and_docs_open_the_readme() {
         assert!(!app.sidebar.has_popup());
         assert_eq!(
             app.links.intercepted.as_ref().unwrap(),
-            &["https://github.com/Ariember/Kettu#readme"]
+            &["https://github.com/Ariember/Oinas#readme"]
         );
     });
     projects_click(&mut h, "sidebar-account");

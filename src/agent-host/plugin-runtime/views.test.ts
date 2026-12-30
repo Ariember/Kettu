@@ -119,7 +119,7 @@ describe('the views of a plugin', () => {
     const { views, notes } = setup({ blocks: [{ type: 'nope' }, { type: 'divider' }] })
     await read(views, 'page')
     await read(views, 'page')
-    expect(notes).toEqual(['View page left out blocks[0].type is "nope", no block Kettu draws'])
+    expect(notes).toEqual(['View page left out blocks[0].type is "nope", no block Oinas draws'])
   })
 
   it('sends a picture of the package once, and none from outside it or of another kind', async () => {

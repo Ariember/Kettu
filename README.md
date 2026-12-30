@@ -1,6 +1,6 @@
 <div align="center">
 
-<h1>Kettu (Rust / GPUI)</h1>
+<h1>Oinas</h1>
 
 <p>
   An independently maintained fork of <a href="https://github.com/KettuAI/Kettu"><b>KettuAI/Kettu</b></a> with a native desktop workbench rewritten in <b>Rust</b> and <a href="https://github.com/zed-industries/gpui"><b>GPUI</b></a>.
@@ -15,7 +15,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/Ariember/Kettu/releases"><img src="https://img.shields.io/github/v/release/Ariember/Kettu?include_prereleases&label=release&style=flat-square&labelColor=27272a&color=fa5615" alt="Latest release"></a>
+  <a href="https://github.com/Ariember/Oinas/releases"><img src="https://img.shields.io/github/v/release/Ariember/Oinas?include_prereleases&label=release&style=flat-square&labelColor=27272a&color=fa5615" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/desktop-Rust%20%2B%20GPUI-52525b?style=flat-square&labelColor=27272a" alt="Rust + GPUI">
   <a href="#supported-agents"><img src="https://img.shields.io/badge/agents-48%2B-52525b?style=flat-square&labelColor=27272a" alt="48+ coding agents"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-52525b?style=flat-square&labelColor=27272a" alt="AGPL-3.0 License"></a>
@@ -25,13 +25,13 @@
 
 > **Upstream Notice**
 >
-> This repository (`Ariember/Kettu`) is an **independently maintained fork** of [**KettuAI/Kettu**](https://github.com/KettuAI/Kettu), originally created by [`@Amigoer`](https://github.com/Amigoer) and the Kettu community.
+> We renamed the **Rust + GPUI** desktop app to **Oinas** to distinguish it from Kettu, the upstream Electron app. We maintain `Ariember/Oinas` independently of [**KettuAI/Kettu**](https://github.com/KettuAI/Kettu), originally created by [`@Amigoer`](https://github.com/Amigoer) and the Kettu community.
 >
-> It replaces the upstream Electron desktop frontend with a native **Rust + GPUI** implementation while reusing Kettu's Node.js / TypeScript host services. All development and releases in this fork happen directly on `main`. Builds released here are **unofficial, independent, and unsigned** — for official signed Electron builds, documentation, and mobile apps, visit upstream [**KettuAI/Kettu**](https://github.com/KettuAI/Kettu) or [kettu.sh](https://www.kettu.sh).
+> Oinas reuses Kettu’s Node.js and TypeScript host services. We develop and release Oinas on `main`. For official signed Electron builds, documentation and mobile apps, visit [**KettuAI/Kettu**](https://github.com/KettuAI/Kettu) or [kettu.sh](https://www.kettu.sh).
 
 ## Rust + GPUI Rewrite
 
-Kettu is a desktop workbench for terminal coding agents — it implements no agent itself, and instead drives your locally installed CLIs (`Claude Code`, `Codex`, `OpenCode`, `Pi`, `Cline`, `DeepSeek Harness`, `ZCode`, and 40+ ACP-compatible harnesses) side by side.
+Oinas is a desktop workbench for terminal coding agents — it implements no agent itself, and instead drives your locally installed CLIs (`Claude Code`, `Codex`, `OpenCode`, `Pi`, `Cline`, `DeepSeek Harness`, `ZCode`, and 40+ ACP-compatible harnesses) side by side.
 
 In this fork, the entire desktop UI in [`native/desktop`](./native/desktop) is rewritten in **Rust** using [**GPUI**](https://github.com/zed-industries/gpui), keeping I/O and agent runtime work off the UI thread while preserving compatibility with Kettu's existing host layer:
 
@@ -75,13 +75,13 @@ _Benchmarks measure local UI and service startup only (excluding model inference
 
 ### Desktop Installers
 
-Check [**Releases**](https://github.com/Ariember/Kettu/releases) for the installers included in each release. Choose the file for your system and processor.
+Check [**Releases**](https://github.com/Ariember/Oinas/releases) for the installers included in each release. Choose the file for your system and processor. Releases from before the rename still use the `Kettu-` filename prefix.
 
-- **Windows** — Run `Kettu-<version>-<arch>-setup.exe` for x64 or ARM64.
-- **macOS** — Open `Kettu-<version>-<arch>.dmg` and drag Kettu to Applications. Use `arm64` for Apple silicon or `x64` for Intel.
-- **Linux** — Install `Kettu-<version>-<arch>.deb` on a compatible Debian-based system. Use `amd64` for x64 or `arm64` for ARM64.
+- **Windows** — Run `Oinas-<version>-<arch>-setup.exe` for x64 or ARM64.
+- **macOS** — Open `Oinas-<version>-<arch>.dmg` and drag Oinas to Applications. Use `arm64` for Apple silicon or `x64` for Intel.
+- **Linux** — Install `Oinas-<version>-<arch>.deb` on a compatible Debian-based system. Use `amd64` for x64 or `arm64` for ARM64.
 
-Launch Kettu, choose your language, and confirm **Connect to this computer**. Install Git, a shell, and your preferred coding agent CLIs and sign in to the agents.
+Launch Oinas, choose your language, and confirm **Connect to this computer**. Install Git, a shell, and your preferred coding agent CLIs and sign in to the agents.
 
 _These independent builds have unsigned Windows and Linux installers. The macOS app is ad-hoc signed and has not been notarized by Apple._
 

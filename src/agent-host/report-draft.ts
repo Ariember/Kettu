@@ -17,18 +17,18 @@ export const DRAFT_TIMEOUT_MS = 45_000
 
 const WHERE: Record<ReportOrigin, string> = {
   turn: "a failed turn's error card in a session",
-  error: 'an error Kettu showed with Retry beside it',
+  error: 'an error Oinas showed with Retry beside it',
   artifact: 'an artifact whose files could not be read',
   usage: 'the Usage page, which could not load',
-  host: "the notice that Kettu's agent host stopped and could not be restarted",
-  silent: "the notice that Kettu's agent host runs and does not answer",
-  crash: 'the notice that Kettu quit unexpectedly the last time it ran',
+  host: "the notice that Oinas's agent host stopped and could not be restarted",
+  silent: "the notice that Oinas's agent host runs and does not answer",
+  crash: 'the notice that Oinas quit unexpectedly the last time it ran',
   recording: 'the end of a recording of steps to reproduce a problem',
 }
 
 const INSTRUCTIONS = [
-  'A user of Kettu, a desktop app for coding agents, is reporting a problem to its maintainers. ' +
-    'Write the description of the report for them from the facts below, which Kettu observed.',
+  'A user of Oinas, a desktop app for coding agents, is reporting a problem to its maintainers. ' +
+    'Write the description of the report for them from the facts below, which Oinas observed.',
   '- Two to four short sentences in plain words, in the first person where it reads naturally: ' +
     'what the user was doing if the facts say so, and what happened, quoting the key part of ' +
     'the error exactly.',

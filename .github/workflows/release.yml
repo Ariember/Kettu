@@ -239,7 +239,7 @@ jobs:
               cp "artifacts/$file" release/
             fi
           done
-          (cd release && sha256sum Kettu-* > sha256sums.txt)
+          (cd release && sha256sum Oinas-* > sha256sums.txt)
       - name: Collect protocol bridge assets
         if: inputs.target == 'full-signed'
         run: |

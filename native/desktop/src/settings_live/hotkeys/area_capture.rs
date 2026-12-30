@@ -364,8 +364,8 @@ impl Workbench {
                     }
                     self.notice(
                         self.theme.tr(
-                            "Allow Screen Recording in Privacy & Security › Screen & System Audio Recording, then reopen Kettu.",
-                            "截取区域需要屏幕录制权限：请在“隐私与安全性 › 录屏与系统录音”里打开 Kettu，然后重新打开 Kettu。",
+                            "Allow Screen Recording in Privacy & Security › Screen & System Audio Recording, then reopen Oinas.",
+                            "截取区域需要屏幕录制权限：请在“隐私与安全性 › 录屏与系统录音”里打开 Oinas，然后重新打开 Oinas。",
                         ),
                         cx,
                     );

@@ -287,7 +287,7 @@ export class NativePrograms {
     }
     if (own.plugin.bar === 'screen') {
       throw new Error(
-        'This computer runs Kettu without its app, and the manifest does not say that the ' +
+        'This computer runs Oinas without its app, and the manifest does not say that the ' +
           'program works without a screen (native.headless)',
       )
     }

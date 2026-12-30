@@ -147,7 +147,7 @@ export type Command =
 
 export const HELP = `Usage: kettu <command>
 
-Runs Kettu's hosts on this computer, for Kettu's clients to connect to.
+Runs the local hosts that Oinas clients connect to.
 
 Commands:
   run                          Run the daemon in the foreground
@@ -209,11 +209,11 @@ Commands:
   logs                         Show the logs, filtered by the options below
   verbose on                   Turn on detailed records for 24 hours; they hold prompts and code
   verbose off                  Turn detailed records off
-  ssh-setup [<request>]        Run by Kettu's desktop app when it adds this computer over SSH
-  mcp connect <server>         Connect an MCP client that speaks stdio to a server Kettu runs
-                               (pass "kettu" to connect to Kettu's own built-in MCP server)
-  mcp [status]                 Show external Kettu MCP status, stdio command, HTTP URL and token
-  mcp on|off                   Enable or disable Kettu's built-in MCP for external local agents
+  ssh-setup [<request>]        Run by Oinas's desktop app when it adds this computer over SSH
+  mcp connect <server>         Connect an MCP client that speaks stdio to a server Oinas runs
+                               (pass "kettu" to connect to Oinas's own built-in MCP server)
+  mcp [status]                 Show external Oinas MCP status, stdio command, HTTP URL and token
+  mcp on|off                   Enable or disable Oinas's built-in MCP for external local agents
   mcp http on|off              Enable or disable the local Streamable HTTP MCP endpoint
   mcp port <port|auto>         Set the local HTTP MCP port (1024-65535, or auto for random)
   mcp rotate-token             Rotate the bearer token for the local HTTP MCP endpoint

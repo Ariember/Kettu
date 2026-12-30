@@ -2877,7 +2877,7 @@ export class UsageLimits {
     if (usage) return { usage, now }
     // No hidden session ran the report, which `runReport` logged.
     if (!runtime.connection.hiddenSessions) return null
-    log(`${slot.name}: ${report.command} gave no report Kettu can read`)
+    log(`${slot.name}: ${report.command} gave no report Oinas can read`)
     throw new HostError(
       'agent_error',
       t('agent.unreadableLimits', { agent: slot.name, command: report.command }),

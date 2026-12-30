@@ -593,7 +593,7 @@ export class Host {
     try {
       const tools = await this.mcpTools(session)
       const systemPrompt = sdk.getClineDefaultSystemPrompt({
-        ide: 'Kettu',
+        ide: 'Oinas',
         workspaceRoot: session.cwd,
         workspaceName: path.basename(session.cwd),
         metadata: await sdk.buildWorkspaceMetadata(session.cwd),
@@ -1001,7 +1001,7 @@ export class Host {
     const core = await this.sdk.ClineCore.create({ clientName: 'kettu', backendMode: 'local' })
     try {
       const systemPrompt = this.sdk.getClineDefaultSystemPrompt({
-        ide: 'Kettu',
+        ide: 'Oinas',
         workspaceRoot: cwd,
         workspaceName: path.basename(cwd),
         metadata: await this.sdk.buildWorkspaceMetadata(cwd),

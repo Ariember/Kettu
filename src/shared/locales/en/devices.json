@@ -44,7 +44,7 @@
     "label": "Screen of {{name}}",
     "keyboard": "Keyboard for {{name}}",
     "starting": "Waiting for the screen…",
-    "stopped": "Kettu stopped getting frames from {{name}}. It still runs.",
+    "stopped": "Oinas stopped getting frames from {{name}}. It still runs.",
     "error": "The screen could not be shown.",
     "forbidden": "This device is open in another session, so this session cannot show or control it.",
     "shutdown": "{{name}} is shut down",
@@ -60,10 +60,10 @@
     "android-sdk-missing": "Install the Android SDK (Android Studio, or its command-line tools) for emulators and Android phones.",
     "developer-mode-off": "Turn on Developer Mode on the device: Settings › Privacy & Security › Developer Mode.",
     "not-paired": "Unlock the device and tap Trust on the prompt about this computer.",
-    "ddi-not-mounted": "Kettu mounts the developer disk image when the device is unlocked; keep it unlocked.",
+    "ddi-not-mounted": "Oinas mounts the developer disk image when the device is unlocked; keep it unlocked.",
     "usb-required": "Connect the device with a USB cable to see and control its screen.",
     "ios-27-for-input": "Touch input from here needs iOS 27; before that, only agents can operate the device.",
-    "runner-unsigned": "Sign in to Xcode with your Apple ID so Kettu can sign the automation app.",
+    "runner-unsigned": "Sign in to Xcode with your Apple ID so Oinas can sign the automation app.",
     "runner-untrusted": "On the device, trust the developer in Settings › General › VPN & Device Management.",
     "ui-automation-off": "On the device, turn on Settings › Developer › Enable UI Automation.",
     "usb-debugging-unauthorized": "Unlock the phone and allow USB debugging for this computer.",
@@ -116,7 +116,7 @@
     "light": "Light",
     "dark": "Dark",
     "disconnect": "Disconnect",
-    "disconnectShutsDown": "Kettu started it, so it shuts down",
+    "disconnectShutsDown": "Oinas started it, so it shuts down",
     "disconnectStaysOn": "It stays on",
     "disconnectStaysConnected": "It stays connected",
     "shutDown": "Shut down"
@@ -140,10 +140,10 @@
     "thisMac": "This Mac",
     "thisComputer": "This computer",
     "deviceTitle": "Get {{name}} ready",
-    "deviceDescription": "Kettu checks again as you go.",
+    "deviceDescription": "Oinas checks again as you go.",
     "hostTitleMac": "Set up this Mac for mobile devices",
     "hostTitleComputer": "Set up this computer for mobile devices",
-    "hostDescription": "Kettu doesn’t install these itself; each step links to the official download.",
+    "hostDescription": "Oinas doesn’t install these itself; each step links to the official download.",
     "minimize": "Minimize",
     "expand": "Expand",
     "check": {
@@ -177,12 +177,12 @@
       },
       "ddi-not-mounted": {
         "label": "Developer disk image",
-        "todo": "Kettu mounts it once the device is unlocked; keep it unlocked.",
+        "todo": "Oinas mounts it once the device is unlocked; keep it unlocked.",
         "done": "Mounted."
       },
       "runner-unsigned": {
         "label": "Sign the runner",
-        "todo": "Sign in to Xcode with your Apple ID so Kettu can sign the automation app.",
+        "todo": "Sign in to Xcode with your Apple ID so Oinas can sign the automation app.",
         "done": "Signing is ready."
       },
       "runner-untrusted": {

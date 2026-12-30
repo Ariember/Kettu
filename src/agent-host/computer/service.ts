@@ -273,13 +273,13 @@ function failure(
 }
 
 const BLOCKED: Record<Exclude<BlockReason, 'user'>, string> = {
-  kettu: 'Computer use cannot use Kettu itself.',
+  kettu: 'Computer use cannot use Oinas itself.',
   password_manager: 'Computer use never uses password managers or the keychain.',
   system:
     'Computer use never uses system settings or security prompts. Ask the user to change them.',
   terminal: 'Computer use never uses terminals. Run commands with your own tools instead.',
   browser:
-    'Computer use never uses the user’s browsers. Open pages in Kettu’s browser with the ' +
+    'Computer use never uses the user’s browsers. Open pages in Oinas’s browser with the ' +
     'browser_* tools.',
 }
 
@@ -840,7 +840,7 @@ export class ComputerUse {
     if (!driver) {
       throw new ComputerToolError(
         'unavailable',
-        'Computer use is not available on this host: it runs in the Kettu desktop app, on the ' +
+        'Computer use is not available on this host: it runs in the Oinas desktop app, on the ' +
           'computer whose apps it uses.',
       )
     }
@@ -930,7 +930,7 @@ export class ComputerUse {
     if (!driver) {
       throw new ComputerToolError(
         'unavailable',
-        `Computer use is not available on “${hostLabel}”: it runs only in the Kettu desktop app.`,
+        `Computer use is not available on “${hostLabel}”: it runs only in the Oinas desktop app.`,
         'host_disabled',
       )
     }
@@ -1881,7 +1881,7 @@ function stoppedError(hostLabel?: string): ComputerToolError {
 function disabledError(): ComputerToolError {
   return new ComputerToolError(
     'unavailable',
-    'Computer use is disabled in Kettu settings. Turn on “Allow agents to use this computer” in ' +
+    'Computer use is disabled in Oinas settings. Turn on “Allow agents to use this computer” in ' +
       'Settings › Permissions › Computer use first.',
     'host_disabled',
   )

@@ -84,7 +84,7 @@ export function continuesOnlyByUser(interrupted: SessionInterrupted | null | und
 const MAX_RESUMES = 3
 
 export const CUT_TOO_OFTEN =
-  'Kettu was restarted several times in a row before this work got any further, so it stopped.'
+  'Oinas was restarted several times in a row before this work got any further, so it stopped.'
 
 /** Whether work that is cut off now has resumed on its own as often as it may. */
 export function isResumedOut(request: Pick<BotRequest, 'interruptions'>): boolean {

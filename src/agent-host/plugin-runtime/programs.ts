@@ -274,7 +274,7 @@ export class PluginPrograms extends ProgramKeeper<Program> {
       throw new Error('There is no folder at cwd')
     }
     const wanted = (): void => {
-      if (this.closed) throw new Error('Kettu is quitting')
+      if (this.closed) throw new Error('Oinas is quitting')
       still()
     }
     wanted()

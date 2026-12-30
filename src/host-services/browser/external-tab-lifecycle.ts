@@ -249,7 +249,7 @@ export function builtinBrowserTarget(online: boolean): BrowserCurrentTarget {
   return {
     id: 'builtin',
     engine: 'builtin',
-    name: 'Kettu built-in browser',
+    name: 'Oinas built-in browser',
     profileName: null,
     browserId: null,
     browserName: null,
@@ -274,7 +274,7 @@ export function formatBrowserTargetsText(data: {
   ]
   if (data.isolated) {
     lines.push(
-      'Session policy: isolated Bot work session — locked to Kettu built-in browser; external desktop browser targets are unavailable.',
+      'Session policy: isolated Bot work session — locked to Oinas built-in browser; external desktop browser targets are unavailable.',
     )
     return lines.join('\n')
   }

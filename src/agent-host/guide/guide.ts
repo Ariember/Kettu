@@ -272,9 +272,9 @@ export function guidePrompt(
   }
   // 浏览器 / 移动设备 / 终端 / 桌面操作合并为同一紧凑子句，动态剔除已关闭或环境不可用项。
   const surfacePairs: [string, GuideTopic][] = [
-    ["Kettu's browser", 'browser'],
+    ["Oinas's browser", 'browser'],
     ['a phone device', 'devices'],
-    ['a visible terminal tab in Kettu', 'terminals'],
+    ['a visible terminal tab in Oinas', 'terminals'],
     ["the user's desktop apps", 'computer'],
   ]
   const activeSurfaces = surfacePairs.filter(([, topic]) => topicVisible(topic))
@@ -285,7 +285,7 @@ export function guidePrompt(
     ])
   }
   if (topicVisible('settings')) {
-    uses.push(['find or change a Kettu setting', ['settings']])
+    uses.push(['find or change an Oinas setting', ['settings']])
   }
   if (topicVisible('routines')) {
     uses.push(['set up or change something that runs on a schedule', ['routines']])
@@ -300,7 +300,7 @@ export function guidePrompt(
     uses.push(['write or change a Kettu plugin', ['plugins']])
   }
   if (topicVisible('bots')) {
-    uses.push(['work with or manage Kettu Bots across computers', ['bots']])
+    uses.push(['work with or manage Oinas Bots across computers', ['bots']])
   }
   const clauses = uses.map(([what, topics]) => `${what} (${topics.map(name).join(', ')})`)
   const list =
@@ -310,14 +310,14 @@ export function guidePrompt(
         ? clauses[0]!
         : `${clauses.slice(0, -1).join(', ')}, or ${clauses.at(-1)}`
   const intro =
-    'You are working in Kettu, a desktop app where the user watches your sessions. ' +
-    `Kettu's own tools are on the ${SERVICE_NAME} MCP server`
+    'You are working in Oinas, a desktop app where the user watches your sessions. ' +
+    `Oinas's own tools are on the ${SERVICE_NAME} MCP server`
   const check =
     isGuideGroupEnabled('browser', flags) &&
     !flags.browserNavigateOff &&
     !disabledTools?.has('browser_navigate')
       ? 'When a web page or web app change affects visible UI rendering or user interaction, ' +
-        "starting its dev server if needed and checking it in Kettu's browser with browser_navigate " +
+        "starting its dev server if needed and checking it in Oinas's browser with browser_navigate " +
         'is recommended (skip this for trivial or non-visual edits). Project instructions (such as ' +
         'AGENTS.md) and user preferences always take precedence when they specify a different ' +
         'verification workflow.'
@@ -327,7 +327,7 @@ export function guidePrompt(
       `need ${skills ? `the ${skillName('terminals')} skill` : `the terminals topic of ${GUIDE_TOOL}`}.`
     : ''
   const diagrams =
-    'Kettu draws mermaid and svg code blocks in replies as diagrams: draw a flowchart or any other ' +
+    'Oinas draws mermaid and svg code blocks in replies as diagrams: draw a flowchart or any other ' +
     'diagram with one of them, never as ASCII art or box-drawing characters.'
   const tieredText = hasGatewayTools && listing === 'tiered' ? tieredReach(flags) : ''
   const coreReach = (): string => {
@@ -341,7 +341,7 @@ export function guidePrompt(
           : hasMemory
             ? ', such as one your memory names,'
             : ''
-    return `Only some of Kettu's tools are in your function list: call any other${sample} with ${GATEWAY_TOOL}, its name as tool and its arguments as arguments.`
+    return `Only some of Oinas's tools are in your function list: call any other${sample} with ${GATEWAY_TOOL}, its name as tool and its arguments as arguments.`
   }
   const reach = !hasGatewayTools ? '' : listing === 'core' ? coreReach() : tieredText
   const skillsHint = hasSkillsTool
@@ -375,7 +375,7 @@ function tieredReach(flags: GuideFlags): string {
   const partsText = tieredParts(flags)
   if (!partsText) return ''
   return (
-    `Kettu's tools for ${partsText}, which act only when the user asks, may not be in ` +
+    `Oinas's tools for ${partsText}, which act only when the user asks, may not be in ` +
     `your function list: call one with ${GATEWAY_TOOL}, its name as tool and its arguments as ` +
     'arguments; its description names them.'
   )
@@ -438,16 +438,16 @@ export function serviceInstructions(
         : ' Never ask for a password or code in the thread, and never type one.'
       : ''
   const rules =
-    'Kettu is the desktop app the user watches this session in, and these are its tools.' +
+    'Oinas is the desktop app the user watches this session in, and these are its tools.' +
     untrustedRule +
     (computerOn ? " Use the user's desktop apps only when they ask." : '') +
     passwordRule
   const artifacts = hasTool('create_artifact')
     ? 'Artifacts: show reports, option comparisons, design drafts, prototypes, documents or slide ' +
       'decks with create_artifact rather than a long reply, without being asked; never for project files.'
-    : 'Artifacts: inspect or update existing Kettu artifacts with the available artifact tools.'
+    : 'Artifacts: inspect or update existing Oinas artifacts with the available artifact tools.'
   const problems =
-    `Problems: ${REPORT_TOOL} drafts a report for the Kettu team, only for problems with Kettu ` +
+    `Problems: ${REPORT_TOOL} drafts a report for the Kettu team, only for problems with Oinas ` +
     "itself, never for bugs in the user's project, your model provider's limits or your own " +
     'mistakes; the user sends it.'
   const fileAccess =
@@ -480,7 +480,7 @@ export function serviceInstructions(
     const parts: string[] = []
     if (hasTool('start_session')) {
       parts.push(
-        `start_session delegates to another session; Kettu reports when a turn ends, never poll${
+        `start_session delegates to another session; Oinas reports when a turn ends, never poll${
           hasTool('stop_session') ? '; stop_session halts one' : ''
         }.`,
       )
@@ -492,7 +492,7 @@ export function serviceInstructions(
     const body =
       parts.length > 0
         ? parts.join(' ')
-        : 'use the available session tools to inspect or manage Kettu sessions.'
+        : 'use the available session tools to inspect or manage Oinas sessions.'
     return `Sessions: ${body}${topicSuffix('sessions')}`
   }
   const browserLine = (): string => {
@@ -507,7 +507,7 @@ export function serviceInstructions(
             ? ' Keep user-facing tabs open, and close temporary verification tabs with browser_tabs (action: "close").'
             : ''
     return (
-      "Browser: browser_* opens and checks web apps, local dev servers or requested pages in Kettu's " +
+      "Browser: browser_* opens and checks web apps, local dev servers or requested pages in Oinas's " +
       `visible browser${navOn ? '; use on demand for visible UI or interaction changes, deferring to AGENTS.md or user preferences' : ''}.${tail}${topicSuffix('browser')}`
     )
   }
@@ -543,7 +543,7 @@ export function serviceInstructions(
       ? `${rules} ${GUIDE_TOOL} explains each part by topic; read the topic before you first use a part.`
       : rules,
     ...fileAccess,
-    "Kettu's cards: none in Full access; in Auto only public publish/delete, file uploads, repo " +
+    "Oinas's cards: none in Full access; in Auto only public publish/delete, file uploads, repo " +
       'MCP/hooks, risky SSH.',
     ...(artifactsOn
       ? [
@@ -576,7 +576,7 @@ export function serviceInstructions(
     ...(computerOn
       ? [
           'Computer use: computer_* (built-in MCP, incl. Codex) operates desktop apps only when asked; ' +
-            `Kettu, System Settings, password managers, terminals and browsers are denylisted${
+            `Oinas, System Settings, password managers, terminals and browsers are denylisted${
               isGuideGroupEnabled('settings', flags) || browserOn
                 ? ' (use settings/browser tools)'
                 : ''
@@ -585,7 +585,7 @@ export function serviceInstructions(
       : []),
     ...(isGuideGroupEnabled('memory', flags)
       ? [
-          'Memory: Kettu keeps memory across sessions and agents; the session starts with its ' +
+          'Memory: Oinas keeps memory across sessions and agents; the session starts with its ' +
             'index and how to use it.',
         ]
       : []),
@@ -607,7 +607,7 @@ export function serviceInstructions(
       : []),
     ...(isGuideGroupEnabled('settings', flags)
       ? [
-          "Settings: find_settings, open_settings and change_settings inspect or change Kettu's settings " +
+          "Settings: find_settings, open_settings and change_settings inspect or change Oinas's settings " +
             `only when asked (below Auto, sensitive rows ask in a card).${topicSuffix('settings')}`,
         ]
       : []),
@@ -619,7 +619,7 @@ export function serviceInstructions(
       : []),
     ...(isGuideGroupEnabled('mcp', flags)
       ? [
-          "MCP servers: list_mcp_servers, read_mcp_server and check_mcp_server read Kettu's MCP library; " +
+          "MCP servers: list_mcp_servers, read_mcp_server and check_mcp_server read Oinas's MCP library; " +
             `add_mcp_server and switch_mcp_servers act only when asked (below Auto, adding asks).${topicSuffix('mcp')}`,
         ]
       : []),
@@ -635,7 +635,7 @@ export function serviceInstructions(
       ? [
           'Managed SSH: ssh_list_servers, ssh_request_access, ssh_read_file, ssh_exec, ' +
             'ssh_list_ports, ssh_forward_port and ssh_stop_forward operate remote servers ' +
-            'managed by Kettu with Keychain-isolated credentials, session leases, and loopback ' +
+            'managed by Oinas with Keychain-isolated credentials, session leases, and loopback ' +
             `127.0.0.1 preview tunnels; prefer them over raw host ssh.${topicSuffix('ssh')}`,
         ]
       : []),
@@ -658,7 +658,7 @@ const GUIDE_TOPIC_DESC: ReadonlyArray<readonly [GuideTopic, string]> = [
   ['computer', 'computer (the user’s desktop apps)'],
   ['marketplace', 'marketplace (extensions and publishing)'],
   ['plugins', 'plugins (writing a Kettu plugin)'],
-  ['settings', "settings (Kettu's settings)"],
+  ['settings', "settings (Oinas's settings)"],
   ['routines', 'routines (scheduled prompts)'],
   ['mcp', 'mcp (MCP servers)'],
   ['bots', 'bots (long-lived coordinators)'],
@@ -675,11 +675,11 @@ export function guideTool(flags: GuideFlags): Tool {
   )
   return {
     name: GUIDE_TOOL,
-    title: 'Read the Kettu guide',
+    title: 'Read the Oinas guide',
     description:
       descParts.length > 0
-        ? `Explains when and how to use Kettu's tools, by topic: ${descParts.join('; ')}.`
-        : "Explains when and how to use Kettu's tools by topic.",
+        ? `Explains when and how to use Oinas's tools, by topic: ${descParts.join('; ')}.`
+        : "Explains when and how to use Oinas's tools by topic.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -729,7 +729,7 @@ export function callGuide(input: unknown, flags: GuideFlags): CallToolResult {
     const active = guideTopics(flags)
     return refuse(
       active.length === 0
-        ? 'No Kettu guide topics are currently enabled.'
+        ? 'No Oinas guide topics are currently enabled.'
         : `topic must be one of ${active.join(', ')}.`,
     )
   }

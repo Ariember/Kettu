@@ -61,7 +61,7 @@ impl HostItem {
 fn host_meta(t: Theme, host: &HostItem, detail: bool) -> String {
     let mut parts = vec![platform_label(&host.platform).to_owned()];
     if !host.version.is_empty() {
-        parts.push(format!("Kettu {}", host.version));
+        parts.push(format!("Oinas {}", host.version));
     }
     if detail && let Some(at) = host.added_at {
         parts.push(

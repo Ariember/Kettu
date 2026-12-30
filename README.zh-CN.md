@@ -1,6 +1,6 @@
 <div align="center">
 
-<h1>Kettu（Rust / GPUI 原生桌面重构版）</h1>
+<h1>Oinas</h1>
 
 <p>
   基于上游 <a href="https://github.com/KettuAI/Kettu"><b>KettuAI/Kettu</b></a> 独立维护的分支版本，使用 <b>Rust</b> 与 <a href="https://github.com/zed-industries/gpui"><b>GPUI</b></a> 重构原生桌面端工作台。
@@ -15,7 +15,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/Ariember/Kettu/releases"><img src="https://img.shields.io/github/v/release/Ariember/Kettu?include_prereleases&label=%E7%89%88%E6%9C%AC&style=flat-square&labelColor=27272a&color=fa5615" alt="最新版本"></a>
+  <a href="https://github.com/Ariember/Oinas/releases"><img src="https://img.shields.io/github/v/release/Ariember/Oinas?include_prereleases&label=%E7%89%88%E6%9C%AC&style=flat-square&labelColor=27272a&color=fa5615" alt="最新版本"></a>
   <img src="https://img.shields.io/badge/%E6%A1%8C%E9%9D%A2%E7%AB%AF-Rust%20%2B%20GPUI-52525b?style=flat-square&labelColor=27272a" alt="Rust + GPUI">
   <a href="#支持的-agent"><img src="https://img.shields.io/badge/Agent-48%2B-52525b?style=flat-square&labelColor=27272a" alt="支持 48+ 款 Agent"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-AGPL--3.0-52525b?style=flat-square&labelColor=27272a" alt="AGPL-3.0 许可证"></a>
@@ -25,13 +25,13 @@
 
 > **上游声明**
 >
-> 本仓库（`Ariember/Kettu`）是上游项目 [**KettuAI/Kettu**](https://github.com/KettuAI/Kettu)（原作者 [`@Amigoer`](https://github.com/Amigoer) 及 Kettu 社区）的**独立维护复刻版**。
+> 为与上游 Kettu 的 Electron 桌面版区分，我们将 **Rust + GPUI** 版更名为 **Oinas**。本仓库（`Ariember/Oinas`）独立维护，源自 [**KettuAI/Kettu**](https://github.com/KettuAI/Kettu)，感谢原作者 [`@Amigoer`](https://github.com/Amigoer) 和 Kettu 社区。
 >
-> 本项目将上游原版 Electron 桌面前端整体重构为原生 **Rust + GPUI** 客户端，同时复用原有的 Node.js / TypeScript 宿主机服务层。本仓库的所有开发、提交与发布均统一在 `main` 分支进行，所发布安装包为**非官方独立构建且未经代码签名**。如需官方签名版 Electron 桌面端、官方文档或移动端应用，请访问上游 [**KettuAI/Kettu**](https://github.com/KettuAI/Kettu) 或 [kettu.sh](https://www.kettu.sh/zh-CN/)。
+> Oinas 沿用 Kettu 的 Node.js / TypeScript 宿主服务，开发和发布均在 `main` 分支进行。如需上游官方签名的 Electron 安装包、文档或移动端应用，请访问 [**KettuAI/Kettu**](https://github.com/KettuAI/Kettu) 或 [kettu.sh](https://www.kettu.sh/zh-CN/)。
 
 ## Rust + GPUI 重构说明
 
-Kettu 是面向终端编码 Agent 的桌面工作台——它本身不实现任何 Agent，而是统一调度你本机已安装的 CLI（`Claude Code`、`Codex`、`OpenCode`、`Pi`、`Cline`、`DeepSeek Harness`、`ZCode` 以及 40 余款兼容 ACP 协议的编码 Agent）并排协作。
+Oinas 是面向终端编码 Agent 的桌面工作台——它本身不实现任何 Agent，而是统一调度你本机已安装的 CLI（`Claude Code`、`Codex`、`OpenCode`、`Pi`、`Cline`、`DeepSeek Harness`、`ZCode` 以及 40 余款兼容 ACP 协议的编码 Agent）并排协作。
 
 在本项目中，[`native/desktop`](./native/desktop) 下的桌面界面完全使用 **Rust** 与 [**GPUI**](https://github.com/zed-industries/gpui) 重写，将 I/O 与 Agent 运行时隔离在 UI 线程之外，同时保持对 Kettu 现有后端服务协议的兼容：
 
@@ -75,13 +75,13 @@ _说明：上述数据仅衡量本地界面与服务启动表现，不包含模�
 
 ### 下载桌面安装包
 
-前往 [**Releases**](https://github.com/Ariember/Kettu/releases) 查看各版本提供的安装包，按系统和处理器架构选择文件。
+前往 [**Releases**](https://github.com/Ariember/Oinas/releases) 查看各版本提供的安装包，按系统和处理器架构选择文件。更名前的版本仍使用 `Kettu-` 文件名前缀。
 
-- **Windows** — 运行 x64 或 ARM64 对应的 `Kettu-<version>-<arch>-setup.exe`。
-- **macOS** — 打开 `Kettu-<version>-<arch>.dmg`，将 Kettu 拖到「应用程序」。Apple 芯片选 `arm64`，Intel 芯片选 `x64`。
-- **Linux** — 在兼容的 Debian 系发行版上安装 `Kettu-<version>-<arch>.deb`。x64 选 `amd64`，ARM64 选 `arm64`。
+- **Windows** — 运行 x64 或 ARM64 对应的 `Oinas-<version>-<arch>-setup.exe`。
+- **macOS** — 打开 `Oinas-<version>-<arch>.dmg`，将 Oinas 拖到「应用程序」。Apple 芯片选 `arm64`，Intel 芯片选 `x64`。
+- **Linux** — 在兼容的 Debian 系发行版上安装 `Oinas-<version>-<arch>.deb`。x64 选 `amd64`，ARM64 选 `arm64`。
 
-启动 Kettu，选择界面语言并确认 **连接到此电脑**。确保本机已安装 Git、Shell 和需要使用的编码 Agent CLI，并完成各自登录。
+启动 Oinas，选择界面语言并确认 **连接到此电脑**。确保本机已安装 Git、Shell 和需要使用的编码 Agent CLI，并完成各自登录。
 
 _本仓库独立构建的 Windows 和 Linux 安装包未经签名。macOS 应用使用临时签名，未经 Apple 公证。_
 

@@ -145,7 +145,7 @@ async function picked(
   const name = agents.statuses().find((item) => item.id === agentId)?.name ?? agentId
   const known = agentOptions.of(agentId) ?? (await agentOptions.read(agentId))
   if (!known) {
-    throw new Error(`Kettu does not know the models of ${name} yet; leave model and effort out`)
+    throw new Error(`Oinas does not know the models of ${name} yet; leave model and effort out`)
   }
   const modelId = known.config.find((option) => option.category === 'model')?.id
   const carried = modelId && onModel ? { [modelId]: onModel } : {}

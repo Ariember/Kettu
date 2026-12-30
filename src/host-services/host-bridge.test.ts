@@ -775,7 +775,7 @@ describe('main host-bridge', () => {
       },
     })
     expect(oldCallRes.ok).toBe(false)
-    if (!oldCallRes.ok) expect(oldCallRes.message).toMatch(/newer version of Kettu/i)
+    if (!oldCallRes.ok) expect(oldCallRes.message).toMatch(/newer version of Oinas/i)
   })
 
   it('routes remote_desktop_agent_call and remote_desktop_agent_control hooks locally and fails cleanly when unavailable (#5904)', async () => {
@@ -1385,7 +1385,7 @@ describe('main host-bridge', () => {
       expect(answer).toMatchObject({
         ok: false,
         code: 'failed',
-        message: expect.stringContaining(`Update Kettu on Old Mac to ${version}`),
+        message: expect.stringContaining(`Update Oinas on Old Mac to ${version}`),
       })
       expect(methods).toEqual([method])
     })

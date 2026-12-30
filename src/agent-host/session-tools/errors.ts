@@ -43,7 +43,7 @@ export function ambiguousAcpSession(
   const items = sorted.map((item) => `- ${item.id} "${titleOf(item)}" (agent: ${item.agentId})`)
   return new SessionToolError(
     'invalid',
-    `Multiple sessions share agent session ID ${acpSessionId}. Pass the exact Kettu session id instead:\n${items.join('\n')}`,
+    `Multiple sessions share agent session ID ${acpSessionId}. Pass the exact Oinas session id instead:\n${items.join('\n')}`,
   )
 }
 

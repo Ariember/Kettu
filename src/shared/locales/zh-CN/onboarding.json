@@ -1,18 +1,18 @@
 {
-  "label": "开始使用 Kettu",
+  "label": "开始使用 Oinas",
   "steps": "第 {{at}} 步，共 {{count}} 步",
   "back": "返回",
   "continue": "继续",
   "welcome": {
-    "title": "欢迎使用 Kettu",
+    "title": "欢迎使用 Oinas",
     "lead": "你已经在用的编码智能体的家：Claude Code、Codex、OpenCode 和 Pi 并排在一个窗口里。",
     "start": "开始",
     "fine": "免费、开源，你的工作留在这台电脑上",
-    "hello": "你好，我是 Kettu",
+    "hello": "你好，我是 Oinas",
     "language": "语言"
   },
   "choose": {
-    "title": "你想怎么用 Kettu？",
+    "title": "你想怎么用 Oinas？",
     "lead": "两种方式下这台电脑上的功能都一样，以后能在设置里改。",
     "account": {
       "name": "使用 Kettu 账号",
@@ -58,13 +58,13 @@
     "foundTitle": "找到了你的智能体",
     "unstartedTitle": "{{agent}} 没能启动",
     "unstartedTitleAll": "你的智能体都没能启动",
-    "unstartedLead": "Kettu 在这台电脑上找到了它，但它没能启动。重试一下，或先跳过，稍后再到设置 › 智能体里查看。",
-    "unstartedLeadAll": "Kettu 在这台电脑上找到了它们，但都没能启动。重试一下，或先跳过，稍后再到设置 › 智能体里查看。",
+    "unstartedLead": "Oinas 在这台电脑上找到了它，但它没能启动。重试一下，或先跳过，稍后再到设置 › 智能体里查看。",
+    "unstartedLeadAll": "Oinas 在这台电脑上找到了它们，但都没能启动。重试一下，或先跳过，稍后再到设置 › 智能体里查看。",
     "unstartedHint": "它没有给出原因。",
-    "lead": "Kettu 在这台电脑上找到了它们，沿用你在终端里已有的登录。",
+    "lead": "Oinas 在这台电脑上找到了它们，沿用你在终端里已有的登录。",
     "ready": "可以用了",
     "note": "在设置 › 智能体里随时添加或移除",
-    "start": "开始使用 Kettu",
+    "start": "开始使用 Oinas",
     "noneTitle": "添加第一个智能体",
     "noneLead": "在这里装一个，或者在终端里装好后回来重新检测。",
     "failedTitle": "没能读取智能体列表",
@@ -76,7 +76,7 @@
     "loading": "正在这台电脑上找智能体…"
   },
   "stage": {
-    "noModels": "Kettu 自己不跑模型",
+    "noModels": "Oinas 自己不跑模型",
     "noModelsHint": "它驱动你装的编码智能体，用你自己的账号。",
     "phone": "iPhone",
     "phoneHint": "会话、通知",

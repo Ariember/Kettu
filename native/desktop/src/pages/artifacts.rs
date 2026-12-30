@@ -883,8 +883,8 @@ impl Workbench {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.notice(
                                     this.theme.tr(
-                                        "Local preview: importing disk files requires the Kettu artifact host.",
-                                        "本地预览：导入磁盘文件或文件夹需要接入 Kettu 产物主机。",
+                                        "Local preview: importing disk files requires the Oinas artifact host.",
+                                        "本地预览：导入磁盘文件或文件夹需要接入 Oinas 产物主机。",
                                     ),
                                     cx,
                                 );
@@ -968,8 +968,8 @@ impl Workbench {
             .on_click(cx.listener(|this, _, _, cx| {
                 this.notice(
                     this.theme.tr(
-                        "Local preview: importing disk files requires the Kettu artifact host.",
-                        "本地预览：导入磁盘文件需要接入 Kettu 产物主机。",
+                        "Local preview: importing disk files requires the Oinas artifact host.",
+                        "本地预览：导入磁盘文件需要接入 Oinas 产物主机。",
                     ),
                     cx,
                 );

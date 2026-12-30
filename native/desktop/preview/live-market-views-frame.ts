@@ -340,7 +340,7 @@ export function buildPluginFrameWindow(input: BuildPluginFrameWindowInput): Buil
   const stoppedLabels: Record<string, string> = zh
     ? {
         failed: '此页面未能正常启动。点击“重新加载”重试。',
-        bridge: '无法连接 Kettu，请关闭预览后重试。',
+        bridge: '无法连接 Oinas，请关闭预览后重试。',
         hung: '此页面长时间未响应，已暂停。点击“重新加载”重试。',
         flood: '此页面发送消息过于频繁，已暂停。点击“重新加载”重试。',
         focus: '此页面试图未经点击抢占焦点，已暂停。点击“重新加载”重试。',
@@ -348,7 +348,7 @@ export function buildPluginFrameWindow(input: BuildPluginFrameWindowInput): Buil
       }
     : {
         failed: 'This page did not start. Click Reload to try again.',
-        bridge: 'Could not reach Kettu. Close the preview and try again.',
+        bridge: 'Could not reach Oinas. Close the preview and try again.',
         hung: 'This page stopped responding and was paused. Click Reload to try again.',
         flood: 'This page sent too many messages and was paused. Click Reload to try again.',
         focus:

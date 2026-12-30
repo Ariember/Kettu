@@ -1345,7 +1345,7 @@ export function mapV2SessionUpdate(
   out.effects.push({
     kind: 'ignored',
     variant: String(update.sessionUpdate),
-    detail: 'not shown by Kettu',
+    detail: 'not shown by Oinas',
   })
   return out
 }

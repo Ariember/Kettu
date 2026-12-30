@@ -443,7 +443,7 @@ export class JsonFile<T> {
     this.backupPath = backup
     log(
       'error',
-      `${path.basename(file)} could not be read (${reason}); it is kept as ${path.basename(backup)} and Kettu started from an empty state`,
+      `${path.basename(file)} could not be read (${reason}); it is kept as ${path.basename(backup)} and Oinas started from an empty state`,
     )
     return this.options.empty()
   }

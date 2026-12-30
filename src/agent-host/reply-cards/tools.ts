@@ -66,7 +66,7 @@ A card draws the table of a \`ui\` block. The page holds how it looks and never 
 
 - \`kettu.card.on('data', draw)\` calls \`draw(d)\` with \`{ title, set, columns, rows, done, value, narrow, language }\`. \`rows\` are arrays of strings, \`set\` holds the settings by name. It is called again for every row while the reply is written, and with \`done: true\` at the end: clear the page and draw it all each time, and bear missing rows and empty cells.
 - Read cells by their place. A reply writes the headings in the user's language.
-- Kettu shows the title above the page, with the tools to copy and enlarge. Do not draw the title.
+- Oinas shows the title above the page, with the tools to copy and enlarge. Do not draw the title.
 - It is as wide as the reply, from 300 to 1100 pixels, and as high as its content. Fold it for \`d.narrow\`; never set a fixed width or scroll.
 - Take every color from these variables, which follow light and dark: --text-primary, --text-secondary, --text-tertiary, --bg-surface, --bg-subtle, --border-default, --border-subtle, --link, --success, --warning, --danger, their tints --success-tint, --warning-tint, --danger-tint, and --series-1 to --series-6 for data. Text is 13px by default, small text 12px; leave the font as it is.
 - It runs offline: no address, no library, no frame. Put words in with \`textContent\`, never as HTML.

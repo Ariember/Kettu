@@ -37,8 +37,8 @@
     "allHosts": "全部电脑",
     "scope": "来源",
     "scopes": {
-      "computer": "日志 + Kettu",
-      "kettu": "仅 Kettu"
+      "computer": "日志 + Oinas",
+      "kettu": "仅 Oinas"
     },
     "importing": "正在读取智能体的日志：{{done}} / {{total}}",
     "importingFrom": "{{agents}}，{{date}} 以来的日志。读完后页面就会填满。",
@@ -47,9 +47,9 @@
     "loading": "正在载入用量",
     "allAgents": "全部智能体",
     "scopeNotes": {
-      "computer": "Kettu 和各智能体自己的日志",
+      "computer": "Oinas 和各智能体自己的日志",
       "enableComputer": "开启后同时读取本机各智能体的外部日志",
-      "kettu": "只算 Kettu 运行的轮次"
+      "kettu": "只算 Oinas 运行的轮次"
     },
     "computer": "电脑"
   },
@@ -462,28 +462,28 @@
   "banner": {
     "dismiss": "关闭提示",
     "externalOff": {
-      "title": "当前仅统计 Kettu 内对话",
+      "title": "当前仅统计 Oinas 内对话",
       "description": "在终端、IDE 或其他客户端运行的用量尚未计入。开启本机日志统计后将自动补齐全部历史与外部用量（仅读 token、模型与时间，不读内容）。",
       "description_web": "在 {{host}} 的终端、IDE 或其他客户端运行的用量尚未计入。开启日志统计后将自动补齐全部历史与外部用量（仅读 token、模型与时间，不读内容）。"
     },
     "partialHosts": {
       "title": "部分电脑未开启本机日志统计",
-      "description": "{{hosts}} 当前仅统计 Kettu 内对话，这些电脑上在 Kettu 之外运行的用量尚未计入。"
+      "description": "{{hosts}} 当前仅统计 Oinas 内对话，这些电脑上在 Oinas 之外运行的用量尚未计入。"
     }
   },
   "empty": {
     "title": "还没有用量",
-    "description": "从现在起，Kettu 会记下它运行的每一轮对话的 token。要算上安装前和在终端里的使用，可以从本机的智能体日志统计。",
+    "description": "从现在起，Oinas 会记下它运行的每一轮对话的 token。要算上安装前和在终端里的使用，可以从本机的智能体日志统计。",
     "fromComputer": "统计本机用量",
     "fromComputer_web": "统计 {{host}} 上的用量",
     "openSettings": "前往设置开启",
-    "waiting": "从现在起，Kettu 会记下它运行的每一轮对话的 token。"
+    "waiting": "从现在起，Oinas 会记下它运行的每一轮对话的 token。"
   },
   "error": {
     "title": "无法读取用量",
     "retry": "重试",
     "kept": "下面是上次读取到的数据。",
-    "unavailable": "无法读取用量数据库。请重启 Kettu；如果仍然无法读取，请报告问题。",
+    "unavailable": "无法读取用量数据库。请重启 Oinas；如果仍然无法读取，请报告问题。",
     "report": "报告问题"
   },
   "picker": {
@@ -526,8 +526,8 @@
     "fromComputer": {
       "name": "统计本机用量",
       "name_web": "统计 {{host}} 上的用量",
-      "description": "同时统计本机各类智能体（Claude Code、Codex、opencode、Pi、Oh My Pi、Google Antigravity、Gemini CLI、GitHub Copilot、CodeBuddy、DeepSeek、Kimi Code、MiniMax、Grok、Qoder、Qoder CN、ZCode、Cline、Qwen Code、Kilo Code、goose、Hermes Agent、Mistral Vibe、Devin）在 Kettu 之外的日志，自动发现多配置目录。只读 token 数、模型和时间，不读内容。",
-      "description_web": "同时统计 {{host}} 上各类智能体（Claude Code、Codex、opencode、Pi、Oh My Pi、Google Antigravity、Gemini CLI、GitHub Copilot、CodeBuddy、DeepSeek、Kimi Code、MiniMax、Grok、Qoder、Qoder CN、ZCode、Cline、Qwen Code、Kilo Code、goose、Hermes Agent、Mistral Vibe、Devin）在 Kettu 之外的日志，自动发现多配置目录。只读 token 数、模型和时间，不读内容。",
+      "description": "同时统计本机各类智能体（Claude Code、Codex、opencode、Pi、Oh My Pi、Google Antigravity、Gemini CLI、GitHub Copilot、CodeBuddy、DeepSeek、Kimi Code、MiniMax、Grok、Qoder、Qoder CN、ZCode、Cline、Qwen Code、Kilo Code、goose、Hermes Agent、Mistral Vibe、Devin）在 Oinas 之外的日志，自动发现多配置目录。只读 token 数、模型和时间，不读内容。",
+      "description_web": "同时统计 {{host}} 上各类智能体（Claude Code、Codex、opencode、Pi、Oh My Pi、Google Antigravity、Gemini CLI、GitHub Copilot、CodeBuddy、DeepSeek、Kimi Code、MiniMax、Grok、Qoder、Qoder CN、ZCode、Cline、Qwen Code、Kilo Code、goose、Hermes Agent、Mistral Vibe、Devin）在 Oinas 之外的日志，自动发现多配置目录。只读 token 数、模型和时间，不读内容。",
       "keywords": "日志 历史 导入 token 统计"
     },
     "logToggle": "扫描 {{agent}} 的本地日志",
@@ -547,7 +547,7 @@
     "reimport": {
       "button": "重新导入…",
       "title": "重新导入 {{agent}} 的日志？",
-      "description": "Kettu 会清掉从它导入的数据，再重新读取日志；它已经从日志里删掉的历史就找不回了。",
+      "description": "Oinas 会清掉从它导入的数据，再重新读取日志；它已经从日志里删掉的历史就找不回了。",
       "confirm": "重新导入"
     },
     "sidebar": {
@@ -583,10 +583,10 @@
       "both": "两者"
     },
     "clear": {
-      "name": "清除 Kettu 的记录",
-      "description": "只删 Kettu 自己统计的数据，智能体自己的日志不受影响。",
+      "name": "清除 Oinas 的记录",
+      "description": "只删 Oinas 自己统计的数据，智能体自己的日志不受影响。",
       "button": "清除…",
-      "title": "清除 Kettu 的用量记录？",
+      "title": "清除 Oinas 的用量记录？",
       "confirm": "清除"
     }
   },
@@ -641,7 +641,7 @@
     "unpriced": "{{tokens}} token 没有价格，未计入",
     "unknown_other": "{{count}} 个请求用量未知，未计入合计",
     "logs": "{{agents}} 按自己的日志统计",
-    "kettu": "{{agents}} 按 Kettu 的记录统计",
+    "kettu": "{{agents}} 按 Oinas 的记录统计",
     "zone": "时间按 {{zone}}"
   },
   "missing": {

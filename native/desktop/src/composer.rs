@@ -501,7 +501,7 @@ struct SlashSpec {
 const SLASH_COMMANDS: [SlashSpec; 5] = [
     SlashSpec {
         command: "/compact",
-        source: "Kettu",
+        source: "Oinas",
         desc_en: "Summarize earlier turns to free context window",
         desc_zh: "压缩早期对话记录以释放上下文空间",
     },
@@ -513,19 +513,19 @@ const SLASH_COMMANDS: [SlashSpec; 5] = [
     },
     SlashSpec {
         command: "/plan",
-        source: "Kettu",
+        source: "Oinas",
         desc_en: "Draft an implementation plan before editing",
         desc_zh: "在修改代码前先拟定分步执行计划",
     },
     SlashSpec {
         command: "/deck",
-        source: "Kettu",
+        source: "Oinas",
         desc_en: "Open the side slide deck panel",
         desc_zh: "打开侧栏演示文稿面板",
     },
     SlashSpec {
         command: "/clear",
-        source: "Kettu",
+        source: "Oinas",
         desc_en: "Clear current composer draft and attachments",
         desc_zh: "清空当前草稿与已添加附件",
     },

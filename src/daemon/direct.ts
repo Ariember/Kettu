@@ -14,7 +14,7 @@ const CANNOT_LISTEN: Record<DirectUnavailable['reason'], string> = {
   port_in_use: 'another program is using it',
   not_permitted: 'the system did not allow it',
   address_missing: 'no address picked to listen on is there now',
-  other: 'something on this computer kept Kettu from it',
+  other: 'something on this computer kept Oinas from it',
 }
 
 /** The line `kettu status` shows for direct connections. */

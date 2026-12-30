@@ -880,7 +880,7 @@ describe('SessionManager protocol bridge lifecycle and conversion error handling
 
   it("shows the download failure on the thread when the converter can't be installed", async () => {
     const reason =
-      "Kettu couldn't reach the download server. Check your network or proxy, then retry."
+      "Oinas couldn't reach the download server. Check your network or proxy, then retry."
     const h = await createSessionHarness({ agentId: 'claude-code', failBridgeDownload: reason })
 
     const direct = await h.sessions.prepare(

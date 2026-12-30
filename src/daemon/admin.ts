@@ -263,7 +263,7 @@ export async function startDaemonAdmin({
     info: async () => {
       const logs = logFolder()
       return {
-        name: 'Kettu',
+        name: 'Oinas',
         version,
         system: await nodeSystemNameForRun(),
         userDataPath: dataPath,

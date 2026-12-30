@@ -2,15 +2,15 @@
   "sessionChange": {
     "archive": {
       "running": "Archiving…",
-      "notFound": "{{agent}} didn’t have this conversation, so it was archived in Kettu only."
+      "notFound": "{{agent}} didn’t have this conversation, so it was archived in Oinas only."
     },
     "unarchive": {
       "running": "Restoring…",
-      "notFound": "{{agent}} didn’t have this conversation, so it was restored in Kettu only."
+      "notFound": "{{agent}} didn’t have this conversation, so it was restored in Oinas only."
     },
     "delete": {
       "running": "Deleting…",
-      "notFound": "{{agent}} didn’t have this conversation, so it was deleted in Kettu only."
+      "notFound": "{{agent}} didn’t have this conversation, so it was deleted in Oinas only."
     }
   },
   "nav": {
@@ -147,7 +147,7 @@
       "openSettings": "Open Settings",
       "showShortcuts": "Show keyboard shortcuts",
       "toggleSidebar": "Toggle sidebar",
-      "starKettu": "Star Kettu on GitHub",
+      "starKettu": "Star Oinas on GitHub",
       "gitCommit": "Commit…",
       "gitCommitAndPush": "Commit and push…",
       "gitFetch": "Fetch",
@@ -362,8 +362,8 @@
       "running_one": "The 1 running now stops",
       "running_other": "The {{count}} running now stop",
       "runningWork": "Archiving stops what is running here:",
-      "runningWorkUnknown": "Kettu couldn’t check whether work is running here. Archiving stops any running work.",
-      "runningWorkPartialUnknown": "Kettu couldn’t check all sessions, so other running work may also stop.",
+      "runningWorkUnknown": "Oinas couldn’t check whether work is running here. Archiving stops any running work.",
+      "runningWorkPartialUnknown": "Oinas couldn’t check all sessions, so other running work may also stop.",
       "folderStays": "The folder and files stay untouched",
       "folderStaysOn": "The folder and files on {{host}} stay untouched",
       "separator": ". ",
@@ -378,7 +378,7 @@
       "title": "Remove “{{name}}”?",
       "sessions_one": "<b>1 session</b> and its history, including archived",
       "sessions_other": "<b>{{count}} sessions</b> and their history, including archived",
-      "noSessions": "It has no sessions in Kettu.",
+      "noSessions": "It has no sessions in Oinas.",
       "running_one": "<b>1</b> running now stops first",
       "running_other": "<b>{{count}}</b> running now stop first",
       "folderStays": "The folder and its files, on this computer",
@@ -400,7 +400,7 @@
       "changing": "Changing folder…",
       "title": "Change the folder of “{{name}}”?",
       "checking": "Looking up what changes with it…",
-      "body": "Kettu points this project at the new folder. No file on disk is moved or deleted.",
+      "body": "Oinas points this project at the new folder. No file on disk is moved or deleted.",
       "from": "Now",
       "to": "New",
       "follows": "Changes",
@@ -429,13 +429,13 @@
       "files": "The files in both folders",
       "messages": "The old path where messages and prompts mention it",
       "paired": "What other computers hold about this project, such as access of their Bots; choose it again there",
-      "trust": "What you allowed the hooks and MCP servers of the old folder; Kettu asks again",
-      "worktrees_one": "1 session uses a git worktree. If the repository was moved to the new folder, the worktree may have lost it; run <code>git worktree repair</code> in the new folder, followed by the worktree's path. Kettu does not run it for you.",
-      "worktrees_other": "{{count}} sessions use git worktrees. If the repository was moved to the new folder, they may have lost it; run <code>git worktree repair</code> in the new folder, followed by the worktrees' paths. Kettu does not run it for you.",
+      "trust": "What you allowed the hooks and MCP servers of the old folder; Oinas asks again",
+      "worktrees_one": "1 session uses a git worktree. If the repository was moved to the new folder, the worktree may have lost it; run <code>git worktree repair</code> in the new folder, followed by the worktree's path. Oinas does not run it for you.",
+      "worktrees_other": "{{count}} sessions use git worktrees. If the repository was moved to the new folder, they may have lost it; run <code>git worktree repair</code> in the new folder, followed by the worktrees' paths. Oinas does not run it for you.",
       "worktreesMore_one": "and 1 more",
       "worktreesMore_other": "and {{count}} more",
-      "agents": "{{agents}} may not find its own history from the new folder. If so, Kettu starts a new conversation and hands over the one saved here.",
-      "restart": "The change starts once every running session, Routine and script on {{host}} has ended, and nothing new runs meanwhile. Kettu's background service then restarts once.",
+      "agents": "{{agents}} may not find its own history from the new folder. If so, Oinas starts a new conversation and hands over the one saved here.",
+      "restart": "The change starts once every running session, Routine and script on {{host}} has ended, and nothing new runs meanwhile. Oinas's background service then restarts once.",
       "thisComputer": "this computer",
       "confirm": "Change folder",
       "starting": "Starting…",
@@ -450,7 +450,7 @@
       },
       "refusedTitle": "The project can't use this folder",
       "refused": {
-        "space": "The disk is {{size}} short. Kettu keeps a copy of the files it replaces until the change is done, and its databases need some room to change.",
+        "space": "The disk is {{size}} short. Oinas keeps a copy of the files it replaces until the change is done, and its databases need some room to change.",
         "missing": "The folder can't be found, or it is not a folder.",
         "same": "This is the folder the project has now.",
         "inside": "The new folder is inside the one the project has now. Choose a folder outside it.",
@@ -472,7 +472,7 @@
       "cancelChange": "Cancel the change",
       "keepWaiting": "Wait in the background",
       "movingTitle": "Changing the folder",
-      "movingBody": "Kettu's background service is restarting. If this is interrupted, the next start finishes it or puts everything back.",
+      "movingBody": "Oinas's background service is restarting. If this is interrupted, the next start finishes it or puts everything back.",
       "cancelFailed": "The change has begun and can't be cancelled.",
       "doneTitle": "Folder changed",
       "doneBody": "“{{name}}” now uses this folder:",
@@ -511,7 +511,7 @@
     "movedInto": "Moved “{{project}}” to “{{group}}”",
     "alreadyIn": "“{{project}}” is already in “{{group}}”",
     "openedPinned": "“{{project}}” is in “{{group}}”, and shows under Pinned until you unpin it",
-    "unsupported": "That computer does not support project groups; update Kettu on it"
+    "unsupported": "That computer does not support project groups; update Oinas on it"
   },
   "prs": {
     "count_one": "{{count}} pull request",
@@ -555,7 +555,7 @@
     "markRead": "Mark as read",
     "unreadBlocked": {
       "offline": "{{host}} is not connected",
-      "outdated": "Update Kettu on {{host}} to mark what you have open as unread"
+      "outdated": "Update Oinas on {{host}} to mark what you have open as unread"
     },
     "fork": "Fork as new session",
     "openPullRequest": "Open pull request #{{number}}",
@@ -592,15 +592,15 @@
     "inWorktree": "It works in the worktree <name>{{name}}</name> on branch <name>{{branch}}</name>. Deleting the session keeps the worktree unless you remove it.",
     "atStakeFolder_one": "Its folder <name>{{name}}</name> has <files>{{count}} uncommitted file</files>.",
     "atStakeFolder_other": "Its folder <name>{{name}}</name> has <files>{{count}} uncommitted files</files>.",
-    "atStakeUnknown": "Kettu couldn’t check its folder <name>{{name}}</name> for uncommitted files.",
+    "atStakeUnknown": "Oinas couldn’t check its folder <name>{{name}}</name> for uncommitted files.",
     "archiveInstead": "Archive instead",
     "archiveRunningTitle": "Stop work and archive?",
     "archiveRunningBody": "Archiving can be undone, but this work stops and Undo won’t resume it:",
     "archiveRunningConfirm": "Stop and archive",
     "archiveUnknownTitle": "Archive session?",
-    "archiveUnknownBody": "Kettu couldn’t check whether work is running here. If any is, archiving stops it and Undo won’t resume it.",
+    "archiveUnknownBody": "Oinas couldn’t check whether work is running here. If any is, archiving stops it and Undo won’t resume it.",
     "archiveUnknownConfirm": "Archive",
-    "archivePartialUnknown": "Kettu couldn’t check all computers, so work running elsewhere may stop too.",
+    "archivePartialUnknown": "Oinas couldn’t check all computers, so work running elsewhere may stop too.",
     "archiveTreeTitle": "Archive “{{title}}”?",
     "archiveTreeTitleCount_one": "Archive {{count}} session?",
     "archiveTreeTitleCount_other": "Archive {{count}} sessions?",
@@ -610,10 +610,10 @@
     "archiveSubListCount_other": "They have {{count}} sub-sessions:",
     "archiveStopsAll": "Archiving all stops what the sub-sessions are running, and Undo does not bring it back.",
     "archiveStopsBoth": "Archiving stops what is running here, and Undo does not bring it back.",
-    "archiveStopsAllAndUnknown": "Archiving all stops what the sub-sessions are running, and Kettu couldn’t check every session’s running work. Undo does not bring stopped work back.",
-    "archiveStopsBothAndUnknown": "Archiving stops what is running here, and Kettu couldn’t check all hosts. Undo does not bring stopped work back.",
-    "archiveUnknownAll": "Kettu couldn’t check whether the sub-sessions are running work. Archiving all stops any running work, and Undo does not bring it back.",
-    "archiveUnknownBoth": "Kettu couldn’t check whether work is running here. Archiving stops any running work, and Undo does not bring it back.",
+    "archiveStopsAllAndUnknown": "Archiving all stops what the sub-sessions are running, and Oinas couldn’t check every session’s running work. Undo does not bring stopped work back.",
+    "archiveStopsBothAndUnknown": "Archiving stops what is running here, and Oinas couldn’t check all hosts. Undo does not bring stopped work back.",
+    "archiveUnknownAll": "Oinas couldn’t check whether the sub-sessions are running work. Archiving all stops any running work, and Undo does not bring it back.",
+    "archiveUnknownBoth": "Oinas couldn’t check whether work is running here. Archiving stops any running work, and Undo does not bring it back.",
     "archiveAll": "Archive all",
     "archiveAllStop": "Stop and archive all",
     "archiveAllAnyway": "Archive all",
@@ -622,8 +622,8 @@
     "archiveAloneCount_one": "Archive only this session",
     "archiveAloneCount_other": "Archive only these {{count}}",
     "deleteStops": "Deleting stops these:",
-    "deleteWorkUnknown": "Kettu couldn’t check whether work is running here. Deleting stops any running work.",
-    "deleteWorkPartialUnknown": "Kettu couldn’t check all hosts, so other running work may also stop.",
+    "deleteWorkUnknown": "Oinas couldn’t check whether work is running here. Deleting stops any running work.",
+    "deleteWorkPartialUnknown": "Oinas couldn’t check all hosts, so other running work may also stop.",
     "open": "Open",
     "forkFromHere": "Fork from here",
     "runItWith": "Run it with",
@@ -650,7 +650,7 @@
     "archivedSome": "Archived {{done}} of {{total}} sessions. {{error}}",
     "deleteCount": "Delete {{count}}…",
     "moreFor": "More for {{title}}",
-    "deleteKeepsAppCopy": "{{agent}} keeps its own copy, which Kettu can’t delete.",
+    "deleteKeepsAppCopy": "{{agent}} keeps its own copy, which Oinas can’t delete.",
     "botBadgeFallback": "Bot",
     "botWorkTooltip": "Run by {{bot}}",
     "draft": "Draft",
@@ -687,7 +687,7 @@
     "started": "Started: {{date}}",
     "exportedAt": "Exported: {{date}}",
     "you": "You",
-    "fromKettu": "From Kettu",
+    "fromKettu": "From Oinas",
     "from": "From {{title}}",
     "fromParent": "From the parent session",
     "attachments": "Attachments",
@@ -766,7 +766,7 @@
     "selectShown": "Select the {{count}} shown",
     "selectMatching": "Select {{count}} matching",
     "nothingLeft": "Nothing left to import here.",
-    "inKettu": "{{count}} already in Kettu",
+    "inKettu": "{{count}} already in Oinas",
     "autoAddToSidebar": "Auto-add to sidebar",
     "groupCount_one": "{{count}} session",
     "groupCount_other": "{{count}} sessions",
@@ -842,7 +842,7 @@
     "modeNative": "Native resume",
     "modeResumable": "Resumable placeholder (--resume)",
     "modeReplica": "Transcript replica",
-    "unregisteredConfigHint": "This {{agent}} session lives in an isolated config directory ({{dir}}) that is not yet registered in Kettu.",
+    "unregisteredConfigHint": "This {{agent}} session lives in an isolated config directory ({{dir}}) that is not yet registered in Oinas.",
     "registerAsAgent": "Register as Agent",
     "registeredConfigDir": "Registered “{{name}}” as an Agent",
     "registerConfigDirFailed": "Could not register config directory",
@@ -1305,7 +1305,7 @@
       "local": "Local",
       "worktree": "New worktree",
       "remove": "Remove project",
-      "removeHint": "Deletes its sessions in Kettu. Files on disk stay.",
+      "removeHint": "Deletes its sessions in Oinas. Files on disk stay.",
       "removeButton": "Remove…"
     },
     "folders": {
@@ -1359,7 +1359,7 @@
       "skippedText": "You skipped the config that comes with this project.",
       "allow": "Allow",
       "pendingTitle": "{{file}} waits for your answer",
-      "pendingText": "Kettu asks before the next session here loads it.",
+      "pendingText": "Oinas asks before the next session here loads it.",
       "permissions": "Permissions",
       "consent": {
         "allowed": "Read-only",
@@ -1376,7 +1376,7 @@
         "type": "kind of change",
         "issue": "issue number"
       },
-      "unknownPart": "{{part}} is not a part Kettu can fill in.",
+      "unknownPart": "{{part}} is not a part Oinas can fill in.",
       "badBranch": "Git does not take this as a branch name.",
       "copy": "Files to copy",
       "copyHint": "One per line, relative to the project",
@@ -1389,7 +1389,7 @@
       "botsHint": "Sessions running at the same time may overwrite each other.",
       "unread": "The worktree settings could not be read",
       "forbidden": "Only the owner of this host can change these from here, unless they let paired devices use its terminal.",
-      "unsupported": "Update Kettu on this host to configure worktree settings."
+      "unsupported": "Update Oinas on this host to configure worktree settings."
     }
   },
   "remoteOffer": {
@@ -1503,7 +1503,7 @@
     "hint": "Extensions changed since this session started. Restart it to use them.",
     "waiting": "The session restarts once this turn ends",
     "running": "Restarting the session…",
-    "oldHost": "Update Kettu on that computer to 0.1.97 or later to restart its sessions.",
+    "oldHost": "Update Oinas on that computer to 0.1.97 or later to restart its sessions.",
     "unsupported": "{{agent}} cannot resume a session, so it cannot be restarted.",
     "continueInNew": "Continue in a new session",
     "refusedTitle": "Cannot restart “{{title}}”",
@@ -1515,7 +1515,7 @@
     "stopNow": "Stop and restart",
     "now": "Restart",
     "stops": "Restarting stops {{what}}.",
-    "unknown": "Kettu could not check what else is running in this session. Restarting stops it.",
+    "unknown": "Oinas could not check what else is running in this session. Restarting stops it.",
     "terminals_one": "{{count}} open terminal is not affected and keeps running.",
     "terminals_other": "{{count}} open terminals are not affected and keep running.",
     "count": {

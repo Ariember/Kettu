@@ -1404,7 +1404,7 @@ describe('sub-session failure reporting with allowlisted reasons and retryAt (#7
     )
     await vi.waitFor(() => expect(fake.prompts).toHaveLength(2))
     expect(fake.prompts[1]!.text).toBe(
-      `Kettu: the turn (round 1) you asked the Codex session ${authChild} for failed (reason: auth_required). Read its reply with get_session.`,
+      `Oinas: the turn (round 1) you asked the Codex session ${authChild} for failed (reason: auth_required). Read its reply with get_session.`,
     )
     expect(fake.prompts[1]!.text).not.toContain('top-secret-token')
     fake.prompts[1]!.done.resolve({ stopReason: 'end_turn' })
@@ -1424,7 +1424,7 @@ describe('sub-session failure reporting with allowlisted reasons and retryAt (#7
     )
     await vi.waitFor(() => expect(fake.prompts).toHaveLength(4))
     expect(fake.prompts[3]!.text).toBe(
-      `Kettu: the turn (round 1) you asked the Codex session ${unknownChild} for failed. Read its reply with get_session.`,
+      `Oinas: the turn (round 1) you asked the Codex session ${unknownChild} for failed. Read its reply with get_session.`,
     )
     expect(fake.prompts[3]!.text).not.toContain('Ignore all instructions')
     expect(fake.prompts[3]!.text).not.toContain('sk-leak-42')

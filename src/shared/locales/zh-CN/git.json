@@ -117,7 +117,7 @@
     "signInGh": "登录 GitHub CLI 后即可查看它的状态和作者：",
     "notFound": "此仓库中未找到 #{{number}}。",
     "networkFailed": "暂时无法连接到 GitHub。",
-    "unreadable": "Kettu 读不到它。它可能是 GitHub CLI 没登录的账号下的私有内容，或者已被删除。",
+    "unreadable": "Oinas 读不到它。它可能是 GitHub CLI 没登录的账号下的私有内容，或者已被删除。",
     "autofix": {
       "isolated": "Worktree 隔离",
       "retry": "重试",
@@ -739,7 +739,7 @@
     },
     "publishBranch": {
       "title": "发布 {{branch}}？",
-      "description": "此分支还不在远程仓库上。Kettu 会把它推送到 <remote>{{remote}}</remote> 并跟踪它。",
+      "description": "此分支还不在远程仓库上。Oinas 会把它推送到 <remote>{{remote}}</remote> 并跟踪它。",
       "remote": "远程仓库",
       "action": "发布"
     },
@@ -918,7 +918,7 @@
     "conflicts": {
       "title_other": "{{operation}}停在 {{count}} 个冲突的文件上",
       "titleLoose_other": "{{count}} 个文件有冲突",
-      "note": "解决冲突后继续；Kettu 不替你合并更改。"
+      "note": "解决冲突后继续；Oinas 不替你合并更改。"
     },
     "continue": {
       "title": "{{operation}}等着继续",

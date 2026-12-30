@@ -62,8 +62,8 @@ const CHAT_CHANNEL: InstalledBotChannel = {
   permissions: ['bots.bridge'],
   missingRequiredSettings: [],
 }
-const OUTDATED = 'Nothing was sent. Update Kettu on Far to 0.1.43 or later.'
-const TOLD_OUTDATED = 'Kettu on the other computer is too old, so the message was not delivered.'
+const OUTDATED = 'Nothing was sent. Update Oinas on Far to 0.1.43 or later.'
+const TOLD_OUTDATED = 'Oinas on the other computer is too old, so the message was not delivered.'
 /** What only Kettu shows: the computer's name, its version and its folders. */
 const PRIVATE = /\bFar\b|0\.1\.\d+|\/srv/
 const KEY = { 'x-kettu-key': 'deploy-7' }

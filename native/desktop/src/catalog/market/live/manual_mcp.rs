@@ -522,8 +522,8 @@ impl Workbench {
                         .line_height(px(18.5))
                         .text_color(t.c("shell-muted"))
                         .child(t.tr(
-                            "Removes this server from Kettu. Original configuration files in other tools remain untouched.",
-                            "将从 Kettu 中移除该服务器，不会修改其他客户端的原有配置文件。",
+                            "Removes this server from Oinas. Original configuration files in other tools remain untouched.",
+                            "将从 Oinas 中移除该服务器，不会修改其他客户端的原有配置文件。",
                         )),
                 )
                 .child(

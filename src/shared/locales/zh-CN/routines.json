@@ -10,10 +10,10 @@
     "new": "新建定时任务",
     "markAllRead": "全部标为已读",
     "emptyTitle": "还没有定时任务",
-    "emptyDescription": "定时任务在 Kettu 打开时按计划把提示词发给智能体，每次运行都在一个单独的会话里。",
+    "emptyDescription": "定时任务在 Oinas 打开时按计划把提示词发给智能体，每次运行都在一个单独的会话里。",
     "unreadableTitle": "无法读取你的定时任务",
     "unreadable": "routines.json 已另存为 {{backup}}，没有丢失任何内容。新建定时任务不受影响。",
-    "unreadableGone": "Kettu 以空列表开始。",
+    "unreadableGone": "Oinas 以空列表开始。",
     "loadFailed": "无法加载定时任务。",
     "retry": "重试",
     "open": "打开 {{name}}",
@@ -26,7 +26,7 @@
       "status": "状态",
       "name": "名称"
     },
-    "footnote": "定时任务只在 Kettu 打开时运行。智能体距离套餐限额不到 10% 时，定时任务会暂停。",
+    "footnote": "定时任务只在 Oinas 打开时运行。智能体距离套餐限额不到 10% 时，定时任务会暂停。",
     "filterLabel": "按归属筛选定时任务",
     "filterAll": "全部",
     "filterStandalone": "独立任务",
@@ -302,7 +302,7 @@
     "keptRunsDescription": "更早的运行会话会被删除，结果仍留在运行记录里。置顶的、有草稿的、第一条消息之后又写过消息的、正在运行或等你处理的，以及有未提交或未合并改动的会话始终保留，也不计入数量。",
     "keptRunsAll": "全部",
     "keptRunsAllDescription": "不会自动删除任何运行会话。",
-    "keptRunsOlderHost": "更早的运行会话会被删除，置顶的也不例外，结果仍留在运行记录里。更新这台电脑上的 Kettu 后，仍有用的会话会保留。",
+    "keptRunsOlderHost": "更早的运行会话会被删除，置顶的也不例外，结果仍留在运行记录里。更新这台电脑上的 Oinas 后，仍有用的会话会保留。",
     "keptRunsWaiting": "已在另一台电脑上设为最近 {{waiting}} 次。你看过会删除多少会话并确认之前，这台电脑仍保留最近 {{kept}} 次。",
     "keptRunsWaitingAll": "已在另一台电脑上设为最近 {{waiting}} 次。你看过会删除多少会话并确认之前，这台电脑仍全部保留。",
     "keptRunsReview": "查看",
@@ -353,7 +353,7 @@
   },
   "permission": {
     "held": {
-      "outside": "有 Kettu 外部的人要求建立或修改了这个定时任务。",
+      "outside": "有 Oinas 外部的人要求建立或修改了这个定时任务。",
       "chat": "这个定时任务是在权限受限的聊天里建立或修改的。",
       "read": "不管下面怎么设，它运行时只能读取。",
       "write": "它运行时最多只能读取和修改文件。",
@@ -424,14 +424,14 @@
       "blocked": "不允许"
     },
     "caption": {
-      "claude-code": "Claude Code 在编辑和大多数命令前会询问，因此 Kettu 会逐条回应。",
+      "claude-code": "Claude Code 在编辑和大多数命令前会询问，因此 Oinas 会逐条回应。",
       "codex": "Codex 有自己的沙箱：选择“编辑项目”时，它也会在项目内不经询问地运行命令；离开项目或访问网络时会询问。",
-      "antigravity": "Google Antigravity 在默认模式下会在编辑、执行命令与调用 MCP 前询问，Kettu 会自动放行范围内的操作，超出范围的会询问你。",
-      "grok": "Grok 在默认模式下会在编辑与执行命令前询问，Kettu 会自动放行范围内的操作，超出范围的会询问你。",
-      "deepseek": "DeepSeek 在“仅读取”下使用只读模式，在“编辑”与“命令”下使用工作区写入模式，并由 Kettu 回应范围内的权限请求。",
-      "opencode": "OpenCode 只对它自己的权限设置标为“ask”的操作询问；默认什么都不问，所以 Kettu 无法把它限制在这个权限范围内。",
-      "pi": "Kettu 会通过扩展检查 Pi 的每次工具调用，范围内的自动放行，超出范围的会询问你（需要 Pi 1.0 或更高版本）。",
-      "other": "Kettu 会自动放行该智能体发出的范围内权限请求，超出范围的会询问你；该智能体不经询问直接执行的操作遵循其自身规则。"
+      "antigravity": "Google Antigravity 在默认模式下会在编辑、执行命令与调用 MCP 前询问，Oinas 会自动放行范围内的操作，超出范围的会询问你。",
+      "grok": "Grok 在默认模式下会在编辑与执行命令前询问，Oinas 会自动放行范围内的操作，超出范围的会询问你。",
+      "deepseek": "DeepSeek 在“仅读取”下使用只读模式，在“编辑”与“命令”下使用工作区写入模式，并由 Oinas 回应范围内的权限请求。",
+      "opencode": "OpenCode 只对它自己的权限设置标为“ask”的操作询问；默认什么都不问，所以 Oinas 无法把它限制在这个权限范围内。",
+      "pi": "Oinas 会通过扩展检查 Pi 的每次工具调用，范围内的自动放行，超出范围的会询问你（需要 Pi 1.0 或更高版本）。",
+      "other": "Oinas 会自动放行该智能体发出的范围内权限请求，超出范围的会询问你；该智能体不经询问直接执行的操作遵循其自身规则。"
     }
   },
   "limit": {

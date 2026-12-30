@@ -189,7 +189,7 @@ fn live_market_installed_builtin_loads_agents_and_dispatches_edits() {
                     "mcp": {
                         "builtin": {
                             "name": "kettu",
-                            "title": "Kettu",
+                            "title": "Oinas",
                             "running": true,
                             "disabledGroups": ["reports"],
                             "disabledTools": [],

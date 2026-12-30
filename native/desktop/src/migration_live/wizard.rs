@@ -151,9 +151,9 @@ fn receipt_value_parts(
     }
     if existing > 0 {
         parts.push(if t.zh {
-            format!("{existing} 个已在 Kettu 中")
+            format!("{existing} 个已在 Oinas 中")
         } else {
-            format!("{existing} already in Kettu")
+            format!("{existing} already in Oinas")
         });
     }
     if repeated > 0 {
@@ -368,7 +368,7 @@ impl Workbench {
                             .text_size(px(t.ui - 0.5))
                             .text_color(t.c("shell-muted"))
                             .child(t.tr(
-                                "Fetching lightweight read-only script on demand. Kettu bundles zero third-party parsers.",
+                                "Fetching lightweight read-only script on demand. Oinas bundles zero third-party parsers.",
                                 "正按需获取轻量只读脚本，主程序本身不内置第三方解析代码。",
                             )),
                     ),
@@ -717,8 +717,8 @@ impl Workbench {
                                             .text_size(px(t.ui - 1.))
                                             .text_color(t.c("shell-muted"))
                                             .child(t.tr(
-                                                "Preserves original working directories for resume; never added to Kettu auto-cleanup.",
-                                                "保留原始执行目录用于续接，绝不纳入 Kettu 自动清理范围。",
+                                                "Preserves original working directories for resume; never added to Oinas auto-cleanup.",
+                                                "保留原始执行目录用于续接，绝不纳入 Oinas 自动清理范围。",
                                             )),
                                     ),
                             )
@@ -1282,13 +1282,13 @@ impl Workbench {
                             .text_color(t.c("shell-muted"))
                             .child(if receipt.cache_cleared {
                                 t.tr(
-                                    "All data was written idempotently into Kettu and the local migrator cache was cleared.",
-                                    "所有数据已幂等写入 Kettu，并已自动清理本地迁移器缓存。",
+                                    "All data was written idempotently into Oinas and the local migrator cache was cleared.",
+                                    "所有数据已幂等写入 Oinas，并已自动清理本地迁移器缓存。",
                                 )
                             } else {
                                 t.tr(
-                                    "All selected data was written idempotently into Kettu.",
-                                    "所有已选数据已幂等写入 Kettu。",
+                                    "All selected data was written idempotently into Oinas.",
+                                    "所有已选数据已幂等写入 Oinas。",
                                 )
                             }),
                     ),

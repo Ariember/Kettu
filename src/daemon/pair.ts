@@ -257,7 +257,7 @@ export function pairDevice(
     client.close()
     terminal.error(
       'Adding a device needs a person to confirm it. Run `kettu pair` yourself in a terminal on this computer, ' +
-        'or add the device from the Kettu app in Settings > Remote control > Add device.',
+        'or add the device from Oinas in Settings > Remote control > Add device.',
     )
     return Promise.resolve(1)
   }
@@ -361,13 +361,13 @@ export function pairDevice(
     ): void => {
       const payload = parsePairingLink(pairing.link)
       const shortCodeBlock = mintedShortCode
-        ? 'Short pairing code (enter in Kettu on iPhone, iPad, Android, HarmonyOS, or Desktop):\n\n' +
+        ? 'Short pairing code (enter in Kettu on iPhone, iPad, Android, HarmonyOS, or in Oinas on desktop):\n\n' +
           `  ${mintedShortCode}\n\n`
         : ''
       const appBlock = noQr
         ? mintedShortCode
-          ? `Or paste this pairing link in Kettu:\n\n  ${pairing.link}\n\n`
-          : `Paste this pairing link in Kettu on your phone or another computer (Settings › Remote control › Add computer…):\n\n  ${pairing.link}\n\n`
+          ? `Or paste this pairing link in Oinas:\n\n  ${pairing.link}\n\n`
+          : `Paste this pairing link in Kettu on your phone or Oinas on another computer (Settings › Remote control › Add computer…):\n\n  ${pairing.link}\n\n`
         : `${terminalQr(pairing.link)}\n\n` +
           shortCodeBlock +
           (mintedShortCode
