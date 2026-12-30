@@ -444,11 +444,25 @@ pub(crate) fn interaction_hint(
     html_window_supported: bool,
     t: Theme,
 ) -> Option<&'static str> {
-    match (card.mode, card.interaction) {
-        (GenUiMode::Html, _) if html_window_supported => Some(t.tr(
+    if cfg!(windows) && html_window_supported && card.mode == GenUiMode::Html {
+        return Some(t.tr(
             "Open the isolated offline card here. Your actions go directly to the host.",
             "在此处打开离线隔离卡片，操作结果将直接回传给主机。",
+        ));
+    }
+    match (card.mode, card.interaction) {
+        (GenUiMode::Html, GenUiInteraction::Blocking) if html_window_supported => Some(t.tr(
+            "Opens in an isolated offline window — submit or dismiss directly from the card.",
+            "将在独立离线隔离窗口中打开 — 卡片内的提交或关闭将直接回传。",
         )),
+        (GenUiMode::Html, GenUiInteraction::Passive | GenUiInteraction::Unknown)
+            if html_window_supported =>
+        {
+            Some(t.tr(
+                "Opens in an isolated offline window — save or submit directly from the card.",
+                "将在独立离线隔离窗口中打开 — 卡片内的保存或提交将直接回传。",
+            ))
+        }
         (GenUiMode::Html, GenUiInteraction::Blocking) => Some(t.tr(
             "This workspace cannot open an interactive HTML window. Review fallback text, save as artifact, or dismiss.",
             "此工作区无法打开 HTML 交互窗口。请查看回退内容、转为产物或关闭以继续。",

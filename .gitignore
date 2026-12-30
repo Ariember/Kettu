@@ -8,6 +8,7 @@ dist
 .env.*
 .worktrees
 *.tsbuildinfo
+/native/*/target/
 
 # Cua Driver for computer use, fetched by tools/install/cua-driver.mjs
 resources/cua-driver/

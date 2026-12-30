@@ -60,7 +60,7 @@ const pipe = child(
   [
     '--ignored',
     '--exact',
-    'browser_live::builtin::servo::tests::browser_agent_pipe',
+    'browser_live::builtin::webview::tests::browser_agent_pipe',
     '--nocapture',
     '--test-threads=1',
   ],
@@ -119,7 +119,7 @@ try {
         visits.push(data.generation)
       }
       if (data.op === 'cdp') methods.add(data.method)
-      else if (data.op !== 'ownership') console.log('Servo', data.op, data.generation)
+      else if (data.op !== 'ownership') console.log('WebView2', data.op, data.generation)
       if (data.op === 'close') closed.push(data.generation)
       pipe.send({ id, data })
     }
@@ -158,7 +158,16 @@ try {
     running ||= frame.running
     if (running && !frame.running) break
   }
-  console.log('Servo replies', replyCount, 'saved', saved, 'selected', selected, 'closed', closed)
+  console.log(
+    'WebView2 replies',
+    replyCount,
+    'saved',
+    saved,
+    'selected',
+    selected,
+    'closed',
+    closed,
+  )
   assert.ok(seen.has('created') && running)
   assert.ok(saved && methods.has('Input.insertText') && methods.has('Input.dispatchMouseEvent'))
   assert.ok(methods.has('Accessibility.getFullAXTree') && new Set(visits).size === 2)

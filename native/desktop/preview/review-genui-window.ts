@@ -1,4 +1,4 @@
-// Pure constructor and strict result validator for Tier-2 GenUI cards rendered by Servo.
+// Pure constructor and strict result validator for Tier-2 GenUI cards rendered in a WebView.
 //
 // Security boundaries:
 // - Untrusted HTML is never interpolated into the parent HTML markup; it is assembled with
@@ -427,7 +427,7 @@ function buildParentScript(config: {
 
   function getNativeBridge() {
     try {
-      var bridge = window.kettuHost;
+      var bridge = window.chrome && window.chrome.webview;
       if (bridge && typeof bridge.postMessage === 'function') return bridge;
     } catch (_) {}
     return null;
@@ -764,7 +764,7 @@ ${parentScript}
 
 /**
  * Builds a self-contained offline parent shell document and independent 64-hex bridge token
- * for displaying a Tier-2 GenUI HTML/SVG/Canvas card in an isolated Servo process.
+ * for displaying a Tier-2 GenUI HTML/SVG/Canvas card in an isolated WebView.
  */
 export function buildGenUiWindow(input: BuildGenUiWindowInput): BuiltGenUiWindow {
   if (!isPlainObject(input)) {

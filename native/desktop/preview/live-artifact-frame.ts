@@ -1,6 +1,6 @@
 // Trusted parent-shell + sandboxed inner document builder for real interactive artifact
 // rendering (HTML web apps, Canvas frames, Document, Slides, and Sheet) in an isolated
-// Servo process.
+// WebView.
 //
 // Security boundaries:
 // - Mirrors upstream `artifact-page.ts`, `sandbox-html.ts`, `live-market-views-frame.ts`,
@@ -1115,7 +1115,7 @@ if((CFG.kind==='slides'||CFG.kind==='sheet')&&document.readyState==='loading'){
 
 /**
  * Builds the complete trusted parent-shell + sandboxed inner HTML document for running an
- * interactive artifact in an isolated Servo process.
+ * interactive artifact in an isolated WebView.
  */
 export async function buildArtifactFrameWindow(
   input: BuildArtifactFrameInput,
@@ -1292,7 +1292,7 @@ export async function buildArtifactFrameWindow(
   const shellScript = `(function(){
 'use strict';
 var CFG=${safeScriptJson(shellConfig)};
-var bridge=window.kettuHost;
+var bridge=window.chrome&&window.chrome.webview;
 var frame=document.getElementById('kaf-frame');
 var statusEl=document.getElementById('kaf-status');
 var sideEl=document.getElementById('kaf-side');
@@ -1965,7 +1965,7 @@ export async function buildArtifactCaptureDocument(
   const captureHead =
     `<meta http-equiv="Content-Security-Policy" content="${INNER_FRAME_CSP}">` +
     '<meta http-equiv="x-dns-prefetch-control" content="off">' +
-    '<style>html,body{scrollbar-width:none!important}</style>'
+    '<style>html,body{scrollbar-width:none!important}::-webkit-scrollbar{display:none!important}</style>'
   const document = injectAfterDoctype(noSrcdoc, captureHead)
   if (UTF8_ENCODER.encode(document).length > ARTIFACT_FRAME_WINDOW_MAX_BYTES) {
     throw new PreviewError('text_too_long')

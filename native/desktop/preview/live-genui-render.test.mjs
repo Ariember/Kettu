@@ -46,7 +46,7 @@ async function run() {
   assert.equal(preparedHtml.height, 1600)
   assert.ok(preparedHtml.document.includes('Content-Security-Policy'))
   assert.ok(preparedHtml.document.includes("connect-src 'none'"))
-  assert.ok(!preparedHtml.document.includes('kettuHost'))
+  assert.ok(!preparedHtml.document.includes('chrome.webview'))
   assert.ok(preparedHtml.document.includes('Hello'))
 
   // Empty or oversized HTML fails closed to null.
@@ -127,7 +127,7 @@ async function run() {
   assert.ok(preparedArt.document.includes('Hero Frame'))
   assert.ok(preparedArt.document.includes('h1{color:#0060e2}'))
   assert.ok(preparedArt.document.includes('Content-Security-Policy'))
-  assert.ok(!preparedArt.document.includes('kettuHost'))
+  assert.ok(!preparedArt.document.includes('chrome.webview'))
   assert.ok(!preparedArt.document.includes('kaf-bar'))
 
   // Missing frame returns null cleanly.

@@ -1,33 +1,38 @@
-//! Custom plugin views and file previews share the isolated plugin shell.
+//! Custom plugin HTML windows use WebView2 on Windows and a private WebKit process on macOS and Linux.
+
 pub(super) mod protocol;
-#[cfg(test)]
-mod tests;
+#[cfg(windows)]
+mod win;
 
-pub(crate) use crate::servo_surface::WindowGuard;
-use crate::{inline_surface::Surface, servo_protocol::Shell, servo_surface::Protocol};
 pub(crate) use protocol::FrameWindowEvent;
-
-type EventRx = async_channel::Receiver<FrameWindowEvent>;
 
 pub(super) const fn supports_native_frame_window() -> bool {
     cfg!(any(windows, target_os = "linux", target_os = "macos"))
 }
 
-const PLUGIN: Protocol<FrameWindowEvent> = Protocol {
-    shell: Shell::Plugin,
-    validate: protocol::validate_open_inputs,
-    parse: protocol::parse_frame_web_message,
-    encode: Some(protocol::encode_host_tell),
-    closed: || FrameWindowEvent::Closed,
-    error: FrameWindowEvent::Error,
-    terminal: |event| matches!(event, FrameWindowEvent::Closed | FrameWindowEvent::Error(_)),
-    capacity: 512,
-};
+#[cfg(windows)]
+pub(crate) use win::{WindowGuard, open};
 
+#[cfg(not(windows))]
+pub(crate) use crate::web_surface::WindowGuard;
+
+#[cfg(not(windows))]
 pub(crate) fn open(
+    title: String,
     document: String,
     bridge_token: String,
-    surface: Surface,
-) -> Result<(WindowGuard, EventRx), &'static str> {
-    WindowGuard::open(&PLUGIN, document, bridge_token, surface)
+    _zh: bool,
+) -> Result<(WindowGuard, async_channel::Receiver<FrameWindowEvent>), &'static str> {
+    crate::web_surface::open(
+        title,
+        document,
+        bridge_token,
+        crate::web_surface::Protocol {
+            validate: protocol::validate_open_inputs,
+            parse: protocol::parse_webkit_message,
+            encode: Some(protocol::encode_host_tell),
+            closed: || FrameWindowEvent::Closed,
+            error: FrameWindowEvent::Error,
+        },
+    )
 }

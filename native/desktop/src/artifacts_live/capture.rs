@@ -1,5 +1,5 @@
 //! Single-page PNG export (`artifact:png`) and page screenshot capture (`artifact:page-image`)
-//! backed by offscreen Servo rendering (`frame_window::capture_png`).
+//! backed by offscreen WebView rendering (`frame_window::capture_png`).
 use std::{
     io,
     path::{Component, Path, PathBuf},

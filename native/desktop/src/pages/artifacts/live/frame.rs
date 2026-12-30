@@ -1,4 +1,4 @@
-//! GPUI controls and status for isolated Servo previews.
+//! GPUI controls and status for isolated WebView previews.
 use gpui::{Div, FontWeight, div, prelude::*, px};
 
 use crate::{
@@ -44,7 +44,7 @@ impl Workbench {
         }))
     }
 
-    /// Shows the live Servo session status, recent page runtime error logs, or explicit
+    /// Shows the live WebView session status, recent page runtime error logs, or explicit
     /// non-Windows / runtime-unavailable diagnostics.
     pub(super) fn render_live_frame_banner(
         &self,
@@ -209,12 +209,12 @@ impl Workbench {
                             "当前平台无法运行交互式 HTML，仍可在下方的原生视图中编辑。",
                         ),
                     )
-                } else if code == "agent_unavailable" {
+                } else if code == "agent_unavailable" && cfg!(windows) {
                     (
-                        t.tr("Servo could not start", "无法启动 Servo"),
+                        t.tr("WebView2 runtime unavailable", "未检测到 WebView2 运行时"),
                         t.tr(
-                            "Reinstall Kettu to restore the bundled renderer. You can still use the native editor.",
-                            "请重新安装 Kettu 以恢复内置渲染器。你仍可使用原生编辑器。",
+                            "Install Microsoft Edge WebView2 Runtime to open interactive previews. You can still use the native editor.",
+                            "请安装 Microsoft Edge WebView2 运行时以打开交互预览。你仍可使用原生编辑器。",
                         ),
                     )
                 } else {

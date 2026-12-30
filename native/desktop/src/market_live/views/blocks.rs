@@ -2664,7 +2664,7 @@ impl Workbench {
         };
 
         let mut actions_row = row().flex_wrap().gap(px(8.)).pt(px(4.));
-        if supported && (!is_live || trouble.is_some()) {
+        if supported && !(cfg!(windows) && is_live && trouble.is_none()) {
             if is_live {
                 let pid_reload = pid.clone();
                 let vid_reload = vid.clone();
@@ -2736,6 +2736,7 @@ impl Workbench {
             }
         }
 
+        #[cfg(windows)]
         let has_fallback = fallback.is_some();
         if let Some(fb_view) = fallback {
             let fb_pid = pid;
@@ -2764,6 +2765,7 @@ impl Workbench {
             );
         }
 
+        #[cfg(windows)]
         if is_live
             && trouble.is_none()
             && let Some(frame) = self

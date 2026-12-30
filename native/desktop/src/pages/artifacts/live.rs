@@ -1,5 +1,5 @@
 //! Live artifacts library and in-page native reader for GPUI `--live` mode.
-//! Interactive content runs only in the isolated Servo renderer. Native
+//! Interactive content runs only in the isolated artifact WebView. Native
 //! readers remain available for unsupported content and runtime failures.
 use gpui::{AnyElement, Div, FontWeight, SharedString, div, prelude::*, px};
 use gpui_component::{

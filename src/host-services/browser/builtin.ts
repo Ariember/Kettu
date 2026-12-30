@@ -1,5 +1,5 @@
-// The user and agent select tabs independently. Only an explicitly shared
-// Servo tab is a target for the host's browser tools.
+// The user and agent select tabs independently. The native side owns COM and
+// window layout. Only a session-bound, explicitly shared page is a CDP target.
 import { normalizeBrowserAddress } from '@shared/browser-address'
 import { MAX_SESSION_TABS, type BrowserCallResult, type BrowserToolName } from '@shared/browser'
 import { CONTROL_WAIT_MS, SurfaceControls, type SurfaceControl } from '@shared/control'
@@ -28,6 +28,7 @@ function rendererFailure(code: unknown): ToolFailure {
       return new ToolFailure('stale_ref', 'The document or element changed. Take a new snapshot.')
     case 'timeout':
       return new ToolFailure('timeout', 'The built-in browser request timed out.')
+    case 'invalid_result':
     case 'invalid':
       return new ToolFailure('invalid', 'The page could not complete the browser command.')
     default:
@@ -51,7 +52,6 @@ class Page implements CdpTarget {
   allowedOrigin: string | null = null
   error = false
   watching = false
-  snapshotFailure?: ToolFailure
   openedByAgent: boolean
   canGoBack = false
   canGoForward = false
@@ -72,7 +72,7 @@ class Page implements CdpTarget {
   }
 
   get id() {
-    return 'servo-' + this.generation
+    return 'webview-' + this.generation
   }
   getURL() {
     return this.url
@@ -126,21 +126,13 @@ class Page implements CdpTarget {
 
   async sendCommand<T>(method: string, params: Data = {}): Promise<T> {
     if (!this.shared || !this.watching) throw restricted()
-    try {
-      const value = await this.request('cdp', { method, params })
-      if (!this.shared || !this.watching || this.closed) throw restricted()
-      if (method === 'Accessibility.getFullAXTree') {
-        const nodes = (value as Data | null)?.nodes
-        if (!Array.isArray(nodes) || !nodes.length) throw rendererFailure('invalid')
-      }
-      return value as T
-    } catch (error) {
-      // BrowserCdp tolerates missing child frames on Chrome. This target has
-      // one combined tree, so a failed read cannot be an empty page.
-      if (method === 'Accessibility.getFullAXTree')
-        this.snapshotFailure = error instanceof ToolFailure ? error : unavailable()
-      throw error
+    const value = await this.request('cdp', { method, params })
+    if (!this.shared || !this.watching || this.closed) throw restricted()
+    if (method === 'Accessibility.getFullAXTree') {
+      const nodes = (value as Data | null)?.nodes
+      if (!Array.isArray(nodes) || !nodes.length) throw rendererFailure('invalid_result')
     }
+    return value as T
   }
 
   stopWatching(): void {
@@ -420,7 +412,7 @@ export class BuiltinBrowser {
 
   receive(row: number, data: Data): void {
     if (!Number.isSafeInteger(data.generation)) return
-    const page = this.byId.get('servo-' + String(data.generation))
+    const page = this.byId.get('webview-' + String(data.generation))
     if (!page || page.row !== row || this.bridge.rowForSession(page.session, !page.shared) !== row)
       return
     if (data.seq === 0 && data.error === 'unavailable') {
@@ -433,27 +425,31 @@ export class BuiltinBrowser {
       (typeof data.seq !== 'number' || !page.pending.has(data.seq))
     )
       return
-    if (typeof data.url === 'string') {
+    if (typeof data.loading === 'boolean') {
+      page.documentLoading = data.loading
+      this.state(page)
+    }
+    const initial = !page.url && (data.url === '' || data.url === 'about:blank')
+    if (!initial && typeof data.url === 'string' && data.error !== 'navigation_failed') {
       const url = data.url.length <= 8192 ? URL.parse(data.url) : null
-      if (
-        !url ||
-        url.username ||
-        url.password ||
-        !page.allowedOrigin ||
-        originOf(url.href) !== page.allowedOrigin
-      ) {
+      const committedOrigin = url ? originOf(url.href) : null
+      if (!url || url.username || url.password || !committedOrigin || !page.allowedOrigin) {
+        this.remove(page, true)
+        return
+      }
+      if (committedOrigin !== page.allowedOrigin) {
+        // Ignore queued events from the previous approved page while a new navigation is in flight.
+        if (page.loading && data.seq === undefined && committedOrigin === originOf(page.url)) return
         this.remove(page, true)
         return
       }
       page.canGoBack = data.canGoBack === true
       page.canGoForward = data.canGoForward === true
       page.url = url.href
-      page.documentLoading = data.loading === true
       page.title = typeof data.title === 'string' ? data.title.slice(0, 512) : ''
       this.state(page)
     }
     if (data.blocked || data.error === 'navigation_failed') {
-      page.documentLoading = false
       page.error = true
       this.state(page)
     }
@@ -464,7 +460,7 @@ export class BuiltinBrowser {
     if (this.bridge.rowForSession(session, true) === undefined) throw unavailable()
     const op = data.op
     if (op === 'new') {
-      // An unused address field does not start a renderer.
+      // An unused address field needs neither a controller nor a browser process.
       this.reserve(session, false).emit('blank', { reveal: true, private: true })
       return
     }
@@ -605,13 +601,10 @@ export class BuiltinBrowser {
         if (control.kind !== 'asks') await this.watch(page)
       }
       assertCurrent()
-      if (page) page.snapshotFailure = undefined
-      const result = await this.cdp.call(session, tool, args, {
+      return await this.cdp.call(session, tool, args, {
         deadline: Date.now() + CONTROL_WAIT_MS,
         waiting,
       })
-      if (page?.snapshotFailure) throw page.snapshotFailure
-      return result
     } finally {
       if (this.busy.get(session) === call) this.busy.delete(session)
     }

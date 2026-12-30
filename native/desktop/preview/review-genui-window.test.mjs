@@ -19,7 +19,7 @@ function extractParentConfig(script) {
 
 /**
  * Executes the trusted parent shell script inside an isolated Node `vm` realm with a minimal
- * mock DOM and optional `window.kettuHost.postMessage` bridge.
+ * mock DOM and optional `window.chrome.webview.postMessage` bridge.
  */
 function bootParentShell(doc, options = {}) {
   const { withBridge = true, throwOnPost = false } = options
@@ -116,10 +116,12 @@ function bootParentShell(doc, options = {}) {
     },
   }
   if (withBridge) {
-    win.kettuHost = {
-      postMessage(raw) {
-        if (throwOnPost) throw new Error('native bridge boom')
-        posted.push(raw)
+    win.chrome = {
+      webview: {
+        postMessage(raw) {
+          if (throwOnPost) throw new Error('native bridge boom')
+          posted.push(raw)
+        },
       },
     }
   }
@@ -233,7 +235,7 @@ export function verifyReviewGenUiWindow(
   assert.notEqual(hostileRuntime.cfg.childToken, builtHostile.bridgeToken)
   // Bridge token must NEVER leak into the child srcdoc!
   assert.ok(!hostileRuntime.frameEl.srcdoc.includes(builtHostile.bridgeToken))
-  assert.ok(!hostileRuntime.frameEl.srcdoc.includes('kettuHost'))
+  assert.ok(!hostileRuntime.frameEl.srcdoc.includes('chrome.webview'))
   assert.ok(hostileRuntime.frameEl.srcdoc.includes(hostileRuntime.cfg.childToken))
   assert.ok(hostileRuntime.frameEl.srcdoc.includes('http-equiv="Content-Security-Policy"'))
   assert.ok(hostileRuntime.frameEl.srcdoc.includes('window.kettuGenUi = api'))

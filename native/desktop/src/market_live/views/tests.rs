@@ -9,7 +9,9 @@ use super::{
     form::FormRuntimeState,
     frame_window::protocol::{
         ERR_OPERATION_RESTRICTED, ERR_REQUEST_FAILED, FrameWindowEvent, SHELL_VIRTUAL_URL,
-        encode_host_tell, is_valid_bridge_token, parse_frame_web_message, validate_open_inputs,
+        WebResourceKind, encode_host_tell, is_allowed_initial_top_navigation,
+        is_allowed_subframe_navigation, is_allowed_web_resource, is_valid_bridge_token,
+        parse_frame_web_message, validate_open_inputs,
     },
     model::{
         FormProblem, FormValue, PluginChartSeries, PluginFormField, PluginPageBlock,
@@ -666,15 +668,57 @@ fn frame_window_protocol_validates_security_boundaries() {
         Err(ERR_REQUEST_FAILED)
     );
 
+    assert!(is_allowed_initial_top_navigation(
+        SHELL_VIRTUAL_URL,
+        true,
+        false,
+        false
+    ));
+    assert!(!is_allowed_initial_top_navigation(
+        "about:blank",
+        true,
+        false,
+        false
+    ));
+    assert!(!is_allowed_initial_top_navigation(
+        "https://evil.example",
+        true,
+        false,
+        false
+    ));
+    assert!(!is_allowed_initial_top_navigation(
+        SHELL_VIRTUAL_URL,
+        false,
+        false,
+        false
+    ));
+    assert!(is_allowed_subframe_navigation("about:srcdoc", false));
+    assert!(!is_allowed_subframe_navigation(
+        "https://evil.example",
+        false
+    ));
+
+    assert!(is_allowed_web_resource(
+        "about:srcdoc",
+        WebResourceKind::Document
+    ));
+    assert!(is_allowed_web_resource(
+        "data:image/png;base64,AA==",
+        WebResourceKind::Image
+    ));
+    assert!(is_allowed_web_resource(
+        "blob:null/123",
+        WebResourceKind::Media
+    ));
+    assert!(!is_allowed_web_resource(
+        "https://cdn.example/app.js",
+        WebResourceKind::Other
+    ));
+
     let msg_live = json!({ "token": token, "data": { "t": "live" } }).to_string();
     assert_eq!(
         parse_frame_web_message(SHELL_VIRTUAL_URL, SHELL_VIRTUAL_URL, &msg_live, token),
         Ok(FrameWindowEvent::Live)
-    );
-
-    assert_eq!(
-        parse_frame_web_message("about:blank", SHELL_VIRTUAL_URL, &msg_live, token),
-        Err(ERR_OPERATION_RESTRICTED)
     );
 
     let msg_say = json!({

@@ -1,4 +1,4 @@
-// Session browser routing for GPUI. Only the local desktop attaches a Servo bridge.
+// Session browser routing for GPUI. Only the local desktop attaches a WebView2 bridge.
 
 import { randomUUID } from 'node:crypto'
 import {

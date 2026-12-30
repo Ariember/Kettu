@@ -7,11 +7,11 @@ import process from 'node:process'
 import { build } from 'vite'
 import { buildNativeHelper } from '../../tools/build/native-helper.mjs'
 import { buildHostKernel, rustNotices } from '../host-kernel/build.mjs'
-import { buildServo } from '../servo/build.mjs'
 import { copyDevices } from './preview/package-devices.mjs'
 import { copyCuaDriver } from './preview/package-cua-driver.mjs'
 import { copyPeers } from './preview/package-peers.mjs'
 import { copyInstalledWeb } from './preview/package-web.mjs'
+import { buildWebSurface } from './web-surface/build.mjs'
 
 const desktop = import.meta.dirname
 const root = resolve(desktop, '../..')
@@ -86,7 +86,7 @@ async function assemble(dir) {
   }
   const runtime = join(dir, 'runtime')
   await mkdir(runtime)
-  const servo = await buildServo({ release: true, destination: join(runtime, 'servo') })
+  buildWebSurface(runtime)
   await Promise.all([
     buildHostKernel(runtime),
     build({
@@ -111,9 +111,7 @@ async function assemble(dir) {
   for (const name of ['LICENSE', 'LICENSE-EXCEPTION']) {
     await copyFile(join(root, name), join(dir, name))
   }
-  const packages = new Map(
-    [...metadata.packages, ...kernel.packages, ...servo.packages].map((pkg) => [pkg.id, pkg]),
-  )
+  const packages = new Map([...metadata.packages, ...kernel.packages].map((pkg) => [pkg.id, pkg]))
   await writeFile(join(dir, 'rust-notices.txt'), await rustNotices(packages.values()))
   await copyFile(process.execPath, join(runtime, 'node' + suffix))
   await writeFile(join(runtime, 'LICENSE-node'), await nodeLicense())
@@ -129,7 +127,7 @@ async function assemble(dir) {
     'kettu-host.node',
     'LICENSE-Pinara',
     'kettu-browser-host' + suffix,
-    join('servo', 'kettu-servo' + suffix),
+    ...(process.platform === 'win32' ? [] : ['kettu-web-surface']),
     'thread-worker.cjs',
     'usage-worker.cjs',
     'session-router.cjs',

@@ -25,10 +25,17 @@ const form =
   '<!doctype html><title>Form</title><form action="/saved">' +
   '<label>Message<input name="message"></label><button>Save</button></form>' +
   '<script>console.warn("Local fixture")</script>'
+let formBytes
 const server = createServer((request, response) => {
   response.setHeader('Content-Type', 'text/html; charset=utf-8')
-  if (request.url === '/form') response.end(form)
-  else if (request.url === '/saved?message=Kettu')
+  if (request.url === '/form') {
+    // CDP reports the whole encoded HTTP response, including its headers.
+    const before = request.socket.bytesWritten
+    response.once('finish', () => {
+      formBytes = request.socket.bytesWritten - before
+    })
+    response.end(form)
+  } else if (request.url === '/saved?message=Kettu')
     response.end('<title>Saved</title><h1>Saved Kettu</h1>')
   else if (request.url === '/two') response.end('<title>Second</title><h1>Another page</h1>')
   else response.writeHead(404).end()
@@ -41,7 +48,7 @@ const pipe = spawn(
   [
     '--ignored',
     '--exact',
-    'browser_live::builtin::servo::tests::browser_agent_pipe',
+    'browser_live::builtin::webview::tests::browser_agent_pipe',
     '--nocapture',
     '--test-threads=1',
   ],
@@ -54,7 +61,7 @@ const pipe = spawn(
 )
 const done = once(pipe, 'close')
 let generation = 0
-const session = 'servo-fixture'
+const session = 'webview-fixture'
 const browser = new BuiltinBrowser(
   {
     rowForSession: (key) => (key === session ? 1 : undefined),
@@ -93,9 +100,10 @@ try {
   const { messages } = (await call('browser_console_messages')).value
   assert.ok(messages.some((m) => m.level === 'warn' && m.text === 'Local fixture'))
   const { requests } = (await call('browser_network_requests')).value
-  assert.ok(
-    requests.some((r) => r.url === base + '/form' && r.status === 200 && r.size === form.length),
-  )
+  const loaded = requests.find((r) => r.url === base + '/form')
+  assert.equal(loaded.status, 200)
+  assert.ok(formBytes > form.length)
+  assert.equal(loaded.size, formBytes)
   // A hidden tab must continue receiving mouse input after its screenshot.
   const capture = await call('browser_take_screenshot')
   assert.equal(capture.imageMimeType, 'image/jpeg')

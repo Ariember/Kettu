@@ -127,6 +127,7 @@ pub fn generate(
         let path = out.join(entry.file_name());
         let bytes = fs::read(entry.path())?;
         if !path.try_exists()? || fs::read(&path)? != bytes {
+            // Preserve the executable mode of the unbundled WebKit helper.
             fs::copy(entry.path(), &path)?;
         }
         tracked.insert(path);

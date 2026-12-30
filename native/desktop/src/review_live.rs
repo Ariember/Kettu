@@ -3563,14 +3563,17 @@ impl Workbench {
                             read_only,
                             ..
                         } = resp;
-                        match html_window::open(document, bridge_token) {
+                        match html_window::open_inline(document, bridge_token, self.theme.zh) {
                             Ok((guard, rx)) => {
                                 let generation = self
                                     .live_review
                                     .html
                                     .enter_window_open(target, handle, read_only, guard, None);
                                 let task = cx.spawn(async move |this, cx| {
-                                    let mut outcome = rx.recv().await;
+                                    let outcome = rx.recv().await;
+                                    #[cfg(windows)]
+                                    let mut outcome = outcome;
+                                    #[cfg(windows)]
                                     while let Ok(Ok(message)) = &outcome
                                         && let Some(height) = html_window::resize_height(message)
                                     {
@@ -4238,14 +4241,11 @@ impl Workbench {
                     {
                         let doc = value["document"].as_str().unwrap_or_default().to_owned();
                         let bridge = value["bridgeToken"].as_str().unwrap_or_default().to_owned();
-                        let title = self
-                            .theme
-                            .tr("Kettu · Interactive card", "Kettu · 交互卡片");
-                        match html_window::open(doc, bridge) {
+                        match html_window::open(doc, bridge, self.theme.zh) {
                             Ok((guard, rx)) => {
-                                guard.show(title.into(), self.theme, cx);
                                 let task = cx.spawn(async move |view, cx| {
                                     while let Ok(result) = rx.recv().await {
+                                        #[cfg(windows)]
                                         if let Ok(message) = &result
                                             && html_window::resize_height(message).is_some()
                                         {

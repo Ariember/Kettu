@@ -1077,7 +1077,7 @@ impl Workbench {
         let sent_zh = self.theme.zh;
 
         // Close any previous host frame registration for this instance while keeping a live
-        // surface intact for flicker-free in-place reload.
+        // WebView2 window intact for flicker-free in-place reload.
         let mut old_frame_id = None;
         if let Some(existing) = self.live_market.views.custom_frames.get_mut(&key) {
             old_frame_id = existing.frame_id.take();
@@ -1406,7 +1406,7 @@ impl Workbench {
                 }
             }
             FrameWindowEvent::Stopped { reason } => {
-                // Close host frame registration while keeping the current surface so the
+                // Close host frame registration while keeping the WebView2 window open so the
                 // user sees the stopped banner and can trigger an upstream reload in-place.
                 let old_fid =
                     self.live_market
@@ -2414,64 +2414,88 @@ impl Workbench {
                         *fallback_view_id = resp.fallback_view_id;
                     }
 
-                    // Reuse the GPUI surface, but give each document its own
-                    // renderer, token and event receiver. Late events from an
-                    // old document cannot be delivered under the new frame id.
-                    let existing = self
+                    let win_title = match (resp.view_title.as_deref(), resp.plugin_title.as_deref())
+                    {
+                        (Some(vt), Some(pt)) if !vt.is_empty() && !pt.is_empty() && vt != pt => {
+                            format!("{vt} — {pt}")
+                        }
+                        (Some(vt), _) if !vt.is_empty() => vt.to_owned(),
+                        (_, Some(pt)) if !pt.is_empty() => pt.to_owned(),
+                        _ => pending.key.view_id.clone(),
+                    };
+
+                    // Prefer in-place reload when this view's WebView2 window is still alive.
+                    let reloaded_in_place = self
                         .live_market
                         .views
                         .custom_frames
-                        .get(&pending.key)
-                        .and_then(|frame| frame.guard.as_ref())
-                        .map(frame_window::WindowGuard::surface);
-                    let reloading = existing.is_some();
-                    match frame_window::open(document, bridge_token, existing.unwrap_or_default()) {
-                        Ok((guard, rx)) => {
-                            self.live_market.views.frame_window_seq =
-                                self.live_market.views.frame_window_seq.saturating_add(1);
-                            let window_id = self.live_market.views.frame_window_seq;
-                            let task = cx.spawn(async move |view, cx| {
-                                while let Ok(event) = rx.recv().await {
-                                    let is_terminal = matches!(
-                                        event,
-                                        FrameWindowEvent::Closed | FrameWindowEvent::Error(_)
-                                    );
-                                    let Some(view) = view.upgrade() else {
-                                        break;
-                                    };
-                                    view.update(cx, |this, cx| {
-                                        this.handle_frame_window_event(window_id, event, cx);
-                                    });
-                                    if is_terminal {
-                                        break;
-                                    }
-                                }
-                            });
-                            if let Some(frame) =
-                                self.live_market.views.custom_frames.get_mut(&pending.key)
+                        .get_mut(&pending.key)
+                        .is_some_and(|frame| {
+                            if let Some(guard) = frame.guard.as_ref()
+                                && guard
+                                    .reload(
+                                        win_title.clone(),
+                                        document.clone(),
+                                        bridge_token.clone(),
+                                    )
+                                    .is_ok()
                             {
-                                if reloading {
-                                    guard.focus();
-                                }
+                                frame.frame_id = Some(frame_id.clone());
                                 frame.status = CustomFrameStatus::Opening;
                                 frame.trouble = None;
-                                frame.window_id = window_id;
-                                frame.frame_id = Some(frame_id);
-                                frame.guard = Some(guard);
-                                frame._task = Some(task);
                                 frame.last_dark = pending.sent_dark;
                                 frame.last_zh = pending.sent_zh;
+                                guard.focus();
+                                true
+                            } else {
+                                false
                             }
-                        }
-                        Err(code) => {
-                            self.send_frame_close(frame_id, cx);
-                            if let Some(frame) =
-                                self.live_market.views.custom_frames.get_mut(&pending.key)
-                            {
-                                frame.status = CustomFrameStatus::Error(code.to_owned());
-                                frame.guard = None;
-                                frame._task = None;
-                                frame.window_id = 0;
+                        });
+
+                    if !reloaded_in_place {
+                        match frame_window::open(win_title, document, bridge_token, self.theme.zh) {
+                            Ok((guard, rx)) => {
+                                self.live_market.views.frame_window_seq =
+                                    self.live_market.views.frame_window_seq.saturating_add(1);
+                                let window_id = self.live_market.views.frame_window_seq;
+                                let task = cx.spawn(async move |view, cx| {
+                                    while let Ok(event) = rx.recv().await {
+                                        let is_terminal = matches!(
+                                            event,
+                                            FrameWindowEvent::Closed | FrameWindowEvent::Error(_)
+                                        );
+                                        let Some(view) = view.upgrade() else {
+                                            break;
+                                        };
+                                        view.update(cx, |this, cx| {
+                                            this.handle_frame_window_event(window_id, event, cx);
+                                        });
+                                        if is_terminal {
+                                            break;
+                                        }
+                                    }
+                                });
+                                if let Some(frame) =
+                                    self.live_market.views.custom_frames.get_mut(&pending.key)
+                                {
+                                    frame.window_id = window_id;
+                                    frame.frame_id = Some(frame_id);
+                                    frame.guard = Some(guard);
+                                    frame._task = Some(task);
+                                    frame.last_dark = pending.sent_dark;
+                                    frame.last_zh = pending.sent_zh;
+                                }
+                            }
+                            Err(code) => {
+                                self.send_frame_close(frame_id, cx);
+                                if let Some(frame) =
+                                    self.live_market.views.custom_frames.get_mut(&pending.key)
+                                {
+                                    frame.status = CustomFrameStatus::Error(code.to_owned());
+                                    frame.guard = None;
+                                    frame._task = None;
+                                    frame.window_id = 0;
+                                }
                             }
                         }
                     }

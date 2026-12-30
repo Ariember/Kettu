@@ -71,7 +71,7 @@ jobs:
           else
             echo "go=false" >> "$GITHUB_OUTPUT"
           fi
-          if grep -qE '^(native/servo/.*|native/desktop/.*\.(rs|toml|lock|rc)|build/icon\.ico|native/desktop/(assets/.*|assets\.mjs|src/files_live/viewer\.html))$' <<< "$changed"; then
+          if grep -qE '^(native/desktop/.*\.(rs|toml|lock|rc)|build/icon\.ico|native/desktop/(assets/.*|assets\.mjs|src/files_live/viewer\.html|web-surface/.*))$' <<< "$changed"; then
             echo "gpui=true" >> "$GITHUB_OUTPUT"
           else
             echo "gpui=false" >> "$GITHUB_OUTPUT"
@@ -222,15 +222,16 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts --prefer-offline
-      - name: Build and test the Servo renderer
-        run: node native/servo/build.mjs --test
       - run: pnpm test:gpui
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
       - name: Check offline pages and the built-in browser
         working-directory: native/desktop
-        run: cargo test --locked --bin kettu-desktop -- hidden_servo_ servo_large_3mb_page_roundtrip builtin_browser_servo_ --ignored --test-threads=1
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: cargo test --locked --bin kettu-desktop -- hidden_webview2_ webview2_large_3mb_page_roundtrip builtin_browser_webview2_ --ignored --test-threads=1
 
   bridge:
     name: Protocol bridge

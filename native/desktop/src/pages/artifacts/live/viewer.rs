@@ -559,6 +559,7 @@ impl Workbench {
             return pane;
         };
         let is_web = matches!(detail.content, ArtifactContent::Web(_));
+        #[cfg(windows)]
         let is_canvas = matches!(detail.content, ArtifactContent::Canvas(_));
         let embed = viewer.inline(detail) && !self.live_artifacts.frame.is_detached();
         if embed {
@@ -569,6 +570,7 @@ impl Workbench {
             };
             self.ensure_inline_artifact_frame(viewer.mode, zoom, cx);
             let frame = &self.live_artifacts.frame;
+            #[cfg(windows)]
             if let Some(surface) = frame.inline_surface() {
                 pane = pane
                     .when(_frame_w < width, |b| b.bg(t.c("bg-subtle")))
@@ -644,6 +646,7 @@ impl Workbench {
     }
 
     fn artifact_overlay(&self, node: Div, _radius: f32, _modal: bool) -> Div {
+        #[cfg(windows)]
         if let Some(surface) = self.live_artifacts.frame.inline_surface() {
             return node.child(surface.overlay(_radius, _modal));
         }

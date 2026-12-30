@@ -1,14 +1,11 @@
-//! Isolated interactive cards and read-only decision previews.
+//! An isolated HTML window for interactive GenUI cards.
+
+#[cfg_attr(not(windows), allow(dead_code))]
 mod protocol;
-#[cfg(test)]
-mod tests;
+#[cfg(windows)]
+mod win;
 
-pub(super) use crate::servo_surface::WindowGuard;
-use crate::{inline_surface::Surface, servo_protocol::Shell, servo_surface::Protocol};
-
-type Event = Result<String, &'static str>;
-type EventRx = async_channel::Receiver<Event>;
-
+#[cfg(windows)]
 pub(super) fn resize_height(message: &str) -> Option<u16> {
     if message.len() > 64 {
         return None;
@@ -21,26 +18,13 @@ pub(super) fn resize_height(message: &str) -> Option<u16> {
     (160..=808).contains(&height).then_some(height as u16)
 }
 
-const CARD: Protocol<Event> = Protocol {
-    shell: Shell::Card,
-    validate: protocol::validate_open_inputs,
-    parse: |source, current, wire, token| {
-        protocol::parse_web_message(source, current, wire, token).map(Ok)
-    },
-    encode: None,
-    closed: || Ok(protocol::CANCEL_JSON.to_owned()),
-    error: Err,
-    terminal: |event| !matches!(event, Ok(message) if resize_height(message).is_some()),
-    capacity: 32,
-};
+#[cfg(windows)]
+pub(super) use win::{WindowGuard, open, open_inline};
 
-pub(super) fn open(
-    document: String,
-    bridge_token: String,
-) -> Result<(WindowGuard, EventRx), &'static str> {
-    WindowGuard::open(&CARD, document, bridge_token, Surface::default())
-}
+#[cfg(not(windows))]
+pub(super) use open as open_inline;
 
+/// Renders an isolated decision-card HTML document to a validated PNG offscreen.
 pub(crate) fn render_decision_html_png(
     document: String,
     width: u32,
@@ -48,4 +32,37 @@ pub(crate) fn render_decision_html_png(
     zh: bool,
 ) -> Result<crate::artifacts_live::frame_window::CapturedPng, &'static str> {
     crate::artifacts_live::frame_window::capture_png(document, width, height, zh)
+}
+
+#[cfg(not(windows))]
+pub(super) use crate::web_surface::WindowGuard;
+
+#[cfg(not(windows))]
+type EventRx = async_channel::Receiver<Result<String, &'static str>>;
+
+#[cfg(not(windows))]
+pub(super) fn open(
+    document: String,
+    bridge_token: String,
+    zh: bool,
+) -> Result<(WindowGuard, EventRx), &'static str> {
+    crate::web_surface::open(
+        if zh {
+            "Kettu · 交互卡片"
+        } else {
+            "Kettu · Interactive card"
+        }
+        .into(),
+        document,
+        bridge_token,
+        crate::web_surface::Protocol {
+            validate: protocol::validate_open_inputs,
+            parse: |source, current, wire, token| {
+                protocol::parse_web_message(source, current, wire, token).map(Ok)
+            },
+            encode: None,
+            closed: || Ok(protocol::CANCEL_JSON.to_owned()),
+            error: Err,
+        },
+    )
 }

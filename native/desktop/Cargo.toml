@@ -41,7 +41,6 @@ gpui-intelligent-ui = { git = "https://github.com/Ariember/gpui-intelligent-ui.g
 gpui-kit-assets = "=1.2.0"
 icu_segmenter = { version = "2.4", default-features = false, features = ["compiled_data"] }
 kettu-markdown = { path = "../markdown" }
-kettu-servo-protocol = { path = "../servo/protocol" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 psl = "2"
 pulldown-cmark = { version = "0.13", default-features = false }
@@ -68,10 +67,16 @@ test = true
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
+webview2-com = "=0.39.1"
 windows = { version = "=0.62.2", features = [
   "Win32_Foundation",
+  "Win32_Graphics_Gdi",
   "Win32_System_Com",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Threading",
   "Win32_UI_Shell",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_WindowsAndMessaging",
 ] }
 windows-sys = { version = "0.61", features = [
@@ -95,10 +100,6 @@ woff2-patched = "0.4"
 
 [profile.dev]
 debug = 0
-
-# Keep the per-pixel RGBA to BGRA conversion fast during interactive development.
-[profile.dev.package.kettu-servo-protocol]
-opt-level = 3
 
 [profile.release]
 strip = true

@@ -136,9 +136,6 @@ impl Workbench {
             || self.sidebar.has_popup()
             || self.has_blocking_non_overlay_popup()
             || self.settings.recording_shortcut();
-        if crate::inline_surface::owns_navigation(event, window) {
-            return false;
-        }
         let Some(direction) = mouse_nav_direction(event.button, blocked) else {
             return false;
         };

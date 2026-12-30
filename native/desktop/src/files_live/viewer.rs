@@ -186,7 +186,12 @@ impl Workbench {
             getrandom::fill(&mut bytes).map_err(|_| "request_failed")?;
             let token = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
             let html = document(kind, dark, zh, &token);
-            frame_window::open(html, token, Default::default())
+            let title = if zh {
+                "Kettu · 文件预览"
+            } else {
+                "Kettu · File preview"
+            };
+            frame_window::open(title.into(), html, token, zh)
         });
         let events = cx.spawn(async move |this, cx| {
             let Ok((guard, rx)) = opening.await else {
@@ -335,8 +340,9 @@ impl Workbench {
 mod tests {
     use super::*;
 
-    use std::time::{Duration, Instant};
+    #[cfg(windows)]
     fn recv(rx: &async_channel::Receiver<FrameWindowEvent>) -> FrameWindowEvent {
+        use std::time::{Duration, Instant};
         let deadline = Instant::now() + Duration::from_secs(25);
         loop {
             match rx.try_recv() {
@@ -348,9 +354,10 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
-    #[ignore = "requires the Servo renderer with its media runtime"]
-    fn hidden_servo_plays_audio_from_viewer_part() {
+    #[ignore = "requires Windows Evergreen WebView2 Runtime"]
+    fn hidden_webview2_plays_audio_from_viewer_part() {
         let token = "b".repeat(64);
         let html = document(Kind::Audio, true, true, &token).replace(
             "player.src = url",
@@ -362,10 +369,11 @@ mod tests {
                 send(advanced && player.controls && player.duration === 1 ? 'closed' : 'reload')
             })
             player.addEventListener('error', () => send('reload'))
-            player.src = url
-            player.play().catch(() => send('reload'))"#,
+            player.addEventListener('loadedmetadata', () => send('live'), { once: true })
+            document.addEventListener('click', () => player.play().catch(() => send('reload')), { once: true })
+            player.src = url"#,
         );
-        let (guard, rx) = frame_window::open(html, token, Default::default()).unwrap();
+        let (guard, rx) = frame_window::open("test".into(), html, token, true).unwrap();
         assert_eq!(recv(&rx), FrameWindowEvent::Live);
         // One second of mono silence at 8 kHz, 8-bit unsigned PCM.
         let mut wav = b"RIFF\x64\x1f\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0data\x40\x1f\0\0".to_vec();
@@ -374,12 +382,16 @@ mod tests {
             "mime":"audio/wav","size":wav.len(),"offset":0,"end":wav.len(),
             "data":crate::base64::encode_base64(&wav)
         })));
+        // WebView2 requires user activation to play audio, even when muted.
+        assert_eq!(recv(&rx), FrameWindowEvent::Live);
+        guard.click_for_test();
         assert_eq!(recv(&rx), FrameWindowEvent::Closed);
     }
 
+    #[cfg(windows)]
     #[test]
-    #[ignore = "requires the Servo renderer"]
-    fn hidden_servo_renders_pdf_page_from_viewer_part() {
+    #[ignore = "requires Windows Evergreen WebView2 Runtime"]
+    fn hidden_webview2_renders_pdf_page_from_viewer_part() {
         let token = "a".repeat(64);
         let html = document(Kind::Pdf, false, false, &token).replace(
             "startViewer()</script>",
@@ -391,7 +403,7 @@ mod tests {
             }).observe(main, {childList:true,subtree:true})
             startViewer()</script>"#,
         );
-        let (guard, rx) = frame_window::open(html, token, Default::default()).unwrap();
+        let (guard, rx) = frame_window::open("test".into(), html, token, false).unwrap();
         assert_eq!(recv(&rx), FrameWindowEvent::Live);
         let mut pdf = String::from("%PDF-1.4\n");
         let mut xref = String::from("xref\n0 4\n0000000000 65535 f \n");

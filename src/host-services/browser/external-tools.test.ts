@@ -407,7 +407,7 @@ async function connectMockExtension(
 }
 
 describe('ExternalBrowserTools (mocked CDP & mocked Extension)', () => {
-  it('retires Servo generations across bridge replacement and rejects unapproved location commits', async () => {
+  it('retires WebView2 generations across bridge replacement and rejects unapproved location commits', async () => {
     const root = await mkdtemp(join(tmpdir(), 'kettu-builtin-'))
     const origins = new BrowserOrigins(await BrowserOriginStore.load(root), {
       asked: () => {},
@@ -465,20 +465,44 @@ describe('ExternalBrowserTools (mocked CDP & mocked Extension)', () => {
       tools.builtin!.receive(7, { generation: current, seq: 2, url: 'http://localhost:5173/stale' })
       tools.builtin!.receive(8, { generation: current, url: 'https://unexpected.test/' })
       expect(frames).toHaveLength(count)
-      tools.builtin!.receive(7, {
-        generation: current,
-        url: 'http://localhost:5173/next',
-        loading: true,
-      })
+      tools.builtin!.receive(7, { generation: current, loading: true })
       expect(frames.at(-1)).toMatchObject({ op: 'state', control: 'private', loading: true })
       tools.builtin!.receive(7, {
         generation: current,
         url: 'http://localhost:5173/next',
+        title: 'Next',
+      })
+      expect(frames.at(-1)).toMatchObject({ loading: true, title: 'Next' })
+      tools.builtin!.receive(7, { generation: current, loading: false })
+      expect(frames.at(-1)).toMatchObject({
+        op: 'state',
+        control: 'private',
+        url: 'http://localhost:5173/next',
+        title: 'Next',
         loading: false,
       })
-      expect(frames.at(-1)).toMatchObject({ op: 'state', control: 'private', loading: false })
+      tools.builtin!.receive(7, {
+        generation: current,
+        seq: 0,
+        url: 'about:blank',
+        error: 'navigation_failed',
+      })
+      expect(frames.at(-1)).toMatchObject({
+        op: 'state',
+        control: 'private',
+        url: 'http://localhost:5173/next',
+        error: true,
+      })
       tools.builtin!.receive(7, { generation: current, url: 'https://unexpected.test/' })
       expect(frames.at(-1)).toMatchObject({ op: 'close', generation: current, error: true })
+      const blankBeforeNav = frames.length
+      await tools.builtin!.user('local', { op: 'new', generation: 0 })
+      const blankGen = frames.at(-1)!.generation
+      await tools.builtin!.user('local', { op: 'share', generation: blankGen })
+      const afterCreate = frames.length
+      tools.builtin!.receive(7, { generation: blankGen, seq: 0, url: 'about:blank', title: '' })
+      expect(frames.slice(blankBeforeNav).some((frame) => frame.op === 'close')).toBe(false)
+      expect(frames).toHaveLength(afterCreate)
       const withCredentials = await attach()
       tools.builtin!.receive(7, {
         generation: withCredentials,
@@ -569,7 +593,7 @@ describe('ExternalBrowserTools (mocked CDP & mocked Extension)', () => {
       expect(targetsVal.currentTarget.online).toBe(false)
       expect(targetsVal.targets.some((t) => t.id === 'autoconnect')).toBe(true)
 
-      // 2. A host without a local Servo bridge cannot select the built-in target.
+      // 2. A host without a local WebView2 bridge cannot select the built-in target.
       const builtinAns = await tools.call(2, 'sess-1', 'browser_select_target', {
         target: 'builtin',
       })

@@ -1,5 +1,5 @@
 // Trusted parent-shell + sandboxed inner document builder for custom plugin HTML views
-// running in an isolated Servo process.
+// running in an isolated WebView.
 //
 // Security boundaries:
 // - Mirrors upstream `plugin-frame/document.ts`, `plugin-frame/runtime.ts`, and
@@ -44,7 +44,7 @@ export interface BuiltPluginFrameWindow {
 }
 
 /**
- * Max UTF-8 bytes for the shell and its inner document sent to Servo.
+ * Max UTF-8 bytes for the shell and its inner document sent to the WebView.
  * Raw plugin HTML is still strictly capped at `PLUGIN_FRAME_LIMITS.html`
  * (8 MiB); the extra headroom absorbs `safeInlineJson` escaping on large HTML pages.
  */
@@ -364,7 +364,7 @@ export function buildPluginFrameWindow(input: BuildPluginFrameWindowInput): Buil
   const shellScript = `(function(){
 'use strict';
 var BRIDGE_TOKEN=${safeInlineJson(bridgeToken)};
-var bridge=window.kettuHost;
+var bridge=window.chrome&&window.chrome.webview;
 var INNER_DOC=${safeInlineJson(innerDoc)};
 var FRAME_READY=${safeInlineJson(FRAME_READY)};
 var FRAME_PORT=${safeInlineJson(FRAME_PORT)};

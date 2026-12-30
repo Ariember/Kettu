@@ -715,8 +715,15 @@ impl Render for Workbench {
             root = root.child(sample);
         }
         root = root.children(self.startup_exit(window, cx));
-        block_surfaces |= self.header_popup.finish_frame(block_surfaces);
-        root = root.child(crate::inline_surface::finish_frame(block_surfaces));
+        let header_open = self.header_popup.finish_frame(block_surfaces);
+        #[cfg(windows)]
+        {
+            root = root.child(crate::inline_surface::finish_frame(
+                block_surfaces || header_open,
+            ));
+        }
+        #[cfg(not(windows))]
+        let _ = header_open;
         if let Some((banner, _)) = recovery {
             col()
                 .size_full()

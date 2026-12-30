@@ -427,7 +427,7 @@ async function run() {
       rowService.close()
     }
 
-    // The real host dispatcher drives a row-scoped fake of the private Servo pipe.
+    // The real host dispatcher drives a row-scoped fake of the private WebView2 pipe.
     const browserFrames = []
     const draftFrames = []
     let formReady = true
@@ -634,10 +634,12 @@ async function run() {
       local.receiveBuiltin(9, { generation, url: 'https://wrong.test/' })
       local.receiveBuiltin(7, { generation: generation + 1, url: 'https://stale.test/' })
       assert.equal((await invoke('browser_snapshot')).result.value.url, url)
-      for (const code of ['invalid', 'timeout', 'stale_ref', 'not_allowed']) {
+      for (const code of ['invalid', 'timeout', 'stale_ref', 'not_allowed', 'unavailable']) {
         nextTreeError = code
         assert.equal((await invoke('browser_snapshot')).error.code, code)
       }
+      nextTreeError = 'invalid_result'
+      assert.equal((await invoke('browser_snapshot')).error.code, 'invalid')
       assert.match((await invoke('browser_snapshot')).result.value.snapshot, /Save/)
       const event = (method, value) => local.receiveBuiltin(7, { generation, method, value })
       event('Runtime.consoleAPICalled', { type: 'warning', args: [{ value: 'Fixture warning' }] })

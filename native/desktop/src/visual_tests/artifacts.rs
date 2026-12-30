@@ -21,7 +21,7 @@ fn capture_artifact_library_and_viewer() {
 }
 
 #[test]
-#[ignore = "requires Servo, a Windows graphics session and an isolated test process"]
+#[ignore = "requires WebView2, a Windows graphics session and an isolated test process"]
 fn capture_thread_artifact_card() {
     let page = r#"<!doctype html><meta charset="utf-8"><style>
         body { margin: 32px 10%; color: #193b41; font: 20px/1.5 sans-serif; background: white }

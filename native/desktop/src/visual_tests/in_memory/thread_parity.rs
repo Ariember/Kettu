@@ -281,7 +281,7 @@ fn memory_row(id: &str, status: &str, step: bool) -> serde_json::Value {
     let mut review = json!({
         "kind":"memory", "digest":id.repeat(64), "status":status, "op":"update",
         "memory":{"layer":if step { "project" } else { "global" }, "step":step,
-            "title":"GPUI / Windows 离线交互卡、内嵌视图与 Servo ".repeat(6)}
+            "title":"GPUI / Windows 离线交互卡、内嵌视图与 WebView2 ".repeat(6)}
     });
     if status == "applied" {
         review["botLinks"] =

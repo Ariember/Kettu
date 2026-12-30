@@ -40,7 +40,7 @@ function checkHostBridge({ document: html, bridgeToken }) {
   const elements = { 'kpf-frame': frame, 'kpf-reload': button, 'kpf-banner': banner }
   vm.runInNewContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], {
     window: {
-      kettuHost: bridge,
+      chrome: { webview: bridge },
       addEventListener(type, fn) {
         if (type === 'message') receiveFrame = fn
       },
@@ -60,7 +60,7 @@ function checkHostBridge({ document: html, bridgeToken }) {
   assert.ok(html.includes('sandbox="allow-scripts"'))
   assert.ok(frame.srcdoc.includes("connect-src 'none'"))
   assert.ok(!frame.srcdoc.includes(bridgeToken))
-  assert.ok(!frame.srcdoc.includes('kettuHost'))
+  assert.ok(!frame.srcdoc.includes('chrome.webview'))
   const ready = {
     source: frame.contentWindow,
     origin: 'null',
@@ -111,24 +111,21 @@ function checkHostBridge({ document: html, bridgeToken }) {
 async function checkViewerBridge() {
   const viewerPath = path.join(import.meta.dirname, '../src/files_live/viewer.html')
   const html = await readFile(viewerPath, 'utf8')
+  const bridge = await readFile(path.join(import.meta.dirname, '../web-surface/bridge.js'), 'utf8')
   const token = 'a'.repeat(64)
   const script = html.match(/<script>([\s\S]*?)<\/script>/)[1].replace('{{token}}', token)
   function openViewer() {
     const posted = []
     const blobs = []
     const status = {}
-    let receive
-    const kettuHost = {
-      addEventListener(type, fn) {
-        assert.equal(type, 'message')
-        receive = fn
-      },
+    const kettu = {
       postMessage(raw) {
         posted.push(JSON.parse(raw))
       },
     }
-    vm.runInNewContext(script + '\nstartViewer()', {
-      window: { kettuHost, addEventListener() {} },
+    const context = vm.createContext({
+      webkit: { messageHandlers: { kettu } },
+      addEventListener() {},
       document: {
         documentElement: { lang: 'en' },
         getElementById: () => status,
@@ -146,6 +143,10 @@ async function checkViewerBridge() {
       clearTimeout() {},
       setTimeout() {},
     })
+    context.window = context
+    vm.runInContext(bridge, context)
+    vm.runInContext(script + '\nstartViewer()', context)
+    const receive = ({ data }) => context.__kettuTell(JSON.stringify(data))
     assert.deepEqual(posted, [{ token, data: { t: 'live' } }])
     return { receive, posted, blobs, status }
   }

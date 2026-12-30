@@ -542,9 +542,10 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
-    #[ignore = "requires the Servo renderer"]
-    fn hidden_servo_gallery_thumbnail_preserves_page_content() {
+    #[ignore = "requires the installed WebView2 runtime"]
+    fn hidden_webview2_gallery_thumbnail_preserves_page_content() {
         let page = "<!doctype html><style>body{background:#1139c9}</style>";
         let png = frame_window::capture_png(page.into(), VIEWPORT.0, VIEWPORT.1, true).unwrap();
         let card = thumbnail(&png.png_bytes, false).unwrap();

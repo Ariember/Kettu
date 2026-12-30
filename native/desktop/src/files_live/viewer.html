@@ -44,7 +44,7 @@
       const element = (id) => document.getElementById(id)
       const main = document.querySelector('main')
       const statusLine = element('status')
-      const bridge = window.kettuHost
+      const bridge = window.chrome?.webview
       const send = (t) => bridge.postMessage(JSON.stringify({ token, data: { t } }))
       const loading = tr('Loading…', '加载中…')
       statusLine.textContent = loading

@@ -53,8 +53,7 @@ assert.deepEqual(
 const sourceDir = join(dist, pkgName)
 const filename = installerArtifact(target, version)
 const outFile = join(dist, filename)
-const renderer = join('servo', 'kettu-servo')
-const helpers = ['kettu-browser-host', 'kettu-mcp-bridge', renderer]
+const unixHelpers = ['kettu-browser-host', 'kettu-mcp-bridge', 'kettu-web-surface']
 assert(!existsSync(outFile), `Installer already exists: ${outFile}`)
 
 /** @param {string} dir */
@@ -81,7 +80,7 @@ function verifyInstalledLayout({ executable, noticesDir, runtime }) {
     'LICENSE-Pinara',
     'desktop.cjs',
     'live-host.cjs',
-    ...helpers.map((name) => name + suffix),
+    'kettu-browser-host' + suffix,
     'thread-worker.cjs',
     'usage-worker.cjs',
     'session-router.cjs',
@@ -89,6 +88,8 @@ function verifyInstalledLayout({ executable, noticesDir, runtime }) {
     'cline-host.cjs',
     'plugin-host.cjs',
     'agents-cli.cjs',
+    'kettu-mcp-bridge' + suffix,
+    ...(process.platform === 'win32' ? [] : ['kettu-web-surface']),
     'quickjs.wasm',
     'device-worker.cjs',
   ]) {
@@ -96,7 +97,7 @@ function verifyInstalledLayout({ executable, noticesDir, runtime }) {
     assert(stat.isFile() && stat.size > 0, `Expected a nonempty runtime/${file}`)
   }
   if (process.platform !== 'win32') {
-    for (const name of helpers) {
+    for (const name of unixHelpers) {
       accessSync(join(runtime, name), constants.X_OK)
     }
   }
@@ -403,30 +404,23 @@ function linuxDependencies(stage, optDir) {
     [
       '-O',
       join(optDir, 'Kettu'),
-      ...['node', 'kettu-host.node', ...helpers].map((name) => join(runtime, name)),
+      ...['node', 'kettu-host.node', ...unixHelpers].map((name) => join(runtime, name)),
       ...(existsSync(driver) ? [driver] : []),
     ],
     { cwd: stage, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] },
   )
   const linked = /^shlibs:Depends=(.+)$/m.exec(output)?.[1]
   assert(linked, 'dpkg-shlibdeps did not report any runtime dependencies')
-  // GPUI loads display libraries and GStreamer discovers media plugins at runtime.
+  // GPUI also opens display and graphics libraries dynamically.
   const packages = new Set(linked.split(', ').map((dep) => dep.split(' ')[0]))
-  const dynamic = [
+  const display = [
     'libx11-xcb1',
     'libxcb1',
     'libxkbcommon-x11-0',
     'libwayland-client0',
     'libvulkan1',
-    'gstreamer1.0-gl',
-    'gstreamer1.0-plugins-base',
-    'gstreamer1.0-plugins-good',
-    'gstreamer1.0-plugins-bad',
-    'gstreamer1.0-libav',
-    'gstreamer1.0-pulseaudio',
-    'gstreamer1.0-nice',
   ]
-  return [linked, ...dynamic.filter((name) => !packages.has(name))].join(', ')
+  return [linked, ...display.filter((name) => !packages.has(name))].join(', ')
 }
 
 function buildLinuxInstaller() {
@@ -449,7 +443,7 @@ function buildLinuxInstaller() {
     cpSync(sourceDir, optDir, { recursive: true, verbatimSymlinks: true })
     chmodSync(join(optDir, 'Kettu'), 0o755)
     chmodSync(join(optDir, 'runtime', 'node'), 0o755)
-    chmodSync(join(optDir, 'runtime', renderer), 0o755)
+    chmodSync(join(optDir, 'runtime', 'kettu-web-surface'), 0o755)
     symlinkSync('/opt/Kettu/Kettu', join(binDir, 'kettu'))
 
     const desktopEntry = `[Desktop Entry]

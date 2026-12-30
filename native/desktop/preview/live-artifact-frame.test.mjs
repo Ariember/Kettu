@@ -37,13 +37,15 @@ function checkThemeUpdates(built, palettes, followsTheme) {
       addEventListener: (_, fn) => {
         frameMessage = fn
       },
-      kettuHost: {
-        addEventListener(type, fn) {
-          assert.equal(type, 'message')
-          hostMessage = fn
-        },
-        postMessage(raw) {
-          posted.push(JSON.parse(raw))
+      chrome: {
+        webview: {
+          addEventListener(type, fn) {
+            assert.equal(type, 'message')
+            hostMessage = fn
+          },
+          postMessage(raw) {
+            posted.push(JSON.parse(raw))
+          },
         },
       },
     },
@@ -56,7 +58,7 @@ function checkThemeUpdates(built, palettes, followsTheme) {
     },
   })
   assert.ok(!frame.srcdoc.includes(built.bridgeToken))
-  assert.ok(!frame.srcdoc.includes('kettuHost'))
+  assert.ok(!frame.srcdoc.includes('chrome.webview'))
   const switchTo = (mode) => {
     const data = { t: 'theme', mode, tokens: palettes[mode] }
     hostMessage({ data: { token: built.bridgeToken, data } })
@@ -109,7 +111,7 @@ function inlineFrame(built) {
   const sent = []
   const port = { postMessage: (message) => sent.push(message) }
   let hostMessage, frameMessage
-  const kettuHost = {
+  const webview = {
     addEventListener(type, fn) {
       assert.equal(type, 'message')
       hostMessage = fn
@@ -130,7 +132,7 @@ function inlineFrame(built) {
       addEventListener: (_, fn) => {
         frameMessage = fn
       },
-      kettuHost,
+      chrome: { webview },
     },
     MessageChannel: class {
       port1 = port
@@ -189,7 +191,7 @@ function inlineFrame(built) {
     window,
     document,
     paints,
-    kettuHost,
+    webview,
   }
 }
 
@@ -251,7 +253,7 @@ function checkPageTracking(built) {
 }
 
 function checkInlineControls(built, threadId, offset) {
-  const { send, select, sent, posted, inner, side, page, status, kettuHost } = inlineFrame(built)
+  const { send, select, sent, posted, inner, side, page, status, webview } = inlineFrame(built)
   const forged = { t: 'position', kind: 'web', index: 1, revision: 1 }
   send(forged)
   inner.postMessage(forged)
@@ -288,15 +290,15 @@ function checkInlineControls(built, threadId, offset) {
   send({ t: 'threads', threads: [] })
   send({ t: 'mode', mode: null })
   assert.equal(side.hidden, false)
-  const post = kettuHost.postMessage
-  kettuHost.postMessage = () => {
+  const post = webview.postMessage
+  webview.postMessage = () => {
     throw new Error('private failure')
   }
   save.listeners.click()
   assert.equal(side.inert, false)
   assert.equal(status.className, 'kaf-status err')
   assert.ok(!status.text.includes('private failure'))
-  kettuHost.postMessage = post
+  webview.postMessage = post
   save.listeners.click()
   assert.deepEqual(posted.at(-1), {
     t: 'editElement',
@@ -318,13 +320,13 @@ function checkInlineControls(built, threadId, offset) {
   assert.deepEqual(posted.at(-1), { t: 'navigate', path: 'next.html' })
 }
 
-// Only the hidden Servo integration test runs this driver. It exercises real DOM events,
+// Only the hidden WebView2 integration test runs this driver. It exercises real DOM events,
 // preview updates and retries while keeping all calls to the native bridge in the production code.
 function inlineBrowserFixture() {
   const sourceText = `<!doctype html><body><h1>Waiting</h1><button>Old heading</button>
     <script>
-    let hasHost = typeof window.kettuHost !== 'undefined'
-    try { hasHost ||= typeof parent.kettuHost !== 'undefined' } catch {}
+    let hasHost = typeof window.chrome?.webview !== 'undefined'
+    try { hasHost ||= typeof parent.chrome?.webview !== 'undefined' } catch {}
     if (hasHost) throw new Error('Host exposed to sandboxed content')
     const heading = document.querySelector('h1')
     const button = document.querySelector('button')
@@ -367,7 +369,7 @@ function inlineBrowserFixture() {
       if (event.source !== frame.contentWindow || event.origin !== 'null') return
       if (event.data === 'preview-applied') save()
     })
-    window.kettuHost.addEventListener('message', event => {
+    window.chrome.webview.addEventListener('message', event => {
       const command = event.data.data
       if (command.t === 'result' && command.error) save()
     })

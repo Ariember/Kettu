@@ -1622,10 +1622,15 @@ export class BrowserCdp {
   ): Promise<{ outline: string; refs: Map<string, number>; nav: number }> {
     // Each frame has a tree of its own; the same-origin ones sit under their iframe's node.
     const nodes: AXNode[] = []
-    for (const frameId of await this.frameIds(sessionId)) {
+    const frames = await this.frameIds(sessionId)
+    for (const frameId of frames) {
       const tree = await this.send<{ nodes: AXNode[] }>(sessionId, 'Accessibility.getFullAXTree', {
         frameId,
-      }).catch(() => null)
+      }).catch((error: unknown) => {
+        // Child frames can disappear. A rejected main-frame read cannot produce a snapshot.
+        if (frameId === frames[0] && error instanceof ToolFailure) throw error
+        return null
+      })
       if (!tree) continue
       if (nodes.length === 0) nodes.push(...tree.nodes)
       else nodes.push(...tree.nodes.filter((node) => node.role?.value !== 'RootWebArea'))
