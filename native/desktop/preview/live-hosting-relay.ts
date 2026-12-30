@@ -31,11 +31,14 @@ import {
 } from '../../../src/host-services/relay-token'
 import { buildHostRelayPayload } from '../../../src/remote-host/host-relay'
 import { openRelaySocket, readRelayInfo } from '../../../src/remote-host/relay-net'
-import { RemoteRegions, type RemoteRegionsOptions } from '../../../src/remote-host/relay-regions'
+import type { RemoteRegions, RemoteRegionsOptions } from '../../../src/remote-host/relay-regions'
 import { RelaySwitch } from '../../../src/remote-host/relay-switch'
 import type { RemoteServer, ServerRegions } from '../../../src/remote-host/server'
 import type { RelayAccount } from './live-remote-relay'
+import { enabledSlot, slotInfo } from './live-hosting-status'
 import { PreviewError } from './protocol'
+
+export { enabledSlot, idleRelay } from './live-hosting-status'
 
 type Remote = SettingsFile['remote']
 type Grant = Awaited<ReturnType<RelayAccount['relayGrant']>>
@@ -111,40 +114,6 @@ const MOVE_WAIT_MS = 2000
 const RETRY_MS = 60_000
 const MAX_TIMER = 2 ** 31 - 1
 const GROUPS: RelayGroup[] = ['official', 'community']
-
-export function enabledSlot(remote: Remote, slot: string): boolean {
-  if (slot === 'official') return remote.officialRelay
-  if (slot === 'community') return remote.communityRelay
-  return remote.ownRelays.some((entry) => entry.enabled && slot === 'own:' + entry.id)
-}
-
-function slotInfo(remote: Remote, slot: string) {
-  const own = remote.ownRelays.find((entry) => 'own:' + entry.id === slot)
-  return {
-    slot,
-    enabled: enabledSlot(remote, slot),
-    ...(own
-      ? { name: own.name || own.url, url: own.url, alias: own.name ?? '', pinned: own.pin !== null }
-      : {}),
-  }
-}
-
-export function idleRelay(remote: Remote): WireHostingRelay {
-  return {
-    mode: remote.relayMode,
-    webhookRelayId: remote.webhookRelayId ?? null,
-    discoverable: remote.discoverable,
-    listed: false,
-    measuring: false,
-    pools: remote.relayOrder.map((slot) => ({
-      ...slotInfo(remote, slot),
-      state: 'off',
-      connected: 0,
-      rtt: null,
-      nodes: [],
-    })),
-  }
-}
 
 export class HostingRelays {
   private remote: Remote
@@ -598,7 +567,12 @@ export class HostingRelays {
   }
 
   private async loadRegions(): Promise<RemoteRegions | null> {
-    const load = this.options.loadRegions ?? RemoteRegions.load
+    let load = this.options.loadRegions
+    if (!load) {
+      const { RemoteRegions } = await import('../../../src/remote-host/relay-regions')
+      if (this.closed) return null
+      load = RemoteRegions.load
+    }
     return load({
       userDataPath: this.options.profile,
       main: RELAY_URL,

@@ -4515,6 +4515,7 @@ dependencies = [
  "html5ever 0.35.0",
  "icu_segmenter",
  "image",
+ "kettu-host-core",
  "kettu-markdown",
  "psl",
  "pulldown-cmark",
@@ -4537,6 +4538,10 @@ dependencies = [
  "windows-sys 0.61.2",
  "woff2-patched",
 ]
+
+[[package]]
+name = "kettu-host-core"
+version = "0.1.0"
 
 [[package]]
 name = "kettu-markdown"

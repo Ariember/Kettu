@@ -4,6 +4,8 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AgentId } from '@shared/thread'
 import { inUsageWorker } from '../testing/usage-worker'
+import { UsageDb } from './db'
+import { resolveStatsKernel, type NativeUsageReads } from './native-stats'
 import { UsageManager } from './manager'
 import type { LogReader, UsageRow } from './model'
 import type { UsageReply } from './protocol'
@@ -48,7 +50,11 @@ describe('idle usage workers', () => {
     vi.useRealTimers()
   })
 
-  function open(readers: LogReader[] = [], beforeExit?: Promise<void>) {
+  function open(
+    readers: LogReader[] = [],
+    beforeExit?: Promise<void>,
+    nativeReads?: NativeUsageReads,
+  ) {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     const home = tempDir()
     const retiring = Promise.withResolvers<void>()
@@ -74,6 +80,7 @@ describe('idle usage workers', () => {
     })
     const store = new UsageStore({
       file: path.join(home, 'usage.db'),
+      ...(nativeReads && { nativeReads }),
       createWorker,
       log,
       onChanged: () => {},
@@ -82,6 +89,147 @@ describe('idle usage workers', () => {
     })
     return { store, home, createWorker, terminate, retiring, stopped, log, onStatus }
   }
+
+  it('reads the sidebar through Rust, shares the writer while open and releases it again', async () => {
+    const native = resolveStatsKernel()
+    const readStats = vi.fn(native.usageReadStats.bind(native))
+    const readTotals = vi.fn(native.usageReadTotals.bind(native))
+    const { store, home, createWorker, stopped, log } = open([], undefined, {
+      usageReadStats: readStats,
+      usageReadTotals: readTotals,
+    })
+    const row = makeRow({ key: 'turn', agentId: 'codex', source: 'kettu' })
+    const db = UsageDb.open(path.join(home, 'usage.db'), log)
+    db.write([row])
+    const from = row.at - 900_000
+    const to = row.at + 900_000
+    const expected = db.totals(from, to, { codex: 'kettu' })
+    db.close()
+    const manager = new UsageManager({
+      store,
+      readers: [],
+      fromComputer: false,
+      platform: process.platform,
+      home,
+      env: async () => ({}),
+      isScratch: () => false,
+      log,
+      changed: () => {},
+      status: () => {},
+    })
+    try {
+      manager.start()
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(readStats).not.toHaveBeenCalled()
+      expect(createWorker).not.toHaveBeenCalled()
+      const [total, status] = await Promise.all([manager.total(from, to), manager.loadStatus()])
+      expect(status.unavailable).toBe(false)
+      expect(total.byAgent.codex).toBe(1200)
+      expect(readStats).toHaveBeenCalledTimes(1)
+      expect(readTotals).toHaveBeenCalledTimes(1)
+      expect(await store.totals(from, to, { codex: 'kettu' })).toEqual(expected)
+      expect(await store.ready).toBe('ok')
+      expect(createWorker).not.toHaveBeenCalled()
+
+      const write = store.write([{ ...row, key: 'next' }])
+      const updated = manager.total(from, to)
+      expect(await write).toBe(1)
+      expect((await updated).byAgent.codex).toBe(2400)
+      expect(createWorker).toHaveBeenCalledTimes(1)
+      expect(readTotals).toHaveBeenCalledTimes(2)
+      await vi.advanceTimersByTimeAsync(150_000)
+      await stopped.promise
+      expect((await manager.total(from, to)).byAgent.codex).toBe(2400)
+      expect(readTotals).toHaveBeenCalledTimes(3)
+      expect(createWorker).toHaveBeenCalledTimes(1)
+    } finally {
+      await manager.close()
+    }
+  })
+
+  it('forwards cancellation to a scan queued behind a native read without waking an idle worker', async () => {
+    const gate = Promise.withResolvers<void>()
+    const native = resolveStatsKernel()
+    const reader: LogReader = {
+      agentId: 'codex',
+      locations: () => [],
+      async scan({ signal }) {
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        signal.throwIfAborted()
+        return true
+      },
+    }
+    const { store, home, createWorker } = open([reader], undefined, {
+      async usageReadStats(file, now) {
+        await gate.promise
+        return native.usageReadStats(file, now)
+      },
+      usageReadTotals: native.usageReadTotals.bind(native),
+    })
+    try {
+      const first = store.stats()
+      const idleCancel = store.cancel()
+      const scan = store.scan({ agents: ['codex'], envs: {}, home, platform: process.platform })
+      const cancel = store.cancel()
+      expect(createWorker).not.toHaveBeenCalled()
+      gate.resolve()
+      await Promise.all([first, idleCancel, cancel])
+      await expect(scan).resolves.toMatchObject({ cancelled: true, results: [] })
+      expect(createWorker).toHaveBeenCalledTimes(1)
+    } finally {
+      gate.resolve()
+      await store.close()
+    }
+  })
+
+  it('orders writes and shutdown behind a one-shot database open', async () => {
+    const gate = Promise.withResolvers<void>()
+    const native = resolveStatsKernel()
+    const { store, createWorker } = open([], undefined, {
+      async usageReadStats(file, now) {
+        await gate.promise
+        return native.usageReadStats(file, now)
+      },
+      usageReadTotals: native.usageReadTotals.bind(native),
+    })
+    const first = store.stats()
+    const ready = store.ready
+    const write = store.write([makeRow({ key: 'turn', agentId: 'codex', source: 'kettu' })])
+    const last = store.stats()
+    const close = store.close()
+    expect(createWorker).not.toHaveBeenCalled()
+    gate.resolve()
+    await expect(first).resolves.toEqual([])
+    await expect(ready).resolves.toBe('created')
+    await expect(write).resolves.toBe(1)
+    await expect(last).resolves.toMatchObject([{ agentId: 'codex', rows: 1 }])
+    await close
+    expect(createWorker).toHaveBeenCalledTimes(1)
+    await expect(store.stats()).rejects.toThrow('closed')
+  })
+
+  it('reports incompatible schemas and read failures without starting a second owner', async () => {
+    const { store, createWorker, log, onStatus } = open([], undefined, {
+      async usageReadStats() {
+        return { status: 'newer', logs: [{ level: 'warn', message: 'newer schema' }], rows: [] }
+      },
+      async usageReadTotals() {
+        throw new Error('database is locked')
+      },
+    })
+    try {
+      await expect(store.stats()).rejects.toThrow('not open')
+      expect(await store.ready).toBe('newer')
+      expect(onStatus).toHaveBeenCalledWith('newer')
+      expect(log).toHaveBeenCalledWith('warn', 'Usage: newer schema')
+      await expect(store.totals(0, 1, {})).rejects.toThrow('database is locked')
+      expect(onStatus).toHaveBeenCalledWith('unavailable')
+      expect(log).toHaveBeenCalledWith('error', expect.stringContaining('database is locked'))
+      expect(createWorker).not.toHaveBeenCalled()
+    } finally {
+      await store.close()
+    }
+  })
 
   it('waits for the first scheduled scan before opening an unused database', async () => {
     const scanned = Promise.withResolvers<void>()

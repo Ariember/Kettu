@@ -4,7 +4,7 @@ import { lstat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { readJsonFile, writeFileAtomic } from '../../../src/host-services/json-file'
 import type { DirectListenerOptions } from '../../../src/remote-host/direct'
-import { WebServer } from '../../../src/remote-host/web'
+import type { WebServer } from '../../../src/remote-host/web'
 import { PreviewError } from './protocol'
 
 // Only public packaged web client assets are served; adjacent host bundles, source maps,
@@ -119,14 +119,17 @@ export class HostingWeb {
     if (!enabled) this.current?.endAll()
   }
 
-  listener({ server, log }: DirectListenerOptions): NonNullable<DirectListenerOptions['web']> {
+  listener(
+    { server, log }: DirectListenerOptions,
+    WebServerCtor: typeof WebServer,
+  ): NonNullable<DirectListenerOptions['web']> {
     return {
       take: (socket, limits) => {
         if (!this.allowed || !this.installed || !this.root || this.unreadable) {
           socket.destroy()
           return
         }
-        this.current ??= new WebServer({
+        this.current ??= new WebServerCtor({
           root: this.root,
           filter: isPublicWebAsset,
           server,

@@ -243,6 +243,10 @@ export class DiffCompactor {
     return this.activeRun !== null
   }
 
+  get canSuspend(): boolean {
+    return !this.busy && !this.timer
+  }
+
   stop(): void {
     this.stopped = true
     if (this.timer) {

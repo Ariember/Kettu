@@ -541,11 +541,9 @@ export async function verifyLiveOptions(LiveClient) {
 }
 
 if (import.meta.main) {
-  const { runnerImport } = await import('vite')
-  const { module } = await runnerImport(path.join(import.meta.dirname, 'live-client.ts'), {
-    resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
-    logLevel: 'silent',
-  })
-  await verifyLiveOptions(module.LiveClient)
+  const { withHostModules } = await import('./host-import.mjs')
+  await withHostModules(async (load) =>
+    verifyLiveOptions((await load('live-client.ts')).LiveClient),
+  )
   console.log('Live session option checks passed.')
 }

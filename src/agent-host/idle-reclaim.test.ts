@@ -61,7 +61,28 @@ describe('IdleReclaimer', () => {
     reclaimer.stop()
   })
 
-  it('aborts synchronous GC if activity arrives while shrinking databases', async () => {
+  it('waits for asynchronous GC and disables it if V8 rejects the request', async () => {
+    vi.useFakeTimers()
+    const pending = Promise.withResolvers<void>()
+    const gc = vi.fn(() => pending.promise)
+    const log = vi.fn()
+    const reclaimer = new IdleReclaimer({ isBusy: () => false, gc, log })
+    reclaimer.checkIdle()
+    await vi.advanceTimersByTimeAsync(DEFAULT_IDLE_RECLAIM_MS)
+    expect(gc).toHaveBeenCalledTimes(1)
+    expect(reclaimer.lastPauseMs).toBeNull()
+    reclaimer.noteActivity()
+    await vi.advanceTimersByTimeAsync(DEFAULT_IDLE_RECLAIM_MS)
+    expect(gc).toHaveBeenCalledTimes(1)
+    pending.reject(new Error('GC unavailable'))
+    await vi.advanceTimersByTimeAsync(DEFAULT_IDLE_RECLAIM_MS)
+    expect(reclaimer.isGcDisabled).toBe(true)
+    expect(log).toHaveBeenCalledWith('warn', expect.stringContaining('GC unavailable'))
+    expect(gc).toHaveBeenCalledTimes(1)
+    reclaimer.stop()
+  })
+
+  it('aborts GC if activity arrives while shrinking databases', async () => {
     vi.useFakeTimers()
     let busy = false
     let releaseShrink!: () => void

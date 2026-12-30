@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { UsageReply, UsageRequest } from './protocol'
-import { UsageStore, type UsageWorker } from './store'
+import { DEFAULT_USAGE_WORKER_IDLE_MS, UsageStore, type UsageWorker } from './store'
 
 interface FakeWorkerController {
   worker: UsageWorker
@@ -202,5 +202,144 @@ describe('UsageStore idle shutdown and on-demand respawn', () => {
     } finally {
       await store.close()
     }
+  })
+
+  it('shuts down after the default idle timeout following a short query and respawns on demand', async () => {
+    vi.useFakeTimers()
+    const created: FakeWorkerController[] = []
+    const store = new UsageStore({
+      file: '/tmp/usage.db',
+      createWorker: () => {
+        const fake = createFakeWorker()
+        created.push(fake)
+        queueMicrotask(() => fake.emitReady())
+        return fake.worker
+      },
+      log: () => {},
+      onChanged: () => {},
+      onProgress: () => {},
+      onStatus: () => {},
+    })
+
+    try {
+      expect(store.workerActive).toBe(false)
+      expect(await store.projects()).toEqual(['/repo/a'])
+      expect(created).toHaveLength(1)
+      expect(store.workerActive).toBe(true)
+
+      await vi.advanceTimersByTimeAsync(DEFAULT_USAGE_WORKER_IDLE_MS - 1)
+      expect(created[0]!.terminated).toBe(false)
+      expect(store.workerActive).toBe(true)
+
+      await vi.advanceTimersByTimeAsync(1)
+      expect(created[0]!.terminated).toBe(true)
+      expect(store.workerActive).toBe(false)
+
+      expect(await store.projects()).toEqual(['/repo/a'])
+      expect(created).toHaveLength(2)
+      expect(store.workerActive).toBe(true)
+    } finally {
+      await store.close()
+    }
+  })
+
+  it('waits for ready before arming the idle shutdown timer', async () => {
+    vi.useFakeTimers()
+    const created: FakeWorkerController[] = []
+    const store = new UsageStore({
+      file: '/tmp/usage.db',
+      idleTimeoutMs: 10_000,
+      createWorker: () => {
+        const fake = createFakeWorker()
+        created.push(fake)
+        return fake.worker
+      },
+      log: () => {},
+      onChanged: () => {},
+      onProgress: () => {},
+      onStatus: () => {},
+    })
+
+    try {
+      expect(await store.projects()).toEqual(['/repo/a'])
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(created[0]!.terminated).toBe(false)
+      expect(store.workerActive).toBe(true)
+
+      created[0]!.emitReady()
+      expect(await store.ready).toBe('ok')
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(created[0]!.terminated).toBe(true)
+      expect(store.workerActive).toBe(false)
+    } finally {
+      await store.close()
+    }
+  })
+
+  it('restarts an unexpectedly exited worker, reports status, and still retires it when idle', async () => {
+    vi.useFakeTimers()
+    const created: FakeWorkerController[] = []
+    const statuses: string[] = []
+    const log = vi.fn()
+    const store = new UsageStore({
+      file: '/tmp/usage.db',
+      idleTimeoutMs: 10_000,
+      createWorker: () => {
+        const fake = createFakeWorker()
+        created.push(fake)
+        queueMicrotask(() => fake.emitReady())
+        return fake.worker
+      },
+      log,
+      onChanged: () => {},
+      onProgress: () => {},
+      onStatus: (status) => statuses.push(status),
+    })
+
+    try {
+      expect(await store.ready).toBe('ok')
+      created[0]!.emitExit(new Error('unexpected crash'))
+      await Promise.resolve()
+      expect(created).toHaveLength(2)
+      expect(statuses).toEqual(['ok'])
+      expect(log).toHaveBeenCalledWith('warn', expect.stringContaining('unexpected crash'))
+
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(created[1]!.terminated).toBe(true)
+      expect(store.workerActive).toBe(false)
+
+      expect(await store.projects()).toEqual(['/repo/a'])
+      expect(created).toHaveLength(3)
+      expect(store.workerActive).toBe(true)
+    } finally {
+      await store.close()
+    }
+  })
+
+  it('treats cancel() during closing or after close as a no-op without waking a worker', async () => {
+    vi.useFakeTimers()
+    const created: FakeWorkerController[] = []
+    const store = new UsageStore({
+      file: '/tmp/usage.db',
+      createWorker: () => {
+        const fake = createFakeWorker({ holdClose: true })
+        created.push(fake)
+        queueMicrotask(() => fake.emitReady())
+        return fake.worker
+      },
+      log: () => {},
+      onChanged: () => {},
+      onProgress: () => {},
+      onStatus: () => {},
+    })
+
+    expect(await store.ready).toBe('ok')
+    const closing = store.close()
+    await store.cancel()
+    expect(created[0]!.requests.some((r) => r.op === 'cancel')).toBe(false)
+    created[0]!.finishClose()
+    await closing
+    await store.cancel()
+    expect(created).toHaveLength(1)
   })
 })

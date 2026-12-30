@@ -1,9 +1,10 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, statSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { ThreadEntry } from '@shared/thread'
+import { DEFAULT_IDLE_RECLAIM_MS } from '../idle-reclaim'
 import { SearchIndex } from '../search/index'
 import { inThreadWorker } from '../testing/thread-worker'
 import { ThreadDb } from './db'
@@ -1455,5 +1456,380 @@ describe('Transferable 零拷贝辅助与大线程/Blob 回传', () => {
     // Calling shrinkMemory after close is a safe no-op.
     await store.close()
     await expect(store.shrinkMemory()).resolves.toBeUndefined()
+  })
+})
+
+describe('ThreadStore lazy writer startup, idle shutdown, and on-demand respawn', () => {
+  it('does not spawn any worker until the first request and closes cleanly without spawning', async () => {
+    const createWorker = vi.fn((data: ThreadWorkerData) => inThreadWorker(data))
+    const store = open(createWorker)
+    expect(createWorker).not.toHaveBeenCalled()
+    expect(store.writerActive).toBe(false)
+    expect(store.readerActive).toBe(false)
+
+    await store.shrinkMemory()
+    expect(createWorker).not.toHaveBeenCalled()
+
+    await store.close()
+    expect(await store.ready).toBe('unavailable')
+    expect(createWorker).not.toHaveBeenCalled()
+  })
+
+  it('reports synchronous writer startup failures on first request without retrying', async () => {
+    const log = vi.fn()
+    const createWorker = vi.fn((): ThreadWorker => {
+      throw new Error('worker failed')
+    })
+    const store = new ThreadStore({ file: tempFile(), createWorker, log })
+    stores.push(store)
+
+    expect(createWorker).not.toHaveBeenCalled()
+    await expect(store.write('s1', change('u0'))).rejects.toThrow('worker failed')
+    expect(await store.ready).toBe('unavailable')
+    await expect(store.load('s1')).rejects.toThrow('worker failed')
+    expect(createWorker).toHaveBeenCalledTimes(1)
+    expect(log).toHaveBeenCalledWith('error', expect.stringContaining('worker failed'))
+  })
+
+  it('closes an idle writer after writerIdleTimeoutMs, folds WAL, keeps reads on reader, and respawns on demand', async () => {
+    holdTimeouts()
+    const file = tempFile()
+    const writerOps: string[] = []
+    const readerOps: string[] = []
+    const writerData: ThreadWorkerData[] = []
+    let readerStarts = 0
+    const writerStopped = Promise.withResolvers<void>()
+    const store = new ThreadStore({
+      file,
+      deferSearchIndex: true,
+      writerIdleTimeoutMs: DEFAULT_IDLE_RECLAIM_MS,
+      log: () => {},
+      createWorker: (data) => {
+        const inner = inThreadWorker(data)
+        if (data.reader) {
+          readerStarts++
+          return {
+            ...inner,
+            postMessage(request) {
+              readerOps.push(request.op)
+              inner.postMessage(request)
+            },
+          }
+        }
+        writerData.push(data)
+        const index = writerData.length
+        return {
+          ...inner,
+          postMessage(request) {
+            writerOps.push(`${index}:${request.op}`)
+            inner.postMessage(request)
+          },
+          async terminate() {
+            await inner.terminate()
+            if (index === 1) writerStopped.resolve()
+          },
+        }
+      },
+    })
+    stores.push(store)
+
+    expect(writerData).toHaveLength(0)
+    await store.write('s1', change('u0'))
+    await store.setSearchExcludedSessions(['s-excluded'])
+    expect(writerData).toHaveLength(1)
+    expect(readerStarts).toBe(0)
+    expect(store.writerActive).toBe(true)
+
+    // Mid-idle cache shrink must not extend the writer idle deadline.
+    await vi.advanceTimersByTimeAsync(30_000)
+    await store.shrinkMemory()
+    expect(writerOps).toContain('1:shrinkMemory')
+    expect(store.writerActive).toBe(true)
+
+    await vi.advanceTimersByTimeAsync(DEFAULT_IDLE_RECLAIM_MS - 30_001)
+    expect(store.writerActive).toBe(true)
+    await vi.advanceTimersByTimeAsync(1)
+    await writerStopped.promise
+    expect(writerOps.at(-1)).toBe('1:closeIfIdle')
+    expect(store.writerActive).toBe(false)
+    expect(statSync(`${file}-wal`, { throwIfNoEntry: false })?.size ?? 0).toBe(0)
+
+    // Maintenance and re-reading ready while idle must not wake the writer.
+    await store.shrinkMemory()
+    expect(await store.ready).toBe('created')
+    expect(writerData).toHaveLength(1)
+    expect(store.writerActive).toBe(false)
+
+    // Pure reads after idle writer shutdown wake only the lightweight reader.
+    const [page, tail] = await Promise.all([store.page('s1'), store.tail('s1', 0)])
+    expect(page?.entries).toEqual([user('u0')])
+    expect(tail?.entries).toEqual(page?.entries)
+    expect(readerOps).toEqual(['page', 'tail'])
+    expect(readerStarts).toBe(1)
+    expect(writerData).toHaveLength(1)
+    expect(store.readerActive).toBe(true)
+    expect(store.writerActive).toBe(false)
+
+    // Subsequent writes transparently respawn one writer and preserve search exclusions.
+    await store.write('s1', change('u0', 'u1'))
+    expect(writerData).toHaveLength(2)
+    expect(writerData[1]?.excludedSearchSessions).toEqual(['s-excluded'])
+    expect(store.writerActive).toBe(true)
+    expect((await store.load('s1'))?.entries.map((item) => item.entry.id)).toEqual(['u0', 'u1'])
+  })
+
+  it('preserves strict FIFO write order and read-after-write consistency for requests arriving mid-suspend', async () => {
+    holdTimeouts()
+    const suspendStarted = Promise.withResolvers<void>()
+    const releaseSuspend = Promise.withResolvers<void>()
+    const respawnedWriteCounts: number[] = []
+    let writerSpawns = 0
+    const store = new ThreadStore({
+      file: tempFile(),
+      writerIdleTimeoutMs: 20_000,
+      log: () => {},
+      createWorker: (data) => {
+        const inner = inThreadWorker(data)
+        if (data.reader) return inner
+        const spawnIndex = ++writerSpawns
+        return {
+          ...inner,
+          postMessage(request) {
+            if (spawnIndex === 1 && request.op === 'closeIfIdle') {
+              suspendStarted.resolve()
+              void releaseSuspend.promise.then(() => inner.postMessage(request))
+              return
+            }
+            if (spawnIndex === 2 && request.op === 'write') {
+              respawnedWriteCounts.push(request.change.entries.length)
+            }
+            inner.postMessage(request)
+          },
+        }
+      },
+    })
+    stores.push(store)
+
+    await store.write('s1', change('u0'))
+    expect(writerSpawns).toBe(1)
+
+    await vi.advanceTimersByTimeAsync(20_000)
+    await suspendStarted.promise
+
+    const w1 = store.write('s1', change('u0', 'u1'))
+    const w2 = store.write('s1', change('u0', 'u1', 'u2'))
+    const w3 = store.write('s1', change('u0', 'u1', 'u2', 'u3'))
+    const page = store.page('s1')
+    await Promise.resolve()
+    // Must wait for the retiring writer to finish closing before spawning a replacement.
+    expect(writerSpawns).toBe(1)
+
+    releaseSuspend.resolve()
+    const [, , , loadedPage] = await Promise.all([w1, w2, w3, page])
+    expect(writerSpawns).toBe(2)
+    expect(respawnedWriteCounts).toEqual([2, 3, 4])
+    expect(loadedPage?.entries.map((entry) => entry.id)).toEqual(['u0', 'u1', 'u2', 'u3'])
+  })
+
+  it('defers idle writer shutdown while background search indexing is busy and closes once idle', async () => {
+    holdTimeouts()
+    const file = tempFile()
+    const seeded = ThreadDb.open(file, () => {})
+    seeded.write('s1', change('background-index-busy-token'))
+    seeded.close()
+
+    const closeIfIdleReplies: unknown[] = []
+    let onProbeReply: (() => void) | null = null
+    const waitProbe = (): Promise<void> =>
+      new Promise((resolve) => {
+        onProbeReply = resolve
+      })
+    const writerStopped = Promise.withResolvers<void>()
+    const store = new ThreadStore({
+      file,
+      writerIdleTimeoutMs: 5_000,
+      log: () => {},
+      createWorker: (data) => {
+        const inner = inThreadWorker(data, { startDelayMs: 100, sliceRestMs: 10_000 })
+        if (data.reader) return inner
+        const closeIfIdleIds = new Set<number>()
+        return {
+          ...inner,
+          postMessage(request) {
+            if (request.op === 'closeIfIdle') closeIfIdleIds.add(request.id)
+            inner.postMessage(request)
+          },
+          onMessage(listener) {
+            inner.onMessage((reply) => {
+              if (reply.type === 'result' && closeIfIdleIds.has(reply.id)) {
+                closeIfIdleIds.delete(reply.id)
+                closeIfIdleReplies.push(reply.value)
+                onProbeReply?.()
+                onProbeReply = null
+              }
+              listener(reply)
+            })
+          },
+          async terminate() {
+            await inner.terminate()
+            writerStopped.resolve()
+          },
+        }
+      },
+    })
+    stores.push(store)
+
+    expect(await store.ready).toBe('ok')
+    // Start background search reconcile and pause inside its slice rest.
+    await vi.advanceTimersByTimeAsync(100)
+    // First idle probe at 5 s sees indexer.busy === true and keeps writer alive.
+    const probe1 = waitProbe()
+    await vi.advanceTimersByTimeAsync(4_900)
+    await probe1
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(closeIfIdleReplies).toEqual([false])
+    expect(store.writerActive).toBe(true)
+
+    // Second idle probe at 10 s still sees indexer.busy === true.
+    const probe2 = waitProbe()
+    await vi.advanceTimersByTimeAsync(5_000)
+    await probe2
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(closeIfIdleReplies).toEqual([false, false])
+    expect(store.writerActive).toBe(true)
+
+    // Reconcile finishes at 10.1 s; next idle probe at 15 s closes cleanly.
+    await vi.advanceTimersByTimeAsync(5_000)
+    await writerStopped.promise
+    expect(closeIfIdleReplies).toEqual([false, false, true])
+    expect(store.writerActive).toBe(false)
+  })
+
+  it('flushes already-accepted queued writes when close() arrives mid-suspend and rejects later writes', async () => {
+    holdTimeouts()
+    const file = tempFile()
+    const suspendStarted = Promise.withResolvers<void>()
+    const releaseSuspend = Promise.withResolvers<void>()
+    let writerSpawns = 0
+    const store = new ThreadStore({
+      file,
+      writerIdleTimeoutMs: 20_000,
+      log: () => {},
+      createWorker: (data) => {
+        const inner = inThreadWorker(data)
+        if (data.reader) return inner
+        const spawnIndex = ++writerSpawns
+        return {
+          ...inner,
+          postMessage(request) {
+            if (spawnIndex === 1 && request.op === 'closeIfIdle') {
+              suspendStarted.resolve()
+              void releaseSuspend.promise.then(() => inner.postMessage(request))
+              return
+            }
+            inner.postMessage(request)
+          },
+        }
+      },
+    })
+    stores.push(store)
+
+    await store.write('s1', change('u0'))
+    await vi.advanceTimersByTimeAsync(20_000)
+    await suspendStarted.promise
+
+    const queued = store.write('s1', change('u0', 'u1'))
+    const closing = store.close()
+    await expect(store.write('s1', change('u0', 'u1', 'after-close'))).rejects.toThrow(
+      'The thread store is closed',
+    )
+
+    releaseSuspend.resolve()
+    await Promise.all([queued, closing])
+
+    const verifyDb = ThreadDb.open(file, () => {})
+    try {
+      expect(verifyDb.load('s1')?.entries.map((item) => item.entry.id)).toEqual(['u0', 'u1'])
+    } finally {
+      verifyDb.close()
+    }
+  })
+
+  it('preserves disableContentSweep across idle writer shutdown and respawn', async () => {
+    holdTimeouts()
+    const writerData: ThreadWorkerData[] = []
+    const firstStopped = Promise.withResolvers<void>()
+    const store = new ThreadStore({
+      file: tempFile(),
+      writerIdleTimeoutMs: 20_000,
+      log: () => {},
+      createWorker: (data) => {
+        const inner = inThreadWorker(data)
+        if (data.reader) return inner
+        writerData.push(data)
+        const index = writerData.length
+        return {
+          ...inner,
+          onMessage(listener) {
+            inner.onMessage((reply) => {
+              if (index === 1 && reply.type === 'ready') {
+                listener({ ...reply, contentSweepDisabled: true })
+              } else {
+                listener(reply)
+              }
+            })
+          },
+          async terminate() {
+            await inner.terminate()
+            if (index === 1) firstStopped.resolve()
+          },
+        }
+      },
+    })
+    stores.push(store)
+
+    await store.ready
+    expect(writerData[0]?.disableContentSweep).toBeUndefined()
+    await vi.advanceTimersByTimeAsync(20_000)
+    await firstStopped.promise
+
+    await store.write('s1', change('u0'))
+    expect(writerData).toHaveLength(2)
+    expect(writerData[1]?.disableContentSweep).toBe(true)
+  })
+
+  it('stops permanently if terminating an idle writer fails instead of spawning a second writer', async () => {
+    holdTimeouts()
+    let writerSpawns = 0
+    const terminateFailed = Promise.withResolvers<void>()
+    const store = new ThreadStore({
+      file: tempFile(),
+      writerIdleTimeoutMs: 20_000,
+      log: () => {},
+      createWorker: (data) => {
+        const inner = inThreadWorker(data)
+        if (data.reader) return inner
+        writerSpawns++
+        return {
+          ...inner,
+          async terminate() {
+            await inner.terminate()
+            terminateFailed.resolve()
+            throw new Error('terminate stuck')
+          },
+        }
+      },
+    })
+    stores.push(store)
+
+    await store.ready
+    await vi.advanceTimersByTimeAsync(20_000)
+    await terminateFailed.promise
+    await new Promise((resolve) => setImmediate(resolve))
+
+    await expect(store.write('s1', change('u0'))).rejects.toThrow(
+      'Could not stop the idle thread writer: terminate stuck',
+    )
+    expect(writerSpawns).toBe(1)
   })
 })

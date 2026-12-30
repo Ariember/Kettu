@@ -81,7 +81,7 @@ export function buildTurnUsage(
 
 /**
  * Re-estimates any unpriced (`costUsd === null`) model rows in a stored or live `TurnUsage` using
- * the current `PRICES` table, preserving already-priced model costs and returning the same object
+ * the current native price catalog, preserving already-priced model costs and returning the same object
  * reference when nothing changes.
  */
 export function repriceTurnUsage(usage: TurnUsage): TurnUsage {

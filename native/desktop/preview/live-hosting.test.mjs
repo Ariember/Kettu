@@ -1107,6 +1107,7 @@ export async function verifyLiveHosting(deps) {
     await verifyLoopbackPairing(deps, root, cleanups)
     await verifyWebPushAndAdmin(deps, root, cleanups)
     await verifyPresenceAndOnlyAway(deps, root, cleanups)
+    await verifyLazyHostingRuntime(deps, root)
   } finally {
     for (const cleanup of cleanups.splice(0).reverse()) {
       await cleanup().catch(() => {})
@@ -1116,48 +1117,70 @@ export async function verifyLiveHosting(deps) {
 }
 
 if (import.meta.main) {
-  const { runnerImport } = await import('vite')
-  const { testKernelDefines } = await import('../../host-kernel/build.mjs')
-  const previewDir = import.meta.dirname
-  const repoRoot = path.resolve(previewDir, '../../..')
-  const toImportPath = (filePath) => JSON.stringify(filePath.replace(/\\/g, '/'))
-
-  const { module } = await runnerImport('\0virtual:live-hosting-entry', {
-    define: await testKernelDefines(),
-    resolve: { alias: { '@shared': path.join(repoRoot, 'src/shared') } },
-    plugins: [
-      {
-        name: 'kettu-test-live-hosting-entry',
-        resolveId(source) {
-          return source === '\0virtual:live-hosting-entry' ? source : null
-        },
-        load(id) {
-          if (id !== '\0virtual:live-hosting-entry') return null
-          return [
-            `export { HostingService } from ${toImportPath(path.join(previewDir, 'live-hosting.ts'))}`,
-            `export { HostingNotificationFeed } from ${toImportPath(path.join(previewDir, 'live-hosting-notifications.ts'))}`,
-            `export { LiveServices } from ${toImportPath(path.join(previewDir, 'live-services.ts'))}`,
-            `export { AccountService } from ${toImportPath(path.join(previewDir, 'live-account.ts'))}`,
-            `export { LiveSettings } from ${toImportPath(path.join(previewDir, 'live-settings.ts'))}`,
-            `export { FakeRelays } from '@shared/remote/fake-relay'`,
-            `export { RELAY_URL } from '@shared/remote/relay'`,
-            `export { checkOwnRelay } from '@shared/remote/own-relay'`,
-            `export { sendBytesToInbox } from ${toImportPath(path.join(repoRoot, 'src/remote-host/inbox.ts'))}`,
-            `export { pushFileToHost } from ${toImportPath(path.join(repoRoot, 'src/remote-host/file-transfer.ts'))}`,
-            `export { HostClient } from ${toImportPath(path.join(repoRoot, 'src/remote-host/client.ts'))}`,
-            `export { DirectListener,connectTransport } from ${toImportPath(path.join(repoRoot, 'src/remote-host/direct.ts'))}`,
-            `export { HostStore } from ${toImportPath(path.join(repoRoot, 'src/remote-host/hosts.ts'))}`,
-            `export { memoryTransports } from ${toImportPath(path.join(repoRoot, 'src/remote-host/testing/memory.ts'))}`,
-            `export { generateKeyPair } from '@shared/remote/noise'`,
-            `export { deviceId } from '@shared/remote/device'`,
-            `export { DIRECT_PAIRING_VERSION, parsePairingLink } from '@shared/remote/pairing'`,
-          ].join('\n')
-        },
-      },
-    ],
-    logLevel: 'silent',
+  const { withHostModules } = await import('./host-import.mjs')
+  await withHostModules(async (load) => {
+    const [
+      { HostingService },
+      { HostingNotificationFeed },
+      { LiveServices },
+      { AccountService },
+      { LiveSettings },
+      { idleRelay },
+      { FakeRelays },
+      { RELAY_URL },
+      { checkOwnRelay },
+      { sendBytesToInbox },
+      { pushFileToHost },
+      { HostClient },
+      { DirectListener, connectTransport },
+      { HostStore },
+      { memoryTransports },
+      { generateKeyPair },
+      { deviceId },
+      { DIRECT_PAIRING_VERSION, parsePairingLink },
+    ] = await Promise.all([
+      load('live-hosting.ts'),
+      load('live-hosting-notifications.ts'),
+      load('live-services.ts'),
+      load('live-account.ts'),
+      load('live-settings.ts'),
+      load('live-hosting-relay.ts'),
+      load('../../../src/shared/remote/fake-relay.ts'),
+      load('../../../src/shared/remote/relay.ts'),
+      load('../../../src/shared/remote/own-relay.ts'),
+      load('../../../src/remote-host/inbox.ts'),
+      load('../../../src/remote-host/file-transfer.ts'),
+      load('../../../src/remote-host/client.ts'),
+      load('../../../src/remote-host/direct.ts'),
+      load('../../../src/remote-host/hosts.ts'),
+      load('../../../src/remote-host/testing/memory.ts'),
+      load('../../../src/shared/remote/noise.ts'),
+      load('../../../src/shared/remote/device.ts'),
+      load('../../../src/shared/remote/pairing.ts'),
+    ])
+    await verifyLiveHosting({
+      HostingService,
+      HostingNotificationFeed,
+      LiveServices,
+      AccountService,
+      LiveSettings,
+      idleRelay,
+      FakeRelays,
+      RELAY_URL,
+      checkOwnRelay,
+      sendBytesToInbox,
+      pushFileToHost,
+      HostClient,
+      DirectListener,
+      connectTransport,
+      HostStore,
+      memoryTransports,
+      generateKeyPair,
+      deviceId,
+      DIRECT_PAIRING_VERSION,
+      parsePairingLink,
+    })
   })
-  await verifyLiveHosting(module)
   console.log('Live hosting checks passed.')
 }
 
@@ -3376,5 +3399,164 @@ async function verifyPresenceAndOnlyAway(deps, root, cleanups) {
 
     await client.stop()
     await service.close()
+  }
+}
+
+async function verifyLazyHostingRuntime(deps, root) {
+  const { withHostModules } = await import('./host-import.mjs')
+  const { LiveSettings, idleRelay } = deps
+
+  // 1. Idle startup (`status`, disabled `resume`, `listenChoices`, `presence`) must not load
+  // listen-only runtime modules, while preserving exact `idleRelay` wire shape.
+  {
+    const loaded = new Set()
+    const profile = path.join(root, 'lazy-idle-host')
+    await mkdir(profile, { recursive: true })
+    const settings = new LiveSettings(profile, 'en')
+    await settings.load()
+    await settings.bind(async () => {})
+    await settings.mutate((current) => ({
+      ...current,
+      remote: {
+        ...current.remote,
+        discoverable: true,
+        webhookRelayId: 'north',
+        ownRelays: [
+          {
+            id: 'north',
+            url: 'https://north.example.org',
+            pin: 'A'.repeat(43),
+            name: 'North',
+            enabled: true,
+          },
+          {
+            id: 'south',
+            url: 'https://south.example.org',
+            pin: null,
+            name: null,
+            enabled: false,
+          },
+        ],
+        relayOrder: ['own:north', 'official', 'community', 'own:south'],
+      },
+    }))
+
+    await withHostModules(
+      async (load) => {
+        const { HostingService: IsolatedHostingService } = await load('live-hosting.ts')
+        const emitted = []
+        const service = new IsolatedHostingService(
+          createCtx(profile, emitted),
+          { connect() {} },
+          {
+            settings,
+            cipher: makeTestCipher(),
+            webRoot: path.join(root, 'missing-web-root'),
+          },
+        )
+        try {
+          const status = await service.handle(0, 1, { action: 'status' })
+          assert.equal(status.enabled, false)
+          assert.equal(status.state, 'off')
+          assert.deepEqual(status.relay, idleRelay(settings.snapshot().remote))
+          assert.deepEqual(
+            status.relay.pools.map(({ slot, state, connected }) => [slot, state, connected]),
+            settings.snapshot().remote.relayOrder.map((slot) => [slot, 'off', 0]),
+          )
+          await service.resume()
+          const choices = await service.handle(0, 2, { action: 'listenChoices' })
+          assert.ok(Array.isArray(choices.choices))
+          assert.deepEqual(await service.handle(0, 3, { action: 'presence', present: true }), {
+            ok: true,
+            present: true,
+          })
+
+          const deferred = [
+            '/src/remote-host/server.ts',
+            '/src/remote-host/direct.ts',
+            '/src/remote-host/web.ts',
+            '/src/remote-host/notifications.ts',
+            '/src/remote-host/web-push.ts',
+            '/src/remote-host/devices.ts',
+            '/src/remote-host/activity.ts',
+            '/src/remote-host/discovery.ts',
+            '/src/remote-host/pairing.ts',
+            '/src/remote-host/uploads.ts',
+            '/src/remote-host/node-channel.ts',
+            '/src/remote-host/relay-regions.ts',
+            '/src/host-services/own-relay.ts',
+            '/native/desktop/preview/live-hosting-relay.ts',
+            '/native/desktop/preview/live-hosting-data.ts',
+            '/native/desktop/preview/live-hosting-admin.ts',
+            '/native/desktop/preview/live-hosting-runtime.ts',
+          ]
+          for (const suffix of deferred) {
+            assert.equal(
+              [...loaded].some((id) => id.endsWith(suffix)),
+              false,
+              `Idle hosting.status must not load ${suffix}`,
+            )
+          }
+        } finally {
+          await service.close()
+        }
+      },
+      {
+        plugins: [
+          {
+            name: 'kettu-test-track-hosting-loads',
+            load(id) {
+              loaded.add(id.replace(/\\/g, '/'))
+              return null
+            },
+          },
+        ],
+      },
+    )
+  }
+
+  // 2. Dynamic import failure during handleStart must surface `host_start_failed` cleanly
+  // without leaking partial active state or breaking subsequent `status` / `close()`.
+  {
+    const profile = path.join(root, 'lazy-import-fail-host')
+    await mkdir(profile, { recursive: true })
+    await withHostModules(
+      async (load) => {
+        const { HostingService: FailingHostingService } = await load('live-hosting.ts')
+        const emitted = []
+        const service = new FailingHostingService(
+          createCtx(profile, emitted),
+          { connect() {} },
+          { cipher: makeTestCipher() },
+        )
+        try {
+          const before = await service.handle(0, 1, { action: 'status' })
+          assert.equal(before.enabled, false)
+          assert.equal(before.state, 'off')
+          await assert.rejects(
+            () => service.handle(0, 2, { action: 'start', confirmed: true, port: 56111 }),
+            { code: 'host_start_failed' },
+          )
+          const after = await service.handle(0, 3, { action: 'status' })
+          assert.equal(after.enabled, false)
+          assert.equal(after.state, 'off')
+        } finally {
+          await service.close()
+        }
+      },
+      {
+        plugins: [
+          {
+            name: 'kettu-test-fail-remote-server-import',
+            load(id) {
+              if (id.replace(/\\/g, '/').endsWith('/src/remote-host/server.ts')) {
+                throw new Error('simulated remote-host server load failure')
+              }
+              return null
+            },
+          },
+        ],
+      },
+    )
   }
 }

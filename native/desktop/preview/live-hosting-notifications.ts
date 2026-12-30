@@ -6,8 +6,8 @@ import {
   parseAttention,
   parseHostActivity,
   parseWaiting,
-  type DeviceNotifications,
-} from '../../../src/remote-host/notifications'
+} from '../../../src/remote-host/notification-input'
+import type { DeviceNotifications } from '../../../src/remote-host/notifications'
 import { PreviewError } from './protocol'
 
 const PRESENCE_KEYS = new Set(['action', 'present'])

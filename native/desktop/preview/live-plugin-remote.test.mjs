@@ -1156,7 +1156,7 @@ export async function verifyLivePluginRemote(deps) {
 }
 
 if (import.meta.main) {
-  const { runnerImport } = await import('./host-import.mjs')
+  const { withHostModules } = await import('./host-import.mjs')
   const entryDir = await mkdtemp(path.join(tmpdir(), 'kettu-live-plugin-remote-entry-'))
   try {
     const entry = path.join(entryDir, 'entry.ts')
@@ -1185,13 +1185,7 @@ if (import.meta.main) {
         `export { sendBytesToInbox, computeBytesSha256 } from ${JSON.stringify(path.resolve(import.meta.dirname, '../../../src/remote-host/inbox.ts'))}`,
       ].join('\n') + '\n',
     )
-    const { module } = await runnerImport(entry, {
-      configFile: false,
-      envDir: false,
-      resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
-      logLevel: 'silent',
-    })
-    await verifyLivePluginRemote(module)
+    await withHostModules(async (load) => verifyLivePluginRemote(await load(entry)))
     console.log('Live plugin remote checks passed.')
   } finally {
     await rm(entryDir, { recursive: true, force: true })

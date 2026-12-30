@@ -1535,7 +1535,7 @@ export async function verifyLiveRemoteCalls({
 }
 
 if (import.meta.main) {
-  const { runnerImport } = await import('./host-import.mjs')
+  const { withHostModules } = await import('./host-import.mjs')
   const entryDir = await mkdtemp(path.join(tmpdir(), 'kettu-remote-calls-entry-'))
   try {
     const entry = path.join(entryDir, 'entry.ts')
@@ -1551,13 +1551,7 @@ if (import.meta.main) {
         `export { SESSION_SCOPE_FEATURE } from '@shared/remote/protocol'`,
       ].join('\n') + '\n',
     )
-    const { module } = await runnerImport(entry, {
-      configFile: false,
-      envDir: false,
-      resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
-      logLevel: 'silent',
-    })
-    await verifyLiveRemoteCalls(module)
+    await withHostModules(async (load) => verifyLiveRemoteCalls(await load(entry)))
     console.log('Live remote calls checks passed.')
   } finally {
     await rm(entryDir, { recursive: true, force: true })

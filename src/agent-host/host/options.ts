@@ -25,6 +25,7 @@ import type { SpawnBridgeHelper } from '../bridge'
 import type { ThreadWorkerFactory } from '../threads/store'
 import type { UsageTimings } from '../usage/manager'
 import type { LogReader } from '../usage/model'
+import type { NativeUsageReads } from '../usage/native-stats'
 import type { UsageWorkerFactory } from '../usage/store'
 import type { AgentHost } from '../host'
 import type { StartupHooks } from './startup'
@@ -96,6 +97,8 @@ export interface HostOptions {
   threadWorker?: ThreadWorkerFactory
   /** Starts the worker that owns the usage database; without it no usage is kept. */
   usageWorker?: UsageWorkerFactory
+  /** Reads sidebar totals without opening a separate worker when the database is idle. */
+  usageReads?: NativeUsageReads
   /** 可选跨机调度桥覆盖（测试可直接直连另一台 TestHost，无需经过 Electron 主进程）。 */
   hostBridge?: (call: HostBridgeCall) => Promise<HostBridgeAnswer>
   /** 可选插件远程数据原语调用覆盖（便于单元测试直连模拟端，无需经主进程转发）。 */

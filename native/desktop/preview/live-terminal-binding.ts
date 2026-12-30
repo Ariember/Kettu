@@ -34,12 +34,13 @@ export interface TerminalAgentService {
   turnEnded(sessionId: string): void
 }
 
-export interface TerminalServiceProvider {
-  /** Lazily returns or creates the single local TerminalService instance. */
-  get(): TerminalAgentService | null
-  /** Optionally returns an already-instantiated TerminalService without creating one. */
-  peek?(): TerminalAgentService | null
-}
+// Async providers must supply a synchronous peek so turn-ended never loads a terminal.
+export type TerminalServiceProvider =
+  | { get(): TerminalAgentService | null; peek?: undefined }
+  | {
+      get(): TerminalAgentService | null | Promise<TerminalAgentService | null>
+      peek(): TerminalAgentService | null
+    }
 
 const markdown = parser.configure(GFM)
 
@@ -239,7 +240,7 @@ export class LiveTerminalBinding {
         const provider = this.binding?.provider
         if (provider) {
           try {
-            const service = (provider.peek ?? provider.get)()
+            const service = provider.peek ? provider.peek() : provider.get()
             service?.turnEnded(message.sessionId)
           } catch {
             // Never propagate host event handler errors back into AgentHost.
@@ -250,7 +251,7 @@ export class LiveTerminalBinding {
     }
     if (message.type !== 'host:terminal-call') return false
     if (!Number.isSafeInteger(message.callId)) return true
-    this.dispatchCall(host, message.callId, message.call)
+    void this.dispatchCall(host, message.callId, message.call)
     return true
   }
 
@@ -279,7 +280,7 @@ export class LiveTerminalBinding {
     this.pending.clear()
   }
 
-  private dispatchCall(host: TerminalCallHost, callId: number, raw: unknown): void {
+  private async dispatchCall(host: TerminalCallHost, callId: number, raw: unknown): Promise<void> {
     const settle = this.createSettler(host, callId)
     if (!isTerminalCall(raw)) {
       settle({ error: { code: 'failed', message: TERMINAL_INVALID } })
@@ -296,7 +297,7 @@ export class LiveTerminalBinding {
     }
     let service: TerminalAgentService | null
     try {
-      service = active.provider.get()
+      service = await active.provider.get()
     } catch {
       settle({ error: { code: 'unavailable', message: TERMINAL_UNAVAILABLE } })
       return
@@ -310,29 +311,18 @@ export class LiveTerminalBinding {
       })
       return
     }
-    void Promise.resolve()
-      .then(() => service.agentCall(raw))
-      .then(
-        (answer) => {
-          if (this.closed || this.binding !== active) {
-            settle({
-              error: {
-                code: 'unavailable',
-                message: this.closed ? TERMINAL_CLOSED : TERMINAL_UNAVAILABLE,
-              },
-            })
-            return
-          }
-          if (!isValidTerminalAnswer(answer)) {
-            settle({ error: { code: 'failed', message: TERMINAL_FAILED } })
-            return
-          }
-          settle(answer)
-        },
-        () => {
-          settle({ error: { code: 'failed', message: TERMINAL_FAILED } })
-        },
-      )
+    try {
+      const answer = await service.agentCall(raw)
+      // Unbind and close have already settled pending calls.
+      if (this.closed || this.binding !== active) return
+      if (!isValidTerminalAnswer(answer)) {
+        settle({ error: { code: 'failed', message: TERMINAL_FAILED } })
+        return
+      }
+      settle(answer)
+    } catch {
+      settle({ error: { code: 'failed', message: TERMINAL_FAILED } })
+    }
   }
 
   async close(): Promise<void> {

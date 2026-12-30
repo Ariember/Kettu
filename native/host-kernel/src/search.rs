@@ -4,8 +4,7 @@
 pub(crate) mod extract;
 pub(crate) mod unicode_fold;
 
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use napi_derive::napi;
 use rusqlite::types::Value as SqlValue;
@@ -227,41 +226,7 @@ pub fn register(db: &Connection) -> Result<()> {
     })
 }
 
-// Same spans as @shared/search-fold. Matches of one word never overlap.
-// Merge overlapping matches of different words, but count adjacent hits.
-pub(crate) fn count_hits(text: &str, words: &[String], limit: usize) -> usize {
-    if limit == 0 || words.is_empty() {
-        return 0;
-    }
-    if let [word] = words {
-        return text.matches(word.as_str()).take(limit).count();
-    }
-    let mut matches: Vec<_> = words
-        .iter()
-        .map(|word| text.match_indices(word.as_str()))
-        .collect();
-    let mut next = BinaryHeap::new();
-    for (i, stream) in matches.iter_mut().enumerate() {
-        if let Some((pos, _)) = stream.next() {
-            next.push(Reverse((pos, i)));
-        }
-    }
-    let mut count = 0;
-    let mut end = 0;
-    while let Some(Reverse((pos, i))) = next.pop() {
-        if pos >= end {
-            count += 1;
-            if count >= limit {
-                return limit;
-            }
-        }
-        end = end.max(pos + words[i].len());
-        if let Some((pos, _)) = matches[i].next() {
-            next.push(Reverse((pos, i)));
-        }
-    }
-    count
-}
+pub(crate) use kettu_host_core::count_match_byte_spans as count_hits;
 
 fn fts_phrase(word: &str) -> String {
     let mut out = String::with_capacity(word.len() + 2);

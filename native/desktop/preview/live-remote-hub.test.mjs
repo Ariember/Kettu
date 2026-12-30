@@ -1597,15 +1597,7 @@ export async function verifyLiveRemoteHub(RemoteHub, logHelpers) {
 
 if (import.meta.main) {
   const prebuiltKernel = process.env.KETTU_TEST_KERNEL_FILE
-  const runnerImport = prebuiltKernel
-    ? async (entry, options) => {
-        const { runnerImport: viteRunnerImport } = await import('vite')
-        return viteRunnerImport(entry, {
-          ...options,
-          define: { ...options?.define, __KETTU_KERNEL_FILE__: JSON.stringify(prebuiltKernel) },
-        })
-      }
-    : (await import('./host-import.mjs')).runnerImport
+  const { withHostModules } = await import('./host-import.mjs')
   const entryDir = await mkdtemp(path.join(tmpdir(), 'kettu-remote-hub-entry-'))
   try {
     const entry = path.join(entryDir, 'entry.ts')
@@ -1646,17 +1638,21 @@ if (import.meta.main) {
             },
           },
         ]
-    const { module } = await runnerImport(entry, {
-      configFile: false,
-      envDir: false,
-      resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
-      plugins,
-      logLevel: 'silent',
-    })
-    await verifyLiveRemoteHub(module.RemoteHub, {
-      openProcessLog: module.openProcessLog,
-      flushLogSync: module.flushLogSync,
-    })
+    await withHostModules(
+      async (load) => {
+        const module = await load(entry)
+        await verifyLiveRemoteHub(module.RemoteHub, {
+          openProcessLog: module.openProcessLog,
+          flushLogSync: module.flushLogSync,
+        })
+      },
+      {
+        plugins,
+        ...(prebuiltKernel && {
+          define: { __KETTU_KERNEL_FILE__: JSON.stringify(prebuiltKernel) },
+        }),
+      },
+    )
     console.log('Live remote hub checks passed.')
   } finally {
     await rm(entryDir, { recursive: true, force: true })

@@ -7,6 +7,8 @@ import { QUARTER_MS, type FileCursor, type SessionTotals, type UsageRow } from '
 import {
   fromNativeBucketPage,
   fromNativeCursor,
+  fromNativeStats,
+  fromNativeTotals,
   fromNativeTurnUsage,
   normalizeDbStatus,
   normalizeDbSummary,
@@ -16,6 +18,7 @@ import {
   toNativeSessionTotals,
   toNativeSummaryRequest,
   toNativeUsageRowInput,
+  toSourceRecord,
   type NativeUsageDbHandle,
 } from './native-stats'
 
@@ -95,14 +98,6 @@ export interface SourceStats {
   rows: number
   first: number
   last: number
-}
-
-function toSourceRecord(sources: SourceMap): Record<string, string> {
-  const out: Record<string, string> = {}
-  for (const [k, v] of Object.entries(sources)) {
-    if (v !== undefined) out[k] = v
-  }
-  return out
 }
 
 export class UsageDb {
@@ -210,33 +205,12 @@ export class UsageDb {
   /** Each agent's sums over [from, to), for the counted sources. */
   totals(from: number, to: number, sources: SourceMap): (TokenParts & { agentId: AgentId })[] {
     return this.run((native) =>
-      native.totals(from, to, toSourceRecord(sources), this.now()).map((row) => ({
-        agentId: row.agentId as AgentId,
-        input: row.input,
-        output: row.output,
-        reasoning: row.reasoning,
-        cacheRead: row.cacheRead,
-        cacheWrite: row.cacheWrite,
-        requests: row.requests,
-        ...(row.unknownRequests && { unknownRequests: row.unknownRequests }),
-        turns: row.turns,
-        cost: row.cost ?? null,
-        unpricedTokens: row.unpricedTokens,
-        cacheSaved: row.cacheSaved,
-      })),
+      fromNativeTotals(native.totals(from, to, toSourceRecord(sources), this.now())),
     )
   }
 
   stats(): SourceStats[] {
-    return this.run((native) =>
-      native.stats(this.now()).map((row) => ({
-        agentId: row.agentId as AgentId,
-        source: row.source as UsageSource,
-        rows: row.rows,
-        first: row.first,
-        last: row.last,
-      })),
-    )
+    return this.run((native) => fromNativeStats(native.stats(this.now())))
   }
 
   /**

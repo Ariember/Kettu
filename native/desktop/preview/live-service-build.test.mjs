@@ -36,6 +36,8 @@ test('live bundle reuse tracks build inputs, target and the selected web root', 
   }
   const inputs = [
     'src/agent-host/subdir/service.ts',
+    'native/host-kernel/core/Cargo.toml',
+    'native/host-kernel/core/src/lib.rs',
     'native/desktop/assets/tokens.css',
     'native/bridge/version.json',
     'tools/daemon/install.sh',

@@ -78,6 +78,11 @@ export class Indexer {
     return this.working || this.rebuilding !== null
   }
 
+  /** A scheduled retry or an unfinished streaming entry must survive idle cache reclamation. */
+  get canSuspend(): boolean {
+    return !this.busy && !this.timer && !this.needsRebuild && this.deferred.size === 0
+  }
+
   /** Whether `sessionId` is currently excluded from the search index. */
   isExcluded(sessionId: string): boolean {
     return this.excluded.has(sessionId)

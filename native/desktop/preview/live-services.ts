@@ -20,9 +20,6 @@ import { CommandsService } from './live-commands'
 import type { LiveDeviceHost } from './live-device-host'
 import type { LiveDiagnostics } from './live-diagnostics'
 import type { LocalComputer } from './live-desktop-preferences'
-import { DraftsService, purgeDraftsStore } from './live-drafts'
-import { FilesService } from './live-files'
-import { GitService } from './live-git'
 import { HostingService } from './live-hosting'
 import { parseHostingPresenceRequest } from './live-hosting-notifications'
 import { MigrationService } from './live-migration'
@@ -31,20 +28,18 @@ import type { LiveMarketCalls } from './live-market-calls'
 import type { LiveMcpInstall } from './live-mcp-install'
 import type { LiveNative } from './live-native'
 import { LiveProviderBridgeService } from './live-provider-bridge'
-import { OptionsService } from './live-options'
 import { ProjectsService, type ProjectDirectory } from './live-projects'
 import type { LiveResponse, ServiceName, ServiceRequest } from './live-protocol'
 import { RecoveryService } from './live-recovery'
 import { RemindersService } from './live-reminders'
 import { RemoteHub, type RemoteTerminalPort } from './live-remote-hub'
-import { RemoteTerminalService } from './live-remote-terminal'
 import type { LiveRemoteTunnelsOptions } from './live-remote-tunnels'
 import type { ReviewServiceOptions } from './live-review'
 import { SessionsService } from './live-sessions'
 import { SettingsService, type LiveSettings } from './live-settings'
 import { LiveSessionBrowserService, getExternalBrowserHost } from './live-browser-external'
 import { SshService, type LiveSsh } from './live-ssh'
-import { TerminalService } from './live-terminal'
+import type { TerminalService } from './live-terminal'
 import type { LiveTerminalBinding, TerminalAgentService } from './live-terminal-binding'
 import { ALLOWED_REMOTE_SERVICES } from './live-protocol'
 import { ComputerControlService } from './live-computer-control'
@@ -152,9 +147,8 @@ export interface Service {
   close?(): Promise<void>
 }
 
-// Account, sync, terminal and host event callbacks need their service synchronously.
-type SynchronousService =
-  'account' | 'settings' | 'hosting' | 'terminal' | 'sessions' | 'ssh' | 'reminders'
+// Account, sync and host event callbacks need their service synchronously.
+type SynchronousService = 'account' | 'settings' | 'hosting' | 'sessions' | 'ssh' | 'reminders'
 type ServiceFactory = () => Service
 
 // Leave construction to the dispatcher so a late import cannot start work after close.
@@ -290,18 +284,18 @@ export class LiveServices {
     }
   }
 
+  private async purgeDrafts(profile: string): Promise<void> {
+    const { DraftsService, purgeDraftsStore } = await import('./live-drafts')
+    const existing = this.instances.get('drafts')
+    if (existing instanceof DraftsService) await existing.purgeForDisable()
+    else await purgeDraftsStore(profile)
+    this.draftsNeedsPurge = false
+  }
+
   private purgeDraftsOnDisable(profile: string): Promise<void> {
     this.draftsNeedsPurge = true
     const key = 'drafts'
-    const run = (this.pending.get(key) ?? Promise.resolve()).then(async () => {
-      const existing = this.instances.get('drafts')
-      if (existing instanceof DraftsService) {
-        await existing.purgeForDisable()
-      } else {
-        await purgeDraftsStore(profile)
-      }
-      this.draftsNeedsPurge = false
-    })
+    const run = (this.pending.get(key) ?? Promise.resolve()).then(() => this.purgeDrafts(profile))
     const tracked = run.then(
       () => undefined,
       () => undefined,
@@ -381,10 +375,12 @@ export class LiveServices {
     return instance as T extends 'settings' ? SettingsService : HostingService
   }
 
-  private peekLocalTerminalService(): TerminalService | null {
+  private peekLocalTerminalService(): Pick<TerminalService, 'busyTerminals'> | null {
     if (this.closing || this.remote || !this.runtime) return null
-    const instance = this.instances.get('terminal')
-    return instance instanceof TerminalService ? instance : null
+    const instance = this.instances.get('terminal') as Partial<TerminalService> | undefined
+    return instance && typeof instance.busyTerminals === 'function'
+      ? (instance as Pick<TerminalService, 'busyTerminals'>)
+      : null
   }
 
   private peekLocalAccount(): AccountService | null {
@@ -424,14 +420,10 @@ export class LiveServices {
     return this.ensureSessions().searchArchives(query)
   }
 
-  private ensureLocalTerminal(): TerminalAgentService | null {
+  private async ensureLocalTerminal(): Promise<TerminalAgentService | null> {
     if (this.closing || this.remote || !this.runtime) return null
-    let instance = this.instances.get('terminal')
-    if (!instance) {
-      instance = this.create('terminal')
-      this.instances.set('terminal', instance)
-    }
-    return isTerminalAgentService(instance) ? instance : null
+    const instance = this.instances.get('terminal') ?? (await this.loadService('terminal'))
+    return instance && isTerminalAgentService(instance) ? instance : null
   }
 
   private peekLocalTerminal(): TerminalAgentService | null {
@@ -516,6 +508,25 @@ export class LiveServices {
     }
   }
 
+  // UI lanes and reentrant agent calls must share one import without waiting on each other.
+  private async loadService(service: ServiceName): Promise<Service | undefined> {
+    const created = this.loading.get(service) ?? this.create(service)
+    if (!(created instanceof Promise)) {
+      this.instances.set(service, created)
+      return created
+    }
+    this.loading.set(service, created)
+    try {
+      const create = await created
+      if (this.closing) return undefined
+      const instance = this.instances.get(service) ?? create()
+      this.instances.set(service, instance)
+      return instance
+    } finally {
+      if (this.loading.get(service) === created) this.loading.delete(service)
+    }
+  }
+
   private create(service: SynchronousService): Service
   private create(service: ServiceName): Service | Promise<ServiceFactory>
   private create(service: ServiceName): Service | Promise<ServiceFactory> {
@@ -553,29 +564,43 @@ export class LiveServices {
     }
     switch (service) {
       case 'files':
-        return new FilesService(
-          context,
-          this.remote
-            ? { readBytes: async () => ({ kind: 'unavailable' }) }
-            : runtime
-              ? {
-                  allowLocalFileActions: true,
-                  ...(runtime.grantUploadPath ? { grantUploadPath: runtime.grantUploadPath } : {}),
-                  ...(runtime.editors ? { editors: runtime.editors } : {}),
-                }
-              : undefined,
+        return lazy(
+          import('./live-files'),
+          ({ FilesService }) =>
+            new FilesService(
+              context,
+              this.remote
+                ? { readBytes: async () => ({ kind: 'unavailable' }) }
+                : runtime
+                  ? {
+                      allowLocalFileActions: true,
+                      ...(runtime.grantUploadPath
+                        ? { grantUploadPath: runtime.grantUploadPath }
+                        : {}),
+                      ...(runtime.editors ? { editors: runtime.editors } : {}),
+                    }
+                  : undefined,
+            ),
         )
       case 'git':
-        return new GitService(context)
+        return lazy(import('./live-git'), ({ GitService }) => new GitService(context))
       case 'terminal':
         if (context.terminalWorkspace) context.workspace = context.terminalWorkspace
         if (this.remote) {
           if (!this.remoteTerminal) throw new PreviewError('operation_restricted')
-          return new RemoteTerminalService(context, this.remoteTerminal)
+          const remoteTerminal = this.remoteTerminal
+          return lazy(
+            import('./live-remote-terminal'),
+            ({ RemoteTerminalService }) => new RemoteTerminalService(context, remoteTerminal),
+          )
         }
-        return new TerminalService(
-          context,
-          () => runtime?.settings.snapshot().terminal.shellPath ?? null,
+        return lazy(
+          import('./live-terminal'),
+          ({ TerminalService }) =>
+            new TerminalService(
+              context,
+              () => runtime?.settings.snapshot().terminal.shellPath ?? null,
+            ),
         )
       case 'usage':
         return lazy(import('./live-usage'), ({ UsageService }) => new UsageService(context))
@@ -589,7 +614,7 @@ export class LiveServices {
             ),
         )
       case 'options':
-        return new OptionsService(context)
+        return lazy(import('./live-options'), ({ OptionsService }) => new OptionsService(context))
       case 'projects':
         return new ProjectsService(context, {
           settings: this.remote ? undefined : runtime?.settings,
@@ -761,7 +786,11 @@ export class LiveServices {
         )
       case 'drafts':
         if (!runtime) throw new PreviewError('operation_restricted')
-        return new DraftsService(context, runtime.settings, { registerDisableHandler: false })
+        return lazy(
+          import('./live-drafts'),
+          ({ DraftsService }) =>
+            new DraftsService(context, runtime.settings, { registerDisableHandler: false }),
+        )
       case 'migration':
         return new MigrationService(context, context)
       case 'settings':
@@ -1089,33 +1118,10 @@ export class LiveServices {
         }
         if (service === 'drafts' && this.draftsNeedsPurge) {
           if (!this.runtime) throw new PreviewError('operation_restricted')
-          const existing = this.instances.get('drafts')
-          if (existing instanceof DraftsService) {
-            await existing.purgeForDisable()
-          } else {
-            await purgeDraftsStore(this.runtime.profile)
-          }
-          this.draftsNeedsPurge = false
+          await this.purgeDrafts(this.runtime.profile)
         }
-        let instance = this.instances.get(service)
-        if (!instance) {
-          // Independent lanes (for example install and cancel) share one import in
-          // request order. Publish the instance before either handler can yield.
-          const created = this.loading.get(service) ?? this.create(service)
-          if (created instanceof Promise) {
-            this.loading.set(service, created)
-            try {
-              const create = await created
-              if (this.closing) return
-              instance = this.instances.get(service) ?? create()
-            } finally {
-              this.loading.delete(service)
-            }
-          } else {
-            instance = created
-          }
-          this.instances.set(service, instance)
-        }
+        const instance = this.instances.get(service) ?? (await this.loadService(service))
+        if (!instance || this.closing) return
         const start = performance.now()
         const finishCreation =
           (service === 'sessions' && ownAction === 'fork') ||

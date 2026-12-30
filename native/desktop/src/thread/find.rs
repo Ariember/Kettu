@@ -3,7 +3,7 @@
 //! Provides live match counting, Prev/Next/Close controls, exact occurrence scroll
 //! positioning, automatic unfolding of hidden code/tool blocks, and real-time
 //! text highlighting in the conversation body without closing on outside click.
-use std::{cell::Cell, ops::Range, rc::Rc, sync::Arc};
+use std::{borrow::Cow, cell::Cell, ops::Range, rc::Rc, sync::Arc};
 
 use gpui::{
     AnyElement, Bounds, BoxShadow, Context, Entity, EntityInputHandler, Focusable as _,
@@ -13,6 +13,7 @@ use gpui_component::{
     input::{Enter, Escape, Input, InputEvent, InputState},
     tooltip::Tooltip,
 };
+use kettu_host_core::{count_match_byte_spans, find_match_byte_spans, is_fast_foldable};
 
 use crate::{
     Message, Page, Workbench,
@@ -130,127 +131,87 @@ pub(super) fn query_long_enough(words: &[String]) -> bool {
     false
 }
 
-/// Finds all case-insensitive match byte ranges in `raw` for `words`, skipping
-/// `pad_bytes` (inline code pill padding spaces in `SelectableText`) and safely
-/// preserving UTF-8 char boundaries even when `char::to_lowercase` changes length.
+// Only skipped padding and length-changing case mappings shift byte offsets. Retain
+// those boundaries instead of two machine words for every byte of a long message.
+struct FoldChange {
+    folded: Range<usize>,
+    original: Range<usize>,
+}
+
+fn original_boundary(changes: &[FoldChange], at: usize, end: bool) -> usize {
+    // At a skipped space, the preceding match ends before it and the next starts after it.
+    let n = changes
+        .partition_point(|change| change.folded.start < at || (!end && change.folded.start == at));
+    let Some(change) = changes[..n].last() else {
+        return at;
+    };
+    if at >= change.folded.end {
+        change.original.end + (at - change.folded.end)
+    } else if end {
+        change.original.end
+    } else {
+        change.original.start
+    }
+}
+
+fn lower_ascii(text: &str) -> Cow<'_, str> {
+    if text.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(text.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 pub(super) fn find_match_ranges(
     raw: &str,
     words: &[String],
     pad_bytes: &[usize],
     limit: usize,
 ) -> Vec<Range<usize>> {
-    if raw.is_empty() || words.is_empty() || limit == 0 {
+    if raw.is_empty() || limit == 0 || words.iter().all(String::is_empty) {
         return Vec::new();
     }
-
-    let mut unique: Vec<&str> = Vec::with_capacity(words.len());
-    for word in words {
-        if !word.is_empty() && !unique.contains(&word.as_str()) {
-            unique.push(word.as_str());
-        }
-    }
-    if unique.is_empty() {
-        return Vec::new();
-    }
-
-    // Build folded lowercase string + byte-offset map back into `raw`.
-    let mut folded = String::with_capacity(raw.len());
-    let mut orig_starts: Vec<usize> = Vec::with_capacity(raw.len() + 1);
-    let mut orig_ends: Vec<usize> = Vec::with_capacity(raw.len() + 1);
-
-    for (orig_start, ch) in raw.char_indices() {
-        if !pad_bytes.is_empty() && pad_bytes.binary_search(&orig_start).is_ok() {
-            continue;
-        }
-        let orig_end = orig_start + ch.len_utf8();
-        for lower_ch in ch.to_lowercase() {
-            let len = lower_ch.len_utf8();
-            folded.push(lower_ch);
-            for _ in 0..len {
-                orig_starts.push(orig_start);
-                orig_ends.push(orig_end);
+    let mut changes = Vec::new();
+    let folded = if pad_bytes.is_empty() && is_fast_foldable(raw) {
+        lower_ascii(raw)
+    } else {
+        let mut folded = String::with_capacity(raw.len());
+        for (offset, ch) in raw.char_indices() {
+            let start = folded.len();
+            if pad_bytes.is_empty() || pad_bytes.binary_search(&offset).is_err() {
+                let mut lower = ch.to_lowercase();
+                let first = lower.next().expect("lowercase has at least one character");
+                folded.push(first);
+                if let Some(next) = lower.next() {
+                    folded.push(next);
+                    folded.extend(lower);
+                } else if first.len_utf8() == ch.len_utf8() {
+                    continue;
+                }
             }
+            changes.push(FoldChange {
+                folded: start..folded.len(),
+                original: offset..offset + ch.len_utf8(),
+            });
+        }
+        Cow::Owned(folded)
+    };
+    let mut ranges = find_match_byte_spans(&folded, words, limit);
+    if !changes.is_empty() {
+        for span in &mut ranges {
+            span.start = original_boundary(&changes, span.start, false);
+            span.end = original_boundary(&changes, span.end, true);
         }
     }
-    if folded.is_empty() {
-        return Vec::new();
-    }
-
-    let folded_ranges = folded_match_spans(&folded, &unique, limit);
-    let mut mapped: Vec<Range<usize>> = Vec::with_capacity(folded_ranges.len());
-    for span in folded_ranges {
-        let Some(&start) = orig_starts.get(span.start) else {
-            continue;
-        };
-        let Some(&end) = orig_ends.get(span.end.saturating_sub(1)) else {
-            continue;
-        };
-        if start >= end || end > raw.len() {
-            continue;
+    // Adjacent hits count separately, but draw as a single highlight.
+    ranges.dedup_by(|next, prev| {
+        if next.start > prev.end {
+            return false;
         }
-        if let Some(last) = mapped.last_mut()
-            && start <= last.end
-        {
-            if end > last.end {
-                last.end = end;
-            }
-        } else {
-            mapped.push(start..end);
-        }
-    }
-    mapped
-}
-
-fn folded_match_spans(folded: &str, unique: &[&str], limit: usize) -> Vec<Range<usize>> {
-    let mut out: Vec<Range<usize>> = Vec::new();
-    if unique.len() == 1 {
-        let needle = unique[0];
-        let mut from = 0;
-        while out.len() < limit
-            && let Some(rel) = folded[from..].find(needle)
-        {
-            let s = from + rel;
-            let e = s + needle.len();
-            out.push(s..e);
-            from = e;
-        }
-        return out;
-    }
-
-    let mut positions: Vec<Option<usize>> = unique.iter().map(|w| folded.find(w)).collect();
-    loop {
-        let mut best_idx = None;
-        let mut best_pos = usize::MAX;
-        for (idx, pos) in positions.iter().enumerate() {
-            if let Some(p) = *pos
-                && p < best_pos
-            {
-                best_pos = p;
-                best_idx = Some(idx);
-            }
-        }
-        let Some(idx) = best_idx else {
-            break;
-        };
-        let word = unique[idx];
-        let end = best_pos + word.len();
-        if let Some(last) = out.last_mut()
-            && best_pos < last.end
-        {
-            if end > last.end {
-                last.end = end;
-            }
-        } else {
-            if out.len() >= limit {
-                break;
-            }
-            out.push(best_pos..end);
-        }
-        positions[idx] = folded
-            .get(end..)
-            .and_then(|rest| rest.find(word).map(|r| end + r));
-    }
-    out
+        prev.end = prev.end.max(next.end);
+        true
+    });
+    ranges
 }
 
 fn message_match_count(msg: &Message, words: &[String], limit: usize) -> Option<usize> {
@@ -281,17 +242,15 @@ fn message_match_count(msg: &Message, words: &[String], limit: usize) -> Option<
     if text.is_empty() {
         return None;
     }
-    let folded = text.to_lowercase();
+    let folded: Cow<'_, str> = if is_fast_foldable(text) {
+        lower_ascii(text)
+    } else {
+        Cow::Owned(text.to_lowercase())
+    };
     if !words.iter().all(|word| folded.contains(word.as_str())) {
         return None;
     }
-    let mut unique: Vec<&str> = Vec::with_capacity(words.len());
-    for word in words {
-        if !word.is_empty() && !unique.contains(&word.as_str()) {
-            unique.push(word.as_str());
-        }
-    }
-    let count = folded_match_spans(&folded, &unique, limit).len();
+    let count = count_match_byte_spans(&folded, words, limit);
     (count > 0).then_some(count)
 }
 
@@ -508,8 +467,11 @@ impl ThreadFind {
         };
         if !same_query {
             self.query = trimmed.to_owned();
-            self.words = query_words(trimmed).into();
-            self.ready = query_long_enough(&self.words);
+            let mut words = query_words(trimmed);
+            self.ready = query_long_enough(&words);
+            words.sort_unstable();
+            words.dedup();
+            self.words = words.into();
         }
         self.session_ix = Some(session_ix);
         self.stamp = Some(next_stamp);
@@ -1263,6 +1225,90 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["alpha", "beta", "alpha"]
         );
+    }
+
+    #[test]
+    fn find_match_ranges_preserves_fast_path_adjacent_limit_padding_and_variable_unicode() {
+        // Fast path (ASCII + common CJK) merges adjacent matches after enforcing limit.
+        let adjacent_ascii = "foofoofoo";
+        let capped = find_match_ranges(adjacent_ascii, &query_words("foo"), &[], 2);
+        assert_eq!(capped, vec![0..6]);
+        assert_eq!(
+            find_match_ranges("FooBar", &query_words("foo bar foo"), &[], 16),
+            vec![0..6]
+        );
+        let cjk = "代码代码 Error 代码";
+        assert_eq!(
+            find_match_ranges(cjk, &query_words("代码"), &[], 16)
+                .iter()
+                .map(|r| &cjk[r.clone()])
+                .collect::<Vec<_>>(),
+            vec!["代码代码", "代码"]
+        );
+
+        // Overlapping extension still applies when limit == 1.
+        assert_eq!(
+            find_match_ranges("FooBar foo", &query_words("foo foobar"), &[], 1),
+            vec![0..6]
+        );
+        assert!(find_match_ranges("foo", &query_words("foo"), &[], 0).is_empty());
+
+        // Non-ASCII 1:1 byte-length text (CJK punctuation, accented Latin, emoji).
+        let mixed = "你好，CAFÉ 🦊 foo！";
+        let mixed_ranges = find_match_ranges(mixed, &query_words("café foo"), &[], 16);
+        assert_eq!(
+            mixed_ranges
+                .iter()
+                .map(|r| &mixed[r.clone()])
+                .collect::<Vec<_>>(),
+            vec!["CAFÉ", "foo"]
+        );
+
+        // Variable-length lowercase expansion (U+0130 2B -> i + U+0307 3B) and contractions
+        // (U+1E9E 3B -> U+00DF 2B, U+212A 3B -> k 1B) stay on valid UTF-8 boundaries.
+        let expanded = "你好İerror";
+        let i_ranges = find_match_ranges(expanded, &["i".to_owned()], &[], 16);
+        assert_eq!(i_ranges.len(), 1);
+        assert_eq!(&expanded[i_ranges[0].clone()], "İ");
+        let after_expanded = find_match_ranges(expanded, &query_words("error"), &[], 16);
+        assert_eq!(after_expanded.len(), 1);
+        assert_eq!(&expanded[after_expanded[0].clone()], "error");
+
+        let contracted = "AẞB 10K end";
+        let ss_ranges = find_match_ranges(contracted, &["ß".to_owned()], &[], 16);
+        assert_eq!(ss_ranges.len(), 1);
+        assert_eq!(&contracted[ss_ranges[0].clone()], "ẞ");
+        let kelvin_ranges =
+            find_match_ranges(contracted, &["k".to_owned(), "end".to_owned()], &[], 16);
+        assert_eq!(
+            kelvin_ranges
+                .iter()
+                .map(|r| &contracted[r.clone()])
+                .collect::<Vec<_>>(),
+            vec!["K", "end"]
+        );
+
+        // Padding separates adjacent matches when a pad byte sits between them,
+        // spans across a pad byte when a single match crosses it, and handles index 0.
+        let sep = "foo bar";
+        assert_eq!(
+            find_match_ranges(sep, &query_words("foo bar"), &[3], 16),
+            vec![0..3, 4..7]
+        );
+        let bridged = " f o";
+        assert_eq!(
+            find_match_ranges(bridged, &query_words("fo"), &[0, 2], 16),
+            vec![1..4]
+        );
+        assert!(find_match_ranges("  ", &query_words("a"), &[0, 1], 16).is_empty());
+
+        // message_match_count preserves separate counts for adjacent matches.
+        let msg = Message::Assistant("foofoo 代码代码".to_owned());
+        assert_eq!(
+            message_match_count(&msg, &query_words("foo foo"), 16),
+            Some(2)
+        );
+        assert_eq!(message_match_count(&msg, &query_words("代码"), 16), Some(2));
     }
 
     #[test]

@@ -609,6 +609,11 @@ pub fn usage_normalize_model(name: Option<String>) -> String {
 }
 
 #[napi]
+pub fn usage_prices_as_of() -> String {
+    price_catalog().as_of.clone()
+}
+
+#[napi]
 pub fn usage_price_for(model: String) -> Option<NativeModelPrice> {
     price_for(&model).map(|p| NativeModelPrice {
         input: p.input,

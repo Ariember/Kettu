@@ -44,12 +44,8 @@ import { resolveWorkspacePath, sessionWorkspaceFolder } from './live-workspace-f
 
 export { LiveAgents }
 export { AccountService } from './live-account'
-export { FilesService } from './live-files'
-export { GitService } from './live-git'
-export { OptionsService } from './live-options'
 export { SessionsService } from './live-sessions'
 export { LiveSettings } from './live-settings'
-export { TerminalService } from './live-terminal'
 export { LiveMediaGrantStore } from './live-thread-media'
 export { signInMethods } from './live-agent-signin'
 

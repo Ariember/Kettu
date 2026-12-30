@@ -219,7 +219,7 @@ export async function startLiveService(
   close(): Promise<void>
 }> {
   // Fail a damaged installation before opening the user's profile or workers.
-  hostKernel()
+  const kernel = hostKernel()
   let currentPort = new AdapterPort(onEvent)
   const portFacade: HostRequester = {
     request: (method, params) => currentPort.request(method, params),
@@ -668,6 +668,7 @@ export async function startLiveService(
         sessionRouterPath: bundle('session-router'),
         clineHostPath: bundle('cline-host'),
         threadWorker: (data) => nodeThreadWorker(worker('thread-worker', data)),
+        usageReads: kernel,
         usageWorker: (file) => nodeUsageWorker(worker('usage-worker', { file })),
         git: (deps) => createGitService(deps),
         settings: settings.host(),

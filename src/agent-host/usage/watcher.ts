@@ -2,7 +2,8 @@
 // Notices external CLI writes promptly without waiting for the 10-minute fallback poll, and
 // degrades silently on OS watcher limits or unsupported filesystems.
 
-import { readdirSync, statSync, type FSWatcher } from 'node:fs'
+import type { FSWatcher } from 'node:fs'
+import { readdir, stat } from 'node:fs/promises'
 import path from 'node:path'
 import type { Platform } from '@shared/platform'
 import type { AgentId } from '@shared/thread'
@@ -37,9 +38,9 @@ function keyOf(target: string, platform: Platform): string {
   return platform === 'win32' || platform === 'darwin' ? target.toLowerCase() : target
 }
 
-function statKind(target: string): 'dir' | 'file' | null {
+async function statKind(target: string): Promise<'dir' | 'file' | null> {
   try {
-    const info = statSync(target)
+    const info = await stat(target)
     if (info.isDirectory()) return 'dir'
     if (info.isFile()) return 'file'
     return null
@@ -49,17 +50,18 @@ function statKind(target: string): 'dir' | 'file' | null {
 }
 
 /** Collects a small set of most-recently-modified subdirectories for non-recursive Linux watches. */
-function collectRecentSubdirs(root: string, p: path.PlatformPath): string[] {
+async function collectRecentSubdirs(root: string, p: path.PlatformPath): Promise<string[]> {
   const collected: string[] = []
-  const visit = (dir: string, depth: number): void => {
+  const visit = async (dir: string, depth: number): Promise<void> => {
     if (depth >= MAX_NON_RECURSIVE_DEPTH || collected.length >= MAX_NON_RECURSIVE_SUBDIRS) return
     let entries: { full: string; mtimeMs: number }[] = []
     try {
-      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const dirents = await readdir(dir, { withFileTypes: true })
+      for (const entry of dirents) {
         if (!entry.isDirectory() || entry.isSymbolicLink()) continue
         const full = p.join(dir, entry.name)
         try {
-          entries.push({ full, mtimeMs: statSync(full).mtimeMs })
+          entries.push({ full, mtimeMs: (await stat(full)).mtimeMs })
         } catch {
           // Skip unreadable entries.
         }
@@ -73,10 +75,10 @@ function collectRecentSubdirs(root: string, p: path.PlatformPath): string[] {
     for (const item of entries) {
       if (collected.length >= MAX_NON_RECURSIVE_SUBDIRS) break
       collected.push(item.full)
-      visit(item.full, depth + 1)
+      await visit(item.full, depth + 1)
     }
   }
-  visit(root, 0)
+  await visit(root, 0)
   return collected
 }
 
@@ -86,13 +88,16 @@ export class UsageLogWatcher {
   private timer: ReturnType<typeof setTimeout> | null = null
   /** When the pending batch got its first change; bounds how long steady writes defer it. */
   private dirtySince: number | null = null
+  private updateGen = 0
   private closed = false
 
   constructor(private readonly options: UsageLogWatcherOptions) {}
 
   /** Reconciles active OS watchers against the current agent -> log location map. */
-  update(targets: ReadonlyMap<AgentId, readonly string[]>): void {
+  async update(targets: ReadonlyMap<AgentId, readonly string[]>): Promise<void> {
     if (this.closed) return
+    const gen = ++this.updateGen
+    const snapshot = [...targets.entries()].map(([id, locs]) => [id, [...locs]] as const)
     const { home, platform } = this.options
     const p = pathApi(platform)
     const homeKey = keyOf(p.resolve(home), platform)
@@ -114,15 +119,17 @@ export class UsageLogWatcher {
       }
     }
 
-    for (const [agentId, locations] of targets) {
+    for (const [agentId, locations] of snapshot) {
       for (const loc of locations) {
+        if (this.closed || gen !== this.updateGen) return
         if (!loc || !loc.trim()) continue
         const resolved = p.resolve(home, loc)
-        const kind = statKind(resolved)
+        const kind = await statKind(resolved)
+        if (this.closed || gen !== this.updateGen) return
         if (kind === 'dir') {
           addDir(resolved, recursiveSupported, agentId)
           if (!recursiveSupported) {
-            for (const sub of collectRecentSubdirs(resolved, p)) {
+            for (const sub of await collectRecentSubdirs(resolved, p)) {
               addDir(sub, false, agentId)
             }
           }
@@ -133,12 +140,13 @@ export class UsageLogWatcher {
           // Watch an existing immediate parent (e.g. ~/.claude) non-recursively so newly created
           // projects/ or sessions/ folders are picked up on first CLI run.
           const parent = p.dirname(resolved)
-          if (statKind(parent) === 'dir') {
+          if ((await statKind(parent)) === 'dir') {
             addDir(parent, false, agentId)
           }
         }
       }
     }
+    if (this.closed || gen !== this.updateGen) return
 
     // Close watchers that are no longer needed or whose recursive mode changed.
     for (const [key, slot] of [...this.slots]) {
@@ -214,6 +222,7 @@ export class UsageLogWatcher {
 
   close(): void {
     this.closed = true
+    this.updateGen++
     if (this.timer) {
       clearTimeout(this.timer)
       this.timer = null

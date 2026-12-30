@@ -1,9 +1,7 @@
 //! Unicode search folding, UTF-16 highlight span matching, and snippet extraction
 //! matching `@shared/search-fold` and `src/agent-host/search/snippet.ts`.
 
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
-
+use kettu_host_core::{find_match_byte_spans, is_fast_foldable};
 use napi_derive::napi;
 
 use crate::js_text::{is_js_whitespace, utf16_len};
@@ -16,15 +14,6 @@ const SNIPPET_SPAN_UNITS: usize = 160;
 pub struct SearchTextSpan {
     pub start: u32,
     pub end: u32,
-}
-
-#[inline]
-pub(crate) fn is_fast_foldable(text: &str) -> bool {
-    if text.is_ascii() {
-        return true;
-    }
-    text.chars()
-        .all(|ch| ch.is_ascii() || ('\u{4E00}'..='\u{9FFF}').contains(&ch))
 }
 
 #[inline]
@@ -251,61 +240,17 @@ pub(crate) fn match_spans_utf16(
     words: &[String],
     limit: usize,
 ) -> Vec<SearchTextSpan> {
-    if limit == 0 || words.is_empty() || folded.is_empty() {
+    let byte_spans = find_match_byte_spans(folded, words, limit);
+    if byte_spans.is_empty() {
         return Vec::new();
-    }
-    let mut unique: Vec<&str> = Vec::with_capacity(words.len());
-    for word in words {
-        if !word.is_empty() && !unique.contains(&word.as_str()) {
-            unique.push(word.as_str());
-        }
-    }
-    if unique.is_empty() {
-        return Vec::new();
-    }
-
-    let mut byte_spans: Vec<(usize, usize)> = Vec::new();
-    if let [word] = unique.as_slice() {
-        for (pos, matched) in folded.match_indices(word).take(limit) {
-            byte_spans.push((pos, pos + matched.len()));
-        }
-    } else {
-        let mut streams: Vec<_> = unique
-            .iter()
-            .map(|word| folded.match_indices(word))
-            .collect();
-        let mut heap = BinaryHeap::new();
-        for (idx, stream) in streams.iter_mut().enumerate() {
-            if let Some((pos, _)) = stream.next() {
-                heap.push(Reverse((pos, idx)));
-            }
-        }
-        while let Some(Reverse((pos, idx))) = heap.pop() {
-            let end = pos + unique[idx].len();
-            if let Some(last) = byte_spans.last_mut()
-                && pos < last.1
-            {
-                if end > last.1 {
-                    last.1 = end;
-                }
-            } else {
-                if byte_spans.len() >= limit {
-                    break;
-                }
-                byte_spans.push((pos, end));
-            }
-            if let Some((next_pos, _)) = streams[idx].next() {
-                heap.push(Reverse((next_pos, idx)));
-            }
-        }
     }
 
     if folded.is_ascii() {
         return byte_spans
             .into_iter()
-            .map(|(start, end)| SearchTextSpan {
-                start: start as u32,
-                end: end as u32,
+            .map(|span| SearchTextSpan {
+                start: span.start as u32,
+                end: span.end as u32,
             })
             .collect();
     }
@@ -313,12 +258,12 @@ pub(crate) fn match_spans_utf16(
     let mut out = Vec::with_capacity(byte_spans.len());
     let mut cursor_byte = 0usize;
     let mut cursor_u16 = 0usize;
-    for (start_byte, end_byte) in byte_spans {
-        cursor_u16 += utf16_len(&folded[cursor_byte..start_byte]);
+    for span in byte_spans {
+        cursor_u16 += utf16_len(&folded[cursor_byte..span.start]);
         let start_u16 = cursor_u16;
-        cursor_u16 += utf16_len(&folded[start_byte..end_byte]);
+        cursor_u16 += utf16_len(&folded[span.start..span.end]);
         let end_u16 = cursor_u16;
-        cursor_byte = end_byte;
+        cursor_byte = span.end;
         out.push(SearchTextSpan {
             start: start_u16 as u32,
             end: end_u16 as u32,
@@ -408,5 +353,33 @@ mod tests {
                 SearchTextSpan { start: 11, end: 14 },
             ]
         );
+    }
+
+    #[test]
+    fn match_spans_utf16_keeps_adjacent_distinct_and_respects_limit_and_duplicates() {
+        let folded = "🦊foobar 🦊foo";
+        assert_eq!(
+            match_spans_utf16(
+                folded,
+                &[
+                    "foo".to_owned(),
+                    String::new(),
+                    "bar".to_owned(),
+                    "foo".to_owned()
+                ],
+                10,
+            ),
+            vec![
+                SearchTextSpan { start: 2, end: 5 },
+                SearchTextSpan { start: 5, end: 8 },
+                SearchTextSpan { start: 11, end: 14 },
+            ]
+        );
+        // Limit=1 still merges overlapping words into the first span.
+        assert_eq!(
+            match_spans_utf16(folded, &["foo".to_owned(), "foobar".to_owned()], 1),
+            vec![SearchTextSpan { start: 2, end: 8 }]
+        );
+        assert!(match_spans_utf16(folded, &["foo".to_owned()], 0).is_empty());
     }
 }

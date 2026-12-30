@@ -345,6 +345,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "kettu-host-core"
+version = "0.1.0"
+
+[[package]]
 name = "kettu-host-kernel"
 version = "0.1.0"
 dependencies = [
@@ -352,6 +356,7 @@ dependencies = [
  "bzip2",
  "crc32fast",
  "flate2",
+ "kettu-host-core",
  "libc",
  "memchr",
  "napi",

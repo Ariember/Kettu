@@ -18,7 +18,7 @@ export interface IdleReclaimerOptions {
   /** Shrinks open SQLite page caches across host workers (safe no-op for closed handles). */
   shrinkDatabases?: () => Promise<void> | void
   /** GC function to invoke; defaults to `globalThis.gc` when `--expose-gc` is enabled. */
-  gc?: (() => void) | null
+  gc?: (() => void | Promise<void>) | null
   /** Monotonic clock in ms for measuring GC pause duration. */
   now?: () => number
   log: LogFn
@@ -27,7 +27,7 @@ export interface IdleReclaimerOptions {
 export class IdleReclaimer {
   private readonly idleMs: number
   private readonly maxGcPauseMs: number
-  private readonly gc: (() => void) | null
+  private readonly gc: (() => void | Promise<void>) | null
   private readonly now: () => number
   private timer: ReturnType<typeof setTimeout> | null = null
   /** True after startup or any observed activity until one idle reclaim has run. */
@@ -44,7 +44,7 @@ export class IdleReclaimer {
       options.gc !== undefined
         ? options.gc
         : typeof globalThis.gc === 'function'
-          ? () => globalThis.gc!()
+          ? () => globalThis.gc!({ type: 'major', execution: 'async' })
           : null
     this.now = options.now ?? (() => performance.now())
   }
@@ -115,12 +115,12 @@ export class IdleReclaimer {
           this.options.log('warn', `Idle SQLite cache shrink failed: ${(error as Error).message}`)
         }
       }
-      // Abort synchronous GC if activity arrived while waiting for SQLite workers.
+      // Skip GC if activity arrived while waiting for SQLite workers.
       if (this.stopped || this.needsReclaim || this.options.isBusy()) return
       if (this.gcDisabled || !this.gc) return
       const started = this.now()
       try {
-        this.gc()
+        await this.gc()
       } catch (error) {
         this.gcDisabled = true
         this.options.log('warn', `Idle GC failed; disabling idle GC: ${(error as Error).message}`)
@@ -132,7 +132,7 @@ export class IdleReclaimer {
         this.gcDisabled = true
         this.options.log(
           'warn',
-          `Idle GC paused for ${Math.round(elapsed)} ms (>${this.maxGcPauseMs} ms); disabling subsequent idle GC`,
+          `Idle GC took ${Math.round(elapsed)} ms (>${this.maxGcPauseMs} ms); disabling subsequent idle GC`,
         )
       } else {
         this.options.log('info', `Idle memory reclaim completed (GC ${Math.round(elapsed)} ms)`)

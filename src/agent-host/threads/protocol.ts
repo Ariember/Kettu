@@ -49,6 +49,11 @@ export interface ThreadWorkerData {
   coordinateSearchReader?: boolean
   /** When true on a reader, start with the search index handle suspended until resumed. */
   suspendSearchReader?: boolean
+  /**
+   * When true on a writer, keep artifact content sweeping disabled after an earlier failed
+   * recovery move.
+   */
+  disableContentSweep?: boolean
 }
 
 /**
@@ -156,6 +161,7 @@ export type ThreadRequest =
   | { id: number; op: 'includeSearchSessions'; sessionIds: string[] }
   | { id: number; op: 'rebuildSearchIndex'; excludedSessionIds?: string[] }
   | { id: number; op: 'shrinkMemory' }
+  | { id: number; op: 'closeIfIdle' }
   | { id: number; op: 'close' }
 
 /** 大线程 `load` 响应的分片原始 UTF-8 JSON 数组载荷，经 Transferable 零拷贝回传后在宿主侧逐片解析。 */
@@ -172,9 +178,9 @@ export interface EncodedThreadLoad {
 }
 
 export type ThreadReply =
-  | { type: 'ready'; status: ThreadDbStatus }
+  | { type: 'ready'; status: ThreadDbStatus; contentSweepDisabled?: boolean }
   // The database was damaged and replaced by an empty one, which a reader must open again.
-  | { type: 'recovered' }
+  | { type: 'recovered'; contentSweepDisabled?: boolean }
   // The writer is about to recreate or finished recreating the search index; suspend or resume readers.
   | { type: 'searchReader'; action: 'suspend' | 'resume'; token: number }
   | { type: 'log'; level: 'info' | 'warn' | 'error'; message: string }

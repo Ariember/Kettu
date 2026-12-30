@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-use napi::bindgen_prelude::{Error, Result};
+use napi::bindgen_prelude::{AsyncTask, Env, Error, Result, Task};
 use napi_derive::napi;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
@@ -1008,7 +1008,7 @@ where
     result
 }
 
-fn fill_prices(conn: &Connection) -> rusqlite::Result<HashSet<String>> {
+fn create_price_table(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS prices (
           model TEXT PRIMARY KEY,
@@ -1018,7 +1018,26 @@ fn fill_prices(conn: &Connection) -> rusqlite::Result<HashSet<String>> {
           cache_write REAL NOT NULL,
           cache_write_1h REAL
         )",
-    )?;
+    )
+}
+
+// Sidebar reads never write usage or query other dates. Only resolve models in their range.
+fn fill_range_prices(conn: &Connection, from: f64, to: f64) -> rusqlite::Result<()> {
+    create_price_table(conn)?;
+    let mut stmt =
+        conn.prepare("SELECT DISTINCT model FROM buckets WHERE quarter >= ? AND quarter < ?")?;
+    let models = stmt.query_map(params![quarter_of(from), quarter_of(to)], |row| {
+        row.get::<_, String>(0)
+    })?;
+    let mut known = HashSet::new();
+    for model in models {
+        NativeUsageDb::ensure_model_price(conn, &mut known, &model?)?;
+    }
+    Ok(())
+}
+
+fn fill_prices(conn: &Connection) -> rusqlite::Result<HashSet<String>> {
+    create_price_table(conn)?;
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let result = (|| -> rusqlite::Result<HashSet<String>> {
         let mut known = HashSet::new();
@@ -1692,6 +1711,22 @@ pub struct NativeHarnessCursor {
     pub agent_id: String,
 }
 
+#[napi(object, object_from_js = false)]
+#[derive(Debug, Clone)]
+pub struct NativeUsageStatsRead {
+    pub status: String,
+    pub logs: Vec<NativeDbLogEntry>,
+    pub rows: Vec<NativeSourceStats>,
+}
+
+#[napi(object, object_from_js = false)]
+#[derive(Debug, Clone)]
+pub struct NativeUsageTotalsRead {
+    pub status: String,
+    pub logs: Vec<NativeDbLogEntry>,
+    pub rows: Vec<NativeAgentTokenParts>,
+}
+
 // ---------------------------------------------------------------------------
 // NativeUsageDb
 // ---------------------------------------------------------------------------
@@ -1764,8 +1799,18 @@ fn move_damaged_database(file: &str, stamp: &str) -> std::result::Result<String,
     Ok(target)
 }
 
+enum UsageAccess {
+    Worker,
+    Stats,
+    Totals { from: f64, to: f64 },
+}
+
 impl NativeUsageDb {
     fn open_internal(file: String, now_ms: f64) -> Result<Self> {
+        Self::open_for(file, now_ms, UsageAccess::Worker)
+    }
+
+    fn open_for(file: String, now_ms: f64, access: UsageAccess) -> Result<Self> {
         let path_ref = Path::new(&file);
         if let Some(parent) = path_ref.parent()
             && !parent.as_os_str().is_empty()
@@ -1781,7 +1826,7 @@ impl NativeUsageDb {
             status: "ok".to_string(),
             pending_logs: Vec::new(),
         };
-        if let Err(err) = store.connect() {
+        if let Err(err) = store.connect(access) {
             if !is_corrupt_sqlite(&err) {
                 return Err(Error::from_reason(sqlite_error_reason(&err)));
             }
@@ -1791,7 +1836,7 @@ impl NativeUsageDb {
         Ok(store)
     }
 
-    fn connect(&mut self) -> rusqlite::Result<()> {
+    fn connect(&mut self, access: UsageAccess) -> rusqlite::Result<()> {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -1825,8 +1870,11 @@ impl NativeUsageDb {
             reclaim_conn(&conn, INCREMENTAL_VACUUM_PAGES)?;
         }
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
-        let known = fill_prices(&conn)?;
-        self.known_models = known;
+        match access {
+            UsageAccess::Worker => self.known_models = fill_prices(&conn)?,
+            UsageAccess::Stats => (),
+            UsageAccess::Totals { from, to } => fill_range_prices(&conn, from, to)?,
+        }
         self.conn = Some(conn);
         Ok(())
     }
@@ -1889,7 +1937,7 @@ impl NativeUsageDb {
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("usage.db.corrupt");
-                match self.connect() {
+                match self.connect(UsageAccess::Worker) {
                     Ok(()) if self.conn.is_some() => {
                         self.status = "recovered".to_string();
                         format!("{damaged}; it was moved to {dst_base} and usage starts empty")
@@ -3747,6 +3795,99 @@ impl NativeUsageDb {
     }
 }
 
+fn read_with_db<T, F>(
+    file: String,
+    now_ms: f64,
+    access: UsageAccess,
+    read: F,
+) -> Result<(String, Vec<NativeDbLogEntry>, T)>
+where
+    F: FnOnce(&mut NativeUsageDb) -> Result<T>,
+{
+    let mut db = NativeUsageDb::open_for(file, now_ms, access)?;
+    let rows = read(&mut db)?;
+    let status = db.status();
+    // Leave incremental vacuum and explicit WAL truncation to the writer.
+    db.close(Some(false));
+    if status == "unavailable" {
+        return Err(Error::from_reason("Usage database is unavailable"));
+    }
+    let logs = db.drain_logs();
+    Ok((status, logs, rows))
+}
+
+pub struct UsageReadStatsTask {
+    file: String,
+    now_ms: f64,
+}
+
+impl Task for UsageReadStatsTask {
+    type Output = NativeUsageStatsRead;
+    type JsValue = NativeUsageStatsRead;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        let file = std::mem::take(&mut self.file);
+        let now_ms = self.now_ms;
+        let (status, logs, rows) =
+            read_with_db(file, now_ms, UsageAccess::Stats, |db| db.stats(now_ms))?;
+        Ok(NativeUsageStatsRead { status, logs, rows })
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output)
+    }
+}
+
+pub struct UsageReadTotalsTask {
+    file: String,
+    from: f64,
+    to: f64,
+    sources: HashMap<String, String>,
+    now_ms: f64,
+}
+
+impl Task for UsageReadTotalsTask {
+    type Output = NativeUsageTotalsRead;
+    type JsValue = NativeUsageTotalsRead;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        let file = std::mem::take(&mut self.file);
+        let sources = std::mem::take(&mut self.sources);
+        let (from, to, now_ms) = (self.from, self.to, self.now_ms);
+        let (status, logs, rows) =
+            read_with_db(file, now_ms, UsageAccess::Totals { from, to }, |db| {
+                db.totals(from, to, sources, now_ms)
+            })?;
+        Ok(NativeUsageTotalsRead { status, logs, rows })
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output)
+    }
+}
+
+#[napi]
+pub fn usage_read_stats(file: String, now_ms: f64) -> AsyncTask<UsageReadStatsTask> {
+    AsyncTask::new(UsageReadStatsTask { file, now_ms })
+}
+
+#[napi]
+pub fn usage_read_totals(
+    file: String,
+    from: f64,
+    to: f64,
+    sources: HashMap<String, String>,
+    now_ms: f64,
+) -> AsyncTask<UsageReadTotalsTask> {
+    AsyncTask::new(UsageReadTotalsTask {
+        file,
+        from,
+        to,
+        sources,
+        now_ms,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3877,5 +4018,320 @@ mod tests {
         let _ = fs::remove_file(&path_str);
         let _ = fs::remove_file(format!("{path_str}-wal"));
         let _ = fs::remove_file(format!("{path_str}-shm"));
+    }
+
+    struct TestTempDir(std::path::PathBuf);
+
+    impl TestTempDir {
+        fn new(prefix: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "{prefix}-{}",
+                crate::file_io::write::unique_hex_token(12)
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self, name: &str) -> String {
+            self.0.join(name).to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn async_read_stats_and_totals_create_and_read_rows() {
+        let dir = TestTempDir::new("kettu-usage-async-read");
+        let file = dir.path("usage.db");
+        let at = 1_797_588_000_000.0;
+        let day_start = 1_797_552_000_000.0;
+        let day_end = 1_797_638_400_000.0;
+
+        let created = UsageReadStatsTask {
+            file: file.clone(),
+            now_ms: at,
+        }
+        .compute()
+        .unwrap();
+        assert_eq!(created.status, "created");
+        assert!(created.logs.is_empty());
+        assert!(created.rows.is_empty());
+
+        let mut db = NativeUsageDb::open_internal(file.clone(), at).unwrap();
+        db.write(
+            vec![
+                NativeUsageRowInput {
+                    key: "k:claude:1".to_string(),
+                    source: "log".to_string(),
+                    agent_id: "claude-code".to_string(),
+                    session_id: Some("s1".to_string()),
+                    project: Some("/repo".to_string()),
+                    model: "claude-opus-5-5-high".to_string(),
+                    at,
+                    input: 1000.0,
+                    output: 200.0,
+                    reasoning: None,
+                    cache_read: 500.0,
+                    cache_write: 0.0,
+                    cache_write_hour: 0.0,
+                    turn: 1,
+                    model_turn: None,
+                    cost: None,
+                    copied: None,
+                    usage_unknown: None,
+                },
+                NativeUsageRowInput {
+                    key: "k:codex:1".to_string(),
+                    source: "kettu".to_string(),
+                    agent_id: "codex".to_string(),
+                    session_id: Some("s2".to_string()),
+                    project: Some("/repo".to_string()),
+                    model: "non-existent-model-xyz".to_string(),
+                    at,
+                    input: 300.0,
+                    output: 50.0,
+                    reasoning: None,
+                    cache_read: 0.0,
+                    cache_write: 0.0,
+                    cache_write_hour: 0.0,
+                    turn: 1,
+                    model_turn: None,
+                    cost: Some(0.05),
+                    copied: None,
+                    usage_unknown: None,
+                },
+            ],
+            None,
+            None,
+            at,
+        )
+        .unwrap();
+        db.close(Some(true));
+
+        let stats = UsageReadStatsTask {
+            file: file.clone(),
+            now_ms: at,
+        }
+        .compute()
+        .unwrap();
+        assert_eq!(stats.status, "ok");
+        assert!(stats.logs.is_empty());
+        assert_eq!(stats.rows.len(), 2);
+        let claude = stats
+            .rows
+            .iter()
+            .find(|r| r.agent_id == "claude-code" && r.source == "log")
+            .unwrap();
+        assert_eq!(claude.rows, 1.0);
+        assert_eq!(claude.first, (quarter_of(at) * QUARTER_MS) as f64);
+        assert_eq!(claude.last, ((quarter_of(at) + 1) * QUARTER_MS) as f64);
+
+        let mut sources = HashMap::new();
+        sources.insert("claude-code".to_string(), "log".to_string());
+        let totals = UsageReadTotalsTask {
+            file,
+            from: day_start,
+            to: day_end,
+            sources,
+            now_ms: at,
+        }
+        .compute()
+        .unwrap();
+        assert_eq!(totals.status, "ok");
+        assert!(totals.logs.is_empty());
+        assert_eq!(totals.rows.len(), 1);
+        assert_eq!(totals.rows[0].agent_id, "claude-code");
+        assert_eq!(totals.rows[0].input, 1000.0);
+        assert_eq!(totals.rows[0].output, 200.0);
+        assert_eq!(totals.rows[0].requests, 1.0);
+        assert!(totals.rows[0].cost.is_some());
+    }
+
+    #[test]
+    fn async_read_upgrades_v10_schema_and_leaves_newer_schema_untouched() {
+        let dir = TestTempDir::new("kettu-usage-async-schema");
+        let at = 1_797_588_000_000.0;
+        let day_start = 1_797_552_000_000.0;
+        let day_end = 1_797_638_400_000.0;
+
+        let v10_file = dir.path("v10.db");
+        {
+            let conn = Connection::open(&v10_file).unwrap();
+            conn.execute_batch(SCHEMA_SQL).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE usage DROP COLUMN usage_unknown;
+                 ALTER TABLE buckets DROP COLUMN unknown_requests;
+                 PRAGMA user_version = 10;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO buckets (
+                   quarter, source, agent_id, model, project, reported, rows,
+                   input, output, reasoning, cache_read, cache_write, cache_write_1h,
+                   turns, cost, model_turns
+                 ) VALUES (?, 'log', 'claude-code', 'claude-opus-5-5-high', '/repo', 0, 2,
+                           500, 100, 0, 0, 0, 0, 1, 0, 1)",
+                params![quarter_of(at)],
+            )
+            .unwrap();
+        }
+
+        let stats = UsageReadStatsTask {
+            file: v10_file.clone(),
+            now_ms: at,
+        }
+        .compute()
+        .unwrap();
+        assert_eq!(stats.status, "ok");
+        assert!(stats.logs.is_empty());
+        assert_eq!(stats.rows.len(), 1);
+        assert_eq!(stats.rows[0].agent_id, "claude-code");
+        assert_eq!(stats.rows[0].rows, 2.0);
+        let upgraded_version = {
+            let conn = Connection::open(&v10_file).unwrap();
+            pragma_i64(&conn, "user_version").unwrap()
+        };
+        assert_eq!(upgraded_version, SCHEMA_VERSION);
+
+        let mut sources = HashMap::new();
+        sources.insert("claude-code".to_string(), "log".to_string());
+        let totals = UsageReadTotalsTask {
+            file: v10_file,
+            from: day_start,
+            to: day_end,
+            sources: sources.clone(),
+            now_ms: at,
+        }
+        .compute()
+        .unwrap();
+        assert_eq!(totals.status, "ok");
+        assert_eq!(totals.rows.len(), 1);
+        assert_eq!(totals.rows[0].input, 500.0);
+
+        let newer_file = dir.path("newer.db");
+        let newer_version = SCHEMA_VERSION + 1;
+        {
+            let conn = Connection::open(&newer_file).unwrap();
+            conn.execute_batch(&format!("PRAGMA user_version = {newer_version};"))
+                .unwrap();
+        }
+        let newer_stats = UsageReadStatsTask {
+            file: newer_file.clone(),
+            now_ms: at,
+        }
+        .compute()
+        .unwrap();
+        assert_eq!(newer_stats.status, "newer");
+        assert!(newer_stats.rows.is_empty());
+        assert_eq!(newer_stats.logs.len(), 1);
+        assert_eq!(newer_stats.logs[0].level, "warn");
+        assert!(
+            newer_stats.logs[0]
+                .message
+                .contains("newer than this app understands")
+        );
+
+        let newer_totals = UsageReadTotalsTask {
+            file: newer_file.clone(),
+            from: day_start,
+            to: day_end,
+            sources,
+            now_ms: at,
+        }
+        .compute()
+        .unwrap();
+        assert_eq!(newer_totals.status, "newer");
+        assert!(newer_totals.rows.is_empty());
+        assert_eq!(newer_totals.logs.len(), 1);
+        assert_eq!(newer_totals.logs[0].level, "warn");
+        let kept_version = {
+            let conn = Connection::open(&newer_file).unwrap();
+            pragma_i64(&conn, "user_version").unwrap()
+        };
+        assert_eq!(kept_version, newer_version);
+    }
+
+    #[test]
+    fn async_read_recovers_corrupt_db_and_rejects_unavailable_or_unopenable() {
+        let dir = TestTempDir::new("kettu-usage-async-corrupt");
+        let at = 1_797_588_000_000.0;
+        let day_start = 1_797_552_000_000.0;
+        let day_end = 1_797_638_400_000.0;
+
+        let corrupt_file = dir.path("corrupt.db");
+        fs::write(&corrupt_file, b"not a sqlite database").unwrap();
+        let recovered = UsageReadStatsTask {
+            file: corrupt_file.clone(),
+            now_ms: at,
+        }
+        .compute()
+        .unwrap();
+        assert_eq!(recovered.status, "recovered");
+        assert!(recovered.rows.is_empty());
+        assert_eq!(recovered.logs.len(), 1);
+        assert_eq!(recovered.logs[0].level, "error");
+        assert!(recovered.logs[0].message.contains("damaged"));
+        let backup = format!("{corrupt_file}.corrupt-{}", format_corrupt_stamp(at as i64));
+        assert_eq!(fs::read(&backup).unwrap(), b"not a sqlite database");
+
+        let after_recovery = UsageReadTotalsTask {
+            file: corrupt_file,
+            from: day_start,
+            to: day_end,
+            sources: HashMap::new(),
+            now_ms: at,
+        }
+        .compute()
+        .unwrap();
+        assert_eq!(after_recovery.status, "ok");
+        assert!(after_recovery.logs.is_empty());
+        assert!(after_recovery.rows.is_empty());
+
+        let blocked_file = dir.path("blocked.db");
+        fs::write(&blocked_file, b"not a sqlite database").unwrap();
+        fs::create_dir(format!("{blocked_file}-shm")).unwrap();
+        let blocked_stats_err = UsageReadStatsTask {
+            file: blocked_file.clone(),
+            now_ms: at,
+        }
+        .compute()
+        .unwrap_err();
+        assert!(blocked_stats_err.reason.contains("recovery failed"));
+        let blocked_totals_err = UsageReadTotalsTask {
+            file: blocked_file,
+            from: day_start,
+            to: day_end,
+            sources: HashMap::new(),
+            now_ms: at,
+        }
+        .compute()
+        .unwrap_err();
+        assert!(blocked_totals_err.reason.contains("recovery failed"));
+
+        let dir_as_db = dir.path("folder-as-db");
+        fs::create_dir(&dir_as_db).unwrap();
+        assert!(
+            UsageReadStatsTask {
+                file: dir_as_db.clone(),
+                now_ms: at,
+            }
+            .compute()
+            .is_err()
+        );
+        assert!(
+            UsageReadTotalsTask {
+                file: dir_as_db,
+                from: day_start,
+                to: day_end,
+                sources: HashMap::new(),
+                now_ms: at,
+            }
+            .compute()
+            .is_err()
+        );
     }
 }

@@ -315,7 +315,10 @@ export async function verifyLiveRemoteLink(deps) {
     }
 
     // Accept pairing on the host side and wait for client added + online + active main port.
-    pairing.answer(1, { add: true, name: 'Test Desktop' })
+    assert.equal(
+      pairing.answer(1, { add: true, name: 'Test Desktop', attempt: serverConfirm.attempt }),
+      true,
+    )
 
     const addedSnap = await waitFor(
       () =>
@@ -520,7 +523,7 @@ export async function verifyLiveRemoteLink(deps) {
 }
 
 if (import.meta.main) {
-  const { runnerImport } = await import('./host-import.mjs')
+  const { withHostModules } = await import('./host-import.mjs')
   const previewDir = import.meta.dirname
   const repoRoot = path.resolve(previewDir, '../../..')
   const cipherPath = path.join(previewDir, 'live-identity-cipher.ts')
@@ -571,11 +574,9 @@ if (import.meta.main) {
     },
   ]
 
-  const { module } = await runnerImport('\0virtual:live-remote-link-entry', {
-    resolve: { alias: { '@shared': path.join(repoRoot, 'src/shared') } },
-    plugins,
-    logLevel: 'silent',
-  })
-  await verifyLiveRemoteLink(module)
+  await withHostModules(
+    async (load) => verifyLiveRemoteLink(await load('\0virtual:live-remote-link-entry')),
+    { plugins },
+  )
   console.log('Live remote link checks passed.')
 }

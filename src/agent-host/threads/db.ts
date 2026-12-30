@@ -3989,6 +3989,16 @@ export class ThreadDb {
     }, undefined)
   }
 
+  /** True once a failed recovery move disabled sweeping unreferenced artifact content files. */
+  get contentSweepDisabled(): boolean {
+    return !this.sweeps
+  }
+
+  /** Preserves disabled artifact content sweeping across writer restarts in the same run. */
+  disableContentSweep(): void {
+    this.sweeps = false
+  }
+
   shrinkMemory(): void {
     this.db?.exec('PRAGMA shrink_memory')
   }

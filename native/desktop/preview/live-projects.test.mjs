@@ -1689,8 +1689,10 @@ if (import.meta.main) {
     )
     console.log('Direct live project checks passed.')
   } else {
-    const { module } = await runnerImport(path.join(import.meta.dirname, 'live-client.ts'), opts)
-    await verifyLiveProjects(module.LiveClient)
+    const { withHostModules } = await import('./host-import.mjs')
+    await withHostModules(async (load) =>
+      verifyLiveProjects((await load('live-client.ts')).LiveClient),
+    )
     console.log('Live project checks passed.')
   }
 }

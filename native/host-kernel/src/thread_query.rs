@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use kettu_host_core::is_fast_foldable;
 use memchr::{memchr, memchr2, memmem};
 use napi_derive::napi;
 use rusqlite::types::ValueRef;
@@ -358,14 +359,6 @@ fn decode_entry_raw(raw: &str) -> Option<Cow<'_, str>> {
 
 fn is_json_literal_safe(text: &str) -> bool {
     text.bytes().all(|b| b >= 0x20 && b != b'"' && b != b'\\')
-}
-
-fn is_fast_foldable(text: &str) -> bool {
-    if text.is_ascii() {
-        return true;
-    }
-    text.chars()
-        .all(|ch| ch.is_ascii() || ('\u{4e00}'..='\u{9fff}').contains(&ch))
 }
 
 /// Whether every character in `text` is guaranteed NFD-invariant, non-combining (`!\p{M}`),

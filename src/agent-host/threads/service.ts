@@ -28,6 +28,7 @@ export function startThreadService(
     excludedSearchSessions,
     coordinateSearchReader,
     suspendSearchReader,
+    disableContentSweep,
   }: ThreadWorkerData,
   reply: (message: ThreadReply, transfer?: readonly ArrayBuffer[]) => void,
   now?: () => number,
@@ -42,7 +43,12 @@ export function startThreadService(
     db = reader
       ? ThreadDb.openReader(file, log, storage)
       : ThreadDb.open(file, log, now, contentDir, storage)
-    reply({ type: 'ready', status: db.status })
+    if (!reader && disableContentSweep) db.disableContentSweep()
+    reply({
+      type: 'ready',
+      status: db.status,
+      ...(db.contentSweepDisabled ? { contentSweepDisabled: true } : {}),
+    })
   } catch (error) {
     log('error', `Could not open the thread database: ${(error as Error).message}`)
     reply({ type: 'ready', status: 'unavailable' })
@@ -130,9 +136,30 @@ export function startThreadService(
     }
   }, IDLE_CACHE_MS)
   idle.unref()
+  const canSuspend = (): boolean =>
+    (!indexer || indexer.canSuspend) &&
+    (!diffCompactor || diffCompactor.canSuspend) &&
+    readerAcks.size === 0
+  const closeAll = (): void => {
+    clearTimeout(idle)
+    closed = true
+    for (const resolve of readerAcks.values()) resolve()
+    readerAcks.clear()
+    stopWalFolding?.()
+    bots?.close()
+    diffCompactor?.stop()
+    // The threads first: the index is made again from them.
+    try {
+      db?.close()
+    } finally {
+      indexer?.stop()
+      reads?.close()
+    }
+  }
   return (request) => {
-    if (request.op === 'close') clearTimeout(idle)
-    else idle.refresh()
+    if (request.op !== 'close' && request.op !== 'closeIfIdle' && request.op !== 'shrinkMemory') {
+      idle.refresh()
+    }
     if (request.op === 'searchReaderAck') {
       const resolve = readerAcks.get(request.token)
       readerAcks.delete(request.token)
@@ -149,6 +176,27 @@ export function startThreadService(
       reply({ type: 'result', id: request.id, value: null })
       return
     }
+    if (request.op === 'close' || request.op === 'closeIfIdle') {
+      try {
+        if (request.op === 'closeIfIdle' && !canSuspend()) {
+          reply({ type: 'result', id: request.id, value: false })
+          return
+        }
+        closeAll()
+        reply({ type: 'result', id: request.id, value: request.op === 'closeIfIdle' ? true : null })
+      } catch (error) {
+        const known = error instanceof ThreadDbError ? error : null
+        reply({
+          type: 'error',
+          id: request.id,
+          message: (error as Error).message,
+          code: known?.code ?? null,
+          ...(known?.data ? { data: known.data } : {}),
+          ...(known?.text ? { text: known.text } : {}),
+        })
+      }
+      return
+    }
     if (request.op === 'bots') {
       reply(
         bots?.answer(request.id, request.call) ?? {
@@ -160,7 +208,6 @@ export function startThreadService(
       )
       return
     }
-    if (request.op === 'close') bots?.close()
     if (!db) {
       reply({
         type: 'error',
@@ -201,14 +248,8 @@ export function startThreadService(
       )
       return
     }
-    if (request.op === 'close') {
-      closed = true
-      for (const resolve of readerAcks.values()) resolve()
-      readerAcks.clear()
-      stopWalFolding?.()
-    }
     try {
-      const answered = run(db, request, indexer, reads, diffCompactor)
+      const answered = run(db, request, indexer, reads)
       reply(
         {
           type: 'result',
@@ -233,7 +274,10 @@ export function startThreadService(
       recoveries = db.recoveries
       indexer?.recovered()
       diffCompactor?.recovered()
-      reply({ type: 'recovered' })
+      reply({
+        type: 'recovered',
+        ...(db.contentSweepDisabled ? { contentSweepDisabled: true } : {}),
+      })
     }
   }
 }
@@ -269,10 +313,11 @@ function run(
     | { op: 'bots' }
     | { op: 'searchReaderAck' }
     | { op: 'shrinkMemory' }
+    | { op: 'closeIfIdle' }
+    | { op: 'close' }
   >,
   indexer: Indexer | null,
   reads: IndexReads | null,
-  diffCompactor: DiffCompactor | null,
 ): RunResult {
   switch (request.op) {
     case 'load':
@@ -290,7 +335,7 @@ function run(
       }
     }
     default:
-      return { value: runPlain(db, request, indexer, reads, diffCompactor) }
+      return { value: runPlain(db, request, indexer, reads) }
   }
 }
 
@@ -326,10 +371,11 @@ function runPlain(
     | { op: 'bots' }
     | { op: 'searchReaderAck' }
     | { op: 'shrinkMemory' }
+    | { op: 'closeIfIdle' }
+    | { op: 'close' }
   >,
   indexer: Indexer | null,
   reads: IndexReads | null,
-  diffCompactor: DiffCompactor | null,
 ): unknown {
   switch (request.op) {
     case 'page':
@@ -437,13 +483,6 @@ function runPlain(
       return null
     case 'includeSearchSessions':
       indexer?.include(request.sessionIds)
-      return null
-    case 'close':
-      diffCompactor?.stop()
-      // The threads first: the index is made again from them.
-      db.close()
-      indexer?.stop()
-      reads?.close()
       return null
   }
 }

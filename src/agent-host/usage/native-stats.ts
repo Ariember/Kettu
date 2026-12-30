@@ -407,6 +407,24 @@ export interface NativeDbLogEntry {
   message: string
 }
 
+export interface NativeUsageRead<Row> {
+  status: string
+  logs: NativeDbLogEntry[]
+  rows: Row[]
+}
+
+/** One-shot reads for a desktop without an open usage worker. */
+export interface NativeUsageReads {
+  usageReadStats(file: string, nowMs: number): Promise<NativeUsageRead<NativeSourceStats>>
+  usageReadTotals(
+    file: string,
+    from: number,
+    to: number,
+    sources: Record<string, string>,
+    nowMs: number,
+  ): Promise<NativeUsageRead<NativeAgentTokenParts>>
+}
+
 export interface NativeUsageRowInput {
   key: string
   source: string
@@ -575,7 +593,7 @@ export interface NativeUsageDbHandle {
   close(checkpoint?: boolean | null): void
 }
 
-export interface NativeUsageStatsKernel {
+export interface NativeUsageStatsKernel extends NativeUsageReads {
   usageReadAgyConversation(request: {
     file: string
     agentId: string
@@ -599,6 +617,7 @@ export interface NativeUsageStatsKernel {
   >
   usageCanonicalModel(model: string): string
   usageNormalizeModel(name?: string | null): string
+  usagePricesAsOf(): string
   usagePriceFor(model: string): NativeModelPrice | null
   usageEstimateRowCost(row: NativeRowCostInput): NativeRowCostEstimate
   usageKeepsNewer(stored: NativeRowCostInput, next: NativeRowCostInput): boolean
@@ -682,6 +701,7 @@ const MISSING_KERNEL_MSG = 'The native host kernel does not expose usage statist
 export function resolveStatsKernel(kernel?: NativeUsageStatsKernel): NativeUsageStatsKernel {
   const resolved: NativeUsageStatsKernel = kernel ?? hostKernel()
   if (
+    typeof resolved.usagePricesAsOf !== 'function' ||
     typeof resolved.usagePriceFor !== 'function' ||
     typeof resolved.openUsageDb !== 'function' ||
     typeof resolved.usageResolveSources !== 'function'
@@ -1367,6 +1387,43 @@ export function openUsageDbNative(
   return resolveStatsKernel(kernel).openUsageDb(file, nowMs)
 }
 
+export function toSourceRecord(sources: SourceMap): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(sources)) {
+    if (v !== undefined) out[k] = v
+  }
+  return out
+}
+
+export function fromNativeStats(rows: NativeSourceStats[]): SourceStats[] {
+  return rows.map((row) => ({
+    agentId: row.agentId as AgentId,
+    source: row.source as UsageSource,
+    rows: row.rows,
+    first: row.first,
+    last: row.last,
+  }))
+}
+
+export function fromNativeTotals(
+  rows: NativeAgentTokenParts[],
+): (TokenParts & { agentId: AgentId })[] {
+  return rows.map((row) => ({
+    agentId: row.agentId as AgentId,
+    input: row.input,
+    output: row.output,
+    reasoning: row.reasoning,
+    cacheRead: row.cacheRead,
+    cacheWrite: row.cacheWrite,
+    requests: row.requests,
+    ...(row.unknownRequests && { unknownRequests: row.unknownRequests }),
+    turns: row.turns,
+    cost: row.cost ?? null,
+    unpricedTokens: row.unpricedTokens,
+    cacheSaved: row.cacheSaved,
+  }))
+}
+
 export function toNativeSummaryRequest(
   dayStarts: readonly number[],
   from: number,
@@ -1376,15 +1433,11 @@ export function toNativeSummaryRequest(
   filter: DbSummaryFilter | undefined,
   nowMs: number,
 ): NativeSummaryRequest {
-  const sourceRecord: Record<string, string> = {}
-  for (const [k, v] of Object.entries(sources)) {
-    if (v !== undefined) sourceRecord[k] = v
-  }
   return {
     dayStarts: [...dayStarts],
     from,
     to,
-    sources: sourceRecord,
+    sources: toSourceRecord(sources),
     clock: clock ?? null,
     filter: filter
       ? {

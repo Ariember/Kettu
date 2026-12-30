@@ -28,7 +28,9 @@ export async function withHostModules(check, { define, plugins } = {}) {
   const environment = createRunnableDevEnvironment('ssr', config, { hot: false })
   try {
     await environment.init()
-    await check((file) => environment.runner.import(resolve(import.meta.dirname, file)))
+    await check((file) =>
+      environment.runner.import(file.startsWith('\0') ? file : resolve(import.meta.dirname, file)),
+    )
   } finally {
     await environment.close()
   }

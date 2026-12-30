@@ -202,7 +202,7 @@ async function check() {
     step = 'prepare disposable repository'
     await initTestRepository(another)
     let executable = process.execPath
-    let entry = [launcher]
+    let entry = ['--optimize-for-size', '--expose-gc', launcher]
     let cwd = root
     if (args.length) {
       step = 'standalone runtime'
@@ -226,7 +226,12 @@ async function check() {
       assert.equal(cli('--test-host').status, 2)
       await cp(resolve(args[1], 'runtime'), runtime, { recursive: true })
       executable = join(runtime, process.platform === 'win32' ? 'node.exe' : 'node')
-      entry = ['--no-global-search-paths', join(runtime, 'desktop.cjs')]
+      entry = [
+        '--no-global-search-paths',
+        '--optimize-for-size',
+        '--expose-gc',
+        join(runtime, 'desktop.cjs'),
+      ]
       cwd = runtime
     }
     const desktop = spawn(executable, [...entry, 'zh-CN'], {

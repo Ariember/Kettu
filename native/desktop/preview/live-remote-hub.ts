@@ -54,15 +54,9 @@ import {
   type RemoteIdentity,
 } from '../../../src/host-services/remote-identity'
 import { nodeSystemReleaseForRun } from '../../../src/host-services/system-name'
-import {
-  HostClient,
-  type HostClientOptions,
-  type RelayClient,
-} from '../../../src/remote-host/client'
+import type { HostClient, HostClientOptions, RelayClient } from '../../../src/remote-host/client'
 import type { OpenDataStreamOptions } from '../../../src/remote-host/data-lane'
-import { HostStore } from '../../../src/remote-host/hosts'
-import { installNodeRemoteRuntime } from '../../../src/remote-host/node-channel'
-import { loadPeers } from '../../../src/remote-host/peers'
+import type { HostStore } from '../../../src/remote-host/hosts'
 import { liveIdentityCipher } from './live-identity-cipher'
 import { LiveRemoteRelay } from './live-remote-relay'
 import { PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
@@ -1293,6 +1287,11 @@ export class RemoteHub {
     await prepareRemoteFolder(this.profile)
     if (this.closed) throw new PreviewError('session_closed')
 
+    const { HostClient, HostStore, installNodeRemoteRuntime, loadPeers } =
+      await import('./live-remote-runtime').catch(() => {
+        throw new PreviewError('host_start_failed')
+      })
+    if (this.closed) throw new PreviewError('session_closed')
     installNodeRemoteRuntime()
 
     const cipher = this.options.cipher ?? liveIdentityCipher

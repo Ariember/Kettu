@@ -10,17 +10,19 @@ import { UsageManager } from './manager'
 import {
   normalizeModel,
   priceFor,
-  PRICES,
+  type PriceList,
   QUARTER_MS,
   type LogReader,
   type UsageRow,
 } from './model'
-import { keepsNewerNative } from './native-stats'
+import { keepsNewerNative, resolveStatsKernel } from './native-stats'
+import prices from './prices.json'
 import { claudeReader } from './readers/claude'
 import { recordRows, repriceTurnUsage } from './record'
 import { startUsageService } from './service'
 import { UsageStore } from './store'
 
+const PRICES: PriceList = prices
 const dirs: string[] = []
 
 function tempFile(): string {
@@ -241,6 +243,7 @@ describe('priceFor variant matching', () => {
     expect(priceFor('gpt-6-3-astra-medium')).toEqual(base)
     expect(priceFor('gpt-6-3-astra-persistent')).toEqual(base)
 
+    expect(resolveStatsKernel().usagePricesAsOf()).toBe(PRICES.asOf)
     // Exact matches remain preferred when both hyphenated and dotted entries exist.
     expect(priceFor('claude-3-5-sonnet')).toEqual(PRICES.models['claude-3-5-sonnet'])
   })

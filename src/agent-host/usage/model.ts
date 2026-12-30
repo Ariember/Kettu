@@ -10,7 +10,6 @@ import {
   normalizeModelNative,
   priceForNative,
 } from './native-stats'
-import prices from './prices.json'
 
 export type { UsageSource }
 
@@ -43,7 +42,7 @@ export interface UsageRow {
   turn: number
   /** 1 on one row of each model of each of Kettu's turns, else 0; as `turn` when left out. */
   modelTurn?: number
-  /** Confirmed USD cost reported by the agent's own log; null or omitted to estimate from PRICES. */
+  /** Confirmed USD cost reported by the agent's own log; null or omitted to estimate from the price catalog. */
   cost?: number | null
   /** True when the reported token counts are unknown or gateway-estimated and excluded from totals. */
   usageUnknown?: boolean
@@ -185,11 +184,9 @@ export interface PriceList {
   models: Record<string, ModelPrice>
 }
 
-export const PRICES: PriceList = prices
-
 /**
  * Finds the public API pricing for a model name via the native host kernel.
- * Returns null for any model not listed in `PRICES`.
+ * Returns null for any model not listed in the price catalog.
  */
 export function priceFor(model: string): ModelPrice | null {
   return priceForNative(model)
@@ -197,7 +194,7 @@ export function priceFor(model: string): ModelPrice | null {
 
 /**
  * Estimates a single usage row's USD cost using reported log cost when present, otherwise API list
- * prices from `PRICES`. Returns null when the model is unpriced (never fabricates $0.00).
+ * prices from the price catalog. Returns null when the model is unpriced (never fabricates $0.00).
  */
 export function estimateRowCost(
   row: Pick<

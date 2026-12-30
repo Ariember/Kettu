@@ -1,4 +1,4 @@
-// The host's side of the usage database: a promise API over the usage worker.
+// Short desktop reads use the native async pool. A live worker owns all access while it is open.
 // The worker shuts down gracefully after an idle period and respawns transparently on demand so
 // its isolated V8 heap does not stay resident when usage queries and scans are inactive.
 
@@ -18,6 +18,14 @@ import type {
   UsageDbStatus,
 } from './db'
 import type { UsageRow } from './model'
+import {
+  fromNativeStats,
+  fromNativeTotals,
+  normalizeDbStatus,
+  toSourceRecord,
+  type NativeUsageRead,
+  type NativeUsageReads,
+} from './native-stats'
 import type { ScanRequest, UsageReply, UsageRequest } from './protocol'
 import type { ScanOutcome } from './service'
 
@@ -58,6 +66,7 @@ export const DEFAULT_USAGE_WORKER_IDLE_MS = 150_000
 export interface UsageStoreOptions {
   file: string
   createWorker: UsageWorkerFactory
+  nativeReads?: NativeUsageReads
   log: LogFn
   onChanged(): void
   onProgress(progress: ScanProgress | null): void
@@ -82,6 +91,7 @@ export class UsageStore {
   private readonly initial = Promise.withResolvers<UsageDbStatus>()
   private status: UsageDbStatus | null = null
   private worker: UsageWorker | null = null
+  private workerReady = false
   private restarts = 0
   private readonly pending = new Map<number, Pending>()
   private nextId = 1
@@ -90,6 +100,7 @@ export class UsageStore {
   private idleTimer: ReturnType<typeof setTimeout> | null = null
   private idleDeadline: number | null = null
   private suspending: Promise<void> | null = null
+  private reading: Promise<void> | null = null
   private readonly idleTimeoutMs: number
 
   constructor(private readonly options: UsageStoreOptions) {
@@ -101,17 +112,19 @@ export class UsageStore {
 
   /** Opens the database on first use. Reading the initial status again does not wake it. */
   get ready(): Promise<UsageDbStatus> {
-    if (this.status === null && !this.closing) this.ensureWorker()
+    if (this.status === null && !this.closing && !this.reading && !this.stopped) {
+      this.ensureWorker()
+    }
     return this.initial.promise
   }
 
   /** Whether the usage worker thread is currently live. */
   get workerActive(): boolean {
-    return this.worker !== null && !this.suspending && !this.closing
+    return this.worker !== null && !this.suspending && !this.closing && !this.stopped
   }
 
   private ensureWorker(): UsageWorker | null {
-    if (!this.worker && !this.stopped) {
+    if (!this.worker && !this.stopped && !this.suspending) {
       this.restarts = 0
       this.worker = this.startWorker()
     }
@@ -120,6 +133,7 @@ export class UsageStore {
 
   private startWorker(): UsageWorker | null {
     const { options } = this
+    this.workerReady = false
     let worker: UsageWorker
     try {
       worker = options.createWorker(options.file)
@@ -131,6 +145,7 @@ export class UsageStore {
       if (this.worker !== worker) return
       switch (reply.type) {
         case 'ready':
+          this.workerReady = true
           if (
             this.restarts > 0 ||
             (this.status !== null && this.status !== reply.status) ||
@@ -170,6 +185,7 @@ export class UsageStore {
     worker.onExit((error) => {
       if (this.worker !== worker) return
       this.worker = null
+      this.workerReady = false
       this.idleDeadline = null
       this.clearIdleTimer()
       const reason = error
@@ -202,6 +218,7 @@ export class UsageStore {
       this.closing ||
       this.stopped ||
       !this.worker ||
+      !this.workerReady ||
       this.suspending ||
       this.pending.size > 0
     ) {
@@ -254,7 +271,10 @@ export class UsageStore {
     } finally {
       if (timer) clearTimeout(timer)
     }
-    this.worker = null
+    if (this.worker === worker) {
+      this.worker = null
+      this.workerReady = false
+    }
     this.failPending('The usage worker is closing')
     await worker.terminate()
   }
@@ -267,6 +287,7 @@ export class UsageStore {
   }
 
   private stop(reason: string): void {
+    this.workerReady = false
     this.idleDeadline = null
     this.clearIdleTimer()
     this.stopped = reason
@@ -285,15 +306,56 @@ export class UsageStore {
     this.pending.clear()
   }
 
+  private async readRows<Row>(read: () => Promise<NativeUsageRead<Row>>): Promise<Row[]> {
+    let result: NativeUsageRead<Row>
+    try {
+      result = await Promise.resolve().then(read)
+    } catch (error) {
+      const message = (error as Error).message
+      if (isDiskFullText(message)) notifyStorageWrite(this.options.file, false, error as Error)
+      this.options.log('error', `Could not read the usage database: ${message}`)
+      this.status = 'unavailable'
+      this.initial.resolve(this.status)
+      this.options.onStatus(this.status)
+      throw error
+    }
+    for (const { level, message } of result.logs) this.options.log(level, `Usage: ${message}`)
+    const status = normalizeDbStatus(result.status)
+    const previous = this.status
+    this.status = status
+    this.initial.resolve(status)
+    if (status === 'newer' || status === 'unavailable') {
+      if (status !== previous) this.options.onStatus(status)
+      throw new Error('The usage database is not open')
+    }
+    if (
+      previous === 'newer' ||
+      previous === 'unavailable' ||
+      (previous && status === 'recovered')
+    ) {
+      this.options.onStatus(status)
+    }
+    return result.rows
+  }
+
   private async request<T>(
     request: WithoutId<UsageRequest>,
-    options?: { resetIdle?: boolean },
+    options?: { resetIdle?: boolean; read?: (kernel: NativeUsageReads) => Promise<T> },
   ): Promise<T> {
     if (this.stopped || this.closing) {
       throw new Error(this.stopped ?? 'The usage store is closed')
     }
-    // Calls accepted during a checkpoint resume in order, before a subsequent close().
-    if (this.suspending) await this.suspending
+    // A one-shot open can migrate or recover the file. Never overlap it with a writer or
+    // checkpoint. Waiters resume in arrival order, including calls accepted before close().
+    while (this.suspending || this.reading) await (this.suspending ?? this.reading)
+    if (!this.worker && !this.stopped && this.options.nativeReads && options?.read) {
+      const read = options.read(this.options.nativeReads)
+      const done = (): void => {
+        this.reading = null
+      }
+      this.reading = read.then(done, done)
+      return read
+    }
     const worker = this.ensureWorker()
     if (!worker) throw new Error(this.stopped ?? 'The usage worker is unavailable')
     if (options?.resetIdle !== false) this.idleDeadline = null
@@ -342,7 +404,23 @@ export class UsageStore {
     to: number,
     sources: SourceMap,
   ): Promise<(TokenParts & { agentId: AgentId })[]> {
-    return this.request({ op: 'totals', from, to, sources })
+    return this.request(
+      { op: 'totals', from, to, sources },
+      {
+        read: async (kernel) =>
+          fromNativeTotals(
+            await this.readRows(() =>
+              kernel.usageReadTotals(
+                this.options.file,
+                from,
+                to,
+                toSourceRecord(sources),
+                Date.now(),
+              ),
+            ),
+          ),
+      },
+    )
   }
 
   sessionTurnUsage(
@@ -367,7 +445,15 @@ export class UsageStore {
   }
 
   stats(): Promise<SourceStats[]> {
-    return this.request({ op: 'stats' })
+    return this.request(
+      { op: 'stats' },
+      {
+        read: async (kernel) =>
+          fromNativeStats(
+            await this.readRows(() => kernel.usageReadStats(this.options.file, Date.now())),
+          ),
+      },
+    )
   }
 
   /** Reads what is new in the agents' logs; waits for a scan already running. */
@@ -376,8 +462,11 @@ export class UsageStore {
   }
 
   /** Stops the scan in progress, which then resolves as cancelled. */
-  cancel(): Promise<void> {
-    if (!this.worker || this.suspending) return Promise.resolve()
+  async cancel(): Promise<void> {
+    if (this.closing || this.stopped) return
+    // A scan accepted before cancel may still be queued behind a one-shot read.
+    while (this.suspending || this.reading) await (this.suspending ?? this.reading)
+    if (!this.worker || this.closing || this.stopped) return
     return this.request({ op: 'cancel' })
   }
 
@@ -403,7 +492,7 @@ export class UsageStore {
   close(): Promise<void> {
     this.closing ??= (async () => {
       this.clearIdleTimer()
-      if (this.suspending) await this.suspending
+      while (this.suspending || this.reading) await (this.suspending ?? this.reading)
       if (this.worker) await this.stopWorkerGracefully(this.worker)
       this.stop('The usage store is closed')
     })()

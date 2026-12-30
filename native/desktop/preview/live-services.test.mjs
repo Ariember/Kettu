@@ -1228,6 +1228,7 @@ export async function verifyLiveServicesIsolation(LiveServices) {
 }
 
 export async function verifyLocalTerminalBindingIntegration(LiveServices, LiveTerminalBinding) {
+  await verifyDeferredTerminal(LiveServices, LiveTerminalBinding)
   // 5. Local terminalBinding lazily shares one TerminalService instance across host:terminal-call,
   //    host:terminal-turn-ended and UI requests, never deadlocks on re-entrant runReply ->
   //    sessions.runCommand -> host:terminal-call, and settles pending calls cleanly on close().
@@ -1401,14 +1402,14 @@ export async function verifyLocalTerminalBindingIntegration(LiveServices, LiveTe
     replyCommand: () => true,
   })
   const remoteSvc = new LiveServices(remoteBindings, () => {}, undefined, true)
-  const remoteFiles = remoteSvc.create('files')
+  const remoteFiles = (await remoteSvc.create('files'))()
   assert.equal(remoteFiles.ctx.terminalRow, undefined)
   assert.equal(remoteFiles.ctx.replyCommand, undefined)
   assert.equal(remoteFiles.allowLocalFileActions, false)
   await remoteSvc.close()
 
   const localNoRuntimeSvc = new LiveServices(makeBindings(), () => {})
-  const localNoRuntimeFiles = localNoRuntimeSvc.create('files')
+  const localNoRuntimeFiles = (await localNoRuntimeSvc.create('files'))()
   assert.equal(localNoRuntimeFiles.allowLocalFileActions, false)
   await localNoRuntimeSvc.close()
 
@@ -1417,7 +1418,7 @@ export async function verifyLocalTerminalBindingIntegration(LiveServices, LiveTe
     settings: { locale: () => 'en', cloud: () => false },
     agentsReady: async () => {},
   })
-  const localWithRuntimeFiles = localWithRuntimeSvc.create('files')
+  const localWithRuntimeFiles = (await localWithRuntimeSvc.create('files'))()
   assert.equal(localWithRuntimeFiles.allowLocalFileActions, true)
   await localWithRuntimeSvc.close()
 
@@ -1635,6 +1636,157 @@ export async function verifyAccountSyncLifecycleWiring(LiveServices) {
   } finally {
     await rm(profile, { recursive: true, force: true })
   }
+}
+
+async function verifyDeferredTerminal(LiveServices, LiveTerminalBinding) {
+  // A host call can arrive while the UI is loading the same module.
+  const lazyTerminalBinding = new LiveTerminalBinding()
+  const lazyTermAnswers = []
+  const lazyTermFrames = []
+  const lazyTermGate = Promise.withResolvers()
+  let lazyTermLoads = 0
+  let lazyTermConstructed = 0
+  let lazyTermClosed = 0
+  const lazyTermServices = new LiveServices(makeBindings(), (frame) => lazyTermFrames.push(frame), {
+    profile: path.join(tmpdir(), 'kettu-deferred-terminal'),
+    settings: { locale: () => 'en', cloud: () => false },
+    agentsReady: async () => {},
+    terminalBinding: lazyTerminalBinding,
+  })
+  lazyTermServices.create = (name) => {
+    if (name === 'terminal') {
+      lazyTermLoads += 1
+      return lazyTermGate.promise
+    }
+    throw new Error(`unexpected create(${name})`)
+  }
+  assert.equal(lazyTermServices.peekLocalTerminalService(), null)
+  assert.equal(lazyTermLoads, 0)
+
+  lazyTerminalBinding.handle(
+    {
+      terminalResult(callId, answer) {
+        lazyTermAnswers.push([callId, answer])
+      },
+    },
+    {
+      type: 'host:terminal-call',
+      callId: 301,
+      call: { kind: 'list', sessionId: 'sess-lazy' },
+    },
+  )
+  lazyTermServices.process({
+    op: 'service',
+    id: 0,
+    service: 'terminal',
+    token: 81,
+    data: { action: 'list' },
+  })
+  await setImmediate()
+  assert.equal(lazyTermLoads, 1, 'terminal call and UI request must share one lazy import')
+  lazyTermGate.resolve(() => {
+    lazyTermConstructed += 1
+    return {
+      async handle(_id, _token, data) {
+        return { action: data.action, tabs: [] }
+      },
+      async agentCall() {
+        return { result: { kind: 'list', terminals: [] } }
+      },
+      turnEnded() {},
+      async busyTerminals() {
+        return { ok: true, items: [{ id: 't1', projectPath: '/ws', title: 'sh' }] }
+      },
+      async close() {
+        lazyTermClosed += 1
+      },
+    }
+  })
+  await lazyTermServices.drain()
+  await setImmediate()
+  assert.equal(lazyTermConstructed, 1)
+  assert.deepEqual(lazyTermAnswers, [[301, { result: { kind: 'list', terminals: [] } }]])
+  assert.deepEqual(lazyTermFrames.find((f) => f.token === 81)?.data, { action: 'list', tabs: [] })
+  assert.deepEqual(await lazyTermServices.peekLocalTerminalService().busyTerminals(), {
+    ok: true,
+    items: [{ id: 't1', projectPath: '/ws', title: 'sh' }],
+  })
+  await lazyTermServices.close()
+  assert.equal(lazyTermClosed, 1)
+  await lazyTerminalBinding.close()
+
+  // Failed lazy terminal import settles host:terminal-call with unavailable.
+  const failedTermBinding = new LiveTerminalBinding()
+  const failedTermAnswers = []
+  const failedTermServices = new LiveServices(makeBindings(), () => {}, {
+    profile: path.join(tmpdir(), 'kettu-deferred-terminal-fail'),
+    settings: { locale: () => 'en', cloud: () => false },
+    agentsReady: async () => {},
+    terminalBinding: failedTermBinding,
+  })
+  failedTermServices.create = (name) => {
+    if (name === 'terminal') return Promise.reject(new Error('import_failed'))
+    throw new Error(`unexpected create(${name})`)
+  }
+  failedTermBinding.handle(
+    {
+      terminalResult(callId, answer) {
+        failedTermAnswers.push([callId, answer])
+      },
+    },
+    {
+      type: 'host:terminal-call',
+      callId: 302,
+      call: { kind: 'list', sessionId: 'sess-fail' },
+    },
+  )
+  await setImmediate()
+  await setImmediate()
+  assert.equal(failedTermAnswers.length, 1)
+  assert.equal(failedTermAnswers[0][0], 302)
+  assert.equal(failedTermAnswers[0][1].error.code, 'unavailable')
+  await failedTermServices.close()
+  await failedTermBinding.close()
+
+  // Closing mid-import settles host:terminal-call immediately and never constructs TerminalService.
+  const closingTermBinding = new LiveTerminalBinding()
+  const closingTermAnswers = []
+  const closingTermGate = Promise.withResolvers()
+  let closingTermConstructed = 0
+  const closingTermServices = new LiveServices(makeBindings(), () => {}, {
+    profile: path.join(tmpdir(), 'kettu-deferred-terminal-close'),
+    settings: { locale: () => 'en', cloud: () => false },
+    agentsReady: async () => {},
+    terminalBinding: closingTermBinding,
+  })
+  closingTermServices.create = (name) => {
+    if (name === 'terminal') return closingTermGate.promise
+    throw new Error(`unexpected create(${name})`)
+  }
+  closingTermBinding.handle(
+    {
+      terminalResult(callId, answer) {
+        closingTermAnswers.push([callId, answer])
+      },
+    },
+    {
+      type: 'host:terminal-call',
+      callId: 303,
+      call: { kind: 'list', sessionId: 'sess-close' },
+    },
+  )
+  await setImmediate()
+  await closingTermServices.close()
+  assert.equal(closingTermAnswers.length, 1)
+  assert.equal(closingTermAnswers[0][1].error.code, 'unavailable')
+  closingTermGate.resolve(() => {
+    closingTermConstructed += 1
+    return { handle: async () => ({}), agentCall: async () => ({}), turnEnded() {} }
+  })
+  await setImmediate()
+  assert.equal(closingTermConstructed, 0)
+  assert.equal(closingTermAnswers.length, 1)
+  await closingTermBinding.close()
 }
 
 if (import.meta.main) {

@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto'
+import { once } from 'node:events'
 import { rmSync, stat as statFile } from 'node:fs'
 import { cp, mkdir, mkdtemp, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath, pathToFileURL, URL } from 'node:url'
+import { Worker } from 'node:worker_threads'
 import { buildHostKernel, publishHostKernel } from '../../host-kernel/build.mjs'
 
 const preview = fileURLToPath(new URL('.', import.meta.url))
@@ -83,6 +85,7 @@ export async function liveBundleFingerprint(base = root, target = process.env.CA
       'Cargo.lock',
       'rust-toolchain.toml',
       'LICENSE-Pinara',
+      'core/Cargo.toml',
     ].map((name) => join(base, kernel, name)),
   )
   const directories = [
@@ -90,6 +93,7 @@ export async function liveBundleFingerprint(base = root, target = process.env.CA
     join(browserHost, 'src'),
     join(mcpBridge, 'src'),
     join(kernel, 'src'),
+    join(kernel, 'core/src'),
     'src',
     'tools/build',
     'patches',
@@ -159,6 +163,20 @@ export async function buildLiveHelpers(bundle, check = false) {
   await writeFile(join(bundle, 'node.path'), process.execPath)
 }
 
+// A cache miss must not keep Vite, its plugin graph and the compiler's heap
+// alive in the service. A short-lived worker also dies with a cancelled launch.
+async function compileLive(bundle, check) {
+  const worker = new Worker(new URL('./live-compile.mjs', import.meta.url), {
+    workerData: { bundle, check },
+    stdout: true,
+    execArgv: [],
+  })
+  // The parent's stdout belongs exclusively to the desktop protocol.
+  worker.stdout.pipe(process.stderr, { end: false })
+  const [code] = await once(worker, 'exit')
+  if (code !== 0) throw new Error('Desktop host compilation failed')
+}
+
 export async function buildLiveBundle(check = false) {
   // A second launcher must not overwrite the first host's lazy workers, even before locking.
   await mkdir(output, { recursive: true })
@@ -177,16 +195,10 @@ export async function buildLiveBundle(check = false) {
     await prepareWindowsKernel(bundle)
     return entry
   }
-  const { build } = await import('vite')
-  await Promise.all([
-    buildHostKernel(bundle),
-    build({
-      configFile: join(preview, 'vite.live.config.mts'),
-      mode: check ? 'service-check' : 'production',
-      logLevel: 'silent',
-      build: { outDir: bundle },
-    }),
-  ])
+  const builds = await Promise.allSettled([buildHostKernel(bundle), compileLive(bundle, check)])
+  for (const result of builds) {
+    if (result.status === 'rejected') throw result.reason
+  }
   await buildLiveHelpers(bundle, check)
   if (key && key === (await liveBundleFingerprint())) {
     const next = join(outDir, 'next')

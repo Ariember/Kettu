@@ -102,6 +102,8 @@ export interface ThreadStoreOptions {
   log: LogFn
   /** How long closing waits for the worker to fold the WAL before stopping it. */
   closeTimeoutMs?: number
+  /** Retire an idle desktop writer after this delay. Long-running server writers stay open. */
+  writerIdleTimeoutMs?: number
   /** Defer initial search index reconcile until `setSearchExcludedSessions` provides exclusions. */
   deferSearchIndex?: boolean
   /** Optional storage format settings (default keeps legacy writes for upgrade compatibility). */
@@ -243,13 +245,19 @@ interface Slot {
 }
 
 /**
- * The writer handles every write and full load. An on-demand reader serves pages in parallel,
- * waiting only for the requested session's writes in flight so it sees them.
+ * The writer handles every write and full load, starting lazily on first use and exiting after
+ * continuous idle so its V8 isolate does not stay resident. An on-demand reader serves pages in
+ * parallel, waiting only for the requested session's writes in flight so it sees them.
  */
 export class ThreadStore {
-  /** How the database opened; `unavailable` when the worker never got that far. */
-  readonly ready: Promise<ThreadDbStatus>
-  private writer: Slot
+  private readonly initial = Promise.withResolvers<ThreadDbStatus>()
+  private status: ThreadDbStatus | null = null
+  private writer: Slot | null = null
+  private writerIdle: ReturnType<typeof setTimeout> | null = null
+  private writerIdleDue = false
+  private writerSuspending: Promise<void> | null = null
+  private readonly writerIdleTimeoutMs: number
+  private contentSweepDisabled = false
   private reader: Slot | null = null
   private readerDisabled = false
   private readerIdle: ReturnType<typeof setTimeout> | null = null
@@ -277,8 +285,47 @@ export class ThreadStore {
   private closing: Promise<void> | null = null
 
   constructor(private readonly options: ThreadStoreOptions) {
-    this.writer = this.spawn('writer')
-    this.ready = this.writer.ready
+    this.writerIdleTimeoutMs = options.writerIdleTimeoutMs ?? 0
+  }
+
+  /**
+   * How the database opened; `unavailable` when the worker never got that far. Accessing this
+   * opens the writer on first use; reading the initial status again does not wake an idle writer.
+   */
+  get ready(): Promise<ThreadDbStatus> {
+    if (this.status === null && !this.closing && !this.stopped) {
+      this.ensureWriter()
+    }
+    return this.initial.promise
+  }
+
+  /** Whether the writer worker thread is currently live and not suspending or closing. */
+  get writerActive(): boolean {
+    return this.liveWriter() !== null && !this.closing
+  }
+
+  /** Whether the reader worker thread is currently live and not closing. */
+  get readerActive(): boolean {
+    return this.reader !== null && !this.reader.retired && !this.closing
+  }
+
+  private liveWriter(): Slot | null {
+    return this.writer && !this.writer.retired && !this.writerSuspending ? this.writer : null
+  }
+
+  private ensureWriter(): Slot | null {
+    if (this.stopped) return null
+    if (!this.writer) {
+      try {
+        this.writer = this.spawn('writer')
+      } catch (error) {
+        const reason = `Could not start the thread writer: ${(error as Error).message}`
+        this.options.log('error', reason)
+        this.stop(reason)
+        return null
+      }
+    }
+    return this.writer
   }
 
   private spawn(kind: SlotKind): Slot {
@@ -294,6 +341,7 @@ export class ThreadStore {
             contentDir: contentDir ?? null,
             ...(storage ? { storage } : {}),
             coordinateSearchReader: true,
+            ...(this.contentSweepDisabled ? { disableContentSweep: true } : {}),
             ...(this.searchExcluded !== null
               ? { excludedSearchSessions: [...this.searchExcluded] }
               : deferSearchIndex
@@ -322,12 +370,24 @@ export class ThreadStore {
         case 'ready':
           slot.starting = false
           settleReady(reply.status)
-          if (slot === this.reader && reply.status !== 'ok') {
-            this.readerDisabled = true
-            this.retireReader('replace')
+          if (reply.contentSweepDisabled) this.contentSweepDisabled = true
+          if (slot === this.writer) {
+            this.status = reply.status
+            this.initial.resolve(reply.status)
+            if (!slot.retired && slot.pending.size === 0) {
+              this.scheduleWriterIdle()
+            }
+          } else if (slot === this.reader) {
+            if (reply.status !== 'ok') {
+              this.readerDisabled = true
+              this.retireReader('replace')
+            } else if (!slot.retired && slot.pending.size === 0) {
+              this.armReaderIdle(slot)
+            }
           }
           break
         case 'recovered':
+          if (reply.contentSweepDisabled) this.contentSweepDisabled = true
           // The reader still has the damaged file open.
           this.openingPages.clear()
           this.retireReader('replace')
@@ -367,11 +427,14 @@ export class ThreadStore {
 
   /** Wait for migrations, then share the worker's message queue even as its database opens. */
   private async startReader(): Promise<void> {
-    const writer = this.writer
-    const status = await writer.ready
+    if (this.stopped || this.closing || this.reader || this.readerDisabled) return
+    // Yield before publishing the reader so a second read cannot overtake the opener.
+    const writer = this.writer ?? (this.status === null ? this.ensureWriter() : null)
+    const status = await (writer?.ready ?? this.status)
     if (status !== 'ok' && status !== 'created' && status !== 'recovered') return
+    if (this.writerSuspending) await this.writerSuspending
     if (this.readerClosing) await this.readerClosing
-    if (this.stopped || this.reader || this.readerDisabled || writer !== this.writer) return
+    if (this.stopped || this.closing || this.reader || this.readerDisabled) return
     try {
       this.reader = this.spawn('reader')
     } catch (error) {
@@ -388,6 +451,7 @@ export class ThreadStore {
     if (writer !== this.writer || writer.retired || this.closing || this.stopped) return
     const suspending = action === 'suspend'
     this.searchReaderSuspended = suspending
+    if (suspending) this.clearWriterIdle()
     const reader = this.reader
     if (this.readerClosing) await this.readerClosing
     else if (reader && !reader.retired) {
@@ -407,6 +471,7 @@ export class ThreadStore {
     }
     if (writer !== this.writer || writer.retired || this.closing || this.stopped) return
     writer.worker.postMessage({ id: 0, op: 'searchReaderAck', token })
+    if (!suspending) this.scheduleWriterIdle()
   }
 
   private retireReader(reason: 'idle' | 'replace'): void {
@@ -447,6 +512,66 @@ export class ThreadStore {
     this.readerIdle.unref()
   }
 
+  private clearWriterIdle(): void {
+    if (this.writerIdle) clearTimeout(this.writerIdle)
+    this.writerIdle = null
+    this.writerIdleDue = false
+  }
+
+  private canScheduleWriterIdle(writer: Slot | null = this.writer): boolean {
+    return (
+      this.writerIdleTimeoutMs > 0 &&
+      !this.closing &&
+      !this.stopped &&
+      writer !== null &&
+      writer === this.writer &&
+      !writer.retired &&
+      !writer.starting &&
+      !this.writerSuspending &&
+      writer.pending.size === 0 &&
+      this.searchRebuildDepth === 0 &&
+      !this.searchReaderSuspended &&
+      this.pendingSearchExclusions === 0
+    )
+  }
+
+  private scheduleWriterIdle(): void {
+    if (!this.canScheduleWriterIdle()) return
+    const writer = this.writer!
+    if (this.writerIdleDue) {
+      this.beginWriterSuspend(writer)
+      return
+    }
+    if (this.writerIdle) return
+    this.writerIdle = setTimeout(() => {
+      this.writerIdle = null
+      if (writer !== this.writer || writer.retired || this.closing || this.stopped) return
+      if (writer.pending.size > 0) {
+        // Only a non-resetting maintenance op (shrinkMemory) can be in flight while armed.
+        this.writerIdleDue = true
+        return
+      }
+      this.beginWriterSuspend(writer)
+    }, this.writerIdleTimeoutMs)
+    this.writerIdle.unref?.()
+  }
+
+  private beginWriterSuspend(writer: Slot): void {
+    if (!this.canScheduleWriterIdle(writer)) return
+    this.clearWriterIdle()
+    this.writerSuspending = this.closeWorker(writer, true)
+      .catch((error: unknown) => {
+        // Do not open a second writer when the previous one may still be running.
+        const reason = `Could not stop the idle thread writer: ${(error as Error).message}`
+        this.options.log('error', reason)
+        this.stop(reason)
+      })
+      .finally(() => {
+        this.writerSuspending = null
+        this.scheduleWriterIdle()
+      })
+  }
+
   /** A worker stopped on its own: its requests fail, and it starts again unless it keeps stopping. */
   private exited(slot: Slot, error: Error | null): void {
     slot.retired = true
@@ -457,6 +582,9 @@ export class ThreadStore {
       this.clearReaderIdle()
       this.reader = null
       this.failReaderQueues(new ThreadStoreError(reason, 'unavailable'))
+    } else if (slot === this.writer) {
+      this.clearWriterIdle()
+      this.writer = null
     }
     const now = Date.now()
     const recent = this.restarts[slot.kind].filter((at) => now - at < RESTART_WINDOW_MS)
@@ -468,7 +596,6 @@ export class ThreadStore {
     }
     this.restarts[slot.kind] = [...recent, now]
     if (slot.kind === 'writer') {
-      this.options.log('warn', 'Starting the thread writer again')
       this.searchReaderSuspended = false
       if (this.reader?.searchSuspended) {
         const reader = this.reader
@@ -478,7 +605,9 @@ export class ThreadStore {
           })
           .catch(() => undefined)
       }
-      this.writer = this.spawn('writer')
+      if (this.writerSuspending) return
+      this.options.log('warn', 'Starting the thread writer again')
+      this.ensureWriter()
     }
   }
 
@@ -490,6 +619,9 @@ export class ThreadStore {
       delete slot.idle
     }
     if (slot.kind === 'reader') this.drainReaderQueue()
+    else if (slot === this.writer && !slot.retired && slot.pending.size === 0) {
+      this.scheduleWriterIdle()
+    }
     return pending
   }
 
@@ -558,9 +690,12 @@ export class ThreadStore {
   }
 
   private stop(reason: string): void {
+    this.clearWriterIdle()
+    this.clearReaderIdle()
     this.stopped = reason
+    this.initial.resolve('unavailable')
     const error = new ThreadStoreError(reason, 'unavailable')
-    this.fail(this.writer, error)
+    if (this.writer) this.fail(this.writer, error)
     if (this.reader) this.fail(this.reader, error)
     this.failReaderQueues(error)
   }
@@ -574,19 +709,45 @@ export class ThreadStore {
     return promise
   }
 
-  private send<T>(slot: Slot, request: Request): Promise<T> {
-    if (this.stopped) return Promise.reject(new ThreadStoreError(this.stopped, 'unavailable'))
+  private post<T>(slot: Slot, request: Request): Promise<T> {
     const id = this.nextId++
-    const promise = new Promise<T>((resolve, reject) => {
+    return new Promise<T>((resolve, reject) => {
       slot.pending.set(id, { resolve: resolve as (value: unknown) => void, reject })
+      try {
+        slot.worker.postMessage({ ...request, id } as ThreadRequest)
+      } catch (error) {
+        this.settle(slot, id)
+        reject(error as Error)
+      }
     })
-    slot.worker.postMessage({ ...request, id } as ThreadRequest)
-    return promise
+  }
+
+  private send<T>(slot: Slot, request: Request): Promise<T> {
+    if (this.stopped || this.closing) {
+      return Promise.reject(
+        new ThreadStoreError(this.stopped ?? 'The thread store is closed', 'unavailable'),
+      )
+    }
+    return this.post<T>(slot, request)
+  }
+
+  private async sendWriter<T>(request: Request): Promise<T> {
+    if (this.stopped || this.closing) {
+      throw new ThreadStoreError(this.stopped ?? 'The thread store is closed', 'unavailable')
+    }
+    // Awaiting the same checkpoint posts accepted writes in order before a subsequent close().
+    if (this.writerSuspending) await this.writerSuspending
+    const writer = this.ensureWriter()
+    if (!writer) {
+      throw new ThreadStoreError(this.stopped ?? 'The thread writer is unavailable', 'unavailable')
+    }
+    this.clearWriterIdle()
+    return this.post<T>(writer, request)
   }
 
   /** A request of the writer, in the order of the others. */
   private request<T>(request: Request): Promise<T> {
-    return this.track(this.send<T>(this.writer, request))
+    return this.track(this.sendWriter<T>(request))
   }
 
   /** A write of these sessions, which their reads wait for. */
@@ -653,7 +814,13 @@ export class ThreadStore {
     writes: ReadonlySet<Promise<unknown>> | undefined,
   ): Promise<T> {
     const read = async (): Promise<T> => {
+      if (this.stopped || this.closing) {
+        throw new ThreadStoreError(this.stopped ?? 'The thread store is closed', 'unavailable')
+      }
       if (writes) await Promise.allSettled([...writes])
+      if (this.stopped || this.closing) {
+        throw new ThreadStoreError(this.stopped ?? 'The thread store is closed', 'unavailable')
+      }
       // The remembered exclusions can be ahead of the index. Keep searches behind
       // those updates on the writer until it acknowledges them.
       if (
@@ -662,34 +829,42 @@ export class ThreadStore {
         (this.pendingSearchExclusions > 0 ||
           (this.options.deferSearchIndex && this.searchExcluded === null))
       ) {
-        return this.send<T>(this.writer, request)
+        return this.sendWriter<T>(request)
       }
       const opening = latestDigest(request)
-      const idleRead = this.writer.pending.size === 0 && (request.op === 'head' || opening)
-      if (!this.reader && !this.stopped && !idleRead && !backgroundRead(request)) {
+      const liveWriter = this.liveWriter()
+      const useWriterWithoutReader =
+        (liveWriter !== null &&
+          liveWriter.pending.size === 0 &&
+          (request.op === 'head' || opening)) ||
+        ((liveWriter !== null || this.status === null) && backgroundRead(request)) ||
+        (this.status === null && (request.op === 'head' || opening))
+      if (!this.reader && !this.stopped && !this.closing && !useWriterWithoutReader) {
         await this.startReader()
       }
       // Startup work can drain before a new reader is ready. Dispatch the page
       // once, to whichever worker becomes available first.
       if (opening && this.reader?.starting) {
-        const writer = this.writer
-        if (writer.pending.size) {
-          writer.idle ??= Promise.withResolvers<void>()
-          await Promise.race([writer.idle.promise, this.reader.ready])
-        }
-        if (this.reader?.starting && writer === this.writer && !writer.pending.size) {
-          if (!this.reader.pending.size) this.armReaderIdle(this.reader)
-          return this.send<T>(writer, request)
+        const writer = this.liveWriter()
+        if (writer) {
+          if (writer.pending.size) {
+            writer.idle ??= Promise.withResolvers<void>()
+            await Promise.race([writer.idle.promise, this.reader.ready])
+          }
+          if (this.reader?.starting && writer === this.liveWriter() && !writer.pending.size) {
+            if (!this.reader.pending.size) this.armReaderIdle(this.reader)
+            return this.sendWriter<T>(request)
+          }
         }
       }
-      if (!this.reader) return this.send<T>(this.writer, request)
+      if (!this.reader) return this.sendWriter<T>(request)
       try {
         return await this.sendReader<T>(request)
       } catch (error) {
         // The writer answers what the reader could not: it recovers a damaged file.
         const code = error instanceof ThreadStoreError ? error.code : null
         if (code !== 'unavailable' && code !== 'corrupt') throw error
-        return this.send<T>(this.writer, request)
+        return this.sendWriter<T>(request)
       }
     }
     return this.track(read())
@@ -989,10 +1164,12 @@ export class ThreadStore {
     sessionIds: Iterable<string>,
   ): Promise<void> {
     this.pendingSearchExclusions++
+    this.clearWriterIdle()
     try {
       await this.request({ op, sessionIds: [...sessionIds] })
     } finally {
       this.pendingSearchExclusions--
+      if (this.pendingSearchExclusions === 0) this.scheduleWriterIdle()
     }
   }
 
@@ -1032,6 +1209,7 @@ export class ThreadStore {
     }
     const excluded = this.searchExcluded ? [...this.searchExcluded] : undefined
     this.searchRebuildDepth++
+    this.clearWriterIdle()
     try {
       if (this.readerClosing) await this.readerClosing
       if (this.reader) {
@@ -1043,20 +1221,24 @@ export class ThreadStore {
       })
     } finally {
       this.searchRebuildDepth--
-      if (this.searchRebuildDepth === 0) this.drainReaderQueue()
+      if (this.searchRebuildDepth === 0) {
+        this.drainReaderQueue()
+        this.scheduleWriterIdle()
+      }
     }
   }
 
-  /** Releases unused SQLite page caches on open writer and reader workers while idle. */
+  /** Releases unused SQLite page caches on open writer and reader workers; never wakes idle ones. */
   async shrinkMemory(): Promise<void> {
     if (this.stopped || this.closing) return
     const tasks: Promise<unknown>[] = []
-    if (!this.writer.retired) {
-      tasks.push(this.send<null>(this.writer, { op: 'shrinkMemory' }).catch(() => undefined))
+    const writer = this.liveWriter()
+    if (writer) {
+      tasks.push(this.post<null>(writer, { op: 'shrinkMemory' }).catch(() => undefined))
     }
     const reader = this.reader
     if (reader && !reader.retired) {
-      tasks.push(this.send<null>(reader, { op: 'shrinkMemory' }).catch(() => undefined))
+      tasks.push(this.post<null>(reader, { op: 'shrinkMemory' }).catch(() => undefined))
     }
     if (tasks.length > 0) await Promise.all(tasks)
   }
@@ -1066,38 +1248,48 @@ export class ThreadStore {
     this.closing ??= (async () => {
       this.openingPages.clear()
       this.clearReaderIdle()
-      const reader = this.reader
+      this.clearWriterIdle()
+      this.initial.resolve('unavailable')
+      if (this.writerSuspending) await this.writerSuspending
+      const slots = [this.reader, this.writer].filter((slot): slot is Slot => !!slot)
       this.reader = null
-      if (reader) reader.retired = true
-      this.writer.retired = true
-      const slots = reader ? [reader, this.writer] : [this.writer]
-      if (!this.stopped) {
-        // Post close to the reader first so an idle reader releases its snapshot ahead of the
-        // writer's WAL checkpoint, while bounding both workers under one timeout window.
-        const closing = slots.map((slot) => this.closeWorker(slot))
-        this.stopped = 'The thread store is closed'
-        this.failReaderQueues(new ThreadStoreError('The thread store is closed', 'unavailable'))
-        await Promise.all([...closing, this.readerClosing])
-        return
-      }
-      this.stop('The thread store is closed')
-      if (reader)
-        this.fail(reader, new ThreadStoreError('The thread store is closed', 'unavailable'))
-      await Promise.all([...slots.map((slot) => slot.worker.terminate()), this.readerClosing])
+      this.writer = null
+      const stopped = this.stopped
+      this.stopped = 'The thread store is closed'
+      const error = new ThreadStoreError(this.stopped, 'unavailable')
+      this.failReaderQueues(error)
+      // Release the reader snapshot first, while bounding both workers under one timeout.
+      const closing = slots.map((slot) => {
+        slot.retired = true
+        if (!stopped) return this.closeWorker(slot)
+        this.fail(slot, error)
+        return slot.worker.terminate()
+      })
+      await Promise.all([...closing, this.readerClosing])
     })()
     return this.closing
   }
 
-  private async closeWorker(slot: Slot): Promise<void> {
-    const closed = this.send<null>(slot, { op: 'close' }).catch((error: unknown) => {
+  private async closeWorker(slot: Slot, idle = false): Promise<void> {
+    const closed = this.post<boolean | null>(
+      slot,
+      idle ? { op: 'closeIfIdle' } : { op: 'close' },
+    ).catch((error: unknown) => {
       this.options.log('warn', `Closing the thread database failed: ${(error as Error).message}`)
     })
     let timer: ReturnType<typeof setTimeout> | null = null
     const timeout = new Promise<'timeout'>((resolve) => {
       timer = setTimeout(() => resolve('timeout'), this.options.closeTimeoutMs ?? 2_000)
+      timer.unref?.()
     })
     const outcome = await Promise.race([closed, timeout])
     if (timer) clearTimeout(timer)
+    if (idle) {
+      // An active index rebuild or compaction retains the same writer until the next probe.
+      if (slot !== this.writer || slot.retired || outcome === false) return
+      slot.retired = true
+      this.writer = null
+    }
     if (outcome === 'timeout') {
       this.options.log('warn', `The thread ${slot.kind} did not close in time; stopping it`)
     }

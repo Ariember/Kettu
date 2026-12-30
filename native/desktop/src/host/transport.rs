@@ -51,12 +51,12 @@ impl Target {
         } else {
             let mut node = Command::new("node");
             node.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
-            node.arg(match self {
-                Self::Test => "native/desktop/preview/run.mjs",
-                Self::Live { .. } | Self::LiveWithLanguage { .. } => {
-                    "native/desktop/preview/run-live.mjs"
-                }
-            });
+            match self {
+                Self::Test => node.arg("native/desktop/preview/run.mjs"),
+                Self::Live { .. } | Self::LiveWithLanguage { .. } => node
+                    .args(["--optimize-for-size", "--expose-gc"])
+                    .arg("native/desktop/preview/run-live.mjs"),
+            };
             node
         };
         #[cfg(windows)]
@@ -94,6 +94,7 @@ impl Target {
             .env_remove("NODE_OPTIONS")
             .env_remove("NODE_PATH")
             .arg("--no-global-search-paths")
+            .args(["--optimize-for-size", "--expose-gc"])
             .arg(entry);
         Ok(cmd)
     }
@@ -730,22 +731,44 @@ mod tests {
                     system_zh: false,
                     launch_zh: true,
                 },
-                vec!["native/desktop/preview/run-live.mjs", "en", "zh-CN"],
+                vec![
+                    "--optimize-for-size",
+                    "--expose-gc",
+                    "native/desktop/preview/run-live.mjs",
+                    "en",
+                    "zh-CN",
+                ],
             ),
             (
                 Target::LiveWithLanguage {
                     system_zh: true,
                     launch_zh: false,
                 },
-                vec!["native/desktop/preview/run-live.mjs", "zh-CN", "en"],
+                vec![
+                    "--optimize-for-size",
+                    "--expose-gc",
+                    "native/desktop/preview/run-live.mjs",
+                    "zh-CN",
+                    "en",
+                ],
             ),
             (
                 Target::Live { zh: true },
-                vec!["native/desktop/preview/run-live.mjs", "zh-CN"],
+                vec![
+                    "--optimize-for-size",
+                    "--expose-gc",
+                    "native/desktop/preview/run-live.mjs",
+                    "zh-CN",
+                ],
             ),
             (
                 Target::Live { zh: false },
-                vec!["native/desktop/preview/run-live.mjs", "en"],
+                vec![
+                    "--optimize-for-size",
+                    "--expose-gc",
+                    "native/desktop/preview/run-live.mjs",
+                    "en",
+                ],
             ),
         ] {
             let command = target.command().unwrap();
@@ -776,7 +799,15 @@ mod tests {
         let cmd = target.bundled_command(&root).unwrap();
         assert_eq!(cmd.get_program(), node);
         assert_eq!(cmd.get_current_dir(), Some(runtime.as_path()));
-        assert_eq!(cmd.get_args().last(), Some(entry.as_os_str()));
+        assert_eq!(
+            cmd.get_args().collect::<Vec<_>>(),
+            [
+                std::ffi::OsStr::new("--no-global-search-paths"),
+                std::ffi::OsStr::new("--optimize-for-size"),
+                std::ffi::OsStr::new("--expose-gc"),
+                entry.as_os_str(),
+            ]
+        );
         assert_eq!(
             Target::Test.bundled_command(&root).unwrap_err(),
             "unsupported_op"

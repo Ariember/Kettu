@@ -515,6 +515,7 @@ import { piModelRequests } from './model-requests/pi'
 import { byHarness } from './model-requests/reader'
 import { AcpMessages, acpModelRequests } from './model-requests/acp-messages'
 import { createHostHousekeeping, type HostHousekeeping } from './host/runtime-housekeeping'
+import { DEFAULT_IDLE_RECLAIM_MS } from './idle-reclaim'
 import { IdleRelease } from './idle-release'
 import { runningSessionsFile } from './sessions/running-file'
 import { IDLE_DAY_MS, IdleArchiver } from './sessions/idle-archive'
@@ -1456,6 +1457,20 @@ export class AgentHost {
       this.diagnostics.log(level, message),
     )
     const log = this.diagnostics.log.bind(this.diagnostics)
+    const contentDir = path.join(options.userDataPath, 'artifacts', 'content')
+    this.threads = options.threadWorker
+      ? new ThreadStore({
+          file: path.join(options.userDataPath, 'state', 'threads.db'),
+          contentDir,
+          createWorker: options.threadWorker,
+          ...(options.isDesktopApp && { writerIdleTimeoutMs: DEFAULT_IDLE_RECLAIM_MS }),
+          deferSearchIndex: true,
+          log,
+        })
+      : null
+    // Startup always loads sessions and routines. Open their database in parallel with
+    // service construction, after pre-host migrations have finished.
+    if (this.threads) void this.threads.ready
     this.env = new EnvironmentService({
       platform,
       nodeRuntime: options.nodeRuntime,
@@ -2435,16 +2450,6 @@ export class AgentHost {
       changed: () => this.hub.broadcast({ type: 'market.skillTerminalChanged' }),
     })
     this.attachments = new Attachments({ userDataPath: options.userDataPath, log })
-    const contentDir = path.join(options.userDataPath, 'artifacts', 'content')
-    this.threads = options.threadWorker
-      ? new ThreadStore({
-          file: path.join(options.userDataPath, 'state', 'threads.db'),
-          contentDir,
-          createWorker: options.threadWorker,
-          deferSearchIndex: true,
-          log,
-        })
-      : null
     this.artifacts = new ArtifactStore({
       threads: this.threads,
       contentDir,
@@ -3265,6 +3270,8 @@ export class AgentHost {
       ? new UsageStore({
           file: path.join(options.userDataPath, 'state', 'usage.db'),
           createWorker: options.usageWorker,
+          ...(options.usageReads && { nativeReads: options.usageReads }),
+          ...(options.isDesktopApp && { idleTimeoutMs: DEFAULT_IDLE_RECLAIM_MS }),
           log,
           onChanged: () => this.usage.rowsChanged(),
           onProgress: (progress) => this.usage.progressed(progress),

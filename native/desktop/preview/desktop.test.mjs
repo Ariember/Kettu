@@ -58,7 +58,10 @@ test(
         return loaded
       }
       const startup = staticChunks(host)
-      for (const chunk of startup) assert.ok(!chunk.imports.includes('node:sqlite'))
+      for (const chunk of startup) {
+        assert.ok(!chunk.imports.includes('node:sqlite'))
+        assert.ok(!/[\u0100-\uffff]/.test(chunk.code), `${chunk.fileName} fits one-byte V8 text`)
+      }
       // Every eager file costs a synchronous CommonJS lookup and read on launch.
       assert.ok(startup.size <= 50, `Host startup loads ${startup.size} files`)
       const shared = [...startup].find((chunk) => chunk.name === 'host-startup')
@@ -72,12 +75,20 @@ test(
         'artifacts',
         'bots',
         'devices',
+        'drafts',
+        'files',
+        'git',
+        'hosting-runtime',
         'market',
+        'options',
         'providers',
         'rd',
+        'remote-runtime',
+        'remote-terminal',
         'remote-workspace',
         'search',
         'tasks',
+        'terminal',
         'usage',
         'workflows',
       ]
@@ -96,25 +107,32 @@ test(
           (id) =>
             /\/agent-host\/(acp|claude|cline|codex|dsh|opencode|pi|zcode)\/(driver|connection)\.ts$/.test(
               id,
-            ) || id.endsWith('/assets/tokens.css?raw'),
+            ) ||
+            /\/remote-host\/(client|server|notifications|web-push-sender)\.ts$/.test(id) ||
+            id.endsWith('/usage/prices.json') ||
+            id.endsWith('/assets/tokens.css?raw'),
         ),
         [],
-      )
-      // Test the emitted source, including bundled translations, without dumping it on failure.
-      assert.equal(
-        /[\u0100-\uffff]/.test(host.code),
-        false,
-        'host source fits a one-byte V8 string',
       )
       // Reject the locale before any profile or agent can start.
       const boot = async (override, warning = false) => {
         await assert.rejects(
-          run(process.execPath, ['--no-global-search-paths', 'desktop.cjs', 'invalid-locale'], {
-            cwd: runtime,
-            env: { ...env, ...override },
-            windowsHide: true,
-            timeout: 30000,
-          }),
+          run(
+            process.execPath,
+            [
+              '--no-global-search-paths',
+              '--optimize-for-size',
+              '--expose-gc',
+              'desktop.cjs',
+              'invalid-locale',
+            ],
+            {
+              cwd: runtime,
+              env: { ...env, ...override },
+              windowsHide: true,
+              timeout: 30000,
+            },
+          ),
           (error) => {
             assert.equal(error.code, 1)
             assert.deepEqual(JSON.parse(error.stdout), {

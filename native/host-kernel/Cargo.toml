@@ -6,6 +6,9 @@ rust-version = "1.100"
 license = "AGPL-3.0-only AND GPL-3.0-only"
 publish = false
 
+[workspace]
+members = ["core"]
+
 [lib]
 crate-type = ["cdylib"]
 
@@ -14,6 +17,7 @@ base64 = "0.22"
 bzip2 = "0.6"
 crc32fast = "1"
 flate2 = "1"
+kettu-host-core = { path = "core" }
 memchr = "2"
 napi = { version = "3", default-features = false, features = ["napi8", "dyn-symbols", "tokio_rt"] }
 napi-derive = "3"

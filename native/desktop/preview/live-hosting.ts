@@ -24,7 +24,7 @@ import {
 import type { DirectListen, ListenChoice } from '@shared/remote/listen'
 import { importKeyPair } from '@shared/remote/noise'
 import type { DeviceSessionReport, SessionPath } from '@shared/remote/sessions'
-import { HostingData, type WireHostingData } from './live-hosting-data'
+import type { HostingData, WireHostingData } from './live-hosting-data'
 import { HostingWeb } from './live-hosting-web'
 import type { DiscoveryRequestEvent } from '@shared/remote/discovery'
 import {
@@ -49,12 +49,6 @@ import type { LogFn } from '../../../src/agent-host/storage'
 import { privateFolder } from '../../../src/daemon/key'
 import { readJsonFile } from '../../../src/host-services/json-file'
 import {
-  addOwnRelay,
-  removeOwnRelay,
-  updateOwnRelay,
-  useOwnRelay,
-} from '../../../src/host-services/own-relay'
-import {
   deleteAccessKeyFor,
   loadAccessKeys,
   saveAccessKeys,
@@ -73,31 +67,24 @@ import {
   withoutOwnRelay,
 } from '../../../src/host-services/settings-schema'
 import { nodeSystemNameForRun } from '../../../src/host-services/system-name'
-import { ActivityLog } from '../../../src/remote-host/activity'
+import type { ActivityLog } from '../../../src/remote-host/activity'
 import { listenChoices, type Interfaces } from '../../../src/remote-host/addresses'
-import { DeviceStore } from '../../../src/remote-host/devices'
-import { DirectListener, type DirectListenerOptions } from '../../../src/remote-host/direct'
-import { DiscoveryRequests } from '../../../src/remote-host/discovery'
-import { DeviceNotifications } from '../../../src/remote-host/notifications'
+import type { DeviceStore } from '../../../src/remote-host/devices'
+import type { DirectListenerOptions } from '../../../src/remote-host/direct'
+import type { DiscoveryRequests } from '../../../src/remote-host/discovery'
+import type { DeviceNotifications } from '../../../src/remote-host/notifications'
 import { checkRelayHere } from '../../../src/remote-host/relay-net'
-import { installNodeRemoteRuntime } from '../../../src/remote-host/node-channel'
-import { PairingCodes } from '../../../src/remote-host/pairing'
-import { RemoteServer } from '../../../src/remote-host/server'
-import { clearUploads } from '../../../src/remote-host/uploads'
-import { webPushStoreKey } from '../../../src/remote-host/web-push'
+import type { PairingCodes } from '../../../src/remote-host/pairing'
+import type { RemoteServer } from '../../../src/remote-host/server'
 import { liveIdentityCipher } from './live-identity-cipher'
 import type { AccountService } from './live-account'
-import { HostingAdminBridge } from './live-hosting-admin'
+import type { HostingAdminBridge } from './live-hosting-admin'
 import {
   parseHostingPresenceRequest,
   type HostingNotificationFeed,
 } from './live-hosting-notifications'
-import {
-  HostingRelays,
-  idleRelay,
-  type HostingRelayOptions,
-  type WireHostingRelay,
-} from './live-hosting-relay'
+import { idleRelay } from './live-hosting-status'
+import type { HostingRelays, HostingRelayOptions, WireHostingRelay } from './live-hosting-relay'
 import {
   editHostingSettings,
   parseHostingEdit,
@@ -980,6 +967,8 @@ function isPairingActive(pairing: WireHostingPairing | null): boolean {
   return pairing !== null && (pairing.state === 'waiting' || pairing.state === 'confirm')
 }
 
+type HostingRuntime = typeof import('./live-hosting-runtime')
+
 export class HostingService {
   private closed = false
   private closingPromise: Promise<void> | null = null
@@ -1799,6 +1788,7 @@ export class HostingService {
     current: ActiveHosting,
     profile: string,
     cipher: IdentityCipher,
+    runtime: HostingRuntime,
   ): HostingAdminBridge {
     const check = this.options.checkOwnRelay ?? checkRelayHere
     const settingsStore = this.options.settings
@@ -1872,7 +1862,7 @@ export class HostingService {
         check: probe,
       }
     }
-    return new HostingAdminBridge({
+    return new runtime.HostingAdminBridge({
       dataPath: profile,
       settings: () => settingsStore?.snapshot() ?? DEFAULT_SETTINGS,
       updateSettings: async (patch) => {
@@ -1975,7 +1965,7 @@ export class HostingService {
           }
           let appliedOwn: { url: string; pin: string | null } | null = null
           let savedKey: string | null = null
-          const result = await useOwnRelay(input, {
+          const result = await runtime.useOwnRelay(input, {
             key: currentKey,
             saveKey: async (key) => {
               savedKey = key
@@ -2039,7 +2029,7 @@ export class HostingService {
           const deps = ownRelayDeps()
           await deps.loadKeys().catch(() => {})
           let addedEntry: (Parameters<typeof withAddedOwnRelay>[1] & { id: string }) | null = null
-          const result = await addOwnRelay(input, {
+          const result = await runtime.addOwnRelay(input, {
             ...deps,
             add: (entry) => {
               const { added } = withAddedOwnRelay(settingsStore.snapshot(), entry)
@@ -2071,7 +2061,7 @@ export class HostingService {
           const previousKey = deps.keyOf(input.id)
           let keyMutated = false
           let updatedPatch: Parameters<typeof withUpdatedOwnRelay>[1] | null = null
-          const result = await updateOwnRelay(input, {
+          const result = await runtime.updateOwnRelay(input, {
             ...deps,
             saveKeyFor: async (id, key) => {
               await deps.saveKeyFor(id, key)
@@ -2105,7 +2095,7 @@ export class HostingService {
           const deps = ownRelayDeps()
           await deps.loadKeys().catch(() => {})
           const previousKey = deps.keyOf(id)
-          const removed = await removeOwnRelay(id, {
+          const removed = await runtime.removeOwnRelay(id, {
             ...deps,
             changed: () => {},
           })
@@ -2219,7 +2209,15 @@ export class HostingService {
     await assertSupportedDevicesVersion(profile, this.logWriter)
     if (aborted()) throw new PreviewError('operation_restricted')
 
-    installNodeRemoteRuntime()
+    let runtime: HostingRuntime
+    try {
+      runtime = await import('./live-hosting-runtime')
+    } catch (error) {
+      throw error instanceof PreviewError ? error : new PreviewError('host_start_failed')
+    }
+    if (aborted()) throw new PreviewError('operation_restricted')
+
+    runtime.installNodeRemoteRuntime()
 
     const cipher = this.options.cipher ?? liveIdentityCipher
     const loadKey = this.options.loadKey ?? loadIdentity
@@ -2250,10 +2248,10 @@ export class HostingService {
       staticKey = await importKeyPair(Buffer.from(identity.privateKey, 'base64'))
       hostId = createHash('sha256').update(staticKey.publicKey).digest('hex').slice(0, 32)
       const [loadedDevices, loadedActivity, resolvedSystemName] = await Promise.all([
-        DeviceStore.load(profile, this.storageLog, this.now),
-        ActivityLog.load(profile, this.storageLog, this.now),
+        runtime.DeviceStore.load(profile, this.storageLog, this.now),
+        runtime.ActivityLog.load(profile, this.storageLog, this.now),
         (this.options.systemName ?? defaultSystemName)().catch(() => ''),
-        clearUploads(uploads),
+        runtime.clearUploads(uploads),
       ])
       devices = loadedDevices
       activity = loadedActivity
@@ -2267,12 +2265,12 @@ export class HostingService {
     }
 
     const hostName = this.computerName
-    const discovery = new DiscoveryRequests({
+    const discovery = new runtime.DiscoveryRequests({
       send: (event) => this.applyDiscovery(generation, event),
       now: this.now,
     })
     let serverRef: RemoteServer | null = null
-    const pairing = new PairingCodes({
+    const pairing = new runtime.PairingCodes({
       hostKey: staticKey.publicKey,
       addresses: () => serverRef?.addresses ?? [],
       relay: () => relays.payload(true),
@@ -2308,7 +2306,7 @@ export class HostingService {
     // checks each lane's actual transport and refuses main and community relays.
     const hostPlatform: Platform = this.options.platform ?? process.platform
     let activeRef: ActiveHosting | null = null
-    const server = new RemoteServer({
+    const server = new runtime.RemoteServer({
       staticKey,
       devices,
       activity,
@@ -2353,7 +2351,7 @@ export class HostingService {
       ...(this.options.resumeMs !== undefined ? { resumeMs: this.options.resumeMs } : {}),
     })
     serverRef = server
-    const relays: HostingRelays = new HostingRelays(server, {
+    const relays: HostingRelays = new runtime.HostingRelays(server, {
       ...this.options,
       profile,
       cipher,
@@ -2372,14 +2370,29 @@ export class HostingService {
       log: this.listenerLog,
     }
     await this.loadWebPreference()
-    if (this.options.webRoot) listenerOptions.web = this.web.listener(listenerOptions)
+    if (aborted()) {
+      pairing.stop()
+      await Promise.all([server.stop('stopping').catch(() => {}), relays.stop().catch(() => {})])
+      throw new PreviewError('operation_restricted')
+    }
+    if (this.options.webRoot) {
+      listenerOptions.web = this.web.listener(listenerOptions, runtime.WebServer)
+    }
     const listener = this.options.createListener
       ? this.options.createListener(listenerOptions)
-      : new DirectListener(listenerOptions)
+      : new runtime.DirectListener(listenerOptions)
 
-    const signing = await relays.ensureSigningKey()
-    const notifications = signing
-      ? new DeviceNotifications({
+    let notifications: DeviceNotifications | null = null
+    try {
+      const signing = await relays.ensureSigningKey()
+      if (aborted()) throw new PreviewError('operation_restricted')
+      if (signing) {
+        const [{ DeviceNotifications }, { webPushStoreKey }] = await Promise.all([
+          import('../../../src/remote-host/notifications'),
+          import('../../../src/remote-host/web-push'),
+        ])
+        if (aborted()) throw new PreviewError('operation_restricted')
+        notifications = new DeviceNotifications({
           devices,
           key: signing.key,
           hostId: signing.id,
@@ -2395,7 +2408,13 @@ export class HostingService {
           ...(this.options.pushFetch ? { fetch: this.options.pushFetch } : {}),
           ...(this.options.pushMergeMs !== undefined ? { mergeMs: this.options.pushMergeMs } : {}),
         })
-      : null
+      }
+    } catch (error) {
+      pairing.stop()
+      listener.stop()
+      await Promise.all([server.stop('stopping').catch(() => {}), relays.stop().catch(() => {})])
+      throw error instanceof PreviewError ? error : new PreviewError('host_start_failed')
+    }
 
     const active: ActiveHosting = {
       generation,
@@ -2421,7 +2440,7 @@ export class HostingService {
       unbindNative: null,
     }
     activeRef = active
-    active.admin = this.createAdminBridge(active, profile, cipher)
+    active.admin = this.createAdminBridge(active, profile, cipher, runtime)
 
     this.plainTextKey = identity.plainText
     this.lastPort = port
@@ -2433,7 +2452,7 @@ export class HostingService {
     this.suppressEmit = true
     try {
       if (this.options.settings) {
-        active.data = new HostingData({
+        active.data = new runtime.HostingData({
           probeListeningPorts: this.options.probeListeningPorts,
           settings: () => this.remote,
           active: () => !this.closed && this.active === active,
@@ -2643,10 +2662,26 @@ export class HostingService {
     if (this.closed || revision !== this.revision) throw new PreviewError('conflict')
     if (renameTo !== undefined) {
       const current = this.active
-      const devices =
-        current?.devices ?? (await DeviceStore.load(profile, this.storageLog, this.now))
-      const activity =
-        current?.activity ?? (await ActivityLog.load(profile, this.storageLog, this.now))
+      let devices: DeviceStore
+      let activity: ActivityLog
+      if (current) {
+        devices = current.devices
+        activity = current.activity
+      } else {
+        const [{ DeviceStore }, { ActivityLog }] = await Promise.all([
+          import('../../../src/remote-host/devices'),
+          import('../../../src/remote-host/activity'),
+        ])
+        if (this.closed || revision !== this.revision || this.active) {
+          throw new PreviewError('conflict')
+        }
+        const [loadedDevices, loadedActivity] = await Promise.all([
+          DeviceStore.load(profile, this.storageLog, this.now),
+          ActivityLog.load(profile, this.storageLog, this.now),
+        ])
+        devices = loadedDevices
+        activity = loadedActivity
+      }
       const before = devices.get(deviceId)
       if (!before || this.closed || revision !== this.revision) throw new PreviewError('conflict')
       this.suppressEmit = true
@@ -2709,6 +2744,13 @@ export class HostingService {
       return this.commitSnapshot(this.buildBody(), true)!
     }
 
+    const [{ DeviceStore }, { ActivityLog }] = await Promise.all([
+      import('../../../src/remote-host/devices'),
+      import('../../../src/remote-host/activity'),
+    ])
+    if (this.closed || revision !== this.revision || this.active) {
+      throw new PreviewError('conflict')
+    }
     const [devices, activity] = await Promise.all([
       DeviceStore.load(profile, this.storageLog, this.now),
       ActivityLog.load(profile, this.storageLog, this.now),
@@ -2765,8 +2807,12 @@ export class HostingService {
     if (!this.shownDeviceIds.has(deviceId)) throw new PreviewError('not_found')
     const profile = validateProfileRoot(this.ctx.profile)
     await checkHostingPaths(profile)
-    const log =
-      this.active?.activity ?? (await ActivityLog.load(profile, this.storageLog, this.now))
+    let log = this.active?.activity
+    if (!log) {
+      const { ActivityLog } = await import('../../../src/remote-host/activity')
+      if (this.closed || !this.shownDeviceIds.has(deviceId)) throw new PreviewError('conflict')
+      log = await ActivityLog.load(profile, this.storageLog, this.now)
+    }
     if (this.closed || !this.shownDeviceIds.has(deviceId)) throw new PreviewError('conflict')
     return {
       deviceId,

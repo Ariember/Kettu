@@ -42,6 +42,7 @@ gpui-intelligent-ui = { git = "https://github.com/Ariember/gpui-intelligent-ui.g
 gpui-kit-assets = "=1.2.0"
 html5ever = "0.35.0"
 icu_segmenter = { version = "2.4", default-features = false, features = ["compiled_data"] }
+kettu-host-core = { path = "../host-kernel/core" }
 kettu-markdown = { path = "../markdown" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 psl = "2"

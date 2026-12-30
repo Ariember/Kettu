@@ -37,12 +37,13 @@ import type {
   UsageDbStatus,
 } from './db'
 import { deduplicateReaderLocations, type RealpathFn } from './locations'
-import { PRICES, type LogReader, type UsageRow } from './model'
+import type { LogReader, UsageRow } from './model'
 import {
   aggregateTotalsNative,
   computeDedupeDiffNative,
   mergeProjectsNative,
   resolveSourcesNative,
+  resolveStatsKernel,
 } from './native-stats'
 import type { ScanResult } from './protocol'
 import type { UsageStore } from './store'
@@ -235,7 +236,7 @@ export class UsageManager {
     void this.readEnvs(this.activeReaders.map((r) => r.agentId)).then(() => this.publish())
     this.firstTimer = setTimeout(() => {
       this.firstTimer = null
-      void this.ensureStats().then(() => this.scan())
+      if (this.fromComputer) void this.ensureStats().then(() => this.scan())
     }, this.timings.firstScanMs)
     this.interval = setInterval(() => void this.scan(), this.timings.intervalMs)
     this.interval.unref?.()
@@ -283,7 +284,7 @@ export class UsageManager {
     this.pendingTurnSync.clear()
   }
 
-  private syncWatchers(): void {
+  private async syncWatchers(): Promise<void> {
     if (
       !this.fromComputer ||
       this.stopped ||
@@ -323,7 +324,9 @@ export class UsageManager {
         },
       })
     }
-    this.watcher.update(targets)
+    await this.watcher.update(targets).catch((error: unknown) => {
+      this.deps.log('warn', `Could not update usage log watches: ${(error as Error).message}`)
+    })
   }
 
   private excludePathsFor(agentId: AgentId): string[] | undefined {
@@ -405,7 +408,7 @@ export class UsageManager {
     if (on === this.fromComputer) return
     this.fromComputer = on
     if (on) {
-      this.syncWatchers()
+      void this.syncWatchers()
       void this.scan()
     } else {
       this.closeWatcher()
@@ -717,7 +720,7 @@ export class UsageManager {
           }
         }
         this.applyResults(outcome.results)
-        this.syncWatchers()
+        await this.syncWatchers()
         await this.refreshStats()
         return null
       })
@@ -807,7 +810,7 @@ export class UsageManager {
     for (const id of [...(diff.resetLogs as AgentId[]), ...changedLocations, ...unshared]) {
       if (this.logs.has(id)) this.logs.set(id, { found: null, syncedAt: null, error: null })
     }
-    this.syncWatchers()
+    await this.syncWatchers()
     return { changedLocations, unshared, sharedChanged: diff.sharedChanged }
   }
 
@@ -853,6 +856,11 @@ export class UsageManager {
   /** The store restarted its worker, or stopped trying; the page reads again either way. */
   storeStatus(status: UsageDbStatus): void {
     this.unavailable = unusable(status)
+    if (this.unavailable) {
+      this.publish()
+      this.deps.changed()
+      return
+    }
     void this.refreshStats().then(() => this.deps.changed())
   }
 
@@ -870,23 +878,23 @@ export class UsageManager {
   private ensureStats(): Promise<void> {
     const { store } = this.deps
     if (!store || this.stopped) return Promise.resolve()
-    this.initialStats ??= store.ready.then((status) => {
-      if (this.stopped) return
-      this.unavailable = unusable(status)
-      if (this.unavailable) this.publish()
-      else return this.refreshStats()
-    })
+    this.initialStats ??= this.refreshStats(true)
     return this.initialStats
   }
 
-  private async refreshStats(): Promise<void> {
+  private async refreshStats(initial = false): Promise<void> {
     const { store } = this.deps
     if (!store) return
     try {
       this.stats = await store.stats()
-    } catch {
-      // The database is not open; the status says so.
+    } catch (error) {
+      if (!this.stopped && !this.unavailable) {
+        this.deps.log('warn', `Could not read usage statistics: ${(error as Error).message}`)
+      }
     }
+    // The first stats query also opens the database. Asking for ready first would start a worker.
+    if (initial && !this.stopped && !this.unavailable)
+      this.unavailable = unusable(await store.ready)
     this.publish()
   }
 
@@ -930,7 +938,7 @@ export class UsageManager {
       .filter((s) => sources[s.agentId] === s.source)
       .reduce<number | null>((min, s) => (min === null || s.first < min ? s.first : min), null)
     const agents = this.agentsWithUsage()
-    const empty: UsageSummary = {
+    const empty = (): UsageSummary => ({
       days: [],
       clock: [],
       models: [],
@@ -938,10 +946,10 @@ export class UsageManager {
       sources,
       first,
       agents,
-      pricesAsOf: PRICES.asOf,
-    }
+      pricesAsOf: resolveStatsKernel().usagePricesAsOf(),
+    })
     if (!store || this.unavailable) {
-      return empty
+      return empty()
     }
     let dbFilter: DbSummaryFilter | undefined
     if (filter && (filter.model !== undefined || filter.project !== undefined)) {
@@ -958,7 +966,7 @@ export class UsageManager {
                   !this.deps.isScratch(raw) &&
                   (this.deps.worktreeProject?.(raw) || raw) === filter.project,
               )
-        if (matched.length === 0) return empty
+        if (matched.length === 0) return empty()
         dbFilter.projects = matched
       }
     }

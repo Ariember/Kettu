@@ -133,7 +133,13 @@ export default defineConfig(({ mode }) => {
           // One non-Latin-1 character makes V8 retain the whole host script as two-byte text.
           charset: 'ascii',
           comments: { jsdoc: false },
-          ...(packaged ? { minify: { compress: false, mangle: false, codegen: true } } : {}),
+          // V8 retains source for the lifetime of each isolate, including shared chunks.
+          // Keep observable names used by the error and service adapters.
+          minify: {
+            compress: { keepNames: { class: true, function: true } },
+            mangle: { keepNames: true },
+            codegen: true,
+          },
           entryFileNames: '[name].cjs',
           chunkFileNames: 'chunks/[name]-[hash].cjs',
         },
