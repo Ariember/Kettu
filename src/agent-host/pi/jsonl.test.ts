@@ -60,6 +60,14 @@ describe('reading JSON lines', () => {
     expect(records).toEqual([{ ok: true }])
   })
 
+  it('rejects an oversized complete line and recovers within the same chunk', () => {
+    const { records, garbage, feed } = reader(16)
+    feed('{"big":"0123456789"}\n{"ok":1}\n')
+    expect(records).toEqual([{ ok: 1 }])
+    expect(garbage).toHaveLength(1)
+    expect(garbage[0]).not.toContain('0123456789')
+  })
+
   it('drops a record that outgrows the limit, up to its end', () => {
     const { records, garbage, feed } = reader(16)
     feed('{"big":"0123456789')

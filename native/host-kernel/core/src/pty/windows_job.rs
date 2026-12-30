@@ -20,12 +20,13 @@ use windows_sys::Win32::System::JobObjects::{
 ///
 /// Any child process assigned while suspended will place all of its own children
 /// into the same Job Object, preventing grandchild escape on terminate or host exit.
-pub(crate) struct WindowsJobGroup {
+pub struct WindowsJobGroup {
     handle: OwnedHandle,
 }
 
 impl WindowsJobGroup {
-    pub(crate) fn for_child(child: &mut tokio::process::Child) -> io::Result<Option<Self>> {
+    #[cfg(feature = "tokio-process")]
+    pub fn for_child(child: &mut tokio::process::Child) -> io::Result<Option<Self>> {
         let job = Self::create()?;
         let handle = child
             .raw_handle()
@@ -71,7 +72,25 @@ impl WindowsJobGroup {
         Ok(())
     }
 
-    pub(crate) fn terminate(&self) -> io::Result<()> {
+    pub(crate) fn has_children(&self) -> bool {
+        use windows_sys::Win32::System::JobObjects::{
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
+            QueryInformationJobObject,
+        };
+        let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.handle.as_raw_handle(),
+                JobObjectBasicAccountingInformation,
+                (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        ok != 0 && info.ActiveProcesses > 1
+    }
+
+    pub fn terminate(&self) -> io::Result<()> {
         let ok = unsafe { TerminateJobObject(self.handle.as_raw_handle(), 1) };
         if ok == 0 {
             return Err(io::Error::last_os_error());

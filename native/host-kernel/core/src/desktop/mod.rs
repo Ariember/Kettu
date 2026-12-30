@@ -4,9 +4,14 @@ pub mod agents;
 pub mod background;
 pub mod catalog;
 pub mod files;
+pub mod git;
 pub mod history;
 pub mod profile;
 pub mod settings;
+mod shell;
+pub mod terminal;
+mod terminal_metadata;
+mod terminal_view;
 pub mod usage;
 
 use rusqlite::{Connection, OpenFlags};

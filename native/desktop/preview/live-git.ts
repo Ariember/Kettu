@@ -73,6 +73,7 @@ import {
   type RepoScope,
 } from './live-git-repositories'
 import type { ServiceContext } from './live-services'
+import type { GitResume } from './live-sidecar'
 import { PreviewError, toSafeErrorCode } from './protocol'
 import { workingPath } from './working'
 
@@ -915,6 +916,55 @@ export class GitService {
     if (!sameRepoPath(registered, scope.workspace)) {
       throw new PreviewError('operation_restricted')
     }
+  }
+
+  sleepGit(): GitResume | undefined {
+    const scope = this.repoScope
+    if (!scope && !this.workspaceWatching) return
+    return {
+      workspace: this.workspaceWatching,
+      view: scope && { id: scope.id, project: scope.workspace, version: scope.version },
+    }
+  }
+
+  // Restore capabilities only from a new host read. Never use the incoming
+  // file list for a mutation or reuse a version after HEAD or a path changed.
+  async restoreGit({ view, workspace }: GitResume): Promise<void> {
+    if (workspace) {
+      const { id, project } = workspace
+      try {
+        await this.workspaceStatus(id, this.ctx.project(project))
+      } catch {
+        this.ctx.emit(id, { action: 'workspaceChanged', project })
+      }
+    }
+    if (!view) return
+    const { id, project, version } = view
+    try {
+      const status = await this.status(id, version, this.ctx.workspace(id, project))
+      if (status.kind === 'empty' && view.kind === 'empty') return
+      const current = this.view
+      if (
+        view.kind === 'repo' &&
+        current &&
+        current.version === version &&
+        current.status.head.oid === view.oid &&
+        current.status.head.branch === view.branch &&
+        (current.status.operation?.kind ?? null) === view.operation &&
+        Array.isArray(view.files) &&
+        current.files.length === view.files.length &&
+        view.files.every(({ path, status, oldPath }, index) => {
+          const file = current.files[index]!
+          return file.path === path && file.oldPath === oldPath && file.status === status
+        })
+      )
+        return
+    } catch {
+      // The row can disappear while the sidecar is starting.
+    }
+    this.view = undefined
+    this.repoScope = undefined
+    this.ctx.emit(id, { action: 'changed', project, version })
   }
 
   async handle(id: number, token: number, data: unknown): Promise<unknown> {

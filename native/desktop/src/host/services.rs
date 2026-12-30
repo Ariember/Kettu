@@ -83,6 +83,24 @@ pub(super) struct BinaryFrame {
     pub(super) payload: Vec<u8>,
 }
 
+impl Frame {
+    #[cfg(test)]
+    pub(super) fn service_reply(self) -> (u32, Result<Value, String>) {
+        (self.token, self.error.map_or(Ok(self.data), Err))
+    }
+
+    pub(super) fn terminal_parts(
+        &mut self,
+    ) -> Option<(usize, u32, &mut Value, &mut Option<String>)> {
+        matches!(self.service, Service::Terminal).then_some((
+            self.id,
+            self.token,
+            &mut self.data,
+            &mut self.error,
+        ))
+    }
+}
+
 impl Workbench {
     pub(crate) fn services_ready(&self) -> bool {
         self.live.as_ref().is_some_and(|live| live.error.is_none())

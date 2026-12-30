@@ -102,10 +102,8 @@ export async function startLiveHost(): Promise<void> {
         stop()
       })
       if (!managed) return
-      if (resume && Object.keys(resume.rows).length) {
-        await options
-        await live.restoreRows(resume)
-      } else if (resume && !resume.visible) {
+      if (resume) {
+        if (Object.keys(resume.rows).length) await options
         await live.restoreRows(resume)
       }
       void Promise.all([options, discovery]).then(() => {

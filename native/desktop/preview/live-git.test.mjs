@@ -475,6 +475,22 @@ export async function verifyLiveGit(GitService) {
   failure = undefined
   await invalid(failedCommit)
   assert.equal(count('git.commitChanges'), 2)
+  const restored = await load()
+  const restoredVersion = token
+  const view = { ...restored, version: restoredVersion, id: 7, project }
+  await service.restoreGit({ view })
+  assert.deepEqual(service.sleepGit().view, { id: 7, project, version: restoredVersion })
+  assert.equal((await send({ ...diff, version: restoredVersion })).kind, 'text')
+  for (const outdated of [
+    { ...view, oid: graphOid },
+    { ...view, branch: 'different' },
+    { ...view, files: view.files.map((f) => ({ ...f, path: 'different.txt' })) },
+  ]) {
+    await service.restoreGit({ view: outdated })
+    assert.deepEqual(events.at(-1), [7, { action: 'changed', project, version: restoredVersion }])
+    await invalid({ ...commit, version: restoredVersion })
+    assert.equal(count('git.commitChanges'), 2)
+  }
   current = { ...status, stale: true }
   assert.deepEqual(await load(), { kind: 'stale' })
   current = { ...status, repo: null }

@@ -46,6 +46,7 @@ use super::{
 
 pub struct PtySession {
     pid: u32,
+    job: std::sync::Weak<WindowsJobGroup>,
     input: SyncSender<Box<[u8]>>,
     shared: Arc<Shared>,
 }
@@ -151,7 +152,8 @@ impl PtySession {
 
         let (events, receiver) = mpsc::sync_channel(OUTPUT_SLOTS + 1);
         let (input, input_rx) = mpsc::sync_channel(INPUT_SLOTS);
-        let job = WindowsJobGroup::create()?;
+        let job = Arc::new(WindowsJobGroup::create()?);
+        let process_group = Arc::downgrade(&job);
         let (input_read, input_write) = pipe()?;
         let (output_read, output_write) = pipe()?;
 
@@ -287,6 +289,7 @@ impl PtySession {
             Ok(Ok(())) => Ok((
                 Self {
                     pid: info.dwProcessId,
+                    job: process_group,
                     input,
                     shared,
                 },
@@ -301,6 +304,10 @@ impl PtySession {
                 ))
             }
         }
+    }
+
+    pub fn has_children(&self) -> bool {
+        self.job.upgrade().is_some_and(|group| group.has_children())
     }
 
     pub fn pid(&self) -> u32 {
@@ -335,7 +342,7 @@ impl Drop for PtySession {
 struct SessionOwner {
     initial_size: u32,
     shared: Arc<Shared>,
-    job: Option<WindowsJobGroup>,
+    job: Option<Arc<WindowsJobGroup>>,
     process: Option<OwnedHandle>,
     console: Option<PseudoConsole>,
     output: Option<OwnedHandle>,
@@ -745,6 +752,7 @@ mod tests {
         (
             PtySession {
                 pid: 0,
+                job: std::sync::Weak::new(),
                 input,
                 shared: Arc::new(Shared {
                     stopped: AtomicBool::new(false),

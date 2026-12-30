@@ -1,5 +1,6 @@
 //! One desktop connection survives any number of local sidecar lifetimes.
 //! Only the host thread touches the profile, SQLite, or the child pipes.
+mod workspace;
 use super::super::Request;
 use super::*;
 use kettu_host_core::desktop::{
@@ -9,8 +10,10 @@ use kettu_host_core::desktop::{
 };
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use workspace::{Bridge, Directory, Workspace};
 
 type ResultOf<T> = Result<T, &'static str>;
 const DISCONNECTED: &str = "Agent host disconnected";
@@ -21,6 +24,8 @@ struct Resume {
     sessions: Vec<(String, String)>,
     rows: HashMap<String, Value>,
     visible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    git: Option<Value>,
 }
 
 impl Resume {
@@ -43,6 +48,7 @@ impl Resume {
             sessions: handles("sessions", "id"),
             rows: HashMap::new(),
             visible: true,
+            git: None,
         }
     }
 
@@ -123,14 +129,7 @@ impl Local {
         input
     }
 
-    fn service(
-        &self,
-        path: &Path,
-        resume: &Resume,
-        id: usize,
-        service: &str,
-        data: &Value,
-    ) -> Option<Value> {
+    fn service(&self, path: &Path, service: &str, data: &Value) -> Option<Value> {
         let action = data.get("action")?.as_str()?;
         match service {
             "settings" if data.as_object()?.len() == 1 => match action {
@@ -139,19 +138,6 @@ impl Local {
                 "agentsOverview" => agents::overview(path, &self.registered_agents()),
                 _ => None,
             },
-            "files" => {
-                let root = data.get("project")?.as_str()?;
-                if data.get("root").is_some()
-                    || resume
-                        .rows
-                        .get(&id.to_string())
-                        .is_some_and(|row| row["op"] == "open")
-                    || !resume.projects.iter().any(|(project, _)| project == root)
-                {
-                    return None;
-                }
-                files::files(Path::new(root), data).ok()
-            }
             _ => None,
         }
     }
@@ -177,6 +163,8 @@ impl Local {
         path: &Path,
         resume: &mut Resume,
         command: &CommandLine,
+        workspace: &mut Workspace,
+        inbox: &mut Inbox,
     ) -> Option<Vec<Response>> {
         let id = command.id;
         let key = id.to_string();
@@ -190,8 +178,21 @@ impl Local {
                 token,
                 data,
             } if *token != 0 => {
-                let result = self.service(path, resume, id, service, data)?;
-                json!({"v":VERSION,"op":"service","id":id,"service":service,"token":token,"data":result})
+                let result = match *service {
+                    "git" | "terminal" | "files" => {
+                        workspace.service(path, &self.raw, id, service, *token, data, inbox)
+                    }
+                    _ => Ok(self.service(path, service, data)?),
+                };
+                match result {
+                    Err("needs_host") => return None,
+                    Err(reason) => {
+                        json!({"v":VERSION,"op":"service","id":id,"service":service,"token":token,"error":reason})
+                    }
+                    Ok(value) => {
+                        json!({"v":VERSION,"op":"service","id":id,"service":service,"token":token,"data":value})
+                    }
+                }
             }
             Request::Detach { epoch } => {
                 if resume
@@ -199,6 +200,7 @@ impl Local {
                     .get(&key)
                     .is_some_and(|row| row["epoch"] == *epoch)
                 {
+                    workspace.detach(id);
                     resume.rows.remove(&key);
                     self.older.remove(&id);
                 }
@@ -207,6 +209,7 @@ impl Local {
             Request::Open { session, epoch } if resume.has_session(session) => {
                 let page = history::open_with_cursor(path, id, u64::from(*epoch), session).ok()?;
                 let replies = self.replay(id, page)?;
+                workspace.bind(id, Some(session));
                 resume.rows.insert(key, serde_json::to_value(command).ok()?);
                 return Some(replies);
             }
@@ -240,6 +243,7 @@ impl Local {
                         row["id"] == *agent
                             && (row["state"] == "available" || row["state"] == "unchecked")
                     })?;
+                workspace.bind(id, None);
                 let reply = json!({"v":VERSION,"op":"agent","id":id,"token":token,"agent":found});
                 resume.rows.insert(key, serde_json::to_value(command).ok()?);
                 reply
@@ -300,16 +304,27 @@ pub(super) fn run(
     let _broker = BrokerLock::acquire(&path)?;
     let mut resume = Resume::new(None);
     let mut initial = true;
+    let terminals = Workspace::terminals(responses);
     while !requests.is_closed() {
         let lock = ProfileLock::acquire(&path)?;
-        let mut first = None;
+        let mut inbox = Inbox {
+            requests,
+            responses,
+            queued: VecDeque::new(),
+        };
+        let mut workspace = Workspace::new(responses, terminals.clone());
         let mut local = Local::load(target, &path).ok();
+        let raw = local
+            .as_ref()
+            .map(|l| l.raw.clone())
+            .unwrap_or_else(|| json!({}));
         if initial && std::env::args_os().any(|arg| arg == "--debug-run") {
             local = None;
         }
         if initial && local.is_some() {
             let initial_data = catalog::catalog(&path).ok().and_then(|data| {
                 let resume = Resume::new(Some(&data));
+                workspace.directory = Directory::from_catalog(&data, &resume);
                 let response = serde_json::from_value::<Response>(data).ok()?;
                 Some((resume, response))
             });
@@ -321,7 +336,15 @@ pub(super) fn run(
                 local = None;
             }
         } else if local.is_some() {
-            native(responses)?;
+            if let Ok(data) = catalog::catalog(&path) {
+                workspace.directory = Directory::from_catalog(&data, &resume);
+                native(responses)?;
+                if let Some(seed) = resume.git.take() {
+                    Workspace::invalidate(responses, seed)
+                }
+            } else {
+                local = None
+            }
         }
         if let Some(mut services) = local {
             if initial {
@@ -335,25 +358,31 @@ pub(super) fn run(
                 ready = true;
             }
             while ready && !requests.is_closed() {
-                let Some(command) = next_command(requests, services.wake) else {
+                let Some(command) = inbox
+                    .queued
+                    .pop_front()
+                    .or_else(|| next_command(requests, services.wake))
+                else {
                     break;
                 };
                 if requests.is_closed() {
                     break;
                 }
-                match services.answer(&path, &mut resume, &command) {
+                match services.answer(&path, &mut resume, &command, &mut workspace, &mut inbox) {
                     Some(replies) => {
                         for reply in replies {
                             emit(responses, reply)?;
                         }
                     }
                     None => {
-                        first = Some(command);
+                        inbox.queued.push_front(command);
                         break;
                     }
                 }
             }
         }
+        resume.git = workspace.git.resume();
+        drop(workspace);
         lock.release()?;
         if requests.is_closed() {
             break;
@@ -365,7 +394,8 @@ pub(super) fn run(
             requests,
             responses,
             resume,
-            first,
+            inbox.queued,
+            Arc::new(Bridge::new(&path, raw, terminals.clone())),
         )?
         else {
             break;
@@ -374,6 +404,51 @@ pub(super) fn run(
         initial = false;
     }
     Ok(())
+}
+
+struct Inbox<'a> {
+    requests: &'a Receiver<CommandLine>,
+    responses: &'a Sender<Event>,
+    queued: VecDeque<CommandLine>,
+}
+
+impl Inbox<'_> {
+    // Allow only operations on existing PTYs to overtake a read-only Git
+    // request. A binding change or sidecar handoff remains strictly ordered.
+    fn during_git(
+        &mut self,
+        read: impl FnOnce() -> ResultOf<Value> + Send,
+        mut input: impl FnMut(&CommandLine) -> Option<Response>,
+    ) -> ResultOf<Value> {
+        enum Next {
+            Done(ResultOf<Value>),
+            Command(Option<CommandLine>),
+        }
+        thread::scope(|scope| {
+            let (tx, done) = bounded(1);
+            scope.spawn(move || {
+                let _ = tx.send_blocking(read());
+            });
+            loop {
+                let next = smol::block_on(smol::future::race(
+                    async { Next::Done(done.recv().await.unwrap_or(Err("request_failed"))) },
+                    async { Next::Command(self.requests.recv().await.ok()) },
+                ));
+                match next {
+                    Next::Done(result) => return result,
+                    Next::Command(Some(command)) => {
+                        if let Some(reply) = input(&command) {
+                            emit(self.responses, reply)?;
+                            continue;
+                        }
+                        self.queued.push_back(command);
+                    }
+                    Next::Command(None) => {}
+                }
+                return done.recv_blocking().unwrap_or(Err("request_failed"));
+            }
+        })
+    }
 }
 
 enum Input {
@@ -388,9 +463,10 @@ fn write_requests(
     requests: &Receiver<CommandLine>,
     control: &Receiver<Input>,
     resume: Resume,
-    first: Option<CommandLine>,
+    first: impl IntoIterator<Item = CommandLine>,
     target: Target,
     path: &Path,
+    bridge: Option<&Bridge>,
 ) -> ResultOf<Option<Resume>> {
     let mut seen = 0;
     let header = serde_json::to_vec(&resume).map_err(|_| "Invalid desktop state")?;
@@ -404,9 +480,9 @@ fn write_requests(
         .map_err(|_| "Agent host write failed")?;
     drop(header);
     drop(resume);
-    let mut first = first;
+    let mut first = first.into_iter();
     while !requests.is_closed() {
-        let input = if let Some(request) = first.take() {
+        let input = if let Some(request) = first.next() {
             Input::Command(request)
         } else {
             smol::block_on(smol::future::race(
@@ -425,6 +501,9 @@ fn write_requests(
         }
         match input {
             Input::Command(command) => {
+                if let Some(bridge) = bridge {
+                    bridge.remember(&command)?;
+                }
                 write_frame(output, &command).map_err(|_| "Agent host write failed")?;
                 seen += 1;
             }
@@ -451,13 +530,15 @@ fn sidecar(
     requests: &Receiver<CommandLine>,
     responses: &Sender<Event>,
     resume: Resume,
-    first: Option<CommandLine>,
+    first: VecDeque<CommandLine>,
+    bridge: Arc<Bridge>,
 ) -> ResultOf<Option<Resume>> {
     let mut child = spawn(target, profile, true)?;
     let mut input = BufReader::new(child.stdout.take().expect("piped stdout"));
     let mut output = BufWriter::new(child.stdin.take().expect("piped stdin"));
     let (signals, control) = bounded(2);
     let tx = responses.clone();
+    let incoming = bridge.clone();
     let reader = thread::spawn(move || {
         let mut line = Vec::new();
         while !signals.is_closed() && !tx.is_closed() {
@@ -468,7 +549,11 @@ fn sidecar(
                 }) => {
                     let _ = signals.try_send(Input::Idle(seen, resume));
                 }
-                Ok(response) => {
+                Ok(mut response) => {
+                    if let Err(reason) = incoming.receive(&mut response) {
+                        let _ = signals.send_blocking(Input::Failed(reason));
+                        break;
+                    }
                     if tx.send_blocking(Ok(response)).is_err() {
                         break;
                     }
@@ -483,7 +568,16 @@ fn sidecar(
         io::copy(&mut input, &mut io::sink()).map_err(|_| "Failed to drain agent host output")?;
         Ok(())
     });
-    let result = write_requests(&mut output, requests, &control, resume, first, target, path);
+    let result = write_requests(
+        &mut output,
+        requests,
+        &control,
+        resume,
+        first,
+        target,
+        path,
+        Some(&bridge),
+    );
     control.close();
     drop(output.into_parts());
     let stopped = reap(target, child, reader);
@@ -493,10 +587,13 @@ fn sidecar(
 }
 
 #[cfg(test)]
+mod integration;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn receive(connection: &Connection, seconds: u64) -> Update {
+    pub(super) fn receive(connection: &Connection, seconds: u64) -> Update {
         smol::block_on(smol::future::race(
             async {
                 connection
@@ -529,7 +626,7 @@ mod tests {
             .unwrap();
     }
 
-    fn cold(parent: &Path) -> Connection {
+    pub(super) fn cold(parent: &Path) -> Connection {
         let path = resolve_profile(Some(parent), false).unwrap();
         let lock = ProfileLock::acquire(&path).unwrap();
         let local = Local::load(Target::Live { zh: false }, &path).expect("read native settings");
@@ -550,7 +647,7 @@ mod tests {
         connection
     }
 
-    fn finish(connection: Connection) {
+    pub(super) fn finish(connection: Connection) {
         connection.close();
         connection.exited.recv_blocking().unwrap().unwrap();
     }
@@ -585,6 +682,7 @@ mod tests {
             Some(first),
             Target::Live { zh: false },
             root.path(),
+            None,
         )
         .unwrap();
         assert!(reply.is_none());

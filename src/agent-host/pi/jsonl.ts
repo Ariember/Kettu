@@ -3,12 +3,10 @@
 // strings, and Node.js `readline` would cut a record at them.
 
 import type { Readable, Writable } from 'node:stream'
+import { hostKernel } from '../native-kernel'
 
 /** A record longer than this is dropped, so a stream that never ends a line cannot fill memory. */
 export const MAX_RECORD_BYTES = 256 * 1024 * 1024
-
-const LF = 0x0a
-const CR = 0x0d
 
 export interface JsonLineHandlers {
   record(value: unknown): void
@@ -30,64 +28,25 @@ export function jsonLineReader(
   handlers: JsonLineHandlers,
   maxBytes = MAX_RECORD_BYTES,
 ): JsonLineFeed {
-  let held: Buffer[] = []
-  let heldBytes = 0
-  /** The rest of an oversized record is skipped up to its LF. */
-  let skipping = false
-  const take = (line: Buffer): void => {
-    const end = line.length > 0 && line[line.length - 1] === CR ? line.length - 1 : line.length
-    if (end === 0) return
-    const text = line.toString('utf8', 0, end)
-    let value: unknown
-    try {
-      value = JSON.parse(text)
-    } catch {
-      handlers.garbage(text)
-      return
-    }
-    handlers.record(value)
-  }
-  const feed = ((chunk: Buffer): void => {
-    let start = 0
-    for (;;) {
-      const at = chunk.indexOf(LF, start)
-      if (at === -1) break
-      const piece = chunk.subarray(start, at)
-      start = at + 1
-      if (skipping) {
-        skipping = false
+  const decoder = new (hostKernel().NativeAgentDecoder)('jsonl', maxBytes)
+  const take = (records: (string | null)[]): void => {
+    for (const text of records) {
+      if (text == null) {
+        handlers.garbage(`a record of more than ${maxBytes} bytes`)
         continue
       }
-      const line = held.length > 0 ? Buffer.concat([...held, piece]) : piece
-      held = []
-      heldBytes = 0
-      take(line)
+      let value: unknown
+      try {
+        value = JSON.parse(text)
+      } catch {
+        handlers.garbage(text)
+        continue
+      }
+      handlers.record(value)
     }
-    if (start >= chunk.length || skipping) return
-    const rest = chunk.subarray(start)
-    if (heldBytes + rest.length > maxBytes) {
-      held = []
-      heldBytes = 0
-      skipping = true
-      handlers.garbage(`a record of more than ${maxBytes} bytes`)
-      return
-    }
-    held.push(rest)
-    heldBytes += rest.length
-  }) as JsonLineFeed
-  feed.flush = (): void => {
-    if (skipping) {
-      skipping = false
-      held = []
-      heldBytes = 0
-      return
-    }
-    if (held.length === 0) return
-    const tail = held.length === 1 ? held[0]! : Buffer.concat(held)
-    held = []
-    heldBytes = 0
-    take(tail)
   }
+  const feed = ((chunk: Buffer): void => take(decoder.push(chunk))) as JsonLineFeed
+  feed.flush = () => take(decoder.finish())
   return feed
 }
 

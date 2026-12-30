@@ -472,6 +472,7 @@ export class LiveClient {
       rows[id] = { op: 'checkagent', id, project: req.project, token: req.token, agent: req.agent }
     }
     return {
+      git: this.services.sleepGit(),
       projects: this.projects.desktopHandles(),
       sessions: this.sessions.desktopHandles(),
       visible: this.visible,
@@ -486,6 +487,7 @@ export class LiveClient {
     }
     // A first prompt must see its original binding and a freshly validated model.
     await Promise.all([...this.pending.values(), ...this.checkTasks])
+    await this.services.restoreDesktop(resume.git)
   }
 
   async start(resume?: Resume): Promise<void> {

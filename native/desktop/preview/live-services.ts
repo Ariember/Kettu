@@ -29,6 +29,7 @@ import type { LiveMcpInstall } from './live-mcp-install'
 import type { LiveNative } from './live-native'
 import { LiveProviderBridgeService } from './live-provider-bridge'
 import { ProjectsService, type ProjectDirectory } from './live-projects'
+import type { GitResume } from './live-sidecar'
 import type { LiveResponse, ServiceName, ServiceRequest } from './live-protocol'
 import { RecoveryService } from './live-recovery'
 import { RemindersService } from './live-reminders'
@@ -133,6 +134,7 @@ interface Bindings {
 
 export interface ServiceContext extends Bindings {
   remoteWorkspace?: boolean
+  nativeTerminals?: boolean
   profile: string
   locale(): Locale
   cloud(): boolean
@@ -206,6 +208,8 @@ export class LiveServices {
   private draftsNeedsPurge = false
   private hostingResumed = false
   private closing = false
+  private nativeDesktop = false
+  private gitInstance?: import('./live-git').GitService
   private closedPromise?: Promise<void>
 
   constructor(
@@ -583,9 +587,13 @@ export class LiveServices {
             ),
         )
       case 'git':
-        return lazy(import('./live-git'), ({ GitService }) => new GitService(context))
+        return lazy(
+          import('./live-git'),
+          ({ GitService }) => (this.gitInstance = new GitService(context)),
+        )
       case 'terminal':
         if (context.terminalWorkspace) context.workspace = context.terminalWorkspace
+        if (!this.remote && this.nativeDesktop) context.nativeTerminals = true
         if (this.remote) {
           if (!this.remoteTerminal) throw new PreviewError('operation_restricted')
           const remoteTerminal = this.remoteTerminal
@@ -1182,6 +1190,18 @@ export class LiveServices {
       this.sessionBrowser?.receive(event)
       for (const instance of this.instances.values()) instance.receive?.(event)
     }
+  }
+
+  async restoreDesktop(git?: GitResume): Promise<void> {
+    if (this.remote) return
+    this.nativeDesktop = true
+    if (!git) return
+    if (!this.gitInstance) await this.loadService('git')
+    await this.gitInstance?.restoreGit(git)
+  }
+
+  sleepGit(): GitResume | undefined {
+    return this.gitInstance?.sleepGit()
   }
 
   canSleep(): boolean {

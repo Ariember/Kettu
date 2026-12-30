@@ -7,6 +7,7 @@ import { addLogSecret } from '@shared/log/process-log'
 import type { HostedContext } from '../driver'
 import { t } from '../i18n'
 import { loopbackFetch } from '../network'
+import { hostKernel } from '../native-kernel'
 import type { ServerEvent, ServerInfo } from './protocol'
 
 const START_TIMEOUT_MS = 20_000
@@ -16,9 +17,7 @@ const REQUEST_TIMEOUT_MS = 60_000
 /** OpenCode sends a heartbeat comment every 15 s; a stream quiet for three has stalled. */
 const QUIET_STREAM_MS = 45_000
 const USER = 'opencode'
-const LF = 0x0a
-const CR = 0x0d
-const BOM = 0xfeff
+const MAX_EVENT_BYTES = 256 * 1024 * 1024
 
 /** A request the server refused, with the `_tag` its error body names. */
 export class ServerError extends Error {
@@ -54,77 +53,19 @@ export type StartServer = (context: HostedContext, signal?: AbortSignal) => Prom
 
 /** The `data` of each event a server-sent event stream completes, chunk by chunk. */
 export class SseParser {
-  private lineBuffer = ''
-  private dataLines: string[] = []
-  private trailingCr = false
-  private started = false
+  private readonly decoder = new (hostKernel().NativeAgentDecoder)('sse', MAX_EVENT_BYTES)
 
-  private processLine(line: string, events: string[]): void {
-    if (line === '') {
-      if (this.dataLines.length > 0) {
-        events.push(this.dataLines.join('\n'))
-        this.dataLines = []
-      }
-      return
-    }
-    if (line.startsWith(':')) return
-    const colon = line.indexOf(':')
-    const field = colon < 0 ? line : line.slice(0, colon)
-    if (field !== 'data') return
-    let value = colon < 0 ? '' : line.slice(colon + 1)
-    if (value.startsWith(' ')) value = value.slice(1)
-    this.dataLines.push(value)
+  private events(records: (string | null)[]): string[] {
+    if (records.some((record) => record == null)) throw new Error('OpenCode event is too large')
+    return records as string[]
   }
 
-  push(chunk: string): string[] {
-    if (chunk === '') return []
-    const events: string[] = []
-    let start = 0
-    if (!this.started) {
-      this.started = true
-      if (chunk.charCodeAt(0) === BOM) start = 1
-    } else if (this.trailingCr) {
-      this.trailingCr = false
-      // Drop the LF half of a CRLF pair split across the previous chunk boundary.
-      if (chunk.charCodeAt(0) === LF) start = 1
-    }
-    for (let i = start; i < chunk.length; i++) {
-      const code = chunk.charCodeAt(i)
-      if (code === CR || code === LF) {
-        const segment = chunk.slice(start, i)
-        const line = this.lineBuffer === '' ? segment : this.lineBuffer + segment
-        this.lineBuffer = ''
-        this.processLine(line, events)
-        if (code === CR) {
-          if (i + 1 < chunk.length) {
-            if (chunk.charCodeAt(i + 1) === LF) i++
-          } else {
-            this.trailingCr = true
-          }
-        }
-        start = i + 1
-      }
-    }
-    if (start < chunk.length) {
-      this.lineBuffer += chunk.slice(start)
-    }
-    return events
+  push(chunk: string | Uint8Array): string[] {
+    return this.events(this.decoder.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk))
   }
 
-  /** Emits any remaining buffered event block when the stream closes without a trailing blank line. */
   flush(): string[] {
-    const events: string[] = []
-    this.trailingCr = false
-    this.started = false
-    if (this.lineBuffer !== '') {
-      this.processLine(this.lineBuffer, events)
-      this.lineBuffer = ''
-    }
-    if (this.dataLines.length > 0) {
-      events.push(this.dataLines.join('\n'))
-      this.dataLines = []
-    }
-    return events
+    return this.events(this.decoder.finish())
   }
 }
 
@@ -184,7 +125,6 @@ export function httpApi(
         throw errorOf(response.status, await response.text().catch(() => ''))
       }
       const reader = response.body.getReader()
-      const decoder = new TextDecoder()
       const parser = new SseParser()
       let timer: ReturnType<typeof setTimeout> | null = null
       const watch = (): void => {
@@ -211,13 +151,11 @@ export function httpApi(
         for (;;) {
           const { done, value } = await reader.read()
           if (done) {
-            const tail = decoder.decode()
-            if (tail) emit(parser.push(tail))
             emit(parser.flush())
             return
           }
           watch()
-          emit(parser.push(decoder.decode(value, { stream: true })))
+          emit(parser.push(value))
         }
       } finally {
         if (timer) clearTimeout(timer)

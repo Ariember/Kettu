@@ -7,14 +7,13 @@
 
 import { randomUUID } from 'node:crypto'
 import os from 'node:os'
-import { Readable, Writable } from 'node:stream'
+import { acpStdioStream } from '../stdio'
 import type { ToolCallUpdate as V1ToolCallUpdate } from '@agentclientprotocol/sdk/unstable'
 import {
   client,
   ContentBlock,
   IdleStateUpdate,
   methods,
-  ndJsonStream,
   PROTOCOL_VERSION,
   RequestError,
   RequestPermissionSubject,
@@ -467,10 +466,7 @@ function isForegroundActivityUpdate(
 
 function v2Transport(transport: AcpTransport | AgentTransport): { stream: Stream; close(): void } {
   if ('kind' in transport && transport.kind === 'stdio') {
-    const stream = ndJsonStream(
-      Writable.toWeb(transport.stdin as Writable) as WritableStream<Uint8Array>,
-      Readable.toWeb(transport.stdout as Readable) as ReadableStream<Uint8Array>,
-    )
+    const stream = acpStdioStream(transport.stdin, transport.stdout) as Stream
     return { stream, close: () => {} }
   }
   return { stream: transport.stream as Stream, close: () => transport.close() }

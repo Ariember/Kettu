@@ -1,5 +1,5 @@
 // Adapted from Pinara (`crates/pinara-core/src/terminal.rs`), licensed under GPL-3.0-only.
-// Source: https://github.com/Ariember/Pinara (Copyright Ariember; see ../LICENSE-Pinara).
+// Source: https://github.com/Ariember/Pinara (Copyright Ariember; see ../../LICENSE-Pinara).
 
 //! Headless VT100/xterm terminal screen emulator with bounded scrollback, SGR color/attribute
 //! tracking, grapheme cluster support, alternate screen support, wide-character reflow, and DSR
@@ -7,6 +7,8 @@
 
 mod grapheme;
 mod reflow;
+mod viewport;
+pub use viewport::{Page, Run, page};
 
 use std::collections::VecDeque;
 
@@ -29,7 +31,7 @@ const MAX_CSI_PARAMS_BYTES: usize = 256;
 const MAX_CSI_INTERMEDIATES_BYTES: usize = 16;
 const MAX_REP_COUNT: usize = 4096;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "desktop"))]
 const MAX_OSC_BYTES: usize = 4096;
 
 /// Standard xterm 16-color ANSI palette encoded as 0xRRGGBB.
@@ -325,7 +327,7 @@ pub struct TerminalScreen {
     pending_wrap: bool,
     saved_cursor: Option<SavedCursor>,
     saved_primary: Option<SavedPrimaryScreen>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "desktop"))]
     title: Option<String>,
     #[cfg(test)]
     cwd: Option<String>,
@@ -334,7 +336,7 @@ pub struct TerminalScreen {
     parser_state: ParserState,
     csi_params: Vec<u8>,
     csi_intermediates: Vec<u8>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "desktop"))]
     osc_buf: Vec<u8>,
     utf8_buf: [u8; 4],
     utf8_len: usize,
@@ -364,7 +366,7 @@ impl TerminalScreen {
             pending_wrap: false,
             saved_cursor: None,
             saved_primary: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "desktop"))]
             title: None,
             #[cfg(test)]
             cwd: None,
@@ -373,7 +375,7 @@ impl TerminalScreen {
             parser_state: ParserState::Ground,
             csi_params: Vec::with_capacity(32),
             csi_intermediates: Vec::with_capacity(8),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "desktop"))]
             osc_buf: Vec::with_capacity(64),
             utf8_buf: [0; 4],
             utf8_len: 0,
@@ -405,7 +407,7 @@ impl TerminalScreen {
         self.modes
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "desktop"))]
     pub fn title(&self) -> Option<&str> {
         self.title.as_deref()
     }
@@ -593,24 +595,24 @@ impl TerminalScreen {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "desktop"))]
     fn finish_osc(&mut self) {
         let data = std::mem::take(&mut self.osc_buf);
         self.dispatch_osc(&data);
     }
 
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "desktop")))]
     fn finish_osc(&mut self) {}
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "desktop"))]
     fn abort_osc(&mut self) {
         self.osc_buf.clear();
     }
 
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "desktop")))]
     fn abort_osc(&mut self) {}
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "desktop"))]
     fn push_osc_byte(&mut self, byte: u8) {
         if self.osc_buf.len() < MAX_OSC_BYTES {
             self.osc_buf.push(byte);
@@ -621,7 +623,7 @@ impl TerminalScreen {
         }
     }
 
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "desktop")))]
     fn push_osc_byte(&mut self, _byte: u8) {}
 
     fn process_byte(&mut self, byte: u8) {
@@ -1782,7 +1784,7 @@ impl TerminalScreen {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "desktop"))]
     fn dispatch_osc(&mut self, data: &[u8]) {
         let text = String::from_utf8_lossy(data);
         let Some((code, payload)) = text.split_once(';') else {
@@ -1795,11 +1797,13 @@ impl TerminalScreen {
                     self.title = Some(trimmed.to_string());
                 }
             }
+            #[cfg(test)]
             "7" => {
                 if let Some(cwd) = parse_osc7_cwd(payload) {
                     self.cwd = Some(cwd);
                 }
             }
+            #[cfg(test)]
             "9" => {
                 if let Some(raw_cwd) = payload.strip_prefix("9;")
                     && let Some(cwd) = parse_osc9_cwd(raw_cwd)

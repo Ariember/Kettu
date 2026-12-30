@@ -1464,6 +1464,7 @@ export class TerminalService {
         )
         return {
           ...header,
+          ...(this.ctx.nativeTerminals ? { nativeBase: scope.baseProject } : {}),
           tabs,
           preservedDraftCount,
           reclaimedCount,
@@ -1663,6 +1664,12 @@ export class TerminalService {
       )
         invalidTerminalRequest()
       const terminalId = parseTerminalId(terminal)
+      // The broker holds this PTY. Authorize the current binding here before
+      // the broker applies the pending operation. Never echo input text.
+      if (this.ctx.nativeTerminals && terminalId.startsWith('native-')) {
+        const project = this.ctx.workspace(id, raw.project)
+        return { action: 'nativeTab', project, session, terminal: terminalId }
+      }
       let workspace: string
       if (raw.project === HOME_SIGN_IN_WORKSPACE) {
         if (

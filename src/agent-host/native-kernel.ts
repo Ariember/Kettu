@@ -48,6 +48,12 @@ interface PtyHandle {
   kill(): void
 }
 
+export interface AgentDecoder {
+  // A null record marks the point where a single oversized message was dropped.
+  push(bytes: Uint8Array): (string | null)[]
+  finish(): (string | null)[]
+}
+
 export interface ScreenHandle {
   readonly base: number
   write(text: string): string[]
@@ -128,6 +134,7 @@ export interface HostKernel
     cols: number,
     rows: number,
   ): Promise<PtyHandle>
+  NativeAgentDecoder: new (protocol: 'jsonl' | 'acp' | 'sse', maxBytes: number) => AgentDecoder
   NativeScreen: new (cols: number, rows: number, history: number) => ScreenHandle
 }
 

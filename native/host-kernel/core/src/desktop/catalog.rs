@@ -522,7 +522,7 @@ impl HandleMint {
     }
 }
 
-fn random_uuid_v4() -> Result<String, &'static str> {
+pub(super) fn random_uuid_v4() -> Result<String, &'static str> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|_| "host_start_failed")?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
@@ -982,6 +982,11 @@ fn build_projects_catalog(
         );
         obj.insert("handle".to_owned(), Value::String(handle));
         obj.insert("git".to_owned(), Value::Bool(git));
+        // Consumed by the local broker before the typed desktop projection.
+        let single = record.folders.is_empty()
+            && record.remembered_repositories.is_empty()
+            && (!git || Path::new(&record.path).join(".git").exists());
+        obj.insert("singleRoot".to_owned(), Value::Bool(single));
         out.push(Value::Object(obj));
     }
     Ok(out)

@@ -3,6 +3,7 @@
 
 import type { AgentTransport } from '../driver'
 import { t } from '../i18n'
+import { hostKernel } from '../native-kernel'
 import type { RequestId } from './protocol'
 
 export interface MessageStream {
@@ -50,8 +51,6 @@ export interface RpcHandlers {
 const METHOD_NOT_FOUND = -32601
 const INTERNAL_ERROR = -32603
 const MAX_LINE_BYTES = 256 * 1024 * 1024
-const LF = 0x0a
-const CR = 0x0d
 
 interface Pending {
   resolve(value: unknown): void
@@ -232,25 +231,25 @@ function stdioChannel(
         return Promise.resolve()
       }
       return new Promise<void>((resolve) => {
-        let held: Buffer[] = []
-        let heldBytes = 0
-        let skipping = false
+        const decoder = new (hostKernel().NativeAgentDecoder)('jsonl', MAX_LINE_BYTES)
         let done = false
 
-        const deliver = (line: Buffer): void => {
-          const end =
-            line.length > 0 && line[line.length - 1] === CR ? line.length - 1 : line.length
-          if (end === 0) return
-          let parsed: unknown
-          try {
-            parsed = JSON.parse(line.toString('utf8', 0, end))
-          } catch {
-            return
-          }
-          try {
-            onMessage(parsed)
-          } catch {
-            finishRead()
+        const deliver = (records: (string | null)[]): void => {
+          for (const record of records) {
+            if (done || closed) return
+            if (record == null) continue
+            let parsed: unknown
+            try {
+              parsed = JSON.parse(record)
+            } catch {
+              // A number of CLIs put diagnostic text on stdout during startup.
+              continue
+            }
+            try {
+              onMessage(parsed)
+            } catch {
+              finishRead()
+            }
           }
         }
 
@@ -261,49 +260,16 @@ function stdioChannel(
           readable.off('data', onData)
           readable.off('end', onEnd)
           readable.off('close', onClose)
-          held = []
-          heldBytes = 0
           resolve()
         }
 
         const onData = (chunk: Buffer | string): void => {
           if (done || closed) return
-          const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk
-          let start = 0
-          for (;;) {
-            const at = buf.indexOf(LF, start)
-            if (at === -1) break
-            const piece = buf.subarray(start, at)
-            start = at + 1
-            if (skipping) {
-              skipping = false
-              continue
-            }
-            const line = held.length > 0 ? Buffer.concat([...held, piece]) : piece
-            held = []
-            heldBytes = 0
-            deliver(line)
-            if (done || closed) return
-          }
-          if (start >= buf.length || skipping) return
-          const rest = buf.subarray(start)
-          if (heldBytes + rest.length > MAX_LINE_BYTES) {
-            held = []
-            heldBytes = 0
-            skipping = true
-            return
-          }
-          held.push(rest)
-          heldBytes += rest.length
+          deliver(decoder.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk))
         }
 
         const onEnd = (): void => {
-          if (!done && !closed && !skipping && held.length > 0) {
-            const tail = held.length === 1 ? held[0]! : Buffer.concat(held)
-            held = []
-            heldBytes = 0
-            deliver(tail)
-          }
+          if (!done && !closed) deliver(decoder.finish())
           finishRead()
         }
 

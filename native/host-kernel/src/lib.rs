@@ -1,4 +1,5 @@
 //! Rust operations shared by the desktop, daemon and their workers.
+mod agent_wire;
 mod archive;
 mod detect;
 mod diff;
@@ -27,13 +28,12 @@ mod power;
 mod process_status;
 mod process_tree;
 mod profile;
-mod pty;
+use kettu_host_core::pty;
 mod remote;
 #[cfg(windows)]
 mod remote_clipboard;
 mod remote_codec;
 mod repositories;
-mod screen;
 mod search;
 mod sqlite;
 mod ssh;
@@ -60,6 +60,7 @@ mod zip_archive;
 mod zip_stream;
 mod zip_write;
 
+pub use agent_wire::NativeAgentDecoder;
 pub use archive::{NativeTarReader, open_tar_buffer, open_tar_file};
 pub use digest::{crc32_update, sha256};
 #[cfg(windows)]

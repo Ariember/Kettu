@@ -8,12 +8,10 @@
 // unstable is advertised or called.
 
 import os from 'node:os'
-import { Readable, Writable } from 'node:stream'
 import { prepareIncomingEdits } from '../threads/native-diff'
 import {
   client,
   methods,
-  ndJsonStream,
   PROTOCOL_VERSION,
   RequestError,
   type AgentApp,
@@ -413,6 +411,7 @@ import { applyOpenedProviderModel } from './provider-model'
 import { formatRpcErrorMessage } from './rpc-error'
 import { devecoSignedOut } from './deveco'
 import { DELEGATED_SIGN_IN, delegatedSignInStart, requestUrlElicitation } from './sign-in'
+import { acpStdioStream } from './stdio'
 
 /** A message-level stream to an agent, from a process's stdio or an in-process agent. */
 export interface AcpTransport {
@@ -424,11 +423,7 @@ export function processTransport(
   stdin: NodeJS.WritableStream,
   stdout: NodeJS.ReadableStream,
 ): AcpTransport {
-  const stream = ndJsonStream(
-    Writable.toWeb(stdin as Writable) as WritableStream<Uint8Array>,
-    Readable.toWeb(stdout as Readable) as ReadableStream<Uint8Array>,
-  )
-  return { stream, close: () => {} }
+  return { stream: acpStdioStream(stdin, stdout), close: () => {} }
 }
 
 /** Minimal connector accepted by `inProcessTransport`: v1/v2 `AgentApp` or `AgentProtocolRouter`. */

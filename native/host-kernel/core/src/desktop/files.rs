@@ -4379,7 +4379,7 @@ fn replace_home_segment(text: &str, needle: &str, case_insensitive: bool) -> Str
     out
 }
 
-fn redact_log_text(text: &str) -> String {
+pub(super) fn redact_log_text(text: &str) -> String {
     let mut out = redact_private_keys(text);
     out = redact_bearer_tokens(&out);
     out = redact_auth_headers(&out);

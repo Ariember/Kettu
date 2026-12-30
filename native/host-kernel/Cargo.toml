@@ -17,7 +17,7 @@ base64 = "0.22"
 bzip2 = "0.6"
 crc32fast = "1"
 flate2 = "1"
-kettu-host-core = { path = "core" }
+kettu-host-core = { path = "core", features = ["tokio-process"] }
 memchr = "2"
 napi = { version = "3", default-features = false, features = ["napi8", "dyn-symbols", "tokio_rt"] }
 napi-derive = "3"

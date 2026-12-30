@@ -11,6 +11,18 @@ import { ServerError, SseParser, httpApi, listeningUrl, locationQuery, startServ
 import type { ServerEvent } from './protocol'
 
 describe('the event stream', () => {
+  it('preserves raw UTF-8 split at every byte boundary', () => {
+    const bytes = new TextEncoder().encode('data: \u72d0\u{1f98a}\r\n\r\n')
+    for (let i = 0; i <= bytes.length; i++) {
+      const parser = new SseParser()
+      expect([
+        ...parser.push(bytes.subarray(0, i)),
+        ...parser.push(bytes.subarray(i)),
+        ...parser.flush(),
+      ]).toEqual(['\u72d0\u{1f98a}'])
+    }
+  })
+
   it('reads events whole however the chunks fall, and skips heartbeats', () => {
     const parser = new SseParser()
     expect(parser.push(': heartbeat\n\ndata: {"type":"a"')).toEqual([])

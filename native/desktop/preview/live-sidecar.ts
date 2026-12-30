@@ -3,7 +3,22 @@
 import type { LiveRequest } from './live-protocol'
 import { parseLiveRequest } from './live-protocol'
 
+export interface GitResume {
+  workspace?: { id: number; project: string }
+  view?: {
+    id: number
+    project: string
+    version: number
+    kind?: string
+    branch?: string | null
+    oid?: string | null
+    operation?: string | null
+    files?: Array<{ path: string; status: string; oldPath: string | null }> | null
+  }
+}
+
 export interface Resume {
+  git?: GitResume
   projects: [string, string][]
   sessions: [string, string][]
   rows: Record<string, Extract<LiveRequest, { op: 'open' | 'checkagent' }>>
