@@ -65,7 +65,11 @@ export function startThreadService(
       reply({ type: 'searchReader', action, token })
     })
   }
-  if (db) {
+  // A deferred writer must still index writes and answer searches that arrive
+  // before the host supplies its initial exclusions. Startup reads need neither.
+  let searchPending = !reader && deferSearchIndex
+  function openSearch(store: ThreadDb): void {
+    searchPending = false
     try {
       if (!reader) {
         const index = SearchIndex.open(indexFile, log)
@@ -84,14 +88,17 @@ export function startThreadService(
             await indexing?.afterRebuild?.()
           },
         }
-        indexer = new Indexer(db, index, indexFile, log, indexerOptions)
+        indexer = new Indexer(store, index, indexFile, log, indexerOptions)
         if (!deferSearchIndex) indexer.start()
       }
-      reads = new IndexReads(indexFile, db, log, indexer)
+      reads = new IndexReads(indexFile, store, log, indexer)
       if (reader && suspendSearchReader) reads.suspend()
     } catch (error) {
       log('error', `Search is unavailable, its index did not open: ${(error as Error).message}`)
     }
+  }
+  if (db) {
+    if (!searchPending) openSearch(db)
     if (!reader) {
       diffCompactor = new DiffCompactor(db, log, compaction)
       diffCompactor.start()
@@ -164,6 +171,7 @@ export function startThreadService(
       })
       return
     }
+    if (searchPending && needsSearchIndex(request.op)) openSearch(db)
     if (request.op === 'rebuildSearchIndex') {
       if (!indexer) {
         reply({
@@ -227,6 +235,23 @@ export function startThreadService(
       diffCompactor?.recovered()
       reply({ type: 'recovered' })
     }
+  }
+}
+
+function needsSearchIndex(op: ThreadRequest['op']): boolean {
+  switch (op) {
+    case 'write':
+    case 'remove':
+    case 'setSearchExcluded':
+    case 'excludeSearchSessions':
+    case 'includeSearchSessions':
+    case 'rebuildSearchIndex':
+    case 'search':
+    case 'find':
+    case 'snippets':
+      return true
+    default:
+      return false
   }
 }
 

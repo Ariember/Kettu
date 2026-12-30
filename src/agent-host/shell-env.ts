@@ -18,11 +18,11 @@ import {
 } from '@shared/settings'
 import { harnessOf, type AgentId } from '@shared/agents'
 import { readsSocksProxy } from '@shared/socks-support'
-import { powerShellScriptArgs } from '@shared/windows-shell'
 import { deleteEnv, findCommand, getEnv, pathProbe, pathEntries, type Env } from './find-command'
 import { t, translate, type HostMessage } from './i18n'
 import { runSystemCommand } from './native-exec'
-import { killUnixProcessGroup, runTool } from './process-tree'
+import { hostKernel } from './native-kernel'
+import { killUnixProcessGroup } from './process-tree'
 import {
   withPosixToolchainPaths,
   type NpmGlobalPrefixReader,
@@ -416,7 +416,7 @@ export interface ResolveOptions {
   registryBaseline?: RegistryEnvironment
   /** Windows 首次全新安装启动时读取一次注册表 PATH，避免从旧进程安装器拉起时继承过时 PATH。 */
   readRegistryOnStart?: boolean
-  /** The registry's environment values; read through PowerShell when not given. */
+  /** The registry's environment values; read by the native host on Windows when not given. */
   readRegistry?(env: Env, timeoutMs: number): Promise<RegistryEnvironment>
   /** Windows toolchain directory probe filesystem implementation (injectable for tests). */
   toolchainFs?: WindowsToolchainFs
@@ -447,48 +447,6 @@ export interface RegistryEnvironment {
 
 /** How long after the first read the registry is read for `registryBaseline`, clear of startup. */
 const BASELINE_DELAY_MS = 10_000
-
-const SYSTEM_KEY = 'SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment'
-
-// Each string value of the two keys, unexpanded, as `<scope> <e|s> <name> <value>` with the name
-// and the value in base64 of UTF-8, so the console's code page cannot change a non-ASCII path.
-const REGISTRY_SCRIPT = [
-  '$utf8 = [Text.Encoding]::UTF8',
-  '$raw = [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames',
-  "$keys = @(@('system', [Microsoft.Win32.Registry]::LocalMachine, '" + SYSTEM_KEY + "'),",
-  "  @('user', [Microsoft.Win32.Registry]::CurrentUser, 'Environment'))",
-  'foreach ($k in $keys) {',
-  '  $key = $k[1].OpenSubKey($k[2])',
-  '  if ($null -eq $key) { continue }',
-  '  foreach ($name in $key.GetValueNames()) {',
-  "    if ($name -eq '') { continue }",
-  '    $kind = [string]$key.GetValueKind($name)',
-  "    if ($kind -ne 'String' -and $kind -ne 'ExpandString') { continue }",
-  "    $value = [string]$key.GetValue($name, '', $raw)",
-  "    $flag = if ($kind -eq 'ExpandString') { 'e' } else { 's' }",
-  '    $n = [Convert]::ToBase64String($utf8.GetBytes($name))',
-  '    $v = [Convert]::ToBase64String($utf8.GetBytes($value))',
-  '    "$($k[0]) $flag $n $v"',
-  '  }',
-  '  $key.Close()',
-  '}',
-].join('\n')
-
-/** What the registry script printed. */
-export function parseRegistryEnvironment(text: string): RegistryEnvironment {
-  const found: RegistryEnvironment = { system: [], user: [] }
-  const decode = (base64: string): string => Buffer.from(base64, 'base64').toString('utf8')
-  for (const line of text.split(/\r?\n/)) {
-    // An empty value leaves its field empty, which trimming the line takes with its space.
-    const match = /^(system|user) ([es]) ([A-Za-z0-9+/=]+)(?: ([A-Za-z0-9+/=]*))?$/.exec(
-      line.trim(),
-    )
-    const [, scope, kind, name = '', value = ''] = match ?? []
-    if (scope !== 'system' && scope !== 'user') continue
-    found[scope].push({ name: decode(name), value: decode(value), expand: kind === 'e' })
-  }
-  return found
-}
 
 /** `%NAME%` references replaced as Windows does: names in any case, an unknown one kept. */
 export function expandWindows(value: string, vars: ReadonlyMap<string, string>): string {
@@ -588,15 +546,17 @@ export function withRegistryPath(env: Env, registry: RegistryEnvironment): Env {
   return out
 }
 
-/** Reads the environment values of the registry through Windows PowerShell. */
-async function readRegistryEnvironment(env: Env, timeoutMs: number): Promise<RegistryEnvironment> {
-  const root = getEnv(env, 'SystemRoot', 'win32')
-  const powershell = root
-    ? path.win32.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-    : 'powershell.exe'
-  return parseRegistryEnvironment(
-    await runTool(powershell, powerShellScriptArgs(REGISTRY_SCRIPT), timeoutMs),
+async function readRegistryEnvironment(_env: Env, timeoutMs: number): Promise<RegistryEnvironment> {
+  const timeout = Promise.withResolvers<never>()
+  const timer = setTimeout(
+    () => timeout.reject(new Error('Reading the Windows environment timed out')),
+    timeoutMs,
   )
+  try {
+    return await Promise.race([hostKernel().windowsEnvironment(), timeout.promise])
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 function runProbe(shell: string, options: ResolveOptions, timeoutMs: number): Promise<Env> {
@@ -808,7 +768,7 @@ export interface EnvironmentServiceDeps {
   readNpmGlobalPrefix?: NpmGlobalPrefixReader | null
   /** Called when a configured Windows Git Bash path is invalid or missing. */
   onGitBashWarning?: (warning: string) => void
-  /** The registry's environment values; read through PowerShell on Windows when not given. */
+  /** The registry's environment values; read by the native host on Windows when not given. */
   readRegistry?: ResolveOptions['readRegistry']
   resolve?: (options: ResolveOptions) => Promise<ShellEnvironment>
   probe?: (env: Env, platform: Platform) => Promise<NodeProbe>

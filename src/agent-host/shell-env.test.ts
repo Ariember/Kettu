@@ -2,13 +2,14 @@
 // case-insensitive stripping, Windows single-case writes, and loopback NO_PROXY guarantees (#3108).
 
 import path from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { Platform } from '@shared/platform'
 import type { AgentProxySettings, ProxySettings } from '@shared/settings'
 import { KIRO } from './agents/kiro'
 import { TRAE } from './agents/trae'
 import { configFolders } from './catalog'
 import type { Env } from './find-command'
+import { hostKernel } from './native-kernel'
 import {
   applyAgentProxy,
   applyConfigFolder,
@@ -596,6 +597,42 @@ describe('Windows registry environment on reload (#9270)', () => {
       value('OVERRIDDEN', 'from the registry'),
     ],
   }
+
+  it.runIf(process.platform === 'win32')(
+    'reads fresh install variables natively and reports a stalled registry read',
+    async () => {
+      const read = vi.spyOn(hostKernel(), 'windowsEnvironment')
+      const options = {
+        platform: 'win32' as const,
+        nodeRuntime: { command: process.execPath, env: {} },
+        baseEnv: BASE,
+        toolchainFs: {
+          isDir: async () => false,
+          isFile: async () => false,
+          readDir: async () => [],
+        },
+        gitBashFs: {
+          isFile: async () => false,
+          isDir: async () => false,
+          readFile: async () => null,
+        },
+        readRegistryOnStart: true,
+      }
+      try {
+        read.mockResolvedValueOnce(AT_START)
+        const fresh = await resolveShellEnvironment(options)
+        expect(fresh.registry).toEqual(AT_START)
+        expect(fresh.env.Path).toBe(BASE.Path)
+        read.mockReturnValueOnce(new Promise(() => {}))
+        const stalled = await resolveShellEnvironment({ ...options, timeoutMs: 1 })
+        expect(stalled.warning?.key).toBe('environment.registryFailed')
+        expect(stalled.env.Path).toBe(BASE.Path)
+        expect(read).toHaveBeenCalledTimes(2)
+      } finally {
+        read.mockRestore()
+      }
+    },
+  )
 
   function windowsService(reads: (RegistryEnvironment | Error)[], baseEnv = BASE) {
     const toolchainFs = {

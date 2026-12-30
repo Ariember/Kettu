@@ -407,9 +407,7 @@ export async function startLiveService(
     syncPower()
     unsubscribePower = settings.onRemotePowerChange(syncPower)
     diagnostics = new LiveDiagnostics(profile.dir, () => settings.snapshot())
-    await diagnostics.start(debugRun)
     computer = new LocalComputer(settings)
-    const hasComputerDriver = await computer.prepare()
     const showListeners = new Set<() => void>()
     const showKettu = () => {
       if (!closing) for (const listener of showListeners) listener()
@@ -422,11 +420,30 @@ export async function startLiveService(
       typeof __KETTU_GPUI_WEB_DEV_ROOT__ === 'undefined'
         ? undefined
         : join(__dirname, browserHostFile(process.platform))
-    externalBrowser = await ExternalBrowserHost.create({
-      profile: profile.dir,
-      settings: () => settings.snapshot(),
-      helperBinaryPath: browserHostPath,
-    })
+    // These stores use separate files. Wait for every handle before shutdown
+    // can release the profile lock, even if one of the required reads fails.
+    const [journal, driver, browser, keys, managedSsh] = await Promise.allSettled([
+      diagnostics.start(debugRun),
+      computer.prepare(),
+      ExternalBrowserHost.create({
+        profile: profile.dir,
+        settings: () => settings.snapshot(),
+        helperBinaryPath: browserHostPath,
+      }),
+      LiveCredentials.load({
+        profile: profile.dir,
+        servers: () => settings.snapshot().marketplace.mcp,
+      }),
+      LiveSsh.load(profile.dir),
+    ])
+    if (browser.status === 'fulfilled') externalBrowser = browser.value
+    if (keys.status === 'fulfilled') credentials = keys.value
+    if (managedSsh.status === 'fulfilled') ssh = managedSsh.value
+    else writeLog('warn', 'live-service', 'ssh_store_unavailable')
+    if (journal.status === 'rejected') throw journal.reason
+    if (driver.status === 'rejected') throw driver.reason
+    if (!externalBrowser || !credentials) throw new ServiceError('host_start_failed')
+    const hasComputerDriver = driver.value
     registerExternalBrowserHost(profile.dir, externalBrowser)
     await externalBrowser.resume()
     const fileAccess = new LiveFileAccess({ userDataPath: profile.dir })
@@ -438,19 +455,7 @@ export async function startLiveService(
     if (process.platform === 'darwin') {
       void fileAccess.probeFullDiskAccess().catch(() => 'unknown')
     }
-    credentials = await LiveCredentials.load({
-      profile: profile.dir,
-      servers: () => settings.snapshot().marketplace.mcp,
-    })
     mcpInstaller = new LiveMcpInstall(settings, credentials)
-    // Load managed SSH state lazily inside the locked profile without touching ~/.ssh
-    // or running probes/network. Keep the rest of the live session usable if loading fails.
-    try {
-      ssh = await LiveSsh.load(profile.dir)
-    } catch {
-      writeLog('warn', 'live-service', 'ssh_store_unavailable')
-      ssh = undefined
-    }
     // RemoteHub and LiveNative perform no I/O on construction and start only on explicit actions.
     remoteHub = new RemoteHub(profile.dir, {
       relayPreference: () => settings.snapshot().remote.relayPreference,

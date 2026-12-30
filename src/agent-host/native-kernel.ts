@@ -24,6 +24,7 @@ import type { NativeZipKernel } from './native-zip'
 import type { NativeZipWriteKernel } from './native-zip-write'
 import type { NativeMessageDiffKernel } from './search/native-diff'
 import type { NativeSearchKernel } from './search/native-search'
+import type { RegistryEnvironment } from './shell-env'
 import type { NativeCommandKernel } from './ssh/native-command'
 import type { CompactDiffOptions } from './threads/native-diff'
 import type { NativeUsageKernel } from './usage/native-lines'
@@ -89,6 +90,7 @@ export interface HostKernel
   sha256(data: Buffer): Promise<string>
   crc32Update(crc: number, chunk: Uint8Array): number
   windowsCodePages(): number[]
+  windowsEnvironment(): Promise<RegistryEnvironment>
   monitorPower(listener: (state: 'suspend' | 'resume') => void): { close(): void }
   setIdleSleepBlocked(active: boolean): void
   remoteDesktopClipboard(

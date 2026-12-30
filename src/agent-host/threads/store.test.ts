@@ -177,6 +177,171 @@ it('starts its workers again after they exit, and answers the requests after tha
   expect((await store.load('s1'))?.entries).toHaveLength(2)
 })
 
+it('shares only concurrent latest digests and serves them on an idle writer', async () => {
+  const pages: string[] = []
+  const store = open((data) => {
+    const worker = inThreadWorker(data)
+    return {
+      ...worker,
+      postMessage(request) {
+        if (request.op === 'page') pages.push(data.reader ? 'reader' : 'writer')
+        worker.postMessage(request)
+      },
+    }
+  })
+  const latest = () => store.page('s1', null, null, 'refs', true)
+  await store.write('s1', change('u0'))
+  const [controls, thread] = await Promise.all([latest(), latest()])
+  expect(controls?.entries).toEqual([user('u0')])
+  expect(thread).toEqual(controls)
+  expect(pages).toEqual(['writer'])
+  const prior = latest()
+  const write = store.write('s1', change('u0', 'u1'))
+  const updated = latest()
+  expect((await prior)?.entries).toEqual([user('u0')])
+  await write
+  expect((await updated)?.entries).toEqual([user('u0'), user('u1')])
+  expect(pages).toEqual(['writer', 'writer', 'writer'])
+
+  const [full, older, inline, digest] = await Promise.all([
+    store.page('s1'),
+    store.page('s1', 1, null, 'refs', true),
+    store.page('s1', null, null, 'inline', true),
+    latest(),
+  ])
+  expect(full?.digested).toBeUndefined()
+  expect(older?.entries).toEqual([user('u0')])
+  expect(inline?.entries).toEqual(digest?.entries)
+  expect(digest?.digested).toBe(true)
+  expect(pages).toHaveLength(7)
+})
+
+it('can finish the first page while the reader is still starting', async () => {
+  const ready = Promise.withResolvers<void>()
+  const pages: string[] = []
+  const store = open((data) => {
+    const worker = inThreadWorker(data)
+    return {
+      ...worker,
+      onMessage(listener) {
+        worker.onMessage((reply) => {
+          if (data.reader && reply.type === 'ready') void ready.promise.then(() => listener(reply))
+          else listener(reply)
+        })
+      },
+      postMessage(request) {
+        if (request.op === 'page') pages.push(data.reader ? 'reader' : 'writer')
+        worker.postMessage(request)
+      },
+    }
+  })
+  await store.write('s1', change('u0'))
+  const pending = store.task('all', undefined)
+  try {
+    const page = await store.page('s1', null, null, 'refs', true)
+    expect(page?.entries).toEqual([user('u0')])
+    const reopened = await store.page('s1', null, null, 'refs', true)
+    expect(reopened?.entries).toEqual([user('u0')])
+    expect(pages).toEqual(['writer', 'writer'])
+  } finally {
+    ready.resolve()
+    await pending
+  }
+})
+
+it('serves concurrent latest digests beside a busy writer', async () => {
+  const gate = Promise.withResolvers<void>()
+  const store = open((data) => busy(inThreadWorker(data), gate.promise))
+  await store.write('s1', change('u0'))
+  const load = store.load('s1')
+  try {
+    const page = await store.page('s1', null, null, 'refs', true)
+    expect(page?.entries).toEqual([user('u0')])
+  } finally {
+    gate.resolve()
+    await load
+  }
+})
+
+it('opens a deferred search index only when needed, including writes before exclusions', async () => {
+  const openIndex = vi.spyOn(SearchIndex, 'open')
+  const store = new ThreadStore({
+    file: tempFile(),
+    createWorker: (data) => inThreadWorker(data),
+    deferSearchIndex: true,
+    log: () => {},
+  })
+  stores.push(store)
+  await store.ready
+  await store.task('all', undefined)
+  await store.page('s1', null, null, 'refs', true)
+  expect(openIndex).not.toHaveBeenCalled()
+  await store.write('s1', change('findable'))
+  expect(openIndex).toHaveBeenCalledOnce()
+  await store.setSearchExcludedSessions([])
+  expect((await store.search(['findable'])).candidates).toMatchObject([{ sessionId: 's1' }])
+  expect(openIndex).toHaveBeenCalledOnce()
+})
+
+it('can search a stored thread before deferred reconciliation starts', async () => {
+  const file = tempFile()
+  const seed = new ThreadStore({
+    file,
+    createWorker: (data) => inThreadWorker(data),
+    log: () => {},
+  })
+  try {
+    await seed.write('s1', change('earliest'))
+  } finally {
+    await seed.close()
+  }
+  const openIndex = vi.spyOn(SearchIndex, 'open')
+  const store = new ThreadStore({
+    file,
+    createWorker: (data) => inThreadWorker(data),
+    deferSearchIndex: true,
+    log: () => {},
+  })
+  stores.push(store)
+  await store.ready
+  expect(openIndex).not.toHaveBeenCalled()
+  expect((await store.search(['earliest'])).candidates).toMatchObject([{ sessionId: 's1' }])
+  expect(openIndex).toHaveBeenCalledOnce()
+  await store.setSearchExcludedSessions(['s1'])
+  expect((await store.search(['earliest'])).candidates).toEqual([])
+})
+
+it.each(['setSearchExcludedSessions', 'excludeSearchSessions'] as const)(
+  'keeps the first search behind %s even with a warm reader',
+  async (exclude) => {
+    const gate = Promise.withResolvers<void>()
+    const store = new ThreadStore({
+      file: tempFile(),
+      createWorker: (data) => {
+        const worker = inThreadWorker(data)
+        return data.reader ? worker : busy(worker, gate.promise)
+      },
+      deferSearchIndex: true,
+      log: () => {},
+    })
+    stores.push(store)
+    await store.write('s1', change('findable'))
+    await store.page('s1')
+    const load = store.load('s1')
+    const update = store[exclude](['s1'])
+    const search = store.search(['findable'])
+    try {
+      // Let any search that bypassed the writer finish on the reader.
+      await store.page('s1')
+      await store.outline('s1')
+    } finally {
+      gate.resolve()
+    }
+    await Promise.all([load, update])
+    expect((await search).candidates).toEqual([])
+  },
+)
+
 it('shares a reader on demand, closes it after idle and reopens it on the next read', async () => {
   holdTimeouts()
   const events: string[] = []

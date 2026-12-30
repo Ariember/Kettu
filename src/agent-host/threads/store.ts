@@ -203,6 +203,16 @@ function backgroundRead(request: Request): boolean {
   )
 }
 
+function latestDigest(request: Request): boolean {
+  return (
+    request.op === 'page' &&
+    request.before === null &&
+    request.from === null &&
+    request.images === 'refs' &&
+    request.digest === true
+  )
+}
+
 type DomainKind = 'artifact' | 'runtime' | 'routine' | 'task' | 'autofix'
 
 /** A worker that stops more often than this within a minute is not started again. */
@@ -222,6 +232,8 @@ interface Slot {
   kind: SlotKind
   worker: ThreadWorker
   pending: Map<number, Pending>
+  idle?: PromiseWithResolvers<void>
+  starting: boolean
   /** How the database opened in it; `unavailable` when it never got that far. */
   ready: Promise<ThreadDbStatus>
   /** Replaced or stopped by the store, so its exit is no failure. */
@@ -251,10 +263,12 @@ export class ThreadStore {
   private searchReaderSuspended = false
   /** Remembered search exclusion set so writer restarts preserve archived bot_work exclusions. */
   private searchExcluded: Set<string> | null = null
+  private pendingSearchExclusions = 0
   private readonly restarts: Record<SlotKind, number[]> = { writer: [], reader: [] }
   private readonly inflight = new Set<Promise<unknown>>()
   /** Each session's writes in flight, which a read of the session waits for. */
   private readonly writes = new Map<string, Set<Promise<unknown>>>()
+  private readonly openingPages = new Map<string, Promise<ThreadPage | null>>()
   /** 非会话表各域的在途写集合，用于保证只读查询分流至 reader 时的写后读一致性。 */
   private readonly domainWrites = new Map<DomainKind, Set<Promise<unknown>>>()
   private nextId = 1
@@ -298,6 +312,7 @@ export class ThreadStore {
       kind,
       worker,
       pending: new Map(),
+      starting: true,
       ready,
       retired: false,
       searchSuspended: kind === 'reader' && this.searchReaderSuspended,
@@ -305,6 +320,7 @@ export class ThreadStore {
     worker.onMessage((reply) => {
       switch (reply.type) {
         case 'ready':
+          slot.starting = false
           settleReady(reply.status)
           if (slot === this.reader && reply.status !== 'ok') {
             this.readerDisabled = true
@@ -313,6 +329,7 @@ export class ThreadStore {
           break
         case 'recovered':
           // The reader still has the damaged file open.
+          this.openingPages.clear()
           this.retireReader('replace')
           break
         case 'searchReader':
@@ -468,6 +485,10 @@ export class ThreadStore {
   private settle(slot: Slot, id: number): Pending | undefined {
     const pending = slot.pending.get(id)
     slot.pending.delete(id)
+    if (slot.idle && slot.pending.size === 0) {
+      slot.idle.resolve()
+      delete slot.idle
+    }
     if (slot.kind === 'reader') this.drainReaderQueue()
     return pending
   }
@@ -475,6 +496,8 @@ export class ThreadStore {
   private fail(slot: Slot, error: ThreadStoreError): void {
     for (const pending of slot.pending.values()) pending.reject(error)
     slot.pending.clear()
+    slot.idle?.resolve()
+    delete slot.idle
   }
 
   private failReaderQueues(error: ThreadStoreError): void {
@@ -570,6 +593,7 @@ export class ThreadStore {
   private sessionWrite<T>(request: Request, sessionIds: readonly string[]): Promise<T> {
     const promise = this.request<T>(request)
     for (const sessionId of sessionIds) {
+      this.openingPages.delete(sessionId)
       let writes = this.writes.get(sessionId)
       if (!writes) this.writes.set(sessionId, (writes = new Set()))
       writes.add(promise)
@@ -630,10 +654,33 @@ export class ThreadStore {
   ): Promise<T> {
     const read = async (): Promise<T> => {
       if (writes) await Promise.allSettled([...writes])
-      // A single header lookup does not justify warming a worker if the writer is free.
-      const idleHeader = request.op === 'head' && this.writer.pending.size === 0
-      if (!this.reader && !this.stopped && !idleHeader && !backgroundRead(request)) {
+      // The remembered exclusions can be ahead of the index. Keep searches behind
+      // those updates on the writer until it acknowledges them.
+      if (
+        this.searchRebuildDepth === 0 &&
+        SEARCH_READ_OPS.has(request.op) &&
+        (this.pendingSearchExclusions > 0 ||
+          (this.options.deferSearchIndex && this.searchExcluded === null))
+      ) {
+        return this.send<T>(this.writer, request)
+      }
+      const opening = latestDigest(request)
+      const idleRead = this.writer.pending.size === 0 && (request.op === 'head' || opening)
+      if (!this.reader && !this.stopped && !idleRead && !backgroundRead(request)) {
         await this.startReader()
+      }
+      // Startup work can drain before a new reader is ready. Dispatch the page
+      // once, to whichever worker becomes available first.
+      if (opening && this.reader?.starting) {
+        const writer = this.writer
+        if (writer.pending.size) {
+          writer.idle ??= Promise.withResolvers<void>()
+          await Promise.race([writer.idle.promise, this.reader.ready])
+        }
+        if (this.reader?.starting && writer === this.writer && !writer.pending.size) {
+          if (!this.reader.pending.size) this.armReaderIdle(this.reader)
+          return this.send<T>(writer, request)
+        }
       }
       if (!this.reader) return this.send<T>(this.writer, request)
       try {
@@ -660,10 +707,26 @@ export class ThreadStore {
     images: ImageMode = 'refs',
     digest = false,
   ): Promise<ThreadPage | null> {
-    return this.read(
-      { op: 'page', sessionId, before, from, images, ...(digest ? { digest: true } : {}) },
+    const request: Request = {
+      op: 'page',
       sessionId,
-    )
+      before,
+      from,
+      images,
+      ...(digest ? { digest: true } : {}),
+    }
+    if (!latestDigest(request)) return this.read(request, sessionId)
+    // The controls and the transcript ask for the same snapshot as a session opens.
+    // Share only the in-flight read. A write detaches it before any subsequent read.
+    const opening = this.openingPages.get(sessionId)
+    if (opening) return opening
+    const page = this.read<ThreadPage | null>(request, sessionId)
+    this.openingPages.set(sessionId, page)
+    const clear = () => {
+      if (this.openingPages.get(sessionId) === page) this.openingPages.delete(sessionId)
+    }
+    page.then(clear, clear)
+    return page
   }
 
   /**
@@ -921,16 +984,25 @@ export class ThreadStore {
     await Promise.allSettled([...this.inflight])
   }
 
+  private async updateSearchExclusions(
+    op: 'setSearchExcluded' | 'excludeSearchSessions' | 'includeSearchSessions',
+    sessionIds: Iterable<string>,
+  ): Promise<void> {
+    this.pendingSearchExclusions++
+    try {
+      await this.request({ op, sessionIds: [...sessionIds] })
+    } finally {
+      this.pendingSearchExclusions--
+    }
+  }
+
   /**
    * Sets the authoritative list of session IDs excluded from the derived search index (such as
    * archived `bot_work` sessions) and starts a deferred search indexer on first sync.
    */
   setSearchExcludedSessions(sessionIds: readonly string[]): Promise<void> {
     this.searchExcluded = new Set(sessionIds)
-    return this.request<null>({
-      op: 'setSearchExcluded',
-      sessionIds: [...this.searchExcluded],
-    }).then(() => undefined)
+    return this.updateSearchExclusions('setSearchExcluded', this.searchExcluded)
   }
 
   /** Marks sessions as excluded from the derived search index and removes their indexed rows. */
@@ -938,9 +1010,7 @@ export class ThreadStore {
     if (sessionIds.length === 0) return Promise.resolve()
     this.searchExcluded ??= new Set()
     for (const sessionId of sessionIds) this.searchExcluded.add(sessionId)
-    return this.request<null>({ op: 'excludeSearchSessions', sessionIds: [...sessionIds] }).then(
-      () => undefined,
-    )
+    return this.updateSearchExclusions('excludeSearchSessions', sessionIds)
   }
 
   /** Re-includes previously excluded sessions so they are indexed again in the background. */
@@ -949,9 +1019,7 @@ export class ThreadStore {
     if (this.searchExcluded) {
       for (const sessionId of sessionIds) this.searchExcluded.delete(sessionId)
     }
-    return this.request<null>({ op: 'includeSearchSessions', sessionIds: [...sessionIds] }).then(
-      () => undefined,
-    )
+    return this.updateSearchExclusions('includeSearchSessions', sessionIds)
   }
 
   /**
@@ -996,6 +1064,7 @@ export class ThreadStore {
   /** Waits for the requests in flight, folds the WAL into the file and stops the workers. */
   close(): Promise<void> {
     this.closing ??= (async () => {
+      this.openingPages.clear()
       this.clearReaderIdle()
       const reader = this.reader
       this.reader = null

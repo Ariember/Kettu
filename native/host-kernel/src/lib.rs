@@ -52,6 +52,8 @@ mod usage_records;
 mod usage_stats;
 mod viewport;
 mod watch;
+#[cfg(windows)]
+mod windows_environment;
 mod worktrees;
 mod wsl;
 mod zip_archive;
@@ -112,6 +114,8 @@ pub use usage_lines::NativeLineScanner;
 pub use usage_records::*;
 pub use usage_stats::*;
 pub use watch::open_watch;
+#[cfg(windows)]
+pub use windows_environment::windows_environment;
 pub use worktrees::{
     NativeWorktreeOp, NativeWorktreeSetup, WorktreeHostCall, WorktreeSetupOutput,
     WorktreeSetupRequest, spawn_worktree_setup, start_worktree_op,

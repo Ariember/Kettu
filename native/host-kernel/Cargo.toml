@@ -36,6 +36,7 @@ zstd = { version = "0.13", default-features = false }
 napi-build = "2"
 
 [target.'cfg(windows)'.dependencies]
+winreg = "0.56"
 windows-sys = { version = "0.61", features = [
   "Win32_Devices_DeviceAndDriverInstallation",
   "Win32_Foundation",

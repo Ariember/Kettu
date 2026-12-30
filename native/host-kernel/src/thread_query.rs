@@ -1924,22 +1924,20 @@ pub fn thread_read_page(
         )?));
     }
 
-    let start: Option<i64> = {
+    let bounds: (Option<i64>, Option<i64>) = {
         let mut stmt = conn.prepare_cached(
-            "SELECT MIN(turn) AS start FROM ( \
-               SELECT turn FROM entries WHERE session_id = ? AND pos < ? ORDER BY pos DESC LIMIT ? \
+            "SELECT MIN(turn), MAX(pos) FROM ( \
+               SELECT turn, pos FROM entries WHERE session_id = ? AND pos < ? ORDER BY pos DESC LIMIT ? \
              )",
         )?;
-        let mut rows = stmt.query(rusqlite::params![session_id, bound, page_entries as i64])?;
-        match rows.next()? {
-            Some(row) => row.get(0)?,
-            None => None,
-        }
+        stmt.query_row(rusqlite::params![session_id, bound, page_entries], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
     };
     let Some(header) = read_thread_header(conn, session_id)? else {
         return Ok(None);
     };
-    let Some(mut from) = start else {
+    let (Some(mut from), Some(last)) = bounds else {
         let end = before.unwrap_or(header.next_pos);
         return Ok(Some(NativeThreadPageRead {
             agent_id: header.agent_id,
@@ -1954,7 +1952,10 @@ pub fn thread_read_page(
             warnings: Vec::new(),
         }));
     };
-    if let Some(floor) = query_page_floor(conn, session_id, bound, floor_offset)?
+    // Even with gaps, the position span bounds the row count. Avoid walking
+    // hundreds of older rows when the aligned turn already fits on the page.
+    if last.saturating_sub(from) > floor_offset
+        && let Some(floor) = query_page_floor(conn, session_id, bound, floor_offset)?
         && floor > from
     {
         from = floor;
@@ -2979,6 +2980,47 @@ mod tests {
         .unwrap();
         crate::thread_storage::configure(&db, None).unwrap();
         db
+    }
+
+    #[test]
+    fn page_limits_count_rows_across_gaps_and_keep_short_turns_intact() {
+        let db = make_thread_db();
+        db.execute(
+            "INSERT INTO threads VALUES ('s1', 'codex', 'acp', '{}', 1, 10)",
+            [],
+        )
+        .unwrap();
+        for (pos, turn) in [
+            (0, 0),
+            (20, 20),
+            (22, 20),
+            (24, 20),
+            (26, 20),
+            (27, 20),
+            (28, 28),
+            (29, 28),
+            (30, 28),
+        ] {
+            db.execute(
+                "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json)
+                 VALUES ('s1', ?, ?, ?, 'agent', '{}')",
+                rusqlite::params![pos, turn, pos.to_string()],
+            )
+            .unwrap();
+        }
+        let page = |before, reach| {
+            let page = thread_read_page(&db, "s1", before, reach, 2, 4, false)
+                .unwrap()
+                .unwrap();
+            let positions: Vec<_> = page.entries.iter().map(|e| e.pos).collect();
+            (page.older, positions)
+        };
+        assert_eq!(page(None, None), (Some(28), vec![28, 29, 30]));
+        assert_eq!(page(Some(28), None), (Some(22), vec![22, 24, 26, 27]));
+        assert_eq!(page(Some(28), Some(20)), page(Some(28), None));
+        assert_eq!(page(Some(26), None), (Some(20), vec![20, 22, 24]));
+        assert_eq!(page(Some(20), None), (None, vec![0]));
+        assert_eq!(page(Some(0), None), (None, vec![]));
     }
 
     #[test]
