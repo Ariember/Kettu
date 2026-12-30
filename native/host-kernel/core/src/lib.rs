@@ -9,5 +9,9 @@ pub mod protocol;
 pub mod pty;
 pub mod screen;
 pub mod search;
+pub mod send_ledger;
+pub mod send_recovery;
+pub mod turn_dispatch;
+pub mod turn_lifecycle;
 
 pub use search::{count_match_byte_spans, find_match_byte_spans, is_fast_foldable};

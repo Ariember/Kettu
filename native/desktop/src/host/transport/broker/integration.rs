@@ -289,3 +289,128 @@ fn git_and_pty_stay_native_until_an_explicit_wake() {
     assert_eq!(result["closed"], json!([key]));
     finish(connection)
 }
+
+#[test]
+#[ignore = "uses a temporary Git repository and the real cold desktop broker"]
+fn local_writes_are_versioned_and_never_wake_or_replay() {
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = tmp.path().join("local writes");
+    let parent = tmp.path().join("profile");
+    fixture(&parent, &folder);
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&folder)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "fixture command failed: {args:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["config", "user.email", "fixture@example.invalid"]);
+    git(&["config", "user.name", "Fixture"]);
+    git(&["config", "commit.gpgSign", "false"]);
+    fs::write(folder.join("later.txt"), "unrelated\n").unwrap();
+    git(&["add", "later.txt"]);
+    let connection = cold(&parent);
+    let request = |token, mut data: Value| {
+        data["project"] = json!(folder);
+        ask(&connection, "git", token, data, false)
+    };
+    let status = |token| request(token, json!({"action":"status"})).unwrap();
+    let done = |token, data| assert_eq!(request(token, data).unwrap(), json!({"kind":"done"}));
+    let old = status(3);
+    let commit =
+        json!({"action":"commit","version":3,"paths":["story.txt"],"message":"update story"});
+    assert_eq!(
+        request(
+            4,
+            json!({"action":"commit","version":3,"paths":["../other"],"message":"denied"})
+        )
+        .unwrap_err(),
+        "invalid_request"
+    );
+    done(5, commit.clone());
+    assert_ne!(old["oid"], git(&["rev-parse", "HEAD"]));
+    assert_eq!(git(&["log", "-1", "--format=%s"]), "update story");
+    assert_eq!(git(&["show", "HEAD:story.txt"]), "two");
+    assert_eq!(git(&["diff", "--cached", "--name-only"]), "later.txt");
+    assert_eq!(request(6, commit).unwrap_err(), "invalid_request");
+    status(7);
+    done(
+        8,
+        json!({"action":"commit","version":7,"paths":["later.txt"],"message":"commit pending change"}),
+    );
+    status(9);
+    done(
+        10,
+        json!({"action":"switch","version":9,"branch":"topic","create":true}),
+    );
+    assert_eq!(status(11)["branch"], "topic");
+    let switch = json!({"action":"switch","version":11,"branch":"main"});
+    assert_eq!(request(12, switch.clone()).unwrap_err(), "invalid_request");
+    let branches = request(13, json!({"action":"branches","version":11})).unwrap();
+    assert!(
+        branches["branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["name"] == "main" && b["selectable"] == true)
+    );
+    done(14, switch);
+    assert_eq!(git(&["branch", "--show-current"]), "main");
+    let switched = request(
+        15,
+        json!({"action":"workspaceSwitch","branch":"topic","create":false}),
+    )
+    .unwrap();
+    assert_eq!(switched["ok"], true);
+    assert_eq!(switched["branch"], "topic");
+    let story = folder.join("story.txt");
+    fs::write(&story, "changed\n").unwrap();
+    status(16);
+    done(
+        17,
+        json!({"action":"stashPush","version":16,"message":"save changes","includeUntracked":false}),
+    );
+    assert_eq!(fs::read_to_string(&story).unwrap().trim(), "two");
+    status(18);
+    let stashes = request(19, json!({"action":"stashes","version":18})).unwrap();
+    let oid = &stashes["entries"][0]["oid"];
+    assert_eq!(oid, &json!(git(&["rev-parse", "refs/stash"])));
+    done(
+        20,
+        json!({"action":"stashApply","version":18,"ref":"stash@{0}","oid":oid}),
+    );
+    assert_eq!(fs::read_to_string(&story).unwrap().trim(), "changed");
+    status(21);
+    request(22, json!({"action":"stashes","version":21})).unwrap();
+    let mut drop = json!({"action":"stashDrop","version":21,"ref":"stash@{0}","oid":oid});
+    assert_eq!(request(23, drop.clone()).unwrap_err(), "invalid_request");
+    drop["confirmed"] = json!(true);
+    done(24, drop);
+    assert!(git(&["stash", "list"]).is_empty());
+    status(25);
+    let mut discard = json!({"action":"discard","version":25,"paths":["story.txt"]});
+    assert_eq!(request(26, discard.clone()).unwrap_err(), "invalid_request");
+    assert_eq!(fs::read_to_string(&story).unwrap().trim(), "changed");
+    discard["confirmed"] = json!(true);
+    fs::write(&story, "newer\nmore\n").unwrap();
+    assert_eq!(
+        request(27, discard.clone()).unwrap_err(),
+        "operation_restricted"
+    );
+    assert_eq!(fs::read_to_string(&story).unwrap().trim(), "newer\nmore");
+    status(28);
+    discard["version"] = json!(28);
+    done(29, discard);
+    assert_eq!(fs::read_to_string(&story).unwrap().trim(), "two");
+    fs::write(&story, "held\n").unwrap();
+    status(30);
+    fs::write(folder.join(".git/index.lock"), "").unwrap();
+    let blocked = json!({"action":"commit","version":30,"paths":["story.txt"],"message":"blocked"});
+    assert_eq!(request(31, blocked.clone()).unwrap_err(), "request_failed");
+    assert_eq!(request(32, blocked).unwrap_err(), "invalid_request");
+    assert_eq!(git(&["log", "-1", "--format=%s"]), "commit pending change");
+    finish(connection);
+}

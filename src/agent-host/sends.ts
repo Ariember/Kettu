@@ -2,6 +2,8 @@
 // often it is sent again: over a dropped connection, and after this host restarts.
 
 import path from 'node:path'
+import { hostKernel } from './native-kernel'
+import type { NativeSendLedgerHandle } from './native-send-ledger'
 import { JsonFile, type LogFn } from './storage'
 
 /** A draft waits in its composer for days before it is sent again. */
@@ -26,6 +28,8 @@ export interface SendsFile {
   version: 1
   sends: SentRecord[]
 }
+
+const LEDGER_SNAPSHOT: SendsFile = { version: 1, sends: [] }
 
 function isSentRecord(value: unknown): value is SentRecord {
   if (typeof value !== 'object' || value === null) return false
@@ -61,24 +65,31 @@ export function sendsFile(userDataPath: string, log: LogFn): JsonFile<SendsFile>
   })
 }
 
-const keyOf = (scope: string, id: string): string => `${scope}\0${id}`
-
 export class Sends {
-  private readonly running = new Map<string, Promise<SendAnswer>>()
-  /** The oldest first. */
-  private readonly sent = new Map<string, SentRecord>()
+  private readonly ledger: NativeSendLedgerHandle
+  private readonly flights = new Map<number, Promise<SendAnswer>>()
+  private readonly useRawSerializer: boolean
 
   constructor(
     private readonly file: JsonFile<SendsFile> | null,
     private readonly now: () => number = Date.now,
-  ) {}
+  ) {
+    const { NativeSendLedger } = hostKernel()
+    this.ledger = new NativeSendLedger(SENDS_KEPT_MS, SENDS_KEPT_MAX)
+    if (file && typeof file.setSerializeRaw === 'function') {
+      this.useRawSerializer = true
+      file.setSerializeRaw((data) =>
+        data === LEDGER_SNAPSHOT ? this.ledger.exportJson() : JSON.stringify(data),
+      )
+    } else {
+      this.useRawSerializer = false
+    }
+  }
 
   async load(): Promise<void> {
     if (!this.file) return
-    for (const record of (await this.file.load()).sends) {
-      this.sent.set(keyOf(record.scope, record.id), record)
-    }
-    this.prune()
+    const loaded = await this.file.load()
+    this.ledger.restore(loaded.sends, this.now())
   }
 
   async flush(): Promise<void> {
@@ -95,24 +106,59 @@ export class Sends {
     send: () => Promise<SendAnswer>,
   ): Promise<SendAnswer> {
     if (id === undefined) return send()
-    const key = keyOf(scope, id)
-    this.prune()
-    const before = this.sent.get(key)
-    if (before) return before.answer
-    const running = this.running.get(key)
-    if (running) return running
-    const run = send().then((answer) => {
-      this.sent.set(key, { scope, id, answer, at: this.now() })
-      this.prune()
-      this.save()
-      return answer
-    })
-    this.running.set(key, run)
-    try {
-      return await run
-    } finally {
-      this.running.delete(key)
+    const claim = this.ledger.claim(scope, id, this.now())
+    if (claim.kind === 'completed') return claim.answer ?? null
+    if (claim.kind === 'in_flight') {
+      const running = claim.flightId !== undefined ? this.flights.get(claim.flightId) : undefined
+      if (!running) throw new Error('Send ledger in-flight handle is missing')
+      return running
     }
+    const flightId = claim.flightId
+    if (flightId === undefined) throw new Error('Send ledger claim did not return a flight id')
+
+    let resolveRun!: (answer: SendAnswer) => void
+    let rejectRun!: (error: unknown) => void
+    const run = new Promise<SendAnswer>((resolve, reject) => {
+      resolveRun = resolve
+      rejectRun = reject
+    })
+    // Register the in-flight promise before invoking `send()` so synchronous re-entry
+    // observes the active handle instead of missing it.
+    this.flights.set(flightId, run)
+
+    let pending: Promise<SendAnswer>
+    try {
+      pending = Promise.resolve(send())
+    } catch (error) {
+      this.flights.delete(flightId)
+      this.ledger.fail(flightId)
+      rejectRun(error)
+      return await run
+    }
+
+    pending.then(
+      (answer) => {
+        let completed = false
+        try {
+          const changed = this.ledger.complete(flightId, answer, this.now())
+          completed = true
+          this.flights.delete(flightId)
+          if (changed) this.save()
+          resolveRun(answer)
+        } catch (error) {
+          this.flights.delete(flightId)
+          if (!completed) this.ledger.fail(flightId)
+          rejectRun(error)
+        }
+      },
+      (error: unknown) => {
+        this.flights.delete(flightId)
+        this.ledger.fail(flightId)
+        rejectRun(error)
+      },
+    )
+
+    return await run
   }
 
   /**
@@ -125,10 +171,14 @@ export class Sends {
     send: () => Promise<T>,
     again: (answer: SendAnswer) => T | Promise<T>,
     answerOf: (result: T) => SendAnswer = () => null,
-    kept: (answer: SendAnswer) => boolean = () => true,
+    kept?: (answer: SendAnswer) => boolean,
   ): Promise<T> {
-    const before = id === undefined ? undefined : this.sent.get(keyOf(scope, id))
-    if (before && !kept(before.answer)) this.sent.delete(keyOf(scope, id!))
+    if (id !== undefined && kept !== undefined) {
+      const before = this.ledger.getCompleted(scope, id, this.now())
+      if (before.found && !kept(before.answer ?? null)) {
+        this.ledger.deleteCompleted(scope, id)
+      }
+    }
     let made: { result: T } | undefined
     const answer = await this.once(scope, id, async () => {
       made = { result: await send() }
@@ -157,10 +207,10 @@ export class Sends {
 
   /** Whether the send ran, once one that runs now is through. */
   async ran(scope: string, id: string): Promise<boolean> {
-    const key = keyOf(scope, id)
-    this.prune()
-    if (this.sent.has(key)) return true
-    const running = this.running.get(key)
+    const status = this.ledger.status(scope, id, this.now())
+    if (status.kind === 'completed') return true
+    if (status.kind !== 'in_flight' || status.flightId === undefined) return false
+    const running = this.flights.get(status.flightId)
     return running
       ? running.then(
           () => true,
@@ -178,10 +228,10 @@ export class Sends {
     id: string,
     waitMs = 2_000,
   ): Promise<{ sent: boolean; pending?: true }> {
-    const key = keyOf(scope, id)
-    this.prune()
-    if (this.sent.has(key)) return { sent: true }
-    const running = this.running.get(key)
+    const status = this.ledger.status(scope, id, this.now())
+    if (status.kind === 'completed') return { sent: true }
+    if (status.kind !== 'in_flight' || status.flightId === undefined) return { sent: false }
+    const running = this.flights.get(status.flightId)
     if (!running) return { sent: false }
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
@@ -202,22 +252,15 @@ export class Sends {
 
   /** What the sends were to is gone. */
   forget(scope: string): void {
-    let changed = false
-    for (const [key, record] of this.sent) {
-      if (record.scope === scope) changed = this.sent.delete(key) || changed
-    }
-    if (changed) this.save()
-  }
-
-  private prune(): void {
-    const oldest = this.now() - SENDS_KEPT_MS
-    for (const [key, record] of this.sent) {
-      if (record.at >= oldest && this.sent.size <= SENDS_KEPT_MAX) break
-      this.sent.delete(key)
-    }
+    if (this.ledger.forgetScope(scope)) this.save()
   }
 
   private save(): void {
-    this.file?.save({ version: 1, sends: [...this.sent.values()] })
+    if (!this.file) return
+    if (this.useRawSerializer) {
+      this.file.save(LEDGER_SNAPSHOT)
+      return
+    }
+    this.file.save(JSON.parse(this.ledger.exportJson()) as SendsFile)
   }
 }

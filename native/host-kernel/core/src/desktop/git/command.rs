@@ -1,4 +1,4 @@
-//! Hardened synchronous read-only Git command runner for desktop services.
+//! Bounded Git command runner for desktop services.
 //!
 //! Runs a fixed allowlist of read-only Git invocations using an explicitly
 //! resolved native executable, `-C <root>`, disabled shell/pager/external-diff/
@@ -6,7 +6,7 @@
 //! Windows, linked-worktree awareness, and bounded timeout and stdout size.
 
 use std::fs::{self, File, Metadata};
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -96,6 +96,11 @@ fn run_with_limits(
     timeout: Duration,
     max_stdout_bytes: usize,
 ) -> Result<String, &'static str> {
+    let mut cmd = build_command(root, validate_and_plan_args(args)?)?;
+    execute_bounded(&mut cmd, timeout, max_stdout_bytes)
+}
+
+fn build_command(root: &Path, plan: ArgPlan) -> Result<Command, &'static str> {
     if BLOCKED_GIT_ENV
         .iter()
         .any(|k| std::env::var_os(k).is_some())
@@ -108,7 +113,6 @@ fn run_with_limits(
         return Err(NEEDS_HOST);
     }
 
-    let plan = validate_and_plan_args(args)?;
     let repo_dirs = resolve_repo_dirs(&effective_root)?;
     if !plan.skip_config_overrides
         && let Some(dirs) = repo_dirs.as_ref()
@@ -163,7 +167,137 @@ fn run_with_limits(
         cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     }
 
-    execute_bounded(&mut cmd, timeout, max_stdout_bytes)
+    Ok(cmd)
+}
+
+// Keep delegation on the preparation side. A failed spawn can already have
+// started Git (for example, if assigning the Windows job object failed).
+pub(super) struct PreparedWrite {
+    command: Command,
+    input: Option<Vec<u8>>,
+}
+
+fn check_write_target(root: &Path, verb: &str) -> Result<(), &'static str> {
+    let dirs = resolve_repo_dirs(root)?.ok_or(NEEDS_HOST)?;
+    if dirs.work_tree.as_deref() != Some(root) {
+        return Err(NEEDS_HOST);
+    }
+    ensure_safe_repo_config(&dirs)?;
+    for name in ["index", "HEAD"] {
+        match fs::symlink_metadata(dirs.git_dir.join(name)) {
+            Ok(meta) if meta.is_file() && !is_symlink_or_reparse(&meta) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound && name == "index" => {}
+            _ => return Err(NEEDS_HOST),
+        }
+    }
+    // Native reads suppress hooks. Explicit writes must never silently skip
+    // a configured hook or a signing step that may need user interaction.
+    if verb != "restore" {
+        let hooks = dirs.common_dir.join("hooks");
+        match fs::symlink_metadata(&hooks) {
+            Ok(meta) if meta.is_dir() && !is_symlink_or_reparse(&meta) => {
+                for hook in fs::read_dir(&hooks).map_err(|_| NEEDS_HOST)? {
+                    let name = hook.map_err(|_| NEEDS_HOST)?.file_name();
+                    if !name.to_str().is_some_and(|n| n.ends_with(".sample")) {
+                        return Err(NEEDS_HOST);
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            _ => return Err(NEEDS_HOST),
+        }
+    }
+    let config = run(root, &["config", "--null", "--list"])?;
+    for line in config.split_terminator('\0') {
+        let (key, value) = line.split_once('\n').unwrap_or((line, ""));
+        match key {
+            "core.worktree" | "core.sparsecheckout" | "extensions.partialclone" => {
+                return Err(NEEDS_HOST);
+            }
+            "core.hookspath" if verb != "restore" => return Err(NEEDS_HOST),
+            "commit.gpgsign"
+                if verb == "commit"
+                    && !matches!(
+                        value.to_ascii_lowercase().as_str(),
+                        "false" | "off" | "no" | "0"
+                    ) =>
+            {
+                return Err(NEEDS_HOST);
+            }
+            _ if key.starts_with("merge.") && key.ends_with(".driver") => return Err(NEEDS_HOST),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn prepare_write(
+    root: &Path,
+    plan: super::WritePlan,
+) -> Result<PreparedWrite, &'static str> {
+    let super::WritePlan { mut args, stdin } = plan;
+    let verb = args.first().ok_or("invalid_request")?.as_str();
+    let allowed = match verb {
+        "commit" => stdin
+            .as_ref()
+            .is_some_and(|v| !v.is_empty() && v.len() <= 3 * 65_536),
+        "restore" | "switch" => stdin.is_none(),
+        "stash" => {
+            stdin.is_none()
+                && matches!(
+                    args.get(1).map(String::as_str),
+                    Some("push" | "apply" | "pop" | "drop")
+                )
+        }
+        _ => false,
+    };
+    if !allowed || args.iter().any(|a| a.contains('\0')) {
+        return Err("invalid_request");
+    }
+    check_write_target(root, verb)?;
+    args.insert(0, "--literal-pathspecs".into());
+    let mut command = build_command(
+        root,
+        ArgPlan {
+            skip_config_overrides: false,
+            final_args: args,
+        },
+    )?;
+    command.stdout(Stdio::null());
+    if stdin.is_some() {
+        command.stdin(Stdio::piped());
+    }
+    Ok(PreparedWrite {
+        command,
+        input: stdin,
+    })
+}
+
+impl PreparedWrite {
+    pub(super) fn execute(mut self) -> Result<(), &'static str> {
+        const FAILED: &str = "request_failed";
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut guard = ChildGuard::spawn(&mut self.command).map_err(|_| FAILED)?;
+        let writer = if let Some(input) = self.input {
+            let mut pipe = guard.child.stdin.take().ok_or(FAILED)?;
+            Some(
+                thread::Builder::new()
+                    .name("kettu-git-stdin".into())
+                    .spawn(move || pipe.write_all(&input))
+                    .map_err(|_| FAILED)?,
+            )
+        } else {
+            None
+        };
+        let result = guard.wait_until(deadline);
+        if result.is_none() {
+            guard.terminate_and_reap();
+        }
+        if let Some(writer) = writer {
+            writer.join().map_err(|_| FAILED)?.map_err(|_| FAILED)?;
+        }
+        result.filter(ExitStatus::success).map(|_| ()).ok_or(FAILED)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -291,6 +425,17 @@ fn validate_and_plan_args(args: &[&str]) -> Result<ArgPlan, &'static str> {
             {
                 return Err(NEEDS_HOST);
             }
+            Ok(ArgPlan {
+                skip_config_overrides: false,
+                final_args: owned(),
+            })
+        }
+        "stash"
+            if rest.first() == Some(&"list")
+                && rest[1..].iter().all(|arg| {
+                    *arg == "-z" || arg.starts_with("--format=") || arg.starts_with("--max-count=")
+                }) =>
+        {
             Ok(ArgPlan {
                 skip_config_overrides: false,
                 final_args: owned(),

@@ -640,6 +640,7 @@ import type {
   ToolSwitchAgentParams,
 } from './session-tools/types'
 import { resumeFailure, sessionGone, type ResumeFailure } from './resume-failure'
+import { hostKernel } from './native-kernel'
 import { loadSessionQuietly, resumeOrAgyLoad } from './sessions/quiet-load'
 import { classifySessionFailure } from './session-failure'
 import {
@@ -875,6 +876,7 @@ import {
   type PendingRequest,
   type SteerOutcome,
 } from './sessions/live'
+import { advanceTurn, turnHandoff } from './native-turn-lifecycle'
 import { SessionEntryMap } from './sessions/entry-map'
 import {
   type SessionTimings,
@@ -29681,105 +29683,128 @@ export class SessionManager {
    * when it is, for the prompt Send now chose.
    */
   private drainQueue(live: Live, chosen = false): void {
-    if (this.restartHoldsTurns(live)) {
-      if (chosen) live.restart!.sendNext = true
-      return
-    }
-    if (
-      this.stopped ||
-      this.runsHeld() ||
-      !this.isLiveCurrent(live.id, live) ||
-      live.applyingPendingSwitch ||
-      this.hasActiveTransition(live) ||
-      this.isTeardownPending(live.id) ||
-      this.hasSendingSteer(live)
-    ) {
-      return
-    }
-    if (live.record.origin === 'subagent' && !this.isLiveDirectPromptableSwarmWorker(live.id)) {
-      return
-    }
-    if (!this.deps.agents.has(live.record.agentId)) {
-      return
-    }
-    const { status, queue, queuePaused } = live.thread.session
-    if (
-      queue.length === 0 ||
-      (queuePaused && !chosen) ||
-      (!canSend(status) && status !== 'auth_required' && status !== 'failed') ||
-      this.waitsForWorktree(live)
-    ) {
-      return
-    }
-    // The answer sends what waits, once it is there.
-    if (this.pluginRouting.waiting(live.id)) return
-    if (this.atLimit.evaluatePreSendSwitchForLive(live) !== null || this.atLimit.routesNext(live)) {
-      void this.atLimit.runPreSendSwitchAndDrainQueue(live, chosen)
-      return
-    }
-    if (this.deps.agents.isDisabled?.(live.record.agentId) === true || !canSend(status)) {
-      return
-    }
-    if (this.botLevels.isChatAboveCeiling(live)) {
-      void this.botLevels.capChatThenDrain(live, chosen)
-      return
-    }
-    // Kettu's own messages that are no longer due, such as a reminder for a step that reported
-    // meanwhile, are dropped as their turn comes.
-    const start = queue.findIndex((item) => live.kettuQueued.get(item.id)?.due?.() !== false)
-    const dropped = start === -1 ? queue : queue.slice(0, start)
-    for (const item of dropped) {
-      this.cancelPreparingSteer(live, item.id)
-      live.queuedBy.delete(item.id)
-      live.queuedLanguages.delete(item.id)
-      const meta = live.kettuQueued.get(item.id)
-      live.kettuQueued.delete(item.id)
-      meta?.onDropped?.()
-    }
-    const [next, ...rest] = queue.slice(dropped.length)
-    if (!next) {
-      this.update(live, { queue: [], queuePaused: false })
-      this.persist(live)
-      return
-    }
-    if (this.outsideTurns.waitsForHelpers(live, next)) {
-      if (dropped.length > 0) {
-        this.update(live, { queue: [next, ...rest] })
+    const dispatch = new (hostKernel().NativeTurnDispatch)(chosen)
+    for (;;) {
+      const { status, queue, queuePaused } = live.thread.session
+      const isSubagent = live.record.origin === 'subagent'
+      let step = dispatch.submitPreflight({
+        restartHoldsTurns: this.restartHoldsTurns(live),
+        stopped: this.stopped,
+        runsHeld: this.runsHeld(),
+        liveCurrent: this.isLiveCurrent(live.id, live),
+        applyingPendingSwitch: Boolean(live.applyingPendingSwitch),
+        hasActiveTransition: this.hasActiveTransition(live),
+        teardownPending: this.isTeardownPending(live.id),
+        hasSendingSteer: this.hasSendingSteer(live),
+        isSubagent,
+        directPromptableSwarmWorker: isSubagent
+          ? this.isLiveDirectPromptableSwarmWorker(live.id)
+          : false,
+        agentRegistered: this.deps.agents.has(live.record.agentId),
+        status,
+        queueLen: queue.length,
+        queuePaused,
+        waitsForWorktree: this.waitsForWorktree(live),
+        pluginRoutingWaiting: this.pluginRouting.waiting(live.id),
+      })
+      if (step.action === 'mark_restart_send_next') {
+        live.restart!.sendNext = true
+        return
+      }
+      if (step.action !== 'need_routing') return
+
+      // Short-circuit routesNext when a pre-send limit switch already applies.
+      const preSendSwitch = this.atLimit.evaluatePreSendSwitchForLive(live) !== null
+      const routesNext = preSendSwitch ? false : this.atLimit.routesNext(live)
+      step = dispatch.submitRouting(preSendSwitch, routesNext)
+      if (step.action === 'run_pre_send_switch') {
+        void this.atLimit.runPreSendSwitchAndDrainQueue(live, step.chosen)
+        return
+      }
+      if (step.action !== 'need_availability') return
+
+      const agentDisabled = this.deps.agents.isDisabled?.(live.record.agentId) === true
+      const chatAboveCeiling = agentDisabled ? false : this.botLevels.isChatAboveCeiling(live)
+      step = dispatch.submitAvailability(agentDisabled, chatAboveCeiling)
+      if (step.action === 'cap_bot_chat') {
+        void this.botLevels.capChatThenDrain(live, step.chosen)
+        return
+      }
+      if (step.action !== 'need_expiry') return
+
+      // Kettu's own messages that are no longer due, such as a reminder for a step that reported
+      // meanwhile, are dropped lazily from the head as their turn comes.
+      const firstDue = queue.findIndex((item) => live.kettuQueued.get(item.id)?.due?.() !== false)
+      step = dispatch.submitExpiry(firstDue === -1 ? null : firstDue)
+      for (let i = 0; i < step.dropCount; i++) {
+        const item = queue[i]!
+        this.cancelPreparingSteer(live, item.id)
+        live.queuedBy.delete(item.id)
+        live.queuedLanguages.delete(item.id)
+        const meta = live.kettuQueued.get(item.id)
+        live.kettuQueued.delete(item.id)
+        meta?.onDropped?.()
+      }
+      if (step.action === 'drop_all_and_clear') {
+        this.update(live, { queue: [], queuePaused: false })
         this.persist(live)
+        return
+      }
+      if (step.action !== 'need_helpers_and_context') return
+
+      const next = queue[step.nextIndex]!
+      const waitsForHelpers = this.outsideTurns.waitsForHelpers(live, next)
+      const firstBlock = waitsForHelpers ? undefined : next.content[0]
+      const usage = waitsForHelpers ? undefined : live.thread.session.usage
+      step = dispatch.submitHelpersAndContext({
+        waitsForHelpers,
+        firstTextPrefix:
+          firstBlock?.type === 'text' ? firstBlock.text.trimStart().slice(0, 16) : null,
+        usageUsed: usage?.used ?? null,
+        usageSize: usage?.size ?? null,
+        usagePending: usage?.pending === true,
+      })
+      if (step.action === 'wait_for_helpers') {
+        if (step.persistTrimmedQueue) {
+          this.update(live, { queue: queue.slice(step.keepFromIndex) })
+          this.persist(live)
+        }
+        return
+      }
+      if (step.action === 'need_auto_compact') {
+        step = dispatch.submitAutoCompact(this.canAutoCompact(live))
+        if (step.action === 'start_auto_compact') {
+          if (step.persistTrimmedQueue) {
+            this.update(live, { queue: queue.slice(step.keepFromIndex) })
+            this.persist(live)
+          }
+          this.startAutoCompact(live, { chosen: step.chosen })
+          return
+        }
+      }
+      if (step.action !== 'prepare_delivery') return
+
+      const rest = queue.slice(step.restFromIndex)
+      this.cancelPreparingSteer(live, next.id)
+      this.update(live, { queue: rest, ...(step.clearQueuePaused ? { queuePaused: false } : {}) })
+      const queuedBy = live.queuedBy.get(next.id)
+      live.queuedBy.delete(next.id)
+      const queuedLanguage = live.queuedLanguages.get(next.id)
+      live.queuedLanguages.delete(next.id)
+      const meta = live.kettuQueued.get(next.id)
+      live.kettuQueued.delete(next.id)
+      meta?.onDelivered?.()
+      step = dispatch.submitDeliveryGate(this.refuseUnheld(live, next))
+      if (step.action === 'redrain') continue
+      if (step.action !== 'send_queued') return
+      this.sendQueued(live, next, queuedBy, queuedLanguage)
+      if (meta?.beforeDelivery && live.turn) {
+        const ready = meta.beforeDelivery()
+        // A turn stopped before its prompt goes never waits for it.
+        ready.catch(() => {})
+        live.turn.ready = ready
       }
       return
-    }
-    if (
-      !isCompactCommand(next.content) &&
-      isContextWindowFull(live.thread.session.usage) &&
-      this.canAutoCompact(live)
-    ) {
-      if (dropped.length > 0) {
-        this.update(live, { queue: [next, ...rest] })
-        this.persist(live)
-      }
-      this.startAutoCompact(live, { chosen })
-      return
-    }
-    this.cancelPreparingSteer(live, next.id)
-    this.update(live, { queue: rest, ...(rest.length === 0 ? { queuePaused: false } : {}) })
-    const queuedBy = live.queuedBy.get(next.id)
-    live.queuedBy.delete(next.id)
-    const queuedLanguage = live.queuedLanguages.get(next.id)
-    live.queuedLanguages.delete(next.id)
-    const meta = live.kettuQueued.get(next.id)
-    live.kettuQueued.delete(next.id)
-    meta?.onDelivered?.()
-    if (this.refuseUnheld(live, next)) {
-      this.drainQueue(live)
-      return
-    }
-    this.sendQueued(live, next, queuedBy, queuedLanguage)
-    if (meta?.beforeDelivery && live.turn) {
-      const ready = meta.beforeDelivery()
-      // A turn stopped before its prompt goes never waits for it.
-      ready.catch(() => {})
-      live.turn.ready = ready
     }
   }
 
@@ -31357,7 +31382,11 @@ export class SessionManager {
       ? (fallbackTitle(turn.content) ?? '')
       : undefined
     for (;;) {
-      turn.promptDispatched = false
+      const preparing = advanceTurn(turn, 'prepare')
+      if (preparing !== 'prepare') {
+        if (preparing === 'settle' && !isTurnStale()) this.endTurn(live, turn, 'cancelled', null)
+        return
+      }
       let connection: AgentConnection
       try {
         if (
@@ -31611,7 +31640,11 @@ export class SessionManager {
           }
           return
         }
-        turn.promptDispatched = true
+        const dispatch = advanceTurn(turn, 'dispatch')
+        if (dispatch !== 'send') {
+          if (dispatch === 'settle' && !isTurnStale()) this.endTurn(live, turn, 'cancelled', null)
+          return
+        }
         this.toolReminders.turn(live)
         if (harnessOf(live.record.agentId) === 'codex') {
           turn.codexModel = this.activeCodexModelOf(live)
@@ -33140,8 +33173,7 @@ export class SessionManager {
     failure: SessionEndedFailure | null = null,
     compactionError = false,
   ): string | null {
-    const first = !turn.ended
-    turn.ended = true
+    const first = advanceTurn(turn, 'finish') === 'finish'
     // After the caller sets the session's status, which the plugins read with the summary.
     if (first && this.deps.plugins?.wants('session.turnEnded')) {
       const durationMs = Math.max(0, this.now() - turn.startedAt)
@@ -33366,15 +33398,10 @@ export class SessionManager {
     tokens: TokenTotals | null,
     models: ModelTokens[] = [],
   ): void {
-    // When `stop_session` cancelled this turn, preserve an explicit cancelled terminal state even
-    // if the agent's prompt response raced and resolved with `end_turn`.
-    if (turn.suppressReport) stopReason = 'cancelled'
-    else if (turn.endedFromWait && stopReason === 'cancelled') stopReason = 'end_turn'
+    const handoff = turnHandoff(turn, stopReason, live.sendNext, live.sendNextInterSession)
+    stopReason = handoff.reason
+    const { chosen, chosenInterSession } = handoff
     if (stopReason !== 'cancelled') this.atLimit.clearRelayChain(live.id)
-    // The prompt Send now chose goes next, whether the stop landed or the turn finished first.
-    const chosen = live.sendNext && (stopReason === 'cancelled' || stopReason === 'end_turn')
-    const chosenInterSession =
-      live.sendNextInterSession && (stopReason === 'cancelled' || stopReason === 'end_turn')
     const now = this.now()
     const usageModel = usageModelOf(live.thread.session.config)
     const agentStatus = this.deps.agents.has(live.record.agentId)
@@ -36044,7 +36071,8 @@ export class SessionManager {
       }
       return
     }
-    if (turn.cancelRequested) {
+    const cancel = advanceTurn(turn, 'cancel', !!live.connection)
+    if (cancel === 'pending' || cancel === 'ignore') {
       if (live.startSignal?.aborted && live.heldFirst) live.heldFirst = null
       if (this.blockingWaitingCount(live) > 0) {
         this.clearPermissions(live, 'cancelled', true)
@@ -36055,7 +36083,6 @@ export class SessionManager {
       }
       return
     }
-    turn.cancelRequested = true
     this.idleReports.cancelWaitingReport(live.id)
     this.deps.turnStopped?.(live.id)
     const cancelTrace: TurnCancelTrace = {
@@ -36074,7 +36101,7 @@ export class SessionManager {
     if (live.thread.session.thinkingTokens != null) this.update(live, { thinkingTokens: null })
     // Exclude user-cancelled turns from the persisted running snapshot immediately.
     this.syncRunningSnapshot()
-    if (!live.connection || turn.promptDispatched === false) {
+    if (!live.connection || cancel === 'settle') {
       // Still attaching or preparing the prompt: abort any in-flight attach and end the turn
       // immediately so an idle adapter never receives a late prompt after Stop. Leave any
       // in-flight `applyRewind` connect untouched so the pending rewind cut still settles cleanly.
@@ -36098,7 +36125,7 @@ export class SessionManager {
     // indefinitely and prevent subsequent Stop attempts from taking effect.
     const ended = new Promise<void>((resolve) => turn.ends.push(resolve))
     turn.fallback = setTimeout(() => {
-      if (turn.ended) return
+      if (advanceTurn(turn, 'cancelTimeout') !== 'expire') return
       cancelTrace.fallbackTriggered = true
       this.emit(live, [
         {
@@ -36157,7 +36184,7 @@ export class SessionManager {
     try {
       await Promise.race([cancelling, ended])
     } catch (error) {
-      if (turn.ended) return
+      if (advanceTurn(turn, 'cancelFailed') !== 'resume') return
       cancelTrace.dispatchedAt = performance.now()
       cancelTrace.dispatchOutcome = 'failed'
       this.deps.diagnostics.log('warn', 'session cancel dispatch failed', {
@@ -36170,7 +36197,6 @@ export class SessionManager {
       turn.cancelTrace = undefined
       if (turn.fallback) clearTimeout(turn.fallback)
       turn.fallback = null
-      turn.cancelRequested = false
       this.syncRunningSnapshot()
       throw agentError(error)
     }

@@ -173,7 +173,7 @@ impl Workspace {
         let main = service == "git"
             && matches!(
                 data["action"].as_str(),
-                Some("workspace" | "workspaceBranches")
+                Some("workspace" | "workspaceBranches" | "workspaceSwitch")
             );
         let scope = self
             .directory
@@ -182,28 +182,32 @@ impl Workspace {
         match service {
             "git" if self.directory.projects.get(&scope.base) == Some(&true) => {
                 let git = &mut self.git;
-                if !self.terminals.lock().is_ok_and(|tabs| tabs.has_tabs())
-                    || !matches!(
-                        data["action"].as_str(),
-                        Some("status" | "workspace" | "workspaceBranches" | "diff")
-                    )
-                {
+                if !self.terminals.lock().is_ok_and(|tabs| tabs.has_tabs()) {
                     return git.handle(profile, Path::new(project), id, token, data);
                 }
                 let directory = &self.directory;
                 let terminals = &self.terminals;
-                inbox.during_git(||git.handle(profile,Path::new(project),id,token,data),|cmd|{
-                    let Request::Service{service:"terminal",token,data}=&cmd.request else{return None};
-                    if *token==0||!matches!(data["action"].as_str(),Some("input"|"resize"|"scroll"|"clear"|"search"|"rename"))
-                        || !data["terminal"].as_str()?.starts_with("native-"){return None}
-                    let scope=directory.scope(cmd.id,data["project"].as_str()?,false)?;
-                    let mut frame=json!({"op":"service","v":VERSION,"id":cmd.id,"service":"terminal","token":token});
-                    match terminals.lock().ok()?.handle(profile,settings,&scope,data){
-                        Ok(value)=>frame["data"]=value,
-                        Err(reason)=>frame["error"]=json!(reason),
-                    }
-                    serde_json::from_value(frame).ok()
-                })
+                inbox.during_git(
+                    || git.handle(profile, Path::new(project), id, token, data),
+                    |cmd| {
+                        let Request::Service { service: "terminal", token, data } = &cmd.request else {
+                            return None;
+                        };
+                        if *token == 0
+                            || !matches!(data["action"].as_str(), Some("input" | "resize" | "scroll" | "clear" | "search" | "rename"))
+                            || !data["terminal"].as_str()?.starts_with("native-")
+                        {
+                            return None;
+                        }
+                        let scope = directory.scope(cmd.id, data["project"].as_str()?, false)?;
+                        let mut frame = json!({"op":"service","v":VERSION,"id":cmd.id,"service":"terminal","token":token});
+                        match terminals.lock().ok()?.handle(profile, settings, &scope, data) {
+                            Ok(value) => frame["data"] = value,
+                            Err(reason) => frame["error"] = json!(reason),
+                        }
+                        serde_json::from_value(frame).ok()
+                    },
+                )
             }
             "terminal" => self
                 .terminals

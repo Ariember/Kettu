@@ -13,7 +13,16 @@ export interface GitResume {
     branch?: string | null
     oid?: string | null
     operation?: string | null
-    files?: Array<{ path: string; status: string; oldPath: string | null }> | null
+    files?: Array<{
+      path: string
+      status: string
+      oldPath: string | null
+      insertions?: number | null
+      deletions?: number | null
+    }> | null
+    branches?: string[]
+    remotes?: string[]
+    stashes?: [string, string][]
   }
 }
 

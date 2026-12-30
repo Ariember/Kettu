@@ -35,6 +35,8 @@ mod remote_clipboard;
 mod remote_codec;
 mod repositories;
 mod search;
+mod send_ledger;
+mod send_recovery;
 mod sqlite;
 mod ssh;
 mod ssh_command;
@@ -46,6 +48,8 @@ mod thread_query;
 mod thread_storage;
 mod thread_write;
 mod transfer;
+mod turn_dispatch;
+mod turn_lifecycle;
 mod undo;
 mod usage_lines;
 mod usage_records;
@@ -100,6 +104,8 @@ pub use search::{
     extract_search_message_changes, extract_search_message_text, fold_search_text,
     is_search_deferred_entry, is_search_global_tool_card, match_search_spans_utf16,
 };
+pub use send_ledger::*;
+pub use send_recovery::*;
 pub use sqlite::NativeSqliteDatabase;
 pub use ssh::spawn_ssh;
 pub use ssh_command::create_ssh_command_cancel;
@@ -107,6 +113,8 @@ pub use state_file::{quarantine_state_file, read_state_file, write_state_file_at
 pub use terminal::spawn_pty;
 pub use terminal_process::*;
 pub use transfer::*;
+pub use turn_dispatch::*;
+pub use turn_lifecycle::*;
 pub use undo::{
     NativeTurnUndoSession, turn_undo_apply, turn_undo_collect_ops, turn_undo_diff_digests,
     turn_undo_open_apply, turn_undo_preview,

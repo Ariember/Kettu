@@ -953,12 +953,35 @@ export class GitService {
         (current.status.operation?.kind ?? null) === view.operation &&
         Array.isArray(view.files) &&
         current.files.length === view.files.length &&
-        view.files.every(({ path, status, oldPath }, index) => {
+        view.files.every(({ path, status, oldPath, insertions, deletions }, index) => {
           const file = current.files[index]!
-          return file.path === path && file.oldPath === oldPath && file.status === status
+          return (
+            file.path === path &&
+            file.oldPath === oldPath &&
+            file.status === status &&
+            (insertions === undefined || insertions === file.insertions) &&
+            (deletions === undefined || deletions === file.deletions)
+          )
         })
-      )
+      ) {
+        // Revalidate only the choices already displayed before the sidecar started.
+        if (view.branches || view.remotes) {
+          const branches = new Set(view.branches)
+          const remotes = new Set(view.remotes)
+          await this.handle(id, version, { action: 'branches', project, version })
+          for (const name of current.branches)
+            if (!branches.has(name)) current.branches.delete(name)
+          for (const name of current.remotes) if (!remotes.has(name)) current.remotes.delete(name)
+        }
+        if (view.stashes) {
+          const stashes = new Map(view.stashes)
+          await this.handle(id, version, { action: 'stashes', project, version })
+          for (const [ref, oid] of current.stashes) {
+            if (stashes.get(ref) !== oid) current.stashes.delete(ref)
+          }
+        }
         return
+      }
     } catch {
       // The row can disappear while the sidecar is starting.
     }

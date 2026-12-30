@@ -481,7 +481,22 @@ export async function verifyLiveGit(GitService) {
   await service.restoreGit({ view })
   assert.deepEqual(service.sleepGit().view, { id: 7, project, version: restoredVersion })
   assert.equal((await send({ ...diff, version: restoredVersion })).kind, 'text')
+  await service.restoreGit({ view: { ...view, branches: [], stashes: [] } })
+  await invalid({ ...change, version: restoredVersion })
+  const applyRestored = {
+    action: 'stashApply',
+    project,
+    version: restoredVersion,
+    ref: 'stash@{0}',
+    oid: stashOid,
+  }
+  await invalid(applyRestored)
+  await service.restoreGit({
+    view: { ...view, branches: ['feature'], stashes: [['stash@{0}', graphOid]] },
+  })
+  await invalid(applyRestored)
   for (const outdated of [
+    { ...view, files: view.files.map((f) => ({ ...f, insertions: 999 })) },
     { ...view, oid: graphOid },
     { ...view, branch: 'different' },
     { ...view, files: view.files.map((f) => ({ ...f, path: 'different.txt' })) },
@@ -834,6 +849,21 @@ export async function verifyLiveGit(GitService) {
     'git.stashApply',
     { projectPath: project, ref: 'stash@{0}', oid: stashOid },
   ])
+
+  const resumeRepo = await load()
+  const resumeVersion = token
+  const listedView = {
+    ...resumeRepo,
+    id: 7,
+    project,
+    version: resumeVersion,
+    branches: ['feature'],
+    stashes: [['stash@{0}', stashOid]],
+  }
+  await service.restoreGit({ view: listedView })
+  assert.deepEqual(await send({ ...change, version: resumeVersion }), { kind: 'done' })
+  await service.restoreGit({ view: listedView })
+  assert.deepEqual(await send({ ...applyRestored, version: resumeVersion }), { kind: 'done' })
 
   await load()
   const stashPopVer = token

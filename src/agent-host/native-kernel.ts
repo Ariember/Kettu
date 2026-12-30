@@ -11,6 +11,10 @@ import type { NativeTransferKernel } from '../remote-host/native-transfer'
 import type { NativeWslKernel } from '../remote-host/native-wsl'
 import type { NativeZipStreamKernel } from '../remote-host/native-zip-stream'
 import type { NativeTerminalProcessKernel } from '../terminal-host/native-process'
+import type { SendLedgerKernel } from './native-send-ledger'
+import type { SendRecoveryKernel } from './native-send-recovery'
+import type { TurnDispatchKernel } from './native-turn-dispatch'
+import type { TurnLifecycleKernel } from './native-turn-lifecycle'
 import type { NativeAgyMetadataKernel } from './acp/agy-proto'
 import type { PorcelainStatusSnapshot } from './git/parse'
 import type { NativeMcpConfigKernel } from './marketplace/mcp-config'
@@ -64,6 +68,10 @@ export interface ScreenHandle {
 export interface HostKernel
   extends
     NativeAgyMetadataKernel,
+    SendLedgerKernel,
+    SendRecoveryKernel,
+    TurnDispatchKernel,
+    TurnLifecycleKernel,
     NativeArchiveKernel,
     NativeZipKernel,
     NativeZipWriteKernel,

@@ -1,80 +1,71 @@
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { HostParams, HostResult } from '@shared/agent-host'
-import {
-  confirmSend,
-  fingerprint,
-  mayHaveArrived,
-  nextSend,
-  type PendingSend,
-} from '@shared/pending-send'
-import { isPortError } from '@shared/port-rpc'
+import { fingerprint } from '@shared/pending-send'
+import { isPortError, portErrorCode } from '@shared/port-rpc'
 import type { UserContent } from '@shared/thread'
+import { hostKernel } from '../../../src/agent-host/native-kernel'
+import type { NativeSendRecoveryHandle } from '../../../src/agent-host/native-send-recovery'
 import { sendLiveMessage, type LiveMessage, type SendLiveMessageOptions } from './live-attachments'
 import { PreviewError } from './protocol'
 import type { HostRequester } from './replica'
 
 type Method = 'sessions.create' | 'sessions.prompt' | 'sessions.queue'
-type Attempt = {
-  row: number
-  pending: PendingSend
-  content: UserContent[]
-  controller: AbortController
-  confirmed: boolean
-}
 
-// Keep at most the same number of unanswered messages as the desktop renderer.
-const MAX_KEPT = 200
-// A quick status response can recover a lost acknowledgement in the same submit. Longer
-// confirmation runs separately so Stop, detach and subsequent submissions can proceed.
-const ACK_GRACE_MS = 500
+function errorInfo(error: unknown): { code: string | null; message: string | null } {
+  if (isPortError(error)) return { code: error.code, message: error.message }
+  return { code: portErrorCode(error), message: null }
+}
 
 // A restriction, a timeout or a validation error about another field cannot prove the
 // host rejected this send before dispatch. Only a named, unsupported field can do that.
 export function rejectsUnarchive(error: unknown): boolean {
-  if (!isPortError(error) || error.code !== 'invalid_params') return false
-  return (
-    /\b(?:unknown|unexpected|unrecognised|unrecognized|unsupported)\s+(?:(?:key|field|param(?:eter)?|option|property|argument)(?:\(s\))?(?: in object)?\s*[:=]?\s*)?["'\x60]?unarchive\b/i.test(
-      error.message,
-    ) ||
-    /\bunarchive\b["'\x60]?\s+(?:is\s+)?(?:not (?:supported|recognised|recognized)|unknown|unsupported)\b/i.test(
-      error.message,
-    ) ||
-    /(?:未知|不支持|无法识别)(?:的)?(?:字段|参数|选项)\s*[:：]?\s*["'“]?unarchive\b/i.test(
-      error.message,
-    )
-  )
+  if (!isPortError(error)) return false
+  return hostKernel().sendRecoveryRejectsUnarchive(error.code, error.message)
 }
 
 export class LiveSends {
-  private readonly unanswered = new Map<string, Attempt>()
-  private readonly restoreSends = new Map<number, symbol>()
+  private readonly native: NativeSendRecoveryHandle
+  private readonly controllers = new Map<number, AbortController>()
+  private readonly contentByAttempt = new Map<number, UserContent[]>()
 
   constructor(
     private readonly port: HostRequester,
     private readonly attachments: SendLiveMessageOptions,
-  ) {}
+  ) {
+    const { NativeSendRecovery } = hostKernel()
+    this.native = new NativeSendRecovery()
+  }
 
   stopWatching(row: number): void {
-    this.restoreSends.delete(row)
-    for (const attempt of this.unanswered.values()) {
-      if (attempt.row === row) attempt.controller.abort()
-    }
+    this.abortAttempts(this.native.stopWatching(row))
   }
 
   canSleep(): boolean {
-    return !this.unanswered.size && !this.restoreSends.size
+    return this.native.canSleep()
   }
 
   close(): void {
-    this.restoreSends.clear()
-    for (const attempt of this.unanswered.values()) attempt.controller.abort()
-    this.unanswered.clear()
+    const cleanup = this.native.close()
+    this.applyCleanup(cleanup.abortAttemptIds, cleanup.dropContentAttemptIds)
+    for (const controller of this.controllers.values()) controller.abort()
+    this.controllers.clear()
+    this.contentByAttempt.clear()
   }
 
-  private forget(key: string): void {
-    this.unanswered.get(key)?.controller.abort()
-    this.unanswered.delete(key)
+  private abortAttempts(ids: readonly number[]): void {
+    for (const id of ids) {
+      const controller = this.controllers.get(id)
+      if (controller) {
+        this.controllers.delete(id)
+        controller.abort()
+      }
+    }
+  }
+
+  private applyCleanup(abortIds: readonly number[], dropContentIds: readonly number[]): void {
+    this.abortAttempts(abortIds)
+    for (const id of dropContentIds) this.contentByAttempt.delete(id)
   }
 
   async send<M extends Method>(
@@ -87,33 +78,56 @@ export class LiveSends {
     prepare: (content: UserContent[]) => HostParams<M> | Promise<HostParams<M>>,
     restore?: (current: () => boolean) => Promise<void>,
   ): Promise<HostResult<M>> {
-    // Detach can arrive while files are still uploading, before the first RPC.
-    const token = restore ? Symbol() : undefined
-    if (token) {
-      if (this.restoreSends.has(message.id)) throw new PreviewError('session_busy')
-      this.restoreSends.set(message.id, token)
+    const remote = this.attachments.remote === true
+    // Desktop queue tokens and subscription epochs change on retry. Attachment IDs are
+    // allocated at upload, so identify the original selection and keep its staged refs.
+    const begin = this.native.beginSend({
+      remote,
+      method,
+      row: message.id,
+      hasRestore: Boolean(restore),
+      ...(remote
+        ? {
+            scope,
+            messageFp: fingerprint([
+              message.text,
+              message.attachments,
+              message.pluginMentions,
+              message.terminalRefs,
+            ]),
+            optionsFp: fingerprint([method, options]),
+            candidateRequestId: randomUUID(),
+          }
+        : {}),
+    })
+    if (begin.status === 'busy' || begin.sendId === null) {
+      throw new PreviewError('session_busy')
     }
+    const sendId = begin.sendId
     const release = () => {
-      if (token && this.restoreSends.get(message.id) === token) this.restoreSends.delete(message.id)
+      this.native.finishSend(sendId)
     }
-    const canRestore = () => current() && this.restoreSends.get(message.id) === token
+    const canRestore = () => this.native.canRestore(sendId, current())
+
     let restoredParams: HostParams<M> | undefined
     const request = async (params: HostParams<M>, first: boolean): Promise<HostResult<M>> => {
-      if (token && !canRestore()) throw new PreviewError('session_closed')
-      if (restoredParams) return this.port.request(method, restoredParams)
-      if (
-        !first ||
-        !restore ||
-        method === 'sessions.create' ||
-        !('unarchive' in params) ||
-        params.unarchive !== true
-      ) {
-        return this.port.request(method, params)
+      const hasUnarchive = 'unarchive' in params && params.unarchive === true
+      const plan = this.native.planRequest(sendId, first, hasUnarchive, current())
+      if (plan === 'session_closed') throw new PreviewError('session_closed')
+      if (plan === 'send_plain') {
+        if (!restoredParams) {
+          const plain = { ...params } as HostParams<M> & { unarchive?: boolean }
+          delete plain.unarchive
+          restoredParams = plain
+        }
+        return this.port.request(method, restoredParams)
       }
       try {
         return await this.port.request(method, params)
       } catch (error) {
-        if (!rejectsUnarchive(error) || !canRestore()) throw error
+        const { code, message: errorMessage } = errorInfo(error)
+        const action = this.native.onRequestError(sendId, code, errorMessage, current())
+        if (action !== 'restore_and_retry' || !restore) throw error
       }
       try {
         await restore(canRestore)
@@ -121,13 +135,16 @@ export class LiveSends {
         // The restore RPC may have timed out, but the send was definitively rejected.
         throw error instanceof PreviewError ? error : new PreviewError('request_failed')
       }
-      if (!canRestore()) throw new PreviewError('session_closed')
+      if (this.native.onRestoreComplete(sendId, current()) === 'session_closed') {
+        throw new PreviewError('session_closed')
+      }
       const plain = { ...params } as HostParams<M> & { unarchive?: boolean }
       delete plain.unarchive
       restoredParams = plain
       return this.port.request(method, plain)
     }
-    if (!this.attachments.remote) {
+
+    if (begin.status === 'local') {
       return sendLiveMessage(
         this.port,
         message,
@@ -137,93 +154,153 @@ export class LiveSends {
       ).finally(release)
     }
 
-    // Desktop queue tokens and subscription epochs change on retry. Attachment IDs are
-    // allocated at upload, so identify the original selection and keep its staged refs.
-    const { id: row, text, attachments, pluginMentions, terminalRefs } = message
-    const sent = {
-      scope,
-      message: fingerprint([text, attachments, pluginMentions, terminalRefs]),
-      options: fingerprint([method, options]),
-    }
-    const key = JSON.stringify([row, scope, sent.message, sent.options])
-    const before = this.unanswered.get(key)
-    const pending = nextSend(before?.pending, sent, randomUUID)
+    const reusedContent =
+      begin.reusedAttemptId !== null ? this.contentByAttempt.get(begin.reusedAttemptId) : undefined
     type Answer = { value: HostResult<M> } | { unanswered: unknown }
     const submit = async (content: UserContent[]): Promise<Answer> => {
       const params = await prepare(content)
-      if (!current()) throw new PreviewError('session_closed')
-      const issue = (first = false) => request({ ...params, requestId: pending.requestId }, first)
-      this.forget(key)
-      if (before?.confirmed && method === 'sessions.prompt') {
+      const dispatch = this.native.onDispatchReady(sendId, current())
+      this.applyCleanup(dispatch.abortAttemptIds, dispatch.dropContentAttemptIds)
+      if (dispatch.status === 'session_closed') throw new PreviewError('session_closed')
+      if (dispatch.status === 'already_confirmed') {
         return { value: undefined as HostResult<M> }
       }
+      const requestId = dispatch.requestId ?? begin.requestId
+      if (!requestId) throw new PreviewError('request_failed')
+      const issue = (first = false) => request({ ...params, requestId }, first)
       try {
-        return { value: await issue(!before) }
+        return { value: await issue(dispatch.first) }
       } catch (error) {
-        if (!mayHaveArrived(error)) {
-          // A retry rejected before dispatch says nothing about the original send.
-          if (
-            before &&
-            current() &&
-            ((error instanceof PreviewError && error.code === 'agent_unavailable') ||
-              rejectsUnarchive(error))
-          ) {
-            this.unanswered.set(key, before)
+        const { code, message: errorMessage } = errorInfo(error)
+        const outcome = this.native.onRemoteFailure(
+          sendId,
+          code,
+          errorMessage,
+          error instanceof PreviewError,
+          current(),
+        )
+        if (outcome.action === 'throw') {
+          this.applyCleanup(outcome.abortAttemptIds, outcome.dropContentAttemptIds)
+          if (outcome.reinsertedAttemptId !== null) {
+            this.contentByAttempt.set(outcome.reinsertedAttemptId, content)
           }
           throw error
         }
         // An unanswered send may already own the staged attachments. Returning an envelope
         // keeps sendLiveMessage's definite-failure cleanup from deleting them under a turn.
-        if (!current()) return { unanswered: error }
-        const attempt: Attempt = {
-          row,
-          pending,
-          content,
-          controller: new AbortController(),
-          confirmed: before?.confirmed ?? false,
+        if (
+          outcome.action !== 'watch' ||
+          outcome.attemptId === null ||
+          outcome.firstWaitMs === null ||
+          outcome.graceMs === null
+        ) {
+          this.applyCleanup(outcome.abortAttemptIds, outcome.dropContentAttemptIds)
+          return { unanswered: error }
         }
-        this.unanswered.set(key, attempt)
-        if (this.unanswered.size > MAX_KEPT) this.forget(this.unanswered.keys().next().value!)
-        const { signal } = attempt.controller
-        const active = () => !signal.aborted && this.unanswered.get(key) === attempt && current()
-        const confirmed = confirmSend({
-          ask: () =>
-            this.port.request('sessions.checkSend', { scope, requestId: pending.requestId }),
-          current: active,
-          wait: (ms) => delay(ms, undefined, { signal, ref: false }),
-        })
-          .then((arrived) => {
-            if (arrived && active()) attempt.confirmed = true
-            return arrived
-          })
-          .catch(() => false)
+        const attemptId = outcome.attemptId
+        const watchRequestId = outcome.requestId ?? requestId
+        this.applyCleanup(outcome.abortAttemptIds, outcome.dropContentAttemptIds)
+        const controller = new AbortController()
+        this.controllers.set(attemptId, controller)
+        this.contentByAttempt.set(attemptId, content)
+        const { signal } = controller
+        const graceController = new AbortController()
+        const abortGrace = () => graceController.abort()
+        signal.addEventListener('abort', abortGrace, { once: true })
+
         let waiting = true
-        const recover = confirmed.then(async (arrived): Promise<Answer> => {
-          if (!arrived || !waiting || !active()) return { unanswered: error }
+        let confirmEnded = false
+        const confirmed = (async () => {
+          try {
+            let waitMs: number | null = outcome.firstWaitMs
+            while (waitMs !== null) {
+              if (waitMs > 0) {
+                try {
+                  await delay(waitMs, undefined, { signal, ref: false })
+                } catch {
+                  return 'stop' as const
+                }
+              }
+              if (signal.aborted || !this.native.canCheckConfirm(attemptId, current())) {
+                return 'stop' as const
+              }
+              let sent = false
+              let checkErrorCode: string | null = null
+              try {
+                const checked = await this.port.request('sessions.checkSend', {
+                  scope,
+                  requestId: watchRequestId,
+                })
+                sent = Boolean(checked?.sent)
+              } catch (checkError) {
+                checkErrorCode = portErrorCode(checkError)
+              }
+              const step = this.native.onConfirmCheck(
+                attemptId,
+                sent,
+                checkErrorCode,
+                !signal.aborted && current(),
+              )
+              if (step.action === 'wait' && step.waitMs !== null) {
+                waitMs = step.waitMs
+                continue
+              }
+              return step.action
+            }
+            return 'stop' as const
+          } catch {
+            return 'stop' as const
+          } finally {
+            confirmEnded = true
+            if (!waiting && this.controllers.get(attemptId) === controller) {
+              this.controllers.delete(attemptId)
+            }
+          }
+        })()
+
+        const recover = confirmed.then(async (action): Promise<Answer> => {
+          if (!waiting) return { unanswered: error }
           // checkSend confirms delivery, but a create/queue also needs the original session
           // or item ID. The host returns its saved answer for the same requestId.
-          if (method === 'sessions.prompt') return { value: undefined as HostResult<M> }
+          if (action === 'recover_prompt') return { value: undefined as HostResult<M> }
+          if (action !== 'recover_replay') return { unanswered: error }
           try {
             return { value: await issue() }
           } catch {
             return { unanswered: error }
           }
         })
-        const grace = delay(ACK_GRACE_MS, { unanswered: error }, { signal, ref: false }).catch(
-          () => ({ unanswered: error }),
-        )
-        const answer = await Promise.race([recover, grace])
-        waiting = false
-        if ('value' in answer && active()) {
-          this.forget(key)
-          return answer
+
+        const grace = delay(outcome.graceMs, { unanswered: error } as Answer, {
+          signal: graceController.signal,
+          ref: false,
+        }).catch((): Answer => ({ unanswered: error }))
+
+        let answer: Answer
+        try {
+          answer = await Promise.race([recover, grace])
+        } finally {
+          waiting = false
+          signal.removeEventListener('abort', abortGrace)
+          graceController.abort()
+        }
+
+        if ('value' in answer) {
+          const recovered = this.native.onRecovered(attemptId, !signal.aborted && current())
+          this.applyCleanup(recovered.abortAttemptIds, recovered.dropContentAttemptIds)
+          if (recovered.accepted) return answer
+        }
+        this.native.onGraceExpired(attemptId)
+        if (confirmEnded && this.controllers.get(attemptId) === controller) {
+          this.controllers.delete(attemptId)
         }
         return { unanswered: error }
       }
     }
+
     const answer = await (
-      before
-        ? submit(before.content)
+      reusedContent !== undefined
+        ? submit(reusedContent)
         : sendLiveMessage(this.port, message, project, submit, this.attachments)
     ).finally(release)
     if ('unanswered' in answer) throw answer.unanswered
