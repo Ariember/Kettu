@@ -11,6 +11,7 @@ import type { BusySession, HostToMain } from '@shared/host-control'
 import type { MarketAccount } from '@shared/market-publish'
 import type { UpdateResumeSession } from '@shared/update-resume'
 import { matchLocale, type Locale } from '@shared/locale'
+import { DESKTOP_DEV_PROFILE_DIR, DESKTOP_PROFILE_DIR } from '@shared/storage'
 import { captureConsole, openProcessLogFromEnv, writeLog } from '@shared/log/process-log'
 import type { AgentToPluginHost } from '@shared/plugin-host'
 import { importKeyPair } from '@shared/remote/noise'
@@ -115,13 +116,13 @@ interface ProfileLock {
 }
 
 async function lockProfile(): Promise<{ dir: string; lock: ProfileLock }> {
-  // Keep the installed profile in place. Match window_bounds.rs without exporting
-  // the source build's default to agents or terminals that launch another desktop.
+  // Match window_bounds.rs. An explicit parent always selects its Oinas profile.
   const packaged = typeof __KETTU_GPUI_PACKAGED__ !== 'undefined' && __KETTU_GPUI_PACKAGED__
-  const parent =
-    process.env.KETTU_GPUI_DATA_DIR ?? (packaged ? appData() : join(appData(), 'Kettu Source'))
+  const override = process.env.KETTU_GPUI_DATA_DIR
+  const parent = override ?? appData()
   if (!isAbsolutePath(parent, process.platform)) throw new ServiceError('host_start_failed')
-  const dir = join(await canonical(resolve(parent)), 'Kettu GPUI Dev')
+  const name = packaged || override !== undefined ? DESKTOP_PROFILE_DIR : DESKTOP_DEV_PROFILE_DIR
+  const dir = join(await canonical(resolve(parent)), name)
   const reserved = [join(appData(), 'Kettu'), join(appData(), 'Kettu Dev')]
   const reservedProfile = process.env.KETTU_USER_DATA?.trim()
   if (reservedProfile) reserved.push(resolve(reservedProfile))

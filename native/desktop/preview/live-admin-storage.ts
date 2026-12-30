@@ -1,6 +1,6 @@
 // Controlled storage scanner and safe regenerable-cache cleaner for GPUI --live mode.
 // Reuses `src/host-services/storage-cleanup.ts` strictly bound to the locked GPUI
-// isolated profile (`Kettu GPUI Dev` with regular `gpui-lock.sqlite`).
+// isolated profile (`Oinas` or `Oinas Dev` with regular `gpui-lock.sqlite`).
 // Security invariants:
 // 1. Never accepts any filesystem path from wire requests; profile comes only from ServiceContext.
 // 2. Rejects symlinks, relative paths, missing profile lock files, and reserved Kettu profiles.
@@ -11,6 +11,7 @@ import { lstat, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import type { Platform } from '@shared/platform'
+import { DESKTOP_DEV_PROFILE_DIR, DESKTOP_PROFILE_DIR } from '@shared/storage'
 import {
   parseCleanableCategories,
   type CleanableStorageCategoryId,
@@ -27,7 +28,6 @@ import { createStorageCleanupService } from '../../../src/host-services/storage-
 import type { LiveDiagnostics } from './live-diagnostics'
 import { PreviewError } from './protocol'
 
-export const GPUI_PROFILE_DIR_NAME = 'Kettu GPUI Dev'
 export const GPUI_PROFILE_LOCK_FILE = 'gpui-lock.sqlite'
 
 /** Sanitized category names. Runtime ownership is checked separately. */
@@ -205,7 +205,8 @@ export async function resolveControlledProfile(
     throw new PreviewError('operation_restricted')
   }
 
-  if (path.basename(canonicalProfile) !== GPUI_PROFILE_DIR_NAME) {
+  const name = path.basename(canonicalProfile)
+  if (name !== DESKTOP_PROFILE_DIR && name !== DESKTOP_DEV_PROFILE_DIR) {
     throw new PreviewError('operation_restricted')
   }
 

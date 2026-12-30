@@ -34,7 +34,7 @@ function assertNoPathOrSecretLeak(value, forbiddenTokens) {
   return value
 }
 
-async function makeTempProfile(root, name = 'Kettu GPUI Dev', withLock = true) {
+async function makeTempProfile(root, name = 'Oinas', withLock = true) {
   const dir = path.join(root, name)
   await mkdir(dir, { recursive: true })
   if (withLock) {
@@ -127,7 +127,7 @@ export async function verifyLiveAdminStorage(AdminService) {
     const threadsHashBefore = await sha256File(threadsFile)
     const searchHashBefore = await sha256File(searchActive)
 
-    const forbidden = [root, profile, outsideDir, SECRET_MARKER, 'Kettu GPUI Dev', 'gpui-lock']
+    const forbidden = [root, profile, outsideDir, SECRET_MARKER, 'Oinas', 'gpui-lock']
     const service = new AdminService(makeCtx(profile), { now: () => 1_700_000_000_000 })
     let token = 0
 
@@ -556,21 +556,23 @@ export async function verifyLiveAdminStorage(AdminService) {
     await service.close()
 
     // 2. Profile containment checks: reject relative, traversal, wrong name, unlocked, leaf/ancestor symlinks, reserved.
+    const legacy = await makeTempProfile(root, 'Kettu GPUI Dev')
     const wrongName = await makeTempProfile(root, 'NotGPUI', true)
-    const unlocked = await makeTempProfile(path.join(root, 'unlocked'), 'Kettu GPUI Dev', false)
+    const unlocked = await makeTempProfile(path.join(root, 'unlocked'), 'Oinas', false)
     const linkedParent = path.join(root, 'linked')
     await mkdir(linkedParent, { recursive: true })
-    const linkedProfile = path.join(linkedParent, 'Kettu GPUI Dev')
+    const linkedProfile = path.join(linkedParent, 'Oinas')
     await symlink(profile, linkedProfile, 'junction')
     const ancestorLink = path.join(root, 'ancestor-link')
     await symlink(root, ancestorLink, 'junction')
-    const ancestorRedirectedProfile = path.join(ancestorLink, 'Kettu GPUI Dev')
+    const ancestorRedirectedProfile = path.join(ancestorLink, 'Oinas')
     const reservedParent = path.join(root, 'reserved-parent')
-    const reservedProfile = await makeTempProfile(reservedParent, 'Kettu GPUI Dev', true)
+    const reservedProfile = await makeTempProfile(reservedParent, 'Oinas', true)
 
     for (const [badProfile, opts] of [
       ['relative-profile', {}],
-      [path.join(root, '..', 'Kettu GPUI Dev'), {}],
+      [path.join(root, '..', 'Oinas'), {}],
+      [legacy, {}],
       [wrongName, {}],
       [unlocked, {}],
       [linkedProfile, {}],
@@ -586,7 +588,7 @@ export async function verifyLiveAdminStorage(AdminService) {
 
     // Switching profile between scan and clean rejects with conflict even if sizes match.
     const altParent = path.join(root, 'alt-profile-parent')
-    const altProfile = await makeTempProfile(altParent, 'Kettu GPUI Dev', true)
+    const altProfile = await makeTempProfile(altParent, 'Oinas Dev', true)
     const altCacheFile = path.join(altProfile, 'Cache', 'f_alt')
     const origCacheFile = path.join(profile, 'Cache', 'f_orig')
     await writeSized(origCacheFile, 'x'.repeat(128))

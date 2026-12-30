@@ -12,7 +12,7 @@ if (
   process.env.KETTU_GPUI_DATA_DIR === undefined &&
   process.env.NODE_COMPILE_CACHE === undefined
 ) {
-  const cache = enableCompileCache(join(local, 'Kettu GPUI', 'Code Cache'))
+  const cache = enableCompileCache(join(local, 'Oinas', 'Code Cache'))
   if (cache.status === constants.compileCacheStatus.FAILED) {
     process.stderr.write('Host code cache unavailable. Loading from source.\n')
   }

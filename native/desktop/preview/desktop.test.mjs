@@ -24,7 +24,7 @@ test(
         LOCALAPPDATA: local,
         USERPROFILE: join(dir, 'home'),
         HOME: join(dir, 'home'),
-        KETTU_USER_DATA: join(dir, 'roaming', 'Kettu GPUI Dev'),
+        KETTU_USER_DATA: join(dir, 'roaming', 'Oinas'),
       }
       for (const key of [
         'KETTU_GPUI_DATA_DIR',
@@ -135,7 +135,7 @@ test(
       await writeFile(blocked, 'not a folder')
       await boot({ LOCALAPPDATA: blocked }, true)
       await boot({})
-      const files = await readdir(join(local, 'Kettu GPUI', 'Code Cache'), {
+      const files = await readdir(join(local, 'Oinas', 'Code Cache'), {
         recursive: true,
         withFileTypes: true,
       })

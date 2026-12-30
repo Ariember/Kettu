@@ -94,13 +94,13 @@ async function check() {
     step = 'reject redirected profile'
     const redirected = join(root, 'redirected')
     await mkdir(redirected)
-    await symlink(project, join(redirected, 'Kettu GPUI Dev'), 'junction')
+    await symlink(project, join(redirected, 'Oinas'), 'junction')
     process.env.KETTU_GPUI_DATA_DIR = redirected
     await assert.rejects(start, { code: 'host_start_failed' })
     assert.deepEqual(await readdir(project), [])
     step = 'reject an unrelated existing profile'
     const other = join(root, 'other')
-    const unrelated = join(other, 'Kettu GPUI Dev')
+    const unrelated = join(other, 'Oinas')
     await mkdir(join(unrelated, 'keep'), { recursive: true })
     process.env.KETTU_GPUI_DATA_DIR = other
     await assert.rejects(start, { code: 'host_start_failed' })
@@ -112,6 +112,8 @@ async function check() {
     assert.deepEqual(await readdir(project), [])
     delete process.env.KETTU_USER_DATA
     process.env.KETTU_GPUI_DATA_DIR = root
+    const legacy = join(root, 'Kettu GPUI Dev')
+    await mkdir(join(legacy, 'keep'), { recursive: true })
     step = 'start'
     const service = await start()
     let pluginId
@@ -121,6 +123,9 @@ async function check() {
       assert.deepEqual(await port.request('projects.list', undefined), [])
       const added = await port.request('projects.add', { path: project })
       assert.equal(added.path, project)
+      step = 'open the usage database'
+      const usage = await port.request('usage.total', { from: 0, to: 1 })
+      assert.equal(usage.total, 0)
       step = 'install and run a desktop plugin'
       pluginId = await installProbe(port, root)
       step = 'agents.list'
@@ -138,10 +143,11 @@ async function check() {
     } finally {
       await Promise.all([service.close(), service.close()])
     }
+    assert.deepEqual(await readdir(legacy), ['keep'])
 
     step = 'worker storage'
     for (const file of ['threads.db', 'usage.db']) {
-      assert((await stat(join(root, 'Kettu GPUI Dev', 'state', file))).size > 0)
+      assert((await stat(join(root, 'Oinas', 'state', file))).size > 0)
     }
     step = 'second process'
     const child = spawn(
@@ -173,7 +179,7 @@ async function check() {
           const source = await start()
           try {
             assert.deepEqual(await source.port.request('projects.list', undefined), [])
-            await stat(join(root, 'Kettu Source', 'Kettu GPUI Dev', 'gpui-lock.sqlite'))
+            await stat(join(root, 'Oinas Dev', 'gpui-lock.sqlite'))
           } finally {
             await source.close()
           }
@@ -252,6 +258,14 @@ async function check() {
         if (reply.op === 'project') {
           assert(!added)
           added = reply
+        } else if (reply.op === 'service') {
+          // The restored plugin host announces notification support during discovery.
+          assert.equal(reply.service, 'market')
+          assert.equal(reply.id, 0)
+          assert.equal(reply.token, 0)
+          assert.equal(reply.data.event, 'pluginDesktop')
+          assert.equal(reply.data.op, 'noticeSupport')
+          assert.equal(typeof reply.data.enabled, 'boolean')
         } else {
           assert.equal(reply.op, 'agents')
           assert.equal(new Set(reply.agents.map((a) => a.id)).size, reply.agents.length)

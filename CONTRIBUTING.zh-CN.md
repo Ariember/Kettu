@@ -6,6 +6,8 @@
 
 所有开发、提交、合并请求和发版都使用 `main`，包括 Rust 和 GPUI。原迁移分支 `rust` 已停用，无需切换或重新创建。开发环境和检查命令见[源码运行说明](./CONTRIBUTING.md#run-from-source)和 [AGENTS.md](./AGENTS.md)。
 
+`pnpm dev` 默认使用 `Oinas Dev` 数据目录，与安装版的 `Oinas` 目录分开。多个工作树可分别将 `KETTU_GPUI_DATA_DIR` 设为不同的绝对路径，数据会保存在该路径下的 `Oinas` 子目录中。
+
 ### 发布桌面版
 
 1. 把验证过的提交推到 `main`，打开 [Actions → Release](https://github.com/Ariember/Oinas/actions/workflows/release.yml)，点击 **Run workflow**，选择 `main`。

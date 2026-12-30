@@ -35,7 +35,7 @@ function verifyPublic(frame) {
 
 export async function verifyLiveAccount(AccountService, LiveConfigSync) {
   const root = await mkdtemp(path.join(tmpdir(), 'kettu-account-test-'))
-  const profile = path.join(root, 'Kettu GPUI Dev')
+  const profile = path.join(root, 'Oinas')
   const remote = path.join(profile, 'remote')
   const file = path.join(remote, 'account.json')
   const frames = []
@@ -2921,7 +2921,7 @@ export async function verifyAccountParityAndTokenIsolation(deps) {
 
 async function verifyBetaAccess({ AccountService }) {
   const root = await mkdtemp(path.join(tmpdir(), 'kettu-account-beta-test-'))
-  const profile = path.join(root, 'Kettu GPUI Dev')
+  const profile = path.join(root, 'Oinas')
   const remote = path.join(profile, 'remote')
   let cloud = true
   let tokenCounter = 0

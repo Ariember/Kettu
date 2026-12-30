@@ -1,3 +1,4 @@
+import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { candidateBridgeDataDirs, desktopDataPath, runAgentsCli } from './agents-cli'
 import { pairSshForward } from './pair'
@@ -138,6 +139,18 @@ describe('daemon safe home/user lookup under arbitrary container UIDs (#12497)',
     }
     expect(await isServiceInstalled(serviceDeps)).toBe(false)
     expect(await inspectSystemdService(serviceDeps)).toBeNull()
+  })
+
+  it('discovers the installed Oinas profile on each platform', () => {
+    expect(desktopDataPath({ platform: 'win32', env: { APPDATA: 'roaming' } })).toBe(
+      path.join('roaming', 'Oinas'),
+    )
+    expect(desktopDataPath({ platform: 'darwin', home: 'home', env: {} })).toBe(
+      path.join('home', 'Library', 'Application Support', 'Oinas'),
+    )
+    expect(desktopDataPath({ platform: 'linux', home: 'home', env: {} })).toBe(
+      path.join('home', '.config', 'Oinas'),
+    )
   })
 
   it('handles unset home in kettu agents CLI commands cleanly', async () => {

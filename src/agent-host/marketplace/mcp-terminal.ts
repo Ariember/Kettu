@@ -12,6 +12,7 @@ import path from 'node:path'
 import type { AgentId, HarnessId } from '@shared/agents'
 import { MARKET_NAME, serverFor, type MarketServer } from '@shared/marketplace'
 import { mcpFingerprint } from '@shared/mcp-fingerprint'
+import { DESKTOP_PROFILE_DIR } from '@shared/storage'
 import { uniqueAtomicTempPath } from '../settings-file'
 import type { McpConfigSource } from '@shared/mcp-discovery'
 import {
@@ -1357,7 +1358,7 @@ export function bridgeDataArg(
     const xdg = env.XDG_CONFIG_HOME
     base = xdg && p.isAbsolute(xdg) ? xdg : p.join(home, '.config')
   }
-  if (base && p.resolve(base, 'Kettu') === p.resolve(dataPath)) return null
+  if (base && p.resolve(base, DESKTOP_PROFILE_DIR) === p.resolve(dataPath)) return null
   return dataPath
 }
 

@@ -688,12 +688,12 @@ mod tests {
         assert!(a.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')));
         assert_ne!(a, b);
 
-        let key_slash = normalize_profile_key(Path::new("/tmp/Kettu GPUI Dev/"));
-        let key_plain = normalize_profile_key(Path::new("/tmp/Kettu GPUI Dev"));
+        let key_slash = normalize_profile_key(Path::new("/tmp/Oinas Dev/"));
+        let key_plain = normalize_profile_key(Path::new("/tmp/Oinas Dev"));
         assert_eq!(key_slash, key_plain);
         if cfg!(windows) {
-            let unc = normalize_profile_key(Path::new(r"\\?\E:\Users\Dev\Kettu GPUI Dev\"));
-            let plain = normalize_profile_key(Path::new(r"e:/users/dev/kettu gpui dev"));
+            let unc = normalize_profile_key(Path::new(r"\\?\E:\Users\Dev\Oinas Dev\"));
+            let plain = normalize_profile_key(Path::new(r"e:/users/dev/oinas dev"));
             assert_eq!(unc, plain);
         }
     }

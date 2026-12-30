@@ -20,9 +20,8 @@ fn verify(enabled: bool, registered: bool) -> io::Result<()> {
 #[cfg(windows)]
 const RUN_KEY: windows_sys::core::PCWSTR =
     windows_sys::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-// Windows tracks the user's startup approval by value name across upgrades.
 #[cfg(windows)]
-const VALUE_NAME: windows_sys::core::PCWSTR = windows_sys::core::w!("Kettu GPUI");
+const VALUE_NAME: windows_sys::core::PCWSTR = windows_sys::core::w!("Oinas");
 
 #[cfg(windows)]
 pub(super) fn registered() -> io::Result<bool> {

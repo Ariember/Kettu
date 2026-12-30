@@ -442,7 +442,7 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
       encryptSyncJson,
       decryptSyncJson,
     })
-    const profile = path.join(root, 'Kettu GPUI Dev')
+    const profile = path.join(root, 'Oinas')
     await mkdir(profile, { recursive: true })
 
     const accountA = 'acct-alpha-secret-id-001'

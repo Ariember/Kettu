@@ -86,9 +86,9 @@ Install and sign in to the agent's CLI first. From the repository root run `pnpm
 7. Page back through long conversations, use `Ctrl+F` to search loaded messages and older history, read the loaded message outline (`Ctrl+Shift+J`), or press `Ctrl+K` to search saved conversations and connected workbench resources. Split panes keep their ratios and focus, and `Ctrl+W` closes within the active panel or bottom terminal area first before closing a parent tab.
 8. Rename, pin and archive sessions from the sidebar, or restore them from **Archived sessions**. Returned plain-text drafts from failed turns or closed windows can be previewed, restored or dismissed one by one without touching multi-part or media drafts on the host. Reconnecting never repeats a prompt. **Retry failed turn** explicitly reruns a failed turn.
 
-You can keep the installed app open while running `pnpm dev`. The packaged app keeps its existing `%APPDATA%\Kettu GPUI Dev` profile. Source builds (`pnpm dev`, `pnpm desktop`, and `pnpm dev:gpui --live`) use `%APPDATA%\Kettu Source\Kettu GPUI Dev`. The first source launch starts with fresh settings and sessions. Both builds use the agent's normal CLI authentication.
+You can keep the installed app open while running `pnpm dev`. The packaged app uses `%APPDATA%\Oinas`. Source builds (`pnpm dev`, `pnpm desktop`, and `pnpm dev:gpui --live`) use `%APPDATA%\Oinas Dev`. Both builds use the agent's normal CLI authentication.
 
-For additional worktrees, set `KETTU_GPUI_DATA_DIR` to a different absolute **parent** directory per launch. This overrides either default and selects `<parent>\Kettu GPUI Dev`. Only one host can write to each profile. To reopen the same profile after closing its window, wait for its host to finish shutting down.
+For additional worktrees, set `KETTU_GPUI_DATA_DIR` to a different absolute **parent** directory per launch. This overrides either default and selects `<parent>\Oinas`. Only one host can write to each profile. To reopen the same profile after closing its window, wait for its host to finish shutting down.
 
 On Windows the development commands run a copy of the executable so Cargo can rebuild while the window is open. To try the rebuilt client, close the previous development window and launch it again. The packaged app can stay open throughout.
 

@@ -5,12 +5,19 @@
 import path from 'node:path'
 import { BLOCKED_SECRET_CHAINS, BLOCKED_SECRET_SEGMENTS } from '@shared/bots'
 import type { Platform } from '@shared/platform'
-import { KETTU_HOME_FOLDER } from '@shared/storage'
+import { DESKTOP_DEV_PROFILE_DIR, DESKTOP_PROFILE_DIR, KETTU_HOME_FOLDER } from '@shared/storage'
 import { getEnv, type Env } from '../find-command'
 import { isAbsolutePath } from '../paths'
 
-/** The app's data folder, a development build's, and the one of Kettu without its app. */
-const APP_FOLDERS = ['Kettu', 'Kettu Dev', 'Kettu Daemon', 'kettu'] as const
+/** Keep both desktop profiles, upstream profiles and daemon data private. */
+const APP_FOLDERS = [
+  DESKTOP_PROFILE_DIR,
+  DESKTOP_DEV_PROFILE_DIR,
+  'Kettu',
+  'Kettu Dev',
+  'Kettu Daemon',
+  'kettu',
+] as const
 
 /** The files agents and developers' tools keep a sign-in in, below the home folder. */
 const HOME_SIGN_INS: readonly string[] = [

@@ -1,3 +1,7 @@
+// Keep the desktop defaults in sync with window_bounds.rs and the native MCP bridge.
+export const DESKTOP_PROFILE_DIR = 'Oinas'
+export const DESKTOP_DEV_PROFILE_DIR = 'Oinas Dev'
+
 // Folders Kettu keeps for the user, outside its own data folder: they survive uninstalling the
 // app, and hold things the harnesses and agents own.
 

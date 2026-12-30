@@ -267,7 +267,7 @@ export async function verifyLiveMarketCalls({
 
   // 4. End-to-end integration with real AccountService (mock API + temp profile, zero real network).
   const root = await mkdtemp(path.join(tmpdir(), 'kettu-market-calls-test-'))
-  const profile = path.join(root, 'Kettu GPUI Dev')
+  const profile = path.join(root, 'Oinas')
   const instances = []
   try {
     await mkdir(profile)

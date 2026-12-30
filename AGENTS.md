@@ -97,7 +97,7 @@ Cline's `@cline/sdk` is no dependency either: the `cline` package Oinas installs
 | `pnpm build:services`        | Build the daemon and hosts into `out/`                      |
 | `pnpm package`               | Build an unpacked app into `dist/`                          |
 
-`pnpm dev` uses `Kettu GPUI Dev` in the platform application data directory. For isolated checkouts, set `KETTU_GPUI_DATA_DIR` to a separate absolute parent directory for each checkout. The local agent CLI still uses its own authentication.
+`pnpm dev` uses `Oinas Dev` in the platform application data directory. For isolated checkouts, set `KETTU_GPUI_DATA_DIR` to a separate absolute parent directory for each checkout. The profile is then `<parent>/Oinas`. The local agent CLI still uses its own authentication.
 
 ## Definition of done
 

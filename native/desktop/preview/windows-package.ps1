@@ -151,7 +151,7 @@ foreach ($file in 'Oinas.exe', 'runtime/node.exe', 'runtime/desktop.cjs') {
 $work = [IO.Directory]::CreateTempSubdirectory('gpui-package-').FullName
 $copy = Join-Path $work 'Oinas 本地版'
 $profileParent = Join-Path $work 'test profile'
-$state = Join-Path $profileParent 'Kettu GPUI Dev/state'
+$state = Join-Path $profileParent 'Oinas/state'
 try {
     Copy-Item -LiteralPath $Package -Destination $copy -Recurse
     Test-PackagedWindow

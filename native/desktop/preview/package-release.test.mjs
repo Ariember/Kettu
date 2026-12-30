@@ -128,11 +128,12 @@ assert.deepEqual(
 assert.throws(() => installerArtifact('invalid', '1.2.3'), /target/)
 assert.throws(() => installerArtifact('win32-x64', 'v1.2.3'), /version/)
 const calls = []
-function record(previous) {
+function record(...releases) {
   calls.length = 0
   return (args) => {
     calls.push(args)
-    return args[0] === 'api' && previous ? JSON.stringify(previous) : ''
+    if (args[0] !== 'api') return ''
+    return releases.map((release) => JSON.stringify({ tag: 'v1.2.3', ...release })).join('\n')
   }
 }
 uploadRelease(env, files, record())
@@ -141,6 +142,10 @@ assert.deepEqual(calls[1].slice(0, 4), ['release', 'create', 'v1.2.3', '--draft'
 assert(calls[1].includes(env.GITHUB_SHA))
 assert.equal(calls[1][calls[1].indexOf('--title') + 1], 'Oinas 1.2.3')
 assert(calls[1].some((arg) => arg.includes('Install Oinas')))
+const notes = () => calls[1][calls[1].indexOf('--notes') + 1]
+assert(notes().startsWith('> [!IMPORTANT]'))
+assert(notes().includes('不会自动迁移'))
+assert(notes().includes('do not transfer automatically'))
 assert(calls[1].includes('--prerelease=false'))
 assert.deepEqual(
   calls[1].slice(-2),
@@ -156,11 +161,21 @@ assert(calls[1].some((arg) => arg.includes('not notarized')))
 
 const publish = { ...env, CHANNEL: 'beta', PUBLISH: 'true', NOTES: 'Changes\nMore details' }
 const draft = { draft: true, assets: files }
-uploadRelease(publish, files, record(draft))
+const oldRelease = { tag: 'v1.2.0', draft: false, assets: ['Kettu-1.2.0-x64-setup.exe'] }
+const beta = {
+  tag: 'v1.2.1',
+  draft: false,
+  prerelease: true,
+  assets: ['Oinas-1.2.1-x64-setup.exe'],
+}
+uploadRelease(publish, files, record(draft, beta, oldRelease))
+assert(notes().startsWith('> [!IMPORTANT]'))
 assert(calls[1].includes('--prerelease=true'))
 assert(calls[1].some((arg) => arg.endsWith(publish.NOTES)))
 assert.deepEqual(calls[2].slice(0, 3), ['release', 'upload', 'v1.2.3'])
 assert.deepEqual(calls[3], ['release', 'edit', 'v1.2.3', '--draft=false'])
+uploadRelease(env, files, record({ ...beta, prerelease: false }, oldRelease))
+assert(!notes().includes('Kettu GPUI'))
 assert.throws(() => uploadRelease(env, files, record({ draft: false })), /published/)
 assert.equal(calls.length, 1)
 assert.throws(

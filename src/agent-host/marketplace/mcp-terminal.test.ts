@@ -6,7 +6,15 @@ import { afterEach, describe, expect, it } from 'vitest'
 import type { MarketServer } from '@shared/marketplace'
 import { McpConfigError, parseMcpConfig, tomlConfigError } from './mcp-config'
 import { editServers, maskedServers, parseTerminalText } from './mcp-terminal-files'
-import { McpTerminal, terminalLedgerFile, type TerminalOwner } from './mcp-terminal'
+import { bridgeDataArg, McpTerminal, terminalLedgerFile, type TerminalOwner } from './mcp-terminal'
+
+it('omits --data only for the installed Oinas profile', () => {
+  const arg = (data: string) => bridgeDataArg('linux', '/home/joe', {}, data)
+  expect(arg('/home/joe/.config/Oinas')).toBeNull()
+  for (const dir of ['/home/joe/.config/Oinas Dev', '/tmp/Oinas', '/home/joe/.config/Kettu']) {
+    expect(arg(dir)).toBe(dir)
+  }
+})
 
 const tempDirs: string[] = []
 

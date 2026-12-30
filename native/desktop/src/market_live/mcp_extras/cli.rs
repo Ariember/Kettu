@@ -662,17 +662,17 @@ mod tests {
         assert_eq!(shells_for_platform(false), &[ShellKind::Posix]);
 
         let cli = CliAgentsWireCommand {
-            command: r"C:\Program Files\Kettu\kettu-mcp-bridge.exe".to_owned(),
-            args: s(&["agents", "--data", r"C:\Users\Alice\Kettu GPUI Dev"]),
+            command: r"C:\Program Files\Oinas\kettu-mcp-bridge.exe".to_owned(),
+            args: s(&["agents", "--data", r"C:\Users\Alice\Oinas Dev"]),
         };
         let argv = build_cli_argv(&cli, &s(&["list"]));
         assert_eq!(
             argv,
             s(&[
-                r"C:\Program Files\Kettu\kettu-mcp-bridge.exe",
+                r"C:\Program Files\Oinas\kettu-mcp-bridge.exe",
                 "agents",
                 "--data",
-                r"C:\Users\Alice\Kettu GPUI Dev",
+                r"C:\Users\Alice\Oinas Dev",
                 "list",
             ])
         );

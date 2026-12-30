@@ -51,6 +51,13 @@ function guard(
 
 const platforms = ['darwin', 'linux', 'win32'] as const
 
+it('keeps installed and development profiles closed even when using a custom profile', async () => {
+  const { closes } = guard('win32')
+  for (const name of ['Oinas', 'Oinas Dev', 'Kettu']) {
+    expect(await closes('AppData/Roaming/' + name + '/settings.json')).toBe(true)
+  }
+})
+
 describe('the keys of agents', () => {
   it.each(platforms)('closes their settings and sign-ins on %s', async (platform) => {
     const { closes } = guard(platform)

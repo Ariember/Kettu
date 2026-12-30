@@ -31,9 +31,6 @@ pub(crate) const MIN_WINDOW_SIZE: Size = Size {
 /// File name inside the GPUI profile directory (matching upstream `window-state.json`).
 pub(crate) const WINDOW_STATE_FILE: &str = "window-state.json";
 
-/// Profile leaf directory name shared with `native/desktop/preview/live-service.ts`.
-pub(crate) const GPUI_PROFILE_DIR_NAME: &str = "Kettu GPUI Dev";
-
 /// Profile lock file created by `live-service.ts::lockProfile`. Never populate an
 /// uninitialized profile directory before this file exists, or `lockProfile` will
 /// treat the directory as non-empty foreign data and refuse to start.
@@ -602,12 +599,15 @@ fn resolve_profile_dir_with(
     reserved_user_data: Option<&Path>,
     bundled: bool,
 ) -> Option<PathBuf> {
-    let source_parent = app_data.join("Kettu Source");
-    let parent = env_override.unwrap_or(if bundled { app_data } else { &source_parent });
+    let parent = env_override.unwrap_or(app_data);
     if !parent.is_absolute() {
         return None;
     }
-    let profile_dir = canonical_best_effort(parent).join(GPUI_PROFILE_DIR_NAME);
+    let profile_dir = canonical_best_effort(parent).join(if bundled || env_override.is_some() {
+        "Oinas"
+    } else {
+        "Oinas Dev"
+    });
     let mut reserved = vec![
         canonical_best_effort(&app_data.join("Kettu")),
         canonical_best_effort(&app_data.join("Kettu Dev")),
@@ -1314,21 +1314,20 @@ mod tests {
         );
 
         // Reject reserved Electron Kettu profile directories.
-        let reserved_electron = app_data.join("Kettu");
-        fs::create_dir_all(&reserved_electron).unwrap();
-        assert!(
-            resolve_profile_dir_with(Some(&reserved_electron), &app_data, None, false).is_none()
-        );
+        for name in ["Kettu", "Kettu Dev"] {
+            let reserved_electron = app_data.join(name);
+            fs::create_dir_all(&reserved_electron).unwrap();
+            assert!(
+                resolve_profile_dir_with(Some(&reserved_electron), &app_data, None, false)
+                    .is_none()
+            );
+        }
 
-        // Valid isolated parent resolves to `<parent>/Kettu GPUI Dev/window-state.json`.
-        let custom_parent = root.path().join("CustomParent");
+        let custom_parent = root.path().join("Custom Parent");
         fs::create_dir_all(&custom_parent).unwrap();
         let profile =
             resolve_profile_dir_with(Some(&custom_parent), &app_data, None, false).expect("path");
-        assert_eq!(
-            profile,
-            canonical_best_effort(&custom_parent).join(GPUI_PROFILE_DIR_NAME)
-        );
+        assert_eq!(profile, canonical_best_effort(&custom_parent).join("Oinas"));
         assert_eq!(
             resolve_profile_dir_with(Some(&custom_parent), &app_data, None, true),
             Some(profile.clone())
@@ -1349,14 +1348,41 @@ mod tests {
         let app_data = fs::canonicalize(root.path()).unwrap();
         let installed = resolve_profile_dir_with(None, &app_data, None, true).unwrap();
         let source = resolve_profile_dir_with(None, &app_data, None, false).unwrap();
-        assert_eq!(installed, app_data.join("Kettu GPUI Dev"));
-        assert_eq!(source, app_data.join("Kettu Source").join("Kettu GPUI Dev"));
+        assert_eq!(installed, app_data.join("Oinas"));
+        assert_eq!(source, app_data.join("Oinas Dev"));
         assert!(!installed.exists() && !source.exists());
         fs::create_dir_all(&source).unwrap();
         assert_eq!(
             resolve_profile_dir_with(None, &app_data, None, false),
             Some(source)
         );
+    }
+
+    #[test]
+    fn profile_defaults_ignore_existing_legacy_window_state() {
+        let root = tempfile::tempdir().unwrap();
+        let app_data = fs::canonicalize(root.path()).unwrap();
+        let old = saved(60., 40., 900., 700., false);
+        let new = saved(120., 80., 1280., 800., true);
+        for (bundled, legacy_parent) in [
+            (true, app_data.clone()),
+            (false, app_data.join("Kettu Source")),
+        ] {
+            let legacy = legacy_parent.join("Kettu GPUI Dev");
+            let old_path = legacy.join(WINDOW_STATE_FILE);
+            write_saved_state_atomic(&old_path, &old).unwrap();
+            fs::write(legacy.join(PROFILE_LOCK_FILE), []).unwrap();
+
+            let profile = resolve_profile_dir_with(None, &app_data, None, bundled).unwrap();
+            let state = profile.join(WINDOW_STATE_FILE);
+            assert_eq!(load_saved_state(&state), None);
+            assert!(!profile_ready_for_write(&state));
+            fs::create_dir_all(&profile).unwrap();
+            fs::write(profile.join(PROFILE_LOCK_FILE), []).unwrap();
+            write_saved_state_atomic(&state, &new).unwrap();
+            assert_eq!(load_saved_state(&state), Some(new));
+            assert_eq!(load_saved_state(&old_path), Some(old));
+        }
     }
 
     #[test]

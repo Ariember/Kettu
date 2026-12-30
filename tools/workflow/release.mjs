@@ -102,19 +102,37 @@ export function uploadRelease(env, files, run) {
   const tag = 'v' + VERSION
   const paths = files.map((name) => 'release/' + name)
   // A failed API request must stop the run, even when creating the first release.
-  const match = run([
+  const history = run([
     'api',
     '--paginate',
     'repos/{owner}/{repo}/releases?per_page=100',
     '--jq',
-    `.[] | select(.tag_name == ${JSON.stringify(tag)}) | {draft, assets: [.assets[].name]} | @json`,
+    '.[] | {tag: .tag_name, draft, prerelease, assets: [.assets[].name]} | @json',
   ])
-  /** @type {{draft: boolean, assets: string[]} | undefined} */
-  const previous = match ? JSON.parse(match) : undefined
+  /** @type {{tag: string, draft: boolean, prerelease: boolean, assets: string[]}[]} */
+  const releases = history ? history.split(/\r?\n/).map((line) => JSON.parse(line)) : []
+  const previous = releases.find((release) => release.tag === tag)
   if (previous && !previous.draft) throw new Error('Already published. Choose a new version.')
   if (previous?.assets.some((name) => !files.includes(name))) {
     throw new Error('The draft has other assets. Review it or choose another version.')
   }
+  // Keep the warning on beta builds and the first stable release under the new name.
+  const hasStableOinas = releases.some(
+    ({ draft, prerelease, assets }) =>
+      !draft && !prerelease && assets.some((name) => name.startsWith('Oinas-')),
+  )
+  const notice = hasStableOinas
+    ? ''
+    : [
+        '> [!IMPORTANT]',
+        '> **从 Kettu GPUI 升级前请备份数据。** Oinas 使用全新的数据目录，不会自动迁移设置、会话或项目列表。旧目录和项目文件会保留。',
+        '>',
+        '> **Back up your data before upgrading from Kettu GPUI.** Oinas starts with a new profile. Settings, sessions and the project list do not transfer automatically. Your old profile and project files stay in place.',
+        '>',
+        '> Windows: `%APPDATA%\\Kettu GPUI Dev` → `%APPDATA%\\Oinas`',
+        '',
+        '',
+      ].join('\n')
   const notes = NOTES?.trim() || 'Install Oinas using the installer for your platform.'
   const signing = files.some((name) => name.endsWith('.dmg'))
     ? 'Desktop installers are unsigned. The macOS app is ad-hoc signed and not notarized.'
@@ -125,7 +143,7 @@ export function uploadRelease(env, files, run) {
     '--title',
     'Oinas ' + VERSION,
     '--notes',
-    `Independent desktop build from ${env.GITHUB_REPOSITORY}. ${signing}\n\n${notes}`,
+    `${notice}Independent desktop build from ${env.GITHUB_REPOSITORY}. ${signing}\n\n${notes}`,
     '--prerelease=' + (CHANNEL === 'beta'),
   ]
   if (previous) {

@@ -534,7 +534,7 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     // agent, account, network or extension runtime.
     {
       const root = join(profile, 'extension-update-defaults')
-      const locked = join(root, 'Kettu GPUI Dev')
+      const locked = join(root, 'Oinas')
       const file = join(locked, 'settings.json')
       await mkdir(locked, { recursive: true })
       const lock = new DatabaseSync(join(locked, 'gpui-lock.sqlite'))

@@ -1207,8 +1207,8 @@ export async function verifyLiveMarketCliAgents({
   })
 
   // 3. Command projection preserves long paths/args intact and rejects control characters atomically.
-  const longCmd = `C:\\Program Files\\Kettu\\${'nested\\'.repeat(20)}kettu-mcp-bridge.exe`
-  const longArgs = ['agents', '--data', 'C:\\Users\\Alice Smith\\AppData\\Roaming\\Kettu GPUI Dev']
+  const longCmd = `C:\\Program Files\\Oinas\\${'nested\\'.repeat(20)}kettu-mcp-bridge.exe`
+  const longArgs = ['agents', '--data', 'C:\\Users\\Alice Smith\\AppData\\Roaming\\Oinas Dev']
   assert.deepEqual(projectCliAgentsCommand({ command: longCmd, args: longArgs }), {
     command: longCmd,
     args: longArgs,
@@ -1227,8 +1227,8 @@ export async function verifyLiveMarketCliAgents({
   let profileBound = false
   let currentSettings = structuredClone(DEFAULT_SETTINGS)
   let hostCli = {
-    command: 'C:\\Program Files\\Kettu\\kettu-mcp-bridge.exe',
-    args: ['agents', '--data', 'C:\\Users\\Alice\\AppData\\Roaming\\Kettu GPUI Dev'],
+    command: 'C:\\Program Files\\Oinas\\kettu-mcp-bridge.exe',
+    args: ['agents', '--data', 'C:\\Users\\Alice\\AppData\\Roaming\\Oinas Dev'],
   }
 
   const ctx = {

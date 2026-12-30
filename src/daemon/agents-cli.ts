@@ -22,6 +22,7 @@ import {
   type CliStatusResult,
   type CliWaitResult,
 } from '@shared/cli-agents'
+import { DESKTOP_PROFILE_DIR } from '@shared/storage'
 import { DATA_ENV, dataPath, HomeDirectoryError, safeHome } from './paths'
 import { escapeControlChars, quoteCliValue as quote } from './terminal-text'
 
@@ -661,22 +662,24 @@ export async function readBridgeConnectFile(
   return { ok: true, target: { ...parsed, dataDir } }
 }
 
-/** Desktop app default data directory, matching Electron `app.getPath('userData')` and `kettu-mcp-bridge`. */
+/** Installed Oinas profile, matching the native desktop and MCP bridge. */
 export function desktopDataPath(input: {
   platform: NodeJS.Platform
   home?: string
   env: NodeJS.ProcessEnv
 }): string | null {
   if (input.platform === 'darwin') {
-    return input.home ? path.join(input.home, 'Library', 'Application Support', 'Kettu') : null
+    return input.home
+      ? path.join(input.home, 'Library', 'Application Support', DESKTOP_PROFILE_DIR)
+      : null
   }
   if (input.platform === 'win32') {
     const appData = input.env.APPDATA?.trim()
-    return appData ? path.join(appData, 'Kettu') : null
+    return appData ? path.join(appData, DESKTOP_PROFILE_DIR) : null
   }
   const xdg = input.env.XDG_CONFIG_HOME?.trim()
-  if (xdg && path.isAbsolute(xdg)) return path.join(xdg, 'Kettu')
-  return input.home ? path.join(input.home, '.config', 'Kettu') : null
+  if (xdg && path.isAbsolute(xdg)) return path.join(xdg, DESKTOP_PROFILE_DIR)
+  return input.home ? path.join(input.home, '.config', DESKTOP_PROFILE_DIR) : null
 }
 
 /** Candidate data directories checked to discover a running Desktop or Daemon Kettu instance. */

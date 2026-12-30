@@ -1,4 +1,4 @@
-// Carries a stdio MCP client to a server Kettu runs: one HTTP upgrade on Kettu's loopback
+// Carries a stdio MCP client to a server Oinas runs: one HTTP upgrade on Oinas's loopback
 // service, then the client's lines both ways, unchanged. Standard library only.
 
 use std::env;
@@ -13,14 +13,14 @@ use std::time::Duration;
 
 const URL_ENV: &str = "KETTU_MCP_URL";
 const TOKEN_ENV: &str = "KETTU_MCP_TOKEN";
-/// Set in the processes of Kettu's own sessions, so an entry Kettu wrote into an agent's file is
+/// Set in the processes of Oinas's own sessions, so an entry Oinas wrote into an agent's file is
 /// not run a second time beside the copy the session was handed.
 const SESSION_ENV: &str = "KETTU_MCP_SESSION";
-/// What Kettu writes into its data folder each time it starts, for the entries in agents' files.
+/// What Oinas writes into its data folder each time it starts, for the entries in agents' files.
 const CONNECT_FILE: &str = "mcp-bridge.txt";
 const CONNECT_HEADER: &str = "kettu-mcp-bridge 1";
 const CONNECT_LIMIT: u64 = 4 * 1024;
-const NOT_RUNNING: &str = "Kettu is not running. Open Kettu, then reconnect this server.";
+const NOT_RUNNING: &str = "Oinas is not running. Open Oinas, then reconnect this server.";
 const UPGRADE: &str = "kettu-mcp";
 const NOTE_HEADER: &str = "kettu-note";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -31,13 +31,13 @@ const USAGE: &str =
     "Usage: kettu-mcp-bridge mcp connect <server> [--agent <agent>] [--data <folder>]
        kettu-mcp-bridge agents <subcommand> [options]
 
-Connects an MCP client that speaks stdio to a server Kettu runs. Kettu writes this command into
+Connects an MCP client that speaks stdio to a server Oinas runs. Oinas writes this command into
 the client's configuration. Its own sessions start it with KETTU_MCP_URL and KETTU_MCP_TOKEN; a
-terminal connects to the Kettu that runs, the desktop app before the daemon.
+terminal checks the installed Oinas profile first, then the daemon.
 
 Options of `mcp connect`:
-  --agent <agent>   The agent that connects, as Kettu names it
-  --data <folder>   Use only the Kettu that keeps its data in this folder
+  --agent <agent>   The agent that connects, as Oinas names it
+  --data <folder>   Look for a running instance only in this data folder
   -h, --help        Show this help";
 
 struct Args {
@@ -84,17 +84,17 @@ fn default_data() -> Option<PathBuf> {
         return home.map(|home| {
             home.join("Library")
                 .join("Application Support")
-                .join("Kettu")
+                .join("Oinas")
         });
     }
     if cfg!(windows) {
-        return env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("Kettu"));
+        return env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("Oinas"));
     }
     let config = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
         .or_else(|| home.map(|home| home.join(".config")))?;
-    Some(config.join("Kettu"))
+    Some(config.join("Oinas"))
 }
 
 /// Names the daemon's data folder in place of the default.
@@ -147,17 +147,17 @@ fn not_running(folders: &[PathBuf]) -> String {
         .map(|folder| folder.display().to_string())
         .collect();
     let start = if cfg!(windows) {
-        "Open Kettu"
+        "Open Oinas"
     } else {
-        "Open Kettu or start the daemon"
+        "Open Oinas or start the daemon"
     };
     format!(
-        "No running Kettu was found in {}. {start}, then reconnect this server.",
+        "No running Oinas instance was found in {}. {start}, then reconnect this server.",
         names.join(" or ")
     )
 }
 
-/// Where a terminal connects: the URL and key Kettu wrote at its start.
+/// Where a terminal connects: the URL and key Oinas wrote at its start.
 struct Target {
     url: String,
     key: String,
@@ -196,7 +196,7 @@ fn private_file(_meta: &fs::Metadata) -> bool {
     true
 }
 
-/// The connect file, or none when Kettu has not started since it was installed.
+/// The connect file, or none when Oinas has not started since it was installed.
 fn read_connect(folder: &Path) -> Result<Option<Target>, String> {
     let file = folder.join(CONNECT_FILE);
     let meta = match fs::symlink_metadata(&file) {
@@ -205,7 +205,10 @@ fn read_connect(folder: &Path) -> Result<Option<Target>, String> {
         Err(error) => return Err(format!("cannot read {}: {error}", file.display())),
     };
     if !meta.is_file() || meta.len() > CONNECT_LIMIT {
-        return Err(format!("{} is not Kettu's file", file.display()));
+        return Err(format!(
+            "{} is not a valid Oinas bridge file",
+            file.display()
+        ));
     }
     if !private_file(&meta) {
         return Err(format!(
@@ -217,23 +220,23 @@ fn read_connect(folder: &Path) -> Result<Option<Target>, String> {
         .map_err(|error| format!("cannot read {}: {error}", file.display()))?;
     parse_connect(&text)
         .map(Some)
-        .ok_or_else(|| format!("{} is not Kettu's file", file.display()))
+        .ok_or_else(|| format!("{} is not a valid Oinas bridge file", file.display()))
 }
 
 /// The port of a loopback `http://` URL; the token never goes anywhere else.
 fn loopback_port(url: &str) -> Result<u16, String> {
     let rest = url
         .strip_prefix("http://")
-        .ok_or("Kettu's URL must be an http:// URL")?;
+        .ok_or("The Oinas URL must be an http:// URL")?;
     let authority = rest.split('/').next().unwrap_or("");
     let (host, port) = authority
         .rsplit_once(':')
-        .ok_or("Kettu's URL has no port")?;
+        .ok_or("The Oinas URL has no port")?;
     if !matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
-        return Err("Kettu's URL must be on this computer".into());
+        return Err("The Oinas URL must be on this computer".into());
     }
     port.parse::<u16>()
-        .map_err(|_| "Kettu's URL has no valid port".to_string())
+        .map_err(|_| "The Oinas URL has no valid port".to_string())
 }
 
 /// Percent-encoding of everything but the unreserved characters, for a path or a header.
@@ -290,7 +293,7 @@ fn read_head(stream: &mut TcpStream) -> io::Result<String> {
         if stream.read(&mut byte)? == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                "Kettu closed the connection",
+                "Oinas closed the connection",
             ));
         }
         head.push(byte[0]);
@@ -307,7 +310,7 @@ fn header_of<'a>(head: &'a str, wanted: &str) -> Option<&'a str> {
     })
 }
 
-/// The refusal's text, which Kettu keeps to one short line.
+/// The refusal's text, which Oinas keeps to one short line.
 fn read_reason(stream: &mut TcpStream, head: &str) -> String {
     let length = header_of(head, "content-length")
         .and_then(|value| value.parse().ok())
@@ -322,7 +325,7 @@ fn status_of(head: &str) -> Option<u16> {
     head.split_whitespace().nth(1)?.parse().ok()
 }
 
-/// An open connection to Kettu, and what the request on it needs.
+/// An open connection to Oinas, and what the request on it needs.
 struct Dialed {
     stream: TcpStream,
     port: u16,
@@ -333,7 +336,7 @@ struct Dialed {
 fn dial(Target { url, key: token }: Target) -> Result<Option<Dialed>, String> {
     let port = loopback_port(&url)?;
     if !header_safe(&token) || token.is_empty() {
-        return Err("Kettu's key is not a token".into());
+        return Err("The Oinas key is not a token".into());
     }
     let address = SocketAddr::from(([127, 0, 0, 1], port));
     match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
@@ -344,16 +347,16 @@ fn dial(Target { url, key: token }: Target) -> Result<Option<Dialed>, String> {
         })),
         Err(error) => match error.kind() {
             io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut => Ok(None),
-            _ => Err(format!("cannot reach Kettu: {error}")),
+            _ => Err(format!("cannot reach Oinas: {error}")),
         },
     }
 }
 
-/// Connects to the first folder's Kettu that runs. A file that cannot be used does not hide a Kettu
-/// that runs from another folder, and is what the user hears of when there is none.
+/// Try each folder until a running instance answers. Report an invalid connect file
+/// only if none of the other folders has a running instance.
 fn dial_folders(folders: &[PathBuf]) -> Result<Dialed, String> {
     if folders.is_empty() {
-        return Err("cannot tell where Kettu keeps its data; pass --data".into());
+        return Err("cannot tell where Oinas keeps its data; pass --data".into());
     }
     let mut problem = None;
     for folder in folders {
@@ -375,10 +378,10 @@ fn reach(args: &Args) -> Result<(Dialed, bool), String> {
             Ok((dialed, false))
         }
         (Ok(_), Err(_)) => Err(format!(
-            "{TOKEN_ENV} is not set; Kettu starts this command with it"
+            "{TOKEN_ENV} is not set; Oinas starts this command with it"
         )),
         (Err(_), Ok(_)) => Err(format!(
-            "{URL_ENV} is not set; Kettu starts this command with it"
+            "{URL_ENV} is not set; Oinas starts this command with it"
         )),
         (Err(_), Err(_)) => Ok((dial_folders(&data_folders(args.data.as_deref()))?, true)),
     }
@@ -410,11 +413,11 @@ fn connect(args: &Args) -> Result<TcpStream, String> {
     request.push_str("\r\n");
     stream
         .write_all(request.as_bytes())
-        .map_err(|error| format!("cannot reach Kettu: {error}"))?;
-    let head = read_head(&mut stream).map_err(|error| format!("cannot reach Kettu: {error}"))?;
+        .map_err(|error| format!("cannot reach Oinas: {error}"))?;
+    let head = read_head(&mut stream).map_err(|error| format!("cannot reach Oinas: {error}"))?;
     match status_of(&head) {
         Some(101) => {
-            // Connected, to a server without tools: Kettu says why.
+            // Connected, to a server without tools: Oinas says why.
             if let Some(note) = header_of(&head, NOTE_HEADER) {
                 eprintln!("kettu-mcp-bridge: {}", decode(note));
             }
@@ -431,7 +434,7 @@ fn connect(args: &Args) -> Result<TcpStream, String> {
                 reason
             };
             Err(format!(
-                "Kettu refused the connection to {:?}: {reason}",
+                "Oinas refused the connection to {:?}: {reason}",
                 args.server
             ))
         }
@@ -471,7 +474,7 @@ fn agents() -> ExitCode {
         .ok()
         .and_then(|file| agents_cli(file.parent()?))
     else {
-        eprintln!("kettu agents: cannot locate the Kettu runtime and command line client");
+        eprintln!("kettu agents: cannot locate the Oinas runtime and command line client");
         return ExitCode::FAILURE;
     };
     let mut command = Command::new(node);
@@ -523,17 +526,17 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    // The client's lines to Kettu; when the client closes stdin, Kettu hears the end.
+    // The client's lines to Oinas; when the client closes stdin, Oinas hears the end.
     thread::spawn(move || {
         let _ = pump(io::stdin().lock(), &upstream);
         let _ = upstream.shutdown(Shutdown::Write);
     });
-    // Kettu's lines to the client; the bridge ends when Kettu closes the connection.
+    // Oinas's lines to the client; the bridge ends when Oinas closes the connection.
     match pump(&stream, io::stdout().lock()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("kettu-mcp-bridge: the connection to Kettu ended: {error}");
+            eprintln!("kettu-mcp-bridge: the connection to Oinas ended: {error}");
             ExitCode::from(1)
         }
     }
@@ -611,7 +614,7 @@ mod tests {
         dir
     }
 
-    /// Writes a folder's connect file as Kettu does.
+    /// Writes a folder's connect file as Oinas does.
     fn write_connect(dir: &Path, port: u16, key: &str) {
         let file = dir.join(CONNECT_FILE);
         let text = format!("{CONNECT_HEADER}\nurl=http://127.0.0.1:{port}\nkey={key}\n");
@@ -624,7 +627,14 @@ mod tests {
     }
 
     #[test]
-    fn finds_the_kettu_that_runs() {
+    fn default_desktop_profile_is_oinas() {
+        if let Some(dir) = default_data() {
+            assert!(dir.ends_with("Oinas"));
+        }
+    }
+
+    #[test]
+    fn finds_the_running_instance() {
         let (app, daemon) = (folder("app-data"), folder("daemon-data"));
         let both = [app.clone(), daemon.clone()];
         let token = |folders: &[PathBuf]| dial_folders(folders).map(|dialed| dialed.token);
@@ -634,7 +644,7 @@ mod tests {
         for part in [
             app.to_str().unwrap(),
             daemon.to_str().unwrap(),
-            "Open Kettu",
+            "Open Oinas",
         ] {
             assert!(error.contains(part), "{error}");
         }
@@ -658,7 +668,11 @@ mod tests {
         fs::write(app.join(CONNECT_FILE), "x").unwrap();
         assert_eq!(token(&both).unwrap(), "daemon");
         fs::remove_file(daemon.join(CONNECT_FILE)).unwrap();
-        assert!(token(&both).unwrap_err().contains("is not Kettu's file"));
+        assert!(
+            token(&both)
+                .unwrap_err()
+                .contains("is not a valid Oinas bridge file")
+        );
         fs::remove_dir_all(app).unwrap();
         fs::remove_dir_all(daemon).unwrap();
     }
