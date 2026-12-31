@@ -890,6 +890,7 @@ impl Host {
                 },
                 sessions: HashMap::new(),
                 ready: false,
+                native: false,
                 notifications: notifications::Tracker::disabled(),
             },
             requests,

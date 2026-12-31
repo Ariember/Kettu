@@ -166,6 +166,55 @@ fn page(zh: bool, dark: bool, width: f32, height: f32, page: Page) -> Harness {
 }
 
 #[test]
+fn usage_all_time_includes_older_requests_with_unknown_usage() {
+    use crate::{
+        host::Host,
+        usage_live::{LiveRange, fixture::sample_snapshot_json},
+    };
+
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(zh, dark, width, height, vec![]);
+        let (mut host, _requests) = Host::fixture();
+        host.ready = true;
+        h.update(|app, window, cx| {
+            app.host = Some(host);
+            app.live = Some(Default::default());
+            app.settings.usage_local_scan = false;
+            app.navigate(Page::Usage, window, cx);
+        });
+        h.draw();
+
+        let mut history = sample_snapshot_json();
+        history["summary"]["days"][0]["unknownRequests"] = if dark { 2.into() } else { 1.into() };
+        for (step, range) in [LiveRange::Today, LiveRange::All, LiveRange::Today]
+            .into_iter()
+            .enumerate()
+        {
+            if step > 0 {
+                let button = bounds(range.as_wire()).unwrap();
+                h.window.simulate_click(button.center(), MouseButton::Left);
+            }
+            let mut response = history.clone();
+            response["range"] = range.as_wire().into();
+            if range == LiveRange::Today {
+                response["rangeFrom"] = response["today"].clone();
+            } else {
+                response["compareKind"] = "since".into();
+                response["compareFrom"] = response["rangeFrom"].clone();
+                response["compareTo"] = response["rangeTo"].clone();
+            }
+            h.update(|app, window, cx| {
+                let load = app.live_usage.in_flight.as_ref().unwrap();
+                assert_eq!(load.query.range, range);
+                app.receive_usage(load.id, load.token, Ok(response), window, cx);
+            });
+            h.draw();
+            h.read(|app, _| assert!(app.live_usage.can_export()));
+        }
+    }
+}
+
+#[test]
 fn usage_tile_tracks_the_pointer_across_days_and_resets_on_leave() {
     use crate::usage_live::LiveUsageView;
     use gpui::{point, px};

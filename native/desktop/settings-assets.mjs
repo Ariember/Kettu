@@ -40,8 +40,10 @@ function messages(locale) {
   result.set('updates:whatsNew', updates.whatsNew)
   result.set('updates:close', updates.close)
   const usage = readFileSync('../../src/shared/locales/' + locale + '/usage.json', 'utf8')
-  const { settings, page } = JSON.parse(usage)
+  const { settings, page, figures, foot } = JSON.parse(usage)
   collect(settings, 'usage:settings.')
+  collect(figures, 'usage:figures.')
+  collect(foot, 'usage:foot.')
   for (const key of ['sync', 'syncing', 'syncFailed', 'importing']) {
     result.set('usage:page.' + key, page[key])
   }

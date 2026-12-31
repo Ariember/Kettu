@@ -4803,13 +4803,12 @@ fn render_live_figures(
         t.tr("No usage", "无用量").into()
     };
     let req_line2 = if !is_turns && p.unknown_requests > 0 {
-        let unknown = t
-            .setting(if p.unknown_requests == 1 && !t.zh {
-                "usage:figures.unknownShort_one"
-            } else {
-                "usage:figures.unknownShort_other"
-            })
-            .replace("{{count}}", &format_count_compact(p.unknown_requests));
+        let label = if p.unknown_requests == 1 {
+            t.setting("usage:figures.unknownShort_one")
+        } else {
+            t.setting("usage:figures.unknownShort_other")
+        };
+        let unknown = label.replace("{{count}}", &format_count_compact(p.unknown_requests));
         if req_count > 0 {
             format!("{req_line2} · {unknown}")
         } else {
@@ -5292,11 +5291,11 @@ fn render_live_footnote(
     }
     if figures.parts.unknown_requests > 0 {
         let count = figures.parts.unknown_requests;
-        let label = t.setting(if count == 1 && !t.zh {
-            "usage:foot.unknown_one"
+        let label = if count == 1 {
+            t.setting("usage:foot.unknown_one")
         } else {
-            "usage:foot.unknown_other"
-        });
+            t.setting("usage:foot.unknown_other")
+        };
         left_parts.push(label.replace("{{count}}", &format_count_compact(count)));
     }
     let mut right_parts: Vec<String> = Vec::new();
