@@ -32,6 +32,35 @@ function Get-DesktopHostProcess([int]$OwnerId) {
     Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId = $OwnerId AND Name = 'node.exe'"
 }
 
+function Invoke-IsolatedAgentQuery([string]$Action) {
+    $address = Get-Content -LiteralPath $bridge
+    if ($address.Count -ne 3 -or $address[0] -ne 'kettu-mcp-bridge 1' -or
+        $address[1] -notmatch '^url=http://127\.0\.0\.1:[1-9][0-9]{0,4}$' -or
+        $address[2] -notmatch '^key=[a-zA-Z0-9_-]{20,256}$') {
+        throw 'Invalid isolated CLI address.'
+    }
+    $uri = $address[1].Substring(4) + '/cli/agents'
+    $headers = @{ Authorization = 'Bearer ' + $address[2].Substring(4) }
+    $answer = Invoke-RestMethod -Method Post -Uri $uri -Headers $headers -ContentType 'application/json' `
+        -Body (@{ action = $Action } | ConvertTo-Json -Compress) -NoProxy -MaximumRedirection 0 -TimeoutSec 90
+    if ($answer.ok -ne $true) {
+        throw "Failed CLI request for $Action."
+    }
+    return $answer.data
+}
+
+function Start-IsolatedAgentWorker([int]$OwnerId) {
+    $result = Invoke-IsolatedAgentQuery 'list'
+    if ($result.agents -isnot [Array]) {
+        throw 'Invalid agent listing.'
+    }
+    $children = @(Get-DesktopHostProcess $OwnerId)
+    if ($children.Count -ne 1 -or $children[0].ExecutablePath -ne (Join-Path $copy 'runtime/node.exe')) {
+        throw 'Expected one adjacent Node worker during discovery.'
+    }
+    Get-Process -Id $children[0].ProcessId
+}
+
 function Test-PackagedWindow([switch]$Live) {
     $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $copy 'Oinas.exe'))
     $start.WorkingDirectory = $work
@@ -80,22 +109,17 @@ function Test-PackagedWindow([switch]$Live) {
                 $confirmed = $true
                 continue
             }
-            if (-not (Test-Path -LiteralPath (Join-Path $state 'threads.db')) -or
-                -not (Test-Path -LiteralPath (Join-Path $state 'usage.db'))) {
+            if (@(Get-DesktopHostProcess $app.Id).Count) {
+                throw 'The native desktop started an agent worker before a request.'
+            }
+            if (-not (Test-Path -LiteralPath (Join-Path $profile 'gpui-lock.sqlite')) -or
+                ($Live -and -not (Test-Path -LiteralPath $bridge))) {
                 continue
             }
-            $children = @(Get-DesktopHostProcess $app.Id)
-            if ($children.Count -eq 0) {
-                continue
-            }
-            if ($children.Count -ne 1 -or $children[0].ExecutablePath -ne (Join-Path $copy 'runtime/node.exe')) {
-                throw 'Expected exactly one adjacent Node host.'
-            }
-            $node = Get-Process -Id $children[0].ProcessId
             break
         }
-        if ($null -eq $node -or $node.WaitForExit(2000) -or -not $app.Responding) {
-            throw 'The packaged app or its service failed to stay running.'
+        if ($app.WaitForExit(2000) -or -not $app.Responding -or @(Get-DesktopHostProcess $app.Id).Count) {
+            throw 'The packaged native host did not stay ready without Node.'
         }
         if ($Live) {
             # The first launch exercises closing during startup. On restart wait
@@ -104,7 +128,7 @@ function Test-PackagedWindow([switch]$Live) {
                 [System.Windows.Automation.AutomationElement]::NameProperty, '请选择一个本地项目。'
             )
             do {
-                if ($timer.Elapsed.TotalSeconds -gt 45 -or $app.WaitForExit(150) -or $node.HasExited) {
+                if ($timer.Elapsed.TotalSeconds -gt 45 -or $app.WaitForExit(150) -or @(Get-DesktopHostProcess $app.Id).Count) {
                     throw 'The relaunched desktop did not reach the local project picker.'
                 }
                 $tree = [System.Windows.Automation.AutomationElement]::FromHandle($window)
@@ -113,10 +137,29 @@ function Test-PackagedWindow([switch]$Live) {
                 }
                 $status = $tree.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $ready)
             } while ($null -eq $status -or $status.Current.IsOffscreen)
-            Write-Output 'The live desktop finished loading the local catalog.'
+            Write-Output 'The live desktop loaded the local catalog without an agent worker.'
+            if ((Invoke-IsolatedAgentQuery 'status').enabled -ne $true -or @(Get-DesktopHostProcess $app.Id).Count) {
+                throw 'CLI status did not stay on the broker.'
+            }
+            $node = Start-IsolatedAgentWorker $app.Id
+            foreach ($name in 'threads.db', 'usage.db') {
+                if (-not (Test-Path -LiteralPath (Join-Path $state $name) -PathType Leaf)) {
+                    throw "The worker did not open $name."
+                }
+            }
+            if (-not $node.WaitForExit(105000) -or $node.ExitCode -ne 0 -or $app.HasExited) {
+                throw 'The worker did not return the profile to the broker after idle.'
+            }
+            $node.Dispose()
+            $node = $null
+            if (@(Get-DesktopHostProcess $app.Id).Count -or (Invoke-IsolatedAgentQuery 'status').enabled -ne $true) {
+                throw 'The listener was lost during idle transfer.'
+            }
+            $node = Start-IsolatedAgentWorker $app.Id
+            Write-Output 'The packaged service started on demand, exited on idle and restarted.'
         }
         else {
-            Write-Output 'Enter on the welcome page started the bundled service.'
+            Write-Output 'Enter on the welcome page started the native host.'
         }
         if (-not $app.CloseMainWindow()) {
             throw 'Could not request that the packaged window close.'
@@ -124,7 +167,7 @@ function Test-PackagedWindow([switch]$Live) {
         if (-not $app.WaitForExit(20000)) {
             throw 'The packaged desktop timed out during shutdown.'
         }
-        if (-not $node.HasExited) {
+        if (($null -ne $node -and -not $node.HasExited) -or (Test-Path -LiteralPath $bridge)) {
             throw 'The desktop exited before releasing its service and profile.'
         }
         if ($app.ExitCode -ne 0) {
@@ -151,10 +194,18 @@ foreach ($file in 'Oinas.exe', 'runtime/node.exe', 'runtime/desktop.cjs') {
 $work = [IO.Directory]::CreateTempSubdirectory('gpui-package-').FullName
 $copy = Join-Path $work 'Oinas 本地版'
 $profileParent = Join-Path $work 'test profile'
-$state = Join-Path $profileParent 'Oinas/state'
+$profile = Join-Path $profileParent 'Oinas'
+$state = Join-Path $profile 'state'
+$bridge = Join-Path $profile 'mcp-bridge.txt'
 try {
     Copy-Item -LiteralPath $Package -Destination $copy -Recurse
     Test-PackagedWindow
+    $settingsPath = Join-Path $profile 'settings.json'
+    $settings = if (Test-Path -LiteralPath $settingsPath) {
+        Get-Content -LiteralPath $settingsPath -Raw | ConvertFrom-Json -AsHashtable
+    } else { @{ version = 1 } }
+    $settings.cli = @{ agents = @{ enabled = $true } }
+    $settings | ConvertTo-Json -Depth 64 | Set-Content -LiteralPath $settingsPath -Encoding utf8NoBOM
     Test-PackagedWindow -Live
     Write-Output 'Packaged startup, restart and shutdown passed.'
 }
