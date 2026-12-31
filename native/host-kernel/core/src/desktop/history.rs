@@ -6,18 +6,22 @@
 //! Fails closed with `Err("needs_host")` whenever exact fidelity or safety cannot
 //! be guaranteed without the live Node agent host.
 
+pub mod live;
+mod metadata;
+mod plan;
+mod review;
+#[cfg(test)]
+mod tests;
+
 use crate::desktop::agents::catalog::{harness_of, is_agent_id};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path};
 use std::time::Duration;
 
-#[cfg(test)]
-use super::entries::ENTRY_GZIP_PREFIX;
 use super::entries::read_column;
-#[cfg(test)]
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -28,6 +32,7 @@ const WIRE_VERSION: u8 = 1;
 const MAX_SESSION_INDEX: usize = 10_000;
 const MAX_ENTRY_ID_UNITS: usize = 256;
 const MAX_SESSIONS_JSON_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_AUX_JSON_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_WIRE_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_REPLAY_ROWS: usize = 50_000;
 const MAX_SAFE_INT: i64 = 9_007_199_254_740_991;
@@ -53,7 +58,7 @@ const HOUR_MS: i64 = 60 * MINUTE_MS;
 const CODEX_COLLABORATION_OPTION_ID: &str = "collaboration_mode";
 const KETTU_SERVER: &str = "kettu";
 const GATEWAY_TOOL_NAME: &str = "call_kettu_tool";
-const SPEED_BASIS: &str = "overall";
+pub(super) const SPEED_BASIS: &str = "overall";
 
 const FULL_ACCESS_MODES: &[&str] = &[
     "bypassPermissions",
@@ -136,7 +141,7 @@ pub fn open_with_cursor(
     epoch: u64,
     session: &str,
 ) -> Result<HistoryReplay, &'static str> {
-    replay_impl(profile, id, epoch, session, None)
+    replay_impl(profile, id, epoch, session, None, None)
 }
 
 /// Cursor-aware variant of [`page`] returning both wire frames and the updated `older` cursor.
@@ -150,7 +155,7 @@ pub fn page_with_cursor(
     if before == 0 || before > i64::MAX as u64 {
         return Err(ERR_NEEDS_HOST);
     }
-    replay_impl(profile, id, epoch, session, Some(before as i64))
+    replay_impl(profile, id, epoch, session, Some(before as i64), None)
 }
 
 fn replay_impl(
@@ -159,15 +164,60 @@ fn replay_impl(
     epoch: u64,
     session: &str,
     page_before: Option<i64>,
+    live_start: Option<i64>,
 ) -> Result<HistoryReplay, &'static str> {
     let epoch_u32 = validate_request_args(profile, id, epoch, session)?;
+    check_host_pending_state(profile, session)?;
+
     let state_dir = profile.join("state");
+    ensure_safe_dir(&state_dir)?;
     let sessions_path = state_dir.join("sessions.json");
     let threads_path = state_dir.join("threads.db");
     let blobs_dir = state_dir.join("blobs");
 
-    let index = read_session_index(&sessions_path, session)?;
+    let index = read_session_index(profile, &sessions_path, session)?;
     let record = &index.record;
+
+    // Truly empty unstarted local sessions (`acpSessionId == ""`, no replica import)
+    // can open directly without booting an agent once verified empty on disk.
+    if record.is_unstarted_local
+        && live_start.is_none()
+        && let Some(stored_session) = empty_local_thread(&threads_path, session, record)?
+    {
+        if page_before.is_some() {
+            return Err(ERR_NEEDS_HOST);
+        }
+        if has_waiting_workflow_suggestions(profile, session)? {
+            return Err(ERR_NEEDS_HOST);
+        }
+        check_stored_session_supported(record, &stored_session)?;
+        let info = build_host_info(
+            record,
+            &stored_session,
+            None,
+            true,
+            &[],
+            &index.plan_children,
+        )?;
+        let thread_frame = json!({
+            "v": WIRE_VERSION,
+            "op": "thread",
+            "id": id,
+            "epoch": epoch_u32,
+            "from": 0usize,
+            "messages": [],
+            "info": info,
+            "running": false,
+            "more": false,
+            "queue": [],
+            "paused": false,
+        });
+        verify_frame_size(&thread_frame)?;
+        return Ok(HistoryReplay {
+            frames: vec![thread_frame],
+            older: None,
+        });
+    }
 
     let conn = open_threads_readonly(&threads_path)?;
     let schema = inspect_threads_schema(&conn)?;
@@ -181,6 +231,9 @@ fn replay_impl(
     let stored_session = parse_stored_session(&header.session_json)?;
     check_stored_session_supported(record, &stored_session)?;
 
+    if live_start.is_some_and(|end| end < 0 || end > header.next_pos) {
+        return Err(ERR_NEEDS_HOST);
+    }
     let loaded = read_entries_window(
         &conn,
         &schema,
@@ -188,9 +241,12 @@ fn replay_impl(
         session,
         header.next_pos,
         page_before,
+        live_start,
     )?;
 
-    if page_before.is_none()
+    if live_start.is_none()
+        && !record.worktree_removed_branch
+        && page_before.is_none()
         && is_empty_stored_thread(
             record,
             &loaded.entries,
@@ -202,40 +258,63 @@ fn replay_impl(
         return Err(ERR_NEEDS_HOST);
     }
 
-    // If a plan exists and the session has child sessions, LivePlanPanel computes
-    // per-step child links; delegate to Node rather than dropping child associations.
-    let has_any_plan = loaded.earlier_plan.is_some()
-        || loaded
-            .entries
-            .iter()
-            .any(|e| e.get("kind").and_then(Value::as_str) == Some("plan"));
-    if has_any_plan && !index.children.is_empty() {
+    if live_start.is_none()
+        && record.needs_codex_title_check
+        && metadata::has_recoverable_codex_fallback_title(&record.agent_id, &loaded.entries)
+    {
         return Err(ERR_NEEDS_HOST);
+    }
+
+    // Expand legacy #156 inline tool artifact links into tool + artifact entries.
+    let mut expanded_entries = Vec::with_capacity(loaded.entries.len());
+    for entry in &loaded.entries {
+        expanded_entries.extend(review::split_legacy_tool_artifact_link(entry));
     }
 
     let (messages, final_plan, plan_current) = map_thread_entries(
         session,
-        &loaded.entries,
+        &expanded_entries,
         loaded.earlier_plan.as_ref(),
         &index.children,
     )?;
 
-    let info = build_host_info(record, &stored_session, final_plan.as_ref(), plan_current)?;
+    let info = build_host_info(
+        record,
+        &stored_session,
+        final_plan.as_ref(),
+        plan_current,
+        &expanded_entries,
+        &index.plan_children,
+    )?;
+
+    let (wire_queue, queue_paused) = metadata::map_session_queue(&record.queue)?;
+    let wire_pending_inter_session =
+        metadata::map_pending_inter_session(&record.pending_inter_session, &index.session_titles)?;
 
     let more = loaded.older.is_some();
-    let thread_frame = json!({
-        "v": WIRE_VERSION,
-        "op": "thread",
-        "id": id,
-        "epoch": epoch_u32,
-        "from": 0usize,
-        "messages": messages,
-        "info": info,
-        "running": false,
-        "more": more,
-        "queue": [],
-        "paused": false,
-    });
+    let mut thread_obj = Map::new();
+    thread_obj.insert("v".to_owned(), Value::from(WIRE_VERSION));
+    thread_obj.insert("op".to_owned(), Value::String("thread".to_owned()));
+    thread_obj.insert("id".to_owned(), Value::from(id));
+    thread_obj.insert("epoch".to_owned(), Value::from(epoch_u32));
+    thread_obj.insert("from".to_owned(), Value::from(0usize));
+    thread_obj.insert("messages".to_owned(), Value::Array(messages));
+    thread_obj.insert("info".to_owned(), info);
+    thread_obj.insert("running".to_owned(), Value::Bool(false));
+    thread_obj.insert("more".to_owned(), Value::Bool(more));
+    thread_obj.insert("queue".to_owned(), Value::Array(wire_queue));
+    thread_obj.insert("paused".to_owned(), Value::Bool(queue_paused));
+    if !wire_pending_inter_session.is_empty() {
+        thread_obj.insert(
+            "pendingInterSession".to_owned(),
+            Value::Array(wire_pending_inter_session),
+        );
+    }
+    let has_messages = thread_obj
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|m| !m.is_empty());
+    let thread_frame = Value::Object(thread_obj);
 
     verify_frame_size(&thread_frame)?;
 
@@ -244,18 +323,15 @@ fn replay_impl(
 
     // Match ReplicaManager::flushSlot + SideChannel::changed: emit an initial `side`
     // frame on Open (never on Page) for non-empty user sessions.
-    if page_before.is_none() && record.origin == "user" && !messages.is_empty() {
+    if page_before.is_none() && record.origin == "user" && has_messages {
+        let chat =
+            metadata::project_side_chat(stored_session.side_chat.as_ref(), &record.agent_id)?;
         let side_frame = json!({
             "v": WIRE_VERSION,
             "op": "side",
             "id": id,
             "epoch": epoch_u32,
-            "chat": {
-                "route": "none",
-                "entries": [],
-                "queue": [],
-                "omitted": 0usize,
-            },
+            "chat": chat,
         });
         verify_frame_size(&side_frame)?;
         frames.push(side_frame);
@@ -268,6 +344,229 @@ fn replay_impl(
     };
 
     Ok(HistoryReplay { frames, older })
+}
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
+}
+
+fn ensure_safe_dir(path: &Path) -> Result<(), &'static str> {
+    let meta = fs::symlink_metadata(path).map_err(|_| ERR_NEEDS_HOST)?;
+    if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+        return Err(ERR_NEEDS_HOST);
+    }
+    Ok(())
+}
+
+fn probe_optional_regular_json(path: &Path, max_bytes: u64) -> Result<Option<Value>, &'static str> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.is_file() || meta.len() > max_bytes {
+                return Err(ERR_NEEDS_HOST);
+            }
+            let bytes = fs::read(path).map_err(|_| ERR_NEEDS_HOST)?;
+            let parsed = serde_json::from_slice(&bytes).map_err(|_| ERR_NEEDS_HOST)?;
+            Ok(Some(parsed))
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(ERR_NEEDS_HOST),
+    }
+}
+
+fn check_absent_path(path: &Path) -> Result<(), &'static str> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Err(ERR_NEEDS_HOST),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(ERR_NEEDS_HOST),
+    }
+}
+
+fn check_host_pending_state(profile: &Path, session: &str) -> Result<(), &'static str> {
+    // Pending update-resume or project move / unreadable sidecars require Node reconciliation.
+    check_absent_path(&profile.join("update-resume.json"))?;
+    let state = profile.join("state");
+    check_absent_path(&state.join("project-move"))?;
+    check_absent_path(&state.join("project-move-request.json"))?;
+    check_absent_path(&state.join("sessions-unreadable.json"))?;
+
+    if let Some(running) =
+        probe_optional_regular_json(&state.join("running-sessions.json"), MAX_AUX_JSON_BYTES)?
+    {
+        let obj = running.as_object().ok_or(ERR_NEEDS_HOST)?;
+        if json_safe_nonneg_i64(obj.get("version").unwrap_or(&Value::Null)) != Some(1) {
+            return Err(ERR_NEEDS_HOST);
+        }
+        let sessions = obj
+            .get("sessions")
+            .and_then(Value::as_array)
+            .ok_or(ERR_NEEDS_HOST)?;
+        if !sessions.is_empty() {
+            return Err(ERR_NEEDS_HOST);
+        }
+    }
+
+    if let Some(fq) =
+        probe_optional_regular_json(&state.join("folder-questions.json"), MAX_AUX_JSON_BYTES)?
+    {
+        let obj = fq.as_object().ok_or(ERR_NEEDS_HOST)?;
+        if json_safe_nonneg_i64(obj.get("version").unwrap_or(&Value::Null)) != Some(1) {
+            return Err(ERR_NEEDS_HOST);
+        }
+        let sessions = obj
+            .get("sessions")
+            .and_then(Value::as_object)
+            .ok_or(ERR_NEEDS_HOST)?;
+        if sessions.contains_key(session) {
+            return Err(ERR_NEEDS_HOST);
+        }
+    }
+
+    Ok(())
+}
+
+fn has_waiting_workflow_suggestions(profile: &Path, session: &str) -> Result<bool, &'static str> {
+    let path = profile.join("state").join("workflow-suggestions.json");
+    let Some(raw) = probe_optional_regular_json(&path, MAX_AUX_JSON_BYTES)? else {
+        return Ok(false);
+    };
+    let obj = raw.as_object().ok_or(ERR_NEEDS_HOST)?;
+    if json_safe_nonneg_i64(obj.get("version").unwrap_or(&Value::Null)) != Some(1) {
+        return Err(ERR_NEEDS_HOST);
+    }
+    let suggestions = obj
+        .get("suggestions")
+        .and_then(Value::as_array)
+        .ok_or(ERR_NEEDS_HOST)?;
+    let waiting = suggestions.iter().any(|item| {
+        item.as_object().is_some_and(|so| {
+            so.get("sessionId").and_then(Value::as_str) == Some(session)
+                && so.get("status").and_then(Value::as_str) == Some("waiting")
+        })
+    });
+    Ok(waiting)
+}
+
+fn is_owning_project_archived(
+    profile: &Path,
+    project_path: &str,
+    project_owner: Option<&str>,
+    is_scratch: bool,
+) -> Result<bool, &'static str> {
+    if is_scratch {
+        return Ok(false);
+    }
+    let path = profile.join("state").join("projects.json");
+    let Some(raw) = probe_optional_regular_json(&path, MAX_AUX_JSON_BYTES)? else {
+        return Ok(false);
+    };
+    let obj = raw.as_object().ok_or(ERR_NEEDS_HOST)?;
+    if json_safe_nonneg_i64(obj.get("version").unwrap_or(&Value::Null)) != Some(1) {
+        return Err(ERR_NEEDS_HOST);
+    }
+    let projects = obj
+        .get("projects")
+        .and_then(Value::as_array)
+        .ok_or(ERR_NEEDS_HOST)?;
+    let target = project_owner.unwrap_or(project_path);
+    let target_key = normalize_path_key_null_project(target);
+    for proj in projects {
+        let Some(po) = proj.as_object() else {
+            continue;
+        };
+        let Some(pp) = po.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        if normalize_path_key_null_project(pp) == target_key {
+            return Ok(po.get("archivedAt").is_some_and(|v| !v.is_null()));
+        }
+    }
+    Ok(false)
+}
+
+fn empty_local_thread(
+    threads_path: &Path,
+    session_id: &str,
+    record: &SessionRecordInfo,
+) -> Result<Option<ParsedStoredSession>, &'static str> {
+    match fs::symlink_metadata(threads_path) {
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Ok(Some(ParsedStoredSession::empty()));
+        }
+        Err(_) => return Err(ERR_NEEDS_HOST),
+    }
+
+    let conn = open_threads_readonly(threads_path)?;
+    let schema = inspect_threads_schema(&conn)?;
+
+    // The first turn can be cancelled before the agent supplies an upstream id.
+    // In that case replay the persisted messages, including their attachments.
+    let mut stored = ParsedStoredSession::empty();
+    let header_row: Option<(String, String, String, i64)> = conn
+        .query_row(
+            "SELECT agent_id, acp_session_id, session_json, next_pos \
+             FROM threads WHERE session_id = ?1",
+            [session_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .map_err(|_| ERR_NEEDS_HOST)?;
+    if let Some((agent_id, acp_session_id, session_json, next_pos)) = header_row {
+        if agent_id != record.agent_id || !acp_session_id.is_empty() || next_pos < 0 {
+            return Err(ERR_NEEDS_HOST);
+        }
+        if next_pos > 0 {
+            let last: Option<i64> = conn
+                .query_row(
+                    "SELECT max(pos) FROM entries WHERE session_id = ?1",
+                    [session_id],
+                    |row| row.get(0),
+                )
+                .map_err(|_| ERR_NEEDS_HOST)?;
+            return if last == Some(next_pos - 1) {
+                Ok(None)
+            } else {
+                Err(ERR_NEEDS_HOST)
+            };
+        }
+        stored = parse_stored_session(&session_json)?;
+    }
+
+    // Never invent empty if any entry or set_aside row exists for this session.
+    let has_entry: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM entries WHERE session_id = ?1 LIMIT 1",
+            [session_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| ERR_NEEDS_HOST)?;
+    if has_entry.is_some() {
+        return Err(ERR_NEEDS_HOST);
+    }
+    if schema.has_set_aside {
+        let has_aside: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM set_aside WHERE session_id = ?1 LIMIT 1",
+                [session_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ERR_NEEDS_HOST)?;
+        if has_aside.is_some() {
+            return Err(ERR_NEEDS_HOST);
+        }
+    }
+
+    Ok(Some(stored))
 }
 
 fn validate_request_args(
@@ -293,10 +592,7 @@ fn validate_request_args(
     if profile.to_string_lossy().contains('\0') {
         return Err(ERR_NEEDS_HOST);
     }
-    let meta = fs::metadata(profile).map_err(|_| ERR_NEEDS_HOST)?;
-    if !meta.is_dir() {
-        return Err(ERR_NEEDS_HOST);
-    }
+    ensure_safe_dir(profile)?;
     Ok(epoch as u32)
 }
 
@@ -312,15 +608,15 @@ fn verify_frame_size(frame: &Value) -> Result<(), &'static str> {
 // JavaScript string, Unicode, identifier, and agent helpers
 // ---------------------------------------------------------------------------
 
-fn is_js_whitespace(ch: char) -> bool {
+pub(super) fn is_js_whitespace(ch: char) -> bool {
     ch == '\u{feff}' || (ch != '\u{85}' && ch.is_whitespace())
 }
 
-fn trim_js(text: &str) -> &str {
+pub(super) fn trim_js(text: &str) -> &str {
     text.trim_matches(is_js_whitespace)
 }
 
-fn utf16_len(text: &str) -> usize {
+pub(super) fn utf16_len(text: &str) -> usize {
     if text.is_ascii() {
         return text.len();
     }
@@ -340,13 +636,13 @@ fn parse_entry_id(value: &str) -> Option<&str> {
     }
 }
 
-fn is_valid_sha256_hex(s: &str) -> bool {
+pub(super) fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
+pub(super) fn hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -356,7 +652,7 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn message_anchor(session_id: &str, entry_id: &str) -> String {
+pub(super) fn message_anchor(session_id: &str, entry_id: &str) -> String {
     let payload = serde_json::to_string(&(session_id, entry_id))
         .expect("serializing string tuple cannot fail");
     let digest = Sha256::digest(payload.as_bytes());
@@ -392,7 +688,7 @@ fn mode_look(value: &str, agent_id: &str) -> &'static str {
     }
 }
 
-fn json_safe_nonneg_i64(value: &Value) -> Option<i64> {
+pub(super) fn json_safe_nonneg_i64(value: &Value) -> Option<i64> {
     if let Some(n) = value.as_i64() {
         return (0..=MAX_SAFE_INT).contains(&n).then_some(n);
     }
@@ -407,15 +703,15 @@ fn json_safe_nonneg_i64(value: &Value) -> Option<i64> {
     None
 }
 
-fn json_safe_pos_i64(value: &Value) -> Option<i64> {
+pub(super) fn json_safe_pos_i64(value: &Value) -> Option<i64> {
     json_safe_nonneg_i64(value).filter(|&n| n > 0)
 }
 
-fn json_finite_nonneg_f64(value: &Value) -> Option<f64> {
+pub(super) fn json_finite_nonneg_f64(value: &Value) -> Option<f64> {
     value.as_f64().filter(|f| f.is_finite() && *f >= 0.0)
 }
 
-fn json_finite_pos_f64(value: &Value) -> Option<f64> {
+pub(super) fn json_finite_pos_f64(value: &Value) -> Option<f64> {
     value.as_f64().filter(|f| f.is_finite() && *f > 0.0)
 }
 
@@ -426,6 +722,9 @@ fn json_finite_pos_f64(value: &Value) -> Option<f64> {
 struct SessionRecordInfo {
     agent_id: String,
     acp_session_id: String,
+    project_path: String,
+    project_owner: Option<String>,
+    scratch: bool,
     title: Option<String>,
     effective_title: Option<String>,
     title_source: Option<String>,
@@ -435,15 +734,22 @@ struct SessionRecordInfo {
     imported: bool,
     instructions_ahead: bool,
     rewound: bool,
+    worktree_removed_branch: bool,
+    is_unstarted_local: bool,
+    needs_codex_title_check: bool,
     cache_last_request_at: Option<i64>,
     cache_ttl: Option<i64>,
     last_turn_ended_at: Option<i64>,
     interrupted: Option<WireInterruption>,
+    queue: Vec<Value>,
+    pending_inter_session: Vec<Value>,
 }
 
 struct SessionIndexMatch {
     record: SessionRecordInfo,
     children: HashSet<String>,
+    plan_children: HashMap<String, plan::PlanChildInfo>,
+    session_titles: HashMap<String, Option<String>>,
 }
 
 struct WireInterruption {
@@ -456,7 +762,7 @@ struct WireInterruption {
 
 fn ensure_regular_file(path: &Path, max_bytes: Option<u64>) -> Result<(), &'static str> {
     let meta = fs::symlink_metadata(path).map_err(|_| ERR_NEEDS_HOST)?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if is_symlink_or_reparse(&meta) || !meta.is_file() {
         return Err(ERR_NEEDS_HOST);
     }
     if let Some(limit) = max_bytes {
@@ -467,12 +773,61 @@ fn ensure_regular_file(path: &Path, max_bytes: Option<u64>) -> Result<(), &'stat
     Ok(())
 }
 
-fn starts_with_ahead_or_header_tag(text: &str) -> bool {
-    let trimmed = trim_js(text);
-    trimmed.starts_with("<kettu-") || trimmed.starts_with("<diagram-note>")
+fn is_record_linkable_child(obj: &Map<String, Value>) -> bool {
+    let Some(id) = obj.get("id").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(agent_id) = obj.get("agentId").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(origin) = obj.get("origin").and_then(Value::as_str) else {
+        return false;
+    };
+    matches!(
+        origin,
+        "user" | "routine" | "task" | "bot_main" | "bot_work" | "subagent"
+    ) && obj.get("prepared") != Some(&Value::Bool(true))
+        && obj.get("archivedAt").is_none_or(Value::is_null)
+        && obj.get("side").is_none_or(Value::is_null)
+        && is_agent_id(agent_id)
+        && harness_of(agent_id) != "fake-agent"
+        && parse_entry_id(id).is_some()
+}
+
+fn ancestor_ids<'a>(
+    start_id: &str,
+    by_id: &HashMap<&'a str, &'a Map<String, Value>>,
+) -> HashSet<&'a str> {
+    let mut seen = HashSet::new();
+    let Some((&first_key, _)) = by_id.get_key_value(start_id) else {
+        return seen;
+    };
+    let mut cursor = Some(first_key);
+    while let Some(id) = cursor {
+        if !seen.insert(id) {
+            break;
+        }
+        let Some(obj) = by_id.get(id) else {
+            break;
+        };
+        cursor = obj.get("parentId").and_then(Value::as_str);
+    }
+    seen
+}
+
+fn has_archived_ancestor<'a>(
+    start_id: &str,
+    by_id: &HashMap<&'a str, &'a Map<String, Value>>,
+) -> bool {
+    ancestor_ids(start_id, by_id).into_iter().any(|id| {
+        by_id
+            .get(id)
+            .is_some_and(|obj| obj.get("archivedAt").is_some_and(|v| !v.is_null()))
+    })
 }
 
 fn read_session_index(
+    profile: &Path,
     sessions_path: &Path,
     target_session: &str,
 ) -> Result<SessionIndexMatch, &'static str> {
@@ -488,9 +843,8 @@ fn read_session_index(
         .and_then(Value::as_array)
         .ok_or(ERR_NEEDS_HOST)?;
 
-    let mut matched: Option<&Map<String, Value>> = None;
-    let mut children = HashSet::new();
-
+    let mut by_id: HashMap<&str, &Map<String, Value>> = HashMap::with_capacity(sessions.len());
+    let mut session_titles: HashMap<String, Option<String>> = HashMap::new();
     for item in sessions {
         let Some(obj) = item.as_object() else {
             continue;
@@ -498,26 +852,81 @@ fn read_session_index(
         let Some(item_id) = obj.get("id").and_then(Value::as_str) else {
             continue;
         };
-        if item_id == target_session {
-            if matched.is_some() {
-                return Err(ERR_NEEDS_HOST);
-            }
-            matched = Some(obj);
+        if by_id.insert(item_id, obj).is_some() {
+            return Err(ERR_NEEDS_HOST);
         }
-        // Track visible direct child sessions for subagent message filtering,
-        // matching LiveClient's `this.sessions.get(childId)?.parentId === parentId`.
-        if obj.get("parentId").and_then(Value::as_str) == Some(target_session)
-            && obj.get("archivedAt").is_none_or(Value::is_null)
-            && obj.get("side").is_none_or(Value::is_null)
-            && parse_entry_id(item_id).is_some()
-        {
-            children.insert(item_id.to_owned());
-        }
+        let cleaned = obj
+            .get("title")
+            .and_then(Value::as_str)
+            .and_then(metadata::sanitized_title);
+        session_titles.insert(item_id.to_owned(), cleaned);
     }
 
-    let raw = matched.ok_or(ERR_NEEDS_HOST)?;
+    let raw = by_id.get(target_session).copied().ok_or(ERR_NEEDS_HOST)?;
+    if has_archived_ancestor(target_session, &by_id) {
+        return Err(ERR_NEEDS_HOST);
+    }
     let record = parse_and_check_session_record(raw)?;
-    Ok(SessionIndexMatch { record, children })
+    if is_owning_project_archived(
+        profile,
+        &record.project_path,
+        record.project_owner.as_deref(),
+        record.scratch,
+    )? {
+        return Err(ERR_NEEDS_HOST);
+    }
+
+    let target_ancestors = ancestor_ids(target_session, &by_id);
+    let mut children = HashSet::new();
+    let mut plan_children = HashMap::new();
+    for (&item_id, &obj) in &by_id {
+        if item_id == target_session || target_ancestors.contains(item_id) {
+            continue;
+        }
+        if obj.get("parentId").and_then(Value::as_str) != Some(target_session) {
+            continue;
+        }
+        if !is_record_linkable_child(obj) {
+            continue;
+        }
+        let child_scratch = obj.get("scratch") == Some(&Value::Bool(true));
+        let Some(child_project) = obj.get("projectPath").and_then(Value::as_str) else {
+            continue;
+        };
+        // Match SessionDirectory::canLinkParent: same scratch mode and exact host project path.
+        if child_scratch != record.scratch || child_project != record.project_path {
+            continue;
+        }
+        children.insert(item_id.to_owned());
+        let child_title = obj
+            .get("customTitle")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                obj.get("title")
+                    .and_then(Value::as_str)
+                    .and_then(metadata::sanitized_title)
+            });
+        let child_desc = obj
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        plan_children.insert(
+            item_id.to_owned(),
+            plan::PlanChildInfo {
+                id: item_id.to_owned(),
+                title: child_title,
+                description: child_desc,
+            },
+        );
+    }
+
+    Ok(SessionIndexMatch {
+        record,
+        children,
+        plan_children,
+        session_titles,
+    })
 }
 
 fn parse_and_check_session_record(
@@ -539,10 +948,16 @@ fn parse_and_check_session_record(
         .and_then(Value::as_str)
         .ok_or(ERR_NEEDS_HOST)?
         .to_owned();
-    let _project_path = raw
+    let project_path = raw
         .get("projectPath")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_NEEDS_HOST)?
+        .to_owned();
+    let project_owner = raw
+        .get("projectOwner")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let scratch = raw.get("scratch") == Some(&Value::Bool(true));
     let created_at = raw
         .get("createdAt")
         .and_then(json_safe_nonneg_i64)
@@ -578,7 +993,10 @@ fn parse_and_check_session_record(
         raw_origin.to_owned()
     };
 
-    // Hidden side sessions and archived sessions delegate to the live host.
+    // Prepared, hidden side, and archived sessions delegate to the live host.
+    if raw.get("prepared") == Some(&Value::Bool(true)) {
+        return Err(ERR_NEEDS_HOST);
+    }
     if raw.get("side").is_some_and(|v| !v.is_null()) {
         return Err(ERR_NEEDS_HOST);
     }
@@ -586,22 +1004,8 @@ fn parse_and_check_session_record(
         return Err(ERR_NEEDS_HOST);
     }
 
-    // Sessions with pending takeover, pending queues, or waiting decisions require the host.
+    // Sessions with pending takeover or active waiting decisions require the host.
     if raw.get("carry").is_some_and(|v| !v.is_null()) {
-        return Err(ERR_NEEDS_HOST);
-    }
-    if raw
-        .get("queue")
-        .and_then(Value::as_array)
-        .is_some_and(|q| !q.is_empty())
-    {
-        return Err(ERR_NEEDS_HOST);
-    }
-    if raw
-        .get("pendingInterSession")
-        .and_then(Value::as_array)
-        .is_some_and(|q| !q.is_empty())
-    {
         return Err(ERR_NEEDS_HOST);
     }
     if raw
@@ -612,18 +1016,62 @@ fn parse_and_check_session_record(
         return Err(ERR_NEEDS_HOST);
     }
 
-    // Check `hasReadableStoredThread(record)`.
+    let queue = match raw.get("queue") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => arr.clone(),
+        _ => return Err(ERR_NEEDS_HOST),
+    };
+    let pending_inter_session = match raw.get("pendingInterSession") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => arr.clone(),
+        _ => return Err(ERR_NEEDS_HOST),
+    };
+    if metadata::pending_inter_session_takes_back(&pending_inter_session) {
+        return Err(ERR_NEEDS_HOST);
+    }
+
+    let imported = raw.get("imported") == Some(&Value::Bool(true));
+    let instructions_ahead = raw.get("instructionsAhead") == Some(&Value::Bool(true));
+    let rewound = raw.get("rewound").is_some_and(|v| !v.is_null());
+    let worktree_obj = raw.get("worktree").and_then(Value::as_object);
+    let worktree_present = raw.get("worktree").is_some_and(|v| !v.is_null());
+    let worktree_removed_branch = worktree_obj
+        .and_then(|w| w.get("removed"))
+        .and_then(Value::as_str)
+        == Some("branch");
+
     let is_replica_import = raw
         .get("importInfo")
         .and_then(Value::as_object)
         .and_then(|info| info.get("tier"))
         .and_then(Value::as_str)
         == Some("replica");
-    if acp_session_id.is_empty() && !is_replica_import {
-        return Err(ERR_NEEDS_HOST);
-    }
 
-    // Compute exact effective title matching `SessionManager::title` / `effectiveRecordTitle`.
+    let interrupted =
+        parse_wire_interruption(&origin, parent_id.as_deref(), raw.get("interrupted"));
+    let has_raw_interrupted = raw.get("interrupted").is_some_and(|v| !v.is_null());
+
+    // Distinguish truly empty unstarted local sessions (`acpSessionId == ""` with clean local state)
+    // from sessions that require an agent start or stored replica replay.
+    let is_unstarted_local = if acp_session_id.is_empty() && !is_replica_import {
+        if origin != "user"
+            || imported
+            || instructions_ahead
+            || rewound
+            || has_raw_interrupted
+            || worktree_present
+            || !queue.is_empty()
+            || !pending_inter_session.is_empty()
+        {
+            return Err(ERR_NEEDS_HOST);
+        }
+        true
+    } else {
+        false
+    };
+
+    // Compute exact effective title matching `SessionManager::title`, `effectiveRecordTitle`,
+    // and `SessionDirectory` subagent description fallback.
     let raw_title = match raw.get("title") {
         Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.clone()),
@@ -638,34 +1086,53 @@ fn parse_and_check_session_record(
         .and_then(Value::as_str)
         .filter(|s| matches!(*s, "agent" | "written" | "given"))
         .map(str::to_owned);
+    let description = raw
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
 
-    let effective_title = if let Some(custom) = custom_title.clone() {
+    let mut needs_codex_title_check = false;
+    let effective_title = if let Some(custom) = custom_title {
         Some(custom)
     } else {
-        // Delegate titles that require routine lookup, workflow fallback, or preamble stripping.
-        if let Some(ref t) = raw_title {
-            if starts_with_ahead_or_header_tag(t) {
+        if origin == "routine"
+            && raw.get("routine").is_some_and(|v| !v.is_null())
+            && raw_title
+                .as_deref()
+                .is_some_and(metadata::is_bot_routine_title)
+        {
+            // Needs routine name lookup from routines.json.
+            return Err(ERR_NEEDS_HOST);
+        }
+        let cleaned = raw_title.as_deref().and_then(metadata::sanitized_title);
+        if origin == "task" {
+            let task_locked = raw
+                .get("task")
+                .and_then(Value::as_object)
+                .and_then(|t| t.get("titleLocked"))
+                == Some(&Value::Bool(true));
+            if !task_locked {
+                // Task titles may need workflowStepFallbackTitle or system-prompt detection.
                 return Err(ERR_NEEDS_HOST);
             }
+            cleaned
+        } else if origin == "subagent" {
+            cleaned.filter(|t| !trim_js(t).is_empty()).or_else(|| {
+                description
+                    .as_deref()
+                    .and_then(|d| metadata::sanitize_label(d, 160))
+            })
+        } else {
+            if cleaned.is_none()
+                && harness_of(agent_id) == "codex"
+                && title_source.is_none()
+                && !is_unstarted_local
+            {
+                // Defer to post-load check: only delegate if a recoverable Codex fallback title exists.
+                needs_codex_title_check = true;
+            }
+            cleaned
         }
-        if origin == "task" {
-            // Task titles may need workflowStepFallbackTitle or system-prompt detection.
-            return Err(ERR_NEEDS_HOST);
-        }
-        let cleaned = raw_title
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        // Codex sessions with cleared title and no customTitle/titleSource recover a fallback
-        // title and save sessions.json on open; delegate to Node.
-        if cleaned.is_none()
-            && harness_of(agent_id) == "codex"
-            && origin != "subagent"
-            && title_source.is_none()
-        {
-            return Err(ERR_NEEDS_HOST);
-        }
-        cleaned
     };
 
     let (cache_last_request_at, cache_ttl) = match raw.get("cache").and_then(Value::as_object) {
@@ -682,25 +1149,30 @@ fn parse_and_check_session_record(
         .and_then(|lt| lt.get("endedAt"))
         .and_then(json_safe_pos_i64);
 
-    let interrupted =
-        parse_wire_interruption(&origin, parent_id.as_deref(), raw.get("interrupted"));
-
     Ok(SessionRecordInfo {
         agent_id: agent_id.to_owned(),
         acp_session_id,
+        project_path,
+        project_owner,
+        scratch,
         title: raw_title,
         effective_title,
         title_source,
         created_at,
         updated_at,
         origin,
-        imported: raw.get("imported") == Some(&Value::Bool(true)),
-        instructions_ahead: raw.get("instructionsAhead") == Some(&Value::Bool(true)),
-        rewound: raw.get("rewound").is_some_and(|v| !v.is_null()),
+        imported,
+        instructions_ahead,
+        rewound,
+        worktree_removed_branch,
+        is_unstarted_local,
+        needs_codex_title_check,
         cache_last_request_at,
         cache_ttl,
         last_turn_ended_at,
         interrupted,
+        queue,
+        pending_inter_session,
     })
 }
 
@@ -922,13 +1394,15 @@ fn read_entries_window(
     session_id: &str,
     next_pos: i64,
     page_before: Option<i64>,
+    live_start: Option<i64>,
 ) -> Result<LoadedWindow, &'static str> {
     if let Some(before) = page_before {
         if before > next_pos {
             return Err(ERR_NEEDS_HOST);
         }
     }
-    let query_bound = page_before.unwrap_or(i64::MAX);
+    let upper = live_start.unwrap_or(i64::MAX);
+    let query_bound = page_before.unwrap_or(upper);
     let computed_from = compute_page_start(conn, session_id, query_bound)?;
 
     let from = match computed_from {
@@ -946,9 +1420,9 @@ fn read_entries_window(
         None
     };
 
-    // On Open, read `[from, i64::MAX)`. On Page, read `[new_from, i64::MAX)` so the
-    // emitted `from: 0` frame prepends the newly loaded older page ahead of `[before..end)`.
-    let entries = read_decoded_entries(conn, schema, blobs_dir, session_id, from, i64::MAX)?;
+    // Live turns keep a newer in-memory suffix. Never settle or duplicate it
+    // when a window reattaches or asks for an earlier page.
+    let entries = read_decoded_entries(conn, schema, blobs_dir, session_id, from, upper)?;
 
     let earlier_plan = read_earlier_plan(conn, schema, blobs_dir, session_id, from)?;
 
@@ -1192,10 +1666,26 @@ struct ParsedStoredSession {
     usage: Option<Map<String, Value>>,
     subagent: Option<Map<String, Value>>,
     context: Option<Map<String, Value>>,
-    side_chat_non_empty: bool,
+    side_chat: Option<Value>,
     speed: Option<Map<String, Value>>,
     last_request: Option<Map<String, Value>>,
-    has_swarm: bool,
+    swarm: Option<Value>,
+}
+
+impl ParsedStoredSession {
+    fn empty() -> Self {
+        Self {
+            config: Vec::new(),
+            commands: Vec::new(),
+            usage: None,
+            subagent: None,
+            context: None,
+            side_chat: None,
+            speed: None,
+            last_request: None,
+            swarm: None,
+        }
+    }
 }
 
 fn is_valid_config_option(val: &Value) -> bool {
@@ -1408,17 +1898,7 @@ fn parse_stored_session(raw_json: &str) -> Result<ParsedStoredSession, &'static 
         .and_then(Value::as_object)
         .cloned();
 
-    let side_chat_non_empty = match obj.get("sideChat").and_then(Value::as_object) {
-        Some(sc) => {
-            let has_entries = sc
-                .get("entries")
-                .and_then(Value::as_array)
-                .is_some_and(|e| !e.is_empty());
-            let has_answer_agent = sc.get("answerAgent").is_some_and(|v| !v.is_null());
-            has_entries || has_answer_agent
-        }
-        None => false,
-    };
+    let side_chat = obj.get("sideChat").filter(|v| v.is_object()).cloned();
 
     let speed = obj
         .get("speed")
@@ -1432,11 +1912,7 @@ fn parse_stored_session(raw_json: &str) -> Result<ParsedStoredSession, &'static 
         .and_then(Value::as_object)
         .cloned();
 
-    let has_swarm = obj.get("swarm").is_some_and(|v| !v.is_null())
-        || subagent
-            .as_ref()
-            .and_then(|s| s.get("swarmMember"))
-            .is_some_and(|v| !v.is_null());
+    let swarm = obj.get("swarm").filter(|v| v.is_object()).cloned();
 
     Ok(ParsedStoredSession {
         config: config.clone(),
@@ -1444,10 +1920,10 @@ fn parse_stored_session(raw_json: &str) -> Result<ParsedStoredSession, &'static 
         usage,
         subagent,
         context,
-        side_chat_non_empty,
+        side_chat,
         speed,
         last_request,
-        has_swarm,
+        swarm,
     })
 }
 
@@ -1456,7 +1932,7 @@ fn check_stored_session_supported(
     stored: &ParsedStoredSession,
 ) -> Result<(), &'static str> {
     // A rewind needs the live restore/put-back controls at first render.
-    if record.rewound || stored.has_swarm || stored.side_chat_non_empty {
+    if record.rewound {
         return Err(ERR_NEEDS_HOST);
     }
     // Historical subagents missing effort trigger external subagentRecord lookup on Node.
@@ -1504,7 +1980,7 @@ fn is_empty_stored_thread(
     if record.origin != "user" {
         return false;
     }
-    if record.rewound {
+    if record.rewound || !record.queue.is_empty() || !record.pending_inter_session.is_empty() {
         return false;
     }
     record.imported
@@ -1520,7 +1996,7 @@ fn is_empty_stored_thread(
 
 /// Strips leading `<kettu-bot-context>...</kettu-bot-context>` blocks, matching
 /// `stripLegacyBotContext` in `src/shared/thread.ts` and `thread_query.rs`.
-fn strip_legacy_bot_context(text: &str) -> &str {
+pub(super) fn strip_legacy_bot_context(text: &str) -> &str {
     if !text.contains("<kettu-bot-context>") {
         return text;
     }
@@ -2836,7 +3312,7 @@ fn structured_diff_body_lines(item: &Map<String, Value>) -> Option<Vec<String>> 
     Some(body)
 }
 
-fn slice_utf16_safe(text: &str, max_units: usize) -> &str {
+pub(super) fn slice_utf16_safe(text: &str, max_units: usize) -> &str {
     let mut units = 0usize;
     let mut end = 0usize;
     for (idx, ch) in text.char_indices() {
@@ -3121,14 +3597,35 @@ fn map_settled_permission_tool(
     locations: &[Value],
     had_pending_permission: bool,
 ) -> Result<Value, &'static str> {
-    // Elicitation cards carry specialized URL/origin and form formatting; delegate to Node.
-    if entry.get("elicitation").is_some_and(|v| !v.is_null()) {
+    let elicitation_obj = entry.get("elicitation").and_then(Value::as_object);
+    let is_url_elicitation = elicitation_obj
+        .and_then(|e| e.get("kind"))
+        .and_then(Value::as_str)
+        == Some("url");
+    if elicitation_obj.is_some() && !is_url_elicitation {
+        // Non-URL elicitation forms delegate to Node.
         return Err(ERR_NEEDS_HOST);
     }
-    let title = entry
-        .get("title")
-        .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+
+    let url_server = if is_url_elicitation {
+        review::sanitize_authorization_server(
+            elicitation_obj
+                .and_then(|e| e.get("server"))
+                .and_then(Value::as_str),
+        )
+    } else {
+        None
+    };
+
+    let title = if is_url_elicitation {
+        url_server.clone().unwrap_or_default()
+    } else {
+        entry
+            .get("title")
+            .and_then(Value::as_str)
+            .ok_or(ERR_NEEDS_HOST)?
+            .to_owned()
+    };
     let question = entry.get("question").and_then(Value::as_str);
 
     // After `settled()`, any pending permission becomes `"withdrawn"`.
@@ -3145,19 +3642,42 @@ fn map_settled_permission_tool(
         r.get("questions").is_some_and(|v| !v.is_null())
             || r.get("fields").is_some_and(|v| !v.is_null())
     });
-    let detail = if answered_structured || question.is_some() {
+    let detail = if is_url_elicitation {
+        String::new()
+    } else if answered_structured || question.is_some() {
         question.unwrap_or("").to_owned()
     } else {
         format_permission_detail(entry, items, locations)
     };
 
+    let settled_authorization = if is_url_elicitation {
+        url_server.map(|server| {
+            let origin = elicitation_obj
+                .and_then(|e| e.get("url"))
+                .and_then(Value::as_str)
+                .and_then(review::authorization_origin);
+            json!({
+                "server": server,
+                "origin": origin,
+                "canOpen": false,
+            })
+        })
+    } else {
+        None
+    };
+
     let mut out = Map::new();
     out.insert("kind".to_owned(), Value::String("permission".to_owned()));
     out.insert("entry".to_owned(), Value::String(entry_id.to_owned()));
-    out.insert("title".to_owned(), Value::String(title.to_owned()));
+    out.insert("title".to_owned(), Value::String(title));
     out.insert("detail".to_owned(), Value::String(detail));
-    if let Some(q) = question {
-        out.insert("question".to_owned(), Value::String(q.to_owned()));
+    if !is_url_elicitation {
+        if let Some(q) = question {
+            out.insert("question".to_owned(), Value::String(q.to_owned()));
+        }
+    }
+    if let Some(auth) = settled_authorization {
+        out.insert("authorization".to_owned(), auth);
     }
 
     match &settled_result {
@@ -3192,8 +3712,10 @@ fn map_settled_permission_tool(
                 out.insert("answered".to_owned(), Value::from(count));
             } else if res.get("fields").is_some_and(|v| !v.is_null()) {
                 out.insert("submitted".to_owned(), Value::Bool(true));
-            } else if let Some(name) = res.get("name").and_then(Value::as_str) {
-                out.insert("answer".to_owned(), Value::String(name.to_owned()));
+            } else if !is_url_elicitation {
+                if let Some(name) = res.get("name").and_then(Value::as_str) {
+                    out.insert("answer".to_owned(), Value::String(name.to_owned()));
+                }
             }
         }
         _ => return Err(ERR_NEEDS_HOST),
@@ -3383,17 +3905,17 @@ fn map_thread_entries(
             "user" => {
                 if is_user_approval {
                     None
+                } else if let Some(handoff) = obj
+                    .get("from")
+                    .and_then(Value::as_object)
+                    .and_then(|f| f.get("handoff"))
+                    .and_then(Value::as_object)
+                {
+                    Some(review::project_bot_handoff_result(entry_id, handoff)?)
+                } else if obj.get("kettu") == Some(&Value::Bool(true)) {
+                    // Legacy kettu-originated bot work reports may parse into handoff cards; delegate.
+                    return Err(ERR_NEEDS_HOST);
                 } else {
-                    // Fail closed on handoff user entries or kettu-originated reports
-                    // that may be projected as review cards.
-                    let has_from_handoff = obj
-                        .get("from")
-                        .and_then(Value::as_object)
-                        .and_then(|f| f.get("handoff"))
-                        .is_some_and(|v| !v.is_null());
-                    if has_from_handoff || obj.get("kettu") == Some(&Value::Bool(true)) {
-                        return Err(ERR_NEEDS_HOST);
-                    }
                     let content = obj
                         .get("content")
                         .and_then(Value::as_array)
@@ -3450,22 +3972,18 @@ fn map_thread_entries(
                 }
             }
             "agent" => {
-                let markdown = obj
+                let raw_markdown = obj
                     .get("markdown")
                     .and_then(Value::as_str)
                     .ok_or(ERR_NEEDS_HOST)?;
-                // Fail closed if an unstripped legacy suggestion marker could be present.
-                if markdown.contains("<!--") && markdown.to_ascii_lowercase().contains("kettu-next")
-                {
-                    return Err(ERR_NEEDS_HOST);
-                }
+                let markdown = review::strip_suggestion_marker(raw_markdown);
                 // After `settled()`, streaming is false, so empty agent replies are omitted.
                 if markdown.is_empty() {
                     None
                 } else {
                     let mut m = Map::new();
                     m.insert("kind".to_owned(), Value::String("assistant".to_owned()));
-                    m.insert("text".to_owned(), Value::String(markdown.to_owned()));
+                    m.insert("text".to_owned(), Value::String(markdown));
                     if let Some(at) = obj.get("at").and_then(json_safe_nonneg_i64) {
                         m.insert("at".to_owned(), Value::from(at));
                     }
@@ -3505,10 +4023,6 @@ fn map_thread_entries(
                 }
             }
             "tool" => {
-                // Legacy #156 inline artifact links split into an artifact review entry; delegate.
-                if obj.get("artifact").is_some_and(|v| !v.is_null()) {
-                    return Err(ERR_NEEDS_HOST);
-                }
                 let raw_status = obj
                     .get("status")
                     .and_then(Value::as_str)
@@ -3547,14 +4061,26 @@ fn map_thread_entries(
                         locations,
                         has_pending_perm,
                     )?)
-                } else if obj
+                } else if let Some(elic) = obj
                     .get("elicitation")
                     .and_then(Value::as_object)
-                    .and_then(|e| e.get("kind"))
-                    .and_then(Value::as_str)
-                    == Some("url")
+                    .filter(|e| e.get("kind").and_then(Value::as_str) == Some("url"))
                 {
-                    return Err(ERR_NEEDS_HOST);
+                    let server = review::sanitize_authorization_server(
+                        elic.get("server").and_then(Value::as_str),
+                    )
+                    .unwrap_or_default();
+                    Some(json!({
+                        "kind": "tool",
+                        "title": server,
+                        "body": "",
+                        "info": {
+                            "kind": tool_kind,
+                            "status": status,
+                            "path": Value::Null,
+                            "changes": [],
+                        }
+                    }))
                 } else {
                     let raw_input = obj.get("rawInput").and_then(Value::as_str);
                     let description = obj.get("description").and_then(Value::as_str);
@@ -3715,8 +4241,8 @@ fn map_thread_entries(
                 }))
             }
             "session_message" => None,
-            // Any review-card or unknown entry kind fails closed to the live Node host.
-            _ => return Err(ERR_NEEDS_HOST),
+            // Project supported rich persisted review entries; unknown or scope-dependent kinds fail closed.
+            _ => review::project_review_entry(obj)?,
         };
 
         if let Some(mut msg) = mapped {
@@ -4177,50 +4703,13 @@ fn display_usage(
     }
 }
 
-fn format_plan_body(plan: &Map<String, Value>) -> Result<String, &'static str> {
-    let items = plan
-        .get("items")
-        .and_then(Value::as_array)
-        .ok_or(ERR_NEEDS_HOST)?;
-    let mut lines = Vec::with_capacity(items.len());
-    for item in items {
-        let obj = item.as_object().ok_or(ERR_NEEDS_HOST)?;
-        let status = obj
-            .get("status")
-            .and_then(Value::as_str)
-            .ok_or(ERR_NEEDS_HOST)?;
-        let content = obj
-            .get("content")
-            .and_then(Value::as_str)
-            .ok_or(ERR_NEEDS_HOST)?;
-        let mark = match status {
-            "completed" => 'x',
-            "in_progress" => '>',
-            _ => ' ',
-        };
-        let mut flat = String::with_capacity(content.len());
-        let mut in_break = false;
-        for ch in content.chars() {
-            if ch == '\r' || ch == '\n' {
-                if !in_break {
-                    flat.push(' ');
-                    in_break = true;
-                }
-            } else {
-                flat.push(ch);
-                in_break = false;
-            }
-        }
-        lines.push(format!("[{mark}] {flat}"));
-    }
-    Ok(lines.join("\n"))
-}
-
 fn build_host_info(
     record: &SessionRecordInfo,
     stored: &ParsedStoredSession,
     plan_entry: Option<&Value>,
     plan_current: bool,
+    entries: &[Value],
+    plan_children: &HashMap<String, plan::PlanChildInfo>,
 ) -> Result<Value, &'static str> {
     let model_opt = selected_config_option(&stored.config, "model");
     let effort_opt = selected_config_option(&stored.config, "thought_level");
@@ -4291,26 +4780,12 @@ fn build_host_info(
 
     // Closed view has `turnStartedAt === null`; speed matches only when `speed.turn.since === null`.
     if let Some(speed) = stored.speed.as_ref() {
-        let turn = speed.get("turn").and_then(Value::as_object);
-        let last = speed.get("last").and_then(Value::as_object);
-        if let (Some(turn), Some(last)) = (turn, last) {
-            let since_is_null = matches!(turn.get("since"), Some(Value::Null));
-            let reqs = turn
-                .get("requests")
-                .and_then(json_safe_pos_i64)
-                .unwrap_or(0);
-            let ms = turn.get("ms").and_then(json_finite_pos_f64).unwrap_or(0.0);
-            if since_is_null && reqs > 0 && ms > 0.0 {
-                if let Some(tokens) = turn.get("tokens").and_then(json_finite_nonneg_f64) {
-                    let rate = (tokens * 1000.0) / ms;
-                    if rate.is_finite() && rate > 0.0 {
-                        info.insert("outputRate".to_owned(), Value::from(rate));
-                    }
-                }
-                if let Some(first) = last.get("firstTokenMs").and_then(json_finite_nonneg_f64) {
-                    info.insert("firstTokenMs".to_owned(), Value::from(first));
-                }
-            }
+        let (output_rate, first_token_ms) = metadata::display_speed_info(speed);
+        if let Some(rate) = output_rate {
+            info.insert("outputRate".to_owned(), Value::from(rate));
+        }
+        if let Some(first) = first_token_ms {
+            info.insert("firstTokenMs".to_owned(), Value::from(first));
         }
     }
 
@@ -4350,24 +4825,14 @@ fn build_host_info(
     info.insert("plan".to_owned(), Value::Null);
 
     if let Some(plan_obj) = plan_entry.and_then(Value::as_object) {
-        let mut tp = Map::new();
-        tp.insert("current".to_owned(), Value::Bool(plan_current));
-        let updated_at = plan_obj.get("updatedAt").and_then(json_safe_pos_i64);
-        if let Some(at) = updated_at {
-            tp.insert("updatedAt".to_owned(), Value::from(at));
-        }
-        if plan_current {
-            if let Some(ended_at) = record.last_turn_ended_at {
-                if ended_at >= updated_at.unwrap_or(0) {
-                    tp.insert("stoppedAt".to_owned(), Value::from(ended_at));
-                }
-            }
-        }
-        tp.insert(
-            "body".to_owned(),
-            Value::String(format_plan_body(plan_obj)?),
-        );
-        info.insert("taskPlan".to_owned(), Value::Object(tp));
+        let task_plan = plan::project_task_plan(
+            plan_obj,
+            plan_current,
+            entries,
+            plan_children,
+            record.last_turn_ended_at,
+        )?;
+        info.insert("taskPlan".to_owned(), task_plan);
     }
 
     if let Some(expiry) = display_cache_expiry(
@@ -4407,703 +4872,14 @@ fn build_host_info(
         info.insert("swarmSupported".to_owned(), Value::Bool(true));
     }
 
+    let raw_worker = stored
+        .subagent
+        .as_ref()
+        .and_then(|s| s.get("swarmMember"))
+        .filter(|v| v.is_object());
+    if let Some(swarm) = metadata::display_swarm(stored.swarm.as_ref(), raw_worker) {
+        info.insert("swarm".to_owned(), swarm);
+    }
+
     Ok(Value::Object(info))
-}
-
-// ---------------------------------------------------------------------------
-// Focused tests (source only; executed centrally)
-// ---------------------------------------------------------------------------
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use flate2::Compression;
-    use flate2::write::GzEncoder;
-    use std::io::Write;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
-
-    struct TempProfile {
-        root: PathBuf,
-    }
-
-    impl TempProfile {
-        fn new(tag: &str) -> Self {
-            let seq = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
-            let pid = std::process::id();
-            let root = std::env::temp_dir().join(format!("oinas-history-test-{tag}-{pid}-{seq}"));
-            let state = root.join("state");
-            fs::create_dir_all(&state).expect("create temp profile state dir");
-            Self { root }
-        }
-
-        fn path(&self) -> &Path {
-            &self.root
-        }
-
-        fn state_dir(&self) -> PathBuf {
-            self.root.join("state")
-        }
-
-        fn write_sessions(&self, sessions: Value) {
-            let payload = json!({
-                "version": 1,
-                "sessions": sessions,
-            });
-            fs::write(
-                self.state_dir().join("sessions.json"),
-                serde_json::to_vec(&payload).unwrap(),
-            )
-            .unwrap();
-        }
-
-        fn open_threads_rw(&self, v20: bool) -> Connection {
-            let db_path = self.state_dir().join("threads.db");
-            let conn = Connection::open(&db_path).unwrap();
-            let entries_ddl = if v20 {
-                "CREATE TABLE entries (
-                    session_id TEXT NOT NULL,
-                    pos INTEGER NOT NULL,
-                    turn INTEGER NOT NULL,
-                    entry_id TEXT NOT NULL,
-                    kind TEXT NOT NULL,
-                    json TEXT NOT NULL,
-                    json_zstd BLOB,
-                    PRIMARY KEY (session_id, pos)
-                ) STRICT, WITHOUT ROWID;"
-            } else {
-                "CREATE TABLE entries (
-                    session_id TEXT NOT NULL,
-                    pos INTEGER NOT NULL,
-                    turn INTEGER NOT NULL,
-                    entry_id TEXT NOT NULL,
-                    kind TEXT NOT NULL,
-                    json TEXT NOT NULL,
-                    PRIMARY KEY (session_id, pos)
-                ) STRICT, WITHOUT ROWID;"
-            };
-            conn.execute_batch(&format!(
-                "CREATE TABLE threads (
-                    session_id TEXT PRIMARY KEY,
-                    agent_id TEXT NOT NULL,
-                    acp_session_id TEXT NOT NULL,
-                    session_json TEXT NOT NULL,
-                    next_pos INTEGER NOT NULL,
-                    updated_at INTEGER NOT NULL
-                ) STRICT;
-                {entries_ddl}
-                CREATE UNIQUE INDEX entries_by_id ON entries (session_id, entry_id);
-                CREATE INDEX entries_by_kind ON entries (session_id, kind, pos);
-                CREATE TABLE blobs (
-                    session_id TEXT NOT NULL,
-                    hash TEXT NOT NULL,
-                    mime TEXT NOT NULL,
-                    data BLOB NOT NULL,
-                    PRIMARY KEY (session_id, hash)
-                ) STRICT, WITHOUT ROWID;
-                CREATE TABLE set_aside (
-                    session_id TEXT NOT NULL,
-                    pos INTEGER NOT NULL,
-                    entry_id TEXT NOT NULL,
-                    json TEXT NOT NULL,
-                    PRIMARY KEY (session_id, pos)
-                ) STRICT, WITHOUT ROWID;"
-            ))
-            .unwrap();
-            if v20 {
-                conn.execute_batch(
-                    "CREATE TABLE blob_refs (
-                        session_id TEXT NOT NULL,
-                        hash TEXT NOT NULL,
-                        mime TEXT NOT NULL,
-                        size INTEGER NOT NULL,
-                        PRIMARY KEY (session_id, hash)
-                    ) STRICT, WITHOUT ROWID;",
-                )
-                .unwrap();
-            }
-            conn
-        }
-    }
-
-    impl Drop for TempProfile {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.root);
-        }
-    }
-
-    fn base_session_record(id: &str, agent_id: &str) -> Value {
-        json!({
-            "id": id,
-            "agentId": agent_id,
-            "acpSessionId": "acp-1",
-            "projectPath": "C:/repo",
-            "title": "Agent title",
-            "customTitle": "User title",
-            "createdAt": 1_700_000_000_000i64,
-            "updatedAt": 1_700_000_123_000i64,
-            "lastViewedAt": 1_700_000_120_000i64,
-            "parentId": null,
-            "origin": "user",
-            "description": null,
-            "branch": "main",
-            "lastTurn": {
-                "reason": "completed",
-                "endedAt": 1_700_000_122_000i64
-            }
-        })
-    }
-
-    fn base_stored_session() -> Value {
-        json!({
-            "title": "Stale thread title",
-            "config": [
-                {
-                    "id": "model",
-                    "name": "Model",
-                    "category": "model",
-                    "type": "select",
-                    "value": "claude-sonnet-4-6",
-                    "choices": [
-                        { "value": "claude-sonnet-4-6", "name": "Sonnet 4.6" }
-                    ]
-                },
-                {
-                    "id": "mode",
-                    "name": "Mode",
-                    "category": "mode",
-                    "type": "select",
-                    "value": "acceptEdits",
-                    "choices": [
-                        { "value": "acceptEdits", "name": "Accept edits" }
-                    ]
-                }
-            ],
-            "commands": [
-                { "name": "swarm", "description": "Coordinate workers" }
-            ],
-            "usage": {
-                "used": 25000,
-                "size": 200000,
-                "tokens": {
-                    "total": 30000,
-                    "input": 10000,
-                    "output": 5000,
-                    "thought": null,
-                    "cacheRead": 15000,
-                    "cacheWrite": 0
-                },
-                "cost": {
-                    "amount": 0.42,
-                    "currency": "USD",
-                    "source": "estimated",
-                    "partial": false
-                },
-                "cache": {
-                    "lastRequestAt": 1_700_000_100_000i64,
-                    "ttl": 300_000i64
-                }
-            },
-            "subagent": null,
-            "context": null,
-            "sideChat": null,
-            "speed": null,
-            "lastRequest": null,
-            "turnCache": null
-        })
-    }
-
-    fn ktgz_encode(json: &str) -> String {
-        let mut enc = GzEncoder::new(Vec::new(), Compression::new(3));
-        enc.write_all(json.as_bytes()).unwrap();
-        let gz = enc.finish().unwrap();
-        format!("{ENTRY_GZIP_PREFIX}{}", STANDARD.encode(gz))
-    }
-
-    #[test]
-    fn replays_idle_session_with_tools_diffs_usage_and_side_frame() {
-        let tmp = TempProfile::new("basic");
-        let child_record = json!({
-            "id": "child-1",
-            "agentId": "claude-code",
-            "acpSessionId": "acp-child",
-            "projectPath": "C:/repo",
-            "title": "Child",
-            "createdAt": 1_700_000_001_000i64,
-            "updatedAt": 1_700_000_002_000i64,
-            "lastViewedAt": null,
-            "parentId": "sess-1",
-            "origin": "subagent",
-            "description": null,
-            "branch": null
-        });
-        tmp.write_sessions(json!([
-            base_session_record("sess-1", "claude-code"),
-            child_record
-        ]));
-
-        let conn = tmp.open_threads_rw(true);
-        conn.execute(
-            "INSERT INTO threads (session_id, agent_id, acp_session_id, session_json, next_pos, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                "sess-1",
-                "claude-code",
-                "acp-1",
-                serde_json::to_string(&base_stored_session()).unwrap(),
-                8i64,
-                1_700_000_123_000i64
-            ],
-        )
-        .unwrap();
-
-        let entries = [
-            (
-                0i64,
-                0i64,
-                "e:0",
-                "user",
-                json!({
-                    "kind": "user",
-                    "id": "e:0",
-                    "at": 1_700_000_000_500i64,
-                    "content": [{ "type": "text", "text": "<kettu-bot-context>hidden</kettu-bot-context>\nHello world" }]
-                })
-                .to_string(),
-            ),
-            (
-                1,
-                0,
-                "e:1",
-                "thought",
-                ktgz_encode(
-                    &json!({
-                        "kind": "thought",
-                        "id": "e:1",
-                        "markdown": "Thinking with CJK \u{4e2d}\u{6587} \u{1f600}",
-                        "streaming": true
-                    })
-                    .to_string(),
-                ),
-            ),
-            (
-                2,
-                0,
-                "e:2",
-                "tool",
-                json!({
-                    "kind": "tool",
-                    "id": "e:2",
-                    "toolKind": "edit",
-                    "title": "Edit src/lib.rs",
-                    "status": "completed",
-                    "locations": [{ "path": "src\\lib.rs", "line": 1 }],
-                    "content": [{
-                        "type": "diff",
-                        "path": "src\\lib.rs",
-                        "oldText": "a\nb\n",
-                        "newText": "a\nc\n"
-                    }],
-                    "permission": null,
-                    "permissionResult": null
-                })
-                .to_string(),
-            ),
-            (
-                3,
-                0,
-                "e:3",
-                "subagent",
-                json!({
-                    "kind": "subagent",
-                    "id": "e:3",
-                    "sessionId": "child-1"
-                })
-                .to_string(),
-            ),
-            (
-                4,
-                0,
-                "e:4",
-                "subagent",
-                json!({
-                    "kind": "subagent",
-                    "id": "e:4",
-                    "sessionId": "not-a-child"
-                })
-                .to_string(),
-            ),
-            (
-                5,
-                0,
-                "e:5",
-                "tool",
-                json!({
-                    "kind": "tool",
-                    "id": "e:5",
-                    "toolKind": "execute",
-                    "title": "Run tests",
-                    "status": "in_progress",
-                    "locations": [],
-                    "content": [],
-                    "permission": { "requestId": "req-1", "options": [] },
-                    "permissionResult": null
-                })
-                .to_string(),
-            ),
-            (
-                6,
-                0,
-                "e:6",
-                "agent",
-                json!({
-                    "kind": "agent",
-                    "id": "e:6",
-                    "markdown": "All done!",
-                    "attachments": [],
-                    "streaming": true,
-                    "at": 1_700_000_010_000i64
-                })
-                .to_string(),
-            ),
-            (
-                7,
-                0,
-                "e:7",
-                "turn_end",
-                json!({
-                    "kind": "turn_end",
-                    "id": "e:7",
-                    "stopReason": "end_turn",
-                    "durationMs": 4200,
-                    "usage": {
-                        "models": [{
-                            "model": "claude-sonnet-4-6",
-                            "input": 100,
-                            "output": 50,
-                            "cacheRead": 200,
-                            "cacheWrite": 10,
-                            "costUsd": 0.01
-                        }],
-                        "costUsd": 0.01
-                    }
-                })
-                .to_string(),
-            ),
-        ];
-        for (pos, turn, eid, kind, raw) in entries {
-            conn.execute(
-                "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json, json_zstd)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
-                params!["sess-1", pos, turn, eid, kind, raw],
-            )
-            .unwrap();
-        }
-        drop(conn);
-
-        let frames = open(tmp.path(), 3, 7, "sess-1").expect("open succeeds");
-        assert_eq!(frames.len(), 2);
-
-        let thread = &frames[0];
-        assert_eq!(thread["v"], 1);
-        assert_eq!(thread["op"], "thread");
-        assert_eq!(thread["id"], 3);
-        assert_eq!(thread["epoch"], 7);
-        assert_eq!(thread["from"], 0);
-        assert_eq!(thread["running"], false);
-        assert_eq!(thread["more"], false);
-        assert_eq!(thread["paused"], false);
-
-        // User title from sessions.json wins over stale title in session_json.
-        assert_eq!(thread["info"]["status"], "closed");
-        assert_eq!(thread["info"]["title"], "User title");
-        assert_eq!(thread["info"]["model"], "Sonnet 4.6");
-        assert_eq!(thread["info"]["mode"], "Accept edits");
-        assert_eq!(thread["info"]["modeLook"], "edits");
-        assert_eq!(thread["info"]["fullAccess"], false);
-        assert_eq!(thread["info"]["contextPercent"], 13);
-        assert_eq!(thread["info"]["swarmSupported"], true);
-        assert_eq!(thread["info"]["cacheExpiry"]["estimate"], false);
-
-        let msgs = thread["messages"].as_array().unwrap();
-        // Entries: user, thought, edit tool, child-1 subagent (not-a-child skipped), settled perm, agent.
-        assert_eq!(msgs.len(), 6);
-        assert_eq!(msgs[0]["kind"], "user");
-        assert_eq!(msgs[0]["text"], "Hello world");
-        assert_eq!(msgs[0]["anchor"], message_anchor("sess-1", "e:0"));
-
-        assert_eq!(msgs[1]["kind"], "tool");
-        assert_eq!(msgs[1]["title"], "Thinking");
-        assert_eq!(
-            msgs[1]["body"],
-            "Thinking with CJK \u{4e2d}\u{6587} \u{1f600}"
-        );
-        assert!(msgs[1].get("info").is_none());
-
-        assert_eq!(msgs[2]["kind"], "tool");
-        assert_eq!(msgs[2]["info"]["path"], "src/lib.rs");
-        assert_eq!(msgs[2]["info"]["changes"][0]["additions"], 1);
-        assert_eq!(msgs[2]["info"]["changes"][0]["deletions"], 1);
-
-        assert_eq!(msgs[3]["kind"], "subagent");
-        assert_eq!(msgs[3]["sessionId"], "child-1");
-
-        assert_eq!(msgs[4]["kind"], "permission");
-        assert_eq!(msgs[4]["approved"], false);
-        assert_eq!(msgs[4]["result"], "withdrawn");
-
-        assert_eq!(msgs[5]["kind"], "assistant");
-        assert_eq!(msgs[5]["text"], "All done!");
-        assert_eq!(msgs[5]["turnEnd"]["stopReason"], "end_turn");
-        assert_eq!(msgs[5]["turnEnd"]["usage"]["costUsd"], 0.01);
-
-        let side = &frames[1];
-        assert_eq!(side["v"], 1);
-        assert_eq!(side["op"], "side");
-        assert_eq!(side["id"], 3);
-        assert_eq!(side["epoch"], 7);
-        assert_eq!(side["chat"]["route"], "none");
-    }
-
-    #[test]
-    fn paginates_multi_turn_history_and_propagates_earlier_plan() {
-        let tmp = TempProfile::new("paging");
-        tmp.write_sessions(json!([base_session_record("sess-p", "claude-code")]));
-        let conn = tmp.open_threads_rw(false);
-        conn.execute(
-            "INSERT INTO threads (session_id, agent_id, acp_session_id, session_json, next_pos, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                "sess-p",
-                "claude-code",
-                "acp-1",
-                serde_json::to_string(&base_stored_session()).unwrap(),
-                80i64,
-                1_700_000_123_000i64
-            ],
-        )
-        .unwrap();
-
-        // Turn 0 at pos 0..10 includes a plan at pos 1; turns 10, 20, ..., 70 follow.
-        for pos in 0..80i64 {
-            let turn = (pos / 10) * 10;
-            let eid = format!("e:{pos}");
-            let (kind, entry) = if pos == 1 {
-                (
-                    "plan",
-                    json!({
-                        "kind": "plan",
-                        "id": eid,
-                        "updatedAt": 1_700_000_050_000i64,
-                        "items": [
-                            { "content": "First step", "status": "completed" },
-                            { "content": "Second step", "status": "pending" }
-                        ]
-                    }),
-                )
-            } else if pos % 10 == 0 {
-                (
-                    "user",
-                    json!({
-                        "kind": "user",
-                        "id": eid,
-                        "content": [{ "type": "text", "text": format!("prompt {pos}") }]
-                    }),
-                )
-            } else {
-                (
-                    "agent",
-                    json!({
-                        "kind": "agent",
-                        "id": eid,
-                        "markdown": format!("reply {pos}"),
-                        "attachments": [],
-                        "streaming": false
-                    }),
-                )
-            };
-            conn.execute(
-                "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params!["sess-p", pos, turn, eid, kind, entry.to_string()],
-            )
-            .unwrap();
-        }
-        drop(conn);
-
-        let first = open_with_cursor(tmp.path(), 1, 2, "sess-p").expect("initial open");
-        assert_eq!(first.older, Some(20));
-        assert_eq!(first.frames.len(), 2);
-        assert_eq!(first.frames[0]["more"], true);
-        assert_eq!(first.frames[0]["messages"].as_array().unwrap().len(), 60);
-        // Earlier plan at pos 1 was propagated into taskPlan and marked not current by later user turns.
-        assert_eq!(first.frames[0]["info"]["taskPlan"]["current"], false);
-        assert_eq!(
-            first.frames[0]["info"]["taskPlan"]["body"],
-            "[x] First step\n[ ] Second step"
-        );
-
-        let second = page_with_cursor(tmp.path(), 1, 2, "sess-p", 20).expect("older page");
-        assert_eq!(second.older, None);
-        // Page replay must not re-emit the unchanged side frame.
-        assert_eq!(second.frames.len(), 1);
-        assert_eq!(second.frames[0]["from"], 0);
-        assert_eq!(second.frames[0]["more"], false);
-        // All 80 entries minus the 1 plan entry = 79 messages, oldest first.
-        let all_msgs = second.frames[0]["messages"].as_array().unwrap();
-        assert_eq!(all_msgs.len(), 79);
-        assert_eq!(all_msgs[0]["text"], "prompt 0");
-        assert_eq!(all_msgs[78]["text"], "reply 79");
-    }
-
-    #[test]
-    fn resolves_blob_image_refs_against_external_and_sqlite_stores() {
-        let tmp = TempProfile::new("blobs");
-        tmp.write_sessions(json!([base_session_record("sess-b", "claude-code")]));
-        let conn = tmp.open_threads_rw(true);
-        conn.execute(
-            "INSERT INTO threads (session_id, agent_id, acp_session_id, session_json, next_pos, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                "sess-b",
-                "claude-code",
-                "acp-1",
-                serde_json::to_string(&base_stored_session()).unwrap(),
-                1i64,
-                1_700_000_123_000i64
-            ],
-        )
-        .unwrap();
-
-        let ext_bytes = b"fake-png-bytes";
-        let ext_hash = hex_lower(&Sha256::digest(ext_bytes)[..]);
-        let shard = tmp.state_dir().join("blobs").join(&ext_hash[..2]);
-        fs::create_dir_all(&shard).unwrap();
-        fs::write(shard.join(&ext_hash), ext_bytes).unwrap();
-        conn.execute(
-            "INSERT INTO blob_refs (session_id, hash, mime, size) VALUES (?1, ?2, 'image/png', ?3)",
-            params!["sess-b", ext_hash, ext_bytes.len() as i64],
-        )
-        .unwrap();
-
-        let missing_hash = "0".repeat(64);
-        let entry = json!({
-            "kind": "user",
-            "id": "e:0",
-            "content": [
-                { "type": "text", "text": "See images" },
-                { "type": "ref", "ref": { "kind": "image", "mimeType": "image/png", "blob": ext_hash } },
-                { "type": "ref", "ref": { "kind": "image", "mimeType": "image/png", "blob": missing_hash } }
-            ]
-        });
-        conn.execute(
-            "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json, json_zstd)
-             VALUES (?1, 0, 0, 'e:0', 'user', ?2, NULL)",
-            params!["sess-b", entry.to_string()],
-        )
-        .unwrap();
-        drop(conn);
-
-        let frames = open(tmp.path(), 0, 1, "sess-b").expect("open with blobs");
-        let imgs = frames[0]["messages"][0]["images"].as_array().unwrap();
-        assert_eq!(imgs.len(), 1);
-        assert_eq!(imgs[0]["source"]["kind"], "blob");
-        assert_eq!(imgs[0]["source"]["hash"], ext_hash);
-    }
-
-    #[test]
-    fn fails_closed_on_zstd_review_entries_invalid_args_and_corrupt_ktgz() {
-        let tmp = TempProfile::new("failclosed");
-        tmp.write_sessions(json!([base_session_record("sess-z", "claude-code")]));
-        let conn = tmp.open_threads_rw(true);
-        conn.execute(
-            "INSERT INTO threads (session_id, agent_id, acp_session_id, session_json, next_pos, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                "sess-z",
-                "claude-code",
-                "acp-1",
-                serde_json::to_string(&base_stored_session()).unwrap(),
-                1i64,
-                1_700_000_123_000i64
-            ],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json, json_zstd)
-             VALUES (?1, 0, 0, 'e:0', 'agent', '', X'28B52FFD')",
-            params!["sess-z"],
-        )
-        .unwrap();
-        drop(conn);
-
-        // A truncated zstd row must fail closed.
-        assert_eq!(open(tmp.path(), 0, 1, "sess-z"), Err(ERR_NEEDS_HOST));
-        let entry = json!({"kind":"agent", "id":"e:0", "markdown":"Compressed replay"});
-        let bytes = zstd::stream::encode_all(entry.to_string().as_bytes(), 1).unwrap();
-        let conn = Connection::open(tmp.path().join("state/threads.db")).unwrap();
-        conn.execute(
-            "UPDATE entries SET json_zstd=?1 WHERE session_id='sess-z'",
-            [bytes],
-        )
-        .unwrap();
-        drop(conn);
-        let replay = open(tmp.path(), 0, 1, "sess-z").unwrap();
-        assert!(
-            serde_json::to_string(&replay)
-                .unwrap()
-                .contains("Compressed replay")
-        );
-        // Invalid epoch 0 or > u32::MAX must fail closed.
-        assert_eq!(open(tmp.path(), 0, 0, "sess-z"), Err(ERR_NEEDS_HOST));
-        assert_eq!(
-            open(tmp.path(), 0, u64::from(u32::MAX) + 1, "sess-z"),
-            Err(ERR_NEEDS_HOST)
-        );
-        // Invalid before cursor must fail closed.
-        assert_eq!(page(tmp.path(), 0, 1, "sess-z", 0), Err(ERR_NEEDS_HOST));
-        // Corrupt KTGZ must fail closed.
-        assert_eq!(
-            super::super::entries::decode_entry_row("KTGZ:!!!bad!!!", None),
-            Err(ERR_NEEDS_HOST)
-        );
-
-        // Review entry kind must fail closed rather than dropping a card.
-        let tmp2 = TempProfile::new("review-entry");
-        tmp2.write_sessions(json!([base_session_record("sess-r", "claude-code")]));
-        let conn2 = tmp2.open_threads_rw(false);
-        conn2
-            .execute(
-                "INSERT INTO threads (session_id, agent_id, acp_session_id, session_json, next_pos, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, 1, 1700000123000)",
-                params![
-                    "sess-r",
-                    "claude-code",
-                    "acp-1",
-                    serde_json::to_string(&base_stored_session()).unwrap()
-                ],
-            )
-            .unwrap();
-        conn2
-            .execute(
-                "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json)
-                 VALUES ('sess-r', 0, 0, 'e:0', 'decision', '{\"kind\":\"decision\",\"id\":\"e:0\"}')",
-                params![],
-            )
-            .unwrap();
-        drop(conn2);
-        assert_eq!(open(tmp2.path(), 0, 1, "sess-r"), Err(ERR_NEEDS_HOST));
-    }
-
-    #[test]
-    fn patch_preview_respects_utf16_surrogate_boundaries() {
-        let emoji_line = format!("+{}", "\u{1f600}".repeat(20_000));
-        let preview = patch_preview(&[emoji_line]);
-        assert!(preview.ends_with("\n\u{2026}"));
-        let first_line = preview.lines().next().unwrap();
-        assert!(utf16_len(first_line) <= PATCH_PREVIEW_MAX_UNITS as usize);
-        assert!(first_line.starts_with("+ "));
-    }
 }

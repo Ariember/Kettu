@@ -1,6 +1,15 @@
 use super::*;
 
 mod controls;
+mod db;
+mod delete;
+mod fork;
+mod local;
+pub mod prepared;
+pub mod turn;
+
+#[cfg(test)]
+mod tests;
 
 struct Directory<'a> {
     records: HashMap<&'a str, &'a SessionRecord>,
@@ -224,9 +233,42 @@ impl Management {
         sessions: &Handles,
         now: u64,
     ) -> ResultOf<Value> {
+        self.sessions_with_state(profile, data, projects, sessions, None, now)
+    }
+
+    pub fn sessions_with_state(
+        &mut self,
+        profile: &Path,
+        data: &Value,
+        projects: &Handles,
+        sessions: &Handles,
+        local_state: Option<&mut Value>,
+        now: u64,
+    ) -> ResultOf<Value> {
         let action = data["action"].as_str().ok_or(INVALID)?;
-        if action == "readControlState" {
-            return self.read_control_state(profile, data, sessions, now);
+        if matches!(
+            action,
+            "readControlState"
+                | "dismissReference"
+                | "reportDrafts"
+                | "countInactive"
+                | "removeEmpty"
+                | "dismissNotice"
+                | "archiveCompletedSubsessions"
+                | "takeReturned"
+                | "inspectClose"
+                | "closeSession"
+                | "inspectRestart"
+                | "dismissRestartHint"
+                | "cancelContinue"
+        ) {
+            return self.control_action(profile, data, sessions, now);
+        }
+        if action == "setPreparedOption" {
+            return local::set_prepared_option(data, local_state);
+        }
+        if action == "discard" {
+            return local::discard_prepared(data, local_state);
         }
         match action {
             "list" => fields(data, &["page"])?,
@@ -237,6 +279,33 @@ impl Management {
             "archive" => fields(data, &["handle", "subSessions"])?,
             "restore" => fields(data, &["handle"])?,
             "inspectArchive" => fields(data, &["handles"])?,
+            "inspectDelete" => fields(data, &["handles"])?,
+            "delete" => fields(data, &["handle", "removeWorktree"])?,
+            "fork" => fields(data, &["handle", "worktree", "anchor"])?,
+            "prepare" => fields(
+                data,
+                &[
+                    "agentId",
+                    "projectPath",
+                    "parentHandle",
+                    "options",
+                    "provider",
+                    "replace",
+                ],
+            )?,
+            "createLocal" => fields(
+                data,
+                &[
+                    "agentId",
+                    "projectPath",
+                    "parentHandle",
+                    "title",
+                    "options",
+                    "provider",
+                    "preparedHandle",
+                ],
+            )?,
+            "linkChild" => fields(data, &["handle", "parentHandle"])?,
             _ => return Err(HOST),
         }
         let mut store = Index::sessions(profile)?;
@@ -249,6 +318,66 @@ impl Management {
         if action == "inspectArchive" {
             check_host_pending_state(profile)?;
             return inspect_archive(profile, &directory, &store.value, data, sessions);
+        }
+        if action == "inspectDelete" {
+            return delete::inspect_delete(
+                profile,
+                &directory,
+                &records,
+                &store.value,
+                data,
+                sessions,
+                &self.archived_sessions,
+            );
+        }
+        if action == "delete" {
+            return delete::delete_session(
+                self, profile, &directory, &records, &mut store, data, sessions,
+            );
+        }
+        if action == "fork" {
+            return fork::fork_session(
+                self, profile, &directory, &records, &mut store, data, sessions, now,
+            );
+        }
+        if action == "prepare" {
+            return local::prepare_local(
+                self,
+                profile,
+                &directory,
+                &owners.projects,
+                data,
+                projects,
+                sessions,
+                local_state,
+                now,
+            );
+        }
+        if action == "createLocal" {
+            return local::create_local(
+                self,
+                profile,
+                &directory,
+                &owners.projects,
+                &mut store,
+                data,
+                projects,
+                sessions,
+                local_state,
+                None,
+                now,
+            );
+        }
+        if action == "linkChild" {
+            return local::link_child(
+                self,
+                profile,
+                &directory,
+                &owners.projects,
+                &mut store,
+                data,
+                sessions,
+            );
         }
         if action == "openLinked" {
             let id = data["sessionId"]
@@ -462,6 +591,36 @@ impl Management {
             self.archived_sessions.remove(&key);
         }
         Ok(result)
+    }
+
+    pub fn claim_prepared(local_state: &mut Value, target: &Value) -> ResultOf<Option<Value>> {
+        local::claim_prepared(local_state, target)
+    }
+
+}
+
+impl Management {
+    // Only the native broker can supply a checkout. The wire request cannot
+    // override the path, branch, or commit returned by the worktree manager.
+    pub fn create_in_worktree(
+        &self,
+        profile: &Path,
+        data: &Value,
+        projects: &Handles,
+        sessions: &Handles,
+        checkout: &crate::desktop::worktrees::CreatedWorktree,
+        now: u64,
+    ) -> ResultOf<Value> {
+        let project = data["projectPath"].as_str().ok_or(INVALID)?;
+        if data.get("parentHandle").is_some() || !projects.iter().any(|(p, _)| p == project) {
+            return Err(RESTRICTED);
+        }
+        let mut store = Index::sessions(profile)?;
+        let records = parse_sessions_file(&store.value)?;
+        let owners = parse_projects_file(&Index::projects(profile)?.value, HOST_IS_WINDOWS)?;
+        let directory = Directory::load(profile, &records, &owners.projects)?;
+        local::create_local(self, profile, &directory, &owners.projects, &mut store,
+            data, projects, sessions, None, Some(checkout), now)
     }
 }
 

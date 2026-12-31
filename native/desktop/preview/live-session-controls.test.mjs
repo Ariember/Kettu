@@ -1523,6 +1523,31 @@ export async function verifySessionsServiceDirectly(SessionDirectory, SessionsSe
   })
 
   // Enterprise lifecycle direct verification + create adapter checks.
+  const beforeResume = calls.length
+  const draft = {
+    agentId: 'codex',
+    projectPath,
+    sessionId: 'not-an-agent-session',
+    preparedHandle: 'bc5ecad0-4fb7-41dd-8689-44b90c8d5b18',
+    commandsHandle: '05500285-643e-49ee-8a8b-6bf9aec85307',
+    openedAt: 100,
+    options: [{ id: 'model', name: 'Model', value: 'original', choiceCount: 2 }],
+    optionOverrides: { model: 'original' },
+  }
+  service.restorePrepared(draft)
+  const held = await run({ action: 'prepare', agentId: 'codex', projectPath }, 0)
+  assert.equal(held.reused, true)
+  assert.equal(held.prepared.commandsHandle, draft.commandsHandle)
+  assert.equal(service.claimPreparedForCreate({agentId: 'codex', projectPath}), null)
+  await run({ action: 'setPreparedOption', preparedHandle: draft.preparedHandle,
+    optionId: 'model', value: 'chosen' }, 0)
+  const source = directory.preparedSource()
+  assert.equal(source.nativeOptions({ agentId: 'codex', projectPath }).optionOverrides.model, 'chosen')
+  assert.equal(source.nativeOptions({ agentId: 'codex', projectPath: null }), undefined)
+  assert.equal(source.sleepNative().options[0].value, 'chosen')
+  await service.settlePreparedAfterCreate({agentId:'codex', projectPath}, 'newly-created', null)
+  assert.equal(source.sleepNative(), undefined)
+  assert.equal(calls.length, beforeResume)
   const prep = await run({ action: 'prepare', agentId: 'codex', projectPath }, 0)
   assert.equal(prep.prepared.agentId, 'codex')
   const prepReuse = await run({ action: 'prepare', agentId: 'codex', projectPath }, 0)

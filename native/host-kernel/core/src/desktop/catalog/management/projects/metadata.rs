@@ -25,6 +25,7 @@ fn order(row: &mut Value, key: &str, raw: &Value) {
 }
 
 fn project_meta(
+    profile: &Path,
     record: &ProjectRecord,
     raw: &Value,
     groups: &HashSet<&str>,
@@ -53,6 +54,11 @@ fn project_meta(
         let mut wire = json!({"kind":kind,"value":value});
         if let Some(color) = icon["color"].as_str().filter(|c| utf16_len(c) <= 32) {
             wire["color"] = json!(color);
+        }
+        if kind == "image"
+            && let Some(data_url) = repositories::hydrate_cached_image_data_url(profile, value)
+        {
+            wire["dataUrl"] = json!(data_url);
         }
         row["icon"] = wire;
     }
@@ -85,6 +91,10 @@ fn project_meta(
             &record.ignore_repositories,
             &record.remembered_repositories
         ));
+        let suggested = repositories::discover_workspace_suggestions(&record.path, &record.folders);
+        if !suggested.is_empty() {
+            row["suggestedFolders"] = Value::Array(suggested);
+        }
     }
     let tree = &raw["worktree"];
     if matches!(
@@ -135,18 +145,44 @@ impl Management {
         handles: &Handles,
         groups: Vec<Value>,
         refresh: Option<&str>,
+        scan_all: bool,
+        result: &mut Value,
+    ) -> ResultOf<HashMap<String, (u64, String)>> {
+        self.snapshot_with_sessions(
+            profile, store, records, handles, groups, refresh, scan_all, None, result,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn snapshot_with_sessions(
+        &self,
+        profile: &Path,
+        store: &Value,
+        records: &[ProjectRecord],
+        handles: &Handles,
+        groups: Vec<Value>,
+        refresh: Option<&str>,
+        scan_all: bool,
+        sessions_override: Option<&Value>,
         result: &mut Value,
     ) -> ResultOf<HashMap<String, (u64, String)>> {
         let raw = store["projects"].as_array().ok_or(HOST)?;
         let mut activity = HashMap::<String, u64>::new();
-        let sessions_store = Index::sessions(profile)?;
-        let sessions = parse_sessions_file(&sessions_store.value)?;
+        let loaded_sessions;
+        let sessions_value = match sessions_override {
+            Some(value) => value,
+            None => {
+                loaded_sessions = Index::sessions(profile)?;
+                &loaded_sessions.value
+            }
+        };
+        let sessions = parse_sessions_file(sessions_value)?;
         let by_id: HashMap<&str, &SessionRecord> =
             sessions.iter().map(|s| (s.id.as_str(), s)).collect();
         if by_id.len() != sessions.len() {
             return Err(HOST);
         }
-        let raw_sessions = sessions_store.value["sessions"].as_array().ok_or(HOST)?;
+        let raw_sessions = sessions_value["sessions"].as_array().ok_or(HOST)?;
         let scratch = ScratchContext::build(
             profile,
             &load_scratch_settings(profile)?,
@@ -196,7 +232,7 @@ impl Management {
         }
         let ids = groups.iter().filter_map(|g| g["id"].as_str()).collect();
         let mut projects = vec![];
-        let mut archived = vec![];
+        let mut archived_rows: Vec<(u64, String, Value)> = vec![];
         let mut active = HashMap::new();
         let mut archive_handles = HashMap::new();
         for i in ordered(raw) {
@@ -214,18 +250,25 @@ impl Management {
                 } else {
                     archived_handle_exclusive(&mut archive_handles, handles, path, at)?
                 };
-                archived.push(json!({"path":path,"name":record.name,"archivedAt":at,"missing":!is_existing_dir(path),"handle":handle}));
+                archived_rows.push((
+                    at,
+                    record.name.clone(),
+                    json!({"path":path,"name":record.name,"archivedAt":at,"missing":!is_existing_dir(path),"handle":handle}),
+                ));
             } else {
                 active.insert(key(path), path);
                 projects.push(project_meta(
+                    profile,
                     record,
                     &raw[i],
                     &ids,
                     activity.get(&key(path)),
-                    refresh == Some(path.as_str()),
+                    scan_all || refresh == Some(path.as_str()),
                 )?);
             }
         }
+        archived_rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let archived: Vec<Value> = archived_rows.into_iter().map(|(_, _, row)| row).collect();
         let pinned = &store["noProjectPinnedAt"];
         if !pinned.is_null() && !pinned.is_u64() {
             return Err(HOST);

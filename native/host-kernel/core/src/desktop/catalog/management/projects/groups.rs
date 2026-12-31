@@ -24,6 +24,18 @@ pub(super) fn load(store: &Value) -> ResultOf<Vec<Value>> {
     Ok(rows)
 }
 
+fn pinned_order_key(entry: &str) -> String {
+    if entry == "no-project"
+        || entry.starts_with("no-project:")
+        || entry.starts_with("project-group:")
+        || entry.starts_with("kettu-host:")
+    {
+        entry.to_owned()
+    } else {
+        key(entry)
+    }
+}
+
 pub(super) fn pin_entry(store: &mut Value, path: &str, pinned: bool) -> ResultOf<()> {
     let Some(existing) = store.get_mut("pinnedProjectOrder") else {
         return Ok(());
@@ -32,8 +44,11 @@ pub(super) fn pin_entry(store: &mut Value, path: &str, pinned: bool) -> ResultOf
     if order.is_empty() {
         return Ok(());
     }
-    let target = key(path);
-    order.retain(|v| !v.as_str().is_some_and(|entry| key(entry) == target));
+    let target = pinned_order_key(path);
+    order.retain(|v| {
+        !v.as_str()
+            .is_some_and(|entry| pinned_order_key(entry) == target)
+    });
     if pinned {
         order.push(json!(path));
         order.drain(..order.len().saturating_sub(500));
@@ -159,6 +174,27 @@ pub(super) fn apply(
                 store,
                 "pinnedProjectSort",
                 (data["sort"] != "custom").then(|| data["sort"].clone()),
+            );
+            return Ok(());
+        }
+        "setPinnedBotOrder" => {
+            fields(data, &["order"])?;
+            let items = data["order"]
+                .as_array()
+                .filter(|items| items.len() <= 200)
+                .ok_or(INVALID)?;
+            let mut order = Vec::with_capacity(items.len());
+            let mut seen = HashSet::new();
+            for entry in items {
+                let id = text(entry, 256)?;
+                if seen.insert(id) {
+                    order.push(id);
+                }
+            }
+            set_optional(
+                store,
+                "pinnedBotOrder",
+                (!order.is_empty()).then(|| json!(order)),
             );
             return Ok(());
         }

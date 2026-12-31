@@ -113,7 +113,25 @@ export interface PreparedCreateMatch {
   provider?: SessionProviderView | null
 }
 
+// The native broker retains a local draft, without a live agent session.
+// A worker may consume its settings but must never pass its id to a CLI.
+export interface NativePreparation {
+  preparedHandle: string
+  commandsHandle: string
+  sessionId: string
+  agentId: AgentId
+  projectPath?: string
+  parentId?: string
+  parentHandle?: string
+  openedAt: number
+  provider?: SessionProviderView
+  explicitOfficial?: boolean
+  options?: WirePreparedOption[]
+  optionOverrides?: Record<string, string | boolean>
+}
+
 interface HeldPrepared {
+  native?: NativePreparation
   handle: string
   commandsHandle: string
   commands: SlashCommand[] | null
@@ -595,11 +613,47 @@ export class SessionLifecycle {
     const current = this.held
     this.held = null
     this.attachAskedAt.clear()
-    if (!current) return
+    if (!current || current.native) return
     this.discardedIds.add(current.sessionId)
     await this.ctx.port
       .request('sessions.discard', { sessionId: current.sessionId })
       .catch(() => {})
+  }
+
+  restoreNative(value: NativePreparation): void {
+    if (this.held || !Number.isSafeInteger(value.openedAt) || value.openedAt < 0)
+      throw new PreviewError('conflict')
+    const projectPath = value.projectPath === undefined ? null : this.ctx.project(value.projectPath)
+    const parent = value.parentHandle === undefined ? null : this.resolveActive(value.parentHandle)
+    if (parent?.id !== value.parentId) throw new PreviewError('conflict')
+    const provider = parseProvider(value.provider ?? null)
+    if (provider && value.explicitOfficial) throw new PreviewError('conflict')
+    const options = value.options ?? []
+    const native = { ...value, optionOverrides: parseOptions(value.optionOverrides ?? {}), options }
+    this.held = {
+      native,
+      handle: parseHandle(value.preparedHandle),
+      commandsHandle: parseHandle(value.commandsHandle),
+      sessionId: value.sessionId,
+      agentId: parseAgentId(value.agentId),
+      parentId: parent?.id ?? null,
+      parentHandle: parent?.handle ?? null,
+      openedAt: value.openedAt,
+      provider, projectPath, options,
+      commandCount: 0, commands: null, notices: [],
+    }
+  }
+
+  sleepNative(): NativePreparation | undefined {
+    return this.held?.native
+  }
+
+  nativeOptions(target: PreparedCreateMatch): NativePreparation | undefined {
+    const held = this.held
+    if (!held?.native || target.worktree || target.role || target.provider !== undefined ||
+        target.agentId !== held.agentId || target.projectPath !== held.projectPath ||
+        (target.parentId ?? null) !== held.parentId) return
+    return held.native
   }
 
   /**
@@ -610,7 +664,7 @@ export class SessionLifecycle {
   claimPreparedForCreate(match: PreparedCreateMatch): string | null {
     if (match.worktree || match.role || match.provider !== undefined) return null
     const current = this.held
-    if (!current) return null
+    if (!current || current.native) return null
     const wantedParent = match.parentId ?? null
     if (
       current.agentId !== match.agentId ||
@@ -652,8 +706,9 @@ export class SessionLifecycle {
     ) {
       this.prepareSeq += 1
       this.held = null
-      this.discardedIds.add(current.sessionId)
       this.ctx.emit(0, { event: 'preparedChanged', prepared: null })
+      if (current.native) return
+      this.discardedIds.add(current.sessionId)
       await this.ctx.port
         .request('sessions.discard', { sessionId: current.sessionId })
         .catch(() => {})
@@ -774,8 +829,10 @@ export class SessionLifecycle {
     if (expectedHandle !== undefined && current.handle !== expectedHandle) return false
     this.prepareSeq += 1
     this.held = null
-    this.discardedIds.add(current.sessionId)
-    await this.ctx.port.request('sessions.discard', { sessionId: current.sessionId })
+    if (!current.native) {
+      this.discardedIds.add(current.sessionId)
+      await this.ctx.port.request('sessions.discard', { sessionId: current.sessionId })
+    }
     this.ctx.emit(0, { event: 'preparedChanged', prepared: null })
     return true
   }
@@ -839,7 +896,7 @@ export class SessionLifecycle {
           )
             throw new PreviewError('conflict')
           const previousDifferent =
-            this.held && this.held.sessionId !== summary.id ? this.held.sessionId : null
+            this.held && !this.held.native && this.held.sessionId !== summary.id ? this.held.sessionId : null
           const next = this.buildHeld(summary, validatedProject, parentId, parentHandle)
           this.held = next
           if (previousDifferent) {
@@ -857,11 +914,18 @@ export class SessionLifecycle {
           if (!current || current.handle !== req.preparedHandle) {
             throw new PreviewError('not_found')
           }
-          await this.ctx.port.request('sessions.setConfigOption', {
-            sessionId: current.sessionId,
-            optionId: req.optionId,
-            value: req.value,
-          })
+          if (current.native) {
+            current.native.optionOverrides = parseOptions({
+              ...current.native.optionOverrides,
+              [req.optionId]: req.value,
+            })
+          } else {
+            await this.ctx.port.request('sessions.setConfigOption', {
+              sessionId: current.sessionId,
+              optionId: req.optionId,
+              value: req.value,
+            })
+          }
           const existingIdx = current.options.findIndex((opt) => opt.id === req.optionId)
           if (existingIdx >= 0) {
             current.options[existingIdx] = {

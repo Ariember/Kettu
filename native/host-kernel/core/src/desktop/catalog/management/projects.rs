@@ -3,8 +3,15 @@ use crate::desktop::git;
 
 mod folder_change;
 mod groups;
+mod mcp;
 mod metadata;
+mod remove;
+mod repositories;
+mod skills;
 mod worktree;
+
+#[cfg(test)]
+mod tests;
 
 fn key(s: &str) -> String {
     path_key(s, HOST_IS_WINDOWS)
@@ -218,7 +225,12 @@ fn open_project(
     Ok(path)
 }
 
-fn update_project(profile: &Path, row: &mut Value, data: &Value, groups: &[Value]) -> ResultOf<()> {
+fn update_project(
+    profile: &Path,
+    row: &mut Value,
+    data: &Value,
+    groups: &[Value],
+) -> ResultOf<Option<String>> {
     fields(
         data,
         &[
@@ -234,6 +246,10 @@ fn update_project(profile: &Path, row: &mut Value, data: &Value, groups: &[Value
         return Err(INVALID);
     }
     let path = row["path"].as_str().ok_or(HOST)?.to_owned();
+    let validated_icon = match data.get("icon") {
+        Some(icon) => Some(repositories::validate_icon_input(icon)?),
+        None => None,
+    };
     if let Some(value) = data.get("name") {
         let input = if value.is_null() {
             ""
@@ -324,16 +340,29 @@ fn update_project(profile: &Path, row: &mut Value, data: &Value, groups: &[Value
             (!paths.is_empty()).then(|| json!(paths)),
         );
     }
-    if let Some(icon) = data.get("icon") {
-        if row["icon"]["kind"] == "image" || !icon.is_null() {
-            return Err(HOST);
+    let mut old_image_icon = None;
+    if let Some(next_icon) = validated_icon {
+        if row["icon"]["kind"] == "image"
+            && let Some(prev) = row["icon"]["value"].as_str()
+        {
+            old_image_icon = Some(prev.to_owned());
         }
-        forget(row, "icon");
+        set_optional(row, "icon", next_icon);
     }
-    Ok(())
+    Ok(old_image_icon)
 }
 
 impl Management {
+    /// Rewrites a stored project or nested path after a completed `changeFolder` move.
+    pub fn rewrite_moved_path(value: &str, from: &str, to: &str) -> Option<String> {
+        let mv = folder_change::PathMove {
+            from: from.to_owned(),
+            to: to.to_owned(),
+            is_windows: HOST_IS_WINDOWS,
+        };
+        folder_change::move_path(value, &mv)
+    }
+
     pub fn projects(
         &mut self,
         profile: &Path,
@@ -341,27 +370,58 @@ impl Management {
         handles: &Handles,
         now: u64,
     ) -> ResultOf<Value> {
+        self.projects_with_events(profile, data, handles, now)
+            .map(|(reply, _)| reply)
+    }
+
+    pub fn projects_with_events(
+        &mut self,
+        profile: &Path,
+        data: &Value,
+        handles: &Handles,
+        now: u64,
+    ) -> ResultOf<(Value, Vec<Value>)> {
         let action = data["action"].as_str().ok_or(INVALID)?;
         if action == "folderChange" {
-            return folder_change::read(profile, data);
+            return Ok((folder_change::read(profile, data)?, Vec::new()));
         }
-        if !matches!(action, "list" | "rescan" | "worktreeSettings") {
+        if action == "cancelFolderChange" {
+            return Ok((folder_change::cancel(profile, data)?, Vec::new()));
+        }
+        if !matches!(
+            action,
+            "list" | "rescan" | "worktreeSettings" | "skills" | "mcp"
+        ) {
             check_host_pending_state(profile)?;
         }
         let mut store = Index::projects(profile)?;
         let mut records = parse_projects_file(&store.value, HOST_IS_WINDOWS)?.projects;
+        if action == "checkFolder" {
+            return Ok((
+                folder_change::check(profile, data, &records, handles)?,
+                Vec::new(),
+            ));
+        }
+        if action == "changeFolder" {
+            return folder_change::change(self, profile, data, &store, &records, handles, now);
+        }
         let mut groups = groups::load(&store.value)?;
+        if action == "remove" {
+            return remove::execute(self, profile, data, &mut store, &records, handles, groups);
+        }
         let authorized = |field: &str| authorize_project(handles, &records, &data[field]);
         let mut result = json!({"action":action});
         let mut live = None;
         let mut refresh = None;
         let mut with_snapshot = true;
+        let mut writing = !matches!(action, "list" | "rescan" | "worktreeSettings");
+        let mut unused_icon: Option<String> = None;
         match action {
             "list" => fields(data, &[])?,
             "checkOpen" | "addProject" => {
                 let path = open_project(profile, data, &mut store.value, &records, now)?;
                 if action == "checkOpen" {
-                    return Ok(json!({"action":action,"lost":null}));
+                    return Ok((json!({"action":action,"lost":null}), Vec::new()));
                 }
                 live = Some(path.clone());
                 refresh = Some(path);
@@ -392,16 +452,39 @@ impl Management {
                 if action == "updateWorktreeSettings" {
                     store.save()?;
                 }
-                return Ok(reply);
+                return Ok((reply, Vec::new()));
+            }
+            "skills" | "toggleSkills" => {
+                let reply = skills::execute(profile, data, &records, handles)?;
+                return Ok((reply, Vec::new()));
+            }
+            "mcp" | "toggleMcp" | "allowMcpConfig" => {
+                let reply = mcp::execute(profile, data, &records, handles)?;
+                return Ok((reply, Vec::new()));
             }
             "update" | "rescan" => {
                 let index = authorized("handle")?;
                 if action == "update" {
-                    update_project(profile, &mut store.value["projects"][index], data, &groups)?;
+                    unused_icon = update_project(
+                        profile,
+                        &mut store.value["projects"][index],
+                        data,
+                        &groups,
+                    )?;
                 } else {
                     fields(data, &["handle"])?;
                 }
                 let path = records[index].path.clone();
+                live = Some(path.clone());
+                refresh = Some(path);
+            }
+            "addRepository" => {
+                let (path, repository_path, already_present, mutated) =
+                    repositories::add_repository(data, &mut store.value, &records, handles)?;
+                writing = mutated;
+                result["path"] = json!(path);
+                result["repositoryPath"] = json!(repository_path);
+                result["alreadyPresent"] = json!(already_present);
                 live = Some(path.clone());
                 refresh = Some(path);
             }
@@ -440,16 +523,28 @@ impl Management {
                 if by_id.len() != sessions.len() {
                     return Err(HOST);
                 }
+                let scratch = ScratchContext::build(
+                    profile,
+                    &load_scratch_settings(profile)?,
+                    &records,
+                    &sessions,
+                    HOST_IS_WINDOWS,
+                );
                 let owner_key = key(&owner.path);
                 let folder_keys: HashSet<String> = std::iter::once(owner_key.clone())
                     .chain(owner.folders.iter().map(|f| key(f)))
                     .collect();
                 let belongs_to_owner = |s: &SessionRecord| {
-                    !s.scratch
-                        && (folder_keys.contains(&key(&s.project_path))
-                            || s.project_owner
-                                .as_deref()
-                                .is_some_and(|o| key(o) == owner_key))
+                    if scratch.is_scratch_record(s, &by_id, HOST_IS_WINDOWS) {
+                        return false;
+                    }
+                    if let Some(proj) = owning_project(s, &records) {
+                        return key(&proj.path) == owner_key;
+                    }
+                    folder_keys.contains(&key(&s.project_path))
+                        || s.project_owner
+                            .as_deref()
+                            .is_some_and(|o| key(o) == owner_key)
                 };
                 // Session teardown can touch agent-owned work, inbox and Git.
                 if sessions.iter().any(|s| {
@@ -460,9 +555,10 @@ impl Management {
                     return Err(HOST);
                 }
                 if action == "archiveCheck" {
-                    return Ok(
+                    return Ok((
                         json!({"action":action,"path":owner.path,"activeSessions":0,"runningSessions":0,"runningWorkCount":0,"needsConfirm":false}),
-                    );
+                        Vec::new(),
+                    ));
                 }
                 for s in &sessions {
                     if (belongs_to_owner(s) || belongs_to_owner(metadata::resolve_root(s, &by_id)))
@@ -496,7 +592,11 @@ impl Management {
                     .position(|r| r.path == path && r.archived_at == Some(at as f64))
                 else {
                     self.archived_projects.remove(&path);
-                    return Err("conflict");
+                    return Err(if records.iter().any(|r| r.path == path) {
+                        "conflict"
+                    } else {
+                        "project_unavailable"
+                    });
                 };
                 let row = &mut store.value["projects"][index];
                 forget(row, "archivedAt");
@@ -513,7 +613,6 @@ impl Management {
                 &mut result,
             )?,
         }
-        let writing = !matches!(action, "list" | "rescan" | "worktreeSettings");
         if writing {
             records = parse_projects_file(&store.value, HOST_IS_WINDOWS)?.projects;
         }
@@ -535,6 +634,7 @@ impl Management {
                 handles,
                 groups,
                 refresh.as_deref(),
+                action == "list",
                 &mut result,
             )?)
         } else {
@@ -542,10 +642,17 @@ impl Management {
         };
         if writing {
             store.save()?;
+            if let Some(icon_file) = unused_icon {
+                let remaining = store.value["projects"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                repositories::remove_unused_image_icon(profile, &icon_file, remaining);
+            }
         }
         if let Some(archive_handles) = next_archives {
             self.archived_projects = archive_handles;
         }
-        Ok(result)
+        Ok((result, Vec::new()))
     }
 }

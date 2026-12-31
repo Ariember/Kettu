@@ -31,7 +31,7 @@ type Summary = ReturnType<typeof liveSummary> & {
   autoArchived?: true
 }
 type CacheSource = Parameters<typeof projectLiveSummaryCache>[0]
-type PreparedSource = PreparedCreateSource & Pick<SessionLifecycle, 'preparedCommands'>
+type PreparedSource = PreparedCreateSource & Pick<SessionLifecycle, 'preparedCommands' | 'nativeOptions' | 'sleepNative'>
 
 interface Entry {
   summary: Summary
@@ -1085,6 +1085,10 @@ export class SessionsService {
   restoreSearchArchives(state: unknown): void {
     if (!this.library) throw new PreviewError('operation_restricted')
     this.library.restoreSearchArchives(state)
+  }
+
+  restorePrepared(value: Parameters<SessionLifecycle['restoreNative']>[0]): void {
+    this.lifecycle.restoreNative(value)
   }
 
   hasActiveArchiveState(): boolean {

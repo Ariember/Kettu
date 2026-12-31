@@ -7,6 +7,7 @@ use std::io::Write;
 
 mod projects;
 mod sessions;
+pub use sessions::{prepared,turn};
 
 const INVALID: &str = "invalid_request";
 const HOST: &str = "needs_host";
@@ -107,6 +108,7 @@ impl<'a> Index<'a> {
         }
         // An external edit or a redirected directory must not be replaced by
         // the copy read at the beginning of this request.
+        let _guard = (self.name == "sessions.json").then(session_write_guard).transpose()?;
         if index_bytes(self.profile, self.name, self.limit)? != self.original {
             return Err("conflict");
         }

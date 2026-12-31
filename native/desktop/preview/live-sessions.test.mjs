@@ -1792,6 +1792,8 @@ async function verifyArchiveHandoff(load) {
   const parse = (changes) =>
     parseResume(JSON.stringify({ ...resume, archives: { ...archives, ...changes } }))
   const header = parse()
+  assert.equal(parseResume(JSON.stringify({ ...resume, present: false })).present, false)
+  assert.throws(() => parseResume(JSON.stringify({ ...resume, present: 1 })), /Invalid desktop presence/)
   const themeHeader = { ...resume, nativeThemeIcons: ['Add01Icon'] }
   assert.deepEqual(
     parseResume(JSON.stringify(themeHeader)).nativeThemeIcons,
