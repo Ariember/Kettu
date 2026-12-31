@@ -190,6 +190,13 @@ export interface WireTakeoverBotResult {
   sync?: WireSyncSnapshot
 }
 
+export interface ConfigSyncDesktopResume {
+  revision: number
+  cloud?: boolean
+  accountHash?: string | null
+  backupCount?: number
+}
+
 export interface LiveConfigSyncDeps {
   profile: string
   cloud(): boolean
@@ -353,6 +360,71 @@ const STATE_FILE_VERSION = 1
 const BACKUP_INDEX_VERSION = 1
 const MAX_VERIFY_CANDIDATES = 5
 const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/
+const ACCOUNT_DIR_HASH_RE = /^[0-9a-f]{32}$/
+
+interface DesktopSyncResumeState {
+  revision: number
+  cloud: boolean
+  accountHash: string | null
+  backupCount?: number
+}
+
+export function parseConfigSyncDesktopResume(raw: unknown): ConfigSyncDesktopResume {
+  if (!isPlainObject(raw)) throw new PreviewError('invalid_request')
+  for (const key of Object.keys(raw)) {
+    if (key !== 'revision' && key !== 'cloud' && key !== 'accountHash' && key !== 'backupCount') {
+      throw new PreviewError('invalid_request')
+    }
+  }
+  if (
+    !Object.hasOwn(raw, 'revision') ||
+    typeof raw.revision !== 'number' ||
+    !Number.isSafeInteger(raw.revision) ||
+    raw.revision < 1
+  ) {
+    throw new PreviewError('invalid_request')
+  }
+  const revision = raw.revision
+  const hasCloud = Object.hasOwn(raw, 'cloud') && raw.cloud !== undefined
+  const hasAccountHash = Object.hasOwn(raw, 'accountHash') && raw.accountHash !== undefined
+  const hasBackupCount = Object.hasOwn(raw, 'backupCount') && raw.backupCount !== undefined
+  if (!hasCloud) {
+    if (hasAccountHash || hasBackupCount) throw new PreviewError('invalid_request')
+    return { revision }
+  }
+  if (typeof raw.cloud !== 'boolean') throw new PreviewError('invalid_request')
+  let accountHash: string | null = null
+  if (hasAccountHash && raw.accountHash !== null) {
+    if (
+      typeof raw.accountHash !== 'string' ||
+      !ACCOUNT_DIR_HASH_RE.test(raw.accountHash) ||
+      !raw.cloud
+    ) {
+      throw new PreviewError('invalid_request')
+    }
+    accountHash = raw.accountHash
+  }
+  let backupCount: number | undefined
+  if (hasBackupCount) {
+    if (
+      !raw.cloud ||
+      accountHash === null ||
+      typeof raw.backupCount !== 'number' ||
+      !Number.isSafeInteger(raw.backupCount) ||
+      raw.backupCount < 0 ||
+      raw.backupCount > SYNC_MAX_BACKUPS
+    ) {
+      throw new PreviewError('invalid_request')
+    }
+    backupCount = raw.backupCount
+  }
+  return {
+    revision,
+    cloud: raw.cloud,
+    accountHash,
+    ...(backupCount !== undefined ? { backupCount } : {}),
+  }
+}
 
 type ParsedRequest =
   | { action: 'syncStatus' }
@@ -905,6 +977,15 @@ export class LiveConfigSync {
   private readonly vaultReset = new VaultReset()
   private generation = 0
   private revision = 0
+  private desktopResume?: DesktopSyncResumeState
+  private desktopRehydrating?: {
+    generation: number
+    accountId: string
+    promise: Promise<void>
+  }
+  private hasPublishedSnapshot = false
+  private hasValidRevision = false
+  private hasPendingResetReview = false
   private compareTicket?: string
   private lastRevisionAccountId: string | null = null
   private lastRevisionCloud = false
@@ -1104,7 +1185,7 @@ export class LiveConfigSync {
         })
         reported = true
         if (this.isAlive(opGen, accountId) && snapshot.revision === this.revision) {
-          this.deps.publish?.(snapshot)
+          this.publishSnapshot(snapshot)
         }
       } catch (error) {
         if (!reported && !hadActive()) {
@@ -1130,8 +1211,91 @@ export class LiveConfigSync {
     return this.activeOperation !== null
   }
 
-  invalidate(): void {
+  private publishSnapshot(snapshot: WireSyncSnapshot): void {
+    this.hasPublishedSnapshot = true
+    this.deps.publish?.(snapshot)
+  }
+
+  private clearVaultReset(): void {
     this.vaultReset.clear()
+    this.hasPendingResetReview = false
+  }
+
+  /**
+   * Restores cold Rust sync revision/scope metadata without eager disk or
+   * network I/O. Backups and saved preferences are lazily rehydrated on the
+   * first matching mutation or resume.
+   */
+  restoreDesktopState(raw: unknown): void {
+    if (this.closed) throw new PreviewError('operation_restricted')
+    if (this.activeOperation) throw new PreviewError('session_busy')
+    const parsed = parseConfigSyncDesktopResume(raw)
+    if (this.hasPublishedSnapshot) {
+      const next = parsed.revision + this.revision
+      if (!Number.isSafeInteger(next) || next < 1) throw new PreviewError('invalid_request')
+      this.revision = next
+      return
+    }
+    this.revision = parsed.revision
+    this.hasValidRevision = false
+    this.hasPendingResetReview = false
+    this.lastRevisionAccountId = null
+    this.lastRevisionCloud = false
+    this.lastRevisionBackups = []
+    this.desktopRehydrating = undefined
+    this.desktopResume =
+      parsed.cloud !== undefined
+        ? {
+            revision: parsed.revision,
+            cloud: parsed.cloud,
+            accountHash: parsed.accountHash ?? null,
+            ...(parsed.backupCount !== undefined ? { backupCount: parsed.backupCount } : {}),
+          }
+        : undefined
+  }
+
+  sleepDesktopState(): ConfigSyncDesktopResume | undefined {
+    if (this.closed || this.activeOperation || this.revision === 0) return undefined
+    if (this.desktopResume && this.desktopResume.revision === this.revision) {
+      return {
+        revision: this.desktopResume.revision,
+        cloud: this.desktopResume.cloud,
+        accountHash: this.desktopResume.accountHash,
+        ...(this.desktopResume.backupCount !== undefined
+          ? { backupCount: this.desktopResume.backupCount }
+          : {}),
+      }
+    }
+    const reusable =
+      this.hasValidRevision &&
+      !this.hasPendingResetReview &&
+      !this.lastClientReview &&
+      !this.workspaceReview &&
+      !this.outgoing &&
+      this.handoffPeers.length === 0 &&
+      !this.compareTicket
+    if (!reusable) {
+      return { revision: this.revision }
+    }
+    const accountHash =
+      this.lastRevisionCloud && this.lastRevisionAccountId
+        ? accountDirHash(this.lastRevisionAccountId)
+        : null
+    return {
+      revision: this.revision,
+      cloud: this.lastRevisionCloud,
+      accountHash,
+      ...(this.lastRevisionCloud && accountHash !== null
+        ? { backupCount: this.lastRevisionBackups.length }
+        : {}),
+    }
+  }
+
+  invalidate(): void {
+    this.clearVaultReset()
+    this.desktopResume = undefined
+    this.desktopRehydrating = undefined
+    this.hasValidRevision = false
     this.compareTicket = undefined
     this.stopListening()
     this.outgoing = undefined
@@ -1209,7 +1373,10 @@ export class LiveConfigSync {
     if (this.closed || opGen !== this.generation) {
       throw new PreviewError('operation_restricted')
     }
-    this.vaultReset.clear()
+    this.clearVaultReset()
+    this.desktopResume = undefined
+    this.hasValidRevision = true
+    this.hasPendingResetReview = fields.resetReview === true
     const revision = ++this.revision
     this.compareTicket = undefined
     this.lastRevisionAccountId = accountId
@@ -1798,11 +1965,11 @@ export class LiveConfigSync {
           if (!active()) return
           void this.handleStatus().then(
             (snapshot) => {
-              if (active() && this.revision === snapshot.revision) this.deps.publish?.(snapshot)
+              if (active() && this.revision === snapshot.revision) this.publishSnapshot(snapshot)
             },
             () => {
               if (active())
-                this.deps.publish?.(
+                this.publishSnapshot(
                   this.issueSnapshot(opGen, accountId, true, {
                     state: 'error',
                     hasKey: true,
@@ -1851,11 +2018,11 @@ export class LiveConfigSync {
       }).then(
         (snapshot) => {
           if (this.isAlive(opGen, accountId) && snapshot.revision === this.revision)
-            this.deps.publish?.(snapshot)
+            this.publishSnapshot(snapshot)
         },
         () => {
           if (active()) {
-            this.deps.publish?.(
+            this.publishSnapshot(
               this.issueSnapshot(opGen, accountId, true, {
                 state: 'error',
                 hasKey: true,
@@ -1881,6 +2048,79 @@ export class LiveConfigSync {
     )
   }
 
+  private ensureDesktopRehydrated(
+    accountId: string,
+    opGen: number,
+    handoff: DesktopSyncResumeState,
+  ): Promise<void> {
+    const existing = this.desktopRehydrating
+    if (existing && existing.generation === opGen && existing.accountId === accountId) {
+      return existing.promise
+    }
+    const promise = this.rehydrateFromDesktopResume(accountId, opGen, handoff)
+    const entry = { generation: opGen, accountId, promise }
+    this.desktopRehydrating = entry
+    return promise.finally(() => {
+      if (this.desktopRehydrating === entry) this.desktopRehydrating = undefined
+    })
+  }
+
+  private async rehydrateFromDesktopResume(
+    accountId: string,
+    opGen: number,
+    handoff: DesktopSyncResumeState,
+  ): Promise<void> {
+    this.assertAlive(opGen, accountId)
+    await this.checkPathsReadOnly(accountId)
+    this.assertAlive(opGen, accountId)
+
+    const meta = await this.inspectLocalMetaReadOnly(accountId)
+    this.assertAlive(opGen, accountId)
+    if (handoff.backupCount !== undefined) {
+      if (meta.kind !== 'ok' || meta.backups.length !== handoff.backupCount) {
+        this.desktopResume = undefined
+        this.hasValidRevision = false
+        this.lastRevisionCloud = false
+        this.lastRevisionAccountId = null
+        this.lastRevisionBackups = []
+        throw new PreviewError('conflict')
+      }
+    }
+    const backups = meta.kind === 'ok' ? meta.backups : []
+
+    const inspectedKey = await this.inspectKeyReadOnly(accountId)
+    this.assertAlive(opGen, accountId)
+    let savedPrefs: SyncPreferences | undefined
+    let deviceId: string | null = null
+    if (inspectedKey.kind === 'present') {
+      inspectedKey.masterKey.fill(0)
+      if (this.binding?.accountId !== accountId) {
+        savedPrefs = await readSyncPreferences(
+          this.preferencesFile(accountId),
+          this.cipher,
+          accountId,
+        )
+        this.assertAlive(opGen, accountId)
+        if (savedPrefs && savedPrefs.enabled && savedPrefs.relayPush) {
+          deviceId = await this.resolveDeviceId(accountId, opGen)
+          this.assertAlive(opGen, accountId)
+        }
+      }
+    }
+
+    this.assertAlive(opGen, accountId)
+    this.desktopResume = undefined
+    this.hasValidRevision = true
+    this.lastRevisionCloud = true
+    this.lastRevisionAccountId = accountId
+    this.lastRevisionBackups = backups
+    if (savedPrefs && this.binding?.accountId !== accountId) {
+      if (!savedPrefs.enabled || !savedPrefs.relayPush || deviceId) {
+        this.activate(accountId, opGen, savedPrefs, deviceId)
+      }
+    }
+  }
+
   /** Reinstall an explicitly approved listener without polling or uploading at startup. */
   async resume(): Promise<void> {
     const accountId = normalizeAccountId(this.deps.accountId())
@@ -1895,8 +2135,25 @@ export class LiveConfigSync {
     if (!(await checkProfileEntry(this.deps.profile, this.preferencesFile(accountId), false)))
       return
     if (!this.isAlive(opGen, accountId) || this.activeOperation || this.binding) return
+    const handoff = this.desktopResume
+    if (
+      handoff &&
+      handoff.revision === this.revision &&
+      handoff.cloud === true &&
+      handoff.accountHash === accountDirHash(accountId)
+    ) {
+      try {
+        await this.ensureDesktopRehydrated(accountId, opGen, handoff)
+      } catch (error) {
+        if (!this.isAlive(opGen, accountId)) return
+        if (!(error instanceof PreviewError && error.code === 'conflict')) throw error
+      }
+    }
+    if (!this.isAlive(opGen, accountId) || this.activeOperation || this.binding) return
     const snapshot = await this.handleStatus()
-    if (snapshot.state !== 'ready' && this.isAlive(opGen, accountId)) this.deps.publish?.(snapshot)
+    if (snapshot.state !== 'ready' && this.isAlive(opGen, accountId)) {
+      this.publishSnapshot(snapshot)
+    }
   }
 
   private async configure(
@@ -2169,12 +2426,22 @@ export class LiveConfigSync {
     }
     const currentCloud = this.deps.cloud()
     const currentAccount = normalizeAccountId(this.deps.accountId())
-    if (
-      this.revision === 0 ||
-      req.revision !== this.revision ||
-      this.lastRevisionCloud !== currentCloud ||
-      this.lastRevisionAccountId !== currentAccount
-    ) {
+    const handoff = this.desktopResume
+    const matchesDesktopResume =
+      handoff !== undefined &&
+      handoff.revision === this.revision &&
+      req.revision === handoff.revision &&
+      handoff.cloud === currentCloud &&
+      handoff.accountHash ===
+        (currentCloud && currentAccount ? accountDirHash(currentAccount) : null)
+    const matchesLiveRevision =
+      handoff === undefined &&
+      this.hasValidRevision &&
+      this.revision !== 0 &&
+      req.revision === this.revision &&
+      this.lastRevisionCloud === currentCloud &&
+      this.lastRevisionAccountId === currentAccount
+    if (!matchesDesktopResume && !matchesLiveRevision) {
       throw new PreviewError('conflict')
     }
 
@@ -2243,6 +2510,13 @@ export class LiveConfigSync {
       }
 
       await this.waitForDrainingAccount(accountId, opGen, done.promise)
+
+      if (matchesDesktopResume) {
+        if (handoff.accountHash !== accountDirHash(accountId)) {
+          throw new PreviewError('conflict')
+        }
+        await this.ensureDesktopRehydrated(accountId, opGen, handoff)
+      }
 
       if (req.action !== 'syncHandoff') this.outgoing = undefined
       switch (req.action) {
@@ -2941,7 +3215,7 @@ export class LiveConfigSync {
         active,
         (details) => {
           this.outgoing = details
-          this.deps.publish?.(
+          this.publishSnapshot(
             this.issueSnapshot(opGen, accountId, true, {
               state: replacing ? 'error' : 'no-key',
               hasKey: replacing,
@@ -4253,7 +4527,7 @@ export class LiveConfigSync {
           hasKey: true,
           ...updatedMeta,
         })
-        this.deps.publish?.(syncSnapshot)
+        this.publishSnapshot(syncSnapshot)
         return {
           action: 'takeoverBot',
           botId,
@@ -4419,14 +4693,18 @@ export class LiveConfigSync {
   async handle(data: unknown): Promise<WireSyncSnapshot> {
     if (this.closed) throw new PreviewError('operation_restricted')
     const req = parseRequest(data)
-    if (req.action !== 'syncResetVault') this.vaultReset.clear()
+    if (req.action !== 'syncResetVault') this.clearVaultReset()
     if (req.action === 'syncStatus') {
-      return this.handleStatus()
+      const snapshot = await this.handleStatus()
+      this.hasPublishedSnapshot = true
+      return snapshot
     }
     try {
-      return await this.runMutation(req)
+      const snapshot = await this.runMutation(req)
+      this.hasPublishedSnapshot = true
+      return snapshot
     } finally {
-      if (req.action === 'syncResetVault') this.vaultReset.clear()
+      if (req.action === 'syncResetVault') this.clearVaultReset()
     }
   }
 }

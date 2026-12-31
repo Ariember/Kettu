@@ -66,6 +66,11 @@ export async function verifyWorkspaceSync({ root, LiveConfigSync, fakeSettings, 
     const profile = path.join(root, 'workspace-' + id)
     await mkdir(path.join(profile, 'marketplace', 'commands'), { recursive: true })
     await mkdir(path.join(profile, 'workflows'), { recursive: true })
+    await mkdir(path.join(profile, 'state'), { recursive: true })
+    await writeFile(
+      path.join(profile, 'state', 'workflows.json'),
+      JSON.stringify({ entries: { 'internal-item': { origin: { kind: 'plugin' } } } }),
+    )
     const settings = fakeSettings()
     settings.readTrustedSnapshot = async () => settings.snapshot()
     const scopes = []
@@ -75,7 +80,7 @@ export async function verifyWorkspaceSync({ root, LiveConfigSync, fakeSettings, 
       configSync: {
         readSnapshot: async (selected) => {
           scopes.push([...selected])
-          return { unavailableScopes: [], pluginWorkflowIds: ['internal-item'] }
+          return { unavailableScopes: [] }
         },
         applyChanges: async (change) => {
           assert.deepEqual(

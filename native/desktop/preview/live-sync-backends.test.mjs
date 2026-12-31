@@ -1,5 +1,6 @@
 // Only synthetic identities, mock encryption and stubbed HTTP transports.
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { runnerImport } from './host-import.mjs'
@@ -166,22 +167,30 @@ export async function verifyBackendPicker({ root, cipher }) {
     const raw = await readFile(path.join(folder, file), 'utf8')
     assert.ok(!raw.includes(sample) && !raw.includes(key))
   }
-  // Legacy persisted plugin backend choice safely falls back to official cloud without deleting disk data.
+  // A retired backend is still wrapped in an account-bound grant.
+  const digest = createHash('sha256').update(JSON.stringify(['sync-storage', owner])).digest('hex')
+  const legacyFile = path.join(folder, 'backend-' + digest + '.json')
+  assert.ok(files.includes(path.basename(legacyFile)))
   const legacyCiphertext = (
     await cipher.encrypt(
-      JSON.stringify({ version: 1, id: 'plugin:p0123456789ab:cloud', relayPush: false }),
+      JSON.stringify({
+        version: 1,
+        accountId: 'desktop-backend:' + digest,
+        preferences: {
+          location: { id: 'plugin:p0123456789ab:cloud', destination: '' },
+          relayPush: false,
+        },
+      }),
     )
   ).toString('base64')
-  const legacyFile = path.join(folder, files[0])
-  await writeFile(
-    legacyFile,
-    JSON.stringify({ format: 1, storage: 'encrypted', data: legacyCiphertext }),
-  )
+  const grant = JSON.stringify({ sealed: legacyCiphertext })
+  await writeFile(legacyFile, grant)
   const legacyPicker = new LocalSyncBackends(options)
   await legacyPicker.load(owner)
   assert.equal(legacyPicker.isOfficial, true)
   assert.equal(legacyPicker.scope(owner), owner)
   assert.equal(legacyPicker.relayPush, false)
+  assert.equal(await readFile(legacyFile, 'utf8'), grant)
   assert.equal((await readdir(folder)).length, 2)
   for (const file of files) {
     await writeFile(path.join(folder, file), '{}')

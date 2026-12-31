@@ -1174,8 +1174,424 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
       restricted,
     )
     await marketSvc.close()
+    await verifyColdToNodeAccountHandoff(AccountService, LiveConfigSync)
   } finally {
     for (const instance of instances) await instance.close()
+    await rm(root, { recursive: true, force: true })
+  }
+}
+
+export async function verifyColdToNodeAccountHandoff(AccountService, LiveConfigSync) {
+  const root = await mkdtemp(path.join(tmpdir(), 'kettu-account-handoff-'))
+  const profile = path.join(root, 'Oinas')
+  const remote = path.join(profile, 'remote')
+  const file = path.join(remote, 'account.json')
+  const acctId = 'acct-handoff-1'
+  const acctHash = createHash('sha256').update(acctId).digest('hex').slice(0, 32)
+  const secretToken = 'handoff-secret-canary-9876'
+  const instances = []
+
+  const writeSignedIn = async (id = acctId) => {
+    await mkdir(remote, { recursive: true })
+    await writeFile(
+      file,
+      JSON.stringify({
+        version: 1,
+        profile: { id, email: 'handoff@example.test', name: 'Handoff', avatarUrl: null },
+        subscription: 'active',
+        token: `${secretToken}-refresh`,
+        encrypted: false,
+        plainText: true,
+      }),
+      'utf8',
+    )
+  }
+
+  let cloud = true
+  let agentCalls = 0
+  let syncCreates = 0
+  let PreviewErrorCtor = Error
+  const opened = []
+  const requests = []
+  const frames = []
+  const hostUpdates = []
+  const cloudChangeListeners = new Set()
+
+  const makeCtx = () => ({
+    profile,
+    locale: () => 'en',
+    cloud: () => cloud,
+    emit(id, data) {
+      assert.equal(id, 0)
+      const verified = verifyPublic(data)
+      assert.ok(!JSON.stringify(verified).includes(secretToken))
+      assert.ok(!JSON.stringify(verified).includes(acctId))
+      frames.push(verified)
+    },
+    port: {
+      async request() {
+        agentCalls += 1
+        return [agent]
+      },
+    },
+  })
+
+  const makeRuntime = () => ({
+    profile,
+    settings: {
+      snapshot: () => ({
+        general: { language: 'en' },
+        appearance: { theme: 'light' },
+        privacy: { hideAccount: false },
+        remote: { ownRelays: [], relayOrder: [] },
+      }),
+      applyExternalPatch: async () => ({}),
+      onCloudChange(listener) {
+        cloudChangeListeners.add(listener)
+        return () => cloudChangeListeners.delete(listener)
+      },
+    },
+    agentsReady: async () => {},
+    onHostAccount: (id, market) => hostUpdates.push({ id, market }),
+  })
+
+  const mockCipher = {
+    available: async () => true,
+    plainText: () => false,
+    encrypt: async (value) => globalThis.Buffer.from('sealed:' + value, 'utf8'),
+    decrypt: async (value) => {
+      const text = value.toString('utf8')
+      if (!text.startsWith('sealed:')) throw new Error('corrupt')
+      return { result: text.slice('sealed:'.length), shouldReEncrypt: false }
+    },
+  }
+
+  class HandoffFixture extends AccountService {
+    constructor(ctx, runtime, options = {}) {
+      super(ctx, runtime)
+      this.useRealSync = options.useRealSync === true
+      this.vaultItems = options.vaultItems ?? new Map()
+    }
+
+    async openBrowser(url) {
+      opened.push(new URL(url))
+    }
+
+    async request(url, init) {
+      const pathname = new URL(url).pathname
+      requests.push(pathname)
+      if (pathname === '/api/oauth/token') {
+        return Response.json({
+          access_token: `${secretToken}-access`,
+          refresh_token: `${secretToken}-refresh`,
+          expires_in: 3600,
+        })
+      }
+      if (pathname === '/api/v1/me') {
+        return Response.json({
+          account: { id: acctId, email: 'handoff@example.test', name: 'Handoff', avatarUrl: null },
+          subscription: { status: 'active' },
+          plan: { id: 'plan-1', name: 'Team', maxDevices: 4, storageBytes: 4096 },
+          usage: { devices: 1, storageBytes: 0 },
+          points: { balance: 12 },
+        })
+      }
+      if (pathname === '/api/oauth/revoke') {
+        assert.equal(init.method, 'POST')
+        return new Response(null)
+      }
+      throw new Error(`Unexpected handoff URL: ${pathname}`)
+    }
+
+    async createSync(deps) {
+      syncCreates += 1
+      if (this.useRealSync && LiveConfigSync) {
+        const items = this.vaultItems
+        return new LiveConfigSync({
+          ...deps,
+          deviceId: async () => 'handoff-device-1',
+          cipher: mockCipher,
+          backend: () => ({
+            id: 'kettu-cloud',
+            async status() {
+              return {
+                enabled: true,
+                vaultGeneration: 1,
+                cursor: 0,
+                usedBytes: 0,
+                quotaBytes: 4096,
+                itemCount: items.size,
+              }
+            },
+            async list() {
+              return { vaultGeneration: 1, nextCursor: 0, items: [] }
+            },
+            async get() {
+              return null
+            },
+            async put() {
+              return { ok: true, etag: 'e1', revision: 1, updatedAt: Date.now(), vaultGeneration: 1 }
+            },
+            async delete() {
+              return { ok: true, etag: 'e2', revision: 2, updatedAt: Date.now(), vaultGeneration: 1 }
+            },
+            async reset() {
+              throw new Error('unexpected reset')
+            },
+          }),
+        })
+      }
+      let rev = 0
+      let validCloud = null
+      let validHash = null
+      return {
+        restoreDesktopState(state) {
+          rev = state.revision
+          validCloud = state.cloud ?? null
+          validHash = state.accountHash ?? null
+        },
+        sleepDesktopState() {
+          if (rev === 0) return undefined
+          return validCloud === null
+            ? { revision: rev }
+            : { revision: rev, cloud: validCloud, accountHash: validHash }
+        },
+        invalidate() {
+          rev += 1
+          validCloud = null
+          validHash = null
+        },
+        async handle(data) {
+          if (data.action === 'syncStatus') {
+            rev += 1
+            validCloud = deps.cloud()
+            const id = deps.accountId()
+            validHash =
+              validCloud && id ? createHash('sha256').update(id).digest('hex').slice(0, 32) : null
+            return {
+              action: 'sync',
+              revision: rev,
+              state: !validCloud ? 'cloud-off' : !id ? 'signed-out' : 'ready',
+              hasKey: Boolean(validCloud && id),
+            }
+          }
+          const id = deps.accountId()
+          const currentHash =
+            deps.cloud() && id ? createHash('sha256').update(id).digest('hex').slice(0, 32) : null
+          if (
+            validCloud === null ||
+            data.revision !== rev ||
+            validCloud !== deps.cloud() ||
+            validHash !== currentHash
+          ) {
+            throw new PreviewErrorCtor('conflict')
+          }
+          rev += 1
+          return { action: 'sync', revision: rev, state: 'ready', hasKey: true }
+        },
+        async close() {},
+      }
+    }
+  }
+
+  const start = (options) => {
+    const svc = new HandoffFixture(makeCtx(), makeRuntime(), options)
+    instances.push(svc)
+    return svc
+  }
+
+  try {
+    await mkdir(profile, { recursive: true })
+
+    // 1. Validation & zero eager loads on restoreDesktopState.
+    let svc = start()
+    try {
+      await svc.handle(1, 0, {})
+    } catch (error) {
+      PreviewErrorCtor = error.constructor
+    }
+    for (const bad of [
+      null,
+      [],
+      { revision: 0 },
+      { revision: -1 },
+      { revision: 1.5 },
+      { extra: true },
+      { sync: { revision: 0 } },
+      { sync: { revision: 1, accountHash: acctHash } },
+      { sync: { revision: 1, cloud: false, accountHash: acctHash } },
+      { sync: { revision: 1, cloud: true, accountHash: acctId } },
+      { sync: { revision: 1, cloud: true, accountHash: null, backupCount: 0 } },
+      { sync: { revision: 1, cloud: true, accountHash: acctHash, backupCount: 11 } },
+      { sync: { revision: 1, cloud: true, accountHash: acctHash, extra: 1 } },
+    ]) {
+      assert.throws(() => svc.restoreDesktopState(bad), {
+        name: 'PreviewError',
+        code: 'invalid_request',
+      })
+    }
+    svc.restoreDesktopState({
+      revision: 3,
+      sync: { revision: 5, cloud: true, accountHash: acctHash, backupCount: 0 },
+    })
+    assert.equal(agentCalls, 0)
+    assert.equal(syncCreates, 0)
+    assert.equal(requests.length, 0)
+    assert.equal(opened.length, 0)
+    assert.equal(svc.relayAccountId(), null)
+    assert.equal(svc.canSleep(), true)
+    assert.deepEqual(await readdir(profile), [])
+    const slept = svc.sleepDesktopState()
+    assert.deepEqual(slept, {
+      revision: 3,
+      sync: { revision: 5, cloud: true, accountHash: acctHash, backupCount: 0 },
+    })
+    assert.ok(!JSON.stringify(slept).includes(acctId))
+    assert.ok(!JSON.stringify(slept).includes(secretToken))
+
+    // 2. Cold wake directly on sign-in (Rust already served profile/status at rev 3).
+    frames.length = 0
+    cloud = false
+    await assert.rejects(svc.handle(1, 1, { action: 'sign-in' }), restricted)
+    assert.deepEqual(await readdir(profile), [])
+    cloud = true
+    const signingIn = verifyPublic(await svc.handle(1, 2, { action: 'sign-in' }))
+    assert.equal(signingIn.account.state, 'signing-in')
+    assert.ok(signingIn.revision > 3)
+    assert.ok(frames.every((frame) => frame.revision > 3))
+    assert.equal(opened.length, 1)
+    assert.equal(svc.canSleep(), false)
+    const cancelled = verifyPublic(await svc.handle(1, 3, { action: 'cancel' }))
+    assert.equal(cancelled.account.state, 'signed-out')
+    assert.ok(cancelled.revision > signingIn.revision)
+    await svc.close()
+    assert.throws(() => svc.restoreDesktopState({ revision: 1 }), restricted)
+
+    // 3. Cold wake on corrupt account.json fails restricted without quarantining the file.
+    await mkdir(remote, { recursive: true })
+    await writeFile(file, '{', 'utf8')
+    svc = start()
+    svc.restoreDesktopState({ revision: 2 })
+    for (const action of ['sign-in', 'refresh', 'manage', 'sign-out', 'cancel']) {
+      await assert.rejects(svc.handle(1, 4, { action }), restricted)
+    }
+    assert.equal(await readFile(file, 'utf8'), '{')
+    await svc.close()
+
+    // 4. Cold wake directly on signed-in actions (manage, refresh, sign-out, cancel, devices, points).
+    await writeSignedIn()
+    opened.length = 0
+    requests.length = 0
+    agentCalls = 0
+    svc = start()
+    svc.restoreDesktopState({ revision: 4 })
+    await assert.rejects(svc.handle(1, 5, { action: 'devices' }), restricted)
+    await assert.rejects(svc.handle(1, 6, { action: 'points' }), restricted)
+    await assert.rejects(svc.handle(1, 7, { action: 'sign-in' }), restricted)
+    const managed = verifyPublic(await svc.handle(1, 8, { action: 'manage' }))
+    assert.equal(managed.account.state, 'signed-in')
+    assert.equal(managed.revision, 5)
+    assert.equal(opened.at(-1).pathname, '/account/')
+    await svc.close()
+
+    // Direct refresh without prior profile/status.
+    requests.length = 0
+    agentCalls = 0
+    svc = start()
+    svc.restoreDesktopState({ revision: 4 })
+    const refreshed = verifyPublic(await svc.handle(1, 9, { action: 'refresh' }))
+    assert.equal(refreshed.account.state, 'signed-in')
+    assert.equal(refreshed.account.plan, 'Team')
+    assert.equal(refreshed.account.points, 12)
+    assert.ok(refreshed.revision > 4)
+    assert.deepEqual(requests, ['/api/oauth/token', '/api/v1/me'])
+    assert.equal(agentCalls, 1)
+    assert.equal(hostUpdates.at(-1)?.id, acctId)
+    await svc.close()
+
+    // Direct cancel without prior profile/status.
+    svc = start()
+    svc.restoreDesktopState({ revision: 4 })
+    const idleCancel = verifyPublic(await svc.handle(1, 10, { action: 'cancel' }))
+    assert.equal(idleCancel.account.state, 'signed-in')
+    assert.equal(idleCancel.revision, 5)
+    await svc.close()
+
+    // Direct cloud-off sign-out without prior profile/status (local only, zero network).
+    cloud = false
+    requests.length = 0
+    svc = start()
+    svc.restoreDesktopState({ revision: 4 })
+    const localOut = verifyPublic(await svc.handle(1, 11, { action: 'sign-out' }))
+    assert.equal(localOut.account.state, 'signed-out')
+    assert.equal(localOut.problem, 'revoke')
+    assert.ok(localOut.revision > 4)
+    assert.equal(requests.length, 0)
+    await assert.rejects(stat(file), { code: 'ENOENT' })
+    await svc.close()
+
+    // Direct cloud-on sign-out without prior profile/status (revokes + removes file).
+    await writeSignedIn()
+    cloud = true
+    requests.length = 0
+    svc = start()
+    svc.restoreDesktopState({ revision: 6 })
+    const cloudOut = verifyPublic(await svc.handle(1, 12, { action: 'sign-out' }))
+    assert.equal(cloudOut.account.state, 'signed-out')
+    assert.ok(cloudOut.revision > 6)
+    assert.deepEqual(requests, ['/api/oauth/revoke'])
+    await assert.rejects(stat(file), { code: 'ENOENT' })
+    await svc.close()
+
+    // 5. Cold wake sync handoff through AccountService -> LiveConfigSync on first mutation.
+    await writeSignedIn()
+    cloud = true
+    syncCreates = 0
+    svc = start({ useRealSync: true })
+    svc.restoreDesktopState({
+      revision: 2,
+      sync: { revision: 5, cloud: true, accountHash: acctHash, backupCount: 0 },
+    })
+    assert.equal(syncCreates, 0, 'restoreDesktopState must not eagerly load LiveConfigSync')
+    const createdSync = verifyPublic(
+      await svc.handle(1, 13, { action: 'syncCreate', confirmed: true, revision: 5 }),
+    )
+    assert.equal(syncCreates, 1)
+    assert.equal(createdSync.action, 'sync')
+    assert.equal(createdSync.state, 'ready')
+    assert.equal(createdSync.hasKey, true)
+    assert.equal(createdSync.revision, 6)
+    assert.ok(!JSON.stringify(createdSync).includes(acctId))
+    assert.ok(!JSON.stringify(createdSync).includes(secretToken))
+    const afterSyncSleep = svc.sleepDesktopState()
+    assert.equal(afterSyncSleep.revision, 2)
+    assert.equal(afterSyncSleep.sync.revision, 6)
+    assert.equal(afterSyncSleep.sync.cloud, true)
+    assert.equal(afterSyncSleep.sync.accountHash, acctHash)
+    await svc.close()
+
+    // 6. Pre-instantiation invalidation (cloud off before LiveConfigSync exists) revokes stale rev.
+    cloud = true
+    syncCreates = 0
+    cloudChangeListeners.clear()
+    svc = start({ useRealSync: true })
+    svc.restoreDesktopState({
+      revision: 2,
+      sync: { revision: 7, cloud: true, accountHash: acctHash },
+    })
+    cloud = false
+    for (const listener of cloudChangeListeners) listener(false)
+    cloud = true
+    for (const listener of cloudChangeListeners) listener(true)
+    await assert.rejects(
+      svc.handle(1, 14, { action: 'syncNow', confirmed: true, revision: 7 }),
+      { name: 'PreviewError', code: 'conflict' },
+    )
+    const freshStatus = verifyPublic(await svc.handle(1, 15, { action: 'syncStatus' }))
+    assert.ok(freshStatus.revision > 7, 'monotonic revision floor must survive invalidation')
+    await svc.close()
+  } finally {
+    for (const instance of instances) await instance.close().catch(() => {})
     await rm(root, { recursive: true, force: true })
   }
 }

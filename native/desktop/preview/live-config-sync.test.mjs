@@ -408,7 +408,7 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
         createFakeSettings(DEFAULT_SETTINGS, mergeSettings, validateSettingsPatch),
       cipher: createMockCipher().cipher,
     })
-    await verifyVaultReset({
+    const resetFixtures = await verifyVaultReset({
       root,
       fakeSettings: () =>
         createFakeSettings(DEFAULT_SETTINGS, mergeSettings, validateSettingsPatch),
@@ -1830,7 +1830,362 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
     await redirectedSync.close()
 
     await verifySyncParityAndAutoSync(LiveConfigSync, helpers)
+    await verifyColdToNodeSyncHandoff(resetFixtures, helpers)
   } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+}
+
+async function verifyColdToNodeSyncHandoff({ LiveConfigSync, registerReset }, helpers) {
+  const {
+    DEFAULT_SETTINGS,
+    mergeSettings,
+    validateSettingsPatch,
+    decodeRecoveryCode,
+    encryptSyncJson,
+  } = helpers
+  const root = await mkdtemp(path.join(tmpdir(), 'kettu-config-sync-handoff-'))
+  const profile = path.join(root, 'profile')
+  await mkdir(profile, { recursive: true })
+  const mockCipher = createMockCipher()
+  const vault = new FakeVault()
+  const acctA = 'handoff-acct-alpha'
+  const acctB = 'handoff-acct-beta'
+  const hashA = accountHashDir(acctA)
+  const deviceId = 'handoff-dev-1'
+  let cloud = true
+  let accountId = acctA
+  let readyCalls = 0
+  const copiedCodes = []
+  const published = []
+  const commands = new Map([['hello', 'initial command\n']])
+  const settings = createFakeSettings(DEFAULT_SETTINGS, mergeSettings, validateSettingsPatch)
+
+  const workspace = {
+    supported: ['commandsRoles'],
+    create: () => ({
+      readLocalInput: async () => ({
+        commandsRoles: [...commands.entries()].map(([name, content]) => ({
+          id: `command:${name}`,
+          kind: 'command',
+          name,
+          content,
+        })),
+      }),
+      applyRemoteChanges: async (batch) => {
+        const upserts = []
+        const deletes = []
+        for (const u of batch.upserts) {
+          if (u.domain === 'commands-roles' && u.value?.kind === 'command') {
+            commands.set(u.value.name, u.value.content)
+            upserts.push({ domain: u.domain, itemId: u.itemId, status: 'applied' })
+          }
+        }
+        for (const d of batch.deletes) {
+          if (d.domain === 'commands-roles' && d.itemId.startsWith('command:')) {
+            commands.delete(d.itemId.slice('command:'.length))
+            deletes.push({ domain: d.domain, itemId: d.itemId, status: 'applied' })
+          }
+        }
+        return { upserts, deletes }
+      },
+    }),
+  }
+
+  const makeSync = () =>
+    new LiveConfigSync({
+      profile,
+      cloud: () => cloud,
+      accountId: () => accountId,
+      deviceId: async () => deviceId,
+      settings,
+      workspace,
+      ready: async () => {
+        readyCalls += 1
+      },
+      publish: (snap) => published.push(snap),
+      backend: (_devId, _acctId, signal) => {
+        const backend = vault.createBackend(signal)
+        registerReset(backend, backend.reset)
+        return backend
+      },
+      copyRecoveryCode: async (code) => {
+        copiedCodes.push(code)
+      },
+      cipher: mockCipher.cipher,
+    })
+
+  const assertClean = (snap) => {
+    const text = JSON.stringify(snap)
+    assert.ok(!text.includes('KTSK-'))
+    assert.ok(!text.includes(acctA))
+    assert.ok(!text.includes(acctB))
+    assert.ok(!text.includes(SECRET_CANARY))
+    return snap
+  }
+
+  const instances = []
+  const openSync = () => {
+    const inst = makeSync()
+    instances.push(inst)
+    return inst
+  }
+
+  try {
+    // 1. Validation and zero eager I/O on restoreDesktopState.
+    let sync = openSync()
+    for (const bad of [
+      null,
+      [],
+      {},
+      { revision: 0 },
+      { revision: -2 },
+      { revision: 1.2 },
+      { revision: 1, extra: true },
+      { revision: 1, accountHash: hashA },
+      { revision: 1, backupCount: 0 },
+      { revision: 1, cloud: 'yes' },
+      { revision: 1, cloud: false, accountHash: hashA },
+      { revision: 1, cloud: true, accountHash: acctA },
+      { revision: 1, cloud: true, accountHash: null, backupCount: 0 },
+      { revision: 1, cloud: true, accountHash: hashA, backupCount: -1 },
+      { revision: 1, cloud: true, accountHash: hashA, backupCount: 11 },
+    ]) {
+      assert.throws(() => sync.restoreDesktopState(bad), {
+        name: 'PreviewError',
+        code: 'invalid_request',
+      })
+    }
+
+    const encryptBefore = mockCipher.state.encryptCalls
+    const decryptBefore = mockCipher.state.decryptCalls
+    sync.restoreDesktopState({ revision: 3, cloud: true, accountHash: hashA, backupCount: 0 })
+    assert.equal(readyCalls, 0)
+    assert.equal(vault.statusCalls, 0)
+    assert.equal(mockCipher.state.encryptCalls, encryptBefore)
+    assert.equal(mockCipher.state.decryptCalls, decryptBefore)
+    assert.deepEqual(await readdir(profile), [])
+
+    // Optimistic conflicts rejected before ready() or network I/O.
+    await assert.rejects(
+      () => sync.handle({ action: 'syncCreate', confirmed: true, revision: 2 }),
+      { name: 'PreviewError', code: 'conflict' },
+    )
+    cloud = false
+    await assert.rejects(
+      () => sync.handle({ action: 'syncCreate', confirmed: true, revision: 3 }),
+      { name: 'PreviewError', code: 'conflict' },
+    )
+    cloud = true
+    accountId = acctB
+    await assert.rejects(
+      () => sync.handle({ action: 'syncCreate', confirmed: true, revision: 3 }),
+      { name: 'PreviewError', code: 'conflict' },
+    )
+    accountId = acctA
+    assert.equal(readyCalls, 0)
+    assert.equal(vault.statusCalls, 0)
+
+    // 2. Cold wake directly on syncCreate without prior Node syncStatus.
+    const created = assertClean(
+      await sync.handle({ action: 'syncCreate', confirmed: true, revision: 3 }),
+    )
+    assert.equal(created.state, 'ready')
+    assert.equal(created.hasKey, true)
+    assert.equal(created.revision, 4)
+
+    // Save offline preferences (enabled: false, collections: { commandsRoles: true }) to mirror
+    // cold Rust offline syncConfigure.
+    const offlinePrefs = {
+      enabled: false,
+      relayPush: false,
+      settings: true,
+      clientPrefs: false,
+      layout: false,
+      usage: false,
+      terminal: false,
+      collections: { commandsRoles: true },
+    }
+    const configuredOffline = assertClean(
+      await sync.handle({
+        action: 'syncConfigure',
+        confirmed: true,
+        revision: created.revision,
+        preferences: offlinePrefs,
+      }),
+    )
+    assert.equal(configuredOffline.state, 'ready')
+    assert.equal(configuredOffline.revision, 5)
+    await sync.close()
+
+    // 3. Cold wake directly on syncNow with extras: ['collections'] lazily rehydrates saved binding.
+    sync = openSync()
+    sync.restoreDesktopState({ revision: 5, cloud: true, accountHash: hashA, backupCount: 0 })
+    const syncedCollections = assertClean(
+      await sync.handle({
+        action: 'syncNow',
+        confirmed: true,
+        revision: 5,
+        extras: ['collections'],
+      }),
+    )
+    assert.equal(syncedCollections.state, 'ready')
+    assert.equal(syncedCollections.revision, 6)
+    assert.ok(vault.putCalls >= 1)
+    await sync.close()
+
+    // 4. Cold wake with concurrent/preceding resume() does NOT silently bump revision before mutation.
+    published.length = 0
+    sync = openSync()
+    sync.restoreDesktopState({ revision: 6, cloud: true, accountHash: hashA })
+    await sync.resume()
+    assert.equal(published.length, 0)
+    const enabledSync = assertClean(
+      await sync.handle({
+        action: 'syncConfigure',
+        confirmed: true,
+        revision: 6,
+        preferences: { ...offlinePrefs, enabled: true },
+      }),
+    )
+    assert.equal(enabledSync.state, 'ready')
+    assert.equal(enabledSync.revision, 7)
+    assert.equal(enabledSync.preferences.enabled, true)
+
+    // Trigger a remote pull that records a local backup snapshot.
+    const curState = assertClean(
+      await sync.handle({
+        action: 'syncNow',
+        confirmed: true,
+        revision: enabledSync.revision,
+        extras: ['collections'],
+      }),
+    )
+    assert.equal(curState.state, 'ready')
+    await sync.close()
+
+    // 5. Cold wake directly on syncCopy without prior syncStatus.
+    copiedCodes.length = 0
+    sync = openSync()
+    sync.restoreDesktopState({ revision: 10, cloud: true, accountHash: hashA })
+    const copied = assertClean(
+      await sync.handle({ action: 'syncCopy', confirmed: true, revision: 10 }),
+    )
+    assert.equal(copied.state, 'ready')
+    assert.equal(copied.copied, true)
+    assert.equal(copied.revision, 11)
+    assert.equal(copiedCodes.length, 1)
+    assert.ok(copiedCodes[0].startsWith('KTSK-'))
+    await sync.close()
+
+    // 6. Seed a remote update so pulling creates a local backup, then test cold syncRollback.
+    settings.set((cur) => {
+      cur.appearance.theme = 'light'
+      return cur
+    })
+    const syncBackup = openSync()
+    const stForBackup = await syncBackup.handle({ action: 'syncStatus' })
+    const masterKey = decodeRecoveryCode(copiedCodes[0])
+    const remoteBlob = encryptSyncJson({
+      masterKey,
+      accountId: acctA,
+      domain: 'settings',
+      schemaVersion: 1,
+      itemId: 'appearance',
+      vaultGeneration: vault.vaultGeneration,
+      payload: {
+        kind: 'settings_group',
+        groupId: 'appearance',
+        fields: {
+          'appearance.theme': {
+            value: 'dark',
+            lamport: 50,
+            updatedAt: 1_900_000_000_000,
+            deviceId: 'handoff-peer-2',
+          },
+        },
+      },
+    })
+    vault.seed('settings', 'appearance', remoteBlob.ciphertext)
+    const pulledBackup = await syncBackup.handle({
+      action: 'syncNow',
+      confirmed: true,
+      revision: stForBackup.revision,
+    })
+    assert.equal(settings.snapshot().appearance.theme, 'dark')
+    assert.ok(pulledBackup.backupCount >= 1)
+    const expectedBackupCount = pulledBackup.backupCount
+    const sleptBeforeRollback = syncBackup.sleepDesktopState()
+    assert.equal(sleptBeforeRollback.backupCount, expectedBackupCount)
+    assert.equal(sleptBeforeRollback.accountHash, hashA)
+    await syncBackup.close()
+
+    // Mismatched backupCount rejects with conflict.
+    sync = openSync()
+    sync.restoreDesktopState({
+      revision: 20,
+      cloud: true,
+      accountHash: hashA,
+      backupCount: expectedBackupCount + 1,
+    })
+    await assert.rejects(
+      () => sync.handle({ action: 'syncRollback', confirmed: true, revision: 20, backup: 0 }),
+      { name: 'PreviewError', code: 'conflict' },
+    )
+    await sync.close()
+
+    // Matching cold handoff lazily rehydrates lastRevisionBackups and rolls back on first click.
+    sync = openSync()
+    sync.restoreDesktopState({
+      revision: 20,
+      cloud: true,
+      accountHash: hashA,
+      backupCount: expectedBackupCount,
+    })
+    const listsBeforeRollback = vault.listCalls
+    const rolledBack = assertClean(
+      await sync.handle({ action: 'syncRollback', confirmed: true, revision: 20, backup: 0 }),
+    )
+    assert.equal(rolledBack.state, 'ready')
+    assert.equal(rolledBack.rolledBack, true)
+    assert.equal(rolledBack.revision, 21)
+    assert.equal(vault.listCalls, listsBeforeRollback)
+    assert.equal(settings.snapshot().appearance.theme, 'light')
+    await sync.close()
+
+    // 7. Cold wake on syncResetReview works; direct cold syncResetVault without ticket conflicts.
+    sync = openSync()
+    sync.restoreDesktopState({ revision: 25, cloud: true, accountHash: hashA })
+    await assert.rejects(
+      () => sync.handle({ action: 'syncResetVault', confirmed: true, revision: 25 }),
+      { name: 'PreviewError', code: 'conflict' },
+    )
+    const reviewSnap = assertClean(
+      await sync.handle({ action: 'syncResetReview', confirmed: true, revision: 25 }),
+    )
+    assert.equal(reviewSnap.resetReview, true)
+    assert.equal(reviewSnap.revision, 26)
+    // Transient resetReview state must NOT export reusable cloud/accountHash across sleep.
+    assert.deepEqual(sync.sleepDesktopState(), { revision: 26 })
+    await sync.close()
+
+    // 8. Invalidated handoff ({ revision } only) rejects even when cloud is off and signed out.
+    cloud = false
+    accountId = null
+    sync = openSync()
+    sync.restoreDesktopState({ revision: 30 })
+    await assert.rejects(
+      () => sync.handle({ action: 'syncCreate', confirmed: true, revision: 30 }),
+      { name: 'PreviewError', code: 'conflict' },
+    )
+    const afterInvalidated = assertClean(await sync.handle({ action: 'syncStatus' }))
+    assert.equal(afterInvalidated.state, 'cloud-off')
+    assert.equal(afterInvalidated.revision, 31)
+    await sync.close()
+  } finally {
+    cloud = true
+    accountId = acctA
+    for (const inst of instances) await inst.close().catch(() => {})
     await rm(root, { recursive: true, force: true })
   }
 }

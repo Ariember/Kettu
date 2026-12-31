@@ -370,32 +370,48 @@ fn side_effect_patches_and_host_actions_delegate_without_writing() {
         })
         .to_string(),
     );
-    dir.write("state/sessions.json", r#"{"version":1,"sessions":[]}"#);
+    dir.write("composer-drafts.json", "{}");
+    dir.write(
+        "state/sessions.json",
+        &json!({
+            "version": 1,
+            "sessions": [
+                {
+                    "id": "sess-limited",
+                    "origin": "user",
+                    "archivedAt": null,
+                    "lastTurn": { "continuesAt": 1900000000000i64 }
+                }
+            ]
+        })
+        .to_string(),
+    );
+    dir.write("state/projects.json", "{corrupt");
     dir.write("remote/account.json", r#"{"version":1}"#);
 
     let before = fs::read_to_string(dir.path().join(SETTINGS_FILE_NAME)).expect("before");
     let (raw, snap) = load_settings(dir.path(), false, None).expect("load");
 
     let delegated_requests = [
-        // restoreLastSession toggle must purge drafts in Node
+        // restoreLastSession toggle with composer-drafts.json present must purge drafts in Node
         json!({ "action": "patch", "patch": { "general": { "restoreLastSession": false } } }),
-        // scratchSessionSubdirs=false with custom scratchRoot needs disk/project check
+        // scratchSessionSubdirs=false with corrupt projects.json delegates project-overlap check
         json!({ "action": "patch", "patch": { "general": { "scratchSessionSubdirs": false } } }),
-        // cloud.enabled toggle triggers account/sync/hosting listeners
+        // cloud.enabled toggle with remote/account.json triggers account/sync/hosting listeners
         json!({ "action": "patch", "patch": { "cloud": { "enabled": false } } }),
         // cli.agents.enabled=true starts CLI listener
         json!({ "action": "patch", "patch": { "cli": { "agents": { "enabled": true } } } }),
-        // usage.fromComputer toggle starts/stops external log scanner
+        // usage.fromComputer false -> true starts external log scanner
         json!({ "action": "patch", "patch": { "usage": { "fromComputer": true } } }),
-        // continueAfterLimit / atLimit with sessions.json present affects background wake
+        // continueAfterLimit / atLimit with a quota-limited session affects background wake
         json!({ "action": "patch", "patch": { "general": { "continueAfterLimit": true } } }),
         json!({ "action": "patch", "patch": { "atLimit": { "codex": { "mode": "wait", "to": [] } } } }),
         // onboarding advancing to sign-in with remote/account.json activates cloud_effective
         json!({ "action": "patch", "patch": { "onboarding": { "step": "sign-in" } } }),
-        // sealed proxy read delegates
+        // sealed proxy read & keepUrl write delegate
         json!({ "action": "networkProxy" }),
+        json!({ "action": "setNetworkProxy", "mode": "custom", "url": "http://proxy.example:8080", "noProxy": "", "keepUrl": true }),
         // privileged / host-owned actions delegate
-        json!({ "action": "setNetworkProxy", "mode": "environment" }),
         json!({ "action": "desktopPermissions" }),
         json!({ "action": "setDesktopPermission", "field": "enabled", "value": true }),
         json!({ "action": "agentToggle", "agentId": "codex", "enabled": false }),
@@ -1386,10 +1402,107 @@ fn theme_state_serves_clean_cold_profile_and_delegates_custom_themes_or_tweaks()
         NEEDS_HOST
     );
 
-    // Any installed custom theme delegates to Node so custom themes are never lost.
+    // Standalone custom JSON themes and plain tweaks now serve locally.
     dir.write(
         "themes/aurora.json",
         "{\"kettuTheme\":2,\"name\":\"Aurora\"}",
+    );
+    let (with_aurora, _) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "themeState" }),
+        false,
+        None,
+    )
+    .expect("custom json theme served locally");
+    assert_eq!(
+        with_aurora["manifest"]["installed"]
+            .as_array()
+            .expect("installed")
+            .len(),
+        2
+    );
+
+    dir.write(
+        "theme-tweaks/kettu/tweak.json",
+        "{\"version\":1,\"fonts\":{\"prose\":\"inter\"}}",
+    );
+    let (with_tweak, _) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "themeState" }),
+        false,
+        None,
+    )
+    .expect("builtin tweak served locally");
+    assert_eq!(
+        with_tweak["manifest"]["installed"][0]["tweaked"],
+        json!(true)
+    );
+    assert_eq!(
+        with_tweak["manifest"]["installed"][0]["editor"]["prose"],
+        json!("inter")
+    );
+
+    // Packages or tweaks with CSS, HTML components, minKettuVersion, or corrupt JSON still delegate.
+    dir.write("theme-tweaks/kettu/theme.css", ":root { color: red; }");
+    assert_eq!(
+        service(
+            dir.path(),
+            &raw,
+            &snap,
+            &json!({ "action": "themeState" }),
+            false,
+            None,
+        )
+        .unwrap_err(),
+        NEEDS_HOST
+    );
+    fs::remove_file(dir.path().join("theme-tweaks/kettu/theme.css")).expect("rm tweak css");
+
+    dir.write(
+        "themes/with-css/theme.json",
+        "{\"kettuTheme\":2,\"name\":\"With Css\"}",
+    );
+    dir.write("themes/with-css/theme.css", ":root { --bg-app: #fff; }");
+    assert_eq!(
+        service(
+            dir.path(),
+            &raw,
+            &snap,
+            &json!({ "action": "themeState" }),
+            false,
+            None,
+        )
+        .unwrap_err(),
+        NEEDS_HOST
+    );
+    fs::remove_dir_all(dir.path().join("themes/with-css")).expect("rm with-css");
+
+    dir.write(
+        "themes/with-comp/theme.json",
+        "{\"kettuTheme\":2,\"name\":\"With Comp\"}",
+    );
+    dir.write("themes/with-comp/components/sidebar.html", "<div></div>");
+    assert_eq!(
+        service(
+            dir.path(),
+            &raw,
+            &snap,
+            &json!({ "action": "themeState" }),
+            false,
+            None,
+        )
+        .unwrap_err(),
+        NEEDS_HOST
+    );
+    fs::remove_dir_all(dir.path().join("themes/with-comp")).expect("rm with-comp");
+
+    dir.write(
+        "themes/needs-ver.json",
+        "{\"kettuTheme\":2,\"name\":\"Future\",\"minKettuVersion\":\"9.9.9\"}",
     );
     assert_eq!(
         service(
@@ -1403,10 +1516,9 @@ fn theme_state_serves_clean_cold_profile_and_delegates_custom_themes_or_tweaks()
         .unwrap_err(),
         NEEDS_HOST
     );
-    fs::remove_file(dir.path().join("themes/aurora.json")).expect("remove custom theme");
+    fs::remove_file(dir.path().join("themes/needs-ver.json")).expect("rm needs-ver");
 
-    // Any tweak directory (including tweaks to built-in `kettu`) delegates to Node.
-    dir.write("theme-tweaks/kettu/tweak.json", "{\"version\":1}");
+    dir.write("themes/broken.json", "{not-json");
     assert_eq!(
         service(
             dir.path(),
@@ -1717,7 +1829,7 @@ fn browser_and_brought_sites_serve_empty_cold_state_and_delegate_populated() {
     .expect("empty broughtSites");
     assert_eq!(brought_resp, json!({ "revision": 1, "sites": [] }));
 
-    // Empty v1 files still serve locally.
+    // Empty v1 files still serve locally (each read advances the per-profile revision).
     dir.write(
         "state/browser-origins.json",
         &json!({ "version": 1, "projects": {} }).to_string(),
@@ -1737,7 +1849,7 @@ fn browser_and_brought_sites_serve_empty_cold_state_and_delegate_populated() {
         )
         .expect("empty v1 browserSites")
         .0,
-        json!({ "revision": 1, "sites": [] })
+        json!({ "revision": 2, "sites": [] })
     );
     assert_eq!(
         service(
@@ -1750,18 +1862,99 @@ fn browser_and_brought_sites_serve_empty_cold_state_and_delegate_populated() {
         )
         .expect("empty v1 broughtSites")
         .0,
-        json!({ "revision": 1, "sites": [] })
+        json!({ "revision": 2, "sites": [] })
     );
 
-    // Populated grants/sites delegate to Node so removal revisions stay authoritative.
+    // Populated grants/sites serve locally and support revision-checked removal.
+    let proj_path = if cfg!(windows) {
+        r"C:\repo"
+    } else {
+        "/tmp/repo"
+    };
     dir.write(
         "state/browser-origins.json",
-        &json!({ "version": 1, "projects": { "C:\\repo": ["https://example.com"] } }).to_string(),
+        &json!({ "version": 1, "projects": { proj_path: ["https://example.com", "https://docs.rs"] } }).to_string(),
     );
     dir.write(
         "state/brought-sign-ins.json",
-        &json!({ "version": 1, "sites": [{ "site": "example.com", "browser": "chrome", "profile": "Default", "at": 1 }] }).to_string(),
+        &json!({
+            "version": 1,
+            "sites": [
+                { "site": "example.com", "browser": "chrome", "profile": "Default", "at": 10 },
+                { "site": "github.com", "browser": "edge", "profile": "Work", "at": 20 }
+            ]
+        })
+        .to_string(),
     );
+
+    let (browser_list, _) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "browserSites" }),
+        false,
+        None,
+    )
+    .expect("populated browserSites");
+    assert_eq!(browser_list["sites"].as_array().map(Vec::len), Some(2));
+    assert_eq!(browser_list["sites"][0]["name"], json!("example.com"));
+    assert_eq!(browser_list["sites"][0]["projects"], json!(["repo"]));
+    let browser_rev = browser_list["revision"].as_u64().expect("browser rev");
+
+    // Wrong revision is restricted; matching revision removes by index and bumps revision.
+    assert_eq!(
+        service(
+            dir.path(),
+            &raw,
+            &snap,
+            &json!({ "action": "removeBrowserSite", "index": 0, "revision": browser_rev + 9 }),
+            false,
+            None,
+        )
+        .unwrap_err(),
+        "operation_restricted"
+    );
+    let (after_rm_browser, _) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "removeBrowserSite", "index": 0, "revision": browser_rev }),
+        false,
+        None,
+    )
+    .expect("removeBrowserSite");
+    assert_eq!(after_rm_browser["removed"], json!("example.com"));
+    assert_eq!(after_rm_browser["sites"].as_array().map(Vec::len), Some(1));
+    assert_eq!(after_rm_browser["revision"], json!(browser_rev + 1));
+
+    let (brought_list, _) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "broughtSites" }),
+        false,
+        None,
+    )
+    .expect("populated broughtSites");
+    assert_eq!(brought_list["sites"].as_array().map(Vec::len), Some(2));
+    assert_eq!(brought_list["sites"][0]["site"], json!("github.com"));
+    let brought_rev = brought_list["revision"].as_u64().expect("brought rev");
+
+    let (after_rm_brought, _) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "removeBroughtSite", "site": "github.com", "revision": brought_rev }),
+        false,
+        None,
+    )
+    .expect("removeBroughtSite");
+    assert_eq!(after_rm_brought["removed"], json!("github.com"));
+    assert_eq!(after_rm_brought["sites"].as_array().map(Vec::len), Some(1));
+    assert_eq!(after_rm_brought["revision"], json!(brought_rev + 1));
+
+    // Corrupt files fail with request_failed matching the Node host.
+    dir.write("state/browser-origins.json", "{bad");
     assert_eq!(
         service(
             dir.path(),
@@ -1772,8 +1965,9 @@ fn browser_and_brought_sites_serve_empty_cold_state_and_delegate_populated() {
             None,
         )
         .unwrap_err(),
-        NEEDS_HOST
+        "request_failed"
     );
+    dir.write("state/brought-sign-ins.json", "{bad");
     assert_eq!(
         service(
             dir.path(),
@@ -1784,8 +1978,9 @@ fn browser_and_brought_sites_serve_empty_cold_state_and_delegate_populated() {
             None,
         )
         .unwrap_err(),
-        NEEDS_HOST
+        "request_failed"
     );
+
     assert_eq!(
         service(
             dir.path(),
@@ -1810,4 +2005,786 @@ fn browser_and_brought_sites_serve_empty_cold_state_and_delegate_populated() {
         .unwrap_err(),
         "unexpected_field"
     );
+}
+
+#[test]
+fn custom_themes_full_local_lifecycle_and_asset_paging() {
+    let dir = TempProfile::new("custom-themes-full");
+
+    // 1) Standalone JSON theme.
+    dir.write(
+        "themes/aurora.json",
+        &json!({
+            "kettuTheme": 2,
+            "name": "Aurora",
+            "author": "Oinas",
+            "version": "1.2.0",
+            "light": {
+                "code": "github-light",
+                "colors": { "bg-app": "#f7f9fc", "text-primary": "#141820" }
+            },
+            "dark": {
+                "code": "tokyo-night",
+                "colors": { "bg-app": "#10141c", "text-primary": "#e5ecff" }
+            }
+        })
+        .to_string(),
+    );
+
+    // 2) Format 2 package theme with PNG, WOFF2, WAV, code JSON, and declarative options.
+    let pkg_assets = dir.path().join("themes/glass/assets");
+    fs::create_dir_all(&pkg_assets).expect("create glass assets");
+
+    let mut png = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+    png.resize(32, 0);
+    fs::write(pkg_assets.join("bg.png"), &png).expect("write bg.png");
+    fs::write(pkg_assets.join("search.png"), &png).expect("write search.png");
+    fs::write(pkg_assets.join("json.png"), &png).expect("write json.png");
+
+    let mut woff2 = b"wOF2".to_vec();
+    woff2.resize(64, 0);
+    fs::write(pkg_assets.join("custom.woff2"), &woff2).expect("write font");
+
+    let mut wav = b"RIFF\x24\x00\x00\x00WAVE".to_vec();
+    wav.resize(24, 0);
+    fs::write(pkg_assets.join("done.wav"), &wav).expect("write wav");
+
+    fs::write(
+        pkg_assets.join("code-dark.json"),
+        &json!({
+            "colors": {
+                "editor.foreground": "#d0d8ff",
+                "editorLineNumber.foreground": "#667085"
+            },
+            "tokenColors": [
+                { "scope": "keyword", "settings": { "foreground": "#ff88cc" } },
+                { "scope": "comment", "settings": { "foreground": "#8899aa" } }
+            ]
+        })
+        .to_string(),
+    )
+    .expect("write code theme");
+
+    dir.write(
+        "themes/glass/theme.json",
+        &json!({
+            "kettuTheme": 2,
+            "name": "Frosted Glass",
+            "version": "2.0.0",
+            "preview": "assets/bg.png",
+            "fonts": {
+                "prose": "GlassSans",
+                "faces": [{ "family": "GlassSans", "src": "assets/custom.woff2" }]
+            },
+            "tokens": { "radius": 8 },
+            "backgrounds": {
+                "window": { "src": "assets/bg.png", "fit": "cover", "overlay": "#000000", "overlayOpacity": 0.4 }
+            },
+            "icons": {
+                "app": "assets/search.png",
+                "ui": { "search": "assets/search.png" },
+                "files": { "json": "assets/json.png" }
+            },
+            "sounds": { "turnEnded": "assets/done.wav" },
+            "options": [
+                {
+                    "id": "compact",
+                    "type": "toggle",
+                    "label": { "en": "Compact", "zh-CN": "紧凑" },
+                    "default": false,
+                    "whenTrue": { "tokens": { "radius": 4 } }
+                },
+                {
+                    "id": "accent",
+                    "type": "choice",
+                    "label": "Accent",
+                    "default": "blue",
+                    "choices": [
+                        { "value": "blue", "label": "Blue" },
+                        { "value": "amber", "label": "Amber", "patch": { "dark": { "colors": { "attention": "#f59e0b" } } } }
+                    ]
+                },
+                {
+                    "id": "blurLevel",
+                    "type": "range",
+                    "label": "Blur",
+                    "default": 4,
+                    "min": 0,
+                    "max": 24,
+                    "step": 2,
+                    "unit": "px",
+                    "target": "backgrounds.window.blur"
+                }
+            ],
+            "light": { "colors": { "bg-app": "#ffffff", "text-primary": "#111111" } },
+            "dark": { "code": "assets/code-dark.json", "colors": { "bg-app": "#121216", "text-primary": "#f0f0f4" } }
+        })
+        .to_string(),
+    );
+    dir.write(
+        "theme-sources.json",
+        &json!({
+            "version": 1,
+            "catalog": {},
+            "marketplace": {},
+            "github": {
+                "glass": { "url": "https://github.com/acme/glass", "repo": "acme/glass" }
+            }
+        })
+        .to_string(),
+    );
+
+    let (raw, snap) = load_settings(dir.path(), false, None).expect("load");
+
+    // 1. themeState with Chinese locale resolves localized option labels.
+    let (state_resp, _) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "themeState", "icons": ["Search01Icon"] }),
+        true,
+        None,
+    )
+    .expect("themeState");
+    let m = &state_resp["manifest"];
+    assert_eq!(m["generation"], json!(1));
+    let installed = m["installed"].as_array().expect("installed");
+    assert_eq!(installed.len(), 3);
+    let glass_entry = installed
+        .iter()
+        .find(|e| e["id"] == "glass")
+        .expect("glass entry");
+    assert_eq!(glass_entry["source"], json!("github"));
+    assert_eq!(glass_entry["repo"], json!("acme/glass"));
+    assert_eq!(glass_entry["options"][0]["label"], json!("紧凑"));
+    assert_eq!(glass_entry["icons"], json!(true));
+
+    // 2. themeChoose switches to `glass`, persists colorTheme, and stages binary assets.
+    let (choose_resp, next) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "themeChoose", "generation": 1, "id": "glass" }),
+        false,
+        None,
+    )
+    .expect("themeChoose glass");
+    let (raw, snap) = next.expect("colorTheme persisted");
+    assert_eq!(snap["appearance"]["colorTheme"], json!("glass"));
+    assert_eq!(choose_resp["manifest"]["chosen"], json!("glass"));
+    assert_eq!(
+        choose_resp["manifest"]["light"]["values"]["radius-card"],
+        json!(16.0)
+    );
+    assert!(choose_resp["manifest"]["light"]["ui"]["Search01Icon"].is_u64());
+    assert!(choose_resp["manifest"]["sounds"]["turnEnded"].is_u64());
+    assert!(choose_resp["manifest"]["dark"]["syntax"]["keyword"]["color"].is_u64());
+    let asset_count = choose_resp["manifest"]["assetCount"]
+        .as_u64()
+        .expect("assetCount");
+    assert!(asset_count >= 4);
+
+    // 3. themeAssets pages binary assets; wrong generation conflicts; bad offset fails.
+    let (page_resp, _) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "themeAssets", "generation": 1, "offset": 0 }),
+        false,
+        None,
+    )
+    .expect("themeAssets");
+    assert_eq!(page_resp["generation"], json!(1));
+    assert_eq!(page_resp["offset"], json!(0));
+    assert_eq!(page_resp["next"], Value::Null);
+    assert_eq!(
+        page_resp["resources"].as_array().map(Vec::len),
+        Some(asset_count as usize)
+    );
+    assert_eq!(
+        service(
+            dir.path(),
+            &raw,
+            &snap,
+            &json!({ "action": "themeAssets", "generation": 2, "offset": 0 }),
+            false,
+            None,
+        )
+        .unwrap_err(),
+        "conflict"
+    );
+    assert_eq!(
+        service(
+            dir.path(),
+            &raw,
+            &snap,
+            &json!({ "action": "themeAssets", "generation": 1, "offset": 999 }),
+            false,
+            None,
+        )
+        .unwrap_err(),
+        "invalid_request"
+    );
+
+    // 4. themePreview + themePreviewAssets.
+    let (prev_resp, _) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "themePreview", "generation": 1, "id": "glass" }),
+        false,
+        None,
+    )
+    .expect("themePreview");
+    assert_eq!(prev_resp["preview"]["chosen"], json!("glass"));
+    assert!(prev_resp["preview"]["light"]["cover"].is_u64());
+    let (prev_assets, _) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "themePreviewAssets", "generation": 1, "id": "glass", "offset": 0 }),
+        false,
+        None,
+    )
+    .expect("themePreviewAssets");
+    assert!(
+        !prev_assets["resources"]
+            .as_array()
+            .expect("resources")
+            .is_empty()
+    );
+
+    // 5. themeMix toggles icons & mixes code from aurora; rejects invalid part ownership.
+    let (mix_resp, next) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "themeMix", "generation": 1, "part": "themeIcons", "choice": true }),
+        false,
+        None,
+    )
+    .expect("themeMix icons");
+    let (raw, snap) = next.expect("mix persisted");
+    assert_eq!(mix_resp["manifest"]["mix"]["appIcon"], json!(true));
+    assert_eq!(mix_resp["manifest"]["mix"]["trayIcon"], json!(true));
+    assert!(mix_resp["manifest"]["light"]["app"].is_u64());
+
+    assert_eq!(
+        service(
+            dir.path(),
+            &raw,
+            &snap,
+            &json!({ "action": "themeMix", "generation": 1, "part": "sounds", "choice": "aurora" }),
+            false,
+            None,
+        )
+        .unwrap_err(),
+        "operation_restricted"
+    );
+
+    // 6. themeOptions applies toggle/range/choice and persists `tweak.json`.
+    let (opt_resp, _) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "themeOptions", "generation": 1, "id": "glass", "option": "compact", "value": true }),
+        false,
+        None,
+    )
+    .expect("themeOptions toggle");
+    assert_eq!(
+        opt_resp["manifest"]["light"]["values"]["radius"],
+        json!(4.0)
+    );
+    assert!(dir.path().join("theme-tweaks/glass/tweak.json").is_file());
+
+    let (opt_range, _) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "themeOptions", "generation": 1, "id": "glass", "option": "blurLevel", "value": 12 }),
+        false,
+        None,
+    )
+    .expect("themeOptions range");
+    assert_eq!(
+        opt_range["manifest"]["light"]["backgrounds"]["window"]["blur"],
+        json!(12.0)
+    );
+
+    // 7. themeEdit modifies prose, code, inline, overlayOpacity, and resetPicture.
+    let (edit_resp, _) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "themeEdit", "generation": 1, "id": "glass", "field": "prose", "value": "GlassSans" }),
+        false,
+        None,
+    )
+    .expect("themeEdit prose");
+    assert_eq!(edit_resp["manifest"]["fonts"]["prose"], json!("GlassSans"));
+
+    let (edit_inline, _) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "themeEdit", "generation": 1, "id": "glass", "mode": "dark", "field": "inline", "value": "blue" }),
+        false,
+        None,
+    )
+    .expect("themeEdit inline");
+    let glass_after = edit_inline["manifest"]["installed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == "glass")
+        .unwrap();
+    assert_eq!(
+        glass_after["editor"]["dark"]["inline"]["preset"],
+        json!("blue")
+    );
+
+    let (edit_blur, _) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({
+            "action": "themeEdit",
+            "generation": 1,
+            "id": "glass",
+            "mode": "dark",
+            "region": "window",
+            "field": "overlayOpacity",
+            "value": 0.75
+        }),
+        false,
+        None,
+    )
+    .expect("themeEdit overlayOpacity");
+    assert_eq!(
+        edit_blur["manifest"]["dark"]["backgrounds"]["window"]["overlayOpacity"],
+        json!(0.75)
+    );
+
+    // `darken` delegates to Node.
+    assert_eq!(
+        service(
+            dir.path(),
+            &raw,
+            &snap,
+            &json!({ "action": "themeEdit", "generation": 1, "id": "glass", "mode": "dark", "field": "darken", "value": null }),
+            false,
+            None,
+        )
+        .unwrap_err(),
+        NEEDS_HOST
+    );
+
+    // 8. themeExport works for standalone/builtin and rejects package with font faces.
+    let (exp_aurora, _) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "themeExport", "generation": 1, "id": "aurora" }),
+        false,
+        None,
+    )
+    .expect("export aurora");
+    assert_eq!(exp_aurora["exported"]["name"], json!("Aurora"));
+    assert!(
+        exp_aurora["exported"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("\"kettuTheme\": 2")
+    );
+    let (exp_builtin, _) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "themeExport", "generation": 1, "id": "kettu" }),
+        false,
+        None,
+    )
+    .expect("export builtin");
+    assert_eq!(exp_builtin["exported"]["name"], json!("My Theme"));
+    assert_eq!(
+        service(
+            dir.path(),
+            &raw,
+            &snap,
+            &json!({ "action": "themeExport", "generation": 1, "id": "glass" }),
+            false,
+            None,
+        )
+        .unwrap_err(),
+        "invalid_request"
+    );
+
+    // 9. themeReset clears tweaks.
+    assert_eq!(
+        service(
+            dir.path(),
+            &raw,
+            &snap,
+            &json!({ "action": "themeReset", "generation": 1, "id": "glass", "confirmed": false }),
+            false,
+            None,
+        )
+        .unwrap_err(),
+        "invalid_request"
+    );
+    let (reset_resp, _) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "themeReset", "generation": 1, "id": "glass", "confirmed": true }),
+        false,
+        None,
+    )
+    .expect("themeReset");
+    assert!(!dir.path().join("theme-tweaks/glass").exists());
+    assert_eq!(
+        reset_resp["manifest"]["light"]["values"]["radius"],
+        json!(8.0)
+    );
+
+    // 10. themeRemove deletes chosen theme, switches back to kettu, and prunes theme-sources.json.
+    assert_eq!(
+        service(
+            dir.path(),
+            &raw,
+            &snap,
+            &json!({ "action": "themeRemove", "generation": 1, "id": "kettu", "confirmed": true }),
+            false,
+            None,
+        )
+        .unwrap_err(),
+        "operation_restricted"
+    );
+    let (rm_resp, next) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "themeRemove", "generation": 1, "id": "glass", "confirmed": true }),
+        false,
+        None,
+    )
+    .expect("themeRemove glass");
+    let (_, snap_after_rm) = next.expect("reverted to kettu");
+    assert_eq!(snap_after_rm["appearance"]["colorTheme"], json!("kettu"));
+    assert_eq!(rm_resp["manifest"]["chosen"], json!("kettu"));
+    assert!(!dir.path().join("themes/glass").exists());
+    let sources_after: Value = serde_json::from_str(
+        &fs::read_to_string(dir.path().join("theme-sources.json")).expect("read sources"),
+    )
+    .expect("valid sources");
+    assert!(sources_after.get("github").is_none());
+
+    // Host-only theme actions still delegate cleanly.
+    for delegated in [
+        json!({ "action": "themeInstall", "generation": 1, "path": "/tmp/a.json", "confirmed": true }),
+        json!({ "action": "themeCssOpen", "generation": 1, "id": "aurora" }),
+        json!({ "action": "themeReveal", "generation": 1, "id": "aurora", "confirmed": true }),
+        json!({ "action": "themePackagePrepare", "generation": 1, "id": "aurora" }),
+    ] {
+        assert_eq!(
+            service(dir.path(), &raw, &snap, &delegated, false, None).unwrap_err(),
+            NEEDS_HOST
+        );
+    }
+}
+
+#[test]
+fn developer_paths_and_scratch_root_local_writes_and_safety_checks() {
+    let dir = TempProfile::new("dev-and-scratch");
+    let worktrees = dir.path().join("my-worktrees");
+    let scratch = dir.path().join("my-scratch");
+    let project = dir.path().join("my-project");
+    fs::create_dir_all(&worktrees).expect("mkdir worktrees");
+    fs::create_dir_all(&scratch).expect("mkdir scratch");
+    fs::create_dir_all(&project).expect("mkdir project");
+
+    let worktrees_str = worktrees.to_str().unwrap().to_owned();
+    let scratch_str = scratch.to_str().unwrap().to_owned();
+    let project_str = project.to_str().unwrap().to_owned();
+
+    dir.write(
+        "state/projects.json",
+        &json!({
+            "version": 1,
+            "projects": [{ "path": project_str, "name": "proj", "addedAt": 1, "lastOpenedAt": 1 }]
+        })
+        .to_string(),
+    );
+
+    let (raw, snap) = load_settings(dir.path(), false, None).expect("load");
+
+    // pickDeveloperPath worktreeRoot set + clear
+    let (r, next) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "pickDeveloperPath", "field": "worktreeRoot", "path": worktrees_str }),
+        false,
+        None,
+    )
+    .expect("set worktreeRoot");
+    assert_eq!(r["worktreeRoot"], json!(worktrees_str));
+    let (raw, snap) = next.expect("worktree persisted");
+
+    let (r_clear, next) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "pickDeveloperPath", "field": "worktreeRoot", "path": null }),
+        false,
+        None,
+    )
+    .expect("clear worktreeRoot");
+    assert_eq!(r_clear["worktreeRoot"], Value::Null);
+    let (raw, snap) = next.expect("worktree cleared");
+
+    // setScratchRoot valid dir
+    let (sr, next) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "setScratchRoot", "path": scratch_str }),
+        false,
+        None,
+    )
+    .expect("setScratchRoot");
+    assert_eq!(sr["scratchRoot"], json!(scratch_str));
+    let (raw, snap) = next.expect("scratchRoot persisted");
+
+    // patch scratchSessionSubdirs=false works locally when scratchRoot does not overlap any project
+    let (p_direct, next) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "patch", "patch": { "general": { "scratchSessionSubdirs": false } } }),
+        false,
+        None,
+    )
+    .expect("enable direct scratch mode");
+    assert_eq!(p_direct["general"]["scratchSessionSubdirs"], json!(false));
+    let (raw, snap) = next.expect("direct mode persisted");
+
+    // Overlapping a registered project in direct mode is rejected cleanly.
+    assert_eq!(
+        service(
+            dir.path(),
+            &raw,
+            &snap,
+            &json!({ "action": "setScratchRoot", "path": project_str }),
+            false,
+            None,
+        )
+        .unwrap_err(),
+        "invalid_request"
+    );
+
+    // Clearing scratchRoot resets scratchSessionSubdirs back to true.
+    let (sr_clear, next) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "setScratchRoot", "path": null }),
+        false,
+        None,
+    )
+    .expect("clear scratchRoot");
+    assert_eq!(sr_clear["scratchRoot"], Value::Null);
+    assert_eq!(sr_clear["scratchSessionSubdirs"], json!(true));
+    let (_, snap_after) = next.expect("cleared persisted");
+    assert_eq!(snap_after["general"]["scratchSessionSubdirs"], json!(true));
+}
+
+#[test]
+fn proxy_writes_plain_and_delegates_credentials_and_sealed() {
+    let dir = TempProfile::new("proxy-writes");
+    let (raw, snap) = load_settings(dir.path(), false, None).expect("load");
+
+    // Plain custom URL strips single trailing slash and normalizes lowercase host.
+    let (r, next) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({
+            "action": "setNetworkProxy",
+            "mode": "custom",
+            "url": "http://Proxy.Local:8080/",
+            "noProxy": "localhost,127.0.0.1",
+            "applyToBrowser": true
+        }),
+        false,
+        None,
+    )
+    .expect("set custom network proxy");
+    assert_eq!(
+        r,
+        json!({
+            "mode": "custom",
+            "url": "http://proxy.local:8080",
+            "noProxy": "localhost,127.0.0.1",
+            "authenticated": false,
+            "applyToBrowser": true
+        })
+    );
+    let (raw, snap) = next.expect("network proxy persisted");
+
+    // IPv6 literal proxy URL is accepted.
+    let (r6, next) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({
+            "action": "setBrowserProxy",
+            "mode": "custom",
+            "url": "socks5://[::1]:1080",
+            "noProxy": ""
+        }),
+        false,
+        None,
+    )
+    .expect("set ipv6 browser proxy");
+    assert_eq!(r6["url"], json!("socks5://[::1]:1080"));
+    let (raw, snap) = next.expect("browser proxy persisted");
+
+    // Inline credentials delegate to Node without mutating settings.json.
+    let before = fs::read_to_string(dir.path().join(SETTINGS_FILE_NAME)).expect("before");
+    assert_eq!(
+        service(
+            dir.path(),
+            &raw,
+            &snap,
+            &json!({
+                "action": "setNetworkProxy",
+                "mode": "custom",
+                "url": "http://alice:secret@proxy.local:8080",
+                "noProxy": ""
+            }),
+            false,
+            None,
+        )
+        .unwrap_err(),
+        NEEDS_HOST
+    );
+    assert_eq!(
+        before,
+        fs::read_to_string(dir.path().join(SETTINGS_FILE_NAME)).expect("after")
+    );
+}
+
+#[test]
+fn reduced_patch_fallbacks_and_diagnostics_details_work_locally() {
+    let dir = TempProfile::new("reduced-fallbacks");
+    dir.write(
+        SETTINGS_FILE_NAME,
+        &json!({
+            "version": 1,
+            "promptSuggestionsDefaultOn": true,
+            "lastSession": "sess-1",
+            "usage": { "fromComputer": true },
+            "onboarding": { "done": true, "step": "agents" }
+        })
+        .to_string(),
+    );
+    // Clean sessions.json with no quota-limited turns.
+    dir.write(
+        "state/sessions.json",
+        &json!({
+            "version": 1,
+            "sessions": [{ "id": "sess-1", "origin": "user", "archivedAt": null }]
+        })
+        .to_string(),
+    );
+    let (raw, snap) = load_settings(dir.path(), false, None).expect("load");
+
+    // restoreLastSession=false without composer-drafts.json commits locally and clears lastSession.
+    let (r1, next) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "patch", "patch": { "general": { "restoreLastSession": false } } }),
+        false,
+        None,
+    )
+    .expect("restoreLastSession local");
+    assert_eq!(r1["general"]["restoreLastSession"], json!(false));
+    let (raw, snap) = next.expect("persisted");
+    assert_eq!(snap["lastSession"], Value::Null);
+    assert_eq!(raw["lastSession"], Value::Null);
+
+    // cloud.enabled=false without remote/account.json commits locally.
+    let (r2, next) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "patch", "patch": { "cloud": { "enabled": false } } }),
+        false,
+        None,
+    )
+    .expect("cloud.enabled local");
+    assert_eq!(r2["cloud"]["enabled"], json!(false));
+    let (raw, snap) = next.expect("persisted");
+
+    // continueAfterLimit and atLimit without continuesAt sessions commit locally.
+    let (r3, next) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({
+            "action": "patch",
+            "patch": {
+                "general": { "continueAfterLimit": true },
+                "atLimit": { "codex": { "mode": "wait", "to": [] } }
+            }
+        }),
+        false,
+        None,
+    )
+    .expect("continueAfterLimit local");
+    assert_eq!(r3["general"]["continueAfterLimit"], json!(true));
+    let (raw, snap) = next.expect("persisted");
+
+    // usage.fromComputer true -> false commits locally.
+    let (r4, next) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "patch", "patch": { "usage": { "fromComputer": false } } }),
+        false,
+        None,
+    )
+    .expect("usage.fromComputer off local");
+    assert_eq!(r4["usage"]["fromComputer"], json!(false));
+    let (raw, snap) = next.expect("persisted");
+
+    // diagnostics command="details" toggles logs/detailed-until.json locally.
+    let (d_on, next) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "diagnostics", "command": "details", "enabled": true }),
+        false,
+        None,
+    )
+    .expect("diagnostics details on");
+    assert!(next.is_none());
+    assert!(d_on["verboseUntil"].as_u64().unwrap_or(0) > 0);
+    assert!(dir.path().join("logs/detailed-until.json").is_file());
+
+    let (d_off, next) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "diagnostics", "command": "details", "enabled": false }),
+        false,
+        None,
+    )
+    .expect("diagnostics details off");
+    assert!(next.is_none());
+    assert_eq!(d_off["verboseUntil"], json!(0));
+    assert!(!dir.path().join("logs/detailed-until.json").exists());
 }

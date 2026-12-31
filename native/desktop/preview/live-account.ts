@@ -51,6 +51,7 @@ import {
   type TakeoverBotRequest,
   type WireTakeoverBotResult,
 } from './live-account-sync'
+import type { ConfigSyncDesktopResume } from './live-config-sync'
 import { liveIdentityCipher } from './live-identity-cipher'
 import type { BetaVerificationStatus, BetaVoteInput } from '@shared/updates'
 import type { DesktopBetaVerificationAccess } from './live-desktop-updates'
@@ -71,6 +72,99 @@ export type AccountRuntime = Pick<DesktopRuntime, 'settings' | 'agentsReady'> &
 export type ReportAccess = (
   upload: ReportUpload,
 ) => Promise<{ ok: true; id: string } | { ok: false; reason: ReportSubmitFailure }>
+
+export interface AccountDesktopResume {
+  revision?: number
+  sync?: ConfigSyncDesktopResume
+}
+
+type DesktopSyncHandle = LiveConfigSyncHandle & {
+  restoreDesktopState?(state: ConfigSyncDesktopResume): void
+  sleepDesktopState?(): ConfigSyncDesktopResume | undefined
+}
+
+const SYNC_ACCOUNT_HASH_RE = /^[0-9a-f]{32}$/
+const MAX_SYNC_BACKUPS_RESUME = 10
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
+function parsePositiveRevision(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+    throw new PreviewError('invalid_request')
+  }
+  return value
+}
+
+function parseSyncDesktopResume(raw: unknown): ConfigSyncDesktopResume {
+  if (!isPlainRecord(raw)) throw new PreviewError('invalid_request')
+  for (const key of Object.keys(raw)) {
+    if (key !== 'revision' && key !== 'cloud' && key !== 'accountHash' && key !== 'backupCount') {
+      throw new PreviewError('invalid_request')
+    }
+  }
+  if (!Object.hasOwn(raw, 'revision')) throw new PreviewError('invalid_request')
+  const revision = parsePositiveRevision(raw.revision)
+  const hasCloud = Object.hasOwn(raw, 'cloud') && raw.cloud !== undefined
+  const hasAccountHash = Object.hasOwn(raw, 'accountHash') && raw.accountHash !== undefined
+  const hasBackupCount = Object.hasOwn(raw, 'backupCount') && raw.backupCount !== undefined
+  if (!hasCloud) {
+    if (hasAccountHash || hasBackupCount) throw new PreviewError('invalid_request')
+    return { revision }
+  }
+  if (typeof raw.cloud !== 'boolean') throw new PreviewError('invalid_request')
+  let accountHash: string | null = null
+  if (hasAccountHash && raw.accountHash !== null) {
+    if (
+      typeof raw.accountHash !== 'string' ||
+      !SYNC_ACCOUNT_HASH_RE.test(raw.accountHash) ||
+      !raw.cloud
+    ) {
+      throw new PreviewError('invalid_request')
+    }
+    accountHash = raw.accountHash
+  }
+  let backupCount: number | undefined
+  if (hasBackupCount) {
+    if (
+      !raw.cloud ||
+      accountHash === null ||
+      typeof raw.backupCount !== 'number' ||
+      !Number.isSafeInteger(raw.backupCount) ||
+      raw.backupCount < 0 ||
+      raw.backupCount > MAX_SYNC_BACKUPS_RESUME
+    ) {
+      throw new PreviewError('invalid_request')
+    }
+    backupCount = raw.backupCount
+  }
+  return {
+    revision,
+    cloud: raw.cloud,
+    accountHash,
+    ...(backupCount !== undefined ? { backupCount } : {}),
+  }
+}
+
+export function parseAccountDesktopResume(raw: unknown): AccountDesktopResume {
+  if (!isPlainRecord(raw)) throw new PreviewError('invalid_request')
+  for (const key of Object.keys(raw)) {
+    if (key !== 'revision' && key !== 'sync') {
+      throw new PreviewError('invalid_request')
+    }
+  }
+  const out: AccountDesktopResume = {}
+  if (Object.hasOwn(raw, 'revision') && raw.revision !== undefined) {
+    out.revision = parsePositiveRevision(raw.revision)
+  }
+  if (Object.hasOwn(raw, 'sync') && raw.sync !== undefined) {
+    out.sync = parseSyncDesktopResume(raw.sync)
+  }
+  return out
+}
 
 type Action =
   | 'profile'
@@ -204,6 +298,7 @@ export class AccountService {
     () => avatarLog.warn('Could not load the account picture'),
   )
   private busy?: Action
+  private starting?: { action: Action; cancelled: boolean }
   private cancelled = false
   private saving?: PromiseWithResolvers<void>
   private problem?: Problem
@@ -213,10 +308,11 @@ export class AccountService {
   private revision = 0
   private readonly relayListeners = new Set<() => void>()
   private lastRelayAccountId: string | null | undefined = undefined
-  private sync?: LiveConfigSyncHandle
+  private sync?: DesktopSyncHandle
+  private pendingSyncResume?: ConfigSyncDesktopResume
   private readonly backends?: LocalSyncBackends
   private backendMenu?: 'listing' | 'changing'
-  private syncLoading?: Promise<LiveConfigSyncHandle>
+  private syncLoading?: Promise<DesktopSyncHandle>
   private syncEpoch = 0
   private syncAbort = new AbortController()
   private lastSyncAccountId: string | null | undefined = undefined
@@ -314,6 +410,11 @@ export class AccountService {
   }
 
   private invalidateSync(): void {
+    if (this.pendingSyncResume) {
+      // Preserve the revision floor while revoking optimistic reuse of an
+      // obsolete cold snapshot before LiveConfigSync is instantiated.
+      this.pendingSyncResume = { revision: this.pendingSyncResume.revision }
+    }
     this.backends?.clear()
     this.abortSyncOperations()
     try {
@@ -513,6 +614,55 @@ export class AccountService {
     else this.runtime.onHostAccount(id, { name: status.account.name, email: status.account.email })
   }
 
+  /**
+   * Rehydrates monotonic account and sync revisions from cold Rust state
+   * without eagerly reading account.json or loading LiveConfigSync.
+   */
+  restoreDesktopState(raw: unknown): void {
+    if (this.shutdown.signal.aborted) throw new PreviewError('operation_restricted')
+    const parsed = parseAccountDesktopResume(raw)
+    if (parsed.revision !== undefined) {
+      const next = parsed.revision + this.revision
+      if (!Number.isSafeInteger(next) || next < 1) throw new PreviewError('invalid_request')
+      this.revision = next
+    }
+    if (parsed.sync !== undefined) {
+      if (this.sync) {
+        this.pendingSyncResume = undefined
+        this.sync.restoreDesktopState?.(parsed.sync)
+      } else {
+        this.pendingSyncResume = parsed.sync
+      }
+    }
+  }
+
+  sleepDesktopState(): AccountDesktopResume | undefined {
+    if (this.shutdown.signal.aborted) return undefined
+    const sync = this.sync
+      ? this.sync.sleepDesktopState?.()
+      : this.pendingSyncResume
+        ? { ...this.pendingSyncResume }
+        : undefined
+    if (this.revision === 0 && !sync) return undefined
+    return {
+      ...(this.revision > 0 ? { revision: this.revision } : {}),
+      ...(sync ? { sync } : {}),
+    }
+  }
+
+  canSleep(): boolean {
+    return (
+      !this.shutdown.signal.aborted &&
+      !this.busy &&
+      !this.starting &&
+      !this.saving &&
+      !this.listing &&
+      !this.backendMenu &&
+      !this.sync?.running &&
+      this.account?.status().state !== 'signing-in'
+    )
+  }
+
   async restoreHostAccount(): Promise<void> {
     if (this.enabled() && !this.account && (await this.ensureLoadedAccount())) return
     this.publishHostAccount()
@@ -710,7 +860,7 @@ export class AccountService {
     }
   }
 
-  private ensureSync(): Promise<LiveConfigSyncHandle> {
+  private ensureSync(): Promise<DesktopSyncHandle> {
     if (this.shutdown.signal.aborted || !this.runtime) {
       throw new PreviewError('operation_restricted')
     }
@@ -718,21 +868,31 @@ export class AccountService {
     if (this.syncLoading) return this.syncLoading
     const epochAtStart = this.syncEpoch
     const deps = this.createSyncDeps()
-    const loading = this.createSync(deps)
+    const loading: Promise<DesktopSyncHandle> = this.createSync(deps)
       .then(async (instance) => {
         if (this.shutdown.signal.aborted) {
           await instance.close().catch(() => undefined)
           throw new PreviewError('operation_restricted')
         }
-        this.sync = instance
+        const handle: DesktopSyncHandle = instance
+        const pending = this.pendingSyncResume
+        this.pendingSyncResume = undefined
+        if (pending) {
+          try {
+            handle.restoreDesktopState?.(pending)
+          } catch {
+            // Isolate desktop resume errors from sync initialization.
+          }
+        }
+        this.sync = handle
         if (this.syncEpoch !== epochAtStart) {
           try {
-            instance.invalidate()
+            handle.invalidate()
           } catch {
             // Isolate sync invalidation errors from initialization.
           }
         }
-        return instance
+        return handle
       })
       .finally(() => {
         if (this.syncLoading === loading) this.syncLoading = undefined
@@ -906,11 +1066,12 @@ export class AccountService {
     // The first sidebar paint only needs the profile. agents.list waits for CLI discovery.
     if (action === 'profile') return this.snapshot((await this.ensureLoadedAccount())?.status())
     if (action === 'status') return this.status()
-    const account = this.account
-    if (!account) throw new PreviewError('operation_restricted')
     if (action === 'cancel') {
-      if (this.saving) return this.snapshot(account.status())
+      if (this.starting?.action === 'sign-in') this.starting.cancelled = true
       if (this.busy === 'sign-in') this.cancelled = true
+      const account = this.account ?? (await this.ensureLoadedAccount())
+      if (this.shutdown.signal.aborted || !account) throw new PreviewError('operation_restricted')
+      if (this.saving) return this.snapshot(account.status())
       if (account.status().state === 'signing-in') {
         // An outstanding exchange can still fail after cancellation. Retire
         // this instance so its late callback cannot end a subsequent login.
@@ -918,7 +1079,22 @@ export class AccountService {
       }
       return this.snapshot(account.status())
     }
-    if (this.busy) throw new PreviewError('session_busy')
+    if (this.busy || this.starting) throw new PreviewError('session_busy')
+    if (action !== 'sign-out' && !this.enabled()) throw new PreviewError('operation_restricted')
+    let account = this.account
+    if (!account) {
+      // Cold Rust may have served profile/status before waking Node on a mutation.
+      const start = { action, cancelled: false }
+      this.starting = start
+      try {
+        account = await this.ensureLoadedAccount()
+      } finally {
+        if (this.starting === start) this.starting = undefined
+      }
+      if (this.shutdown.signal.aborted || !account) throw new PreviewError('operation_restricted')
+      if (start.cancelled) return this.snapshot(account.status())
+      if (this.busy) throw new PreviewError('session_busy')
+    }
     const status = account.status()
     if (
       (action !== 'sign-out' && !this.enabled()) ||
@@ -1337,6 +1513,7 @@ export class AccountService {
     const activeSync = this.sync
     this.sync = undefined
     this.syncLoading = undefined
+    this.pendingSyncResume = undefined
     try {
       const syncInstance = activeSync ?? (await pendingSync?.catch(() => undefined))
       if (syncInstance) {

@@ -132,7 +132,7 @@ export function restoreDesktopPreferences(current: SettingsFile, raw: unknown): 
       current,
       validateSettingsPatch({
         general,
-        computerUse,
+        ...(computerUse !== undefined && { computerUse }),
         ...(builtin !== undefined && { mcp: { kettu: builtin } }),
       }),
     )

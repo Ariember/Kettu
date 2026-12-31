@@ -9,12 +9,16 @@
 //!   fail-closed `Err("needs_host")` delegation for credentials or host-side
 //!   effects.
 
+mod developer;
 mod diagnostics;
 mod git_tools;
 mod patch;
 mod persist;
+mod proxy;
 mod service;
 mod site_visits;
+mod sites;
+pub mod star;
 mod system_name;
 mod themes;
 mod workspaces;

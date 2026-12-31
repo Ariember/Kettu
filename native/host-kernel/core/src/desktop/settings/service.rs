@@ -13,22 +13,24 @@ use std::path::Path;
 
 use serde_json::{Map, Value, json};
 
+use super::developer::{handle_pick_developer_path, handle_set_scratch_root};
 use super::diagnostics::handle_diagnostics;
 use super::git_tools::handle_git_tools;
 use super::patch::handle_patch;
 use super::persist::{prepare_raw_for_write, write_settings_json};
+use super::proxy::{handle_proxy_read, handle_proxy_write};
 use super::site_visits::handle_site_visits;
+use super::sites::{handle_brought_sites, handle_browser_sites};
 use super::system_name::handle_system_name;
-use super::themes::handle_theme_state;
+use super::themes::{handle_theme_action, is_theme_action};
 use super::workspaces::{handle_workspace_action, is_workspace_action};
 use super::{
-    MAX_LAST_SESSION_CHARS, NEEDS_HOST, has_control_char, is_regular_single_link_file,
-    is_symlink_or_reparse, json_i64_opt, parse_saved_board_view, parse_saved_split,
-    parse_saved_terminal_dock, utf16_len, validate_host_filter,
+    MAX_LAST_SESSION_CHARS, NEEDS_HOST, is_regular_single_link_file, is_symlink_or_reparse,
+    json_i64_opt, parse_saved_board_view, parse_saved_split, parse_saved_terminal_dock, utf16_len,
+    validate_host_filter,
 };
 
 const MAX_STATE_JSON_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_PROXY_URL_CHARS: usize = 4096;
 
 /// Executes a local `settings` service request.
 ///
@@ -52,8 +54,6 @@ pub fn service(
     system_zh: bool,
     launch_zh: Option<bool>,
 ) -> Result<(Value, Option<(Value, Value)>), &'static str> {
-    let _ = (system_zh, launch_zh);
-
     let obj = data.as_object().ok_or("invalid_request")?;
     let action = obj
         .get("action")
@@ -62,6 +62,10 @@ pub fn service(
 
     if is_workspace_action(action) {
         return handle_workspace_action(profile, raw, snapshot, action, obj);
+    }
+
+    if is_theme_action(action) {
+        return handle_theme_action(profile, raw, snapshot, action, obj, system_zh, launch_zh);
     }
 
     match action {
@@ -79,16 +83,19 @@ pub fn service(
         "rememberBoardView" => handle_remember_board_view(profile, raw, snapshot, obj),
         "rememberTerminalDock" => handle_remember_terminal_dock(profile, raw, snapshot, obj),
         "siteVisits" => handle_site_visits(profile, obj),
-        "themeState" => handle_theme_state(profile, snapshot, obj),
         "systemName" => handle_system_name(obj),
         "gitTools" => handle_git_tools(raw, obj),
         "diagnostics" => handle_diagnostics(profile, obj),
-        "browserSites" => handle_empty_browser_sites(profile, obj),
-        "broughtSites" => handle_empty_brought_sites(profile, obj),
+        "browserSites" | "removeBrowserSite" => handle_browser_sites(profile, action, obj),
+        "broughtSites" | "removeBroughtSite" => handle_brought_sites(profile, action, obj),
         "developerPaths" => handle_developer_paths(raw, obj),
+        "pickDeveloperPath" => handle_pick_developer_path(profile, raw, snapshot, obj),
         "desktopFolders" => handle_desktop_folders(profile, raw, snapshot, obj),
+        "setScratchRoot" => handle_set_scratch_root(profile, raw, snapshot, obj),
         "networkProxy" => handle_proxy_read(raw, obj, false),
         "browserProxy" => handle_proxy_read(raw, obj, true),
+        "setNetworkProxy" => handle_proxy_write(profile, raw, snapshot, obj, false),
+        "setBrowserProxy" => handle_proxy_write(profile, raw, snapshot, obj, true),
         _ => Err(NEEDS_HOST),
     }
 }
@@ -399,60 +406,6 @@ fn collect_split_sessions(node: Option<&Value>, out: &mut Vec<String>) {
     }
 }
 
-fn handle_empty_browser_sites(
-    profile: &Path,
-    data: &Map<String, Value>,
-) -> Result<(Value, Option<(Value, Value)>), &'static str> {
-    if data.len() != 1 {
-        return Err("unexpected_field");
-    }
-    if !profile.is_absolute() {
-        return Err(NEEDS_HOST);
-    }
-    if let Some(doc) = read_state_json(profile, "browser-origins.json")? {
-        let obj = doc.as_object().ok_or(NEEDS_HOST)?;
-        if obj.len() != 2 || json_i64_opt(obj.get("version")) != Some(1) {
-            return Err(NEEDS_HOST);
-        }
-        let projects = obj
-            .get("projects")
-            .and_then(Value::as_object)
-            .ok_or(NEEDS_HOST)?;
-        // Non-empty grants support stateful `removeBrowserSite` revisions; let
-        // the Node host own them when any grant exists.
-        if !projects.is_empty() {
-            return Err(NEEDS_HOST);
-        }
-    }
-    Ok((json!({ "revision": 1, "sites": [] }), None))
-}
-
-fn handle_empty_brought_sites(
-    profile: &Path,
-    data: &Map<String, Value>,
-) -> Result<(Value, Option<(Value, Value)>), &'static str> {
-    if data.len() != 1 {
-        return Err("unexpected_field");
-    }
-    if !profile.is_absolute() {
-        return Err(NEEDS_HOST);
-    }
-    if let Some(doc) = read_state_json(profile, "brought-sign-ins.json")? {
-        let obj = doc.as_object().ok_or(NEEDS_HOST)?;
-        if obj.len() != 2 || json_i64_opt(obj.get("version")) != Some(1) {
-            return Err(NEEDS_HOST);
-        }
-        let sites = obj
-            .get("sites")
-            .and_then(Value::as_array)
-            .ok_or(NEEDS_HOST)?;
-        if !sites.is_empty() {
-            return Err(NEEDS_HOST);
-        }
-    }
-    Ok((json!({ "revision": 1, "sites": [] }), None))
-}
-
 fn handle_developer_paths(
     raw: &Value,
     data: &Map<String, Value>,
@@ -506,119 +459,14 @@ fn handle_desktop_folders(
     ))
 }
 
-fn handle_proxy_read(
-    raw: &Value,
-    data: &Map<String, Value>,
-    browser: bool,
-) -> Result<(Value, Option<(Value, Value)>), &'static str> {
-    if data.len() != 1 {
-        return Err("unexpected_field");
-    }
-    let key = if browser {
-        "browserProxy"
-    } else {
-        "networkProxy"
-    };
-    let Some(stored) = raw.get(key) else {
-        let mode = if browser { "follow" } else { "environment" };
-        return Ok((json!({ "mode": mode }), None));
-    };
-    let obj = stored.as_object().ok_or(NEEDS_HOST)?;
-    if obj.contains_key("sealedUrl") {
-        // Sealed proxies hold encrypted credentials; delegate to Node host.
-        return Err(NEEDS_HOST);
-    }
-    if browser && obj.get("mode").and_then(Value::as_str) == Some("direct") && obj.len() == 1 {
-        return Ok((json!({ "mode": "direct" }), None));
-    }
-    let url = obj.get("url").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
-    let no_proxy = obj
-        .get("noProxy")
-        .and_then(Value::as_str)
-        .ok_or(NEEDS_HOST)?;
-    let endpoint = normalize_plain_proxy_endpoint(url).ok_or(NEEDS_HOST)?;
-    if no_proxy.len() > MAX_PROXY_URL_CHARS || has_control_char(no_proxy) {
-        return Err(NEEDS_HOST);
-    }
-    let mut out = Map::new();
-    out.insert("mode".into(), Value::String("custom".into()));
-    out.insert("url".into(), Value::String(endpoint));
-    out.insert("noProxy".into(), Value::String(no_proxy.trim().to_owned()));
-    out.insert("authenticated".into(), Value::Bool(false));
-    if !browser && obj.get("applyToBrowser") == Some(&Value::Bool(true)) {
-        out.insert("applyToBrowser".into(), Value::Bool(true));
-    }
-    Ok((Value::Object(out), None))
-}
-
-/// Normalizes a plain (unauthenticated, ASCII host) custom proxy URL to match
-/// `endpointUrl()` (`protocol + "//" + host`), returning `None` on anything
-/// ambiguous, authenticated, or non-ASCII so the caller delegates to Node.
-fn normalize_plain_proxy_endpoint(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > MAX_PROXY_URL_CHARS
-        || !trimmed.is_ascii()
-        || trimmed.contains('@')
-        || trimmed.contains('?')
-        || trimmed.contains('#')
-        || trimmed.contains('\\')
-        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        return None;
-    }
-    let (scheme_raw, rest) = trimmed.split_once("://")?;
-    let scheme = scheme_raw.to_ascii_lowercase();
-    if !matches!(
-        scheme.as_str(),
-        "http" | "https" | "socks" | "socks4" | "socks5"
-    ) {
-        return None;
-    }
-    let authority = rest.strip_suffix('/').unwrap_or(rest);
-    if authority.is_empty() || authority.contains('/') {
-        return None;
-    }
-    // Delegate IPv6 literals or unusual forms to Node's URL parser.
-    if authority.starts_with('[') || authority.contains(']') {
-        return None;
-    }
-    let (host_raw, port_opt) = match authority.rsplit_once(':') {
-        Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
-            let port: u16 = p.parse().ok()?;
-            if port == 0 {
-                return None;
-            }
-            (h, Some(port))
-        }
-        Some(_) => return None,
-        None => (authority, None),
-    };
-    if host_raw.is_empty()
-        || !host_raw
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
-    {
-        return None;
-    }
-    let host = host_raw.to_ascii_lowercase();
-    let default_port = match scheme.as_str() {
-        "http" => Some(80),
-        "https" => Some(443),
-        _ => None,
-    };
-    let formatted_host = match port_opt {
-        Some(port) if default_port != Some(port) => format!("{host}:{port}"),
-        _ => host,
-    };
-    Some(format!("{scheme}://{formatted_host}"))
-}
-
 // ---------------------------------------------------------------------------
 // Bounded read-only profile state readers for `remember*` actions
 // ---------------------------------------------------------------------------
 
-fn read_state_json(profile: &Path, file_name: &str) -> Result<Option<Value>, &'static str> {
+pub(super) fn read_state_json(
+    profile: &Path,
+    file_name: &str,
+) -> Result<Option<Value>, &'static str> {
     let state_dir = profile.join("state");
     match fs::symlink_metadata(&state_dir) {
         Ok(meta) => {

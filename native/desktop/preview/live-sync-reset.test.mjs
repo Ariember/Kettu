@@ -267,4 +267,5 @@ export async function verifyVaultReset({ root, fakeSettings, cipher, keyFileName
       await restarted.close()
     }
   }
+  return { LiveConfigSync, registerReset }
 }

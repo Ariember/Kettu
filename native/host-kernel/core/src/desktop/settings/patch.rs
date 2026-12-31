@@ -7,12 +7,16 @@
 //! `native/desktop/preview/live-settings-fields.ts`, and
 //! `src/host-services/settings-schema.ts`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io;
 use std::path::Path;
 
 use serde_json::{Map, Value, json};
 
+use super::developer::assert_safe_scratch_root_on_disk;
 use super::persist::{prepare_raw_for_write, write_settings_json};
+use super::service::read_state_json;
 use super::{
     AGY_AUTO_COMPACT_DEFAULT_PERCENT, CUSTOMIZABLE_SHORTCUTS, EFFORT_STYLES,
     MAX_AT_LIMIT_EFFORT_CHARS, MAX_AT_LIMIT_MODEL_CHARS, MAX_AT_LIMIT_STEPS,
@@ -1167,8 +1171,88 @@ fn onboarding_selected(obj: Option<&Map<String, Value>>) -> bool {
     )
 }
 
+fn path_present_or_unknown(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
+/// Checks whether `state/sessions.json` has any active (non-archived, non-subagent)
+/// session waiting on a quota limit reset (`lastTurn.continuesAt`), returning
+/// `Err(NEEDS_HOST)` on corrupt/unreadable session state.
+fn has_active_limit_continuation_session(profile: &Path) -> Result<bool, &'static str> {
+    let Some(doc) = read_state_json(profile, "sessions.json")? else {
+        return Ok(false);
+    };
+    let obj = doc.as_object().ok_or(NEEDS_HOST)?;
+    if super::json_i64_opt(obj.get("version")) != Some(1) {
+        return Err(NEEDS_HOST);
+    }
+    let sessions = obj
+        .get("sessions")
+        .and_then(Value::as_array)
+        .ok_or(NEEDS_HOST)?;
+
+    let mut parent_of: HashMap<&str, Option<&str>> = HashMap::with_capacity(sessions.len());
+    let mut directly_archived: HashSet<&str> = HashSet::new();
+    for item in sessions {
+        let Some(rec) = item.as_object() else {
+            continue;
+        };
+        let Some(id) = rec.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        parent_of.insert(id, rec.get("parentId").and_then(Value::as_str));
+        if rec.get("archivedAt").is_some_and(|v| !v.is_null()) {
+            directly_archived.insert(id);
+        }
+    }
+
+    let is_archived = |id: &str| -> bool {
+        let mut cur = Some(id);
+        let mut hops = 0usize;
+        while let Some(sid) = cur {
+            if directly_archived.contains(sid) {
+                return true;
+            }
+            hops += 1;
+            if hops > 128 {
+                break;
+            }
+            cur = parent_of.get(sid).copied().flatten();
+        }
+        false
+    };
+
+    for item in sessions {
+        let Some(rec) = item.as_object() else {
+            continue;
+        };
+        let Some(id) = rec.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if is_archived(id) {
+            continue;
+        }
+        if rec.get("origin").and_then(Value::as_str) == Some("subagent") {
+            continue;
+        }
+        if rec
+            .get("lastTurn")
+            .and_then(Value::as_object)
+            .is_some_and(|lt| lt.get("continuesAt").is_some_and(|v| !v.is_null()))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Delegates patches that trigger real host-side listeners, disk purges,
-/// background wake schedule changes, or scratch-root filesystem checks.
+/// or background wake schedule changes, while validating local disk invariants
+/// directly when safe.
 fn check_patch_side_effects(
     profile: &Path,
     raw: &Value,
@@ -1176,14 +1260,19 @@ fn check_patch_side_effects(
     validated: &ValidatedPatch,
 ) -> Result<(), &'static str> {
     if let Some(general) = validated.sections.get("general").and_then(Value::as_object) {
-        // Changing restoreLastSession must trigger DraftsService.purgeForDisable()
-        // and clear lastSession/lastSplit coherently in the host.
+        // Changing restoreLastSession triggers DraftsService.purgeForDisable()
+        // in the Node host when a persisted drafts file exists; if no drafts
+        // file exists on disk, we can commit and clear lastSession/lastSplit
+        // directly in Rust.
         if let Some(next_restore) = general.get("restoreLastSession").and_then(Value::as_bool) {
             let prev_restore = snapshot
                 .pointer("/general/restoreLastSession")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            if next_restore != prev_restore {
+            if next_restore != prev_restore
+                && (path_present_or_unknown(&profile.join("composer-drafts.json"))
+                    || path_present_or_unknown(&profile.join("composer-drafts.json.tmp")))
+            {
                 return Err(NEEDS_HOST);
             }
         }
@@ -1191,21 +1280,21 @@ fn check_patch_side_effects(
         // Disabling scratchSessionSubdirs while a custom scratchRoot is configured
         // must verify the folder against registered projects on disk.
         if general.get("scratchSessionSubdirs") == Some(&Value::Bool(false))
-            && raw
+            && let Some(scratch_root) = raw
                 .pointer("/desktopPreferences/scratchRoot")
-                .is_some_and(Value::is_string)
+                .and_then(Value::as_str)
         {
-            return Err(NEEDS_HOST);
+            assert_safe_scratch_root_on_disk(profile, scratch_root, true)?;
         }
 
-        // Changing continueAfterLimit when sessions exist can change the
-        // background continuation wake schedule.
+        // Changing continueAfterLimit when an active session is waiting at a
+        // quota limit can change the background continuation wake schedule.
         if let Some(next_cont) = general.get("continueAfterLimit").and_then(Value::as_bool) {
             let prev_cont = snapshot
                 .pointer("/general/continueAfterLimit")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            if next_cont != prev_cont && profile.join("state").join("sessions.json").exists() {
+            if next_cont != prev_cont && has_active_limit_continuation_session(profile)? {
                 return Err(NEEDS_HOST);
             }
         }
@@ -1227,7 +1316,8 @@ fn check_patch_side_effects(
         }
     }
 
-    // Toggling Kettu Cloud notifies AccountService, Sync, Hosting, Browser, and Updates.
+    // Toggling Kettu Cloud notifies AccountService/Sync/Webhooks when an account
+    // is signed in; without a signed-in account or active hosting, local write suffices.
     if let Some(next_cloud) = validated
         .sections
         .get("cloud")
@@ -1238,12 +1328,15 @@ fn check_patch_side_effects(
             .pointer("/cloud/enabled")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        if next_cloud != prev_cloud {
+        if next_cloud != prev_cloud
+            && path_present_or_unknown(&profile.join("remote").join("account.json"))
+        {
             return Err(NEEDS_HOST);
         }
     }
 
-    // Toggling usage.fromComputer starts/stops external CLI log scanning.
+    // Turning usage.fromComputer on starts external CLI log scanning in Node.
+    // Turning it off while Node is stopped has no live scanner to stop.
     if let Some(next_from_computer) = validated
         .sections
         .get("usage")
@@ -1254,15 +1347,15 @@ fn check_patch_side_effects(
             .pointer("/usage/fromComputer")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if next_from_computer != prev_from_computer {
+        if next_from_computer && !prev_from_computer {
             return Err(NEEDS_HOST);
         }
     }
 
-    // Changing atLimit rules when sessions exist can affect background continuation wake.
+    // Changing atLimit rules when an active session is waiting at a quota limit
+    // can affect background continuation wake.
     if let Some(at_limit_patch) = &validated.at_limit
         && !at_limit_patch.is_empty()
-        && profile.join("state").join("sessions.json").exists()
     {
         let prev_at_limit = snapshot.get("atLimit").and_then(Value::as_object);
         let changed = at_limit_patch.iter().any(|(id, rule)| {
@@ -1272,7 +1365,7 @@ fn check_patch_side_effects(
                 prev_at_limit.and_then(|m| m.get(id)) != Some(rule)
             }
         });
-        if changed {
+        if changed && has_active_limit_continuation_session(profile)? {
             return Err(NEEDS_HOST);
         }
     }
@@ -1299,7 +1392,7 @@ fn check_patch_side_effects(
         if !onboarding_selected(prev_ob)
             && onboarding_selected(Some(&merged_ob))
             && cloud_enabled
-            && profile.join("remote").join("account.json").exists()
+            && path_present_or_unknown(&profile.join("remote").join("account.json"))
         {
             return Err(NEEDS_HOST);
         }
@@ -1332,6 +1425,13 @@ fn apply_validated_patch(
             && (fields.contains_key("defaultAgent") || fields.contains_key("defaultAgentUnset"))
         {
             next_raw.insert("defaultAgentCustomized".into(), Value::Bool(true));
+        }
+
+        if section == "general" && fields.get("restoreLastSession") == Some(&Value::Bool(false)) {
+            next_raw.insert("lastSession".into(), Value::Null);
+            next_raw.insert("lastSplit".into(), Value::Null);
+            next_snap.insert("lastSession".into(), Value::Null);
+            next_snap.insert("lastSplit".into(), Value::Null);
         }
 
         if section == "notifications" {
