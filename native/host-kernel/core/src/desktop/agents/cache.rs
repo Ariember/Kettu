@@ -65,6 +65,7 @@ pub(crate) struct CachedAgentOptions {
     pub(crate) config: Vec<ConfigOption>,
     pub(crate) levels: HashMap<String, ConfigOption>,
     pub(crate) remembered: HashMap<String, String>,
+    pub(crate) defaults: Option<HashMap<String, HashMap<String, String>>>,
     pub(crate) provisional: bool,
     pub(crate) pinned: Vec<String>,
 }
@@ -359,6 +360,27 @@ fn parse_agent_options_file(root: &Value) -> Option<HashMap<String, CachedAgentO
                 }
             }
         }
+        let defaults = entry
+            .get("defaults")
+            .and_then(Value::as_object)
+            .map(|raw_defaults| {
+                let mut parsed = HashMap::new();
+                for (folder, vals) in raw_defaults {
+                    let Some(obj) = vals.as_object() else {
+                        continue;
+                    };
+                    let mut map = HashMap::new();
+                    for (k, v) in obj {
+                        if let Some(s) = v.as_str() {
+                            map.insert(k.clone(), s.to_string());
+                        }
+                    }
+                    if !map.is_empty() {
+                        parsed.insert(folder.clone(), map);
+                    }
+                }
+                parsed
+            });
         let provisional = entry
             .get("provisional")
             .and_then(Value::as_bool)
@@ -384,6 +406,7 @@ fn parse_agent_options_file(root: &Value) -> Option<HashMap<String, CachedAgentO
                 config,
                 levels,
                 remembered,
+                defaults,
                 provisional,
                 pinned,
             },
@@ -506,13 +529,18 @@ pub(crate) fn project_live_models(
     official_disabled: bool,
     custom_models: &[String],
 ) -> ProjectedSelection {
-    if official_disabled {
-        return ProjectedSelection {
-            choices: Vec::new(),
-            value: None,
-            custom_model_start: None,
-        };
-    }
+    project_live_models_for_project(agent_id, entry, official_disabled, custom_models, None)
+}
+
+/// Projects model choices and selected value with optional per-project cached `defaults` lookup,
+/// matching `selection()` + `currentModel()` in `native/desktop/preview/live-agents.ts`.
+pub(crate) fn project_live_models_for_project(
+    agent_id: &str,
+    entry: Option<&CachedAgentOptions>,
+    official_disabled: bool,
+    custom_models: &[String],
+    project_key: Option<&str>,
+) -> ProjectedSelection {
     let Some(entry) = entry else {
         return ProjectedSelection {
             choices: Vec::new(),
@@ -520,7 +548,38 @@ pub(crate) fn project_live_models(
             custom_model_start: None,
         };
     };
-    let Some(option) = find_unique_select_option(&entry.config, "model") else {
+    project_models_from_config(
+        agent_id,
+        &entry.config,
+        Some(&entry.remembered),
+        entry.defaults.as_ref(),
+        entry.provisional,
+        official_disabled,
+        custom_models,
+        project_key,
+    )
+}
+
+/// Projects model choices and selected value directly from a `ConfigOption` slice (live or cached).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn project_models_from_config(
+    agent_id: &str,
+    config: &[ConfigOption],
+    remembered: Option<&HashMap<String, String>>,
+    defaults: Option<&HashMap<String, HashMap<String, String>>>,
+    provisional: bool,
+    official_disabled: bool,
+    custom_models: &[String],
+    project_key: Option<&str>,
+) -> ProjectedSelection {
+    if official_disabled {
+        return ProjectedSelection {
+            choices: Vec::new(),
+            value: None,
+            custom_model_start: None,
+        };
+    }
+    let Some(option) = find_unique_select_option(config, "model") else {
         return ProjectedSelection {
             choices: Vec::new(),
             value: None,
@@ -563,12 +622,19 @@ pub(crate) fn project_live_models(
         None
     };
 
-    let own = if entry.provisional {
+    let own = if provisional {
         None
+    } else if let (Some(key), Some(folder_defaults)) = (project_key, defaults) {
+        folder_defaults
+            .get(key)
+            .and_then(|map| map.get(&option.id))
+            .map(String::as_str)
     } else {
         Some(option.value.as_str())
     };
-    let candidate = entry.remembered.get(&option.id).map(String::as_str).or(own);
+    let candidate = remembered
+        .and_then(|rem| rem.get(&option.id).map(String::as_str))
+        .or(own);
     let value = candidate
         .filter(|val| {
             choices
@@ -598,7 +664,26 @@ pub(crate) fn project_live_modes(
             custom_model_start: None,
         };
     };
-    let Some(option) = find_unique_select_option(&entry.config, "mode") else {
+    project_modes_from_config(
+        agent_id,
+        &entry.config,
+        Some(&entry.remembered),
+        entry.provisional,
+        start_mode,
+        pi_permission_modes,
+    )
+}
+
+/// Projects mode choices and selected value directly from a `ConfigOption` slice (live or cached).
+pub(crate) fn project_modes_from_config(
+    agent_id: &str,
+    config: &[ConfigOption],
+    remembered: Option<&HashMap<String, String>>,
+    provisional: bool,
+    start_mode: Option<&str>,
+    pi_permission_modes: bool,
+) -> ProjectedSelection {
+    let Some(option) = find_unique_select_option(config, "mode") else {
         return ProjectedSelection {
             choices: Vec::new(),
             value: None,
@@ -615,13 +700,13 @@ pub(crate) fn project_live_modes(
     let effective_start = start_mode.filter(|m| {
         !(harness_of(agent_id) == "pi" && !pi_permission_modes) && is_start_mode(agent_id, m)
     });
-    let own = if entry.provisional {
+    let own = if provisional {
         None
     } else {
         Some(option.value.as_str())
     };
     let candidate = effective_start
-        .or_else(|| entry.remembered.get(&option.id).map(String::as_str))
+        .or_else(|| remembered.and_then(|rem| rem.get(&option.id).map(String::as_str)))
         .or(own);
     let value = candidate
         .filter(|val| {
@@ -636,6 +721,75 @@ pub(crate) fn project_live_modes(
         value,
         custom_model_start: None,
     }
+}
+
+/// Normalizes a project path into the platform key matching `pathKey()` in `src/agent-host/paths.ts`.
+pub(crate) fn path_key(path: &Path, is_windows: bool) -> Option<String> {
+    let raw = path.to_str()?;
+    if raw.is_empty() {
+        return None;
+    }
+    if is_windows {
+        let slashed = raw.replace('/', "\\");
+        let stripped = if slashed.len() >= 8
+            && slashed.as_bytes()[..4] == *b"\\\\?\\"
+            && slashed.as_bytes()[4..8].eq_ignore_ascii_case(b"UNC\\")
+        {
+            format!("\\\\{}", &slashed[8..])
+        } else if let Some(rest) = slashed.strip_prefix("\\\\?\\") {
+            rest.to_string()
+        } else {
+            slashed
+        };
+        let bytes = stripped.as_bytes();
+        let root_len = if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\'
+        {
+            3
+        } else {
+            0
+        };
+        let mut end = stripped.len();
+        while end > root_len && stripped.as_bytes()[end - 1] == b'\\' {
+            end -= 1;
+        }
+        Some(stripped[..end].to_lowercase())
+    } else {
+        let trimmed = raw.trim_end_matches('/');
+        if trimmed.is_empty() && raw.starts_with('/') {
+            Some("/".to_string())
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+}
+
+/// Returns `Ok(true)` when the agent requires a custom proxy managed by the host service,
+/// `Err("needs_host")` when proxy configuration is malformed, and `Ok(false)` otherwise.
+pub(crate) fn is_custom_proxy_configured(
+    root: &Value,
+    agent_proxy: Option<&Value>,
+) -> Result<bool, &'static str> {
+    let sanitized = sanitize_agent_proxy(agent_proxy).ok_or("needs_host")?;
+    let mode = sanitized
+        .get("mode")
+        .and_then(Value::as_str)
+        .ok_or("needs_host")?;
+    if mode == "custom" {
+        return Ok(true);
+    }
+    if mode == "follow"
+        && let Some(global_proxy) = root.get("proxy")
+        && !global_proxy.is_null()
+    {
+        let global_obj = global_proxy.as_object().ok_or("needs_host")?;
+        if global_obj.get("mode").and_then(Value::as_str) == Some("custom") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Projects safe `WireSettingsChoice` entries for `settings.agentsOverview`.
@@ -708,7 +862,11 @@ fn select_wire_choices(
             // Duplicate values invalidate the whole option, matching `selectChoices`.
             return None;
         }
-        let trimmed_name = choice.name.trim();
+        let trimmed_name = if category == "mode" && !for_overview {
+            known_mode_label(agent_id, &choice.value).unwrap_or_else(|| choice.name.trim())
+        } else {
+            choice.name.trim()
+        };
         let title = if valid_id(trimmed_name) {
             trimmed_name
         } else {
@@ -738,6 +896,28 @@ fn select_wire_choices(
     }
 
     Some(out)
+}
+
+fn known_mode_label(agent_id: &str, value: &str) -> Option<&'static str> {
+    match harness_of(agent_id) {
+        "codex" => match value {
+            "read-only" => Some("Read-only"),
+            "workspace-write" => Some("Accept edits"),
+            "agent" => Some("Auto"),
+            "danger-full-access-ask" => Some("Full access (ask)"),
+            "agent-full-access" => Some("Full access"),
+            _ => None,
+        },
+        "antigravity" => match value {
+            "default" => Some("Ask"),
+            "accept-edits" | "acceptEdits" => Some("Accept edits"),
+            "auto" => Some("Auto"),
+            "plan" => Some("Plan"),
+            "full-access" => Some("Full access"),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 pub(crate) fn is_prototype_key(key: &str) -> bool {

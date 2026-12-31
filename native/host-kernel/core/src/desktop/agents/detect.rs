@@ -12,6 +12,14 @@ use super::catalog::{HarnessSpec, LaunchKind};
 const DEFAULT_PATHEXT: &[&str] = &[".COM", ".EXE", ".BAT", ".CMD"];
 const PARTIAL_PREFIX: &str = ".partial-";
 const MAX_INSTALL_JSON_BYTES: u64 = 256 * 1024;
+const MAX_CODEX_SHIM_BYTES: u64 = 64 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedNpmCodex {
+    pub(crate) exe: String,
+    pub(crate) package_root: String,
+    pub(crate) version: Option<String>,
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct DetectEnv {
@@ -32,6 +40,15 @@ pub(crate) struct DetectEnv {
 impl DetectEnv {
     /// Captures only non-secret path/locator variables from the current process environment.
     pub(crate) fn from_process(profile: &Path) -> Self {
+        Self::from_process_opt(Some(profile))
+    }
+
+    /// Captures only non-secret path/locator variables without inspecting any user profile.
+    pub(crate) fn from_process_only() -> Self {
+        Self::from_process_opt(None)
+    }
+
+    fn from_process_opt(profile: Option<&Path>) -> Self {
         let is_windows = cfg!(windows);
         let arch = std::env::consts::ARCH.to_string();
         let path_val = std::env::var("PATH").unwrap_or_default();
@@ -57,9 +74,11 @@ impl DetectEnv {
             .filter(|s| !s.trim().is_empty());
 
         let mut harnesses_dirs = Vec::new();
-        let profile_harnesses = profile.join("harnesses");
-        if profile_harnesses.is_dir() {
-            harnesses_dirs.push(profile_harnesses);
+        if let Some(profile_dir) = profile {
+            let profile_harnesses = profile_dir.join("harnesses");
+            if profile_harnesses.is_dir() {
+                harnesses_dirs.push(profile_harnesses);
+            }
         }
         let home_root = if is_windows {
             user_profile.as_deref().or(home.as_deref())
@@ -116,6 +135,22 @@ pub(crate) struct HarnessDetection {
     pub(crate) has_found_program: bool,
     /// True when a Windows script shim was seen for a native-binary harness (needs host check).
     pub(crate) ambiguous_shim: bool,
+    /// Resolved executable path when a local CLI binary was found (internal only; never emitted).
+    pub(crate) resolved_program: Option<String>,
+    /// Resolved executable path from a Kettu-managed release archive (internal only; never emitted).
+    pub(crate) release_program: Option<String>,
+    /// Package root of an official Windows npm `@openai/codex` install when resolved from `codex.cmd`.
+    pub(crate) npm_codex_package_root: Option<String>,
+    /// Version from `package.json` of an official Windows npm `@openai/codex` install, if present.
+    pub(crate) npm_codex_version: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ProgramHit {
+    program: Option<String>,
+    saw_shim: bool,
+    npm_codex_root: Option<String>,
+    npm_codex_version: Option<String>,
 }
 
 enum DirListing {
@@ -164,30 +199,49 @@ impl<'a> Detector<'a> {
                 }
             }
             LaunchKind::Binary { .. } => {
-                if let Some(ver) = self.find_installed_archive(spec.id) {
+                if let Some((ver, program)) = self.find_installed_archive(spec.id) {
                     out.release_installed = true;
                     out.managed_version = Some(ver);
+                    out.release_program = program;
                 }
             }
             LaunchKind::Uvx { .. } => {}
         }
 
         // Check explicit binary override from settings.
-        let mut override_valid = false;
+        let allow_npm_codex = spec.id == "codex";
+        let mut override_hit = ProgramHit::default();
         if let Some(raw_override) = override_trimmed {
-            if self.check_override_executable(raw_override, spec.requires_native_win_bin) {
-                override_valid = true;
-            } else {
+            override_hit = self.check_override_executable(
+                raw_override,
+                spec.requires_native_win_bin,
+                allow_npm_codex,
+            );
+            if override_hit.program.is_none() {
                 out.missing_custom_program = true;
             }
         }
+        let override_valid = override_hit.program.is_some();
 
         // Probe environment variable override, PATH, and known vendor install locations.
-        let (found_cli, saw_ambiguous_shim) = self.probe_cli(spec);
+        let found_hit = self.probe_cli(spec);
+        let found_cli = found_hit.program.is_some();
         out.cli_found = override_valid || found_cli;
-        out.ambiguous_shim = saw_ambiguous_shim && !override_valid && !found_cli;
+        out.ambiguous_shim = (override_hit.saw_shim && !override_valid)
+            || (found_hit.saw_shim && !override_valid && !found_cli);
         if out.missing_custom_program && found_cli {
             out.has_found_program = true;
+        }
+        if !out.missing_custom_program {
+            if override_valid {
+                out.resolved_program = override_hit.program;
+                out.npm_codex_package_root = override_hit.npm_codex_root;
+                out.npm_codex_version = override_hit.npm_codex_version;
+            } else {
+                out.resolved_program = found_hit.program;
+                out.npm_codex_package_root = found_hit.npm_codex_root;
+                out.npm_codex_version = found_hit.npm_codex_version;
+            }
         }
 
         out.installed = match spec.launch {
@@ -226,7 +280,11 @@ impl<'a> Detector<'a> {
                 if out.missing_custom_program {
                     false
                 } else {
-                    override_valid || self.find_command_on_path("uvx", false).0
+                    override_valid
+                        || self
+                            .find_command_on_path("uvx", false, false)
+                            .program
+                            .is_some()
                 }
             }
         };
@@ -234,17 +292,20 @@ impl<'a> Detector<'a> {
         out
     }
 
-    fn probe_cli(&mut self, spec: &HarnessSpec) -> (bool, bool) {
+    fn probe_cli(&mut self, spec: &HarnessSpec) -> ProgramHit {
+        let allow_npm_codex = spec.id == "codex";
         if let Some(env_var) = spec.cli_env_var
             && let Some(raw) = self.env.env_override(env_var)
         {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
-                if self.check_override_executable(trimmed, spec.requires_native_win_bin) {
-                    return (true, false);
-                }
+                let hit = self.check_override_executable(
+                    trimmed,
+                    spec.requires_native_win_bin,
+                    allow_npm_codex,
+                );
                 // Explicit env var takes precedence over PATH when set, matching AdapterCli.
-                return (false, false);
+                return hit;
             }
         }
 
@@ -253,40 +314,65 @@ impl<'a> Detector<'a> {
             LaunchKind::Package { command, .. } => spec.cli_command.or(command),
             LaunchKind::Uvx { .. } => None,
         }) else {
-            return (false, false);
+            return ProgramHit::default();
         };
 
-        let (found_on_path, saw_shim) =
-            self.find_command_on_path(cmd, spec.requires_native_win_bin);
-        if found_on_path {
-            return (true, false);
+        let path_hit =
+            self.find_command_on_path(cmd, spec.requires_native_win_bin, allow_npm_codex);
+        if path_hit.program.is_some() {
+            return path_hit;
         }
 
-        let mut ambiguous = saw_shim;
+        let mut ambiguous = path_hit.saw_shim;
         for candidate in vendor_installed_candidates(spec.id, self.env) {
-            let (hit, shim) = self.check_candidate_path(&candidate, spec.requires_native_win_bin);
-            if hit {
-                return (true, false);
+            let hit = self.check_candidate_path(
+                &candidate,
+                spec.requires_native_win_bin,
+                allow_npm_codex,
+            );
+            if hit.program.is_some() {
+                return hit;
             }
-            ambiguous |= shim;
+            ambiguous |= hit.saw_shim;
         }
-        (false, ambiguous)
+        ProgramHit {
+            program: None,
+            saw_shim: ambiguous,
+            npm_codex_root: None,
+            npm_codex_version: None,
+        }
     }
 
-    fn check_override_executable(&mut self, raw: &str, require_native_win: bool) -> bool {
+    fn check_override_executable(
+        &mut self,
+        raw: &str,
+        require_native_win: bool,
+        allow_npm_codex: bool,
+    ) -> ProgramHit {
         if !is_absolute_path(raw, self.env.is_windows) {
-            return false;
+            return ProgramHit::default();
         }
-        let (hit, _) = self.check_candidate_path(raw, require_native_win);
-        hit
+        self.check_candidate_path(raw, require_native_win, allow_npm_codex)
     }
 
-    fn check_candidate_path(&mut self, candidate: &str, require_native_win: bool) -> (bool, bool) {
+    fn check_candidate_path(
+        &mut self,
+        candidate: &str,
+        require_native_win: bool,
+        allow_npm_codex: bool,
+    ) -> ProgramHit {
         if !self.env.is_windows {
-            return (self.check_exec(candidate), false);
+            return ProgramHit {
+                program: self.check_exec(candidate).then(|| candidate.to_string()),
+                ..ProgramHit::default()
+            };
         }
         if is_script_path(candidate) {
-            return (self.check_exec(candidate) && !require_native_win, false);
+            let ok = self.check_exec(candidate) && !require_native_win;
+            return ProgramHit {
+                program: ok.then(|| candidate.to_string()),
+                ..ProgramHit::default()
+            };
         }
         let names = candidate_names(candidate, &self.env.path_exts, true);
         let mut saw_shim = false;
@@ -295,19 +381,41 @@ impl<'a> Detector<'a> {
                 continue;
             }
             if !require_native_win || is_windows_native_program(&name) {
-                return (true, false);
+                return ProgramHit {
+                    program: Some(name),
+                    ..ProgramHit::default()
+                };
+            }
+            if allow_npm_codex
+                && let Some(resolved) = resolve_windows_npm_codex_cmd(&name, &self.env.arch)
+            {
+                return ProgramHit {
+                    program: Some(resolved.exe),
+                    saw_shim: false,
+                    npm_codex_root: Some(resolved.package_root),
+                    npm_codex_version: resolved.version,
+                };
             }
             saw_shim = true;
         }
-        (false, saw_shim)
+        ProgramHit {
+            program: None,
+            saw_shim,
+            ..ProgramHit::default()
+        }
     }
 
-    fn find_command_on_path(&mut self, command: &str, require_native_win: bool) -> (bool, bool) {
+    fn find_command_on_path(
+        &mut self,
+        command: &str,
+        require_native_win: bool,
+        allow_npm_codex: bool,
+    ) -> ProgramHit {
         if command.is_empty()
             || command.contains('/')
             || (self.env.is_windows && command.contains('\\'))
         {
-            return (false, false);
+            return ProgramHit::default();
         }
         let names = candidate_names(command, &self.env.path_exts, self.env.is_windows);
         let mut saw_shim = false;
@@ -324,12 +432,29 @@ impl<'a> Detector<'a> {
                     continue;
                 }
                 if !self.env.is_windows || !require_native_win || is_windows_native_program(&full) {
-                    return (true, false);
+                    return ProgramHit {
+                        program: Some(full),
+                        ..ProgramHit::default()
+                    };
+                }
+                if allow_npm_codex
+                    && let Some(resolved) = resolve_windows_npm_codex_cmd(&full, &self.env.arch)
+                {
+                    return ProgramHit {
+                        program: Some(resolved.exe),
+                        saw_shim: false,
+                        npm_codex_root: Some(resolved.package_root),
+                        npm_codex_version: resolved.version,
+                    };
                 }
                 saw_shim = true;
             }
         }
-        (false, saw_shim)
+        ProgramHit {
+            program: None,
+            saw_shim,
+            ..ProgramHit::default()
+        }
     }
 
     fn may_contain(&mut self, dir: &str, name: &str) -> bool {
@@ -412,8 +537,8 @@ impl<'a> Detector<'a> {
         best.map(|(ver, _)| ver)
     }
 
-    fn find_installed_archive(&self, harness_id: &str) -> Option<String> {
-        let mut best: Option<(String, f64)> = None;
+    fn find_installed_archive(&self, harness_id: &str) -> Option<(String, Option<String>)> {
+        let mut best: Option<(String, f64, Option<String>)> = None;
         for root in &self.env.harnesses_dirs {
             let base = root.join(harness_id);
             let Ok(entries) = std::fs::read_dir(&base) else {
@@ -426,10 +551,10 @@ impl<'a> Detector<'a> {
                     continue;
                 }
                 let dir = entry.path();
-                if let Some((version, installed_at)) = read_valid_archive_install(&dir) {
+                if let Some((version, installed_at, binary)) = read_valid_archive_install(&dir) {
                     let replace = match &best {
                         None => true,
-                        Some((best_ver, best_at)) => compare_versions(&version, best_ver)
+                        Some((best_ver, best_at, _)) => compare_versions(&version, best_ver)
                             .then_with(|| {
                                 installed_at
                                     .partial_cmp(best_at)
@@ -438,12 +563,16 @@ impl<'a> Detector<'a> {
                             .is_gt(),
                     };
                     if replace {
-                        best = Some((version, installed_at));
+                        let runnable = is_executable_file(&binary)
+                            .then(|| binary.to_string_lossy().to_string())
+                            .filter(|path| !self.env.is_windows || is_windows_native_program(path))
+                            .filter(|_| is_contained_in(&binary, &dir));
+                        best = Some((version, installed_at, runnable));
                     }
                 }
             }
         }
-        best.map(|(ver, _)| ver)
+        best.map(|(ver, _, program)| (ver, program))
     }
 }
 
@@ -536,7 +665,7 @@ fn read_valid_package_install(dir: &Path, package_name: &str) -> Option<(String,
     Some((version.to_string(), installed_at))
 }
 
-fn read_valid_archive_install(dir: &Path) -> Option<(String, f64)> {
+fn read_valid_archive_install(dir: &Path) -> Option<(String, f64, PathBuf)> {
     let record = read_bounded_json(&dir.join("installed.json"))?;
     let obj = record.as_object()?;
     let version = obj.get("version")?.as_str()?.trim();
@@ -554,8 +683,192 @@ fn read_valid_archive_install(dir: &Path) -> Option<(String, f64)> {
         .strip_prefix("./")
         .or_else(|| cmd.strip_prefix(".\\"))
         .unwrap_or(cmd);
-    resolve_contained_file(dir, trimmed)?;
-    Some((version.to_string(), installed_at))
+    let binary = resolve_contained_file(dir, trimmed)?;
+    Some((version.to_string(), installed_at, binary))
+}
+
+/// Resolves an official Windows npm `codex.cmd` to its verified `@openai` native `codex.exe`
+/// inside `node_modules/@openai/codex` (nested platform package, hoisted platform package, or
+/// package-local vendor directory) without parsing batch files or executing any program.
+pub(crate) fn resolve_windows_npm_codex_cmd(
+    shim_path: &str,
+    arch: &str,
+) -> Option<ResolvedNpmCodex> {
+    if shim_path.is_empty()
+        || shim_path.len() > 32_767
+        || shim_path.chars().any(char::is_control)
+        || !is_strict_windows_absolute_path(shim_path)
+        || is_windows_device_path(shim_path)
+        || shim_path.split(['/', '\\']).any(|seg| seg == "..")
+    {
+        return None;
+    }
+
+    let path = Path::new(shim_path);
+    let file_name = path.file_name()?.to_str()?;
+    if !file_name.eq_ignore_ascii_case("codex.cmd") {
+        return None;
+    }
+    let shim_meta = std::fs::metadata(path).ok()?;
+    if !shim_meta.is_file() || shim_meta.len() > MAX_CODEX_SHIM_BYTES {
+        return None;
+    }
+
+    let npm_root = path.parent()?;
+    let node_modules = npm_root.join("node_modules");
+    let codex_pkg = node_modules.join("@openai").join("codex");
+    let codex_manifest = read_bounded_json(&codex_pkg.join("package.json"))?;
+    let codex_obj = codex_manifest.as_object()?;
+    if codex_obj.get("name").and_then(Value::as_str) != Some("@openai/codex") {
+        return None;
+    }
+    let codex_js = codex_pkg.join("bin").join("codex.js");
+    if !is_regular_file(&codex_js) || !is_contained_in(&codex_js, &codex_pkg) {
+        return None;
+    }
+
+    let version = codex_obj
+        .get("version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| {
+            !v.is_empty()
+                && v.len() <= 48
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+        })
+        .map(ToString::to_string);
+
+    let targets: &[(&str, &str, &str)] = match arch {
+        "x86_64" | "x64" => &[(
+            "@openai/codex-win32-x64",
+            "codex-win32-x64",
+            "x86_64-pc-windows-msvc",
+        )],
+        "aarch64" | "arm64" => &[
+            (
+                "@openai/codex-win32-arm64",
+                "codex-win32-arm64",
+                "aarch64-pc-windows-msvc",
+            ),
+            (
+                "@openai/codex-win32-x64",
+                "codex-win32-x64",
+                "x86_64-pc-windows-msvc",
+            ),
+        ],
+        _ => &[],
+    };
+
+    let package_root = codex_pkg.to_string_lossy().to_string();
+    for &(pkg_name, pkg_leaf, triple) in targets {
+        let nested_pkg = codex_pkg
+            .join("node_modules")
+            .join("@openai")
+            .join(pkg_leaf);
+        if let Some(exe) =
+            verify_codex_platform_package(&nested_pkg, pkg_name, triple, &codex_manifest)
+        {
+            return Some(ResolvedNpmCodex {
+                exe,
+                package_root,
+                version,
+            });
+        }
+
+        let hoisted_pkg = node_modules.join("@openai").join(pkg_leaf);
+        if let Some(exe) =
+            verify_codex_platform_package(&hoisted_pkg, pkg_name, triple, &codex_manifest)
+        {
+            return Some(ResolvedNpmCodex {
+                exe,
+                package_root,
+                version,
+            });
+        }
+
+        let direct_exe = codex_pkg
+            .join("vendor")
+            .join(triple)
+            .join("bin")
+            .join("codex.exe");
+        if is_executable_file(&direct_exe) && is_contained_in(&direct_exe, &codex_pkg) {
+            return Some(ResolvedNpmCodex {
+                exe: direct_exe.to_string_lossy().to_string(),
+                package_root,
+                version,
+            });
+        }
+    }
+
+    None
+}
+
+fn verify_codex_platform_package(
+    pkg_dir: &Path,
+    expected_name: &str,
+    triple: &str,
+    cli: &Value,
+) -> Option<String> {
+    let manifest = read_bounded_json(&pkg_dir.join("package.json"))?;
+    if manifest["name"] != expected_name {
+        // npm aliases keep the original package name in the nested manifest.
+        // Verify the exact version declared by the CLI, including the CPU tag.
+        let arch = expected_name.strip_prefix("@openai/codex-win32-")?;
+        let version = format!("{}-win32-{arch}", cli["version"].as_str()?);
+        if manifest["name"] != "@openai/codex"
+            || manifest["version"] != version
+            || cli["optionalDependencies"][expected_name] != format!("npm:@openai/codex@{version}")
+            || manifest["os"].as_array()?.iter().all(|os| os != "win32")
+            || manifest["cpu"].as_array()?.iter().all(|cpu| cpu != arch)
+        {
+            return None;
+        }
+    }
+    let exe = pkg_dir
+        .join("vendor")
+        .join(triple)
+        .join("bin")
+        .join("codex.exe");
+    if is_executable_file(&exe) && is_contained_in(&exe, pkg_dir) {
+        Some(exe.to_string_lossy().to_string())
+    } else {
+        None
+    }
+}
+
+fn is_contained_in(file: &Path, dir: &Path) -> bool {
+    let (Ok(canon_file), Ok(canon_dir)) = (std::fs::canonicalize(file), std::fs::canonicalize(dir))
+    else {
+        return false;
+    };
+    canon_file.starts_with(&canon_dir)
+}
+
+pub(crate) fn is_strict_windows_absolute_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        return true;
+    }
+    if bytes.len() > 2
+        && ((bytes[0] == b'\\' && bytes[1] == b'\\') || (bytes[0] == b'/' && bytes[1] == b'/'))
+    {
+        let rest = &path[2..];
+        let mut parts = rest.split(['\\', '/']).filter(|s| !s.is_empty());
+        return parts.next().is_some() && parts.next().is_some();
+    }
+    false
+}
+
+pub(crate) fn is_windows_device_path(path: &str) -> bool {
+    let normalized = path.replace('/', "\\").to_ascii_lowercase();
+    normalized.starts_with(r"\\.\")
+        || normalized.starts_with(r"\??\")
+        || normalized.starts_with(r"\\?\pipe\")
 }
 
 fn vendor_installed_candidates(harness_id: &str, env: &DetectEnv) -> Vec<String> {
@@ -771,7 +1084,7 @@ fn candidate_names(command: &str, path_exts: &[String], is_windows: bool) -> Vec
     }
 }
 
-fn is_windows_native_program(path: &str) -> bool {
+pub(crate) fn is_windows_native_program(path: &str) -> bool {
     let ext = win32_extname(path);
     ext.eq_ignore_ascii_case(".exe") || ext.eq_ignore_ascii_case(".com")
 }
@@ -831,7 +1144,7 @@ fn is_regular_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     #[cfg(not(unix))]
     {
         is_regular_file(path)
@@ -845,7 +1158,7 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+pub(crate) fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
     fn parse(s: &str) -> (Vec<u64>, Option<&str>) {
         let trimmed = s.trim().trim_start_matches('v');
         let without_build = trimmed.split('+').next().unwrap_or(trimmed);

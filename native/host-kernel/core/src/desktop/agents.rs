@@ -4,10 +4,12 @@
 mod cache;
 pub(super) mod catalog;
 mod detect;
+mod launch;
 mod overview;
+mod probe;
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
@@ -25,6 +27,7 @@ const MAX_LIST_ITEMS: usize = 512;
 pub(crate) struct HarnessSettingsEntry {
     pub(crate) name: Option<String>,
     pub(crate) binary_path: Option<String>,
+    pub(crate) config_dir: Option<String>,
     pub(crate) hidden: bool,
     pub(crate) enabled: Option<bool>,
     pub(crate) uninstalled: bool,
@@ -36,6 +39,7 @@ pub(crate) struct AddedAgentEntry {
     pub(crate) id: String,
     pub(crate) harness_id: &'static str,
     pub(crate) name: String,
+    pub(crate) config_dir: String,
     pub(crate) color: Option<String>,
     pub(crate) shared_config: bool,
 }
@@ -45,6 +49,7 @@ pub(crate) struct RegisteredAgent {
     pub(crate) harness_id: &'static str,
     pub(crate) name: String,
     pub(crate) is_default: bool,
+    pub(crate) config_dir: Option<String>,
     pub(crate) color: Option<String>,
     pub(crate) shared_config: bool,
 }
@@ -81,6 +86,56 @@ pub fn agents(profile: &Path, settings: &Value) -> Result<Value, &'static str> {
 pub fn overview(profile: &Path, settings: &Value) -> Option<Value> {
     let env = DetectEnv::from_process(profile);
     overview::build_overview(profile, settings, &env)
+}
+
+/// Explicitly probes a single local agent (`codex` via `codex app-server` or
+/// `antigravity` via `agy acp`) in read-only mode to discover live models, modes,
+/// and authentication/account state, returning a single validated `LiveAgent` wire
+/// object while retaining cached fallback semantics and bounded process cleanup.
+///
+/// Never runs automatically during `agents()` or `overview()`, never runs a prompt,
+/// and delegates unsupported harnesses, custom providers, custom proxies, and
+/// ambiguous Windows script shims to `Err("needs_host")` before spawning any process.
+pub fn refresh(
+    profile: &Path,
+    settings: &Value,
+    agent: &str,
+    project: Option<&Path>,
+) -> Result<Value, &'static str> {
+    probe::refresh(profile, settings, agent, project)
+}
+
+/// Resolves a trusted absolute executable and launch arguments for native `runtime::Turn`
+/// execution from `settings` and read-only local installation discovery without spawning
+/// any process or widening permissions.
+pub fn launch(
+    settings: &Value,
+    agent: &str,
+    mode: Option<&str>,
+    resume: Option<&str>,
+) -> Result<(PathBuf, Vec<String>), &'static str> {
+    launch::launch(settings, agent, mode, resume)
+}
+
+/// Resolve only sessions whose provider and environment can be reproduced
+/// by this broker. The persisted provider map is separate from settings.
+pub fn launch_local(
+    profile: &Path,
+    settings: &Value,
+    agent: &str,
+    mode: Option<&str>,
+    resume: Option<&str>,
+) -> Result<(PathBuf, Vec<String>), &'static str> {
+    let cache = load_profile_cache(profile)?;
+    if let Some(provider) = cache.providers.get(agent) {
+        if provider.has_bindings {
+            return Err("needs_host");
+        }
+        if provider.official_disabled {
+            return Err("agent_unavailable");
+        }
+    }
+    launch(settings, agent, mode, resume)
 }
 
 fn agents_with_env(
@@ -242,6 +297,14 @@ pub(crate) fn parse_settings(raw: &Value) -> Result<ParsedSettings, &'static str
                         !s.is_empty() && s.len() <= 32_767 && !s.chars().any(char::is_control)
                     })
                     .map(ToString::to_string),
+                config_dir: entry_obj
+                    .get("configDir")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| {
+                        !s.is_empty() && s.len() <= 32_767 && !s.chars().any(char::is_control)
+                    })
+                    .map(ToString::to_string),
                 hidden: entry_obj
                     .get("hidden")
                     .and_then(Value::as_bool)
@@ -300,6 +363,7 @@ pub(crate) fn parse_settings(raw: &Value) -> Result<ParsedSettings, &'static str
                 id: id.to_string(),
                 harness_id: spec.id,
                 name,
+                config_dir: config_dir.trim().to_string(),
                 color,
                 shared_config,
             });
@@ -425,6 +489,7 @@ pub(crate) fn registered_agents(settings: &ParsedSettings) -> HashMap<String, Re
                 harness_id: spec.id,
                 name,
                 is_default: true,
+                config_dir: entry.config_dir.clone(),
                 color: None,
                 shared_config: false,
             },
@@ -449,6 +514,7 @@ pub(crate) fn registered_agents(settings: &ParsedSettings) -> HashMap<String, Re
                 harness_id: added.harness_id,
                 name: added.name.clone(),
                 is_default: false,
+                config_dir: Some(added.config_dir.clone()),
                 color: Some(color),
                 shared_config: added.shared_config,
             },
@@ -461,7 +527,6 @@ pub(crate) fn registered_agents(settings: &ParsedSettings) -> HashMap<String, Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -961,6 +1026,44 @@ mod tests {
             agents_with_env(tmp.path(), &codex_settings, &env).expect("defer authentication");
         assert_eq!(frame["agents"][0]["state"], "unchecked");
         assert_eq!(frame["discovering"], true);
+
+        // Official Windows npm @openai/codex shim resolves cleanly to its verified vendor exe.
+        let npm = tmp.path().join("npm");
+        write_file(&npm.join("codex.cmd"), "@echo off");
+        let codex_pkg = npm.join("node_modules").join("@openai").join("codex");
+        write_file(
+            &codex_pkg.join("package.json"),
+            r#"{"name":"@openai/codex","version":"0.178.0"}"#,
+        );
+        write_file(&codex_pkg.join("bin").join("codex.js"), "// stub");
+        let win_pkg = npm
+            .join("node_modules")
+            .join("@openai")
+            .join("codex-win32-x64");
+        write_file(
+            &win_pkg.join("package.json"),
+            r#"{"name":"@openai/codex-win32-x64"}"#,
+        );
+        let vendor_exe = win_pkg
+            .join("vendor")
+            .join("x86_64-pc-windows-msvc")
+            .join("bin")
+            .join("codex.exe");
+        make_exec(&vendor_exe);
+
+        let npm_env = synthetic_env(tmp.path(), vec![npm], true);
+        let mut detector = Detector::new(&npm_env);
+        let codex_spec = find_harness("codex").unwrap();
+        let det = detector.detect(codex_spec, None, false);
+        assert!(det.installed);
+        assert!(det.cli_found);
+        assert!(!det.ambiguous_shim);
+        assert_eq!(
+            det.resolved_program.as_deref().map(Path::new),
+            Some(vendor_exe.as_path())
+        );
+        assert_eq!(det.npm_codex_version.as_deref(), Some("0.178.0"));
+        assert!(det.npm_codex_package_root.is_some());
     }
 
     #[test]

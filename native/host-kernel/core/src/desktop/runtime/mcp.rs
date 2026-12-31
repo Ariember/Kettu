@@ -1,0 +1,1263 @@
+//! Explicit external MCP launch plan resolution for native Rust `runtime::Turn`.
+//!
+//! Reads existing profile settings (`manualMcp`, unsealed `marketServers`,
+//! `serverOrder`, and `marketplace.mcp`) for locally installed manual stdio and
+//! streamable-HTTP MCP servers matching `src/agent-host/marketplace/servers.ts`.
+//! Represents EXTERNAL configured entries only (Oinas builtin service/grants are
+//! handled separately by the caller). Fails closed with `Err("needs_host")`
+//! before any side effects for sealed, credential-bearing, OAuth, SSE,
+//! router-managed, tool-guarded, terminal-takeover, or project-declared configs.
+
+mod project;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use serde_json::{Map, Value, json};
+
+use crate::desktop::agents::catalog::{find_harness, harness_of, is_agent_id, is_retired_harness};
+
+use project::{
+    INVALID_REQUEST, MAX_SETTINGS_BYTES, McpProjects, NEEDS_HOST, has_active_terminal_takeover,
+    has_project_declared_mcp, load_held_tool_servers, market_keys_exists, parse_mcp_projects,
+    read_checked_json, served_in_project, validate_profile_dir, validate_project_path,
+};
+
+const MAX_MARKET_SERVERS: usize = 200;
+const MAX_SERVER_ID_CHARS: usize = 200;
+const MAX_SPEC_ARGS: usize = 200;
+const MAX_OPENCODE_STDIO_ARGS: usize = 128;
+const MAX_SPEC_VALUES: usize = 64;
+const MAX_SPEC_TEXT_CHARS: usize = 4_096;
+const MAX_URL_CHARS: usize = 2_048;
+const MAX_VALUE_NAME_CHARS: usize = 128;
+const MAX_TOOLS_OFF: usize = 2_000;
+const MAX_CODEX_MCP_SERVERS: usize = 32;
+const MAX_NATIVE_MCP_SERVERS: usize = 64;
+
+const FORBIDDEN_HTTP_HEADERS: &[&str] = &[
+    "host",
+    "connection",
+    "content-length",
+    "transfer-encoding",
+    "upgrade",
+    "te",
+    "trailer",
+    "keep-alive",
+    "expect",
+    "proxy-authorization",
+    "proxy-connection",
+];
+
+const AUTH_HTTP_HEADERS: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "x-api-key",
+    "api-key",
+    "apikey",
+    "x-auth-token",
+    "x-access-token",
+    "x-secret",
+    "x-token",
+    "private-token",
+];
+
+const SHELL_INTERPRETERS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "dash",
+    "cmd",
+    "cmd.exe",
+    "powershell",
+    "powershell.exe",
+    "pwsh",
+    "pwsh.exe",
+];
+
+const WINDOWS_SCRIPT_EXTENSIONS: &[&str] = &[".cmd", ".bat", ".ps1", ".vbs", ".js", ".mjs", ".cjs"];
+
+const DANGEROUS_ENV_EXACT: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "COMSPEC",
+    "SYSTEMROOT",
+    "WINDIR",
+    "IFS",
+    "ENV",
+    "BASH_ENV",
+    "CDPATH",
+    "GLOBIGNORE",
+    "SHELL",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "ZDOTDIR",
+    "FPATH",
+    "GCONV_PATH",
+    "GETCONF_DIR",
+    "HOSTALIASES",
+    "LOCALDOMAIN",
+    "NLSPATH",
+    "RESOLV_HOST_CONF",
+    "RES_OPTIONS",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PSMODULEPATH",
+    "PROMPT",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "NODE_EXTRA_CA_CERTS",
+    "NODE_TLS_REJECT_UNAUTHORIZED",
+    "NODE_REPL_EXTERNAL_MODULE",
+    "NODE_V8_COVERAGE",
+    "NODE_REDIRECT_WARNINGS",
+    "NODE_PRESERVE_SYMLINKS",
+    "NODE_ICU_DATA",
+    "ELECTRON_RUN_AS_NODE",
+    "V8_FLAGS",
+    "DENO_DIR",
+    "BUN_INSTALL",
+    "VIRTUAL_ENV",
+    "CONDA_PREFIX",
+    "RUBYOPT",
+    "RUBYLIB",
+    "PERL5OPT",
+    "PERL5LIB",
+    "PERLLIB",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "CLASSPATH",
+    "DOTNET_STARTUP_HOOKS",
+    "CORECLR_PROFILER",
+    "CORECLR_PROFILER_PATH",
+    "COR_PROFILER",
+    "COR_PROFILER_PATH",
+    "GOPATH",
+    "GOBIN",
+    "GOFLAGS",
+    "GOROOT",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "RUSTC_WRAPPER",
+    "RUSTFLAGS",
+    "EDITOR",
+    "VISUAL",
+    "PAGER",
+    "BROWSER",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_EXEC_PATH",
+    "GIT_CONFIG",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "ASKPASS",
+    "GIT_TEMPLATE_DIR",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "FTP_PROXY",
+];
+
+const DANGEROUS_ENV_PREFIXES: &[&str] = &[
+    "LD_",
+    "DYLD_",
+    "NPM_CONFIG_",
+    "NPX_",
+    "YARN_",
+    "PNPM_",
+    "COREPACK_",
+    "PYTHON",
+    "PIP_",
+    "UV_",
+    "POETRY_",
+    "PIPENV_",
+    "GIT_CONFIG_",
+    "KETTU_",
+];
+
+const SENSITIVE_NAME_SEGMENTS: &[&str] = &[
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "pwd",
+    "apikey",
+    "credential",
+    "credentials",
+    "auth",
+    "bearer",
+    "jwt",
+    "sig",
+    "signature",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServerSource {
+    Manual,
+    Registry,
+    Kettu,
+}
+
+#[derive(Clone, Debug)]
+enum ServedAgents {
+    All,
+    List(Vec<String>),
+}
+
+#[derive(Clone, Debug)]
+enum McpValueEntry {
+    Literal { name: String, value: String },
+    Input { name: String, required: bool },
+}
+
+#[derive(Clone, Debug)]
+enum McpSpec {
+    Http {
+        transport: String,
+        url: String,
+        headers: Vec<McpValueEntry>,
+        has_oauth: bool,
+    },
+    Stdio {
+        command: String,
+        args: Vec<String>,
+        env: Vec<McpValueEntry>,
+        runtime: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct ConfiguredServer {
+    id: String,
+    name: String,
+    source: ServerSource,
+    spec: McpSpec,
+    agents: ServedAgents,
+    on: bool,
+    run_mode: Option<String>,
+    tools_off: Vec<String>,
+    projects: Option<McpProjects>,
+}
+
+/// Resolves the explicit external MCP server launch plan for a native Rust `runtime::Turn`.
+///
+/// Returns `Turn.mcp_servers` JSON entries for locally supported manual stdio and
+/// streamable-HTTP servers enabled for `(agent, project)`. Never emits Oinas's builtin
+/// `kettu` server, never reads secrets or user home profiles, and returns `Err("needs_host")`
+/// before any side effects when host-side credentials, OAuth, SSE, router filtering/sharing,
+/// tool-change guards, terminal takeovers, or project-declared MCP configs are active.
+pub fn servers(
+    profile: &Path,
+    raw: &Value,
+    agent: &str,
+    project: &Path,
+) -> Result<Vec<Value>, &'static str> {
+    servers_for_platform(profile, raw, agent, project, cfg!(windows))
+}
+
+fn servers_for_platform(
+    profile: &Path,
+    raw: &Value,
+    agent: &str,
+    project: &Path,
+    is_windows: bool,
+) -> Result<Vec<Value>, &'static str> {
+    let harness = validate_agent(agent)?;
+    let project_path = validate_project_path(project, is_windows)?;
+    let (profile_exists, root) = load_effective_settings(profile, raw)?;
+
+    check_agent_enabled(&root, agent, harness)?;
+
+    if has_project_declared_mcp(project)? {
+        return Err(NEEDS_HOST);
+    }
+
+    let (has_market_keys, held_servers) = if profile_exists {
+        if has_active_terminal_takeover(profile, agent, harness)? {
+            return Err(NEEDS_HOST);
+        }
+        (
+            market_keys_exists(profile)?,
+            load_held_tool_servers(profile)?,
+        )
+    } else {
+        (false, HashSet::new())
+    };
+
+    let configured = extract_configured_servers(&root, is_windows)?;
+    let mut active = Vec::new();
+    for server in configured {
+        if !server.on {
+            continue;
+        }
+        if !matches_agent(&server.agents, agent) {
+            continue;
+        }
+        if !served_in_project(server.projects.as_ref(), &project_path, is_windows) {
+            continue;
+        }
+        active.push(server);
+    }
+
+    if active.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    if !harness_supports_native_mcp(harness) {
+        return Err(NEEDS_HOST);
+    }
+
+    let max_servers = if harness == "codex" {
+        MAX_CODEX_MCP_SERVERS
+    } else {
+        MAX_NATIVE_MCP_SERVERS
+    };
+    if active.len() > max_servers {
+        return Err(NEEDS_HOST);
+    }
+
+    let mut out = Vec::with_capacity(active.len());
+    for server in &active {
+        out.push(build_turn_entry(
+            server,
+            harness,
+            has_market_keys,
+            &held_servers,
+            is_windows,
+        )?);
+    }
+    Ok(out)
+}
+
+fn validate_agent(agent: &str) -> Result<&'static str, &'static str> {
+    if !is_agent_id(agent) {
+        return Err(INVALID_REQUEST);
+    }
+    let harness = harness_of(agent);
+    if harness == "external" {
+        return Err(NEEDS_HOST);
+    }
+    if harness == "fake-agent" || is_retired_harness(agent) {
+        return Err("agent_unavailable");
+    }
+    let spec = find_harness(harness).ok_or("agent_unavailable")?;
+    Ok(spec.id)
+}
+
+fn harness_supports_native_mcp(harness: &str) -> bool {
+    // Pi requires Kettu's JS extension for MCP; SDK/custom harnesses have no native Rust driver.
+    !matches!(
+        harness,
+        "pi" | "claude-code" | "deepseek" | "zcode" | "external" | "fake-agent"
+    )
+}
+
+fn load_effective_settings(
+    profile: &Path,
+    caller_raw: &Value,
+) -> Result<(bool, Map<String, Value>), &'static str> {
+    let profile_exists = validate_profile_dir(profile)?;
+    let effective = if profile_exists {
+        let disk_path = profile.join("settings.json");
+        match read_checked_json(&disk_path, MAX_SETTINGS_BYTES)? {
+            Some(disk) => disk,
+            None => caller_raw.clone(),
+        }
+    } else {
+        caller_raw.clone()
+    };
+
+    let obj = effective.as_object().ok_or(NEEDS_HOST)?;
+    if obj.get("unread").and_then(Value::as_bool) == Some(true) {
+        return Err(NEEDS_HOST);
+    }
+    if !obj.is_empty() && obj.get("version").and_then(Value::as_i64) != Some(1) {
+        return Err(NEEDS_HOST);
+    }
+    Ok((profile_exists, obj.clone()))
+}
+
+fn check_agent_enabled(
+    root: &Map<String, Value>,
+    agent: &str,
+    harness: &str,
+) -> Result<(), &'static str> {
+    if let Some(raw_disabled) = root.get("disabledAgents").filter(|v| !v.is_null()) {
+        let arr = raw_disabled.as_array().ok_or(NEEDS_HOST)?;
+        for entry in arr {
+            let id = entry.as_str().ok_or(NEEDS_HOST)?;
+            if id == agent {
+                return Err("agent_unavailable");
+            }
+        }
+    }
+    for key in ["agents", "agentOverrides"] {
+        if let Some(entry) = root
+            .get(key)
+            .and_then(Value::as_object)
+            .and_then(|map| map.get(harness))
+            .and_then(Value::as_object)
+        {
+            if entry.get("uninstalled").and_then(Value::as_bool) == Some(true) {
+                return Err("agent_unavailable");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn extract_configured_servers(
+    root: &Map<String, Value>,
+    is_windows: bool,
+) -> Result<Vec<ConfiguredServer>, &'static str> {
+    let mut gpui_servers = Vec::new();
+    let has_plugin_marketplace = root.contains_key("pluginMarketplace");
+
+    if let Some(raw_manual) = root.get("manualMcp").filter(|v| !v.is_null()) {
+        let arr = raw_manual.as_array().ok_or(NEEDS_HOST)?;
+        if arr.len() > MAX_MARKET_SERVERS {
+            return Err(NEEDS_HOST);
+        }
+        for item in arr {
+            let server = parse_market_server(item, false, is_windows)?.ok_or(NEEDS_HOST)?;
+            if server.source != ServerSource::Manual {
+                return Err(NEEDS_HOST);
+            }
+            gpui_servers.push(server);
+        }
+    }
+
+    if let Some(raw_market) = root.get("marketServers").filter(|v| !v.is_null()) {
+        if let Some(obj) = raw_market.as_object() {
+            if obj.len() == 1 && obj.get("sealed").is_some_and(Value::is_string) {
+                // Sealed market servers are encrypted and cannot be inspected without host cipher.
+                return Err(NEEDS_HOST);
+            }
+            return Err(NEEDS_HOST);
+        }
+        let arr = raw_market.as_array().ok_or(NEEDS_HOST)?;
+        if arr.len() > MAX_MARKET_SERVERS {
+            return Err(NEEDS_HOST);
+        }
+        for item in arr {
+            let server = parse_market_server(item, false, is_windows)?.ok_or(NEEDS_HOST)?;
+            gpui_servers.push(server);
+        }
+    }
+
+    if let Some(raw_order) = root.get("serverOrder").filter(|v| !v.is_null()) {
+        let arr = raw_order.as_array().ok_or(NEEDS_HOST)?;
+        let mut order = Vec::with_capacity(arr.len());
+        let mut seen_order = HashSet::with_capacity(arr.len());
+        for entry in arr {
+            let id = entry.as_str().ok_or(NEEDS_HOST)?;
+            if has_plugin_marketplace && id.starts_with("plugin:") {
+                continue;
+            }
+            if !seen_order.insert(id) {
+                return Err(NEEDS_HOST);
+            }
+            order.push(id);
+        }
+        if order.len() != gpui_servers.len() {
+            return Err(NEEDS_HOST);
+        }
+        let mut by_id: HashMap<String, ConfiguredServer> = gpui_servers
+            .into_iter()
+            .map(|s| (s.id.clone(), s))
+            .collect();
+        let mut ordered = Vec::with_capacity(order.len());
+        for id in order {
+            let server = by_id.remove(id).ok_or(NEEDS_HOST)?;
+            ordered.push(server);
+        }
+        gpui_servers = ordered;
+    }
+
+    let mut standard_servers = Vec::new();
+    if let Some(raw_mp) = root.get("marketplace").filter(|v| !v.is_null()) {
+        let mp = raw_mp.as_object().ok_or(NEEDS_HOST)?;
+        if let Some(raw_mcp) = mp.get("mcp").filter(|v| !v.is_null()) {
+            let arr = raw_mcp.as_array().ok_or(NEEDS_HOST)?;
+            if arr.len() > MAX_MARKET_SERVERS {
+                return Err(NEEDS_HOST);
+            }
+            for item in arr {
+                if let Some(server) = parse_market_server(item, true, is_windows)? {
+                    standard_servers.push(server);
+                }
+            }
+        }
+    }
+
+    let mut combined = Vec::with_capacity(gpui_servers.len() + standard_servers.len());
+    combined.extend(gpui_servers);
+    combined.extend(standard_servers);
+
+    if combined.len() > MAX_MARKET_SERVERS {
+        return Err(NEEDS_HOST);
+    }
+
+    let mut seen_ids = HashSet::with_capacity(combined.len());
+    let mut seen_names = HashSet::with_capacity(combined.len());
+    for server in &combined {
+        if !seen_ids.insert(server.id.as_str()) || !seen_names.insert(server.name.as_str()) {
+            return Err(NEEDS_HOST);
+        }
+    }
+
+    Ok(combined)
+}
+
+fn parse_market_server(
+    raw: &Value,
+    allow_plugin_skip: bool,
+    is_windows: bool,
+) -> Result<Option<ConfiguredServer>, &'static str> {
+    let obj = raw.as_object().ok_or(NEEDS_HOST)?;
+    let source_str = obj
+        .get("source")
+        .and_then(Value::as_str)
+        .ok_or(NEEDS_HOST)?;
+    let id = obj.get("id").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
+
+    if source_str == "plugin" || id.starts_with("plugin:") {
+        return if allow_plugin_skip {
+            Ok(None)
+        } else {
+            Err(NEEDS_HOST)
+        };
+    }
+
+    let source = match source_str {
+        "manual" => ServerSource::Manual,
+        "registry" => ServerSource::Registry,
+        "kettu" => ServerSource::Kettu,
+        _ => return Err(NEEDS_HOST),
+    };
+
+    if id.is_empty()
+        || id.len() > MAX_SERVER_ID_CHARS
+        || id.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(NEEDS_HOST);
+    }
+    if source == ServerSource::Manual
+        && !id
+            .strip_prefix("manual:")
+            .is_some_and(|rest| !rest.is_empty())
+    {
+        return Err(NEEDS_HOST);
+    }
+
+    let name = obj.get("name").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
+    if !is_market_name(name) || name == "kettu" {
+        return Err(NEEDS_HOST);
+    }
+
+    let on = obj.get("on").and_then(Value::as_bool).ok_or(NEEDS_HOST)?;
+    let agents = parse_served_agents(obj.get("agents").ok_or(NEEDS_HOST)?)?;
+    let spec = parse_mcp_spec(obj.get("spec").ok_or(NEEDS_HOST)?)?;
+    let run_mode = parse_run_mode(obj.get("run"))?;
+    let tools_off = parse_tools_off(obj.get("toolsOff"))?;
+    let projects = parse_mcp_projects(obj.get("projects"), is_windows)?;
+
+    Ok(Some(ConfiguredServer {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        source,
+        spec,
+        agents,
+        on,
+        run_mode,
+        tools_off,
+        projects,
+    }))
+}
+
+fn is_market_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 48 {
+        return false;
+    }
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
+}
+
+fn parse_served_agents(val: &Value) -> Result<ServedAgents, &'static str> {
+    match val {
+        Value::String(s) if s == "all" => Ok(ServedAgents::All),
+        Value::Array(items) => {
+            let mut list = Vec::with_capacity(items.len());
+            for item in items {
+                let id = item.as_str().ok_or(NEEDS_HOST)?;
+                if id.is_empty() || id.chars().any(char::is_control) {
+                    return Err(NEEDS_HOST);
+                }
+                list.push(id.to_owned());
+            }
+            Ok(ServedAgents::List(list))
+        }
+        _ => Err(NEEDS_HOST),
+    }
+}
+
+fn parse_run_mode(val: Option<&Value>) -> Result<Option<String>, &'static str> {
+    let Some(raw) = val else {
+        return Ok(None);
+    };
+    let obj = raw.as_object().ok_or(NEEDS_HOST)?;
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "mode" | "idleMinutes" | "startSeconds") {
+            return Err(NEEDS_HOST);
+        }
+    }
+    match obj.get("mode") {
+        None => Ok(None),
+        Some(Value::String(m)) if matches!(m.as_str(), "session" | "folder" | "all" | "agent") => {
+            Ok(Some(m.clone()))
+        }
+        Some(_) => Err(NEEDS_HOST),
+    }
+}
+
+fn parse_tools_off(val: Option<&Value>) -> Result<Vec<String>, &'static str> {
+    let Some(raw) = val else {
+        return Ok(Vec::new());
+    };
+    let arr = raw.as_array().ok_or(NEEDS_HOST)?;
+    if arr.len() > MAX_TOOLS_OFF {
+        return Err(NEEDS_HOST);
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let name = item.as_str().ok_or(NEEDS_HOST)?;
+        if name.is_empty() || name.chars().any(char::is_control) {
+            return Err(NEEDS_HOST);
+        }
+        out.push(name.to_owned());
+    }
+    Ok(out)
+}
+
+fn parse_mcp_spec(raw: &Value) -> Result<McpSpec, &'static str> {
+    let obj = raw.as_object().ok_or(NEEDS_HOST)?;
+    match obj.get("type").and_then(Value::as_str) {
+        Some("http") => {
+            let transport = obj
+                .get("transport")
+                .and_then(Value::as_str)
+                .ok_or(NEEDS_HOST)?;
+            if !matches!(transport, "streamable-http" | "sse") {
+                return Err(NEEDS_HOST);
+            }
+            let url = obj.get("url").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
+            if url.is_empty() || url.len() > MAX_URL_CHARS || url.chars().any(char::is_control) {
+                return Err(NEEDS_HOST);
+            }
+            let headers = parse_mcp_values(obj.get("headers").ok_or(NEEDS_HOST)?, true)?;
+            let has_oauth = match obj.get("oauth") {
+                None => false,
+                Some(v) => {
+                    let oauth = v.as_object().ok_or(NEEDS_HOST)?;
+                    if !matches!(
+                        oauth.get("flow").and_then(Value::as_str),
+                        Some("browser" | "device")
+                    ) {
+                        return Err(NEEDS_HOST);
+                    }
+                    true
+                }
+            };
+            Ok(McpSpec::Http {
+                transport: transport.to_owned(),
+                url: url.to_owned(),
+                headers,
+                has_oauth,
+            })
+        }
+        Some("stdio") => {
+            let command = obj
+                .get("command")
+                .and_then(Value::as_str)
+                .ok_or(NEEDS_HOST)?;
+            if command.trim().is_empty()
+                || command.len() > MAX_SPEC_TEXT_CHARS
+                || command.chars().any(char::is_control)
+            {
+                return Err(NEEDS_HOST);
+            }
+            let raw_args = obj
+                .get("args")
+                .and_then(Value::as_array)
+                .ok_or(NEEDS_HOST)?;
+            if raw_args.len() > MAX_SPEC_ARGS {
+                return Err(NEEDS_HOST);
+            }
+            let mut args = Vec::with_capacity(raw_args.len());
+            for item in raw_args {
+                let s = item.as_str().ok_or(NEEDS_HOST)?;
+                if s.len() > MAX_SPEC_TEXT_CHARS || s.contains('\0') {
+                    return Err(NEEDS_HOST);
+                }
+                args.push(s.to_owned());
+            }
+            let env = parse_mcp_values(obj.get("env").ok_or(NEEDS_HOST)?, false)?;
+            let runtime = match obj.get("runtime") {
+                None => None,
+                Some(Value::String(rt)) if rt == "node" => Some(rt.clone()),
+                Some(_) => return Err(NEEDS_HOST),
+            };
+            Ok(McpSpec::Stdio {
+                command: command.to_owned(),
+                args,
+                env,
+                runtime,
+            })
+        }
+        _ => Err(NEEDS_HOST),
+    }
+}
+
+fn parse_mcp_values(raw: &Value, is_header: bool) -> Result<Vec<McpValueEntry>, &'static str> {
+    let arr = raw.as_array().ok_or(NEEDS_HOST)?;
+    if arr.len() > MAX_SPEC_VALUES {
+        return Err(NEEDS_HOST);
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    let mut seen = HashSet::with_capacity(arr.len());
+    for item in arr {
+        let obj = item.as_object().ok_or(NEEDS_HOST)?;
+        let name = obj.get("name").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
+        if is_header {
+            if !is_valid_header_name(name) {
+                return Err(NEEDS_HOST);
+            }
+            if !seen.insert(name.to_ascii_lowercase()) {
+                return Err(NEEDS_HOST);
+            }
+        } else {
+            if !is_valid_env_name(name) {
+                return Err(NEEDS_HOST);
+            }
+            if !seen.insert(name.to_ascii_uppercase()) {
+                return Err(NEEDS_HOST);
+            }
+        }
+
+        if obj.contains_key("input") {
+            if obj.get("input").and_then(Value::as_bool) != Some(true)
+                || !obj.get("secret").is_some_and(Value::is_boolean)
+            {
+                return Err(NEEDS_HOST);
+            }
+            let required = obj
+                .get("required")
+                .and_then(Value::as_bool)
+                .ok_or(NEEDS_HOST)?;
+            out.push(McpValueEntry::Input {
+                name: name.to_owned(),
+                required,
+            });
+            continue;
+        }
+
+        let value = obj.get("value").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
+        if value.len() > MAX_SPEC_TEXT_CHARS
+            || value.contains('\0')
+            || (is_header && value.contains(['\r', '\n']))
+        {
+            return Err(NEEDS_HOST);
+        }
+        out.push(McpValueEntry::Literal {
+            name: name.to_owned(),
+            value: value.to_owned(),
+        });
+    }
+    Ok(out)
+}
+
+fn matches_agent(agents: &ServedAgents, agent: &str) -> bool {
+    match agents {
+        ServedAgents::All => true,
+        ServedAgents::List(list) => list.iter().any(|id| id == agent),
+    }
+}
+
+fn build_turn_entry(
+    server: &ConfiguredServer,
+    harness: &str,
+    has_market_keys: bool,
+    held_servers: &HashSet<String>,
+    is_windows: bool,
+) -> Result<Value, &'static str> {
+    if server.source != ServerSource::Manual {
+        return Err(NEEDS_HOST);
+    }
+    if !server.tools_off.is_empty() {
+        return Err(NEEDS_HOST);
+    }
+    if matches!(server.run_mode.as_deref(), Some("folder" | "all")) {
+        return Err(NEEDS_HOST);
+    }
+
+    let is_by_agent_stdio =
+        matches!(server.spec, McpSpec::Stdio { .. }) && server.run_mode.as_deref() == Some("agent");
+    if !is_by_agent_stdio && held_servers.contains(&server.id) {
+        return Err(NEEDS_HOST);
+    }
+
+    match &server.spec {
+        McpSpec::Http {
+            transport,
+            url,
+            headers,
+            has_oauth,
+        } => {
+            if *has_oauth || transport != "streamable-http" {
+                return Err(NEEDS_HOST);
+            }
+            validate_safe_http_url(url)?;
+            let resolved_headers = resolve_http_headers(headers, has_market_keys)?;
+            Ok(json!({
+                "type": "http",
+                "name": server.name,
+                "url": url,
+                "headers": resolved_headers,
+            }))
+        }
+        McpSpec::Stdio {
+            command,
+            args,
+            env,
+            runtime,
+        } => {
+            if runtime.is_some() {
+                return Err(NEEDS_HOST);
+            }
+            let (resolved_cmd, resolved_args) =
+                resolve_stdio_command(command, args, harness, is_windows)?;
+            let resolved_env = resolve_stdio_env(env, has_market_keys)?;
+            Ok(json!({
+                "type": "stdio",
+                "name": server.name,
+                "command": resolved_cmd,
+                "args": resolved_args,
+                "env": resolved_env,
+            }))
+        }
+    }
+}
+
+fn resolve_http_headers(
+    headers: &[McpValueEntry],
+    has_market_keys: bool,
+) -> Result<Vec<Value>, &'static str> {
+    let mut out = Vec::with_capacity(headers.len());
+    for entry in headers {
+        match entry {
+            McpValueEntry::Input { required, .. } => {
+                if *required || has_market_keys {
+                    return Err(NEEDS_HOST);
+                }
+            }
+            McpValueEntry::Literal { name, value } => {
+                let lower = name.to_ascii_lowercase();
+                if FORBIDDEN_HTTP_HEADERS.contains(&lower.as_str()) {
+                    return Err(NEEDS_HOST);
+                }
+                if value.chars().any(char::is_control) || contains_env_ref(value) {
+                    return Err(NEEDS_HOST);
+                }
+                if !value.is_empty()
+                    && (AUTH_HTTP_HEADERS.contains(&lower.as_str())
+                        || is_sensitive_identifier(name)
+                        || looks_like_secret(value))
+                {
+                    return Err(NEEDS_HOST);
+                }
+                out.push(json!({ "name": name, "value": value }));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn resolve_stdio_env(
+    env: &[McpValueEntry],
+    has_market_keys: bool,
+) -> Result<Vec<Value>, &'static str> {
+    let mut out = Vec::with_capacity(env.len());
+    for entry in env {
+        match entry {
+            McpValueEntry::Input { name, required } => {
+                if is_dangerous_env_name(name) || *required || has_market_keys {
+                    return Err(NEEDS_HOST);
+                }
+            }
+            McpValueEntry::Literal { name, value } => {
+                if is_dangerous_env_name(name) {
+                    return Err(NEEDS_HOST);
+                }
+                if value.chars().any(char::is_control) || contains_env_ref(value) {
+                    return Err(NEEDS_HOST);
+                }
+                if !value.is_empty() && (is_sensitive_identifier(name) || looks_like_secret(value))
+                {
+                    return Err(NEEDS_HOST);
+                }
+                out.push(json!({ "name": name, "value": value }));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn resolve_stdio_command(
+    command: &str,
+    args: &[String],
+    harness: &str,
+    is_windows: bool,
+) -> Result<(String, Vec<String>), &'static str> {
+    let cmd = command.trim();
+    if cmd.is_empty() || cmd != command || cmd.chars().any(char::is_control) {
+        return Err(NEEDS_HOST);
+    }
+
+    let basename = cmd
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(cmd)
+        .to_ascii_lowercase();
+    if SHELL_INTERPRETERS.contains(&basename.as_str()) {
+        return Err(NEEDS_HOST);
+    }
+    if is_windows
+        && WINDOWS_SCRIPT_EXTENSIONS
+            .iter()
+            .any(|ext| basename.ends_with(ext))
+    {
+        return Err(NEEDS_HOST);
+    }
+
+    for arg in args {
+        if arg.chars().any(char::is_control) {
+            return Err(NEEDS_HOST);
+        }
+    }
+
+    let max_args = if harness == "opencode" {
+        MAX_OPENCODE_STDIO_ARGS
+    } else {
+        MAX_SPEC_ARGS
+    };
+
+    // Match `src/agent-host/marketplace/servers.ts::program` for Windows `npx`,
+    // only when args carry zero cmd.exe metacharacters or whitespace so shell
+    // interpolation is impossible.
+    if is_windows && cmd.eq_ignore_ascii_case("npx") {
+        if args.len().saturating_add(2) > max_args {
+            return Err(NEEDS_HOST);
+        }
+        for arg in args {
+            if arg.is_empty() || has_cmd_metachar_or_space(arg) {
+                return Err(NEEDS_HOST);
+            }
+        }
+        let mut wrapped = Vec::with_capacity(args.len() + 2);
+        wrapped.push("/c".to_owned());
+        wrapped.push(cmd.to_owned());
+        wrapped.extend(args.iter().cloned());
+        return Ok(("cmd".to_owned(), wrapped));
+    }
+
+    if args.len() > max_args {
+        return Err(NEEDS_HOST);
+    }
+    Ok((cmd.to_owned(), args.to_vec()))
+}
+
+fn has_cmd_metachar_or_space(text: &str) -> bool {
+    text.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '&' | '|'
+                    | '<'
+                    | '>'
+                    | '^'
+                    | '%'
+                    | '!'
+                    | ';'
+                    | '`'
+                    | '$'
+                    | '"'
+                    | '\''
+                    | '('
+                    | ')'
+                    | '{'
+                    | '}'
+                    | '*'
+                    | '?'
+                    | '\\'
+            )
+    })
+}
+
+fn validate_safe_http_url(raw: &str) -> Result<(), &'static str> {
+    if raw.is_empty()
+        || raw.len() > MAX_URL_CHARS
+        || raw
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return Err(NEEDS_HOST);
+    }
+    let lower = raw.to_ascii_lowercase();
+    let after_scheme = if lower.starts_with("https://") {
+        &raw["https://".len()..]
+    } else if lower.starts_with("http://") {
+        &raw["http://".len()..]
+    } else {
+        return Err(NEEDS_HOST);
+    };
+
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return Err(NEEDS_HOST);
+    }
+
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        let close = bracketed.find(']').ok_or(NEEDS_HOST)?;
+        let inner = &bracketed[..close];
+        if inner.is_empty() {
+            return Err(NEEDS_HOST);
+        }
+        let after_bracket = &bracketed[close + 1..];
+        if let Some(port) = after_bracket.strip_prefix(':') {
+            validate_url_port(port)?;
+        } else if !after_bracket.is_empty() {
+            return Err(NEEDS_HOST);
+        }
+        inner
+    } else {
+        match authority.split_once(':') {
+            Some((h, port)) => {
+                validate_url_port(port)?;
+                h
+            }
+            None => authority,
+        }
+    };
+    if host.is_empty() {
+        return Err(NEEDS_HOST);
+    }
+
+    let rest = &after_scheme[authority_end..];
+    if rest.contains('#') || contains_env_ref(raw) || looks_like_secret(raw) {
+        return Err(NEEDS_HOST);
+    }
+
+    if let Some((_, query)) = rest.split_once('?') {
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            if is_sensitive_identifier(k) || looks_like_secret(v) {
+                return Err(NEEDS_HOST);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_url_port(port: &str) -> Result<(), &'static str> {
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(NEEDS_HOST);
+    }
+    let parsed: u16 = port.parse().map_err(|_| NEEDS_HOST)?;
+    if parsed == 0 {
+        return Err(NEEDS_HOST);
+    }
+    Ok(())
+}
+
+fn is_valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_VALUE_NAME_CHARS
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                        | b'-'
+                )
+        })
+}
+
+fn is_valid_env_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_VALUE_NAME_CHARS {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphabetic() && bytes[0] != b'_' {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+fn is_dangerous_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    DANGEROUS_ENV_EXACT.contains(&upper.as_str())
+        || DANGEROUS_ENV_PREFIXES
+            .iter()
+            .any(|prefix| upper.starts_with(prefix))
+}
+
+fn contains_env_ref(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 3 < bytes.len() {
+        if bytes[i] == b'$' && bytes[i + 1] == b'{' {
+            let start = i + 2;
+            if bytes[start].is_ascii_alphabetic() || bytes[start] == b'_' {
+                let mut end = start + 1;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                if end < bytes.len() && bytes[end] == b'}' {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_sensitive_identifier(raw: &str) -> bool {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = raw.chars().collect();
+    for (idx, &ch) in chars.iter().enumerate() {
+        if !ch.is_ascii_alphanumeric() {
+            if !current.is_empty() {
+                segments.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        if ch.is_ascii_uppercase() && !current.is_empty() {
+            let prev = chars[idx - 1];
+            let next_lower = chars.get(idx + 1).is_some_and(|c| c.is_ascii_lowercase());
+            if prev.is_ascii_lowercase() || prev.is_ascii_digit() || next_lower {
+                segments.push(std::mem::take(&mut current));
+            }
+        }
+        current.push(ch.to_ascii_lowercase());
+    }
+    if !current.is_empty() {
+        segments.push(current);
+    }
+
+    if segments
+        .iter()
+        .any(|seg| SENSITIVE_NAME_SEGMENTS.contains(&seg.as_str()))
+    {
+        return true;
+    }
+    for pair in segments.windows(2) {
+        if (pair[0] == "api" && pair[1] == "key")
+            || (pair[0] == "access" && pair[1] == "key")
+            || (pair[0] == "private" && pair[1] == "key")
+            || (pair[0] == "client" && pair[1] == "secret")
+        {
+            return true;
+        }
+    }
+    segments.len() == 1 && segments[0] == "key"
+}
+
+fn looks_like_secret(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for scheme in ["bearer ", "basic ", "token "] {
+        if lower.starts_with(scheme) && trimmed.len() > scheme.len() {
+            return true;
+        }
+    }
+    for prefix in [
+        "sk-",
+        "pk_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "akia",
+        "asia",
+        "aiza",
+        "eyj",
+        "-----begin ",
+    ] {
+        if lower.starts_with(prefix) && trimmed.len() >= prefix.len() + 8 {
+            return true;
+        }
+    }
+    false
+}

@@ -8,6 +8,12 @@ pub(crate) const MAX_PINNED_MODELS: usize = 8;
 pub(crate) const AGENT_NAME_CHARS: usize = 40;
 pub(crate) const START_MODE_CHARS: usize = 64;
 
+/// Minimum CLI versions verified for read-only discovery (`CODEX_CLI.oldest`, `AGY_CLI.oldest`,
+/// and `AGY_ISOLATION_MIN_VERSION`).
+pub(crate) const CODEX_MIN_VERSION: &str = "0.166.0";
+pub(crate) const AGY_MIN_VERSION: &str = "1.5.9";
+pub(crate) const AGY_ISOLATION_MIN_VERSION: &str = "1.5.16";
+
 pub(crate) const AGENT_COLORS: &[&str] = &["teal", "violet", "amber", "rose", "green", "slate"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

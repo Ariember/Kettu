@@ -87,6 +87,14 @@ impl From<&str> for Submission {
 }
 
 impl Submission {
+    pub(crate) fn is_plain(&self) -> bool {
+        self.attachments.is_empty()
+            && self.terminal_refs.is_empty()
+            && self.host_mentions.is_empty()
+            && self.quick_reply.is_none()
+            && self.unarchive.is_none()
+    }
+
     pub(crate) fn plain(text: String) -> Self {
         Self {
             reply_card: None,
