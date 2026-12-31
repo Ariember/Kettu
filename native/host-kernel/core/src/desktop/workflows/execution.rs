@@ -392,6 +392,28 @@ fn noop_outcome(task: &Map<String, Value>, reply: Value) -> ExecutionOutcome {
 // Public entry points
 // ---------------------------------------------------------------------------
 
+/// Local CLI and MCP discovery share the same role metadata. Instructions
+/// remain private until the role is explicitly selected by a step.
+pub fn role_summaries(profile: &Path) -> Result<Vec<Value>, &'static str> {
+    Ok(store::load_local_roles(profile)?
+        .into_iter()
+        .map(|role| {
+            let mut summary =
+                json!({"id":role.slug,"name":role.title,"description":role.description});
+            for (field, value) in [
+                ("agent", role.agent),
+                ("model", role.model),
+                ("effort", role.effort),
+            ] {
+                if let Some(value) = value {
+                    summary[field] = json!(value);
+                }
+            }
+            summary
+        })
+        .collect())
+}
+
 /// Checks whether local roles referenced by a workflow exist in
 /// `<profile>/marketplace/roles/*.md`. Fails closed with `Err("needs_host")`
 /// if a role-bearing step targets a remote host or if `workflowId` is absent locally.
@@ -3311,6 +3333,75 @@ pub(self) fn cancel_plan(
         json!({ "action": "cancel", "taskId": task_id, "status": "cancelled" }),
         actions,
     )
+}
+
+/// Validate every owner before allowing any local restart side effects.
+pub struct RestartTask {
+    pub id: String,
+    pub sessions: BTreeMap<String, RestartStep>,
+}
+
+pub struct RestartStep {
+    pub round: String,
+    pub source: Value,
+    pub mcp: Vec<String>,
+    pub skills: Vec<String>,
+}
+
+pub fn restart_tasks(profile: &Path) -> Result<Vec<RestartTask>, &'static str> {
+    let Some(conn) = open_threads_ro(profile)? else {
+        return Ok(vec![]);
+    };
+    let state = load_workflows_file(profile)?;
+    let roles = load_local_roles(profile)?;
+    let index = store::session_sources(profile)?;
+    let mut tasks = Vec::new();
+    for task in load_running_tasks(&conn)? {
+        ensure_task_supported_locally(&task)?;
+        let pins = state
+            .pins
+            .get(task_workflow_id(&task))
+            .cloned()
+            .unwrap_or_default();
+        ensure_wf_pins_supported_locally(&task, &pins)?;
+        let id = task["id"].as_str().ok_or(NEEDS_HOST)?.to_owned();
+        let wf = workflow_from_task_json(&task)?;
+        let mut sessions = BTreeMap::new();
+        for round in task["rounds"].as_array().ok_or(NEEDS_HOST)? {
+            let Some(sid) = round["sessionId"].as_str() else {
+                continue;
+            };
+            if !round["hostId"].is_null() {
+                return Err(NEEDS_HOST);
+            }
+            let Some(source) = index.get(sid) else {
+                continue;
+            };
+            if source["taskId"] != id || source["stepId"] != round["stepId"] {
+                return Err(NEEDS_HOST);
+            }
+            let step =
+                step_of(&wf, round["stepId"].as_str().ok_or(NEEDS_HOST)?).ok_or(NEEDS_HOST)?;
+            let mut mcp = step.tools.mcp.clone();
+            let mut skills = step.tools.skills.clone();
+            if let Some(role) = step.role.as_deref() {
+                let role = store::find_local_role(role, &roles).ok_or(NEEDS_HOST)?;
+                mcp.extend(role.mcp.iter().cloned());
+                skills.extend(role.skills.iter().cloned());
+            }
+            sessions.insert(
+                sid.to_owned(),
+                RestartStep {
+                    round: round["id"].as_str().ok_or(NEEDS_HOST)?.to_owned(),
+                    source: source.clone(),
+                    mcp,
+                    skills,
+                },
+            );
+        }
+        tasks.push(RestartTask { id, sessions });
+    }
+    Ok(tasks)
 }
 
 /// Reconciles persisted `running` local workflow tasks on process startup / restart.

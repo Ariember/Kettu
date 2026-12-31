@@ -1900,6 +1900,27 @@ impl Workbench {
                     Some("attention" | "badge" | "sound" | "update")
                 ) {
                     self.handle_host_notification(data, window, cx);
+                } else if data["event"] == "openSection" {
+                    // A delayed tool call must not navigate a different conversation.
+                    if self.page == Page::Chat
+                        && !self.is_remote_workspace()
+                        && self.settings.host_scope.is_none()
+                        && let Some(session) = data["session"].as_str()
+                        && self
+                            .sessions
+                            .get(self.active)
+                            .and_then(available_session_key)
+                            == Some(session)
+                        && let Some((section, row)) = data["section"].as_str().and_then(|name| {
+                            crate::settings::tool_setting_target(name, data["id"].as_str())
+                        })
+                    {
+                        self.settings.open_section(section);
+                        self.navigate(Page::Settings, window, cx);
+                        if let Some(row) = row {
+                            self.flash_setting(row, cx);
+                        }
+                    }
                 } else if data["event"] == "usage" {
                     self.refresh_today(cx);
                 } else if data["event"] == "gitTools" {

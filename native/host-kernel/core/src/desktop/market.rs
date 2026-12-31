@@ -20,6 +20,10 @@
 //! before any side effect.
 
 mod builtin;
+mod switches;
+pub use switches::switch_servers;
+mod turn_skills;
+pub use turn_skills::{agent_skill, required_skills};
 mod catalog;
 
 /// Tool exposure uses the same effective settings as the Marketplace, including
@@ -40,14 +44,33 @@ pub fn native_tools(
     {
         return Ok(None);
     }
-    let flags = BuiltinFeatureFlags::from_profile(
+    let mut flags = BuiltinFeatureFlags::from_profile(
         profile,
         &settings,
         profile_account_signed_in(profile, &settings),
     )?;
+    if flags.ssh {
+        flags.ssh = crate::desktop::ssh::inventory::enabled(profile)?;
+    }
     let mut catalog = build_builtin_mcp(&settings, &flags, None);
     let tools = catalog["tools"].as_array_mut().ok_or(NEEDS_HOST)?;
-    tools.retain(|tool| tool["off"] == false && tool["asks"] == false);
+    tools.retain(|tool| {
+        tool["off"] == false
+            && (tool["asks"] == false
+                || matches!(
+                    tool["name"].as_str(),
+                    Some(
+                        "change_settings"
+                            | "switch_extension"
+                            | "switch_mcp_servers"
+                            | "browser_upload_file"
+                            | "create_routine"
+                            | "update_routine"
+                            | "delete_routine"
+                            | "run_routine"
+                    )
+                ))
+    });
     Ok(Some(std::mem::take(tools)))
 }
 

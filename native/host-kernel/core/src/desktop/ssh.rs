@@ -10,19 +10,15 @@
 //!   `inspectKeyFile`, `listKeyFiles`) with monotonic `revision` tracking, `expectedRevision`
 //!   conflict checks, atomic `0600` persistence, and safe Windows DPAPI credential storage
 //!   (failing closed with `operation_restricted` instead of writing plaintext secrets).
-//! - Real non-interactive host probing (`probeServers` for SSH config, system agent
-//!   and unencrypted key-file servers when
-//!   `signIn != true`) using [`crate::transport::ssh`] subprocess primitives with bounded
-//!   output, hard timeout, and ephemeral `0600` host-key capture.
+//! - Managed checks with host-key pinning, jump hosts, encrypted credentials, SSH agents
+//!   and live, single-use sign-in prompts through [`Ssh::probe_worker`]. OpenSSH config
+//!   aliases use the bounded, noninteractive system SSH transport.
 //! - Native host discovery for `hosts.wslDistros` (Windows `wsl.exe` discovery with UTF-16LE
 //!   decoding, Job Object cleanup, bounded timeout/output, and `<profile>/remote/hosts.json`
 //!   `hostId` annotation) and `hosts.sshConfig` (`~/.ssh/config` `Include` expansion + bounded
 //!   `ssh -G` resolution without deploying).
-//! - Strict validation and fail-closed `Err("needs_host")` delegation BEFORE any side effect
-//!   for actions requiring live Node runtime state or `ssh2` cryptography (`probeDraft`,
-//!   `cancelDraftProbe`, `claimSignIn`, `answerSignIn`, `listAgentKeys`, `revokeLease`,
-//!   `stopForward`, interactive and secret-backed `probeServers`, encrypted/legacy-PEM `managed_key`
-//!   passphrase validation, and live `remote` / `tunnels` / `hosts` hub operations).
+//! - Stateless calls cannot claim prompts or operate a live connection. They validate
+//!   the envelope before returning control to the owning desktop service.
 //!
 //! Shared pure-Rust codec, framing, transfer, and SSH subprocess primitives live in
 //! [`crate::transport`] and are used directly by both `kettu-host-kernel` (N-API) and
@@ -34,6 +30,7 @@ mod config;
 pub mod host_files;
 pub mod hub;
 pub mod identity;
+pub mod inventory;
 mod keys;
 mod known_hosts;
 mod mutate;
@@ -55,6 +52,7 @@ use std::sync::atomic::AtomicBool;
 use serde_json::Value;
 
 pub use mutate::Ssh;
+pub use probe::managed::Dialogue;
 pub use vault::{read_snapshot, sanitize_diagnostic_text, sanitize_ssh_raw_error};
 
 /// Dispatches local SSH and remote-transport desktop service requests in single-shot mode.

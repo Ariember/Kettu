@@ -262,6 +262,9 @@ pub(crate) fn validate_ssh_target(
     let mut agent_socket = None;
     let mut auth_identity = None;
     match &target.auth {
+        SshAuthMode::Managed(_) => {
+            return Err(ChannelError::InvalidRequest("invalid_managed_route"));
+        }
         SshAuthMode::Unsupported(kind) => return Err(ChannelError::UnsupportedCredential(*kind)),
         SshAuthMode::ConfigOrAgent => {}
         SshAuthMode::AuthorizedKeyFile { path } => {

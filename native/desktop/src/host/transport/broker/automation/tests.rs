@@ -114,7 +114,7 @@ fn due_runs_bind_once_and_fail_without_worker_replay() {
                     "kind":"every","minutes":60,"from":before + 60_000
                 }},
                 "scope":{"level":"read","web":false},"timeLimitMinutes":15,
-                "keptRunSessions":10,"enabled":true,
+                "keptRunSessions":10,"enabled":true,"allowSubsessions":true,
                 "createdAt":before,"updatedAt":before,"checkedThrough":before
             }]
         })
@@ -134,6 +134,11 @@ fn due_runs_bind_once_and_fail_without_worker_replay() {
         .unwrap()
         .unwrap();
     assert_eq!(run.status, "running");
+    let reference = json!({"runId":run.id,"routineId":routine,"parentSessionId":session,
+        "allowSubsessions":false,"trigger":"schedule","scope":{"level":"read","web":false}});
+    let child=b.resume.archives.create_job(&b.path,
+        &json!({"action":"createLocal","agentId":"codex","projectPath":b.project,"options":{"mode":"read-only"}}),
+        &b.resume.projects,&b.resume.sessions,kettu_host_core::desktop::management::turn::JobOrigin::Routine(&reference),now_ms() as u64).unwrap();
     b.local
         .automation_permission(&b.path, &b.responses, &session, true)
         .unwrap();
@@ -160,6 +165,22 @@ fn due_runs_bind_once_and_fail_without_worker_replay() {
     assert_eq!(history["runs"][0]["hasError"], true);
     assert_eq!(history["runs"][0]["stopReason"], "error");
     assert!(history["runs"][0].get("error").is_none());
+    let ids = std::slice::from_ref(&session);
+    assert!(
+        b.resume
+            .archives
+            .trim_routine_sessions(&b.path, "r-unrelated", ids)
+            .is_err()
+    );
+    let removed = b
+        .resume
+        .archives
+        .trim_routine_sessions(&b.path, routine, ids)
+        .unwrap();
+    assert_eq!(removed.len(), 2);
+    assert!(removed.contains(&child));
+    assert!(removed.contains(&session));
+    assert!(history::open_with_cursor(&b.path, 1, 1, &session).is_err());
     let failed = routines::completion(Err("launch_failed"), false);
     assert_eq!(failed.error, Some(json!({"message":"launch_failed"})));
 }

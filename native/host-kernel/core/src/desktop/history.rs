@@ -9,7 +9,7 @@
 pub mod live;
 mod metadata;
 mod plan;
-mod review;
+pub(super) mod review;
 #[cfg(test)]
 mod tests;
 

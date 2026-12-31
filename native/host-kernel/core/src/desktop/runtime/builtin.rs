@@ -5,6 +5,8 @@
 //! closure, and owns the listener's lifetime. Never executes tools directly, never logs
 //! secrets, and binds strictly to `127.0.0.1:0`.
 
+mod device;
+pub use device::android_snapshot;
 #[cfg(test)]
 mod tests;
 
@@ -32,6 +34,12 @@ pub const SERVICE_NAME: &str = "kettu";
 pub const SERVICE_PATH: &str = "/mcp";
 /// Maximum accepted HTTP request body size (16 MiB, matching `BODY_BYTES`).
 pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Apply the desktop's credential redaction rules to diagnostic text before
+/// forwarding it to a tool client.
+pub fn redact_tool_text(raw: &str) -> String {
+    crate::desktop::files::redact_log_text(raw)
+}
 
 const DEFAULT_SERVER_TITLE: &str = "Oinas";
 const APP_VERSION: &str = match option_env!("KETTU_APP_VERSION") {
@@ -277,6 +285,77 @@ impl fmt::Debug for BuiltinMcpServer {
     }
 }
 
+/// A single read-only connection after the broker authenticates an external
+/// stdio upgrade. No listening socket, turn credentials or shared session table.
+pub struct ExternalStdio {
+    server: BuiltinMcpServer,
+    session_id: Option<String>,
+    gemini: bool,
+}
+
+fn external_config(config: &BuiltinMcpConfig) -> bool {
+    config.auth_mode == AuthMode::BearerHeader
+        && config
+            .tools
+            .iter()
+            .all(|tool| tool["annotations"]["readOnlyHint"] == true)
+}
+
+impl ExternalStdio {
+    pub fn new<F>(config: BuiltinMcpConfig, forward: F) -> Result<Self, &'static str>
+    where
+        F: Fn(ToolCallRequest) -> Result<Value, ToolCallError> + Send + Sync + 'static,
+    {
+        if !external_config(&config) {
+            return Err("invalid_config");
+        }
+        Ok(Self {
+            gemini: config.gemini_schema,
+            server: BuiltinMcpServer::build(config, forward, 0, String::new(), None)?,
+            session_id: None,
+        })
+    }
+
+    /// Dispatch one JSON-RPC message. Only the broker owns the transport and
+    /// must recheck the terminal credential and current catalog on every line.
+    pub fn dispatch(&mut self, line: &[u8]) -> Option<Value> {
+        if line.len() > self.server.state.max_body_bytes {
+            return Some(jsonrpc_error(
+                Value::Null,
+                ERR_INVALID_REQUEST,
+                "Request too large",
+            ));
+        }
+        let Ok(message) = serde_json::from_slice::<Value>(line) else {
+            return Some(jsonrpc_error(Value::Null, ERR_PARSE_ERROR, "Parse error"));
+        };
+        if self.session_id.is_none() && message["method"] != "initialize" {
+            return message.get("id").map(|_| {
+                jsonrpc_error(
+                    valid_request_id(message.get("id")).unwrap_or(Value::Null),
+                    ERR_SERVER,
+                    "Initialize the MCP connection first",
+                )
+            });
+        }
+        if self.session_id.is_some() && message["method"] == "initialize" {
+            return message.get("id").map(|_| {
+                jsonrpc_error(
+                    valid_request_id(message.get("id")).unwrap_or(Value::Null),
+                    ERR_INVALID_REQUEST,
+                    "MCP connection already initialized",
+                )
+            });
+        }
+        handle_single_message(
+            message,
+            &mut self.session_id,
+            &mut self.gemini,
+            &self.server.state,
+        )
+    }
+}
+
 impl BuiltinMcpServer {
     /// Starts a private loopback MCP Streamable HTTP listener on `127.0.0.1:0` with a
     /// cryptographically random token and concurrent request forwarding.
@@ -284,16 +363,54 @@ impl BuiltinMcpServer {
     where
         F: Fn(ToolCallRequest) -> Result<Value, ToolCallError> + Send + Sync + 'static,
     {
-        let validated = validate_config(config)?;
-        let token = generate_random_token(TOKEN_BYTES)?;
-        let token_digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .map_err(|_| "builtin_mcp_bind_failed")?;
         let port = listener
             .local_addr()
             .map_err(|_| "builtin_mcp_bind_failed")?
             .port();
+        Self::build(
+            config,
+            forward,
+            port,
+            generate_random_token(TOKEN_BYTES)?,
+            Some(listener),
+        )
+    }
+
+    /// An isolated MCP table for an externally authenticated loopback socket.
+    /// It owns no listening port, agent identity, project or turn grant.
+    pub fn external<F>(
+        config: BuiltinMcpConfig,
+        port: u16,
+        bearer: &str,
+        forward: F,
+    ) -> Result<Self, &'static str>
+    where
+        F: Fn(ToolCallRequest) -> Result<Value, ToolCallError> + Send + Sync + 'static,
+    {
+        if port == 0
+            || !bearer.starts_with("kettu_mcp_")
+            || bearer.len() < 42
+            || !external_config(&config)
+        {
+            return Err("invalid_config");
+        }
+        Self::build(config, forward, port, bearer.to_owned(), None)
+    }
+
+    fn build<F>(
+        config: BuiltinMcpConfig,
+        forward: F,
+        port: u16,
+        token: String,
+        listener: Option<TcpListener>,
+    ) -> Result<Self, &'static str>
+    where
+        F: Fn(ToolCallRequest) -> Result<Value, ToolCallError> + Send + Sync + 'static,
+    {
+        let validated = validate_config(config)?;
+        let token_digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
 
         let expected_host = format!("127.0.0.1:{port}");
         let gemini_tools: Vec<Value> = validated
@@ -325,10 +442,14 @@ impl BuiltinMcpServer {
         });
 
         let accept_state = Arc::clone(&state);
-        let accept_thread = thread::Builder::new()
-            .name("kettu-builtin-mcp".to_owned())
-            .spawn(move || accept_loop(listener, accept_state))
-            .map_err(|_| "builtin_mcp_spawn_failed")?;
+        let accept_thread = listener
+            .map(|listener| {
+                thread::Builder::new()
+                    .name("kettu-builtin-mcp".to_owned())
+                    .spawn(move || accept_loop(listener, accept_state))
+                    .map_err(|_| "builtin_mcp_spawn_failed")
+            })
+            .transpose()?;
 
         Ok(Self {
             port,
@@ -338,8 +459,58 @@ impl BuiltinMcpServer {
             scope_query: validated.scope_query,
             tools_revision: validated.tools_revision,
             state,
-            accept_thread: Some(accept_thread),
+            accept_thread,
         })
+    }
+
+    pub fn external_sessions(&self) -> usize {
+        self.state
+            .sessions
+            .lock()
+            .map(|s| s.entries.len())
+            .unwrap_or_default()
+    }
+
+    /// Process a single HTTP request after the broker has checked the head.
+    /// Parse and authenticate again against this exact table, and recheck the
+    /// credential and settings after reading a potentially slow body.
+    pub fn serve_external(&self, mut stream: TcpStream, prefix: &[u8], valid: impl Fn() -> bool) {
+        if self.accept_thread.is_some()
+            || self.is_cancelled()
+            || !stream.peer_addr().is_ok_and(|s| s.ip().is_loopback())
+            || !stream
+                .local_addr()
+                .is_ok_and(|s| s.ip().is_loopback() && s.port() == self.port)
+            || stream.set_nonblocking(false).is_err()
+        {
+            return;
+        }
+        if !self.state.workers.try_acquire() {
+            let _ = write_http_error(&mut stream, 503, "Server busy", &[]);
+            return;
+        }
+        let _worker = WorkerGuard {
+            state: self.state.clone(),
+        };
+        let parsed = find_crlf_crlf(prefix)
+            .filter(|n| *n + 4 <= MAX_HEAD_BYTES)
+            .ok_or_else(|| HttpFailure::new(400, "Invalid HTTP head"))
+            .and_then(|end| {
+                let mut head = parse_http_head(&prefix[..end])?;
+                if head.host.as_deref() == Some(format!("localhost:{}", self.port).as_str()) {
+                    head.host = Some(self.state.expected_host.clone())
+                }
+                if head.method == "DELETE" && head.mcp_session_id.is_none() {
+                    return Err(HttpFailure::new(405, "An MCP session is required"));
+                }
+                Ok((head, prefix[end + 4..].to_vec()))
+            });
+        match parsed {
+            Ok(request) => serve_request(stream, &self.state, request, valid),
+            Err(fail) => {
+                let _ = write_http_error(&mut stream, fail.status, fail.message, &fail.headers);
+            }
+        }
     }
 
     /// Starts a listener backed by a `Send`-only (`FnMut`) closure by serializing tool
@@ -409,7 +580,7 @@ impl BuiltinMcpServer {
 
     /// Signals graceful cancellation to the accept loop and every in-flight tool call.
     pub fn cancel(&self) {
-        if self.state.begin_shutdown() {
+        if self.state.begin_shutdown() && self.accept_thread.is_some() {
             wake_loopback_listener(self.port);
         }
     }
@@ -923,6 +1094,16 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<ServerState>) {
         }
     };
 
+    serve_request(stream, state, (head, body_prefix), || true)
+}
+
+fn serve_request(
+    mut stream: TcpStream,
+    state: &Arc<ServerState>,
+    (head, body_prefix): (ParsedHead, Vec<u8>),
+    valid: impl Fn() -> bool,
+) {
+    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
     if let Err(fail) = authorize_request(&head, state) {
         let _ = write_http_error(&mut stream, fail.status, fail.message, &fail.headers);
         let _ = stream.shutdown(Shutdown::Both);
@@ -997,6 +1178,15 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<ServerState>) {
         }
     };
 
+    if state.is_shutdown() || !valid() {
+        let _ = write_http_error(
+            &mut stream,
+            401,
+            "External authorization changed",
+            &[("WWW-Authenticate", "Bearer")],
+        );
+        return;
+    }
     let existing_session = match head.mcp_session_id.as_deref() {
         Some(sid) => {
             let mut table = state.sessions.lock().unwrap_or_else(|e| e.into_inner());

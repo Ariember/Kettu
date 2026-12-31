@@ -9,6 +9,7 @@ description = "Oinas desktop workbench in GPUI"
 
 [features]
 bundled-host = []
+compat-host = []
 visual-tests = ["gpui/test-support", "gpui/profiler", "gpui_platform/test-support"]
 
 [dependencies]

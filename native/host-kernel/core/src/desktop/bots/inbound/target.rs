@@ -10,8 +10,12 @@
 //! an official route requires an OAuth refresh, and never substitutes the refresh
 //! token as a connector bearer token.
 
+pub(super) mod pin;
+mod relay;
 #[cfg(test)]
 mod tests;
+pub use relay::Grant;
+pub(super) use relay::can_probe;
 
 use std::env;
 use std::fmt::{self, Write as _};
@@ -165,6 +169,24 @@ where
         return Err(NEEDS_HOST);
     }
 
+    official(
+        profile,
+        profile_exists,
+        settings,
+        official_access_token,
+        cipher,
+        env_lookup,
+    )
+}
+
+fn official(
+    profile: &Path,
+    profile_exists: bool,
+    settings: TargetSettings,
+    official_access_token: Option<&str>,
+    cipher: &dyn CredentialCipher,
+    env_lookup: impl Fn(&str) -> EnvVar,
+) -> Result<Option<Target>, &'static str> {
     if !settings.cloud_effective || !profile_exists {
         return Ok(None);
     }

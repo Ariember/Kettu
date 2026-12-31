@@ -1524,3 +1524,115 @@ fn windows_locked_runtime_file_triggers_ambiguous_io_not_needs_host() {
     assert_eq!(state.in_flight_count(), 0);
     assert_eq!(state.signed_seen_count(), 0);
 }
+
+#[test]
+fn native_callback_signs_the_exact_result_and_persists_delivery() {
+    use super::super::state::work;
+    use std::io::{BufRead, BufReader, Read, Write};
+    let (p, cipher, mut route, db) = native_profile("callback");
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let file = format!("bots/{BOT_ID}/bot.json");
+    let mut raw = p.read_json(&file);
+    raw["webhooks"][0]["callbackUrl"] =
+        json!(format!("http://{}/result", listener.local_addr().unwrap()));
+    p.write_json(&file, &raw);
+    let call = signed_keyed_req("wh_callback", "build", None, b"first");
+    assert!(
+        route
+            .route_with_cipher_at(p.path(), &call, NOW_MS, &cipher, &TimeZone::UTC)
+            .unwrap()
+            .is_committed()
+    );
+    work::supported(p.path()).unwrap();
+    let mut work = work::next(p.path(), NOW_MS).unwrap().unwrap();
+    assert!(work.prompt.contains("configured callback"));
+    work.claim(p.path(), NOW_MS).unwrap();
+    work.bind(p.path(), "callback-session", NOW_MS + 1).unwrap();
+    let post = work
+        .finish(p.path(), Ok("Build complete"), NOW_MS + 2)
+        .unwrap()
+        .unwrap();
+    p.write_json(
+        "market-keys.json",
+        &json!({"version":3,"encrypted":false,
+        "contents":{"botWebhookSecrets":{ENTRY_SIG:TEST_SECRET}}}),
+    );
+    let peer = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(&mut socket);
+        let mut fields = std::collections::HashMap::new();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.starts_with("POST /result "));
+        loop {
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            if line.trim().is_empty() {
+                break;
+            }
+            let (k, v) = line.split_once(':').unwrap();
+            fields.insert(k.to_ascii_lowercase(), v.trim().to_owned());
+        }
+        let mut bytes = vec![0; fields["content-length"].parse().unwrap()];
+        reader.read_exact(&mut bytes).unwrap();
+        assert_eq!(
+            fields["x-kettu-signature"],
+            kettu_sig(
+                TEST_SECRET,
+                fields["x-kettu-timestamp"].parse().unwrap(),
+                &bytes
+            )
+        );
+        let data: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(data["deliveryId"], "wh_callback");
+        assert_eq!(data["status"], "done");
+        assert_eq!(data["result"], "Build complete");
+        assert!(!data.to_string().contains(TEST_SECRET));
+        socket
+            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+            .unwrap();
+    });
+    let (closing, stop) = std::sync::mpsc::channel();
+    closing.send(()).unwrap();
+    assert!(!post.deliver(p.path(), &stop));
+    let sent = post.deliver(p.path(), &stop);
+    assert!(sent);
+    peer.join().unwrap();
+    post.record(p.path(), sent).unwrap();
+    assert_eq!(call_row(&db, "wh_callback")["callback"], "sent");
+}
+
+#[test]
+fn native_bot_uses_only_explicit_full_access_and_respects_pending_holds() {
+    use super::super::state::work;
+    for (agent, mode) in [
+        ("codex", "agent-full-access"),
+        ("pi", "full-access"),
+        ("gemini", "yolo"),
+        ("opencode", "build"),
+        ("antigravity", "dangerously-skip-permissions"),
+    ] {
+        let (p, cipher, mut route, _db) = native_profile("agent-policy");
+        let file = format!("bots/{BOT_ID}/bot.json");
+        let mut raw = p.read_json(&file);
+        raw["webhooks"][0]["start"] = json!({"agentId":agent});
+        raw["webhooks"][0]["maxLevel"] = json!("full");
+        p.write_json(&file, &raw);
+        let call = signed_keyed_req("wh_bot", "build", None, b"first");
+        assert!(
+            route
+                .route_with_cipher_at(p.path(), &call, NOW_MS, &cipher, &TimeZone::UTC)
+                .unwrap()
+                .is_committed()
+        );
+        let work = work::next(p.path(), NOW_MS).unwrap().unwrap();
+        assert_eq!(work.agent, agent);
+        assert_eq!(work.mode, mode);
+        raw["grantHolds"] = json!([{"kind":"webhook","webhookId":ENTRY_SIG}]);
+        p.write_json(&file, &raw);
+        assert_eq!(work::next(p.path(), NOW_MS).err(), Some("needs_host"));
+    }
+}

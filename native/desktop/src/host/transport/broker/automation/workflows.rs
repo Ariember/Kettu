@@ -20,9 +20,6 @@ impl Automation {
 }
 
 fn job<'a>(step: &'a AgentDispatch, reference: &'a Value) -> ResultOf<Job<'a>> {
-    if !step.required_mcp.is_empty() || !step.required_skills.is_empty() {
-        return Err("needs_host");
-    }
     // Never inherit a CLI's unrestricted default for unattended work.
     let mode = match step.mode.as_deref() {
         Some(mode) if !step.read_only || mode == "read-only" => mode,
@@ -37,17 +34,20 @@ fn job<'a>(step: &'a AgentDispatch, reference: &'a Value) -> ResultOf<Job<'a>> {
         mode: Some(mode),
         effort: step.effort.as_deref(),
         prompt: &step.prompt,
+        mcp: &step.required_mcp,
+        skills: &step.required_skills,
         task: Some(reference),
         ..Default::default()
     })
 }
 
 fn followup<'a>(
-    reference: &'a Value,
+    binding: &'a Binding,
     task: &str,
     session: &'a str,
     text: &'a str,
 ) -> ResultOf<Job<'a>> {
+    let reference = &binding.source;
     if reference["taskId"] != task {
         return Err("operation_restricted");
     }
@@ -55,11 +55,84 @@ fn followup<'a>(
         session: Some(session),
         prompt: text,
         task: Some(reference),
+        mcp: &binding.mcp,
+        skills: &binding.skills,
         ..Default::default()
     })
 }
 
 impl Local {
+    pub(in super::super) fn recover_workflows(
+        &mut self,
+        path: &Path,
+        resume: &mut Resume,
+        workspace: &mut Workspace,
+        responses: &Sender<Event>,
+    ) -> ResultOf<()> {
+        let tasks = flow::restart_tasks(path)?;
+        let mut bindings = HashMap::new();
+        for task in &tasks {
+            for (session, step) in &task.sessions {
+                if bindings
+                    .insert(
+                        session.clone(),
+                        Binding {
+                            round: step.round.clone(),
+                            source: step.source.clone(),
+                            skills: step.skills.clone(),
+                            mcp: step.mcp.clone(),
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err("conflict");
+                }
+            }
+        }
+        let report = flow::recover_on_restart(
+            path,
+            &self.registered_agents(),
+            flow::RecoveryOptions::default(),
+            now_ms(),
+        )?;
+        if report.skipped_remote != 0 {
+            return Err("operation_restricted");
+        }
+        self.automation.references = bindings;
+        self.automation
+            .tasks
+            .extend(tasks.iter().map(|t| t.id.clone()));
+        for task in tasks {
+            let actions = report
+                .actions
+                .iter()
+                .filter(|a| match a {
+                    ExecutionAction::DispatchAgent(step) => step.task_id == task.id,
+                    ExecutionAction::CancelSession { task_id, .. }
+                    | ExecutionAction::SendMessage { task_id, .. }
+                    | ExecutionAction::PersistDocument { task_id, .. } => task_id == &task.id,
+                })
+                .cloned()
+                .collect();
+            self.apply_workflow(
+                path,
+                resume,
+                workspace,
+                responses,
+                ExecutionOutcome {
+                    task_id: task.id,
+                    status: "running".to_owned(),
+                    actions,
+                    events: vec![],
+                    reply: Value::Null,
+                },
+            )
+            .map_err(committed)?;
+        }
+        self.reschedule(path);
+        Ok(())
+    }
+
     pub(in super::super) fn execute_workflow(
         &mut self,
         path: &Path,
@@ -100,10 +173,7 @@ impl Local {
                     if source.round != *round_id {
                         return Err("conflict");
                     }
-                    self.preflight_job(
-                        path,
-                        &followup(&source.source, task_id, session_id, text)?,
-                    )?;
+                    self.preflight_job(path, &followup(source, task_id, session_id, text)?)?;
                 }
                 ExecutionAction::CancelSession {
                     task_id,
@@ -168,7 +238,7 @@ impl Local {
         if !flow::is_active_step_session(path, &session)? {
             return Err("conflict");
         }
-        let job = followup(&binding.source, &task, &session, &text)?;
+        let job = followup(&binding, &task, &session, &text)?;
         let started = self.start_job(path, resume, workspace, responses, &job)?;
         self.bind_step(path, &task, round, started, false, true)
             .map_err(committed)?;
@@ -259,6 +329,8 @@ impl Local {
                                 session.clone(),
                                 Binding {
                                     source,
+                                    skills: step.required_skills.clone(),
+                                    mcp: step.required_mcp.clone(),
                                     round: step.round_id.clone(),
                                 },
                             );
@@ -290,7 +362,7 @@ impl Local {
                     if binding.round != round_id {
                         return Err("conflict");
                     }
-                    let job = followup(&binding.source, &task, &session_id, &text)?;
+                    let job = followup(&binding, &task, &session_id, &text)?;
                     match self.start_job(path, resume, workspace, responses, &job) {
                         Ok(session) => {
                             self.bind_step(path, &task, &round_id, session, false, false)?;

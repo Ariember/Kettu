@@ -1,9 +1,11 @@
-//! User-owned PTYs stay in the desktop across sidecar wake and sleep.
+//! Session PTYs stay in the desktop across sidecar wake and sleep.
+mod agent;
 use super::{
     catalog::random_uuid_v4, files::redact_log_text, shell, terminal_metadata, terminal_view::View,
 };
 use crate::pty::{PtyEvent, PtySession, PtySize};
 use crate::screen::{TerminalScreen, TerminalSize};
+pub use agent::agent_schema;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::{Arc, Mutex, Weak, mpsc};
@@ -66,6 +68,9 @@ fn merge(target: &mut Value, other: Value) {
 }
 
 struct Tab {
+    owner: Option<String>,
+    held: bool,
+    last_output: Instant,
     scope: Scope,
     key: String,
     folder: Option<String>,
@@ -92,8 +97,10 @@ impl Tab {
         json!({
             "terminal":self.key,"name":self.name,"title":redact_log_text(title),
             "exitCode":self.exit,"busy":self.busy,"cols":size.cols,"rows":size.rows,
-            "createdAt":self.created,"opener":"user","ownerAgentId":null,
-            "agentAllowed":false,"agentAsks":false,"control":"idle","waitingPassword":false,
+            "createdAt":self.created,"opener":if self.owner.is_some() {"agent"} else {"user"},"ownerAgentId":self.owner,
+            "agentAllowed":self.owner.is_some(),"agentAsks":false,
+            "control":if self.held {"you"} else if self.owner.is_some() && self.exit.is_none() {"agent"} else {"idle"},
+            "waitingPassword":self.password(),
             "localUrl":null,"signIn":false
         })
     }
@@ -125,6 +132,9 @@ impl Tab {
             PtySession::spawn(launch.file, launch.args, launch.cwd, launch.env, size)
                 .map_err(|_| "terminal_unavailable")?;
         let tab = Arc::new(Mutex::new(Self {
+            owner: None,
+            held: false,
+            last_output: Instant::now(),
             key,
             scope,
             folder,
@@ -190,6 +200,7 @@ impl Tab {
             }
             match event {
                 Ok(PtyEvent::Output(bytes)) => {
+                    tab.last_output = Instant::now();
                     tab.screen.process_bytes(&bytes);
                     tab.view.changed();
                     for reply in tab.screen.take_pending_replies() {
@@ -270,6 +281,10 @@ impl Tab {
                     return Err(INVALID);
                 }
                 self.name = redact_log_text(if name.is_empty() { &self.shell } else { name });
+            }
+            "takeOver" | "handBack" if self.owner.is_some() => {
+                fields(data, &["terminal"])?;
+                self.held = action == "takeOver";
             }
             "takeOver" | "handBack" | "revokeAccess" => return Err("operation_restricted"),
             _ => return Err(INVALID),
@@ -484,7 +499,9 @@ impl Terminals {
                     "kill" => {
                         fields(data, &["terminal"])?;
                         let tab = self.tabs.remove(index);
-                        tab.lock().map_err(|_| "session_closed")?.pty.terminate();
+                        let mut tab = tab.lock().map_err(|_| "session_closed")?;
+                        tab.detached = true;
+                        tab.pty.terminate();
                     }
                     "restart" => {
                         fields(data, &["terminal"])?;

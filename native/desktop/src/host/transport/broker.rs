@@ -156,6 +156,32 @@ fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
+fn registered_agents(raw: &Value) -> Value {
+    let mut input = raw.clone();
+    let mut entries = json!({"codex":{"enabled":true},"antigravity":{"enabled":true}});
+    if let Some(ids) = input["detected"].as_array() {
+        for id in ids.iter().filter_map(Value::as_str) {
+            entries[id] = json!({"enabled":true});
+        }
+    }
+    if let Some(overrides) = input["agentOverrides"].as_object() {
+        for (id, entry) in overrides {
+            if let Some(fields) = entry.as_object() {
+                for (key, value) in fields {
+                    entries[id][key] = value.clone();
+                }
+            }
+        }
+    }
+    if let Some(binaries) = input["agentBinaries"].as_object() {
+        for (id, path) in binaries {
+            entries[id]["binaryPath"] = path.clone();
+        }
+    }
+    input["agents"] = entries;
+    input
+}
+
 struct Local {
     raw: Value,
     settings: Value,
@@ -167,6 +193,8 @@ struct Local {
     draft_agents: HashMap<usize, Value>,
     lengths: HashMap<usize, usize>,
     turns: turns::Turns,
+    tool_state: tools::State,
+    memories: kettu_host_core::desktop::memory::Journal,
     automation: automation::Automation,
     cloud: cloud::Cloud,
     webhooks: webhooks::Hooks,
@@ -181,6 +209,7 @@ struct Local {
     direct: Option<Direct>,
     listener_status: Option<kettu_host_core::desktop::market::MarketListenerStatus>,
     ssh: Ssh,
+    ssh_check: Option<remote::Check>,
     hosts: Option<remote::Hosts>,
     remote_ports: remote::Ports,
     prepared: Value,
@@ -204,7 +233,7 @@ impl Local {
         let web_root = if cfg!(feature = "bundled-host") {
             std::env::current_exe()
                 .ok()
-                .and_then(|exe| bundled_runtime_dir(exe.parent()?).map(|dir| dir.join("web")))
+                .and_then(|exe| Some(exe.parent()?.join("runtime/web")))
         } else {
             let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out");
             let root = out.join("web");
@@ -219,7 +248,11 @@ impl Local {
         }
         hosting.set_web_root(web_root);
         let now = now_ms();
-        let wake = background::broker_deadlines(path, &raw, now)?;
+        let wake = if cfg!(feature = "compat-host") {
+            background::broker_deadlines(path, &raw, now)?
+        } else {
+            background::standalone_deadlines(path, &raw, now, false, false, None)?
+        };
         if wake.host_due(now) {
             return Err("needs_host");
         }
@@ -233,6 +266,8 @@ impl Local {
             draft_agents: HashMap::new(),
             lengths: HashMap::new(),
             turns: turns::Turns::default(),
+            tool_state: tools::State::default(),
+            memories: Default::default(),
             automation: Default::default(),
             cloud: Default::default(),
             webhooks: Default::default(),
@@ -247,6 +282,7 @@ impl Local {
             direct,
             listener_status: None,
             ssh: Ssh::default(),
+            ssh_check: None,
             hosts: None,
             remote_ports: remote::Ports::default(),
             prepared: json!({}),
@@ -255,28 +291,7 @@ impl Local {
     }
 
     fn registered_agents(&self) -> Value {
-        let mut input = self.raw.clone();
-        let mut entries = json!({"codex":{"enabled":true},"antigravity":{"enabled":true}});
-        if let Some(ids) = input["detected"].as_array() {
-            for id in ids.iter().filter_map(Value::as_str) {
-                entries[id] = json!({"enabled":true});
-            }
-        }
-        if let Some(overrides) = input["agentOverrides"].as_object() {
-            for (id, entry) in overrides {
-                if let Some(fields) = entry.as_object() {
-                    for (key, value) in fields {
-                        entries[id][key] = value.clone();
-                    }
-                }
-            }
-        }
-        if let Some(binaries) = input["agentBinaries"].as_object() {
-            for (id, path) in binaries {
-                entries[id]["binaryPath"] = path.clone();
-            }
-        }
-        input["agents"] = entries;
+        let mut input = registered_agents(&self.raw);
         input["general"] = self.settings["general"].clone();
         input
     }
@@ -324,6 +339,15 @@ impl Local {
                 token,
                 data,
             } if *token != 0 => {
+                if *service == "ssh"
+                    && let Some(replies) = self.ssh_command(path, resume, id, *token, data)
+                {
+                    return Some(replies);
+                }
+                if *service == "settings" && data["action"] == "builtinReply" {
+                    self.tool_state.browser_reply(id, data, inbox.responses);
+                    return Some(vec![]);
+                }
                 if *service == "account" && self.start_cloud_request(path, id, *token, data) {
                     return Some(vec![]);
                 }
@@ -392,6 +416,7 @@ impl Local {
                     .get(&key)
                     .is_some_and(|row| row["epoch"] == *epoch)
                 {
+                    self.tool_state.close_row(id, inbox.responses);
                     workspace.bind(id, None);
                     self.worktrees.detach(id);
                     resume.rows.remove(&key);
@@ -458,6 +483,8 @@ enum Next {
     Command(CommandLine),
     Worktree(String),
     Hosts(remote::Message),
+    Ssh(Option<Value>),
+    RemoteReport(remote::Report),
     Star,
     Turn(u64),
     Tool(tools::Call),
@@ -556,6 +583,37 @@ pub(super) fn run(
     }
 }
 
+// A request outside the native contract must settle its own UI state. Never
+// close a live session or retry a mutation through another runtime.
+fn unsupported(command: &CommandLine) -> ResultOf<Response> {
+    let id = command.id;
+    let update = match &command.request {
+        Request::Service { service, token, .. } => Update::Service(
+            crate::host::services::Frame::local(id, service, *token, || Err("unsupported_op"))
+                .ok_or("invalid_request")?,
+        ),
+        Request::Records { token, .. } => Update::Records {
+            id,
+            token: *token,
+            text: None,
+            omitted: 0,
+        },
+        Request::WorkingDiff { token, .. } => Update::WorkingDiff {
+            id,
+            token: *token,
+            result: crate::thread::WorkingDiff::Failed,
+        },
+        _ => {
+            let request = serde_json::to_value(command).map_err(|_| "invalid_request")?;
+            return serde_json::from_value(json!({
+                "v":VERSION,"op":"failure","id":id,"action":request["op"],
+                "token":request["token"],"epoch":request["epoch"],"entry":request["entry"],"error":"unsupported_op"
+            })).map_err(|_|"invalid_request");
+        }
+    };
+    Ok(Response { v: VERSION, update })
+}
+
 fn serve_profile(
     target: Target,
     profile: Option<PathBuf>,
@@ -578,12 +636,18 @@ fn serve_profile(
         };
         let mut workspace = Workspace::new(responses, terminals.clone());
         let mut direct_relays = Vec::new();
-        let mut local = Local::load(target, path).ok();
+        let compatible = cfg!(feature = "compat-host");
+        let mut local = match Local::load(target, path) {
+            Ok(local) => Some(local),
+            Err(_) if compatible => None,
+            Err("needs_host") => return Err("unsupported_op"),
+            Err(reason) => return Err(reason),
+        };
         let mut raw = local
             .as_ref()
             .map(|l| l.raw.clone())
             .unwrap_or_else(|| json!({}));
-        if initial && std::env::args_os().any(|arg| arg == "--debug-run") {
+        if compatible && initial && std::env::args_os().any(|arg| arg == "--debug-run") {
             local = None;
         }
         if initial && local.is_some() {
@@ -646,7 +710,11 @@ fn serve_profile(
                             services.reload_settings(path);
                         }
                     }
-                    Err("listener_bind_failed" | "needs_host") => handoff = true,
+                    Err("listener_bind_failed" | "needs_host") if compatible => handoff = true,
+                    Err("listener_bind_failed" | "needs_host") => {
+                        eprintln!("Direct hosting could not bind its configured listener.");
+                        services.direct = None;
+                    }
                     Err(error) => return Err(error),
                 }
             }
@@ -654,11 +722,14 @@ fn serve_profile(
             while !requests.is_closed() {
                 let config = background::Loopback::from_profile(&services.raw)?;
                 if !handoff {
-                    match Listeners::reconcile(&mut listeners, path, config) {
+                    match Listeners::reconcile(&mut listeners, path, config, !compatible) {
                         Ok(()) => {}
                         // Let the service report a port conflict and perform its
                         // bounded bind retries. No request has been dispatched.
-                        Err("listener_bind_failed") => handoff = true,
+                        Err("listener_bind_failed") if compatible => handoff = true,
+                        Err("listener_bind_failed") => {
+                            eprintln!("The local CLI or MCP port is unavailable.")
+                        }
                         Err(error) => return Err(error),
                     }
                 }
@@ -707,12 +778,21 @@ fn serve_profile(
                             responses,
                         )?)
                 {
-                    handoff = true;
+                    if compatible {
+                        handoff = true;
+                    } else {
+                        eprintln!(
+                            "A background operation needs an unavailable service. Pausing automatic dispatch."
+                        );
+                        services.wake = background::Deadlines::default();
+                    }
                 }
                 let scheduled = if handoff {
                     services.stop_webhooks(path)?;
                     if !services.worktrees.has_active_setup()
                         && !services.turns.busy()
+                        && services.ssh_check.is_none()
+                        && !services.hosts.as_ref().is_some_and(|hosts| hosts.checking)
                         && !services.cloud.busy()
                         && !services.webhooks.busy()
                     {
@@ -723,6 +803,11 @@ fn serve_profile(
                     services.wake.next()
                 };
                 let viewer_deadline = workspace.files.viewer_deadline(Instant::now());
+                let report_deadline = if handoff {
+                    None
+                } else {
+                    services.poll_reports()?
+                };
                 let command = if let Some(command) = inbox.queued.pop_front() {
                     command
                 } else {
@@ -730,6 +815,7 @@ fn serve_profile(
                         .into_iter()
                         .chain(services.cloud.deadline().filter(|_| !handoff))
                         .chain(services.webhooks.deadline())
+                        .chain(report_deadline)
                         .min();
                     let ports = if handoff { None } else { listeners.as_mut() };
                     match next_command(
@@ -741,6 +827,14 @@ fn serve_profile(
                         ports,
                     )? {
                         Next::Command(command) => command,
+                        Next::RemoteReport(report) => {
+                            services.remote_report(path, &resume, responses, report, handoff)?;
+                            continue;
+                        }
+                        Next::Ssh(event) => {
+                            services.ssh_event(&mut resume, responses, event)?;
+                            continue;
+                        }
                         Next::Star => {
                             services.star_changed(path, responses, false)?;
                             continue;
@@ -807,6 +901,10 @@ fn serve_profile(
                     if data["action"] == "openLinked" && data["sessionId"].as_str().is_some_and(|id| services.turns.interactive_job(id)));
                 if handoff
                     && !linked
+                    && !matches!(&command.request, Request::Service {service:"ssh",data,..}
+                        if matches!(data["action"].as_str(), Some("claimSignIn"|"answerSignIn"|"cancelDraftProbe")))
+                    && !matches!(&command.request, Request::Service {service:"settings",data,..}
+                        if data["action"] == "builtinReply" || data["action"] == "sessionBrowser" && data["command"] == "builtin")
                     && !matches!(
                         command.request,
                         Request::Service {
@@ -830,6 +928,9 @@ fn serve_profile(
                         if let Some(hosts) = services.hosts.as_mut() {
                             hosts.flush(responses)?;
                         }
+                    }
+                    None if !compatible => {
+                        emit(responses, unsupported(&command)?)?;
                     }
                     None => {
                         deferred.push_back(command);
@@ -890,6 +991,9 @@ fn serve_profile(
         lock.release()?;
         if requests.is_closed() {
             break;
+        }
+        if !compatible {
+            return Err("unsupported_op");
         }
         let Some(state) = sidecar(
             target,
@@ -1238,6 +1342,28 @@ mod tests {
     pub(super) fn finish(connection: Connection) {
         connection.close();
         connection.exited.recv_blocking().unwrap().unwrap();
+    }
+
+    #[cfg(not(feature = "compat-host"))]
+    #[test]
+    fn native_profile_rejects_unhandled_requests_without_losing_ownership() {
+        let parent = tempfile::tempdir().unwrap();
+        let connection = cold(parent.path());
+        service(&connection, "unknownOperation", 3);
+        let Update::Service(rejection) = receive(&connection, 5) else {
+            panic!("expected error")
+        };
+        let (token, reply) = rejection.service_reply();
+        assert_eq!(token, 3);
+        assert!(reply.is_err());
+        service(&connection, "get", 4);
+        let Update::Service(settings) = receive(&connection, 5) else {
+            panic!("broker was replaced")
+        };
+        let (token, reply) = settings.service_reply();
+        assert_eq!(token, 4);
+        assert!(reply.is_ok());
+        finish(connection);
     }
 
     #[test]

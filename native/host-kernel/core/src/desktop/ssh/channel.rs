@@ -1,6 +1,7 @@
-//! Native OpenSSH and WSL subprocess channels for an already-installed Oinas daemon.
+//! Native SSH and WSL channels for an already-installed Oinas daemon.
 //!
-//! Connects to a running Oinas daemon over either:
+//! Connects to a running Oinas daemon over:
+//! - An explicitly bound managed server with every jump and endpoint pinned in the vault.
 //! - OpenSSH (`ssh -T -a -x -o BatchMode=yes ... -W 127.0.0.1:<port> -- <target>`)
 //!   with optional one-shot `kettu ssh-setup` bootstrap verification, or
 //! - Local Windows WSL (`wsl.exe -d <distro> --cd ~ --exec sh -c "... exec \"$k\" bridge <port>"`)
@@ -9,9 +10,7 @@
 //! Security and lifecycle invariants:
 //! - Guards `-W` / `bridge <port>` strictly to daemon loopback (`127.0.0.1` / `::1`, `1..=65535`)
 //!   using `crate::transport::ssh` validation helpers.
-//! - Supports OpenSSH config, authorized key files (`-i ... -o IdentitiesOnly=yes`), and SSH agent
-//!   first; explicitly rejects unsupported credential modes (passwords, passphrases, managed
-//!   private keys, keyboard-interactive) BEFORE any subprocess or filesystem side effect.
+//! - Rejects unbound raw credentials before any subprocess or filesystem side effect.
 //! - Never falls back to `needs_host` and never runs a second transport after side effects.
 //! - Long-lived bounded duplex I/O via `Mutex`/`Condvar` (no busy loops), generation isolation via
 //!   [`ChannelManager`], sanitized early errors/stderr tails, and process-tree reaping on `Drop`.
@@ -115,8 +114,7 @@ impl LoopbackTarget {
     }
 }
 
-/// Credential modes that require interactive prompts, stored secrets, or `ssh2` on the Node host
-/// and are explicitly rejected before any subprocess or filesystem side effect.
+/// Unbound credentials are rejected before any subprocess or filesystem side effect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnsupportedAuthKind {
     Password,
@@ -134,6 +132,8 @@ pub enum SshAuthMode {
     AuthorizedKeyFile { path: String },
     /// System or custom SSH agent socket (`SSH_AUTH_SOCK`).
     Agent { socket_path: Option<String> },
+    /// Only a saved, explicitly selected vault route can authenticate using managed credentials.
+    Managed(super::binding::ManagedRoute),
     /// Explicitly unsupported credential mode; fails closed with `needs_host` before side effects.
     Unsupported(UnsupportedAuthKind),
 }
@@ -521,6 +521,7 @@ impl ChannelError {
 
 enum ValidatedTarget {
     Ssh(ValidatedSshTarget),
+    Managed(super::binding::ManagedRoute),
     Wsl(ValidatedWslTarget),
 }
 
@@ -535,6 +536,24 @@ fn validate_connect_request(
     is_windows: bool,
 ) -> Result<ValidatedConnectRequest, ChannelError> {
     let target = match &request.target {
+        ChannelTarget::Ssh(
+            ssh @ SshTarget {
+                auth: SshAuthMode::Managed(route),
+                ..
+            },
+        ) => {
+            if ssh.target != route.target
+                || ssh.ssh_port.unwrap_or(22) != route.ssh_port
+                || ssh.identity_file.is_some()
+                || ssh.config_file.is_some()
+                || ssh.program.is_some()
+                || !ssh.user_known_hosts_files.is_empty()
+                || !matches!(request.mode, ConnectMode::Direct { target } if target.host == LoopbackHost::Ipv4 && target.port == route.daemon_port)
+            {
+                return Err(ChannelError::InvalidRequest("invalid_managed_route"));
+            }
+            ValidatedTarget::Managed(route.clone())
+        }
         ChannelTarget::Ssh(ssh) => ValidatedTarget::Ssh(validate_ssh_target(ssh, is_windows)?),
         ChannelTarget::Wsl(wsl) => ValidatedTarget::Wsl(validate_wsl_target(wsl, is_windows)?),
     };
@@ -586,6 +605,9 @@ fn start_validated(
             expected_public_key,
         } => {
             let (setup_spec, script, transport) = match &validated.target {
+                ValidatedTarget::Managed(_) => {
+                    return Err(ChannelError::InvalidRequest("invalid_managed_route"));
+                }
                 ValidatedTarget::Ssh(ssh) => (
                     build_ssh_setup_spec(ssh)?,
                     setup_script(device.as_ref())?,
@@ -685,15 +707,31 @@ fn start_validated(
         return Err(ChannelError::Cancelled);
     }
 
-    let forward_spec = match &validated.target {
-        ValidatedTarget::Ssh(ssh) => build_ssh_forward_spec(ssh, loopback)?,
-        ValidatedTarget::Wsl(wsl) => build_wsl_forward_spec(wsl, loopback)?,
+    let (process, transport) = match &validated.target {
+        ValidatedTarget::Managed(route) => (
+            DuplexProcess::managed(route.clone(), &validated.config, cancel)?,
+            TransportKind::Ssh,
+        ),
+        ValidatedTarget::Ssh(ssh) => (
+            DuplexProcess::spawn(
+                &build_ssh_forward_spec(ssh, loopback)?,
+                &validated.config,
+                cancel,
+            )?,
+            TransportKind::Ssh,
+        ),
+        ValidatedTarget::Wsl(wsl) => (
+            DuplexProcess::spawn(
+                &build_wsl_forward_spec(wsl, loopback)?,
+                &validated.config,
+                cancel,
+            )?,
+            TransportKind::Wsl,
+        ),
     };
-
-    let process = DuplexProcess::spawn(&forward_spec, &validated.config, cancel)?;
     let info = ConnectionInfo {
         generation,
-        transport: forward_spec.transport,
+        transport,
         pid: process.pid(),
         loopback,
         bootstrap,

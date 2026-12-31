@@ -406,6 +406,9 @@ fn spawn(
     profile: Option<&Path>,
     managed: bool,
 ) -> Result<std::process::Child, &'static str> {
+    if !matches!(target, Target::Test) && !cfg!(feature = "compat-host") {
+        return Err("unsupported_op");
+    }
     let mut command = target.command()?;
     if let Some(profile) = profile {
         command.env("KETTU_GPUI_DATA_DIR", profile);

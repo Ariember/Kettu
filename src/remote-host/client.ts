@@ -1613,6 +1613,9 @@ class HostLink {
       return
     }
     if (this.anotherAccount()) return this.set({ state: 'stopped', reason: 'other_account' })
+    if (host.ssh?.serverId !== undefined) {
+      return this.set({ state: 'offline', sshFailure: { problem: 'auth' } })
+    }
     const { options } = this.client
     const trying = (this.trying = new AbortController())
     const hostKey = publicKeyBytes(host.publicKey)!
@@ -6568,6 +6571,7 @@ export class HostClient {
       return { ok: true }
     }
     if (this.stopped || !host?.ssh) return sshManageFailure('unknown_host')
+    if (host.ssh.serverId !== undefined) return sshManageFailure('ssh_unsupported')
     if (action.kind === 'startup') {
       this.setSshStartup(id, action.startup)
       return { ok: true }

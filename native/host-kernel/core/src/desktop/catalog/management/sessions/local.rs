@@ -635,22 +635,48 @@ pub(super) fn create_local(
 
     check_host_pending_state(profile)?;
 
-    let parent_opt = match data.get("parentHandle") {
-        None | Some(Value::Null) => None,
-        Some(v) => {
-            let (parent, _) = validate_active_parent(
-                v,
-                directory,
-                owners,
-                active_sessions,
-                &management.archived_sessions,
-            )?;
-            if let Some(pp) = raw_project_path
-                && path_key(&parent.project_path, HOST_IS_WINDOWS) != path_key(pp, HOST_IS_WINDOWS)
-            {
-                return Err(INVALID);
+    let parent_opt = if let Some(turn::JobOrigin::Routine(reference)) = job
+        && let Some(parent) = reference["parentSessionId"].as_str()
+    {
+        let row = store.value["sessions"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["id"] == parent))
+            .ok_or(RESTRICTED)?;
+        let &record = directory.records.get(parent).ok_or(RESTRICTED)?;
+        if record.origin != SessionOrigin::Routine
+            || record.parent_id.is_some()
+            || record.archived_at.is_some()
+            || row["routine"]["runId"] != reference["runId"]
+            || row["routine"]["routineId"] != reference["routineId"]
+            || row["routine"]["allowSubsessions"] != true
+            || reference["allowSubsessions"] != false
+            || row["agentId"] != agent_id
+            || Some(record.project_path.as_str()) != raw_project_path
+            || crate::desktop::schedules::active_run_for_session(profile, parent)?
+                .is_none_or(|run| reference["runId"] != run.id || run.status != "running")
+        {
+            return Err(RESTRICTED);
+        }
+        Some(record)
+    } else {
+        match data.get("parentHandle") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let (parent, _) = validate_active_parent(
+                    v,
+                    directory,
+                    owners,
+                    active_sessions,
+                    &management.archived_sessions,
+                )?;
+                if let Some(pp) = raw_project_path
+                    && path_key(&parent.project_path, HOST_IS_WINDOWS)
+                        != path_key(pp, HOST_IS_WINDOWS)
+                {
+                    return Err(INVALID);
+                }
+                Some(parent)
             }
-            Some(parent)
         }
     };
 

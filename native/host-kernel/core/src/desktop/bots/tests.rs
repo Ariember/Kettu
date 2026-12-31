@@ -6,7 +6,7 @@ use jiff::tz::TimeZone;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
-use super::{NEEDS_HOST, service, service_at};
+use super::{NEEDS_HOST, service, service_at, tool_summary};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -148,6 +148,64 @@ fn call_list(profile: &Path) -> Result<Value, &'static str> {
         NOW_MS,
         &TimeZone::UTC,
     )
+}
+
+#[test]
+fn tool_summary_discloses_only_local_public_identity_for_a_direct_user() {
+    let p = TempProfile::new("tool-summary");
+    let caller = json!({"id":"caller","origin":"user","parentId":null});
+    let sessions = |row: &Value| {
+        p.write_json(
+            "state/sessions.json",
+            &json!({"version":1,"sessions":[row]}),
+        );
+    };
+    sessions(&caller);
+    let mut public = valid_bot_json("bot-999999", "Reviewer", "reviewer");
+    public["channels"] = json!({"dm":{"enabled":true,"token":"private-token"}});
+    public["webhooks"] = json!([{"url":"private-link"}]);
+    public["chats"] = json!([{"title":"private-chat"}]);
+    public["description"] = json!("private-note");
+    p.write_json("bots/bot-999999/bot.json", &public);
+    p.write("bots/bot-999999/ROLE.md", "private-role");
+    p.write("state/bots.db", "invalid ledger should never be opened");
+    let mut hidden = valid_bot_json("bot-888888", "Private", "hidden");
+    hidden["collab"] = json!({"private":true,"exceptions":["caller"]});
+    p.write_json("bots/bot-888888/bot.json", &hidden);
+    let mut external = valid_bot_json("bot-777777", "External", "outside");
+    external["external"] = json!({"account":"private-account"});
+    p.write_json("bots/bot-777777/bot.json", &external);
+    let list = tool_summary(p.path(), "caller", None).unwrap();
+    assert_eq!(list["bots"].as_array().unwrap().len(), 1);
+    assert_eq!(list["bots"][0]["agentId"], "claude-code");
+    let read = |target| tool_summary(p.path(), "caller", Some(target));
+    let info = read("@REVIEWER").unwrap();
+    assert_eq!(info["bot"]["agent"], "claude-code");
+    assert_eq!(info["bot"]["model"], "claude-sonnet-4-5");
+    assert_eq!(info, read("bot-999999").unwrap());
+    assert!(!json!([list, info]).to_string().contains("private-"));
+    for target in ["@hidden", "bot-888888", "outside", "unknown"] {
+        assert_eq!(read(target), Err("not_found"));
+    }
+    hidden["collab"]["private"] = json!("false");
+    p.write_json("bots/bot-888888/bot.json", &hidden);
+    assert_eq!(read("@hidden"), Err("not_found"));
+    for key in [
+        "startedBy",
+        "remoteStartedBy",
+        "parentId",
+        "side",
+        "bot",
+        "task",
+        "routine",
+        "archivedAt",
+        "origin",
+    ] {
+        let mut row = caller.clone();
+        row[key] = json!("untrusted");
+        sessions(&row);
+        assert_eq!(read("@reviewer"), Err("operation_restricted"), "{key}");
+    }
 }
 
 #[test]

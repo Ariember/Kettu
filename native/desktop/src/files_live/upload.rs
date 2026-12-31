@@ -5,6 +5,7 @@ use super::{Failure, relative_path};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum UploadSource {
     LocalPath(String),
+    Remote(kettu_host_core::desktop::ssh::workspace::uploads::Upload),
     Base64 { data: String, size: u64 },
 }
 

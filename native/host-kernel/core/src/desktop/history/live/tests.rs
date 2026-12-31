@@ -3,6 +3,30 @@
 use super::super::map_thread_entries;
 use super::*;
 
+#[test]
+fn local_browser_consent_requires_an_explicit_bound_choice() {
+    let mut entry = json!({
+        "description":"https://example.test",
+        "permission":{"requestId":"url-0123456789abcdef0123456789abcdef","options":[
+            {"id":"open_browser_once","name":"Open in browser","kind":"allow_once"},
+            {"id":"decline","name":"Decline","kind":"reject_once"}
+        ]}
+    });
+    let project = |entry: &Value| map_pending_permission_tool(
+        "session", "entry", "anchor", entry.as_object().unwrap(), "other",
+        "Open link from provider", &[], &[]
+    );
+    let card = project(&entry).unwrap();
+    assert_eq!(card["authorization"], json!({"server":"provider","origin":"https://example.test","canOpen":true}));
+    assert!(card.get("quickActions").is_none());
+    assert_eq!(card["binding"].as_str().unwrap().len(), 64);
+    entry["description"] = json!("https://example.test/?secret");
+    assert!(project(&entry).is_err());
+    entry["description"] = json!("https://example.test");
+    entry["permission"]["options"][0]["kind"] = json!("allow_always");
+    assert!(project(&entry).is_err());
+}
+
 /// Mirrors GPUI's `RemoteSession::apply_thread` and `stream::validate_append`
 /// invariants so every emitted frame is validated end-to-end.
 struct GpuiReplica {

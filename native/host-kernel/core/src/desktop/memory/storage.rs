@@ -128,6 +128,7 @@ fn filename(title: &str, dir: &Path) -> ResultOf<String> {
     Err("conflict")
 }
 
+#[derive(Clone)]
 pub(super) struct Entry {
     pub(super) id: String,
     pub(super) title: String,
@@ -135,7 +136,7 @@ pub(super) struct Entry {
     pub(super) body: String,
     pub(super) created: i64,
     pub(super) updated: i64,
-    raw: String,
+    pub(super) raw: String,
 }
 
 impl Entry {
@@ -221,6 +222,16 @@ impl Layer<'_> {
         Ok(())
     }
 
+    pub(super) fn deletion_revision(&self, id: &str) -> ResultOf<String> {
+        let raw = text(&self.dir.join("deleted.json"), MAX_METADATA_BYTES)?.ok_or("conflict")?;
+        let meta: Value = serde_json::from_str(&raw).map_err(|_| FAILED)?;
+        let marker = &meta["deleted"][id];
+        if meta["version"] != 1 || !marker.is_object() {
+            return Err("conflict");
+        }
+        Ok(store::sha256_hex(marker.to_string().as_bytes()))
+    }
+
     pub(super) fn read(&self, id: &str) -> ResultOf<Option<Entry>> {
         if !valid_id(id) {
             return Err(INVALID);
@@ -229,6 +240,19 @@ impl Layer<'_> {
         let Some(raw) = text(&path, MAX_ENTRY_BYTES)? else {
             return Ok(None);
         };
+        self.parse_entry(id, raw, None).map(Some)
+    }
+
+    pub(super) fn parse_entry(
+        &self,
+        id: &str,
+        raw: String,
+        fallback: Option<i64>,
+    ) -> ResultOf<Entry> {
+        if raw.len() as u64 > MAX_ENTRY_BYTES {
+            return Err(INVALID);
+        }
+        let path = self.dir.join(format!("{id}.md"));
         let fields = frontmatter_scalars(&raw);
         let clean = raw.trim_start_matches('\u{feff}');
         let mut lines = clean.split_inclusive('\n');
@@ -262,7 +286,7 @@ impl Layer<'_> {
                 .and_then(|v| v.parse::<jiff::Timestamp>().ok())
                 .map(|t| t.as_millisecond())
         };
-        let created = match time("created") {
+        let created = match time("created").or(fallback) {
             Some(t) => t,
             None => fs::metadata(&path)
                 .and_then(|m| m.modified())
@@ -284,7 +308,7 @@ impl Layer<'_> {
             raw,
         };
         entry.checked()?;
-        Ok(Some(entry))
+        Ok(entry)
     }
 
     pub(super) fn entries(&self) -> ResultOf<Vec<Entry>> {
@@ -336,14 +360,12 @@ impl Layer<'_> {
         out
     }
 
-    pub(super) fn change(
+    pub(super) fn prepare(
         &self,
-        profile: &Path,
-        caller: &Caller<'_>,
         action: &str,
         id: Option<&str>,
         args: &Map<String, Value>,
-    ) -> ResultOf<Value> {
+    ) -> ResultOf<(Option<Entry>, Option<Entry>)> {
         let mut entries = self.entries()?;
         let previous = if let Some(id) = id {
             let i = entries.iter().position(|e| e.id == id).ok_or("not_found")?;
@@ -355,7 +377,7 @@ impl Layer<'_> {
             None
         };
         let now = jiff::Timestamp::now().as_millisecond();
-        let mut entry = if action == "forget_memory" {
+        let entry = if action == "forget_memory" {
             None
         } else {
             let old = previous.as_ref();
@@ -398,6 +420,34 @@ impl Layer<'_> {
             new.checked()?;
             Some(new)
         };
+        Ok((previous, entry))
+    }
+
+    pub(super) fn commit(
+        &self,
+        profile: &Path,
+        caller: &Caller<'_>,
+        action: &str,
+        id: Option<&str>,
+        previous: Option<Entry>,
+        mut entry: Option<Entry>,
+    ) -> ResultOf<(Value, String)> {
+        let now = jiff::Timestamp::now().as_millisecond();
+        let mut entries = self.entries()?;
+        if let Some(id) = id {
+            entries.retain(|e| e.id != id);
+        }
+        if let Some(new) = &entry {
+            if entries.len() >= LIMIT {
+                return Err("full");
+            }
+            if entries
+                .iter()
+                .any(|e| e.title.to_lowercase() == new.title.to_lowercase())
+            {
+                return Err("conflict");
+            }
+        }
         store::ensure_private_dir(profile, &self.dir)?;
         if let Some(project) = self.project {
             let meta = self.dir.join("project.json");
@@ -432,7 +482,10 @@ impl Layer<'_> {
         tombstones.retain(|_, v| v["at"].as_i64().is_none_or(|t| t > now - TOMBSTONE_TTL));
         if let Some(ref mut new) = entry {
             new.id = id.clone();
-            new.raw = new.format(caller)?;
+            if action != "undo" {
+                new.updated = now;
+                new.raw = new.format(caller)?;
+            }
             tombstones.remove(&id);
         } else {
             let old = previous.as_ref().ok_or("not_found")?;
@@ -440,6 +493,10 @@ impl Layer<'_> {
             tombstones.insert(id.clone(), json!({"at":now,"content":digest}));
         }
         let new_raw = entry.as_ref().map(|e| e.raw.clone());
+        let revision = match &new_raw {
+            Some(raw) => store::sha256_hex(raw.as_bytes()),
+            None => store::sha256_hex(tombstones[&id].to_string().as_bytes()),
+        };
         if let Some(e) = entry {
             entries.push(e)
         }
@@ -480,6 +537,9 @@ impl Layer<'_> {
             restored?;
             return Err(reason);
         }
-        Ok(json!({"id":id,"layer":self.name,"action":action,"updatedAt":now}))
+        Ok((
+            json!({"id":id,"layer":self.name,"action":action,"updatedAt":now}),
+            revision,
+        ))
     }
 }

@@ -43,7 +43,7 @@ pub(crate) use appearance::{
     effort_glow, setting_row_label,
 };
 pub(crate) use bots::BotPolicy;
-pub(crate) use catalog::{ALL_SECTIONS, SectionId, SubPage};
+pub(crate) use catalog::{ALL_SECTIONS, SectionId, SubPage, tool_setting_target};
 use catalog::{APP_SECTIONS, CLIENT_SECTIONS, HOST_SECTIONS, SearchResults, search_catalog};
 pub(crate) use client_pages::model_line::{ModelLine, ModelLinePart, ModelLineSource};
 use controls::RowState;

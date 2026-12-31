@@ -29,6 +29,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { NOTICES as driverNotices } from '../install/cua-driver-release.mjs'
 import { installerArtifact } from './release.mjs'
 
 const target = `${process.platform}-${process.arch}`
@@ -65,7 +66,7 @@ function assertNoElectron(dir) {
 }
 
 /**
- * Verifies the installed executable, required notices/workers, `--version`, and host kernel.
+ * Verifies the installed executable, required notices, native helpers and `--version`.
  * @param {{ executable: string, noticesDir: string, runtime: string }} layout
  */
 function verifyInstalledLayout({ executable, noticesDir, runtime }) {
@@ -77,23 +78,20 @@ function verifyInstalledLayout({ executable, noticesDir, runtime }) {
     const stat = statSync(join(noticesDir, file))
     assert(stat.isFile() && stat.size > 0, `Expected a nonempty ${file}`)
   }
+  for (const name of ['node' + suffix, 'desktop.cjs', 'live-host.cjs', 'kettu-host.node']) {
+    assert(
+      !existsSync(join(runtime, name)),
+      'Unexpected Node host file in native installer: ' + name,
+    )
+  }
   for (const file of [
-    'LICENSE-node',
-    'third-party-notices.txt',
-    'kettu-host.node',
-    'LICENSE-Pinara',
-    'desktop.cjs',
-    'live-host.cjs',
     'kettu-browser-host' + suffix,
-    'thread-worker.cjs',
-    'usage-worker.cjs',
-    'session-router.cjs',
-    'agy-worker.cjs',
-    'cline-host.cjs',
-    'agents-cli.cjs',
     'kettu-mcp-bridge' + suffix,
+    'cua-driver/cua-driver' + suffix,
+    'cua-driver/version',
+    'cua-driver/binary.sha256',
+    ...driverNotices.map(({ file }) => 'cua-driver/' + file),
     ...(process.platform === 'win32' ? [] : ['kettu-web-surface']),
-    'device-worker.cjs',
   ]) {
     const stat = statSync(join(runtime, file))
     assert(stat.isFile() && stat.size > 0, `Expected a nonempty runtime/${file}`)
@@ -110,24 +108,6 @@ function verifyInstalledLayout({ executable, noticesDir, runtime }) {
     windowsHide: true,
   })
   assert.equal(output.trim(), `Oinas GPUI ${version} (standalone)`)
-
-  const nodeTarget = execFileSync(
-    join(runtime, 'node' + suffix),
-    [
-      '--no-global-search-paths',
-      '-r',
-      join(runtime, 'kettu-host.node'),
-      '-p',
-      "process.platform + '-' + process.arch",
-    ],
-    {
-      cwd: runtime,
-      encoding: 'utf8',
-      windowsHide: true,
-      env: { ...process.env, NODE_OPTIONS: undefined, NODE_PATH: undefined },
-    },
-  )
-  assert.equal(nodeTarget.trim(), target)
 }
 
 /** @returns {string} */
@@ -416,7 +396,7 @@ function linuxDependencies(stage, optDir) {
       '-O',
       join(optDir, 'Oinas'),
       join(optDir, scriptHost),
-      ...['node', 'kettu-host.node', ...unixHelpers].map((name) => join(runtime, name)),
+      ...unixHelpers.map((name) => join(runtime, name)),
       ...(existsSync(driver) ? [driver] : []),
     ],
     { cwd: stage, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] },
@@ -455,7 +435,6 @@ function buildLinuxInstaller() {
     cpSync(sourceDir, optDir, { recursive: true, verbatimSymlinks: true })
     chmodSync(join(optDir, 'Oinas'), 0o755)
     chmodSync(join(optDir, scriptHost), 0o755)
-    chmodSync(join(optDir, 'runtime', 'node'), 0o755)
     chmodSync(join(optDir, 'runtime', 'kettu-web-surface'), 0o755)
     symlinkSync('/opt/Oinas/Oinas', join(binDir, 'oinas'))
 

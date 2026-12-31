@@ -1,6 +1,9 @@
 //! Builtin memory tools for a live, locally owned interactive session.
 //! Match src/agent-host/memory/{tools,builtin-driver,entry-file}.ts.
+pub mod read;
 mod storage;
+mod writes;
+pub use writes::Journal;
 #[cfg(test)]
 mod tests;
 
@@ -272,5 +275,8 @@ pub fn call(
             "createdAt":entry.created,"updatedAt":entry.updated}),
         );
     }
-    layer.change(profile, &session, name, id, args)
+    let (old, new) = layer.prepare(name, id, args)?;
+    layer
+        .commit(profile, &session, name, id, old, new)
+        .map(|(reply, _)| reply)
 }

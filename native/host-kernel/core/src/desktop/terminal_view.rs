@@ -149,14 +149,60 @@ impl View {
         let base = screen.base();
         let top = self.viewport_y(screen);
         let page = page(screen, top, screen.rows(), true);
-        let mut lines = Vec::with_capacity(page.lines.len());
-        let mut wrapped = Vec::with_capacity(page.lines.len());
-        let mut redacted_rows = vec![false; page.lines.len()];
-        for (idx, (text, is_wrapped)) in page.lines.into_iter().enumerate() {
+        let (lines, redacted_rows) = Self::redact_lines(screen, top, page.lines.into_iter());
+        let runs = if redacted_rows.iter().any(|&r| r) {
+            page.runs
+                .into_iter()
+                .filter(|r| !redacted_rows.get(r.0).copied().unwrap_or(true))
+                .collect()
+        } else {
+            page.runs
+        };
+        let search = self
+            .search
+            .as_mut()
+            .map(|active| project_search(screen, top, &lines, active));
+        serde_json::to_value(ScreenFrame {
+            lines,
+            runs,
+            top,
+            base,
+            cursor_x: page.cursor_x,
+            cursor_y: base.saturating_sub(top).saturating_add(page.cursor_y),
+            application_cursor: page.application_cursor,
+            bracketed_paste: page.bracketed_paste,
+            search,
+        })
+        .expect("screen frame serializes")
+    }
+
+    pub(super) fn agent_output(screen: &TerminalScreen, count: usize) -> String {
+        let end = screen.base() + screen.rows();
+        let start = end.saturating_sub(count + screen.rows());
+        let rows = (start..end)
+            .step_by(256)
+            .flat_map(|top| page(screen, top, 256, false).lines);
+        let (lines, _) = Self::redact_lines(screen, start, rows);
+        let keep = lines
+            .iter()
+            .rposition(|line| !line.is_empty())
+            .map_or(0, |i| i + 1);
+        lines[keep.saturating_sub(count)..keep].join("\n")
+    }
+
+    fn redact_lines(
+        screen: &TerminalScreen,
+        top: usize,
+        rows: impl Iterator<Item = (String, bool)>,
+    ) -> (Vec<String>, Vec<bool>) {
+        let mut lines = Vec::with_capacity(rows.size_hint().0);
+        let mut wrapped = Vec::with_capacity(rows.size_hint().0);
+        let mut redacted_rows = Vec::with_capacity(rows.size_hint().0);
+        for (text, is_wrapped) in rows {
             wrapped.push(is_wrapped);
+            redacted_rows.push(text.len() > MAX_ROW_BYTES);
             if text.len() > MAX_ROW_BYTES {
                 lines.push(REDACTED.to_string());
-                redacted_rows[idx] = true;
             } else {
                 lines.push(text.trim_end().to_string());
             }
@@ -236,30 +282,7 @@ impl View {
             i = end;
         }
 
-        let runs = if redacted_rows.iter().any(|&r| r) {
-            page.runs
-                .into_iter()
-                .filter(|r| !redacted_rows.get(r.0).copied().unwrap_or(true))
-                .collect()
-        } else {
-            page.runs
-        };
-        let search = self
-            .search
-            .as_mut()
-            .map(|active| project_search(screen, top, &lines, active));
-        serde_json::to_value(ScreenFrame {
-            lines,
-            runs,
-            top,
-            base,
-            cursor_x: page.cursor_x,
-            cursor_y: base.saturating_sub(top).saturating_add(page.cursor_y),
-            application_cursor: page.application_cursor,
-            bracketed_paste: page.bracketed_paste,
-            search,
-        })
-        .expect("screen frame serializes")
+        (lines, redacted_rows)
     }
 
     /// Scrolls the viewport by a signed line delta, re-pinning to bottom at or past `base`.

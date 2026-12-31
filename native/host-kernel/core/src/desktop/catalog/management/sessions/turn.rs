@@ -5,6 +5,8 @@
 //! matching `src/shared/thread.ts` with no GPUI wire projection.
 
 mod helpers;
+mod memory;
+pub use memory::{open_memory, review_memory};
 
 #[cfg(test)]
 mod tests;

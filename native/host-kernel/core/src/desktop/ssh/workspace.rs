@@ -23,6 +23,7 @@ mod parity_tests;
 mod permissions;
 mod requests;
 mod thread;
+pub mod uploads;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -4213,7 +4214,7 @@ impl Workspace {
             .path
             .clone();
         match action {
-            "upload" | "create" | "rename" | "move" | "copy" | "write" | "saveCopy" => {
+            "upload" | "create" | "rename" | "move" | "copy" | "write" | "saveCopy" | "delete" => {
                 self.file_mutation(row_id, &project, action, data)
             }
             "list" => {
@@ -6073,7 +6074,7 @@ mod tests {
                     "folders": ["src"],
                     "truncated": false
                 })),
-                "files.upload" => Ok(Value::Null),
+                "files.upload" | "files.delete" => Ok(Value::Null),
                 "files.write" => Ok(
                     json!({"size":2,"version":crate::desktop::account::store::sha256_hex(b"hi")}),
                 ),
@@ -6585,6 +6586,27 @@ mod tests {
         assert_eq!(
             ch.calls()[0].params,
             json!({"projectPath":"/home/alice/repo","path":"src/\u{4f60}\u{597d}.txt","replace":false,"source":{"bytes":[104,105]}})
+        );
+        let mut delete = json!({"action":"delete","paths":["sub/path","sub"],"permanently":false,"confirmed":false});
+        assert_eq!(files(1, delete.clone())["error"], OPERATION_RESTRICTED);
+        delete["confirmed"] = json!(true);
+        assert_eq!(files(2, delete.clone())["error"], OPERATION_RESTRICTED);
+        assert_eq!(
+            files(1, delete.clone())["data"],
+            json!({"status":"done","paths":["sub"]})
+        );
+        assert_eq!(
+            ch.calls().last().unwrap().params,
+            json!({"projectPath":"/home/alice/repo","paths":["sub"],"permanently":false})
+        );
+        delete["paths"] = json!(["sub", "../file"]);
+        assert_eq!(files(1, delete)["error"], INVALID_PATH);
+        assert_eq!(
+            ch.calls()
+                .iter()
+                .filter(|call| call.method == "files.delete")
+                .count(),
+            1
         );
         let editor = json!({"action":"preview","editor":true,"path":"README.md"});
         assert_eq!(files(1, editor)["data"]["text"], "# Remote\n");

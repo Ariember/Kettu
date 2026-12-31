@@ -103,10 +103,19 @@ pub(super) struct BridgeFile {
 }
 
 impl BridgeFile {
+    fn content(ports: &Ports) -> String {
+        format!("kettu-mcp-bridge 1\nurl=http://127.0.0.1:{}\nkey={}\n", ports.port, ports.key)
+    }
+
+    pub(super) fn owned(profile: &Path, ports: &Ports) -> bool {
+        read(&profile.join("mcp-bridge.txt"))
+            .is_ok_and(|value| value.is_some_and(|s| matches(s.as_bytes(), &Self::content(ports))))
+    }
+
     pub(super) fn publish(profile: &Path, ports: &Ports) -> ResultOf<Self> {
         let path = profile.join("mcp-bridge.txt");
         read(&path)?;
-        let content = format!("kettu-mcp-bridge 1\nurl=http://127.0.0.1:{}\nkey={}\n", ports.port, ports.key);
+        let content = Self::content(ports);
         publish(&path, &content, false)?;
         Ok(Self { path, content })
     }

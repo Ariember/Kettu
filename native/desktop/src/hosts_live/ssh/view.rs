@@ -15,6 +15,7 @@ use crate::{
 };
 use gpui::{Div, div, prelude::*, px};
 
+pub(super) mod binding;
 mod picker;
 
 fn note(t: Theme, text: impl Into<String>) -> Div {
@@ -171,6 +172,13 @@ impl Workbench {
                 Some(&display),
                 change,
             ));
+        if self.local_ssh_available()
+            && !host.is_removed()
+            && (status.ssh_server_id.is_some()
+                || (host.disconnected && !status.ssh_has_identity_file))
+        {
+            body = self.ssh_binding_row(body, host, cx);
+        }
         if let Some(startup) = status.ssh_startup {
             let hint = match startup {
                 Startup::OnLaunch => "hosts.page.ssh.startup.hint.on_launch",

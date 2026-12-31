@@ -1,6 +1,8 @@
 //! MCP calls for an already connected workspace. Bind all discovery and mutation
 //! to one connection, including the checks immediately after each response.
 use super::*;
+mod ledger;
+pub use ledger::{Ledger, Pending};
 
 pub struct Target<'a> {
     pub host: &'a str,
@@ -30,6 +32,7 @@ impl Target<'_> {
                 | "sessions.list"
                 | "sessions.create"
                 | "sessions.toolSend"
+                | "sessions.toolInspect"
                 | "sessions.toolHistory"
         ) || !is_remote_host_method_allowed(method, &params)
         {
@@ -71,7 +74,23 @@ impl Target<'_> {
         origin: &str,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Value, &'static str> {
+        self.run_with_ledger(name, args, origin, cancelled, None)
+    }
+
+    pub fn run_with_ledger(
+        &self,
+        name: &str,
+        args: &Map<String, Value>,
+        origin: &str,
+        cancelled: &dyn Fn() -> bool,
+        tracking: Option<(&Ledger, &str)>,
+    ) -> Result<Value, &'static str> {
         let text = |key: &str| args.get(key).and_then(Value::as_str);
+        let flag = |key: &str, default: bool| {
+            args.get(key)
+                .map_or(Some(default), Value::as_bool)
+                .ok_or(INVALID_REQUEST)
+        };
         if cancelled() {
             return Err(CONFLICT);
         }
@@ -108,7 +127,7 @@ impl Target<'_> {
                     return Err(CONFLICT);
                 }
                 if name == "send_message" {
-                    check_allowed_keys(args, &["host", "id", "text"])?;
+                    check_allowed_keys(args, &["host", "id", "text", "report"])?;
                     let message = text("text")
                         .filter(|s| {
                             !s.trim().is_empty()
@@ -116,14 +135,50 @@ impl Target<'_> {
                                 && s.encode_utf16().count() <= 100000
                         })
                         .ok_or(INVALID_REQUEST)?;
-                    let sent=self.request("sessions.toolSend",json!({"sessionId":target["id"],
+                    let report = flag("report", tracking.is_some())?;
+                    let host = tracking.map_or("local", |(_, device)| device);
+                    let mut pending = if report {
+                        let (ledger, _) = tracking.ok_or(OPERATION_RESTRICTED)?;
+                        let details =
+                            self.request("sessions.toolInspect", json!({"sessionId":id}))?;
+                        if details["summary"]["id"] != id
+                            || details["held"] != false
+                            || details["summary"]["status"] != "ready"
+                            || details["summary"]["projectPath"] != target["project"]
+                            || details["summary"]["agentId"] != target["agent"]
+                            || details
+                                .get("runningWork")
+                                .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()))
+                        {
+                            return Err("session_busy");
+                        }
+                        let mut job = ledger.prepare(self.host, origin, host, true, false)?;
+                        job.baseline = details["summary"]["lastTurn"]["endedAt"].as_u64();
+                        Some(job)
+                    } else {
+                        None
+                    };
+                    if cancelled() {
+                        return Err(CONFLICT);
+                    }
+                    let sent = self.request(
+                        "sessions.toolSend",
+                        json!({"sessionId":target["id"],
                         "text":message,"requestId":generate_uuid_v4()?,
-                        "from":{"sessionId":origin,"hostId":"local","title":"Oinas","report":false}}))?;
+                        "from":{"sessionId":origin,"hostId":host,"title":"Oinas","report":report}}),
+                    )?;
                     let delivered = sent["delivered"]
                         .as_str()
                         .filter(|v| matches!(*v, "queued" | "sent" | "steered" | "interrupted"))
                         .ok_or(REQUEST_FAILED)?;
-                    return Ok(json!({"id":id,"host_id":self.host,"delivered":delivered}));
+                    let mut reply = json!({"id":id,"host_id":self.host,"delivered":delivered});
+                    if let Some(job) = pending.take() {
+                        tracking
+                            .ok_or(OPERATION_RESTRICTED)?
+                            .0
+                            .record(job, id, &mut reply)?;
+                    }
+                    return Ok(reply);
                 }
                 check_allowed_keys(args, &["host", "id", "limit", "before_turn"])?;
                 let limit = args
@@ -242,12 +297,23 @@ impl Target<'_> {
                 Ok(json!({"sessions":sessions,"total":total}))
             }
             "start_session" => {
-                // Reporting back requires the host's persistent dispatch ledger.
-                // Accept only an explicitly independent session here.
-                check_allowed_keys(args, &["agent", "project", "host", "detach", "prompt"])?;
-                if args.get("detach") != Some(&Value::Bool(true)) {
-                    return Err(OPERATION_RESTRICTED);
-                }
+                check_allowed_keys(
+                    args,
+                    &["agent", "project", "host", "detach", "prompt", "report"],
+                )?;
+                let detached = flag("detach", false)?;
+                let report = !detached && flag("report", true)?;
+                let device = tracking.map_or("local", |(_, device)| device);
+                let pending = if detached {
+                    None
+                } else {
+                    Some(
+                        tracking
+                            .ok_or(OPERATION_RESTRICTED)?
+                            .0
+                            .prepare(self.host, origin, device, report, true)?,
+                    )
+                };
                 let project = text("project").ok_or(INVALID_REQUEST)?;
                 let agent = text("agent").ok_or(INVALID_REQUEST)?;
                 let prompt = text("prompt")
@@ -265,14 +331,15 @@ impl Target<'_> {
                 if cancelled() {
                     return Err(CONFLICT);
                 }
-                let created = self.request(
-                    "sessions.create",
-                    json!({
-                        "requestId":generate_uuid_v4()?, "agentId":agent, "projectPath":path,
-                        "permissionMode":"ask","prompt":[{"type":"text","text":prompt}],
-                        "from":{"hostId":"local","sessionId":origin,"title":"Oinas","report":false}
-                    }),
-                )?;
+                let mut params = json!({
+                    "requestId":generate_uuid_v4()?, "agentId":agent, "projectPath":path,
+                    "permissionMode":"ask","prompt":[{"type":"text","text":prompt}],
+                    "from":{"hostId":device,"sessionId":origin,"title":"Oinas","report":report}
+                });
+                if !detached {
+                    params["remoteStartedBy"] = json!({"hostId":device,"sessionId":origin});
+                }
+                let created = self.request("sessions.create", params)?;
                 let result = SessionDirectory::default()
                     .track_raw(&created, self.platform)
                     .ok_or(REQUEST_FAILED)?;
@@ -283,10 +350,15 @@ impl Target<'_> {
                 {
                     return Err(REQUEST_FAILED);
                 }
-                Ok(
-                    json!({"id":result.id,"agent":agent,"project":path,"host_id":self.host,
-                    "title":result.title,"detached":true,"status":result.status,"is_you":false}),
-                )
+                let mut reply = json!({"id":result.id,"agent":agent,"project":path,"host_id":self.host,
+                    "title":result.title,"detached":detached,"status":result.status,"is_you":false});
+                if let Some(job) = pending {
+                    tracking
+                        .ok_or(OPERATION_RESTRICTED)?
+                        .0
+                        .record(job, &result.id, &mut reply)?;
+                }
+                Ok(reply)
             }
             _ => Err(UNSUPPORTED_OP),
         }
@@ -334,19 +406,37 @@ mod tests {
                 "sessions.toolSend" => {
                     assert_eq!(params["sessionId"], "session-1");
                     assert_eq!(params["from"]["sessionId"], "origin");
-                    assert_eq!(params["from"]["report"], false);
+                    assert_eq!(
+                        params["from"]["report"],
+                        params["from"]["hostId"] == "device"
+                    );
                     Ok(json!({"delivered":"queued","unexpected":"private"}))
                 }
                 "sessions.toolHistory" => Ok(json!({"turns":[
                     {"number":1,"agentName":"Codex","text":"one"},
                     {"number":2,"agentName":"Codex","text":"two"}
                 ]})),
+                "sessions.toolInspect" => {
+                    let mut summary = row;
+                    summary["lastTurn"] = json!({"reason":"end_turn","endedAt":99});
+                    Ok(
+                        json!({"summary":summary,"held":false,"lastReply":"peer-controlled-reply", "remoteStartedBy":{"hostId":"device","sessionId":"origin"}}),
+                    )
+                }
                 "sessions.create" => {
                     self.starts.fetch_add(1, Ordering::SeqCst);
                     assert_eq!(params["permissionMode"], "ask");
-                    assert_eq!(params["from"]["report"], false);
                     assert_eq!(params["from"]["sessionId"], "origin");
-                    assert!(params.get("remoteStartedBy").is_none());
+                    if params["from"]["hostId"] == "device" {
+                        assert_eq!(
+                            params["remoteStartedBy"],
+                            json!({"hostId":"device","sessionId":"origin"})
+                        );
+                        assert_eq!(params["from"]["report"], true);
+                    } else {
+                        assert_eq!(params["from"]["report"], false);
+                        assert!(params.get("remoteStartedBy").is_none());
+                    }
                     if self.disconnect {
                         self.generation.fetch_add(1, Ordering::SeqCst);
                     }
@@ -376,6 +466,80 @@ mod tests {
             channel,
         }
         .run(name, args.as_object().unwrap(), "origin", &|| false)
+    }
+
+    #[test]
+    fn linked_dispatch_reopens_and_reports_once_without_peer_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let channel = Channel::default();
+        let target = Target {
+            host: "remote",
+            generation: 1,
+            platform: HostPlatform::Linux,
+            channel: &channel,
+        };
+        let ledger = Ledger::open(dir.path(), "device").unwrap();
+        let args = json!({"host":"remote","agent":"codex","project":"/repo","prompt":"review"});
+        let result = target
+            .run_with_ledger(
+                "start_session",
+                args.as_object().unwrap(),
+                "origin",
+                &|| false,
+                Some((&ledger, "device")),
+            )
+            .unwrap();
+        assert_eq!(result["detached"], false);
+        assert_eq!(result["report"], true);
+        assert!(Ledger::open(dir.path(), "other").is_err());
+        let reopened = Ledger::open(dir.path(), "device").unwrap();
+        let job = reopened.pending().pop().unwrap();
+        let status = job.check(&target).unwrap().unwrap();
+        assert_eq!(status, "completed");
+        assert!(
+            !job.message(status)
+                .unwrap()
+                .contains("peer-controlled-reply")
+        );
+        reopened.settle(&job).unwrap();
+        assert_eq!(reopened.settle(&job), Err(CONFLICT));
+        assert!(!Ledger::open(dir.path(), "device").unwrap().active());
+    }
+
+    #[test]
+    fn a_follow_up_cannot_report_on_the_preceding_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let channel = Channel::default();
+        let target = Target {
+            host: "remote",
+            generation: 1,
+            platform: HostPlatform::Linux,
+            channel: &channel,
+        };
+        let ledger = Ledger::open(dir.path(), "device").unwrap();
+        let args = json!({"host":"remote","id":"session-1","text":"more"});
+        let reply = target
+            .run_with_ledger(
+                "send_message",
+                args.as_object().unwrap(),
+                "origin",
+                &|| false,
+                Some((&ledger, "device")),
+            )
+            .unwrap();
+        assert_eq!(reply["delivered"], "queued");
+        assert_eq!(reply["report"], true);
+        let mut job = Ledger::open(dir.path(), "device")
+            .unwrap()
+            .pending()
+            .pop()
+            .unwrap();
+        assert_eq!(job.baseline, Some(99));
+        assert_eq!(job.check(&target), Ok(None));
+        job.baseline = Some(98);
+        assert_eq!(job.check(&target), Ok(Some("completed")));
+        channel.generation.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(job.check(&target), Err(CONFLICT));
     }
 
     #[test]

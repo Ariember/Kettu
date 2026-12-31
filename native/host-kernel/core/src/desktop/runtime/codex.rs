@@ -342,6 +342,32 @@ struct PendingApproval {
     handler: ApprovalHandler,
 }
 
+#[cfg(windows)]
+fn open_authorization(target: &str) -> bool {
+    use std::ptr::null;
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            window: isize,
+            action: *const u16,
+            file: *const u16,
+            args: *const u16,
+            directory: *const u16,
+            show: i32,
+        ) -> isize;
+    }
+    let action: Vec<_> = "open".encode_utf16().chain([0]).collect();
+    let url: Vec<_> = target.encode_utf16().chain([0]).collect();
+    // SAFETY: Both UTF-16 strings are NUL-terminated and live for the call.
+    // No shell command, arguments or working directory are supplied.
+    unsafe { ShellExecuteW(0, action.as_ptr(), url.as_ptr(), null(), null(), 1) > 32 }
+}
+
+#[cfg(not(windows))]
+fn open_authorization(_: &str) -> bool {
+    false
+}
+
 struct DriverState {
     next_id: u64,
     thread_id: Option<String>,
@@ -561,7 +587,19 @@ impl DriverState {
                 }
                 Input::Choice { request, option } => {
                     if let Some(pending) = self.pending_approvals.remove(&request) {
-                        let response = pending.handler.respond(Some(&option));
+                        let response = match pending.handler.choose(&option, open_authorization) {
+                            Ok(response) => response,
+                            Err(reason) => {
+                                self.send_result(
+                                    channel,
+                                    pending.rpc_id,
+                                    json!({
+                                        "action":"cancel", "content":null, "_meta":null
+                                    }),
+                                )?;
+                                return Err(reason);
+                            }
+                        };
                         self.send_result(channel, pending.rpc_id, response)?;
                     }
                 }
@@ -607,8 +645,8 @@ impl DriverState {
     ) -> DriverResult<()> {
         if method == "serverRequest/resolved" {
             if let Some(req_id) = params.get("requestId").filter(|v| !v.is_null()) {
-                let key = rpc_request_key(req_id);
-                self.pending_approvals.remove(&key);
+                self.pending_approvals
+                    .retain(|_, pending| pending.rpc_id != *req_id);
             }
             return Ok(());
         }
@@ -727,7 +765,25 @@ impl DriverState {
             return self.send_result(channel, rpc_id, refusal);
         };
 
-        let request_key = rpc_request_key(&rpc_id);
+        if self
+            .pending_approvals
+            .values()
+            .any(|pending| pending.rpc_id == rpc_id)
+        {
+            return Err("invalid_request");
+        }
+        let request_key = if matches!(&built.handler, ApprovalHandler::ElicitationUrl { .. }) {
+            // Do not expose the caller's RPC id, or reuse its binding if an
+            // earlier request was withdrawn while a click was in flight.
+            let mut nonce = [0u8; 16];
+            getrandom::fill(&mut nonce).map_err(|_| "request_failed")?;
+            format!("url-{:032x}", u128::from_le_bytes(nonce))
+        } else {
+            rpc_request_key(&rpc_id)
+        };
+        if self.pending_approvals.contains_key(&request_key) {
+            return Err("invalid_request");
+        }
         self.pending_approvals.insert(
             request_key.clone(),
             PendingApproval {
@@ -814,6 +870,80 @@ mod tests {
                 sent: Vec::new(),
                 events: Vec::new(),
             }
+        }
+    }
+
+    #[test]
+    fn browser_consent_is_private_single_use_and_distinct_from_authentication() {
+        let mut state = DriverState::new(HashSet::new());
+        state.thread_id = Some("thread".to_owned());
+        let mut io = ScriptedChannel::new(vec![]);
+        let method = "mcpServer/elicitation/request";
+        let mut params = json!({
+            "threadId":"thread", "mode":"url", "serverName":"provider",
+            "url":"https://example.test/authorize?code=private#fragment",
+            "message":"private instructions"
+        });
+        let request = |state: &mut DriverState, io: &mut ScriptedChannel, params: &Value| {
+            state
+                .handle_server_request(io, json!("private-id"), method, params)
+                .unwrap();
+        };
+        request(&mut state, &mut io, &params);
+        let first = state.pending_approvals.keys().next().unwrap().clone();
+        let painted = format!("{:?}", io.events);
+        assert!(painted.contains("https://example.test"));
+        assert!(!painted.contains("private"));
+        assert!(!painted.contains("fragment"));
+        assert!(
+            state
+                .handle_server_request(&mut io, json!("private-id"), method, &params)
+                .is_err()
+        );
+        state
+            .handle_notification(
+                &mut io,
+                "serverRequest/resolved",
+                &json!({"requestId":"private-id"}),
+            )
+            .unwrap();
+        request(&mut state, &mut io, &params);
+        assert!(!state.pending_approvals.contains_key(&first));
+        let handler = state.pending_approvals.drain().next().unwrap().1.handler;
+        let accepted = handler
+            .choose("open_browser_once", |target| {
+                target == params["url"].as_str().unwrap()
+            })
+            .unwrap();
+        assert_eq!(
+            accepted,
+            json!({"action":"accept","content":null,"_meta":null})
+        );
+        for option in ["decline", "accept", "allow_always"] {
+            let handler = approvals::build_permission(method, &params, &HashSet::new())
+                .unwrap()
+                .handler;
+            let reply = handler
+                .choose(option, |_| panic!("unexpected browser launch"))
+                .unwrap();
+            assert_ne!(reply["action"], "accept");
+        }
+        let handler = approvals::build_permission(method, &params, &HashSet::new())
+            .unwrap()
+            .handler;
+        assert_eq!(
+            handler.choose("open_browser_once", |_| false),
+            Err("permission_browser_failed")
+        );
+        for unsafe_url in [
+            "file:///private",
+            "https://private@public.test",
+            "https://127.1",
+            "http://public.test",
+            "https://192.168.0.1",
+        ] {
+            params["url"] = json!(unsafe_url);
+            assert!(approvals::build_permission(method, &params, &HashSet::new()).is_none());
         }
     }
 

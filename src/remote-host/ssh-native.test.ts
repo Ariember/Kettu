@@ -102,6 +102,11 @@ function frame(payload: Uint8Array): Buffer {
 }
 
 describe('native SSH loopback guard and Tokio Duplex bridge', () => {
+  it('never substitutes OpenSSH for an explicitly bound vault credential', () => {
+    const managed = { target: 'alice@devbox', serverId: 'server-1' }
+    expect(() => addressArgs(managed)).toThrow('Managed SSH requires the native desktop')
+  })
+
   it('restricts ssh -W forward destinations strictly to daemon loopback', async () => {
     expect(formatLoopbackForward({ host: '127.0.0.1', port: 4242 })).toBe('127.0.0.1:4242')
     expect(formatLoopbackForward({ host: '::1', port: 4242 })).toBe('[::1]:4242')

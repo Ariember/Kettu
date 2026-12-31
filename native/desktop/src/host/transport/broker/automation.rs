@@ -28,6 +28,8 @@ pub(super) struct Automation {
 #[derive(Clone)]
 struct Binding {
     source: Value,
+    mcp: Vec<String>,
+    skills: Vec<String>,
     round: String,
 }
 

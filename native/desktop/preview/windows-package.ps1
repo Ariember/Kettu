@@ -1,6 +1,6 @@
 #Requires -Version 7.3
 # Run on an interactive Windows desktop. Only address the client started by this test.
-param([Parameter(Mandatory)][string]$Package)
+param([Parameter(Mandatory)][string]$Package, [switch]$Compatibility)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows) {
@@ -70,6 +70,9 @@ function Test-PackagedWindow([switch]$Live) {
     # An inherited --require would stop the bundled service from starting.
     $start.Environment['NODE_OPTIONS'] = '--require=missing-injection.cjs'
     $start.Environment['NODE_PATH'] = $work
+    if (-not $Compatibility) {
+        $start.Environment['PATH'] = "$env:SystemRoot\System32;$env:SystemRoot"
+    }
     if ($Live) {
         $start.ArgumentList.Add('--live')
     }
@@ -141,22 +144,31 @@ function Test-PackagedWindow([switch]$Live) {
             if ((Invoke-IsolatedAgentQuery 'status').enabled -ne $true -or @(Get-DesktopHostProcess $app.Id).Count) {
                 throw 'CLI status did not stay on the broker.'
             }
-            $node = Start-IsolatedAgentWorker $app.Id
-            foreach ($name in 'threads.db', 'usage.db') {
-                if (-not (Test-Path -LiteralPath (Join-Path $state $name) -PathType Leaf)) {
-                    throw "The worker did not open $name."
+            if ($Compatibility) {
+                $node = Start-IsolatedAgentWorker $app.Id
+                foreach ($name in 'threads.db', 'usage.db') {
+                    if (-not (Test-Path -LiteralPath (Join-Path $state $name) -PathType Leaf)) {
+                        throw "The worker did not open $name."
+                    }
                 }
+                if (-not $node.WaitForExit(105000) -or $node.ExitCode -ne 0 -or $app.HasExited) {
+                    throw 'The worker did not return the profile to the broker after idle.'
+                }
+                $node.Dispose()
+                $node = $null
+                if (@(Get-DesktopHostProcess $app.Id).Count -or (Invoke-IsolatedAgentQuery 'status').enabled -ne $true) {
+                    throw 'The listener was lost during idle transfer.'
+                }
+                $node = Start-IsolatedAgentWorker $app.Id
+                Write-Output 'The packaged service started on demand, exited on idle and restarted.'
             }
-            if (-not $node.WaitForExit(105000) -or $node.ExitCode -ne 0 -or $app.HasExited) {
-                throw 'The worker did not return the profile to the broker after idle.'
+            else {
+                $list = Invoke-IsolatedAgentQuery 'list'
+                if ($list.agents -isnot [Array] -or @(Get-DesktopHostProcess $app.Id).Count) {
+                    throw 'Native discovery failed or started a desktop Node process.'
+                }
+                Write-Output 'Native discovery returned the local agent list without Node.'
             }
-            $node.Dispose()
-            $node = $null
-            if (@(Get-DesktopHostProcess $app.Id).Count -or (Invoke-IsolatedAgentQuery 'status').enabled -ne $true) {
-                throw 'The listener was lost during idle transfer.'
-            }
-            $node = Start-IsolatedAgentWorker $app.Id
-            Write-Output 'The packaged service started on demand, exited on idle and restarted.'
         }
         else {
             Write-Output 'Enter on the welcome page started the native host.'
@@ -186,7 +198,17 @@ function Test-PackagedWindow([switch]$Live) {
     }
 }
 
-foreach ($file in 'Oinas.exe', 'runtime/node.exe', 'runtime/desktop.cjs') {
+$required = @('Oinas.exe', 'runtime/kettu-browser-host.exe', 'runtime/kettu-mcp-bridge.exe')
+if ($Compatibility) {
+    $required += @('runtime/node.exe', 'runtime/desktop.cjs', 'runtime/kettu-host.node')
+} else {
+    foreach ($file in 'node.exe', 'desktop.cjs', 'live-host.cjs', 'kettu-host.node', 'agents-cli.cjs', 'node_modules') {
+        if (Test-Path -LiteralPath (Join-Path $Package "runtime/$file")) {
+            throw "Unexpected Node runtime file in the native desktop package: $file"
+        }
+    }
+}
+foreach ($file in $required) {
     if (-not (Test-Path -LiteralPath (Join-Path $Package $file) -PathType Leaf)) {
         throw "The packaged directory is missing $file."
     }

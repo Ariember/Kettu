@@ -807,7 +807,7 @@ fn parse_stored_spec_values(arr: &[Value]) -> Vec<McpSpecValue> {
     out
 }
 
-fn parse_stored_skill(val: &Value) -> Option<StoredSkill> {
+pub(super) fn parse_stored_skill(val: &Value) -> Option<StoredSkill> {
     let obj = val.as_object()?;
     let id = obj.get("id")?.as_str()?;
     let name = obj.get("name")?.as_str()?;

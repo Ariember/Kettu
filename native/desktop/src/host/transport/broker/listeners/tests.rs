@@ -20,9 +20,17 @@ fn response(mut client: Client) -> String {
 
 fn listeners(path: &Path) -> Listeners {
     let mut listeners = None;
-    Listeners::reconcile(&mut listeners, path, Loopback {
-        cli: true, external: true, http: Some(0),
-    }).unwrap();
+    Listeners::reconcile(
+        &mut listeners,
+        path,
+        Loopback {
+            cli: true,
+            external: true,
+            http: Some(0),
+        },
+        false,
+    )
+    .unwrap();
     listeners.unwrap()
 }
 
@@ -193,4 +201,131 @@ fn external_mcp_rejects_bad_origins_then_initializes_lists_and_closes() {
     assert!(response(send("POST", &token, &header, "{}")).starts_with("HTTP/1.1 404"));
     finish(connection);
     assert!(Client::connect((LOOPBACK, port)).is_err());
+}
+
+#[test]
+#[cfg(not(feature = "compat-host"))]
+fn native_cli_restarts_with_the_profile_and_rejects_previous_credentials() {
+    use super::super::tests::{cold, finish};
+    let dir = tempfile::tempdir().unwrap();
+    let profile = resolve_profile(Some(dir.path()), cfg!(feature = "bundled-host")).unwrap();
+    let lock = ProfileLock::acquire(&profile).unwrap();
+    fs::write(
+        profile.join("settings.json"),
+        r#"{"version":1,"cli":{"agents":{"enabled":true}}}"#,
+    )
+    .unwrap();
+    lock.release().unwrap();
+    let file = profile.join("mcp-bridge.txt");
+    let mut previous: Option<String> = None;
+    for _ in 0..2 {
+        let connection = cold(dir.path());
+        let address = fs::read_to_string(&file).unwrap();
+        let port = address
+            .lines()
+            .find_map(|l| l.strip_prefix("url=http://127.0.0.1:"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let key = address
+            .lines()
+            .find_map(|l| l.strip_prefix("key="))
+            .unwrap();
+        let auth = format!("Authorization: Bearer {key}\r\n");
+        let list = r#"{"action":"list"}"#;
+        if let Some(stale) = previous.replace(auth.clone()) {
+            assert!(response(open(port, &stale, list)).starts_with("HTTP/1.1 401"));
+        }
+        let raw = response(open(port, &auth, list));
+        let reply: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(reply["ok"], true);
+        assert!(reply["data"]["agents"].is_array());
+        assert!(response(open(port, &auth, r#"{"action":"run"}"#)).starts_with("HTTP/1.1 503"));
+        assert!(
+            response(open(port, &auth, r#"{"action":"status"}"#)).contains(r#""enabled":true"#)
+        );
+        finish(connection);
+        assert!(!file.exists());
+    }
+}
+
+#[test]
+#[cfg(not(feature = "compat-host"))]
+#[ignore = "runs the separately built native MCP bridge against the local broker"]
+fn native_bridge_and_broker_discover_agents_across_restart() {
+    use super::super::tests::{cold, finish};
+    let bridge = PathBuf::from(
+        std::env::var_os("KETTU_TEST_BRIDGE").expect("set KETTU_TEST_BRIDGE to the native helper"),
+    );
+    assert!(bridge.is_absolute() && bridge.is_file());
+    let dir = tempfile::tempdir().unwrap();
+    let profile = resolve_profile(Some(dir.path()), cfg!(feature = "bundled-host")).unwrap();
+    let lock = ProfileLock::acquire(&profile).unwrap();
+    fs::write(
+        profile.join("settings.json"),
+        r#"{"version":1,"cli":{"agents":{"enabled":true}}}"#,
+    )
+    .unwrap();
+    lock.release().unwrap();
+    for _ in 0..2 {
+        let connection = cold(dir.path());
+        for action in ["status", "list"] {
+            let output = std::process::Command::new(&bridge)
+                .args(["agents", action, "--json", "--data"])
+                .arg(&profile)
+                .env_remove("NODE_OPTIONS")
+                .env_remove("NODE_PATH")
+                .env_remove("PATH")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{action} failed");
+            let data: Value = serde_json::from_slice(&output.stdout).unwrap();
+            if action == "status" {
+                assert_eq!(data["enabled"], true)
+            } else {
+                assert!(data["agents"].is_array())
+            }
+        }
+        finish(connection);
+        assert!(!profile.join("mcp-bridge.txt").exists());
+    }
+}
+
+#[test]
+fn native_cli_lists_only_after_authentication_without_a_worker_invitation() {
+    let dir = tempfile::tempdir().unwrap();
+    let roles = dir.path().join("marketplace/roles");
+    fs::create_dir_all(&roles).unwrap();
+    fs::write(roles.join("reviewer.md"),"---\nname: Reviewer\ndescription: Check a diff\nagent: codex\n---\nPrivate role instructions").unwrap();
+    let mut listeners = None;
+    Listeners::reconcile(
+        &mut listeners,
+        dir.path(),
+        Loopback {
+            cli: true,
+            ..Default::default()
+        },
+        true,
+    )
+    .unwrap();
+    let listeners = listeners.unwrap();
+    let port = listeners.ports.port;
+    let body = r#"{"action":"list","agent":"codex"}"#;
+    let header = format!("Authorization: Bearer {}\r\n", listeners.ports.key);
+    assert!(!response(open(port, "", body)).contains(r#""agents""#));
+    let reply = response(open(port, &header, body));
+    let data: Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(data["ok"], true);
+    assert_eq!(data["data"]["roles"][0]["name"], "Reviewer");
+    assert_eq!(data["data"]["roles"][0]["description"], "Check a diff");
+    assert!(!reply.contains("Private role instructions"));
+    assert!(
+        data["data"]["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["id"] == "codex")
+    );
+    assert!(response(open(port, &header, r#"{"action":"run"}"#)).starts_with("HTTP/1.1 503"));
+    assert!(listeners.pending.is_empty());
 }

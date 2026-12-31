@@ -35,6 +35,34 @@ impl Profile {
 }
 
 #[test]
+fn review_links_read_only_the_bound_project_and_current_session() {
+    let p = Profile::new();
+    let path = p.dir.path();
+    let projects = &p.projects;
+    let read = |session: &str, data: &Value| read::service(path, projects, session, data, true);
+    p.invoke(
+        "remember",
+        json!({"title":"Tools","description":"usage","body":"Use tests"}),
+    )
+    .unwrap();
+    let overview = read("s", &json!({"action":"overview"})).unwrap();
+    assert_eq!(overview["projects"][0]["count"], 1);
+    assert_eq!(overview["projects"][0]["path"], projects[0].0);
+    assert_eq!(overview["globalCount"], 0);
+    let entry = json!({"layer":"project","memoryId":"tools"});
+    let mut target = read::card_target(path, projects, "s", &entry).unwrap();
+    let id = target.as_object_mut().unwrap().remove("entryId").unwrap();
+    let mut get = json!({"action":"get","scope":target,"id":id});
+    let detail = read("s", &get).unwrap();
+    assert_eq!(detail["entry"]["body"], "Use tests");
+    assert_eq!(detail["entry"]["readOnly"], true);
+    assert_eq!(read("b", &get), Err(DENIED));
+    get["scope"]["project"] = json!("other");
+    assert_eq!(read("s", &get), Err(DENIED));
+    assert_eq!(read::card_target(path, &[], "s", &entry), Err(DENIED));
+}
+
+#[test]
 fn project_and_global_index_round_trip_and_deletion_checksum() {
     let p = Profile::new();
     let dir = p
@@ -182,4 +210,117 @@ fn user_index_and_malformed_metadata_are_preserved() {
         fs::read_to_string(dir.join("notes.md")).unwrap(),
         "# Notes\ntext\n"
     );
+}
+
+#[test]
+fn proposals_wait_for_the_user_and_undo_checks_the_written_revision() {
+    let p = Profile::new();
+    let path = p.dir.path();
+    let mut journal = Journal::default();
+    let draft =
+        json!({"layer":"global","title":"Tools","description":"tooling","body":"Run tests"});
+    let (result, mut proposed) = journal
+        .write(
+            path,
+            &p.projects,
+            "s",
+            "remember",
+            draft.as_object().unwrap(),
+            false,
+        )
+        .unwrap();
+    assert_eq!(result["saved"], false);
+    assert!(!path.join("memory/global/tools.md").exists());
+    journal
+        .decide(path, &p.projects, "s", &mut proposed, "remember")
+        .unwrap();
+    assert_eq!(proposed["status"], "accepted");
+    let change = json!({"layer":"global","id":"tools","body":"Different"});
+    let (_, mut update) = journal
+        .write(
+            path,
+            &p.projects,
+            "s",
+            "update_memory",
+            change.as_object().unwrap(),
+            true,
+        )
+        .unwrap();
+    journal
+        .decide(path, &p.projects, "s", &mut update, "undo")
+        .unwrap();
+    let key = json!({"layer":"global","id":"tools"});
+    assert_eq!(
+        p.invoke("read_memory", key.clone()).unwrap()["body"],
+        "Run tests"
+    );
+    let (_, mut removed) = journal
+        .write(
+            path,
+            &p.projects,
+            "s",
+            "forget_memory",
+            key.as_object().unwrap(),
+            true,
+        )
+        .unwrap();
+    let mut reopened = Journal::default();
+    reopened
+        .decide(path, &p.projects, "s", &mut removed, "undo")
+        .unwrap();
+    assert_eq!(
+        p.invoke("read_memory", key.clone()).unwrap()["body"],
+        "Run tests"
+    );
+    let (_, mut update) = journal
+        .write(
+            path,
+            &p.projects,
+            "s",
+            "update_memory",
+            change.as_object().unwrap(),
+            true,
+        )
+        .unwrap();
+    p.invoke(
+        "update_memory",
+        json!({"layer":"global","id":"tools","body":"Newer"}),
+    )
+    .unwrap();
+    assert_eq!(
+        journal.decide(path, &p.projects, "s", &mut update, "undo"),
+        Err("conflict")
+    );
+    assert_eq!(p.invoke("read_memory", key).unwrap()["body"], "Newer");
+}
+
+#[test]
+fn undo_does_not_restore_a_memory_deleted_again_elsewhere() {
+    let p = Profile::new();
+    let path = p.dir.path();
+    let mut journal = Journal::default();
+    let item = json!({"layer":"global","title":"Tools","description":"tooling","body":"Original"});
+    let key = json!({"layer":"global","id":"tools"});
+    p.invoke("remember", item).unwrap();
+    let (_, mut deleted) = journal
+        .write(
+            path,
+            &p.projects,
+            "s",
+            "forget_memory",
+            key.as_object().unwrap(),
+            true,
+        )
+        .unwrap();
+    p.invoke(
+        "remember",
+        json!({"layer":"global","title":"Tools","description":"tooling","body":"Replacement"}),
+    )
+    .unwrap();
+    p.invoke("forget_memory", key).unwrap();
+    assert_eq!(
+        journal.decide(path, &p.projects, "s", &mut deleted, "undo"),
+        Err("conflict")
+    );
+    assert!(!path.join("memory/global/tools.md").exists());
 }

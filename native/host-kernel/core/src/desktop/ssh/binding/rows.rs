@@ -31,6 +31,8 @@ const PAIRING_LINK_PREFIX: &str = "https://kettu.sh/pair#";
 enum SavedRowRoute {
     Ssh {
         target: String,
+        daemon_port: u16,
+        server_id: Option<String>,
         ssh_port: Option<u16>,
         has_identity_file: bool,
         startup: StartupMode,
@@ -67,6 +69,8 @@ impl SavedRow {
         let (is_ssh, route) = match record.transport {
             SavedTransport::Ssh(SavedSshRoute {
                 target,
+                port,
+                server_id,
                 ssh_port,
                 identity_file,
                 startup,
@@ -78,6 +82,8 @@ impl SavedRow {
                     true,
                     SavedRowRoute::Ssh {
                         target: sanitized_target,
+                        daemon_port: port,
+                        server_id,
                         ssh_port,
                         has_identity_file: identity_file.is_some(),
                         startup,
@@ -250,6 +256,8 @@ impl SavedRow {
         match &self.route {
             SavedRowRoute::Ssh {
                 target,
+                server_id,
+                daemon_port: _,
                 ssh_port,
                 has_identity_file,
                 startup,
@@ -276,6 +284,9 @@ impl SavedRow {
                     obj.insert("sshFailure".to_owned(), failure);
                 }
                 obj.insert("sshTarget".to_owned(), Value::String(target.clone()));
+                if let Some(id) = server_id {
+                    obj.insert("sshServerId".to_owned(), Value::String(id.clone()));
+                }
                 if let Some(port) = ssh_port {
                     obj.insert("sshPort".to_owned(), json!(*port));
                 }
@@ -636,6 +647,8 @@ mod tests {
             last_online_at: Some(1_700_000_100_000),
             route: SavedRowRoute::Ssh {
                 target: "alice@build-box".to_owned(),
+                daemon_port: 47821,
+                server_id: None,
                 ssh_port: Some(2222),
                 has_identity_file: true,
                 startup,
@@ -985,6 +998,8 @@ mod tests {
             last_online_at: None,
             route: SavedRowRoute::Ssh {
                 target: "dev-box".to_owned(),
+                daemon_port: 47821,
+                server_id: None,
                 ssh_port: None,
                 has_identity_file: false,
                 startup: StartupMode::OnLaunch,

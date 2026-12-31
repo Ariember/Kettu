@@ -27,7 +27,7 @@
 >
 > 为与上游 Kettu 的 Electron 桌面版区分，我们将 **Rust + GPUI** 版更名为 **Oinas**。本仓库（`Ariember/Oinas`）独立维护，源自 [**KettuAI/Kettu**](https://github.com/KettuAI/Kettu)，感谢原作者 [`@Amigoer`](https://github.com/Amigoer) 和 Kettu 社区。
 >
-> Oinas 沿用 Kettu 的 Node.js / TypeScript 宿主服务，开发和发布均在 `main` 分支进行。如需上游官方签名的 Electron 安装包、文档或移动端应用，请访问 [**KettuAI/Kettu**](https://github.com/KettuAI/Kettu) 或 [kettu.sh](https://www.kettu.sh/zh-CN/)。
+> Oinas 的桌面宿主使用 Rust，开发和发布均在 `main` 分支进行。如需上游官方签名的 Electron 安装包、文档或移动端应用，请访问 [**KettuAI/Kettu**](https://github.com/KettuAI/Kettu) 或 [kettu.sh](https://www.kettu.sh/zh-CN/)。
 
 ## Rust + GPUI 重构说明
 
@@ -35,13 +35,13 @@ Oinas 是面向终端编码 Agent 的桌面工作台——它本身不实现任�
 
 在本项目中，[`native/desktop`](./native/desktop) 下的桌面界面完全使用 **Rust** 与 [**GPUI**](https://github.com/zed-industries/gpui) 重写，将 I/O 与 Agent 运行时隔离在 UI 线程之外，同时保持对 Kettu 现有后端服务协议的兼容：
 
-| 层级                 | 技术栈      | 职责                                                                                                           |
-| :------------------- | :---------- | :------------------------------------------------------------------------------------------------------------- |
-| **原生桌面界面**     | Rust + GPUI | 窗口渲染、侧边栏、分屏、输入框、流式 Markdown、工具与审批卡片、文件编辑、Git 视图、内置终端与菜单              |
-| **HTML 预览**        | WebView     | Windows 内嵌 WebView2，macOS 和 Linux 在独立的 WebKit 窗口中打开离线预览。                                     |
-| **本地宿主**         | Rust        | 在后台处理文件、多根项目、终端、搜索、偏好设置、会话历史、用量和产物。需要智能体或在线服务时按需启动 Node.js。 |
-| **内置本地运行时**   | Node.js     | 随安装包和独立构建一起打包于可执行文件旁的 `runtime/` 目录，无需目标机器预装全局 Node.js                       |
-| **复用的宿主服务层** | TypeScript  | Agent 协议驱动（`agent-host`）、PTY 终端（`terminal-host`）、设备与远程                                        |
+| 层级                 | 技术栈      | 职责                                                                                              |
+| :------------------- | :---------- | :------------------------------------------------------------------------------------------------ |
+| **原生桌面界面**     | Rust + GPUI | 窗口渲染、侧边栏、分屏、输入框、流式 Markdown、工具与审批卡片、文件编辑、Git 视图、内置终端与菜单 |
+| **HTML 预览**        | WebView     | Windows 内嵌 WebView2，macOS 和 Linux 在独立的 WebKit 窗口中打开离线预览。                        |
+| **本地宿主**         | Rust        | 处理本机智能体协议、内置工具、会话、项目、终端及后台任务。                                        |
+| **桌面运行环境**     | 原生        | 默认包包含原生辅助程序。智能体 CLI 和外部 MCP 服务可能有各自的运行环境要求。                      |
+| **复用的宿主服务层** | TypeScript  | Agent 协议驱动（`agent-host`）、PTY 终端（`terminal-host`）、设备与远程                           |
 
 ### 实测体积与性能对比（Windows x64）
 
@@ -95,7 +95,7 @@ pnpm install --frozen-lockfile
 pnpm dev --zh
 ```
 
-生成自带运行时的独立桌面目录：
+[默认桌面包](./native/desktop/README.md#package-the-desktop) 无需 Node 宿主即可运行。部分 SDK、高级自动化和连接功能仍需可选的兼容构建。SSH 和 WSL 主机上的 Oinas 守护进程仍使用 Node。源码构建使用 Node 和 pnpm，Windows 开发启动器使用 PowerShell 7。外部 MCP 服务和智能体 CLI 有各自的运行环境要求。
 
 ```sh
 pnpm package:gpui

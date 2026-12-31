@@ -16,6 +16,8 @@ import { buildWebSurface } from './web-surface/build.mjs'
 
 const desktop = import.meta.dirname
 const root = resolve(desktop, '../..')
+const compatibility = process.argv.includes('--with-node')
+const features = compatibility ? 'bundled-host,compat-host' : 'bundled-host'
 const target = process.platform + '-' + process.arch
 const suffix = process.platform === 'win32' ? '.exe' : ''
 
@@ -64,7 +66,7 @@ async function nodeLicense() {
 }
 
 async function assemble(dir) {
-  if (process.config.variables.node_shared) {
+  if (compatibility && process.config.variables.node_shared) {
     throw new Error('Packaging requires a standalone Node.js distribution')
   }
   const host = run('rustc', ['-vV']).match(/^host: (.+)$/m)?.[1]
@@ -75,7 +77,7 @@ async function assemble(dir) {
       '--locked',
       '--format-version=1',
       '--features',
-      'bundled-host',
+      features,
       '--filter-platform',
       host,
     ]),
@@ -85,16 +87,7 @@ async function assemble(dir) {
   await buildWithHtmlMarkers(metadata, async (config) => {
     execFileSync(
       'cargo',
-      [
-        '--config',
-        config,
-        'build',
-        '--release',
-        '--locked',
-        '--offline',
-        '--features',
-        'bundled-host',
-      ],
+      ['--config', config, 'build', '--release', '--locked', '--offline', '--features', features],
       { cwd: desktop, windowsHide: true, stdio: 'inherit' },
     )
     await copyFile(join(metadata.target_directory, 'release', 'kettu-desktop' + suffix), binary)
@@ -107,57 +100,73 @@ async function assemble(dir) {
   const runtime = join(dir, 'runtime')
   await mkdir(runtime)
   buildWebSurface(runtime)
-  await Promise.all([
-    buildHostKernel(runtime),
-    build({
-      configFile: join(desktop, 'preview/vite.live.config.mts'),
-      mode: 'desktop',
-      build: { outDir: runtime },
-    }),
-  ])
-  const kernel = JSON.parse(
-    run('cargo', [
-      'metadata',
-      '--locked',
-      '--offline',
-      '--format-version=1',
-      '--filter-platform',
-      host,
-      '--manifest-path',
-      join(root, 'native/host-kernel/Cargo.toml'),
-    ]),
-  )
+  const dependencies = [...metadata.packages, ...scriptPackages]
+  if (compatibility) {
+    await Promise.all([
+      buildHostKernel(runtime),
+      build({
+        configFile: join(desktop, 'preview/vite.live.config.mts'),
+        mode: 'desktop',
+        build: { outDir: runtime },
+      }),
+    ])
+    const kernel = JSON.parse(
+      run('cargo', [
+        'metadata',
+        '--locked',
+        '--offline',
+        '--format-version=1',
+        '--filter-platform',
+        host,
+        '--manifest-path',
+        join(root, 'native/host-kernel/Cargo.toml'),
+      ]),
+    )
+    dependencies.push(...kernel.packages)
+    await copyFile(process.execPath, join(runtime, 'node' + suffix))
+    await writeFile(join(runtime, 'LICENSE-node'), await nodeLicense())
+    await copyPeers(runtime, { root })
+    await copyDevices(runtime, { root })
+    for (const name of [
+      'desktop.cjs',
+      'live-host.cjs',
+      'kettu-host.node',
+      'LICENSE-Pinara',
+      'thread-worker.cjs',
+      'usage-worker.cjs',
+      'session-router.cjs',
+      'agy-worker.cjs',
+      'cline-host.cjs',
+      'agents-cli.cjs',
+      'device-worker.cjs',
+      'third-party-notices.txt',
+    ]) {
+      await access(join(runtime, name))
+    }
+  }
   for (const name of ['LICENSE', 'LICENSE-EXCEPTION']) {
     await copyFile(join(root, name), join(dir, name))
   }
-  const packages = new Map(
-    [...metadata.packages, ...kernel.packages, ...scriptPackages].map((pkg) => [pkg.id, pkg]),
-  )
+  const packages = new Map(dependencies.map((pkg) => [pkg.id, pkg]))
   await writeFile(join(dir, 'rust-notices.txt'), await rustNotices(packages.values()))
-  await copyFile(process.execPath, join(runtime, 'node' + suffix))
-  await writeFile(join(runtime, 'LICENSE-node'), await nodeLicense())
-  await copyPeers(runtime, { root })
-  await copyDevices(runtime, { root })
-  await copyCuaDriver(runtime, { root })
+  if (!(await copyCuaDriver(runtime, { root }))) {
+    process.stderr.write(
+      'Computer use unavailable in this package. Run pnpm fetch:cua-driver before packaging.\n',
+    )
+  }
   await copyInstalledWeb(runtime)
   await buildNativeHelper(join(root, 'native/browser-host'), runtime)
   await buildNativeHelper(join(root, 'native/mcp-bridge'), runtime)
+  if (!compatibility) {
+    for (const file of ['node' + suffix, 'kettu-host.node', 'desktop.cjs', 'live-host.cjs']) {
+      if (await exists(join(runtime, file)))
+        throw new Error('Unexpected desktop host file: ' + file)
+    }
+  }
   for (const name of [
-    'desktop.cjs',
-    'live-host.cjs',
-    'kettu-host.node',
-    'LICENSE-Pinara',
     'kettu-browser-host' + suffix,
-    ...(process.platform === 'win32' ? [] : ['kettu-web-surface']),
-    'thread-worker.cjs',
-    'usage-worker.cjs',
-    'session-router.cjs',
-    'agy-worker.cjs',
-    'cline-host.cjs',
-    'agents-cli.cjs',
     'kettu-mcp-bridge' + suffix,
-    'device-worker.cjs',
-    'third-party-notices.txt',
+    ...(process.platform === 'win32' ? [] : ['kettu-web-surface']),
   ]) {
     await access(join(runtime, name))
   }
@@ -168,7 +177,7 @@ await mkdir(dist, { recursive: true })
 const stage = await mkdtemp(join(dist, '.gpui-'))
 try {
   await assemble(stage)
-  const name = 'Oinas-GPUI-' + target
+  const name = 'Oinas-GPUI-' + target + (compatibility ? '-compat' : '')
   const final = join(dist, name + ((await exists(join(dist, name))) ? '-' + stage.slice(-6) : ''))
   await rename(stage, final)
   process.stdout.write('Packaged ' + join(final, 'Oinas' + suffix) + '\n')

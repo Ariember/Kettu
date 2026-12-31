@@ -285,6 +285,29 @@ fn servers_for_platform(
     project: &Path,
     is_windows: bool,
 ) -> Result<Vec<Value>, &'static str> {
+    select_servers(profile, raw, agent, project, is_windows, None)
+}
+
+/// Background turns may use only dependencies named by the workflow. Check the
+/// grant and the project scope before resolving command lines or credentials.
+pub fn required_servers(
+    profile: &Path,
+    raw: &Value,
+    agent: &str,
+    project: &Path,
+    required: &[String],
+) -> Result<Vec<Value>, &'static str> {
+    select_servers(profile, raw, agent, project, cfg!(windows), Some(required))
+}
+
+fn select_servers(
+    profile: &Path,
+    raw: &Value,
+    agent: &str,
+    project: &Path,
+    is_windows: bool,
+    required: Option<&[String]>,
+) -> Result<Vec<Value>, &'static str> {
     let harness = validate_agent(agent)?;
     let project_path = validate_project_path(project, is_windows)?;
     let (profile_exists, root) = load_effective_settings(profile, raw)?;
@@ -322,6 +345,18 @@ fn servers_for_platform(
         active.push(server);
     }
 
+    if let Some(required) = required {
+        let mut ids = HashSet::new();
+        for key in required {
+            let mut matching = active.iter().filter(|s| &s.id == key || &s.name == key);
+            let server = matching.next().ok_or("mcp_unavailable")?;
+            if matching.next().is_some() {
+                return Err("conflict");
+            }
+            ids.insert(server.id.clone());
+        }
+        active.retain(|s| ids.contains(&s.id));
+    }
     if active.is_empty() {
         return Ok(Vec::new());
     }
@@ -859,9 +894,24 @@ fn build_turn_entry(
             env,
             runtime,
         } => {
-            if runtime.is_some() {
-                return Err(NEEDS_HOST);
-            }
+            // A package-local MCP script belongs to the external server. Its
+            // interpreter must never be taken from the desktop installation.
+            let command = if runtime.is_some() {
+                let script = Path::new(args.first().ok_or(NEEDS_HOST)?);
+                if !script.is_absolute()
+                    || !script.is_file()
+                    || !matches!(
+                        script.extension().and_then(|s| s.to_str()),
+                        Some("js" | "mjs" | "cjs")
+                    )
+                    || !matches!(command.as_str(), "node" | "node.exe")
+                {
+                    return Err(NEEDS_HOST);
+                }
+                "node"
+            } else {
+                command
+            };
             let (resolved_cmd, resolved_args) =
                 resolve_stdio_command(command, args, harness, is_windows)?;
             let resolved_env = resolve_stdio_env(env, has_market_keys)?;

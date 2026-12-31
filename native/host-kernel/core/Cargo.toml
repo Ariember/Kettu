@@ -13,9 +13,9 @@ remote = ["dep:base64", "dep:flate2", "dep:sha2"]
 desktop = [
     "dep:form_urlencoded", "dep:futures-util", "dep:hmac", "dep:subtle",
     "dep:tokio", "tokio/rt", "tokio/time", "tokio/macros", "tokio/net", "tokio/sync", "tokio/io-util",
-    "dep:tokio-tungstenite",
+    "dep:tokio-tungstenite", "dep:rustls", "dep:webpki-roots",
     "remote", "dep:notify", "dep:encoding_rs", "dep:getrandom", "dep:jiff",
-    "dep:ring", "dep:quick-xml", "dep:reqwest", "dep:rusqlite", "dep:regex", "dep:tempfile",
+    "dep:ring", "dep:quick-xml", "dep:reqwest", "dep:rusqlite", "dep:russh", "dep:regex", "dep:tempfile",
     "dep:snow", "dep:time", "dep:toml", "dep:unicode-normalization", "dep:zip", "dep:zstd",
 ]
 
@@ -30,7 +30,10 @@ hmac = { version = "0.12.1", optional = true }
 quick-xml = { version = "0.41", optional = true }
 reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "json", "rustls-tls"], optional = true }
 ring = { version = "0.17.14", optional = true }
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+webpki-roots = { version = "1", optional = true }
 rusqlite = { version = "0.43", features = ["bundled", "functions"], optional = true }
+russh = { version = "0.67.1", default-features = false, features = ["ring", "cipher-aes-gcm", "cipher-aes-ctr", "key-encryption", "key-ecdsa", "key-rsa"], optional = true }
 jiff = { version = "0.2.46", optional = true }
 memchr = "2"
 notify = { version = "9", optional = true }

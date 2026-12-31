@@ -853,7 +853,7 @@ fn is_public_ipv6(ip: std::net::Ipv6Addr) -> bool {
 
 /// Extracts a safe `scheme://host[:port]` origin from an authorization URL, matching
 /// `authorizationOrigin` in `native/desktop/preview/authorization-url.ts`.
-pub(super) fn authorization_origin(target: &str) -> Option<String> {
+pub(in crate::desktop) fn authorization_origin(target: &str) -> Option<String> {
     if target.is_empty()
         || utf16_len(target) > MAX_BROWSER_URL_CHARS
         || has_unsafe_url_chars(target)
@@ -1006,7 +1006,7 @@ fn has_url_scheme_token(s: &str) -> bool {
 }
 
 /// Mirrors `sanitizeAuthorizationServer` in `native/desktop/preview/protocol.ts`.
-pub(super) fn sanitize_authorization_server(raw: Option<&str>) -> Option<String> {
+pub(in crate::desktop) fn sanitize_authorization_server(raw: Option<&str>) -> Option<String> {
     let value = raw?;
     if utf16_len(value) > 10_000 || trim_js(value).is_empty() || value.contains('\0') {
         return None;
@@ -1407,7 +1407,7 @@ fn is_hex_oid(oid: &str) -> bool {
 // Individual review entry projectors (after `settled()` semantics)
 // ---------------------------------------------------------------------------
 
-pub(super) fn project_review_entry(
+pub(crate) fn project_review_entry(
     entry: &Map<String, Value>,
 ) -> Result<Option<Value>, &'static str> {
     let kind = entry
@@ -1687,10 +1687,7 @@ fn project_memory(entry: &Map<String, Value>) -> Result<Value, &'static str> {
         .get("status")
         .and_then(Value::as_str)
         .ok_or(ERR_NEEDS_HOST)?;
-    // Pending proposed memory writes remain interactive; delegate to Node.
-    if raw_status == "proposed" {
-        return Err(ERR_NEEDS_HOST);
-    }
+    let pending = raw_status == "proposed";
 
     #[derive(Serialize)]
     struct DraftDigest<'a> {
@@ -1729,6 +1726,7 @@ fn project_memory(entry: &Map<String, Value>) -> Result<Value, &'static str> {
         .and_then(Value::as_str)
         .ok_or(ERR_NEEDS_HOST)?;
     let status = match raw_status {
+        "proposed" => "pending",
         "written" | "accepted" => "applied",
         "undone" => "undone",
         "declined" => "declined",
@@ -1753,7 +1751,7 @@ fn project_memory(entry: &Map<String, Value>) -> Result<Value, &'static str> {
             .and_then(Value::as_str),
         MAX_VALUE_CHARS,
     )?;
-    let (body_preview, _) = sanitize_multiline(
+    let (body_preview, truncated) = sanitize_multiline(
         draft.and_then(|d| d.get("body")).and_then(Value::as_str),
         MAX_MEMORY_PREVIEW_CHARS,
     )?;
@@ -1770,7 +1768,14 @@ fn project_memory(entry: &Map<String, Value>) -> Result<Value, &'static str> {
 
     let has_undo = entry.get("undo").is_some_and(|v| !v.is_null());
     let mut actions = Vec::new();
-    if raw_status == "written" && has_undo {
+    if pending {
+        if !item_title.is_empty() && (action == "forget" || draft.is_some() && !truncated) {
+            actions.push(
+                json!({"id":"remember","style":if action=="forget" {"danger"} else {"primary"}}),
+            );
+        }
+        actions.push(json!({"id":"skip","style":"secondary"}));
+    } else if raw_status == "written" && has_undo {
         actions.push(json!({ "id": "undo", "style": "secondary" }));
     }
 
@@ -1824,7 +1829,21 @@ fn project_memory(entry: &Map<String, Value>) -> Result<Value, &'static str> {
     review.insert("kind".to_owned(), Value::String("memory".to_owned()));
     review.insert("status".to_owned(), Value::String(status.to_owned()));
     review.insert("digest".to_owned(), Value::String(digest));
-    review.insert("risk".to_owned(), Value::String("info".to_owned()));
+    let risk = match (pending, layer, action) {
+        (false, _, _) => "info",
+        (true, "global", _) | (true, _, "forget") => "high",
+        _ => "caution",
+    };
+    review.insert("risk".to_owned(), json!(risk));
+    if pending && layer == "global" {
+        review.insert(
+            "warning".to_owned(),
+            json!("Global memory applies across all projects."),
+        );
+    }
+    if pending && actions.len() == 1 {
+        review.insert("unsupported".to_owned(), json!("incomplete_scope"));
+    }
     review.insert("op".to_owned(), Value::String(action.to_owned()));
     review.insert(
         "memory".to_owned(),

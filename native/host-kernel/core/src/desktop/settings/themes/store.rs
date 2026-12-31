@@ -2190,6 +2190,47 @@ fn parse_option_patch(
     Some(patch)
 }
 
+/// Only standalone color themes can be exchanged without an asset manifest.
+pub(crate) fn sync_theme_manifest(raw: &Value) -> Option<Value> {
+    let (theme, refs) = parse_theme_manifest(&serde_json::to_string(raw).ok()?)?;
+    if !refs.is_empty()
+        || raw.as_object()?.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "kettuTheme" | "name" | "author" | "version" | "light" | "dark"
+            )
+        })
+    {
+        return None;
+    }
+    let mut out = json!({"format":theme.format,"name":theme.name});
+    if let Some(author) = theme.author {
+        out["author"] = json!(author);
+    }
+    if let Some(version) = theme.version {
+        out["version"] = json!(version);
+    }
+    for (mode, variant) in [("light", theme.light), ("dark", theme.dark)] {
+        if let Some(v) = variant {
+            if raw[mode]
+                .as_object()?
+                .keys()
+                .any(|k| !matches!(k.as_str(), "colors" | "code"))
+                || raw[mode]
+                    .get("colors")
+                    .is_some_and(|c| c.as_object().is_none_or(|o| o.len() != v.colors.len()))
+            {
+                return None;
+            }
+            out[mode] = json!({"colors":v.colors});
+            if let Some(code) = v.code {
+                out[mode]["code"] = json!(code);
+            }
+        }
+    }
+    Some(out)
+}
+
 fn parse_theme_manifest(source: &str) -> Option<(Theme, Vec<AssetRef>)> {
     if source.len() > THEME_MAX_BYTES {
         return None;

@@ -26,7 +26,10 @@ mod workspaces;
 #[cfg(test)]
 mod service_tests;
 
+pub(crate) use patch::check_sync_patch;
 pub use service::service;
+pub use themes::installed_themes;
+pub(crate) use themes::sync_theme_manifest;
 
 use crate::desktop::agents::catalog::{
     HARNESS_ORDER as HARNESS_IDS, RETIRED_HARNESSES as RETIRED_HARNESS_IDS, harness_of,

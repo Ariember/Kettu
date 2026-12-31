@@ -774,6 +774,7 @@ pub(super) fn commit_delivery(
 
     let session = &mut bot_sessions.sessions[session_idx];
     session.waiting.push(WebhookWaitingCall {
+        policy: hook_meta.policy,
         delivery_id: commit.webhook.delivery_id.clone(),
         at: delivery_at,
         title,
@@ -991,6 +992,7 @@ fn validate_lease(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct WebhookWaitingCall {
+    policy: Option<String>,
     delivery_id: String,
     at: i64,
     title: String,
@@ -1010,6 +1012,9 @@ impl WebhookWaitingCall {
         map.insert("at".to_owned(), Value::from(self.at));
         map.insert("title".to_owned(), Value::String(self.title.clone()));
         map.insert("data".to_owned(), Value::String(self.data.clone()));
+        if let Some(policy) = &self.policy {
+            map.insert("policyDigest".into(), Value::String(policy.clone()));
+        }
         map.insert(
             "key".to_owned(),
             self.key
@@ -1305,6 +1310,13 @@ fn parse_waiting_call_strict(raw: &Value) -> Result<WebhookWaitingCall, StateErr
         _ => return Err(StateError::WrongShape),
     };
     Ok(WebhookWaitingCall {
+        policy: match obj.get("policyDigest") {
+            None => None,
+            Some(Value::String(s)) if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                Some(s.clone())
+            }
+            _ => return Err(StateError::WrongShape),
+        },
         delivery_id,
         at,
         title,
@@ -1579,6 +1591,7 @@ fn serialize_runtime_root(root: &Map<String, Value>) -> Result<Vec<u8>, StateErr
 // ---------------------------------------------------------------------------
 
 struct BotHookMeta {
+    policy: Option<String>,
     name: String,
     place: String,
     max_daily: Option<i64>,
@@ -1690,6 +1703,7 @@ fn load_bot_webhook_meta(
     }
 
     Ok(BotHookLookup::Ready(BotHookMeta {
+        policy: work::policy_digest(&raw_bot, &Value::Object(item.clone())),
         name,
         place,
         max_daily: bot.limits.max_daily,

@@ -1700,7 +1700,7 @@ pub(crate) fn normalize_ssh_server_name(raw: &str) -> String {
     capped.trim_end().to_owned()
 }
 
-fn is_invisible_name_char(c: char) -> bool {
+pub(super) fn is_invisible_name_char(c: char) -> bool {
     if c.is_control() || c == '\u{2800}' || ('\u{FFF9}'..='\u{FFFB}').contains(&c) {
         return true;
     }

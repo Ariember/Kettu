@@ -1243,7 +1243,8 @@ fn handle_sync_configure(
             st.sync_revision != 0
                 && st.sync_revision == revision
                 && st.last_sync_cloud == Some(settings.cloud)
-                && st.last_sync_account_hash == current_account_id.as_deref().map(sync_account_dir_hash),
+                && st.last_sync_account_hash
+                    == current_account_id.as_deref().map(sync_account_dir_hash),
         )
     });
     if issued_rev == 0 {
@@ -1442,6 +1443,12 @@ fn issue_sync_snapshot(
         st.last_sync_cloud = Some(cloud);
         st.last_sync_account_hash = account_id.as_deref().map(sync_account_dir_hash);
         st.last_backup_count = account_id.as_ref().and(meta).map(|m| m.backups.len());
+        st.backup_ids = meta
+            .into_iter()
+            .flat_map(|m| &m.backups)
+            .map(|b| b.id.clone())
+            .collect();
+        st.client_review = None;
         st.sync_revision
     });
 
@@ -1471,7 +1478,10 @@ fn issue_sync_snapshot(
     }
 
     if !has_key && state == "no-key" && fresh_themes {
-        out.insert("freshThemes".to_owned(), Value::Bool(true));
+        out.insert(
+            "freshThemes".to_owned(),
+            Value::Bool(cloud::offers_themes(profile)),
+        );
     }
 
     if has_key {

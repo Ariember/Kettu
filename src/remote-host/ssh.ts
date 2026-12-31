@@ -61,6 +61,7 @@ export const OPTIONS = [
  * hand; the key file with `IdentitiesOnly`, so ssh offers it instead of the agent's keys.
  */
 export function addressArgs(address: SshAddress): string[] {
+  if ('serverId' in address) throw new Error('Managed SSH requires the native desktop')
   return [
     ...(address.sshPort === undefined ? [] : ['-p', String(address.sshPort)]),
     ...(address.identityFile === undefined
@@ -828,8 +829,10 @@ export class SshForward {
   /** Starts ssh; the transport is its standard input and output, closed once ssh exits. */
   readonly connect = (address: DirectAddress, signal: AbortSignal): Promise<Transport> => {
     let forward: string
+    let args: string[]
     try {
       forward = formatLoopbackForward(address)
+      args = [...this.program.args, ...OPTIONS, '-W', forward, ...addressArgs(this.address)]
     } catch (error) {
       return Promise.reject(error)
     }
@@ -837,7 +840,6 @@ export class SshForward {
     this.stderr = ''
     this.exitCode = null
     this.liveStderr = null
-    const args = [...this.program.args, ...OPTIONS, '-W', forward, ...addressArgs(this.address)]
     return connectNativeSshForward({
       program: this.program,
       args,

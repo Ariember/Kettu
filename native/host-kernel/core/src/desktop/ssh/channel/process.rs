@@ -4,6 +4,8 @@
 //! - Windows Job Object (`KILL_ON_JOB_CLOSE`) and Unix process-group (`setpgid`) tree cleanup
 //!   with guaranteed child reaping on `close()` and `Drop`.
 
+mod managed;
+
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, ExitStatus, Stdio};
@@ -768,11 +770,35 @@ struct DuplexInner {
     notify_stdin_work: Condvar,
     notify_stdin_space: Condvar,
     notify_exit: Condvar,
-    kill: Arc<KillHandle>,
+    kill: DuplexStop,
     max_read_buffer_bytes: usize,
     max_write_buffer_bytes: usize,
     close_grace: Duration,
     exit_drain: Duration,
+}
+
+enum DuplexStop {
+    Child(Arc<KillHandle>),
+    Managed {
+        cancel: tokio::sync::Notify,
+        input: tokio::sync::Notify,
+        space: tokio::sync::Notify,
+    },
+}
+
+impl DuplexStop {
+    fn terminate(&self) {
+        match self {
+            Self::Child(handle) => handle.terminate(),
+            Self::Managed { cancel, .. } => cancel.notify_one(),
+        }
+    }
+
+    fn mark_reaped(&self) {
+        if let Self::Child(handle) = self {
+            handle.mark_reaped();
+        }
+    }
 }
 
 impl DuplexInner {
@@ -782,6 +808,10 @@ impl DuplexInner {
         self.notify_stdin_work.notify_all();
         self.notify_stdin_space.notify_all();
         self.notify_exit.notify_all();
+        if let DuplexStop::Managed { input, space, .. } = &self.kill {
+            input.notify_one();
+            space.notify_one();
+        }
     }
 
     fn mark_cancelled(&self) {
@@ -811,16 +841,13 @@ pub(crate) struct DuplexProcess {
     _cancel_guard: Option<CancelGuard>,
 }
 
-impl DuplexProcess {
-    pub(crate) fn spawn(
-        spec: &PreparedCommand,
+impl DuplexInner {
+    fn new(
+        transport: TransportKind,
         config: &ChannelConfig,
-        cancel: Option<&CancelToken>,
-    ) -> Result<Self, ChannelError> {
-        if cancel.is_some_and(CancelToken::is_cancelled) {
-            return Err(ChannelError::Cancelled);
-        }
-
+        kill: DuplexStop,
+        early_status: Option<ExitStatus>,
+    ) -> Arc<Self> {
         let max_read = config
             .max_read_buffer_bytes
             .clamp(MIN_IO_BUFFER_BYTES, MAX_IO_BUFFER_BYTES);
@@ -836,17 +863,8 @@ impl DuplexProcess {
                 .unwrap_or(u32::MAX),
         )));
 
-        let spawned = spawn_prepared_command(spec)?;
-        let pid = spawned.pid;
-        let kill = Arc::clone(&spawned.kill);
-        let early_status = spawned.early_status;
-        let mut child = spawned.child;
-        let stdin = spawned.stdin;
-        let stdout = spawned.stdout;
-        let stderr = spawned.stderr;
-
-        let inner = Arc::new(DuplexInner {
-            transport: spec.transport,
+        Arc::new(DuplexInner {
+            transport,
             state: Mutex::new(DuplexState {
                 stdout_queue: VecDeque::new(),
                 stdout_queued_bytes: 0,
@@ -855,7 +873,7 @@ impl DuplexProcess {
                 stdin_queued_bytes: 0,
                 stdin_eof_requested: false,
                 stdin_closed: false,
-                stderr_tail: OutputTail::new(spec.transport, max_stderr),
+                stderr_tail: OutputTail::new(transport, max_stderr),
                 stderr_eof: false,
                 exited: early_status.is_some(),
                 exited_at: early_status.map(|_| Instant::now()),
@@ -875,16 +893,44 @@ impl DuplexProcess {
             max_write_buffer_bytes: max_write,
             close_grace: config.close_grace,
             exit_drain,
-        });
+        })
+    }
 
-        let cancel_guard = cancel.and_then(|token| {
-            let weak = Arc::downgrade(&inner);
+    fn cancel_guard(self: &Arc<Self>, cancel: Option<&CancelToken>) -> Option<CancelGuard> {
+        cancel.and_then(|token| {
+            let weak = Arc::downgrade(self);
             token.on_cancel(move || {
                 if let Some(strong) = weak.upgrade() {
                     strong.mark_cancelled();
                 }
             })
-        });
+        })
+    }
+}
+
+impl DuplexProcess {
+    pub(crate) fn spawn(
+        spec: &PreparedCommand,
+        config: &ChannelConfig,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Self, ChannelError> {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(ChannelError::Cancelled);
+        }
+        let spawned = spawn_prepared_command(spec)?;
+        let pid = spawned.pid;
+        let early_status = spawned.early_status;
+        let mut child = spawned.child;
+        let stdin = spawned.stdin;
+        let stdout = spawned.stdout;
+        let stderr = spawned.stderr;
+        let inner = DuplexInner::new(
+            spec.transport,
+            config,
+            DuplexStop::Child(spawned.kill),
+            early_status,
+        );
+        let cancel_guard = inner.cancel_guard(cancel);
 
         let stdin_inner = Arc::clone(&inner);
         let stdin_handle = match thread::Builder::new()
@@ -1019,6 +1065,9 @@ impl DuplexProcess {
                     state.stdin_queue.push_back(slice.to_vec());
                     state.stdin_queued_bytes += slice.len();
                     self.inner.notify_stdin_work.notify_one();
+                    if let DuplexStop::Managed { input, .. } = &self.inner.kill {
+                        input.notify_one();
+                    }
                     break;
                 }
                 match deadline {
@@ -1068,6 +1117,9 @@ impl DuplexProcess {
         let mut state = lock_unpoisoned(&self.inner.state);
         state.stdin_eof_requested = true;
         self.inner.notify_stdin_work.notify_all();
+        if let DuplexStop::Managed { input, .. } = &self.inner.kill {
+            input.notify_one();
+        }
         self.inner.notify_stdin_space.notify_all();
     }
 
@@ -1079,6 +1131,9 @@ impl DuplexProcess {
             if let Some(chunk) = state.stdout_queue.pop_front() {
                 state.stdout_queued_bytes = state.stdout_queued_bytes.saturating_sub(chunk.len());
                 self.inner.notify_stdout_space.notify_one();
+                if let DuplexStop::Managed { space, .. } = &self.inner.kill {
+                    space.notify_one();
+                }
                 return Ok(RecvEvent::Data(chunk));
             }
             if state.cancelled {

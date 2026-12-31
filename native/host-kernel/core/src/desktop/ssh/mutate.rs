@@ -116,9 +116,18 @@ impl<'a> SshRuntime<'a> {
 #[derive(Default)]
 pub struct Ssh {
     import_batch: Option<CachedImportBatch>,
+    dialogue: Option<std::sync::Arc<super::Dialogue>>,
 }
 
 impl Ssh {
+    /// Only a worker with a live window event route may accept interactive probes.
+    pub fn probe_worker(dialogue: std::sync::Arc<super::Dialogue>) -> Self {
+        Self {
+            import_batch: None,
+            dialogue: Some(dialogue),
+        }
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -267,6 +276,15 @@ impl Ssh {
             "listKeyFiles" => self.handle_list_key_files(&body, revision, runtime),
             "probeServers" => {
                 self.handle_probe_servers(profile, &body, login_details, revision, runtime)
+            }
+            "probeDraft" | "listAgentKeys" if self.dialogue.is_some() => {
+                super::probe::managed::auxiliary(
+                    profile,
+                    &body,
+                    self.dialogue.as_deref().ok_or(NEEDS_HOST)?,
+                    runtime.cipher,
+                )
+                .map(|v| (v, revision))
             }
             _ => guard_ssh_host_action(action, &body).map(|v| (v, revision)),
         }
@@ -2061,7 +2079,7 @@ impl Ssh {
             Some(_) => return Err(INVALID_REQUEST),
         };
         // Interactive keyboard-interactive/password sign-in requires live host prompt events.
-        if sign_in {
+        if sign_in && self.dialogue.is_none() {
             return Err(NEEDS_HOST);
         }
 
@@ -2077,15 +2095,29 @@ impl Ssh {
         for id in &ids {
             if let Some(srv) = find_active_server(&doc.servers, id) {
                 let login = if server_sign_in_mode(srv) == "ssh_config" {
-                    None
+                    (None, None)
+                } else if self.dialogue.is_some() {
+                    (
+                        None,
+                        Some(super::probe::managed::Chain::saved(
+                            profile,
+                            &doc,
+                            srv,
+                            runtime.cipher,
+                            sign_in,
+                        )?),
+                    )
                 } else {
-                    Some(super::probe::credential::Login::resolve(
-                        profile,
-                        &doc,
-                        srv,
-                        home.as_deref(),
-                        windows,
-                    )?)
+                    (
+                        Some(super::probe::credential::Login::resolve(
+                            profile,
+                            &doc,
+                            srv,
+                            home.as_deref(),
+                            windows,
+                        )?),
+                        None,
+                    )
                 };
                 targets.push((srv, login));
             }
@@ -2093,11 +2125,21 @@ impl Ssh {
 
         let mut results = Vec::with_capacity(targets.len());
         if !targets.is_empty() {
-            let env = runtime.resolve_config_env()?;
             for (server, login) in targets {
                 let res = match login {
-                    Some(login) => login.probe(profile, server, runtime.runner)?,
-                    None => probe_ssh_config_server(profile, server, &env, runtime.runner)?,
+                    (_, Some(chain)) => chain.probe(
+                        profile,
+                        &doc,
+                        self.dialogue.as_deref().ok_or(NEEDS_HOST)?,
+                        sign_in,
+                    )?,
+                    (Some(login), _) => login.probe(profile, server, runtime.runner)?,
+                    _ => probe_ssh_config_server(
+                        profile,
+                        server,
+                        &runtime.resolve_config_env()?,
+                        runtime.runner,
+                    )?,
                 };
                 results.push(res);
             }

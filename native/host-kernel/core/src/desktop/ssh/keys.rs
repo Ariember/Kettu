@@ -7,9 +7,7 @@
 //! Invariants:
 //! - Header inspection reads at most 2048 bytes and never returns private key bytes.
 //! - Rejects symlinks, reparse points, hardlinks (`nlink != 1`), UNC paths, and Windows ADS.
-//! - Validates unencrypted `openssh-key-v1` private keys and OpenSSH/SHA256 agent key filters
-//!   natively; delegates encrypted OpenSSH or legacy PEM `managed_key` cryptographic validation
-//!   to `Err("needs_host")` BEFORE any mutation so passphrases are never faked.
+//! - Validates private keys and OpenSSH/SHA256 agent key filters before any mutation.
 
 use std::fs;
 use std::io::Read;
@@ -370,11 +368,11 @@ fn parse_openssh_header(body_after_begin: &str) -> KeyFileInspection {
     }
 }
 
-fn parse_legacy_pem_header(kind: &str, body_after_begin: &str) -> KeyFileInspection {
-    let end_marker = format!("-----END {kind} PRIVATE KEY-----");
-    let mut encrypted = false;
+fn parse_pem_header(kind: &str, body_after_begin: &str) -> KeyFileInspection {
+    let end_marker = format!("-----END {kind}-----");
+    let mut encrypted = kind == "ENCRYPTED PRIVATE KEY";
     let mut has_body = false;
-    let mut in_headers = true;
+    let mut in_headers = !matches!(kind, "ENCRYPTED PRIVATE KEY" | "PRIVATE KEY");
 
     for raw_line in body_after_begin.split('\n') {
         let trimmed = raw_line.trim();
@@ -415,15 +413,17 @@ fn parse_legacy_pem_header(kind: &str, body_after_begin: &str) -> KeyFileInspect
         return KeyFileInspection::err(KeyFileStatus::UnsupportedFormat);
     }
     let algorithm = match kind {
-        "RSA" => "ssh-rsa",
-        "EC" => "ecdsa",
-        _ => "ssh-dss",
+        "RSA PRIVATE KEY" => Some("ssh-rsa"),
+        "EC PRIVATE KEY" => Some("ecdsa"),
+        "DSA PRIVATE KEY" => Some("ssh-dss"),
+        // PKCS#8 carries the algorithm inside the encoded key.
+        _ => None,
     };
     KeyFileInspection {
         status: KeyFileStatus::Valid,
         format: Some("pem"),
         encrypted,
-        algorithm: Some(algorithm.to_owned()),
+        algorithm: algorithm.map(str::to_owned),
     }
 }
 
@@ -456,10 +456,16 @@ pub(crate) fn inspect_ssh_key_header(header_buf: &[u8]) -> KeyFileInspection {
     if let Some(body) = text.strip_prefix("-----BEGIN OPENSSH PRIVATE KEY-----\n") {
         return parse_openssh_header(body);
     }
-    for kind in ["RSA", "EC", "DSA"] {
-        let prefix = format!("-----BEGIN {kind} PRIVATE KEY-----\n");
+    for kind in [
+        "RSA PRIVATE KEY",
+        "EC PRIVATE KEY",
+        "DSA PRIVATE KEY",
+        "ENCRYPTED PRIVATE KEY",
+        "PRIVATE KEY",
+    ] {
+        let prefix = format!("-----BEGIN {kind}-----\n");
         if let Some(body) = text.strip_prefix(&prefix) {
-            return parse_legacy_pem_header(kind, body);
+            return parse_pem_header(kind, body);
         }
     }
 
@@ -739,12 +745,10 @@ pub(crate) enum PrivateKeyValidation {
     Invalid,
 }
 
-/// Validates a private key PEM + optional passphrase natively when it is an unencrypted
-/// `openssh-key-v1` key. Returns `NeedsHostCrypto` for encrypted OpenSSH keys or legacy PEM
-/// keys so `ssh2.utils.parseKey` validates passphrases and derives fingerprints honestly.
+/// Only accept encrypted credentials when decryption and public key derivation succeed.
 pub(crate) fn validate_private_key_for_managed_key(
     pem: &str,
-    _passphrase: Option<&str>,
+    passphrase: Option<&str>,
 ) -> PrivateKeyValidation {
     let trimmed = pem.trim();
     if trimmed.is_empty() || trimmed.len() as u64 > SSH_KEY_FILE_MAX_BYTES || trimmed.contains('\0')
@@ -757,6 +761,15 @@ pub(crate) fn validate_private_key_for_managed_key(
         return PrivateKeyValidation::Invalid;
     }
     if header.format != Some("openssh") || header.encrypted {
+        if let Ok(key) = russh::keys::decode_secret_key(trimmed, passphrase)
+            && !key.is_encrypted()
+        {
+            let public = key.public_key();
+            return PrivateKeyValidation::Derived(DerivedKeyInfo {
+                algorithm: public.algorithm().as_str().to_owned(),
+                fingerprint: public.fingerprint(russh::keys::HashAlg::Sha256).to_string(),
+            });
+        }
         return PrivateKeyValidation::NeedsHostCrypto;
     }
 
@@ -1793,7 +1806,8 @@ mod tests {
                 false,
                 None,
                 false
-            ).err(),
+            )
+            .err(),
             Some(INVALID_REQUEST)
         );
 

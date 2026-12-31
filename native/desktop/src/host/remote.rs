@@ -329,6 +329,35 @@ fn resolve_remote_project_path(projects: &[live::Project], requested: &str) -> O
 }
 
 impl Workbench {
+    pub(crate) fn remote_upload_target(
+        &self,
+        project: String,
+        folder: String,
+        cx: &App,
+    ) -> Option<kettu_host_core::desktop::ssh::workspace::uploads::Destination> {
+        let remote = self.live_remote.remote()?;
+        let main = remote.main_view.upgrade()?;
+        let slot = main
+            .read(cx)
+            .live_remote
+            .main()?
+            .registry
+            .get(remote.client_id)?;
+        if remote.closing || !slot.connected {
+            return None;
+        }
+        Some(
+            kettu_host_core::desktop::ssh::workspace::uploads::Destination {
+                host: slot.host_id.clone(),
+                workspace: slot.workspace_id.clone()?,
+                generation: slot.generation,
+                row: self.active,
+                project,
+                folder,
+            },
+        )
+    }
+
     pub(crate) fn is_remote_workspace(&self) -> bool {
         self.live_remote.is_remote()
     }

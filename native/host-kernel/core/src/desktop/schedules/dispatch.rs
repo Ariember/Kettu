@@ -15,6 +15,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::delivery::Destination;
 use super::plan_limits::{
     CachedLimitsContext, LimitPause, PauseChange, PauseEvent, PlanLimit, bypasses_official_limits,
     hold_until, limits_stale, longest_hold, pause_from_limit, resolve_routine_model,
@@ -148,6 +149,7 @@ pub struct ReconcileReport {
 /// Terminal outcome reported by the connected host when an agent run ends.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RunCompletion {
+    pub channel_unavailable: bool,
     pub status: String,
     pub reason: Option<String>,
     pub bot_wait_reason: Option<String>,
@@ -172,8 +174,9 @@ pub struct PendingRoutineApproval {
     pub outcome: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct ActiveRunMeta {
+    destination: Option<Destination>,
     schedule: ParsedSchedule,
     took_owed: bool,
     bot_time_limit_minutes: Option<i64>,
@@ -815,13 +818,7 @@ fn handle_routine_with_host(
             delete_routine_with_host_tz(profile, &routine_id, now, tz)
         }
         "runNow" => {
-            check_allowed_keys(obj, RUN_NOW_KEYS)?;
-            let routine_id = parse_routine_id(obj.get("routineId").ok_or("invalid_request")?)?;
-            if let Some(c) = obj.get("confirmed")
-                && c != &Value::Bool(true)
-            {
-                return Err("invalid_request");
-            }
+            let routine_id = run_now_id(obj)?;
             run_now_with_tz(profile, &routine_id, now, tz)
         }
         "cancelRun" => {
@@ -887,6 +884,37 @@ pub fn run_now(
     now: i64,
 ) -> Result<RoutineActionResult, &'static str> {
     run_now_with_tz(profile, routine_id, now, &TzResolver::local())
+}
+
+fn run_now_id(obj: &serde_json::Map<String, Value>) -> Result<String, &'static str> {
+    check_allowed_keys(obj, RUN_NOW_KEYS)?;
+    let id = parse_routine_id(obj.get("routineId").ok_or("invalid_request")?)?;
+    if obj
+        .get("confirmed")
+        .is_some_and(|c| c != &Value::Bool(true))
+    {
+        return Err("invalid_request");
+    }
+    Ok(id)
+}
+
+/// Reject manual starts before taking a queued one-time run or issuing a
+/// starting snapshot. Scheduled dispatches are settled durably below.
+pub fn check_standalone_delivery(profile: &Path, data: &Value) -> Result<(), &'static str> {
+    if data["action"] != "runNow" {
+        return Ok(());
+    }
+    let id = run_now_id(data.as_object().ok_or("invalid_request")?)?;
+    let routines = load_routines_file(profile)?;
+    let routine = routines.iter().find(|r| r.id == id).ok_or("not_found")?;
+    if routine.raw.get("deliverTo").is_some_and(|v| !v.is_null()) {
+        return Err(if Destination::read(routine).is_some() {
+            "unsupported_op"
+        } else {
+            "operation_restricted"
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn run_now_with_tz(
@@ -1826,6 +1854,23 @@ pub(crate) fn finish_run_with_tz(
         return Ok(DispatchTickResult::default());
     }
 
+    let refused = if outcome.channel_unavailable {
+        if run.status != "starting" || run.session_id.is_some() || outcome.status != "failed" {
+            return Err("conflict");
+        }
+        let current = load_routines_file(profile)?
+            .iter()
+            .find(|r| r.id == run.routine_id)
+            .and_then(Destination::read);
+        let captured = with_runtime(profile, |rt| {
+            rt.run_meta
+                .get(run_id)
+                .and_then(|meta| meta.destination.clone())
+        });
+        captured.filter(|target| current.as_ref() == Some(target))
+    } else {
+        None
+    };
     let intent = with_runtime(profile, |rt| rt.cancel_intents.remove(run_id));
     pause_working_clock(profile, &mut run, now);
     let final_status = intent.unwrap_or_else(|| {
@@ -1846,6 +1891,13 @@ pub(crate) fn finish_run_with_tz(
     run.usage = outcome.usage;
     run.changed_files = outcome.changed_files;
     run.seen = outcome.seen;
+    if run.status == "failed" && outcome.channel_unavailable {
+        if let Some(target) = refused {
+            run.delivery = Some(target.failed(now));
+        } else {
+            run.error = Some(json!({"message":"routine_delivery_changed"}));
+        }
+    }
     put_run(&conn, &run)?;
 
     let mut out = DispatchTickResult::default();
@@ -2820,6 +2872,7 @@ fn launch_run(
         rt.run_meta.insert(
             run.id.clone(),
             ActiveRunMeta {
+                destination: Destination::read(routine),
                 schedule: routine.schedule.clone(),
                 took_owed,
                 bot_time_limit_minutes: None,
@@ -3090,6 +3143,7 @@ fn promote_queued_runs(
                     .run_meta
                     .entry(active_runs[pos].id.clone())
                     .or_insert_with(|| ActiveRunMeta {
+                        destination: None,
                         schedule: schedule_clone,
                         took_owed: false,
                         bot_time_limit_minutes: None,

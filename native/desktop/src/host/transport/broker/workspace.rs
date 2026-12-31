@@ -83,6 +83,17 @@ fn safe_worktree_path(path: &str) -> bool {
 }
 
 impl Directory {
+    pub(super) fn tool_scope(&self, session: &str, resume: &Resume) -> ResultOf<Scope> {
+        let (_, project) = self.sessions.get(session).ok_or("project_unavailable")?;
+        let (id, _) = self
+            .bound
+            .iter()
+            .find(|(id, key)| key.as_str() == session && resume.bound(**id) == Some(session))
+            .ok_or("session_closed")?;
+        self.scope(*id, project, false)
+            .ok_or("operation_restricted")
+    }
+
     pub(super) fn from_catalog(catalog: &Value, resume: &Resume) -> Self {
         let mut dir = Self {
             catalog_loaded: true,

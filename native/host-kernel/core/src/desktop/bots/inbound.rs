@@ -513,17 +513,8 @@ pub struct InboundGate {
 impl InboundGate {
     /// External configuration changes must not let a formerly unauthenticated
     /// entry keep accepting calls after the owner enables authentication.
-    pub fn current(
-        &self,
-        profile: &Path,
-        raw: &Value,
-        access: &crate::desktop::account::oauth::Access,
-    ) -> bool {
-        use crate::desktop::account::store::{AccountLoadState, read_account_state};
-        let AccountLoadState::SignedIn(account) = read_account_state(profile) else {
-            return false;
-        };
-        if !access.matches_account(&account.profile.id) {
+    pub fn current(&self, profile: &Path, raw: &Value, access: &target::Grant) -> bool {
+        if !access.current(profile, raw) {
             return false;
         }
         matches!(preflight(profile,raw), Ok(InboundPreflight::Ready(now))
@@ -855,7 +846,7 @@ impl InboundConfig {
         let bad = (!raw.is_null() && !raw.is_object())
             || raw["unread"] == true
             || (!raw["version"].is_null() && raw["version"] != 1)
-            || ["onboarding", "cloud", "remote"]
+            || ["onboarding", "cloud", "remote", "hosting"]
                 .iter()
                 .any(|k| !raw[k].is_null() && !raw[k].is_object());
         if bad {
@@ -870,7 +861,10 @@ impl InboundConfig {
         let onboard =
             ob.is_null() || jbool(&ob["done"], false)? || matches!(step, "sign-in" | "agents");
         let cloud_eff = onboard && jbool(&raw["cloud"]["enabled"], true)?;
-        let r = &raw["remote"];
+        let r = raw
+            .get("hosting")
+            .filter(|v| !v.is_null())
+            .unwrap_or(&raw["remote"]);
         let official = jbool(&r["officialRelay"], true)?;
         let relay_id = match &r["webhookRelayId"] {
             Value::Null => None,
@@ -880,7 +874,7 @@ impl InboundConfig {
         let (mut own_ids, mut saw) = (Vec::new(), false);
         if !r["ownRelays"].is_null() {
             let arr = r["ownRelays"].as_array().ok_or(NEEDS_HOST)?;
-            saw = true;
+            saw = !arr.is_empty();
             for item in arr {
                 if !item.is_object() {
                     return Err(NEEDS_HOST);
@@ -897,7 +891,8 @@ impl InboundConfig {
             }
         }
         if !saw
-            && jbool(&r["ownRelayEnabled"], false)?
+            && (jbool(&r["ownRelayEnabled"], r["relay"] == "own")?
+                || jbool(&r["ownRelay"]["enabled"], false)?)
             && r["ownRelay"]["url"].as_str().is_some_and(valid_origin)
         {
             own_ids.push("default");
@@ -964,7 +959,9 @@ pub fn preflight_with_cipher(
     if config.ingress == WebhookIngress::None {
         return Ok(DormantNoRoute(config));
     }
-    if config.ingress != WebhookIngress::OfficialConnectors {
+    if config.ingress != WebhookIngress::OfficialConnectors
+        && !target::can_probe(profile, raw, cipher)
+    {
         return Ok(Unsupported("own_relay_capability_unprobed"));
     }
     let need_sec = entries

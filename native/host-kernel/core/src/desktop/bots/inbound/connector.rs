@@ -1,13 +1,12 @@
-//! Official TLS `/v1/host` WebSocket connector client for Bot inbound webhooks.
+//! Official and self-hosted `/v1/host` WebSocket connector for Bot webhooks.
 //!
 //! Mirrors `WebhookConnector` in `src/agent-host/bots/webhooks.ts` on a single
 //! dedicated Tokio `current_thread` runtime with zero polling, race-proof
 //! connection epochs, bounded async request/reply handling, and joined shutdown.
 //!
 //! Security invariants:
-//! - Requires `wss://` (or `https://` upgraded to `wss://`) in all non-test builds.
-//!   Plaintext `ws://` / `http://` is only permitted in unit tests for literal
-//!   loopback IPs (`127.0.0.0/8`, `::1`) when explicitly opted in.
+//! - Requires TLS except for explicitly configured self-hosted relays on a
+//!   literal loopback IP. Official tokens never use this exception.
 //! - Never follows HTTP redirects and never transmits credentials to redirected
 //!   targets or untrusted schemes.
 //! - Rejects unsupported TLS pins and explicit or active environment proxies
@@ -42,7 +41,9 @@ use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
+use tokio_tungstenite::{
+    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
+};
 
 use crate::desktop::account::vault::{SecretBytes, zero_string};
 
@@ -147,8 +148,7 @@ pub struct ConnectorConfig {
     pub idle_timeout: Option<Duration>,
     pub max_in_flight: usize,
     pub check_env_proxy: bool,
-    #[cfg(test)]
-    allow_insecure_loopback: bool,
+    pub(super) allow_insecure_loopback: bool,
 }
 
 impl Default for ConnectorConfig {
@@ -164,7 +164,6 @@ impl Default for ConnectorConfig {
             idle_timeout: None,
             max_in_flight: DEFAULT_MAX_IN_FLIGHT,
             check_env_proxy: true,
-            #[cfg(test)]
             allow_insecure_loopback: false,
         }
     }
@@ -226,7 +225,7 @@ impl fmt::Display for ConnectorError {
             Self::InvalidConfig => f.write_str("invalid connector configuration"),
             Self::InvalidUrl => f.write_str("invalid connector url"),
             Self::UnsupportedScheme => f.write_str("connector requires wss or https"),
-            Self::UnsupportedTlsPin => f.write_str("tls pinning is not supported"),
+            Self::UnsupportedTlsPin => f.write_str("invalid relay TLS pin"),
             Self::UnsupportedProxy => f.write_str("proxy configuration is not supported"),
             Self::InvalidToken => f.write_str("invalid connector bearer token"),
             Self::InvalidHostId => f.write_str("invalid connector host id"),
@@ -313,6 +312,8 @@ pub fn webhooks_frame(entry_ids: &[String]) -> String {
 
 struct ValidatedTarget {
     ws_url: String,
+    tls_pin: Option<String>,
+    tls: Option<Arc<rustls::ClientConfig>>,
     token: SecretBytes,
     host_id: String,
     entry_ids: Vec<String>,
@@ -321,6 +322,7 @@ struct ValidatedTarget {
 impl ValidatedTarget {
     fn same_endpoint(&self, other: &Self) -> bool {
         self.ws_url == other.ws_url
+            && self.tls_pin == other.tls_pin
             && self.host_id == other.host_id
             && bool::from(self.token.as_bytes().ct_eq(other.token.as_bytes()))
     }
@@ -744,7 +746,12 @@ async fn run_connector_loop(
         let ws_cfg = WebSocketConfig::default()
             .max_message_size(Some(MAX_PAYLOAD_BYTES))
             .max_frame_size(Some(MAX_PAYLOAD_BYTES));
-        let connect_fut = connect_async_with_config(connect_req, Some(ws_cfg), true);
+        let tls = state
+            .target
+            .as_ref()
+            .and_then(|t| t.tls.clone())
+            .map(Connector::Rustls);
+        let connect_fut = connect_async_tls_with_config(connect_req, Some(ws_cfg), true, tls);
         tokio::pin!(connect_fut);
         let handshake_timer = sleep(state.config.handshake_timeout);
         tokio::pin!(handshake_timer);
@@ -1428,6 +1435,7 @@ async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
 
 struct ValidatedMeta {
     ws_url: String,
+    tls: Option<Arc<rustls::ClientConfig>>,
     entry_ids: Vec<String>,
 }
 
@@ -1442,6 +1450,8 @@ where
     let meta = validate_target_parts(&target, config, env_lookup)?;
     Ok(ValidatedTarget {
         ws_url: meta.ws_url,
+        tls: meta.tls,
+        tls_pin: target.tls_pin,
         token: target.token,
         host_id: target.host_id,
         entry_ids: meta.entry_ids,
@@ -1456,9 +1466,15 @@ fn validate_target_parts<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    if target.tls_pin.as_deref().is_some_and(|p| !p.is_empty()) {
-        return Err(ConnectorError::UnsupportedTlsPin);
-    }
+    let tls = target
+        .tls_pin
+        .as_deref()
+        .map(|pin| {
+            super::target::pin::config(pin)
+                .map(Arc::new)
+                .ok_or(ConnectorError::UnsupportedTlsPin)
+        })
+        .transpose()?;
     if target.proxy.as_deref().is_some_and(|p| !p.is_empty()) {
         return Err(ConnectorError::UnsupportedProxy);
     }
@@ -1496,8 +1512,7 @@ where
 
     let ws_scheme = match parsed.scheme() {
         "https" | "wss" => "wss",
-        #[cfg(test)]
-        "http" | "ws" if config.allow_insecure_loopback && is_loopback => "ws",
+        "http" | "ws" if config.allow_insecure_loopback && is_loopback && tls.is_none() => "ws",
         _ => return Err(ConnectorError::UnsupportedScheme),
     };
 
@@ -1520,6 +1535,7 @@ where
 
     Ok(ValidatedMeta {
         ws_url: parsed.into(),
+        tls,
         entry_ids,
     })
 }
@@ -1588,6 +1604,15 @@ fn is_literal_loopback_host(host: &str) -> bool {
         return v6.is_loopback();
     }
     false
+}
+
+pub(super) fn probe_allowed(url: &Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        is_literal_loopback_host(host)
+            || !has_active_env_proxy(host, url.port_or_known_default(), &|k| {
+                std::env::var(k).ok()
+            })
+    })
 }
 
 fn has_active_env_proxy<F>(host: &str, port: Option<u16>, env_lookup: &F) -> bool

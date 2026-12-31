@@ -475,6 +475,53 @@ fn matches(text: &str, word: &str) -> bool {
     text.match_indices(word).any(|(i, _)| starts_word(text, i))
 }
 
+pub(crate) fn tool_setting_target(
+    section: &str,
+    id: Option<&str>,
+) -> Option<(SectionId, Option<&'static str>)> {
+    let fallback = match section {
+        "general" => SectionId::General,
+        "appearance" => SectionId::Appearance,
+        "notifications" => SectionId::Notifications,
+        "terminal" | "git" => SectionId::Devtools,
+        "browser" => SectionId::Browser,
+        _ => return None,
+    };
+    let Some(id) = id else {
+        return Some((fallback, None));
+    };
+    if id.split_once('.')?.0 != section {
+        return None;
+    }
+    let entry = CATALOG
+        .iter()
+        .find(|row| row.key == id && !row.agent_detail)?;
+    Some((entry.section, Some(entry.live?)))
+}
+
+#[cfg(test)]
+#[test]
+fn agent_navigation_uses_the_visible_setting_and_rejects_other_sections() {
+    assert_eq!(
+        tool_setting_target("general", Some("general.send-key")),
+        Some((SectionId::Conversation, Some("conv-send-key")))
+    );
+    assert_eq!(
+        tool_setting_target("terminal", None),
+        Some((SectionId::Devtools, None))
+    );
+    assert_eq!(
+        tool_setting_target("terminal", Some("terminal.font-size")),
+        Some((SectionId::Appearance, Some("devtools-terminal")))
+    );
+    assert_eq!(
+        tool_setting_target("appearance", Some("general.send-key")),
+        None
+    );
+    assert_eq!(tool_setting_target("permissions", None), None);
+    assert_eq!(tool_setting_target("git", Some("git.unknown")), None);
+}
+
 pub(super) fn search_catalog(raw_query: &str, live: bool) -> SearchResults {
     let mut result = SearchResults::default();
     let query = raw_query.to_lowercase();

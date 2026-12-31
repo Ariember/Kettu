@@ -45,6 +45,7 @@ use super::vault::{
 use super::wsl::ChildTreeGuard;
 
 pub(super) mod credential;
+pub(crate) mod managed;
 #[cfg(test)]
 mod tests;
 

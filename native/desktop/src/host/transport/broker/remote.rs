@@ -4,12 +4,16 @@ use super::*;
 use kettu_host_core::desktop::ssh::{
     binding::{self, SavedRow},
     host_files::HostFiles,
-    hub::{HubEvent, HubRequestChannel, HubState, SshHostHub},
+    hub::{HubEvent, HubRequestChannel, HubState, SshHostHub, SshHostHubConfig},
     identity,
     tunnels::{LiveRemoteTunnelsOptions, TunnelsService},
     workspace::{self, WorkspaceCapabilities, Workspaces},
 };
 use std::{collections::BTreeSet, sync::RwLock};
+mod checks;
+mod reports;
+pub(super) use checks::Check;
+pub(super) use reports::Report;
 
 pub(super) type Message = Box<HubEvent>;
 
@@ -34,6 +38,10 @@ pub(super) struct State {
 pub(super) struct Ports(Arc<RwLock<Vec<u16>>>);
 
 impl Ports {
+    pub(super) fn blocked(&self, port: u16) -> bool {
+        self.0.read().map_or(true, |ports| ports.contains(&port))
+    }
+
     pub fn set(&self, ports: impl IntoIterator<Item = u16>) {
         let mut blocked = self.0.write().unwrap_or_else(|e| e.into_inner());
         blocked.clear();
@@ -49,6 +57,25 @@ struct Link {
 }
 
 impl Link {
+    fn new(row: SavedRow, config: SshHostHubConfig, floor: u64, ports: &Ports) -> ResultOf<Self> {
+        let hub = Arc::new(SshHostHub::new_after(config, floor).map_err(|e| e.code())?);
+        row.project(&hub.snapshot())?;
+        let blocked = ports.clone();
+        let tunnels = Arc::new(TunnelsService::new(
+            hub.clone(),
+            LiveRemoteTunnelsOptions {
+                is_blocked_local_port: Some(Arc::new(move |port| blocked.blocked(port))),
+                ..Default::default()
+            },
+        ));
+        Ok(Self {
+            row,
+            hub,
+            tunnels,
+            events: None,
+        })
+    }
+
     fn start(&mut self, wake: &Sender<Message>) -> ResultOf<()> {
         if self.events.is_some() {
             return self.hub.reconnect().map_err(|e| committed(e.code()));
@@ -106,6 +133,9 @@ impl Drop for Link {
 }
 
 pub(super) struct Hosts {
+    ledger: Arc<workspace::dispatch::Ledger>,
+    pub(super) checking: bool,
+    check_at: i64,
     links: Vec<Link>,
     device: String,
     state: State,
@@ -126,6 +156,8 @@ fn committed(error: &'static str) -> &'static str {
 }
 
 pub(super) struct Destination {
+    pub ledger: Arc<workspace::dispatch::Ledger>,
+    pub device: String,
     pub host: String,
     pub generation: u64,
     pub platform: workspace::HostPlatform,
@@ -167,6 +199,8 @@ impl Hosts {
             return Err("conflict");
         }
         Ok(Destination {
+            ledger: self.ledger.clone(),
+            device: self.device.clone(),
             host: host.to_owned(),
             generation: snapshot.generation,
             platform,
@@ -205,30 +239,13 @@ impl Hosts {
             }
             _ => return Err("needs_host"),
         };
+        let ledger = Arc::new(workspace::dispatch::Ledger::open(
+            path,
+            identity.device_id(),
+        )?);
         let mut links = Vec::with_capacity(rows.len());
         for (row, config) in rows {
-            let hub = Arc::new(SshHostHub::new_after(config, floor).map_err(|e| e.code())?);
-            row.project(&hub.snapshot())?;
-            let blocked = ports.clone();
-            let tunnels = Arc::new(TunnelsService::new(
-                hub.clone(),
-                LiveRemoteTunnelsOptions {
-                    is_blocked_local_port: Some(Arc::new(move |port| {
-                        blocked
-                            .0
-                            .read()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .contains(&port)
-                    })),
-                    ..Default::default()
-                },
-            ));
-            links.push(Link {
-                row,
-                hub,
-                tunnels,
-                events: None,
-            });
+            links.push(Link::new(row, config, floor, ports)?);
         }
         let (wake, events) = bounded(64);
         for link in &mut links {
@@ -248,6 +265,9 @@ impl Hosts {
             .disconnected
             .retain(|id| links.iter().any(|link| link.row.id == *id));
         Ok(Self {
+            ledger,
+            checking: false,
+            check_at: 0,
             links,
             device: identity.device_id().to_owned(),
             state,
@@ -323,7 +343,8 @@ impl Hosts {
     }
 
     pub fn active(&self) -> bool {
-        self.files.active()
+        self.ledger.active()
+            || self.files.active()
             || self.workspaces.workspace_count() != 0
             || self
                 .links
@@ -432,6 +453,45 @@ impl Local {
                 .handle(path, service, data, &mut resume.ssh_revision);
         }
         validate(id, service, action, data)?;
+        if service == "hosts" && action == "bindSshServer" {
+            if self.ssh_check.is_some() {
+                return Err("session_busy");
+            }
+            let hosts = self.hosts.as_mut().ok_or("conflict")?;
+            let host = data["hostId"].as_str().ok_or("invalid_request")?;
+            let server = data["serverId"].as_str();
+            if !hosts.state.disconnected.contains(host)
+                || hosts.state.revision >= MAX_SAFE
+                || data["expectedRevision"].as_u64() != Some(hosts.state.revision)
+                || (server.is_some()
+                    && data["expectedSshRevision"].as_u64()
+                        != Some(resume.ssh_revision.unwrap_or(1)))
+            {
+                return Err("conflict");
+            }
+            let key = identity::load_existing_readonly(path)
+                .map_err(committed)?
+                .filter(|key| key.device_id() == hosts.device)
+                .ok_or("conflict")?;
+            let floor = hosts.state.generation;
+            let link = hosts.link(host)?;
+            let floor = floor.max(link.hub.snapshot().generation);
+            if floor >= MAX_SAFE || !link.row.is_ssh {
+                return Err("operation_restricted");
+            }
+            let (row, config) =
+                binding::bind_server(path, &link.row, server, key).map_err(committed)?;
+            let replacement =
+                Link::new(row, config, floor, &self.remote_ports).map_err(committed)?;
+            link.tunnels.close();
+            link.hub.close();
+            // The relay may be sending its last event to our bounded queue. Do
+            // not join it while this broker owns the receiver.
+            drop(link.events.take());
+            *link = replacement;
+            hosts.state.generation = floor;
+            return hosts.snapshot(true)?.ok_or("request_failed");
+        }
         if self.hosts.is_none() {
             if service == "remote" {
                 return Workspaces::new().handle_cold(data);
@@ -465,7 +525,7 @@ fn owns(service: &str, action: &str) -> bool {
     match service {
         "hosts" => matches!(
             action,
-            "list" | "refresh" | "reconnect" | "disconnect" | "hostFiles"
+            "list" | "refresh" | "reconnect" | "disconnect" | "hostFiles" | "bindSshServer"
         ),
         "tunnels" => matches!(action, "hostTunnels" | "tunnels"),
         "remote" => true,
@@ -488,6 +548,14 @@ fn validate(id: usize, service: &str, action: &str, data: &Value) -> ResultOf<()
     }
     if service == "hosts" && action != "hostFiles" {
         let fields = match action {
+            "bindSshServer" => &[
+                "action",
+                "hostId",
+                "serverId",
+                "expectedRevision",
+                "expectedSshRevision",
+                "confirmed",
+            ][..],
             "disconnect" => &["action", "hostId", "expectedRevision", "confirmed"][..],
             "reconnect" => &["action", "hostId"][..],
             _ => &["action"][..],
@@ -498,7 +566,18 @@ fn validate(id: usize, service: &str, action: &str, data: &Value) -> ResultOf<()
         {
             return Err("unexpected_field");
         }
-        if action == "disconnect"
+        if action == "bindSshServer"
+            && (!data
+                .get("serverId")
+                .is_some_and(|v| v.is_null() || v.is_string())
+                || (data["serverId"].is_string()
+                    && !data["expectedSshRevision"]
+                        .as_u64()
+                        .is_some_and(|n| (1..=MAX_SAFE).contains(&n))))
+        {
+            return Err("invalid_request");
+        }
+        if matches!(action, "disconnect" | "bindSshServer")
             && (data["confirmed"] != true
                 || !data["expectedRevision"]
                     .as_u64()
@@ -530,6 +609,9 @@ impl Hosts {
         }
         let frame = crate::host::services::Frame::local(command.id, service, *token, || {
             validate(command.id, service, action, data)?;
+            if action == "bindSshServer" {
+                return Err("operation_restricted");
+            }
             self.request(command.id, service, data).map_err(committed)
         })
         .ok_or("Invalid remote service reply")?;
@@ -598,6 +680,30 @@ mod tests {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use kettu_host_core::desktop::ssh::hub::derive_host_id;
     use std::fs;
+
+    #[test]
+    fn interactive_checks_and_stale_replies_stay_in_the_broker() {
+        let dir = tempfile::tempdir().unwrap();
+        let connection = cold(dir.path());
+        let checked = ask(
+            &connection,
+            "ssh",
+            3,
+            json!({"action":"probeServers","serverIds":["missing"],"signIn":true}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(checked["results"], json!([]));
+        let stale = ask(
+            &connection,
+            "ssh",
+            4,
+            json!({"action":"claimSignIn","askId":"stale"}),
+            false,
+        );
+        assert_eq!(stale, Err("not_found".to_owned()));
+        finish(connection);
+    }
 
     #[test]
     fn initial_workspace_requests_use_the_local_broker() {
@@ -720,6 +826,54 @@ mod tests {
             "addresses":[],"removed":false,
             "ssh":{"target":"alice@localhost","port":47000,"startup":startup}
         })
+    }
+
+    #[test]
+    fn vault_binding_requires_disconnect_and_both_snapshot_revisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path();
+        identity::load_or_create(profile).unwrap();
+        let row = profile_row(21, "manual");
+        let id = row["id"].clone();
+        fs::write(
+            profile.join("remote/hosts.json"),
+            json!({"version":1,"hosts":[row]}).to_string(),
+        )
+        .unwrap();
+        fs::write(profile.join("ssh-servers.json"), json!({
+            "version":1,"enabled":true,"configSignInMigrated":true,
+            "credentials":[{"id":"agent","name":"agent","authType":"ssh_agent","updatedAt":1}],
+            "servers":[{"id":"server-1","alias":"test","host":"localhost","username":"alice",
+                "port":22,"groups":[],"tier":"standard","note":"","updatedAt":1,
+                "credentialId":"agent","signIn":"credential",
+                "hostKey":{"algorithm":"ssh-ed25519","verifiedAt":1,
+                "fingerprint":format!("SHA256:{}",STANDARD.encode([42u8;32]).trim_end_matches('='))}}]
+        }).to_string()).unwrap();
+        let mut resume = Resume::new(None);
+        resume.ssh_revision = Some(4);
+        let mut local = Local::load(Target::Live { zh: false }, profile).unwrap();
+        let mut request = |body: Value| local.remote(profile, &mut resume, 0, "hosts", &body);
+        let listed = request(json!({"action":"list"})).unwrap();
+        let mut bind = json!({"action":"bindSshServer","serverId":"server-1","confirmed":true,
+            "expectedRevision":listed["revision"],"expectedSshRevision":4,"hostId":id});
+        assert_eq!(request(bind.clone()), Err("conflict"));
+        let closed = request(json!({"action":"disconnect","confirmed":true,
+            "hostId":id,"expectedRevision":listed["revision"]}))
+        .unwrap();
+        bind["expectedRevision"] = closed["revision"].clone();
+        bind["expectedSshRevision"] = json!(3);
+        assert_eq!(request(bind.clone()), Err("conflict"));
+        bind["expectedSshRevision"] = json!(4);
+        let bound = request(bind.clone()).unwrap();
+        assert_eq!(bound["hosts"][0]["sshServerId"], "server-1");
+        assert_eq!(bound["hosts"][0]["disconnected"], true);
+        assert!(!bound.to_string().contains("credentialId"));
+        assert_eq!(request(bind.clone()), Err("conflict"));
+        bind["expectedRevision"] = bound["revision"].clone();
+        bind["serverId"] = Value::Null;
+        bind.as_object_mut().unwrap().remove("expectedSshRevision");
+        let plain = request(bind).unwrap();
+        assert!(plain["hosts"][0].get("sshServerId").is_none());
     }
 
     #[test]

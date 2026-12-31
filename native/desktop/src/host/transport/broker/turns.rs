@@ -1,7 +1,11 @@
 //! The profile owner is the only thread that commits transcripts. A child may
 //! stream on its own thread, but it cannot write the index or publish UI rows.
+mod approvals;
 mod jobs;
 mod launch;
+mod memory;
+mod remote;
+mod subsessions;
 pub(super) use jobs::Job;
 #[cfg(test)]
 mod tests;
@@ -17,6 +21,7 @@ use std::sync::mpsc;
 
 struct PlannedTurn {
     turn: Turn,
+    skill_context: Option<String>,
     submission: Option<TurnContent>,
     media: runtime::attachments::Attachments,
     builtin: Option<runtime::builtin::BuiltinMcpServer>,
@@ -90,6 +95,7 @@ struct Active {
     // The driver may read a materialized image until its process exits.
     _media: runtime::attachments::Attachments,
     stopped: bool,
+    approvals: approvals::Pending,
     builtin: Option<runtime::builtin::BuiltinMcpServer>,
     job: Option<jobs::Progress>,
 }
@@ -259,7 +265,8 @@ impl Turns {
         let generation = self.next;
         let live_start = writer.next_position();
         let PlannedTurn {
-            turn,
+            mut turn,
+            skill_context,
             submission,
             media,
             builtin,
@@ -271,6 +278,9 @@ impl Turns {
             None => writer.start(&turn.text, now),
         }
         .map_err(committed)?;
+        if let Some(context) = skill_context {
+            turn.text = format!("{context}\n{}", turn.text);
+        }
         // Recovered entries belong to the already projected prefix. Only
         // the new user message and subsequent events form the live suffix.
         changed.retain(|item| item["kind"] == "user");
@@ -285,6 +295,7 @@ impl Turns {
             driver: None,
             waiting: None,
             stopped: false,
+            approvals: Default::default(),
             _media: media,
             builtin,
             job,
@@ -430,6 +441,12 @@ impl Local {
             .iter_mut()
             .find(|(_, a)| a.id == command.id && a.bound(resume))
         {
+            if let Some(decision) =
+                active.answer_action(&command.request, resume, inbox.responses)?
+            {
+                decision.run(self, path, resume, workspace, inbox.responses);
+                return Ok(());
+            }
             active.handle(&command.request, resume, inbox.responses)?;
             if active.job.is_some() && matches!(command.request, Request::Choose { .. }) {
                 let session = active.session.clone();
@@ -530,14 +547,38 @@ impl Local {
         let Some(active) = self.turns.running.get_mut(&generation) else {
             return Ok(());
         };
+        if active
+            .job
+            .as_ref()
+            .and_then(|j| j.child_cancel.as_ref())
+            .is_some_and(|c| c.is_cancelled())
+        {
+            active.stop();
+        }
         let Some(driver) = &active.driver else {
             return Ok(());
         };
         let outcome = match driver.changes.try_recv() {
             Ok(Change::Event(event)) => {
+                if matches!(&event, runtime::Event::Permission { request, .. } if request.trim().starts_with(approvals::PREFIX))
+                {
+                    return self.settle_turn(
+                        generation,
+                        Err("invalid_request"),
+                        path,
+                        resume,
+                        workspace,
+                        responses,
+                    );
+                }
                 let permission =
                     matches!(event, runtime::Event::Permission { .. }) && active.job.is_some();
-                if permission && active.job.as_ref().is_some_and(|j| j.bot) {
+                if permission
+                    && active
+                        .job
+                        .as_ref()
+                        .is_some_and(|j| j.bot || j.child_reply.is_some())
+                {
                     return self.settle_turn(
                         generation,
                         Err("permission_denied"),
@@ -592,6 +633,16 @@ impl Local {
             Ok(Outcome::Cancelled) => Err("cancelled"),
             Err(reason) => Err(reason),
         };
+        for linked in self.turns.running.values_mut() {
+            if linked
+                .job
+                .as_ref()
+                .and_then(|j| j.routine.as_ref())
+                .is_some_and(|r| r["parentSessionId"] == active.session)
+            {
+                linked.stop();
+            }
+        }
         active.finish(outcome, resume, responses)?;
         // Completion may immediately start the next turn on this binding.
         if active.bound(resume) {
@@ -599,7 +650,11 @@ impl Local {
         }
         if let Some(job) = active.job.take() {
             let result = result.and_then(|_| job.output());
-            if job.bot {
+            if let Some(reply) = &job.child_reply {
+                let _ = reply.send(result.map(
+                    |text| json!({"session_id":active.session,"status":"completed","result":text}),
+                ));
+            } else if job.bot {
                 self.webhook_finished(path, resume, workspace, responses, &active.session, result)?;
             } else {
                 self.automation_finished(

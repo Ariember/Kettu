@@ -1,5 +1,7 @@
 // Carries a stdio MCP client to a server Oinas runs: one HTTP upgrade on Oinas's loopback
-// service, then the client's lines both ways, unchanged. Standard library only.
+// service, then the client's lines both ways, unchanged.
+
+mod agents;
 
 use std::env;
 use std::ffi::OsString;
@@ -456,8 +458,7 @@ fn pump(mut from: impl Read, mut to: impl Write) -> io::Result<()> {
     }
 }
 
-// The standalone app carries its own Node runtime. Development bundles pin the
-// absolute path of the Node executable which built the workers.
+// Compatibility bundles include the full CLI and its pinned runtime.
 fn agents_cli(folder: &Path) -> Option<(PathBuf, PathBuf)> {
     let script = folder.join("agents-cli.cjs");
     let packaged = folder.join(if cfg!(windows) { "node.exe" } else { "node" });
@@ -474,8 +475,7 @@ fn agents() -> ExitCode {
         .ok()
         .and_then(|file| agents_cli(file.parent()?))
     else {
-        eprintln!("kettu agents: cannot locate the Oinas runtime and command line client");
-        return ExitCode::FAILURE;
+        return agents::run(env::args_os().skip(2));
     };
     let mut command = Command::new(node);
     command

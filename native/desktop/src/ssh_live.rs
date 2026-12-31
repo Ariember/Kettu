@@ -768,7 +768,7 @@ impl Workbench {
         false
     }
 
-    fn local_ssh_available(&self) -> bool {
+    pub(crate) fn local_ssh_available(&self) -> bool {
         self.live.is_some()
             && self.services_ready()
             && self.settings.host_scope.is_none()

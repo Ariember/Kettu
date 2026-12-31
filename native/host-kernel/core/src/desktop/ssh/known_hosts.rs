@@ -15,7 +15,7 @@ use super::vault::{
     is_valid_base64_blob, read_checked_file, write_file_atomic,
 };
 
-const MAX_KNOWN_HOSTS_BYTES: u64 = 16 * 1024 * 1024;
+pub(super) const MAX_KNOWN_HOSTS_BYTES: u64 = 16 * 1024 * 1024;
 const INVALID_REQUEST: &str = "invalid_request";
 const REQUEST_FAILED: &str = "request_failed";
 

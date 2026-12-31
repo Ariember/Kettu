@@ -1,6 +1,4 @@
-//! Incremental updates of previously synchronized desktop preferences. Require
-//! an exact baseline and hand concurrent edits to the full merge engine before
-//! writing. Never use arbitrary settings keys supplied by the server.
+//! Selected, consented desktop settings. Unknown fields never become local patches.
 use super::*;
 
 const FIELDS: &[&str] = &[
@@ -59,19 +57,62 @@ const FIELDS: &[&str] = &[
     "notifications.sounds",
     "notifications.badge",
 ];
-const GROUPS: &[&str] = &["general", "appearance", "notifications", "thread"];
+const GROUPS: &[&str] = &[
+    "general",
+    "appearance",
+    "notifications",
+    "thread",
+    "usage",
+    "terminal",
+];
+const LAYOUT: &[&str] = &[
+    "appearance.appIcon",
+    "appearance.sidebarArrangement",
+    "appearance.sidebarOrder",
+];
+const USAGE: &[&str] = &[
+    "usage.tokenUnit",
+    "usage.turnDisplay",
+    "usage.indicators",
+    "usage.sidebar",
+    "usage.limits",
+];
+const TERMINAL: &[&str] = &["terminal.fontSize"];
+const THEMES: &[&str] = &["appearance.colorTheme", "appearance.themeMix"];
 const SPLIT: &str = "general.runningSend.choice";
+const ICON: &str = "appearance.appIcon.choice";
+const CACHE: &str = "usage.indicators.cacheHit";
 
 pub(super) struct Changes {
     pub(super) patch: Value,
     pub(super) state: Value,
     pub(super) pulled: usize,
     pub(super) pushed: usize,
+    pub(super) review: Option<(String, Value)>,
 }
 
-pub(super) fn portable(source: &Value) -> ResultOf<Value> {
+fn selected(prefs: &SyncPreferences, key: &str) -> bool {
+    prefs.settings
+        && (FIELDS.contains(&key)
+            || key == SPLIT
+            || (prefs.layout && (LAYOUT.contains(&key) || key == ICON))
+            || (prefs.usage && (USAGE.contains(&key) || key == CACHE))
+            || (prefs.terminal && TERMINAL.contains(&key))
+            || (prefs.collections.contains_key("themes") && THEMES.contains(&key)))
+}
+
+pub(super) fn portable(source: &Value, prefs: &SyncPreferences) -> ResultOf<Value> {
     let mut out = json!({});
-    for &key in FIELDS {
+    for &key in FIELDS
+        .iter()
+        .chain(LAYOUT)
+        .chain(USAGE)
+        .chain(TERMINAL)
+        .chain(THEMES)
+    {
+        if !selected(prefs, key) && !client::selected(prefs, key) {
+            continue;
+        }
         let (section, field) = key.split_once('.').ok_or(NEEDS_HOST)?;
         let Some(value) = source[section].get(field) else {
             continue;
@@ -88,7 +129,89 @@ pub(super) fn portable(source: &Value) -> ResultOf<Value> {
                 continue;
             }
         }
+        if key == "appearance.appIcon" {
+            out[ICON] = value.clone();
+            if value.as_str().is_some_and(|s| s.starts_with("curled-")) {
+                continue;
+            }
+        }
+        if key == "usage.indicators" {
+            let indicators = value.as_array().ok_or(NEEDS_HOST)?;
+            out[CACHE] = json!(indicators.iter().any(|v| v == "cacheHit"));
+            out[key] = Value::Array(
+                indicators
+                    .iter()
+                    .filter(|v| *v != "cacheHit")
+                    .cloned()
+                    .collect(),
+            );
+            continue;
+        }
+        if !supported_theme(key, value) {
+            return Err(NEEDS_HOST);
+        }
         out[key] = value.clone();
+    }
+    Ok(out)
+}
+
+pub(super) fn supported_theme(key: &str, value: &Value) -> bool {
+    match key {
+        "appearance.colorTheme" => value == "kettu" || value.as_str().is_some_and(themes::valid_id),
+        "appearance.themeMix" => value.as_object().is_some_and(|map| {
+            map.values()
+                .all(|v| v.is_boolean() || v == "builtin" || v == "theme")
+        }),
+        _ => true,
+    }
+}
+
+pub(super) fn patch(local: &Value, updated: &Value) -> ResultOf<Value> {
+    let mut out = Value::Null;
+    for (key, value) in updated.as_object().ok_or("sync")? {
+        // A compatibility copy can outlive the newer choice (quickReply or
+        // curled icons). It must never turn that choice back into the old one.
+        if (key == "general.runningSend" && updated.get(SPLIT).is_some())
+            || (key == "appearance.appIcon" && updated.get(ICON).is_some())
+        {
+            continue;
+        }
+        if local.get(key) == Some(value) {
+            continue;
+        }
+        let path = match key.as_str() {
+            SPLIT => "general.runningSend",
+            ICON => "appearance.appIcon",
+            CACHE => "usage.indicators",
+            _ => key,
+        };
+        if !supported_theme(path, value)
+            || (path == "general.defaultAgent"
+                && !value.is_null()
+                && !value.as_str().is_some_and(|s| HARNESS_IDS.contains(&s)))
+        {
+            return Err(NEEDS_HOST);
+        }
+        let (section, name) = path.split_once('.').ok_or("sync")?;
+        out[section][name] = if path == "usage.indicators" {
+            let mut list = updated
+                .get(path)
+                .unwrap_or(&local[path])
+                .as_array()
+                .ok_or("sync")?
+                .clone();
+            if updated.get(CACHE).unwrap_or(&local[CACHE]) == true
+                && !list.iter().any(|v| v == "cacheHit")
+            {
+                list.push(json!("cacheHit"));
+            }
+            Value::Array(list)
+        } else {
+            value.clone()
+        };
+    }
+    if !out.is_null() {
+        crate::desktop::settings::check_sync_patch(&out).map_err(|_| NEEDS_HOST)?;
     }
     Ok(out)
 }
@@ -96,8 +219,14 @@ pub(super) fn portable(source: &Value) -> ResultOf<Value> {
 fn validate_fields(group: &str, fields: &Value) -> ResultOf<()> {
     for (key, record) in fields.as_object().ok_or(NEEDS_HOST)? {
         if !key.split_once('.').is_some_and(|(s, _)| s == group)
-            || (key != SPLIT && !FIELDS.contains(&key.as_str()))
+            || !(FIELDS.contains(&key.as_str())
+                || LAYOUT.contains(&key.as_str())
+                || USAGE.contains(&key.as_str())
+                || TERMINAL.contains(&key.as_str())
+                || THEMES.contains(&key.as_str())
+                || matches!(key.as_str(), SPLIT | ICON | CACHE))
             || record.get("value").is_none()
+            || (key == CACHE && !record["value"].is_boolean())
             || !record["deviceId"].as_str().is_some_and(|id| {
                 !id.is_empty() && id.len() <= 256 && !id.contains(['\0', '\r', '\n'])
             })
@@ -120,12 +249,18 @@ fn validate_fields(group: &str, fields: &Value) -> ResultOf<()> {
 
 pub(super) fn validate_state(state: &Value) -> ResultOf<()> {
     if state["version"] != STATE_FILE_VERSION
-        || json_safe_u64(&state["lastSyncAt"]).is_none()
+        || (!state["lastSyncAt"].is_null() && json_safe_u64(&state["lastSyncAt"]).is_none())
         || json_safe_u64(&state["lamport"]).is_none()
         || json_safe_u64(&state["cursor"]).is_none()
-        || json_safe_u64(&state["vaultGeneration"]).is_none_or(|n| n == 0)
+        || json_safe_u64(&state["vaultGeneration"]).is_none_or(|n| n == 0 && state["cursor"] != 0)
         || !state["conflicts"].as_array().is_some_and(Vec::is_empty)
-        || !state["items"].as_object().is_some_and(Map::is_empty)
+        || !state["items"].as_object().is_some_and(|items| {
+            items.keys().all(|k| {
+                k == client::INDEX
+                    || k.strip_prefix(themes::PREFIX)
+                        .is_some_and(themes::valid_item)
+            })
+        })
         || !state["stagedExecutables"]
             .as_object()
             .is_some_and(Map::is_empty)
@@ -133,9 +268,6 @@ pub(super) fn validate_state(state: &Value) -> ResultOf<()> {
         return Err(NEEDS_HOST);
     }
     let groups = state["settingsGroups"].as_object().ok_or(NEEDS_HOST)?;
-    if groups.is_empty() {
-        return Err(NEEDS_HOST);
-    }
     for (name, group) in groups {
         if !GROUPS.contains(&name.as_str())
             || !group["etag"].as_str().is_some_and(valid_etag)
@@ -170,21 +302,49 @@ pub(super) fn exchange(
     now: u64,
     alive: impl Fn() -> bool,
 ) -> ResultOf<Changes> {
-    let key = SettingsKey::new(&binding.key)?;
+    let key = DomainKey::new(&binding.key, "settings")?;
+    patch(&json!({}), local)?;
+    let prefs = &binding.prefs;
     let mut state = binding.state.clone();
-    let generation = state["vaultGeneration"].as_u64().ok_or("storage")?;
-    let cursor = state["cursor"].as_u64().ok_or("storage")?;
-    let mut clock = state["lamport"].as_u64().ok_or("storage")?;
+    let mut cursor = json_safe_u64(&state["cursor"]).ok_or("storage")?;
+    let mut clock = merge::Clock {
+        value: json_safe_u64(&state["lamport"]).ok_or("storage")?,
+        now,
+        device: &binding.device,
+    };
     let status = backend.status()?;
-    if status["proRequired"] == true || status["enabled"] == false {
+    if status["proRequired"] == true || status["enabled"] != true {
         return Err("account");
     }
-    if status["vaultGeneration"] != generation {
+    let generation = json_safe_u64(&status["vaultGeneration"])
+        .filter(|n| *n > 0)
+        .ok_or("generation")?;
+    if state["vaultGeneration"] != 0 && state["vaultGeneration"] != generation {
         return Err("generation");
     }
+    if binding.expected_generation.is_some_and(|v| v != generation) {
+        return Err("generation");
+    }
+    state["vaultGeneration"] = json!(generation);
     if !alive() {
         return Err("account");
     }
+    // Reset the listing cursor when grants change. A previously unselected domain
+    // must be read before the first conditional update of its objects.
+    let scope = json!({"settings":prefs.settings,"layout":prefs.layout,"terminal":prefs.terminal,
+        "usage":prefs.usage,"clientPrefs":prefs.client_prefs,"collections":prefs.collections,
+        "themeFiles":binding.themes.is_some()});
+    if state.get("desktopScope").is_some_and(|v| v != &scope)
+        || (state.get("desktopScope").is_none()
+            && (prefs.client_prefs
+                || prefs.usage
+                || prefs.layout
+                || prefs.terminal
+                || !prefs.collections.is_empty()))
+    {
+        cursor = 0;
+    }
+    state["desktopScope"] = scope;
     let list = backend.list(cursor)?;
     if list["vaultGeneration"] != generation {
         return Err("generation");
@@ -199,156 +359,176 @@ pub(super) fn exchange(
         state[field] = status[field].clone();
     }
 
-    let mut patch = Value::Null;
     let mut pulled = 0;
     let mut seen = HashSet::new();
+    let mut client_meta = None;
+    let mut theme_meta = BTreeMap::new();
     for item in list["items"].as_array().ok_or("sync")? {
-        if !item["domain"]
-            .as_str()
-            .is_some_and(|d| CONFIG_SYNC_DOMAINS.contains(&d))
-        {
+        let domain = item["domain"].as_str().ok_or("sync")?;
+        let name = item["itemId"].as_str().ok_or("sync")?;
+        validate_target(domain, name)?;
+        if !seen.insert((domain, name)) {
             return Err("sync");
         }
-        if item["domain"] != "settings" {
+        if domain == "themes" && binding.themes.is_some() {
+            if item["deleted"] != false || item["schemaVersion"] != 1 || theme_meta.len() >= 32 {
+                return Err(NEEDS_HOST);
+            }
+            theme_meta.insert(themes::logical(name)?, Version::from_item(item)?);
+        }
+        if domain == client::DOMAIN && prefs.client_prefs {
+            if name != client::WIRE || item["deleted"] != false || item["schemaVersion"] != 1 {
+                return Err(NEEDS_HOST);
+            }
+            client_meta = Some(Version::from_item(item)?);
+        }
+        if domain != "settings" || !prefs.settings {
             continue;
         }
-        let name = item["itemId"]
-            .as_str()
-            .filter(|g| GROUPS.contains(g))
-            .ok_or(NEEDS_HOST)?;
-        if !seen.insert(name) || item["deleted"] != false || item["schemaVersion"] != 1 {
+        if !GROUPS.contains(&name) || item["deleted"] != false || item["schemaVersion"] != 1 {
             return Err(NEEDS_HOST);
         }
         let group = &mut state["settingsGroups"][name];
-        if group.is_null() {
-            return Err(NEEDS_HOST);
-        }
-        let version = Version {
-            revision: json_safe_u64(&item["revision"]).ok_or("sync")?,
-            etag: item["etag"]
-                .as_str()
-                .filter(|s| valid_etag(s))
-                .ok_or("sync")?
-                .to_owned(),
-        };
+        let version = Version::from_item(item)?;
         if group["etag"] == version.etag && group["revision"] == version.revision {
             continue;
         }
-        if version.revision <= group["revision"].as_u64().ok_or("storage")? {
+        if version.revision <= group["revision"].as_u64().unwrap_or(0) {
             return Err("conflict");
         }
         if !alive() {
             return Err("account");
         }
-        let mut bytes = backend.get(name, generation, &version)?;
+        let mut bytes = backend.get(domain, name, generation, &version)?;
         let mut payload = key.open(&binding.id, name, &mut bytes)?;
         if payload["kind"] != "settings_group" || payload["groupId"] != name {
             return Err("sync");
         }
         let fields = payload["fields"].take();
         validate_fields(name, &fields)?;
-        let old = group["fields"].as_object().ok_or("storage")?;
-        if old.len() != fields.as_object().ok_or("sync")?.len() {
-            return Err(NEEDS_HOST);
-        }
-        for (field, previous) in old {
-            let record = fields.get(field).ok_or(NEEDS_HOST)?;
-            clock = clock.max(json_safe_u64(&record["lamport"]).ok_or("sync")?);
-            if previous["value"] == record["value"] {
-                continue;
-            }
-            if !local
-                .get(field)
-                .is_some_and(|v| *v == previous["value"] || *v == record["value"])
-                || matches!(
-                    field.as_str(),
-                    SPLIT
-                        | "general.runningSend"
-                        | "appearance.sidebarHidden"
-                        | "notifications.sounds"
-                )
-                || (field == "general.defaultAgent"
-                    && !record["value"].is_null()
-                    && !record["value"]
-                        .as_str()
-                        .is_some_and(|v| HARNESS_IDS.contains(&v)))
-            {
-                return Err(NEEDS_HOST);
-            }
-            let (_, key) = field.split_once('.').ok_or(NEEDS_HOST)?;
-            if local[field] != record["value"] {
-                patch[name][key] = record["value"].clone();
-            }
-        }
         replace(group, version, fields);
         pulled += 1;
     }
 
+    let mut updated = json!({});
     let mut uploads = Vec::new();
-    let groups = state["settingsGroups"].as_object().ok_or("storage")?;
-    for (name, group) in groups {
-        let mut fields = group["fields"].clone();
-        for (field, record) in fields.as_object_mut().ok_or("storage")? {
-            let Some(value) = local.get(field) else {
-                return Err(NEEDS_HOST);
-            };
-            let (_, key) = field.split_once('.').ok_or(NEEDS_HOST)?;
-            if record["value"] == *value || patch[name].get(key).is_some() {
+    if prefs.settings {
+        for &name in GROUPS {
+            let mine: Map<_, _> = local
+                .as_object()
+                .ok_or("storage")?
+                .iter()
+                .filter(|(k, _)| {
+                    selected(prefs, k) && k.split_once('.').is_some_and(|(s, _)| s == name)
+                })
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if mine.is_empty() {
                 continue;
             }
-            if matches!(
-                field.as_str(),
-                SPLIT | "general.runningSend" | "appearance.sidebarHidden" | "notifications.sounds"
-            ) {
-                return Err(NEEDS_HOST);
+            let group = &state["settingsGroups"][name];
+            let base = &binding.state["settingsGroups"][name]["fields"];
+            let empty = json!({});
+            let remote = group.get("fields").unwrap_or(&empty);
+            let fields = clock.merge(&Value::Object(mine), base, remote)?;
+            // A peer that predates split fields writes only the parent.
+            let mut effective = fields.clone();
+            for (parent, choice) in [("general.runningSend", SPLIT), ("appearance.appIcon", ICON)] {
+                if let Some(parent_record) = fields.get(parent)
+                    && let Some(choice_record) = fields.get(choice)
+                    && parent_record["lamport"].as_u64() > choice_record["lamport"].as_u64()
+                {
+                    effective[choice] = parent_record.clone();
+                }
             }
-            clock += 1;
-            if clock > store::MAX_SAFE_INTEGER {
-                return Err("sync");
+            for (field, record) in effective.as_object().ok_or("sync")? {
+                if selected(prefs, field) {
+                    updated[field] = record["value"].clone();
+                }
             }
-            *record =
-                json!({"value":value, "deviceId":binding.device, "updatedAt":now, "lamport":clock});
-        }
-        if fields != group["fields"] {
-            let encrypted = key.seal(
-                &binding.id,
-                name,
-                &json!({"kind":"settings_group","groupId":name,"fields":fields}),
-            )?;
-            uploads.push((name.to_owned(), fields, encrypted));
+            if &fields != remote {
+                let encrypted = key.seal(
+                    &binding.id,
+                    name,
+                    &json!({"kind":"settings_group","groupId":name,"fields":fields}),
+                )?;
+                uploads.push((name, fields, encrypted));
+            }
         }
     }
-    // Explicitly selected local fields missing from the last snapshot need the
-    // bootstrap/default and merge rules in the full service.
-    for (field, value) in local.as_object().ok_or("storage")? {
-        let (group, _) = field.split_once('.').ok_or("storage")?;
-        if state["settingsGroups"][group]["fields"]
-            .get(field)
-            .is_none()
-            && !value.is_null()
-        {
-            return Err(NEEDS_HOST);
+    let mut pushed = uploads.len();
+    let mut patch = patch(local, &updated)?;
+    if prefs.client_prefs {
+        let mut values = local.clone();
+        values
+            .as_object_mut()
+            .ok_or("storage")?
+            .extend(updated.as_object().ok_or("sync")?.clone());
+        if !alive() {
+            return Err("account");
         }
+        let result = client::exchange(
+            binding,
+            backend,
+            client_meta,
+            &values,
+            &mut state,
+            &mut clock,
+            &alive,
+        )?;
+        if result.review.is_some() {
+            return Ok(Changes {
+                patch: Value::Null,
+                state: binding.state.clone(),
+                pulled: 0,
+                pushed: 0,
+                review: result.review,
+            });
+        }
+        if !result.patch.is_null() {
+            for (section, fields) in result.patch.as_object().ok_or("sync")? {
+                for (field, value) in fields.as_object().ok_or("sync")? {
+                    patch[section][field] = value.clone();
+                }
+            }
+        }
+        pulled += result.pulled;
+        pushed += result.pushed;
     }
-    let pushed = uploads.len();
+    let (theme_pulls, theme_pushes) =
+        themes::exchange(binding, backend, &mut state, theme_meta, &mut clock, &alive)?;
+    pulled += theme_pulls;
+    pushed += theme_pushes;
+    if let Some(id) = patch
+        .pointer("/appearance/colorTheme")
+        .and_then(Value::as_str)
+        && id != "kettu"
+        && (binding.themes.is_none()
+            || state["items"]
+                .get(format!("{}{id}", themes::PREFIX))
+                .is_none())
+    {
+        return Err(NEEDS_HOST);
+    }
     for (name, fields, bytes) in uploads {
         if !alive() {
             return Err("account");
         }
-        let group = &mut state["settingsGroups"][&name];
+        let group = &mut state["settingsGroups"][name];
         let version = backend.put(
-            &name,
+            "settings",
+            name,
             generation,
             &binding.device,
-            group["etag"].as_str().ok_or("storage")?,
+            group["etag"].as_str(),
             bytes,
         )?;
-        if version.revision <= group["revision"].as_u64().ok_or("storage")? {
+        if version.revision <= group["revision"].as_u64().unwrap_or(0) {
             return Err("conflict");
         }
         replace(group, version, fields);
     }
-    state["lamport"] = json!(clock);
+    state["lamport"] = json!(clock.value);
     state["lastSyncAt"] = json!(now);
     state["cursor"] = json!(next);
     Ok(Changes {
@@ -356,54 +536,6 @@ pub(super) fn exchange(
         state,
         pulled,
         pushed,
+        review: None,
     })
-}
-
-pub(super) fn backup(
-    profile: &Path,
-    id: &str,
-    local: &Value,
-    automatic: bool,
-    count: usize,
-) -> ResultOf<()> {
-    let dir = sync_account_data_dir(profile, id).join("backups");
-    let index = dir.join("index.json");
-    store::ensure_private_dir(profile, &dir).map_err(|_| "storage")?;
-    let mut saved: Value =
-        match read_checked_file(&index, MAX_META_FILE_BYTES).map_err(|_| "storage")? {
-            Some(bytes) => serde_json::from_slice(&bytes).map_err(|_| "storage")?,
-            None if fs::read_dir(&dir).map_err(|_| "storage")?.next().is_none() => {
-                json!({"version":1,"snapshots":[]})
-            }
-            None => return Err("storage"),
-        };
-    if saved["version"] != BACKUP_INDEX_VERSION {
-        return Err("storage");
-    }
-    let records = saved["snapshots"].as_array_mut().ok_or("storage")?;
-    if records.len() >= SYNC_MAX_BACKUPS {
-        return Err("storage");
-    }
-    let at = now();
-    let snapshot_id = format!("snap_{at}_{:08x}", getrandom::u32().map_err(|_| "storage")?);
-    let file = dir.join(format!("{snapshot_id}.json"));
-    if check_regular_file_or_missing(&file).map_err(|_| "storage")? {
-        return Err("storage");
-    }
-    let mut meta = json!({"id":snapshot_id,"createdAt":at,"reason":"pre-sync-apply","domains":["settings"],"itemCount":count,"sizeBytes":0});
-    if automatic {
-        meta["automatic"] = json!(true);
-    }
-    let mut body = json!({"snapshot":meta,"state":{"settings":local}});
-    body["snapshot"]["sizeBytes"] = json!(serde_json::to_vec(&body).map_err(|_| "storage")?.len());
-    records.insert(0, body["snapshot"].clone());
-    store::write_file_atomic(&file, &serde_json::to_vec(&body).map_err(|_| "storage")?)
-        .map_err(|_| "storage")?;
-    if store::write_file_atomic(&index, &serde_json::to_vec(&saved).map_err(|_| "storage")?)
-        .is_err()
-    {
-        fs::remove_file(&file).map_err(|_| "storage")?;
-        return Err("storage");
-    }
-    Ok(())
 }

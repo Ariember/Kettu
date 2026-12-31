@@ -20,6 +20,7 @@ mod colors;
 mod edit;
 mod project;
 mod store;
+pub(crate) use store::sync_theme_manifest;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -38,6 +39,20 @@ use super::{NEEDS_HOST, is_theme_id, json_i64_opt};
 const MAX_ICONS: usize = 4096;
 const MAX_ICON_NAME_LEN: usize = 96;
 const ACTIVE_GENERATION: u64 = 1;
+
+/// Listing extensions must not replace the desktop's active theme preview.
+pub fn installed_themes(profile: &Path) -> Result<Vec<Value>, &'static str> {
+    let store = load_theme_store(profile)?;
+    let mut themes =
+        vec![json!({"kind":"theme","id":BUILTIN_THEME_ID,"name":"Kettu","source":"builtin"})];
+    themes.extend(
+        store
+            .installed
+            .iter()
+            .map(|t| json!({"kind":"theme","id":t.id,"name":t.theme.name})),
+    );
+    Ok(themes)
+}
 
 struct ThemeSession {
     initialized: bool,

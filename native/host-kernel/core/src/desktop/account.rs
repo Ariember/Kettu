@@ -62,6 +62,8 @@ pub(crate) struct ProfileState {
     pub(crate) last_sync_cloud: Option<bool>,
     pub(crate) last_sync_account_hash: Option<String>,
     pub(crate) last_backup_count: Option<usize>,
+    pub(crate) backup_ids: Vec<String>,
+    pub(crate) client_review: Option<String>,
     pub(crate) backends_revision: u64,
     pub(crate) last_backends_owner: Option<Option<String>>,
 }
@@ -71,6 +73,8 @@ impl ProfileState {
         self.last_sync_cloud = None;
         self.last_sync_account_hash = None;
         self.last_backup_count = None;
+        self.backup_ids.clear();
+        self.client_review = None;
     }
 
     pub(crate) fn invalidate_sync_and_backends(&mut self) {

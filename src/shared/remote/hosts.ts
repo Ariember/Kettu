@@ -146,6 +146,8 @@ export function isSshIdleTimeoutMinutes(value: unknown): value is number {
 
 /** How a host added over SSH is reached, and the port its daemon takes channels on there. */
 export interface SshRoute extends SshAddress {
+  /** Explicit local vault binding of a paired daemon. Only the native SSH transport may use it. */
+  serverId?: string
   /** On that machine's loopback alone. */
   port: number
   /** When Kettu automatically connects this SSH host; omitted means `'on_launch'`. */
@@ -1107,6 +1109,7 @@ export function parseIdentityFile(value: unknown): string | null {
  */
 export function parseSshAddress(value: unknown): SshAddress | null {
   if (typeof value !== 'object' || value === null) return null
+  if ('serverId' in value) return null
   const { target, sshPort, identityFile } = value as Record<string, unknown>
   const normalized = normalizeSshAddressTarget(target)
   if (normalized === null) return null
@@ -1139,14 +1142,24 @@ function keptSshAddress(value: object): SshAddress | null {
 
 function parseSshRoute(value: unknown): SshRoute | null {
   if (typeof value !== 'object' || value === null) return null
-  const { target, port, startup, idleTimeoutMinutes } = value as Record<string, unknown>
+  const { target, port, startup, idleTimeoutMinutes, serverId } = value as Record<string, unknown>
   const address = keptSshAddress(value)
   if (address === null || address.target !== target || !isPort(port)) return null
+  if (
+    serverId !== undefined &&
+    (typeof serverId !== 'string' ||
+      !/^[a-zA-Z0-9_.-]{1,128}$/.test(serverId) ||
+      address.identityFile !== undefined ||
+      !address.target.includes('@'))
+  ) {
+    return null
+  }
   if (startup !== undefined && !isHostStartupMode(startup)) return null
   if (idleTimeoutMinutes !== undefined && !isSshIdleTimeoutMinutes(idleTimeoutMinutes)) return null
   return {
     ...address,
     port,
+    ...(serverId !== undefined ? { serverId } : {}),
     ...(startup !== undefined ? { startup } : {}),
     ...(idleTimeoutMinutes !== undefined ? { idleTimeoutMinutes } : {}),
   }

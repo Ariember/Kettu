@@ -988,3 +988,38 @@ fn handles_windows_project_matching_active_registry_by_agent_guard_and_malformed
         Err("needs_host")
     );
 }
+
+#[test]
+fn required_servers_do_not_inherit_unrelated_launchers() {
+    let tmp = TempDir::new("required");
+    let profile = tmp.path().join("profile");
+    let project = tmp.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    let js = tmp.path().join("external.mjs");
+    write_file(&js, "process.exit(0)");
+    let id = "manual:11111111-1111-4111-8111-111111111111";
+    let mut external = manual_stdio(id, "external", "node", &[js.to_str().unwrap()], json!([]));
+    external["spec"]["runtime"] = json!("node");
+    external["agents"] = json!(["codex"]);
+    let other = manual_http(
+        "manual:22222222-2222-4222-8222-222222222222",
+        "other",
+        "https://example.org/mcp",
+    );
+    let raw = json!({"version":1,"manualMcp":[other,external]});
+    let wanted = [id.to_owned(), "external".to_owned()];
+    let got = required_servers(&profile, &raw, "codex", &project, &wanted).unwrap();
+    assert_eq!(
+        got,
+        vec![json!({"type":"stdio","name":"external","command":"node","args":[js],"env":[]})]
+    );
+    assert_eq!(
+        required_servers(&profile, &raw, "pi", &project, &wanted),
+        Err("mcp_unavailable")
+    );
+    assert!(
+        required_servers(&profile, &raw, "codex", &project, &[])
+            .unwrap()
+            .is_empty()
+    );
+}

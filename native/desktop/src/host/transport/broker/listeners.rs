@@ -2,6 +2,7 @@
 //! A connection crosses the private pipe as a one-shot rendezvous. Only after
 //! the worker proves possession of the nonce do we pass the original bytes.
 pub(super) mod direct;
+mod external;
 mod http;
 mod secrets;
 use super::*;
@@ -48,11 +49,13 @@ pub(super) struct Invitation {
 
 pub(super) struct Listeners {
     config: Loopback,
+    native_only: bool,
     ports: Ports,
     pending: Receiver<Invitation>,
     first: Option<Invitation>,
     active: Arc<AtomicUsize>,
     external_active: Arc<AtomicUsize>,
+    native_external: Option<Arc<external::Gateway>>,
     hot: Arc<AtomicBool>,
     stop: Sender<()>,
     worker: Option<thread::JoinHandle<()>>,
@@ -61,6 +64,9 @@ pub(super) struct Listeners {
 
 impl Drop for Listeners {
     fn drop(&mut self) {
+        if let Some(gateway) = &self.native_external {
+            gateway.close()
+        }
         self.stop.close();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -74,11 +80,11 @@ impl Listeners {
         current: &mut Option<Self>,
         path: &Path,
         config: Loopback,
+        native_only: bool,
     ) -> ResultOf<()> {
-        if current
-            .as_ref()
-            .is_some_and(|l| l.config == config && !l.pending.is_closed())
-        {
+        if current.as_ref().is_some_and(|l| {
+            l.config == config && l.native_only == native_only && !l.pending.is_closed()
+        }) {
             return Ok(());
         }
         *current = None;
@@ -107,13 +113,17 @@ impl Listeners {
         let active = Arc::new(AtomicUsize::new(0));
         let external_active = Arc::new(AtomicUsize::new(0));
         let hot = Arc::new(AtomicBool::new(false));
+        let native_external =
+            (native_only && config.external).then(|| Arc::new(external::Gateway::default()));
         let endpoint = Arc::new(Endpoint {
             profile: path.to_owned(),
+            native_only,
             config,
             ports: ports.clone(),
             tx,
             active: active.clone(),
             external_active: external_active.clone(),
+            native_external: native_external.clone(),
             hot: hot.clone(),
         });
         if http.is_some() {
@@ -123,6 +133,9 @@ impl Listeners {
         let worker = thread::Builder::new()
             .name("desktop-listeners".into())
             .spawn(move || {
+                if let Some(gateway) = &endpoint.native_external {
+                    gateway.initialize(&endpoint.profile, &endpoint.ports);
+                }
                 let executor = Executor::new();
                 let clients = Arc::new(AtomicUsize::new(0));
                 let listen = async {
@@ -147,11 +160,13 @@ impl Listeners {
         })?;
         *current = Some(Self {
             config,
+            native_only,
             ports,
             pending,
             first: None,
             active,
             external_active,
+            native_external,
             hot,
             stop,
             worker: Some(worker),
@@ -169,14 +184,27 @@ impl Listeners {
     }
 
     pub(super) fn market_status(&self) -> kettu_host_core::desktop::market::MarketListenerStatus {
+        let available = !self.pending.is_closed();
+        let native = self.native_external.as_ref();
+        let error = if !available {
+            Some("listener_failed")
+        } else if native.is_some_and(|g| g.http_failed()) {
+            Some("External MCP authorization or catalog unavailable.")
+        } else {
+            None
+        };
+        let failed = !available || native.is_some_and(|g| g.failed());
         kettu_host_core::desktop::market::MarketListenerStatus {
-            builtin_running: !self.pending.is_closed(),
-            builtin_has_error: self.pending.is_closed(),
+            builtin_running: available && (!self.native_only || native.is_some() && !failed),
+            builtin_has_error: failed,
             external_enabled: self.config.external,
-            external_http_enabled: self.ports.external.is_some(),
+            external_http_enabled: self.ports.external.is_some() && error.is_none(),
+            // Remote forwarding must keep excluding the bound port even when
+            // an authorization error temporarily prevents serving requests.
             external_http_port: self.ports.external.as_ref().map(|e| e.port),
-            external_http_error: None,
-            external_active_connections: self.external_active.load(Ordering::Acquire),
+            external_http_error: error.map(str::to_owned),
+            external_active_connections: self.external_active.load(Ordering::Acquire)
+                + native.map_or(0, |g| g.sessions()),
         }
     }
 
@@ -214,11 +242,13 @@ fn port(listener: &TcpListener) -> ResultOf<u16> {
 
 struct Endpoint {
     profile: PathBuf,
+    native_only: bool,
     config: Loopback,
     ports: Ports,
     tx: Sender<Invitation>,
     active: Arc<AtomicUsize>,
     external_active: Arc<AtomicUsize>,
+    native_external: Option<Arc<external::Gateway>>,
     hot: Arc<AtomicBool>,
 }
 
@@ -280,6 +310,33 @@ async fn serve(
                         return;
                     }
                 };
+                if endpoint.native_only {
+                    if external
+                        && let (Some(gateway), Some(port)) =
+                            (&endpoint.native_external, &endpoint.ports.external)
+                    {
+                        let _active = Count::new(&endpoint.active);
+                        gateway.handle(stream, bytes, &endpoint.profile, port).await;
+                        return;
+                    }
+                    if !external && bytes.starts_with(b"GET /bridge/") {
+                        let Some(gateway) = &endpoint.native_external else {
+                            let _ = http::refuse(&mut stream, 403).await;
+                            return;
+                        };
+                        let offset = match http::stdio_offset(&bytes) {
+                            Ok(offset) => offset,
+                            Err(code) => {
+                                let _ = http::refuse(&mut stream, code).await;
+                                return;
+                            }
+                        };
+                        gateway.bridge(stream, &bytes[offset..], &endpoint).await;
+                        return;
+                    }
+                    let _ = http::refuse(&mut stream, 503).await;
+                    return;
+                }
                 let _active = Count::new(&endpoint.active);
                 let _external = external.then(|| Count::new(&endpoint.external_active));
                 let Ok(worker) = timeout(STARTUP, rendezvous(&endpoint, external)).await else {

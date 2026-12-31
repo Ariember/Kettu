@@ -50,6 +50,27 @@ impl Schedule {
             self.pull = Some(now + PULL);
         }
     }
+
+    fn failed(&mut self, now: i64, reason: &'static str) {
+        let retry = matches!(
+            reason,
+            "request_failed" | "network" | "conflict" | "session_busy"
+        );
+        self.ended(now, retry, !retry);
+    }
+}
+
+fn report_sync_failure(
+    path: &Path,
+    raw: &Value,
+    reason: &'static str,
+    responses: &Sender<Event>,
+) -> ResultOf<()> {
+    eprintln!("Automatic account sync unavailable ({reason})");
+    if let Ok(snapshot) = cloud::failure_snapshot(path, raw, reason) {
+        services::notify(responses, "account", vec![snapshot])?;
+    }
+    Ok(())
 }
 
 struct Running {
@@ -69,6 +90,27 @@ pub(super) struct Cloud {
 }
 
 impl Cloud {
+    pub(super) fn settings_changed(&mut self, before: &Value, after: &Value) {
+        if [
+            "cloud",
+            "onboarding",
+            "remote",
+            "hosting",
+            "networkProxy",
+            "proxy",
+        ]
+        .iter()
+        .any(|key| before[*key] != after[*key])
+        {
+            // Keep the old worker in the single-flight slot until its reply
+            // has drained. A revoked grant cannot commit into a new schedule.
+            if let Some(worker) = &self.running {
+                worker.cancel.store(true, Ordering::Release);
+            }
+            self.schedule = None;
+        }
+    }
+
     pub(super) fn busy(&self) -> bool {
         self.running.is_some()
     }
@@ -103,7 +145,10 @@ impl Cloud {
         {
             return Err("session_busy");
         }
-        cloud::service(path, raw, data)
+        match cloud::service(path, raw, data) {
+            Err("needs_host") if !cfg!(feature = "compat-host") => Err("unsupported_op"),
+            result => result,
+        }
     }
 
     fn start(
@@ -160,14 +205,27 @@ impl Local {
         token: u32,
         data: &Value,
     ) -> bool {
-        if !matches!(data["action"].as_str(), Some("syncNow" | "refresh")) || self.cloud.busy() {
+        if !matches!(
+            data["action"].as_str(),
+            Some(
+                "syncNow"
+                    | "refresh"
+                    | "syncConfigure"
+                    | "syncCreate"
+                    | "syncEnableFresh"
+                    | "syncRestore"
+                    | "syncCopy"
+                    | "syncRollback"
+            )
+        ) || self.cloud.busy()
+        {
             return false;
         }
         let result = Task::prepare(path, &self.raw, &self.settings, Some(data)).and_then(|task| {
             self.cloud.start(
                 task,
                 Some((id, token)),
-                data["action"] == "syncNow",
+                data["action"] != "refresh" && data["action"] != "syncCopy",
                 self.turns.wake.clone(),
             )
         });
@@ -202,7 +260,9 @@ impl Local {
             if handoff && worker.request.is_none() {
                 worker.cancel.store(true, Ordering::Release);
             }
-            let result = match worker.receive.try_recv() {
+            let cancelled = worker.cancel.load(Ordering::Acquire);
+            let mut result = match worker.receive.try_recv() {
+                Ok(_) if cancelled => Err("operation_restricted"),
                 Ok((session, completed)) => {
                     self.cloud.session = session;
                     completed.commit(
@@ -216,20 +276,29 @@ impl Local {
                 Err(mpsc::TryRecvError::Disconnected) => Err("request_failed"),
             };
             let worker = self.cloud.running.take().ok_or("request_failed")?;
-            worker.join.join().map_err(|_| "request_failed")?;
+            if worker.join.join().is_err() {
+                result = Err("request_failed");
+            }
             let mut keep = true;
             let mut changed = false;
-            if worker.sync {
+            if worker.sync && !cancelled {
                 match &result {
                     Ok(outcome) => {
-                        keep = !outcome.handoff;
+                        keep = !outcome.handoff || !cfg!(feature = "compat-host");
                         changed = outcome.settings_changed;
+                        schedule.enabled = !handoff && keep && cloud::active(path, &self.raw);
                         schedule.ended(now, outcome.retry, outcome.blocked);
                         if changed {
                             schedule.revision = self.settings["revision"].as_u64();
+                            if outcome.response["rolledBack"] == true {
+                                schedule.changed = Some(now + SETTLE);
+                            }
                         }
                     }
-                    Err(_) => keep = false,
+                    Err(reason) => {
+                        schedule.failed(now, reason);
+                        keep = !cfg!(feature = "compat-host");
+                    }
                 }
             }
             if changed {
@@ -244,7 +313,13 @@ impl Local {
             }
             if let Some((id, token)) = worker.request {
                 let frame = crate::host::services::Frame::local(id, "account", token, || {
-                    result.map(|o| o.response)
+                    result.map(|o| o.response).map_err(|e| {
+                        if e == "needs_host" {
+                            "unsupported_op"
+                        } else {
+                            e
+                        }
+                    })
                 })
                 .ok_or("request_failed")?;
                 emit(
@@ -254,10 +329,11 @@ impl Local {
                         update: Update::Service(frame),
                     },
                 )?;
-            } else if let Ok(outcome) = result
-                && !handoff
-            {
-                services::notify(responses, "account", vec![outcome.response])?;
+            } else if !handoff && !cancelled {
+                match result {
+                    Ok(outcome) => services::notify(responses, "account", vec![outcome.response])?,
+                    Err(reason) => report_sync_failure(path, &self.raw, reason, responses)?,
+                }
             }
             return Ok(keep);
         }
@@ -266,15 +342,16 @@ impl Local {
             .deadline()
             .is_some_and(|deadline| deadline <= now)
         {
-            let Ok(task) = Task::prepare(path, &self.raw, &self.settings, None) else {
-                return Ok(false);
-            };
-            if self
-                .cloud
-                .start(task, None, true, self.turns.wake.clone())
-                .is_err()
-            {
-                return Ok(false);
+            let started = Task::prepare(path, &self.raw, &self.settings, None)
+                .and_then(|task| self.cloud.start(task, None, true, self.turns.wake.clone()));
+            if let Err(reason) = started {
+                if cfg!(feature = "compat-host") {
+                    return Ok(false);
+                }
+                if let Some(schedule) = &mut self.cloud.schedule {
+                    schedule.failed(now, reason);
+                }
+                report_sync_failure(path, &self.raw, reason, responses)?;
             }
         }
         Ok(true)
@@ -284,6 +361,67 @@ impl Local {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_revoked_grant_stays_cancelled_until_the_old_worker_drains() {
+        let mut cloud = Cloud::default();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (_done, receive) = mpsc::channel();
+        cloud.running = Some(Running {
+            cancel: cancel.clone(),
+            receive,
+            join: std::thread::spawn(|| {}),
+            request: None,
+            sync: true,
+        });
+        cloud.schedule = Some(Schedule {
+            enabled: true,
+            pull: Some(1),
+            ..Default::default()
+        });
+        let on = json!({"cloud":{"enabled":true}});
+        let off = json!({"cloud":{"enabled":false}});
+        cloud.settings_changed(
+            &on,
+            &json!({"cloud":{"enabled":true},"appearance":{"theme":"dark"}}),
+        );
+        assert!(!cancel.load(Ordering::Acquire));
+        assert!(cloud.schedule.is_some());
+        cloud.settings_changed(&on, &off);
+        cloud.settings_changed(&off, &on);
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(cloud.schedule.is_none());
+        assert!(cloud.busy());
+        assert_eq!(cloud.deadline(), None);
+        cloud.close().unwrap();
+        assert!(!cloud.busy());
+    }
+
+    #[test]
+    fn background_startup_failures_leave_manual_account_requests_available() {
+        let mut cloud = Cloud::default();
+        cloud.schedule = Some(Schedule {
+            enabled: true,
+            ..Default::default()
+        });
+        cloud
+            .schedule
+            .as_mut()
+            .unwrap()
+            .failed(100, "request_failed");
+        assert_eq!(cloud.deadline(), Some(60_100));
+        cloud
+            .schedule
+            .as_mut()
+            .unwrap()
+            .failed(60_100, "needs_host");
+        assert_eq!(cloud.deadline(), None);
+        let profile = tempfile::tempdir().unwrap();
+        let response = cloud
+            .service(profile.path(), &json!({}), &json!({"action":"syncStatus"}))
+            .unwrap();
+        assert_eq!(response["state"], "signed-out");
+    }
 
     #[test]
     fn coalesces_sync_changes_and_blocks_until_intervention() {

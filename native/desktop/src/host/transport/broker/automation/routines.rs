@@ -29,7 +29,7 @@ fn mode(dispatch: &RoutineExecutionDispatch) -> ResultOf<String> {
         || dispatch.inherit_bot_agent
         || dispatch.started_outside
         || dispatch.hold.as_ref().is_some_and(|h| !h.is_null())
-        || dispatch.allow_subsessions
+        || (dispatch.allow_subsessions && dispatch.project_path.is_none())
         || !dispatch.read_roots.is_empty()
         || dispatch.requires_delivery
     {
@@ -100,6 +100,9 @@ impl Local {
         responses: &Sender<Event>,
         data: &Value,
     ) -> ResultOf<Value> {
+        if !cfg!(feature = "compat-host") {
+            schedules::dispatch::check_standalone_delivery(path, data)?;
+        }
         let mut action =
             schedules::service_with_host(path, "routines", data, &resume.sessions, now_ms())?;
         if data["action"] == "readRunSession"
@@ -133,14 +136,10 @@ impl Local {
                     let reference = json!({
                         "runId":dispatch.run_id,"routineId":dispatch.routine_id,
                         "trigger":dispatch.trigger,"scheduledFor":dispatch.scheduled_for,
+                        "allowSubsessions":dispatch.allow_subsessions,
+                        "scope":dispatch.scope,"permissionMode":dispatch.permission_mode,
                     });
                     let result = mode(&dispatch).and_then(|mode| {
-                        if schedules::dispatch::requires_session_cleanup(
-                            path,
-                            &dispatch.routine_id,
-                        )? {
-                            return Err("needs_host");
-                        }
                         let job = job(&dispatch, &mode, &reference)?;
                         self.preflight_job(path, &job)?;
                         self.start_job(path, resume, workspace, responses, &job)
@@ -148,7 +147,7 @@ impl Local {
                     });
                     let session = match result {
                         Ok(session) => session,
-                        Err("needs_host") => {
+                        Err("needs_host") if cfg!(feature = "compat-host") => {
                             self.routine_runs.push(schedules::RoutineClaim {
                                 routine_id: dispatch.routine_id,
                                 run_id: dispatch.run_id,
@@ -156,12 +155,18 @@ impl Local {
                             continue;
                         }
                         Err(code) => {
-                            let tick = schedules::finish_run(
-                                path,
-                                &dispatch.run_id,
-                                completion(Err(code), false),
-                                now_ms(),
-                            )?;
+                            let mut outcome = completion(Err(code), false);
+                            if dispatch.requires_delivery {
+                                outcome.channel_unavailable = true;
+                                outcome.error = Some(json!({"message":"bot_channel_unavailable"}));
+                                outcome.output = Some(if self.locale() == "zh-CN" {
+                                    "Bot 渠道不可用，定时任务未启动，未发送任何消息。".into()
+                                } else {
+                                    "Bot channel unavailable. The routine did not start and no message was sent.".into()
+                                });
+                            }
+                            let tick =
+                                schedules::finish_run(path, &dispatch.run_id, outcome, now_ms())?;
                             notify(responses, "routines", tick.notifications)?;
                             pending.extend(tick.host_commands);
                             continue;
@@ -216,7 +221,34 @@ impl Local {
                 HostCommand::RefreshAgentLimits { .. } => {
                     self.automation.handoff = true;
                 }
-                HostCommand::DeleteSessions { .. } | HostCommand::AnswerRoutineChange { .. } => {
+                HostCommand::DeleteSessions {
+                    routine_id,
+                    session_ids,
+                    delete_routine_after,
+                } => {
+                    if session_ids.iter().any(|id| self.turns.owns(id)) {
+                        return Err("session_busy");
+                    }
+                    let removed =
+                        resume
+                            .archives
+                            .trim_routine_sessions(path, &routine_id, &session_ids)?;
+                    resume.sessions.retain(|(s, _)| !removed.contains(s));
+                    for session in session_ids {
+                        let tick = schedules::record_session_gone(path, &session, now_ms())
+                            .map_err(committed)?;
+                        notify(responses, "routines", tick.notifications)?;
+                        pending.extend(tick.host_commands);
+                    }
+                    self.search.invalidate();
+                    if delete_routine_after {
+                        let tick = schedules::complete_routine_delete(path, &routine_id, now_ms())
+                            .map_err(committed)?;
+                        notify(responses, "routines", tick.notifications)?;
+                        pending.extend(tick.host_commands);
+                    }
+                }
+                HostCommand::AnswerRoutineChange { .. } => {
                     return Err("operation_restricted");
                 }
             }

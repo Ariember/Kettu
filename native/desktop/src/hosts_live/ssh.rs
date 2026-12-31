@@ -1,4 +1,4 @@
-//! SSH-managed computers use the local OpenSSH client, separate from the SSH server vault.
+//! SSH computers use OpenSSH unless explicitly bound to a trusted server.
 pub(super) mod address;
 mod form;
 mod view;
@@ -22,6 +22,7 @@ pub(super) struct HostFields {
     ssh_startup: Option<Startup>,
     ssh_idle_timeout_minutes: Option<u16>,
     ssh_has_identity_file: bool,
+    ssh_server_id: Option<String>,
     ssh_paused: Option<String>,
     ssh_failure: Option<Failure>,
     retrying: bool,
@@ -192,6 +193,7 @@ pub(super) struct State {
     pub(super) key_file: bool,
     picker_epoch: u64,
     pending: Option<Pending>,
+    binding: Option<view::binding::Choice>,
     error: Option<ManageError>,
     pub(super) uninstall: bool,
     delete_data: bool,

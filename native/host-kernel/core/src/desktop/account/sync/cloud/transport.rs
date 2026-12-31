@@ -142,9 +142,16 @@ impl Backend for Connection<'_> {
         json_body(self.send(|| client.get(format!("{SYNC}/items?since={since}&includeDeleted=1")))?)
     }
 
-    fn get(&mut self, group: &str, generation: u64, version: &Version) -> ResultOf<Vec<u8>> {
+    fn get(
+        &mut self,
+        domain: &str,
+        group: &str,
+        generation: u64,
+        version: &Version,
+    ) -> ResultOf<Vec<u8>> {
+        validate_target(domain, group)?;
         let client = self.client;
-        let response = self.send(|| client.get(format!("{SYNC}/items/settings/{group}")))?;
+        let response = self.send(|| client.get(format!("{SYNC}/items/{domain}/{group}")))?;
         let headers = response.headers().clone();
         let body = read(response)?;
         let (meta, ciphertext) = if headers
@@ -174,21 +181,28 @@ impl Backend for Connection<'_> {
 
     fn put(
         &mut self,
+        domain: &str,
         group: &str,
         generation: u64,
         device: &str,
-        etag: &str,
+        etag: Option<&str>,
         bytes: Vec<u8>,
     ) -> ResultOf<Version> {
+        validate_target(domain, group)?;
+        let (header, expected) = match etag {
+            Some(tag) if valid_etag(tag) => ("If-Match", tag),
+            Some(_) => return Err("sync"),
+            None => ("If-None-Match", "*"),
+        };
         let client = self.client;
         let response = self.send(|| {
             client
-                .put(format!("{SYNC}/items/settings/{group}"))
+                .put(format!("{SYNC}/items/{domain}/{group}"))
                 .header("Content-Type", "application/octet-stream")
                 .header("X-Sync-Schema-Version", "1")
                 .header("X-Sync-Vault-Generation", generation.to_string())
                 .header("X-Sync-Device-Id", device)
-                .header("If-Match", etag)
+                .header(header, expected)
                 .body(bytes.clone())
         })?;
         let headers = response.headers().clone();

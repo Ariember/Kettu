@@ -1,17 +1,17 @@
 //! The broker keeps sole ownership of admission and Bot work. The websocket
 //! runtime only forwards a validated frame and waits for the durable receipt.
 use super::*;
-use account::oauth::{self, Access};
 use kettu_host_core::desktop::bots::inbound::{
     self, Admission, InboundPreflight, InboundRequest,
-    connector::{ConnectorConfig, ConnectorError, WebhookConnector},
+    connector::{ConnectorError, WebhookConnector},
     route::{RouteDecision, RouteState},
     state::work::{self, Work},
-    target,
+    target::Grant,
 };
 
 pub(super) enum Call {
-    Grant(ResultOf<Arc<Access>>),
+    Posted,
+    Grant(ResultOf<Arc<Grant>>),
     Unauthorized(u64),
     Unavailable(u64),
     Delivery(u64, InboundRequest, Sender<String>),
@@ -38,10 +38,14 @@ fn connection_error(error: ConnectorError, generation: u64) -> Option<Call> {
 pub(super) struct Hooks {
     route: Option<RouteState>,
     connector: Option<WebhookConnector>,
-    access: Option<Arc<Access>>,
+    access: Option<Arc<Grant>>,
     refreshing: Option<thread::JoinHandle<()>>,
+    posting: Option<thread::JoinHandle<(work::Callback, bool)>>,
+    stop_post: Option<std::sync::mpsc::Sender<()>>,
     generation: u64,
     retried: bool,
+    retry_at: Option<i64>,
+    failures: usize,
     closing: bool,
     pending: bool,
     active: Option<Work>,
@@ -50,6 +54,25 @@ pub(super) struct Hooks {
 }
 
 impl Hooks {
+    pub(super) fn settings_changed(&mut self, before: &Value, after: &Value) {
+        if [
+            "hosting",
+            "remote",
+            "cloud",
+            "onboarding",
+            "networkProxy",
+            "proxy",
+        ]
+        .iter()
+        .any(|key| before[*key] != after[*key])
+        {
+            // Invalidate the generation even while a grant is being acquired.
+            // The next poll will reopen the route under the new permissions.
+            self.disconnect();
+            self.failures = 0;
+        }
+    }
+
     pub(super) fn active(&self) -> Option<&Work> {
         self.active.as_ref()
     }
@@ -58,13 +81,70 @@ impl Hooks {
         let refresh = self
             .access
             .as_ref()
-            .filter(|_| !self.closing && self.refreshing.is_none())
+            .filter(|_| !self.closing && !self.busy())
             .map(|access| access.expires_at);
-        refresh.into_iter().chain(self.timeout).min()
+        let retry = self.retry_at.filter(|_| !self.closing && !self.busy());
+        refresh.into_iter().chain(retry).chain(self.timeout).min()
+    }
+
+    fn defer(&mut self, reason: &'static str, now: i64) -> ResultOf<bool> {
+        if cfg!(feature = "compat-host") {
+            return Ok(false);
+        }
+        // A failed relay must never tear down unrelated sessions. Drop the
+        // old grant and re-read both the route and the credentials on retry.
+        self.disconnect();
+        const RETRY_MS: [i64; 4] = [30_000, 60_000, 120_000, 300_000];
+        let delay = RETRY_MS[self.failures.min(RETRY_MS.len() - 1)];
+        self.failures = self.failures.saturating_add(1);
+        self.retry_at = Some(now.saturating_add(delay));
+        eprintln!(
+            "Webhook connection unavailable ({reason}), retry in {}s",
+            delay / 1000
+        );
+        Ok(true)
     }
 
     pub(super) fn busy(&self) -> bool {
-        self.refreshing.is_some()
+        self.refreshing.is_some() || self.posting.is_some()
+    }
+
+    fn posted(&mut self, path: &Path) -> ResultOf<()> {
+        self.stop_post = None;
+        if let Some(worker) = self.posting.take() {
+            let (post, sent) = worker.join().map_err(|_| "webhook_thread_failed")?;
+            post.record(path, sent)?;
+        }
+        Ok(())
+    }
+
+    fn settle(
+        &mut self,
+        path: &Path,
+        work: Work,
+        outcome: ResultOf<&str>,
+        wake: Sender<Next>,
+    ) -> ResultOf<()> {
+        let Some(post) = work.finish(path, outcome, now_ms())? else {
+            return Ok(());
+        };
+        if self.closing {
+            return post.record(path, false);
+        }
+        let profile = path.to_owned();
+        let (cancel, stop) = std::sync::mpsc::channel();
+        self.posting = Some(
+            thread::Builder::new()
+                .name("webhook-result".into())
+                .spawn(move || {
+                    let sent = post.deliver(&profile, &stop);
+                    let _ = wake.try_send(Next::Webhook(Call::Posted));
+                    (post, sent)
+                })
+                .map_err(|_| "webhook_thread_failed")?,
+        );
+        self.stop_post = Some(cancel);
+        Ok(())
     }
 
     fn refresh(
@@ -80,7 +160,10 @@ impl Hooks {
         let worker = thread::Builder::new()
             .name("webhook-access".into())
             .spawn(move || {
-                let access = oauth::access(&profile, &settings, refused.as_deref());
+                let access = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    Grant::acquire(&profile, &settings, refused.as_deref(), now_ms()).map(Arc::new)
+                }))
+                .unwrap_or(Err("webhook_thread_failed"));
                 let _ = wake.try_send(Next::Webhook(Call::Grant(access)));
             })
             .map_err(|_| "webhook_thread_failed")?;
@@ -97,6 +180,7 @@ impl Hooks {
 
     fn disconnect(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+        self.retry_at = None;
         self.connector = None;
         self.route = None;
         self.access = None;
@@ -105,8 +189,11 @@ impl Hooks {
     pub(super) fn shutdown(&mut self, path: &Path) -> ResultOf<()> {
         self.disconnect();
         self.join()?;
-        if let Some(work) = self.active.take() {
-            work.finish(path, Err("cancelled"), now_ms())?;
+        self.posted(path)?;
+        if let Some(work) = self.active.take()
+            && let Some(post) = work.finish(path, Err("cancelled"), now_ms())?
+        {
+            post.record(path, false)?;
         }
         Ok(())
     }
@@ -115,7 +202,7 @@ impl Hooks {
         &mut self,
         path: &Path,
         raw: &Value,
-        access: Arc<Access>,
+        access: Arc<Grant>,
         wake: Sender<Next>,
     ) -> ResultOf<()> {
         if access.is_expired_at(now_ms()) {
@@ -127,27 +214,26 @@ impl Hooks {
             .into_iter()
             .map(str::to_owned)
             .collect();
-        let target = target::connector_target(path, raw, &access, entries)?;
+        let (config, target) = access.connector(path, raw, entries)?;
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         self.connector = None;
         let deliveries = wake.clone();
-        let connector =
-            WebhookConnector::start_with_target(ConnectorConfig::default(), target, move |req| {
-                let wake = deliveries.clone();
-                async move {
-                    let (tx, rx) = bounded(1);
-                    if wake
-                        .try_send(Next::Webhook(Call::Delivery(generation, req, tx)))
-                        .is_err()
-                    {
-                        return String::new();
-                    }
-                    // Closed or obsolete epochs never acknowledge a delivery.
-                    rx.recv().await.unwrap_or_default()
+        let connector = WebhookConnector::start_with_target(config, target, move |req| {
+            let wake = deliveries.clone();
+            async move {
+                let (tx, rx) = bounded(1);
+                if wake
+                    .try_send(Next::Webhook(Call::Delivery(generation, req, tx)))
+                    .is_err()
+                {
+                    return String::new();
                 }
-            })
-            .map_err(|_| "webhook_connector_failed")?;
+                // Closed or obsolete epochs never acknowledge a delivery.
+                rx.recv().await.unwrap_or_default()
+            }
+        })
+        .map_err(|_| "webhook_connector_failed")?;
         let mut changes = connector.status_watch();
         smol::spawn(async move {
             while changes.changed().await.is_ok() {
@@ -184,7 +270,7 @@ fn job(work: &Work) -> turns::Job<'_> {
         model: work.model.as_deref(),
         effort: work.effort.as_deref(),
         bot: Some(&work.bot),
-        mode: Some("read-only"),
+        mode: Some(work.mode),
         ..Default::default()
     }
 }
@@ -211,6 +297,7 @@ impl Local {
     pub(super) fn stop_webhooks(&mut self, _path: &Path) -> ResultOf<()> {
         if !self.webhooks.closing {
             self.webhooks.closing = true;
+            self.webhooks.stop_post = None;
             self.webhooks.disconnect();
         }
         self.check_webhook_timeout()
@@ -225,17 +312,23 @@ impl Local {
     ) -> ResultOf<bool> {
         self.check_webhook_timeout()?;
         if !self.wake.native_hooks {
-            if self.webhooks.route.is_some() {
+            if self.webhooks.route.is_some() || self.webhooks.retry_at.is_some() {
                 self.webhooks.disconnect();
+                self.webhooks.failures = 0;
             }
             return Ok(true);
         }
+        let now = now_ms();
+        if self.webhooks.retry_at.is_some_and(|time| now < time) {
+            return Ok(true);
+        }
         if self.webhooks.route.is_none() && !self.webhooks.busy() {
+            self.webhooks.retry_at = None;
             let Ok(InboundPreflight::Ready(gate)) = inbound::preflight(path, &self.raw) else {
-                return Ok(false);
+                return self.webhooks.defer("webhook_preflight_failed", now);
             };
-            let Ok(route) = RouteState::open_native(path, gate, now_ms()) else {
-                return Ok(false);
+            let Ok(route) = RouteState::open_native(path, gate, now) else {
+                return self.webhooks.defer("webhook_state_unavailable", now);
             };
             self.webhooks.route = Some(route);
             self.webhooks.pending = true;
@@ -248,15 +341,17 @@ impl Local {
                 .is_none_or(|a| a.is_expired_at(now_ms()))
         {
             self.webhooks.retried = false;
-            if self
-                .webhooks
-                .refresh(path, &self.raw, self.turns.wake.clone(), false)
-                .is_err()
+            if let Err(error) =
+                self.webhooks
+                    .refresh(path, &self.raw, self.turns.wake.clone(), false)
             {
-                return Ok(false);
+                return self.webhooks.defer(error, now);
             }
         }
-        if !self.webhooks.pending || self.webhooks.active.is_some() {
+        if !self.webhooks.pending
+            || self.webhooks.active.is_some()
+            || self.webhooks.posting.is_some()
+        {
             return Ok(true);
         }
         let mut work = match work::next(path, now_ms()) {
@@ -265,13 +360,17 @@ impl Local {
                 self.webhooks.pending = false;
                 return Ok(true);
             }
-            Err("needs_host") => return Ok(false),
-            Err(error) => return Err(error),
+            Err(error) => return self.webhooks.defer(error, now),
         };
-        if self.preflight_job(path, &job(&work)).is_err() {
-            // No request has been claimed. The live manager can drain the
-            // same durable queue with its complete permissions and adapters.
-            return Ok(false);
+        if let Err(reason) = self.preflight_job(path, &job(&work)) {
+            if cfg!(feature = "compat-host") {
+                return Ok(false);
+            }
+            work.claim(path, now_ms())?;
+            self.webhooks
+                .settle(path, work, Err(reason), self.turns.wake.clone())?;
+            let _ = self.turns.wake.try_send(Next::Tick);
+            return Ok(true);
         }
         work.claim(path, now_ms())?;
         match self.start_job(path, resume, workspace, responses, &job(&work)) {
@@ -282,7 +381,8 @@ impl Local {
                 self.webhooks.active = Some(work);
             }
             Err(reason) => {
-                work.finish(path, Err(reason), now_ms())?;
+                self.webhooks
+                    .settle(path, work, Err(reason), self.turns.wake.clone())?;
                 let _ = self.turns.wake.try_send(Next::Tick);
             }
         }
@@ -299,30 +399,30 @@ impl Local {
     ) -> ResultOf<bool> {
         let hooks = &mut self.webhooks;
         match call {
+            Call::Posted => hooks.posted(path)?,
             Call::Grant(access) => {
                 hooks.join()?;
                 if hooks.closing || hooks.route.is_none() || !self.wake.native_hooks {
                     return Ok(true);
                 }
-                let Ok(access) = access else { return Ok(false) };
-                if hooks
-                    .connect(path, &self.raw, access, self.turns.wake.clone())
-                    .is_err()
-                {
-                    return Ok(false);
+                if let Err(error) = access.and_then(|grant| {
+                    hooks.connect(path, &self.raw, grant, self.turns.wake.clone())
+                }) {
+                    return hooks.defer(error, now_ms());
                 }
             }
-            Call::Unavailable(generation) if generation == hooks.generation => return Ok(false),
-            Call::Unauthorized(generation) if generation == hooks.generation && !hooks.busy() => {
+            Call::Unavailable(generation) if generation == hooks.generation => {
+                return hooks.defer("webhook_registration_failed", now_ms());
+            }
+            Call::Unauthorized(generation)
+                if generation == hooks.generation && hooks.refreshing.is_none() =>
+            {
                 if hooks.retried {
-                    return Ok(false);
+                    return hooks.defer("webhook_unauthorized", now_ms());
                 }
                 hooks.retried = true;
-                if hooks
-                    .refresh(path, &self.raw, self.turns.wake.clone(), true)
-                    .is_err()
-                {
-                    return Ok(false);
+                if let Err(error) = hooks.refresh(path, &self.raw, self.turns.wake.clone(), true) {
+                    return hooks.defer(error, now_ms());
                 }
             }
             Call::Delivery(generation, req, reply)
@@ -339,8 +439,9 @@ impl Local {
                         reason: "The webhook registration changed.".into(),
                     };
                     let _ = reply.try_send(denied.ack_frame(req.delivery_id()));
-                    return Ok(false);
+                    return hooks.defer("webhook_registration_changed", now_ms());
                 }
+                hooks.failures = 0;
                 let decision = match route.route(path, &req, now_ms()) {
                     Ok(decision) => decision,
                     Err(err) => {
@@ -362,7 +463,7 @@ impl Local {
                         reason: "The webhook is unavailable. Retry later.".into(),
                     };
                     let _ = reply.try_send(denied.ack_frame(req.delivery_id()));
-                    return Ok(false);
+                    return Ok(!cfg!(feature = "compat-host"));
                 }
                 hooks.pending |= decision.is_committed();
                 if let Some(ack) = decision
@@ -401,7 +502,8 @@ impl Local {
                 result
             };
             if let Some(work) = self.webhooks.active.take() {
-                work.finish(path, outcome, now_ms())?;
+                self.webhooks
+                    .settle(path, work, outcome, self.turns.wake.clone())?;
             }
         }
         Ok(())
@@ -411,6 +513,26 @@ impl Local {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(feature = "compat-host"))]
+    #[test]
+    fn relay_failure_retries_independently_and_preserves_active_deadlines() {
+        let mut hooks = Hooks::default();
+        hooks.timeout = Some(15_000);
+        assert!(hooks.defer("webhook_probe_failed", 5_000).unwrap());
+        assert_eq!(hooks.deadline(), Some(15_000));
+        hooks.timeout = None;
+        assert_eq!(hooks.deadline(), Some(35_000));
+        assert!(hooks.defer("webhook_unauthorized", 35_000).unwrap());
+        assert_eq!(hooks.deadline(), Some(95_000));
+        let generation = hooks.generation;
+        hooks.settings_changed(&json!({}), &json!({"appearance":{"theme":"dark"}}));
+        assert_eq!(hooks.generation, generation);
+        assert_eq!(hooks.deadline(), Some(95_000));
+        hooks.settings_changed(&json!({}), &json!({"hosting":{"webhookRelayId":"lab"}}));
+        assert_ne!(hooks.generation, generation);
+        assert_eq!(hooks.deadline(), None);
+    }
 
     #[test]
     fn transient_outages_keep_the_broker_and_permanent_failures_wake_the_owner() {

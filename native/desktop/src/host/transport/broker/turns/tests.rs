@@ -274,6 +274,7 @@ fn builtin_tool_round_trip_observes_live_grants_and_persists_the_plan() {
             waiting: None,
             _media: Default::default(),
             stopped: false,
+            approvals: Default::default(),
             builtin: Some(builtin),
             job: None,
         },
@@ -346,5 +347,186 @@ fn builtin_tool_round_trip_observes_live_grants_and_persists_the_plan() {
         page.frames
             .iter()
             .any(|f| f["info"]["taskPlan"].is_object())
+    );
+}
+
+#[test]
+fn full_access_turns_accept_a_live_native_tool_endpoint() {
+    let root = tempfile::tempdir().unwrap();
+    let path = resolve_profile(Some(root.path()), false).unwrap();
+    let _lock = ProfileLock::acquire(&path).unwrap();
+    let local = Local::load(Target::Live { zh: false }, &path).unwrap();
+    for (agent, mode, args) in [
+        ("codex", "agent-full-access", "app-server"),
+        ("pi", "full-access", "--mode rpc --no-themes"),
+        (
+            "opencode",
+            "full-access",
+            "serve --stdio --hostname 127.0.0.1 --port 0",
+        ),
+        ("gemini", "yolo", "--acp"),
+        (
+            "antigravity",
+            "dangerously-skip-permissions",
+            "acp --dangerously-skip-permissions",
+        ),
+    ] {
+        let mut servers = vec![];
+        assert!(tools::can_dispatch(agent, Some(mode)));
+        let server = tools::bind(
+            &path,
+            &local.raw,
+            agent,
+            true,
+            1,
+            local.turns.wake.clone(),
+            &mut servers,
+        )
+        .unwrap_or_else(|reason| panic!("{agent}: {reason}"))
+        .expect("native MCP enabled");
+        assert_eq!(servers[0]["name"], "kettu");
+        assert!(
+            servers[0]["url"]
+                .as_str()
+                .unwrap()
+                .contains(&format!(":{}", server.port()))
+        );
+        let turn = Turn {
+            agent: agent.into(),
+            program: std::env::current_exe().unwrap(),
+            args: args.split_whitespace().map(str::to_owned).collect(),
+            cwd: path.clone(),
+            resume: None,
+            model: None,
+            mode: Some(mode.into()),
+            effort: None,
+            text: "Check the plan".into(),
+            files: vec![],
+            images: vec![],
+            mcp_servers: servers,
+        };
+        assert!(turn.supports(), "{agent} rejected the native MCP endpoint");
+    }
+}
+
+#[test]
+fn memory_approval_checks_the_persisted_card_and_rejects_replays() {
+    use kettu_host_core::desktop::management::turn;
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("isolated");
+    fixture(root.path(), &repo);
+    let path = resolve_profile(Some(root.path()), false).unwrap();
+    let _lock = ProfileLock::acquire(&path).unwrap();
+    let mut local = Local::load(Target::Live { zh: false }, &path).unwrap();
+    let mut resume = Resume::new(Some(&catalog::catalog(&path).unwrap()));
+    let reply = resume
+        .archives
+        .sessions_with_state(
+            &path,
+            &json!({"action":"createLocal","agentId":"codex","options":{},"projectPath":repo}),
+            &resume.projects,
+            &resume.sessions,
+            Some(&mut local.prepared),
+            now_ms() as u64,
+        )
+        .unwrap();
+    resume.update_directory("sessions", &reply).unwrap();
+    let session = reply["session"]["id"].as_str().unwrap();
+    let mut writer = Writer::open(&path, session).unwrap();
+    writer.start("test", now_ms() as u64).unwrap();
+    writer
+        .apply(
+            &runtime::Event::Session("memory-approval-thread".into()),
+            now_ms() as u64,
+        )
+        .unwrap();
+    let args = json!({"layer":"global","title":"Tools","description":"tooling","body":"Run tests"});
+    let (_, entry) = local
+        .memories
+        .write(
+            &path,
+            &resume.projects,
+            session,
+            "remember",
+            args.as_object().unwrap(),
+            false,
+        )
+        .unwrap();
+    writer.add_memory(entry, now_ms() as u64).unwrap();
+    writer.finish(Err("interrupted"), now_ms() as u64).unwrap();
+    let page = history::open_with_cursor(&path, 1, 1, session).unwrap();
+    let frame = page.frames[0]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["info"]["review"].is_object())
+        .expect("visible review");
+    let review = &frame["info"]["review"];
+    let anchor = &frame["anchor"];
+    assert_eq!(review["risk"], "high");
+    assert_eq!(
+        review["warning"],
+        "Global memory applies across all projects."
+    );
+    let mut link = json!({"action":"botLink","target":"open_memory","anchor":anchor,"digest":review["digest"]});
+    assert_eq!(
+        turn::open_memory(&path, &resume.projects, session, &link),
+        Err("operation_restricted")
+    );
+    let mut decision =
+        json!({"action":"decide","anchor":anchor,"digest":"stale","decision":"remember"});
+    assert_eq!(
+        turn::review_memory(
+            &path,
+            &resume.projects,
+            session,
+            &decision,
+            &mut local.memories
+        ),
+        Err("conflict")
+    );
+    assert!(!path.join("memory/global/tools.md").exists());
+    decision["digest"] = review["digest"].clone();
+    let result = turn::review_memory(
+        &path,
+        &resume.projects,
+        session,
+        &decision,
+        &mut local.memories,
+    )
+    .unwrap();
+    assert_eq!(result["status"], "accepted");
+    assert!(path.join("memory/global/tools.md").exists());
+    assert_eq!(
+        turn::open_memory(&path, &resume.projects, session, &link),
+        Err("conflict")
+    );
+    let reopened = history::open_with_cursor(&path, 1, 1, session).unwrap();
+    let card = reopened.frames[0]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| &f["anchor"] == anchor)
+        .unwrap();
+    link["digest"] = card["info"]["review"]["digest"].clone();
+    let opened = turn::open_memory(&path, &resume.projects, session, &link).unwrap();
+    assert_eq!(
+        opened["openMemory"],
+        json!({"layer":"global","entryId":"tools"})
+    );
+    assert!(!opened.to_string().contains("Run tests"));
+    assert_eq!(
+        turn::open_memory(&path, &resume.projects, "other", &link),
+        Err("not_found")
+    );
+    assert_eq!(
+        turn::review_memory(
+            &path,
+            &resume.projects,
+            session,
+            &decision,
+            &mut local.memories
+        ),
+        Err("conflict")
     );
 }

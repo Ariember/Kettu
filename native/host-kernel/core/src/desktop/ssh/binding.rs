@@ -1,9 +1,9 @@
-//! Read-only resolution of authorized saved remote host records from `<profile>/remote/hosts.json`
+//! Resolution of authorized saved remote host records from `<profile>/remote/hosts.json`
 //! into [`super::hub::SshHostHubConfig`] for native OpenSSH and local Windows WSL transports.
 //!
 //! Mirrors `src/remote-host/hosts.ts`, `src/shared/remote/hosts.ts`, `src/remote-host/client.ts`,
 //! `native/desktop/preview/live-remote-hub.ts`, and `native/desktop/preview/live-hosts.ts`.
-//! Never writes disk, spawns processes, opens network connections, or inspects private keys.
+//! Only explicit binding changes write disk. No process, network or private key access.
 
 mod rows;
 
@@ -79,8 +79,127 @@ struct SavedSshRoute {
     port: u16,
     ssh_port: Option<u16>,
     identity_file: Option<String>,
+    server_id: Option<String>,
     startup: StartupMode,
     idle_timeout_minutes: Option<u16>,
+}
+
+/// A locally selected vault entry, tied to a single paired daemon and SSH endpoint.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ManagedRoute {
+    pub(super) profile: PathBuf,
+    host_id: String,
+    pub(super) server_id: String,
+    pub(super) target: String,
+    pub(super) ssh_port: u16,
+    pub(super) daemon_port: u16,
+}
+
+impl std::fmt::Debug for ManagedRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ManagedRoute")
+    }
+}
+
+impl ManagedRoute {
+    pub(super) fn current(&self) -> Result<(), &'static str> {
+        let rows = directory_records(&self.profile, cfg!(windows))?;
+        let row = rows
+            .iter()
+            .find(|r| r.id == self.host_id)
+            .ok_or("conflict")?;
+        let SavedTransport::Ssh(route) = &row.transport else {
+            return Err("conflict");
+        };
+        if route.server_id.as_deref() != Some(self.server_id.as_str())
+            || route.target != self.target
+            || route.ssh_port.unwrap_or(22) != self.ssh_port
+            || route.port != self.daemon_port
+            || route.identity_file.is_some()
+        {
+            return Err("conflict");
+        }
+        Ok(())
+    }
+}
+
+fn valid_server_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+/// Changes only the selected vault server of a previously displayed, paired SSH host.
+pub fn bind_server(
+    profile: &Path,
+    shown: &SavedRow,
+    server_id: Option<&str>,
+    identity: HubIdentity,
+) -> Result<(SavedRow, SshHostHubConfig), &'static str> {
+    let path = profile.join("remote/hosts.json");
+    validate_profile_dir(profile)?;
+    let rows = directory_records(profile, cfg!(windows))?;
+    let index = rows
+        .iter()
+        .position(|row| row.id == shown.id)
+        .ok_or(NOT_FOUND)?;
+    if &SavedRow::from_record(rows.into_iter().nth(index).ok_or(NOT_FOUND)?)? != shown {
+        return Err("conflict");
+    }
+    let bytes = read_checked_file(&path, MAX_HOSTS_FILE_BYTES)?.ok_or(NOT_FOUND)?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| INVALID_REQUEST)?;
+    let mut doc: Value =
+        serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|_| INVALID_REQUEST)?;
+    let item = doc
+        .get_mut("hosts")
+        .and_then(|rows| rows.get_mut(index))
+        .ok_or("conflict")?;
+    let initial = parse_host_entry(item.as_object().ok_or(INVALID_REQUEST)?)?;
+    if initial.removed
+        || initial.id_mismatch
+        || initial.has_unknown_fields
+        || initial.has_relay
+        || initial.has_account_binding
+        || initial.has_direct_addresses
+        || &SavedRow::from_record(initial)? != shown
+    {
+        return Err("conflict");
+    }
+    let ssh = item
+        .get_mut("ssh")
+        .and_then(Value::as_object_mut)
+        .ok_or(OPERATION_RESTRICTED)?;
+    if ssh.contains_key("identityFile") {
+        return Err(OPERATION_RESTRICTED);
+    }
+    if let Some(id) = server_id {
+        if !valid_server_id(id) {
+            return Err(INVALID_REQUEST);
+        }
+        let port = parse_port(ssh.get("sshPort")).unwrap_or(22);
+        super::probe::managed::validate_binding(profile, id, req_str(ssh, "target")?, port)?;
+        ssh.insert("serverId".into(), Value::String(id.to_owned()));
+    } else if ssh.remove("serverId").is_none() {
+        return Err("conflict");
+    }
+    let updated = parse_host_entry(item.as_object().ok_or(INVALID_REQUEST)?)?;
+    let config = build_config(
+        profile,
+        &updated,
+        identity,
+        cfg!(windows),
+        user_home_dir().as_deref(),
+    )?;
+    let row = SavedRow::from_record(updated)?;
+    let output = serde_json::to_vec_pretty(&doc).map_err(|_| INVALID_REQUEST)?;
+    if output.len() as u64 > MAX_HOSTS_FILE_BYTES
+        || read_checked_file(&path, MAX_HOSTS_FILE_BYTES)?.as_ref() != Some(&bytes)
+    {
+        return Err("conflict");
+    }
+    super::vault::write_file_atomic(&path, &output)?;
+    Ok((row, config))
 }
 
 struct SavedWslRoute {
@@ -546,7 +665,13 @@ fn parse_ssh_route(ssh: &Map<String, Value>) -> Result<SavedTransport, &'static 
     if ssh.keys().any(|k| {
         !matches!(
             k.as_str(),
-            "target" | "port" | "sshPort" | "identityFile" | "startup" | "idleTimeoutMinutes"
+            "target"
+                | "port"
+                | "sshPort"
+                | "identityFile"
+                | "startup"
+                | "idleTimeoutMinutes"
+                | "serverId"
         )
     }) {
         return Ok(SavedTransport::UnsupportedProvider);
@@ -572,6 +697,15 @@ fn parse_ssh_route(ssh: &Map<String, Value>) -> Result<SavedTransport, &'static 
         }
         Some(_) => return Err(NEEDS_HOST),
     };
+    let server_id = match ssh.get("serverId") {
+        Some(Value::String(id))
+            if valid_server_id(id) && identity_file.is_none() && raw_target.contains('@') =>
+        {
+            Some(id.clone())
+        }
+        Some(_) => return Err(OPERATION_RESTRICTED),
+        None => None,
+    };
     let startup = ssh.get("startup").map_or(Ok(StartupMode::OnLaunch), |v| {
         parse_startup_mode(v).ok_or(NEEDS_HOST)
     })?;
@@ -589,6 +723,7 @@ fn parse_ssh_route(ssh: &Map<String, Value>) -> Result<SavedTransport, &'static 
         port,
         ssh_port,
         identity_file,
+        server_id,
         startup,
         idle_timeout_minutes,
     }))
@@ -641,8 +776,19 @@ fn build_config(
                 ssh_target.identity_file = Some(checked.clone());
                 ssh_target.auth = SshAuthMode::AuthorizedKeyFile { path: checked };
             }
-            ssh_target.user_known_hosts_files =
-                resolve_known_hosts_files(profile, is_windows, home_dir)?;
+            if let Some(server_id) = &ssh.server_id {
+                ssh_target.auth = SshAuthMode::Managed(ManagedRoute {
+                    profile: profile.to_owned(),
+                    host_id: record.id.clone(),
+                    target: ssh.target.clone(),
+                    server_id: server_id.clone(),
+                    ssh_port: ssh.ssh_port.unwrap_or(22),
+                    daemon_port: ssh.port,
+                });
+            } else {
+                ssh_target.user_known_hosts_files =
+                    resolve_known_hosts_files(profile, is_windows, home_dir)?;
+            }
             (
                 ChannelTarget::Ssh(ssh_target),
                 ssh.port,
@@ -822,7 +968,10 @@ fn parse_ssh_target(value: &str) -> Option<String> {
     if !is_kept_ssh_target_text(value) {
         return None;
     }
-    if value.len() >= 6 && value[..6].eq_ignore_ascii_case("ssh://") {
+    if value
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ssh://"))
+    {
         let addr = value[6..].strip_suffix('/').unwrap_or(&value[6..]);
         let at = addr.rfind('@');
         if at == Some(0)
@@ -919,6 +1068,12 @@ mod tests {
         } else {
             "/home/alice/.ssh/id_ed25519"
         }
+    }
+
+    #[test]
+    fn managed_target_keeps_utf8_usernames_at_the_scheme_boundary() {
+        let target = "alice\u{6797}@host";
+        assert_eq!(parse_ssh_target(target).as_deref(), Some(target));
     }
 
     #[test]

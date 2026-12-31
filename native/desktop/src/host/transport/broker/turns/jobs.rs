@@ -10,6 +10,8 @@ pub(in super::super) struct Job<'a> {
     pub mode: Option<&'a str>,
     pub effort: Option<&'a str>,
     pub prompt: &'a str,
+    pub mcp: &'a [String],
+    pub skills: &'a [String],
     pub task: Option<&'a Value>,
     pub routine: Option<&'a Value>,
     pub bot: Option<&'a Value>,
@@ -29,6 +31,9 @@ impl<'a> Job<'a> {
 #[derive(Default)]
 pub(super) struct Progress {
     pub bot: bool,
+    pub routine: Option<Value>,
+    pub child_reply: Option<mpsc::Sender<ResultOf<Value>>>,
+    pub child_cancel: Option<runtime::builtin::CancelToken>,
     last: String,
     too_large: bool,
     new_entry: bool,
@@ -108,7 +113,15 @@ impl Local {
             ),
         };
         if job.bot.is_some()
-            && (job.project.is_none() || agent != "codex" || mode.as_deref() != Some("read-only"))
+            && (job.project.is_none()
+                || !matches!(
+                    (agent, mode.as_deref()),
+                    ("codex", Some("read-only" | "agent-full-access"))
+                        | ("opencode", Some("build"))
+                        | ("pi", Some("full-access"))
+                        | ("antigravity", Some("dangerously-skip-permissions"))
+                        | ("gemini", Some("yolo"))
+                ))
         {
             return Err("needs_host");
         }
@@ -121,8 +134,14 @@ impl Local {
             mode,
             effort,
             &job.prompt.into(),
-            true,
+            Some(job),
         )?;
+        if !job.skills.is_empty() {
+            let context = kettu_host_core::desktop::market::required_skills(
+                path, &self.raw, agent, job.skills,
+            )?;
+            plan.skill_context = Some(context);
+        }
         if job.task.is_some() && tools::workflow_enabled(path, &self.raw, agent)? {
             let generation = self.turns.next.checked_add(1).ok_or("request_failed")?;
             plan.builtin = Some(tools::listen(
@@ -136,7 +155,21 @@ impl Local {
                 return Err("needs_host");
             }
         }
+        if job.routine.is_some_and(|r| r["allowSubsessions"] == true) {
+            let generation = self.turns.next.checked_add(1).ok_or("request_failed")?;
+            plan.builtin = Some(tools::listen(
+                vec![subsessions::declaration(path, &self.raw, agent)?],
+                agent,
+                generation,
+                self.turns.wake.clone(),
+                &mut plan.turn.mcp_servers,
+            )?);
+            if !plan.turn.supports() {
+                return Err("needs_host");
+            }
+        }
         plan.job = Some(Progress {
+            routine: job.routine.cloned(),
             bot: job.bot.is_some(),
             ..Default::default()
         });

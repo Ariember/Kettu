@@ -643,6 +643,98 @@ impl Management {
         Ok(json!({"action":"openLinked","session":summary}))
     }
 
+    /// Only consume the scheduler's retention plan. A stale or edited run
+    /// must not delete a user conversation, another routine or a child.
+    pub fn trim_routine_sessions(
+        &mut self,
+        profile: &Path,
+        routine: &str,
+        ids: &[String],
+    ) -> ResultOf<Vec<String>> {
+        let mut store = Index::sessions(profile)?;
+        let records = parse_sessions_file(&store.value)?;
+        let mut conn = db::open_threads_write(profile)?.ok_or(HOST)?;
+        let rows = store.value["sessions"].as_array_mut().ok_or(HOST)?;
+        let selected: HashSet<_> = ids.iter().map(String::as_str).collect();
+        if selected.len() != ids.len() || routine.is_empty() {
+            return Err(INVALID);
+        }
+        // Only direct, run-bound children belong to this cleanup. Never cascade
+        // through an arbitrary parent link supplied by a saved transcript.
+        let mut all = ids.to_vec();
+        for record in &records {
+            if record
+                .parent_id
+                .as_deref()
+                .is_some_and(|id| selected.contains(id))
+            {
+                all.push(record.id.clone());
+            }
+        }
+        let expanded: HashSet<_> = all.iter().map(String::as_str).collect();
+        for record in &records {
+            if !expanded.contains(record.id.as_str()) {
+                if record
+                    .parent_id
+                    .as_deref()
+                    .is_some_and(|id| expanded.contains(id))
+                {
+                    return Err(RESTRICTED);
+                }
+                continue;
+            }
+            if record.origin != SessionOrigin::Routine
+                || record.has_side
+                || !record.waiting_decisions.is_empty()
+            {
+                return Err(RESTRICTED);
+            }
+            let row = rows.iter().find(|r| r["id"] == record.id).ok_or(HOST)?;
+            if row["routine"]["routineId"] != routine
+                || !row["worktree"].is_null()
+                || row["routine"]["runId"].as_str().is_none_or(str::is_empty)
+            {
+                return Err(RESTRICTED);
+            }
+            let root = match record.parent_id.as_deref() {
+                Some(parent)
+                    if selected.contains(parent)
+                        && row["routine"]["parentSessionId"] == parent
+                        && row["routine"]["allowSubsessions"] == false
+                        && !selected.contains(record.id.as_str()) =>
+                {
+                    parent
+                }
+                None if selected.contains(record.id.as_str()) => record.id.as_str(),
+                _ => return Err(RESTRICTED),
+            };
+            let linked:bool=conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM routine_runs WHERE routine_id=?1 AND run_id=?2 AND session_id=?3 AND status NOT IN ('queued','starting','running','waiting'))",
+                rusqlite::params![routine,row["routine"]["runId"].as_str(),root], |r|r.get(0)).map_err(|_|HOST)?;
+            if !linked {
+                return Err(RESTRICTED);
+            }
+            db::check_thread_row_idle(&conn, &record.id)?;
+        }
+        if rows
+            .iter()
+            .filter(|row| row["id"].as_str().is_some_and(|id| expanded.contains(id)))
+            .count()
+            != all.len()
+            || db::has_sent_attachment_refs(profile, &conn, &all)?
+        {
+            return Err(RESTRICTED);
+        }
+        rows.retain(|row| row["id"].as_str().is_none_or(|id| !expanded.contains(id)));
+        store.save()?;
+        db::remove_threads(profile, &mut conn, &all)?;
+        for id in &all {
+            self.archived_sessions.remove(id);
+            crate::desktop::drafts::purge_session(profile, id).map_err(|_| FAILED)?;
+        }
+        Ok(all)
+    }
+
     /// Job identity is supplied by the scheduler, never by a desktop request.
     pub fn create_job(
         &self,

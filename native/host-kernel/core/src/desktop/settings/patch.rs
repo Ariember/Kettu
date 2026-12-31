@@ -295,6 +295,11 @@ pub(super) fn handle_patch(
     Ok((response, Some((next_raw_val, next_snap_val))))
 }
 
+/// Check the selected settings before sending any conditional sync writes.
+pub(crate) fn check_sync_patch(patch: &Value) -> Result<(), &'static str> {
+    validate_patch(patch).map(|_| ())
+}
+
 /// Pass 1 (allowlist -> `unexpected_field`) + Pass 2 (strict schema -> `invalid_request`),
 /// mirroring `checked()` in `live-settings.ts`.
 fn validate_patch(raw_patch: &Value) -> Result<ValidatedPatch, &'static str> {

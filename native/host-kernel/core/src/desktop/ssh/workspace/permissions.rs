@@ -117,6 +117,49 @@ pub(super) fn project(session: &str, entry: &Value, original: &Value) -> Option<
         }
         card["questions"] = Value::Array(questions(&permission["questions"])?);
         card["options"] = json!([]);
+    } else if elicitation["kind"] == "url" {
+        use crate::desktop::history::review::{
+            authorization_origin, sanitize_authorization_server,
+        };
+        let server = sanitize_authorization_server(elicitation["server"].as_str())?;
+        let target = elicitation["url"].as_str()?;
+        if !elicitation["message"].is_string()
+            || elicitation.get("fields").is_some()
+            || entry.get("question").is_some()
+            || entry.get("elicitation").is_some_and(|e| {
+                !e.is_null()
+                    && (e["kind"] != "url"
+                        || e["server"] != elicitation["server"]
+                        || e.get("url").is_some_and(|url| url != target))
+            })
+        {
+            return None;
+        }
+        let mut ids = HashSet::new();
+        let mut kinds = HashSet::new();
+        let mut reject = None;
+        for option in opts {
+            let id = option["id"].as_str()?;
+            let kind = option["kind"].as_str()?;
+            parse_entry_id_str(id).ok()?;
+            if !ids.insert(id)
+                || !kinds.insert(kind)
+                || !matches!(kind, "allow_once" | "reject_once")
+                || option.get("note").is_some_and(|v| v != false)
+            {
+                return None;
+            }
+            if kind == "reject_once" {
+                reject = Some(id)
+            }
+        }
+        // A remote host may never open a URL on the desktop. Do not include
+        // upstream labels, descriptions, or the URL in this projection.
+        card["title"] = json!(server);
+        card["detail"] = json!("");
+        card["options"] = json!([{"id":reject?,"kind":"reject_once","name":"Decline"}]);
+        card["authorization"] =
+            json!({"server":server,"origin":authorization_origin(target),"canOpen":false});
     } else {
         let server = text(&elicitation["server"], LIMIT)?;
         if elicitation["kind"] != "form"
@@ -379,6 +422,34 @@ mod tests {
             value["binding"].as_str(),
             None,
         )
+    }
+
+    #[test]
+    fn remote_url_only_allows_declining_the_painted_request() {
+        let mut perm = json!({"requestId":"req","options":[
+            {"id":"ok","kind":"allow_once","name":"secret"},
+            {"id":"no","kind":"reject_once","name":"secret","description":"secret"}
+        ],"elicitation":{"kind":"url","server":"provider","message":"secret","url":"https://example.test/login?code=secret"}});
+        let (replica, card) = request(perm.clone());
+        assert_eq!(
+            card["authorization"],
+            json!({"server":"provider","origin":"https://example.test","canOpen":false})
+        );
+        assert!(!card.to_string().contains("secret"));
+        assert_eq!(
+            choose(&replica, &card, json!({"option":"ok"})),
+            Err("permission_option_missing")
+        );
+        assert_eq!(
+            choose(&replica, &card, json!({"option":"no"})).unwrap()["optionId"],
+            "no"
+        );
+        perm["elicitation"]["url"] = json!("https://example.test/login?code=changed");
+        let (new_replica, _) = request(perm);
+        assert_eq!(
+            choose(&new_replica, &card, json!({"option":"no"})),
+            Err("permission_request_mismatch")
+        );
     }
 
     #[test]

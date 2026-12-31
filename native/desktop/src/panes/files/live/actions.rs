@@ -2485,6 +2485,16 @@ pub(super) fn enqueue_external_paths(
         return;
     }
     let local_actions = supports_local_file_actions(this, index);
+    let target = if this.is_remote_workspace() {
+        let Some(target) =
+            this.remote_upload_target(this.panes.projects[index].key.clone(), folder.clone(), cx)
+        else {
+            return;
+        };
+        Some(target)
+    } else {
+        None
+    };
     let place = if folder.is_empty() {
         this.panes
             .projects
@@ -2525,7 +2535,22 @@ pub(super) fn enqueue_external_paths(
                 skipped_non_file += 1;
                 continue;
             };
-            if local_actions {
+            if let Some(target) = &target {
+                let Ok(selection) =
+                    kettu_host_core::desktop::ssh::workspace::uploads::Upload::select(
+                        target.clone(),
+                        &path,
+                    )
+                else {
+                    skipped_non_file += 1;
+                    continue;
+                };
+                items.push(UploadItem {
+                    name,
+                    folder_entry: false,
+                    source: UploadSource::Remote(selection),
+                });
+            } else if local_actions {
                 items.push(UploadItem {
                     name,
                     folder_entry: is_dir,
@@ -2619,6 +2644,9 @@ pub(super) fn pump_upload_queue(this: &mut Workbench, index: usize, cx: &mut Con
                 "replace": req.replace,
             });
             match req.source {
+                UploadSource::Remote(selection) => {
+                    payload["uploadTicket"] = json!(selection.issue(req.replace));
+                }
                 UploadSource::LocalPath(local_path) => {
                     payload["localPath"] = json!(local_path);
                 }

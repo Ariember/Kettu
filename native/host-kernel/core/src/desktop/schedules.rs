@@ -13,6 +13,7 @@
 //!   `HostCommand` / `RoutineExecutionDispatch` values so actual agent execution
 //!   is dispatched once to the connected host.
 
+mod delivery;
 pub mod dispatch;
 pub mod plan_limits;
 mod reminders;
@@ -2444,6 +2445,81 @@ mod tests {
                 .any(|d| d.routine_id == r_once && d.trigger == "catch-up")
         );
         assert!(active_pauses(p.path()).is_empty());
+    }
+
+    #[test]
+    fn standalone_delivery_refuses_before_manual_claim_and_records_only_matching_failed_destinations()
+     {
+        let p = TempProfile::new("native-delivery");
+        seed_native_profile(&p);
+        let id = "r-500000000003";
+        let mut routine = make_routine_entry(
+            id,
+            "Daily",
+            "codex",
+            json!({"kind":"every","minutes":60,"from":NOW+60*MINUTE_MS}),
+            NOW,
+        );
+        routine["botId"] = json!("bot-alpha");
+        routine["deliverTo"] = json!({"botId":"bot-alpha","channelKey":"paired-adapter","chatId":"private-target","direct":true,
+            "channelTitle":"Team channel","chatTitle":null});
+        let mut disk = json!({"version":1,"routines":[routine]});
+        p.write_json("state/routines.json", &disk);
+        let request = json!({"action":"runNow","routineId":id,"confirmed":true});
+        assert_eq!(
+            dispatch::check_standalone_delivery(p.path(), &request),
+            Err("unsupported_op")
+        );
+        assert_eq!(p.read_json("state/routines.json"), disk);
+        let refuse = || RunCompletion {
+            status: "failed".into(),
+            channel_unavailable: true,
+            error: Some(json!({"message":"bot_channel_unavailable"})),
+            ..Default::default()
+        };
+        for changed in [false, true] {
+            let action = dispatch::run_now_with_tz(p.path(), id, NOW, &utc_tz()).unwrap();
+            assert!(
+                matches!(action.host_commands.as_slice(),[HostCommand::StartRun(run)] if run.requires_delivery)
+            );
+            let key = action.response["run"]["id"].as_str().unwrap();
+            if changed {
+                disk["routines"][0]["deliverTo"]["botId"] = json!("bot-other");
+                p.write_json("state/routines.json", &disk);
+                assert_eq!(
+                    dispatch::check_standalone_delivery(p.path(), &request),
+                    Err("operation_restricted")
+                );
+            }
+            let tick =
+                dispatch::finish_run_with_tz(p.path(), key, refuse(), NOW + 1, &utc_tz()).unwrap();
+            assert!(
+                tick.notifications
+                    .iter()
+                    .any(|v| v["run"]["status"] == "failed" && v["run"]["hasError"] == true)
+            );
+            assert!(!format!("{:?}", tick.notifications).contains("private-target"));
+            let conn = storage::open_threads_readonly(p.path()).unwrap().unwrap();
+            let saved = runs_db::get_run_by_id(&conn, key).unwrap().unwrap();
+            assert_eq!(saved.status, "failed");
+            assert!(saved.session_id.is_none());
+            if changed {
+                assert_eq!(saved.delivery, None);
+                assert_eq!(saved.error.unwrap()["message"], "routine_delivery_changed");
+            } else {
+                let receipt = saved.delivery.unwrap();
+                assert_eq!(receipt["state"], "failed");
+                assert_eq!(receipt["channelTitle"], "Team channel");
+                assert!(receipt.get("chatId").is_none());
+            }
+            assert!(
+                dispatch::finish_run_with_tz(p.path(), key, refuse(), NOW + 2, &utc_tz())
+                    .unwrap()
+                    .notifications
+                    .is_empty()
+            );
+            assert_eq!(p.read_json("state/routines.json"), disk);
+        }
     }
 
     #[test]

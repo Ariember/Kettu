@@ -819,6 +819,10 @@ impl Projection {
         })
     }
 
+    pub fn contains_entry(&self, id: &str) -> bool {
+        self.index_by_id.contains_key(id)
+    }
+
     pub fn permits(&self, entry: &str, request: &str, binding: &str, option: &str) -> bool {
         let Some(&idx) = self.index_by_id.get(entry) else {
             return false;
@@ -1302,8 +1306,41 @@ fn map_pending_permission_tool(
         let has_note = options
             .iter()
             .any(|o| o.get("note") == Some(&Value::Bool(true)));
+        let browser = options.iter().any(|o| o["id"] == "open_browser_once")
+            && pending
+                .get("requestId")
+                .and_then(Value::as_str)
+                .and_then(|id| id.strip_prefix("url-"))
+                .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+        if browser {
+            let server =
+                review::sanitize_authorization_server(raw_title.strip_prefix("Open link from "))
+                    .ok_or(ERR_INVALID)?;
+            let origin = obj
+                .get("description")
+                .and_then(Value::as_str)
+                .ok_or(ERR_INVALID)?;
+            if review::authorization_origin(origin).as_deref() != Some(origin)
+                || plan.is_some()
+                || question.is_some()
+                || has_note
+                || options.len() != 2
+                || options[0]["id"] != "open_browser_once"
+                || options[0]["kind"] != "allow_once"
+                || options[1]["id"] != "decline"
+                || options[1]["kind"] != "reject_once"
+            {
+                return Err(ERR_INVALID);
+            }
+            card.insert("title".to_owned(), json!(server));
+            card.insert("detail".to_owned(), json!(""));
+            card.insert(
+                "authorization".to_owned(),
+                json!({"server":server,"origin":origin,"canOpen":true}),
+            );
+        }
         card.insert("options".to_owned(), Value::Array(options));
-        if plan.is_none() && question.is_none() && !has_note {
+        if !browser && plan.is_none() && question.is_none() && !has_note {
             card.insert("quickActions".to_owned(), Value::Bool(true));
         }
         let payload =

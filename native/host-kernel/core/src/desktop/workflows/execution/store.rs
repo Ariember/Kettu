@@ -60,6 +60,7 @@ pub(super) struct LocalRole {
     pub(super) ref_name: String,
     pub(super) slug: String,
     pub(super) title: String,
+    pub(super) description: String,
     pub(super) agent: Option<String>,
     pub(super) model: Option<String>,
     pub(super) effort: Option<String>,
@@ -582,6 +583,25 @@ pub(super) fn resolve_authorized_project(
 }
 
 /// Loads non-archived session IDs from `<profile>/state/sessions.json`.
+pub(super) fn session_sources(
+    profile: &Path,
+) -> Result<std::collections::BTreeMap<String, Value>, &'static str> {
+    let mut out = std::collections::BTreeMap::new();
+    let Some(raw) = read_safe_json(profile, &["state", "sessions.json"], MAX_JSON_BYTES)? else {
+        return Ok(out);
+    };
+    for row in raw["sessions"].as_array().ok_or(NEEDS_HOST)? {
+        if row["origin"] != "task" || !row["archivedAt"].is_null() {
+            continue;
+        }
+        let id = row["id"].as_str().ok_or(NEEDS_HOST)?;
+        if out.insert(id.to_owned(), row["task"].clone()).is_some() {
+            return Err(NEEDS_HOST);
+        }
+    }
+    Ok(out)
+}
+
 pub(super) fn load_known_session_ids(
     profile: &Path,
 ) -> Result<(HashSet<String>, HashSet<String>), &'static str> {
@@ -699,6 +719,7 @@ fn parse_role_markdown(slug: &str, text: &str) -> Option<LocalRole> {
     }
 
     let mut title: Option<String> = None;
+    let mut description = String::new();
     let mut agent = None;
     let mut model = None;
     let mut effort = None;
@@ -721,7 +742,7 @@ fn parse_role_markdown(slug: &str, text: &str) -> Option<LocalRole> {
             && !v.is_null()
         {
             let s = v.as_str()?;
-            let _ = one_line(s, ROLE_DESCRIPTION_CHARS);
+            description = one_line(s, ROLE_DESCRIPTION_CHARS);
         }
         let read_sugg = |key: &str| -> Result<Option<String>, ()> {
             match doc.value.map_get(key) {
@@ -745,6 +766,7 @@ fn parse_role_markdown(slug: &str, text: &str) -> Option<LocalRole> {
         ref_name: slug.to_owned(),
         slug: slug.to_owned(),
         title: title.unwrap_or_else(|| slug.to_owned()),
+        description,
         agent,
         model,
         effort,

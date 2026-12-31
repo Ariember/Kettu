@@ -337,6 +337,7 @@ fn cdp_allowed(method: &str) -> bool {
             | "DOM.focus"
             | "DOM.resolveNode"
             | "DOM.scrollIntoViewIfNeeded"
+            | "Emulation.setDeviceMetricsOverride"
             | "Input.dispatchKeyEvent"
             | "Input.dispatchMouseEvent"
             | "Input.insertText"
@@ -796,6 +797,7 @@ mod tests {
             assert!(!cdp_allowed(method));
         }
         assert!(cdp_allowed("Accessibility.getFullAXTree"));
+        assert!(cdp_allowed("Emulation.setDeviceMetricsOverride"));
     }
 
     #[test]

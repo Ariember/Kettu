@@ -222,6 +222,20 @@ describe('parseKnownHost with an SSH route', () => {
     })
   })
 
+  it('preserves a saved native vault binding without accepting it as an OpenSSH address', () => {
+    const ssh = { target: 'lin@dev', port: 47821, sshPort: 2222, serverId: 'server-1' }
+    expect(parseKnownHost({ ...host, ssh })).toEqual({ ...host, ssh })
+    expect(parseSshAddress(ssh)).toBeNull()
+    for (const invalid of [
+      { serverId: '../other' },
+      { serverId: null },
+      { target: 'alias' },
+      { identityFile: '/k/id' },
+    ]) {
+      expect(parseKnownHost({ ...host, ssh: { ...ssh, ...invalid } })).toBeNull()
+    }
+  })
+
   it('refuses a route with a bad port, key file or untrimmed target', () => {
     for (const ssh of [
       { target: 'dev', port: 47821, sshPort: 70000 },

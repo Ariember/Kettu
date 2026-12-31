@@ -52,6 +52,7 @@ pub struct Deadlines {
     reminders: Option<i64>,
     routines: Option<i64>,
     pub recover_routines: bool,
+    pub recover_workflows: bool,
     pub native_hooks: bool,
     local_zone: Option<jiff::tz::TimeZone>,
 }
@@ -113,6 +114,7 @@ pub fn broker_deadlines_active(
         now,
         &TzResolver::local(),
         Some(Active {
+            standalone: false,
             routines: active_routines,
             workflows: active_workflows,
             webhook: active_webhook,
@@ -120,8 +122,33 @@ pub fn broker_deadlines_active(
     )
 }
 
+/// Keep independent reminders and schedules running when a legacy background
+/// integration is unavailable in a native installation.
+pub fn standalone_deadlines(
+    profile: &Path,
+    raw: &Value,
+    now: i64,
+    routines: bool,
+    workflows: bool,
+    webhook: Option<&WebhookWork>,
+) -> Result<Deadlines, &'static str> {
+    inspect(
+        profile,
+        raw,
+        now,
+        &TzResolver::local(),
+        Some(Active {
+            standalone: true,
+            routines,
+            workflows,
+            webhook,
+        }),
+    )
+}
+
 #[derive(Default)]
 struct Active<'a> {
+    standalone: bool,
     routines: bool,
     workflows: bool,
     webhook: Option<&'a WebhookWork>,
@@ -200,6 +227,7 @@ fn inspect(
 ) -> Result<Deadlines, &'static str> {
     let broker = owner.is_some();
     let Active {
+        standalone,
         routines: active_routines,
         workflows: active_workflows,
         webhook: active_webhook,
@@ -212,7 +240,7 @@ fn inspect(
     let profile_exists = validate_profile_dir(profile)?;
 
     // Settings-driven background listeners that require the live Node host now.
-    if settings.external_mcp_enabled
+    if (settings.external_mcp_enabled && !standalone)
         || (!broker && (settings.remote_enabled || local.external || local.cli))
     {
         return Ok(Deadlines::host_now(now_ms));
@@ -236,7 +264,7 @@ fn inspect(
     // Account sign-in metadata (read-only; sign-in alone does not wake).
     let signed_in_account_id = read_signed_in_account_id(profile)?;
 
-    if !broker || !super::account::handles_sync(profile, raw) {
+    if !standalone && (!broker || !super::account::handles_sync(profile, raw)) {
         check_sync_state(
             profile,
             settings.cloud_effective,
@@ -273,7 +301,13 @@ fn inspect(
     // Threads SQLite database (active routine runs, running/pending workflow
     // tasks, active autofix PR watches).
     let mut recover_routines = false;
-    if check_threads_db(profile, &mut recover_routines, active_workflows)?
+    let mut recover_workflows = false;
+    if check_threads_db(
+        profile,
+        &mut recover_routines,
+        active_workflows,
+        &mut recover_workflows,
+    )? || (!broker && recover_workflows)
         || (!broker && recover_routines)
     {
         return Ok(Deadlines::host_now(now_ms));
@@ -284,7 +318,7 @@ fn inspect(
     }
 
     // Cross-host session dispatches waiting for remote completion/idle reports.
-    if check_dispatches(profile)? {
+    if !standalone && check_dispatches(profile)? {
         return Ok(Deadlines::host_now(now_ms));
     }
 
@@ -294,9 +328,17 @@ fn inspect(
         (settings.cloud_effective && signed_in_account_id.is_some()) || settings.own_relays_enabled;
     let native_hooks =
         broker && has_webhook_route && super::bots::inbound::native_supported(profile, raw);
-    if check_bots(profile, has_webhook_route, native_hooks, active_webhook)? {
-        return Ok(Deadlines::host_now(now_ms));
-    }
+    let native_hooks = match check_bots(profile, has_webhook_route, native_hooks, active_webhook) {
+        Ok(false) => native_hooks,
+        Ok(true) | Err(NEEDS_HOST) if standalone => {
+            eprintln!(
+                "Bot integrations paused pending recovery of unsupported account or delivery state."
+            );
+            false
+        }
+        Ok(true) => return Ok(Deadlines::host_now(now_ms)),
+        Err(reason) => return Err(reason),
+    };
 
     Ok(Deadlines {
         host: earliest,
@@ -304,6 +346,7 @@ fn inspect(
         reminders,
         routines,
         recover_routines,
+        recover_workflows,
         local_zone: tz.resolved_zone(),
     })
 }
@@ -1265,6 +1308,7 @@ fn check_threads_db(
     profile: &Path,
     recover_routines: &mut bool,
     active_workflows: bool,
+    recover_workflows: &mut bool,
 ) -> Result<bool, &'static str> {
     let Some(conn) =
         open_readonly_sqlite(profile, &["state", "threads.db"], MAX_THREADS_DB_VERSION)?
@@ -1288,9 +1332,8 @@ fn check_threads_db(
         let mut running_stmt = conn
             .prepare("SELECT 1 FROM workflow_tasks WHERE status = 'running' LIMIT 1")
             .map_err(|_| NEEDS_HOST)?;
-        if !active_workflows && running_stmt.exists([]).map_err(|_| NEEDS_HOST)? {
-            return Ok(true);
-        }
+        *recover_workflows =
+            !active_workflows && running_stmt.exists([]).map_err(|_| NEEDS_HOST)?;
 
         let mut stops_stmt = conn
             .prepare(

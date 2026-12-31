@@ -8,7 +8,7 @@ use std::collections::HashSet;
 
 use serde_json::{Map, Value, json};
 
-use super::config::is_web_url;
+use crate::desktop::history::review::{authorization_origin, sanitize_authorization_server};
 
 /// What "Something else" sends back for `item/tool/requestUserInput` so Codex
 /// stops and waits for the user's own reply.
@@ -24,7 +24,6 @@ const TOOL_NAME_KEY: &str = "tool_name";
 const TOOL_TITLE_KEY: &str = "tool_title";
 const CANCELLATION_REASON_KEY: &str = "codex_approval_cancellation_reason";
 
-#[derive(Clone, Debug)]
 pub(super) struct BuiltPermission {
     pub(super) title: String,
     pub(super) detail: String,
@@ -32,7 +31,6 @@ pub(super) struct BuiltPermission {
     pub(super) handler: ApprovalHandler,
 }
 
-#[derive(Clone, Debug)]
 pub(super) enum ApprovalHandler {
     Command {
         choices: Vec<(String, Value)>,
@@ -45,7 +43,10 @@ pub(super) enum ApprovalHandler {
         question_id: String,
         labels: Vec<String>,
     },
-    ElicitationUrl,
+    ElicitationUrl {
+        target: String,
+        origin: String,
+    },
     ElicitationConfirm {
         mcp_tool_approval: bool,
         allow_session: bool,
@@ -54,6 +55,24 @@ pub(super) enum ApprovalHandler {
 }
 
 impl ApprovalHandler {
+    /// Consume the local decision once. An MCP accept means that the user
+    /// chose to open the link. Only the MCP server can confirm authentication.
+    pub(super) fn choose(
+        self,
+        option: &str,
+        open: impl FnOnce(&str) -> bool,
+    ) -> Result<Value, &'static str> {
+        if let Self::ElicitationUrl { target, origin } = &self
+            && option == "open_browser_once"
+        {
+            if authorization_origin(target).as_ref() != Some(origin) || !open(target) {
+                return Err("permission_browser_failed");
+            }
+            return Ok(json!({"action":"accept","content":null,"_meta":null}));
+        }
+        Ok(self.respond(Some(option)))
+    }
+
     pub(super) fn respond(&self, option_id: Option<&str>) -> Value {
         match self {
             Self::Command { choices } => {
@@ -113,9 +132,8 @@ impl ApprovalHandler {
                     None => json!({ "answers": {} }),
                 }
             }
-            Self::ElicitationUrl => {
+            Self::ElicitationUrl { .. } => {
                 let action = match option_id {
-                    Some("accept") => "accept",
                     Some("decline") => "decline",
                     _ => "cancel",
                 };
@@ -598,24 +616,31 @@ fn build_elicitation_approval(
     let mode = obj.get("mode").and_then(Value::as_str)?;
 
     if mode == "url" {
-        let url = obj.get("url").and_then(Value::as_str)?;
-        if !is_web_url(url) {
+        let server = sanitize_authorization_server(Some(server))?;
+        let raw = obj.get("url")?.as_str()?;
+        let origin = authorization_origin(raw)?;
+        let parsed = reqwest::Url::parse(raw).ok()?;
+        if parsed.origin().ascii_serialization() != origin
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || raw.contains(['\\', '"'])
+            || obj.contains_key("requestedSchema")
+        {
             return None;
         }
-        let message = obj.get("message").and_then(Value::as_str).unwrap_or("");
-        let detail = if message.is_empty() {
-            url.to_owned()
-        } else {
-            format!("{message}\n{url}")
-        };
+        // The path, query, fragment and free-form prompt may contain secrets.
+        // Keep them out of the transcript, client payload and diagnostics.
         return Some(BuiltPermission {
             title: format!("Open link from {server}"),
-            detail,
+            detail: origin.clone(),
             options: vec![
-                json!({ "id": "accept", "name": "Open", "kind": "allow_once" }),
+                json!({ "id": "open_browser_once", "name": "Open in browser", "kind": "allow_once" }),
                 json!({ "id": "decline", "name": "Decline", "kind": "reject_once" }),
             ],
-            handler: ApprovalHandler::ElicitationUrl,
+            handler: ApprovalHandler::ElicitationUrl {
+                target: parsed.to_string(),
+                origin,
+            },
         });
     }
 

@@ -27,7 +27,7 @@
 >
 > We renamed the **Rust + GPUI** desktop app to **Oinas** to distinguish it from Kettu, the upstream Electron app. We maintain `Ariember/Oinas` independently of [**KettuAI/Kettu**](https://github.com/KettuAI/Kettu), originally created by [`@Amigoer`](https://github.com/Amigoer) and the Kettu community.
 >
-> Oinas reuses Kettu’s Node.js and TypeScript host services. We develop and release Oinas on `main`. For official signed Electron builds, documentation and mobile apps, visit [**KettuAI/Kettu**](https://github.com/KettuAI/Kettu) or [kettu.sh](https://www.kettu.sh).
+> Oinas uses a Rust desktop host. We develop and release Oinas on `main`. For official signed Electron builds, documentation and mobile apps, visit [**KettuAI/Kettu**](https://github.com/KettuAI/Kettu) or [kettu.sh](https://www.kettu.sh).
 
 ## Rust + GPUI Rewrite
 
@@ -35,13 +35,13 @@ Oinas is a desktop workbench for terminal coding agents — it implements no age
 
 In this fork, the entire desktop UI in [`native/desktop`](./native/desktop) is rewritten in **Rust** using [**GPUI**](https://github.com/zed-industries/gpui), keeping I/O and agent runtime work off the UI thread while preserving compatibility with Kettu's existing host layer:
 
-| Layer                       | Technology  | Responsibility                                                                                                                                       |
-| :-------------------------- | :---------- | :--------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Native Desktop UI**       | Rust + GPUI | Windowing, sidebar, split panes, composer, streaming Markdown, tool & approval cards, Files, Git, Terminal, and menus                                |
-| **HTML previews**           | WebView     | Windows embeds WebView2. macOS and Linux open offline previews in separate WebKit windows.                                                           |
-| **Local host**              | Rust        | Files, multi-root projects, terminals, search, preferences, session history, usage and artifacts. Agent and online services start Node.js on demand. |
-| **Bundled Local Runtime**   | Node.js     | Packaged alongside the executable (`runtime/`) so installed and unpacked builds run without a global Node.js installation                            |
-| **Reused Kettu Host Layer** | TypeScript  | Agent protocols (`agent-host`), PTY terminals (`terminal-host`), devices, and remote                                                                 |
+| Layer                       | Technology  | Responsibility                                                                                                            |
+| :-------------------------- | :---------- | :------------------------------------------------------------------------------------------------------------------------ |
+| **Native Desktop UI**       | Rust + GPUI | Windowing, sidebar, split panes, composer, streaming Markdown, tool & approval cards, Files, Git, Terminal, and menus     |
+| **HTML previews**           | WebView     | Windows embeds WebView2. macOS and Linux open offline previews in separate WebKit windows.                                |
+| **Local host**              | Rust        | Local agent protocols, built-in tools, sessions, projects, terminals and background work                                  |
+| **Desktop runtime**         | Native      | The default package includes native helpers. Agent CLIs and external MCP servers can have their own runtime requirements. |
+| **Reused Kettu Host Layer** | TypeScript  | Agent protocols (`agent-host`), PTY terminals (`terminal-host`), devices, and remote                                      |
 
 ### Measured Footprint & Speed (Windows x64)
 
@@ -95,7 +95,7 @@ pnpm install --frozen-lockfile
 pnpm dev
 ```
 
-To package a self-contained unpacked desktop folder for your current machine:
+The [default desktop package](./native/desktop/README.md#package-the-desktop) runs without a Node host. Some SDKs and advanced automation or connection features require the optional compatibility build. The Oinas daemon on SSH and WSL hosts still uses Node. Source builds use Node and pnpm. The Windows development launcher uses PowerShell 7. External MCP servers and agent CLIs have their own runtime requirements.
 
 ```sh
 pnpm package:gpui

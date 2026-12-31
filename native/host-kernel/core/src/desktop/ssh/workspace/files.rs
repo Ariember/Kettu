@@ -33,7 +33,7 @@ fn paths<'a>(
 ) -> Result<Vec<&'a str>, &'static str> {
     let items = values
         .as_array()
-        .filter(|a| (1..=50).contains(&a.len()))
+        .filter(|a| (1..=256).contains(&a.len()))
         .ok_or(INVALID_REQUEST)?;
     let mut keys = HashSet::new();
     let mut all = Vec::new();
@@ -293,6 +293,49 @@ impl Workspace {
         }
         let get = |name: &str| data.get(name).ok_or(INVALID_REQUEST);
         match action {
+            "delete" => {
+                check_allowed_keys(
+                    data,
+                    &[
+                        "action",
+                        "project",
+                        "root",
+                        "paths",
+                        "permanently",
+                        "confirmed",
+                    ],
+                )?;
+                if get("confirmed")? != true {
+                    return Err(OPERATION_RESTRICTED);
+                }
+                let permanently = get("permanently")?.as_bool().ok_or(INVALID_REQUEST)?;
+                let paths = paths(self.host_platform, get("paths")?, "", false)?;
+                let params = json!({"projectPath":project,"paths":paths,"permanently":permanently});
+                if !self.is_open() || !self.channel_matches_generation() {
+                    return Err(SESSION_CLOSED);
+                }
+                if !is_remote_host_method_allowed("files.delete", &params) {
+                    return Err(OPERATION_RESTRICTED);
+                }
+                let result = self.channel.request("files.delete", params, None);
+                if !self.channel_matches_generation() {
+                    return Err(SESSION_CLOSED);
+                }
+                let status = match result {
+                    Ok(_) => "done",
+                    Err(HubError::Rpc(e))
+                        if !permanently
+                            && matches!(
+                                e.code,
+                                PortErrorCode::Unavailable | PortErrorCode::Restricted
+                            ) =>
+                    {
+                        "no-trash"
+                    }
+                    Err(e) => return Err(map_hub_error(&e, REQUEST_FAILED)),
+                };
+                Ok(json!({"status":status,"paths":paths}))
+            }
             "upload" => {
                 if data.contains_key("localPath") || data.contains_key("grantId") {
                     return Err(OPERATION_RESTRICTED);
@@ -306,6 +349,7 @@ impl Workspace {
                         "folder",
                         "name",
                         "dataBase64",
+                        "uploadTicket",
                         "replace",
                     ],
                 )?;
@@ -326,11 +370,28 @@ impl Workspace {
                     None => false,
                     Some(v) => v.as_bool().ok_or(INVALID_REQUEST)?,
                 };
-                let encoded = get("dataBase64")?.as_str().ok_or(INVALID_REQUEST)?;
-                if encoded.len() > MAX_REQUEST_BYTES {
-                    return Err(TEXT_TOO_LONG);
-                }
-                let bytes = STANDARD.decode(encoded).map_err(|_| INVALID_REQUEST)?;
+                let bytes = match (data.get("dataBase64"), data.get("uploadTicket")) {
+                    (Some(Value::String(encoded)), None) => {
+                        if encoded.len() > MAX_REQUEST_BYTES {
+                            return Err(TEXT_TOO_LONG);
+                        }
+                        STANDARD.decode(encoded).map_err(|_| INVALID_REQUEST)?
+                    }
+                    (None, Some(Value::String(ticket))) => uploads::redeem(
+                        ticket,
+                        uploads::Destination {
+                            host: self.host_id.clone(),
+                            workspace: self.workspace_id.clone(),
+                            generation: self.workspace_generation,
+                            row: row_id,
+                            project: project.to_owned(),
+                            folder: folder.to_owned(),
+                        },
+                        name,
+                        replace,
+                    )?,
+                    _ => return Err(INVALID_REQUEST),
+                };
                 let size = bytes.len();
                 self.request_with_source(
                     "files.upload",
@@ -372,6 +433,9 @@ impl Workspace {
             }
             "copy" | "move" => {
                 check_allowed_keys(data, &["action", "project", "root", "paths", "folder"])?;
+                if get("paths")?.as_array().is_some_and(|a| a.len() > 50) {
+                    return Err(INVALID_REQUEST);
+                }
                 let folder = folder(get("folder")?)?;
                 let paths = paths(self.host_platform, get("paths")?, folder, action == "move")?;
                 let method = if action == "copy" {

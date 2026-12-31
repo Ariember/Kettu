@@ -1,2 +1,2 @@
 [target.'cfg(windows)']
-runner = ["node", "preview/run-desktop.mjs"]
+runner = ["pwsh", "-NoProfile", "-NonInteractive", "-File", "preview/run-desktop.ps1"]

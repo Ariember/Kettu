@@ -25,10 +25,18 @@ no server of that name or the server is off. An entry in an agent's file is answ
 no tools instead, so the agent still starts, and the `Kettu-Note` header of the answer says why: the
 bridge writes it to stderr, and Oinas to its log.
 
-`kettu-mcp-bridge agents <subcommand>` is the desktop app's `kettu agents`: it runs the adjacent
-`agents-cli.cjs` using the bundled Node.js runtime (`node.exe` on Windows, `node` on Unix, or the
-development `node.path` pointer). The app shows the whole command once Command line is on; nothing
-is added to `PATH`.
+The native desktop supports two read-only `kettu agents` commands directly over the local
+`/cli/agents` endpoint. Both use the profile's private `mcp-bridge.txt` file. The status command
+also works when Command line is off.
 
-`node native/mcp-bridge/build.mjs <folder>` builds it for this computer with Cargo and copies it
-into the folder; `tools/install/device-helpers.mjs` puts it among the app's helpers.
+```text
+kettu-mcp-bridge agents status [--data <folder>] [--json]
+kettu-mcp-bridge agents list [--agent <id>] [--host local] [--data <folder>] [--json]
+```
+
+The native CLI exits with code 3 when Oinas is not running, 2 for invalid arguments, and 1 for
+other failures. Compatibility bundles that include `agents-cli.cjs` and its pinned Node.js runtime
+keep the full command set.
+
+Run `cargo build --locked --release` in this directory to build the standalone executable.
+The optional `node native/mcp-bridge/build.mjs <folder>` wrapper builds and copies it to a folder.

@@ -1,8 +1,12 @@
-//! Native official account service and incremental encrypted settings sync.
-//! Host-only destinations, workspace review and initial vault setup remain
-//! delegated. Network work runs on a worker. The profile owner commits replies.
+//! Official account service. The worker performs network requests and
+//! credential I/O. Only the profile owner applies settings and publishes state.
+mod backup;
+mod bootstrap;
+mod client;
 mod envelope;
+mod merge;
 mod settings;
+mod themes;
 mod transport;
 
 #[cfg(test)]
@@ -10,7 +14,7 @@ mod tests;
 
 use super::*;
 use crate::desktop::account::{self, SecretBytes, SystemCredentialCipher, oauth, store, vault};
-use envelope::SettingsKey;
+use envelope::DomainKey;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -51,30 +55,40 @@ fn current(profile: &Path, raw: &Value) -> ResultOf<(AccountSettings, AccountLoa
     Ok((config, state, id))
 }
 
-fn eligible(prefs: &SyncPreferences) -> bool {
-    prefs.settings
-        && !prefs.client_prefs
-        && !prefs.layout
-        && !prefs.usage
-        && !prefs.terminal
-        && prefs.collections.is_empty()
+fn eligible(_profile: &Path, prefs: &SyncPreferences) -> bool {
+    if prefs.collections.is_empty() {
+        return prefs.settings || prefs.client_prefs;
+    }
+    prefs.collections.len() == 1 && prefs.collections.contains_key("themes")
+}
+
+pub(super) fn offers_themes(profile: &Path) -> bool {
+    themes::scan(profile).is_ok()
 }
 
 struct Binding {
+    themes: Option<themes::Files>,
     id: String,
     prefs: SyncPreferences,
     device: String,
     key: SecretBytes,
     state: Value,
+    expected_generation: Option<u64>,
+    decision: Option<(String, bool)>,
 }
 
 fn read_state(profile: &Path, id: &str) -> ResultOf<Value> {
-    let bytes = read_checked_file(
+    let Some(bytes) = read_checked_file(
         &sync_account_data_dir(profile, id).join("state.json"),
         MAX_META_FILE_BYTES,
     )
     .map_err(|_| "storage")?
-    .ok_or(NEEDS_HOST)?;
+    else {
+        return Ok(
+            json!({"version":1,"vaultGeneration":0,"cursor":0,"lamport":0,"lastSyncAt":null,
+            "usedBytes":null,"quotaBytes":null,"settingsGroups":{},"items":{},"conflicts":[],"stagedExecutables":{}}),
+        );
+    };
     let value: Value = serde_json::from_slice(&bytes).map_err(|_| "storage")?;
     settings::validate_state(&value)?;
     Ok(value)
@@ -86,47 +100,44 @@ fn preferences(profile: &Path, raw: &Value) -> ResultOf<(String, SyncPreferences
         return Err(NEEDS_HOST);
     }
     check_sync_paths_readonly(profile, &id)?;
-    check_official_backend_for_sync(profile, &config, &state, &SystemCredentialCipher)?;
+    let relay_push =
+        check_official_backend_for_sync(profile, &config, &state, &SystemCredentialCipher)?;
     let prefs = read_sync_preferences_file(
         &sync_preferences_file(profile, &id),
         &SystemCredentialCipher,
         &id,
     )?
-    .ok_or(NEEDS_HOST)?;
+    .unwrap_or_else(|| SyncPreferences::desktop_default(relay_push));
     Ok((id, prefs))
 }
 
-fn bind(profile: &Path, raw: &Value) -> ResultOf<Binding> {
-    let (id, prefs) = preferences(profile, raw)?;
-    if !prefs.enabled || !eligible(&prefs) || !oauth::supported(profile, raw) {
-        return Err(NEEDS_HOST);
-    }
-    let device = store::read_device_id(profile)?.ok_or(NEEDS_HOST)?;
-    let state = read_state(profile, &id)?;
-    let key = vault::sync_key(profile, &id, &SystemCredentialCipher).map_err(|_| NEEDS_HOST)?;
-    if !matches!(
-        inspect_local_meta_readonly(profile, &id),
-        LocalMetaResult::Ok(meta) if meta.backups.len() < SYNC_MAX_BACKUPS
-    ) {
-        return Err(NEEDS_HOST);
-    }
-    Ok(Binding {
-        id,
-        prefs,
-        device,
-        key,
-        state,
-    })
-}
-
-/// Encrypted preferences alone need not keep the host alive. Only claim
-/// grants whose owner, selected destination and contents can be verified.
 pub fn handles_sync(profile: &Path, raw: &Value) -> bool {
     matches!(preferences(profile, raw), Ok((_, p)) if !p.enabled) || active(profile, raw)
 }
 
+pub fn failure_snapshot(profile: &Path, raw: &Value, reason: &'static str) -> ResultOf<Value> {
+    let (id, prefs) = preferences(profile, raw)?;
+    let problem = match reason {
+        "account" | "storage" | "permissions" | "conflict" | "network" | "key" => reason,
+        _ => "sync",
+    };
+    snapshot(profile, &id, &prefs, Some(problem))
+}
+
 pub fn active(profile: &Path, raw: &Value) -> bool {
-    bind(profile, raw).is_ok()
+    let Ok((id, prefs)) = preferences(profile, raw) else {
+        return false;
+    };
+    prefs.enabled
+        && eligible(profile, &prefs)
+        && oauth::supported(profile, raw)
+        && inspect_sync_key_readonly(profile, &id, &SystemCredentialCipher)
+            == SyncKeyInspection::Present
+        && matches!(
+            inspect_local_meta_readonly(profile, &id),
+            LocalMetaResult::Ok(_)
+        )
+        && read_state(profile, &id).is_ok()
 }
 
 fn snapshot(
@@ -138,28 +149,59 @@ fn snapshot(
     let LocalMetaResult::Ok(meta) = inspect_local_meta_readonly(profile, id) else {
         return Err(REQUEST_FAILED);
     };
+    let has_key = inspect_sync_key_readonly(profile, id, &SystemCredentialCipher)
+        == SyncKeyInspection::Present;
     Ok(issue_sync_snapshot(
         profile,
         true,
         Some(id.to_owned()),
-        if problem.is_some() { "error" } else { "ready" },
-        true,
+        if problem.is_some() {
+            "error"
+        } else if has_key {
+            "ready"
+        } else {
+            "no-key"
+        },
+        has_key,
         problem,
         Some(&meta),
         Some(prefs),
         Some(&supported_collections(profile)),
-        false,
+        true,
     ))
 }
 
 pub fn service(profile: &Path, raw: &Value, data: &Value) -> ResultOf<Value> {
     if data["action"] == "syncStatus"
         && data.as_object().is_some_and(|o| o.len() == 1)
-        && let Ok(binding) = bind(profile, raw)
+        && let Ok((id, prefs)) = preferences(profile, raw)
+        && prefs.enabled
+        && inspect_sync_key_readonly(profile, &id, &SystemCredentialCipher)
+            == SyncKeyInspection::Present
     {
-        return snapshot(profile, &binding.id, &binding.prefs, None);
+        return snapshot(
+            profile,
+            &id,
+            &prefs,
+            (!active(profile, raw)).then_some("sync"),
+        );
     }
     account::service(profile, raw, data)
+}
+
+fn validate_target(domain: &str, name: &str) -> ResultOf<()> {
+    if !CONFIG_SYNC_DOMAINS.contains(&domain)
+        || name.is_empty()
+        || name.len() > 128
+        || name == "."
+        || name.contains("..")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Err("sync");
+    }
+    Ok(())
 }
 
 fn valid_etag(etag: &str) -> bool {
@@ -176,18 +218,51 @@ struct Version {
     revision: u64,
 }
 
+impl Version {
+    fn from_item(item: &Value) -> ResultOf<Self> {
+        Ok(Self {
+            revision: json_safe_u64(&item["revision"])
+                .filter(|r| *r > 0)
+                .ok_or("sync")?,
+            etag: item["etag"]
+                .as_str()
+                .filter(|s| valid_etag(s))
+                .ok_or("sync")?
+                .into(),
+        })
+    }
+}
+
 trait Backend {
     fn status(&mut self) -> ResultOf<Value>;
     fn list(&mut self, since: u64) -> ResultOf<Value>;
-    fn get(&mut self, group: &str, generation: u64, version: &Version) -> ResultOf<Vec<u8>>;
+    fn get(
+        &mut self,
+        domain: &str,
+        group: &str,
+        generation: u64,
+        version: &Version,
+    ) -> ResultOf<Vec<u8>>;
     fn put(
         &mut self,
+        domain: &str,
         group: &str,
         generation: u64,
         device: &str,
-        etag: &str,
+        etag: Option<&str>,
         bytes: Vec<u8>,
     ) -> ResultOf<Version>;
+}
+
+enum Action {
+    Refresh,
+    Sync,
+    Configure,
+    Create,
+    Fresh,
+    Restore,
+    Copy,
+    Rollback(Value),
 }
 
 pub struct Task {
@@ -197,6 +272,10 @@ pub struct Task {
     sync: Option<Binding>,
     local: Value,
     automatic: bool,
+    action: Action,
+    grant: Option<SyncPreferences>,
+    original: Option<SyncPreferences>,
+    revision: Option<u64>,
 }
 
 pub struct Completed {
@@ -215,91 +294,334 @@ pub struct Outcome {
 #[derive(Default)]
 pub struct Session(Option<reqwest::blocking::Client>);
 
+fn revision_matches(profile: &Path, id: &str, revision: u64) -> bool {
+    with_profile_state(profile, |st| {
+        revision != 0
+            && revision == st.sync_revision
+            && st.last_sync_cloud == Some(true)
+            && st.last_sync_account_hash == Some(sync_account_dir_hash(id))
+    })
+}
+
 impl Task {
-    /// Validate a user action or an automatic pull before launching a worker.
     pub fn prepare(
         profile: &Path,
         raw: &Value,
         settings: &Value,
         request: Option<&Value>,
     ) -> ResultOf<Self> {
-        let automatic = request.is_none();
-        if let Some(data) = request {
-            let obj = data.as_object().ok_or(INVALID_REQUEST)?;
-            match data["action"].as_str() {
-                Some("refresh") if obj.len() == 1 => {
-                    let (_, _, id) = current(profile, raw)?;
-                    if !oauth::supported(profile, raw) {
-                        return Err(NEEDS_HOST);
-                    }
-                    return Ok(Self {
-                        profile: profile.into(),
-                        raw: raw.clone(),
-                        id,
-                        sync: None,
-                        local: Value::Null,
-                        automatic,
-                    });
-                }
-                Some("syncNow") => {
-                    parse_sync_wire_request("syncNow", obj)?;
-                    if data
-                        .get("extras")
-                        .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
-                    {
-                        return Err(NEEDS_HOST);
-                    }
-                }
-                _ => return Err(NEEDS_HOST),
-            }
-        }
-        let binding = bind(profile, raw).map_err(|_| NEEDS_HOST)?;
-        if let Some(data) = request {
-            let valid = with_profile_state(profile, |st| {
-                st.sync_revision != 0
-                    && data["revision"] == st.sync_revision
-                    && st.last_sync_cloud == Some(true)
-                    && st.last_sync_account_hash == Some(sync_account_dir_hash(&binding.id))
-            });
-            if !valid {
-                return Err(CONFLICT);
-            }
-        }
-        Ok(Self {
+        let (_, _, id) = current(profile, raw)?;
+        let mut task = Self {
             profile: profile.into(),
             raw: raw.clone(),
-            id: binding.id.clone(),
-            sync: Some(binding),
-            local: settings::portable(settings)?,
-            automatic,
+            id: id.clone(),
+            sync: None,
+            local: Value::Null,
+            automatic: request.is_none(),
+            action: Action::Refresh,
+            grant: None,
+            original: None,
+            revision: None,
+        };
+        if let Some(data) = request {
+            let obj = data.as_object().ok_or(INVALID_REQUEST)?;
+            let action = data["action"].as_str().ok_or(INVALID_REQUEST)?;
+            if action == "refresh" && obj.len() == 1 {
+                return if oauth::supported(profile, raw) {
+                    Ok(task)
+                } else {
+                    Err(NEEDS_HOST)
+                };
+            }
+            parse_sync_wire_request(action, obj)?;
+            let revision = json_safe_u64(&data["revision"]).ok_or(INVALID_REQUEST)?;
+            if !revision_matches(profile, &id, revision) {
+                return Err(CONFLICT);
+            }
+            task.revision = Some(revision);
+        }
+        let (owner, original) = preferences(profile, raw)?;
+        if owner != id {
+            return Err(CONFLICT);
+        }
+        let mut selected = original.clone();
+        let mut decision = None;
+        let data = request.unwrap_or(&Value::Null);
+        task.action = match data["action"].as_str() {
+            Some("syncCreate") => Action::Create,
+            Some("syncCopy") => Action::Copy,
+            Some("syncRestore") => Action::Restore,
+            Some("syncEnableFresh") => {
+                let starter = &data["starter"];
+                selected = SyncPreferences::desktop_default(original.relay_push);
+                selected.auto_trust_handoff = Some(original.auto_trust_handoff == Some(true));
+                selected.executable_gate = Some(original.executable_gate != Some(false));
+                selected.enabled = true;
+                selected.settings = starter["settings"] == true;
+                selected.client_prefs = starter["clientPrefs"] == true;
+                if starter["themes"] == true {
+                    selected.collections.insert("themes".into(), true);
+                }
+                task.grant = Some(selected.clone());
+                Action::Fresh
+            }
+            Some("syncConfigure") => {
+                selected = validate_sync_preferences(&data["preferences"])?;
+                task.grant = Some(selected.clone());
+                Action::Configure
+            }
+            Some("syncNow" | "syncRollback") => {
+                let has = |name: &str| {
+                    data["extras"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|v| v == name))
+                };
+                selected.settings = !has("clientOnly") && !has("collectionsOnly");
+                selected.client_prefs = has("clientPrefs");
+                selected.layout = has("layout");
+                selected.terminal = has("terminal");
+                selected.usage = has("usage");
+                if !has("collections") {
+                    selected.collections.clear();
+                } else if selected.collections.is_empty() {
+                    return Err(OPERATION_RESTRICTED);
+                }
+                if has("clientLocal") || has("clientRemote") {
+                    if original.collections.contains_key("themes") {
+                        selected.collections.insert("themes".into(), true);
+                    }
+                    let expected = with_profile_state(profile, |st| st.client_review.clone())
+                        .ok_or(CONFLICT)?;
+                    decision = Some((expected, has("clientLocal")));
+                }
+                if data["action"] == "syncRollback" {
+                    let index = json_safe_u64(&data["backup"]).ok_or(INVALID_REQUEST)? as usize;
+                    Action::Rollback(backup::read(profile, &id, index)?)
+                } else {
+                    Action::Sync
+                }
+            }
+            None if request.is_none() && original.enabled => Action::Sync,
+            _ => return Err(NEEDS_HOST),
+        };
+        let offline = matches!(task.action, Action::Copy | Action::Rollback(_))
+            || (matches!(task.action, Action::Configure) && !selected.enabled);
+        if !offline && !oauth::supported(profile, raw) {
+            return Err(NEEDS_HOST);
+        }
+        let exchanges = matches!(
+            task.action,
+            Action::Sync | Action::Fresh | Action::Rollback(_)
+        ) || (matches!(task.action, Action::Configure) && selected.enabled);
+        if exchanges && !eligible(profile, &selected) {
+            return Err(NEEDS_HOST);
+        }
+        if !matches!(
+            inspect_local_meta_readonly(profile, &id),
+            LocalMetaResult::Ok(_)
+        ) {
+            return Err(REQUEST_FAILED);
+        }
+        // Copying the key and revoking automatic sync never modify the
+        // collection cursor. Pending workspace reviews must not prevent either.
+        let state = if offline && !exchanges {
+            Value::Null
+        } else {
+            read_state(profile, &id)?
+        };
+        let key = if matches!(
+            task.action,
+            Action::Create | Action::Fresh | Action::Restore
+        ) {
+            if !SystemCredentialCipher.available()
+                || SystemCredentialCipher.plain_text()
+                || inspect_sync_key_readonly(profile, &id, &SystemCredentialCipher)
+                    != SyncKeyInspection::Missing
+                || (!matches!(task.action, Action::Restore) && state["vaultGeneration"] != 0)
+            {
+                return Err(OPERATION_RESTRICTED);
+            }
+            if matches!(task.action, Action::Restore) {
+                bootstrap::recovery(data["recoveryCode"].as_str().ok_or(INVALID_REQUEST)?)
+                    .map_err(|_| INVALID_REQUEST)?
+            } else {
+                let mut random = vec![0; 32];
+                getrandom::fill(&mut random).map_err(|_| REQUEST_FAILED)?;
+                SecretBytes::new(random)
+            }
+        } else {
+            vault::sync_key(profile, &id, &SystemCredentialCipher)
+                .map_err(|_| OPERATION_RESTRICTED)?
+        };
+        if exchanges {
+            task.local = settings::portable(settings, &selected)?;
+        }
+        task.original = Some(original);
+        let include_themes = exchanges
+            && selected.collections.contains_key("themes")
+            && !matches!(task.action, Action::Rollback(_))
+            && (request.is_none()
+                || task.grant.is_some()
+                || data["extras"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|v| v == "collections")));
+        task.sync = Some(Binding {
+            themes: include_themes.then(themes::Files::new),
+            id,
+            prefs: selected,
+            key,
+            state,
+            decision,
+            expected_generation: None,
+            device: String::new(),
+        });
+        Ok(task)
+    }
+    fn execute(
+        &mut self,
+        session: &mut Session,
+        cancelled: &AtomicBool,
+    ) -> ResultOf<Option<settings::Changes>> {
+        let profile = &self.profile;
+        let id = &self.id;
+        let alive = || !cancelled.load(Ordering::Acquire) && same_account(profile, id);
+        let valid = |prefs: &SyncPreferences| {
+            alive()
+                && preferences(profile, &self.raw)
+                    .is_ok_and(|(owner, p)| owner == *id && p == *prefs)
+        };
+        if !alive() {
+            return Err("account");
+        }
+        let Some(binding) = self.sync.as_mut() else {
+            let client = session.client()?;
+            transport::Connection::new(client, profile, &self.raw, id)?.refresh()?;
+            return Ok(None);
+        };
+        let original = self.original.as_ref().ok_or("account")?;
+        if !valid(original)
+            || self
+                .revision
+                .is_some_and(|r| !revision_matches(profile, id, r))
+        {
+            return Err("conflict");
+        }
+        if let Some(files) = binding.themes.as_mut() {
+            *files = themes::scan(profile)?;
+            if let Some(theme) = self.local["appearance.colorTheme"].as_str()
+                && theme != "kettu"
+                && !files.contains_key(theme)
+            {
+                return Err("conflict");
+            }
+        }
+        match &self.action {
+            Action::Copy => {
+                bootstrap::copy(&binding.key)?;
+                return Ok(None);
+            }
+            Action::Rollback(values) => {
+                let mut selected = json!({});
+                for (key, value) in values.as_object().ok_or("storage")? {
+                    if self.local.get(key).is_some() {
+                        selected[key] = value.clone();
+                    }
+                }
+                if selected.as_object().is_none_or(Map::is_empty) {
+                    return Err("storage");
+                }
+                let patch = settings::patch(&self.local, &selected)?;
+                return Ok(Some(settings::Changes {
+                    patch,
+                    state: binding.state.clone(),
+                    pulled: 1,
+                    pushed: 0,
+                    review: None,
+                }));
+            }
+            _ => {}
+        }
+        if matches!(
+            self.action,
+            Action::Create | Action::Fresh | Action::Restore
+        ) {
+            let client = session.client()?;
+            let mut backend = transport::Connection::new(client, profile, &self.raw, id)?;
+            let generation = if matches!(self.action, Action::Restore) {
+                bootstrap::verify(&mut backend, binding)?
+            } else {
+                bootstrap::empty_vault(&mut backend)?
+            };
+            if !valid(original)
+                || self
+                    .revision
+                    .is_none_or(|r| !revision_matches(profile, id, r))
+                || read_state(profile, id)? != binding.state
+            {
+                return Err("conflict");
+            }
+            if binding.state["vaultGeneration"] != 0
+                && binding.state["vaultGeneration"] != generation
+            {
+                return Err("generation");
+            }
+            bootstrap::install(profile, id, &binding.key, &SystemCredentialCipher)?;
+            binding.expected_generation = Some(generation);
+            if !matches!(self.action, Action::Fresh) {
+                return Ok(None);
+            }
+        }
+        if let Some(grant) = &self.grant {
+            if !valid(original)
+                || self
+                    .revision
+                    .is_none_or(|r| !revision_matches(profile, id, r))
+            {
+                return Err("conflict");
+            }
+            ensure_private_dir(profile, &sync_account_data_dir(profile, id))
+                .map_err(|_| "storage")?;
+            check_sync_paths_readonly(profile, id)?;
+            save_local_grant(
+                &sync_preferences_file(profile, id),
+                &SystemCredentialCipher,
+                id,
+                &grant.to_json(),
+            )
+            .map_err(|_| "storage")?;
+            if !grant.enabled {
+                return Ok(None);
+            }
+        }
+        let expected = self.grant.as_ref().unwrap_or(original);
+        binding.device = bootstrap::device(profile).map_err(|_| "storage")?;
+        let client = session.client()?;
+        let mut backend = transport::Connection::new(client, profile, &self.raw, id)?;
+        settings::exchange(binding, &self.local, &mut backend, now(), || {
+            valid(expected)
+                && eligible(profile, &binding.prefs)
+                && binding
+                    .themes
+                    .as_ref()
+                    .is_none_or(|files| themes::scan(profile).as_ref().ok() == Some(files))
+                && vault::sync_key(profile, id, &SystemCredentialCipher)
+                    .is_ok_and(|key| key.as_bytes() == binding.key.as_bytes())
         })
+        .map(Some)
     }
 
-    pub fn run(self, session: &mut Session, cancelled: Arc<AtomicBool>) -> Completed {
-        let result = (|| {
-            if cancelled.load(Ordering::Acquire) {
-                return Err("account");
-            }
-            if session.0.is_none() {
-                session.0 = Some(transport::client()?);
-            }
-            let client = session.0.as_ref().ok_or("network")?;
-            let mut remote =
-                transport::Connection::new(client, &self.profile, &self.raw, &self.id)?;
-            if let Some(binding) = &self.sync {
-                settings::exchange(binding, &self.local, &mut remote, now(), || {
-                    !cancelled.load(Ordering::Acquire)
-                        && same_account(&self.profile, &self.id)
-                        && preferences(&self.profile, &self.raw)
-                            .is_ok_and(|(id, p)| id == self.id && p == binding.prefs)
-                })
-                .map(Some)
-            } else {
-                remote.refresh()?;
-                Ok(None)
-            }
-        })();
+    pub fn run(mut self, session: &mut Session, cancelled: Arc<AtomicBool>) -> Completed {
+        let result = self.execute(session, &cancelled);
         Completed { task: self, result }
+    }
+}
+
+impl Session {
+    fn client(&mut self) -> ResultOf<&reqwest::blocking::Client> {
+        if self.0.is_none() {
+            self.0 = Some(transport::client()?);
+        }
+        self.0.as_ref().ok_or("network")
     }
 }
 
@@ -336,24 +658,49 @@ impl Completed {
                 handoff: false,
             });
         };
-        let fresh = bind(profile, raw).map_err(|_| CONFLICT)?;
-        if fresh.id != task.id
-            || fresh.prefs != binding.prefs
-            || fresh.device != binding.device
-            || fresh.key.as_bytes() != binding.key.as_bytes()
-            || fresh.state != binding.state
-        {
-            return Err(CONFLICT);
-        }
+        let (owner, prefs) = preferences(profile, raw).map_err(|_| CONFLICT)?;
         let mut settings_changed = false;
+        let mut review = None;
         let applied = self.result.and_then(|changes| {
-            let changes = changes.ok_or("sync")?;
-            let updated = !changes.patch.is_null();
-            if updated {
-                if task.local != settings::portable(settings)? {
-                    return Err("conflict");
-                }
-                settings::backup(
+            if owner != task.id
+                || task.grant.as_ref().or(task.original.as_ref()) != Some(&prefs)
+                || !vault::sync_key(profile, &task.id, &SystemCredentialCipher)
+                    .is_ok_and(|k| k.as_bytes() == binding.key.as_bytes())
+            {
+                return Err("conflict");
+            }
+            let Some(changes) = changes else {
+                return Ok(None);
+            };
+            if (!binding.device.is_empty()
+                && store::read_device_id(profile).ok().flatten().as_ref() != Some(&binding.device))
+                || read_state(profile, &task.id)? != binding.state
+                || binding
+                    .themes
+                    .as_ref()
+                    .is_some_and(|files| themes::scan(profile).as_ref().ok() != Some(files))
+                || task.local != settings::portable(settings, &binding.prefs)?
+            {
+                return Err("conflict");
+            }
+            if changes.review.is_some() {
+                review = changes.review;
+                return Err("conflict");
+            }
+            let bytes = serde_json::to_vec(&changes.state).map_err(|_| "storage")?;
+            if bytes.len() as u64 > MAX_META_FILE_BYTES {
+                return Err("storage");
+            }
+            ensure_private_dir(profile, &sync_account_data_dir(profile, &task.id))
+                .map_err(|_| "storage")?;
+            themes::install(profile, &binding, &changes.state, || {
+                preferences(profile, raw).is_ok_and(|(owner, p)| owner == task.id && p == prefs)
+                    && read_state(profile, &task.id).is_ok_and(|state| state == binding.state)
+                    && vault::sync_key(profile, &task.id, &SystemCredentialCipher)
+                        .is_ok_and(|key| key.as_bytes() == binding.key.as_bytes())
+            })?;
+            if !changes.patch.is_null() {
+                backup::backup(
                     profile,
                     &binding.id,
                     &task.local,
@@ -372,27 +719,46 @@ impl Completed {
                 (*raw, *settings) = next.ok_or("sync")?;
                 settings_changed = true;
             }
-            let state_path = sync_account_data_dir(profile, &binding.id).join("state.json");
-            let bytes = serde_json::to_vec(&changes.state).map_err(|_| "storage")?;
-            if bytes.len() as u64 > MAX_META_FILE_BYTES {
-                return Err("storage");
+            if !matches!(task.action, Action::Rollback(_)) {
+                let state_path = sync_account_data_dir(profile, &binding.id).join("state.json");
+                store::write_file_atomic(&state_path, &bytes).map_err(|_| "storage")?;
             }
-            store::write_file_atomic(&state_path, &bytes).map_err(|_| "storage")?;
-            Ok((changes.pulled, changes.pushed))
+            Ok(Some((changes.pulled, changes.pushed)))
         });
         let problem = applied.as_ref().err().copied();
         let handoff = problem == Some(NEEDS_HOST);
         let mut response = snapshot(
             profile,
             &binding.id,
-            &binding.prefs,
-            if handoff { Some("conflict") } else { problem },
+            &prefs,
+            match problem {
+                Some(NEEDS_HOST) => Some("conflict"),
+                Some(
+                    "account" | "network" | "generation" | "storage" | "sync" | "permissions"
+                    | "conflict" | "vault-not-empty" | "clipboard" | "key",
+                ) => problem,
+                Some(_) => Some("sync"),
+                None => None,
+            },
         )?;
-        if let Ok((pulled, pushed)) = applied {
-            response["pulled"] = json!(pulled);
-            response["pushed"] = json!(pushed);
+        let pending = review.is_some();
+        if let Some((fingerprint, summary)) = review {
+            with_profile_state(profile, |st| st.client_review = Some(fingerprint));
+            response["clientConflict"] = summary;
         }
-        let retry = matches!(problem, Some("network" | "conflict"));
+        if let Ok(counts) = applied {
+            match task.action {
+                Action::Copy => response["copied"] = json!(true),
+                Action::Rollback(_) => response["rolledBack"] = json!(true),
+                _ => {
+                    if let Some((pulled, pushed)) = counts {
+                        response["pulled"] = json!(pulled);
+                        response["pushed"] = json!(pushed);
+                    }
+                }
+            }
+        }
+        let retry = !pending && matches!(problem, Some("network" | "conflict"));
         Ok(Outcome {
             response,
             settings_changed,

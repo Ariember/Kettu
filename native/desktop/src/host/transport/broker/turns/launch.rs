@@ -41,15 +41,9 @@ impl Local {
         mode: Option<String>,
         effort: Option<String>,
         submission: &Submission,
-        background: bool,
+        background: Option<&Job<'_>>,
     ) -> ResultOf<PlannedTurn> {
         let text = checked_prompt(submission)?;
-        if self.raw["managedSkills"]["skills"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty())
-        {
-            return Err("needs_host");
-        }
         let (program, args) = agents::launch_local(
             profile,
             &self.registered_agents(),
@@ -57,11 +51,18 @@ impl Local {
             mode.as_deref(),
             upstream.as_deref(),
         )?;
-        let mut mcp_servers = runtime::mcp::servers(profile, &self.raw, agent, &cwd)?;
-        let builtin = if background {
-            if !mcp_servers.is_empty() {
-                return Err("needs_host");
+        let mut mcp_servers = match background {
+            Some(job) => {
+                // A CLI sandbox alone cannot police operations performed by a
+                // separate MCP process on behalf of an unattended agent.
+                if !job.mcp.is_empty() && !tools::can_dispatch(agent, mode.as_deref()) {
+                    return Err("operation_restricted");
+                }
+                runtime::mcp::required_servers(profile, &self.raw, agent, &cwd, job.mcp)?
             }
+            None => runtime::mcp::servers(profile, &self.raw, agent, &cwd)?,
+        };
+        let builtin = if background.is_some() {
             None
         } else {
             let generation = self.turns.next.checked_add(1).ok_or("request_failed")?;
@@ -107,6 +108,7 @@ impl Local {
         }
         Ok(PlannedTurn {
             turn,
+            skill_context: None,
             submission,
             media,
             builtin,
@@ -140,7 +142,7 @@ impl Local {
             writer.mode.clone(),
             writer.effort.clone(),
             text,
-            false,
+            None,
         )?;
         let base = if let Some(&count) = self.lengths.get(&id) {
             count
@@ -220,8 +222,7 @@ impl Local {
         } else {
             PathBuf::from(project)
         };
-        let mut plan =
-            self.plan_turn(profile, agent, base, None, model, mode, None, text, false)?;
+        let mut plan = self.plan_turn(profile, agent, base, None, model, mode, None, text, None)?;
         let turn = &mut plan.turn;
         let mut options = json!({});
         if let Some(value) = &turn.model {

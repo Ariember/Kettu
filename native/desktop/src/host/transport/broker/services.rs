@@ -155,6 +155,8 @@ impl Local {
     pub(super) fn reload_settings(&mut self, path: &Path) {
         match settings::load_settings(path, self.system_zh, self.launch_zh) {
             Ok((raw, settings)) => {
+                self.webhooks.settings_changed(&self.raw, &raw);
+                self.cloud.settings_changed(&self.raw, &raw);
                 self.raw = raw;
                 self.settings = settings;
                 self.reschedule(path);
@@ -259,7 +261,12 @@ impl Local {
     }
 
     fn schedule_at(&mut self, path: &Path, now: i64) {
-        self.wake = background::broker_deadlines_active(
+        let deadlines = if cfg!(feature = "compat-host") {
+            background::broker_deadlines_active
+        } else {
+            background::standalone_deadlines
+        };
+        self.wake = deadlines(
             path,
             &self.raw,
             now,
@@ -279,6 +286,13 @@ impl Local {
     ) -> ResultOf<bool> {
         if !self.routine_runs.is_empty() || self.automation.handoff {
             return Ok(false);
+        }
+        if self.wake.recover_workflows {
+            match self.recover_workflows(path, resume, workspace, responses) {
+                Ok(()) => {}
+                Err("needs_host") => return Ok(false),
+                Err(code) => return Err(code),
+            }
         }
         let Some(at) = self.wake.next() else {
             return Ok(true);
@@ -374,6 +388,26 @@ impl Local {
     ) -> ResultOf<Value> {
         let action = data["action"].as_str().ok_or("needs_host")?;
         match service {
+            "memory" if matches!(action, "get" | "overview") => {
+                let session = resume.bound(id).ok_or("invalid_session_id")?;
+                kettu_host_core::desktop::memory::read::service(
+                    path,
+                    &resume.projects,
+                    session,
+                    data,
+                    self.raw["memory"]["enabled"] != false,
+                )
+            }
+            "review"
+                if (action == "botLink" && data["target"] == "open_memory")
+                    || (action == "decide"
+                        && matches!(
+                            data["decision"].as_str(),
+                            Some("remember" | "skip" | "undo")
+                        )) =>
+            {
+                self.review_memory(path, resume, id, data, responses)
+            }
             "hosting" => {
                 if id != 0 {
                     return Err("invalid_session_id");
@@ -400,6 +434,9 @@ impl Local {
                 let (reply, events) = self.star.service(path, data)?;
                 notify(responses, "settings", events)?;
                 Ok(reply)
+            }
+            "settings" if action == "sessionBrowser" && data["command"] == "builtin" => {
+                self.tool_state.user_browser(id, resume, data, responses)
             }
             "settings" if action == "sessionBrowser" => resume.session_browser(id, &self.raw, data),
             "settings" if workflows::is_settings_action(action) => {
@@ -455,6 +492,8 @@ impl Local {
                     );
                 }
                 if let Some((raw, snapshot)) = updated {
+                    self.webhooks.settings_changed(&self.raw, &raw);
+                    self.cloud.settings_changed(&self.raw, &raw);
                     self.raw = raw;
                     self.settings = snapshot;
                     if action == "patch" {
@@ -668,7 +707,7 @@ impl Local {
                 Ok(reply)
             }
             "routines"
-                if action == "runNow"
+                if matches!(action, "runNow" | "delete")
                     || (self.automation.has_runs()
                         && matches!(
                             action,
