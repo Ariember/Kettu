@@ -27,8 +27,7 @@ use super::{
     within_key,
 };
 
-#[path = "trash.rs"]
-mod trash;
+use super::trash;
 
 const MAX_COPY_PATHS: usize = 50;
 const MAX_DELETE_PATHS: usize = 256;

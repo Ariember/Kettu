@@ -11,18 +11,21 @@ use std::sync::{Mutex, OnceLock};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde_json::{Map, Value, json};
 
+use super::encoding::{
+    EncodingChoice, TextEncoding, decode_text, load_encoding_choice, resolve_encoding_place,
+};
 use super::platform::{
     EntryKind, close_file, create_symlink, fstat_entry, is_rename_refused, is_taken_io,
     lstat_entry, open_exclusive_file, open_resolved_file, preserve_file_mode_fd, read_bytes_at,
     stat_entry, unique_hex_token, validate_local_action_path, write_once_at,
 };
-use super::roots::{has_encoding_override, resolve_target_root};
+use super::roots::resolve_target_root;
 use super::{
     ATTACHMENT_BYTES, CanonicalRoot, MAX_SEGMENT_U16, REDACTED, check_optional_fields,
-    file_read_limit, has_binary_nul, has_utf16_bom, is_git_or_short_alias, is_gone_error,
-    is_safe_path, is_sensitive_file, is_symlink_or_reparse, open_verified_regular_file,
-    parse_editor_flag, path_key, read_bounded, redact_log_text, relative_from_canonical,
-    require_safe_path, resolve_confined, sha256_hex, validate_root, within_key,
+    file_read_limit, is_git_or_short_alias, is_gone_error, is_safe_path, is_sensitive_file,
+    is_symlink_or_reparse, open_verified_regular_file, parse_editor_flag, path_key, read_bounded,
+    redact_log_text, relative_from_canonical, require_safe_path, resolve_confined, sha256_hex,
+    validate_root, within_key,
 };
 
 const MAX_SAVE_COPY_ATTEMPTS: usize = 100;
@@ -428,6 +431,7 @@ fn create_sibling_temp(parent: &Path, mode: u32) -> io::Result<(PathBuf, File)> 
 fn verify_disk_before_write(
     canonical: &Path,
     editor: bool,
+    choice: EncodingChoice,
     expected_version: &str,
     limit: u64,
 ) -> Result<(u32, Option<u64>), &'static str> {
@@ -445,16 +449,16 @@ fn verify_disk_before_write(
     if exceeded {
         return Err("operation_restricted");
     }
-    if has_utf16_bom(&current_bytes) {
-        return Err("operation_restricted");
-    }
 
     let disk_version = sha256_hex(&current_bytes);
-    if !has_binary_nul(&current_bytes) {
-        let Ok(raw_text) = std::str::from_utf8(&current_bytes) else {
+    if let Some(decoded) = decode_text(&current_bytes, choice, None) {
+        let editable = decoded.encoding == TextEncoding::Utf8 && decoded.exact;
+        if !editable {
             return Err("operation_restricted");
-        };
-        if !editor && (raw_text.contains(REDACTED) || redact_log_text(raw_text) != raw_text) {
+        }
+        if !editor
+            && (decoded.text.contains(REDACTED) || redact_log_text(&decoded.text) != decoded.text)
+        {
             return Err("operation_restricted");
         }
     }
@@ -472,6 +476,7 @@ fn replace_atomic_checked(
     bytes: &[u8],
     mode: u32,
     editor: bool,
+    choice: EncodingChoice,
     expected_version: &str,
     limit: u64,
 ) -> Result<(), &'static str> {
@@ -498,7 +503,8 @@ fn replace_atomic_checked(
     }
 
     // Recheck version right before publishing the temp file.
-    if let Err(code) = verify_disk_before_write(canonical, editor, expected_version, limit) {
+    if let Err(code) = verify_disk_before_write(canonical, editor, choice, expected_version, limit)
+    {
         let _ = fs::remove_file(&temp_path);
         return Err(code);
     }
@@ -544,21 +550,26 @@ pub(super) fn handle_write(
         return Err("operation_restricted");
     }
 
-    // Side-effect-free encoding store check before touching the file.
-    if has_encoding_override(profile, base, &target_root, rel)? {
-        return Err("needs_host");
-    }
+    let place = resolve_encoding_place(
+        profile,
+        base,
+        workspace_root,
+        &target_root,
+        &target_root,
+        rel,
+    )?;
+    let choice = load_encoding_choice(profile, &place)?;
 
     let _guard = write_lock().lock().map_err(|_| "request_failed")?;
     let canonical_root = validate_root(&target_root)?;
     let canonical = resolve_confined(&canonical_root, rel, !editor)?;
 
-    let (mode, nlink) = verify_disk_before_write(&canonical, editor, version, limit)?;
+    let (mode, nlink) = verify_disk_before_write(&canonical, editor, choice, version, limit)?;
     let bytes = text.as_bytes();
     if should_write_in_place(nlink) {
         write_in_place_checked(&canonical, bytes, version, limit)?;
     } else {
-        replace_atomic_checked(&canonical, bytes, mode, editor, version, limit)?;
+        replace_atomic_checked(&canonical, bytes, mode, editor, choice, version, limit)?;
     }
 
     Ok(json!({

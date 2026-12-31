@@ -26,8 +26,8 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::super::platform::validate_local_action_path;
-use super::super::{is_bidi_control, is_windows_device_name, strip_windows_prefix, utf16_len};
+use super::platform::validate_local_action_path;
+use super::{is_bidi_control, is_windows_device_name, strip_windows_prefix, utf16_len};
 
 pub(super) const MAX_TRASH_PATHS: usize = 256;
 pub(super) const WINDOWS_TRASH_MAX_PATH_LENGTH: usize = 248;
@@ -255,7 +255,7 @@ pub(super) fn validate_local_action_path_for(raw: &str, platform: TrashPlatform)
     }
 }
 
-fn resolve_windows_powershell_path(
+pub(super) fn resolve_windows_powershell_path(
     system_root: Option<&str>,
     windir: Option<&str>,
 ) -> Option<String> {

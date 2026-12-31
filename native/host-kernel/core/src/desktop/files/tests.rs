@@ -785,9 +785,14 @@ fn multi_root_and_worktree_scoping_enforce_boundaries_and_encoding_overrides() {
         Err("operation_restricted")
     );
 
-    // Persisted file encoding override delegates read and write cleanly before any side effects.
-    let base_key =
-        trim_trailing_separators(&path_key_for(&primary_str, cfg!(windows)), cfg!(windows));
+    // Persisted file encoding override applies natively on read and blocks write as read-only.
+    let base_key = trim_trailing_separators(
+        &path_key_for(
+            &fs::canonicalize(&primary).unwrap().to_string_lossy(),
+            cfg!(windows),
+        ),
+        cfg!(windows),
+    );
     fs::write(
         profile.join("state/file-encodings.json"),
         serde_json::to_vec(&json!({
@@ -795,6 +800,7 @@ fn multi_root_and_worktree_scoping_enforce_boundaries_and_encoding_overrides() {
             "projects": {
                 base_key: {
                     "encoding": null,
+                    "at": 1,
                     "files": {
                         "main.txt": { "encoding": "gb18030", "at": 1 }
                     }
@@ -804,6 +810,43 @@ fn multi_root_and_worktree_scoping_enforce_boundaries_and_encoding_overrides() {
         .unwrap(),
     )
     .unwrap();
+    let encoded_read = handle_scoped(
+        &profile,
+        &primary,
+        &primary,
+        &json!({"action": "read", "project": primary_str, "path": "main.txt"}),
+    )
+    .unwrap();
+    assert_eq!(encoded_read["kind"], "text");
+    assert_eq!(encoded_read["text"], "primary-data");
+    assert_eq!(encoded_read["version"], Value::Null);
+    assert_eq!(
+        encoded_read["encoding"],
+        json!({"used": "gb18030", "chosen": "gb18030"})
+    );
+    assert_eq!(
+        handle_scoped(
+            &profile,
+            &primary,
+            &primary,
+            &json!({
+                "action": "write",
+                "project": primary_str,
+                "path": "main.txt",
+                "version": sha256_hex(b"primary-data"),
+                "text": "should-not-write",
+                "editor": true,
+            }),
+        ),
+        Err("operation_restricted")
+    );
+    assert_eq!(
+        fs::read_to_string(primary.join("main.txt")).unwrap(),
+        "primary-data"
+    );
+
+    // Corrupt file-encodings.json delegates cleanly before any side effects.
+    fs::write(profile.join("state/file-encodings.json"), b"{corrupt").unwrap();
     assert_eq!(
         handle_scoped(
             &profile,
@@ -829,10 +872,7 @@ fn multi_root_and_worktree_scoping_enforce_boundaries_and_encoding_overrides() {
         ),
         Err("needs_host")
     );
-    assert_eq!(
-        fs::read_to_string(primary.join("main.txt")).unwrap(),
-        "primary-data"
-    );
+    fs::remove_file(profile.join("state/file-encodings.json")).unwrap();
 
     // Corrupt projects.json delegates cleanly before side effects.
     fs::write(profile.join("state/projects.json"), b"{corrupt").unwrap();
@@ -2163,22 +2203,24 @@ fn diff_handles_working_tree_commits_renames_redaction_binary_and_large_patches(
         ),
         Err("needs_host")
     );
-    sb.write(&repo, "gbk.txt", &[0xd6, 0xd0, 0xce, 0xc4]);
-    assert_eq!(
-        files(
-            &repo,
-            &json!({"action": "diff", "project": repo_str, "path": "gbk.txt"})
-        ),
-        Err("needs_host")
-    );
+    let text = "这是一个简体中文测试文档，用来验证自动编码识别功能是否正常工作。";
+    let (bytes, _, _) = encoding_rs::GB18030.encode(text);
+    sb.write(&repo, "gbk.txt", &bytes);
+    let gbk = files(
+        &repo,
+        &json!({"action": "diff", "project": repo_str, "path": "gbk.txt"}),
+    ).unwrap();
+    assert_eq!(gbk["encoding"]["after"], "gb18030");
+    assert_eq!(gbk["hunks"][0]["lines"][0]["text"], text);
+    assert_eq!(fs::read(repo.join("gbk.txt")).unwrap(), bytes.as_ref());
     sb.write(&repo, "u16.txt", b"\xff\xfeh\x00i\x00");
-    assert_eq!(
-        files(
-            &repo,
-            &json!({"action": "diff", "project": repo_str, "path": "u16.txt"})
-        ),
-        Err("needs_host")
-    );
+    let u16_diff = files(
+        &repo,
+        &json!({"action": "diff", "project": repo_str, "path": "u16.txt"}),
+    ).unwrap();
+    assert_eq!(u16_diff["encoding"]["after"], "utf-16le");
+    assert_eq!(u16_diff["hunks"][0]["lines"][0]["text"], "hi");
+    assert_eq!(fs::read(repo.join("u16.txt")).unwrap(), b"\xff\xfeh\x00i\x00");
 
     // Read-only guarantee: `.git/index` was not rewritten and no lockfile remains.
     assert!(!repo.join(".git/index.lock").exists());
@@ -2290,19 +2332,35 @@ fn diff_enforces_multi_root_worktree_encoding_and_special_repo_config_guards() {
         Err("needs_host")
     );
 
-    // Encoding override in `file-encodings.json` delegates via `needs_host`.
-    let sec_key = trim_trailing_separators(&path_key_for(&sec_str, cfg!(windows)), cfg!(windows));
-    let mut projects_map = Map::new();
-    projects_map.insert(
-        sec_key,
-        json!({
-            "encoding": null,
-            "files": { "sec.txt": { "encoding": "gb18030", "at": 1 } },
+    // Encoding override in `file-encodings.json` is applied natively to `diff` (and corrupt store delegates).
+    handle_scoped(
+        &profile,
+        &primary,
+        &primary,
+        &json!({
+            "action": "setEncoding",
+            "project": pri_str,
+            "root": sec_str,
+            "path": "sec.txt",
+            "encoding": "gb18030",
         }),
+    )
+    .unwrap();
+    let enc_diff = handle_scoped(
+        &profile,
+        &primary,
+        &primary,
+        &json!({"action": "diff", "project": pri_str, "root": sec_str, "path": "sec.txt"}),
+    )
+    .unwrap();
+    assert_eq!(enc_diff["kind"], "text");
+    assert_eq!(
+        enc_diff["encoding"],
+        json!({"before": "gb18030", "after": "gb18030", "chosen": "gb18030"})
     );
     fs::write(
         profile.join("state/file-encodings.json"),
-        serde_json::to_vec(&json!({"version": 1, "projects": projects_map})).unwrap(),
+        b"{\"version\":99,\"projects\":{}}",
     )
     .unwrap();
     assert_eq!(
@@ -2834,4 +2892,1136 @@ fn viewer_part_streams_media_chunks_and_enforces_isolation_limits_and_ttl() {
             Err("operation_restricted")
         );
     }
+}
+
+fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for &(name, data) in entries {
+        let name_bytes = name.as_bytes();
+        let local_offset = out.len() as u32;
+        let size = data.len() as u32;
+
+        // Local file header (method 0 = stored).
+        out.extend_from_slice(b"PK\x03\x04");
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&0u16.to_le_bytes()); // compression = stored
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&0u32.to_le_bytes()); // crc32 (unused by reader)
+        out.extend_from_slice(&size.to_le_bytes()); // compressed size
+        out.extend_from_slice(&size.to_le_bytes()); // uncompressed size
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        // Central directory file header.
+        central.extend_from_slice(b"PK\x01\x02");
+        central.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        central.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        central.extend_from_slice(&0u16.to_le_bytes()); // flags
+        central.extend_from_slice(&0u16.to_le_bytes()); // compression = stored
+        central.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        central.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        central.extend_from_slice(&0u32.to_le_bytes()); // crc32
+        central.extend_from_slice(&size.to_le_bytes()); // compressed size
+        central.extend_from_slice(&size.to_le_bytes()); // uncompressed size
+        central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        central.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        central.extend_from_slice(&0u16.to_le_bytes()); // disk number
+        central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        central.extend_from_slice(&local_offset.to_le_bytes());
+        central.extend_from_slice(name_bytes);
+    }
+    let cd_offset = out.len() as u32;
+    let cd_size = central.len() as u32;
+    out.extend_from_slice(&central);
+
+    // End of central directory record.
+    out.extend_from_slice(b"PK\x05\x06");
+    out.extend_from_slice(&0u16.to_le_bytes()); // disk number
+    out.extend_from_slice(&0u16.to_le_bytes()); // cd start disk
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+    out
+}
+
+fn build_exif_jpeg(width: u16, height: u16, orientation: u16) -> Vec<u8> {
+    let mut out = Vec::new();
+    // SOI
+    out.extend_from_slice(&[0xff, 0xd8]);
+    // APP1 with big-endian TIFF Exif header and single Orientation (0x0112) IFD entry.
+    let mut app1 = Vec::new();
+    app1.extend_from_slice(b"Exif\0\0");
+    app1.extend_from_slice(b"MM"); // big-endian
+    app1.extend_from_slice(&42u16.to_be_bytes());
+    app1.extend_from_slice(&8u32.to_be_bytes()); // IFD0 offset
+    app1.extend_from_slice(&1u16.to_be_bytes()); // entry count
+    app1.extend_from_slice(&0x0112u16.to_be_bytes()); // Orientation tag
+    app1.extend_from_slice(&3u16.to_be_bytes()); // SHORT
+    app1.extend_from_slice(&1u32.to_be_bytes()); // count
+    app1.extend_from_slice(&orientation.to_be_bytes());
+    app1.extend_from_slice(&0u16.to_be_bytes());
+    app1.extend_from_slice(&0u32.to_be_bytes()); // next IFD
+    out.extend_from_slice(&[0xff, 0xe1]);
+    out.extend_from_slice(&((app1.len() + 2) as u16).to_be_bytes());
+    out.extend_from_slice(&app1);
+    // SOF0 baseline frame header
+    out.extend_from_slice(&[0xff, 0xc0]);
+    out.extend_from_slice(&11u16.to_be_bytes()); // length = 11
+    out.push(8); // precision
+    out.extend_from_slice(&height.to_be_bytes());
+    out.extend_from_slice(&width.to_be_bytes());
+    out.push(1); // 1 component
+    out.extend_from_slice(&[1, 0x11, 0]);
+    // EOI
+    out.extend_from_slice(&[0xff, 0xd9]);
+    out
+}
+
+fn mp4_box(fourcc: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let total = (8 + body.len()) as u32;
+    let mut out = Vec::with_capacity(total as usize);
+    out.extend_from_slice(&total.to_be_bytes());
+    out.extend_from_slice(fourcc);
+    out.extend_from_slice(body);
+    out
+}
+
+fn build_minimal_mp4(width: u32, height: u32, timescale: u32, duration: u32) -> Vec<u8> {
+    let ftyp = mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isommp41");
+
+    // mvhd version 0: 4 flags + 4 ctime + 4 mtime + 4 timescale + 4 duration + 76 rest
+    let mut mvhd_body = vec![0u8; 96];
+    mvhd_body[12..16].copy_from_slice(&timescale.to_be_bytes());
+    mvhd_body[16..20].copy_from_slice(&duration.to_be_bytes());
+    let mvhd = mp4_box(b"mvhd", &mvhd_body);
+
+    // tkhd version 0: width/height at body offset 76..84 as 16.16 fixed-point
+    let mut tkhd_body = vec![0u8; 84];
+    tkhd_body[76..80].copy_from_slice(&(width << 16).to_be_bytes());
+    tkhd_body[80..84].copy_from_slice(&(height << 16).to_be_bytes());
+    let tkhd = mp4_box(b"tkhd", &tkhd_body);
+
+    // stsd: 4 version/flags + 4 entry_count + 4 size + 4 fourcc ("avc1")
+    let mut stsd_body = vec![0u8; 16];
+    stsd_body[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stsd_body[8..12].copy_from_slice(&8u32.to_be_bytes());
+    stsd_body[12..16].copy_from_slice(b"avc1");
+    let stsd = mp4_box(b"stsd", &stsd_body);
+
+    let stbl = mp4_box(b"stbl", &stsd);
+    let minf = mp4_box(b"minf", &stbl);
+    let mdia = mp4_box(b"mdia", &minf);
+    let mut trak_body = Vec::new();
+    trak_body.extend_from_slice(&tkhd);
+    trak_body.extend_from_slice(&mdia);
+    let trak = mp4_box(b"trak", &trak_body);
+
+    let mut moov_body = Vec::new();
+    moov_body.extend_from_slice(&mvhd);
+    moov_body.extend_from_slice(&trak);
+    let moov = mp4_box(b"moov", &moov_body);
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&ftyp);
+    out.extend_from_slice(&moov);
+    out
+}
+
+#[test]
+fn encoding_preserves_utf8_bom_crlf_detects_legacy_and_persists_set_encoding() {
+    let sb = Sandbox::new("encoding-full");
+    let profile = sb.dir("profile");
+    let primary = sb.dir("repo");
+    let worktree = sb.dir("wt");
+    let pri_str = path_str(&primary);
+    let wt_str = path_str(&worktree);
+    sb.write_projects(
+        &profile,
+        json!([{
+            "path": pri_str,
+            "name": "Repo",
+            "addedAt": 100,
+            "lastOpenedAt": 100
+        }]),
+    );
+
+    // 1. UTF-8 with BOM and CRLF preserves exact raw bytes, BOM, newlines, and editability.
+    let bom_crlf = b"\xef\xbb\xbfhello\r\nworld\r\n";
+    sb.write(&primary, "bom.txt", bom_crlf);
+    let bom_read = handle_scoped(
+        &profile,
+        &primary,
+        &primary,
+        &json!({"action": "read", "project": pri_str, "path": "bom.txt", "editor": true}),
+    )
+    .unwrap();
+    assert_eq!(bom_read["kind"], "text");
+    assert_eq!(bom_read["text"], "\u{feff}hello\r\nworld\r\n");
+    assert_eq!(
+        bom_read["encoding"],
+        json!({"used": "utf-8", "chosen": null})
+    );
+    let bom_ver = bom_read["version"].as_str().unwrap().to_owned();
+    assert_eq!(bom_ver, sha256_hex(bom_crlf));
+
+    let updated_bom = "\u{feff}hello\r\nupdated\r\n";
+    let written = handle_scoped(
+        &profile,
+        &primary,
+        &primary,
+        &json!({
+            "action": "write",
+            "project": pri_str,
+            "path": "bom.txt",
+            "version": bom_ver,
+            "text": updated_bom,
+            "editor": true,
+        }),
+    )
+    .unwrap();
+    assert_eq!(written["size"], updated_bom.len());
+    assert_eq!(
+        fs::read(primary.join("bom.txt")).unwrap(),
+        updated_bom.as_bytes()
+    );
+
+    // 2. Automatic GB18030 and Shift-JIS detection without BOM; non-UTF-8 files stay read-only.
+    let zh_text = "这是一个简体中文测试文档，用来验证自动编码识别功能是否正常工作。我们测试文件读取、预览以及只读保护。\r\n";
+    let (gb_bytes, _, _) = encoding_rs::GB18030.encode(zh_text);
+    sb.write(&primary, "zh-gb.txt", &gb_bytes);
+    let gb_read = handle_scoped(
+        &profile,
+        &primary,
+        &primary,
+        &json!({"action": "read", "project": pri_str, "path": "zh-gb.txt", "editor": true}),
+    )
+    .unwrap();
+    assert_eq!(gb_read["kind"], "text");
+    assert_eq!(gb_read["text"], zh_text);
+    assert_eq!(gb_read["version"], Value::Null);
+    assert_eq!(
+        gb_read["encoding"],
+        json!({"used": "gb18030", "chosen": null})
+    );
+    assert_eq!(
+        handle_scoped(
+            &profile,
+            &primary,
+            &primary,
+            &json!({
+                "action": "write",
+                "project": pri_str,
+                "path": "zh-gb.txt",
+                "version": sha256_hex(&gb_bytes),
+                "text": "overwrite",
+                "editor": true,
+            }),
+        ),
+        Err("operation_restricted")
+    );
+    assert_eq!(
+        fs::read(primary.join("zh-gb.txt")).unwrap(),
+        gb_bytes.as_ref()
+    );
+
+    let ja_text = "これは日本語のシフトジスエンコーディング自動検出テストです。ファイルの内容を正しく読み取れることを確認します。\n";
+    let (sjis_bytes, _, _) = encoding_rs::SHIFT_JIS.encode(ja_text);
+    sb.write(&primary, "ja-sjis.txt", &sjis_bytes);
+    let sjis_read = handle_scoped(
+        &profile,
+        &primary,
+        &primary,
+        &json!({"action": "read", "project": pri_str, "path": "ja-sjis.txt"}),
+    )
+    .unwrap();
+    assert_eq!(sjis_read["kind"], "text");
+    assert_eq!(sjis_read["text"], ja_text);
+    assert_eq!(sjis_read["version"], Value::Null);
+    assert_eq!(
+        sjis_read["encoding"],
+        json!({"used": "shift_jis", "chosen": null})
+    );
+
+    // 3. `setEncoding` persists schema, applies to project & worktree, forgets on BOM, and resets on null.
+    sb.write(&primary, "cafe.txt", b"caf\xe9\r\n");
+    sb.write(&primary, "naive.txt", b"na\xefve\n");
+    sb.write(&worktree, "cafe.txt", b"caf\xe9\r\n");
+
+    let set_res = handle_scoped(
+        &profile,
+        &primary,
+        &primary,
+        &json!({
+            "action": "setEncoding",
+            "project": pri_str,
+            "path": "cafe.txt",
+            "encoding": "windows-1252",
+        }),
+    )
+    .unwrap();
+    assert_eq!(set_res, Value::Null);
+
+    let persisted: Value =
+        serde_json::from_slice(&fs::read(profile.join("state/file-encodings.json")).unwrap())
+            .unwrap();
+    assert_eq!(persisted["version"], 1);
+    assert_eq!(persisted["projects"].as_object().unwrap().len(), 1);
+
+    let cafe_read = handle_scoped(
+        &profile,
+        &primary,
+        &primary,
+        &json!({"action": "read", "project": pri_str, "path": "cafe.txt"}),
+    )
+    .unwrap();
+    assert_eq!(cafe_read["text"], "caf\u{00e9}\r\n");
+    assert_eq!(
+        cafe_read["encoding"],
+        json!({"used": "windows-1252", "chosen": "windows-1252"})
+    );
+    assert_eq!(cafe_read["version"], Value::Null);
+
+    // Sibling non-UTF-8 file inherits project legacy encoding automatically.
+    let naive_read = handle_scoped(
+        &profile,
+        &primary,
+        &primary,
+        &json!({"action": "read", "project": pri_str, "path": "naive.txt"}),
+    )
+    .unwrap();
+    assert_eq!(naive_read["text"], "na\u{00ef}ve\n");
+    assert_eq!(
+        naive_read["encoding"],
+        json!({"used": "windows-1252", "chosen": "windows-1252"})
+    );
+
+    // Worktree shares the base project's encoding choice.
+    let wt_cafe = handle_scoped(
+        &profile,
+        &primary,
+        &worktree,
+        &json!({"action": "read", "project": wt_str, "path": "cafe.txt"}),
+    )
+    .unwrap();
+    assert_eq!(wt_cafe["text"], "caf\u{00e9}\r\n");
+    assert_eq!(
+        wt_cafe["encoding"],
+        json!({"used": "windows-1252", "chosen": "windows-1252"})
+    );
+
+    // Adding a UTF-8 BOM to cafe.txt overrides and forgets the file's kept choice while keeping project encoding.
+    sb.write(&primary, "cafe.txt", b"\xef\xbb\xbfok\n");
+    let after_bom = handle_scoped(
+        &profile,
+        &primary,
+        &primary,
+        &json!({"action": "read", "project": pri_str, "path": "cafe.txt"}),
+    )
+    .unwrap();
+    assert_eq!(after_bom["text"], "\u{feff}ok\n");
+    assert_eq!(
+        after_bom["encoding"],
+        json!({"used": "utf-8", "chosen": null})
+    );
+    let persisted_after_bom: Value =
+        serde_json::from_slice(&fs::read(profile.join("state/file-encodings.json")).unwrap())
+            .unwrap();
+    let only_proj = persisted_after_bom["projects"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    assert_eq!(only_proj["encoding"], "windows-1252");
+    assert!(only_proj["files"].as_object().unwrap().is_empty());
+
+    // Resetting encoding to null clears the project entry completely.
+    handle_scoped(
+        &profile,
+        &primary,
+        &primary,
+        &json!({
+            "action": "setEncoding",
+            "project": pri_str,
+            "path": "cafe.txt",
+            "encoding": null,
+        }),
+    )
+    .unwrap();
+    let persisted_reset: Value =
+        serde_json::from_slice(&fs::read(profile.join("state/file-encodings.json")).unwrap())
+            .unwrap();
+    assert!(persisted_reset["projects"].as_object().unwrap().is_empty());
+
+    // 4. `diff` natively decodes GB18030 -> UTF-8 encoding conversions.
+    init_git_repo(&primary);
+    sb.write(&primary, "conv.txt", &gb_bytes);
+    run_git_fixture(&primary, &["add", "conv.txt"]);
+    run_git_fixture(&primary, &["commit", "-m", "add gb18030"]);
+    let utf8_updated = format!("{zh_text}新增一行\n");
+    sb.write(&primary, "conv.txt", utf8_updated.as_bytes());
+    let conv_diff = handle_scoped(
+        &profile,
+        &primary,
+        &primary,
+        &json!({"action": "diff", "project": pri_str, "path": "conv.txt"}),
+    )
+    .unwrap();
+    assert_eq!(conv_diff["kind"], "text");
+    assert_eq!(
+        conv_diff["encoding"],
+        json!({"before": "gb18030", "after": "utf-8", "chosen": null})
+    );
+    assert_eq!(conv_diff["additions"], 1);
+}
+
+#[test]
+fn preview_handles_exif_jpeg_svg_audio_video_pdf_and_office_archives() {
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use std::io::Write;
+
+    let sb = Sandbox::new("preview-media");
+    let ws = sb.dir("ws");
+    let p = path_str(&ws);
+
+    // 1. Static JPEG and oversized EXIF-rotated JPEG (orientation 6 swaps width/height on fallback).
+    let small_jpg = build_exif_jpeg(40, 20, 6);
+    sb.write(&ws, "small.jpg", &small_jpg);
+    let jpg_prev = files(
+        &ws,
+        &json!({"action": "preview", "project": p, "path": "small.jpg"}),
+    )
+    .unwrap();
+    assert_eq!(jpg_prev["kind"], "image");
+    assert_eq!(jpg_prev["mimeType"], "image/jpeg");
+    assert_eq!(jpg_prev["width"], 40);
+    assert_eq!(jpg_prev["height"], 20);
+    assert_eq!(jpg_prev["data"], BASE64_STANDARD.encode(&small_jpg));
+
+    let wide_jpg = build_exif_jpeg(9000, 100, 6);
+    sb.write(&ws, "wide.jpg", &wide_jpg);
+    let wide_prev = files(
+        &ws,
+        &json!({"action": "preview", "project": p, "path": "wide.jpg"}),
+    )
+    .unwrap();
+    assert_eq!(wide_prev["kind"], "media");
+    assert_eq!(wide_prev["mediaKind"], "image");
+    assert_eq!(wide_prev["reason"], "too-large");
+    assert_eq!(wide_prev["tooLarge"], true);
+    assert_eq!(wide_prev["width"], 100);
+    assert_eq!(wide_prev["height"], 9000);
+
+    // 2. SVG image fallback & fake `.png` falling back to non-media text.
+    sb.write(
+        &ws,
+        "vector.svg",
+        b"<?xml version=\"1.0\"?><!-- comment --><svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+    );
+    let svg_prev = files(
+        &ws,
+        &json!({"action": "preview", "project": p, "path": "vector.svg"}),
+    )
+    .unwrap();
+    assert_eq!(svg_prev["kind"], "media");
+    assert_eq!(svg_prev["mimeType"], "image/svg+xml");
+    assert_eq!(svg_prev["reason"], "unsupported");
+
+    sb.write(&ws, "fake.png", b"plain text masquerading as png\n");
+    let fake_prev = files(
+        &ws,
+        &json!({"action": "preview", "project": p, "path": "fake.png"}),
+    )
+    .unwrap();
+    assert_eq!(fake_prev["kind"], "text");
+    assert_eq!(fake_prev["text"], "plain text masquerading as png\n");
+
+    // 3. Playable WAV audio vs unsupported WebM audio.
+    let wav = minimal_wav(64);
+    sb.write(&ws, "clip.wav", &wav);
+    let wav_prev = files(
+        &ws,
+        &json!({"action": "preview", "project": p, "path": "clip.wav"}),
+    )
+    .unwrap();
+    assert_eq!(wav_prev["kind"], "audio");
+    assert_eq!(wav_prev["mimeType"], "audio/wav");
+    assert_eq!(wav_prev["size"], wav.len());
+    assert_eq!(wav_prev["data"], BASE64_STANDARD.encode(&wav));
+
+    sb.write(&ws, "voice.weba", &minimal_ebml(b"webm"));
+    let weba_prev = files(
+        &ws,
+        &json!({"action": "preview", "project": p, "path": "voice.weba"}),
+    )
+    .unwrap();
+    assert_eq!(weba_prev["kind"], "media");
+    assert_eq!(weba_prev["mediaKind"], "audio");
+    assert_eq!(weba_prev["mimeType"], "audio/webm");
+    assert_eq!(weba_prev["reason"], "unsupported");
+
+    // 4. MP4 video metadata extraction (dimensions, duration, H.264 codec, container).
+    let mp4 = build_minimal_mp4(1920, 1080, 1000, 2500);
+    sb.write(&ws, "demo.mp4", &mp4);
+    let mp4_prev = files(
+        &ws,
+        &json!({"action": "preview", "project": p, "path": "demo.mp4"}),
+    )
+    .unwrap();
+    assert_eq!(mp4_prev["kind"], "video");
+    assert_eq!(mp4_prev["mimeType"], "video/mp4");
+    assert_eq!(mp4_prev["container"], "MP4");
+    assert_eq!(mp4_prev["width"], 1920);
+    assert_eq!(mp4_prev["height"], 1080);
+    assert_eq!(mp4_prev["durationMs"], 2500);
+    assert_eq!(mp4_prev["videoCodec"], "H.264");
+
+    // 5. PDF text extraction (plain + FlateDecode stream + Info metadata + secret redaction + encrypted).
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(b"BT (Compressed Page Two) Tj ET")
+        .unwrap();
+    let deflated = encoder.finish().unwrap();
+    let mut pdf_bytes = Vec::new();
+    pdf_bytes.extend_from_slice(
+        b"%PDF-1.7\n1 0 obj << /Type /Pages /Count 2 >> endobj\n\
+          2 0 obj << /Title (Quarterly Report) /Author (Alice) >> endobj\n\
+          3 0 obj << /Length 48 >>\nstream\nBT (Hello PDF token=supersecretvalue123) Tj ET\nendstream\nendobj\n\
+          4 0 obj << /Filter /FlateDecode /Length ",
+    );
+    pdf_bytes.extend_from_slice(deflated.len().to_string().as_bytes());
+    pdf_bytes.extend_from_slice(b" >>\nstream\n");
+    pdf_bytes.extend_from_slice(&deflated);
+    pdf_bytes.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+    sb.write(&ws, "report.pdf", &pdf_bytes);
+    let pdf_prev = files(
+        &ws,
+        &json!({"action": "preview", "project": p, "path": "report.pdf"}),
+    )
+    .unwrap();
+    assert_eq!(pdf_prev["kind"], "pdf");
+    assert_eq!(pdf_prev["version"], "1.7");
+    assert_eq!(pdf_prev["title"], "Quarterly Report");
+    assert_eq!(pdf_prev["author"], "Alice");
+    assert_eq!(pdf_prev["pageCount"], 2);
+    assert_eq!(pdf_prev["encrypted"], false);
+    assert_eq!(pdf_prev["pages"][0]["text"], "Hello PDF token=<redacted>");
+    assert_eq!(pdf_prev["pages"][1]["text"], "Compressed Page Two");
+
+    sb.write(
+        &ws,
+        "locked.pdf",
+        b"%PDF-1.7\n1 0 obj << /Encrypt 2 0 R /Type /Pages /Count 1 >> endobj\n",
+    );
+    let locked_pdf = files(
+        &ws,
+        &json!({"action": "preview", "project": p, "path": "locked.pdf"}),
+    )
+    .unwrap();
+    assert_eq!(locked_pdf["kind"], "pdf");
+    assert_eq!(locked_pdf["encrypted"], true);
+    assert_eq!(locked_pdf["pages"], json!([]));
+
+    // 6. DOCX preview (headings, tables, entity decoding, secret redaction) and empty DOCX delegation.
+    let docx_xml = b"<?xml version=\"1.0\"?><w:document><w:body>\
+        <w:p><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr><w:r><w:t>Spec &amp; Plan</w:t></w:r></w:p>\
+        <w:p><w:r><w:t>key=sk-1234567890abcdef123456</w:t></w:r></w:p>\
+        <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Col A</w:t></w:r></w:p></w:tc>\
+        <w:tc><w:p><w:r><w:t>Col B</w:t></w:r></w:p></w:tc></w:tr></w:tbl>\
+        </w:body></w:document>";
+    sb.write(
+        &ws,
+        "spec.docx",
+        &build_stored_zip(&[("word/document.xml", docx_xml)]),
+    );
+    let docx_prev = files(
+        &ws,
+        &json!({"action": "preview", "project": p, "path": "spec.docx"}),
+    )
+    .unwrap();
+    assert_eq!(docx_prev["kind"], "office");
+    assert_eq!(docx_prev["format"], "docx");
+    assert_eq!(docx_prev["headings"], 1);
+    assert_eq!(docx_prev["tableCount"], 1);
+    assert_eq!(
+        docx_prev["blocks"][0],
+        json!({"heading": 1, "text": "Spec & Plan"})
+    );
+    assert_eq!(
+        docx_prev["blocks"][1]["text"].as_str().unwrap(),
+        "key=<redacted>"
+    );
+    assert_eq!(docx_prev["tables"], json!([[["Col A", "Col B"]]]));
+
+    sb.write(
+        &ws,
+        "empty.docx",
+        &build_stored_zip(&[("word/document.xml", b"<w:document><w:body/></w:document>")]),
+    );
+    assert_eq!(
+        files(
+            &ws,
+            &json!({"action": "preview", "project": p, "path": "empty.docx"}),
+        ),
+        Err("needs_host")
+    );
+
+    // 7. XLSX preview (sharedStrings, numbers, booleans, formulas).
+    let xlsx = build_stored_zip(&[
+        (
+            "xl/workbook.xml",
+            b"<workbook><sheets><sheet name=\"Summary\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>",
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            b"<Relationships><Relationship Id=\"rId1\" Target=\"worksheets/sheet1.xml\"/></Relationships>",
+        ),
+        (
+            "xl/sharedStrings.xml",
+            b"<sst><si><t>Metric</t></si><si><t>Value</t></si></sst>",
+        ),
+        (
+            "xl/worksheets/sheet1.xml",
+            b"<worksheet><sheetData>\
+              <row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\" t=\"s\"><v>1</v></c></row>\
+              <row r=\"2\"><c r=\"A2\" t=\"b\"><v>1</v></c><c r=\"B2\"><v>42</v></c></row>\
+              <row r=\"3\"><c r=\"A3\"><f>SUM(B2:B2)</f></c></row>\
+              </sheetData></worksheet>",
+        ),
+    ]);
+    sb.write(&ws, "data.xlsx", &xlsx);
+    let xlsx_prev = files(
+        &ws,
+        &json!({"action": "preview", "project": p, "path": "data.xlsx"}),
+    )
+    .unwrap();
+    assert_eq!(xlsx_prev["kind"], "office");
+    assert_eq!(xlsx_prev["format"], "xlsx");
+    assert_eq!(xlsx_prev["sheets"][0]["name"], "Summary");
+    assert_eq!(
+        xlsx_prev["sheets"][0]["rows"],
+        json!([["Metric", "Value"], ["true", "42"], ["=SUM(B2:B2)", ""]])
+    );
+
+    // 8. PPTX preview (slide title, body blocks, speaker notes) & legacy OLE2 `.xls` fallback.
+    let pptx = build_stored_zip(&[
+        ("ppt/presentation.xml", b"<p:presentation/>"),
+        (
+            "ppt/slides/slide1.xml",
+            b"<p:sld><p:cSld><p:spTree>\
+              <p:sp><p:nvSpPr><p:nvPr><p:ph type=\"title\"/></p:nvPr></p:nvSpPr>\
+              <p:txBody><a:p><a:r><a:t>Kickoff Deck</a:t></a:r></a:p></p:txBody></p:sp>\
+              <p:sp><p:txBody><a:p><a:r><a:t>Milestone 1</a:t></a:r></a:p></p:txBody></p:sp>\
+              </p:spTree></p:cSld></p:sld>",
+        ),
+        (
+            "ppt/slides/_rels/slide1.xml.rels",
+            b"<Relationships><Relationship Id=\"rId1\" Target=\"../notesSlides/notesSlide1.xml\"/></Relationships>",
+        ),
+        (
+            "ppt/notesSlides/notesSlide1.xml",
+            b"<p:notes><p:cSld><p:spTree>\
+              <p:sp><p:txBody><a:p><a:r><a:t>Remember Q&amp;A</a:t></a:r></a:p></p:txBody></p:sp>\
+              </p:spTree></p:cSld></p:notes>",
+        ),
+    ]);
+    sb.write(&ws, "deck.pptx", &pptx);
+    let pptx_prev = files(
+        &ws,
+        &json!({"action": "preview", "project": p, "path": "deck.pptx"}),
+    )
+    .unwrap();
+    assert_eq!(pptx_prev["kind"], "office");
+    assert_eq!(pptx_prev["format"], "pptx");
+    assert_eq!(pptx_prev["totalSlides"], 1);
+    assert_eq!(pptx_prev["slides"][0]["title"], "Kickoff Deck");
+    assert_eq!(pptx_prev["slides"][0]["blocks"], json!(["Milestone 1"]));
+    assert_eq!(pptx_prev["slides"][0]["notes"], "Remember Q&A");
+
+    sb.write(
+        &ws,
+        "legacy.xls",
+        &[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 0x00, 0x00],
+    );
+    let xls_prev = files(
+        &ws,
+        &json!({"action": "preview", "project": p, "path": "legacy.xls"}),
+    )
+    .unwrap();
+    assert_eq!(xls_prev["kind"], "media");
+    assert_eq!(xls_prev["mediaKind"], "document");
+    assert_eq!(xls_prev["mimeType"], "application/vnd.ms-excel");
+    assert_eq!(xls_prev["reason"], "unsupported");
+}
+
+#[test]
+fn file_history_tracks_renames_paginates_and_enforces_boundaries() {
+    let sb = Sandbox::new("file-history");
+    let non_repo = sb.dir("plain");
+    let empty_repo = sb.dir("empty-repo");
+    let repo = sb.dir("repo");
+    sb.write(&non_repo, "a.txt", b"hello\n");
+
+    // Non-repo returns isRepo: false cleanly.
+    let non_repo_res = files(
+        &non_repo,
+        &json!({"action": "fileHistory", "project": path_str(&non_repo), "path": "a.txt"}),
+    )
+    .unwrap();
+    assert_eq!(
+        non_repo_res,
+        json!({"commits": [], "nextSkip": 0, "hasMore": false, "isRepo": false})
+    );
+
+    // Unborn-HEAD repo returns isRepo: true with empty commits.
+    init_git_repo(&empty_repo);
+    let empty_res = files(
+        &empty_repo,
+        &json!({"action": "fileHistory", "project": path_str(&empty_repo), "path": "a.txt"}),
+    )
+    .unwrap();
+    assert_eq!(
+        empty_res,
+        json!({"commits": [], "nextSkip": 0, "hasMore": false, "isRepo": true})
+    );
+
+    // Populated repo with rename and unrelated commits.
+    init_git_repo(&repo);
+    sb.write(&repo, "alpha.txt", b"line 1\nline 2\nline 3\n");
+    sb.write(&repo, "sub/inner.txt", b"inner\n");
+    run_git_fixture(&repo, &["add", "."]);
+    run_git_fixture(&repo, &["commit", "-m", "initial alpha"]);
+
+    sb.write(&repo, "other.txt", b"unrelated\n");
+    run_git_fixture(&repo, &["add", "other.txt"]);
+    run_git_fixture(&repo, &["commit", "-m", "unrelated change"]);
+
+    sb.write(&repo, "alpha.txt", b"line 1\nline 2\nline 3\nline 4\n");
+    run_git_fixture(&repo, &["add", "alpha.txt"]);
+    run_git_fixture(&repo, &["commit", "-m", "append to alpha"]);
+
+    run_git_fixture(&repo, &["mv", "alpha.txt", "beta.txt"]);
+    run_git_fixture(&repo, &["commit", "-m", "rename alpha to beta"]);
+
+    let repo_str = path_str(&repo);
+    let page1 = files(
+        &repo,
+        &json!({"action": "fileHistory", "project": repo_str, "path": "beta.txt", "limit": 2}),
+    )
+    .unwrap();
+    assert_eq!(page1["isRepo"], true);
+    assert_eq!(page1["hasMore"], true);
+    let commits1 = page1["commits"].as_array().unwrap();
+    assert_eq!(commits1.len(), 2);
+    assert_eq!(commits1[0]["subject"], "rename alpha to beta");
+    assert_eq!(commits1[0]["status"], "renamed");
+    assert_eq!(commits1[0]["path"], "beta.txt");
+    assert_eq!(commits1[0]["oldPath"], "alpha.txt");
+    assert_eq!(commits1[1]["subject"], "append to alpha");
+    assert_eq!(commits1[1]["path"], "alpha.txt");
+    assert_eq!(commits1[1]["insertions"], 1);
+    assert_eq!(commits1[1]["deletions"], 0);
+
+    // Follow-up page using nextSkip finds the original add commit.
+    let next_skip = page1["nextSkip"].as_u64().unwrap();
+    let page2 = files(
+        &repo,
+        &json!({
+            "action": "fileHistory",
+            "project": repo_str,
+            "path": "alpha.txt",
+            "limit": 5,
+            "skip": next_skip,
+        }),
+    )
+    .unwrap();
+    let commits2 = page2["commits"].as_array().unwrap();
+    assert_eq!(commits2.len(), 1);
+    assert_eq!(commits2[0]["subject"], "initial alpha");
+    assert_eq!(commits2[0]["status"], "added");
+    assert_eq!(page2["hasMore"], false);
+
+    // Sensitive file is blocked, and subdirectory workspace delegates cleanly.
+    assert_eq!(
+        files(
+            &repo,
+            &json!({"action": "fileHistory", "project": repo_str, "path": ".env"})
+        ),
+        Err("operation_restricted")
+    );
+    let sub_dir = repo.join("sub");
+    assert_eq!(
+        files(
+            &sub_dir,
+            &json!({"action": "fileHistory", "project": path_str(&sub_dir), "path": "inner.txt"})
+        ),
+        Err("needs_host")
+    );
+}
+
+#[test]
+fn legacy_prepare_delete_nonce_and_mocked_reveal_open_actions_enforce_security() {
+    use std::sync::Mutex;
+
+    struct RecordingActionExecutor {
+        requests: Mutex<Vec<trash::TrashCommandRequest>>,
+        stdout: String,
+    }
+
+    impl trash::TrashExecutor for RecordingActionExecutor {
+        fn file_exists(&self, _path: &str) -> bool {
+            true
+        }
+
+        fn run(
+            &self,
+            request: trash::TrashCommandRequest,
+        ) -> Result<trash::TrashCommandOutput, trash::TrashExecError> {
+            self.requests.lock().unwrap().push(request);
+            Ok(trash::TrashCommandOutput {
+                success: true,
+                stdout: self.stdout.clone(),
+            })
+        }
+    }
+
+    let sb = Sandbox::new("actions-local");
+    let profile = sb.dir("profile");
+    let ws = sb.dir("ws");
+    let outside = sb.dir("outside");
+    sb.write(&ws, "keep.txt", b"hello\n");
+    sb.write(&ws, "drop-me.txt", b"bye\n");
+    sb.write(&ws, "detach-me.txt", b"stay\n");
+    sb.write(&ws, "script.ps1", b"Write-Host hi\n");
+    sb.write(&ws, ".env", b"SECRET=1\n");
+    sb.write(&outside, "doc.txt", b"external\n");
+    sb.write(&outside, ".env", b"OUTSIDE_SECRET=1\n");
+
+    let ws_str = path_str(&ws);
+    sb.write_projects(
+        &profile,
+        json!([{"path": ws_str, "name": "WS", "addedAt": 100, "lastOpenedAt": 100}]),
+    );
+
+    // 1. Stateful `prepareDelete` + legacy nonce `delete` on `Files`.
+    let mut svc = Files::new();
+    let prep = svc
+        .handle_scoped_with_session(
+            &profile,
+            &ws,
+            &ws,
+            7,
+            Some("s1"),
+            &json!({"action": "prepareDelete", "project": ws_str, "path": "drop-me.txt", "permanently": true}),
+        )
+        .unwrap();
+    let nonce = prep["nonce"].as_str().unwrap().to_owned();
+    assert!(!nonce.is_empty());
+
+    // Wrong path consumes and invalidates the nonce without deleting anything.
+    assert_eq!(
+        svc.handle_scoped_with_session(
+            &profile,
+            &ws,
+            &ws,
+            7,
+            Some("s1"),
+            &json!({"action": "delete", "project": ws_str, "path": "keep.txt", "nonce": nonce, "permanently": true}),
+        ),
+        Err("operation_restricted")
+    );
+    assert!(ws.join("keep.txt").exists());
+    assert!(ws.join("drop-me.txt").exists());
+    // Replaying the consumed nonce with the original path also fails.
+    assert_eq!(
+        svc.handle_scoped_with_session(
+            &profile,
+            &ws,
+            &ws,
+            7,
+            Some("s1"),
+            &json!({"action": "delete", "project": ws_str, "path": "drop-me.txt", "nonce": nonce, "permanently": true}),
+        ),
+        Err("operation_restricted")
+    );
+
+    // Fresh nonce succeeds once and deletes the target file.
+    let prep2 = svc
+        .handle_scoped_with_session(
+            &profile,
+            &ws,
+            &ws,
+            7,
+            Some("s1"),
+            &json!({"action": "prepareDelete", "project": ws_str, "path": "drop-me.txt", "permanently": true}),
+        )
+        .unwrap();
+    let nonce2 = prep2["nonce"].as_str().unwrap().to_owned();
+    let deleted = svc
+        .handle_scoped_with_session(
+            &profile,
+            &ws,
+            &ws,
+            7,
+            Some("s1"),
+            &json!({"action": "delete", "project": ws_str, "path": "drop-me.txt", "nonce": nonce2, "permanently": true}),
+        )
+        .unwrap();
+    assert_eq!(deleted, Value::Null);
+    assert!(!ws.join("drop-me.txt").exists());
+
+    // `detach(row_id)` invalidates pending delete confirmation for that row.
+    let prep3 = svc
+        .handle_scoped_with_session(
+            &profile,
+            &ws,
+            &ws,
+            8,
+            Some("s2"),
+            &json!({"action": "prepareDelete", "project": ws_str, "path": "detach-me.txt", "permanently": true}),
+        )
+        .unwrap();
+    svc.detach(8);
+    assert_eq!(
+        svc.handle_scoped_with_session(
+            &profile,
+            &ws,
+            &ws,
+            8,
+            Some("s2"),
+            &json!({
+                "action": "delete",
+                "project": ws_str,
+                "path": "detach-me.txt",
+                "nonce": prep3["nonce"],
+                "permanently": true,
+            }),
+        ),
+        Err("operation_restricted")
+    );
+    assert!(ws.join("detach-me.txt").exists());
+
+    // 2. Mocked `reveal` / `open` / `revealOutside` / `openOutside` execution & security boundaries.
+    let reveal_exec = RecordingActionExecutor {
+        requests: Mutex::new(Vec::new()),
+        stdout: "KETTU_REVEAL_OK".to_owned(),
+    };
+    let open_exec = RecordingActionExecutor {
+        requests: Mutex::new(Vec::new()),
+        stdout: "KETTU_OPEN_OK".to_owned(),
+    };
+
+    // Windows PowerShell Base64 stdin transport (never passes target path in argv).
+    let win_opts = actions::LocalActionOptions {
+        platform: trash::TrashPlatform::Windows,
+        system_root: Some("C:\\Windows".to_owned()),
+        windir: None,
+        linux_dbus: None,
+        linux_display: None,
+        linux_wayland: None,
+        reveal_timeout: std::time::Duration::from_secs(5),
+        open_timeout: std::time::Duration::from_secs(5),
+    };
+    assert!(actions::reveal_local_path_with_executor(
+        "C:\\Work\\file.txt",
+        false,
+        &win_opts,
+        &reveal_exec
+    ));
+    {
+        let reqs = reveal_exec.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].command.ends_with("powershell.exe"));
+        assert!(!reqs[0].args.iter().any(|a| a.contains("file.txt")));
+        let b64 = String::from_utf8(reqs[0].stdin.clone().unwrap()).unwrap();
+        let payload: Value = serde_json::from_slice(&BASE64_STANDARD.decode(b64).unwrap()).unwrap();
+        assert_eq!(
+            payload,
+            json!({"path": "C:\\Work\\file.txt", "isDirectory": false})
+        );
+    }
+
+    // Executable/script extensions are refused by `open` without invoking the executor.
+    for blocked in [
+        "C:\\Work\\tool.exe",
+        "C:\\Work\\run.ps1",
+        "C:\\Work\\start.bat",
+        "C:\\Work\\link.lnk",
+        "C:\\Work\\index.js",
+    ] {
+        assert!(
+            !actions::open_local_path_with_executor(blocked, &win_opts, &open_exec),
+            "expected blocked open path: {blocked}"
+        );
+    }
+    assert!(open_exec.requests.lock().unwrap().is_empty());
+
+    // Linux headless session (no DBUS/DISPLAY/WAYLAND) refuses reveal/open safely.
+    let linux_headless = actions::LocalActionOptions {
+        platform: trash::TrashPlatform::Linux,
+        system_root: None,
+        windir: None,
+        linux_dbus: None,
+        linux_display: None,
+        linux_wayland: None,
+        reveal_timeout: std::time::Duration::from_secs(5),
+        open_timeout: std::time::Duration::from_secs(5),
+    };
+    assert!(!actions::reveal_local_path_with_executor(
+        "/tmp/demo.txt",
+        false,
+        &linux_headless,
+        &reveal_exec
+    ));
+
+    // Linux desktop session percent-encodes `file:///` URI for `gdbus` and uses `gio open --`.
+    let linux_desktop = actions::LocalActionOptions {
+        linux_display: Some(":0".to_owned()),
+        ..linux_headless
+    };
+    let linux_exec = RecordingActionExecutor {
+        requests: Mutex::new(Vec::new()),
+        stdout: String::new(),
+    };
+    assert!(actions::reveal_local_path_with_executor(
+        "/tmp/my notes (1).txt",
+        false,
+        &linux_desktop,
+        &linux_exec
+    ));
+    assert!(actions::open_local_path_with_executor(
+        "/tmp/my notes (1).txt",
+        &linux_desktop,
+        &linux_exec
+    ));
+    {
+        let reqs = linux_exec.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[0].command.ends_with("/gdbus"));
+        assert!(
+            reqs[0]
+                .args
+                .contains(&"['file:///tmp/my%20notes%20%281%29.txt']".to_owned())
+        );
+        assert!(reqs[1].command.ends_with("/gio"));
+        assert_eq!(reqs[1].args, vec!["open", "--", "/tmp/my notes (1).txt"]);
+    }
+
+    // End-to-end handler tests using host platform options + mock executor.
+    let host_opts = actions::LocalActionOptions {
+        linux_display: Some(":0".to_owned()),
+        ..actions::LocalActionOptions::current()
+    };
+    let host_reveal = RecordingActionExecutor {
+        requests: Mutex::new(Vec::new()),
+        stdout: "KETTU_REVEAL_OK".to_owned(),
+    };
+    let host_open = RecordingActionExecutor {
+        requests: Mutex::new(Vec::new()),
+        stdout: "KETTU_OPEN_OK".to_owned(),
+    };
+
+    // Sensitive `.env` is allowed for `reveal` (file manager) but blocked for `open`.
+    let env_reveal_body = json!({"action": "reveal", "project": ws_str, "path": ".env"});
+    assert_eq!(
+        actions::handle_reveal_with_executor(
+            Some(&profile),
+            &ws,
+            &ws,
+            &ws_str,
+            env_reveal_body.as_object().unwrap(),
+            true,
+            &host_opts,
+            &host_reveal,
+        ),
+        Ok(Value::Null)
+    );
+    let env_open_body = json!({"action": "open", "project": ws_str, "path": ".env"});
+    assert_eq!(
+        actions::handle_open_with_executor(
+            Some(&profile),
+            &ws,
+            &ws,
+            &ws_str,
+            env_open_body.as_object().unwrap(),
+            true,
+            &host_opts,
+            &host_open,
+        ),
+        Err("operation_restricted")
+    );
+    // Blocked `.ps1` script fails `open` with `request_failed` without launching executor.
+    let ps1_open_body = json!({"action": "open", "project": ws_str, "path": "script.ps1"});
+    assert_eq!(
+        actions::handle_open_with_executor(
+            Some(&profile),
+            &ws,
+            &ws,
+            &ws_str,
+            ps1_open_body.as_object().unwrap(),
+            true,
+            &host_opts,
+            &host_open,
+        ),
+        Err("request_failed")
+    );
+    assert!(host_open.requests.lock().unwrap().is_empty());
+
+    // Safe outside file opens and reveals; sensitive outside `.env` is refused for `openOutside`.
+    let out_doc = path_str(&outside.join("doc.txt"));
+    let out_env = path_str(&outside.join(".env"));
+    let out_reveal_body = json!({"action": "revealOutside", "project": ws_str, "path": out_doc});
+    assert_eq!(
+        actions::handle_reveal_outside_with_executor(
+            out_reveal_body.as_object().unwrap(),
+            true,
+            None,
+            &host_opts,
+            &host_reveal,
+        ),
+        Ok(Value::Null)
+    );
+    let out_open_body = json!({"action": "openOutside", "project": ws_str, "path": out_doc});
+    assert_eq!(
+        actions::handle_open_outside_with_executor(
+            out_open_body.as_object().unwrap(),
+            true,
+            None,
+            &host_opts,
+            &host_open,
+        ),
+        Ok(Value::Null)
+    );
+    let out_env_open_body = json!({"action": "openOutside", "project": ws_str, "path": out_env});
+    assert_eq!(
+        actions::handle_open_outside_with_executor(
+            out_env_open_body.as_object().unwrap(),
+            true,
+            None,
+            &host_opts,
+            &host_open,
+        ),
+        Err("operation_restricted")
+    );
+    // `allow_local = false` delegates via `needs_host` before running the executor.
+    assert_eq!(
+        actions::handle_open_outside_with_executor(
+            out_open_body.as_object().unwrap(),
+            false,
+            None,
+            &host_opts,
+            &host_open,
+        ),
+        Err("needs_host")
+    );
 }

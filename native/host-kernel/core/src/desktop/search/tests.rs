@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use flate2::Compression;
@@ -8,6 +9,8 @@ use flate2::write::GzEncoder;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+
+use crate::desktop::profile::ProfileLock;
 
 use super::fold::{build_snippet, fold_bulk, fold_with_map, long_enough, query_words};
 use super::redact::{message_anchor, redact_log_text_with_home, safe_line};
@@ -4009,5 +4012,922 @@ fn expired_archive_read_clears_transcript_and_validates_project_path() {
             now,
         ),
         Err("conflict")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Profile-owned native FTS5 index create, incremental update, recovery & rebuild
+// ---------------------------------------------------------------------------
+
+struct OwnedTestProfile {
+    // Declared before `_tmp` so `ProfileLock` closes `gpui-lock.sqlite` before cleanup.
+    lock: ProfileLock,
+    _tmp: TempDir,
+}
+
+impl OwnedTestProfile {
+    fn new() -> Self {
+        let tmp = TempDir::new().unwrap();
+        let profile = tmp.path().join("Oinas");
+        let lock = ProfileLock::acquire(&profile).unwrap();
+        Self { lock, _tmp: tmp }
+    }
+
+    fn dir(&self) -> &Path {
+        self.lock.profile_dir()
+    }
+}
+
+#[test]
+fn owned_reconcile_creates_fts5_index_from_real_threads_db_with_zstd_ktgz_cards_and_exclusions() {
+    let owned = OwnedTestProfile::new();
+    let profile = owned.dir();
+
+    write_json(
+        profile,
+        &["state", "sessions.json"],
+        &json!({
+            "version": 1,
+            "sessions": [
+                session_json_record("s-rich", "codex", json!({
+                    "projectPath": "/ws/demo",
+                    "title": "Rich Thread",
+                })),
+                session_json_record("s-sparse", "codex", json!({
+                    "projectPath": "/ws/demo",
+                    "title": "Sparse Thread",
+                })),
+                session_json_record("s-arch", "codex", json!({
+                    "projectPath": "/ws/demo",
+                    "title": "Archived FTS Hit",
+                    "archivedAt": 5000,
+                })),
+                session_json_record("s-bot-arch", "codex", json!({
+                    "projectPath": "/ws/demo",
+                    "origin": "bot_work",
+                    "bot": { "botId": "b1", "visibility": "project" },
+                    "archivedAt": 5001,
+                })),
+                session_json_record("s-side", "codex", json!({
+                    "projectPath": "/ws/demo",
+                    "side": { "parentEntryId": "u0" },
+                })),
+            ]
+        }),
+    );
+
+    let tdb = create_threads_db(profile, true);
+    for (sid, next_pos, updated_at) in [
+        ("s-rich", 7i64, 1000i64),
+        ("s-sparse", 1_000_000_000i64, 900i64),
+        ("s-arch", 1i64, 800i64),
+        ("s-bot-arch", 1i64, 700i64),
+        ("s-side", 1i64, 600i64),
+    ] {
+        tdb.execute(
+            "INSERT INTO threads (session_id, agent_id, acp_session_id, session_json, next_pos, updated_at) \
+             VALUES (?1, 'codex', ?2, ?3, ?4, ?5)",
+            params![
+                sid,
+                format!("acp-{sid}"),
+                json!({"id": sid, "agentId": "codex", "projectPath": "/ws/demo"}).to_string(),
+                next_pos,
+                updated_at,
+            ],
+        )
+        .unwrap();
+    }
+
+    // s-rich: plain JSON + secret + Unicode/CJK, KTGZ, json_zstd, thought (global=0),
+    // ordinary tool diff (global=0), genui card (global=1), and a damaged single entry row.
+    tdb.execute(
+        "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json, json_zstd) \
+         VALUES ('s-rich', 0, 0, 'u0', 'user', ?1, NULL)",
+        [valid_user_entry(
+            "u0",
+            "Café résumé query with sk-secret1234567890abcdef and 中文搜索",
+        )
+        .to_string()],
+    )
+    .unwrap();
+    tdb.execute(
+        "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json, json_zstd) \
+         VALUES ('s-rich', 1, 0, 'a1', 'agent', ?1, NULL)",
+        [ktgz_encode(
+            &valid_agent_entry("a1", "KtgzReplyToken from compressed agent").to_string(),
+        )],
+    )
+    .unwrap();
+    tdb.execute(
+        "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json, json_zstd) \
+         VALUES ('s-rich', 2, 0, 'a2', 'agent', '', ?1)",
+        [zstd_encode(
+            &valid_agent_entry("a2", "ZstdReplyToken with trigram match").to_string(),
+        )],
+    )
+    .unwrap();
+    tdb.execute(
+        "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json, json_zstd) \
+         VALUES ('s-rich', 3, 0, 'th-1', 'thought', '', ?1)",
+        [zstd_encode(
+            &json!({
+                "kind": "thought",
+                "id": "th-1",
+                "markdown": "PrivateThoughtOnlyToken",
+                "streaming": false,
+            })
+            .to_string(),
+        )],
+    )
+    .unwrap();
+    tdb.execute(
+        "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json, json_zstd) \
+         VALUES ('s-rich', 4, 0, 'tool-1', 'tool', ?1, NULL)",
+        [json!({
+            "kind": "tool",
+            "id": "tool-1",
+            "title": "edit_file",
+            "toolKind": "edit",
+            "status": "completed",
+            "content": [{
+                "type": "diff",
+                "path": "src/lib.rs",
+                "oldText": "old_val",
+                "newText": "ToolDiffOnlyToken",
+            }],
+            "locations": [],
+        })
+        .to_string()],
+    )
+    .unwrap();
+    tdb.execute(
+        "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json, json_zstd) \
+         VALUES ('s-rich', 5, 0, 'gui-1', 'genui', ?1, NULL)",
+        [json!({
+            "kind": "genui",
+            "id": "gui-1",
+            "format": 1,
+            "mode": "spec",
+            "title": "Deploy Dashboard",
+            "interaction": "passive",
+            "status": "active",
+            "fallbackMarkdown": "GenuiGlobalCardToken",
+            "after": null,
+        })
+        .to_string()],
+    )
+    .unwrap();
+    // Corrupt single entry row must be skipped cleanly without poisoning index creation.
+    tdb.execute(
+        "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json, json_zstd) \
+         VALUES ('s-rich', 6, 0, 'bad-1', 'user', '{corrupt-json', NULL)",
+        [],
+    )
+    .unwrap();
+
+    // s-sparse: huge next_pos and huge pos gap must still index rapidly via keyset pagination.
+    tdb.execute(
+        "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json, json_zstd) \
+         VALUES ('s-sparse', 0, 0, 'sp0', 'user', ?1, NULL)",
+        [valid_user_entry("sp0", "SparseStartToken").to_string()],
+    )
+    .unwrap();
+    tdb.execute(
+        "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json, json_zstd) \
+         VALUES ('s-sparse', 500000, 1, 'sp1', 'agent', ?1, NULL)",
+        [valid_agent_entry("sp1", "SparseFarEndToken").to_string()],
+    )
+    .unwrap();
+
+    tdb.execute(
+        "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json, json_zstd) \
+         VALUES ('s-arch', 0, 0, 'ar0', 'user', ?1, NULL)",
+        [valid_user_entry("ar0", "ArchivedOnlyNeedleToken").to_string()],
+    )
+    .unwrap();
+    tdb.execute(
+        "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json, json_zstd) \
+         VALUES ('s-bot-arch', 0, 0, 'ba0', 'user', ?1, NULL)",
+        [valid_user_entry("ba0", "ExcludedBotWorkToken").to_string()],
+    )
+    .unwrap();
+    tdb.execute(
+        "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json, json_zstd) \
+         VALUES ('s-side', 0, 0, 'sd0', 'user', ?1, NULL)",
+        [valid_user_entry("sd0", "ExcludedSideSessionToken").to_string()],
+    )
+    .unwrap();
+    drop(tdb);
+
+    // Seed obsolete index files that must be cleaned up when creating search-5.db.
+    let state_dir = profile.join("state");
+    fs::write(state_dir.join("search-1.db"), b"legacy-v1").unwrap();
+    fs::write(state_dir.join("search-4.db"), b"legacy-v4").unwrap();
+    fs::write(state_dir.join("search-4.db-wal"), b"legacy-v4-wal").unwrap();
+
+    let mut search = Search::new();
+    let report = search.reconcile_index(&owned.lock, None).unwrap();
+    assert!(report.has_fts);
+    assert!(!report.recovered);
+    assert_eq!(report.sessions_indexed, 3);
+    assert_eq!(report.sessions_removed, 0);
+    assert_eq!(report.messages_indexed, 9);
+    assert_eq!(report.obsolete_files_removed, 3);
+    assert!(report.after_bytes > 0);
+    assert!(!state_dir.join("search-1.db").exists());
+    assert!(!state_dir.join("search-4.db").exists());
+    assert!(!state_dir.join("search-4.db-wal").exists());
+    assert!(state_dir.join("search-5.db").is_file());
+
+    // Inspect created search-5.db schema, triggers, pragmas, FTS5, and exclusion scope directly.
+    {
+        let sdb = Connection::open(state_dir.join("search-5.db")).unwrap();
+        let auto_vacuum: i64 = sdb
+            .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(auto_vacuum, 2);
+
+        let format: String = sdb
+            .query_row("SELECT value FROM meta WHERE key = 'format'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let fts: String = sdb
+            .query_row("SELECT value FROM meta WHERE key = 'fts'", [], |r| r.get(0))
+            .unwrap();
+        let build_keys: i64 = sdb
+            .query_row(
+                "SELECT count(*) FROM meta WHERE key IN ('build_done', 'build_total')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(format, "5");
+        assert_eq!(fts, "1");
+        assert_eq!(build_keys, 0);
+
+        let trigger_count: i64 = sdb
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'message'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(trigger_count, 4);
+
+        let unique_idx: i64 = sdb
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'message_by_pos'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unique_idx, 1);
+
+        let source_count: i64 = sdb
+            .query_row("SELECT count(*) FROM source", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(source_count, 3);
+        let excluded_in_source: i64 = sdb
+            .query_row(
+                "SELECT count(*) FROM source WHERE session_id IN ('s-bot-arch', 's-side')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(excluded_in_source, 0);
+
+        let (th_global, th_text): (i64, String) = sdb
+            .query_row(
+                "SELECT global, text FROM message WHERE session_id = 's-rich' AND entry_id = 'th-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(th_global, 0);
+        assert!(th_text.is_empty());
+
+        let fts_thought: i64 = sdb
+            .query_row(
+                "SELECT count(*) FROM message_fts WHERE message_fts MATCH '\"privatethoughtonlytoken\"'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fts_thought, 0);
+
+        let fts_genui: i64 = sdb
+            .query_row(
+                "SELECT count(*) FROM message_fts WHERE message_fts MATCH '\"genuiglobalcardtoken\"'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fts_genui, 1);
+    }
+
+    let active_list = listed(&["s-rich", "s-sparse"]);
+    let now = 1_700_000_000_000u64;
+
+    // Accent-folded query + secret redaction.
+    let res_accent = search
+        .service_owned(
+            &owned.lock,
+            &json!({"action": "search", "query": "cafe resume"}),
+            None,
+            &active_list,
+            now,
+            None,
+        )
+        .unwrap();
+    let hits = res_accent["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["sessionId"], "s-rich");
+    assert_eq!(hits[0]["anchor"], message_anchor("s-rich", "u0"));
+    let snippet = hits[0]["snippet"].as_str().unwrap();
+    assert!(snippet.contains("<redacted>"));
+    assert!(!snippet.contains("sk-secret1234567890abcdef"));
+
+    // 2-char CJK query (uses instr path), KTGZ, zstd, genui, and sparse pos all hit.
+    for (query, expected_sid) in [
+        ("中文", "s-rich"),
+        ("KtgzReplyToken", "s-rich"),
+        ("ZstdReplyToken", "s-rich"),
+        ("GenuiGlobalCardToken", "s-rich"),
+        ("SparseFarEndToken", "s-sparse"),
+    ] {
+        let res = search
+            .service_owned(
+                &owned.lock,
+                &json!({"action": "search", "query": query}),
+                None,
+                &active_list,
+                now,
+                None,
+            )
+            .unwrap();
+        let found = res["hits"].as_array().unwrap();
+        assert_eq!(found.len(), 1, "query={query}");
+        assert_eq!(found[0]["sessionId"], expected_sid, "query={query}");
+    }
+
+    // Non-global entries (thought / ordinary tool diff) and excluded sessions stay out of global search.
+    for query in [
+        "PrivateThoughtOnlyToken",
+        "ToolDiffOnlyToken",
+        "ExcludedBotWorkToken",
+        "ExcludedSideSessionToken",
+    ] {
+        let res = search
+            .service_owned(
+                &owned.lock,
+                &json!({"action": "search", "query": query, "includeArchived": true}),
+                None,
+                &active_list,
+                now,
+                None,
+            )
+            .unwrap();
+        assert_eq!(res["hits"], json!([]), "query={query}");
+        assert_eq!(res["archives"]["items"], json!([]), "query={query}");
+    }
+
+    // Archived user session appears only with includeArchived: true.
+    let arch_off = search
+        .service_owned(
+            &owned.lock,
+            &json!({"action": "search", "query": "ArchivedOnlyNeedleToken"}),
+            None,
+            &active_list,
+            now,
+            None,
+        )
+        .unwrap();
+    assert_eq!(arch_off["hits"], json!([]));
+
+    let arch_on = search
+        .service_owned(
+            &owned.lock,
+            &json!({"action": "search", "query": "ArchivedOnlyNeedleToken", "includeArchived": true}),
+            None,
+            &active_list,
+            now,
+            None,
+        )
+        .unwrap();
+    assert_eq!(arch_on["hits"], json!([]));
+    assert_eq!(arch_on["archives"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(arch_on["archives"]["items"][0]["title"], "Archived FTS Hit");
+
+    // In-session find locates both thought and ordinary tool diff rows via indexed `folded`.
+    for (query, entry_id) in [
+        ("PrivateThoughtOnlyToken", "th-1"),
+        ("ToolDiffOnlyToken", "tool-1"),
+    ] {
+        let found = search
+            .service_owned(
+                &owned.lock,
+                &json!({"action": "sessionFind", "query": query}),
+                Some("s-rich"),
+                &active_list,
+                now,
+                None,
+            )
+            .unwrap();
+        let matches = found["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 1, "query={query}");
+        assert_eq!(matches[0]["anchor"], message_anchor("s-rich", entry_id));
+        assert_eq!(matches[0]["role"], "agent");
+    }
+
+    // Read-only Search::service answers from the freshly built search-5.db without creating WAL/SHM.
+    let mut ro = Search::new();
+    let ro_res = ro
+        .service(
+            profile,
+            &json!({"action": "search", "query": "ZstdReplyToken"}),
+            None,
+            &active_list,
+            now,
+        )
+        .unwrap();
+    assert_eq!(ro_res["hits"].as_array().unwrap().len(), 1);
+    assert!(!state_dir.join("search-5.db-wal").exists());
+    assert!(!state_dir.join("search-5.db-shm").exists());
+}
+
+#[test]
+fn owned_incremental_delta_reconcile_session_priority_and_exclusion_sync() {
+    let owned = OwnedTestProfile::new();
+    let profile = owned.dir();
+
+    // sync_exclusions on a profile without search-5.db must be a no-op and never create a file.
+    let mut search = Search::new();
+    let empty_sync = search.sync_exclusions(&owned.lock).unwrap();
+    assert_eq!(empty_sync.sessions_removed, 0);
+    assert!(!profile.join("state/search-5.db").exists());
+
+    // Seed 6 sessions (>= ANNOUNCE_FROM = 5) so build progress tracking is exercised and cleared.
+    let mut session_records = Vec::new();
+    let mut ids = Vec::new();
+    for i in 0..5 {
+        let sid = format!("s-{i}");
+        session_records.push(session_json_record(&sid, "codex", json!({})));
+        ids.push(sid);
+    }
+    session_records.push(session_json_record(
+        "s-bot",
+        "codex",
+        json!({
+            "origin": "bot_work",
+            "bot": { "botId": "b1", "visibility": "project" },
+        }),
+    ));
+    ids.push("s-bot".to_owned());
+    write_json(
+        profile,
+        &["state", "sessions.json"],
+        &json!({ "version": 1, "sessions": session_records }),
+    );
+
+    let tdb = create_threads_db(profile, false);
+    for (idx, sid) in ids.iter().enumerate() {
+        tdb.execute(
+            "INSERT INTO threads (session_id, agent_id, acp_session_id, session_json, next_pos, updated_at) \
+             VALUES (?1, 'codex', ?2, ?3, 1, ?4)",
+            params![
+                sid,
+                format!("acp-{sid}"),
+                json!({"id": sid}).to_string(),
+                1000 + idx as i64,
+            ],
+        )
+        .unwrap();
+        tdb.execute(
+            "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json) \
+             VALUES (?1, 0, 0, 'e0', 'user', ?2)",
+            params![
+                sid,
+                valid_user_entry("e0", &format!("InitialSeedToken_{sid}")).to_string()
+            ],
+        )
+        .unwrap();
+    }
+    drop(tdb);
+
+    let initial = search.reconcile_index(&owned.lock, None).unwrap();
+    assert_eq!(initial.sessions_indexed, 6);
+    assert_eq!(initial.messages_indexed, 6);
+
+    // Mutate `s-0` and add a brand-new `s-new` in threads.db.
+    {
+        let mut updated_sessions = session_records.clone();
+        updated_sessions.push(session_json_record("s-new", "codex", json!({})));
+        write_json(
+            profile,
+            &["state", "sessions.json"],
+            &json!({ "version": 1, "sessions": updated_sessions }),
+        );
+        let tdb = Connection::open(profile.join("state/threads.db")).unwrap();
+        tdb.execute(
+            "UPDATE threads SET next_pos = 2, updated_at = 2000 WHERE session_id = 's-0'",
+            [],
+        )
+        .unwrap();
+        tdb.execute(
+            "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json) \
+             VALUES ('s-0', 1, 1, 'e1', 'agent', ?1)",
+            [valid_agent_entry("e1", "PrioritizedHotSessionToken").to_string()],
+        )
+        .unwrap();
+        tdb.execute(
+            "INSERT INTO threads (session_id, agent_id, acp_session_id, session_json, next_pos, updated_at) \
+             VALUES ('s-new', 'codex', 'acp-s-new', ?1, 1, 2001)",
+            [json!({"id": "s-new"}).to_string()],
+        )
+        .unwrap();
+        tdb.execute(
+            "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json) \
+             VALUES ('s-new', 0, 0, 'n0', 'user', ?1)",
+            [valid_user_entry("n0", "DeferredNewSessionToken").to_string()],
+        )
+        .unwrap();
+    }
+
+    let list = listed(&["s-0", "s-1", "s-2", "s-3", "s-4", "s-bot", "s-new"]);
+    let now = 1_700_000_000_000u64;
+
+    // `sessionFind` on `s-0` prioritizes indexing ONLY `s-0` without indexing `s-new` yet.
+    let find_hot = search
+        .service_owned(
+            &owned.lock,
+            &json!({"action": "sessionFind", "query": "PrioritizedHotSessionToken"}),
+            Some("s-0"),
+            &list,
+            now,
+            None,
+        )
+        .unwrap();
+    assert_eq!(find_hot["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        find_hot["matches"][0]["anchor"],
+        message_anchor("s-0", "e1")
+    );
+    {
+        let sdb = Connection::open(profile.join("state/search-5.db")).unwrap();
+        let s0_mark: Option<i64> = sdb
+            .query_row(
+                "SELECT updated_at FROM source WHERE session_id = 's-0'",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        let snew_mark: Option<i64> = sdb
+            .query_row(
+                "SELECT updated_at FROM source WHERE session_id = 's-new'",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        assert_eq!(s0_mark, Some(2000));
+        assert_eq!(snew_mark, None);
+    }
+
+    // Reconciling an already-current session is an idempotent no-op.
+    let noop = search.reconcile_session(&owned.lock, "s-0", None).unwrap();
+    assert_eq!(noop.sessions_indexed, 0);
+    assert_eq!(noop.deleted_rows, 0);
+
+    // Global search via `service_owned` now reconciles `s-new` into `search-5.db` and finds it.
+    let global_new = search
+        .service_owned(
+            &owned.lock,
+            &json!({"action": "search", "query": "DeferredNewSessionToken"}),
+            None,
+            &list,
+            now,
+            None,
+        )
+        .unwrap();
+    assert_eq!(global_new["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(global_new["hits"][0]["sessionId"], "s-new");
+
+    // Archive `s-bot` (making it excluded) and delete `s-4` from threads.db, then sync exclusions.
+    {
+        let mut next_sessions = Vec::new();
+        for i in 0..4 {
+            next_sessions.push(session_json_record(&format!("s-{i}"), "codex", json!({})));
+        }
+        next_sessions.push(session_json_record("s-new", "codex", json!({})));
+        next_sessions.push(session_json_record(
+            "s-bot",
+            "codex",
+            json!({
+                "origin": "bot_work",
+                "bot": { "botId": "b1", "visibility": "project" },
+                "archivedAt": 9999,
+            }),
+        ));
+        write_json(
+            profile,
+            &["state", "sessions.json"],
+            &json!({ "version": 1, "sessions": next_sessions }),
+        );
+        let tdb = Connection::open(profile.join("state/threads.db")).unwrap();
+        tdb.execute("DELETE FROM entries WHERE session_id = 's-4'", [])
+            .unwrap();
+        tdb.execute("DELETE FROM threads WHERE session_id = 's-4'", [])
+            .unwrap();
+    }
+
+    let pruned = search.sync_exclusions(&owned.lock).unwrap();
+    assert_eq!(pruned.sessions_removed, 2);
+    assert_eq!(pruned.deleted_rows, 2);
+    {
+        let sdb = Connection::open(profile.join("state/search-5.db")).unwrap();
+        let remaining_bad: i64 = sdb
+            .query_row(
+                "SELECT count(*) FROM source WHERE session_id IN ('s-bot', 's-4')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_bad, 0);
+    }
+}
+
+#[test]
+fn owned_recovers_corrupt_wrong_format_missing_triggers_and_latent_fts_corruption() {
+    let owned = OwnedTestProfile::new();
+    let profile = owned.dir();
+    let state_dir = profile.join("state");
+
+    write_json(
+        profile,
+        &["state", "sessions.json"],
+        &json!({
+            "version": 1,
+            "sessions": [
+                session_json_record("s-rec", "codex", json!({ "projectPath": "/ws/demo" })),
+            ]
+        }),
+    );
+    let tdb = create_threads_db(profile, false);
+    tdb.execute(
+        "INSERT INTO threads (session_id, agent_id, acp_session_id, session_json, next_pos, updated_at) \
+         VALUES ('s-rec', 'codex', 'acp-s-rec', ?1, 1, 500)",
+        [json!({"id": "s-rec"}).to_string()],
+    )
+    .unwrap();
+    tdb.execute(
+        "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json) \
+         VALUES ('s-rec', 0, 0, 'r0', 'user', ?1)",
+        [valid_user_entry("r0", "RecoverablePhoenixToken").to_string()],
+    )
+    .unwrap();
+    drop(tdb);
+
+    let list = listed(&["s-rec"]);
+    let now = 1_700_000_000_000u64;
+    let mut search = Search::new();
+
+    // 1. Corrupt non-SQLite bytes in search-5.db: read-only fails closed (`needs_host`)
+    // without touching disk; `service_owned` recovers and returns real FTS5 hits.
+    fs::write(
+        state_dir.join("search-5.db"),
+        b"definitely not a sqlite database",
+    )
+    .unwrap();
+    assert_eq!(
+        search.service(
+            profile,
+            &json!({"action": "search", "query": "RecoverablePhoenixToken"}),
+            None,
+            &list,
+            now,
+        ),
+        Err("needs_host")
+    );
+    assert_eq!(
+        fs::read(state_dir.join("search-5.db")).unwrap(),
+        b"definitely not a sqlite database"
+    );
+
+    let recovered_res = search
+        .service_owned(
+            &owned.lock,
+            &json!({"action": "search", "query": "RecoverablePhoenixToken"}),
+            None,
+            &list,
+            now,
+            None,
+        )
+        .unwrap();
+    assert_eq!(recovered_res["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(recovered_res["hits"][0]["sessionId"], "s-rec");
+
+    // 2. Wrong format / missing triggers / non-incremental auto_vacuum -> recovered cleanly.
+    fs::remove_file(state_dir.join("search-5.db")).unwrap();
+    {
+        let bad = create_search_db(profile, true);
+        bad.execute("UPDATE meta SET value = '4' WHERE key = 'format'", [])
+            .unwrap();
+    }
+    let fix_report = search.reconcile_index(&owned.lock, None).unwrap();
+    assert!(fix_report.recovered);
+    assert!(fix_report.has_fts);
+    assert_eq!(fix_report.sessions_indexed, 1);
+
+    // 3. Orphan search-5.db-wal with missing search-5.db -> read-only fails closed, owned recovers.
+    fs::remove_file(state_dir.join("search-5.db")).unwrap();
+    fs::write(state_dir.join("search-5.db-wal"), b"orphan wal bytes").unwrap();
+    assert_eq!(
+        search.service(
+            profile,
+            &json!({"action": "search", "query": "RecoverablePhoenixToken"}),
+            None,
+            &list,
+            now,
+        ),
+        Err("needs_host")
+    );
+    let orphan_res = search
+        .service_owned(
+            &owned.lock,
+            &json!({"action": "search", "query": "RecoverablePhoenixToken"}),
+            None,
+            &list,
+            now,
+            None,
+        )
+        .unwrap();
+    assert_eq!(orphan_res["hits"].as_array().unwrap().len(), 1);
+
+    // 4. Latent FTS5 shadow-table corruption discovered only on query (`MATCH`) ->
+    // read-only fails closed, `service_owned` recovers once and returns hits.
+    {
+        let sdb = Connection::open(state_dir.join("search-5.db")).unwrap();
+        // The first two FTS5 records hold statistics and structure. Corrupt
+        // the actual segment data read by MATCH, even without ranking.
+        let changed = sdb.execute(
+            "UPDATE message_fts_data SET block = X'deadbeef00010203' WHERE id > 10",
+            [],
+        )
+        .unwrap();
+        assert!(changed > 0);
+    }
+    assert_eq!(
+        search.service(
+            profile,
+            &json!({"action": "search", "query": "RecoverablePhoenixToken"}),
+            None,
+            &list,
+            now,
+        ),
+        Err("needs_host")
+    );
+    let latent_res = search
+        .service_owned(
+            &owned.lock,
+            &json!({"action": "search", "query": "RecoverablePhoenixToken"}),
+            None,
+            &list,
+            now,
+            None,
+        )
+        .unwrap();
+    assert_eq!(latent_res["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(latent_res["hits"][0]["sessionId"], "s-rec");
+
+    // 5. Online lossless rebuild removes obsolete files and recreates clean FTS5 index.
+    fs::write(state_dir.join("search-3.db"), b"legacy-v3").unwrap();
+    let rebuilt = search.rebuild_index(&owned.lock, None).unwrap();
+    assert!(rebuilt.recovered);
+    assert!(rebuilt.has_fts);
+    assert_eq!(rebuilt.sessions_indexed, 1);
+    assert_eq!(rebuilt.messages_indexed, 1);
+    assert_eq!(rebuilt.obsolete_files_removed, 1);
+    assert!(!state_dir.join("search-3.db").exists());
+}
+
+#[test]
+fn owned_cancellation_preserves_consistency_and_read_only_never_writes() {
+    let owned = OwnedTestProfile::new();
+    let profile = owned.dir();
+
+    write_json(
+        profile,
+        &["state", "sessions.json"],
+        &json!({
+            "version": 1,
+            "sessions": [
+                session_json_record("s-c", "codex", json!({ "projectPath": "/ws/demo" })),
+            ]
+        }),
+    );
+    let tdb = create_threads_db(profile, false);
+    tdb.execute(
+        "INSERT INTO threads (session_id, agent_id, acp_session_id, session_json, next_pos, updated_at) \
+         VALUES ('s-c', 'codex', 'acp-s-c', ?1, 1, 500)",
+        [json!({"id": "s-c"}).to_string()],
+    )
+    .unwrap();
+    tdb.execute(
+        "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json) \
+         VALUES ('s-c', 0, 0, 'c0', 'user', ?1)",
+        [valid_user_entry("c0", "CancellationGuardToken").to_string()],
+    )
+    .unwrap();
+    drop(tdb);
+
+    let list = listed(&["s-c"]);
+    let now = 1_700_000_000_000u64;
+    let mut search = Search::new();
+
+    // 1. Read-only `service` & `Search::service` must NEVER create `search-5.db` on disk.
+    let ro_stateless = service(
+        profile,
+        &json!({"action": "search", "query": "CancellationGuardToken"}),
+        None,
+        &list,
+    )
+    .unwrap();
+    assert_eq!(ro_stateless["hits"].as_array().unwrap().len(), 1);
+    assert!(!profile.join("state/search-5.db").exists());
+
+    let ro_stateful = search
+        .service(
+            profile,
+            &json!({"action": "sessionFind", "query": "CancellationGuardToken"}),
+            Some("s-c"),
+            &list,
+            now,
+        )
+        .unwrap();
+    assert_eq!(ro_stateful["matches"].as_array().unwrap().len(), 1);
+    assert!(!profile.join("state/search-5.db").exists());
+
+    // 2. Cooperative cancellation aborts cleanly before any mutation across all entry points.
+    let cancelled = AtomicBool::new(true);
+    assert_eq!(
+        search.service_cancellable(
+            profile,
+            &json!({"action": "search", "query": "CancellationGuardToken"}),
+            None,
+            &list,
+            now,
+            Some(&cancelled),
+        ),
+        Err("cancelled")
+    );
+    assert_eq!(
+        search.service_owned(
+            &owned.lock,
+            &json!({"action": "search", "query": "CancellationGuardToken"}),
+            None,
+            &list,
+            now,
+            Some(&cancelled),
+        ),
+        Err("cancelled")
+    );
+    assert_eq!(
+        search.reconcile_index(&owned.lock, Some(&cancelled)),
+        Err("cancelled")
+    );
+    assert_eq!(
+        search.reconcile_session(&owned.lock, "s-c", Some(&cancelled)),
+        Err("cancelled")
+    );
+    assert_eq!(
+        search.rebuild_index(&owned.lock, Some(&cancelled)),
+        Err("cancelled")
+    );
+    assert!(!profile.join("state/search-5.db").exists());
+
+    // 3. Unsupported future threads.db schema version delegates (`needs_host`) BEFORE any mutation.
+    search.reconcile_index(&owned.lock, None).unwrap();
+    let before_bytes = fs::read(profile.join("state/search-5.db")).unwrap();
+    {
+        let tdb = Connection::open(profile.join("state/threads.db")).unwrap();
+        tdb.execute_batch("PRAGMA user_version = 99;").unwrap();
+    }
+    assert_eq!(search.rebuild_index(&owned.lock, None), Err("needs_host"));
+    assert_eq!(search.reconcile_index(&owned.lock, None), Err("needs_host"));
+    assert_eq!(
+        search.service_owned(
+            &owned.lock,
+            &json!({"action": "search", "query": "CancellationGuardToken"}),
+            None,
+            &list,
+            now,
+            None,
+        ),
+        Err("needs_host")
+    );
+    // Existing search-5.db was NOT deleted or altered before delegation.
+    assert_eq!(
+        fs::read(profile.join("state/search-5.db")).unwrap(),
+        before_bytes
     );
 }

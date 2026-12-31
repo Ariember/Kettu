@@ -5,6 +5,8 @@
 //! and fails closed with `Err("needs_host")` whenever scan budgets are exceeded or rows cannot
 //! be decoded safely so incomplete results are never presented as complete.
 
+use std::sync::atomic::AtomicBool;
+
 use memchr::{memchr, memchr2, memmem};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Row};
@@ -17,7 +19,7 @@ use super::extract::{indexed_message_from_value, is_valid_searchable_entry};
 use super::fold::{build_snippet, fold_bulk};
 use super::state::{
     ERR_NEEDS_HOST, MAX_MATCH_SPANS, SearchCandidate, SearchSnippet, SessionFindHit, ThreadsSchema,
-    read_column,
+    check_cancelled, read_column,
 };
 
 pub(super) const MAX_GLOBAL_FALLBACK_SESSIONS: usize = 256;
@@ -264,10 +266,12 @@ pub(super) fn scan_thread_global(
     updated_at: i64,
     words: &[String],
     budget: &mut ScanBudget,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Option<GlobalThreadMatch>, &'static str> {
     if words.is_empty() {
         return Ok(None);
     }
+    check_cancelled(cancel)?;
     budget.charge_session()?;
     let prefilter = build_prefilter_words(words);
 
@@ -288,8 +292,13 @@ pub(super) fn scan_thread_global(
 
     let mut latest: Option<(i64, SearchSnippet)> = None;
     let mut matches: i64 = 0;
+    let mut seen_rows = 0usize;
 
     while let Some(row) = rows.next().map_err(|_| ERR_NEEDS_HOST)? {
+        if seen_rows & 31 == 0 {
+            check_cancelled(cancel)?;
+        }
+        seen_rows += 1;
         let pos: i64 = row.get(0).map_err(|_| ERR_NEEDS_HOST)?;
         let decoded = read_bounded_entry_column(row, 1, schema.has_json_zstd, budget)?;
         if prefilter_rejects(&decoded, &prefilter) {
@@ -350,10 +359,12 @@ pub(super) fn find_in_thread(
     session_id: &str,
     words: &[String],
     limit: usize,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(Vec<SessionFindHit>, bool), &'static str> {
     if words.is_empty() || limit == 0 {
         return Ok((Vec::new(), false));
     }
+    check_cancelled(cancel)?;
     let mut budget = ScanBudget::for_session();
     budget.charge_session()?;
 
@@ -378,8 +389,13 @@ pub(super) fn find_in_thread(
 
     let mut matches = Vec::with_capacity(limit.min(64));
     let mut capped = false;
+    let mut seen_rows = 0usize;
 
     while let Some(row) = rows.next().map_err(|_| ERR_NEEDS_HOST)? {
+        if seen_rows & 31 == 0 {
+            check_cancelled(cancel)?;
+        }
+        seen_rows += 1;
         let pos: i64 = row.get(0).map_err(|_| ERR_NEEDS_HOST)?;
         let decoded = read_bounded_entry_column(row, 1, schema.has_json_zstd, &mut budget)?;
         if prefilter_rejects(&decoded, &prefilter) {

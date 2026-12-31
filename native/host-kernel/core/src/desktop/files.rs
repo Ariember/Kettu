@@ -7,14 +7,18 @@
 //! Unsupported or host-dependent actions return `Err("needs_host")` strictly before any
 //! side effects; mutating failures always return a terminal `SafeErrorCode` and are never retried.
 
+mod actions;
 mod agent_files;
 mod diff;
+mod encoding;
 mod git_list;
 mod git_read;
 mod mutate;
 mod outside;
 mod platform;
+mod preview;
 mod roots;
+mod trash;
 mod viewer;
 mod write;
 
@@ -22,7 +26,6 @@ mod write;
 #[path = "files/tests.rs"]
 mod native_tests;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -84,11 +87,13 @@ const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 ///
 /// Retains ephemeral per-workspace state that cannot live in stateless calls — specifically the
 /// single in-memory `viewerPart` streaming transfer bound to `(row_id, session, project, root,
-/// path, stream, offset)` with a 30-second sliding TTL. Every other `files` action routes through
-/// the exact same scoped dispatch logic.
+/// path, stream, offset)` with a 30-second sliding TTL, and per-row legacy `prepareDelete`
+/// nonces with a 60-second TTL. Every other `files` action routes through the exact same scoped
+/// dispatch logic.
 #[derive(Default)]
 pub struct Files {
     viewer: viewer::ViewerStore,
+    delete_confirmations: actions::DeleteConfirmationStore,
 }
 
 impl Files {
@@ -97,16 +102,19 @@ impl Files {
         Self::default()
     }
 
-    /// Clears ephemeral `files` state (any active `viewerPart` stream) owned by `row_id`.
-    /// Call from `Workspace::detach(id)` whenever a row detaches or rebinds sessions.
+    /// Clears ephemeral `files` state (any active `viewerPart` stream and pending delete
+    /// confirmation nonces) owned by `row_id`. Call from `Workspace::detach(id)` whenever a row
+    /// detaches or rebinds sessions.
     pub fn detach(&mut self, row_id: usize) {
         self.viewer.detach(row_id);
+        self.delete_confirmations.detach(row_id);
     }
 
     /// Clears all ephemeral `files` state (for example when the workspace directory/catalog is
     /// invalidated or before handing off to the Node.js sidecar).
     pub fn clear(&mut self) {
         self.viewer.clear();
+        self.delete_confirmations.clear();
     }
 
     /// Move the open viewer's continuation metadata to a private sidecar handshake.
@@ -123,8 +131,9 @@ impl Files {
     /// workspace/worktree scope, row id, and authoritative bound session id (`None` when the row
     /// has no active session binding).
     ///
-    /// Supports stateful `viewerPart` chunked streaming in addition to all stateless `files`
-    /// actions (including `diff`).
+    /// Supports stateful `viewerPart` chunked streaming, legacy `prepareDelete` + nonce `delete`,
+    /// local OS `reveal`/`open` actions, and all stateless `files` actions (including `diff`,
+    /// `preview`, `setEncoding`, and `fileHistory`).
     pub fn handle_scoped_with_session(
         &mut self,
         profile: &Path,
@@ -139,10 +148,20 @@ impl Files {
             base,
             workspace_root,
             agent_files::SessionScope::Bound(session),
-            Some((row_id, &mut self.viewer)),
+            Some(LocalRow {
+                row_id,
+                viewer: &mut self.viewer,
+                delete_confirmations: &mut self.delete_confirmations,
+            }),
             data,
         )
     }
+}
+
+struct LocalRow<'a> {
+    row_id: usize,
+    viewer: &'a mut viewer::ViewerStore,
+    delete_confirmations: &'a mut actions::DeleteConfirmationStore,
 }
 
 /// Dispatches local `files` service requests against an already-authorized `root`.
@@ -212,8 +231,8 @@ fn dispatch(
     workspace_root: &Path,
     session_scope: agent_files::SessionScope<'_>,
     // Only the local desktop dispatcher supplies a live row. Stateless
-    // readers cannot own a media transfer or authorize a system trash call.
-    local_row: Option<(usize, &mut viewer::ViewerStore)>,
+    // readers cannot own a media transfer, hold delete nonces, or authorize OS shell/trash calls.
+    local_row: Option<LocalRow<'_>>,
     data: &Value,
 ) -> Result<Value, &'static str> {
     let body = data.as_object().ok_or("invalid_request")?;
@@ -250,25 +269,27 @@ fn dispatch(
         "statOutside" => outside::handle_stat_outside(body),
         "read" => handle_read(profile, base, workspace_root, project, body),
         "probe" => handle_probe(profile, base, workspace_root, project, body),
-        "preview" => handle_preview(profile, base, workspace_root, project, body),
+        "preview" => preview::handle_preview(profile, base, workspace_root, project, body),
+        "setEncoding" => {
+            encoding::handle_set_encoding(profile, base, workspace_root, project, body)
+        }
         "viewerPart" => match (local_row, session_scope) {
-            (Some((row_id, store)), agent_files::SessionScope::Bound(session)) => {
-                viewer::handle_viewer_part(
-                    store,
-                    profile,
-                    base,
-                    workspace_root,
-                    project,
-                    row_id,
-                    session,
-                    body,
-                )
-            }
+            (Some(row), agent_files::SessionScope::Bound(session)) => viewer::handle_viewer_part(
+                row.viewer,
+                profile,
+                base,
+                workspace_root,
+                project,
+                row.row_id,
+                session,
+                body,
+            ),
             _ => Err("needs_host"),
         },
         "search" => handle_search(profile, base, workspace_root, project, body),
         "changes" => git_read::handle_changes(profile, base, workspace_root, project, body),
         "diff" => diff::handle_diff(profile, base, workspace_root, project, body),
+        "fileHistory" => actions::handle_file_history(profile, base, workspace_root, project, body),
         "launcher" => git_read::handle_launcher(workspace_root, body),
         "agentFolder" => {
             agent_files::handle_agent_folder(profile, base, workspace_root, session_scope, body)
@@ -285,11 +306,50 @@ fn dispatch(
         "move" => mutate::handle_move(profile, base, workspace_root, project, body),
         "copy" => mutate::handle_copy(profile, base, workspace_root, project, body),
         "upload" => write::handle_upload(profile, base, workspace_root, project, body),
-        "prepareDelete" => mutate::handle_prepare_delete(body),
-        "delete" if local_row.is_some() => {
-            mutate::handle_local_delete(profile, base, workspace_root, project, body, true)
-        }
-        "delete" => mutate::handle_delete(profile, base, workspace_root, project, body),
+        "reveal" => actions::handle_reveal(
+            profile,
+            base,
+            workspace_root,
+            project,
+            body,
+            local_row.is_some(),
+        ),
+        "open" => actions::handle_open(
+            profile,
+            base,
+            workspace_root,
+            project,
+            body,
+            local_row.is_some(),
+        ),
+        "revealOutside" => actions::handle_reveal_outside(body, local_row.is_some()),
+        "openOutside" => actions::handle_open_outside(body, local_row.is_some()),
+        "prepareDelete" => match local_row {
+            Some(row) => row.delete_confirmations.prepare(
+                row.row_id,
+                project,
+                body,
+                std::time::Instant::now(),
+            ),
+            None => mutate::handle_prepare_delete(body),
+        },
+        "delete" => match local_row {
+            Some(row) if !body.contains_key("paths") => {
+                row.delete_confirmations.consume_and_delete(
+                    row.row_id,
+                    profile,
+                    base,
+                    workspace_root,
+                    project,
+                    body,
+                    std::time::Instant::now(),
+                )
+            }
+            Some(_) => {
+                mutate::handle_local_delete(profile, base, workspace_root, project, body, true)
+            }
+            None => mutate::handle_delete(profile, base, workspace_root, project, body),
+        },
         _ => Err("needs_host"),
     }
 }
@@ -1008,11 +1068,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
 fn has_binary_nul(bytes: &[u8]) -> bool {
     let probe = bytes.len().min(BINARY_PROBE_BYTES);
     bytes[..probe].contains(&0)
-}
-
-fn has_utf16_bom(bytes: &[u8]) -> bool {
-    bytes.len() >= 2
-        && ((bytes[0] == 0xff && bytes[1] == 0xfe) || (bytes[0] == 0xfe && bytes[1] == 0xff))
 }
 
 // ---------------------------------------------------------------------------
@@ -1823,6 +1878,7 @@ enum ReadOutcome {
     Text {
         size: u64,
         encoding: &'static str,
+        chosen: Option<&'static str>,
         text: String,
         redacted: bool,
         version: Option<String>,
@@ -1830,6 +1886,7 @@ enum ReadOutcome {
     Binary {
         size: u64,
         version: String,
+        chosen: Option<&'static str>,
     },
     TooLarge {
         size: u64,
@@ -1839,6 +1896,10 @@ enum ReadOutcome {
 }
 
 fn read_non_media_file(
+    profile: Option<&Path>,
+    base: &Path,
+    workspace_root: &Path,
+    target_root: &Path,
     canonical_root: &CanonicalRoot,
     rel: &str,
     editor: bool,
@@ -1872,42 +1933,49 @@ fn read_non_media_file(
         return Ok(ReadOutcome::TooLarge { size, limit });
     }
 
+    let place = encoding::resolve_encoding_place(
+        profile,
+        base,
+        workspace_root,
+        target_root,
+        &canonical_root.path,
+        rel,
+    )?;
+    let choice = encoding::load_encoding_choice(profile, &place)?;
+
     let size = bytes.len() as u64;
-    let (raw_text, encoding, version) = if has_utf16_bom(&bytes) {
-        // A BOM determines the byte order. Saves always write UTF-8, so never
-        // grant an editable version for UTF-16, even in the raw editor.
-        let (decoder, name) = if bytes[0] == 0xff {
-            (encoding_rs::UTF_16LE, "utf-16le")
-        } else {
-            (encoding_rs::UTF_16BE, "utf-16be")
-        };
-        let text = decoder
-            .decode_without_bom_handling_and_without_replacement(&bytes[2..])
-            .filter(|s| !s.contains(['\0', '\u{fffe}', '\u{ffff}']))
-            .ok_or("needs_host")?;
-        (text.into_owned(), name, None)
-    } else {
-        let version = sha256_hex(&bytes);
-        if has_binary_nul(&bytes) {
-            return Ok(ReadOutcome::Binary { size, version });
-        }
-        let text = String::from_utf8(bytes).map_err(|_| "needs_host")?;
-        (text, "utf-8", Some(version))
+    let version = sha256_hex(&bytes);
+    let Some(decoded) = encoding::decode_text(&bytes, choice, None) else {
+        return Ok(ReadOutcome::Binary {
+            size,
+            version,
+            chosen: choice.file.map(encoding::TextEncoding::as_str),
+        });
     };
 
+    // Only a byte order mark leaves a kept file choice unused without passing it over.
+    if let Some(kept_enc) = choice.file
+        && decoded.chosen.is_none()
+        && decoded.passed_over.is_none()
+    {
+        encoding::forget_file_encoding(profile, &place, kept_enc);
+    }
+
+    let editable = decoded.encoding == encoding::TextEncoding::Utf8 && decoded.exact;
     let (text, redacted) = if editor {
-        (raw_text, false)
+        (decoded.text, false)
     } else {
-        let safe_text = redact_log_text(&raw_text);
-        let redacted = safe_text != raw_text || safe_text.contains(REDACTED);
+        let safe_text = redact_log_text(&decoded.text);
+        let redacted = safe_text != decoded.text || safe_text.contains(REDACTED);
         (safe_text, redacted)
     };
     Ok(ReadOutcome::Text {
         size,
-        encoding,
+        encoding: decoded.encoding.as_str(),
+        chosen: decoded.chosen.map(encoding::TextEncoding::as_str),
         text,
         redacted,
-        version: version.filter(|_| !redacted),
+        version: (editable && !redacted).then_some(version),
     })
 }
 
@@ -1926,26 +1994,32 @@ fn handle_read(
     if !editor && is_sensitive_file(rel) {
         return Err("operation_restricted");
     }
-    if roots::has_encoding_override(profile, base, &target_root, rel)? {
-        return Err("needs_host");
-    }
     let canonical_root = validate_root(&target_root)?;
 
-    match read_non_media_file(&canonical_root, rel, editor)? {
+    match read_non_media_file(
+        profile,
+        base,
+        workspace_root,
+        &target_root,
+        &canonical_root,
+        rel,
+        editor,
+    )? {
         ReadOutcome::Directory => Err("invalid_request"),
         ReadOutcome::TooLarge { size, limit } => Ok(json!({
             "kind": "too-large",
             "size": size,
             "limit": limit,
         })),
-        ReadOutcome::Binary { size, .. } => Ok(json!({
+        ReadOutcome::Binary { size, chosen, .. } => Ok(json!({
             "kind": "binary",
             "size": size,
-            "encoding": { "used": null, "chosen": null },
+            "encoding": { "used": Value::Null, "chosen": chosen },
         })),
         ReadOutcome::Text {
             size,
             encoding,
+            chosen,
             text,
             redacted,
             version,
@@ -1955,7 +2029,7 @@ fn handle_read(
             "text": text,
             "redacted": redacted,
             "version": version,
-            "encoding": { "used": encoding, "chosen": null },
+            "encoding": { "used": encoding, "chosen": chosen },
         })),
     }
 }
@@ -1975,23 +2049,32 @@ fn handle_probe(
     if !editor && is_sensitive_file(rel) {
         return Err("operation_restricted");
     }
-    if roots::has_encoding_override(profile, base, &target_root, rel)? {
-        return Err("needs_host");
-    }
     let canonical_root = validate_root(&target_root)?;
 
-    match read_non_media_file(&canonical_root, rel, editor)? {
+    match read_non_media_file(
+        profile,
+        base,
+        workspace_root,
+        &target_root,
+        &canonical_root,
+        rel,
+        editor,
+    )? {
         ReadOutcome::Directory => Ok(json!({ "kind": "directory" })),
         ReadOutcome::TooLarge { size, limit } => Ok(json!({
             "kind": "too-large",
             "size": size,
             "limit": limit,
         })),
-        ReadOutcome::Binary { size, version } => Ok(json!({
+        ReadOutcome::Binary {
+            size,
+            version,
+            chosen,
+        } => Ok(json!({
             "kind": "binary",
             "size": size,
             "version": version,
-            "encoding": { "used": null, "chosen": null },
+            "encoding": { "used": Value::Null, "chosen": chosen },
         })),
         ReadOutcome::Text {
             size,
@@ -2004,593 +2087,6 @@ fn handle_probe(
             "version": version,
             "redacted": redacted,
         })),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Action: preview (non-media + bounded static inline images)
-// ---------------------------------------------------------------------------
-
-enum MediaExtensionClass {
-    None,
-    InlineImage,
-    OtherMediaOrDoc,
-}
-
-fn classify_media_extension(rel: &str) -> MediaExtensionClass {
-    let base = rel.rsplit('/').next().unwrap_or(rel);
-    let Some((stem, ext)) = base.rsplit_once('.') else {
-        return MediaExtensionClass::None;
-    };
-    let ext_lower = ext.to_ascii_lowercase();
-    if matches!(ext_lower.as_str(), "pdf" | "docx" | "xlsx" | "xls" | "pptx") {
-        return MediaExtensionClass::OtherMediaOrDoc;
-    }
-    if stem.is_empty() {
-        return MediaExtensionClass::None;
-    }
-    match ext_lower.as_str() {
-        "png" | "jpg" | "jpeg" | "gif" | "webp" => MediaExtensionClass::InlineImage,
-        "avif" | "bmp" | "ico" | "svg" | "mp3" | "wav" | "m4a" | "aac" | "ogg" | "oga" | "opus"
-        | "flac" | "weba" | "mp4" | "m4v" | "webm" | "mov" | "mkv" => {
-            MediaExtensionClass::OtherMediaOrDoc
-        }
-        _ => MediaExtensionClass::None,
-    }
-}
-
-fn detect_inline_image_mime(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
-        return Some("image/png");
-    }
-    if bytes.len() >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff {
-        return Some("image/jpeg");
-    }
-    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
-        return Some("image/gif");
-    }
-    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return Some("image/webp");
-    }
-    None
-}
-
-fn dims_within_limit(width: u32, height: u32) -> bool {
-    width >= 1
-        && height >= 1
-        && width <= MAX_IMAGE_DIMENSION
-        && height <= MAX_IMAGE_DIMENSION
-        && (width as u64) * (height as u64) <= MAX_IMAGE_PIXELS
-}
-
-enum InspectedImage {
-    Ok {
-        width: u32,
-        height: u32,
-    },
-    TooLarge {
-        width: u32,
-        height: u32,
-    },
-    Animated {
-        width: Option<u32>,
-        height: Option<u32>,
-    },
-    Unsupported,
-}
-
-fn read_be_u16(b: &[u8], at: usize) -> Option<u16> {
-    let slice = b.get(at..at + 2)?;
-    Some(u16::from_be_bytes([slice[0], slice[1]]))
-}
-
-fn read_le_u16(b: &[u8], at: usize) -> Option<u16> {
-    let slice = b.get(at..at + 2)?;
-    Some(u16::from_le_bytes([slice[0], slice[1]]))
-}
-
-fn read_be_u32(b: &[u8], at: usize) -> Option<u32> {
-    let slice = b.get(at..at + 4)?;
-    Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
-fn read_le_u32(b: &[u8], at: usize) -> Option<u32> {
-    let slice = b.get(at..at + 4)?;
-    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
-fn inspect_png(bytes: &[u8]) -> InspectedImage {
-    if bytes.len() < 33 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
-        return InspectedImage::Unsupported;
-    }
-    if read_be_u32(bytes, 8) != Some(13) || bytes.get(12..16) != Some(b"IHDR".as_slice()) {
-        return InspectedImage::Unsupported;
-    }
-    let Some(width) = read_be_u32(bytes, 16) else {
-        return InspectedImage::Unsupported;
-    };
-    let Some(height) = read_be_u32(bytes, 20) else {
-        return InspectedImage::Unsupported;
-    };
-    if width == 0 || height == 0 {
-        return InspectedImage::Unsupported;
-    }
-    let mut pos = 8usize;
-    let mut chunks = 0usize;
-    while pos + 12 <= bytes.len() && chunks < MAX_INSPECT_CHUNKS {
-        chunks += 1;
-        let Some(chunk_len) = read_be_u32(bytes, pos) else {
-            return InspectedImage::Unsupported;
-        };
-        let Some(chunk_type) = bytes.get(pos + 4..pos + 8) else {
-            return InspectedImage::Unsupported;
-        };
-        let Some(next) = pos
-            .checked_add(12)
-            .and_then(|v| v.checked_add(chunk_len as usize))
-        else {
-            return InspectedImage::Unsupported;
-        };
-        if next > bytes.len() || next <= pos {
-            return InspectedImage::Unsupported;
-        }
-        if chunk_type == b"acTL" {
-            return InspectedImage::Animated {
-                width: Some(width),
-                height: Some(height),
-            };
-        }
-        if chunk_type == b"IDAT" || chunk_type == b"IEND" {
-            break;
-        }
-        pos = next;
-    }
-    if dims_within_limit(width, height) {
-        InspectedImage::Ok { width, height }
-    } else {
-        InspectedImage::TooLarge { width, height }
-    }
-}
-
-fn inspect_jpeg(bytes: &[u8]) -> InspectedImage {
-    if bytes.len() < 4 || bytes[0] != 0xff || bytes[1] != 0xd8 || bytes[2] != 0xff {
-        return InspectedImage::Unsupported;
-    }
-    let mut pos = 2usize;
-    let mut chunks = 0usize;
-    while pos + 1 < bytes.len() && chunks < MAX_INSPECT_CHUNKS * 4 {
-        chunks += 1;
-        if bytes[pos] != 0xff {
-            pos += 1;
-            continue;
-        }
-        while pos < bytes.len() && bytes[pos] == 0xff {
-            pos += 1;
-        }
-        if pos >= bytes.len() {
-            break;
-        }
-        let marker = bytes[pos];
-        pos += 1;
-        if marker == 0xd9 || marker == 0xda {
-            break;
-        }
-        if (0xd0..=0xd7).contains(&marker) || marker == 0x01 {
-            continue;
-        }
-        let Some(seg_len) = read_be_u16(bytes, pos).map(usize::from) else {
-            break;
-        };
-        if seg_len < 2 || pos.saturating_add(seg_len) > bytes.len() {
-            break;
-        }
-        let is_sof = matches!(
-            marker,
-            0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf
-        );
-        if is_sof && seg_len >= 7 {
-            let Some(height) = read_be_u16(bytes, pos + 3).map(u32::from) else {
-                return InspectedImage::Unsupported;
-            };
-            let Some(width) = read_be_u16(bytes, pos + 5).map(u32::from) else {
-                return InspectedImage::Unsupported;
-            };
-            if width == 0 || height == 0 {
-                return InspectedImage::Unsupported;
-            }
-            return if dims_within_limit(width, height) {
-                InspectedImage::Ok { width, height }
-            } else {
-                InspectedImage::TooLarge { width, height }
-            };
-        }
-        pos += seg_len;
-    }
-    InspectedImage::Unsupported
-}
-
-fn skip_gif_sub_blocks(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut pos = start;
-    while pos < bytes.len() {
-        let len = bytes[pos] as usize;
-        pos += 1;
-        if len == 0 {
-            return Some(pos);
-        }
-        pos = pos.checked_add(len)?;
-        if pos > bytes.len() {
-            return None;
-        }
-    }
-    None
-}
-
-fn inspect_gif(bytes: &[u8]) -> InspectedImage {
-    if bytes.len() < 14 || (&bytes[..6] != b"GIF87a" && &bytes[..6] != b"GIF89a") {
-        return InspectedImage::Unsupported;
-    }
-    let Some(width) = read_le_u16(bytes, 6).map(u32::from) else {
-        return InspectedImage::Unsupported;
-    };
-    let Some(height) = read_le_u16(bytes, 8).map(u32::from) else {
-        return InspectedImage::Unsupported;
-    };
-    if width == 0 || height == 0 {
-        return InspectedImage::Unsupported;
-    }
-    let packed = bytes[10];
-    let mut pos = 13usize;
-    if (packed & 0x80) != 0 {
-        pos += 3 * (1usize << ((packed & 0x07) + 1));
-        if pos > bytes.len() {
-            return InspectedImage::Unsupported;
-        }
-    }
-    let mut frames = 0usize;
-    let mut max_w = width;
-    let mut max_h = height;
-    let mut blocks = 0usize;
-    while pos < bytes.len() && blocks < MAX_INSPECT_CHUNKS * 4 {
-        blocks += 1;
-        let introducer = bytes[pos];
-        pos += 1;
-        if introducer == 0x3b {
-            break;
-        }
-        if introducer == 0x21 {
-            if pos >= bytes.len() {
-                return InspectedImage::Unsupported;
-            }
-            pos += 1;
-            let Some(next) = skip_gif_sub_blocks(bytes, pos) else {
-                return InspectedImage::Unsupported;
-            };
-            pos = next;
-        } else if introducer == 0x2c {
-            if pos + 9 > bytes.len() {
-                return InspectedImage::Unsupported;
-            }
-            let Some(img_w) = read_le_u16(bytes, pos + 4).map(u32::from) else {
-                return InspectedImage::Unsupported;
-            };
-            let Some(img_h) = read_le_u16(bytes, pos + 6).map(u32::from) else {
-                return InspectedImage::Unsupported;
-            };
-            let img_packed = bytes[pos + 8];
-            pos += 9;
-            if img_w == 0 || img_h == 0 {
-                return InspectedImage::Unsupported;
-            }
-            max_w = max_w.max(img_w);
-            max_h = max_h.max(img_h);
-            frames += 1;
-            if frames > 1 {
-                return InspectedImage::Animated {
-                    width: Some(max_w),
-                    height: Some(max_h),
-                };
-            }
-            if (img_packed & 0x80) != 0 {
-                pos += 3 * (1usize << ((img_packed & 0x07) + 1));
-                if pos > bytes.len() {
-                    return InspectedImage::Unsupported;
-                }
-            }
-            if pos >= bytes.len() {
-                return InspectedImage::Unsupported;
-            }
-            pos += 1;
-            let Some(next) = skip_gif_sub_blocks(bytes, pos) else {
-                return InspectedImage::Unsupported;
-            };
-            pos = next;
-        } else {
-            return InspectedImage::Unsupported;
-        }
-    }
-    if frames != 1 {
-        return InspectedImage::Unsupported;
-    }
-    if dims_within_limit(max_w, max_h) {
-        InspectedImage::Ok {
-            width: max_w,
-            height: max_h,
-        }
-    } else {
-        InspectedImage::TooLarge {
-            width: max_w,
-            height: max_h,
-        }
-    }
-}
-
-fn inspect_webp(bytes: &[u8]) -> InspectedImage {
-    if bytes.len() < 20 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
-        return InspectedImage::Unsupported;
-    }
-    let mut pos = 12usize;
-    let mut width: Option<u32> = None;
-    let mut height: Option<u32> = None;
-    let mut chunks = 0usize;
-    while pos + 8 <= bytes.len() && chunks < MAX_INSPECT_CHUNKS {
-        chunks += 1;
-        let fourcc = &bytes[pos..pos + 4];
-        let Some(chunk_len) = read_le_u32(bytes, pos + 4).map(|n| n as usize) else {
-            return InspectedImage::Unsupported;
-        };
-        let payload = pos + 8;
-        let padded = chunk_len.saturating_add(chunk_len & 1);
-        let Some(chunk_end) = payload.checked_add(chunk_len) else {
-            return InspectedImage::Unsupported;
-        };
-        let Some(next) = payload.checked_add(padded) else {
-            return InspectedImage::Unsupported;
-        };
-        if chunk_end > bytes.len() || next < payload {
-            return InspectedImage::Unsupported;
-        }
-        if fourcc == b"ANIM" || fourcc == b"ANMF" {
-            return InspectedImage::Animated { width, height };
-        }
-        if fourcc == b"VP8X" {
-            if chunk_len < 10 {
-                return InspectedImage::Unsupported;
-            }
-            let flags = bytes[payload];
-            let w = 1
-                + (bytes[payload + 4] as u32
-                    | ((bytes[payload + 5] as u32) << 8)
-                    | ((bytes[payload + 6] as u32) << 16));
-            let h = 1
-                + (bytes[payload + 7] as u32
-                    | ((bytes[payload + 8] as u32) << 8)
-                    | ((bytes[payload + 9] as u32) << 16));
-            width = Some(w);
-            height = Some(h);
-            if (flags & 0x02) != 0 {
-                return InspectedImage::Animated { width, height };
-            }
-        } else if fourcc == b"VP8L" && width.is_none() {
-            if chunk_len < 5 || bytes[payload] != 0x2f {
-                return InspectedImage::Unsupported;
-            }
-            let Some(bits) = read_le_u32(bytes, payload + 1) else {
-                return InspectedImage::Unsupported;
-            };
-            width = Some((bits & 0x3fff) + 1);
-            height = Some(((bits >> 14) & 0x3fff) + 1);
-        } else if fourcc == b"VP8 " && width.is_none() {
-            if chunk_len < 10
-                || (bytes[payload] & 0x01) != 0
-                || bytes[payload + 3] != 0x9d
-                || bytes[payload + 4] != 0x01
-                || bytes[payload + 5] != 0x2a
-            {
-                return InspectedImage::Unsupported;
-            }
-            let Some(w) = read_le_u16(bytes, payload + 6).map(|v| u32::from(v & 0x3fff)) else {
-                return InspectedImage::Unsupported;
-            };
-            let Some(h) = read_le_u16(bytes, payload + 8).map(|v| u32::from(v & 0x3fff)) else {
-                return InspectedImage::Unsupported;
-            };
-            width = Some(w);
-            height = Some(h);
-        }
-        pos = next;
-    }
-    let (Some(w), Some(h)) = (width, height) else {
-        return InspectedImage::Unsupported;
-    };
-    if w == 0 || h == 0 {
-        return InspectedImage::Unsupported;
-    }
-    if dims_within_limit(w, h) {
-        InspectedImage::Ok {
-            width: w,
-            height: h,
-        }
-    } else {
-        InspectedImage::TooLarge {
-            width: w,
-            height: h,
-        }
-    }
-}
-
-fn inspect_image_bytes(mime: &str, bytes: &[u8]) -> InspectedImage {
-    match mime {
-        "image/png" => inspect_png(bytes),
-        "image/jpeg" => inspect_jpeg(bytes),
-        "image/gif" => inspect_gif(bytes),
-        "image/webp" => inspect_webp(bytes),
-        _ => InspectedImage::Unsupported,
-    }
-}
-
-fn media_image_fallback(
-    mime: &str,
-    size: u64,
-    dims: Option<(u32, u32)>,
-    too_large: bool,
-    reason: &str,
-) -> Value {
-    let mut out = Map::new();
-    out.insert("kind".to_string(), json!("media"));
-    out.insert("mediaKind".to_string(), json!("image"));
-    out.insert("mimeType".to_string(), json!(mime));
-    out.insert("size".to_string(), json!(size));
-    if let Some((w, h)) = dims {
-        out.insert("width".to_string(), json!(w));
-        out.insert("height".to_string(), json!(h));
-    }
-    out.insert("tooLarge".to_string(), json!(too_large));
-    if too_large {
-        out.insert("limit".to_string(), json!(IMAGE_PREVIEW_LIMIT));
-    }
-    out.insert("reason".to_string(), json!(reason));
-    Value::Object(out)
-}
-
-fn handle_preview(
-    profile: Option<&Path>,
-    base: &Path,
-    workspace_root: &Path,
-    project: &str,
-    body: &Map<String, Value>,
-) -> Result<Value, &'static str> {
-    check_optional_fields(body, &["path"], &["root", "editor"])?;
-    let editor = parse_editor_flag(body)?;
-    let target_root =
-        roots::resolve_target_root(profile, base, workspace_root, project, body.get("root"))?;
-    let rel = require_safe_path(body, "path")?;
-    // Preview always blocks sensitive files regardless of `editor`.
-    if is_sensitive_file(rel) {
-        return Err("operation_restricted");
-    }
-    let canonical_root = validate_root(&target_root)?;
-
-    match classify_media_extension(rel) {
-        MediaExtensionClass::OtherMediaOrDoc => Err("needs_host"),
-        MediaExtensionClass::None => {
-            if roots::has_encoding_override(profile, base, &target_root, rel)? {
-                return Err("needs_host");
-            }
-            // Check canonical target against sensitiveFile even when editor is true.
-            let _ = resolve_confined(&canonical_root, rel, true)?;
-            match read_non_media_file(&canonical_root, rel, editor)? {
-                ReadOutcome::Directory => Err("invalid_request"),
-                ReadOutcome::TooLarge { size, limit } => Ok(json!({
-                    "kind": "too-large",
-                    "size": size,
-                    "limit": limit,
-                })),
-                ReadOutcome::Binary { size, .. } => Ok(json!({
-                    "kind": "binary",
-                    "size": size,
-                    "encoding": { "used": null, "chosen": null },
-                })),
-                ReadOutcome::Text {
-                    size,
-                    encoding,
-                    text,
-                    redacted,
-                    version,
-                } => Ok(json!({
-                    "kind": "text",
-                    "size": size,
-                    "text": text,
-                    "redacted": redacted,
-                    "version": version,
-                    "encoding": { "used": encoding, "chosen": null },
-                })),
-            }
-        }
-        MediaExtensionClass::InlineImage => {
-            // Delegate symlinked paths so host media grant fallback behavior matches exactly.
-            let strict = match resolve_strict(&canonical_root, rel, false, true) {
-                Ok(entry) => entry,
-                Err("not_found") => return Err("not_found"),
-                Err(_) => return Err("needs_host"),
-            };
-            let (mut file, meta) = match open_verified_regular_file(&strict.canonical) {
-                Ok(pair) => pair,
-                Err("is_directory") => return Err("invalid_request"),
-                Err(code) => return Err(code),
-            };
-            let size = meta.len();
-            if size == 0 {
-                return Err("needs_host");
-            }
-            if size > IMAGE_PREVIEW_LIMIT {
-                let (head, _) = read_bounded(&mut file, MEDIA_HEAD_BYTES as u64)?;
-                let Some(mime) = detect_inline_image_mime(&head) else {
-                    return Err("needs_host");
-                };
-                if mime == "image/jpeg" {
-                    // Oversized JPEG header dimensions may depend on EXIF orientation.
-                    return Err("needs_host");
-                }
-                let dims = match inspect_image_bytes(mime, &head) {
-                    InspectedImage::Ok { width, height }
-                    | InspectedImage::TooLarge { width, height } => Some((width, height)),
-                    InspectedImage::Animated {
-                        width: Some(w),
-                        height: Some(h),
-                    } => Some((w, h)),
-                    _ => None,
-                };
-                return Ok(media_image_fallback(mime, size, dims, true, "too-large"));
-            }
-
-            let (bytes, exceeded) = read_bounded(&mut file, IMAGE_PREVIEW_LIMIT)?;
-            if exceeded {
-                let Some(mime) = detect_inline_image_mime(&bytes) else {
-                    return Err("needs_host");
-                };
-                let actual = file
-                    .metadata()
-                    .map(|m| m.len())
-                    .unwrap_or(bytes.len() as u64)
-                    .max(bytes.len() as u64);
-                return Ok(media_image_fallback(mime, actual, None, true, "too-large"));
-            }
-            let Some(mime) = detect_inline_image_mime(&bytes) else {
-                // Extension claimed image, but bytes are not image; host falls back to non-media.
-                return Err("needs_host");
-            };
-            match inspect_image_bytes(mime, &bytes) {
-                InspectedImage::Ok { width, height } => Ok(json!({
-                    "kind": "image",
-                    "mimeType": mime,
-                    "size": bytes.len(),
-                    "width": width,
-                    "height": height,
-                    "data": BASE64_STANDARD.encode(&bytes),
-                })),
-                InspectedImage::TooLarge { width, height } => Ok(media_image_fallback(
-                    mime,
-                    bytes.len() as u64,
-                    Some((width, height)),
-                    true,
-                    "too-large",
-                )),
-                InspectedImage::Animated { width, height } => Ok(media_image_fallback(
-                    mime,
-                    bytes.len() as u64,
-                    width.zip(height),
-                    false,
-                    "animated",
-                )),
-                InspectedImage::Unsupported => Ok(media_image_fallback(
-                    mime,
-                    bytes.len() as u64,
-                    None,
-                    false,
-                    "unsupported",
-                )),
-            }
-        }
     }
 }
 
@@ -3100,7 +2596,7 @@ fn handle_attachment_meta(
         Some(v) => v.as_bool().ok_or("invalid_request")?,
     };
     if outside {
-        return Err("needs_host");
+        return actions::handle_attachment_meta_outside(body, None);
     }
     let target_root =
         roots::resolve_target_root(profile, base, workspace_root, project, body.get("root"))?;
@@ -4697,6 +4193,7 @@ pub(super) fn redact_log_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -4785,11 +4282,7 @@ mod tests {
         );
         for delegated in [
             "roots",
-            "fileHistory",
-            "setEncoding",
             "viewerPart",
-            "reveal",
-            "open",
             "editorsList",
             "htmlPreview",
             "agentFolder",
@@ -4805,6 +4298,34 @@ mod tests {
         assert_eq!(
             files(
                 &ws.path,
+                &json!({"action": "setEncoding", "project": p, "path": "a.txt", "encoding": "gb18030"})
+            ),
+            Err("needs_host"),
+            "setEncoding without profile should delegate"
+        );
+        for local_only in ["reveal", "open"] {
+            assert_eq!(
+                files(
+                    &ws.path,
+                    &json!({"action": local_only, "project": p, "path": "a.txt"})
+                ),
+                Err("needs_host"),
+                "stateless {local_only} should delegate"
+            );
+        }
+        for local_outside in ["revealOutside", "openOutside"] {
+            assert_eq!(
+                files(
+                    &ws.path,
+                    &json!({"action": local_outside, "project": p, "path": "/tmp/a.txt"})
+                ),
+                Err("needs_host"),
+                "stateless {local_outside} should delegate"
+            );
+        }
+        assert_eq!(
+            files(
+                &ws.path,
                 &json!({"action": "readAgentFile", "project": p, "path": "/tmp/plan.md"})
             ),
             Err("needs_host"),
@@ -4812,6 +4333,13 @@ mod tests {
         );
         for native_missing_fields in [
             "diff",
+            "fileHistory",
+            "setEncoding",
+            "reveal",
+            "open",
+            "revealOutside",
+            "openOutside",
+            "prepareDelete",
             "write",
             "saveCopy",
             "create",
@@ -5105,14 +4633,19 @@ mod tests {
             "version":null,"encoding":{"used":"utf-16le","chosen":null}})
         );
 
-        // Ambiguous legacy encodings still need the host detector.
+        // Short undecodable non-UTF-8 bytes fall back to read-only lossy UTF-8 matching decodeText.
+        let r_latin = files(
+            &ws.path,
+            &json!({"action": "read", "project": p, "path": "latin1.txt"}),
+        )
+        .unwrap();
+        assert_eq!(r_latin["kind"], "text");
+        assert_eq!(r_latin["version"], Value::Null);
         assert_eq!(
-            files(
-                &ws.path,
-                &json!({"action": "read", "project": p, "path": "latin1.txt"})
-            ),
-            Err("needs_host")
+            r_latin["encoding"],
+            json!({"used": "utf-8", "chosen": null})
         );
+        assert_eq!(r_latin["text"], "\u{fffd}\u{fffd}\u{fffd}");
 
         // Oversize non-HTML (> 1 MiB) returns too-large with limit
         let big = vec![b'a'; (FILE_READ_LIMIT as usize) + 1];
@@ -5169,7 +4702,14 @@ mod tests {
             b"\xfe\xff\x00\x00",
         ] {
             ws.write("notes.txt", malformed);
-            assert_eq!(read("read", true), Err("needs_host"));
+            assert_eq!(
+                read("read", true).unwrap(),
+                json!({
+                    "kind": "binary",
+                    "size": malformed.len(),
+                    "encoding": {"used": null, "chosen": null},
+                })
+            );
         }
     }
 
@@ -5201,13 +4741,16 @@ mod tests {
             ),
             Err("operation_restricted")
         );
-        assert_eq!(
-            files(
-                &ws.path,
-                &json!({"action": "preview", "project": p, "path": "doc.pdf"})
-            ),
-            Err("needs_host")
-        );
+        let pdf = files(
+            &ws.path,
+            &json!({"action": "preview", "project": p, "path": "doc.pdf"}),
+        )
+        .unwrap();
+        assert_eq!(pdf["kind"], "pdf");
+        assert_eq!(pdf["mimeType"], "application/pdf");
+        assert_eq!(pdf["version"], "1.7");
+        assert_eq!(pdf["encrypted"], false);
+        assert_eq!(pdf["pages"], json!([]));
     }
 
     #[test]
@@ -5240,12 +4783,44 @@ mod tests {
         assert_eq!(meta["embedMode"], "inline-text");
         assert_eq!(meta["localOpenable"], true);
 
+        let outside_ws = TempWorkspace::new("outside-meta");
+        outside_ws.write("notes.md", b"# External note\n");
+        outside_ws.write(".env", b"SECRET=1\n");
+        let outside_note = outside_ws
+            .path
+            .join("notes.md")
+            .to_string_lossy()
+            .into_owned();
+        let outside_env = outside_ws.path.join(".env").to_string_lossy().into_owned();
+        let outside_missing = outside_ws
+            .path
+            .join("does-not-exist.txt")
+            .to_string_lossy()
+            .into_owned();
+
+        let outside_meta = files(
+            &ws.path,
+            &json!({"action": "attachmentMeta", "project": p, "path": outside_note, "outside": true}),
+        )
+        .unwrap();
+        assert_eq!(outside_meta["name"], "notes.md");
+        assert_eq!(outside_meta["mimeType"], "text/markdown");
+        assert_eq!(outside_meta["embedMode"], "inline-text");
+        assert_eq!(outside_meta["isDirectory"], false);
+        assert_eq!(outside_meta["localOpenable"], true);
         assert_eq!(
             files(
                 &ws.path,
-                &json!({"action": "attachmentMeta", "project": p, "path": "/etc/hosts", "outside": true})
+                &json!({"action": "attachmentMeta", "project": p, "path": outside_env, "outside": true})
             ),
-            Err("needs_host")
+            Err("operation_restricted")
+        );
+        assert_eq!(
+            files(
+                &ws.path,
+                &json!({"action": "attachmentMeta", "project": p, "path": outside_missing, "outside": true})
+            ),
+            Err("not_found")
         );
 
         assert_eq!(

@@ -1,7 +1,9 @@
-//! Local read-only `search` desktop service.
+//! Local `search` desktop service with read-only query paths and profile-owned native FTS5
+//! `search-5.db` index creation, delta updates, recovery, and online rebuilds.
 //!
-//! Mirrors `native/desktop/preview/live-search.ts`, `live-search-session.ts`, and
-//! `live-admin-archives.ts` (`searchGlobal` / `read`) for:
+//! Mirrors `native/desktop/preview/live-search.ts`, `live-search-session.ts`,
+//! `live-admin-archives.ts` (`searchGlobal` / `read`), `src/agent-host/search/index.ts`, and
+//! `src/agent-host/search/indexer.ts` for:
 //! - Global conversation search (`action: "search"`, both active-only and `includeArchived: true`
 //!   when called through stateful [`Search`])
 //! - Read-only archive transcript opening & pagination for search-issued ephemeral keys
@@ -9,19 +11,22 @@
 //! - Session-scoped history find (`action: "sessionFind"`)
 //! - Stored session outline (`action: "sessionOutline"`)
 //! - Supported resource projections (`action: "resources"`)
+//! - Profile-owned FTS5 `search-5.db` create, incremental reconcile, prioritized single-session
+//!   update, corruption/schema recovery, exclusion pruning, and online rebuild
 //!
-//! When `search-5.db` is missing, rebuilding, or behind `threads.db` on specific sessions,
-//! global/session/archived search falls back to bounded read-only scanning of differing sessions
-//! directly from `threads.db` (including `KTGZ:` and `json_zstd` rows via `entries::read_column`)
-//! without modifying any database file. Invalid databases, huge scans exceeding safety bounds,
-//! corrupt/unreadable rows, and workflow libraries with YAML files fail closed with
-//! `Err("needs_host")`.
+//! Read-only entry points ([`service`], [`Search::service`], [`Search::service_cancellable`])
+//! never write to disk without exclusive [`ProfileLock`] ownership and fall back to bounded
+//! read-only scanning of differing sessions directly from `threads.db`. Profile-owned entry
+//! points ([`Search::service_owned`], [`Search::reconcile_index`], [`Search::reconcile_session`],
+//! [`Search::rebuild_index`], [`Search::sync_exclusions`]) require an active `&ProfileLock` and
+//! maintain `state/search-5.db` natively without waking Node.js.
 
 mod archives;
 mod extract;
 mod fallback;
 mod fold;
 mod global;
+mod index;
 mod redact;
 mod resources;
 mod session;
@@ -31,12 +36,16 @@ mod state;
 mod tests;
 
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use serde_json::{Map, Value};
+
+use crate::desktop::profile::ProfileLock;
 
 pub use archives::ArchiveGrant;
 use archives::ArchiveSearchState;
 use fold::{long_enough, query_words, trim_js, utf16_len};
+pub use index::IndexSyncReport;
 
 const QUERY_UNITS: usize = 200;
 
@@ -204,8 +213,8 @@ impl Search {
         self.archives.resolve_grant(key, revision, now_ms)
     }
 
-    /// Handles a local desktop `search` service request (including `includeArchived: true`)
-    /// without starting Node.js.
+    /// Handles a local desktop `search` service request strictly read-only (including
+    /// `includeArchived: true`) without writing to disk or starting Node.js.
     pub fn service(
         &mut self,
         profile: &Path,
@@ -214,29 +223,130 @@ impl Search {
         sessions: &[(String, String)],
         now_ms: u64,
     ) -> Result<Value, &'static str> {
+        self.service_cancellable(profile, data, session, sessions, now_ms, None)
+    }
+
+    /// Read-only variant of [`Search::service`] that checks cooperative cancellation via `cancel`
+    /// and returns `Err("cancelled")` if aborted. Never writes to disk.
+    pub fn service_cancellable(
+        &mut self,
+        profile: &Path,
+        data: &Value,
+        session: Option<&str>,
+        sessions: &[(String, String)],
+        now_ms: u64,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Value, &'static str> {
+        self.dispatch(profile, None, data, session, sessions, now_ms, cancel)
+    }
+
+    /// Handles a local desktop `search` service request on a profile exclusively owned by `lock`.
+    ///
+    /// When `state/search-5.db` is missing, damaged/incompatible, or behind `state/threads.db`:
+    /// - `action: "sessionFind"` prioritizes indexing only the bound session first so in-session
+    ///   find answers immediately without blocking on unrelated sessions.
+    /// - `action: "search"` creates/recovers and reconciles `state/search-5.db` (with FTS5
+    ///   trigram indexing and triggers) before querying, never returning `Err("needs_host")`
+    ///   after any disk mutation.
+    /// - Already-current indexes, `sessionOutline`, and `resources` remain strictly read-only
+    ///   with zero sidecars written.
+    pub fn service_owned(
+        &mut self,
+        lock: &ProfileLock,
+        data: &Value,
+        session: Option<&str>,
+        sessions: &[(String, String)],
+        now_ms: u64,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Value, &'static str> {
+        self.dispatch(
+            lock.profile_dir(),
+            Some(lock),
+            data,
+            session,
+            sessions,
+            now_ms,
+            cancel,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch(
+        &mut self,
+        profile: &Path,
+        owned: Option<&ProfileLock>,
+        data: &Value,
+        session: Option<&str>,
+        sessions: &[(String, String)],
+        now_ms: u64,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Value, &'static str> {
+        state::check_cancelled(cancel)?;
         match parse_request(data)? {
             ParsedRequest::GlobalSearch {
                 query,
                 include_archived,
             } => global::handle_global_search(
                 profile,
+                owned,
                 &query,
                 include_archived,
                 sessions,
                 Some(&mut self.archives),
                 now_ms,
+                cancel,
             ),
             ParsedRequest::SessionFind { query } => {
-                session::handle_session_find(profile, &query, session, sessions)
+                session::handle_session_find(profile, owned, &query, session, sessions, cancel)
             }
             ParsedRequest::SessionOutline => {
-                session::handle_session_outline(profile, session, sessions)
+                session::handle_session_outline(profile, session, sessions, cancel)
             }
             ParsedRequest::Resources {
                 want_tasks,
                 want_workflows,
-            } => resources::handle_resources(profile, want_tasks, want_workflows),
+            } => resources::handle_resources(profile, want_tasks, want_workflows, cancel),
         }
+    }
+
+    /// Reconciles `state/search-5.db` against `state/threads.db` under exclusive [`ProfileLock`]
+    /// ownership: creates or recovers the FTS5 index if missing/damaged, prunes gone/excluded
+    /// sessions, indexes stale sessions newest-first in bounded windows, reclaims freed pages,
+    /// and checkpoints WAL cleanly.
+    pub fn reconcile_index(
+        &self,
+        lock: &ProfileLock,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<IndexSyncReport, &'static str> {
+        index::reconcile_index(lock, cancel)
+    }
+
+    /// Reconciles a single session in `state/search-5.db` under exclusive [`ProfileLock`]
+    /// ownership (removing it if deleted or excluded).
+    pub fn reconcile_session(
+        &self,
+        lock: &ProfileLock,
+        session_id: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<IndexSyncReport, &'static str> {
+        index::reconcile_session(lock, session_id, cancel)
+    }
+
+    /// Lossless online rebuild of `state/search-5.db` under exclusive [`ProfileLock`] ownership,
+    /// removing obsolete `search-{1..4}.db` files and recreating a fresh incremental-vacuum FTS5
+    /// index from `state/threads.db`.
+    pub fn rebuild_index(
+        &self,
+        lock: &ProfileLock,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<IndexSyncReport, &'static str> {
+        index::rebuild_index(lock, cancel)
+    }
+
+    /// Purges gone and newly excluded sessions from an existing `state/search-5.db` without
+    /// creating a new database when none exists yet.
+    pub fn sync_exclusions(&self, lock: &ProfileLock) -> Result<IndexSyncReport, &'static str> {
+        index::sync_exclusions(lock)
     }
 
     /// Handles `service: "sessions", data: { action: "archives", ... }` requests targeting
@@ -248,12 +358,25 @@ impl Search {
         data: &Value,
         now_ms: u64,
     ) -> Result<Value, &'static str> {
-        self.archives.handle_archive_request(profile, data, now_ms)
+        self.archive_request_cancellable(profile, data, now_ms, None)
+    }
+
+    /// Cancellable variant of [`Search::archive_request`].
+    pub fn archive_request_cancellable(
+        &mut self,
+        profile: &Path,
+        data: &Value,
+        now_ms: u64,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Value, &'static str> {
+        self.archives
+            .handle_archive_request(profile, data, now_ms, cancel)
     }
 }
 
 /// Stateless local desktop `search` service entry point kept compatible with callers that do
-/// not yet own a [`Search`] state instance.
+/// not yet own a [`Search`] state instance. Strictly read-only: never creates or modifies any
+/// database file on disk.
 ///
 /// Requests with `includeArchived: true` require stateful read-only archive grants so clicked
 /// archive hits can be opened safely without exposing raw session IDs; stateless calls fail
@@ -268,16 +391,25 @@ pub fn service(
         ParsedRequest::GlobalSearch {
             query,
             include_archived,
-        } => global::handle_global_search(profile, &query, include_archived, sessions, None, 0),
+        } => global::handle_global_search(
+            profile,
+            None,
+            &query,
+            include_archived,
+            sessions,
+            None,
+            0,
+            None,
+        ),
         ParsedRequest::SessionFind { query } => {
-            session::handle_session_find(profile, &query, session, sessions)
+            session::handle_session_find(profile, None, &query, session, sessions, None)
         }
         ParsedRequest::SessionOutline => {
-            session::handle_session_outline(profile, session, sessions)
+            session::handle_session_outline(profile, session, sessions, None)
         }
         ParsedRequest::Resources {
             want_tasks,
             want_workflows,
-        } => resources::handle_resources(profile, want_tasks, want_workflows),
+        } => resources::handle_resources(profile, want_tasks, want_workflows, None),
     }
 }

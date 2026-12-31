@@ -5,13 +5,15 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use serde_json::{Map, Value, json};
 
 use super::redact::{folder_basename, safe_id, safe_line};
 use super::state::{
-    ERR_NEEDS_HOST, inspect_threads_schema, is_fake_agent_id, is_symlink_or_reparse,
-    json_safe_nonneg_u64, open_threads_db, probe_rel_entry, validate_profile_root,
+    ERR_NEEDS_HOST, check_cancelled, inspect_threads_schema, is_fake_agent_id,
+    is_symlink_or_reparse, json_safe_nonneg_u64, open_threads_db, probe_rel_entry,
+    validate_profile_root,
 };
 
 const MAX_RESOURCE_ITEMS: usize = 200;
@@ -23,7 +25,9 @@ pub(super) fn handle_resources(
     profile: &Path,
     want_tasks: bool,
     want_workflows: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Value, &'static str> {
+    check_cancelled(cancel)?;
     if !validate_profile_root(profile)? {
         let mut reply = Map::new();
         reply.insert("action".to_owned(), Value::String("resources".to_owned()));
@@ -37,12 +41,13 @@ pub(super) fn handle_resources(
     }
 
     let workflows = if want_workflows {
+        check_cancelled(cancel)?;
         Some(fetch_workflows(profile)?)
     } else {
         None
     };
     let tasks = if want_tasks {
-        Some(fetch_tasks(profile)?)
+        Some(fetch_tasks(profile, cancel)?)
     } else {
         None
     };
@@ -114,7 +119,8 @@ fn is_workflow_yaml_filename(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
 }
 
-fn fetch_tasks(profile: &Path) -> Result<Value, &'static str> {
+fn fetch_tasks(profile: &Path, cancel: Option<&AtomicBool>) -> Result<Value, &'static str> {
+    check_cancelled(cancel)?;
     let Some(conn) = open_threads_db(profile)? else {
         return Ok(empty_bucket());
     };
@@ -129,7 +135,12 @@ fn fetch_tasks(profile: &Path) -> Result<Value, &'static str> {
     let mut rows = stmt.query([]).map_err(|_| ERR_NEEDS_HOST)?;
 
     let mut parsed_tasks: Vec<(u64, ProjectedTask)> = Vec::new();
+    let mut seen_rows = 0usize;
     while let Some(row) = rows.next().map_err(|_| ERR_NEEDS_HOST)? {
+        if seen_rows & 63 == 0 {
+            check_cancelled(cancel)?;
+        }
+        seen_rows += 1;
         let raw_json: String = row.get(0).map_err(|_| ERR_NEEDS_HOST)?;
         let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&raw_json) else {
             // Matches ThreadDb::taskAll: unreadable task JSON rows are skipped.

@@ -18,8 +18,8 @@ use super::outside::{
 };
 use super::roots;
 use super::{
-    REDACTED, ReadOutcome, check_optional_fields, file_read_limit, has_binary_nul, has_utf16_bom,
-    is_gone_error, open_verified_regular_file, read_bounded, redact_log_text,
+    REDACTED, ReadOutcome, check_optional_fields, file_read_limit, has_binary_nul, is_gone_error,
+    open_verified_regular_file, read_bounded, redact_log_text,
 };
 
 const MAX_SESSIONS_JSON_BYTES: usize = 32 * 1024 * 1024;
@@ -346,26 +346,22 @@ fn read_allowed_agent_file(real: &Path, shown: &str) -> Result<ReadOutcome, &'st
             .max(bytes.len() as u64);
         return Ok(ReadOutcome::TooLarge { size, limit });
     }
-    if has_utf16_bom(&bytes) {
-        return Err("needs_host");
-    }
     let size = bytes.len() as u64;
     if has_binary_nul(&bytes) {
         return Ok(ReadOutcome::Binary {
             size,
             version: String::new(),
+            chosen: None,
         });
     }
-    let raw_text = match String::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(_) => return Err("needs_host"),
-    };
+    let raw_text = String::from_utf8_lossy(&bytes);
     let safe_text = redact_log_text(&raw_text);
-    let redacted = safe_text != raw_text || safe_text.contains(REDACTED);
+    let redacted = safe_text != raw_text.as_ref() || safe_text.contains(REDACTED);
     // Agent files are strictly read-only (`version: null`).
     Ok(ReadOutcome::Text {
         size,
         encoding: "utf-8",
+        chosen: None,
         text: safe_text,
         redacted,
         version: None,

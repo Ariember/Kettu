@@ -5,20 +5,26 @@
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
 
 use regex::Regex;
 use rusqlite::types::ValueRef;
 use serde_json::{Map, Value, json};
 
+use crate::desktop::profile::ProfileLock;
+
 use super::fallback::find_in_thread;
 use super::fold::{is_js_whitespace, query_words, slice_utf16, trim_js};
+use super::index::{
+    reconcile_single_session_with_open_threads, recover_single_session_with_open_threads,
+};
 use super::redact::{
     clip_line, message_anchor, parse_entry_id, process_home_dir, sanitize_line_with_home,
 };
 use super::state::{
-    ERR_NEEDS_HOST, ProfileCatalog, SearchIndexDb, SessionMeta, inspect_threads_schema,
-    is_fake_agent_id, is_listed, json_safe_nonneg_u64, open_threads_db, read_column,
-    read_thread_header, validate_profile_root,
+    ERR_CANCELLED, ERR_NEEDS_HOST, ProfileCatalog, SearchIndexDb, SearchIndexProbe, SessionMeta,
+    check_cancelled, inspect_threads_schema, is_fake_agent_id, is_listed, json_safe_nonneg_u64,
+    open_threads_db, read_column, read_thread_header, validate_profile_root,
 };
 
 pub(super) const MAX_SESSION_FIND_MATCHES: usize = 500;
@@ -54,10 +60,13 @@ fn resolve_bound_session<'a>(
 
 pub(super) fn handle_session_find(
     profile: &Path,
+    owned: Option<&ProfileLock>,
     query: &str,
     session: Option<&str>,
     sessions: &[(String, String)],
+    cancel: Option<&AtomicBool>,
 ) -> Result<Value, &'static str> {
+    check_cancelled(cancel)?;
     let Some(session_id) = session.and_then(parse_entry_id) else {
         return Err("session_not_started");
     };
@@ -96,22 +105,164 @@ pub(super) fn handle_session_find(
         return Err(ERR_NEEDS_HOST);
     }
 
-    // Use `search-5.db` when it exists, is valid, and matches this session's `threads.db` mark.
-    // Corrupt/invalid `search-5.db` files still fail closed via `SearchIndexDb::open`; when the
-    // index is missing, unindexed for this session, or behind `threads.db`, scan this session
-    // directly from `threads.db` under strict read-only bounds.
-    let index_opt = SearchIndexDb::open(profile)?;
-    let (raw_matches, mut capped) = match index_opt.as_ref() {
-        Some(index) if index.mark(&record.id)? == Some(header.updated_at) => {
-            index.find_in(&record.id, &words, MAX_SESSION_FIND_MATCHES)?
-        }
-        _ => find_in_thread(
+    check_cancelled(cancel)?;
+    let (raw_matches, mut capped) = if catalog.is_search_index_excluded(record) {
+        // Excluded sessions are never inserted into `search-5.db`; scan directly from `threads.db`.
+        find_in_thread(
             &threads_conn,
             &schema,
             &record.id,
             &words,
             MAX_SESSION_FIND_MATCHES,
-        )?,
+            cancel,
+        )?
+    } else if let Some(lock) = owned {
+        match SearchIndexDb::probe(profile)? {
+            SearchIndexProbe::Ready(index) => match index.mark(&record.id) {
+                Ok(Some(mark)) if mark == header.updated_at => {
+                    match index.find_in(&record.id, &words, MAX_SESSION_FIND_MATCHES, cancel) {
+                        Ok(found) => found,
+                        Err(err) if err == ERR_CANCELLED => return Err(ERR_CANCELLED),
+                        Err(_) => {
+                            drop(index);
+                            let _ = recover_single_session_with_open_threads(
+                                lock,
+                                &catalog,
+                                &threads_conn,
+                                &schema,
+                                &record.id,
+                                cancel,
+                            )?;
+                            let rebuilt = SearchIndexDb::open(profile)
+                                .map_err(|e| {
+                                    if e == ERR_NEEDS_HOST {
+                                        "request_failed"
+                                    } else {
+                                        e
+                                    }
+                                })?
+                                .ok_or("request_failed")?;
+                            rebuilt
+                                .find_in(&record.id, &words, MAX_SESSION_FIND_MATCHES, cancel)
+                                .map_err(|e| {
+                                    if e == ERR_NEEDS_HOST {
+                                        "request_failed"
+                                    } else {
+                                        e
+                                    }
+                                })?
+                        }
+                    }
+                }
+                Ok(_) => {
+                    drop(index);
+                    // Prioritize the requested session so `sessionFind` does not block on
+                    // unrelated unindexed sessions.
+                    let _ = reconcile_single_session_with_open_threads(
+                        lock,
+                        &catalog,
+                        &threads_conn,
+                        &schema,
+                        &record.id,
+                        cancel,
+                    )?;
+                    let reopened = SearchIndexDb::open(profile)
+                        .map_err(|e| {
+                            if e == ERR_NEEDS_HOST {
+                                "request_failed"
+                            } else {
+                                e
+                            }
+                        })?
+                        .ok_or("request_failed")?;
+                    reopened
+                        .find_in(&record.id, &words, MAX_SESSION_FIND_MATCHES, cancel)
+                        .map_err(|e| {
+                            if e == ERR_NEEDS_HOST {
+                                "request_failed"
+                            } else {
+                                e
+                            }
+                        })?
+                }
+                Err(_) => {
+                    drop(index);
+                    let _ = recover_single_session_with_open_threads(
+                        lock,
+                        &catalog,
+                        &threads_conn,
+                        &schema,
+                        &record.id,
+                        cancel,
+                    )?;
+                    let rebuilt = SearchIndexDb::open(profile)
+                        .map_err(|e| {
+                            if e == ERR_NEEDS_HOST {
+                                "request_failed"
+                            } else {
+                                e
+                            }
+                        })?
+                        .ok_or("request_failed")?;
+                    rebuilt
+                        .find_in(&record.id, &words, MAX_SESSION_FIND_MATCHES, cancel)
+                        .map_err(|e| {
+                            if e == ERR_NEEDS_HOST {
+                                "request_failed"
+                            } else {
+                                e
+                            }
+                        })?
+                }
+            },
+            SearchIndexProbe::Missing | SearchIndexProbe::Damaged => {
+                // Prioritize the requested session so `sessionFind` does not block on unrelated
+                // unindexed sessions.
+                let _ = reconcile_single_session_with_open_threads(
+                    lock,
+                    &catalog,
+                    &threads_conn,
+                    &schema,
+                    &record.id,
+                    cancel,
+                )?;
+                let index = SearchIndexDb::open(profile)
+                    .map_err(|e| {
+                        if e == ERR_NEEDS_HOST {
+                            "request_failed"
+                        } else {
+                            e
+                        }
+                    })?
+                    .ok_or("request_failed")?;
+                index
+                    .find_in(&record.id, &words, MAX_SESSION_FIND_MATCHES, cancel)
+                    .map_err(|e| {
+                        if e == ERR_NEEDS_HOST {
+                            "request_failed"
+                        } else {
+                            e
+                        }
+                    })?
+            }
+        }
+    } else {
+        // Read-only path: use `search-5.db` when it exists, is valid, and matches this session's
+        // `threads.db` mark; corrupt/invalid `search-5.db` files fail closed with `needs_host`.
+        let index_opt = SearchIndexDb::open(profile)?;
+        match index_opt.as_ref() {
+            Some(index) if index.mark(&record.id)? == Some(header.updated_at) => {
+                index.find_in(&record.id, &words, MAX_SESSION_FIND_MATCHES, cancel)?
+            }
+            _ => find_in_thread(
+                &threads_conn,
+                &schema,
+                &record.id,
+                &words,
+                MAX_SESSION_FIND_MATCHES,
+                cancel,
+            )?,
+        }
     };
     let mut matches = Vec::with_capacity(raw_matches.len().min(MAX_SESSION_FIND_MATCHES));
     let mut seen = HashSet::with_capacity(raw_matches.len());
@@ -153,7 +304,9 @@ pub(super) fn handle_session_outline(
     profile: &Path,
     session: Option<&str>,
     sessions: &[(String, String)],
+    cancel: Option<&AtomicBool>,
 ) -> Result<Value, &'static str> {
+    check_cancelled(cancel)?;
     let Some(session_id) = session.and_then(parse_entry_id) else {
         return Err("session_not_started");
     };
@@ -227,8 +380,13 @@ pub(super) fn handle_session_outline(
     let mut truncated = false;
     let home = process_home_dir();
     let home_ref = home.as_deref();
+    let mut seen_rows = 0usize;
 
     while let Some(row) = rows.next().map_err(|_| ERR_NEEDS_HOST)? {
+        if seen_rows & 63 == 0 {
+            check_cancelled(cancel)?;
+        }
+        seen_rows += 1;
         let raw_entry_id: String = row.get(0).map_err(|_| ERR_NEEDS_HOST)?;
         let raw_title = match row.get_ref(3).map_err(|_| ERR_NEEDS_HOST)? {
             ValueRef::Text(bytes) => Some(

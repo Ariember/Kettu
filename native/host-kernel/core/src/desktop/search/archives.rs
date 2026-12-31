@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use rusqlite::params;
 use serde_json::{Map, Value, json};
@@ -15,7 +16,7 @@ use super::redact::{
 };
 use super::state::{
     ERR_NEEDS_HOST, MAX_SAFE_INT, ProfileCatalog, SearchCandidate, SearchSnippet, SessionMeta,
-    harness_of, inspect_threads_schema, is_fake_agent_id, is_valid_agent_id,
+    check_cancelled, harness_of, inspect_threads_schema, is_fake_agent_id, is_valid_agent_id,
     is_valid_archive_wire_harness, json_safe_nonneg_u64, open_threads_db, read_column,
     read_thread_header, validate_profile_root,
 };
@@ -386,7 +387,9 @@ impl ArchiveSearchState {
         profile: &Path,
         data: &Value,
         now_ms: u64,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Value, &'static str> {
+        check_cancelled(cancel)?;
         let Some(obj) = data.as_object() else {
             return Err("invalid_request");
         };
@@ -398,7 +401,7 @@ impl ArchiveSearchState {
         }
 
         match obj.get("request").and_then(Value::as_str) {
-            Some("read") => self.handle_read(profile, obj, now_ms),
+            Some("read") => self.handle_read(profile, obj, now_ms, cancel),
             Some("cancel") => self.handle_cancel(obj),
             Some("restore" | "review" | "delete") => {
                 // Search grants are strictly read-only and must never authorize mutations.
@@ -454,7 +457,9 @@ impl ArchiveSearchState {
         profile: &Path,
         obj: &Map<String, Value>,
         now_ms: u64,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Value, &'static str> {
+        check_cancelled(cancel)?;
         if obj.keys().any(|k| {
             !matches!(
                 k.as_str(),
@@ -504,7 +509,8 @@ impl ArchiveSearchState {
         let home_ref = home.as_deref();
 
         let mut transcript = if !older {
-            let (rows, older_cursor) = read_transcript_window(profile, &grant, None, home_ref)?;
+            let (rows, older_cursor) =
+                read_transcript_window(profile, &grant, None, home_ref, cancel)?;
             ArchiveTranscript {
                 key,
                 older: older_cursor,
@@ -524,7 +530,13 @@ impl ArchiveSearchState {
                     return Err("operation_restricted");
                 };
                 let (rows, next_older) =
-                    read_transcript_window(profile, &grant, Some(before), home_ref)?;
+                    match read_transcript_window(profile, &grant, Some(before), home_ref, cancel) {
+                        Ok(result) => result,
+                        Err(err) => {
+                            self.transcript = Some(existing);
+                            return Err(err);
+                        }
+                    };
                 if let Some(next_pos) = next_older
                     && next_pos >= before
                 {
@@ -537,6 +549,12 @@ impl ArchiveSearchState {
         };
 
         // Post-read TOCTOU check: ensure archival state did not change while reading threads.db.
+        if let Err(err) = check_cancelled(cancel) {
+            if older {
+                self.transcript = Some(transcript);
+            }
+            return Err(err);
+        }
         verify_grant_against_profile(profile, &grant)?;
 
         let entries = take_messages(&mut transcript);
@@ -745,7 +763,9 @@ fn read_transcript_window(
     grant: &ArchiveGrant,
     before: Option<i64>,
     home: Option<&str>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(Vec<TranscriptMessage>, Option<i64>), &'static str> {
+    check_cancelled(cancel)?;
     let Some(conn) = open_threads_db(profile)? else {
         return Ok((Vec::new(), None));
     };
@@ -778,6 +798,7 @@ fn read_transcript_window(
     let limit = SNAPSHOT_WINDOW_ROWS + 1;
     let mut cursor = before;
     for _ in 0..MAX_TRANSCRIPT_SCAN_CHUNKS {
+        check_cancelled(cancel)?;
         let mut raw_rows: Vec<(i64, String)> = Vec::new();
         let has_more = match (schema.has_json_zstd, cursor) {
             (true, None) => {

@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rusqlite::types::Value as SqlValue;
@@ -19,6 +20,7 @@ use super::fold::build_snippet;
 use super::session::title_without_ahead;
 
 pub(super) const ERR_NEEDS_HOST: &str = "needs_host";
+pub(super) const ERR_CANCELLED: &str = "cancelled";
 pub(super) const SEARCH_INDEX_FILE: &str = "search-5.db";
 pub(super) const INDEX_FORMAT: &str = "5";
 pub(super) const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
@@ -29,7 +31,17 @@ const MAX_JSON_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SMALL_JSON_BYTES: usize = 4 * 1024 * 1024;
 const SQLITE_BUSY_TIMEOUT_MS: u64 = 250;
 const THREAD_DB_SCHEMA_VERSION: i64 = 20;
+const BOT_CONFIG_MAX_VERSION: u64 = 1;
 pub(super) const HOST_IS_WINDOWS: bool = cfg!(windows);
+
+#[inline]
+pub(super) fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<(), &'static str> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        Err(ERR_CANCELLED)
+    } else {
+        Ok(())
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Symlink/reparse-safe filesystem helpers
@@ -326,6 +338,41 @@ pub(super) struct ProfileCatalog {
     scratch_roots: Vec<String>,
     bot_roots: Vec<String>,
     exclude_archived_bot_work: bool,
+    bot_show_work_in_projects: HashMap<String, bool>,
+}
+
+fn is_safe_bot_segment(bot_id: &str) -> bool {
+    !bot_id.is_empty()
+        && bot_id != "."
+        && bot_id != ".."
+        && !bot_id.contains('/')
+        && !bot_id.contains('\\')
+        && !bot_id.contains('\0')
+        && !bot_id.chars().any(char::is_control)
+}
+
+fn load_bot_show_work_in_projects(profile: &Path, bot_id: &str) -> Result<bool, &'static str> {
+    if !is_safe_bot_segment(bot_id) {
+        return Err(ERR_NEEDS_HOST);
+    }
+    let Some(raw) = read_safe_json(profile, &["bots", bot_id, "bot.json"], MAX_SMALL_JSON_BYTES)?
+    else {
+        return Ok(false);
+    };
+    let obj = raw.as_object().ok_or(ERR_NEEDS_HOST)?;
+    if obj.get("id").and_then(Value::as_str) != Some(bot_id) {
+        return Err(ERR_NEEDS_HOST);
+    }
+    if let Some(ver) = obj.get("version")
+        && json_safe_nonneg_u64(ver).is_none_or(|v| v > BOT_CONFIG_MAX_VERSION)
+    {
+        return Err(ERR_NEEDS_HOST);
+    }
+    match obj.get("showWorkInProjects") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(false),
+        Some(Value::Bool(true)) => Ok(true),
+        Some(_) => Err(ERR_NEEDS_HOST),
+    }
 }
 
 fn strip_windows_prefix(value: &str) -> String {
@@ -724,6 +771,18 @@ impl ProfileCatalog {
             }
         }
 
+        let mut bot_show_work_in_projects = HashMap::new();
+        for record in sessions.values() {
+            if record.origin == "bot_work"
+                && record.bot_visibility.is_none()
+                && let Some(bot_id) = record.bot_id.as_deref()
+                && !bot_show_work_in_projects.contains_key(bot_id)
+            {
+                let shown = load_bot_show_work_in_projects(profile, bot_id)?;
+                bot_show_work_in_projects.insert(bot_id.to_owned(), shown);
+            }
+        }
+
         Ok(Self {
             sessions_present,
             sessions,
@@ -733,6 +792,7 @@ impl ProfileCatalog {
             scratch_roots,
             bot_roots,
             exclude_archived_bot_work,
+            bot_show_work_in_projects,
         })
     }
 
@@ -847,9 +907,33 @@ impl ProfileCatalog {
         match record.bot_visibility.as_deref() {
             Some("project") => Ok(true),
             Some("bot_private") => Ok(false),
-            None if record.bot_id.is_none() => Ok(false),
-            _ => Err(ERR_NEEDS_HOST),
+            None => match record.bot_id.as_deref() {
+                None => Ok(false),
+                Some(bot_id) => self
+                    .bot_show_work_in_projects
+                    .get(bot_id)
+                    .copied()
+                    .ok_or(ERR_NEEDS_HOST),
+            },
+            Some(_) => Err(ERR_NEEDS_HOST),
         }
+    }
+
+    pub(super) fn validate_bot_work_visibility(&self) -> Result<(), &'static str> {
+        for record in self.sessions.values() {
+            let _ = self.is_bot_work_visible(record)?;
+        }
+        Ok(())
+    }
+
+    /// Returns all session IDs excluded from the derived `search-5.db` index, matching
+    /// `ThreadPages::searchExcludedSessionIds`.
+    pub(super) fn excluded_session_ids(&self) -> HashSet<String> {
+        self.sessions
+            .values()
+            .filter(|rec| self.is_search_index_excluded(rec))
+            .map(|rec| rec.id.clone())
+            .collect()
     }
 
     pub(super) fn is_search_index_excluded(&self, record: &SessionMeta) -> bool {
@@ -1015,7 +1099,13 @@ pub(super) fn inspect_threads_schema(conn: &Connection) -> Result<ThreadsSchema,
     })
 }
 
-pub(super) fn read_thread_marks(conn: &Connection) -> Result<HashMap<String, i64>, &'static str> {
+pub(super) struct ThreadState {
+    pub(super) updated_at: i64,
+}
+
+pub(super) fn read_thread_states(
+    conn: &Connection,
+) -> Result<HashMap<String, ThreadState>, &'static str> {
     let mut stmt = conn
         .prepare("SELECT session_id, updated_at FROM threads")
         .map_err(|_| ERR_NEEDS_HOST)?;
@@ -1024,9 +1114,26 @@ pub(super) fn read_thread_marks(conn: &Connection) -> Result<HashMap<String, i64
     while let Some(row) = rows.next().map_err(|_| ERR_NEEDS_HOST)? {
         let session_id: String = row.get(0).map_err(|_| ERR_NEEDS_HOST)?;
         let updated_at: i64 = row.get(1).map_err(|_| ERR_NEEDS_HOST)?;
-        out.insert(session_id, updated_at);
+        out.insert(session_id, ThreadState { updated_at });
     }
     Ok(out)
+}
+
+pub(super) fn read_thread_state(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Option<ThreadState>, &'static str> {
+    conn.query_row(
+        "SELECT updated_at FROM threads WHERE session_id = ?1",
+        [session_id],
+        |row| {
+            Ok(ThreadState {
+                updated_at: row.get(0)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|_| ERR_NEEDS_HOST)
 }
 
 pub(super) fn read_thread_header(
@@ -1078,6 +1185,18 @@ pub(super) struct SessionFindHit {
     pub(super) occurrences: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct BuildProgress {
+    pub(super) done: i64,
+    pub(super) total: i64,
+}
+
+pub(super) enum SearchIndexProbe {
+    Missing,
+    Ready(SearchIndexDb),
+    Damaged,
+}
+
 pub(super) struct SearchIndexDb {
     conn: Connection,
     has_fts: bool,
@@ -1106,40 +1225,168 @@ fn bind_sql_values(stmt: &mut Statement<'_>, params: &[SqlValue]) -> Result<(), 
     Ok(())
 }
 
+fn probe_search_db_sidecars(profile: &Path) -> Result<bool, &'static str> {
+    let mut has_any = false;
+    for suffix in ["search-5.db-wal", "search-5.db-shm", "search-5.db-journal"] {
+        if let Some((_, meta)) = probe_rel_entry(profile, &["state", suffix])? {
+            if !meta.is_file() {
+                return Err(ERR_NEEDS_HOST);
+            }
+            if meta.len() > 0 {
+                has_any = true;
+            }
+        }
+    }
+    Ok(has_any)
+}
+
 impl SearchIndexDb {
-    pub(super) fn open(profile: &Path) -> Result<Option<Self>, &'static str> {
-        let Some(conn) = open_readonly_db(profile, &["state", SEARCH_INDEX_FILE])? else {
-            return Ok(None);
+    /// Probes `<profile>/state/search-5.db` read-only, distinguishing missing, healthy, and
+    /// damaged/incompatible regular files from symlink/reparse or I/O safety errors (`Err`).
+    pub(super) fn probe(profile: &Path) -> Result<SearchIndexProbe, &'static str> {
+        let Some((path, meta)) = probe_rel_entry(profile, &["state", SEARCH_INDEX_FILE])? else {
+            return if probe_search_db_sidecars(profile)? {
+                Ok(SearchIndexProbe::Damaged)
+            } else {
+                Ok(SearchIndexProbe::Missing)
+            };
         };
+        if !meta.is_file() {
+            return Err(ERR_NEEDS_HOST);
+        }
+        // Reject symlink / reparse point swaps before handing the path to SQLite.
+        let guard = open_safe_regular_file(&path, &meta)?;
+        drop(guard);
+
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut side = path.as_os_str().to_owned();
+            side.push(suffix);
+            match fs::symlink_metadata(&side) {
+                Ok(side_meta) => {
+                    if is_symlink_or_reparse(&side_meta) || !side_meta.is_file() {
+                        return Err(ERR_NEEDS_HOST);
+                    }
+                    if suffix == "-journal" && side_meta.len() > 0 {
+                        return Ok(SearchIndexProbe::Damaged);
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(_) => return Err(ERR_NEEDS_HOST),
+            }
+        }
+
+        let Ok(conn) = super::super::read_database(&path) else {
+            return Ok(SearchIndexProbe::Damaged);
+        };
+        if conn
+            .busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))
+            .is_err()
+        {
+            return Err(ERR_NEEDS_HOST);
+        }
         let mut format_ok = false;
         let mut fts_meta = false;
         {
-            let mut stmt = conn
-                .prepare("SELECT key, value FROM meta")
-                .map_err(|_| ERR_NEEDS_HOST)?;
-            let mut rows = stmt.query([]).map_err(|_| ERR_NEEDS_HOST)?;
-            while let Some(row) = rows.next().map_err(|_| ERR_NEEDS_HOST)? {
-                let key: String = row.get(0).map_err(|_| ERR_NEEDS_HOST)?;
-                let val: String = row.get(1).map_err(|_| ERR_NEEDS_HOST)?;
-                match key.as_str() {
-                    "format" => format_ok = val == INDEX_FORMAT,
-                    "fts" => fts_meta = val == "1",
-                    _ => {}
+            let Ok(mut stmt) = conn.prepare("SELECT key, value FROM meta") else {
+                return Ok(SearchIndexProbe::Damaged);
+            };
+            let Ok(mut rows) = stmt.query([]) else {
+                return Ok(SearchIndexProbe::Damaged);
+            };
+            loop {
+                match rows.next() {
+                    Ok(Some(row)) => {
+                        let Ok(key) = row.get::<_, String>(0) else {
+                            return Ok(SearchIndexProbe::Damaged);
+                        };
+                        let Ok(val) = row.get::<_, String>(1) else {
+                            return Ok(SearchIndexProbe::Damaged);
+                        };
+                        match key.as_str() {
+                            "format" => format_ok = val == INDEX_FORMAT,
+                            "fts" => fts_meta = val == "1",
+                            _ => {}
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => return Ok(SearchIndexProbe::Damaged),
                 }
             }
         }
         if !format_ok {
-            return Err(ERR_NEEDS_HOST);
+            return Ok(SearchIndexProbe::Damaged);
         }
-        // Verify required index tables exist so damaged or partial databases fail closed.
-        conn.prepare("SELECT session_id, updated_at FROM source LIMIT 0")
+        if conn
+            .prepare("SELECT session_id, updated_at FROM source LIMIT 0")
+            .is_err()
+        {
+            return Ok(SearchIndexProbe::Damaged);
+        }
+        if conn
+            .prepare(
+                "SELECT session_id, pos, entry_id, role, global, text, folded FROM message LIMIT 0",
+            )
+            .is_err()
+        {
+            return Ok(SearchIndexProbe::Damaged);
+        }
+        let has_fts = if fts_meta {
+            match conn.prepare("SELECT 1 FROM message_fts LIMIT 0") {
+                Ok(_) => true,
+                Err(err) => {
+                    let msg = err.to_string().to_ascii_lowercase();
+                    if msg.contains("no such module") || msg.contains("no such tokenizer") {
+                        false
+                    } else {
+                        return Ok(SearchIndexProbe::Damaged);
+                    }
+                }
+            }
+        } else {
+            false
+        };
+        Ok(SearchIndexProbe::Ready(Self { conn, has_fts }))
+    }
+
+    pub(super) fn open(profile: &Path) -> Result<Option<Self>, &'static str> {
+        match Self::probe(profile)? {
+            SearchIndexProbe::Missing => Ok(None),
+            SearchIndexProbe::Ready(db) => Ok(Some(db)),
+            SearchIndexProbe::Damaged => Err(ERR_NEEDS_HOST),
+        }
+    }
+
+    pub(super) fn build(&self) -> Result<Option<BuildProgress>, &'static str> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key, value FROM meta WHERE key IN ('build_done', 'build_total')")
             .map_err(|_| ERR_NEEDS_HOST)?;
-        conn.prepare(
-            "SELECT session_id, pos, entry_id, role, global, text, folded FROM message LIMIT 0",
-        )
-        .map_err(|_| ERR_NEEDS_HOST)?;
-        let has_fts = fts_meta && conn.prepare("SELECT 1 FROM message_fts LIMIT 0").is_ok();
-        Ok(Some(Self { conn, has_fts }))
+        let mut rows = stmt.query([]).map_err(|_| ERR_NEEDS_HOST)?;
+        let mut done: Option<i64> = None;
+        let mut total: Option<i64> = None;
+        while let Some(row) = rows.next().map_err(|_| ERR_NEEDS_HOST)? {
+            let key = row
+                .get_ref(0)
+                .map_err(|_| ERR_NEEDS_HOST)?
+                .as_str()
+                .map_err(|_| ERR_NEEDS_HOST)?;
+            let val = row
+                .get_ref(1)
+                .map_err(|_| ERR_NEEDS_HOST)?
+                .as_str()
+                .map_err(|_| ERR_NEEDS_HOST)?;
+            if let Ok(parsed) = val.parse::<i64>() {
+                match key {
+                    "build_done" => done = Some(parsed),
+                    "build_total" => total = Some(parsed),
+                    _ => {}
+                }
+            }
+        }
+        Ok(match (done, total) {
+            (Some(done), Some(total)) => Some(BuildProgress { done, total }),
+            _ => None,
+        })
     }
 
     pub(super) fn marks(&self) -> Result<HashMap<String, i64>, &'static str> {
@@ -1168,10 +1415,15 @@ impl SearchIndexDb {
             .map_err(|_| ERR_NEEDS_HOST)
     }
 
-    pub(super) fn find(&self, words: &[String]) -> Result<Vec<SearchCandidate>, &'static str> {
+    pub(super) fn find(
+        &self,
+        words: &[String],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<SearchCandidate>, &'static str> {
         if words.is_empty() {
             return Ok(Vec::new());
         }
+        check_cancelled(cancel)?;
         let mut long: Vec<&str> = Vec::new();
         let mut short: Vec<&str> = Vec::new();
         for word in words {
@@ -1211,7 +1463,12 @@ impl SearchIndexDb {
         bind_sql_values(&mut stmt, &params)?;
         let mut rows = stmt.raw_query();
         let mut out = Vec::new();
+        let mut seen_rows = 0usize;
         while let Some(row) = rows.next().map_err(|_| ERR_NEEDS_HOST)? {
+            if seen_rows & 63 == 0 {
+                check_cancelled(cancel)?;
+            }
+            seen_rows += 1;
             out.push(SearchCandidate {
                 session_id: row.get(0).map_err(|_| ERR_NEEDS_HOST)?,
                 pos: row.get(1).map_err(|_| ERR_NEEDS_HOST)?,
@@ -1226,10 +1483,12 @@ impl SearchIndexDb {
         &self,
         word: &str,
         picks: &[&SearchCandidate],
+        cancel: Option<&AtomicBool>,
     ) -> Result<HashMap<String, SearchSnippet>, &'static str> {
         if picks.is_empty() {
             return Ok(HashMap::new());
         }
+        check_cancelled(cancel)?;
         let mut stmt = self
             .conn
             .prepare(
@@ -1238,6 +1497,7 @@ impl SearchIndexDb {
             .map_err(|_| ERR_NEEDS_HOST)?;
         let mut out = HashMap::with_capacity(picks.len());
         for pick in picks {
+            check_cancelled(cancel)?;
             let mut rows = stmt
                 .query(rusqlite::params![pick.session_id.as_str(), pick.pos])
                 .map_err(|_| ERR_NEEDS_HOST)?;
@@ -1288,10 +1548,12 @@ impl SearchIndexDb {
         session_id: &str,
         words: &[String],
         limit: usize,
+        cancel: Option<&AtomicBool>,
     ) -> Result<(Vec<SessionFindHit>, bool), &'static str> {
         if words.is_empty() || limit == 0 {
             return Ok((Vec::new(), false));
         }
+        check_cancelled(cancel)?;
         let mut hit_words: Vec<String> = words.iter().filter(|w| !w.is_empty()).cloned().collect();
         hit_words.sort_unstable();
         hit_words.dedup();
@@ -1315,7 +1577,12 @@ impl SearchIndexDb {
         let mut rows = stmt.raw_query();
         let mut matches = Vec::with_capacity(limit.min(64));
         let mut capped = false;
+        let mut seen_rows = 0usize;
         while let Some(row) = rows.next().map_err(|_| ERR_NEEDS_HOST)? {
+            if seen_rows & 63 == 0 {
+                check_cancelled(cancel)?;
+            }
+            seen_rows += 1;
             if matches.len() >= limit {
                 capped = true;
                 break;

@@ -8,10 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
-use super::{
-    MAX_ROOT_LEN, is_absolute_root_path, is_symlink_or_reparse, path_key_for,
-    trim_trailing_separators,
-};
+use super::{MAX_ROOT_LEN, is_absolute_root_path, is_symlink_or_reparse, path_key_for};
 
 const MAX_STORE_JSON_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PROJECT_FOLDERS: usize = 64;
@@ -480,62 +477,20 @@ pub(super) fn handle_roots(
     Ok(json!({ "roots": wire }))
 }
 
-/// Checks whether `profile/state/file-encodings.json` defines an encoding override for this
-/// project/file so `read`/`probe`/`preview`/`write` can delegate before any side effects.
-pub(super) fn has_encoding_override(
-    profile: Option<&Path>,
-    base: &Path,
+/// Returns the primary project folder path owning `target_root` from `profile/state/projects.json`,
+/// or `Ok(None)` when no registered project matches.
+pub(super) fn primary_project_path_for(
+    profile: &Path,
     target_root: &Path,
-    rel_path: &str,
-) -> Result<bool, &'static str> {
-    let Some(profile) = profile else {
-        return Ok(false);
+) -> Result<Option<PathBuf>, &'static str> {
+    let Some(target_str) = target_root.to_str() else {
+        return Ok(None);
     };
-    let Some(raw) = read_safe_state_json(profile, "file-encodings.json")? else {
-        return Ok(false);
-    };
-    let obj = raw.as_object().ok_or("needs_host")?;
-    if obj.get("version").and_then(Value::as_u64) != Some(1) {
-        return Err("needs_host");
-    }
-    let projects = obj
-        .get("projects")
-        .and_then(Value::as_object)
-        .ok_or("needs_host")?;
-    if projects.is_empty() {
-        return Ok(false);
-    }
-
-    let file_key = if cfg!(windows) {
-        rel_path.to_lowercase()
-    } else {
-        rel_path.to_owned()
-    };
-
-    for root in [base, target_root] {
-        let Some(root_str) = root.to_str() else {
-            continue;
-        };
-        let key = trim_trailing_separators(&path_key_for(root_str, cfg!(windows)), cfg!(windows));
-        let Some(record) = projects.get(&key) else {
-            continue;
-        };
-        let Some(rec_obj) = record.as_object() else {
-            return Err("needs_host");
-        };
-        if rec_obj.get("encoding").and_then(Value::as_str).is_some() {
-            return Ok(true);
-        }
-        if let Some(files) = rec_obj.get("files").and_then(Value::as_object)
-            && files
-                .get(&file_key)
-                .and_then(Value::as_object)
-                .and_then(|f| f.get("encoding"))
-                .and_then(Value::as_str)
-                .is_some()
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    let projects = load_stored_projects(profile)?;
+    let owner = projects.iter().find(|proj| {
+        std::iter::once(proj.path.as_str())
+            .chain(proj.folders.iter().map(String::as_str))
+            .any(|folder| same_workspace_root(folder, target_str))
+    });
+    Ok(owner.map(|proj| PathBuf::from(&proj.path)))
 }

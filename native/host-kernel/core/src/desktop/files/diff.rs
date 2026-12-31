@@ -7,9 +7,9 @@
 //!
 //! Reuses `git_read` hardened read-only Git execution (`--no-optional-locks`,
 //! `GIT_OPTIONAL_LOCKS=0`, safe repo config / submodule / filter guards).
-//! Delegates nested-subdirectory repos, encoding overrides, non-UTF-8/UTF-16
-//! decoding, external filters, and ambiguous refs to `Err("needs_host")`
-//! before producing any imprecise result.
+//! Decodes UTF-8, UTF-16, and persisted/detected legacy encodings natively via
+//! `encoding.rs`; delegates nested-subdirectory repos, external filters, and
+//! ambiguous refs to `Err("needs_host")` before producing any imprecise result.
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -19,12 +19,16 @@ use std::path::{Component, Path};
 
 use serde_json::{Map, Value, json};
 
+use super::encoding::{
+    EncodingChoice, PatchSide, decode_patch, decode_sides, decode_text, load_encoding_choice,
+    resolve_encoding_place,
+};
 use super::git_read;
 use super::roots;
 use super::{
-    BINARY_PROBE_BYTES, CanonicalRoot, check_optional_fields, has_utf16_bom, is_bidi_control,
-    is_gone_error, is_sensitive_file, is_symlink_or_reparse, path_key, redact_log_text,
-    require_safe_path, utf16_len, validate_root, within_key,
+    CanonicalRoot, check_optional_fields, is_bidi_control, is_gone_error, is_sensitive_file,
+    is_symlink_or_reparse, open_verified_regular_file, path_key, redact_log_text,
+    require_safe_path, resolve_confined, utf16_len, validate_root, within_key,
 };
 
 const NEEDS_HOST: &str = "needs_host";
@@ -129,15 +133,6 @@ pub(super) fn handle_diff(
         Some(_) => return Err("invalid_request"),
     };
 
-    if roots::has_encoding_override(profile, base, &target_root, rel_path)? {
-        return Err(NEEDS_HOST);
-    }
-    if let Some(old) = old_path
-        && roots::has_encoding_override(profile, base, &target_root, old)?
-    {
-        return Err(NEEDS_HOST);
-    }
-
     let canonical_root = validate_root(&target_root)?;
     let Some(repo) = git_read::resolve_git_toplevel(&canonical_root)? else {
         // Matches `git.fileDiff` throwing `notRepository` -> safe `request_failed`.
@@ -148,6 +143,16 @@ pub(super) fn handle_diff(
         // the outer repo root; delegate rather than guessing path prefix translation.
         return Err(NEEDS_HOST);
     }
+
+    let place = resolve_encoding_place(
+        profile,
+        base,
+        workspace_root,
+        &target_root,
+        &canonical_root.path,
+        rel_path,
+    )?;
+    let choice = load_encoding_choice(profile, &place)?;
 
     let old_name = old_path.unwrap_or(rel_path);
     let (old_side, new_side, commit_revs): (RawSide, RawSide, Option<(String, String)>) =
@@ -185,46 +190,41 @@ pub(super) fn handle_diff(
             }
         };
 
-    // Delegate UTF-16 BOM sides so host decoding and encoding labels match exactly.
-    if old_side.bytes().is_some_and(has_utf16_bom) || new_side.bytes().is_some_and(has_utf16_bom) {
-        return Err(NEEDS_HOST);
-    }
-
-    let binary = old_side.is_binary()
-        || new_side.is_binary()
-        || old_side.bytes().is_some_and(has_nul_in_probe)
-        || new_side.bytes().is_some_and(has_nul_in_probe);
-
-    if binary {
-        return Ok(json!({
+    let binary_response = |chosen: Option<&str>| {
+        json!({
             "kind": "binary",
             "path": rel_path,
             "encoding": {
                 "before": Value::Null,
                 "after": Value::Null,
-                "chosen": Value::Null,
+                "chosen": chosen,
             },
-        }));
-    }
+        })
+    };
 
-    let old_text = match old_side.bytes() {
-        Some(bytes) => Some(std::str::from_utf8(bytes).map_err(|_| NEEDS_HOST)?),
-        None => None,
-    };
-    let new_text = match new_side.bytes() {
-        Some(bytes) => Some(std::str::from_utf8(bytes).map_err(|_| NEEDS_HOST)?),
-        None => None,
-    };
+    if old_side.is_binary() || new_side.is_binary() {
+        return Ok(binary_response(choice.file.map(|e| e.as_str())));
+    }
 
     let too_large = old_side.is_too_large() || new_side.is_too_large();
     if too_large {
+        if old_side
+            .bytes()
+            .is_some_and(|b| decode_text(b, choice, None).is_none())
+            || new_side
+                .bytes()
+                .is_some_and(|b| decode_text(b, choice, None).is_none())
+        {
+            return Ok(binary_response(choice.file.map(|e| e.as_str())));
+        }
         if old_side.is_present() && new_side.is_present() {
             return build_large_patch_view(
-                &canonical_root.path,
+                &canonical_root,
                 rel_path,
                 old_path,
                 git_ref,
                 commit_revs.as_ref().map(|(p, c)| (p.as_str(), c.as_str())),
+                choice,
             );
         }
         return Ok(json!({
@@ -234,12 +234,59 @@ pub(super) fn handle_diff(
         }));
     }
 
-    build_text_diff_view(rel_path, old_path, git_ref, old_text, new_text)
-}
+    let (old_text, new_text, before_enc, after_enc, chosen_enc) =
+        match (old_side.bytes(), new_side.bytes()) {
+            (Some(a), Some(b)) => {
+                let sides = decode_sides(a, b, choice);
+                let (Some(old_dec), Some(new_dec)) = (sides.before, sides.after) else {
+                    return Ok(binary_response(choice.file.map(|e| e.as_str())));
+                };
+                let chosen = old_dec.chosen.or(new_dec.chosen).map(|e| e.as_str());
+                (
+                    Some(old_dec.text),
+                    Some(new_dec.text),
+                    Some(old_dec.encoding.as_str()),
+                    Some(new_dec.encoding.as_str()),
+                    chosen,
+                )
+            }
+            (Some(a), None) => {
+                let Some(old_dec) = decode_text(a, choice, None) else {
+                    return Ok(binary_response(choice.file.map(|e| e.as_str())));
+                };
+                (
+                    Some(old_dec.text),
+                    None,
+                    Some(old_dec.encoding.as_str()),
+                    None,
+                    old_dec.chosen.map(|e| e.as_str()),
+                )
+            }
+            (None, Some(b)) => {
+                let Some(new_dec) = decode_text(b, choice, None) else {
+                    return Ok(binary_response(choice.file.map(|e| e.as_str())));
+                };
+                (
+                    None,
+                    Some(new_dec.text),
+                    None,
+                    Some(new_dec.encoding.as_str()),
+                    new_dec.chosen.map(|e| e.as_str()),
+                )
+            }
+            (None, None) => (None, None, None, None, choice.file.map(|e| e.as_str())),
+        };
 
-fn has_nul_in_probe(bytes: &[u8]) -> bool {
-    let window = &bytes[..bytes.len().min(BINARY_PROBE_BYTES)];
-    memchr::memchr(0, window).is_some()
+    build_text_diff_view(
+        rel_path,
+        old_path,
+        git_ref,
+        old_text.as_deref(),
+        new_text.as_deref(),
+        before_enc,
+        after_enc,
+        chosen_enc,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -711,13 +758,68 @@ fn has_single_section_and_hunk(patch: &str) -> bool {
     sections == 1 && has_hunk
 }
 
+fn read_patch_sample(
+    canonical_root: &CanonicalRoot,
+    rel_path: &str,
+    old_name: &str,
+    commit_revs: Option<(&str, &str)>,
+    side: PatchSide,
+) -> Option<Vec<u8>> {
+    const SAMPLE_LIMIT: usize = 32 * 1024;
+    match (commit_revs, side) {
+        (None, PatchSide::After) => {
+            let target = resolve_confined(canonical_root, rel_path, true).ok()?;
+            let (mut file, _) = open_verified_regular_file(&target).ok()?;
+            let mut buf = Vec::with_capacity(SAMPLE_LIMIT);
+            (&mut file)
+                .take(SAMPLE_LIMIT as u64)
+                .read_to_end(&mut buf)
+                .ok()?;
+            Some(buf)
+        }
+        (None, PatchSide::Before) => {
+            let spec = format!("HEAD:{old_name}");
+            git_read::run_git_ro_bytes_bounded(
+                &canonical_root.path,
+                &["cat-file", "blob", &spec],
+                DIFF_EXTRA_CONFIG,
+                DIFF_EXTRA_ENV,
+                SAMPLE_LIMIT,
+                true,
+            )
+            .ok()
+            .filter(|out| out.code == Some(0) || out.truncated)
+            .map(|out| out.stdout)
+        }
+        (Some((parent, commit)), side) => {
+            let spec = match side {
+                PatchSide::Before => format!("{parent}:{old_name}"),
+                PatchSide::After => format!("{commit}:{rel_path}"),
+            };
+            git_read::run_git_ro_bytes_bounded(
+                &canonical_root.path,
+                &["cat-file", "blob", &spec],
+                DIFF_EXTRA_CONFIG,
+                DIFF_EXTRA_ENV,
+                SAMPLE_LIMIT,
+                true,
+            )
+            .ok()
+            .filter(|out| out.code == Some(0) || out.truncated)
+            .map(|out| out.stdout)
+        }
+    }
+}
+
 fn build_large_patch_view(
-    repo_root: &Path,
+    canonical_root: &CanonicalRoot,
     rel_path: &str,
     old_path: Option<&str>,
     git_ref: Option<&str>,
     commit_revs: Option<(&str, &str)>,
+    choice: EncodingChoice,
 ) -> Result<Value, &'static str> {
+    let repo_root = &canonical_root.path;
     let old_name = old_path.unwrap_or(rel_path);
     let renamed = old_path.is_some_and(|old| old != rel_path);
 
@@ -776,7 +878,7 @@ fn build_large_patch_view(
             return Ok(json!({
                 "kind": "binary",
                 "path": rel_path,
-                "encoding": { "before": Value::Null, "after": Value::Null, "chosen": Value::Null },
+                "encoding": { "before": Value::Null, "after": Value::Null, "chosen": choice.file.map(|e| e.as_str()) },
             }));
         }
         let lossy = String::from_utf8_lossy(&out.stdout);
@@ -803,11 +905,14 @@ fn build_large_patch_view(
         return Ok(json!({
             "kind": "binary",
             "path": rel_path,
-            "encoding": { "before": Value::Null, "after": Value::Null, "chosen": Value::Null },
+            "encoding": { "before": Value::Null, "after": Value::Null, "chosen": choice.file.map(|e| e.as_str()) },
         }));
     }
 
-    let patch = std::str::from_utf8(&out.stdout).map_err(|_| NEEDS_HOST)?;
+    let decoded = decode_patch(&out.stdout, choice, |side| {
+        read_patch_sample(canonical_root, rel_path, old_name, commit_revs, side)
+    });
+    let patch = decoded.patch.as_str();
     if out.stdout.len() > DIFF_PATCH_MAX_BYTES {
         let reason = if has_long_patch_line(patch, DIFF_PATCH_MAX_LINE_CHARS) {
             "long-lines"
@@ -847,9 +952,9 @@ fn build_large_patch_view(
         "hunks": parsed.hunks,
         "truncated": parsed.truncated,
         "encoding": {
-            "before": "utf-8",
-            "after": "utf-8",
-            "chosen": Value::Null,
+            "before": decoded.before.as_str(),
+            "after": decoded.after.as_str(),
+            "chosen": decoded.chosen.map(|e| e.as_str()),
         },
     }))
 }
@@ -1140,17 +1245,21 @@ fn diff_lines_bounded<'a>(
     Some(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_text_diff_view(
     rel_path: &str,
     old_path: Option<&str>,
     git_ref: Option<&str>,
     old_text: Option<&str>,
     new_text: Option<&str>,
+    before_enc: Option<&str>,
+    after_enc: Option<&str>,
+    chosen_enc: Option<&str>,
 ) -> Result<Value, &'static str> {
     let encoding = json!({
-        "before": old_text.map(|_| "utf-8"),
-        "after": new_text.map(|_| "utf-8"),
-        "chosen": Value::Null,
+        "before": before_enc,
+        "after": after_enc,
+        "chosen": chosen_enc,
     });
     let before = old_text.unwrap_or("");
     let after = new_text.unwrap_or("");
