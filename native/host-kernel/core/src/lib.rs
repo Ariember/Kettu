@@ -4,6 +4,8 @@
 
 #[cfg(feature = "desktop")]
 pub mod desktop;
+#[cfg(windows)]
+pub mod dpapi;
 pub mod git;
 pub mod protocol;
 pub mod pty;

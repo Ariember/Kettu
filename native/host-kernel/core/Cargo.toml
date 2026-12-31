@@ -10,13 +10,25 @@ description = "Shared pure-Rust services for Kettu host and desktop crates"
 [features]
 tokio-process = ["dep:tokio"]
 remote = ["dep:base64", "dep:flate2", "dep:sha2"]
-desktop = ["remote", "dep:notify", "dep:encoding_rs", "dep:getrandom", "dep:jiff", "dep:rusqlite", "dep:regex", "dep:tempfile", "dep:time", "dep:unicode-normalization", "dep:zstd"]
+desktop = [
+    "dep:form_urlencoded", "dep:futures-util", "dep:hmac", "dep:subtle",
+    "dep:tokio", "tokio/rt", "tokio/time", "tokio/macros", "tokio/net", "tokio/sync", "tokio/io-util",
+    "dep:tokio-tungstenite",
+    "remote", "dep:notify", "dep:encoding_rs", "dep:getrandom", "dep:jiff",
+    "dep:quick-xml", "dep:reqwest", "dep:rusqlite", "dep:regex", "dep:tempfile",
+    "dep:snow", "dep:time", "dep:toml", "dep:unicode-normalization", "dep:zip", "dep:zstd",
+]
 
 [dependencies]
 base64 = { version = "0.22", optional = true }
 encoding_rs = { version = "0.8", optional = true }
 flate2 = { version = "1", optional = true }
+form_urlencoded = { version = "1.2.3", optional = true }
+futures-util = { version = "0.3", features = ["sink"], optional = true }
 getrandom = { version = "0.3", optional = true }
+hmac = { version = "0.12.1", optional = true }
+quick-xml = { version = "0.41", optional = true }
+reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "json", "rustls-tls"], optional = true }
 rusqlite = { version = "0.43", features = ["bundled", "functions"], optional = true }
 jiff = { version = "0.2.46", optional = true }
 memchr = "2"
@@ -28,9 +40,15 @@ unicode-normalization = { version = "0.1.25", optional = true }
 unicode-segmentation = "1"
 unicode-width = "0.2"
 sha2 = { version = "0.10", optional = true }
+subtle = { version = "2.6.1", optional = true }
+snow = { version = "0.10.3", default-features = false, features = ["std", "use-aes-gcm", "use-curve25519", "use-sha2", "use-getrandom"], optional = true }
 tempfile = { version = "3", optional = true }
-time = { version = "0.3.55", features = ["local-offset"], optional = true }
+time = { version = "0.3.55", features = ["local-offset", "parsing"], optional = true }
+tokio = { version = "1", optional = true }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"], optional = true }
+toml = { version = "1.2.3", default-features = false, features = ["std", "parse", "serde"], optional = true }
 
+zip = { version = "6.0", default-features = false, features = ["deflate-flate2"], optional = true }
 zstd = { version = "0.13", default-features = false, optional = true }
 
 [target.'cfg(windows)'.dependencies]
@@ -39,6 +57,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_IO",

@@ -13,6 +13,11 @@ visual-tests = ["gpui/test-support", "gpui/profiler", "gpui_platform/test-suppor
 
 [dependencies]
 async-channel = "2.5"
+base64 = "0.22"
+httparse = "1.10"
+if-addrs = { version = "0.16", features = ["link-local"] }
+socket2 = "0.6"
+subtle = "2.6"
 smol = "2"
 fastrand = "2.5"
 getrandom = "0.3.4"
