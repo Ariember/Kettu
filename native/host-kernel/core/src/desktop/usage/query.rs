@@ -1,9 +1,12 @@
 //! Local Rust implementation of the desktop `usage` service (`status`, `saveQuotaPrefs`,
-//! `load`, cached quotas and delegation for explicit live network or log scans).
+//! `load`, cached quotas, explicit live quota refresh for supported external HTTP providers and
+//! installed CLIs, and delegation for unsupported hosts or log scans).
 //!
 //! Uses a single sequential SQLite primary-key scan over `buckets` with integer-interned
 //! agent/model/project keys and cached pricing/project lookup so multi-year `all` snapshots
 //! stay fast and bounded in memory with minimal heap allocations.
+
+mod live;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -13,12 +16,14 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use time::{OffsetDateTime, UtcOffset};
 
+use super::locations::ScanEnv;
 use super::prefs::{
     WireUsageQuotaPrefs, has_forbidden_chars, is_valid_source_key, parse_save_request,
     read_quota_prefs, write_quota_prefs,
 };
 use super::pricing::{PriceEntry, canonical_model, price_for, prices_as_of};
-use super::profile_meta::{ProfileMeta, WirePlanCard, sort_agent_ids};
+use super::profile_meta::{ProfileMeta, sort_agent_ids};
+use super::scan::{LocalSyncReport, sync_local_logs_with};
 use super::time_ranges::{
     CLOCK_DAYS, ClockZone, CompareKind, DAY_MS, DayRange, MAX_USAGE_DAYS, RangeKind, add_days_with,
     clock_zones_with, comparison_with, day_of_with, day_starts_with, heatmap_range_with,
@@ -71,8 +76,13 @@ struct ParsedLoadRequest {
 enum ParsedServiceRequest {
     Status,
     CachedLimits(&'static str),
-    RefreshLimits,
-    RefreshExternalQuotas,
+    RefreshLimits {
+        agent_id: Option<String>,
+    },
+    RefreshExternalQuotas {
+        source_key: Option<String>,
+        force: bool,
+    },
     SaveQuotaPrefs(WireUsageQuotaPrefs),
     Load(ParsedLoadRequest),
 }
@@ -221,15 +231,6 @@ struct WireUsageStatus {
     has_log_error: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct WireExternalQuotas {
-    groups: Vec<Value>,
-    hidden_merged_count: usize,
-    total_merged_count: usize,
-    updated_at: u64,
-}
-
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct WireUsageSnapshot {
@@ -253,8 +254,8 @@ struct WireUsageSnapshot {
     hours_summary: Option<WireUsageSummary>,
     same_time_summary: Option<WireUsageSummary>,
     status: WireUsageStatus,
-    limits: Vec<WirePlanCard>,
-    external_quotas: WireExternalQuotas,
+    limits: Vec<live::WirePlanCardOut>,
+    external_quotas: live::WireExternalQuotasOut,
     quota_prefs: WireUsageQuotaPrefs,
     unreported_agents: Vec<String>,
     agent_names: BTreeMap<String, String>,
@@ -298,6 +299,7 @@ fn parse_request(data: &Value) -> Result<ParsedServiceRequest, &'static str> {
             {
                 return Err("invalid_request");
             }
+            let mut parsed_agent_id = None;
             if let Some(agent_id) = obj.get("agentId") {
                 let Some(s) = agent_id.as_str() else {
                     return Err("invalid_request");
@@ -305,9 +307,12 @@ fn parse_request(data: &Value) -> Result<ParsedServiceRequest, &'static str> {
                 if !is_real_agent(s) {
                     return Err("invalid_request");
                 }
+                parsed_agent_id = Some(s.to_owned());
             }
             Ok(if data["refresh"] == true {
-                ParsedServiceRequest::RefreshLimits
+                ParsedServiceRequest::RefreshLimits {
+                    agent_id: parsed_agent_id,
+                }
             } else {
                 ParsedServiceRequest::CachedLimits("limits")
             })
@@ -324,6 +329,7 @@ fn parse_request(data: &Value) -> Result<ParsedServiceRequest, &'static str> {
                     return Err("unexpected_field");
                 }
             }
+            let mut parsed_source_key = None;
             if let Some(sk) = obj.get("sourceKey") {
                 let Some(s) = sk.as_str() else {
                     return Err("invalid_request");
@@ -331,13 +337,19 @@ fn parse_request(data: &Value) -> Result<ParsedServiceRequest, &'static str> {
                 if !is_valid_source_key(s) {
                     return Err("invalid_request");
                 }
+                parsed_source_key = Some(s.to_owned());
             }
-            if let Some(force) = obj.get("force")
-                && !force.is_boolean()
-            {
-                return Err("invalid_request");
+            let mut force = false;
+            if let Some(f) = obj.get("force") {
+                let Some(b) = f.as_bool() else {
+                    return Err("invalid_request");
+                };
+                force = b;
             }
-            Ok(ParsedServiceRequest::RefreshExternalQuotas)
+            Ok(ParsedServiceRequest::RefreshExternalQuotas {
+                source_key: parsed_source_key,
+                force,
+            })
         }
         "saveQuotaPrefs" => Ok(ParsedServiceRequest::SaveQuotaPrefs(parse_save_request(
             obj,
@@ -449,6 +461,20 @@ pub(super) fn service_with<F>(
 where
     F: Fn(OffsetDateTime) -> Result<UtcOffset, &'static str>,
 {
+    service_with_env(profile, raw, data, now, offset_at, None)
+}
+
+pub(super) fn service_with_env<F>(
+    profile: &Path,
+    raw: &Value,
+    data: &Value,
+    now: i64,
+    offset_at: &F,
+    scan_env: Option<&ScanEnv>,
+) -> Result<Value, &'static str>
+where
+    F: Fn(OffsetDateTime) -> Result<UtcOffset, &'static str>,
+{
     match parse_request(data)? {
         ParsedServiceRequest::SaveQuotaPrefs(prefs) => {
             write_quota_prefs(profile, &prefs)?;
@@ -457,21 +483,22 @@ where
                 "quotaPrefs": prefs,
             }))
         }
-        // Live network plan limits, external quota polling, and log scans must never be fabricated.
-        ParsedServiceRequest::RefreshLimits | ParsedServiceRequest::RefreshExternalQuotas => {
-            Err(NEEDS_HOST)
+        ParsedServiceRequest::RefreshLimits { agent_id } => {
+            live::handle_refresh_limits(profile, raw, agent_id.as_deref(), now)
+        }
+        ParsedServiceRequest::RefreshExternalQuotas { source_key, force } => {
+            live::handle_refresh_external_quotas(profile, raw, source_key.as_deref(), force, now)
         }
         ParsedServiceRequest::CachedLimits(action) => {
             let parsed = parse_settings(raw)?;
             let meta = ProfileMeta::load(profile, &parsed)?;
-            // The external provider registry is memory-only and starts with the live agent host.
-            // A cold snapshot has the same coverage as a local usage history load.
+            let (limits, external_quotas) = live::cached_reconciled_quotas(profile, &meta);
             Ok(json!({
                 "action": action,
-                "limits": meta.limits(),
+                "limits": limits,
                 "agentNames": meta.agent_names(),
                 "quotaPrefs": read_quota_prefs(profile),
-                "externalQuotas": WireExternalQuotas::default()
+                "externalQuotas": external_quotas,
             }))
         }
         ParsedServiceRequest::Status => {
@@ -483,7 +510,7 @@ where
                     query_stats(&conn)?
                 }
             };
-            let status = build_status(&parsed, &stats);
+            let status = build_status(&parsed, &stats, None);
             Ok(json!({
                 "action": "status",
                 "status": status,
@@ -512,10 +539,30 @@ where
             } else {
                 None
             };
-            if req.is_sync {
-                return Err(NEEDS_HOST);
-            }
-            load_snapshot(profile, raw, &req, now, today, custom_range, offset_at)
+            let sync_report = if req.is_sync {
+                let parsed = parse_settings(raw)?;
+                let owned_env;
+                let env_ref = match scan_env {
+                    Some(e) => e,
+                    None => {
+                        owned_env = ScanEnv::from_process();
+                        &owned_env
+                    }
+                };
+                Some(sync_local_logs_with(profile, &parsed, env_ref, now)?)
+            } else {
+                None
+            };
+            load_snapshot(
+                profile,
+                raw,
+                &req,
+                now,
+                today,
+                custom_range,
+                sync_report.as_ref(),
+                offset_at,
+            )
         }
     }
 }
@@ -524,25 +571,37 @@ where
 // Source resolution & status projection (parity with `attribution.rs` & `manager.ts`)
 // ---------------------------------------------------------------------------
 
-fn build_status(parsed: &ParsedSettings, stats: &UsageStatsSummary) -> WireUsageStatus {
+fn build_status(
+    parsed: &ParsedSettings,
+    stats: &UsageStatsSummary,
+    sync_report: Option<&LocalSyncReport>,
+) -> WireUsageStatus {
     let mut found_agents = Vec::new();
     let mut seen = HashSet::new();
     let mut log_earliest: Option<i64> = None;
+    let synced_found: HashSet<&str> = sync_report
+        .map(|r| r.found_agents.iter().map(String::as_str).collect())
+        .unwrap_or_default();
 
     for slot in &parsed.readers {
         if !is_real_agent(&slot.agent_id) || slot.shared_with.is_some() {
             continue;
         }
-        if let Some(stat) = stats.logs.get(&slot.agent_id)
-            && stat.rows > 0
-        {
+        let stat = stats.logs.get(&slot.agent_id);
+        let has_rows = stat.is_some_and(|s| s.rows > 0);
+        let found_in_sync = synced_found.contains(slot.agent_id.as_str());
+        if has_rows || found_in_sync {
             if seen.insert(slot.agent_id.as_str()) {
                 found_agents.push(slot.agent_id.clone());
             }
-            log_earliest = Some(match log_earliest {
-                Some(prev) => prev.min(stat.first),
-                None => stat.first,
-            });
+            if let Some(s) = stat
+                && s.rows > 0
+            {
+                log_earliest = Some(match log_earliest {
+                    Some(prev) => prev.min(s.first),
+                    None => s.first,
+                });
+            }
         }
     }
 
@@ -551,10 +610,10 @@ fn build_status(parsed: &ParsedSettings, stats: &UsageStatsSummary) -> WireUsage
         scanning: None,
         record_since: stats.record_since,
         unavailable: false,
-        latest_synced_at: None,
+        latest_synced_at: sync_report.and_then(|r| r.latest_synced_at),
         found_agents,
         log_earliest,
-        has_log_error: false,
+        has_log_error: sync_report.is_some_and(|r| r.has_log_error),
     }
 }
 
@@ -1197,6 +1256,7 @@ fn clock_hour_for_quarter(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_snapshot<F>(
     profile: &Path,
     raw: &Value,
@@ -1204,6 +1264,7 @@ fn load_snapshot<F>(
     now: i64,
     today: i64,
     custom_range: Option<DayRange>,
+    sync_report: Option<&LocalSyncReport>,
     offset_at: &F,
 ) -> Result<Value, &'static str>
 where
@@ -1228,7 +1289,7 @@ where
         Some(p) => Some(validate_project_filter(p, &meta, conn.as_ref())?),
     };
 
-    let status = build_status(&parsed, &stats);
+    let status = build_status(&parsed, &stats, sync_report);
     let sources_computer = resolve_sources(UsageScope::Computer, &parsed, &stats);
     let sources_kettu = resolve_sources(UsageScope::Kettu, &parsed, &stats);
     let sources_main = match req.scope {
@@ -1563,9 +1624,10 @@ where
         None
     };
 
+    let (limits, external_quotas) = live::cached_reconciled_quotas(profile, &meta);
     let unreported_agents = meta.unreported_agents(&agents);
     let snapshot = WireUsageSnapshot {
-        action: "load",
+        action: if req.is_sync { "sync" } else { "load" },
         generated_at: now,
         today,
         range: req.range.as_wire(),
@@ -1584,8 +1646,8 @@ where
         hours_summary,
         same_time_summary,
         status,
-        limits: meta.limits().to_vec(),
-        external_quotas: WireExternalQuotas::default(),
+        limits,
+        external_quotas,
         quota_prefs,
         unreported_agents,
         agent_names: meta.agent_names().clone(),

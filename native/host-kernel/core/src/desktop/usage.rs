@@ -1,15 +1,19 @@
 //! Direct local desktop handlers for usage:
 //! - `today`: read persisted totals including completed imports. Only explicit sync scans logs.
-//! - `service`: local usage snapshots, cached plan limits and quota preferences.
+//! - `service`: local usage snapshots, local external log sync, cached plan limits and quota preferences.
+//! - `sync`, `clear_record`, `reimport`, `settings_action`: usage actions routed from desktop settings.
 //!
-//! Any condition requiring database creation/migration/recovery, live network plan-limit
-//! fetching, external log scanning, or unsafe symlink/reparse traversal returns
-//! `Err("needs_host")` so the caller delegates to the Node.js host.
+//! Any condition requiring database migration/recovery, live network plan-limit
+//! fetching, unsupported external log formats present on disk, or unsafe symlink/reparse
+//! traversal returns `Err("needs_host")` BEFORE any mutation so the caller delegates to the Node.js host.
 
+mod db;
+mod locations;
 mod prefs;
 mod pricing;
 mod profile_meta;
 mod query;
+mod scan;
 mod time_ranges;
 
 #[cfg(test)]
@@ -23,12 +27,13 @@ use std::path::{Path, PathBuf};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, params};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use time::{OffsetDateTime, UtcOffset};
 
+use locations::ScanEnv;
 use pricing::{PriceEntry, price_for};
 use profile_meta::default_harness_name;
-use time_ranges::local_day_bounds_with;
+use time_ranges::{local_day_bounds_with, now_ms};
 
 const NEEDS_HOST: &str = "needs_host";
 const SCHEMA_VERSION: i64 = 11;
@@ -86,6 +91,7 @@ const REQUIRED_BUCKET_COLUMNS: &[&str] = &[
 struct AddedAgentEntry {
     id: String,
     name: String,
+    config_dir: String,
     shared_config: bool,
 }
 
@@ -107,7 +113,9 @@ struct RegisteredAgentMeta {
 struct ParsedSettings {
     from_computer: bool,
     readers: Vec<ReaderSlot>,
+    added_agents: Vec<AddedAgentEntry>,
     disabled_log_agents: HashSet<String>,
+    custom_log_paths: HashMap<String, Vec<String>>,
     agent_order: Vec<String>,
     scratch_root: Option<String>,
     scratch_session_subdirs: bool,
@@ -158,16 +166,113 @@ struct DayTotals {
     unpriced: u64,
 }
 
-/// Handles desktop `usage` service requests (`load`, `status`, `saveQuotaPrefs`).
+/// Handles desktop `usage` service requests (`load`, `sync`, `status`, `limits`,
+/// `externalQuotas`, `saveQuotaPrefs`).
 ///
 /// Accepts raw profile `settings.json` JSON (`raw`) and the untrusted request payload
 /// (`data`). Invalid requests return safe error codes directly (`invalid_request`,
 /// `unexpected_field`, `unsupported_op`, `project_unavailable`, `operation_restricted`)
-/// without waking Node. Actions that require live network quota fetches or external log
-/// scanning (`sync`, explicit plan and external quota refreshes), or corrupt/
-/// unmigrated database states, return `Err("needs_host")`.
+/// without waking Node. Actions that require live network quota fetches (explicit plan
+/// and external quota refreshes), unsupported external log formats present on disk, or
+/// corrupt/unmigrated database states return `Err("needs_host")` before any mutation.
 pub fn service(profile: &Path, raw: &Value, data: &Value) -> Result<Value, &'static str> {
     query::service(profile, raw, data)
+}
+
+/// Handles desktop `settings` action `sync` (`{ "action": "sync" }`).
+/// Runs local external agent log scan & import when `usage.fromComputer` is enabled.
+pub fn sync(profile: &Path, settings: &Value) -> Result<Value, &'static str> {
+    let env = ScanEnv::from_process();
+    sync_with(profile, settings, &env, now_ms()?)
+}
+
+fn sync_with(
+    profile: &Path,
+    settings: &Value,
+    env: &ScanEnv,
+    now: i64,
+) -> Result<Value, &'static str> {
+    let parsed = parse_settings(settings)?;
+    scan::sync_local_logs_with(profile, &parsed, env, now)?;
+    Ok(json!({ "synced": true }))
+}
+
+/// Handles desktop `settings` action `clearRecord` (`{ "action": "clearRecord", "confirm": true }`).
+pub fn clear_record(profile: &Path, data: &Value) -> Result<Value, &'static str> {
+    let Some(obj) = data.as_object() else {
+        return Err("invalid_request");
+    };
+    if obj.len() != 2
+        || obj.get("action").and_then(Value::as_str) != Some("clearRecord")
+        || obj.get("confirm").and_then(Value::as_bool) != Some(true)
+    {
+        return Err("invalid_request");
+    }
+    scan::clear_local_record(profile)?;
+    Ok(json!({ "cleared": true }))
+}
+
+/// Handles desktop `settings` action `reimport`
+/// (`{ "action": "reimport", "agentId": "<id>", "confirm": true }`).
+pub fn reimport(profile: &Path, settings: &Value, data: &Value) -> Result<Value, &'static str> {
+    let env = ScanEnv::from_process();
+    reimport_with(profile, settings, data, &env, now_ms()?)
+}
+
+fn reimport_with(
+    profile: &Path,
+    settings: &Value,
+    data: &Value,
+    env: &ScanEnv,
+    now: i64,
+) -> Result<Value, &'static str> {
+    let Some(obj) = data.as_object() else {
+        return Err("invalid_request");
+    };
+    if obj.len() != 3
+        || obj.get("action").and_then(Value::as_str) != Some("reimport")
+        || obj.get("confirm").and_then(Value::as_bool) != Some(true)
+    {
+        return Err("invalid_request");
+    }
+    let Some(agent_id) = obj.get("agentId").and_then(Value::as_str) else {
+        return Err("invalid_request");
+    };
+    if !is_valid_agent_id(agent_id) {
+        return Err("invalid_request");
+    }
+    let parsed = parse_settings(settings)?;
+    scan::reimport_local_agent_with(profile, &parsed, agent_id, env, now)?;
+    Ok(json!({ "reimported": true }))
+}
+
+/// Convenience dispatcher for usage-owned actions routed through the desktop `settings` service:
+/// `today`, `sync`, `clearRecord`, and `reimport`. Unrecognized actions return `Err("needs_host")`.
+pub fn settings_action(
+    profile: &Path,
+    settings: &Value,
+    data: &Value,
+) -> Result<Value, &'static str> {
+    let Some(obj) = data.as_object() else {
+        return Err("invalid_request");
+    };
+    match obj.get("action").and_then(Value::as_str) {
+        Some("today") => {
+            if obj.len() != 1 {
+                return Err("unexpected_field");
+            }
+            today(profile, settings)
+        }
+        Some("sync") => {
+            if obj.len() != 1 {
+                return Err("unexpected_field");
+            }
+            sync(profile, settings)
+        }
+        Some("clearRecord") => clear_record(profile, data),
+        Some("reimport") => reimport(profile, settings, data),
+        _ => Err(NEEDS_HOST),
+    }
 }
 
 /// Returns the service DATA value for desktop `settings` action `today`.
@@ -275,6 +380,7 @@ fn parse_settings(settings: &Value) -> Result<ParsedSettings, &'static str> {
     // Desktop defaults `usage.fromComputer` to false (`live-settings.ts`).
     let mut from_computer = false;
     let mut disabled_log_agents = HashSet::new();
+    let mut custom_log_paths: HashMap<String, Vec<String>> = HashMap::new();
     if let Some(usage_val) = root.get("usage") {
         let Some(usage_obj) = usage_val.as_object() else {
             return Err(NEEDS_HOST);
@@ -299,6 +405,34 @@ fn parse_settings(settings: &Value) -> Result<ParsedSettings, &'static str> {
                 }
             }
         }
+        if let Some(custom_val) = usage_obj.get("customLogPaths")
+            && !custom_val.is_null()
+        {
+            let Some(map) = custom_val.as_object() else {
+                return Err(NEEDS_HOST);
+            };
+            for (agent_id, list_val) in map {
+                if !is_valid_agent_id(agent_id) {
+                    continue;
+                }
+                let Some(items) = list_val.as_array() else {
+                    continue;
+                };
+                let mut cleaned = Vec::new();
+                let mut seen = HashSet::new();
+                for item in items {
+                    if let Some(s) = item.as_str() {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+                            cleaned.push(trimmed.to_owned());
+                        }
+                    }
+                }
+                if !cleaned.is_empty() {
+                    custom_log_paths.insert(agent_id.clone(), cleaned);
+                }
+            }
+        }
     }
 
     let mut added_agents = Vec::new();
@@ -319,9 +453,10 @@ fn parse_settings(settings: &Value) -> Result<ParsedSettings, &'static str> {
             let Some(name) = obj.get("name").and_then(Value::as_str) else {
                 return Err(NEEDS_HOST);
             };
-            if !obj.get("configDir").is_some_and(Value::is_string)
-                || !obj.get("created").is_some_and(Value::is_boolean)
-            {
+            let Some(config_dir) = obj.get("configDir").and_then(Value::as_str) else {
+                return Err(NEEDS_HOST);
+            };
+            if !obj.get("created").is_some_and(Value::is_boolean) {
                 return Err(NEEDS_HOST);
             }
             let shared_config = match obj.get("sharedConfig") {
@@ -332,6 +467,7 @@ fn parse_settings(settings: &Value) -> Result<ParsedSettings, &'static str> {
             added_agents.push(AddedAgentEntry {
                 id: id.to_owned(),
                 name: name.to_owned(),
+                config_dir: config_dir.to_owned(),
                 shared_config,
             });
         }
@@ -388,11 +524,14 @@ fn parse_settings(settings: &Value) -> Result<ParsedSettings, &'static str> {
     }
 
     let registered_agents = collect_registered_agents(root, &added_agents, &disabled_agents);
+    let readers = build_active_readers(&added_agents);
 
     Ok(ParsedSettings {
         from_computer,
-        readers: build_active_readers(&added_agents),
+        readers,
+        added_agents,
         disabled_log_agents,
+        custom_log_paths,
         agent_order,
         scratch_root,
         scratch_session_subdirs,

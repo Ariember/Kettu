@@ -280,3 +280,95 @@ pub(super) fn price_for(model: &str) -> Result<Option<&'static PriceEntry>, &'st
     let preview = format!("{base}-preview");
     Ok(lookup_price(catalog, &preview))
 }
+
+/// Returns whether a model identifier is an unresolved Antigravity placeholder enum
+/// (`^model_placeholder_[a-z0-9_]+$`, ASCII case-insensitive).
+pub(super) fn is_agy_placeholder_model(model: &str) -> bool {
+    let trimmed = model.trim();
+    let bytes = trimmed.as_bytes();
+    let prefix = b"model_placeholder_";
+    if bytes.len() <= prefix.len() {
+        return false;
+    }
+    if !bytes[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        return false;
+    }
+    bytes[prefix.len()..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+pub(super) fn is_unresolved_model(model: &str) -> bool {
+    model.is_empty() || is_agy_placeholder_model(model)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct KeepsNewerFields<'a> {
+    pub(super) model: &'a str,
+    pub(super) input: i64,
+    pub(super) output: i64,
+    pub(super) reasoning: Option<i64>,
+    pub(super) cache_read: i64,
+    pub(super) cache_write: i64,
+    pub(super) cache_write_1h: i64,
+    pub(super) cost: Option<f64>,
+}
+
+/// Record deduplication comparator matching `usage_stats/pricing.rs::keeps_newer_core`.
+pub(super) fn keeps_newer(stored: &KeepsNewerFields<'_>, next: &KeepsNewerFields<'_>) -> bool {
+    if next.output != stored.output {
+        return next.output > stored.output;
+    }
+    let next_total = next
+        .input
+        .saturating_add(next.output)
+        .saturating_add(next.reasoning.unwrap_or(0))
+        .saturating_add(next.cache_read)
+        .saturating_add(next.cache_write);
+    let stored_total = stored
+        .input
+        .saturating_add(stored.output)
+        .saturating_add(stored.reasoning.unwrap_or(0))
+        .saturating_add(stored.cache_read)
+        .saturating_add(stored.cache_write);
+    if next_total != stored_total {
+        return next_total > stored_total;
+    }
+    if next.cache_write_1h != stored.cache_write_1h {
+        return next.cache_write_1h > stored.cache_write_1h;
+    }
+    if is_unresolved_model(stored.model) && !is_unresolved_model(next.model) {
+        return true;
+    }
+    stored.cost.is_none() && next.cost.is_some()
+}
+
+/// Splits raw ZCode `input_tokens` into non-cached input vs cache read/write,
+/// matching `usage_stats/pricing.rs::resolve_zcode_input_tokens_core`.
+pub(super) fn resolve_zcode_input_tokens(
+    raw_input: i64,
+    output: i64,
+    cache_read: i64,
+    cache_write: i64,
+    reported_total: Option<i64>,
+) -> i64 {
+    let cache_total = cache_read.saturating_add(cache_write);
+    if cache_total == 0 || raw_input == 0 {
+        return raw_input;
+    }
+    if let Some(total) = reported_total
+        && total > 0
+    {
+        let sum_exclusive = raw_input.saturating_add(cache_total).saturating_add(output);
+        let sum_inclusive = raw_input.saturating_add(output);
+        if (sum_exclusive - total).abs() < (sum_inclusive - total).abs() {
+            return raw_input;
+        }
+        return raw_input.saturating_sub(cache_total).max(0);
+    }
+    if raw_input >= cache_read {
+        raw_input.saturating_sub(cache_read).max(0)
+    } else {
+        raw_input
+    }
+}

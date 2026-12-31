@@ -683,12 +683,20 @@ struct RawAgentProviderEntry {
 // Loaded profile metadata for usage `load`
 // ---------------------------------------------------------------------------
 
+struct CachedProviderLimits {
+    id: String,
+    name: Option<String>,
+    limits: Vec<WirePlanLimit>,
+    balances: Vec<WirePlanBalance>,
+}
+
 struct CachedAgentInfo {
     account_kind: Option<String>,
     account_label: Option<String>,
     account_tier: Option<String>,
     limits: Vec<WirePlanLimit>,
     balances: Vec<WirePlanBalance>,
+    providers: Vec<CachedProviderLimits>,
     reports_limits: Option<bool>,
 }
 
@@ -966,6 +974,44 @@ fn load_cached_agents(profile: &Path) -> Result<HashMap<String, CachedAgentInfo>
         limits.sort_by_key(|l| window_sort_rank(&l.window));
         let limits = with_pools(limits);
         let balances = sanitize_cached_balances(entry.get("balances"));
+        let mut providers = Vec::new();
+        if harness_of(id) == "opencode"
+            && let Some(raw_providers) = entry.get("providers").and_then(Value::as_array)
+        {
+            for prov_val in raw_providers {
+                let Some(prov) = prov_val.as_object() else {
+                    continue;
+                };
+                let Some(usage) = prov.get("usage").and_then(Value::as_object) else {
+                    continue;
+                };
+                let mut prov_limits: Vec<WirePlanLimit> = usage
+                    .get("limits")
+                    .and_then(Value::as_array)
+                    .map(|items| items.iter().filter_map(sanitize_cached_limit).collect())
+                    .unwrap_or_default();
+                if prov_limits.is_empty() {
+                    continue;
+                }
+                prov_limits.sort_by_key(|l| window_sort_rank(&l.window));
+                let prov_id = prov
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| safe_display_label(s, 64))
+                    .unwrap_or_else(|| "provider".to_owned());
+                let prov_name = prov
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .and_then(|s| safe_display_label(s, 80));
+                let prov_balances = sanitize_cached_balances(usage.get("balances"));
+                providers.push(CachedProviderLimits {
+                    id: prov_id,
+                    name: prov_name,
+                    limits: prov_limits,
+                    balances: prov_balances,
+                });
+            }
+        }
         let reports_limits = entry
             .get("init")
             .and_then(Value::as_object)
@@ -981,6 +1027,7 @@ fn load_cached_agents(profile: &Path) -> Result<HashMap<String, CachedAgentInfo>
                 account_tier,
                 limits,
                 balances,
+                providers,
                 reports_limits,
             },
         );
@@ -1146,14 +1193,33 @@ fn project_agents_and_cached_limits(
         let Some(info) = cached.get(&id) else {
             continue;
         };
+        let name = agent_names
+            .get(&id)
+            .cloned()
+            .or_else(|| default_harness_name(harness_of(&id)).map(str::to_owned))
+            .unwrap_or_else(|| id.clone());
+        if harness_of(&id) == "opencode"
+            && !info.providers.is_empty()
+            && !official_disabled.contains(&id)
+        {
+            for prov in &info.providers {
+                limits.push(WirePlanCard {
+                    id: format!("{id}:{}", prov.id),
+                    agent_id: id.clone(),
+                    harness_id: harness_of(&id).to_owned(),
+                    agent_name: Some(name.clone()),
+                    name: prov.name.clone().unwrap_or_else(|| name.clone()),
+                    tier: None,
+                    limits: prov.limits.clone(),
+                    balances: prov.balances.clone(),
+                });
+            }
+            reported_agents.insert(id);
+            continue;
+        }
         let has_cached_card = !official_disabled.contains(&id)
             && (!info.limits.is_empty() || !info.balances.is_empty());
         if has_cached_card {
-            let name = agent_names
-                .get(&id)
-                .cloned()
-                .or_else(|| default_harness_name(harness_of(&id)).map(str::to_owned))
-                .unwrap_or_else(|| id.clone());
             limits.push(WirePlanCard {
                 id: id.clone(),
                 agent_id: id.clone(),
