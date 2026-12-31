@@ -274,6 +274,18 @@ pub(crate) fn open_threads_readwrite(profile: &Path) -> Result<Option<Connection
     Ok(Some(conn))
 }
 
+/// Opens an existing `state/threads.db` read-write and verifies the `routine_runs` table exists.
+/// Fails closed with `Err("needs_host")` if the DB or table does not exist or `user_version != 20`.
+pub(crate) fn open_threads_for_runs_write(profile: &Path) -> Result<Connection, &'static str> {
+    let Some(conn) = open_threads_readwrite(profile)? else {
+        return Err(NEEDS_HOST);
+    };
+    if !sqlite_table_exists(&conn, "routine_runs")? {
+        return Err(NEEDS_HOST);
+    }
+    Ok(conn)
+}
+
 pub(crate) fn sqlite_table_exists(conn: &Connection, table: &str) -> Result<bool, &'static str> {
     let found: Option<i64> = conn
         .query_row(
@@ -320,6 +332,13 @@ pub(crate) struct SessionRecordInfo {
     pub(crate) agent_id: Option<String>,
     pub(crate) acp_session_id: Option<String>,
     pub(crate) archived: bool,
+    pub(crate) parent_id: Option<String>,
+    pub(crate) origin: Option<String>,
+    pub(crate) pinned: bool,
+    pub(crate) continued: bool,
+    pub(crate) has_drafts: bool,
+    pub(crate) has_pending: bool,
+    pub(crate) has_worktree: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -392,6 +411,24 @@ impl SessionsIndex {
             let Some(id) = rec.get("id").and_then(Value::as_str) else {
                 continue;
             };
+            let has_drafts = rec
+                .get("draftedOn")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            let has_pending = rec.get("pendingTurn").is_some_and(|v| !v.is_null())
+                || rec
+                    .get("pendingMessages")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+                || rec
+                    .get("queuedMessages")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+                || rec
+                    .get("lastTurn")
+                    .and_then(Value::as_object)
+                    .and_then(|lt| lt.get("continuesAt"))
+                    .is_some_and(|v| !v.is_null());
             by_id.insert(
                 id.to_owned(),
                 SessionRecordInfo {
@@ -405,6 +442,16 @@ impl SessionsIndex {
                         .and_then(Value::as_str)
                         .map(str::to_owned),
                     archived: is_archived(id),
+                    parent_id: rec
+                        .get("parentId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    origin: rec.get("origin").and_then(Value::as_str).map(str::to_owned),
+                    pinned: rec.get("pinnedAt").is_some_and(|v| !v.is_null()),
+                    continued: rec.get("continued") == Some(&Value::Bool(true)),
+                    has_drafts,
+                    has_pending,
+                    has_worktree: rec.get("worktree").is_some_and(|v| !v.is_null()),
                 },
             );
         }
@@ -421,6 +468,60 @@ impl SessionsIndex {
 
     pub(crate) fn is_archived(&self, session_id: &str) -> bool {
         self.by_id.get(session_id).is_some_and(|rec| rec.archived)
+    }
+
+    /// Returns `session_id` together with all descendant session IDs under it.
+    pub(crate) fn family_ids<'a>(&'a self, root_id: &'a str) -> Vec<&'a str> {
+        if !self.by_id.contains_key(root_id) {
+            return Vec::new();
+        }
+        let mut family = vec![root_id];
+        let mut seen = HashSet::new();
+        seen.insert(root_id);
+        let mut cursor = 0usize;
+        while cursor < family.len() {
+            let parent = family[cursor];
+            cursor += 1;
+            for (id, rec) in &self.by_id {
+                if rec.parent_id.as_deref() == Some(parent) && seen.insert(id.as_str()) {
+                    family.push(id.as_str());
+                }
+            }
+        }
+        family
+    }
+
+    /// Checks static retention holds on `session_id` and its descendants, matching
+    /// `src/agent-host/sessions/run-retention.ts::RunRetention::hold`.
+    pub(crate) fn retention_hold(&self, session_id: &str) -> Option<&'static str> {
+        let family = self.family_ids(session_id);
+        if family.is_empty() {
+            return Some("gone");
+        }
+        for id in family {
+            let Some(rec) = self.by_id.get(id) else {
+                continue;
+            };
+            if matches!(rec.origin.as_deref(), Some("bot_main" | "bot_work")) {
+                return Some("bot");
+            }
+            if rec.pinned {
+                return Some("pinned");
+            }
+            if rec.continued {
+                return Some("continued");
+            }
+            if rec.has_drafts {
+                return Some("draft");
+            }
+            if rec.has_pending {
+                return Some("pending");
+            }
+            if rec.has_worktree {
+                return Some("worktree");
+            }
+        }
+        None
     }
 }
 
@@ -461,6 +562,32 @@ pub(crate) fn new_routine_id() -> Result<String, &'static str> {
         "r-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
         b[0], b[1], b[2], b[3], b[4], b[5]
     ))
+}
+
+pub(crate) fn new_run_id() -> Result<String, &'static str> {
+    let mut b = [0u8; 6];
+    getrandom::fill(&mut b).map_err(|_| "request_failed")?;
+    Ok(format!(
+        "run-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5]
+    ))
+}
+
+/// Truncates `text` to at most `max_bytes` UTF-8 bytes without splitting a scalar value,
+/// matching `src/agent-host/routines/results.ts::cutOutput`.
+pub(crate) fn cut_utf8_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    text[..end].to_owned()
 }
 
 pub(crate) fn json_finite_i64(val: Option<&Value>) -> Option<i64> {

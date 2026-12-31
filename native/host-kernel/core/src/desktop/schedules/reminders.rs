@@ -27,6 +27,29 @@ const MAX_DONE: usize = 100;
 const PAGE_SIZE: usize = 500;
 const UNDO_MS: i64 = 8_000;
 const MAX_UNDOS_PER_PROFILE: usize = 512;
+pub const REMINDER_LATE_MS: i64 = 2 * 60_000;
+
+/// Metadata for a reminder that just transitioned `pending -> due`, matching
+/// `src/agent-host/reminders/service.ts::ReminderService::due`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DueReminderAlert {
+    pub id: String,
+    pub session_id: String,
+    pub at: i64,
+    pub due_at: i64,
+    pub note: Option<String>,
+    pub late: bool,
+    pub session_title: Option<String>,
+    pub agent_id: Option<String>,
+}
+
+/// Outcome of evaluating due reminders or session visibility transitions.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemindersDueOutcome {
+    pub events: Vec<Value>,
+    pub fired: Vec<DueReminderAlert>,
+    pub next_due_at: Option<i64>,
+}
 
 const REMINDER_HANDLED: &str = "reminder_handled";
 const REMINDER_CHANGED: &str = "reminder_changed";
@@ -167,6 +190,8 @@ struct ListSnapshot {
 struct ProfileState {
     undos: HashMap<String, UndoEntry>,
     snapshot: Option<ListSnapshot>,
+    hidden: HashSet<String>,
+    hidden_initialized: bool,
 }
 
 static STATE: OnceLock<Mutex<HashMap<PathBuf, ProfileState>>> = OnceLock::new();
@@ -250,28 +275,45 @@ pub(crate) fn handle_with_tz(
 /// Writes atomically to `state/reminders.json` before returning any notification so an
 /// interrupted or failed write never announces a reminder twice. Never writes when nothing changed.
 pub(crate) fn due(profile: &Path, now: i64) -> Result<Vec<Value>, &'static str> {
-    due_with_tz(profile, now, &TzResolver::local())
+    Ok(due_detailed(profile, now)?.events)
 }
 
+#[cfg(test)]
 pub(crate) fn due_with_tz(
     profile: &Path,
     now: i64,
     tz: &TzResolver,
 ) -> Result<Vec<Value>, &'static str> {
+    Ok(due_detailed_with_tz(profile, now, tz)?.events)
+}
+
+/// Evaluates pending reminders at `now`, atomically persists due transitions and timezone-shifted
+/// `wall` updates, and returns wire events, `DueReminderAlert`s (with `late` flag), and `next_due_at`.
+pub(crate) fn due_detailed(profile: &Path, now: i64) -> Result<RemindersDueOutcome, &'static str> {
+    due_detailed_with_tz(profile, now, &TzResolver::local())
+}
+
+pub(crate) fn due_detailed_with_tz(
+    profile: &Path,
+    now: i64,
+    tz: &TzResolver,
+) -> Result<RemindersDueOutcome, &'static str> {
     let sessions = SessionsIndex::load(profile)?;
     if !sessions.file_exists {
-        return Ok(Vec::new());
+        return Ok(RemindersDueOutcome::default());
     }
     let Some(mut reminders) = load_reminders_file(profile)? else {
-        return Ok(Vec::new());
+        return Ok(RemindersDueOutcome::default());
     };
     if reminders.is_empty() {
-        return Ok(Vec::new());
+        return Ok(RemindersDueOutcome::default());
     }
 
     let mut changed = false;
     let mut notifications: Vec<Value> = Vec::new();
+    let mut fired: Vec<DueReminderAlert> = Vec::new();
     let mut clear_undo_sessions: Vec<String> = Vec::new();
+    let mut next_due_at: Option<i64> = None;
 
     for item in &mut reminders {
         if item.status != ReminderStatus::Pending || !sessions.is_active(&item.session_id) {
@@ -279,6 +321,10 @@ pub(crate) fn due_with_tz(
         }
         let effective_at = effective_reminder_at(item, tz)?;
         if effective_at > now {
+            next_due_at = Some(match next_due_at {
+                Some(prev) => prev.min(effective_at),
+                None => effective_at,
+            });
             if effective_at != item.at {
                 item.at = effective_at;
                 item.updated_at = stamp(Some(item), now);
@@ -295,13 +341,29 @@ pub(crate) fn due_with_tz(
         item.updated_at = stamp(Some(item), now);
         changed = true;
         clear_undo_sessions.push(item.session_id.clone());
+        let session_info = sessions.by_id.get(&item.session_id);
+        fired.push(DueReminderAlert {
+            id: item.id.clone(),
+            session_id: item.session_id.clone(),
+            at: item.at,
+            due_at: now,
+            note: item.note.clone(),
+            late: now.saturating_sub(item.at) >= REMINDER_LATE_MS,
+            session_title: session_info.and_then(|s| s.title.clone()),
+            agent_id: session_info.and_then(|s| s.agent_id.clone()),
+        });
         if is_safe_projected(item) {
             notifications.push(changed_event(item));
         }
     }
 
     if !changed {
-        return Ok(Vec::new());
+        sync_hidden_state(profile, &reminders, &sessions);
+        return Ok(RemindersDueOutcome {
+            events: Vec::new(),
+            fired: Vec::new(),
+            next_due_at,
+        });
     }
 
     save_reminders_file(profile, &reminders)?;
@@ -312,9 +374,240 @@ pub(crate) fn due_with_tz(
         for sid in &clear_undo_sessions {
             state.undos.remove(sid);
         }
+        refresh_hidden_in_state(state, &reminders, &sessions);
     });
 
-    Ok(notifications)
+    Ok(RemindersDueOutcome {
+        events: notifications,
+        fired,
+        next_due_at,
+    })
+}
+
+/// Returns whether `session_id` currently has an open (`pending` or `due`) reminder,
+/// matching `ReminderService::hasOpenFor`.
+pub(crate) fn has_open_for(profile: &Path, session_id: &str) -> Result<bool, &'static str> {
+    let Some(reminders) = load_reminders_file(profile)? else {
+        return Ok(false);
+    };
+    Ok(reminders
+        .iter()
+        .any(|r| r.session_id == session_id && r.status != ReminderStatus::Done))
+}
+
+/// Completes a session's open `"due"` reminder with `how: "opened"` (for devices that do not
+/// render reminder controls), matching `SessionReminders::opened`.
+pub(crate) fn mark_opened(
+    profile: &Path,
+    session_id: &str,
+    now: i64,
+) -> Result<(Option<Value>, Vec<Value>), &'static str> {
+    let Some(mut reminders) = load_reminders_file(profile)? else {
+        return Ok((None, Vec::new()));
+    };
+    let Some(idx) = reminders
+        .iter()
+        .position(|r| r.session_id == session_id && r.status == ReminderStatus::Due)
+    else {
+        return Ok((None, Vec::new()));
+    };
+    let item = reminders[idx].clone();
+    let next = SessionReminder {
+        status: ReminderStatus::Done,
+        done_at: Some(now),
+        how: Some(ReminderHow::Opened),
+        updated_at: stamp(Some(&item), now),
+        ..item.clone()
+    };
+    reminders[idx] = next.clone();
+    let trimmed = trim_done_reminders(&mut reminders);
+    save_reminders_file(profile, &reminders)?;
+
+    with_profile_state(profile, |state| {
+        state.snapshot = None;
+        prune_expired_undos(state, now);
+        state.undos.insert(
+            session_id.to_owned(),
+            UndoEntry {
+                id: next.id.clone(),
+                after: next.updated_at,
+                before: Some(item),
+                expires_at: now.saturating_add(UNDO_MS),
+            },
+        );
+        for (trimmed_id, trimmed_sid) in &trimmed {
+            if state
+                .undos
+                .get(trimmed_sid)
+                .is_some_and(|u| &u.id == trimmed_id)
+            {
+                state.undos.remove(trimmed_sid);
+            }
+            state.hidden.remove(trimmed_id);
+        }
+    });
+
+    let mut notifications = Vec::with_capacity(1 + trimmed.len());
+    if is_safe_projected(&next) {
+        notifications.push(changed_event(&next));
+    }
+    for (trimmed_id, _) in trimmed {
+        notifications.push(removed_event(&trimmed_id));
+    }
+    Ok((Some(next.to_value()), notifications))
+}
+
+/// Removes all persisted reminders for a deleted session, matching `SessionReminders::sessionRemoved`.
+pub(crate) fn on_session_removed(
+    profile: &Path,
+    session_id: &str,
+    now: i64,
+) -> Result<Vec<Value>, &'static str> {
+    let Some(mut reminders) = load_reminders_file(profile)? else {
+        with_profile_state(profile, |state| {
+            state.undos.remove(session_id);
+        });
+        return Ok(Vec::new());
+    };
+    let mut removed_ids = Vec::new();
+    reminders.retain(|item| {
+        if item.session_id == session_id {
+            removed_ids.push(item.id.clone());
+            false
+        } else {
+            true
+        }
+    });
+    if removed_ids.is_empty() {
+        with_profile_state(profile, |state| {
+            prune_expired_undos(state, now);
+            state.undos.remove(session_id);
+        });
+        return Ok(Vec::new());
+    }
+    save_reminders_file(profile, &reminders)?;
+    with_profile_state(profile, |state| {
+        state.snapshot = None;
+        prune_expired_undos(state, now);
+        state.undos.remove(session_id);
+        for id in &removed_ids {
+            state.hidden.remove(id);
+        }
+    });
+    Ok(removed_ids.iter().map(|id| removed_event(id)).collect())
+}
+
+/// Reconciles reminder visibility after sessions are archived or restored, matching
+/// `SessionReminders::sessionsChanged`. Emits `removedId` when archived, `changed` when restored,
+/// and immediately fires any restored reminder whose scheduled time passed while archived.
+pub(crate) fn on_sessions_changed(
+    profile: &Path,
+    changed_ids: Option<&[&str]>,
+    check_descendants: bool,
+    now: i64,
+) -> Result<RemindersDueOutcome, &'static str> {
+    on_sessions_changed_with_tz(
+        profile,
+        changed_ids,
+        check_descendants,
+        now,
+        &TzResolver::local(),
+    )
+}
+
+pub(crate) fn on_sessions_changed_with_tz(
+    profile: &Path,
+    changed_ids: Option<&[&str]>,
+    check_descendants: bool,
+    now: i64,
+    tz: &TzResolver,
+) -> Result<RemindersDueOutcome, &'static str> {
+    let sessions = SessionsIndex::load(profile)?;
+    if !sessions.file_exists {
+        return Ok(RemindersDueOutcome::default());
+    }
+    let Some(reminders) = load_reminders_file(profile)? else {
+        return Ok(RemindersDueOutcome::default());
+    };
+    if reminders.is_empty() {
+        return Ok(RemindersDueOutcome::default());
+    }
+
+    let filter: Option<HashSet<&str>> = changed_ids.map(|ids| ids.iter().copied().collect());
+    let (mut events, any_restored, was_initialized) = with_profile_state(profile, |state| {
+        let mut events = Vec::new();
+        let mut any_restored = false;
+        let initialized = state.hidden_initialized;
+        state.hidden_initialized = true;
+        for item in &reminders {
+            if !sessions.by_id.contains_key(&item.session_id) {
+                continue;
+            }
+            let hide = sessions.is_archived(&item.session_id);
+            if let Some(ref set) = filter
+                && !check_descendants
+                && !set.contains(item.session_id.as_str())
+            {
+                if !initialized && hide {
+                    state.hidden.insert(item.id.clone());
+                }
+                continue;
+            }
+            let was_hidden = state.hidden.contains(&item.id);
+            if hide == was_hidden {
+                continue;
+            }
+            state.snapshot = None;
+            if hide {
+                state.hidden.insert(item.id.clone());
+                events.push(removed_event(&item.id));
+            } else {
+                state.hidden.remove(&item.id);
+                if is_safe_projected(item) {
+                    events.push(changed_event(item));
+                }
+                any_restored = true;
+            }
+        }
+        (events, any_restored, initialized)
+    });
+
+    if any_restored || (!was_initialized && filter.is_some()) {
+        let due_outcome = due_detailed_with_tz(profile, now, tz)?;
+        events.extend(due_outcome.events);
+        Ok(RemindersDueOutcome {
+            events,
+            fired: due_outcome.fired,
+            next_due_at: due_outcome.next_due_at,
+        })
+    } else {
+        let next_due_at = next_due_with_tz(profile, now, tz)?;
+        Ok(RemindersDueOutcome {
+            events,
+            fired: Vec::new(),
+            next_due_at,
+        })
+    }
+}
+
+fn sync_hidden_state(profile: &Path, reminders: &[SessionReminder], sessions: &SessionsIndex) {
+    with_profile_state(profile, |state| {
+        refresh_hidden_in_state(state, reminders, sessions);
+    });
+}
+
+fn refresh_hidden_in_state(
+    state: &mut ProfileState,
+    reminders: &[SessionReminder],
+    sessions: &SessionsIndex,
+) {
+    state.hidden.clear();
+    for item in reminders {
+        if sessions.is_archived(&item.session_id) {
+            state.hidden.insert(item.id.clone());
+        }
+    }
+    state.hidden_initialized = true;
 }
 
 /// Read-only helper returning the earliest effective wake epoch ms among pending
@@ -417,6 +710,9 @@ fn handle_list(
     let index = SessionsIndex::load(profile)?;
     let authorized: HashSet<&str> = sessions.iter().map(|(id, _)| id.as_str()).collect();
     let stored = load_reminders_file(profile)?.unwrap_or_default();
+    if index.file_exists {
+        sync_hidden_state(profile, &stored, &index);
+    }
 
     let mut filtered = Vec::new();
     let mut seen = HashSet::new();
@@ -781,6 +1077,7 @@ fn handle_complete(
             {
                 state.undos.remove(trimmed_sid);
             }
+            state.hidden.remove(trimmed_id);
         }
     });
 

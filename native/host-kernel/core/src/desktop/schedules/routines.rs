@@ -17,6 +17,7 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 
+use super::plan_limits::{LimitPause, ModelOptionInfo, pause_view, resolve_routine_model};
 use super::storage::{
     MAX_JSON_BYTES, MAX_SMALL_JSON_BYTES, NEEDS_HOST, SessionsIndex, check_allowed_keys, cut_text,
     decode_entry_json, has_control_chars, json_finite_i64, json_safe_nonneg_i64, new_routine_id,
@@ -148,14 +149,14 @@ pub(crate) fn handle_with_tz(
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
-struct WireProject {
-    path: String,
-    name: String,
-    missing: bool,
+pub(super) struct WireProject {
+    pub(super) path: String,
+    pub(super) name: String,
+    pub(super) missing: bool,
 }
 
 impl WireProject {
-    fn to_value(&self) -> Value {
+    pub(super) fn to_value(&self) -> Value {
         json!({
             "path": self.path,
             "name": self.name,
@@ -165,15 +166,15 @@ impl WireProject {
 }
 
 #[derive(Clone, Debug)]
-struct WireAgent {
-    id: String,
-    name: String,
-    harness_id: String,
-    state: String,
+pub(super) struct WireAgent {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) harness_id: String,
+    pub(super) state: String,
 }
 
 impl WireAgent {
-    fn to_value(&self) -> Value {
+    pub(super) fn to_value(&self) -> Value {
         json!({
             "id": self.id,
             "name": self.name,
@@ -184,13 +185,13 @@ impl WireAgent {
 }
 
 #[derive(Clone, Debug)]
-struct Scope {
-    level: String,
-    web: bool,
+pub(super) struct Scope {
+    pub(super) level: String,
+    pub(super) web: bool,
 }
 
 impl Scope {
-    fn to_value(&self) -> Value {
+    pub(super) fn to_value(&self) -> Value {
         json!({
             "level": self.level,
             "web": self.web,
@@ -199,13 +200,13 @@ impl Scope {
 }
 
 #[derive(Clone, Debug)]
-struct RoutineOption {
-    id: String,
-    value: Value,
+pub(super) struct RoutineOption {
+    pub(super) id: String,
+    pub(super) value: Value,
 }
 
 impl RoutineOption {
-    fn to_value(&self) -> Value {
+    pub(super) fn to_value(&self) -> Value {
         json!({
             "id": self.id,
             "value": self.value,
@@ -214,61 +215,79 @@ impl RoutineOption {
 }
 
 #[derive(Clone, Debug)]
-struct StoredRoutine {
-    raw: Map<String, Value>,
-    id: String,
-    name: String,
-    prompt: String,
-    agent_id: String,
-    project_path: Option<String>,
-    read_roots: Vec<String>,
-    bot_id: Option<String>,
-    inherit_bot_agent: bool,
-    options_count: usize,
-    schedule: ParsedSchedule,
-    scope: Scope,
-    permission_mode: Option<String>,
-    allow_subsessions: bool,
-    report_policy: String,
-    time_limit_minutes: i64,
-    kept_run_sessions: i64,
-    keep_all_run_sessions: bool,
-    enabled: bool,
-    created_at: i64,
-    updated_at: i64,
-    checked_through: i64,
+pub(super) struct StoredRoutine {
+    pub(super) raw: Map<String, Value>,
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) prompt: String,
+    pub(super) agent_id: String,
+    pub(super) project_path: Option<String>,
+    pub(super) read_roots: Vec<String>,
+    pub(super) bot_id: Option<String>,
+    pub(super) inherit_bot_agent: bool,
+    pub(super) options_count: usize,
+    pub(super) schedule: ParsedSchedule,
+    pub(super) scope: Scope,
+    pub(super) permission_mode: Option<String>,
+    pub(super) allow_subsessions: bool,
+    pub(super) report_policy: String,
+    pub(super) time_limit_minutes: i64,
+    pub(super) kept_run_sessions: i64,
+    pub(super) keep_all_run_sessions: bool,
+    pub(super) enabled: bool,
+    pub(super) created_at: i64,
+    pub(super) updated_at: i64,
+    pub(super) checked_through: i64,
+    pub(super) waiting: Option<(String, i64)>,
 }
 
 #[derive(Default)]
-struct RunStats {
-    runs: i64,
-    sessions: i64,
-    unseen_failed: i64,
-    unseen_ended: i64,
-    last: Option<Value>,
-    active: Option<Value>,
+pub(super) struct RunStats {
+    pub(super) runs: i64,
+    pub(super) sessions: i64,
+    pub(super) unseen_failed: i64,
+    pub(super) unseen_ended: i64,
+    pub(super) last: Option<Value>,
+    pub(super) active: Option<Value>,
 }
 
-struct SnapshotData {
-    routines: Vec<Value>,
-    time_zone: String,
-    agents: Vec<Value>,
-    projects: Vec<Value>,
+pub(super) struct SnapshotData {
+    pub(super) routines: Vec<Value>,
+    pub(super) time_zone: String,
+    pub(super) agents: Vec<Value>,
+    pub(super) projects: Vec<Value>,
+}
+
+pub(super) struct SnapshotOpts<'a> {
+    pub(super) allow_active_runs: bool,
+    pub(super) pauses: Option<&'a HashMap<(String, Option<String>), LimitPause>>,
+    pub(super) model_options: Option<&'a HashMap<String, ModelOptionInfo>>,
+}
+
+impl<'a> SnapshotOpts<'a> {
+    pub(super) fn offline() -> Self {
+        Self {
+            allow_active_runs: false,
+            pauses: None,
+            model_options: None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Action handlers
 // ---------------------------------------------------------------------------
 
-fn handle_list(
+pub(super) fn handle_list_opts(
     profile: &Path,
     obj: &Map<String, Value>,
     now: i64,
     tz: &TzResolver,
+    opts: &SnapshotOpts<'_>,
 ) -> Result<(Value, Vec<Value>), &'static str> {
     check_allowed_keys(obj, LIST_KEYS)?;
     let routines = load_routines_file(profile)?;
-    let snap = build_snapshot(profile, &routines, now, tz)?;
+    let snap = build_snapshot_opts(profile, &routines, now, tz, opts)?;
     Ok((
         json!({
             "action": "list",
@@ -282,7 +301,16 @@ fn handle_list(
     ))
 }
 
-fn handle_runs(
+fn handle_list(
+    profile: &Path,
+    obj: &Map<String, Value>,
+    now: i64,
+    tz: &TzResolver,
+) -> Result<(Value, Vec<Value>), &'static str> {
+    handle_list_opts(profile, obj, now, tz, &SnapshotOpts::offline())
+}
+
+pub(super) fn handle_runs(
     profile: &Path,
     obj: &Map<String, Value>,
 ) -> Result<(Value, Vec<Value>), &'static str> {
@@ -317,6 +345,16 @@ fn handle_create(
     obj: &Map<String, Value>,
     now: i64,
     tz: &TzResolver,
+) -> Result<(Value, Vec<Value>), &'static str> {
+    handle_create_opts(profile, obj, now, tz, &SnapshotOpts::offline())
+}
+
+pub(super) fn handle_create_opts(
+    profile: &Path,
+    obj: &Map<String, Value>,
+    now: i64,
+    tz: &TzResolver,
+    opts: &SnapshotOpts<'_>,
 ) -> Result<(Value, Vec<Value>), &'static str> {
     check_allowed_keys(obj, CREATE_KEYS)?;
     let draft = obj
@@ -462,13 +500,15 @@ fn handle_create(
         created_at: now,
         updated_at: now,
         checked_through: now,
+        waiting: None,
     };
 
     routines.push(stored);
 
     // Pre-build the response snapshot before writing routines.json so any `needs_host`
     // condition (host timezone, active runs, SQLite errors) fails closed with zero writes.
-    let snap = build_snapshot_with_loaded(profile, &routines, &agents, &projects, now, tz)?;
+    let snap =
+        build_snapshot_with_loaded_opts(profile, &routines, &agents, &projects, now, tz, opts)?;
     let projected = snap
         .routines
         .iter()
@@ -502,6 +542,18 @@ fn handle_update(
     now: i64,
     tz: &TzResolver,
 ) -> Result<(Value, Vec<Value>), &'static str> {
+    handle_update_opts(profile, obj, now, tz, &SnapshotOpts::offline(), false)
+        .map(|(r, e, _)| (r, e))
+}
+
+pub(super) fn handle_update_opts(
+    profile: &Path,
+    obj: &Map<String, Value>,
+    now: i64,
+    tz: &TzResolver,
+    opts: &SnapshotOpts<'_>,
+    allow_trim_return: bool,
+) -> Result<(Value, Vec<Value>, Option<usize>), &'static str> {
     check_allowed_keys(obj, UPDATE_KEYS)?;
     let routine_id = parse_routine_id(obj.get("routineId").ok_or("invalid_request")?)?;
     let changes = obj
@@ -513,7 +565,16 @@ fn handle_update(
         return Err("invalid_request");
     }
 
-    apply_routine_changes(profile, "update", &routine_id, changes, now, tz)
+    apply_routine_changes_opts(
+        profile,
+        "update",
+        &routine_id,
+        changes,
+        now,
+        tz,
+        opts,
+        allow_trim_return,
+    )
 }
 
 fn handle_toggle(
@@ -521,6 +582,16 @@ fn handle_toggle(
     obj: &Map<String, Value>,
     now: i64,
     tz: &TzResolver,
+) -> Result<(Value, Vec<Value>), &'static str> {
+    handle_toggle_opts(profile, obj, now, tz, &SnapshotOpts::offline())
+}
+
+pub(super) fn handle_toggle_opts(
+    profile: &Path,
+    obj: &Map<String, Value>,
+    now: i64,
+    tz: &TzResolver,
+    opts: &SnapshotOpts<'_>,
 ) -> Result<(Value, Vec<Value>), &'static str> {
     check_allowed_keys(obj, TOGGLE_KEYS)?;
     let routine_id = parse_routine_id(obj.get("routineId").ok_or("invalid_request")?)?;
@@ -530,17 +601,30 @@ fn handle_toggle(
         .ok_or("invalid_request")?;
     let mut changes = Map::new();
     changes.insert("enabled".into(), Value::Bool(enabled));
-    apply_routine_changes(profile, "toggle", &routine_id, &changes, now, tz)
+    apply_routine_changes_opts(
+        profile,
+        "toggle",
+        &routine_id,
+        &changes,
+        now,
+        tz,
+        opts,
+        false,
+    )
+    .map(|(r, e, _)| (r, e))
 }
 
-fn apply_routine_changes(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_routine_changes_opts(
     profile: &Path,
     action_name: &'static str,
     routine_id: &str,
     changes: &Map<String, Value>,
     now: i64,
     tz: &TzResolver,
-) -> Result<(Value, Vec<Value>), &'static str> {
+    opts: &SnapshotOpts<'_>,
+    allow_trim_return: bool,
+) -> Result<(Value, Vec<Value>, Option<usize>), &'static str> {
     let mut routines = load_routines_file(profile)?;
     let Some(idx) = routines.iter().position(|r| r.id == routine_id) else {
         return Err("not_found");
@@ -636,11 +720,17 @@ fn apply_routine_changes(
         validate_schedule(effective_schedule, now, tz)?;
     }
 
-    // If lowering keptRunSessions would require deleting existing run sessions, delegate to Node.
+    // If lowering keptRunSessions would require deleting existing run sessions, delegate to Node
+    // in offline mode, or report the new kept target to the connected-host caller for trimming.
+    let mut trim_kept_target: Option<usize> = None;
     if let Some(new_kept) = new_kept_sessions {
         let keeps_fewer = prev.keep_all_run_sessions || new_kept < prev.kept_run_sessions;
-        if keeps_fewer && count_existing_run_sessions(profile, routine_id)? > new_kept as usize {
-            return Err(NEEDS_HOST);
+        if keeps_fewer {
+            if allow_trim_return {
+                trim_kept_target = Some(new_kept.max(0) as usize);
+            } else if count_existing_run_sessions(profile, routine_id)? > new_kept as usize {
+                return Err(NEEDS_HOST);
+            }
         }
     }
 
@@ -782,6 +872,7 @@ fn apply_routine_changes(
     }
     if new_schedule.is_some() || !effective_enabled {
         next.raw.remove("waiting");
+        next.waiting = None;
     }
     let revised = now.max(prev.updated_at.saturating_add(1));
     next.updated_at = revised;
@@ -791,7 +882,8 @@ fn apply_routine_changes(
 
     // Pre-build the response snapshot before writing routines.json so any `needs_host`
     // condition fails closed without mutating disk.
-    let snap = build_snapshot_with_loaded(profile, &routines, &agents, &projects, now, tz)?;
+    let snap =
+        build_snapshot_with_loaded_opts(profile, &routines, &agents, &projects, now, tz, opts)?;
     let projected = snap
         .routines
         .iter()
@@ -816,6 +908,7 @@ fn apply_routine_changes(
             "event": "changed",
             "routine": projected,
         })],
+        trim_kept_target,
     ))
 }
 
@@ -907,6 +1000,16 @@ fn handle_mark_seen(
     now: i64,
     tz: &TzResolver,
 ) -> Result<(Value, Vec<Value>), &'static str> {
+    handle_mark_seen_opts(profile, obj, now, tz, &SnapshotOpts::offline())
+}
+
+pub(super) fn handle_mark_seen_opts(
+    profile: &Path,
+    obj: &Map<String, Value>,
+    now: i64,
+    tz: &TzResolver,
+    opts: &SnapshotOpts<'_>,
+) -> Result<(Value, Vec<Value>), &'static str> {
     check_allowed_keys(obj, MARK_SEEN_KEYS)?;
     let routine_id = parse_routine_id(obj.get("routineId").ok_or("invalid_request")?)?;
     let routines = load_routines_file(profile)?;
@@ -914,7 +1017,14 @@ fn handle_mark_seen(
         return Err("not_found");
     }
 
-    let snap = mark_runs_seen_and_snapshot(profile, &routines, &[routine_id.as_str()], now, tz)?;
+    let snap = mark_runs_seen_and_snapshot_opts(
+        profile,
+        &routines,
+        &[routine_id.as_str()],
+        now,
+        tz,
+        opts,
+    )?;
     let notifications: Vec<Value> = snap
         .routines
         .iter()
@@ -943,6 +1053,16 @@ fn handle_mark_all_seen(
     now: i64,
     tz: &TzResolver,
 ) -> Result<(Value, Vec<Value>), &'static str> {
+    handle_mark_all_seen_opts(profile, obj, now, tz, &SnapshotOpts::offline())
+}
+
+pub(super) fn handle_mark_all_seen_opts(
+    profile: &Path,
+    obj: &Map<String, Value>,
+    now: i64,
+    tz: &TzResolver,
+    opts: &SnapshotOpts<'_>,
+) -> Result<(Value, Vec<Value>), &'static str> {
     check_allowed_keys(obj, MARK_ALL_SEEN_KEYS)?;
     let arr = obj
         .get("routineIds")
@@ -969,7 +1089,7 @@ fn handle_mark_all_seen(
     }
 
     let id_refs: Vec<&str> = routine_ids.iter().map(String::as_str).collect();
-    let snap = mark_runs_seen_and_snapshot(profile, &routines, &id_refs, now, tz)?;
+    let snap = mark_runs_seen_and_snapshot_opts(profile, &routines, &id_refs, now, tz, opts)?;
     let id_set: HashSet<&str> = routine_ids.iter().map(String::as_str).collect();
     let notifications: Vec<Value> = snap
         .routines
@@ -997,7 +1117,7 @@ fn handle_mark_all_seen(
     ))
 }
 
-fn handle_read_run_session(
+pub(super) fn handle_read_run_session(
     profile: &Path,
     obj: &Map<String, Value>,
 ) -> Result<(Value, Vec<Value>), &'static str> {
@@ -1071,7 +1191,7 @@ fn handle_answer_change(obj: &Map<String, Value>) -> Result<(Value, Vec<Value>),
 // Snapshot & projection builders
 // ---------------------------------------------------------------------------
 
-fn post_commit_err(err: &'static str) -> &'static str {
+pub(super) fn post_commit_err(err: &'static str) -> &'static str {
     // Once a write has committed locally, never return `needs_host` or the broker
     // would start the sidecar and replay the mutation a second time.
     if err == NEEDS_HOST {
@@ -1087,39 +1207,52 @@ fn build_snapshot(
     now: i64,
     tz: &TzResolver,
 ) -> Result<SnapshotData, &'static str> {
-    let agents = load_routine_agents(profile)?;
-    let projects = load_projects(profile)?;
-    build_snapshot_with_loaded(profile, routines, &agents, &projects, now, tz)
+    build_snapshot_opts(profile, routines, now, tz, &SnapshotOpts::offline())
 }
 
-fn build_snapshot_with_loaded(
+pub(super) fn build_snapshot_opts(
+    profile: &Path,
+    routines: &[StoredRoutine],
+    now: i64,
+    tz: &TzResolver,
+    opts: &SnapshotOpts<'_>,
+) -> Result<SnapshotData, &'static str> {
+    let agents = load_routine_agents(profile)?;
+    let projects = load_projects(profile)?;
+    build_snapshot_with_loaded_opts(profile, routines, &agents, &projects, now, tz, opts)
+}
+
+pub(super) fn build_snapshot_with_loaded_opts(
     profile: &Path,
     routines: &[StoredRoutine],
     agents: &[WireAgent],
     projects: &[WireProject],
     now: i64,
     tz: &TzResolver,
+    opts: &SnapshotOpts<'_>,
 ) -> Result<SnapshotData, &'static str> {
     let _ = detect_host_time_zone(tz)?;
     let threads = open_threads_readonly(profile)?;
-    build_snapshot_from_conn(threads.as_ref(), routines, agents, projects, now, tz)
+    build_snapshot_from_conn_opts(threads.as_ref(), routines, agents, projects, now, tz, opts)
 }
 
-fn build_snapshot_from_conn(
+pub(super) fn build_snapshot_from_conn_opts(
     threads: Option<&Connection>,
     routines: &[StoredRoutine],
     agents: &[WireAgent],
     projects: &[WireProject],
     now: i64,
     tz: &TzResolver,
+    opts: &SnapshotOpts<'_>,
 ) -> Result<SnapshotData, &'static str> {
     let time_zone = detect_host_time_zone(tz)?;
     let has_runs_table = match threads {
         Some(conn) => sqlite_table_exists(conn, "routine_runs")?,
         None => false,
     };
-    // Active routine runs require Node reconciliation; fail closed so Node handles them.
-    if let Some(conn) = threads
+    // In offline mode, active routine runs require Node reconciliation; fail closed.
+    if !opts.allow_active_runs
+        && let Some(conn) = threads
         && has_runs_table
         && has_active_runs_in_conn(conn, None)?
     {
@@ -1143,7 +1276,28 @@ fn build_snapshot_from_conn(
         } else {
             RunStats::default()
         };
-        projected.push(project_routine(routine, &stats, &project_names, now, tz)?);
+        let pause = if routine.enabled {
+            opts.pauses.and_then(|pauses| {
+                let model_opt = opts.model_options.and_then(|m| m.get(&routine.agent_id));
+                let raw_opts = routine
+                    .raw
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice);
+                let model = resolve_routine_model(raw_opts, model_opt);
+                pauses.get(&(routine.agent_id.clone(), model))
+            })
+        } else {
+            None
+        };
+        projected.push(project_routine_with_pause(
+            routine,
+            &stats,
+            &project_names,
+            pause,
+            now,
+            tz,
+        )?);
     }
 
     Ok(SnapshotData {
@@ -1154,10 +1308,11 @@ fn build_snapshot_from_conn(
     })
 }
 
-fn project_routine(
+pub(super) fn project_routine_with_pause(
     r: &StoredRoutine,
     stats: &RunStats,
     project_names: &HashMap<&str, &str>,
+    pause: Option<&LimitPause>,
     now: i64,
     tz: &TzResolver,
 ) -> Result<Value, &'static str> {
@@ -1172,7 +1327,8 @@ fn project_routine(
         .and_then(|raw| project_run(raw, None))
         .filter(|run| run.get("routineId").and_then(Value::as_str) == Some(r.id.as_str()));
 
-    let next_run_at = if r.enabled {
+    let active_pause = if r.enabled { pause } else { None };
+    let next_run_at = if r.enabled && active_pause.is_none() {
         next_run_after(&r.schedule, r.checked_through.max(now), tz)?
     } else {
         None
@@ -1186,6 +1342,8 @@ fn project_routine(
                 .is_some_and(|v| !v.is_null())
             && next_run_after(&r.schedule, r.checked_through, tz)?.is_none();
         if done { "done" } else { "off" }
+    } else if active_pause.is_some() {
+        "paused"
     } else {
         "on"
     };
@@ -1236,7 +1394,7 @@ fn project_routine(
         "timeLimitMinutes": r.time_limit_minutes,
         "keptRunSessions": r.kept_run_sessions,
         "nextRunAt": next_run_at,
-        "pause": Value::Null,
+        "pause": active_pause.map_or(Value::Null, pause_view),
         "activeRun": active_run,
         "lastRun": last_run,
         "unseen": {
@@ -1256,7 +1414,7 @@ fn project_routine(
     }))
 }
 
-fn project_run(raw: &Value, sessions: Option<&SessionsIndex>) -> Option<Value> {
+pub(super) fn project_run(raw: &Value, sessions: Option<&SessionsIndex>) -> Option<Value> {
     let obj = raw.as_object()?;
     let id = obj
         .get("id")
@@ -1356,7 +1514,7 @@ fn project_run(raw: &Value, sessions: Option<&SessionsIndex>) -> Option<Value> {
 // Storage loaders & SQLite queries
 // ---------------------------------------------------------------------------
 
-fn load_routines_file(profile: &Path) -> Result<Vec<StoredRoutine>, &'static str> {
+pub(super) fn load_routines_file(profile: &Path) -> Result<Vec<StoredRoutine>, &'static str> {
     let Some(val) = read_safe_json(profile, &["state", "routines.json"], MAX_JSON_BYTES)? else {
         return Ok(Vec::new());
     };
@@ -1382,7 +1540,10 @@ fn load_routines_file(profile: &Path) -> Result<Vec<StoredRoutine>, &'static str
     Ok(out)
 }
 
-fn save_routines_file(profile: &Path, routines: &[StoredRoutine]) -> Result<(), &'static str> {
+pub(super) fn save_routines_file(
+    profile: &Path,
+    routines: &[StoredRoutine],
+) -> Result<(), &'static str> {
     let payload = json!({
         "version": ROUTINES_VERSION,
         "routines": routines
@@ -1502,6 +1663,17 @@ fn parse_stored_routine(raw_val: &Value) -> Option<StoredRoutine> {
     let created_at = json_finite_i64(raw.get("createdAt")).filter(|&t| t >= 0)?;
     let updated_at = json_finite_i64(raw.get("updatedAt")).filter(|&t| t >= 0)?;
     let checked_through = json_finite_i64(raw.get("checkedThrough")).filter(|&t| t >= 0)?;
+    let waiting = raw.get("waiting").and_then(Value::as_object).and_then(|w| {
+        let reason = w.get("for").and_then(Value::as_str)?;
+        if !matches!(
+            reason,
+            "plan_limit" | "overlap" | "bot_slots" | "bot_daily" | "storage"
+        ) {
+            return None;
+        }
+        let at = json_finite_i64(w.get("at")).filter(|&t| t >= 0)?;
+        Some((reason.to_owned(), at))
+    });
 
     Some(StoredRoutine {
         raw: raw.clone(),
@@ -1526,10 +1698,11 @@ fn parse_stored_routine(raw_val: &Value) -> Option<StoredRoutine> {
         created_at,
         updated_at,
         checked_through,
+        waiting,
     })
 }
 
-fn load_projects(profile: &Path) -> Result<Vec<WireProject>, &'static str> {
+pub(super) fn load_projects(profile: &Path) -> Result<Vec<WireProject>, &'static str> {
     let Some(val) = read_safe_json(profile, &["state", "projects.json"], MAX_SMALL_JSON_BYTES)?
     else {
         return Ok(Vec::new());
@@ -1583,7 +1756,7 @@ fn load_projects(profile: &Path) -> Result<Vec<WireProject>, &'static str> {
     Ok(out)
 }
 
-fn load_routine_agents(profile: &Path) -> Result<Vec<WireAgent>, &'static str> {
+pub(super) fn load_routine_agents(profile: &Path) -> Result<Vec<WireAgent>, &'static str> {
     let (raw, settings) = crate::desktop::settings::load_settings(profile, false, None)?;
     let mut input = raw.clone();
     if !input.get("agents").is_some_and(Value::is_object) {
@@ -1654,7 +1827,7 @@ fn load_routine_agents(profile: &Path) -> Result<Vec<WireAgent>, &'static str> {
     Ok(out)
 }
 
-fn has_active_runs_in_conn(
+pub(super) fn has_active_runs_in_conn(
     conn: &Connection,
     routine_id: Option<&str>,
 ) -> Result<bool, &'static str> {
@@ -1717,7 +1890,10 @@ fn count_existing_run_sessions(profile: &Path, routine_id: &str) -> Result<usize
     Ok(count)
 }
 
-fn query_run_stats(conn: &Connection, routine_id: &str) -> Result<RunStats, &'static str> {
+pub(super) fn query_run_stats(
+    conn: &Connection,
+    routine_id: &str,
+) -> Result<RunStats, &'static str> {
     let runs: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM routine_runs WHERE routine_id = ?1",
@@ -1834,12 +2010,13 @@ fn read_runs_page(
     Ok((runs, older))
 }
 
-fn mark_runs_seen_and_snapshot(
+pub(super) fn mark_runs_seen_and_snapshot_opts(
     profile: &Path,
     routines: &[StoredRoutine],
     routine_ids: &[&str],
     now: i64,
     tz: &TzResolver,
+    opts: &SnapshotOpts<'_>,
 ) -> Result<SnapshotData, &'static str> {
     // Validate all read-only prerequisites before opening threads.db read-write.
     let agents = load_routine_agents(profile)?;
@@ -1847,16 +2024,24 @@ fn mark_runs_seen_and_snapshot(
     let _ = detect_host_time_zone(tz)?;
 
     let Some(mut conn) = open_threads_readwrite(profile)? else {
-        return build_snapshot_from_conn(None, routines, &agents, &projects, now, tz);
+        return build_snapshot_from_conn_opts(None, routines, &agents, &projects, now, tz, opts);
     };
     if !sqlite_table_exists(&conn, "routine_runs")? {
-        return build_snapshot_from_conn(Some(&conn), routines, &agents, &projects, now, tz);
+        return build_snapshot_from_conn_opts(
+            Some(&conn),
+            routines,
+            &agents,
+            &projects,
+            now,
+            tz,
+            opts,
+        );
     }
 
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|_| NEEDS_HOST)?;
-    if has_active_runs_in_conn(&tx, None)? {
+    if !opts.allow_active_runs && has_active_runs_in_conn(&tx, None)? {
         return Err(NEEDS_HOST);
     }
 
@@ -1905,14 +2090,15 @@ fn mark_runs_seen_and_snapshot(
 
     // Build the post-update snapshot inside the transaction before committing so any
     // `needs_host` error rolls back SQLite writes cleanly with zero side effects.
-    let snap = build_snapshot_from_conn(Some(&tx), routines, &agents, &projects, now, tz)?;
+    let snap =
+        build_snapshot_from_conn_opts(Some(&tx), routines, &agents, &projects, now, tz, opts)?;
     if updated_any {
         tx.commit().map_err(|_| post_commit_err(NEEDS_HOST))?;
     }
     Ok(snap)
 }
 
-fn delete_routine_and_save(
+pub(super) fn delete_routine_and_save(
     profile: &Path,
     routine_id: &str,
     routines: &[StoredRoutine],
@@ -2136,7 +2322,7 @@ fn is_routine_id(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
-fn parse_routine_id(v: &Value) -> Result<String, &'static str> {
+pub(super) fn parse_routine_id(v: &Value) -> Result<String, &'static str> {
     let s = v.as_str().ok_or("invalid_request")?;
     if !is_routine_id(s) {
         return Err("invalid_request");
@@ -2144,7 +2330,7 @@ fn parse_routine_id(v: &Value) -> Result<String, &'static str> {
     Ok(s.to_owned())
 }
 
-fn parse_entry_id(v: &Value) -> Result<String, &'static str> {
+pub(super) fn parse_entry_id(v: &Value) -> Result<String, &'static str> {
     let s = v.as_str().ok_or("invalid_request")?;
     let trimmed = trim_js(s);
     if trimmed.is_empty() || utf16_len(trimmed) > MAX_ENTRY_ID_CHARS || has_control_chars(trimmed) {
@@ -2153,7 +2339,7 @@ fn parse_entry_id(v: &Value) -> Result<String, &'static str> {
     Ok(trimmed.to_owned())
 }
 
-fn parse_safe_identifier(v: &Value) -> Result<String, &'static str> {
+pub(super) fn parse_safe_identifier(v: &Value) -> Result<String, &'static str> {
     let s = v.as_str().ok_or("invalid_request")?;
     if s.is_empty() || utf16_len(s) > MAX_ID_CHARS || has_control_chars(s) {
         return Err("invalid_request");
@@ -2339,7 +2525,7 @@ fn parse_time_limit_field(v: &Value) -> Result<i64, &'static str> {
     Ok(n)
 }
 
-fn parse_kept_run_sessions_field(v: &Value) -> Result<i64, &'static str> {
+pub(super) fn parse_kept_run_sessions_field(v: &Value) -> Result<i64, &'static str> {
     let n = v.as_i64().ok_or("invalid_request")?;
     if !KEPT_RUN_SESSIONS.contains(&n) {
         return Err("invalid_request");

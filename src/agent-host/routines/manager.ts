@@ -106,10 +106,17 @@ import {
   isSessionIdleOrGone,
   isTimedStatus,
   pauseRunWorking,
+  remainingLimitMs,
   runWithBotStartLock,
   settleStoppedAfterRecord,
+  STARTING_FALLBACK_LIMIT_MINUTES,
   stopRunClock,
 } from './time-limit'
+
+export interface RoutineRunClaim {
+  runId: string
+  routineId: string
+}
 
 export interface RoutineTimings {
   /** How long a minute of a run's time limit lasts; a minute, shortened by tests. */
@@ -428,15 +435,88 @@ export class RoutinesManager {
     }
     if (!options?.deferActiveReconcile) await this.reconcileActiveRuns()
     this.loaded = true
+  }
+
+  async reconcileActiveRuns(claims?: readonly RoutineRunClaim[]): Promise<void> {
+    if (this.stopped) return
+    if (!this.deps.threads && !claims?.length) return this.settleOnce()
+    const active = await this.call('active', undefined)
+    if (this.stopped) return
+    const now = this.now()
+    const claimed = new Map<string, string | null>()
+    for (const c of claims ?? []) {
+      if (!c?.runId || !c.routineId) continue
+      const prev = claimed.get(c.runId)
+      claimed.set(c.runId, prev === undefined || prev === c.routineId ? c.routineId : null)
+    }
+    const seen = new Set<string>()
+    const starting: RoutineRun[] = []
+    const queued: RoutineRun[] = []
+    for (const run of active) {
+      if (this.runs.has(run.id)) continue
+      const routine = this.routines.get(run.routineId)
+      if (
+        routine &&
+        this.isPresent(run.routineId) &&
+        claimed.get(run.id) === run.routineId &&
+        !this.activeOf(run.routineId) &&
+        !seen.has(run.routineId) &&
+        this.isFreshClaim(run, routine, now)
+      ) {
+        seen.add(run.routineId)
+        const copy: RoutineRun = { ...run, changedFiles: [...run.changedFiles] }
+        if (copy.status === 'starting') starting.push(copy)
+        else queued.push(copy)
+        continue
+      }
+      this.persist({ ...run, status: 'interrupted', endedAt: now, seen: false })
+    }
+    for (const run of [...starting, ...queued]) {
+      const routine = this.accountAdopted(run, now)
+      if (!routine) continue
+      const demoted = run.status === 'starting' && this.workingCount() >= WORKING_RUNS
+      if (demoted) {
+        run.status = 'queued'
+        run.startedAt = null
+      }
+      this.registerLiveRun(routine, run, null, { persist: demoted, adopted: true })
+    }
+    this.startNext()
     this.settleOnce()
   }
 
-  async reconcileActiveRuns(): Promise<void> {
-    const active = await this.call('active', undefined).catch(() => [])
-    const now = this.now()
-    for (const run of active) {
-      this.persist({ ...run, status: 'interrupted', endedAt: now, seen: false })
+  private isFreshClaim(run: RoutineRun, routine: Routine, now: number): boolean {
+    if (run.status !== 'starting' && run.status !== 'queued') return false
+    const clear = [run.sessionId, run.endedAt, run.reason, run.stopReason, run.error, run.output]
+    if (run.workingMs !== 0 || run.usage !== null || run.delivery !== undefined) return false
+    if (!Array.isArray(run.changedFiles) || run.changedFiles.length > 0) return false
+    if (clear.some((v) => v !== null)) return false
+    if (run.status === 'queued') return run.startedAt === null
+    if (run.startedAt === null) return true
+    const age = now - run.startedAt
+    if (!Number.isFinite(age) || age < -60_000 || age > STARTING_FALLBACK_LIMIT_MINUTES * 60_000) {
+      return false
     }
+    const { minuteMs } = this.timings
+    const cap = routine.timeLimitMinutes
+    const left = remainingLimitMs('starting', run.startedAt, now, minuteMs, cap, null)
+    return left === null || left > 0
+  }
+
+  private accountAdopted(run: RoutineRun, now: number): Routine | undefined {
+    const routine = this.routines.get(run.routineId)
+    if (!routine || run.trigger === 'manual' || run.scheduledFor === null) return routine
+    const until = Math.max(run.startedAt ?? now, run.scheduledFor)
+    const last =
+      run.count > 1
+        ? nextRuns(routine.trigger.schedule, run.scheduledFor - 1, {
+            count: run.count,
+            until,
+            timeZone: this.timeZone(),
+          }).at(-1)?.at
+        : undefined
+    this.account(routine.id, last ?? run.scheduledFor)
+    return this.routines.get(run.routineId)
   }
 
   /**
@@ -448,6 +528,7 @@ export class RoutinesManager {
     const timeZone = this.timeZone()
     for (const [routineId, routine] of this.routines) {
       if (!routine.enabled || routine.trigger.schedule.kind !== 'once' || routine.waiting) continue
+      if (this.activeOf(routineId)) continue
       if (
         nextRuns(routine.trigger.schedule, routine.checkedThrough, { count: 1, timeZone }).length >
         0
@@ -1341,6 +1422,17 @@ export class RoutinesManager {
       changedFiles: [],
       seen: false,
     }
+    this.registerLiveRun(routine, run, hold)
+    return run
+  }
+
+  /** Registers a new or adopted run, clears consecutive skips, and queues or starts it. */
+  private registerLiveRun(
+    routine: Routine,
+    run: RoutineRun,
+    hold: RoutineHold | null,
+    options?: { persist?: boolean; adopted?: boolean },
+  ): LiveRun {
     const live: LiveRun = {
       run,
       hold,
@@ -1352,15 +1444,22 @@ export class RoutinesManager {
       timer: null,
       intent: null,
     }
+    const adopted = options?.adopted === true
+    const { schedule } = routine.trigger
+    const timeZone = this.timeZone()
+    const onceDone =
+      schedule.kind === 'once' &&
+      nextRuns(schedule, routine.checkedThrough, { count: 1, timeZone }).length === 0
+    if (adopted && run.trigger === 'manual' && !routine.waiting && onceDone) live.tookOwed = true
     this.runs.set(run.id, live)
     // A real run breaks the run of skipped times.
     this.lastSkips.delete(routine.id)
-    this.persist(run)
+    if (options?.persist !== false) this.persist(run)
     this.emit(run)
     void this.publish(routine.id)
     if (run.status === 'queued') this.queued.push(run.id)
-    else void this.begin(live)
-    return run
+    else void this.begin(live, adopted ? { adopted: true } : undefined)
+    return live
   }
 
   private activeOf(routineId: string): boolean {
@@ -1597,7 +1696,7 @@ export class RoutinesManager {
     await Promise.allSettled([...this.writes, this.deps.file.flush()])
   }
 
-  private async begin(live: LiveRun): Promise<void> {
+  private async begin(live: LiveRun, options?: { adopted?: boolean }): Promise<void> {
     if (!this.isPresent(live.run.routineId)) {
       this.discard(live)
       return
@@ -1613,12 +1712,16 @@ export class RoutinesManager {
       this.skipHeld(live)
       return
     }
-    live.run.status = 'starting'
-    live.run.startedAt = this.now()
-    live.run.workingMs = 0
-    this.persist(live.run)
-    this.emit(live.run)
-    void this.publish(routine.id)
+    const alreadyStarting =
+      options?.adopted === true && live.run.status === 'starting' && live.run.startedAt !== null
+    if (!alreadyStarting) {
+      live.run.status = 'starting'
+      live.run.startedAt = this.now()
+      live.run.workingMs = 0
+      this.persist(live.run)
+      this.emit(live.run)
+      void this.publish(routine.id)
+    }
     this.setWorking()
     this.arm(live)
     if (this.runs.get(live.run.id) !== live) return

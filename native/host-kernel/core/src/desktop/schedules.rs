@@ -3,18 +3,49 @@
 //! Runs synchronously on the broker host thread without starting Node.js,
 //! preserving exact on-disk compatibility with `<profile>/state/reminders.json`,
 //! `<profile>/state/routines.json`, and `<profile>/state/threads.db`.
-//! Agent-executed work (running/cancelling routines, answering pending routine
-//! permission prompts, or cleaning up routine run sessions) fails closed with
-//! `Err("needs_host")` so the broker wakes the live Node host.
+//!
+//! - Offline `service()` fails closed with `Err("needs_host")` whenever Node.js is
+//!   needed for agent execution, session cleanup, or live approval cards.
+//! - Connected-host entrypoints (`service_with_host`, `dispatch_due_routines`,
+//!   `run_now`, `cancel_run`, `answer_routine_change`, `update_agent_limits`,
+//!   `finish_run`, etc.) own scheduling, persistence, pause/resume, missed-task
+//!   catch-up, one-time waits, and old-run cleanup natively, returning direct
+//!   `HostCommand` / `RoutineExecutionDispatch` values so actual agent execution
+//!   is dispatched once to the connected host.
 
+pub mod dispatch;
+pub mod plan_limits;
 mod reminders;
 mod routines;
+pub mod runs_db;
 mod storage;
 pub(crate) mod time_calc;
 
 use std::path::Path;
 
 use serde_json::Value;
+
+pub use dispatch::{
+    DispatchTickResult, HostCommand, PendingRoutineApproval, ReconcileReport, RoutineActionResult,
+    RoutineClaim, RoutineExecutionDispatch, RunCompletion, active_pauses, active_run_for_session,
+    answer_routine_change, cancel_run, clear_runtime_state, complete_routine_delete,
+    count_removed_run_sessions, delete_routine_with_host, disable_routines_for_bot,
+    dispatch_broker_routines, dispatch_due_routines, finish_run, next_routine_deadline,
+    on_power_event, plan_and_prune_old_runs, reconcile_startup, record_run_delivery,
+    record_run_session_created, record_run_turn_started, record_run_waiting,
+    record_session_archived, record_session_gone, register_routine_approval, run_now,
+    service_with_host, settle_session_approvals, update_agent_limits,
+};
+pub use plan_limits::{
+    LIMITS_FRESH_MS, LimitPause, NEAR_PERCENT, PAUSE_WITHOUT_RESET_MS, PauseChange, PauseEvent,
+    PlanLimit,
+};
+pub use reminders::{DueReminderAlert, REMINDER_LATE_MS, RemindersDueOutcome};
+pub use runs_db::{
+    OldRunCleanupPlan, PersistedRun, RUN_OUTPUT_BYTES, STARTING_FALLBACK_LIMIT_MINUTES,
+    WORKING_RUNS,
+};
+pub use time_calc::{DstShift, Occurrences, ScheduledOccurrence};
 
 /// Dispatches a local desktop `"reminders"` or `"routines"` service request.
 ///
@@ -49,10 +80,62 @@ pub fn due(profile: &Path, now: i64) -> Result<Vec<Value>, &'static str> {
     reminders::due(profile, now)
 }
 
+/// Detailed reminder due evaluation returning wire events, `DueReminderAlert` metadata
+/// (including `late` flag when overdue by `>= REMINDER_LATE_MS`), and `next_due_at`.
+pub fn due_reminders(profile: &Path, now: i64) -> Result<RemindersDueOutcome, &'static str> {
+    reminders::due_detailed(profile, now)
+}
+
+/// Read-only helper returning whether `session_id` has an open (`pending` or `due`) reminder.
+pub fn has_open_reminder(profile: &Path, session_id: &str) -> Result<bool, &'static str> {
+    reminders::has_open_for(profile, session_id)
+}
+
+/// Completes a session's open `"due"` reminder with `how: "opened"`, returning the updated
+/// reminder payload (if any) and wire notifications.
+pub fn mark_reminder_opened(
+    profile: &Path,
+    session_id: &str,
+    now: i64,
+) -> Result<(Option<Value>, Vec<Value>), &'static str> {
+    reminders::mark_opened(profile, session_id, now)
+}
+
+/// Removes all persisted reminders for a deleted session and returns `removedId` events.
+pub fn on_reminder_session_removed(
+    profile: &Path,
+    session_id: &str,
+    now: i64,
+) -> Result<Vec<Value>, &'static str> {
+    reminders::on_session_removed(profile, session_id, now)
+}
+
+/// Reconciles reminder visibility after sessions are archived or restored, emitting
+/// `removedId` / `changed` events and immediately firing overdue restored reminders.
+pub fn on_reminder_sessions_changed(
+    profile: &Path,
+    changed_ids: Option<&[&str]>,
+    check_descendants: bool,
+    now: i64,
+) -> Result<RemindersDueOutcome, &'static str> {
+    reminders::on_sessions_changed(profile, changed_ids, check_descendants, now)
+}
+
 /// Read-only helper returning the earliest upcoming pending reminder deadline
 /// (clamped to `now` when overdue), or `None` when no active pending reminder exists.
 pub fn next_due(profile: &Path, now: i64) -> Result<Option<i64>, &'static str> {
     reminders::next_due(profile, now)
+}
+
+/// Read-only helper returning the earliest upcoming deadline across both pending
+/// reminders and native routine schedules, one-time waits, pauses, timeouts, and approvals.
+pub fn next_deadline(profile: &Path, now: i64) -> Result<Option<i64>, &'static str> {
+    let rem = reminders::next_due(profile, now)?;
+    let rt = dispatch::next_routine_deadline(profile, now)?;
+    Ok(match (rem, rt) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    })
 }
 
 #[cfg(test)]
@@ -123,6 +206,7 @@ mod tests {
     impl Drop for TempProfile {
         fn drop(&mut self) {
             reminders::clear_profile_memory(&self.dir);
+            dispatch::clear_runtime_state(&self.dir);
             let _ = fs::remove_dir_all(&self.dir);
         }
     }
@@ -1629,5 +1713,1225 @@ mod tests {
             ),
             Err("needs_host")
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Native routine scheduling, once-only dispatch, cancellation, approval,
+    // pause/resume, persisted runs/cleanup, missed tasks, DST & reminder lifecycle
+    // -----------------------------------------------------------------------
+
+    fn seed_native_profile(p: &TempProfile) {
+        p.write_json(
+            "settings.json",
+            &json!({
+                "version": 1,
+                "onboarding": { "done": true, "step": "agents" },
+                "detected": ["codex", "claude-code"]
+            }),
+        );
+        let _ = create_threads_db(p);
+    }
+
+    fn make_routine_entry(
+        id: &str,
+        name: &str,
+        agent_id: &str,
+        schedule: Value,
+        checked_through: i64,
+    ) -> Value {
+        json!({
+            "id": id,
+            "name": name,
+            "prompt": format!("Execute {name}"),
+            "agentId": agent_id,
+            "projectPath": null,
+            "options": [],
+            "trigger": { "kind": "schedule", "schedule": schedule },
+            "scope": { "level": "read", "web": false },
+            "timeLimitMinutes": 15,
+            "keptRunSessions": 10,
+            "enabled": true,
+            "createdAt": checked_through,
+            "updatedAt": checked_through,
+            "checkedThrough": checked_through
+        })
+    }
+
+    #[test]
+    fn native_dispatch_startup_reconcile_missed_tasks_and_once_only_guarantee() {
+        let p = TempProfile::new("native-reconcile-missed");
+        seed_native_profile(&p);
+
+        let r_every = "r-100000000001";
+        let r_once_done = "r-100000000002";
+        let r_once_wait = "r-100000000003";
+
+        let mut wait_entry = make_routine_entry(
+            r_once_wait,
+            "Once Owed",
+            "codex",
+            json!({ "kind": "once", "at": "2026-06-15T11:30", "timeZone": "UTC" }),
+            NOW - 10 * MINUTE_MS,
+        );
+        wait_entry["waiting"] = json!({ "for": "plan_limit", "at": NOW - 30 * MINUTE_MS });
+
+        p.write_json(
+            "state/routines.json",
+            &json!({
+                "version": 1,
+                "routines": [
+                    make_routine_entry(
+                        r_every,
+                        "Every 15m",
+                        "codex",
+                        json!({ "kind": "every", "minutes": 15, "from": NOW - 60 * MINUTE_MS }),
+                        NOW - 45 * MINUTE_MS
+                    ),
+                    make_routine_entry(
+                        r_once_done,
+                        "Once Past",
+                        "codex",
+                        json!({ "kind": "once", "at": "2026-06-15T11:00", "timeZone": "UTC" }),
+                        NOW - 5 * MINUTE_MS
+                    ),
+                    wait_entry
+                ]
+            }),
+        );
+
+        // Seed an orphaned active run left over from a crash.
+        {
+            let conn = Connection::open(p.path().join("state/threads.db")).unwrap();
+            let orphan = json!({
+                "id": "run-orphan000001",
+                "routineId": r_every,
+                "trigger": "schedule",
+                "scheduledFor": NOW - 45 * MINUTE_MS,
+                "count": 1,
+                "status": "running",
+                "reason": null,
+                "sessionId": "sess-old",
+                "startedAt": NOW - 45 * MINUTE_MS,
+                "endedAt": null,
+                "workingMs": 1200,
+                "stopReason": null,
+                "error": null,
+                "output": null,
+                "usage": null,
+                "changedFiles": [],
+                "seen": false
+            });
+            conn.execute(
+                "INSERT INTO routine_runs (routine_id, seq, run_id, session_id, status, json) \
+                 VALUES (?1, 1, 'run-orphan000001', 'sess-old', 'running', ?2)",
+                rusqlite::params![r_every, orphan.to_string()],
+            )
+            .unwrap();
+        }
+
+        // 1. Startup reconciliation interrupts orphan run, settles past once routine without wait,
+        //    and preserves the once routine that still owes its wait.
+        let report = dispatch::reconcile_startup_with_tz(p.path(), NOW, &utc_tz()).unwrap();
+        assert_eq!(report.interrupted_runs.len(), 1);
+        assert_eq!(report.interrupted_runs[0].id, "run-orphan000001");
+        assert_eq!(report.interrupted_runs[0].status, "interrupted");
+        assert_eq!(report.settled_routine_ids, vec![r_once_done.to_owned()]);
+
+        let after_reconcile = p.read_json("state/routines.json");
+        assert_eq!(after_reconcile["routines"][1]["enabled"], false);
+        assert_eq!(after_reconcile["routines"][2]["enabled"], true);
+        assert!(after_reconcile["routines"][2].get("waiting").is_some());
+
+        // 2. First tick after startup catches up missed 3 occurrences (at -30m, -15m, 0m) as
+        //    a single "catch-up" dispatch AND launches the owed one-time wait.
+        let tick1 = dispatch::dispatch_due_routines_with_tz(p.path(), NOW, &utc_tz()).unwrap();
+        assert_eq!(tick1.dispatches.len(), 2);
+        let every_disp = tick1
+            .dispatches
+            .iter()
+            .find(|d| d.routine_id == r_every)
+            .expect("every dispatch");
+        assert_eq!(every_disp.trigger, "catch-up");
+        assert_eq!(every_disp.count, 3);
+        assert_eq!(every_disp.scheduled_for, Some(NOW - 30 * MINUTE_MS));
+        let wait_disp = tick1
+            .dispatches
+            .iter()
+            .find(|d| d.routine_id == r_once_wait)
+            .expect("wait dispatch");
+        assert_eq!(wait_disp.trigger, "catch-up");
+        assert_eq!(wait_disp.scheduled_for, Some(NOW - 30 * MINUTE_MS));
+
+        // checkedThrough and waiting removal were persisted BEFORE returning dispatches.
+        let disk_after_tick1 = p.read_json("state/routines.json");
+        assert_eq!(disk_after_tick1["routines"][0]["checkedThrough"], NOW);
+        assert!(disk_after_tick1["routines"][2].get("waiting").is_none());
+
+        // 3. Re-ticking at the same timestamp MUST NOT dispatch either run a second time!
+        let tick2 = dispatch::dispatch_due_routines_with_tz(p.path(), NOW, &utc_tz()).unwrap();
+        assert!(tick2.dispatches.is_empty());
+        assert!(tick2.host_commands.is_empty());
+
+        // 4. Power suspend sets gap flag and does not dispatch; power resume catches up missed slot.
+        let _ = dispatch::finish_run_with_tz(
+            p.path(),
+            &every_disp.run_id,
+            RunCompletion {
+                status: "succeeded".into(),
+                output: Some("# All checks passed\nDetails".into()),
+                ..RunCompletion::default()
+            },
+            NOW + MINUTE_MS,
+            &utc_tz(),
+        )
+        .unwrap();
+        let _ = dispatch::finish_run_with_tz(
+            p.path(),
+            &wait_disp.run_id,
+            RunCompletion {
+                status: "succeeded".into(),
+                ..RunCompletion::default()
+            },
+            NOW + MINUTE_MS,
+            &utc_tz(),
+        )
+        .unwrap();
+        // Owed once routine auto-disabled after finishing.
+        assert_eq!(
+            p.read_json("state/routines.json")["routines"][2]["enabled"],
+            false
+        );
+
+        let susp =
+            dispatch::on_power_event_with_tz(p.path(), false, NOW + 2 * MINUTE_MS, &utc_tz())
+                .unwrap();
+        assert!(susp.dispatches.is_empty());
+        let resumed =
+            dispatch::on_power_event_with_tz(p.path(), true, NOW + 20 * MINUTE_MS, &utc_tz())
+                .unwrap();
+        assert_eq!(resumed.dispatches.len(), 1);
+        assert_eq!(resumed.dispatches[0].routine_id, r_every);
+        assert_eq!(resumed.dispatches[0].trigger, "catch-up");
+        assert_eq!(resumed.dispatches[0].count, 1);
+    }
+
+    #[test]
+    fn native_dispatch_concurrency_queue_working_ms_waiting_and_wall_timeout() {
+        let p = TempProfile::new("native-queue-timeout");
+        seed_native_profile(&p);
+
+        let r1 = "r-200000000001";
+        let r2 = "r-200000000002";
+        let r3 = "r-200000000003";
+        p.write_json(
+            "state/routines.json",
+            &json!({
+                "version": 1,
+                "routines": [
+                    make_routine_entry(
+                        r1,
+                        "One",
+                        "codex",
+                        json!({ "kind": "every", "minutes": 60, "from": NOW + 60 * MINUTE_MS }),
+                        NOW
+                    ),
+                    make_routine_entry(
+                        r2,
+                        "Two",
+                        "codex",
+                        json!({ "kind": "every", "minutes": 60, "from": NOW + 60 * MINUTE_MS }),
+                        NOW
+                    ),
+                    make_routine_entry(
+                        r3,
+                        "Three",
+                        "codex",
+                        json!({ "kind": "every", "minutes": 60, "from": NOW + 60 * MINUTE_MS }),
+                        NOW
+                    )
+                ]
+            }),
+        );
+
+        // Start 3 manual runs -> first 2 start immediately (WORKING_RUNS = 2), 3rd is queued.
+        let res1 = dispatch::run_now_with_tz(p.path(), r1, NOW, &utc_tz()).unwrap();
+        assert_eq!(res1.response["run"]["status"], "starting");
+        assert_eq!(res1.host_commands.len(), 1);
+        let run1_id = res1.response["run"]["id"].as_str().unwrap().to_owned();
+
+        // Duplicate runNow on busy routine fails with Err("busy").
+        assert_eq!(
+            dispatch::run_now_with_tz(p.path(), r1, NOW + 1000, &utc_tz()),
+            Err("busy")
+        );
+
+        let res2 = dispatch::run_now_with_tz(p.path(), r2, NOW + 1000, &utc_tz()).unwrap();
+        assert_eq!(res2.response["run"]["status"], "starting");
+        assert_eq!(res2.host_commands.len(), 1);
+        let run2_id = res2.response["run"]["id"].as_str().unwrap().to_owned();
+
+        let res3 = dispatch::run_now_with_tz(p.path(), r3, NOW + 2000, &utc_tz()).unwrap();
+        assert_eq!(res3.response["run"]["status"], "queued");
+        assert!(res3.host_commands.is_empty());
+        let run3_id = res3.response["run"]["id"].as_str().unwrap().to_owned();
+
+        // Bind session & track workingMs across running -> waiting -> running -> finish.
+        let _ = dispatch::record_run_session_created_with_tz(
+            p.path(),
+            &run1_id,
+            "s-1",
+            NOW + 3000,
+            &utc_tz(),
+        )
+        .unwrap();
+        assert_eq!(
+            active_run_for_session(p.path(), "s-1")
+                .unwrap()
+                .map(|r| r.id),
+            Some(run1_id.clone())
+        );
+        let _ =
+            dispatch::record_run_turn_started_with_tz(p.path(), &run1_id, NOW + 5000, &utc_tz())
+                .unwrap();
+        // Work for 10s, then wait for approval for 30s (workingMs must pause during wait!).
+        let _ =
+            dispatch::record_run_waiting_with_tz(p.path(), &run1_id, true, NOW + 15_000, &utc_tz())
+                .unwrap();
+        let _ = dispatch::record_run_waiting_with_tz(
+            p.path(),
+            &run1_id,
+            false,
+            NOW + 45_000,
+            &utc_tz(),
+        )
+        .unwrap();
+        // Work for another 5s, then finish -> total workingMs = 15_000ms, AND run3 promotes!
+        let fin1 = dispatch::finish_run_with_tz(
+            p.path(),
+            &run1_id,
+            RunCompletion {
+                status: "succeeded".into(),
+                output: Some("Summary line".into()),
+                ..RunCompletion::default()
+            },
+            NOW + 50_000,
+            &utc_tz(),
+        )
+        .unwrap();
+        assert_eq!(fin1.dispatches.len(), 1);
+        assert_eq!(fin1.dispatches[0].run_id, run3_id);
+        assert_eq!(fin1.dispatches[0].routine_id, r3);
+
+        // Verify persisted workingMs == 15_000 on run1.
+        {
+            let conn = Connection::open(p.path().join("state/threads.db")).unwrap();
+            let raw: String = conn
+                .query_row(
+                    "SELECT json FROM routine_runs WHERE run_id = ?1",
+                    [&run1_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let val: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(val["workingMs"], 15_000);
+            assert_eq!(val["status"], "succeeded");
+        }
+
+        // Bind session to run2, enter waiting, and verify wall-clock time limit (15m) STILL fires
+        // during waiting, emitting HostCommand::CancelSession { intent: "timed_out" }.
+        let _ = dispatch::record_run_session_created_with_tz(
+            p.path(),
+            &run2_id,
+            "s-2",
+            NOW + 4000,
+            &utc_tz(),
+        )
+        .unwrap();
+        let _ =
+            dispatch::record_run_turn_started_with_tz(p.path(), &run2_id, NOW + 5000, &utc_tz())
+                .unwrap();
+        let _ =
+            dispatch::record_run_waiting_with_tz(p.path(), &run2_id, true, NOW + 10_000, &utc_tz())
+                .unwrap();
+
+        let timeout_tick = dispatch::dispatch_due_routines_with_tz(
+            p.path(),
+            NOW + 15 * MINUTE_MS + 2000,
+            &utc_tz(),
+        )
+        .unwrap();
+        assert!(timeout_tick.host_commands.iter().any(|cmd| matches!(
+            cmd,
+            HostCommand::CancelSession { run_id, session_id, intent, .. }
+            if run_id == &run2_id && session_id == "s-2" && intent == "timed_out"
+        )));
+
+        // When host settles the cancelled turn as "cancelled", native intent overrides to "timed_out".
+        let fin2 = dispatch::finish_run_with_tz(
+            p.path(),
+            &run2_id,
+            RunCompletion {
+                status: "cancelled".into(),
+                ..RunCompletion::default()
+            },
+            NOW + 15 * MINUTE_MS + 3000,
+            &utc_tz(),
+        )
+        .unwrap();
+        assert!(fin2.notifications.iter().any(|ev| {
+            ev["event"] == "run" && ev["run"]["id"] == run2_id && ev["run"]["status"] == "timed_out"
+        }));
+    }
+
+    #[test]
+    fn native_dispatch_cancellation_session_archived_and_session_gone() {
+        let p = TempProfile::new("native-cancel-session");
+        seed_native_profile(&p);
+
+        let r1 = "r-300000000001";
+        let r2 = "r-300000000002";
+        let r3 = "r-300000000003";
+        p.write_json(
+            "state/routines.json",
+            &json!({
+                "version": 1,
+                "routines": [
+                    make_routine_entry(r1, "R1", "codex", json!({ "kind": "every", "minutes": 60, "from": NOW + 60 * MINUTE_MS }), NOW),
+                    make_routine_entry(r2, "R2", "codex", json!({ "kind": "every", "minutes": 60, "from": NOW + 60 * MINUTE_MS }), NOW),
+                    make_routine_entry(r3, "R3", "codex", json!({ "kind": "every", "minutes": 60, "from": NOW + 60 * MINUTE_MS }), NOW)
+                ]
+            }),
+        );
+
+        let run1 = dispatch::run_now_with_tz(p.path(), r1, NOW, &utc_tz()).unwrap();
+        let run1_id = run1.response["run"]["id"].as_str().unwrap().to_owned();
+        let run2 = dispatch::run_now_with_tz(p.path(), r2, NOW + 1000, &utc_tz()).unwrap();
+        let run2_id = run2.response["run"]["id"].as_str().unwrap().to_owned();
+        let run3 = dispatch::run_now_with_tz(p.path(), r3, NOW + 2000, &utc_tz()).unwrap();
+        let run3_id = run3.response["run"]["id"].as_str().unwrap().to_owned();
+
+        // 1. Cancel queued run3 -> cancelled immediately on disk, no CancelSession command.
+        let c3 =
+            dispatch::cancel_run_with_tz(p.path(), r3, &run3_id, NOW + 3000, &utc_tz()).unwrap();
+        assert!(c3.host_commands.is_empty());
+        assert!(c3.notifications.iter().any(|ev| {
+            ev["event"] == "run" && ev["run"]["id"] == run3_id && ev["run"]["status"] == "cancelled"
+        }));
+
+        // 2. Bind session to run1 and cancel -> emits HostCommand::CancelSession.
+        let _ = dispatch::record_run_session_created_with_tz(
+            p.path(),
+            &run1_id,
+            "s-live-1",
+            NOW + 4000,
+            &utc_tz(),
+        )
+        .unwrap();
+        let c1 =
+            dispatch::cancel_run_with_tz(p.path(), r1, &run1_id, NOW + 5000, &utc_tz()).unwrap();
+        assert_eq!(
+            c1.host_commands,
+            vec![HostCommand::CancelSession {
+                run_id: run1_id.clone(),
+                routine_id: r1.to_owned(),
+                session_id: "s-live-1".to_owned(),
+                intent: "cancelled".to_owned(),
+            }]
+        );
+
+        // 3. Archiving s-live-1 settles run1 as cancelled.
+        let arch =
+            dispatch::record_session_archived_with_tz(p.path(), "s-live-1", NOW + 6000, &utc_tz())
+                .unwrap();
+        assert!(arch.notifications.iter().any(|ev| {
+            ev["event"] == "run" && ev["run"]["id"] == run1_id && ev["run"]["status"] == "cancelled"
+        }));
+
+        // 4. Deleting session of active run2 interrupts it AND clears session_id from DB.
+        let _ = dispatch::record_run_session_created_with_tz(
+            p.path(),
+            &run2_id,
+            "s-live-2",
+            NOW + 7000,
+            &utc_tz(),
+        )
+        .unwrap();
+        let gone =
+            dispatch::record_session_gone_with_tz(p.path(), "s-live-2", NOW + 8000, &utc_tz())
+                .unwrap();
+        assert!(gone.notifications.iter().any(|ev| {
+            ev["event"] == "run"
+                && ev["run"]["id"] == run2_id
+                && ev["run"]["status"] == "interrupted"
+                && ev["run"]["sessionId"].is_null()
+        }));
+    }
+
+    #[test]
+    fn native_dispatch_approvals_once_only_expiry_and_session_settle() {
+        let p = TempProfile::new("native-approvals");
+        seed_native_profile(&p);
+
+        let approval = register_routine_approval(
+            p.path(),
+            "sess-1",
+            "entry-1",
+            "create",
+            None,
+            "Nightly",
+            NOW + 10 * MINUTE_MS,
+        )
+        .unwrap();
+        assert_eq!(approval.outcome, None);
+
+        // Confirm once succeeds and returns HostCommand::AnswerRoutineChange.
+        let ans1 = dispatch::answer_routine_change_with_tz(
+            p.path(),
+            "sess-1",
+            "entry-1",
+            "confirm",
+            NOW + MINUTE_MS,
+            &utc_tz(),
+        )
+        .unwrap();
+        assert_eq!(
+            ans1.host_commands,
+            vec![HostCommand::AnswerRoutineChange {
+                session_id: "sess-1".into(),
+                entry_id: "entry-1".into(),
+                decision: "confirm".into(),
+            }]
+        );
+
+        // Second answer on same card fails with Err("not_found").
+        assert_eq!(
+            dispatch::answer_routine_change_with_tz(
+                p.path(),
+                "sess-1",
+                "entry-1",
+                "decline",
+                NOW + 2 * MINUTE_MS,
+                &utc_tz(),
+            ),
+            Err("not_found")
+        );
+
+        // Expired card fails with Err("not_found").
+        let _ = register_routine_approval(
+            p.path(),
+            "sess-1",
+            "entry-2",
+            "delete",
+            Some("r-111111111111"),
+            "Old",
+            NOW + 5 * MINUTE_MS,
+        )
+        .unwrap();
+        assert_eq!(
+            dispatch::answer_routine_change_with_tz(
+                p.path(),
+                "sess-1",
+                "entry-2",
+                "confirm",
+                NOW + 5 * MINUTE_MS,
+                &utc_tz(),
+            ),
+            Err("not_found")
+        );
+
+        // settle_session_approvals closes open cards for that session.
+        let _ = register_routine_approval(
+            p.path(),
+            "sess-2",
+            "entry-3",
+            "run",
+            Some("r-111111111111"),
+            "Run",
+            NOW + 10 * MINUTE_MS,
+        )
+        .unwrap();
+        assert_eq!(settle_session_approvals(p.path(), "sess-2"), 1);
+        assert_eq!(
+            dispatch::answer_routine_change_with_tz(
+                p.path(),
+                "sess-2",
+                "entry-3",
+                "confirm",
+                NOW + MINUTE_MS,
+                &utc_tz(),
+            ),
+            Err("not_found")
+        );
+    }
+
+    #[test]
+    fn native_dispatch_plan_limits_pause_resume_model_pools_bypass_and_one_time_wait() {
+        let p = TempProfile::new("native-plan-limits");
+        seed_native_profile(&p);
+
+        // Configure agent-options with a paid model, a free model, and a third-party provider model.
+        p.write_json(
+            "state/agent-options.json",
+            &json!({
+                "version": 1,
+                "agents": {
+                    "claude-code": {
+                        "config": [{
+                            "id": "model",
+                            "category": "model",
+                            "type": "select",
+                            "value": "claude-opus-4",
+                            "choices": [
+                                { "value": "claude-opus-4", "name": "Claude Opus 4" },
+                                { "value": "claude-free", "name": "Claude Free", "description": "Free" }
+                            ]
+                        }]
+                    }
+                }
+            }),
+        );
+
+        let r_paid = "r-400000000001";
+        let r_once = "r-400000000002";
+        let r_provider = "r-400000000003";
+        let r_free = "r-400000000004";
+
+        let mut provider_entry = make_routine_entry(
+            r_provider,
+            "Provider Bypass",
+            "claude-code",
+            json!({ "kind": "every", "minutes": 60, "from": NOW }),
+            NOW - MINUTE_MS,
+        );
+        provider_entry["options"] =
+            json!([{ "id": "model", "value": "kettu-provider:openrouter/claude-3.5" }]);
+
+        let mut free_entry = make_routine_entry(
+            r_free,
+            "Free Model",
+            "claude-code",
+            json!({ "kind": "every", "minutes": 60, "from": NOW }),
+            NOW - MINUTE_MS,
+        );
+        free_entry["options"] = json!([{ "id": "model", "value": "claude-free" }]);
+
+        p.write_json(
+            "state/routines.json",
+            &json!({
+                "version": 1,
+                "routines": [
+                    make_routine_entry(
+                        r_paid,
+                        "Paid Recurring",
+                        "claude-code",
+                        json!({ "kind": "every", "minutes": 15, "from": NOW }),
+                        NOW - MINUTE_MS
+                    ),
+                    make_routine_entry(
+                        r_once,
+                        "Paid Once",
+                        "claude-code",
+                        json!({ "kind": "once", "at": "2026-06-15T12:05", "timeZone": "UTC" }),
+                        NOW - MINUTE_MS
+                    ),
+                    provider_entry,
+                    free_entry
+                ]
+            }),
+        );
+
+        // Push a near-limit plan-wide window (95% used, resets at NOW + 30m).
+        let reset_at = NOW + 30 * MINUTE_MS;
+        let pause_res = dispatch::update_agent_limits_with_tz(
+            p.path(),
+            "claude-code",
+            vec![PlanLimit {
+                window: "five_hour".into(),
+                label: "5-hour".into(),
+                used_percent: Some(95.0),
+                resets_at: Some(reset_at),
+                state: "warning".into(),
+                observed_at: NOW,
+                extra_usage: false,
+                models: Vec::new(),
+            }],
+            NOW,
+            &utc_tz(),
+        )
+        .unwrap();
+        assert_eq!(pause_res.pause_events.len(), 1);
+        assert_eq!(pause_res.pause_events[0].change, PauseChange::Began);
+        assert_eq!(
+            pause_res.pause_events[0].model.as_deref(),
+            Some("claude-opus-4")
+        );
+        assert_eq!(active_pauses(p.path()).len(), 1);
+
+        // At NOW + 6m:
+        // - r_paid is paused -> skipped with reason "plan_limit"
+        // - r_once is paused -> skipped with reason "plan_limit" AND records `waiting: { for: "plan_limit", at: NOW + 5m }`
+        // - r_provider (kettu-provider:) and r_free ("Free") BYPASS the plan-wide pause and dispatch!
+        let tick =
+            dispatch::dispatch_due_routines_with_tz(p.path(), NOW + 6 * MINUTE_MS, &utc_tz())
+                .unwrap();
+        assert_eq!(tick.dispatches.len(), 2);
+        let disp_ids: Vec<&str> = tick
+            .dispatches
+            .iter()
+            .map(|d| d.routine_id.as_str())
+            .collect();
+        assert!(disp_ids.contains(&r_provider));
+        assert!(disp_ids.contains(&r_free));
+
+        // Finish provider and free runs so concurrency slots are open.
+        for d in &tick.dispatches {
+            let _ = dispatch::finish_run_with_tz(
+                p.path(),
+                &d.run_id,
+                RunCompletion {
+                    status: "succeeded".into(),
+                    ..RunCompletion::default()
+                },
+                NOW + 7 * MINUTE_MS,
+                &utc_tz(),
+            )
+            .unwrap();
+        }
+
+        // Verify r_once persisted its owed wait on disk.
+        let disk = p.read_json("state/routines.json");
+        assert_eq!(disk["routines"][1]["waiting"]["for"], "plan_limit");
+        assert_eq!(disk["routines"][1]["waiting"]["at"], NOW + 5 * MINUTE_MS);
+
+        // Manual runNow STILL bypasses plan-limit pauses!
+        let manual =
+            dispatch::run_now_with_tz(p.path(), r_paid, NOW + 8 * MINUTE_MS, &utc_tz()).unwrap();
+        assert_eq!(manual.host_commands.len(), 1);
+        let manual_run_id = manual.response["run"]["id"].as_str().unwrap().to_owned();
+        let _ = dispatch::finish_run_with_tz(
+            p.path(),
+            &manual_run_id,
+            RunCompletion {
+                status: "succeeded".into(),
+                ..RunCompletion::default()
+            },
+            NOW + 9 * MINUTE_MS,
+            &utc_tz(),
+        )
+        .unwrap();
+
+        // Pause expires at reset_at -> emits TimeUp + RefreshAgentLimits AND immediately
+        // catches up the owed r_once wait!
+        let resume_tick =
+            dispatch::dispatch_due_routines_with_tz(p.path(), reset_at, &utc_tz()).unwrap();
+        assert!(
+            resume_tick
+                .pause_events
+                .iter()
+                .any(|e| e.change == PauseChange::TimeUp && e.pause.is_none())
+        );
+        assert!(resume_tick.host_commands.iter().any(|c| matches!(
+            c,
+            HostCommand::RefreshAgentLimits { agent_id } if agent_id == "claude-code"
+        )));
+        assert!(
+            resume_tick
+                .dispatches
+                .iter()
+                .any(|d| d.routine_id == r_once && d.trigger == "catch-up")
+        );
+        assert!(active_pauses(p.path()).is_empty());
+    }
+
+    #[test]
+    fn native_dispatch_persisted_runs_cleanup_retention_holds_delete_and_bot_disable() {
+        let p = TempProfile::new("native-cleanup-delete");
+        seed_native_profile(&p);
+
+        let r1 = "r-500000000001";
+        let r_bot = "r-500000000002";
+        let mut bot_entry = make_routine_entry(
+            r_bot,
+            "Bot Routine",
+            "codex",
+            json!({ "kind": "every", "minutes": 60, "from": NOW + 60 * MINUTE_MS }),
+            NOW,
+        );
+        bot_entry["botId"] = json!("bot-alpha");
+
+        p.write_json(
+            "state/routines.json",
+            &json!({
+                "version": 1,
+                "routines": [
+                    make_routine_entry(
+                        r1,
+                        "Trim Me",
+                        "codex",
+                        json!({ "kind": "every", "minutes": 60, "from": NOW + 60 * MINUTE_MS }),
+                        NOW
+                    ),
+                    bot_entry
+                ]
+            }),
+        );
+
+        // Create 13 sessions:
+        // - s-stale (missing from sessions.json) -> stale_missing_session_ids
+        // - s-pinned (pinnedAt) -> held ("pinned")
+        // - s-followup (user follow-up message in entries) -> held ("continued")
+        // - s-01..s-12 -> 12 unheld sessions; with kept=10, oldest 2 (s-01, s-02) + s-stale are trimmed!
+        let mut session_list = vec![
+            json!({ "id": "s-pinned", "agentId": "codex", "acpSessionId": "a-p", "title": "Pinned", "pinnedAt": NOW }),
+            json!({ "id": "s-followup", "agentId": "codex", "acpSessionId": "a-f", "title": "Followup" }),
+        ];
+        for i in 1..=12 {
+            session_list.push(json!({
+                "id": format!("s-{i:02}"),
+                "agentId": "codex",
+                "acpSessionId": format!("a-{i:02}"),
+                "title": format!("Run {i}")
+            }));
+        }
+        p.write_json(
+            "state/sessions.json",
+            &json!({ "version": 1, "sessions": session_list }),
+        );
+
+        {
+            let conn = Connection::open(p.path().join("state/threads.db")).unwrap();
+            let sids: Vec<String> = std::iter::once("s-stale".to_owned())
+                .chain(std::iter::once("s-pinned".to_owned()))
+                .chain(std::iter::once("s-followup".to_owned()))
+                .chain((1..=12).map(|i| format!("s-{i:02}")))
+                .collect();
+            for (idx, sid) in sids.iter().enumerate() {
+                let seq = (idx + 1) as i64;
+                let run_id = format!("run-hist{seq:06}");
+                let rec = json!({
+                    "id": run_id,
+                    "routineId": r1,
+                    "trigger": "schedule",
+                    "scheduledFor": NOW - (20 - seq) * MINUTE_MS,
+                    "count": 1,
+                    "status": "succeeded",
+                    "reason": null,
+                    "sessionId": sid,
+                    "startedAt": NOW - (20 - seq) * MINUTE_MS,
+                    "endedAt": NOW - (19 - seq) * MINUTE_MS,
+                    "workingMs": 1000,
+                    "stopReason": "end_turn",
+                    "error": null,
+                    "output": "ok",
+                    "usage": null,
+                    "changedFiles": [],
+                    "seen": true
+                });
+                conn.execute(
+                    "INSERT INTO routine_runs VALUES (?1, ?2, ?3, ?4, 'succeeded', ?5)",
+                    rusqlite::params![r1, seq, run_id, sid, rec.to_string()],
+                )
+                .unwrap();
+            }
+            // Add initial routine prompt + human follow-up message on s-followup.
+            conn.execute(
+                "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json) VALUES ('s-followup', 1, 1, 'e1', 'user', ?1)",
+                [json!({ "id": "e1", "kind": "user", "content": [{ "type": "text", "text": "initial" }] }).to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json) VALUES ('s-followup', 2, 2, 'e2', 'user', ?1)",
+                [json!({ "id": "e2", "kind": "user", "content": [{ "type": "text", "text": "human followup" }] }).to_string()],
+            )
+            .unwrap();
+        }
+
+        // count_removed_run_sessions sees 3 excess (s-stale + s-01 + s-02), holding s-pinned & s-followup.
+        assert_eq!(count_removed_run_sessions(p.path(), r1, 10), Ok(3));
+
+        // plan_and_prune_old_runs clears s-stale directly from threads.db and returns s-01, s-02 for host deletion.
+        let plan = plan_and_prune_old_runs(p.path(), r1, Some(10)).unwrap();
+        assert_eq!(plan.stale_missing_session_ids, vec!["s-stale".to_owned()]);
+        assert_eq!(
+            plan.sessions_to_delete,
+            vec!["s-01".to_owned(), "s-02".to_owned()]
+        );
+        assert!(
+            plan.held_session_ids
+                .contains(&("s-pinned".to_owned(), "pinned"))
+        );
+        assert!(
+            plan.held_session_ids
+                .contains(&("s-followup".to_owned(), "continued"))
+        );
+
+        // Delivery recording persists on run record.
+        let delivered = record_run_delivery(
+            p.path(),
+            "run-hist000004",
+            json!({ "status": "sent", "at": NOW }),
+        )
+        .unwrap();
+        assert!(delivered.is_some());
+
+        // Host-assisted delete disables r1, marks deleting (blocking updates), and requests session deletion.
+        let del = dispatch::delete_routine_with_host_tz(p.path(), r1, NOW, &utc_tz()).unwrap();
+        assert_eq!(del.response["pendingCleanup"], true);
+        assert!(del.host_commands.iter().any(|c| matches!(
+            c,
+            HostCommand::DeleteSessions { routine_id, delete_routine_after: true, session_ids }
+            if routine_id == r1 && !session_ids.is_empty()
+        )));
+        assert_eq!(
+            dispatch::run_now_with_tz(p.path(), r1, NOW + 1000, &utc_tz()),
+            Err("not_found")
+        );
+
+        // Finalizing delete removes routine from routines.json and all its rows from threads.db.
+        let done =
+            dispatch::complete_routine_delete_with_tz(p.path(), r1, NOW + 2000, &utc_tz()).unwrap();
+        assert_eq!(done.notifications[0]["event"], "removed");
+        assert_eq!(done.notifications[0]["routineId"], r1);
+        assert_eq!(
+            p.read_json("state/routines.json")["routines"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // disable_routines_for_bot disables r_bot and cancels pre-session starting run.
+        let bot_run = dispatch::run_now_with_tz(p.path(), r_bot, NOW + 3000, &utc_tz()).unwrap();
+        let bot_run_id = bot_run.response["run"]["id"].as_str().unwrap().to_owned();
+        let dis = dispatch::disable_routines_for_bot_with_tz(
+            p.path(),
+            "bot-alpha",
+            NOW + 4000,
+            &utc_tz(),
+        )
+        .unwrap();
+        assert!(dis.notifications.iter().any(|ev| {
+            ev["event"] == "run"
+                && ev["run"]["id"] == bot_run_id
+                && ev["run"]["status"] == "cancelled"
+        }));
+        assert_eq!(
+            p.read_json("state/routines.json")["routines"][0]["enabled"],
+            false
+        );
+    }
+
+    #[test]
+    fn native_dispatch_dst_spring_gap_and_fall_overlap_never_double_fire() {
+        let p = TempProfile::new("native-dst-dispatch");
+        seed_native_profile(&p);
+        let ny = TzResolver::from_iana("America/New_York");
+
+        // 1. Spring-forward gap: 2027-03-14 02:00 & 02:30 both shift to 03:00 EDT (07:00Z),
+        //    deduplicating to 1 occurrence (count = 1).
+        let before_spring = 1_805_007_540_000i64; // 2027-03-14T06:59:00Z
+        let gap_end = 1_805_007_600_000i64; // 2027-03-14T07:00:00Z
+        let r_gap = "r-600000000001";
+        p.write_json(
+            "state/routines.json",
+            &json!({
+                "version": 1,
+                "routines": [make_routine_entry(
+                    r_gap,
+                    "Gap Cron",
+                    "codex",
+                    json!({ "kind": "cron", "expression": "0,30 2 * * *", "timeZone": "America/New_York" }),
+                    before_spring
+                )]
+            }),
+        );
+        // Clear startup gap flag first at before_spring.
+        let _ = dispatch::dispatch_due_routines_with_tz(p.path(), before_spring, &ny).unwrap();
+        let tick_gap = dispatch::dispatch_due_routines_with_tz(p.path(), gap_end, &ny).unwrap();
+        assert_eq!(tick_gap.dispatches.len(), 1);
+        assert_eq!(tick_gap.dispatches[0].count, 1);
+        assert_eq!(tick_gap.dispatches[0].scheduled_for, Some(gap_end));
+
+        // 2. Fall-back overlap: 2027-11-07 01:00 EDT (05:00Z) & repeated 01:00 EST (06:00Z).
+        let before_fall = 1_825_563_540_000i64; // 2027-11-07T04:59:00Z
+        let first_1am = 1_825_563_600_000i64; // 2027-11-07T05:00:00Z
+        let second_1am = 1_825_567_200_000i64; // 2027-11-07T06:00:00Z
+        let r_fall = "r-600000000002";
+        p.write_json(
+            "state/routines.json",
+            &json!({
+                "version": 1,
+                "routines": [make_routine_entry(
+                    r_fall,
+                    "Fall Cron",
+                    "codex",
+                    json!({ "kind": "cron", "expression": "0 1 * * *", "timeZone": "America/New_York" }),
+                    before_fall
+                )]
+            }),
+        );
+        let _ = dispatch::dispatch_due_routines_with_tz(p.path(), before_fall, &ny).unwrap();
+        let tick_fall1 = dispatch::dispatch_due_routines_with_tz(p.path(), first_1am, &ny).unwrap();
+        assert_eq!(tick_fall1.dispatches.len(), 1);
+        assert_eq!(tick_fall1.dispatches[0].scheduled_for, Some(first_1am));
+        let _ = dispatch::finish_run_with_tz(
+            p.path(),
+            &tick_fall1.dispatches[0].run_id,
+            RunCompletion {
+                status: "succeeded".into(),
+                ..RunCompletion::default()
+            },
+            first_1am + MINUTE_MS,
+            &ny,
+        )
+        .unwrap();
+
+        // At the repeated 01:00 EST (06:00Z), it MUST NOT fire a second time!
+        let tick_fall2 =
+            dispatch::dispatch_due_routines_with_tz(p.path(), second_1am, &ny).unwrap();
+        assert!(tick_fall2.dispatches.is_empty());
+    }
+
+    #[test]
+    fn reminders_extended_lifecycle_late_alerts_opened_archive_restore_and_removal() {
+        let p = TempProfile::new("rem-extended");
+        let sessions = seed_sessions(&p);
+
+        let at = NOW + 10 * MINUTE_MS;
+        let _ = reminders::handle_with_tz(
+            p.path(),
+            &json!({
+                "action": "set",
+                "sessionId": "sess-1",
+                "at": at,
+                "note": "Check deploy"
+            }),
+            &sessions,
+            NOW,
+            &utc_tz(),
+        )
+        .unwrap();
+        assert_eq!(has_open_reminder(p.path(), "sess-1"), Ok(true));
+        assert_eq!(has_open_reminder(p.path(), "sess-2"), Ok(false));
+
+        // Fire 5 minutes late (>= REMINDER_LATE_MS) -> alert.late == true.
+        let outcome =
+            reminders::due_detailed_with_tz(p.path(), at + 5 * MINUTE_MS, &utc_tz()).unwrap();
+        assert_eq!(outcome.fired.len(), 1);
+        assert_eq!(outcome.fired[0].session_id, "sess-1");
+        assert!(outcome.fired[0].late);
+        assert_eq!(
+            outcome.fired[0].session_title.as_deref(),
+            Some("Main Session")
+        );
+
+        // mark_reminder_opened completes the due reminder with how: "opened".
+        let (opened, open_evs) =
+            mark_reminder_opened(p.path(), "sess-1", at + 6 * MINUTE_MS).unwrap();
+        assert_eq!(opened.as_ref().unwrap()["status"], "done");
+        assert_eq!(opened.as_ref().unwrap()["how"], "opened");
+        assert_eq!(open_evs.len(), 1);
+        assert_eq!(has_open_reminder(p.path(), "sess-1"), Ok(false));
+
+        // Set reminder on sess-2, archive sess-2, verify hidden event, then restore after due time
+        // and verify immediate fire.
+        let at2 = NOW + 20 * MINUTE_MS;
+        let _ = reminders::handle_with_tz(
+            p.path(),
+            &json!({ "action": "set", "sessionId": "sess-2", "at": at2 }),
+            &sessions,
+            NOW,
+            &utc_tz(),
+        )
+        .unwrap();
+        let _ = reminders::handle_with_tz(
+            p.path(),
+            &json!({ "action": "list" }),
+            &sessions,
+            NOW,
+            &utc_tz(),
+        )
+        .unwrap();
+
+        // Archive sess-2 on disk.
+        p.write_json(
+            "state/sessions.json",
+            &json!({
+                "version": 1,
+                "sessions": [
+                    { "id": "sess-1", "agentId": "codex", "acpSessionId": "acp-1", "title": "Main Session", "origin": "user" },
+                    { "id": "sess-2", "agentId": "codex", "acpSessionId": "acp-2", "title": "Second Session", "origin": "user", "archivedAt": NOW + MINUTE_MS }
+                ]
+            }),
+        );
+        let hide_out = reminders::on_sessions_changed_with_tz(
+            p.path(),
+            Some(&["sess-2"]),
+            false,
+            NOW + 2 * MINUTE_MS,
+            &utc_tz(),
+        )
+        .unwrap();
+        assert_eq!(hide_out.events.len(), 1);
+        assert!(hide_out.events[0].get("removedId").is_some());
+
+        // Restore sess-2 after at2 passed -> restores AND immediately fires due!
+        p.write_json(
+            "state/sessions.json",
+            &json!({
+                "version": 1,
+                "sessions": [
+                    { "id": "sess-1", "agentId": "codex", "acpSessionId": "acp-1", "title": "Main Session", "origin": "user" },
+                    { "id": "sess-2", "agentId": "codex", "acpSessionId": "acp-2", "title": "Second Session", "origin": "user" }
+                ]
+            }),
+        );
+        let restore_out = reminders::on_sessions_changed_with_tz(
+            p.path(),
+            Some(&["sess-2"]),
+            false,
+            at2 + 3 * MINUTE_MS,
+            &utc_tz(),
+        )
+        .unwrap();
+        assert_eq!(restore_out.fired.len(), 1);
+        assert_eq!(restore_out.fired[0].session_id, "sess-2");
+        assert!(restore_out.fired[0].late);
+
+        // Removing sess-2 deletes its reminders from disk and emits removedId.
+        let rem_evs = on_reminder_session_removed(p.path(), "sess-2", at2 + 4 * MINUTE_MS).unwrap();
+        assert_eq!(rem_evs.len(), 1);
+        assert!(rem_evs[0].get("removedId").is_some());
+        assert_eq!(has_open_reminder(p.path(), "sess-2"), Ok(false));
+    }
+
+    #[test]
+    fn broker_bootstraps_runs_and_hands_off_each_queued_claim_once() {
+        let p = TempProfile::new("broker-routine-claim");
+        p.write_json(
+            "settings.json",
+            &json!({
+                "version":1, "onboarding":{"done":true,"step":"agents"}, "detected":["codex"]
+            }),
+        );
+        let rows: Vec<_> = (0..=WORKING_RUNS)
+            .map(|i| {
+                make_routine_entry(
+                    &format!("r-{i:012x}"),
+                    &format!("Routine {i}"),
+                    "codex",
+                    json!({"kind":"every", "minutes":15, "from":NOW}),
+                    NOW - MINUTE_MS,
+                )
+            })
+            .collect();
+        p.write_json("state/routines.json", &json!({"version":1,"routines":rows}));
+        let before = dispatch_broker_routines(p.path(), NOW - 1).unwrap();
+        assert!(before.claims.is_empty());
+        assert!(!p.path().join("state/threads.db").exists());
+        let tick = dispatch_broker_routines(p.path(), NOW).unwrap();
+        assert_eq!(tick.claims.len(), WORKING_RUNS + 1);
+        assert_eq!(tick.dispatches.len(), WORKING_RUNS);
+        let db = storage::open_threads_readonly(p.path()).unwrap().unwrap();
+        let active = runs_db::get_active_runs(&db).unwrap();
+        assert_eq!(active.iter().filter(|r| r.status == "queued").count(), 1);
+        assert_eq!(active.len(), tick.claims.len());
+        for c in &tick.claims {
+            assert!(
+                active
+                    .iter()
+                    .any(|r| c.run_id == r.id && c.routine_id == r.routine_id)
+            );
+        }
+        // Idle databases are opened as immutable snapshots by the broker.
+        drop(db);
+        let again = dispatch_broker_routines(p.path(), NOW + 1).unwrap();
+        assert!(again.claims.is_empty());
+        assert!(again.dispatches.is_empty());
+        let recovery = reconcile_startup(p.path(), NOW + 2).unwrap();
+        assert_eq!(recovery.interrupted_runs.len(), WORKING_RUNS + 1);
+        let db = storage::open_threads_readonly(p.path()).unwrap().unwrap();
+        assert!(runs_db::get_active_runs(&db).unwrap().is_empty());
+        let interrupted: i64 = db
+            .query_row(
+                "SELECT count(*) FROM routine_runs WHERE status='interrupted'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(interrupted, tick.claims.len() as i64);
+        drop(db);
+        assert!(
+            dispatch_broker_routines(p.path(), NOW + 3)
+                .unwrap()
+                .claims
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn native_dispatch_fail_closed_before_side_effects() {
+        let p = TempProfile::new("native-fail-closed");
+        p.write_json(
+            "settings.json",
+            &json!({
+                "version": 1,
+                "onboarding": { "done": true, "step": "agents" },
+                "detected": ["codex"]
+            }),
+        );
+        let rid = "r-700000000001";
+        let initial = json!({
+            "version": 1,
+            "routines": [make_routine_entry(
+                rid,
+                "Fail Closed",
+                "codex",
+                json!({ "kind": "every", "minutes": 15, "from": NOW }),
+                NOW - 15 * MINUTE_MS
+            )]
+        });
+        p.write_json("state/routines.json", &initial);
+
+        // Missing threads.db when a run is due -> fails closed with needs_host BEFORE mutating checkedThrough.
+        assert_eq!(
+            dispatch::dispatch_due_routines_with_tz(p.path(), NOW, &utc_tz()),
+            Err("needs_host")
+        );
+        assert_eq!(p.read_json("state/routines.json"), initial);
+
+        // Unnamed host timezone on answer_routine_change -> fails closed BEFORE mutating approval outcome.
+        let _ = register_routine_approval(
+            p.path(),
+            "sess-1",
+            "entry-fc",
+            "run",
+            Some(rid),
+            "Fail Closed",
+            NOW + 10 * MINUTE_MS,
+        )
+        .unwrap();
+        assert_eq!(
+            dispatch::answer_routine_change_with_tz(
+                p.path(),
+                "sess-1",
+                "entry-fc",
+                "confirm",
+                NOW + MINUTE_MS,
+                &plus_two_tz(),
+            ),
+            Err("needs_host")
+        );
+        // Because the previous call had zero side effects, confirming with a valid IANA zone still succeeds!
+        let ok = dispatch::answer_routine_change_with_tz(
+            p.path(),
+            "sess-1",
+            "entry-fc",
+            "confirm",
+            NOW + MINUTE_MS,
+            &utc_tz(),
+        )
+        .unwrap();
+        assert_eq!(ok.host_commands.len(), 1);
     }
 }

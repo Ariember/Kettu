@@ -167,6 +167,25 @@ pub(crate) enum TimeZoneLookupError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DstShift {
+    Gap,
+    Overlap,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScheduledOccurrence {
+    pub at: i64,
+    pub shift: Option<DstShift>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Occurrences {
+    pub first: ScheduledOccurrence,
+    pub last: ScheduledOccurrence,
+    pub count: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CivilTime {
     pub(crate) year: i32,
     pub(crate) month: u8,
@@ -668,15 +687,18 @@ pub(crate) fn resolve_local_wall_time(
 }
 
 /// Resolves a civil schedule time in `tz`, matching `src/shared/schedule.ts::resolveCivil`:
-/// - Repeated time (DST fall-back overlap): runs once at the earliest instant.
-/// - Missing time (DST spring-forward gap): runs once at the gap's end.
-pub(crate) fn resolve_civil_instant(
+/// - Repeated time (DST fall-back overlap): runs once at the earliest instant (`Some(DstShift::Overlap)`).
+/// - Missing time (DST spring-forward gap): runs once at the gap's end (`Some(DstShift::Gap)`).
+pub(crate) fn resolve_civil_run(
     c: CivilTime,
     tz: &ScheduleTz<'_>,
-) -> Result<i64, &'static str> {
+) -> Result<ScheduledOccurrence, &'static str> {
     let nominal = utc_ms_of_civil(c);
     if tz.is_utc() {
-        return Ok(nominal);
+        return Ok(ScheduledOccurrence {
+            at: nominal,
+            shift: None,
+        });
     }
 
     let mut offsets: Vec<i64> = Vec::with_capacity(7);
@@ -687,18 +709,21 @@ pub(crate) fn resolve_civil_instant(
         }
     }
 
-    let mut best_exact: Option<i64> = None;
+    let mut exact_instants: Vec<i64> = Vec::with_capacity(2);
     for &off in &offsets {
         let at = nominal.saturating_sub(off);
-        if wall_utc_ms_at(tz, at)? == nominal {
-            best_exact = Some(match best_exact {
-                Some(prev) => prev.min(at),
-                None => at,
-            });
+        if wall_utc_ms_at(tz, at)? == nominal && !exact_instants.contains(&at) {
+            exact_instants.push(at);
         }
     }
-    if let Some(at) = best_exact {
-        return Ok(at);
+    if !exact_instants.is_empty() {
+        let min_at = exact_instants.iter().copied().min().unwrap();
+        let shift = if exact_instants.len() > 1 {
+            Some(DstShift::Overlap)
+        } else {
+            None
+        };
+        return Ok(ScheduledOccurrence { at: min_at, shift });
     }
 
     // DST spring-forward gap: binary search for the earliest instant whose wall clock >= nominal.
@@ -723,7 +748,18 @@ pub(crate) fn resolve_civil_instant(
             low = mid;
         }
     }
-    Ok(high)
+    Ok(ScheduledOccurrence {
+        at: high,
+        shift: Some(DstShift::Gap),
+    })
+}
+
+/// Resolves a civil schedule time in `tz`, returning the epoch ms instant.
+pub(crate) fn resolve_civil_instant(
+    c: CivilTime,
+    tz: &ScheduleTz<'_>,
+) -> Result<i64, &'static str> {
+    Ok(resolve_civil_run(c, tz)?.at)
 }
 
 fn constant_day_offset(tz: &ScheduleTz<'_>, day_num: i64) -> Result<Option<i64>, &'static str> {
@@ -1166,6 +1202,224 @@ pub(crate) fn next_run_after(
             let zone = resolve_schedule_tz(time_zone.as_deref(), tz, NEEDS_HOST)?;
             let cron = parse_cron(expression).ok_or(NEEDS_HOST)?;
             find_first_cron(&cron, after_ms, until, &zone)
+        }
+    }
+}
+
+/// Computes the first, last, and total count of scheduled occurrences in `(after_ms, until_ms]`,
+/// matching `src/shared/schedule.ts::occurrencesBetween` (including DST gap deduplication,
+/// fall-back overlap first-instant selection, and the 5-year horizon floor).
+pub(crate) fn occurrences_between(
+    schedule: &ParsedSchedule,
+    after_ms: i64,
+    until_ms: i64,
+    tz: &TzResolver,
+) -> Result<Option<Occurrences>, &'static str> {
+    if until_ms <= after_ms {
+        return Ok(None);
+    }
+    let floor = after_ms.max(until_ms.saturating_sub(SCHEDULE_HORIZON_MS));
+    match schedule {
+        ParsedSchedule::Once { at, time_zone } => {
+            let zone = resolve_schedule_tz(time_zone.as_deref(), tz, NEEDS_HOST)?;
+            let civil = parse_once_civil(at).ok_or(NEEDS_HOST)?;
+            let run = resolve_civil_run(civil, &zone)?;
+            if run.at > after_ms && run.at <= until_ms {
+                Ok(Some(Occurrences {
+                    first: run,
+                    last: run,
+                    count: 1,
+                }))
+            } else {
+                Ok(None)
+            }
+        }
+        ParsedSchedule::Every { minutes, from } => {
+            if !(EVERY_MIN_MINUTES..=EVERY_MAX_MINUTES).contains(minutes) || *from < 0 {
+                return Err(NEEDS_HOST);
+            }
+            let step = minutes.checked_mul(MINUTE_MS).ok_or(NEEDS_HOST)?;
+            let Some(first_at) = next_every_after(*from, step, floor, Some(until_ms)) else {
+                return Ok(None);
+            };
+            let first_index = first_at
+                .checked_sub(*from)
+                .ok_or(NEEDS_HOST)?
+                .div_euclid(step);
+            let mut last_index = until_ms
+                .checked_sub(*from)
+                .ok_or(NEEDS_HOST)?
+                .div_euclid(step);
+            if last_index < first_index {
+                return Ok(None);
+            }
+            let mut last_at = from
+                .checked_add(last_index.checked_mul(step).ok_or(NEEDS_HOST)?)
+                .ok_or(NEEDS_HOST)?;
+            while last_at > until_ms {
+                last_index -= 1;
+                if last_index < first_index {
+                    return Ok(None);
+                }
+                last_at -= step;
+            }
+            let span = (last_index - first_index).saturating_add(1);
+            let count = usize::try_from(span).unwrap_or(usize::MAX);
+            Ok(Some(Occurrences {
+                first: ScheduledOccurrence {
+                    at: first_at,
+                    shift: None,
+                },
+                last: ScheduledOccurrence {
+                    at: last_at,
+                    shift: None,
+                },
+                count,
+            }))
+        }
+        ParsedSchedule::Weekly {
+            days,
+            time,
+            time_zone,
+        } => {
+            let zone = resolve_schedule_tz(time_zone.as_deref(), tz, NEEDS_HOST)?;
+            let days_mask = days_mask_of(days, NEEDS_HOST)?;
+            let (hour, minute) = parse_clock_hm(time).ok_or(NEEDS_HOST)?;
+            let start_day = local_day_of(&zone, floor)?.saturating_sub(1);
+            let end_day = local_day_of(&zone, until_ms)?.saturating_add(1);
+            let mut first: Option<ScheduledOccurrence> = None;
+            let mut last: Option<ScheduledOccurrence> = None;
+            let mut last_at = i64::MIN;
+            let mut count = 0usize;
+            for day in start_day..=end_day {
+                if (days_mask & (1u8 << weekday_of_day(day))) == 0 {
+                    continue;
+                }
+                let (year, month, d) = civil_from_days(day);
+                let run = resolve_civil_run(
+                    CivilTime {
+                        year,
+                        month,
+                        day: d,
+                        hour,
+                        minute,
+                    },
+                    &zone,
+                )?;
+                if run.at <= floor || run.at > until_ms || run.at <= last_at {
+                    continue;
+                }
+                if first.is_none() {
+                    first = Some(run);
+                }
+                last = Some(run);
+                last_at = run.at;
+                count = count.saturating_add(1);
+            }
+            Ok(match (first, last) {
+                (Some(first), Some(last)) => Some(Occurrences { first, last, count }),
+                _ => None,
+            })
+        }
+        ParsedSchedule::Cron {
+            expression,
+            time_zone,
+        } => {
+            let zone = resolve_schedule_tz(time_zone.as_deref(), tz, NEEDS_HOST)?;
+            let trimmed = expression.trim();
+            if trimmed.is_empty() || utf16_len(expression) > 200 {
+                return Err(NEEDS_HOST);
+            }
+            let cron = parse_cron(trimmed).ok_or(NEEDS_HOST)?;
+            let start_day = local_day_of(&zone, floor)?.saturating_sub(1);
+            let end_day = local_day_of(&zone, until_ms)?.saturating_add(1);
+            let per_day = cron.hours.len().saturating_mul(cron.minutes.len());
+            let first_hour = cron.hours[0];
+            let first_minute = cron.minutes[0];
+            let last_hour = cron.hours[cron.hours.len() - 1];
+            let last_minute = cron.minutes[cron.minutes.len() - 1];
+
+            let mut first: Option<ScheduledOccurrence> = None;
+            let mut last: Option<ScheduledOccurrence> = None;
+            let mut last_at = i64::MIN;
+            let mut count = 0usize;
+
+            for day in start_day..=end_day {
+                let (year, month, d) = civil_from_days(day);
+                if !cron.day_matches(month, d, day) {
+                    continue;
+                }
+                let day_offset = constant_day_offset(&zone, day)?;
+                let interior = day > start_day.saturating_add(1) && day < end_day.saturating_sub(1);
+                if let Some(off) = day_offset
+                    && interior
+                {
+                    let day_first_at = utc_ms_of_civil(CivilTime {
+                        year,
+                        month,
+                        day: d,
+                        hour: first_hour,
+                        minute: first_minute,
+                    })
+                    .saturating_sub(off);
+                    let day_last_at = utc_ms_of_civil(CivilTime {
+                        year,
+                        month,
+                        day: d,
+                        hour: last_hour,
+                        minute: last_minute,
+                    })
+                    .saturating_sub(off);
+                    if day_first_at > floor && day_last_at <= until_ms && day_first_at > last_at {
+                        let day_first = ScheduledOccurrence {
+                            at: day_first_at,
+                            shift: None,
+                        };
+                        let day_last = ScheduledOccurrence {
+                            at: day_last_at,
+                            shift: None,
+                        };
+                        if first.is_none() {
+                            first = Some(day_first);
+                        }
+                        last = Some(day_last);
+                        last_at = day_last_at;
+                        count = count.saturating_add(per_day);
+                        continue;
+                    }
+                }
+                for &hour in &cron.hours {
+                    for &minute in &cron.minutes {
+                        let civil = CivilTime {
+                            year,
+                            month,
+                            day: d,
+                            hour,
+                            minute,
+                        };
+                        let run = match day_offset {
+                            Some(off) => ScheduledOccurrence {
+                                at: utc_ms_of_civil(civil).saturating_sub(off),
+                                shift: None,
+                            },
+                            None => resolve_civil_run(civil, &zone)?,
+                        };
+                        if run.at <= floor || run.at > until_ms || run.at <= last_at {
+                            continue;
+                        }
+                        if first.is_none() {
+                            first = Some(run);
+                        }
+                        last = Some(run);
+                        last_at = run.at;
+                        count = count.saturating_add(1);
+                    }
+                }
+            }
+            Ok(match (first, last) {
+                (Some(first), Some(last)) => Some(Occurrences { first, last, count }),
+                _ => None,
+            })
         }
     }
 }
