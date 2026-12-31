@@ -1,13 +1,14 @@
 // @ts-check
 // Decides where a release's six protocol bridge files come from, and takes them from the previous
-// release when they can be reused. The bridge has a version of its own (native/bridge/version.json),
-// so a release that leaves native/bridge alone ships the files its users already have:
+// release when they can be reused. The bridge has a version of its own (native/bridge/version.json
+// and native/bridge/Cargo.toml), so a release that leaves native/bridge alone ships the files its
+// users already have:
 //
 //   node tools/workflow/protocol-bridge-source.mjs plan [--version <X.Y.Z>]
 //     Compares native/bridge at HEAD with the previous release and writes `tag` and `runner` to
-//     GITHUB_OUTPUT: a tag to take the files from, or none to build them on the macOS runner. Fails
-//     when the bridge changed and its version was not raised, since every app that has that version
-//     would keep its old bridge.
+//     GITHUB_OUTPUT: a tag to take the files from, or none to build them on the release matrix
+//     runners. Fails when the bridge changed and its version was not raised, since every app that
+//     has that version would keep its old bridge.
 //   node tools/workflow/protocol-bridge-source.mjs fetch --tag <vX.Y.Z> --out <folder>
 //     Downloads that release's files and writes them only when all six pass its signed manifest.
 //     It never falls back to a build: a release whose files fail the check needs a person.
@@ -23,6 +24,7 @@ import { execFileSync } from 'node:child_process'
 import { createHash, createPublicKey, verify } from 'node:crypto'
 import {
   appendFileSync,
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -34,6 +36,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
+import { readCargoVersion } from '../../native/bridge/build.mjs'
 import {
   canonicalJson,
   MANIFEST_SIGNING_DOMAIN,
@@ -44,11 +47,12 @@ import {
   readProtocolBridgeVersion,
 } from './build-native-plugins-manifest.mjs'
 
-/** Any Mac can sign and notarize, and GitHub's Apple silicon runners are often all taken. */
-export const BUILD_RUNNER = 'macos-15-intel'
+/** Default macOS runner for signing; the Rust bridge itself builds per target in release.yml. */
+export const BUILD_RUNNER = 'macos-26-intel'
 export const REUSE_RUNNER = 'ubuntu-24.04'
 
-const RAISE = 'Raise the version in native/bridge/version.json to build a new bridge.'
+const RAISE =
+  'Raise the version in native/bridge/version.json and native/bridge/Cargo.toml to build a new bridge.'
 
 /** @typedef {import('./protocol-bridge-source.d.mts').ReleaseInfo} ReleaseInfo */
 /** @typedef {import('./protocol-bridge-source.d.mts').BridgeSource} BridgeSource */
@@ -149,6 +153,7 @@ function readReleaseKeys() {
 function isSigned(keys, message, signature) {
   if (typeof signature !== 'string') return false
   const bytes = Buffer.from(signature, 'base64')
+  if (bytes.length !== 64) return false
   return keys.some((key) => {
     const x = Buffer.from(key, 'base64').toString('base64url')
     const publicKey = createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x }, format: 'jwk' })
@@ -179,7 +184,9 @@ export function checkBridgeFiles(options) {
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error
   }
-  if (!manifest || typeof manifest !== 'object') return refuse('its manifest is not a JSON object')
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+    return refuse('its manifest is not a JSON object')
+  }
   const { signature, ...unsigned } = manifest
   if (!isSigned(keys, Buffer.from(MANIFEST_SIGNING_DOMAIN + canonicalJson(unsigned)), signature)) {
     refuse('no release key signed its manifest')
@@ -205,12 +212,32 @@ export function checkBridgeFiles(options) {
           canonicalJson(arches) === canonicalJson([arch]),
       ) ?? refuse(`its manifest lists no build for ${platform} ${arch}`)
     if (entry.version !== bridgeVersion) refuse(`its manifest lists version ${entry.version}`)
+    const program = platform === 'win32' ? 'kettu-protocol-bridge.exe' : 'kettu-protocol-bridge'
+    if (entry.binaryName !== program) {
+      refuse(`its manifest lists binary ${entry.binaryName} for ${platform} ${arch}`)
+    }
+    if (entry.headless !== true) {
+      refuse(`${name} is not marked headless for daemon installs`)
+    }
+    const urls =
+      entry.urls && typeof entry.urls === 'object' && !Array.isArray(entry.urls)
+        ? /** @type {Record<string, unknown>} */ (entry.urls)
+        : null
+    const expectedPathSuffix = `/${encodeURIComponent(name)}`
+    if (
+      !urls ||
+      (typeof urls.github !== 'string' && typeof urls.mirror !== 'string') ||
+      (typeof urls.github === 'string' && !urls.github.endsWith(expectedPathSuffix)) ||
+      (typeof urls.mirror === 'string' && !urls.mirror.endsWith(expectedPathSuffix))
+    ) {
+      refuse(`${name} does not match its manifest download path`)
+    }
     const bytes = read(name)
+    if (bytes.length === 0) refuse(`${name} is empty`)
     const sha256 = createHash('sha256').update(bytes).digest('hex')
     if (bytes.length !== entry.sizeBytes || sha256 !== entry.sha256) {
       refuse(`${name} is not the file its manifest lists`)
     }
-    const program = platform === 'win32' ? 'kettu-protocol-bridge.exe' : 'kettu-protocol-bridge'
     if (!isSigned(keys, Buffer.concat([Buffer.from(`${program}\n`), bytes]), entry.signature)) {
       refuse(`no release key signed ${name}`)
     }
@@ -251,25 +278,35 @@ function listReleases(repo) {
  * @returns {BridgeSource | null}
  */
 function readTaggedSource(repo, tag) {
+  const ref = encodeURIComponent(`refs/tags/${tag}`)
   /** @param {string} path */
-  const contents = (path) =>
-    JSON.parse(gh('api', `repos/${repo}/contents/${path}?ref=refs/tags/${tag}`))
+  const contents = (path) => JSON.parse(gh('api', `repos/${repo}/contents/${path}?ref=${ref}`))
   /** @type {{ name: string, type: string, sha: string }[]} */
   const native = contents('native')
+  if (!Array.isArray(native)) return null
   const folder = native.find(({ name, type }) => name === 'bridge' && type === 'dir')
   if (!folder) return null
   const file = Buffer.from(contents('native/bridge/version.json').content, 'base64')
-  return { tree: folder.sha, version: JSON.parse(file.toString('utf8')).version }
+  const { version } = JSON.parse(file.toString('utf8'))
+  if (typeof version !== 'string' || !parts(version)) return null
+  return { tree: folder.sha, version }
 }
 
 /** @param {string} repo @param {string} [version] */
 function runPlan(repo, version) {
   const cwd = fileURLToPath(new URL('../../', import.meta.url))
+  const bridgeVersion = readProtocolBridgeVersion()
+  const cargoVersion = readCargoVersion(join(cwd, 'native/bridge'))
+  if (cargoVersion !== bridgeVersion) {
+    throw new Error(
+      `native/bridge/version.json (${bridgeVersion}) does not match native/bridge/Cargo.toml (${cargoVersion}). ${RAISE}`,
+    )
+  }
   const tree = execFileSync('git', ['rev-parse', 'HEAD:native/bridge'], { cwd, encoding: 'utf8' })
   const { tag, reason } = planBridge({
     releases: listReleases(repo),
     version,
-    current: { tree: tree.trim(), version: readProtocolBridgeVersion() },
+    current: { tree: tree.trim(), version: bridgeVersion },
     readSource: (from) => readTaggedSource(repo, from),
   })
   console.log(`${reason}: ${tag ? `taking the files of ${tag}` : 'building the bridge'}`)
@@ -294,8 +331,20 @@ function runFetch(repo, tag, out) {
     })
     mkdirSync(out, { recursive: true })
     for (const { name, bytes, meta } of files) {
-      writeFileSync(join(out, name), bytes)
-      if (meta) writeFileSync(join(out, `${name}.meta.json`), `${JSON.stringify(meta, null, 2)}\n`)
+      const dest = join(out, name)
+      writeFileSync(dest, bytes)
+      if (!name.endsWith('.exe')) chmodSync(dest, 0o755)
+      if (meta) {
+        writeFileSync(join(out, `${name}.meta.json`), `${JSON.stringify(meta, null, 2)}\n`, {
+          mode: 0o644,
+        })
+      }
+      const licensesPath = join(work, `${name}.licenses.txt`)
+      if (existsSync(licensesPath)) {
+        writeFileSync(join(out, `${name}.licenses.txt`), readFileSync(licensesPath), {
+          mode: 0o644,
+        })
+      }
       console.log(`${name}: as in ${tag}`)
     }
   } finally {
@@ -313,7 +362,7 @@ if (import.meta.main) {
         out: { type: 'string' },
       },
     })
-    const repo = process.env.GITHUB_REPOSITORY || 'KettuAI/Kettu'
+    const repo = process.env.GITHUB_REPOSITORY || 'Ariember/Oinas'
     if (positionals[0] === 'plan') runPlan(repo, values.version || undefined)
     else if (positionals[0] === 'fetch' && values.tag && values.out) {
       runFetch(repo, values.tag, resolve(values.out))

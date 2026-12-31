@@ -245,9 +245,14 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
       - name: Test protocol bridge
         working-directory: native/bridge
         run: cargo test --locked
+      - name: Test protocol bridge build script
+        run: node --test native/bridge/tests/build.test.mjs
 
   # The name is the check the ruleset on main requires. A skipped job still reports a check, which
   # counts as passing, so a draft's skipped run must not be named CI, or a pull request marked ready

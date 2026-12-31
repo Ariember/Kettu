@@ -180,25 +180,74 @@ jobs:
           version="$(node -p "require('./native/bridge/version.json').version")"
           os="${TARGET%-*}"
           arch="${TARGET##*-}"
-          if [ "$os" = linux ]; then
-            sudo apt-get update
-            sudo apt-get install -y musl-tools
-            case "$arch" in
-              x64) export KETTU_BRIDGE_RUST_TARGET=x86_64-unknown-linux-musl ;;
-              arm64) export KETTU_BRIDGE_RUST_TARGET=aarch64-unknown-linux-musl ;;
-              *) exit 1 ;;
-            esac
-            rustup target add "$KETTU_BRIDGE_RUST_TARGET"
-          fi
+          case "$TARGET" in
+            darwin-arm64) export KETTU_BRIDGE_RUST_TARGET=aarch64-apple-darwin ;;
+            darwin-x64) export KETTU_BRIDGE_RUST_TARGET=x86_64-apple-darwin ;;
+            linux-x64)
+              sudo apt-get update
+              sudo apt-get install -y musl-tools
+              export KETTU_BRIDGE_RUST_TARGET=x86_64-unknown-linux-musl
+              export CC_x86_64_unknown_linux_musl=musl-gcc
+              ;;
+            linux-arm64)
+              sudo apt-get update
+              sudo apt-get install -y musl-tools
+              export KETTU_BRIDGE_RUST_TARGET=aarch64-unknown-linux-musl
+              export CC_aarch64_unknown_linux_musl=musl-gcc
+              ;;
+            win32-arm64) export KETTU_BRIDGE_RUST_TARGET=aarch64-pc-windows-msvc ;;
+            win32-x64) export KETTU_BRIDGE_RUST_TARGET=x86_64-pc-windows-msvc ;;
+            *)
+              echo "Unsupported protocol bridge target: $TARGET" >&2
+              exit 1
+              ;;
+          esac
+          rustup target add "$KETTU_BRIDGE_RUST_TARGET"
           name="kettu-protocol-bridge-$version-$os-$arch"
           if [ "$os" = win32 ]; then name="$name.exe"; fi
           node native/bridge/build.mjs protocol-bridge --os "$os" --arch "$arch" --name "$name"
+          test -s "protocol-bridge/$name.licenses.txt"
+          if [ "$os" != win32 ]; then
+            test -x "protocol-bridge/$name"
+          fi
           if [ "$os" = linux ]; then
             if readelf -l "protocol-bridge/$name" | grep -q INTERP; then
               echo "Protocol bridge requires a dynamic linker" >&2
               exit 1
             fi
-            "protocol-bridge/$name" --version
+            expected_machine="Advanced Micro Devices X86-64"
+            if [ "$arch" = arm64 ]; then expected_machine="AArch64"; fi
+            if ! readelf -h "protocol-bridge/$name" | grep -Fq "$expected_machine"; then
+              echo "Protocol bridge ELF machine does not match $TARGET" >&2
+              exit 1
+            fi
+          elif [ "$os" = darwin ]; then
+            expected_mach="x86_64"
+            if [ "$arch" = arm64 ]; then expected_mach="arm64"; fi
+            actual_mach="$(lipo -archs "protocol-bridge/$name")"
+            if [ "$actual_mach" != "$expected_mach" ]; then
+              echo "Protocol bridge Mach-O arch is '$actual_mach', expected '$expected_mach'" >&2
+              exit 1
+            fi
+          elif [ "$os" = win32 ]; then
+            node -e '
+              const fs = require("node:fs");
+              const [file, arch] = process.argv.slice(1);
+              const buf = fs.readFileSync(file);
+              const pe = buf.readUInt32LE(0x3c);
+              if (buf.toString("ascii", pe, pe + 4) !== "PE\0\0") process.exit(1);
+              const machine = buf.readUInt16LE(pe + 4);
+              const expected = arch === "arm64" ? 0xaa64 : 0x8664;
+              if (machine !== expected) {
+                console.error(`PE machine 0x${machine.toString(16)} != 0x${expected.toString(16)}`);
+                process.exit(1);
+              }
+            ' "protocol-bridge/$name" "$arch"
+          fi
+          reported="$("./protocol-bridge/$name" --version | tr -d '\r')"
+          if [ "$reported" != "$version" ]; then
+            echo "Protocol bridge reported version '$reported', expected '$version'" >&2
+            exit 1
           fi
       - uses: actions/upload-artifact@v7
         with:
@@ -263,8 +312,13 @@ jobs:
           find artifacts/release-protocol-bridge -name 'kettu-protocol-bridge-*' \
             ! -name '*.meta.json' -exec cp {} release/ \;
           bridges="$(find release -name 'kettu-protocol-bridge-*' ! -name '*.licenses.txt' | wc -l)"
-          if [ "$bridges" != 6 ]; then
+          licenses="$(find release -name 'kettu-protocol-bridge-*.licenses.txt' | wc -l)"
+          if [ "$bridges" -ne 6 ]; then
             echo "The release has $bridges protocol bridge builds, expected 6" >&2
+            exit 1
+          fi
+          if [ "$licenses" -ne 6 ]; then
+            echo "The release has $licenses protocol bridge license files, expected 6" >&2
             exit 1
           fi
           ls -l release

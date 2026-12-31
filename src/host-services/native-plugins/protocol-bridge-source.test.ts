@@ -1,13 +1,15 @@
 // Which release's protocol bridge a new release ships, and that only files its signed manifest
 // lists are taken.
 
-import { generateKeyPairSync } from 'node:crypto'
+import { generateKeyPairSync, sign } from 'node:crypto'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
   buildAndSignNativePluginsManifest,
+  canonicalJson,
+  MANIFEST_SIGNING_DOMAIN,
   PROTOCOL_BRIDGE_TARGETS,
   protocolBridgeAssetName,
 } from '../../../tools/workflow/build-native-plugins-manifest.mjs'
@@ -166,6 +168,9 @@ describe('the files of the previous release', () => {
 
     files.set(name, Buffer.from('<html>'))
     expect(() => check()).toThrow('not a JSON object')
+
+    files.set(name, Buffer.from('[]'))
+    expect(() => check()).toThrow('not a JSON object')
   })
 
   it('are refused when they are another bridge version', () => {
@@ -176,5 +181,72 @@ describe('the files of the previous release', () => {
     await rm(join(dir, `${names[0]}.meta.json`))
     files.set('native-plugins-manifest.json', manifest())
     expect(() => check()).toThrow(`${names[0]} is not notarized`)
+  })
+
+  it('refuses wrong binary names, non-headless entries, and mismatched download paths', () => {
+    const resign = (mutate: (plugins: Record<string, unknown>[]) => void): Buffer => {
+      const raw = JSON.parse(manifest().toString('utf8')) as {
+        kettuVersion: string
+        releasedAt: string
+        plugins: Record<string, unknown>[]
+        signature: string
+      }
+      mutate(raw.plugins)
+      const unsigned = {
+        kettuVersion: raw.kettuVersion,
+        releasedAt: raw.releasedAt,
+        plugins: raw.plugins,
+      }
+      const signature = sign(
+        null,
+        Buffer.from(MANIFEST_SIGNING_DOMAIN + canonicalJson(unsigned)),
+        privateKey,
+      ).toString('base64')
+      return Buffer.from(JSON.stringify({ ...unsigned, signature }))
+    }
+
+    // Windows arm64 entry must declare kettu-protocol-bridge.exe.
+    files.set(
+      'native-plugins-manifest.json',
+      resign((plugins) => {
+        const winArm = plugins.find(
+          (entry) =>
+            canonicalJson(entry.platforms) === '["win32"]' &&
+            canonicalJson(entry.arches) === '["arm64"]',
+        )!
+        winArm.binaryName = 'kettu-protocol-bridge'
+      }),
+    )
+    expect(() => check()).toThrow('lists binary kettu-protocol-bridge for win32 arm64')
+
+    // Linux/macOS remote daemon installs require headless: true on every bridge entry.
+    files.set(
+      'native-plugins-manifest.json',
+      resign((plugins) => {
+        const linuxArm = plugins.find(
+          (entry) =>
+            canonicalJson(entry.platforms) === '["linux"]' &&
+            canonicalJson(entry.arches) === '["arm64"]',
+        )!
+        linuxArm.headless = false
+      }),
+    )
+    expect(() => check()).toThrow('not marked headless')
+
+    // Manifest download path must match the exact target asset name.
+    files.set(
+      'native-plugins-manifest.json',
+      resign((plugins) => {
+        const darwinX64 = plugins.find(
+          (entry) =>
+            canonicalJson(entry.platforms) === '["darwin"]' &&
+            canonicalJson(entry.arches) === '["x64"]',
+        )!
+        darwinX64.urls = {
+          github: 'https://github.com/Ariember/Oinas/releases/download/v0.1.2/wrong-asset',
+        }
+      }),
+    )
+    expect(() => check()).toThrow('does not match its manifest download path')
   })
 })

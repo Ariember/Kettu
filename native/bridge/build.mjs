@@ -20,7 +20,7 @@ import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 import { rustNotices } from '../host-kernel/build.mjs'
 
-const BASE_NAME = 'kettu-protocol-bridge'
+export const BASE_NAME = 'kettu-protocol-bridge'
 
 const OS_MAP = {
   darwin: 'darwin',
@@ -37,7 +37,7 @@ const ARCH_MAP = {
   amd64: 'amd64',
 }
 
-const RUST_TARGET_MAP = {
+export const RUST_TARGET_MAP = {
   'darwin/arm64': 'aarch64-apple-darwin',
   'darwin/amd64': 'x86_64-apple-darwin',
   'linux/arm64': 'aarch64-unknown-linux-gnu',
@@ -47,9 +47,21 @@ const RUST_TARGET_MAP = {
 }
 
 /**
- * @param {string[]} args
+ * @param {string} name
+ * @returns {boolean}
  */
-function parseArgs(args) {
+function isSafeOutputName(name) {
+  if (!name || name.trim() !== name) return false
+  if (/[\\/\0\r\n]/.test(name) || /^\.{1,2}$/.test(name) || name.includes('..')) return false
+  if (name.endsWith('.licenses.txt') || name.endsWith('.meta.json')) return false
+  return true
+}
+
+/**
+ * @param {string[]} args
+ * @param {{ platform?: string, arch?: string }} [host]
+ */
+export function parseArgs(args, host = { platform: process.platform, arch: process.arch }) {
   let destination = null
   let osArg = null
   let archArg = null
@@ -77,9 +89,11 @@ function parseArgs(args) {
       return null
     }
   }
-  if (!destination || (nameArg && (/[\\/]/.test(nameArg) || /^\.{1,2}$/.test(nameArg)))) return null
+  if (!destination || (nameArg !== null && !isSafeOutputName(nameArg))) return null
 
-  const rawOS = osArg ?? process.platform
+  const hostPlatform = host.platform ?? process.platform
+  const hostArch = host.arch ?? process.arch
+  const rawOS = osArg ?? hostPlatform
   const targetOS = /** @type {'darwin' | 'linux' | 'windows' | undefined} */ (
     OS_MAP[/** @type {keyof typeof OS_MAP} */ (rawOS)]
   )
@@ -89,6 +103,7 @@ function parseArgs(args) {
   let targetArch
   if (universal || archArg === 'universal') {
     if (targetOS !== 'darwin') return null
+    if (universal && archArg && archArg !== 'universal') return null
     targetArch = 'universal'
   } else if (archArg) {
     const mapped = /** @type {'arm64' | 'amd64' | undefined} */ (
@@ -96,11 +111,9 @@ function parseArgs(args) {
     )
     if (!mapped) return null
     targetArch = mapped
-  } else if (targetOS === 'darwin' && process.platform === 'darwin') {
-    targetArch = 'universal'
   } else {
     const mapped = /** @type {'arm64' | 'amd64' | undefined} */ (
-      ARCH_MAP[/** @type {keyof typeof ARCH_MAP} */ (process.arch)]
+      ARCH_MAP[/** @type {keyof typeof ARCH_MAP} */ (hostArch)]
     )
     if (!mapped) return null
     targetArch = mapped
@@ -121,7 +134,7 @@ function parseArgs(args) {
  * @param {string} moduleDir
  * @returns {string}
  */
-function readVersion(moduleDir) {
+export function readVersion(moduleDir) {
   const { version } = JSON.parse(readFileSync(path.join(moduleDir, 'version.json'), 'utf8'))
   if (typeof version !== 'string' || !/^\d+\.\d+\.\d+$/.test(version)) {
     throw new Error(`${BASE_NAME}: version.json holds no X.Y.Z version`)
@@ -130,22 +143,196 @@ function readVersion(moduleDir) {
 }
 
 /**
- * @param {'darwin' | 'linux' | 'windows'} targetOS
- * @param {'arm64' | 'amd64'} targetArch
+ * Reads `[package].version` from `Cargo.toml` so version drift fails before compiling.
+ *
+ * @param {string} moduleDir
+ * @returns {string}
+ */
+export function readCargoVersion(moduleDir) {
+  const text = readFileSync(path.join(moduleDir, 'Cargo.toml'), 'utf8')
+  let inPackage = false
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, '').trim()
+    if (!line) continue
+    if (line.startsWith('[')) {
+      inPackage = line === '[package]'
+      continue
+    }
+    if (!inPackage) continue
+    const match = /^version\s*=\s*"([^"]+)"$/.exec(line)
+    if (match) {
+      const version = match[1]
+      if (!/^\d+\.\d+\.\d+$/.test(version)) {
+        throw new Error(`${BASE_NAME}: Cargo.toml holds no X.Y.Z version`)
+      }
+      return version
+    }
+  }
+  throw new Error(`${BASE_NAME}: Cargo.toml holds no [package] version`)
+}
+
+/**
+ * @param {string} output
  * @returns {string | null}
  */
-function resolveRustTarget(targetOS, targetArch) {
-  const override = process.env.KETTU_BRIDGE_RUST_TARGET?.trim()
-  if (override) return override
+export function parseRustcHost(output) {
+  const match = /^host:\s*(\S+)\s*$/m.exec(output)
+  return match ? match[1] : null
+}
 
-  const hostOS = OS_MAP[/** @type {keyof typeof OS_MAP} */ (process.platform)]
-  const hostArch = ARCH_MAP[/** @type {keyof typeof ARCH_MAP} */ (process.arch)]
-  if (targetOS === hostOS && targetArch === hostArch) {
-    return null
+/**
+ * @param {string} moduleDir
+ * @returns {string | null}
+ */
+function detectRustcHost(moduleDir) {
+  const result = spawnSync('rustc', ['-vV'], {
+    cwd: moduleDir,
+    stdio: ['ignore', 'pipe', 'ignore'],
+    encoding: 'utf8',
+    shell: false,
+    windowsHide: true,
+  })
+  if (result.error || result.status !== 0) return null
+  return parseRustcHost(result.stdout ?? '')
+}
+
+/**
+ * Checks that a Rust target triple matches the requested OS and architecture.
+ *
+ * @param {'darwin' | 'linux' | 'windows'} targetOS
+ * @param {'arm64' | 'amd64'} targetArch
+ * @param {string} triple
+ * @returns {boolean}
+ */
+export function validateRustTarget(targetOS, targetArch, triple) {
+  if (!triple || !/^[A-Za-z0-9_.-]+$/.test(triple)) return false
+  if (targetArch === 'arm64' && !triple.startsWith('aarch64-')) return false
+  if (targetArch === 'amd64' && !triple.startsWith('x86_64-')) return false
+  if (targetOS === 'darwin' && !triple.includes('-apple-darwin')) return false
+  if (targetOS === 'linux' && !triple.includes('-linux-')) return false
+  if (targetOS === 'windows' && !triple.includes('-windows-')) return false
+  return true
+}
+
+/**
+ * Resolves the Cargo `--target` flag(s) and `cargo metadata --filter-platform` triple(s).
+ * Passes an explicit target whenever the active rustc host or `CARGO_BUILD_TARGET` does not
+ * match the requested platform/architecture (for example, x64 rustup on Windows arm64).
+ *
+ * @param {{
+ *   targetOS: 'darwin' | 'linux' | 'windows'
+ *   targetArch: 'arm64' | 'amd64' | 'universal'
+ *   env?: Record<string, string | undefined>
+ *   hostPlatform?: string
+ *   hostArch?: string
+ *   rustcHost?: string | null
+ * }} options
+ * @returns {{ cargoTargets: Array<string | null>, metadataTargets: string[], lipo: boolean }}
+ */
+export function resolveBuildPlan(options) {
+  const {
+    targetOS,
+    targetArch,
+    env = process.env,
+    hostPlatform = process.platform,
+    hostArch = process.arch,
+    rustcHost = null,
+  } = options
+  const override = env.KETTU_BRIDGE_RUST_TARGET?.trim() || null
+
+  if (targetArch === 'universal') {
+    if (targetOS !== 'darwin') {
+      throw new Error(`${BASE_NAME}: universal builds are only supported on darwin`)
+    }
+    if (override) {
+      throw new Error(
+        `${BASE_NAME}: KETTU_BRIDGE_RUST_TARGET (${override}) cannot be combined with universal darwin builds`,
+      )
+    }
+    return {
+      cargoTargets: ['aarch64-apple-darwin', 'x86_64-apple-darwin'],
+      metadataTargets: ['aarch64-apple-darwin', 'x86_64-apple-darwin'],
+      lipo: true,
+    }
   }
 
+  if (override) {
+    if (!validateRustTarget(targetOS, targetArch, override)) {
+      throw new Error(
+        `${BASE_NAME}: KETTU_BRIDGE_RUST_TARGET (${override}) does not match ${targetOS}/${targetArch}`,
+      )
+    }
+    return { cargoTargets: [override], metadataTargets: [override], lipo: false }
+  }
+
+  const cargoBuildTarget = env.CARGO_BUILD_TARGET?.trim() || null
   const key = /** @type {keyof typeof RUST_TARGET_MAP} */ (`${targetOS}/${targetArch}`)
-  return RUST_TARGET_MAP[key] ?? null
+  const mapped = RUST_TARGET_MAP[key]
+  if (!mapped) {
+    throw new Error(`${BASE_NAME}: unsupported target ${targetOS}/${targetArch}`)
+  }
+
+  if (rustcHost) {
+    if (validateRustTarget(targetOS, targetArch, rustcHost)) {
+      const explicit = cargoBuildTarget && cargoBuildTarget !== rustcHost ? rustcHost : null
+      return { cargoTargets: [explicit], metadataTargets: [rustcHost], lipo: false }
+    }
+    return { cargoTargets: [mapped], metadataTargets: [mapped], lipo: false }
+  }
+
+  const hostOS = OS_MAP[/** @type {keyof typeof OS_MAP} */ (hostPlatform)]
+  const hostArchMapped = ARCH_MAP[/** @type {keyof typeof ARCH_MAP} */ (hostArch)]
+  if (
+    targetOS === hostOS &&
+    targetArch === hostArchMapped &&
+    (!cargoBuildTarget || cargoBuildTarget === mapped)
+  ) {
+    return { cargoTargets: [null], metadataTargets: [mapped], lipo: false }
+  }
+  return { cargoTargets: [mapped], metadataTargets: [mapped], lipo: false }
+}
+
+/**
+ * @param {'darwin' | 'linux' | 'windows'} targetOS
+ * @param {'arm64' | 'amd64'} targetArch
+ * @param {{
+ *   env?: Record<string, string | undefined>
+ *   hostPlatform?: string
+ *   hostArch?: string
+ *   rustcHost?: string | null
+ * }} [options]
+ * @returns {string | null}
+ */
+export function resolveRustTarget(targetOS, targetArch, options = {}) {
+  return resolveBuildPlan({ targetOS, targetArch, ...options }).cargoTargets[0] ?? null
+}
+
+/**
+ * @param {string} stdout
+ * @returns {string | null}
+ */
+export function parseCargoExecutable(stdout) {
+  let executable = null
+  for (const line of stdout.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    let event
+    try {
+      event = JSON.parse(trimmed)
+    } catch {
+      continue
+    }
+    if (
+      event.reason === 'compiler-artifact' &&
+      event.target?.name === BASE_NAME &&
+      (!Array.isArray(event.target?.kind) || event.target.kind.includes('bin')) &&
+      typeof event.executable === 'string' &&
+      event.executable.length > 0
+    ) {
+      executable = event.executable
+    }
+  }
+  return executable
 }
 
 /**
@@ -153,11 +340,9 @@ function resolveRustTarget(targetOS, targetArch) {
  * @param {'darwin' | 'linux' | 'windows'} targetOS
  * @param {'arm64' | 'amd64'} targetArch
  * @param {string} outFile
- * @param {string | null} [explicitTarget]
+ * @param {string | null} rustTarget
  */
-function cargoBuild(moduleDir, targetOS, targetArch, outFile, explicitTarget) {
-  const rustTarget =
-    explicitTarget !== undefined ? explicitTarget : resolveRustTarget(targetOS, targetArch)
+function cargoBuild(moduleDir, targetOS, targetArch, outFile, rustTarget) {
   const cargoArgs = [
     'build',
     '--release',
@@ -191,25 +376,7 @@ function cargoBuild(moduleDir, targetOS, targetArch, outFile, explicitTarget) {
     return result.status ?? 1
   }
 
-  let executable = null
-  for (const line of (result.stdout ?? '').split('\n')) {
-    const trimmed = line.trim()
-    if (!trimmed) continue
-    let event
-    try {
-      event = JSON.parse(trimmed)
-    } catch {
-      continue
-    }
-    if (
-      event.reason === 'compiler-artifact' &&
-      event.target?.name === BASE_NAME &&
-      typeof event.executable === 'string' &&
-      event.executable.length > 0
-    ) {
-      executable = event.executable
-    }
-  }
+  const executable = parseCargoExecutable(result.stdout ?? '')
   if (!executable) {
     console.error(`${BASE_NAME}: cargo did not report a built executable`)
     return 1
@@ -251,6 +418,40 @@ async function bridgeNotices(moduleDir, version, targets) {
   return attribution.trim() + '\n\n' + (await rustNotices(crates.values()))
 }
 
+/**
+ * Atomically publishes the built executable (mode 0755 on Unix) and its license notices (0644),
+ * removing staging files on failure so release globs never pick up partial artifacts.
+ *
+ * @param {{
+ *   builtPath: string
+ *   destination: string
+ *   outputName: string
+ *   notices: string
+ * }} options
+ * @returns {string}
+ */
+export function writeOutputsAtomically({ builtPath, destination, outputName, notices }) {
+  const target = path.join(path.resolve(destination), outputName)
+  mkdirSync(path.dirname(target), { recursive: true })
+  const suffix = `.${process.pid}.new`
+  const freshBin = `${target}${suffix}`
+  const noticesTarget = `${target}.licenses.txt`
+  const freshNotices = `${noticesTarget}${suffix}`
+  try {
+    copyFileSync(builtPath, freshBin)
+    chmodSync(freshBin, 0o755)
+    writeFileSync(freshNotices, notices, { encoding: 'utf8', mode: 0o644 })
+    chmodSync(freshNotices, 0o644)
+    renameSync(freshNotices, noticesTarget)
+    renameSync(freshBin, target)
+    return target
+  } catch (error) {
+    rmSync(freshBin, { force: true })
+    rmSync(freshNotices, { force: true })
+    throw error
+  }
+}
+
 async function main() {
   const parsed = parseArgs(process.argv.slice(2))
   if (!parsed) {
@@ -263,16 +464,35 @@ async function main() {
   const { destination, targetOS, targetArch, outputName } = parsed
   const moduleDir = path.dirname(fileURLToPath(import.meta.url))
   const version = readVersion(moduleDir)
+  const cargoVersion = readCargoVersion(moduleDir)
+  if (cargoVersion !== version) {
+    console.error(
+      `${BASE_NAME}: version.json (${version}) does not match Cargo.toml (${cargoVersion})`,
+    )
+    return 1
+  }
+
+  let plan
+  try {
+    plan = resolveBuildPlan({
+      targetOS,
+      targetArch,
+      rustcHost: detectRustcHost(moduleDir),
+    })
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error))
+    return 1
+  }
 
   const work = mkdtempSync(path.join(tmpdir(), `${BASE_NAME}-`))
   try {
     const built = path.join(work, outputName)
-    if (targetArch === 'universal') {
+    if (plan.lipo) {
       const arm64Out = path.join(work, `${BASE_NAME}-arm64`)
       const amd64Out = path.join(work, `${BASE_NAME}-amd64`)
-      const armStatus = cargoBuild(moduleDir, 'darwin', 'arm64', arm64Out, 'aarch64-apple-darwin')
+      const armStatus = cargoBuild(moduleDir, 'darwin', 'arm64', arm64Out, plan.cargoTargets[0])
       if (armStatus !== 0) return armStatus
-      const amdStatus = cargoBuild(moduleDir, 'darwin', 'amd64', amd64Out, 'x86_64-apple-darwin')
+      const amdStatus = cargoBuild(moduleDir, 'darwin', 'amd64', amd64Out, plan.cargoTargets[1])
       if (amdStatus !== 0) return amdStatus
 
       const lipo = spawnSync('lipo', ['-create', '-output', built, arm64Out, amd64Out], {
@@ -292,23 +512,17 @@ async function main() {
         return lipo.status ?? 1
       }
     } else {
-      const status = cargoBuild(moduleDir, targetOS, targetArch, built)
+      const status = cargoBuild(moduleDir, targetOS, targetArch, built, plan.cargoTargets[0])
       if (status !== 0) return status
     }
 
-    const targets =
-      targetArch === 'universal'
-        ? ['aarch64-apple-darwin', 'x86_64-apple-darwin']
-        : [resolveRustTarget(targetOS, targetArch) ?? RUST_TARGET_MAP[`${targetOS}/${targetArch}`]]
-    const notices = await bridgeNotices(moduleDir, version, targets)
-    const target = path.join(path.resolve(destination), outputName)
-    mkdirSync(path.dirname(target), { recursive: true })
-    // Write to a sibling temp file and rename so an in-use binary is never overwritten in place.
-    const fresh = `${target}.new`
-    copyFileSync(built, fresh)
-    chmodSync(fresh, 0o755)
-    writeFileSync(`${target}.licenses.txt`, notices)
-    renameSync(fresh, target)
+    const notices = await bridgeNotices(moduleDir, version, plan.metadataTargets)
+    const target = writeOutputsAtomically({
+      builtPath: built,
+      destination,
+      outputName,
+      notices,
+    })
     console.log(`${outputName} (${targetOS}/${targetArch}) -> ${target}`)
     return 0
   } finally {
@@ -316,4 +530,9 @@ async function main() {
   }
 }
 
-process.exitCode = await main()
+const isMain =
+  import.meta.main ??
+  (Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url))
+if (isMain) {
+  process.exitCode = await main()
+}
