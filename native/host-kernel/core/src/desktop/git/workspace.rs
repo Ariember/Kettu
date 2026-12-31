@@ -38,56 +38,105 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 #[cfg(windows)]
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
-/// Returns the wire `DATA` for the single-repository `workspace` action.
+/// Returns the wire `DATA` for the `workspace` action (single-repo and multi-repo).
 ///
 /// Supports non-Git folders and unborn Git repositories (`{ "kind": "empty" }`), reads
 /// actual per-project worktree preferences from `<profile>/state/projects.json` when present,
-/// and delegates errors, ambiguity, pending moves, or unsafe text via `Err("needs_host")`.
+/// redacts display text, and delegates errors, ambiguity, or pending moves via `Err("needs_host")`.
 pub fn workspace(root: &Path, profile: &Path) -> Result<Value, &'static str> {
-    workspace_with(root, profile, HOST_IS_WINDOWS, super::run, super::safe_text)
+    workspace_with_redactor(
+        root,
+        profile,
+        HOST_IS_WINDOWS,
+        super::run,
+        super::safe_text,
+        Some(&super::redact),
+    )
 }
 
-/// Returns the wire `DATA` for the single-repository `workspaceBranches` action.
+/// Returns the wire `DATA` for the `workspaceBranches` action.
 ///
 /// Supports normal, detached-HEAD, and unborn Git repositories. Delegates via
 /// `Err("needs_host")` for non-Git folders, any branch checked out in another linked
 /// worktree (so the host can resolve `worktreeAction` against sessions), or failed checks.
 pub fn branches(root: &Path) -> Result<Value, &'static str> {
-    branches_with(root, HOST_IS_WINDOWS, super::run, super::safe_text)
+    branches_with_redactor(
+        root,
+        HOST_IS_WINDOWS,
+        super::run,
+        super::safe_text,
+        Some(&super::redact),
+    )
+}
+
+/// Reads raw unredacted local and remote branches for internal callers (such as
+/// `switch::branches`) that need to check whether redaction changes a ref name.
+pub(super) fn read_raw_branches(
+    root: &Path,
+) -> Result<(Vec<LocalBranch>, Vec<RemoteBranch>), &'static str> {
+    read_raw_branches_with(root, HOST_IS_WINDOWS, &super::run)
 }
 
 struct WorktreePrefs {
     branch_template: String,
     default_workspace: &'static str,
+    default_repositories: Option<Value>,
     template_failed: bool,
 }
 
-struct LocalBranch {
-    name: String,
-    current: bool,
-    oid: Option<String>,
-    committed_at: Option<i64>,
-}
-
-struct RemoteBranch {
-    name: String,
+struct RootRepoInfo {
+    branch: Option<String>,
     oid: String,
-    committed_at: Option<i64>,
+    detached: bool,
+    default_branch: Option<String>,
+    uncommitted: u64,
 }
 
-fn workspace_with<R, S>(
+pub(super) struct LocalBranch {
+    pub(super) name: String,
+    pub(super) current: bool,
+    pub(super) oid: Option<String>,
+    pub(super) committed_at: Option<i64>,
+}
+
+pub(super) struct RemoteBranch {
+    pub(super) name: String,
+    pub(super) oid: String,
+    pub(super) committed_at: Option<i64>,
+}
+
+fn display_text<S: Fn(&str) -> bool>(
+    text: &str,
+    safe: &S,
+    redact: Option<&dyn Fn(&str) -> String>,
+) -> Result<String, &'static str> {
+    if let Some(redact) = redact {
+        if text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        {
+            return Err(NEEDS_HOST);
+        }
+        Ok(redact(text))
+    } else if safe(text) {
+        Ok(text.to_owned())
+    } else {
+        Err(NEEDS_HOST)
+    }
+}
+
+fn probe_root_repo_info<R, S>(
     root: &Path,
-    profile: &Path,
-    is_windows: bool,
-    run: R,
-    safe: S,
-) -> Result<Value, &'static str>
+    run: &R,
+    safe: &S,
+    redact: Option<&dyn Fn(&str) -> String>,
+) -> Result<Option<RootRepoInfo>, &'static str>
 where
     R: Fn(&Path, &[&str]) -> Result<String, &'static str>,
     S: Fn(&str) -> bool,
 {
-    let Some(toplevel) = probe_repo_toplevel(root, &run)? else {
-        return Ok(json!({ "kind": "empty" }));
+    let Some(toplevel) = probe_repo_toplevel(root, run)? else {
+        return Ok(None);
     };
 
     let status_out = run(
@@ -107,20 +156,25 @@ where
     let snapshot = parse_status_snapshot(&status_out, Some(FINGERPRINT_FILES));
     let parsed = &snapshot.status;
     let Some(oid) = parsed.oid.as_deref() else {
-        return Ok(json!({ "kind": "empty" }));
+        return Ok(None);
     };
-    if !is_valid_oid(oid) || parsed.branch.as_deref().is_some_and(|b| !safe(b)) {
+    if !is_valid_oid(oid) {
         return Err(NEEDS_HOST);
     }
+    let shown_branch = parsed
+        .branch
+        .as_deref()
+        .map(|b| display_text(b, safe, redact))
+        .transpose()?;
 
     let untracked = if snapshot.folders.is_empty() {
         u64::from(parsed.untracked)
     } else {
-        // `git status` is repo-wide while `ls-files` is scoped to cwd; delegate subdirs.
-        if canonical_key(root, is_windows)? != canonical_key(Path::new(&toplevel), is_windows)? {
-            return Err(NEEDS_HOST);
-        }
-        let listed = run(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+        // `git status` is repo-wide while `ls-files` is scoped to cwd; run it at `toplevel`.
+        let listed = run(
+            Path::new(&toplevel),
+            &["ls-files", "--others", "--exclude-standard", "-z"],
+        )?;
         let expanded = listed.split('\0').filter(|s| !s.is_empty()).count();
         if expanded > 0 {
             expanded as u64
@@ -136,42 +190,31 @@ where
 
     let config_out = run(root, &["config", "-z", "--list"])?;
     let remote = pick_remote(&config_out, parsed.branch.as_deref());
-    if remote
-        .as_deref()
-        .is_some_and(|r| !is_safe_remote_name(r) || !safe(r))
-    {
+    if remote.as_deref().is_some_and(|r| !is_safe_remote_name(r)) {
         return Err(NEEDS_HOST);
     }
 
-    let base_ref = resolve_base_ref(root, remote.as_deref(), &run)?;
+    let base_ref = resolve_base_ref(root, remote.as_deref(), run)?;
     let default_branch = base_ref
         .as_deref()
         .map(|base| branch_of_ref(base, remote.as_deref()))
-        .filter(|name| !name.is_empty());
-    if default_branch.is_some_and(|name| !safe(name)) {
-        return Err(NEEDS_HOST);
-    }
+        .filter(|name| !name.is_empty())
+        .map(|name| display_text(name, safe, redact))
+        .transpose()?;
 
-    let prefs = load_worktree_prefs(root, profile, is_windows)?;
-    if !safe(&prefs.branch_template) {
-        return Err(NEEDS_HOST);
-    }
-
-    Ok(json!({
-        "kind": "repo",
-        "branch": parsed.branch,
-        "oid": oid,
-        "detached": parsed.detached,
-        "defaultBranch": default_branch,
-        "uncommitted": uncommitted,
-        "branchTemplate": prefs.branch_template,
-        "defaultWorkspace": prefs.default_workspace,
-        "templateFailed": prefs.template_failed,
+    Ok(Some(RootRepoInfo {
+        branch: shown_branch,
+        oid: oid.to_owned(),
+        detached: parsed.detached,
+        default_branch,
+        uncommitted,
     }))
 }
 
-fn branches_with<R, S>(
+#[cfg(test)]
+fn workspace_with<R, S>(
     root: &Path,
+    profile: &Path,
     is_windows: bool,
     run: R,
     safe: S,
@@ -180,9 +223,184 @@ where
     R: Fn(&Path, &[&str]) -> Result<String, &'static str>,
     S: Fn(&str) -> bool,
 {
-    let toplevel = resolve_repo_toplevel(root, &run)?;
+    workspace_with_redactor(root, profile, is_windows, run, safe, None)
+}
+
+fn workspace_with_redactor<R, S>(
+    root: &Path,
+    profile: &Path,
+    is_windows: bool,
+    run: R,
+    safe: S,
+    redact: Option<&dyn Fn(&str) -> String>,
+) -> Result<Value, &'static str>
+where
+    R: Fn(&Path, &[&str]) -> Result<String, &'static str>,
+    S: Fn(&str) -> bool,
+{
+    let root_info = probe_root_repo_info(root, &run, &safe, redact)?;
+    let raw_repos = super::repositories::workspace_multi_repo_info(
+        profile,
+        root,
+        root_info.is_some(),
+        is_windows,
+        &run,
+    )?;
+    let is_single_root = match raw_repos.as_deref() {
+        None => true,
+        Some([only]) => only.source == "root" && !only.missing,
+        Some(_) => false,
+    };
+
+    if is_single_root {
+        let Some(info) = root_info else {
+            return Ok(json!({ "kind": "empty" }));
+        };
+        let prefs = load_worktree_prefs(root, profile, is_windows)?;
+        let branch_template = display_text(&prefs.branch_template, &safe, redact)?;
+        return Ok(json!({
+            "kind": "repo",
+            "branch": info.branch,
+            "oid": info.oid,
+            "detached": info.detached,
+            "defaultBranch": info.default_branch,
+            "uncommitted": info.uncommitted,
+            "branchTemplate": branch_template,
+            "defaultWorkspace": prefs.default_workspace,
+            "templateFailed": prefs.template_failed,
+        }));
+    }
+
+    let git_repos = raw_repos.unwrap_or_default();
+    let root_key = root
+        .to_str()
+        .map(|s| path_key(s, is_windows))
+        .unwrap_or_default();
+    let mut candidates = Vec::new();
+    let mut seen = HashSet::new();
+    let mut any_probe_failed = false;
+
+    for repo in &git_repos {
+        if repo.missing || !has_clean_workspace_abs_path(&repo.path) {
+            continue;
+        }
+        let key = path_key(&repo.path, is_windows);
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let is_root = !root_key.is_empty() && key == root_key;
+        let raw_branch = if is_root {
+            let Some(ref info) = root_info else {
+                continue;
+            };
+            info.branch
+                .clone()
+                .or_else(|| Some(info.oid[..7.min(info.oid.len())].to_owned()))
+        } else {
+            let summary = super::repositories::summarize_workspace_repo(
+                &repo.path,
+                &repo.name,
+                repo.source,
+                is_windows,
+                &run,
+            );
+            if summary.failed {
+                any_probe_failed = true;
+                continue;
+            }
+            if summary.unborn {
+                continue;
+            }
+            summary.branch
+        };
+
+        let fallback_name = repo
+            .path
+            .trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&repo.path);
+        let raw_name = if repo.name.trim().is_empty() {
+            fallback_name
+        } else {
+            repo.name.as_str()
+        };
+        let shown_name = super::redact(raw_name);
+        let shown_branch = raw_branch.as_deref().map(super::redact);
+        candidates.push(json!({
+            "path": repo.path,
+            "name": shown_name,
+            "source": repo.source,
+            "branch": shown_branch,
+            "isCwd": is_root,
+        }));
+    }
+
+    if candidates.is_empty() {
+        return Ok(json!({ "kind": if any_probe_failed { "stale" } else { "empty" } }));
+    }
+
+    let prefs = load_worktree_prefs(root, profile, is_windows)?;
+    let branch_template = display_text(&prefs.branch_template, &safe, redact)?;
+
+    let root_is_repo = root_info.is_some();
+    let mut payload = Map::new();
+    payload.insert("kind".into(), json!("repo"));
+    payload.insert(
+        "branch".into(),
+        json!(root_info.as_ref().and_then(|i| i.branch.as_deref())),
+    );
+    payload.insert(
+        "oid".into(),
+        json!(root_info.as_ref().map(|i| i.oid.as_str())),
+    );
+    payload.insert(
+        "detached".into(),
+        json!(root_info.as_ref().is_some_and(|i| i.detached)),
+    );
+    payload.insert(
+        "defaultBranch".into(),
+        json!(root_info.as_ref().and_then(|i| i.default_branch.as_deref())),
+    );
+    payload.insert(
+        "uncommitted".into(),
+        json!(root_info.as_ref().map_or(0, |i| i.uncommitted)),
+    );
+    payload.insert("branchTemplate".into(), json!(branch_template));
+    payload.insert("defaultWorkspace".into(), json!(prefs.default_workspace));
+    payload.insert("templateFailed".into(), json!(prefs.template_failed));
+    payload.insert("multiRepo".into(), json!(true));
+    payload.insert("plainRoot".into(), json!(!root_is_repo));
+    payload.insert("candidates".into(), Value::Array(candidates));
+    if let Some(default_repos) = prefs.default_repositories {
+        payload.insert("defaultRepositories".into(), default_repos);
+    }
+    Ok(Value::Object(payload))
+}
+
+fn has_clean_workspace_abs_path(value: &str) -> bool {
+    if value.is_empty() || value.contains('\0') {
+        return false;
+    }
+    let norm = value.replace('\\', "/");
+    let b = norm.as_bytes();
+    let is_abs = norm.starts_with('/')
+        || (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/');
+    is_abs && !norm.split('/').any(|seg| seg == ".." || seg == ".")
+}
+
+fn read_raw_branches_with<R>(
+    root: &Path,
+    is_windows: bool,
+    run: &R,
+) -> Result<(Vec<LocalBranch>, Vec<RemoteBranch>), &'static str>
+where
+    R: Fn(&Path, &[&str]) -> Result<String, &'static str>,
+{
+    let toplevel = resolve_repo_toplevel(root, run)?;
     let here_key = canonical_key(Path::new(&toplevel), is_windows)?;
-    let current = read_current_branch(root, &run)?;
+    let current = read_current_branch(root, run)?;
 
     let local_out = run(
         root,
@@ -218,6 +436,35 @@ where
         ],
     )?;
     let remote = parse_remote_branches(&remote_out)?;
+    Ok((local, remote))
+}
+
+#[cfg(test)]
+fn branches_with<R, S>(
+    root: &Path,
+    is_windows: bool,
+    run: R,
+    safe: S,
+) -> Result<Value, &'static str>
+where
+    R: Fn(&Path, &[&str]) -> Result<String, &'static str>,
+    S: Fn(&str) -> bool,
+{
+    branches_with_redactor(root, is_windows, run, safe, None)
+}
+
+fn branches_with_redactor<R, S>(
+    root: &Path,
+    is_windows: bool,
+    run: R,
+    safe: S,
+    redact: Option<&dyn Fn(&str) -> String>,
+) -> Result<Value, &'static str>
+where
+    R: Fn(&Path, &[&str]) -> Result<String, &'static str>,
+    S: Fn(&str) -> bool,
+{
+    let (local, remote) = read_raw_branches_with(root, is_windows, &run)?;
 
     let mut budget = LIST_BUDGET;
     let mut out_branches = Vec::new();
@@ -226,11 +473,9 @@ where
         if budget < 0 {
             break;
         }
-        if !safe(&b.name) {
-            return Err(NEEDS_HOST);
-        }
+        let name = display_text(&b.name, &safe, redact)?;
         out_branches.push(json!({
-            "name": b.name,
+            "name": name,
             "current": b.current,
             "oid": b.oid,
             "committedAt": b.committed_at,
@@ -244,11 +489,9 @@ where
         if budget < 0 {
             break;
         }
-        if !safe(&b.name) {
-            return Err(NEEDS_HOST);
-        }
+        let name = display_text(&b.name, &safe, redact)?;
         out_remote.push(json!({
-            "name": b.name,
+            "name": name,
             "oid": b.oid,
             "committedAt": b.committed_at,
         }));
@@ -603,6 +846,7 @@ fn load_worktree_prefs(
     let not_found = || WorktreePrefs {
         branch_template: DEFAULT_BRANCH_TEMPLATE.to_owned(),
         default_workspace: "inherit",
+        default_repositories: None,
         template_failed: true,
     };
 
@@ -721,6 +965,7 @@ fn parse_projects_for_prefs(
         return Ok(WorktreePrefs {
             branch_template: DEFAULT_BRANCH_TEMPLATE.to_owned(),
             default_workspace: "inherit",
+            default_repositories: None,
             template_failed: true,
         });
     };
@@ -740,10 +985,22 @@ fn parse_projects_for_prefs(
         Some("worktree") => "worktree",
         _ => "inherit",
     };
+    let default_repositories = match wt.and_then(|o| o.get("repositories")) {
+        Some(Value::String(s)) if s == "all" => Some(json!("all")),
+        Some(Value::Array(arr)) => Some(Value::Array(
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter(|entry| has_clean_workspace_abs_path(entry))
+                .map(|entry| json!(entry))
+                .collect(),
+        )),
+        _ => None,
+    };
 
     Ok(WorktreePrefs {
         branch_template,
         default_workspace,
+        default_repositories,
         template_failed: false,
     })
 }
@@ -1442,5 +1699,96 @@ mod tests {
             assert_eq!(prefs.default_workspace, "worktree");
             assert!(!prefs.template_failed);
         }
+    }
+
+    #[test]
+    fn workspace_multi_repo_and_redaction_cover_plain_root_and_secret_names() {
+        let project = TestDir::new("ws-multi-root");
+        let sub_a = project.path().join("app");
+        let sub_b = project.path().join("lib");
+        fs::create_dir_all(sub_a.join(".git")).unwrap();
+        fs::create_dir_all(sub_b.join(".git")).unwrap();
+        fs::write(sub_a.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(sub_b.join(".git/HEAD"), "ref: refs/heads/dev\n").unwrap();
+
+        let profile = TestDir::new("ws-multi-profile");
+        profile.write_json(
+            &["state", "projects.json"],
+            &json!({
+                "version": 1,
+                "projects": [{
+                    "path": project.path().to_string_lossy(),
+                    "name": "multi",
+                    "addedAt": 1,
+                    "lastOpenedAt": 2,
+                    "worktree": {
+                        "branchTemplate": "feat/{slug}",
+                        "defaultWorkspace": "worktree",
+                        "repositories": [sub_a.to_string_lossy()]
+                    }
+                }]
+            }),
+        );
+
+        let value = workspace_with_redactor(
+            project.path(),
+            profile.path(),
+            HOST_IS_WINDOWS,
+            |dir, args| match args {
+                ["status", "--porcelain=v2", "--branch", "-z", ..] => {
+                    match dir.file_name().and_then(|s| s.to_str()) {
+                        Some("app") => Ok(format!("# branch.oid {H1}\0# branch.head main\0")),
+                        Some("lib") => Ok(format!("# branch.oid {H2}\0# branch.head dev\0")),
+                        _ => Err(NEEDS_HOST),
+                    }
+                }
+                ["config", "-z", "--list"] => Ok(String::new()),
+                _ => Err(NEEDS_HOST),
+            },
+            always_safe,
+            Some(&|text| text.replace("SECRET", "<redacted>")),
+        )
+        .expect("multi-repo plain root succeeds");
+
+        assert_eq!(value["kind"], "repo");
+        assert_eq!(value["multiRepo"], true);
+        assert_eq!(value["plainRoot"], true);
+        assert_eq!(
+            value["defaultRepositories"],
+            json!([sub_a.to_string_lossy()])
+        );
+        let candidates = value["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0]["name"], "app");
+        assert_eq!(candidates[0]["branch"], "main");
+        assert_eq!(candidates[0]["isCwd"], false);
+        assert_eq!(candidates[1]["name"], "lib");
+        assert_eq!(candidates[1]["branch"], "dev");
+
+        // Redactor redacts secret-bearing branch and remote branch names instead of delegating.
+        let repo = TestDir::new("ws-redact-branches");
+        let rev = rev_parse_out(repo.path());
+        let local_refs = format!("refs/heads/feat/SECRET\0{H1}\01700000000\0\0\n");
+        let remote_refs = format!("refs/remotes/origin/SECRET\0{H1}\01700000000\0\n");
+        let redacted = branches_with_redactor(
+            repo.path(),
+            HOST_IS_WINDOWS,
+            |_, args| match args {
+                ["rev-parse", "--show-toplevel", ..] => Ok(rev.clone()),
+                ["symbolic-ref", "--quiet", "HEAD"] => Ok("refs/heads/feat/SECRET\n".into()),
+                ["for-each-ref", "--sort=-committerdate", _, "refs/heads/"] => {
+                    Ok(local_refs.clone())
+                }
+                ["for-each-ref", "--sort=-committerdate", _, "refs/remotes/"] => {
+                    Ok(remote_refs.clone())
+                }
+                _ => Err(NEEDS_HOST),
+            },
+            |s| !s.contains("SECRET"),
+            Some(&|s| s.replace("SECRET", "<redacted>")),
+        )
+        .expect("workspaceBranches redacts secret branch names");
+        assert_eq!(redacted["branches"][0]["name"], "feat/<redacted>");
+        assert_eq!(redacted["remoteBranches"][0]["name"], "origin/<redacted>");
     }
 }

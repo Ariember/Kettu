@@ -147,6 +147,29 @@ pub(super) struct EncodingStore {
     file: String,
 }
 
+fn relative_from_prefix(prefix: &str, repo_rel: &str, ignore_case: bool) -> String {
+    let from: Vec<&str> = prefix.split('/').filter(|s| !s.is_empty()).collect();
+    let to: Vec<&str> = repo_rel.split('/').filter(|s| !s.is_empty()).collect();
+    let mut common = 0usize;
+    while common < from.len() && common < to.len() {
+        let same = if ignore_case {
+            from[common].to_lowercase() == to[common].to_lowercase()
+        } else {
+            from[common] == to[common]
+        };
+        if !same {
+            break;
+        }
+        common += 1;
+    }
+    let mut parts: Vec<&str> = Vec::with_capacity((from.len() - common) + (to.len() - common));
+    for _ in common..from.len() {
+        parts.push("..");
+    }
+    parts.extend_from_slice(&to[common..]);
+    parts.join("/")
+}
+
 impl EncodingStore {
     pub(super) fn open(
         profile: &Path,
@@ -154,6 +177,7 @@ impl EncodingStore {
         workspace_root: &Path,
         root: &Path,
         name: &str,
+        workspace_prefix: Option<&str>,
     ) -> Result<Self, &'static str> {
         let path = store_path(profile, "file-encodings.json")?;
         let data = workspace::read_safe_json(&path, STORE_LIMIT)?
@@ -162,13 +186,21 @@ impl EncodingStore {
             return Err(HOST);
         }
         // A worktree shares the source project's settings. A nested repository
-        // contributes its path relative to the workspace to the file key.
+        // contributes its path relative to the workspace to the file key, while a
+        // subfolder workspace resolves the repo-relative path against `workspacePrefix`
+        // to match `AgentHost.encodingPlace`.
         let (project, relative) = match root.strip_prefix(workspace_root) {
             Ok(relative) => (base, relative),
             Err(_) => (root, Path::new("")),
         };
         let project = workspace::path_key(project.to_str().ok_or(HOST)?, cfg!(windows));
-        let mut file = relative.join(name).to_str().ok_or(HOST)?.replace('\\', "/");
+        let mut file = if relative.as_os_str().is_empty()
+            && let Some(prefix) = workspace_prefix.filter(|p| !p.is_empty())
+        {
+            relative_from_prefix(prefix, name, cfg!(windows))
+        } else {
+            relative.join(name).to_str().ok_or(HOST)?.replace('\\', "/")
+        };
         if cfg!(windows) {
             file = file.to_lowercase();
         }
@@ -274,7 +306,8 @@ mod tests {
             json!({"defaultWorkspace":"local","branchTemplate":"{type}/{issue}-{slug}"})
         );
         let worktree = tmp.join("tree");
-        let store = |root: &Path| EncodingStore::open(&tmp, &tmp, root, root, "src/test").unwrap();
+        let store =
+            |root: &Path| EncodingStore::open(&tmp, &tmp, root, root, "src/test", None).unwrap();
         store(&worktree).set(Some("gb18030"), false).unwrap();
         assert_eq!(
             store(&tmp).choice(),
@@ -300,6 +333,49 @@ mod tests {
         fs::write(&path, b"{bad").unwrap();
         assert!(template(&tmp, &tmp, &json!({"branchTemplate":"topic"})).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"{bad");
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn subfolder_encoding_keys_match_workspace_relative_paths() {
+        let tmp =
+            std::env::temp_dir().join(format!("kettu-git-subpref-{}", getrandom::u64().unwrap()));
+        let state = tmp.join("state");
+        fs::create_dir_all(&state).unwrap();
+        let workspace = tmp.join("repo").join("packages").join("app");
+        fs::create_dir_all(&workspace).unwrap();
+
+        EncodingStore::open(
+            &tmp,
+            &workspace,
+            &workspace,
+            &workspace,
+            "packages/app/src/index.ts",
+            Some("packages/app"),
+        )
+        .unwrap()
+        .set(Some("gb18030"), false)
+        .unwrap();
+
+        EncodingStore::open(
+            &tmp,
+            &workspace,
+            &workspace,
+            &workspace,
+            "shared/types.ts",
+            Some("packages/app"),
+        )
+        .unwrap()
+        .set(Some("shift_jis"), false)
+        .unwrap();
+
+        let saved = workspace::read_safe_json(&state.join("file-encodings.json"), STORE_LIMIT)
+            .unwrap()
+            .unwrap();
+        let key = workspace::path_key(workspace.to_str().unwrap(), cfg!(windows));
+        let files = saved["projects"][&key]["files"].as_object().unwrap();
+        assert_eq!(files["src/index.ts"]["encoding"], "gb18030");
+        assert_eq!(files["../../shared/types.ts"]["encoding"], "shift_jis");
         fs::remove_dir_all(tmp).unwrap();
     }
 }

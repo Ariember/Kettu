@@ -101,6 +101,20 @@ fn relevant(root: &Path, path: &Path) -> bool {
     }
 }
 
+fn has_ancestor_git_marker(root: &Path) -> bool {
+    let mut cur = root.parent();
+    for _ in 0..64 {
+        let Some(dir) = cur else {
+            break;
+        };
+        if dir.join(".git").exists() {
+            return true;
+        }
+        cur = dir.parent().filter(|p| *p != dir);
+    }
+    false
+}
+
 impl Watch {
     fn start(
         root: &Path,
@@ -130,7 +144,8 @@ impl Watch {
         watcher
             .watch(root, RecursiveMode::Recursive)
             .map_err(|_| HOST)?;
-        if root.join(".git").is_file() {
+        let dot_git = root.join(".git");
+        if dot_git.is_file() {
             let dir = run(root, &["rev-parse", "--absolute-git-dir"])?;
             let git = Path::new(dir.trim_end());
             if !git.is_absolute() {
@@ -139,6 +154,14 @@ impl Watch {
             watcher
                 .watch(git, RecursiveMode::Recursive)
                 .map_err(|_| HOST)?;
+        } else if !dot_git.is_dir()
+            && has_ancestor_git_marker(root)
+            && let Ok(dir) = run(root, &["rev-parse", "--absolute-git-dir"])
+        {
+            let git = Path::new(dir.trim_end());
+            if git.is_absolute() {
+                let _ = watcher.watch(git, RecursiveMode::Recursive);
+            }
         }
         let message = if workspace {
             json!({"action":"workspaceChanged","project":project})
@@ -237,12 +260,8 @@ impl Git {
         }
     }
 
-    fn workspace_switch(
-        &mut self,
-        profile: &Path,
-        root: &Path,
-        data: &Value,
-    ) -> Result<Value, &'static str> {
+    fn workspace_switch(&mut self, root: &Path, data: &Value) -> Result<Value, &'static str> {
+        switch::validate_workspace_switch_request(data)?;
         let failed = || json!({"ok":false,"kind":"failed","suggestWorktree":false});
         let fresh = status::status(root)?;
         if !writable(&fresh, false) {
@@ -260,21 +279,32 @@ impl Git {
         }
         if let Err(log) = result {
             let local = failure::conflict(&log).is_some();
-            let dirty = ["tracked", "untracked"]
+            let exists = !local && log.to_ascii_lowercase().contains("already exists");
+            let kind = if local {
+                "localChanges"
+            } else if exists {
+                "exists"
+            } else {
+                "failed"
+            };
+            let dirty = ["tracked", "untracked", "conflicts"]
                 .into_iter()
                 .any(|k| fresh[k].as_u64().is_some_and(|n| n > 0));
-            return Ok(
-                json!({"ok":false,"kind":if local {"localChanges"} else {"failed"},"suggestWorktree":local||dirty}),
-            );
+            return Ok(json!({"ok":false,"kind":kind,"suggestWorktree":local||dirty}));
         }
         // The switch may have landed even if reading its result fails. Never replay it.
-        let after = workspace::workspace(root, profile).map_err(|_| "request_failed")?;
+        let after = status::status(root).map_err(|_| "request_failed")?;
         if after["kind"] != "repo" {
             return Err("request_failed");
         }
+        let uncommitted = after["tracked"]
+            .as_u64()
+            .unwrap_or(0)
+            .saturating_add(after["untracked"].as_u64().unwrap_or(0))
+            .saturating_add(after["conflicts"].as_u64().unwrap_or(0));
         Ok(
             json!({"ok":true,"branch":after["branch"],"oid":after["oid"],
-            "detached":after["detached"],"uncommitted":after["uncommitted"]}),
+            "detached":after["detached"],"uncommitted":uncommitted}),
         )
     }
 
@@ -319,32 +349,13 @@ impl Git {
             "workspaceBranches" => {
                 exact_fields(data, base_fields, &[], &["repo"])?;
                 if let Some(repo) = data.get("repo") {
-                    let path = Path::new(repo.as_str().ok_or(INVALID)?);
-                    if path != root {
-                        let mut repos = repositories::Repositories::default();
-                        let status = status::status(root)?;
-                        let list = repos.handle(
-                            profile,
-                            base,
-                            root,
-                            &status,
-                            &json!({"project":root,"action":"repositories","version":token}),
-                            |_| {},
-                        )?;
-                        for entry in list["repositories"].as_array().into_iter().flatten() {
-                            if let Some(handle) = entry["handle"].as_str() {
-                                let actual = repos.resolve(profile, base, root, handle)?;
-                                if actual == path {
-                                    return workspace::branches(&actual);
-                                }
-                            }
-                        }
-                        return Err(RESTRICTED);
-                    }
+                    let repo_str = repo.as_str().ok_or(INVALID)?;
+                    repositories::authorize_workspace_repo(profile, root, repo_str)?;
+                    return workspace::branches(Path::new(repo_str));
                 }
                 return workspace::branches(root);
             }
-            "workspaceSwitch" => return self.workspace_switch(profile, root, data),
+            "workspaceSwitch" => return self.workspace_switch(root, data),
             "workspaceTemplate" => {
                 exact_fields(data, base_fields, &["branchTemplate"], &[])?;
                 return preferences::template(profile, root, data);
@@ -454,6 +465,8 @@ impl Git {
             data
         };
         let path = &repo.root;
+        let repo_root = &repo.repo_root;
+        let is_subfolder = !repo.status["workspacePrefix"].is_null();
 
         let result = match action {
             "branches" | "stashes" => return repo.list(action, data),
@@ -461,7 +474,7 @@ impl Git {
                 if repo.status["kind"] != "repo" {
                     return Err(INVALID);
                 }
-                return repo.history.read(path, &repo.status, data);
+                return repo.history.read(repo_root, &repo.status, data);
             }
             "cancelGraph" => {
                 fields(data, &["requestId"], &[])?;
@@ -476,7 +489,7 @@ impl Git {
             "commitAvatar" => {
                 return self
                     .references
-                    .avatar(path, data, Some(&repo.history.avatars));
+                    .avatar(repo_root, data, Some(&repo.history.avatars));
             }
             "failureLog" => return Failure::page(self.failure.as_ref(), id, root, path, data),
             "diff" | "subrepoDiff" | "setEncoding" => {
@@ -488,23 +501,34 @@ impl Git {
                 }
                 let (file, oid) = repo.file(data)?;
                 let name = data["path"].as_str().ok_or(INVALID)?;
-                let store = preferences::EncodingStore::open(profile, base, root, path, name)?;
+                let store = preferences::EncodingStore::open(
+                    profile,
+                    base,
+                    root,
+                    path,
+                    name,
+                    repo.status["workspacePrefix"].as_str(),
+                )?;
                 if !edit {
-                    return diff::preview(path, file, oid, store.choice());
+                    return diff::preview(repo_root, file, oid, store.choice());
                 }
                 let enc = match &data["encoding"] {
                     Value::Null => None,
                     Value::String(s) if diff::valid_encoding(s) => Some(s.as_str()),
                     _ => return Err(INVALID),
                 };
-                let insisted = enc.is_some_and(|encoding| diff::insisted(path, name, encoding));
+                let insisted =
+                    enc.is_some_and(|encoding| diff::insisted(repo_root, name, encoding));
                 return store.set(enc, insisted);
             }
             "pushTags" => {
-                repo.remote_config.verify(path)?;
-                return sync::push_tags(path, data, &repo.status, repo.branches.as_ref());
+                repo.remote_config.verify(repo_root)?;
+                return sync::push_tags(repo_root, data, &repo.status, repo.branches.as_ref());
             }
             "commitMessage" | "prDraft" => {
+                if is_subfolder {
+                    return Err(HOST);
+                }
                 if action == "prDraft"
                     && !repo.pr.allows_base(data["base"].as_str().ok_or(INVALID)?)
                 {
@@ -520,14 +544,20 @@ impl Git {
                 }
                 return Err(HOST);
             }
-            "pr" | "mergeOptions" => return repo.pr.handle(path, &repo.status, data),
+            "pr" | "mergeOptions" => return repo.pr.handle(repo_root, &repo.status, data),
             "prDiscussions" | "replyPrDiscussion" | "resolvePrDiscussion" | "prFiles" => {
                 if matches!(action, "replyPrDiscussion" | "resolvePrDiscussion") {
+                    if is_subfolder {
+                        return Err(HOST);
+                    }
                     repo.verify_discussion_target()?;
                 }
-                return discussions::handle(path, &repo.status, repo.pr.url(), data);
+                return discussions::handle(repo_root, &repo.status, repo.pr.url(), data);
             }
             "mergePr" | "createPr" | "publishRepo" => {
+                if is_subfolder {
+                    return Err(HOST);
+                }
                 self.failure = None;
                 repo.remote_config
                     .verify(path)

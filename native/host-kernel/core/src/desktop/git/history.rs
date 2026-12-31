@@ -45,12 +45,13 @@ impl History {
         data: &Value,
     ) -> Result<Value, &'static str> {
         let mut run = |dir: &Path, args: &[&str]| super::run(dir, args);
-        self.read_with(
+        self.read_with_redactor(
             root,
             status,
             data,
             &mut run,
             &super::safe_text,
+            Some(&super::redact),
             &super::fields,
             &super::is_oid,
         )
@@ -60,9 +61,17 @@ impl History {
     /// on `status["commits"]` without exposing raw e-mail addresses.
     pub(super) fn decorate(&mut self, root: &Path, status: &mut Value) -> Result<(), &'static str> {
         let mut run = |dir: &Path, args: &[&str]| super::run(dir, args);
-        self.decorate_with(root, status, &mut run, &super::safe_text, &super::is_oid)
+        self.decorate_with_redactor(
+            root,
+            status,
+            &mut run,
+            &super::safe_text,
+            Some(&super::redact),
+            &super::is_oid,
+        )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn read_with<R, S, F, O>(
         &mut self,
@@ -71,6 +80,36 @@ impl History {
         data: &Value,
         run_git: &mut R,
         safe: &S,
+        check_fields: &F,
+        is_oid: &O,
+    ) -> Result<Value, &'static str>
+    where
+        R: FnMut(&Path, &[&str]) -> Result<String, &'static str>,
+        S: Fn(&str) -> bool,
+        F: Fn(&Value, &[&str], &[&str]) -> Result<(), &'static str>,
+        O: Fn(&str) -> bool,
+    {
+        self.read_with_redactor(
+            root,
+            status,
+            data,
+            run_git,
+            safe,
+            None,
+            check_fields,
+            is_oid,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_with_redactor<R, S, F, O>(
+        &mut self,
+        root: &Path,
+        status: &Value,
+        data: &Value,
+        run_git: &mut R,
+        safe: &S,
+        redact: Option<&dyn Fn(&str) -> String>,
         check_fields: &F,
         is_oid: &O,
     ) -> Result<Value, &'static str>
@@ -93,14 +132,14 @@ impl History {
                 if status.get("kind").and_then(Value::as_str) != Some("repo") {
                     return Err(INVALID_REQUEST);
                 }
-                details::read_details(self, root, status, data, run_git, safe, is_oid)
+                details::read_details(self, root, status, data, run_git, safe, redact, is_oid)
             }
             "incoming" => {
                 check_fields(data, &["from"], &[])?;
                 if status.get("kind").and_then(Value::as_str) != Some("repo") {
                     return Err(INVALID_REQUEST);
                 }
-                details::read_incoming(self, root, status, data, run_git, safe, is_oid)
+                details::read_incoming(self, root, status, data, run_git, safe, redact, is_oid)
             }
             "graph" => {
                 check_fields(
@@ -111,12 +150,13 @@ impl History {
                 if status.get("kind").and_then(Value::as_str) != Some("repo") {
                     return Err(INVALID_REQUEST);
                 }
-                graph::read_graph(self, root, status, data, run_git, safe, is_oid)
+                graph::read_graph(self, root, status, data, run_git, safe, redact, is_oid)
             }
             _ => Err(HOST),
         }
     }
 
+    #[cfg(test)]
     fn decorate_with<R, S, O>(
         &mut self,
         root: &Path,
@@ -130,10 +170,27 @@ impl History {
         S: Fn(&str) -> bool,
         O: Fn(&str) -> bool,
     {
+        self.decorate_with_redactor(root, status, run_git, safe, None, is_oid)
+    }
+
+    fn decorate_with_redactor<R, S, O>(
+        &mut self,
+        root: &Path,
+        status: &mut Value,
+        run_git: &mut R,
+        safe: &S,
+        redact: Option<&dyn Fn(&str) -> String>,
+        is_oid: &O,
+    ) -> Result<(), &'static str>
+    where
+        R: FnMut(&Path, &[&str]) -> Result<String, &'static str>,
+        S: Fn(&str) -> bool,
+        O: Fn(&str) -> bool,
+    {
         if !root.is_absolute() {
             return Err(HOST);
         }
-        details::decorate_status(self, root, status, run_git, safe, is_oid)
+        details::decorate_status(self, root, status, run_git, safe, redact, is_oid)
     }
 
     fn remember_commit_author<O: Fn(&str) -> bool>(

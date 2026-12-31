@@ -1245,6 +1245,159 @@ fn is_authorized_in_registered_project(
     }
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct WorkspaceRepoInfo {
+    pub(super) path: String,
+    pub(super) name: String,
+    pub(super) source: &'static str,
+    pub(super) missing: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct WorkspaceRepoSummary {
+    pub(super) branch: Option<String>,
+    pub(super) unborn: bool,
+    pub(super) failed: bool,
+}
+
+/// Returns the registered project's Git repositories for `workspace` multi-repo
+/// detection, or `Ok(None)` when `root` is not a registered active project.
+pub(super) fn workspace_multi_repo_info<R>(
+    profile: &Path,
+    root: &Path,
+    root_is_repo: bool,
+    is_windows: bool,
+    run_git: &R,
+) -> Result<Option<Vec<WorkspaceRepoInfo>>, &'static str>
+where
+    R: Fn(&Path, &[&str]) -> Result<String, &'static str>,
+{
+    let Some(root_str) = path_to_clean_str(root, is_windows) else {
+        return Err(super::HOST);
+    };
+    if !has_clean_absolute_path(&root_str) {
+        return Err(super::HOST);
+    }
+    let projects = load_projects(profile, is_windows)?;
+    let Some(record) = find_project(&projects, &root_str, is_windows) else {
+        return Ok(None);
+    };
+    if record.archived {
+        return Ok(None);
+    }
+    let targets = collect_registered_targets(record, &root_str, root_is_repo, is_windows, run_git);
+    let mut rows = Vec::with_capacity(targets.len());
+    for target in targets {
+        let name = safe_name(&folder_name(&target.root, is_windows), &target.root);
+        let missing = !is_existing_dir(&target.root);
+        rows.push(WorkspaceRepoInfo {
+            path: target.root,
+            name,
+            source: target.source.as_str(),
+            missing,
+        });
+    }
+    Ok(Some(rows))
+}
+
+/// Reads a light Git summary for a single candidate repository in a multi-repo workspace.
+/// Failures are reported as `failed: true` rather than delegating via `needs_host`.
+pub(super) fn summarize_workspace_repo<R>(
+    repo_path: &str,
+    name: &str,
+    source: &str,
+    is_windows: bool,
+    run_git: &R,
+) -> WorkspaceRepoSummary
+where
+    R: Fn(&Path, &[&str]) -> Result<String, &'static str>,
+{
+    let repo_source = match source {
+        "root" => RepoSource::Root,
+        "added" => RepoSource::Added,
+        _ => RepoSource::Discovered,
+    };
+    let target = RepoTarget {
+        root: repo_path.to_owned(),
+        name: name.to_owned(),
+        source: repo_source,
+    };
+    match read_summary(
+        &target,
+        is_windows,
+        false,
+        run_git,
+        &super::is_oid,
+        &super::safe_text,
+    ) {
+        Ok(summary) => WorkspaceRepoSummary {
+            branch: summary.branch,
+            unborn: summary.unborn,
+            failed: summary.failed,
+        },
+        Err(_) => WorkspaceRepoSummary {
+            branch: None,
+            unborn: false,
+            failed: true,
+        },
+    }
+}
+
+/// Authorizes an explicit `repo` path for `workspaceBranches` against the
+/// registered project's folders and discovered/remembered Git repositories.
+pub(super) fn authorize_workspace_repo(
+    profile: &Path,
+    root: &Path,
+    target_repo: &str,
+) -> Result<(), &'static str> {
+    authorize_workspace_repo_with(profile, root, target_repo, HOST_IS_WINDOWS, &super::run)
+}
+
+fn authorize_workspace_repo_with<R>(
+    profile: &Path,
+    root: &Path,
+    target_repo: &str,
+    is_windows: bool,
+    run_git: &R,
+) -> Result<(), &'static str>
+where
+    R: Fn(&Path, &[&str]) -> Result<String, &'static str>,
+{
+    if !has_clean_absolute_path(target_repo) || target_repo.chars().any(char::is_control) {
+        return Err(INVALID_REQUEST);
+    }
+    let root_str = path_to_clean_str(root, is_windows).ok_or(super::HOST)?;
+    if !has_clean_absolute_path(&root_str) {
+        return Err(OPERATION_RESTRICTED);
+    }
+    if same_repo_path(target_repo, &root_str) {
+        return Ok(());
+    }
+    let projects = load_projects(profile, is_windows)?;
+    let Some(record) = find_project(&projects, &root_str, is_windows) else {
+        return Err(OPERATION_RESTRICTED);
+    };
+    if record.archived || !is_existing_dir(&root_str) || !is_existing_dir(target_repo) {
+        return Err(OPERATION_RESTRICTED);
+    }
+    let target_key = repo_path_key(target_repo);
+    if record
+        .folders
+        .iter()
+        .any(|f| has_clean_absolute_path(f) && is_existing_dir(f) && repo_path_key(f) == target_key)
+    {
+        return Ok(());
+    }
+    let targets = collect_registered_targets(record, &root_str, false, is_windows, run_git);
+    if targets
+        .iter()
+        .any(|t| is_existing_dir(&t.root) && repo_path_key(&t.root) == target_key)
+    {
+        return Ok(());
+    }
+    Err(OPERATION_RESTRICTED)
+}
+
 // Project metadata and the Git view must agree about nested and added roots.
 pub(in crate::desktop) fn project_repositories(
     path: &str,

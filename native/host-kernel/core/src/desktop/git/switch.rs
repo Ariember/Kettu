@@ -20,20 +20,51 @@ const MAX_TAG_NAME_LENGTH: usize = 250;
 
 /// Returns wire DATA for the normal Git pane `'branches'` action.
 ///
-/// Reuses `super::workspace::branches` for refs and reads remotes via `git config -z --list`.
-/// Delegates via `Err("needs_host")` on truncated lists, linked worktrees, or remotes whose
+/// Reads raw local and remote refs via `super::workspace::read_raw_branches` so
+/// redaction is checked against the unredacted branch names (marking redacted
+/// branches non-selectable), and reads remotes via `git config -z --list`.
+/// Delegates via `Err("needs_host")` on linked worktrees or remotes whose
 /// host-side labels cannot be safely replicated.
 pub(super) fn branches(root: &Path) -> Result<Value, &'static str> {
     let has_env_glab = ["GITLAB_HOST", "GITLAB_URI", "GLAB_CONFIG_DIR"]
         .iter()
         .any(|k| std::env::var_os(k).is_some());
-    branches_with(
+    branches_from_raw(
         root,
         has_env_glab,
-        super::workspace::branches,
+        super::workspace::read_raw_branches,
         super::run,
         super::safe_text,
+        Some(&super::redact),
     )
+}
+
+/// Validates a `workspaceSwitch` request payload before reading repository state,
+/// ensuring malformed requests always return `invalid_request` even on non-Git
+/// or blocked folders.
+pub(super) fn validate_workspace_switch_request(request: &Value) -> Result<(), &'static str> {
+    let obj = request.as_object().ok_or(INVALID_REQUEST)?;
+    if obj.get("action").and_then(Value::as_str) != Some("workspaceSwitch")
+        || obj.len() != 4
+        || !obj
+            .get("project")
+            .and_then(Value::as_str)
+            .is_some_and(|p| !p.is_empty())
+    {
+        return Err(INVALID_REQUEST);
+    }
+    let branch = obj
+        .get("branch")
+        .and_then(Value::as_str)
+        .ok_or(INVALID_REQUEST)?;
+    let _create = obj
+        .get("create")
+        .and_then(Value::as_bool)
+        .ok_or(INVALID_REQUEST)?;
+    if !is_valid_ref_name(branch, MAX_BRANCH_LENGTH) || !super::safe_text(branch) {
+        return Err(INVALID_REQUEST);
+    }
+    Ok(())
 }
 
 /// The pane may only switch to a selectable branch it previously listed.
@@ -48,12 +79,119 @@ pub(super) fn prepare(
     prepare_with(root, request, fresh, listed, super::run, super::safe_text)
 }
 
+fn branches_from_raw<W, R, S>(
+    root: &Path,
+    has_env_glab: bool,
+    read_raw: W,
+    run: R,
+    safe: S,
+    redact: Option<&dyn Fn(&str) -> String>,
+) -> Result<Value, &'static str>
+where
+    W: Fn(
+        &Path,
+    ) -> Result<
+        (
+            Vec<super::workspace::LocalBranch>,
+            Vec<super::workspace::RemoteBranch>,
+        ),
+        &'static str,
+    >,
+    R: Fn(&Path, &[&str]) -> Result<String, &'static str>,
+    S: Fn(&str) -> bool,
+{
+    let (local, remote_refs) = read_raw(root)?;
+    let mut budget = LIST_BUDGET;
+    let mut out = Vec::with_capacity(local.len() + remote_refs.len());
+
+    let format_name = |name: &str| -> Result<(String, bool), &'static str> {
+        if let Some(redact) = redact {
+            if name
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            {
+                return Err(NEEDS_HOST);
+            }
+            let shown = redact(name);
+            let ok = shown == name;
+            Ok((shown, ok))
+        } else if safe(name) {
+            Ok((name.to_owned(), true))
+        } else {
+            Err(NEEDS_HOST)
+        }
+    };
+
+    for b in &local {
+        budget = budget.saturating_sub(b.name.encode_utf16().count().saturating_add(64) as isize);
+        if budget < 0 {
+            break;
+        }
+        let (shown_name, unchanged) = format_name(&b.name)?;
+        let selectable = !b.current && unchanged && is_valid_ref_name(&b.name, MAX_TAG_NAME_LENGTH);
+        out.push(json!({
+            "name": shown_name,
+            "current": b.current,
+            "remote": false,
+            "selectable": selectable,
+            "committedAt": b.committed_at,
+            "inWorktree": false,
+        }));
+    }
+
+    for b in &remote_refs {
+        budget = budget.saturating_sub(b.name.encode_utf16().count().saturating_add(64) as isize);
+        if budget < 0 {
+            break;
+        }
+        let (shown_name, _) = format_name(&b.name)?;
+        out.push(json!({
+            "name": shown_name,
+            "current": false,
+            "remote": true,
+            "selectable": false,
+            "committedAt": b.committed_at,
+            "inWorktree": false,
+        }));
+    }
+
+    let remotes = parse_remotes(
+        &run(root, &["config", "-z", "--list"])?,
+        has_env_glab,
+        &safe,
+        redact,
+    )?;
+    let omitted = local
+        .len()
+        .saturating_add(remote_refs.len())
+        .saturating_sub(out.len());
+    Ok(json!({ "branches": out, "remotes": remotes, "omitted": omitted }))
+}
+
+#[cfg(test)]
 fn branches_with<W, R, S>(
     root: &Path,
     has_env_glab: bool,
     workspace_branches: W,
     run: R,
     safe: S,
+) -> Result<Value, &'static str>
+where
+    W: Fn(&Path) -> Result<Value, &'static str>,
+    R: Fn(&Path, &[&str]) -> Result<String, &'static str>,
+    S: Fn(&str) -> bool,
+{
+    branches_with_redactor(root, has_env_glab, workspace_branches, run, safe, None)
+}
+
+#[cfg(test)]
+fn branches_with_redactor<W, R, S>(
+    root: &Path,
+    has_env_glab: bool,
+    workspace_branches: W,
+    run: R,
+    safe: S,
+    redact: Option<&dyn Fn(&str) -> String>,
 ) -> Result<Value, &'static str>
 where
     W: Fn(&Path) -> Result<Value, &'static str>,
@@ -101,12 +239,26 @@ where
             if budget < 0 {
                 break;
             }
-            if !safe(name) {
-                return Err(NEEDS_HOST);
-            }
-            let selectable = !is_remote && !current && is_valid_ref_name(name, MAX_TAG_NAME_LENGTH);
+            let (shown_name, unchanged) = if let Some(redact) = redact {
+                if name
+                    .chars()
+                    .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+                {
+                    return Err(NEEDS_HOST);
+                }
+                let shown = redact(name);
+                let ok = shown == name;
+                (shown, ok)
+            } else {
+                if !safe(name) {
+                    return Err(NEEDS_HOST);
+                }
+                (name.to_owned(), true)
+            };
+            let selectable =
+                !is_remote && !current && unchanged && is_valid_ref_name(name, MAX_TAG_NAME_LENGTH);
             out.push(json!({
-                "name": name, "current": current, "remote": is_remote,
+                "name": shown_name, "current": current, "remote": is_remote,
                 "selectable": selectable, "committedAt": committed_at, "inWorktree": false,
             }));
         }
@@ -116,6 +268,7 @@ where
         &run(root, &["config", "-z", "--list"])?,
         has_env_glab,
         &safe,
+        redact,
     )?;
     let omitted = local
         .len()
@@ -377,6 +530,7 @@ fn parse_remotes<S: Fn(&str) -> bool>(
     config_z: &str,
     has_env_glab: bool,
     safe: &S,
+    redact: Option<&dyn Fn(&str) -> String>,
 ) -> Result<Vec<Value>, &'static str> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -396,12 +550,27 @@ fn parse_remotes<S: Fn(&str) -> bool>(
             continue;
         }
         if !safe(name) {
+            // Matching `live-git.ts`: remotes whose name changes under redaction are skipped.
+            if redact.is_some() {
+                continue;
+            }
             return Err(NEEDS_HOST);
         }
-        let label = remote_label(name, url, has_env_glab)?;
-        if !safe(&label) {
-            return Err(NEEDS_HOST);
-        }
+        let raw_label = remote_label(name, url, has_env_glab)?;
+        let label = if let Some(redact) = redact {
+            if raw_label
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            {
+                return Err(NEEDS_HOST);
+            }
+            redact(&raw_label)
+        } else {
+            if !safe(&raw_label) {
+                return Err(NEEDS_HOST);
+            }
+            raw_label
+        };
         out.push(json!({ "name": name, "label": label }));
     }
     Ok(out)
@@ -444,6 +613,15 @@ fn remote_label(name: &str, url: &str, has_env_glab: bool) -> Result<String, &'s
         {
             return Ok(format!("github.com/{owner}/{repo}"));
         }
+        if !has_env_glab
+            && matches!(
+                lower.as_str(),
+                "gitlab.com" | "www.gitlab.com" | "altssh.gitlab.com"
+            )
+            && let Some(full_path) = parse_standard_gitlab_path(tail, Some(scheme))
+        {
+            return Ok(format!("gitlab.com/{full_path}"));
+        }
         if has_env_glab || lower.split(['.', '-']).any(|p| p == "gitlab") {
             return Err(NEEDS_HOST);
         }
@@ -480,16 +658,73 @@ fn remote_label(name: &str, url: &str, has_env_glab: bool) -> Result<String, &'s
         None if !before.is_empty() => before,
         _ => return Err(NEEDS_HOST),
     };
-    if is_simple_host(host)
-        && matches!(
-            host.to_ascii_lowercase().as_str(),
+    if is_simple_host(host) {
+        let lower = host.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
             "github.com" | "www.github.com" | "ssh.github.com"
-        )
-        && let Some((owner, repo)) = parse_github_path(after)
-    {
-        return Ok(format!("github.com/{owner}/{repo}"));
+        ) && let Some((owner, repo)) = parse_github_path(after)
+        {
+            return Ok(format!("github.com/{owner}/{repo}"));
+        }
+        if !has_env_glab
+            && matches!(
+                lower.as_str(),
+                "gitlab.com" | "www.gitlab.com" | "altssh.gitlab.com"
+            )
+            && let Some(full_path) = parse_standard_gitlab_path(after, None)
+        {
+            return Ok(format!("gitlab.com/{full_path}"));
+        }
+        if has_env_glab || lower.split(['.', '-']).any(|p| p == "gitlab") {
+            return Err(NEEDS_HOST);
+        }
+        // Non-GitHub/GitLab SCP-style SSH URLs are not parsed by `URL.parse`, so
+        // `safeRemoteLabel` in `live-git.ts` falls back to the remote name.
+        return Ok(name.to_owned());
     }
     Err(NEEDS_HOST)
+}
+
+fn parse_standard_gitlab_path(path: &str, scheme: Option<&str>) -> Option<String> {
+    if scheme.is_some_and(|s| !s.eq_ignore_ascii_case("https") && !s.eq_ignore_ascii_case("ssh"))
+        || path.contains('?')
+        || path.contains('#')
+        || path.contains("//")
+    {
+        return None;
+    }
+    let s = path.strip_prefix('/').unwrap_or(path);
+    let s = s.strip_suffix('/').unwrap_or(s);
+    let segs: Vec<&str> = s.split('/').collect();
+    if !(2..=21).contains(&segs.len()) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(segs.len());
+    for (idx, &raw) in segs.iter().enumerate() {
+        let is_last = idx + 1 == segs.len();
+        let has_git_ext =
+            |v: &str| v.len() >= 4 && v.as_bytes()[v.len() - 4..].eq_ignore_ascii_case(b".git");
+        let seg = if is_last && has_git_ext(raw) {
+            &raw[..raw.len() - 4]
+        } else {
+            raw
+        };
+        let b = seg.as_bytes();
+        if seg.is_empty()
+            || matches!(seg, "." | ".." | "-")
+            || seg.ends_with('.')
+            || (!is_last && has_git_ext(seg))
+            || !(b[0].is_ascii_alphanumeric() || b[0] == b'_')
+            || !b[1..]
+                .iter()
+                .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+        {
+            return None;
+        }
+        out.push(seg);
+    }
+    Some(out.join("/"))
 }
 
 fn is_simple_host(host: &str) -> bool {
@@ -609,12 +844,37 @@ mod tests {
             ])
         );
         let empty = json!({ "branches": [], "remoteBranches": [], "omitted": 0 });
+        let gl_res = branches_with(
+            Path::new("/repo"),
+            false,
+            |_| Ok(empty.clone()),
+            |_, _| {
+                Ok(concat!(
+                    "remote.gl.url\nhttps://gitlab.com/g/sub/r.git\0",
+                    "remote.glssh.url\ngit@gitlab.com:g/r.git\0",
+                    "remote.bb.url\ngit@bitbucket.org:org/repo.git\0"
+                )
+                .to_owned())
+            },
+            safe_ok,
+        )
+        .expect("standard gitlab and scp ssh remotes stay native");
+        assert_eq!(
+            gl_res["remotes"],
+            json!([
+                { "name": "gl", "label": "gitlab.com/g/sub/r" },
+                { "name": "glssh", "label": "gitlab.com/g/r" },
+                { "name": "bb", "label": "bb" }
+            ])
+        );
         assert_eq!(
             branches_with(
                 Path::new("/repo"),
                 false,
                 |_| Ok(empty.clone()),
-                |_, _| Ok("remote.gl.url\nhttps://gitlab.com/g/r.git\0".to_owned()),
+                |_, _| Ok(
+                    "remote.selfgl.url\nhttps://gitlab.internal.example/g/r.git\0".to_owned()
+                ),
                 safe_ok
             ),
             Err(NEEDS_HOST)
@@ -791,5 +1051,56 @@ mod tests {
             ),
             Err(NEEDS_HOST)
         ));
+    }
+
+    #[test]
+    fn branches_from_raw_redacts_and_disables_selection_on_secret_branch() {
+        let res = branches_from_raw(
+            Path::new("/repo"),
+            false,
+            |_| {
+                Ok((
+                    vec![
+                        super::super::workspace::LocalBranch {
+                            name: "main".into(),
+                            current: true,
+                            oid: Some(OID.into()),
+                            committed_at: Some(1_700_000_000_000),
+                        },
+                        super::super::workspace::LocalBranch {
+                            name: "feat/SECRET".into(),
+                            current: false,
+                            oid: Some(OID.into()),
+                            committed_at: Some(1_700_000_001_000),
+                        },
+                        super::super::workspace::LocalBranch {
+                            name: "feat/clean".into(),
+                            current: false,
+                            oid: Some(OID.into()),
+                            committed_at: Some(1_700_000_002_000),
+                        },
+                    ],
+                    vec![super::super::workspace::RemoteBranch {
+                        name: "origin/SECRET".into(),
+                        oid: OID.into(),
+                        committed_at: Some(1_700_000_000_000),
+                    }],
+                ))
+            },
+            |_, _| Ok(String::new()),
+            safe_ok,
+            Some(&|s| s.replace("SECRET", "<redacted>")),
+        )
+        .expect("redacted branch list succeeds natively");
+
+        let branches = res["branches"].as_array().unwrap();
+        assert_eq!(branches.len(), 4);
+        assert_eq!(branches[1]["name"], "feat/<redacted>");
+        assert_eq!(branches[1]["selectable"], false);
+        assert_eq!(branches[2]["name"], "feat/clean");
+        assert_eq!(branches[2]["selectable"], true);
+        assert_eq!(branches[3]["name"], "origin/<redacted>");
+        assert_eq!(branches[3]["remote"], true);
+        assert_eq!(branches[3]["selectable"], false);
     }
 }

@@ -27,7 +27,7 @@ const STASH_LIST_ARGS: &[&str] = &[
 
 /// Returns wire DATA `{ "entries": [...], "omitted": N }` for `'stashes'`.
 pub(super) fn list(root: &Path) -> Result<Value, &'static str> {
-    list_with(root, super::run, super::safe_text)
+    list_with_redactor(root, super::run, super::safe_text, Some(&super::redact))
 }
 
 /// Validates a stash write request and returns a pure `WritePlan` for
@@ -50,7 +50,21 @@ pub(super) fn prepare(
     )
 }
 
+#[cfg(test)]
 fn list_with<R, S>(root: &Path, run_git: R, is_safe: S) -> Result<Value, &'static str>
+where
+    R: FnOnce(&Path, &[&str]) -> Result<String, &'static str>,
+    S: Fn(&str) -> bool,
+{
+    list_with_redactor(root, run_git, is_safe, None)
+}
+
+fn list_with_redactor<R, S>(
+    root: &Path,
+    run_git: R,
+    is_safe: S,
+    redact: Option<&dyn Fn(&str) -> String>,
+) -> Result<Value, &'static str>
 where
     R: FnOnce(&Path, &[&str]) -> Result<String, &'static str>,
     S: Fn(&str) -> bool,
@@ -63,11 +77,26 @@ where
     let mut entries = Vec::with_capacity(records.len().min(MAX_STASH_ENTRIES));
     let mut budget = LIST_BUDGET;
 
-    for &(index, stash_ref, oid, time_raw, raw_subject) in records.iter().take(MAX_STASH_ENTRIES) {
-        let (branch, message) = parse_stash_subject(raw_subject);
-        if !is_safe(&message) || branch.as_deref().is_some_and(|b| !is_safe(b)) {
-            return Err(NEEDS_HOST);
+    let sanitize = |text: &str| -> Result<String, &'static str> {
+        if let Some(redact) = redact {
+            if text
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            {
+                return Err(NEEDS_HOST);
+            }
+            Ok(redact(text))
+        } else if is_safe(text) {
+            Ok(text.to_owned())
+        } else {
+            Err(NEEDS_HOST)
         }
+    };
+
+    for &(index, stash_ref, oid, time_raw, raw_subject) in records.iter().take(MAX_STASH_ENTRIES) {
+        let (raw_branch, raw_message) = parse_stash_subject(raw_subject);
+        let message = sanitize(&raw_message)?;
+        let branch = raw_branch.as_deref().map(sanitize).transpose()?;
         budget -= (message.encode_utf16().count()
             + branch.as_deref().map_or(0, |b| b.encode_utf16().count())
             + 128) as isize;

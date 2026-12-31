@@ -7,6 +7,7 @@ use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use super::details::sanitize_display;
 use super::filter::{
     AuthorQueryClause, GIT_GRAPH_MAX_LIMIT, GIT_GRAPH_MAX_SKIP, LogArgsOptions, NormalizedFilter,
     build_author_query_clauses, build_branch_graph_log_args, commit_matches_all_paths,
@@ -33,6 +34,7 @@ struct RefsSnapshot {
     local_only_oids: Option<HashSet<String>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn read_graph<R, S, O>(
     history: &mut History,
     root: &Path,
@@ -40,6 +42,7 @@ pub(super) fn read_graph<R, S, O>(
     data: &Value,
     run_git: &mut R,
     safe: &S,
+    redact: Option<&dyn Fn(&str) -> String>,
     is_oid: &O,
 ) -> Result<Value, &'static str>
 where
@@ -48,7 +51,7 @@ where
     O: Fn(&str) -> bool,
 {
     let opts = parse_graph_options(data)?;
-    let snapshot = read_refs_snapshot(root, status, run_git, safe, is_oid)?;
+    let snapshot = read_refs_snapshot(root, status, run_git, safe, redact, is_oid)?;
 
     // Empty repository with no commits on any ref, or unborn HEAD in `head` scope.
     if snapshot.head_oid.is_none()
@@ -151,6 +154,7 @@ where
         opts.skip,
         has_more,
         safe,
+        redact,
         is_oid,
     )
 }
@@ -177,6 +181,7 @@ fn read_refs_snapshot<R, S, O>(
     status: &Value,
     run_git: &mut R,
     safe: &S,
+    redact: Option<&dyn Fn(&str) -> String>,
     is_oid: &O,
 ) -> Result<RefsSnapshot, &'static str>
 where
@@ -216,9 +221,10 @@ where
             (None, branch, false)
         };
 
-    if current_branch.as_deref().is_some_and(|b| !safe(b)) {
-        return Err(HOST);
-    }
+    let shown_current_branch = current_branch
+        .as_deref()
+        .map(|b| sanitize_display(b, safe, redact))
+        .transpose()?;
 
     let parsed_refs = parse_branch_graph_refs(
         &raw_refs,
@@ -249,7 +255,7 @@ where
 
     Ok(RefsSnapshot {
         head_oid,
-        current_branch,
+        current_branch: shown_current_branch,
         detached,
         refs_by_oid: parsed_refs.refs_by_oid,
         known_refs: parsed_refs.known_refs,
@@ -342,6 +348,7 @@ fn merge_clause_entries(lists: Vec<Vec<GraphLogEntry>>) -> Vec<GraphLogEntry> {
     merged
 }
 
+#[allow(clippy::too_many_arguments)]
 fn project_graph_page<S, O>(
     history: &mut History,
     snapshot: &RefsSnapshot,
@@ -349,49 +356,71 @@ fn project_graph_page<S, O>(
     skip: usize,
     has_more: bool,
     safe: &S,
+    redact: Option<&dyn Fn(&str) -> String>,
     is_oid: &O,
 ) -> Result<Value, &'static str>
 where
     S: Fn(&str) -> bool,
     O: Fn(&str) -> bool,
 {
-    // Validate text safety across the entire page before mutating history state.
+    struct PreparedEntry<'a> {
+        entry: &'a GraphLogEntry,
+        subject: String,
+        author_name: String,
+        refs: Vec<Value>,
+        co_authors: Vec<Value>,
+    }
+
+    // Validate and sanitize display text across the entire page before mutating history state.
+    let mut prepared = Vec::with_capacity(page_entries.len());
     for entry in page_entries {
         if !is_oid(&entry.oid) {
             continue;
         }
-        if !safe(&entry.subject) || !safe(&entry.author_name) {
-            return Err(HOST);
-        }
-        if let Some(refs) = snapshot.refs_by_oid.get(&entry.oid) {
-            for r in refs.iter().take(MAX_REFS_PER_COMMIT) {
-                if !safe(&r.name) {
-                    return Err(HOST);
+        let subject = sanitize_display(&entry.subject, safe, redact)?;
+        let author_name = sanitize_display(&entry.author_name, safe, redact)?;
+        let mut refs = Vec::new();
+        if let Some(raw_refs) = snapshot.refs_by_oid.get(&entry.oid) {
+            for r in raw_refs.iter().take(MAX_REFS_PER_COMMIT) {
+                let name = sanitize_display(&r.name, safe, redact)?;
+                let mut obj = Map::new();
+                obj.insert("name".to_owned(), json!(name));
+                obj.insert("kind".to_owned(), json!(r.kind.as_str()));
+                obj.insert("current".to_owned(), json!(r.current));
+                if r.covered_by_local {
+                    obj.insert("coveredByLocal".to_owned(), json!(true));
                 }
+                refs.push(Value::Object(obj));
             }
         }
+        let mut co_authors = Vec::new();
         for co in entry.co_authors.iter().take(MAX_CO_AUTHORS_PER_COMMIT) {
-            if !safe(&co.name) || !safe(&co.email) {
-                return Err(HOST);
-            }
+            let name = sanitize_display(&co.name, safe, redact)?;
+            let email = sanitize_display(&co.email, safe, redact)?;
+            co_authors.push(json!({ "name": name, "email": email }));
         }
+        prepared.push(PreparedEntry {
+            entry,
+            subject,
+            author_name,
+            refs,
+            co_authors,
+        });
     }
 
     // Do not grant revision or avatar access for a page the caller cancelled.
     if !super::super::command::finish_read() {
         return Err("cancelled");
     }
-    let mut wire_commits = Vec::with_capacity(page_entries.len());
+    let mut wire_commits = Vec::with_capacity(prepared.len());
     let mut budget = LIST_BUDGET;
     let mut within_budget = true;
 
-    for entry in page_entries {
-        if !is_oid(&entry.oid) {
-            continue;
-        }
+    for item in prepared {
+        let entry = item.entry;
         let meta = history.remember_commit_author(
             &entry.oid,
-            Some(&entry.author_name),
+            Some(&item.author_name),
             Some(&entry.author_email),
             is_oid,
         );
@@ -406,35 +435,10 @@ where
             .filter(|oid| is_oid(oid))
             .collect();
 
-        let refs: Vec<Value> = snapshot
-            .refs_by_oid
-            .get(&entry.oid)
-            .into_iter()
-            .flatten()
-            .take(MAX_REFS_PER_COMMIT)
-            .map(|r| {
-                let mut obj = Map::new();
-                obj.insert("name".to_owned(), json!(r.name));
-                obj.insert("kind".to_owned(), json!(r.kind.as_str()));
-                obj.insert("current".to_owned(), json!(r.current));
-                if r.covered_by_local {
-                    obj.insert("coveredByLocal".to_owned(), json!(true));
-                }
-                Value::Object(obj)
-            })
-            .collect();
-
-        let co_authors: Vec<Value> = entry
-            .co_authors
-            .iter()
-            .take(MAX_CO_AUTHORS_PER_COMMIT)
-            .map(|co| json!({ "name": co.name, "email": co.email }))
-            .collect();
-
-        let cost = utf16_len(&entry.subject)
+        let cost = utf16_len(&item.subject)
             + utf16_len(&meta.author)
             + parents.len() * 44
-            + refs.len() * 48
+            + item.refs.len() * 48
             + 160;
         budget -= cost as isize;
         if budget < 0 {
@@ -457,13 +461,13 @@ where
         commit_obj.insert("oid".to_owned(), json!(entry.oid));
         commit_obj.insert("shortOid".to_owned(), json!(short_oid));
         commit_obj.insert("parents".to_owned(), json!(parents));
-        commit_obj.insert("subject".to_owned(), json!(entry.subject));
+        commit_obj.insert("subject".to_owned(), json!(item.subject));
         commit_obj.insert("author".to_owned(), json!(meta.author));
         commit_obj.insert("authorInitials".to_owned(), json!(meta.author_initials));
         commit_obj.insert("authorPalette".to_owned(), json!(meta.author_palette));
         commit_obj.insert("avatarKey".to_owned(), json!(meta.avatar_key));
-        if !co_authors.is_empty() {
-            commit_obj.insert("coAuthors".to_owned(), Value::Array(co_authors));
+        if !item.co_authors.is_empty() {
+            commit_obj.insert("coAuthors".to_owned(), Value::Array(item.co_authors));
         }
         if let Some(ins) = entry.insertions {
             commit_obj.insert("insertions".to_owned(), json!(ins));
@@ -475,7 +479,7 @@ where
             commit_obj.insert("localOnly".to_owned(), json!(true));
         }
         commit_obj.insert("authoredAt".to_owned(), json!(authored_at));
-        commit_obj.insert("refs".to_owned(), Value::Array(refs));
+        commit_obj.insert("refs".to_owned(), Value::Array(item.refs));
         wire_commits.push(Value::Object(commit_obj));
     }
 

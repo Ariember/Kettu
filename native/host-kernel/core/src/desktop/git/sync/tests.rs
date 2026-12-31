@@ -1617,3 +1617,56 @@ fn tag_validation_and_edge_cases_match_shared_policy() {
         OPERATION_RESTRICTED
     );
 }
+
+#[test]
+fn push_tags_allows_subfolder_workspace_status_while_writes_delegate() {
+    let root = fake_root();
+    let project = root.to_str().unwrap();
+    let mut sub_status = base_status();
+    sub_status["workspacePrefix"] = json!("packages/app");
+    sub_status["detached"] = json!(true);
+    sub_status["branch"] = Value::Null;
+
+    let tags_req = json!({
+        "action": "pushTags",
+        "project": project,
+        "version": 1,
+        "remote": "origin"
+    });
+    assert_eq!(
+        push_tags_with(
+            root,
+            &tags_req,
+            &sub_status,
+            None,
+            SyncOps {
+                run: unused_run,
+                safe: safe_ok
+            },
+        ),
+        Ok(json!({ "tags": [] }))
+    );
+
+    let mut sub_write_status = base_status();
+    sub_write_status["workspacePrefix"] = json!("packages/app");
+    let fetch_req = json!({
+        "action": "fetch",
+        "project": project,
+        "version": 1,
+        "remote": "origin"
+    });
+    assert_eq!(
+        err_code(prepare_with(
+            root,
+            &fetch_req,
+            &sub_write_status,
+            &sub_write_status,
+            None,
+            SyncOps {
+                run: unused_run,
+                safe: safe_ok
+            },
+        )),
+        "needs_host"
+    );
+}

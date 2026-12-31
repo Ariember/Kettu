@@ -936,7 +936,7 @@ where
     if fields.len() != 6
         || fields[0] != path
         || fields[1] != "filter"
-        || !matches!(fields[2], "unspecified" | "unset")
+        || !matches!(fields[2], "unspecified" | "unset" | "lfs")
         || fields[3] != path
         || fields[4] != "working-tree-encoding"
     {
@@ -1795,32 +1795,70 @@ mod tests {
             Err("invalid_request")
         );
 
-        // Active filter attribute delegates before `cat-file --filters` runs.
-        repo.write("lfs.bin", b"hello\n");
+        // Active custom external filter delegates before `cat-file --filters` runs.
+        repo.write("custom.bin", b"hello\n");
         assert_eq!(
             run_wt_mock(
                 &repo.dir,
-                &json!({ "path": "lfs.bin", "oldPath": null, "status": "modified" }),
+                &json!({ "path": "custom.bin", "oldPath": null, "status": "modified" }),
                 None,
-                |_root, args| match args {
-                    ["ls-tree", "-z", "-l", "HEAD", "--", "lfs.bin"] => Ok(ls_blob("lfs.bin", 6)),
+                |_root, args| {
+                    match args {
+                    ["ls-tree", "-z", "-l", "HEAD", "--", "custom.bin"] => {
+                        Ok(ls_blob("custom.bin", 6))
+                    }
                     [
                         "check-attr",
                         "-z",
                         "filter",
                         "working-tree-encoding",
                         "--",
-                        "lfs.bin",
+                        "custom.bin",
                     ] => Ok(
-                        "lfs.bin\0filter\0lfs\0lfs.bin\0working-tree-encoding\0unspecified\0"
+                        "custom.bin\0filter\0custom-smudge\0custom.bin\0working-tree-encoding\0unspecified\0"
                             .to_owned(),
                     ),
                     _ => panic!("unexpected git text call: {args:?}"),
+                }
                 },
                 |_root, args| panic!("cat-file must not run when filter is set: {args:?}"),
             ),
             Err(super::super::HOST)
         );
+
+        // `filter=lfs` stays native under `GIT_LFS_SKIP_SMUDGE=1` and neutralized repo filters.
+        repo.write(
+            "lfs.bin",
+            b"version https://git-lfs.github.com/spec/v1\nnew\n",
+        );
+        let lfs_res = run_wt_mock(
+            &repo.dir,
+            &json!({ "path": "lfs.bin", "oldPath": null, "status": "modified" }),
+            None,
+            |_root, args| match args {
+                ["ls-tree", "-z", "-l", "HEAD", "--", "lfs.bin"] => Ok(ls_blob("lfs.bin", 48)),
+                [
+                    "check-attr",
+                    "-z",
+                    "filter",
+                    "working-tree-encoding",
+                    "--",
+                    "lfs.bin",
+                ] => Ok(
+                    "lfs.bin\0filter\0lfs\0lfs.bin\0working-tree-encoding\0unspecified\0"
+                        .to_owned(),
+                ),
+                _ => panic!("unexpected git text call: {args:?}"),
+            },
+            |_root, args| match args {
+                ["cat-file", "--filters", "HEAD:lfs.bin"] => {
+                    Ok(b"version https://git-lfs.github.com/spec/v1\nold\n".to_vec())
+                }
+                _ => panic!("unexpected git bytes call: {args:?}"),
+            },
+        )
+        .expect("lfs diff stays native");
+        assert_eq!(lfs_res["kind"], "text");
     }
 
     #[test]

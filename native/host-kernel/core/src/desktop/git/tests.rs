@@ -515,3 +515,230 @@ fn changing_only_the_push_url_cannot_redirect_a_confirmed_write() {
         "base"
     );
 }
+
+#[test]
+fn subfolder_workspace_supports_reads_and_encoding_while_writes_delegate() {
+    let repo = Fixture::init();
+    repo.write("packages/app/main.txt", "before\n");
+    repo.write("shared/note.txt", "shared-before\n");
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-qm", "initial commit"]);
+    repo.write("packages/app/main.txt", "after\n");
+
+    let sub_root = repo.root.join("packages").join("app");
+    let mut git = Git::new(|_, _| {});
+    let mut token = 0u32;
+    let mut send = |mut data: Value, version: Option<u32>| -> Result<Value, &'static str> {
+        token += 1;
+        data["project"] = json!(sub_root);
+        if let Some(v) = version {
+            data["version"] = json!(v);
+        }
+        git.handle(&repo.profile, &sub_root, 7, token, &data)
+    };
+
+    let status = send(json!({"action":"status"}), None).expect("subfolder status");
+    let ver = 1u32;
+    assert_eq!(status["kind"], "repo");
+    assert_eq!(status["workspacePrefix"], "packages/app");
+    let head_oid = status["oid"].as_str().unwrap().to_owned();
+
+    let diff = send(
+        json!({"action":"diff","path":"packages/app/main.txt","oid":null}),
+        Some(ver),
+    )
+    .expect("subfolder diff");
+    assert_eq!(diff["kind"], "text");
+
+    assert_eq!(
+        send(
+            json!({"action":"setEncoding","path":"packages/app/main.txt","encoding":"utf-8","oid":null}),
+            Some(ver)
+        ),
+        Ok(json!({"kind":"done"}))
+    );
+
+    let details = send(json!({"action":"details","oid":head_oid}), Some(ver))
+        .expect("subfolder commit details");
+    assert_eq!(details["subject"], "initial commit");
+
+    let graph =
+        send(json!({"action":"graph","limit":10,"skip":0}), Some(ver)).expect("subfolder graph");
+    assert_eq!(graph["commits"].as_array().unwrap().len(), 1);
+
+    let branches = send(json!({"action":"branches"}), Some(ver)).expect("subfolder branches");
+    assert_eq!(branches["branches"][0]["name"], "main");
+
+    let stashes = send(json!({"action":"stashes"}), Some(ver)).expect("subfolder stashes");
+    assert_eq!(stashes["entries"], json!([]));
+
+    // Subfolder writes still delegate cleanly before any mutation.
+    assert_eq!(
+        send(
+            json!({"action":"commit","message":"sub write","paths":["packages/app/main.txt"]}),
+            Some(ver)
+        ),
+        Err(HOST)
+    );
+    assert_eq!(repo.git(&["rev-list", "--count", "HEAD"]), "1");
+}
+
+#[test]
+fn multi_repo_workspace_authorizes_subrepos_and_validates_workspace_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("workspace");
+    let app = root.join("app");
+    let outside = dir.path().join("outside");
+    let profile = dir.path().join("profile");
+    fs::create_dir_all(&app).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(profile.join("state")).unwrap();
+
+    for repo_dir in [&app, &outside] {
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "commit.gpgsign", "false"][..],
+            &["config", "user.name", "Fixture"][..],
+            &["config", "user.email", "fixture@example.invalid"][..],
+        ] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(repo_dir)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        fs::write(repo_dir.join("readme.md"), "hi\n").unwrap();
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(repo_dir)
+                .args(["add", "."])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(repo_dir)
+                .args(["commit", "-qm", "init"])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    fs::write(
+        profile.join("state/projects.json"),
+        json!({
+            "version": 1,
+            "projects": [{
+                "path": root,
+                "name": "workspace",
+                "addedAt": 1,
+                "lastOpenedAt": 1
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut git = Git::new(|_, _| {});
+    let ws = git
+        .handle(
+            &profile,
+            &root,
+            3,
+            1,
+            &json!({"action":"workspace","project":root}),
+        )
+        .expect("multi-repo workspace");
+    assert_eq!(ws["kind"], "repo");
+    assert_eq!(ws["multiRepo"], true);
+    assert_eq!(ws["plainRoot"], true);
+    assert_eq!(ws["candidates"].as_array().unwrap().len(), 1);
+    assert_eq!(ws["candidates"][0]["name"], "app");
+
+    let sub_branches = git
+        .handle(
+            &profile,
+            &root,
+            3,
+            2,
+            &json!({"action":"workspaceBranches","project":root,"repo":app}),
+        )
+        .expect("authorized subrepo workspaceBranches");
+    assert_eq!(sub_branches["branches"][0]["name"], "main");
+
+    assert_eq!(
+        git.handle(
+            &profile,
+            &root,
+            3,
+            3,
+            &json!({"action":"workspaceBranches","project":root,"repo":outside}),
+        ),
+        Err(RESTRICTED)
+    );
+
+    // Malformed workspaceSwitch returns invalid_request even on a non-git root.
+    assert_eq!(
+        git.handle(
+            &profile,
+            &root,
+            3,
+            4,
+            &json!({"action":"workspaceSwitch","project":root,"branch":"-bad","create":false}),
+        ),
+        Err(INVALID)
+    );
+}
+
+#[test]
+fn redacted_commit_and_stash_text_stay_native() {
+    let mut repo = Fixture::init();
+    repo.write("story", "first\n");
+    repo.git(&["add", "story"]);
+    repo.git(&["commit", "-qm", "chore: password=fixture-only-value"]);
+    repo.write("story", "second\n");
+    repo.git(&["stash", "push", "-m", "wip password=fixture-only-value"]);
+
+    let status = repo.status();
+    let oid = status["oid"].as_str().unwrap().to_owned();
+    let subject = status["commits"][0]["subject"].as_str().unwrap();
+    assert!(!subject.contains("fixture-only-value"));
+
+    let details = repo
+        .send(json!({"action":"details","oid":oid}))
+        .expect("redacted details");
+    assert!(
+        !details["subject"]
+            .as_str()
+            .unwrap()
+            .contains("fixture-only-value")
+    );
+
+    let graph = repo
+        .send(json!({"action":"graph","limit":5,"skip":0}))
+        .expect("redacted graph");
+    assert!(
+        !graph["commits"][0]["subject"]
+            .as_str()
+            .unwrap()
+            .contains("fixture-only-value")
+    );
+
+    let stashes = repo
+        .send(json!({"action":"stashes"}))
+        .expect("redacted stashes");
+    assert!(
+        !stashes["entries"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("fixture-only-value")
+    );
+}

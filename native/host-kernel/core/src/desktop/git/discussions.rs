@@ -162,7 +162,7 @@ fn handle_with(
         "prDiscussions" => {
             (deps.fields)(data, &["url"], &[])?;
             let url = data["url"].as_str().ok_or(INVALID_REQUEST)?;
-            let target = resolve_target(root, status, current_url, url, deps)?;
+            let target = resolve_target(root, status, current_url, url, true, deps)?;
             fetch_discussions(root, &target, deps)
         }
         "replyPrDiscussion" => {
@@ -174,7 +174,7 @@ fn handle_with(
             if !is_valid_thread_id(thread_id) || !is_valid_reply_body(body) {
                 return Err(INVALID_REQUEST);
             }
-            let target = resolve_target(root, status, current_url, url, deps)?;
+            let target = resolve_target(root, status, current_url, url, false, deps)?;
             if matches!(target, PrTarget::GitLab { .. })
                 && !is_valid_gitlab_discussion_id(thread_id)
             {
@@ -193,7 +193,7 @@ fn handle_with(
             if !is_valid_thread_id(thread_id) {
                 return Err(INVALID_REQUEST);
             }
-            let target = resolve_target(root, status, current_url, url, deps)?;
+            let target = resolve_target(root, status, current_url, url, false, deps)?;
             if matches!(target, PrTarget::GitLab { .. })
                 && !is_valid_gitlab_discussion_id(thread_id)
             {
@@ -206,7 +206,7 @@ fn handle_with(
         "prFiles" => {
             (deps.fields)(data, &["url"], &[])?;
             let url = data["url"].as_str().ok_or(INVALID_REQUEST)?;
-            let target = resolve_target(root, status, current_url, url, deps)?;
+            let target = resolve_target(root, status, current_url, url, true, deps)?;
             fetch_pr_files(root, status, &target, deps)
         }
         _ => Err(super::HOST),
@@ -225,6 +225,7 @@ fn resolve_target(
     status: &Value,
     current_url: Option<&str>,
     requested_url: &str,
+    allow_subfolder: bool,
     deps: &Deps<'_>,
 ) -> Result<PrTarget, &'static str> {
     // Validate the URL shape before authorization checks so malformed URLs fail as invalid_request.
@@ -236,10 +237,11 @@ fn resolve_target(
     let status_obj = status.as_object().ok_or(OPERATION_RESTRICTED)?;
     if status_obj.get("kind").and_then(Value::as_str) != Some("repo")
         || status_obj.get("detached").and_then(Value::as_bool) != Some(false)
-        || status_obj
-            .get("workspacePrefix")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty())
+        || (!allow_subfolder
+            && status_obj
+                .get("workspacePrefix")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty()))
     {
         return Err(OPERATION_RESTRICTED);
     }
@@ -1759,5 +1761,37 @@ mod tests {
         );
         let res = handle_with(&root, &status, Some(GH_URL), &req, &deps).expect("unresolve");
         assert_eq!(res, json!({ "id": "PRRT_kwDO_2", "resolved": false }));
+    }
+
+    #[test]
+    fn subfolder_allows_discussion_reads_but_blocks_mutations() {
+        let root = test_root();
+        let mut status = github_status(&fake_oid('a'));
+        status["workspacePrefix"] = json!("packages/app");
+        let run = |_: &Path, _: &[&str]| Err("unexpected git");
+        let forge =
+            |_: &Path, _: &str, _: &[&str], _input: Option<&[u8]>| Ok(gh_discussions_payload());
+        let deps = Deps {
+            fields: &test_fields,
+            run: &run,
+            forge: &forge,
+            is_oid: &test_is_oid,
+            safe_text: &test_safe_text,
+            redact: &test_redact,
+        };
+        let read_req = make_req("prDiscussions", &root, json!({ "url": GH_URL }));
+        let threads =
+            handle_with(&root, &status, Some(GH_URL), &read_req, &deps).expect("subfolder read");
+        assert!(threads["threads"].as_array().is_some());
+
+        let reply_req = make_req(
+            "replyPrDiscussion",
+            &root,
+            json!({ "url": GH_URL, "threadId": "PRRT_kwDO_1", "body": "reply" }),
+        );
+        assert_eq!(
+            handle_with(&root, &status, Some(GH_URL), &reply_req, &deps),
+            Err(OPERATION_RESTRICTED)
+        );
     }
 }

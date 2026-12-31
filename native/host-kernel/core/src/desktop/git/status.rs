@@ -67,29 +67,62 @@ enum PushTarget {
 }
 
 impl PushTarget {
-    fn to_json(&self, safe: &dyn Fn(&str) -> bool) -> Result<Value, &'static str> {
+    fn to_json(
+        &self,
+        safe: &dyn Fn(&str) -> bool,
+        redact: Option<&dyn Fn(&str) -> String>,
+    ) -> Result<Value, &'static str> {
         match self {
             Self::Remote {
                 remote,
                 branch,
                 set_upstream,
             } => {
-                if remote.is_empty() || branch.is_empty() || !safe(remote) || !safe(branch) {
+                if remote.is_empty() || branch.is_empty() {
                     return Err("needs_host");
                 }
-                Ok(json!({
-                    "kind": "remote",
-                    "remote": remote,
-                    "branch": branch,
-                    "setUpstream": set_upstream,
-                    "allowed": true,
-                }))
+                if let Some(redact) = redact {
+                    if !has_no_unsafe_control(remote) || !has_no_unsafe_control(branch) {
+                        return Err("needs_host");
+                    }
+                    let shown_remote = redact(remote);
+                    let shown_branch = redact(branch);
+                    let allowed = shown_remote == *remote
+                        && shown_branch == *branch
+                        && !shown_remote.is_empty()
+                        && !shown_branch.is_empty();
+                    Ok(json!({
+                        "kind": "remote",
+                        "remote": shown_remote,
+                        "branch": shown_branch,
+                        "setUpstream": set_upstream,
+                        "allowed": allowed,
+                    }))
+                } else {
+                    if !safe(remote) || !safe(branch) {
+                        return Err("needs_host");
+                    }
+                    Ok(json!({
+                        "kind": "remote",
+                        "remote": remote,
+                        "branch": branch,
+                        "setUpstream": set_upstream,
+                        "allowed": true,
+                    }))
+                }
             }
             Self::OtherName { upstream } => {
-                if !safe(upstream) {
-                    return Err("needs_host");
+                if let Some(redact) = redact {
+                    if !has_no_unsafe_control(upstream) {
+                        return Err("needs_host");
+                    }
+                    Ok(json!({ "kind": "otherName", "upstream": redact(upstream) }))
+                } else {
+                    if !safe(upstream) {
+                        return Err("needs_host");
+                    }
+                    Ok(json!({ "kind": "otherName", "upstream": upstream }))
                 }
-                Ok(json!({ "kind": "otherName", "upstream": upstream }))
             }
             Self::NoRemote => Ok(json!({ "kind": "noRemote" })),
             Self::UnknownRemote => Ok(json!({ "kind": "unknownRemote" })),
@@ -98,7 +131,31 @@ impl PushTarget {
     }
 }
 
+fn has_no_unsafe_control(text: &str) -> bool {
+    !text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+}
+
+fn display_text(
+    text: &str,
+    safe: &dyn Fn(&str) -> bool,
+    redact: Option<&dyn Fn(&str) -> String>,
+) -> Result<String, &'static str> {
+    if let Some(redact) = redact {
+        if !has_no_unsafe_control(text) {
+            return Err("needs_host");
+        }
+        Ok(redact(text))
+    } else if safe(text) {
+        Ok(text.to_owned())
+    } else {
+        Err("needs_host")
+    }
+}
+
 struct RepoPaths {
+    root: PathBuf,
     canon_root: PathBuf,
     git_dir: PathBuf,
     common_dir: PathBuf,
@@ -141,6 +198,12 @@ impl RemoteConfig {
 }
 
 pub(super) fn snapshot(root: &Path) -> Result<(Value, RemoteConfig), &'static str> {
+    snapshot_with_root(root).map(|(data, config, _)| (data, config))
+}
+
+pub(super) fn snapshot_with_root(
+    root: &Path,
+) -> Result<(Value, RemoteConfig, PathBuf), &'static str> {
     if GIT_ENV_OVERRIDES
         .iter()
         .any(|k| std::env::var_os(k).is_some())
@@ -150,20 +213,35 @@ pub(super) fn snapshot(root: &Path) -> Result<(Value, RemoteConfig), &'static st
     let has_env_glab = ["GITLAB_HOST", "GITLAB_URI", "GLAB_CONFIG_DIR"]
         .iter()
         .any(|k| std::env::var_os(k).is_some());
-    status_with(
+    status_with_redactor(
         root,
         has_env_glab,
         &mut |dir: &Path, args: &[&str]| super::run(dir, args),
         &|text: &str| super::safe_text(text),
+        Some(&|text: &str| super::redact(text)),
     )
 }
 
+#[cfg(test)]
 fn status_with<F>(
     root: &Path,
     has_env_glab: bool,
     run_git: &mut F,
     safe: &dyn Fn(&str) -> bool,
 ) -> Result<(Value, RemoteConfig), &'static str>
+where
+    F: FnMut(&Path, &[&str]) -> Result<String, &'static str>,
+{
+    status_with_redactor(root, has_env_glab, run_git, safe, None).map(|(data, cfg, _)| (data, cfg))
+}
+
+fn status_with_redactor<F>(
+    root: &Path,
+    has_env_glab: bool,
+    run_git: &mut F,
+    safe: &dyn Fn(&str) -> bool,
+    redact: Option<&dyn Fn(&str) -> String>,
+) -> Result<(Value, RemoteConfig, PathBuf), &'static str>
 where
     F: FnMut(&Path, &[&str]) -> Result<String, &'static str>,
 {
@@ -179,7 +257,11 @@ where
     let canon_root = fs::canonicalize(root).map_err(|_| "needs_host")?;
 
     let Some(repo) = resolve_repo(root, root_str, &canon_root, run_git, safe)? else {
-        return Ok((json!({ "kind": "empty" }), RemoteConfig::default()));
+        return Ok((
+            json!({ "kind": "empty" }),
+            RemoteConfig::default(),
+            root.to_path_buf(),
+        ));
     };
 
     let porcelain = run_git(
@@ -199,9 +281,10 @@ where
     }
     let unborn = oid.is_none();
     let branch = snap.status.branch;
-    if branch.as_deref().is_some_and(|v| !safe(v)) {
-        return Err("needs_host");
-    }
+    let shown_branch = branch
+        .as_deref()
+        .map(|v| display_text(v, safe, redact))
+        .transpose()?;
     let (detached, staged, unstaged, untracked, conflicted) = (
         snap.status.detached,
         snap.status.staged,
@@ -219,7 +302,7 @@ where
         || fs::symlink_metadata(repo.common_dir.join("glab-cli").join("config.yml")).is_ok();
     let remote_info = pick_remote(&config, branch.as_deref());
     let remote_json = match remote_info {
-        Some((name, url)) => build_remote_json(name, url, has_custom_glab, safe)?,
+        Some((name, url)) => build_remote_json(name, url, has_custom_glab, safe, redact)?,
         None => Value::Null,
     };
 
@@ -270,11 +353,18 @@ where
         push = Some(resolve_push_target(&config, br, true));
     }
 
-    if upstream.as_ref().is_some_and(|u| !safe(&u.name)) {
-        return Err("needs_host");
-    }
+    let shown_upstream = upstream
+        .as_ref()
+        .map(|u| -> Result<_, &'static str> {
+            Ok(BranchCounts {
+                name: display_text(&u.name, safe, redact)?,
+                ahead: u.ahead,
+                behind: u.behind,
+            })
+        })
+        .transpose()?;
     let push_json = match push.as_ref() {
-        Some(target) => target.to_json(safe)?,
+        Some(target) => target.to_json(safe, redact)?,
         None => Value::Null,
     };
 
@@ -286,29 +376,31 @@ where
     } else {
         let remote_name = remote_info.map(|(name, _)| name);
         let base_ref = resolve_base_ref(root, run_git, remote_name)?;
-        let default_branch = base_ref.as_deref().map(|r| {
+        let raw_default_branch = base_ref.as_deref().map(|r| {
             remote_name
                 .and_then(|name| r.strip_prefix(name)?.strip_prefix('/'))
                 .unwrap_or(r)
                 .to_owned()
         });
-        if default_branch.as_deref().is_some_and(|db| !safe(db)) {
-            return Err("needs_host");
-        }
+        let default_branch = raw_default_branch
+            .as_deref()
+            .map(|db| display_text(db, safe, redact))
+            .transpose()?;
         let on_base = base_ref.is_some()
             && branch.is_some()
-            && branch.as_deref() == default_branch.as_deref();
+            && branch.as_deref() == raw_default_branch.as_deref();
         let compared_base = if on_base { None } else { base_ref.as_deref() };
         let base = match compared_base {
             Some(bref) => {
-                if bref.starts_with('-') || !safe(bref) {
+                if bref.starts_with('-') {
                     return Err("needs_host");
                 }
+                let shown_bref = display_text(bref, safe, redact)?;
                 let range = format!("{bref}...HEAD");
                 let out = run_git(root, &["rev-list", "--left-right", "--count", &range, "--"])?;
                 let (behind, ahead) = parse_left_right_count(&out)?;
                 Some(BranchCounts {
-                    name: bref.to_owned(),
+                    name: shown_bref,
                     ahead,
                     behind,
                 })
@@ -322,6 +414,7 @@ where
             upstream.as_ref(),
             upstream_ref.as_deref(),
             safe,
+            redact,
         )?;
         (default_branch, base, commits)
     };
@@ -440,11 +533,11 @@ where
     let data = json!({
         "kind": "repo",
         "workspacePrefix": repo.workspace_prefix,
-        "branch": branch,
+        "branch": shown_branch,
         "defaultBranch": default_branch,
         "oid": oid,
         "detached": detached,
-        "upstream": upstream.as_ref().map(BranchCounts::to_json),
+        "upstream": shown_upstream.as_ref().map(BranchCounts::to_json),
         "base": base.as_ref().map(BranchCounts::to_json),
         "remote": remote_json,
         "push": push_json,
@@ -459,7 +552,9 @@ where
         "files": wire_files,
         "omitted": omitted,
     });
-    Ok((data, RemoteConfig::from_entries(&config)))
+    // Windows canonical paths use the verbatim prefix. Keep the original
+    // verified Git path for later commands and revalidate its identity on use.
+    Ok((data, RemoteConfig::from_entries(&config), repo.root))
 }
 
 fn resolve_repo<F>(
@@ -562,6 +657,7 @@ where
     };
 
     Ok(Some(RepoPaths {
+        root: repo_path,
         canon_root: canon_repo,
         git_dir,
         common_dir,
@@ -760,12 +856,14 @@ fn build_remote_json(
     url: &str,
     has_custom_glab: bool,
     safe: &dyn Fn(&str) -> bool,
+    redact: Option<&dyn Fn(&str) -> String>,
 ) -> Result<Value, &'static str> {
-    if name.is_empty() || !safe(name) {
+    if name.is_empty() {
         return Err("needs_host");
     }
+    let shown_name = display_text(name, safe, redact)?;
     let Some((host, path, scheme)) = split_remote_host_path(url) else {
-        return Ok(json!({ "name": name, "provider": Value::Null }));
+        return Ok(json!({ "name": shown_name, "provider": Value::Null }));
     };
     let lower_host = host.to_ascii_lowercase();
     if matches!(
@@ -777,7 +875,7 @@ fn build_remote_json(
             return Err("needs_host");
         }
         let mut obj = serde_json::Map::new();
-        obj.insert("name".into(), json!(name));
+        obj.insert("name".into(), json!(shown_name));
         obj.insert("provider".into(), json!("github"));
         if is_github_login(owner) && is_repository_name(repo) {
             let web_url = format!("https://github.com/{owner}/{repo}");
@@ -804,7 +902,7 @@ fn build_remote_json(
         if !safe(&web_url) {
             return Err("needs_host");
         }
-        return Ok(json!({ "name": name, "provider": "gitlab", "webUrl": web_url }));
+        return Ok(json!({ "name": shown_name, "provider": "gitlab", "webUrl": web_url }));
     }
     if lower_host
         .split(['.', '-'])
@@ -813,7 +911,7 @@ fn build_remote_json(
         // Delegate self-hosted GitLab instances to the host's full GitLab resolver.
         return Err("needs_host");
     }
-    Ok(json!({ "name": name, "provider": Value::Null }))
+    Ok(json!({ "name": shown_name, "provider": Value::Null }))
 }
 
 fn split_remote_host_path(url: &str) -> Option<(&str, &str, Option<&str>)> {
@@ -1089,6 +1187,7 @@ fn read_commits<F>(
     upstream: Option<&BranchCounts>,
     upstream_ref: Option<&str>,
     safe: &dyn Fn(&str) -> bool,
+    redact: Option<&dyn Fn(&str) -> String>,
 ) -> Result<Vec<Value>, &'static str>
 where
     F: FnMut(&Path, &[&str]) -> Result<String, &'static str>,
@@ -1148,9 +1247,7 @@ where
             return Err("needs_host");
         }
         let subject = subject_raw.strip_suffix('\r').unwrap_or(subject_raw);
-        if !safe(subject) {
-            return Err("needs_host");
-        }
+        let subject = display_text(subject, safe, redact)?;
         let authored_at = time_raw
             .trim()
             .parse::<i64>()

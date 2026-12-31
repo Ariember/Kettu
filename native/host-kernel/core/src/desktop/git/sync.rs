@@ -405,7 +405,7 @@ where
     if !root.is_absolute() {
         return Err(super::HOST);
     }
-    let st = parse_status(status)?;
+    let st = parse_status(status, true)?;
     if remote == "." || !known_remote(&st, branches, remote) {
         return Err(OPERATION_RESTRICTED);
     }
@@ -531,7 +531,7 @@ where
     if !root.is_absolute() {
         return Err(super::HOST);
     }
-    let st = parse_status(status)?;
+    let st = parse_status(status, false)?;
     let (Some(local_branch), Some(_oid)) = (st.branch, st.oid) else {
         return Err(OPERATION_RESTRICTED);
     };
@@ -667,14 +667,15 @@ fn opt_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>
     }
 }
 
-fn parse_status(value: &Value) -> Result<ParsedStatus<'_>, &'static str> {
+fn parse_status(value: &Value, allow_subfolder: bool) -> Result<ParsedStatus<'_>, &'static str> {
     let obj = value.as_object().ok_or(super::HOST)?;
     match obj.get("kind").and_then(Value::as_str) {
         Some("repo") => {}
         Some("empty" | "stale") => return Err(OPERATION_RESTRICTED),
         _ => return Err(super::HOST),
     }
-    if obj.contains_key("workspacePrefix")
+    if !allow_subfolder
+        && obj.contains_key("workspacePrefix")
         && !matches!(opt_str(obj, "workspacePrefix")?, None | Some(""))
     {
         return Err(super::HOST);
@@ -796,8 +797,8 @@ fn validate_status_pair<'a>(
     if !root.is_absolute() {
         return Err(super::HOST);
     }
-    let old_s = parse_status(old)?;
-    let fresh_s = parse_status(fresh)?;
+    let old_s = parse_status(old, false)?;
+    let fresh_s = parse_status(fresh, false)?;
     if (!allow_blocked && (old_s.blocked || fresh_s.blocked))
         || old_s.oid != fresh_s.oid
         || old_s.branch != fresh_s.branch

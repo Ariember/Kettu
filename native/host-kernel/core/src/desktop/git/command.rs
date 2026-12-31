@@ -3,6 +3,7 @@
 //! Reads suppress hooks, prompts and network access. A separately validated
 //! write may enable the hooks, signing and transport of that specific verb.
 
+mod safe_config;
 mod tools;
 pub(super) use tools::{avatar, forge};
 
@@ -73,10 +74,6 @@ const BLOCKED_GIT_ENV: &[&str] = &[
 const REMOVED_CHILD_ENV: &[&str] = &[
     "GIT_EXTERNAL_DIFF",
     "GIT_DIFF_OPTS",
-    "GIT_ASKPASS",
-    "SSH_ASKPASS",
-    "GIT_SSH",
-    "GIT_SSH_COMMAND",
     "GIT_TEMPLATE_DIR",
     "GIT_FLUSH",
     "GIT_TRACE",
@@ -87,6 +84,12 @@ const REMOVED_CHILD_ENV: &[&str] = &[
     "GIT_TRACE_PERFORMANCE",
     "GIT_TRACE_SETUP",
 ];
+
+// Credential and SSH transport overrides are stripped on local/read commands
+// but preserved on explicit network commands so user SSH keys and non-interactive
+// askpass helpers keep working.
+const NON_NETWORK_REMOVED_ENV: &[&str] =
+    &["GIT_ASKPASS", "SSH_ASKPASS", "GIT_SSH", "GIT_SSH_COMMAND"];
 
 const FIXED_CHILD_ENV: &[(&str, &str)] = &[
     ("GIT_OPTIONAL_LOCKS", "0"),
@@ -134,6 +137,7 @@ pub(super) fn run(root: &Path, args: &[&str]) -> Result<String, &'static str> {
                 skip_config_overrides: false,
                 final_args: vec!["check-ignore".into(), "-z".into(), "--stdin".into()],
             },
+            None,
         )?;
         let input = paths.iter().flat_map(|s| s.bytes().chain([0])).collect();
         let output = capture(&mut cmd, Some(input), COMMAND_TIMEOUT, MAX_STDOUT_BYTES)?;
@@ -152,7 +156,7 @@ pub(super) fn run(root: &Path, args: &[&str]) -> Result<String, &'static str> {
 }
 
 pub(super) fn run_bytes(root: &Path, args: &[&str]) -> Result<Vec<u8>, &'static str> {
-    let mut cmd = build_command(root, validate_and_plan_args(args)?)?;
+    let mut cmd = build_command(root, validate_and_plan_args(args)?, None)?;
     execute_bounded(&mut cmd, COMMAND_TIMEOUT, MAX_STDOUT_BYTES)
 }
 
@@ -162,11 +166,15 @@ fn run_with_limits(
     timeout: Duration,
     max_stdout_bytes: usize,
 ) -> Result<String, &'static str> {
-    let mut cmd = build_command(root, validate_and_plan_args(args)?)?;
+    let mut cmd = build_command(root, validate_and_plan_args(args)?, None)?;
     String::from_utf8(execute_bounded(&mut cmd, timeout, max_stdout_bytes)?).map_err(|_| NEEDS_HOST)
 }
 
-fn build_command(root: &Path, plan: ArgPlan) -> Result<Command, &'static str> {
+fn build_command(
+    root: &Path,
+    plan: ArgPlan,
+    explicit_index: Option<&Path>,
+) -> Result<Command, &'static str> {
     if BLOCKED_GIT_ENV
         .iter()
         .any(|k| std::env::var_os(k).is_some())
@@ -179,12 +187,46 @@ fn build_command(root: &Path, plan: ArgPlan) -> Result<Command, &'static str> {
         return Err(NEEDS_HOST);
     }
 
+    let (verb, next_arg) = parse_plan_verb(&plan.final_args);
+    let network = matches!(verb, Some("fetch" | "pull" | "push" | "ls-remote"));
+    let hooks = matches!(
+        verb,
+        Some("commit" | "switch" | "cherry-pick" | "revert" | "push" | "pull")
+    ) || (verb == Some("stash") && !matches!(next_arg, Some("list" | "show")));
+    let keep_filters = safe_config::allows_repo_filters(verb, next_arg);
+    // Ref and tree queries never materialize working files. Checking their
+    // config must not read every index and embedded repository on each call.
+    let metadata_only = matches!(
+        verb,
+        Some(
+            "symbolic-ref"
+                | "rev-parse"
+                | "for-each-ref"
+                | "ls-tree"
+                | "check-ref-format"
+                | "merge-base"
+                | "show-ref"
+        )
+    );
+
     let repo_dirs = resolve_repo_dirs(&effective_root)?;
+    let mut filter_overrides: Vec<String> = Vec::new();
     if !plan.skip_config_overrides
-        && plan.final_args.first().is_none_or(|s| s != "check-ignore")
+        && verb != Some("check-ignore")
         && let Some(dirs) = repo_dirs.as_ref()
     {
-        ensure_safe_repo_config(dirs)?;
+        if metadata_only || keep_filters {
+            safe_config::verify_repo_config_files(dirs)?;
+        } else {
+            let names = safe_config::discover_repo_local_filter_names(dirs, explicit_index)?;
+            filter_overrides.reserve(names.len() * 4);
+            for name in names {
+                filter_overrides.push(format!("filter.{name}.clean="));
+                filter_overrides.push(format!("filter.{name}.smudge="));
+                filter_overrides.push(format!("filter.{name}.process="));
+                filter_overrides.push(format!("filter.{name}.required=false"));
+            }
+        }
     }
 
     let excluded = collect_excluded_keys(&effective_root, repo_dirs.as_ref(), is_windows);
@@ -204,16 +246,6 @@ fn build_command(root: &Path, plan: ArgPlan) -> Result<Command, &'static str> {
     let safe_path = sanitize_path_env(&path_env, &excluded, is_windows);
 
     let mut cmd = Command::new(&git_exe);
-    let verb = plan
-        .final_args
-        .iter()
-        .find(|s| !s.starts_with('-'))
-        .map(String::as_str);
-    let network = matches!(verb, Some("fetch" | "pull" | "push" | "ls-remote"));
-    let hooks = matches!(
-        verb,
-        Some("commit" | "switch" | "cherry-pick" | "revert" | "push" | "pull")
-    );
     // Start git in its own directory rather than the untrusted repo root so
     // Windows DLL and helper lookups cannot hit files inside the repository.
     cmd.current_dir(safe_cwd)
@@ -229,6 +261,9 @@ fn build_command(root: &Path, plan: ArgPlan) -> Result<Command, &'static str> {
             }
             cmd.arg("-c").arg(pair);
         }
+        for pair in &filter_overrides {
+            cmd.arg("-c").arg(pair);
+        }
     }
     cmd.args(&plan.final_args)
         .stdin(Stdio::null())
@@ -237,11 +272,19 @@ fn build_command(root: &Path, plan: ArgPlan) -> Result<Command, &'static str> {
     for key in REMOVED_CHILD_ENV {
         cmd.env_remove(key);
     }
+    if !network {
+        for key in NON_NETWORK_REMOVED_ENV {
+            cmd.env_remove(key);
+        }
+    }
     for (key, value) in FIXED_CHILD_ENV {
         if network && matches!(*key, "GIT_ALLOW_PROTOCOL" | "GIT_NO_LAZY_FETCH") {
             continue;
         }
         cmd.env(key, value);
+    }
+    if !keep_filters {
+        cmd.env("GIT_LFS_SKIP_SMUDGE", "1");
     }
     cmd.env("GIT_EDITOR", "true");
     cmd.env("PATH", &safe_path);
@@ -254,6 +297,24 @@ fn build_command(root: &Path, plan: ArgPlan) -> Result<Command, &'static str> {
     }
 
     Ok(cmd)
+}
+
+fn parse_plan_verb(args: &[String]) -> (Option<&str>, Option<&str>) {
+    for (idx, tok) in args.iter().enumerate() {
+        if tok == "--" {
+            return (None, None);
+        }
+        if tok.starts_with('-') {
+            continue;
+        }
+        let next = args[idx + 1..]
+            .iter()
+            .take_while(|t| t.as_str() != "--")
+            .find(|t| !t.starts_with('-'))
+            .map(String::as_str);
+        return (Some(tok.as_str()), next);
+    }
+    (None, None)
 }
 
 // Keep delegation on the preparation side. A failed spawn can already have
@@ -277,7 +338,7 @@ fn check_write_target(root: &Path, verb: &str) -> Result<(), &'static str> {
     if dirs.work_tree.as_deref() != Some(root) {
         return Err(NEEDS_HOST);
     }
-    ensure_safe_repo_config(&dirs)?;
+    safe_config::verify_repo_config_files(&dirs)?;
     for name in ["index", "HEAD"] {
         match fs::symlink_metadata(dirs.git_dir.join(name)) {
             Ok(meta) if meta.is_file() && !is_symlink_or_reparse(&meta) => {}
@@ -381,6 +442,7 @@ pub(super) fn prepare_index_write(
             skip_config_overrides: false,
             final_args: args,
         },
+        index,
     )?;
     if let Some(index) = index {
         command.env("GIT_INDEX_FILE", index);
@@ -721,96 +783,7 @@ fn resolve_dir_target(base: &Path, target: &str) -> Result<PathBuf, &'static str
     fs::canonicalize(&resolved).map_err(|_| NEEDS_HOST)
 }
 
-/// Delegates repositories that define repo-local filters, config includes, or
-/// submodules to the normal host service, which owns full filter/gitlink neutralization.
-fn ensure_safe_repo_config(dirs: &RepoDirs) -> Result<(), &'static str> {
-    for cfg in [
-        dirs.common_dir.join("config"),
-        dirs.git_dir.join("config.worktree"),
-    ] {
-        if let Some(text) = read_bounded_utf8(&cfg, MAX_CONFIG_BYTES)?
-            && config_has_filter_or_include(&text)
-        {
-            return Err(NEEDS_HOST);
-        }
-    }
-    let check_absent = |path: PathBuf| match fs::symlink_metadata(path) {
-        Ok(_) => Err(NEEDS_HOST),
-        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(()),
-        Err(_) => Err(NEEDS_HOST),
-    };
-    check_absent(dirs.common_dir.join("modules"))?;
-    if let Some(wt) = dirs.work_tree.as_deref() {
-        check_absent(wt.join(".gitmodules"))?;
-    }
-    Ok(())
-}
-
-fn config_has_filter_or_include(content: &str) -> bool {
-    let bytes = content.as_bytes();
-    let len = bytes.len();
-    let (mut i, mut in_quotes, mut at_stmt_start) = (0usize, false, true);
-
-    while i < len {
-        let b = bytes[i];
-        if b == b'\n' || b == b'\r' {
-            in_quotes = false;
-            at_stmt_start = true;
-            i += 1;
-        } else if !in_quotes && (b == b'#' || b == b';') {
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-        } else if b == b'\\' && i + 1 < len {
-            if bytes[i + 1] == b'\r' && i + 2 < len && bytes[i + 2] == b'\n' {
-                i += 3;
-            } else {
-                i += if bytes[i + 1].is_ascii() { 2 } else { 1 };
-            }
-        } else if b == b'"' {
-            in_quotes = !in_quotes;
-            at_stmt_start = false;
-            i += 1;
-        } else if !in_quotes && at_stmt_start && matches!(b, b' ' | b'\t') {
-            i += 1;
-        } else if !in_quotes && at_stmt_start && b == b'[' {
-            i += 1;
-            while i < len && matches!(bytes[i], b' ' | b'\t') {
-                i += 1;
-            }
-            let start = i;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
-                i += 1;
-            }
-            let sec = &content[start..i];
-            if sec.eq_ignore_ascii_case("filter")
-                || sec.eq_ignore_ascii_case("include")
-                || sec.eq_ignore_ascii_case("includeif")
-            {
-                return true;
-            }
-            let mut sub_quotes = false;
-            while i < len && bytes[i] != b'\n' {
-                if bytes[i] == b'\\' && i + 1 < len && bytes[i + 1] != b'\n' {
-                    i += if bytes[i + 1].is_ascii() { 2 } else { 1 };
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    sub_quotes = !sub_quotes;
-                } else if !sub_quotes && bytes[i] == b']' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            at_stmt_start = true;
-        } else {
-            at_stmt_start = false;
-            i += 1;
-        }
-    }
-    false
-}
+// (filter/include/submodule inspection lives in `command::safe_config`)
 
 pub(super) fn read_bounded_utf8(
     path: &Path,
@@ -1599,7 +1572,21 @@ mod tests {
     }
 
     #[test]
-    fn honors_worktrees_and_delegates_repo_local_filters_or_includes() {
+    fn ref_metadata_never_reads_the_index_but_working_file_reads_must_validate_it() {
+        let tmp = TempDir::new("ref-metadata");
+        let repo = tmp.0.join("repo");
+        let marker = repo.join(".git");
+        fs::create_dir_all(&marker).unwrap();
+        fs::write(marker.join("config"), "[core]\n\tbare = false\n").unwrap();
+        fs::write(marker.join("index"), b"truncated").unwrap();
+        let plan = |verb| build_command(&repo, validate_and_plan_args(&[verb]).unwrap(), None);
+        assert!(plan("for-each-ref").is_ok());
+        assert!(plan("rev-parse").is_ok());
+        assert!(matches!(plan("status"), Err(NEEDS_HOST)));
+    }
+
+    #[test]
+    fn honors_worktrees_and_neutralizes_repo_local_filters_or_includes() {
         let tmp = TempDir::new("worktree-guard");
         let main_git = tmp.0.join("main").join(".git");
         let wt_root = tmp.0.join("wt");
@@ -1621,21 +1608,102 @@ mod tests {
 
         let dirs = resolve_repo_dirs(&wt_root.join("nested")).unwrap().unwrap();
         assert_eq!(dirs.work_tree.as_deref(), Some(wt_root.as_path()));
-        assert!(ensure_safe_repo_config(&dirs).is_ok());
+        assert_eq!(
+            safe_config::discover_repo_local_filter_names(&dirs, None),
+            Ok(Vec::new())
+        );
 
         fs::write(
             wt_git.join("config.worktree"),
-            "[core] [filter \"evil\"]\n\tclean = calc\n",
+            "[filter \"evil\"]\n\tclean = calc\n",
         )
         .unwrap();
-        assert_eq!(ensure_safe_repo_config(&dirs), Err(NEEDS_HOST));
+        assert_eq!(
+            safe_config::discover_repo_local_filter_names(&dirs, None),
+            Ok(vec!["evil".to_owned()])
+        );
 
+        fs::write(wt_git.join("x.cfg"), "[filter \"fromInc\"]\n\tsmudge = x\n").unwrap();
         fs::write(
             wt_git.join("config.worktree"),
             "[includeIf \"gitdir:/x/\"]\n\tpath = x.cfg\n",
         )
         .unwrap();
-        assert_eq!(ensure_safe_repo_config(&dirs), Err(NEEDS_HOST));
+        assert_eq!(
+            safe_config::discover_repo_local_filter_names(&dirs, None),
+            Ok(vec!["fromInc".to_owned()])
+        );
+    }
+
+    #[test]
+    fn preserves_ssh_and_askpass_env_only_on_network_commands() {
+        let tmp = TempDir::new("net-env");
+        let repo = tmp.0.join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            repo.join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n",
+        )
+        .unwrap();
+
+        let Some(_) = resolve_git_executable(
+            &std::env::var("PATH").unwrap_or_default(),
+            std::env::var("PATHEXT").ok().as_deref(),
+            &[],
+            cfg!(windows),
+        ) else {
+            return;
+        };
+
+        let read_cmd = build_command(
+            &repo,
+            ArgPlan {
+                skip_config_overrides: false,
+                final_args: vec!["status".into()],
+            },
+            None,
+        )
+        .unwrap();
+        let read_envs: Vec<_> = read_cmd.get_envs().collect();
+        for key in NON_NETWORK_REMOVED_ENV {
+            assert!(
+                read_envs
+                    .iter()
+                    .any(|(k, v)| k.to_str() == Some(*key) && v.is_none()),
+                "read command must strip {key}"
+            );
+        }
+        assert!(
+            read_envs
+                .iter()
+                .any(|(k, v)| k.to_str() == Some("GIT_LFS_SKIP_SMUDGE") && v.is_some())
+        );
+
+        let net_cmd = build_command(
+            &repo,
+            ArgPlan {
+                skip_config_overrides: false,
+                final_args: vec!["fetch".into(), "--prune".into()],
+            },
+            None,
+        )
+        .unwrap();
+        let net_envs: Vec<_> = net_cmd.get_envs().collect();
+        for key in NON_NETWORK_REMOVED_ENV {
+            assert!(
+                !net_envs
+                    .iter()
+                    .any(|(k, v)| k.to_str() == Some(*key) && v.is_none()),
+                "network command must preserve {key}"
+            );
+        }
+        assert!(
+            net_envs
+                .iter()
+                .any(|(k, v)| k.to_str() == Some("GIT_TERMINAL_PROMPT")
+                    && v.and_then(|s| s.to_str()) == Some("0"))
+        );
     }
 
     #[test]
@@ -1733,6 +1801,26 @@ mod tests {
 
         let version = run(&repo, &["--version"]).expect("git --version succeeds");
         assert!(version.starts_with("git version ") && version.ends_with('\n'));
+
+        // Hostile repo-local clean/smudge filter and .gitmodules stay native and neutralized.
+        git_setup(
+            &repo,
+            &[
+                "config",
+                "filter.evil.clean",
+                &format!("echo x > {}", marker.display()),
+            ],
+        );
+        git_setup(
+            &repo,
+            &[
+                "config",
+                "filter.evil.smudge",
+                &format!("echo x > {}", marker.display()),
+            ],
+        );
+        fs::write(repo.join(".gitattributes"), "*.txt filter=evil\n").unwrap();
+        fs::write(repo.join(".gitmodules"), "").unwrap();
 
         let status_out = run(
             &repo,

@@ -19,6 +19,27 @@ use super::{HOST, History, INVALID_REQUEST, LIST_BUDGET};
 const INCOMING_LOG_LIMIT: &str = "20";
 const MAX_CO_AUTHORS_PER_COMMIT: usize = 8;
 
+pub(super) fn sanitize_display<S: Fn(&str) -> bool>(
+    text: &str,
+    safe: &S,
+    redact: Option<&dyn Fn(&str) -> String>,
+) -> Result<String, &'static str> {
+    if let Some(redact) = redact {
+        if text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        {
+            return Err(HOST);
+        }
+        Ok(redact(text))
+    } else if safe(text) {
+        Ok(text.to_owned())
+    } else {
+        Err(HOST)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn read_details<R, S, O>(
     history: &mut History,
     root: &Path,
@@ -26,6 +47,7 @@ pub(super) fn read_details<R, S, O>(
     data: &Value,
     run_git: &mut R,
     safe: &S,
+    redact: Option<&dyn Fn(&str) -> String>,
     is_oid: &O,
 ) -> Result<Value, &'static str>
 where
@@ -90,13 +112,14 @@ where
     if header.oid != oid {
         return Err(INVALID_REQUEST);
     }
-    if !safe(&header.author_name) || !safe(&header.subject) || !safe(&header.body) {
-        return Err(HOST);
-    }
+    let author_name = sanitize_display(&header.author_name, safe, redact)?;
+    let subject = sanitize_display(&header.subject, safe, redact)?;
+    let body = sanitize_display(&header.body, safe, redact)?;
+    let mut co_authors_wire: Vec<Value> = Vec::new();
     for co in header.co_authors.iter().take(MAX_CO_AUTHORS_PER_COMMIT) {
-        if !safe(&co.name) || !safe(&co.email) {
-            return Err(HOST);
-        }
+        let name = sanitize_display(&co.name, safe, redact)?;
+        let email = sanitize_display(&co.email, safe, redact)?;
+        co_authors_wire.push(json!({ "name": name, "email": email }));
     }
 
     let parsed_files = parse_name_status_with_numstat(&names_raw, &numstat_raw);
@@ -104,7 +127,7 @@ where
 
     let meta = history.remember_commit_author(
         &header.oid,
-        Some(&header.author_name),
+        Some(&author_name),
         Some(&header.author_email),
         is_oid,
     );
@@ -118,17 +141,11 @@ where
     wire.insert("authorInitials".to_owned(), json!(meta.author_initials));
     wire.insert("authorPalette".to_owned(), json!(meta.author_palette));
     wire.insert("avatarKey".to_owned(), json!(meta.avatar_key));
-    if !header.co_authors.is_empty() {
-        let co_authors: Vec<Value> = header
-            .co_authors
-            .iter()
-            .take(MAX_CO_AUTHORS_PER_COMMIT)
-            .map(|co| json!({ "name": co.name, "email": co.email }))
-            .collect();
-        wire.insert("coAuthors".to_owned(), Value::Array(co_authors));
+    if !co_authors_wire.is_empty() {
+        wire.insert("coAuthors".to_owned(), Value::Array(co_authors_wire));
     }
-    wire.insert("subject".to_owned(), json!(header.subject));
-    wire.insert("body".to_owned(), json!(header.body));
+    wire.insert("subject".to_owned(), json!(subject));
+    wire.insert("body".to_owned(), json!(body));
     wire.insert("authoredAt".to_owned(), json!(authored_at));
 
     let value = Value::Object(wire);
@@ -185,6 +202,7 @@ fn project_files_for_pane<S: Fn(&str) -> bool>(
     Ok((wire, omitted))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn read_incoming<R, S, O>(
     history: &mut History,
     root: &Path,
@@ -192,6 +210,7 @@ pub(super) fn read_incoming<R, S, O>(
     data: &Value,
     run_git: &mut R,
     safe: &S,
+    redact: Option<&dyn Fn(&str) -> String>,
     is_oid: &O,
 ) -> Result<Value, &'static str>
 where
@@ -238,22 +257,23 @@ where
     )?;
 
     let parsed = parse_incoming_log(&raw, is_oid);
+    let mut sanitized = Vec::with_capacity(parsed.len());
     for entry in &parsed {
-        if !safe(&entry.subject) || !safe(&entry.author_name) {
-            return Err(HOST);
-        }
+        let subject = sanitize_display(&entry.subject, safe, redact)?;
+        let author_name = sanitize_display(&entry.author_name, safe, redact)?;
+        sanitized.push((entry, subject, author_name));
     }
 
     let mut wire_commits = Vec::with_capacity(parsed.len());
     let mut budget = LIST_BUDGET;
-    for entry in &parsed {
+    for (entry, subject, author_name) in sanitized {
         let meta = history.remember_commit_author(
             &entry.oid,
-            Some(&entry.author_name),
+            Some(&author_name),
             Some(&entry.author_email),
             is_oid,
         );
-        let cost = utf16_len(&entry.subject) + utf16_len(&meta.author) + 128;
+        let cost = utf16_len(&subject) + utf16_len(&meta.author) + 128;
         budget -= cost as isize;
         if budget < 0 {
             break;
@@ -261,7 +281,7 @@ where
         let authored_at = entry.time.checked_mul(1_000).unwrap_or(0);
         wire_commits.push(json!({
             "oid": entry.oid,
-            "subject": entry.subject,
+            "subject": subject,
             "author": meta.author,
             "authorInitials": meta.author_initials,
             "authorPalette": meta.author_palette,
@@ -289,6 +309,7 @@ pub(super) fn decorate_status<R, S, O>(
     status: &mut Value,
     run_git: &mut R,
     safe: &S,
+    redact: Option<&dyn Fn(&str) -> String>,
     is_oid: &O,
 ) -> Result<(), &'static str>
 where
@@ -323,8 +344,8 @@ where
             };
             let (inline_author, inline_email) = extract_inline_author(obj);
             if inline_author.is_some() || inline_email.is_some() {
-                if inline_author.is_some_and(|a| !safe(a)) {
-                    return Err(HOST);
+                if let Some(a) = inline_author {
+                    let _ = sanitize_display(a, safe, redact)?;
                 }
                 continue;
             }
@@ -352,12 +373,8 @@ where
         args.push("--");
         let raw = run_git(root, &args)?;
         let parsed = parse_author_batch(&raw, is_oid);
-        for entry in &parsed {
-            if !safe(&entry.author_name) {
-                return Err(HOST);
-            }
-        }
-        for entry in parsed {
+        for mut entry in parsed {
+            entry.author_name = sanitize_display(&entry.author_name, safe, redact)?;
             fetched_map.insert(entry.oid.clone(), entry);
         }
     }
@@ -383,9 +400,13 @@ where
         };
 
         let meta: Option<AuthorMeta> = if inline_author.is_some() || inline_email.is_some() {
+            let clean_author = inline_author
+                .as_deref()
+                .map(|a| sanitize_display(a, safe, redact))
+                .transpose()?;
             Some(history.remember_commit_author(
                 &oid,
-                inline_author.as_deref(),
+                clean_author.as_deref(),
                 inline_email.as_deref(),
                 is_oid,
             ))

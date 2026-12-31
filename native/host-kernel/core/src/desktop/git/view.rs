@@ -24,7 +24,9 @@ pub(super) struct Subrepo {
 
 pub(super) struct Repository {
     pub root: PathBuf,
+    pub repo_root: PathBuf,
     canonical: PathBuf,
+    canonical_repo: PathBuf,
     pub status: Value,
     pub remote_config: status::RemoteConfig,
     pub branches: Option<Value>,
@@ -35,7 +37,7 @@ pub(super) struct Repository {
 
 impl View {
     pub(super) fn new(watch: Watch, root: &Path) -> Result<Self, &'static str> {
-        let main = Repository::load(root)?;
+        let main = Repository::load(root, false)?;
         Ok(Self {
             watch,
             main,
@@ -86,7 +88,7 @@ impl View {
             false,
             std::sync::Arc::new(move |id, _| emit(id, msg.clone())),
         )?;
-        let repo = Repository::load(&path)?;
+        let repo = Repository::load(&path, true)?;
         let mut result = repo.status.clone();
         if result["kind"] == "repo" {
             result["handle"] = json!(handle);
@@ -125,19 +127,22 @@ impl View {
 }
 
 impl Repository {
-    fn load(root: &Path) -> Result<Self, &'static str> {
+    fn load(root: &Path, require_root_match: bool) -> Result<Self, &'static str> {
         let canonical = root.canonicalize().map_err(|_| HOST)?;
-        let (mut status, remote_config) = status::snapshot(root)?;
-        if !status["workspacePrefix"].is_null() {
-            return Err(HOST);
+        let (mut status, remote_config, repo_root) = status::snapshot_with_root(root)?;
+        if require_root_match && status["kind"] == "repo" && !status["workspacePrefix"].is_null() {
+            return Err(RESTRICTED);
         }
+        let canonical_repo = repo_root.canonicalize().map_err(|_| HOST)?;
         let mut history = history::History::default();
         if status["kind"] == "repo" {
-            history.decorate(root, &mut status)?;
+            history.decorate(&repo_root, &mut status)?;
         }
         let repo = Self {
             root: root.into(),
+            repo_root,
             canonical,
+            canonical_repo,
             status,
             remote_config,
             branches: None,
@@ -150,7 +155,10 @@ impl Repository {
     }
 
     fn verify_root(&self, path: &Path) -> Result<(), &'static str> {
-        if path != self.root || path.canonicalize().ok().as_ref() != Some(&self.canonical) {
+        if path != self.root
+            || path.canonicalize().ok().as_ref() != Some(&self.canonical)
+            || self.repo_root.canonicalize().ok().as_ref() != Some(&self.canonical_repo)
+        {
             Err(RESTRICTED)
         } else {
             Ok(())
@@ -158,7 +166,8 @@ impl Repository {
     }
 
     pub(super) fn verify_discussion_target(&self) -> Result<(), &'static str> {
-        let (fresh, remotes) = status::snapshot(&self.root)?;
+        self.verify_root(&self.root)?;
+        let (fresh, remotes) = status::snapshot(&self.repo_root)?;
         if fresh["kind"] != "repo"
             || remotes != self.remote_config
             || ["remote", "branch", "oid"]
@@ -242,6 +251,10 @@ impl Repository {
         data: &Value,
     ) -> Result<selected::Prepared, &'static str> {
         let old = &self.status;
+        if old["kind"] == "repo" && !old["workspacePrefix"].is_null() {
+            // Subfolder writes still delegate cleanly before any mutation.
+            return Err(HOST);
+        }
         let root = &self.root;
         let allow_blocked = matches!(
             action,
@@ -296,11 +309,11 @@ impl Repository {
             return Err(INVALID);
         }
         if action == "branches" {
-            let list = switch::branches(&self.root)?;
+            let list = switch::branches(&self.repo_root)?;
             self.branches = Some(list.clone());
             Ok(list)
         } else {
-            let list = stash::list(&self.root)?;
+            let list = stash::list(&self.repo_root)?;
             self.stashes = Some(list.clone());
             Ok(list)
         }
