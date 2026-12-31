@@ -1,5 +1,5 @@
-// Kettu's own roles: the files of the plugins that are on and of the user's folder, read for the
-// list and for the instructions a session starts with, whichever agent runs it.
+// Oinas's own roles: the files of the user's folder, read for the list and for the instructions a
+// session starts with, whichever agent runs it.
 
 import { randomUUID } from 'node:crypto'
 import {
@@ -21,12 +21,11 @@ import type {
   SaveKettuRoleParams,
 } from '@shared/agent-host'
 import type { MarketRoleItem } from '@shared/marketplace'
-import { PLUGIN_ITEM_NAME, type PluginResource } from '@shared/plugins'
 import { countRoleChars, normalizeRoleOneLine, roleMarkdownBytes } from '@shared/role-editor-draft'
 import { commandQualifier, type CommandOrigin } from '@shared/thread'
 import { names, type CommandNeeds } from '../commands/format'
 import { unmetNeeds, type KeptTool } from '../commands/service'
-import { HostError, invalidParams, notFound } from '../errors'
+import { invalidParams, notFound } from '../errors'
 import { listOf, t } from '../i18n'
 import type { LogFn } from '../storage'
 import {
@@ -42,10 +41,11 @@ import {
 /** What the user's roles folder is called in the data folder the Marketplace keeps. */
 export const USER_ROLES_DIR = path.join('marketplace', 'roles')
 
+/** Valid role file stem slug. */
+export const ROLE_ITEM_NAME = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,62}[A-Za-z0-9])?$/
+
 export interface RolesDeps {
   userDataPath: string
-  /** The roles of the plugins that are on, each with its file. */
-  plugins(): Promise<PluginResource[]>
   /** The skills and MCP servers the Marketplace keeps. */
   kept(): { skills: readonly KeptTool[]; mcp: readonly KeptTool[] }
   /** The user's own roles were saved or deleted. */
@@ -102,10 +102,9 @@ export class RolesService {
     return path.join(this.deps.userDataPath, USER_ROLES_DIR)
   }
 
-  /** Every role the files hold, the user's first, so a name they share goes to the user's. */
+  /** Every role the user's folder holds. */
   private async entries(): Promise<Entry[]> {
-    const [user, plugins] = await Promise.all([this.userEntries(), this.pluginEntries()])
-    return [...user, ...plugins]
+    return this.userEntries()
   }
 
   private read(text: string, at: string): RoleDefinition | null {
@@ -129,36 +128,11 @@ export class RolesService {
     for (const file of names.sort()) {
       if (!file.endsWith('.md') || file.startsWith('.')) continue
       const name = file.slice(0, -'.md'.length)
-      if (!PLUGIN_ITEM_NAME.test(name)) continue
+      if (!ROLE_ITEM_NAME.test(name)) continue
       const filePath = path.join(this.userDir, file)
       const text = await this.readFile(filePath)
       const definition = text === null ? null : this.read(text, file)
       if (definition) out.push({ name, origin: { kind: 'user' }, definition, file: filePath })
-    }
-    return out
-  }
-
-  private async pluginEntries(): Promise<Entry[]> {
-    const out: Entry[] = []
-    const resources = [...(await this.deps.plugins())].sort(
-      (a, b) => a.pluginName.localeCompare(b.pluginName) || a.name.localeCompare(b.name),
-    )
-    for (const resource of resources) {
-      const text = await this.readFile(resource.file)
-      const definition =
-        text === null ? null : this.read(text, `${resource.pluginName}:${resource.name}`)
-      if (!definition) continue
-      out.push({
-        name: resource.name,
-        origin: {
-          kind: 'plugin',
-          id: resource.pluginId,
-          name: resource.pluginName,
-          title: resource.plugin,
-        },
-        definition,
-        file: resource.file,
-      })
     }
     return out
   }
@@ -215,8 +189,7 @@ export class RolesService {
         title: entry.definition.title ?? entry.name,
         description: entry.definition.description,
         ...(suggestsText ? { suggests: suggestsText } : {}),
-        origin: entry.origin.kind === 'plugin' ? 'plugin' : 'user',
-        ...(entry.origin.kind === 'plugin' ? { pluginId: entry.origin.id } : {}),
+        origin: 'user',
         file: entry.file,
       }
     })
@@ -243,7 +216,7 @@ export class RolesService {
     for (const file of entries.sort()) {
       if (file.startsWith('.') || !file.toLowerCase().endsWith('.md')) continue
       const stem = file.slice(0, -'.md'.length)
-      if (!PLUGIN_ITEM_NAME.test(stem) || stem.includes('..')) continue
+      if (!ROLE_ITEM_NAME.test(stem) || stem.includes('..')) continue
       out.push(stem)
     }
     return out
@@ -420,7 +393,7 @@ export class RolesService {
   }
 
   private userRoleFile(slug: string): string {
-    if (!PLUGIN_ITEM_NAME.test(slug) || slug.includes('..')) {
+    if (!ROLE_ITEM_NAME.test(slug) || slug.includes('..')) {
       throw invalidParams(t('roles.invalidSlug'))
     }
     const dir = path.resolve(this.userDir)
@@ -543,17 +516,13 @@ export class RolesService {
     return this.describeEditable(saved, all)
   }
 
-  /** Deletes a user-authored role file; refuses to delete plugin-provided roles. */
+  /** Deletes a user-authored role file. */
   async delete(slug: string): Promise<void> {
     const targetPath = this.userRoleFile(slug)
     try {
       await unlink(targetPath)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-        const pluginRole = (await this.pluginEntries()).find((entry) => entry.name === slug)
-        if (pluginRole) {
-          throw new HostError('restricted', t('roles.cannotDeletePlugin', { slug }))
-        }
         throw notFound(t('roles.unknown', { role: slug }))
       }
       throw error

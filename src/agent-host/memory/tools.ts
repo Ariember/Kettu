@@ -11,6 +11,7 @@ import {
   MEMORY_BODY_CHARS,
   MEMORY_DESCRIPTION_CHARS,
   MEMORY_ENTRIES_PER_LAYER,
+  MEMORY_ID,
   MEMORY_PROPOSALS_WAITING,
   MEMORY_TITLE_CHARS,
   type MemoryAction,
@@ -19,7 +20,6 @@ import {
   type MemoryLayer,
   type MemoryScope,
 } from '@shared/memory'
-import { PLUGIN_MEMORY_ENTRY_ID } from '@shared/plugin-memory'
 import type { Caller } from '../artifacts/tools'
 import type { MemoryListPage } from './driver'
 import { MemoryError } from './errors'
@@ -72,8 +72,8 @@ const BOT_ONLY_LAYER = {
 }
 const ID = {
   type: 'string',
-  pattern: PLUGIN_MEMORY_ENTRY_ID.source,
-  maxLength: 128,
+  pattern: MEMORY_ID.source,
+  maxLength: 64,
   description: 'The entry id, as the index or list_memories shows it in brackets.',
 }
 const TITLE = {
@@ -473,7 +473,6 @@ export class MemoryTools {
         content: [{ type: 'text', text: error.english }],
         structuredContent: {
           code: error.code,
-          ...(error.pluginCode ? { pluginCode: error.pluginCode } : {}),
           message: error.english,
         },
         isError: true,
@@ -617,9 +616,6 @@ export class MemoryTools {
   }
 
   private by(caller: Caller) {
-    if (caller.external?.transport === 'plugin') {
-      return { agentId: null, sessionId: caller.external.starterId }
-    }
     return { agentId: this.deps.agentOf(caller.sessionId), sessionId: caller.sessionId }
   }
 
@@ -659,8 +655,7 @@ export class MemoryTools {
   /** Whether writes to `layer` must wait for a user confirmation proposal card. */
   private mustPropose(caller: Caller, layer: MemoryLayer): boolean {
     if (layer === 'global') {
-      const outside = caller.external !== undefined && caller.external.transport !== 'plugin'
-      return outside || !this.deps.directGlobal?.(caller)
+      return caller.external !== undefined || !this.deps.directGlobal?.(caller)
     }
     if (layer === 'bot') return Boolean(this.deps.requiresConfirmation?.(caller))
     return false

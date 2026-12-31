@@ -18,7 +18,6 @@ import {
   type SyncRemoteItemMeta,
   type SyncStorageBackend,
 } from '@shared/config-sync'
-import { parsePluginSyncBackendId, type PluginSyncBackendInfo } from '@shared/plugin-sync'
 import type { SettingsFile } from '@shared/settings'
 import { USER_COMMANDS_DIR } from '../../../src/agent-host/commands/service'
 import { isInside } from '../../../src/agent-host/paths'
@@ -75,7 +74,6 @@ import {
 } from './live-client-prefs'
 import { liveIdentityCipher } from './live-identity-cipher'
 import type { LiveSettings } from './live-settings'
-import type { PluginSyncBackendSource } from './live-sync-backends'
 import {
   configuredExtras,
   defaultSyncPreferences,
@@ -213,8 +211,6 @@ export interface LiveConfigSyncDeps {
   initialRelayPush?(): boolean
   workspace?: WorkspaceSync
   publish?(snapshot: WireSyncSnapshot): void
-  pluginBackends?: PluginSyncBackendSource
-  onPluginBackendsChanged?(): void
   autoSync?: AutoSyncEnvironment & { folders?: readonly string[] }
   warn?(message: string): void
   cipher?: IdentityCipher
@@ -278,7 +274,6 @@ export const SAFE_SYNC_SETTINGS_KEYS = [
   'notifications.botWork',
   'notifications.updates',
   'notifications.planLimits',
-  'notifications.pluginKinds',
   'notifications.sound',
   'notifications.soundTiming',
   'notifications.toastDuration',
@@ -936,8 +931,6 @@ export class LiveConfigSync {
   private outgoing?: WireHandoff
   private relayFailed = false
   private activeOperation: ActiveOperation | null = null
-  private lastBackendId: string | null = null
-  private unsubPluginBackends?: () => void
   private auto: AutoSync | null = null
   private automaticSync: Promise<void> | null = null
   private readonly drainingOps = new Set<Promise<void>>()
@@ -946,18 +939,6 @@ export class LiveConfigSync {
   constructor(private readonly deps: LiveConfigSyncDeps) {
     this.cipher = deps.cipher ?? liveIdentityCipher
     this.now = deps.now ?? (() => Date.now())
-    const baseBackend = deps.backend.bind(deps)
-    this.deps = {
-      ...deps,
-      backend: (deviceId, accountId, signal) => {
-        const created = baseBackend(deviceId, accountId, signal)
-        this.lastBackendId = created.id
-        return created
-      },
-    }
-    this.unsubPluginBackends = deps.pluginBackends?.subscribeSyncBackends((backends) => {
-      this.handlePluginBackendsChanged(backends)
-    })
     if (deps.autoSync) {
       this.startAutomatic(deps.autoSync)
     }
@@ -1145,31 +1126,6 @@ export class LiveConfigSync {
     return this.automaticSync
   }
 
-  /** Responds to plugin sync backend additions, removals, or disables from `host:plugin-state`. */
-  onPluginBackendsChanged(): void {
-    this.handlePluginBackendsChanged(this.deps.pluginBackends?.pluginSyncBackends() ?? null)
-  }
-
-  private handlePluginBackendsChanged(backends: readonly PluginSyncBackendInfo[] | null): void {
-    if (this.closed) return
-    try {
-      this.deps.onPluginBackendsChanged?.()
-    } catch {
-      // Isolate observer errors from plugin state updates.
-    }
-    const activeId = this.lastBackendId
-    if (!activeId || parsePluginSyncBackendId(activeId) === null) return
-    const stillAvailable = backends !== null && backends.some((entry) => entry.id === activeId)
-    if (!stillAvailable) {
-      this.invalidate()
-      return
-    }
-    if (!this.activeOperation) {
-      this.compareTicket = undefined
-      this.revision += 1
-    }
-  }
-
   get running(): boolean {
     return this.activeOperation !== null
   }
@@ -1206,9 +1162,6 @@ export class LiveConfigSync {
     }
     this.closed = true
     this.auto?.stop()
-    this.unsubPluginBackends?.()
-    this.unsubPluginBackends = undefined
-    this.lastBackendId = null
     this.invalidate()
     await Promise.allSettled([...this.drainingOps])
   }

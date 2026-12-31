@@ -339,7 +339,7 @@ export async function detectServiceCgroupProcesses(
   }
 
   // 1. 排除守护进程主进程及其除 terminal-host 之外的所有内部宿主子树
-  //    （agent-host / remote-host / device-host / plugin-host / native-plugins / 内部工具）。
+  //    （agent-host / remote-host / device-host / native-plugins / 内部工具）。
   excluded.add(options.daemonPid)
   const detectedTerminalHostPid =
     options.terminalHostPid ??

@@ -4,14 +4,13 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AccountStatus } from '@shared/account'
 import type { HostEvent } from '@shared/agent-host'
-import { CONFIG_SYNC_CORE_DOMAINS, type ConfigSyncBackendOption } from '@shared/config-sync'
+import { CONFIG_SYNC_CORE_DOMAINS } from '@shared/config-sync'
 import { watchSyncedChanges } from '../../agent-host/sync-changes'
 import { EXIT_FLUSH_MS, hasNetwork, PULL_INTERVAL_MS, SETTLE_MS } from './auto-sync'
 import { ChangeHandover } from './change-handover'
 import { SyncBackendError } from './cloud-backend'
 import { InMemorySyncKeyStore } from './crypto'
 import { ConfigSyncManager } from './manager'
-import { PluginSyncStorageBackend } from './plugin-backend'
 import { ConfigSyncService } from './service'
 import { FakeVault, SettingsAdapter } from './testing/fakes'
 
@@ -98,7 +97,6 @@ async function pass(ms: number, step = 15_000): Promise<void> {
 
 function setup() {
   const vault = new CountingVault()
-  const plugins: ConfigSyncBackendOption[] = []
   let recoveryCode: string | null = null
   const device = async (
     id: string,
@@ -131,7 +129,6 @@ function setup() {
       keyStore,
       adapter,
       createBackend: () => vault,
-      listPluginBackends: () => plugins.map((plugin) => ({ ...plugin })),
       now: () => Date.now() + clockOffset,
       log: { info: () => {}, warn: (message) => void warnings.push(message), error: () => {} },
     })
@@ -199,7 +196,7 @@ function setup() {
     vault.writes = 0
     return [a, b] as const
   }
-  return { vault, plugins, device, pair }
+  return { vault, device, pair }
 }
 
 describe('when cloud sync runs by itself (#8680)', () => {
@@ -358,52 +355,6 @@ describe('when an automatic sync fails (#8680)', () => {
     vault.failure = null
     await a.service.onAccountChanged()
     await pass(MINUTE)
-    expect(vault.writes).toBe(1)
-  })
-
-  it('leaves a sign-in the server of a plugin refused to the user (#9724)', async () => {
-    const { vault, plugins, device } = setup()
-    const id = 'plugin:p0123456789ab:webdav'
-    const plugin: ConfigSyncBackendOption = { id, name: 'WebDAV', kind: 'plugin' }
-    plugins.push(plugin, { id: 'plugin:pba9876543210:other', name: 'Other', kind: 'plugin' })
-    const a = await device('a')
-    await a.service.setBackend(id)
-    await a.join()
-    a.automatic()
-    await a.service.onPluginBackendsChanged()
-    await pass(MINUTE)
-    vault.pulls = 0
-    const refused = new PluginSyncStorageBackend({
-      backendId: id,
-      invoke: async () => ({ ok: false, code: 'invalid_response', message: 'No', status: 401 }),
-    })
-    vault.failure = await refused.status().then(
-      () => null,
-      (error: Error) => error,
-    )
-    a.set(TITLES, 'changed')
-    await pass(3 * PULL_INTERVAL_MS, MINUTE)
-    expect(vault.pulls).toBe(1)
-
-    // What changes in another plugin does not make the password right.
-    plugins[1]!.settingsRevision = 1
-    await a.service.onPluginBackendsChanged()
-    a.service.handleIncomingPeerNotification({
-      accountId: 'acc-auto',
-      sourceDeviceId: 'b',
-      vaultGeneration: 1,
-      sentAt: 0,
-      changes: [],
-    })
-    await pass(PULL_INTERVAL_MS, MINUTE)
-    expect(vault.pulls).toBe(1)
-
-    vault.failure = null
-    vault.writes = 0
-    plugin.settingsRevision = 1
-    await a.service.onPluginBackendsChanged()
-    await pass(MINUTE)
-    expect(vault.pulls).toBeGreaterThan(1)
     expect(vault.writes).toBe(1)
   })
 

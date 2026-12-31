@@ -301,9 +301,6 @@ interface PendingGate {
   request: PermissionRequest
   abort: AbortController
   autoAllowed: boolean
-  pluginDenied: boolean
-  pluginChecked: boolean
-  rechecking: boolean
 }
 
 /** Original payload of a steered message waiting in Pi's steering queue. */
@@ -348,7 +345,7 @@ interface Session {
   grants: PiSessionGrants
   /** Active permission gate requests awaiting user input, keyed by Pi request id. */
   pendingGates: Map<string, PendingGate>
-  /** Tool calls the user approved when a plugin had them asked, until the gate lets them pass. */
+  /** Tool calls approved by `beforeTool` (e.g. read-only side chat), until the gate lets them pass. */
   approvedTools: Set<string>
   model: PiModel | null
   level: string
@@ -707,9 +704,9 @@ export class PiConnection implements AgentConnection {
 
   // Sessions.
 
-  /** Whether its tools go past the host before they run. */
+  /** Whether its tools go past the host before they run (e.g. a read-only side chat). */
   private watchesTools(session: Session): boolean {
-    return session.options.watchTools === true || this.context.toolPlugins?.() === true
+    return session.options.watchTools === true
   }
 
   /** Maps `SessionOptions.enforcePermissions` / `enforcedPermissionMode` to Pi's policy tier. */
@@ -3248,7 +3245,7 @@ export class PiConnection implements AgentConnection {
           return true
         }
         if (request.method === 'input' && request.title === TOOL_CHECK_TITLE) {
-          void this.showToPlugins(session, proc, request)
+          void this.checkBeforeTool(session, proc, request)
           return true
         }
         if (request.method === 'confirm' && request.title === PERMISSION_TITLE) {
@@ -3370,11 +3367,11 @@ export class PiConnection implements AgentConnection {
   }
 
   /**
-   * Shows a tool Pi is about to run to the plugins that may stop it, and answers with why it must
-   * not run, or with nothing. One the user was asked about and approved passes the permission gate
-   * where the mode would ask about it again.
+   * Checks a tool Pi is about to run against the session's tool fence (such as a read-only side
+   * chat), and answers with why it must not run, or with nothing. A call approved by `beforeTool`
+   * passes the permission gate where the mode would ask about it again.
    */
-  private async showToPlugins(session: Session, proc: Proc, request: PiUiRequest): Promise<void> {
+  private async checkBeforeTool(session: Session, proc: Proc, request: PiUiRequest): Promise<void> {
     const payload = parsePermissionGatePayload(request.placeholder)
     const target = this.targets.get(session.id)
     const goesOn = (): void => proc.rpc.answer(request.id, { cancelled: true })
@@ -3387,7 +3384,7 @@ export class PiConnection implements AgentConnection {
       !payload ||
       !sameNonce(proc.permissionNonce, payload.nonce) ||
       !target?.beforeTool ||
-      !target.hasToolPlugins?.()
+      !target.hasToolFence?.()
     ) {
       goesOn()
       return
@@ -3414,7 +3411,6 @@ export class PiConnection implements AgentConnection {
     } catch {
       if (dialog.answered) return
       dialog.answered = true
-      // A plugin that fails lets the tool go on; this is a check that was cut off.
       proc.rpc.answer(request.id, { value: 'Oinas could not finish checking this tool call' })
     } finally {
       session.dialogs.delete(request.id)
@@ -3449,8 +3445,7 @@ export class PiConnection implements AgentConnection {
       proc.rpc.answer(request.id, { confirmed: false })
       return
     }
-    const hasPlugins = Boolean(target.hasPermissionPlugins?.() && target.checkPermissionPlugin)
-    if (policyMode === 'full-access' && !hasPlugins) {
+    if (policyMode === 'full-access') {
       proc.rpc.answer(request.id, { confirmed: true })
       return
     }
@@ -3474,7 +3469,7 @@ export class PiConnection implements AgentConnection {
       if (abort.signal.aborted || session.proc !== proc || proc.stopping) {
         withdrawn = true
       } else {
-        let decision = evaluatePiPermission(
+        const decision = evaluatePiPermission(
           payload,
           permission,
           this.policyContext(session, policyMode, homeDir),
@@ -3486,29 +3481,11 @@ export class PiConnection implements AgentConnection {
           return
         }
         if (decision.action === 'allow') {
-          let confirmed = true
-          if (target.hasPermissionPlugins?.() && target.checkPermissionPlugin) {
-            const pluginRequest = this.buildPiPermissionRequest(
-              target,
-              request.id,
-              payload,
-              permission,
-              permission.options,
-            )
-            const denied = await target.checkPermissionPlugin(pluginRequest, abort.signal)
-            if (abort.signal.aborted || session.proc !== proc || proc.stopping) {
-              withdrawn = true
-            } else if (denied !== null) {
-              confirmed = false
-            }
+          if (!dialogEntry.answered) {
+            dialogEntry.answered = true
+            proc.rpc.answer(request.id, { confirmed: true })
           }
-          if (!withdrawn) {
-            if (!dialogEntry.answered) {
-              dialogEntry.answered = true
-              proc.rpc.answer(request.id, { confirmed })
-            }
-            return
-          }
+          return
         } else if (decision.action === 'deny') {
           if (!dialogEntry.answered) {
             dialogEntry.answered = true
@@ -3516,85 +3493,31 @@ export class PiConnection implements AgentConnection {
           }
           return
         } else {
-          let pluginChecked = false
-          if (target.hasPermissionPlugins?.() && target.checkPermissionPlugin) {
-            const preflightOptions = optionsWithPiSessionGrant(
-              permission.options,
-              decision.sessionGrant,
-            )
-            const preflightRequest = this.buildPiPermissionRequest(
-              target,
-              request.id,
-              payload,
-              permission,
-              preflightOptions,
-              { risk: decision.risk, ...(decision.reason ? { reason: decision.reason } : {}) },
-            )
-            const denied = await target.checkPermissionPlugin(preflightRequest, abort.signal)
-            if (abort.signal.aborted || session.proc !== proc || proc.stopping) {
-              withdrawn = true
-            } else if (denied !== null) {
-              if (!dialogEntry.answered) {
-                dialogEntry.answered = true
-                proc.rpc.answer(request.id, { confirmed: false })
-              }
-              return
-            } else {
-              pluginChecked = true
-              // Re-evaluate in case mode or session grants changed during async plugin preflight.
-              const activeMode = session.mode ?? policyMode
-              decision = evaluatePiPermission(
-                payload,
-                permission,
-                this.policyContext(session, activeMode, homeDir),
-              )
-              if (decision.action === 'allow') {
-                if (!dialogEntry.answered) {
-                  dialogEntry.answered = true
-                  proc.rpc.answer(request.id, { confirmed: true })
-                }
-                return
-              }
-              if (decision.action === 'deny') {
-                if (!dialogEntry.answered) {
-                  dialogEntry.answered = true
-                  proc.rpc.answer(request.id, { confirmed: false })
-                }
-                return
-              }
-            }
+          decisionSessionGrant = decision.sessionGrant
+          const options = optionsWithPiSessionGrant(permission.options, decision.sessionGrant)
+          const permissionRequest = this.buildPiPermissionRequest(
+            target,
+            request.id,
+            payload,
+            permission,
+            options,
+            {
+              risk: decision.risk,
+              ...(decision.reason ? { reason: decision.reason } : {}),
+            },
+          )
+          pendingGate = {
+            requestId: request.id,
+            proc,
+            dialog: dialogEntry,
+            payload,
+            details: permission,
+            request: permissionRequest,
+            abort,
+            autoAllowed: false,
           }
-          if (!withdrawn) {
-            decisionSessionGrant = decision.sessionGrant
-            const options = optionsWithPiSessionGrant(permission.options, decision.sessionGrant)
-            const permissionRequest = this.buildPiPermissionRequest(
-              target,
-              request.id,
-              payload,
-              permission,
-              options,
-              {
-                risk: decision.risk,
-                ...(decision.reason ? { reason: decision.reason } : {}),
-                ...(pluginChecked ? { pluginChecked: true } : {}),
-              },
-            )
-            pendingGate = {
-              requestId: request.id,
-              proc,
-              dialog: dialogEntry,
-              payload,
-              details: permission,
-              request: permissionRequest,
-              abort,
-              autoAllowed: false,
-              pluginDenied: false,
-              pluginChecked,
-              rechecking: false,
-            }
-            session.pendingGates.set(request.id, pendingGate)
-            answer = await target.requestPermission(permissionRequest, abort.signal)
-          }
+          session.pendingGates.set(request.id, pendingGate)
+          answer = await target.requestPermission(permissionRequest, abort.signal)
         }
       }
     } catch {
@@ -3602,13 +3525,6 @@ export class PiConnection implements AgentConnection {
     } finally {
       session.dialogs.delete(request.id)
       session.pendingGates.delete(request.id)
-    }
-    if (pendingGate?.pluginDenied) {
-      if (!dialogEntry.answered) {
-        dialogEntry.answered = true
-        proc.rpc.answer(request.id, { confirmed: false })
-      }
-      return
     }
     if (pendingGate?.autoAllowed && session.proc === proc && !proc.stopping) {
       if (!dialogEntry.answered) {
@@ -3770,7 +3686,6 @@ export class PiConnection implements AgentConnection {
     meta?: {
       risk?: 'safe' | 'risky' | 'destructive'
       reason?: string
-      pluginChecked?: true
     },
   ): PermissionRequest {
     const ctx = target.context()
@@ -3831,7 +3746,6 @@ export class PiConnection implements AgentConnection {
       options,
       ...(meta?.risk ? { risk: meta.risk } : {}),
       ...(meta?.reason ? { reason: meta.reason } : {}),
-      ...(meta?.pluginChecked ? { pluginChecked: true } : {}),
       ...(permission.shell ? { shell: permission.shell } : {}),
       ...(mcpOrigin
         ? {
@@ -3848,65 +3762,17 @@ export class PiConnection implements AgentConnection {
   /**
    * Re-evaluates queued permission gate cards after a live mode change or fine-grained session
    * grant so newly permitted non-destructive calls resolve without making the user click twice.
-   * Respects PLUG-7: gates that have not passed permission plugins yet run `checkPermissionPlugin`
-   * before auto-allowing.
    */
   private recheckPendingGates(session: Session): void {
     const activeMode = session.mode ?? this.enforcedModeOf(session.options)
     if (activeMode === null || session.pendingGates.size === 0) return
-    const target = this.targets.get(session.id)
     const ctx = this.policyContext(session, activeMode, this.homeDir())
     for (const gate of [...session.pendingGates.values()]) {
-      if (gate.autoAllowed || gate.pluginDenied || gate.rechecking) continue
+      if (gate.autoAllowed) continue
       const decision = evaluatePiPermission(gate.payload, gate.details, ctx)
       if (decision.action !== 'allow') continue
-      if (!gate.pluginChecked && target?.hasPermissionPlugins?.() && target.checkPermissionPlugin) {
-        gate.rechecking = true
-        void this.recheckGateWithPlugins(session, target, gate)
-        continue
-      }
       gate.autoAllowed = true
       gate.abort.abort(new Error('Allowed by updated permission policy'))
-    }
-  }
-
-  private async recheckGateWithPlugins(
-    session: Session,
-    target: SessionTarget,
-    gate: PendingGate,
-  ): Promise<void> {
-    try {
-      const denied = await target.checkPermissionPlugin!(gate.request, gate.abort.signal)
-      if (
-        gate.abort.signal.aborted ||
-        gate.dialog.answered ||
-        session.pendingGates.get(gate.requestId) !== gate ||
-        session.proc !== gate.proc ||
-        gate.proc.stopping
-      ) {
-        return
-      }
-      if (denied !== null) {
-        gate.pluginDenied = true
-        gate.abort.abort(new Error('Denied by permission plugin'))
-        return
-      }
-      gate.pluginChecked = true
-      const activeMode = session.mode ?? this.enforcedModeOf(session.options)
-      if (activeMode === null) return
-      const decision = evaluatePiPermission(
-        gate.payload,
-        gate.details,
-        this.policyContext(session, activeMode, this.homeDir()),
-      )
-      if (decision.action === 'allow') {
-        gate.autoAllowed = true
-        gate.abort.abort(new Error('Allowed by updated permission policy'))
-      }
-    } catch {
-      // Fail closed: leave the permission card open or let cancellation settle it.
-    } finally {
-      gate.rechecking = false
     }
   }
 

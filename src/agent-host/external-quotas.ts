@@ -1,15 +1,13 @@
-// Unified Agent Host registry aggregating external quota sources from both channels:
-// 1. Tier 2 sandbox plugins declaring `extensions["sh.kettu"].quotaSource`
-// 2. Model Providers with an explicit `quotaSpec` (`GET /v1/kettu/quotas` or custom GET URL)
+// Unified Agent Host registry aggregating external quota sources from Model Providers
+// with an explicit `quotaSpec` (`GET /v1/kettu/quotas` or custom GET URL).
 //
 // Maintains per-source throttled caching, automatic scheduled polling (`max(minRefreshSeconds,
 // nextRefreshSeconds)`), exponential failure backoff, in-flight deduplication, last-good fallback
-// on failures, immediate eviction/timer cleanup on disable/uninstall/reconfig/dispose, and change
+// on failures, immediate eviction/timer cleanup on disable/reconfig/dispose, and change
 // notifications.
 
 import {
   EXTERNAL_QUOTA_LIMITS,
-  pluginQuotaSourceKey,
   providerQuotaSourceKey,
   type ExternalQuotaCard,
   type ExternalQuotaRefreshInput,
@@ -20,9 +18,20 @@ import type { ModelProvider } from '@shared/providers'
 import { hostFetch } from './network'
 import { externalQuotaBroadcastKey } from './agent-manager/status-dedup'
 import type { Fetch } from './proxy-fetch'
-import type { InstalledQuotaSource, PluginQuotaReadResult } from './plugin-runtime/quota-source'
 import { unconfirmedKeyError } from './providers/library'
 import { readProviderQuotas } from './providers/quota'
+
+type QuotaReadResult =
+  | {
+      ok: true
+      cards: ExternalQuotaCard[]
+      nextRefreshSeconds?: number
+      readAt: number
+    }
+  | {
+      ok: false
+      error: string
+    }
 
 interface CachedSourceEntry {
   cards: ExternalQuotaCard[]
@@ -56,11 +65,9 @@ interface InFlightRefresh {
 
 interface RunnableSourceDescriptor {
   sourceKey: string
-  kind: 'plugin' | 'provider'
   minRefreshSeconds: number
   configSignature: string
-  plugin?: InstalledQuotaSource
-  provider?: ModelProvider
+  provider: ModelProvider
 }
 
 const MAX_BACKOFF_EXPONENT = 16
@@ -112,12 +119,6 @@ const GLOBAL_POLL_TIMERS: ExternalQuotaPollTimers = {
 
 export interface ExternalQuotaRegistryDeps {
   locale(): string
-  pluginQuotaSources(locale: string): InstalledQuotaSource[]
-  readPluginQuota(
-    pluginId: string,
-    reason: 'open' | 'manual' | 'poll' | 'invalidate',
-    force: boolean,
-  ): Promise<PluginQuotaReadResult>
   listProviders(): ModelProvider[]
   providerSecretKey(providerId: string): string | null
   fetchFn?: Fetch
@@ -130,7 +131,6 @@ export interface ExternalQuotaRegistryDeps {
 export class ExternalQuotaRegistry {
   private readonly cache = new Map<string, CachedSourceEntry>()
   private readonly inFlight = new Map<string, InFlightRefresh>()
-  private readonly pendingInvalidations = new Set<string>()
   private readonly pollTimers = new Map<string, ScheduledPoll>()
   private readonly sourceGenerations = new Map<string, number>()
   private readonly listeners = new Set<() => void>()
@@ -163,7 +163,6 @@ export class ExternalQuotaRegistry {
     }
     this.pollTimers.clear()
     this.inFlight.clear()
-    this.pendingInvalidations.clear()
     this.sourceGenerations.clear()
     this.listeners.clear()
   }
@@ -242,10 +241,6 @@ export class ExternalQuotaRegistry {
     })
   }
 
-  private activePluginSources(): InstalledQuotaSource[] {
-    return this.deps.pluginQuotaSources(this.deps.locale())
-  }
-
   private activeQuotaProviders(): ModelProvider[] {
     return this.deps
       .listProviders()
@@ -253,22 +248,10 @@ export class ExternalQuotaRegistry {
   }
 
   private findRunnableSource(sourceKey: string): RunnableSourceDescriptor | null {
-    for (const plugin of this.activePluginSources()) {
-      if (pluginQuotaSourceKey(plugin.pluginId, plugin.decl.id) !== sourceKey) continue
-      if (plugin.state !== 'ready') return null
-      return {
-        sourceKey,
-        kind: 'plugin',
-        minRefreshSeconds: clampRefreshSeconds(plugin.minRefreshSeconds),
-        configSignature: '',
-        plugin,
-      }
-    }
     for (const provider of this.activeQuotaProviders()) {
       if (providerQuotaSourceKey(provider.id) !== sourceKey) continue
       return {
         sourceKey,
-        kind: 'provider',
         minRefreshSeconds: EXTERNAL_QUOTA_LIMITS.defaultRefreshSeconds,
         configSignature: providerConfigSignature(provider),
         provider,
@@ -277,25 +260,14 @@ export class ExternalQuotaRegistry {
     return null
   }
 
-  private isPluginInErrorState(sourceKey: string): boolean {
-    for (const plugin of this.activePluginSources()) {
-      if (pluginQuotaSourceKey(plugin.pluginId, plugin.decl.id) === sourceKey) {
-        return plugin.state === 'error'
-      }
-    }
-    return false
-  }
-
   private evictInactiveSource(sourceKey: string): boolean {
     this.cancelPollTimer(sourceKey)
-    this.pendingInvalidations.delete(sourceKey)
-    if (this.isPluginInErrorState(sourceKey)) return false
     return this.cache.delete(sourceKey)
   }
 
   private onPollTimer(sourceKey: string): void {
     if (this.disposed) return
-    // Never overlap an already in-flight refresh (e.g. open/manual/invalidate).
+    // Never overlap an already in-flight refresh (e.g. open/manual).
     if (this.inFlight.has(sourceKey)) return
 
     const live = this.findRunnableSource(sourceKey)
@@ -306,33 +278,19 @@ export class ExternalQuotaRegistry {
       return
     }
 
-    if (live.kind === 'plugin' && live.plugin) {
-      const plugin = live.plugin
-      void this.runSourceRefresh(
-        sourceKey,
-        live.minRefreshSeconds,
-        live.configSignature,
-        () => this.deps.readPluginQuota(plugin.pluginId, 'poll', false),
-        { silent: true },
-      )
-      return
-    }
-
-    if (live.kind === 'provider' && live.provider) {
-      const provider = live.provider
-      void this.runSourceRefresh(
-        sourceKey,
-        live.minRefreshSeconds,
-        live.configSignature,
-        () => this.readProvider(provider),
-        { silent: true },
-      )
-    }
+    const provider = live.provider
+    void this.runSourceRefresh(
+      sourceKey,
+      live.minRefreshSeconds,
+      live.configSignature,
+      () => this.readProvider(provider),
+      { silent: true },
+    )
   }
 
-  private async readProvider(provider: ModelProvider): Promise<PluginQuotaReadResult | null> {
+  private async readProvider(provider: ModelProvider): Promise<QuotaReadResult | null> {
     if (provider.key?.unconfirmed) {
-      return { ok: false, code: 'failed', error: unconfirmedKeyError(provider.name).message }
+      return { ok: false, error: unconfirmedKeyError(provider.name).message }
     }
     const apiKey = this.deps.providerSecretKey(provider.id)
     const res = await readProviderQuotas(
@@ -354,44 +312,25 @@ export class ExternalQuotaRegistry {
     }
     return {
       ok: false,
-      code: 'failed',
       error: res.error,
     }
   }
 
   /**
-   * Synchronizes cached entries and poll timers against currently installed plugins and configured
-   * providers: evicts cards and cancels timers for uninstalled/disabled sources immediately, and
-   * updates schedules when a source is reconfigured.
+   * Synchronizes cached entries and poll timers against currently configured providers: evicts
+   * cards and cancels timers for disabled/removed sources immediately, and updates schedules when
+   * a source is reconfigured.
    */
   reconcileSources(): void {
     if (this.disposed) return
 
     const now = this.now()
-    const cacheableKeys = new Set<string>()
     const runnable = new Map<string, RunnableSourceDescriptor>()
 
-    for (const plugin of this.activePluginSources()) {
-      const key = pluginQuotaSourceKey(plugin.pluginId, plugin.decl.id)
-      if (plugin.state !== 'disabled' && plugin.state !== 'needs_setup') {
-        cacheableKeys.add(key)
-      }
-      if (plugin.state === 'ready') {
-        runnable.set(key, {
-          sourceKey: key,
-          kind: 'plugin',
-          minRefreshSeconds: clampRefreshSeconds(plugin.minRefreshSeconds),
-          configSignature: '',
-          plugin,
-        })
-      }
-    }
     for (const provider of this.activeQuotaProviders()) {
       const key = providerQuotaSourceKey(provider.id)
-      cacheableKeys.add(key)
       runnable.set(key, {
         sourceKey: key,
-        kind: 'provider',
         minRefreshSeconds: EXTERNAL_QUOTA_LIMITS.defaultRefreshSeconds,
         configSignature: providerConfigSignature(provider),
         provider,
@@ -405,11 +344,6 @@ export class ExternalQuotaRegistry {
         this.cancelPollTimer(key)
       }
     }
-    for (const key of [...this.pendingInvalidations]) {
-      if (!runnable.has(key)) {
-        this.pendingInvalidations.delete(key)
-      }
-    }
     for (const key of [...this.inFlight.keys()]) {
       if (!runnable.has(key)) {
         this.bumpGeneration(key)
@@ -418,7 +352,7 @@ export class ExternalQuotaRegistry {
       }
     }
     for (const key of [...this.cache.keys()]) {
-      if (!cacheableKeys.has(key)) {
+      if (!runnable.has(key)) {
         this.bumpGeneration(key)
         this.cache.delete(key)
         changed = true
@@ -439,7 +373,6 @@ export class ExternalQuotaRegistry {
         const hadActivity =
           scheduled !== undefined || cached !== undefined || inFlight !== undefined
         this.cancelPollTimer(sourceKey)
-        this.pendingInvalidations.delete(sourceKey)
         this.bumpGeneration(sourceKey)
         if (this.inFlight.delete(sourceKey)) changed = true
         if (this.cache.delete(sourceKey)) changed = true
@@ -500,53 +433,10 @@ export class ExternalQuotaRegistry {
   snapshot(): ExternalQuotaSnapshot {
     const sources: ExternalQuotaSourceRef[] = []
     const cards: ExternalQuotaCard[] = []
-    const cacheableKeys = new Set<string>()
     const runnableKeys = new Set<string>()
-
-    for (const plugin of this.activePluginSources()) {
-      const sourceKey = pluginQuotaSourceKey(plugin.pluginId, plugin.decl.id)
-      const isRunnable = plugin.state === 'ready'
-      const isCacheable = plugin.state !== 'disabled' && plugin.state !== 'needs_setup'
-      if (isCacheable) cacheableKeys.add(sourceKey)
-      if (isRunnable) runnableKeys.add(sourceKey)
-      const cached = isCacheable ? this.cache.get(sourceKey) : undefined
-      const reading = this.inFlight.has(sourceKey)
-
-      const effectiveState: ExternalQuotaSourceRef['state'] =
-        plugin.state === 'disabled' || plugin.state === 'needs_setup'
-          ? plugin.state
-          : reading
-            ? 'reading'
-            : plugin.state === 'error' || cached?.failed
-              ? 'error'
-              : 'ready'
-
-      sources.push({
-        sourceKey,
-        kind: 'plugin',
-        id: plugin.decl.id,
-        pluginId: plugin.pluginId,
-        title: plugin.title,
-        description: plugin.description,
-        state: effectiveState,
-        readAt: cached?.readAt ?? null,
-        error:
-          plugin.state === 'error'
-            ? (cached?.error ?? 'Plugin stopped after repeated errors.')
-            : (cached?.error ?? null),
-        minRefreshSeconds: plugin.minRefreshSeconds,
-      })
-
-      if (isRunnable && cached) {
-        for (const card of cached.cards) {
-          cards.push(cached.failed ? { ...card, state: 'error', error: cached.error } : card)
-        }
-      }
-    }
 
     for (const provider of this.activeQuotaProviders()) {
       const sourceKey = providerQuotaSourceKey(provider.id)
-      cacheableKeys.add(sourceKey)
       runnableKeys.add(sourceKey)
       const cached = this.cache.get(sourceKey)
       const reading = this.inFlight.has(sourceKey)
@@ -573,13 +463,10 @@ export class ExternalQuotaRegistry {
 
     // Evict stale keys and cancel orphaned timers lazily when reading snapshot if any slipped through.
     for (const key of [...this.cache.keys()]) {
-      if (!cacheableKeys.has(key)) this.cache.delete(key)
+      if (!runnableKeys.has(key)) this.cache.delete(key)
     }
     for (const key of [...this.pollTimers.keys()]) {
       if (!runnableKeys.has(key)) this.cancelPollTimer(key)
-    }
-    for (const key of [...this.pendingInvalidations]) {
-      if (!runnableKeys.has(key)) this.pendingInvalidations.delete(key)
     }
 
     return {
@@ -599,35 +486,6 @@ export class ExternalQuotaRegistry {
     const targetKey = input?.sourceKey?.trim() || null
     const now = this.now()
     const tasks: Promise<void>[] = []
-
-    for (const plugin of this.activePluginSources()) {
-      if (plugin.state !== 'ready') continue
-      const sourceKey = pluginQuotaSourceKey(plugin.pluginId, plugin.decl.id)
-      if (targetKey && targetKey !== sourceKey) continue
-      const minRefreshSeconds = clampRefreshSeconds(plugin.minRefreshSeconds)
-      const inFlight = this.inFlight.get(sourceKey)
-      if (inFlight) {
-        tasks.push(inFlight.promise)
-        continue
-      }
-      const cached = this.cache.get(sourceKey)
-      if (!force && cached && cached.nextAllowedAt > now) {
-        if (!this.pollTimers.has(sourceKey)) {
-          this.schedulePoll(
-            sourceKey,
-            Math.max(0, cached.nextAllowedAt - now),
-            minRefreshSeconds,
-            '',
-          )
-        }
-        continue
-      }
-      tasks.push(
-        this.runSourceRefresh(sourceKey, minRefreshSeconds, '', () =>
-          this.deps.readPluginQuota(plugin.pluginId, force ? 'manual' : 'open', force),
-        ),
-      )
-    }
 
     for (const provider of this.activeQuotaProviders()) {
       const sourceKey = providerQuotaSourceKey(provider.id)
@@ -664,41 +522,11 @@ export class ExternalQuotaRegistry {
     return this.snapshot()
   }
 
-  /** Called when a `quotaSource` plugin invokes `kettu.call('quota.invalidate')`. */
-  invalidatePlugin(pluginId: string): void {
-    if (this.disposed) return
-    const plugin = this.activePluginSources().find((p) => p.pluginId === pluginId)
-    if (!plugin || plugin.state !== 'ready') return
-    const sourceKey = pluginQuotaSourceKey(plugin.pluginId, plugin.decl.id)
-    const cached = this.cache.get(sourceKey)
-    if (cached) cached.nextAllowedAt = 0
-    if (this.inFlight.has(sourceKey)) {
-      this.pendingInvalidations.add(sourceKey)
-      return
-    }
-    void this.runSourceRefresh(sourceKey, clampRefreshSeconds(plugin.minRefreshSeconds), '', () =>
-      this.deps.readPluginQuota(plugin.pluginId, 'invalidate', true),
-    )
-  }
-
-  private startPendingInvalidation(sourceKey: string): boolean {
-    if (this.disposed) return false
-    const live = this.findRunnableSource(sourceKey)
-    if (!live || live.kind !== 'plugin' || !live.plugin) return false
-    const cached = this.cache.get(sourceKey)
-    if (cached) cached.nextAllowedAt = 0
-    const plugin = live.plugin
-    void this.runSourceRefresh(sourceKey, live.minRefreshSeconds, '', () =>
-      this.deps.readPluginQuota(plugin.pluginId, 'invalidate', true),
-    )
-    return true
-  }
-
   private runSourceRefresh(
     sourceKey: string,
     minRefreshSeconds: number,
     configSignature: string,
-    runner: () => Promise<PluginQuotaReadResult | null>,
+    runner: () => Promise<QuotaReadResult | null>,
     options?: { silent?: boolean },
   ): Promise<void> {
     if (this.disposed) return Promise.resolve()
@@ -720,7 +548,6 @@ export class ExternalQuotaRegistry {
       configSignature,
     }
 
-    // Register before invoking runner() so re-entrant invalidatePlugin() sees the active read.
     this.inFlight.set(sourceKey, entry)
 
     void (async () => {
@@ -769,11 +596,7 @@ export class ExternalQuotaRegistry {
         if (this.inFlight.get(sourceKey) === entry) {
           this.inFlight.delete(sourceKey)
         }
-        const stale = this.isStaleRun(sourceKey, generation)
-        const revalidate = !stale && this.pendingInvalidations.delete(sourceKey)
-        if (revalidate && this.startPendingInvalidation(sourceKey)) {
-          // Follow-up runSourceRefresh emitted the transition to 'reading'.
-        } else if (!stale) {
+        if (!this.isStaleRun(sourceKey, generation)) {
           this.emitChanged()
         }
         finish()
@@ -794,7 +617,7 @@ export class ExternalQuotaRegistry {
     sourceKey: string,
     minRefreshSeconds: number,
     configSignature: string,
-    result: PluginQuotaReadResult,
+    result: QuotaReadResult,
   ): void {
     const now = this.now()
     const clampedMin = clampRefreshSeconds(minRefreshSeconds)
@@ -817,16 +640,6 @@ export class ExternalQuotaRegistry {
         configSignature,
       })
       this.schedulePoll(sourceKey, intervalSec * 1_000, clampedMin, configSignature)
-      return
-    }
-    if (
-      result.code === 'disabled' ||
-      result.code === 'needs_setup' ||
-      result.code === 'not_found'
-    ) {
-      this.cancelPollTimer(sourceKey)
-      this.pendingInvalidations.delete(sourceKey)
-      this.cache.delete(sourceKey)
       return
     }
     this.recordFailure(sourceKey, clampedMin, configSignature, result.error)

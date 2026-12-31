@@ -61,8 +61,7 @@ fn kind_icon(kind: ReviewKind) -> &'static str {
         | ReviewKind::FileAccess
         | ReviewKind::SshAccess
         | ReviewKind::SshExec
-        | ReviewKind::SshAlert
-        | ReviewKind::PluginDenial => "Shield01Icon",
+        | ReviewKind::SshAlert => "Shield01Icon",
         ReviewKind::Takeover | ReviewKind::TaskDelivery | ReviewKind::RemoteDelegation => {
             "SparklesIcon"
         }
@@ -110,7 +109,6 @@ fn kind_label(kind: ReviewKind, t: Theme) -> &'static str {
         ReviewKind::BotNotice => t.tr("Bot trigger", "外部触发"),
         ReviewKind::BotEvent => t.tr("Bot event", "机器人事件"),
         ReviewKind::RemoteDelegation => t.tr("Remote", "跨机委托"),
-        ReviewKind::PluginDenial => t.tr("Plugin", "插件拦截"),
         ReviewKind::Unknown => t.tr("Review", "审批记录"),
     }
 }

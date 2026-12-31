@@ -18,6 +18,7 @@ import {
   compareNativePluginVersions,
   DYNAMIC_ISLAND_PLUGIN_ID,
   isNativePluginCompatible,
+  isNativePluginPermission,
   isNativePluginId,
   isSafeNativeBinaryName,
   type NativePluginArch,
@@ -30,7 +31,6 @@ import {
   type SignedNativePluginChannelManifest,
   type SignedReleaseManifest,
 } from '@shared/native-plugins'
-import { isPluginPermission } from '@shared/plugins'
 import { recoverFolders, replacedName, replaceFolder } from '../../agent-host/replace-folder'
 import {
   BUILT_IN_SOURCES,
@@ -528,7 +528,7 @@ function parseManifestEntry(raw: unknown): NativePluginManifestEntry | null {
     if (
       !Array.isArray(raw.permissions) ||
       raw.permissions.length > 32 ||
-      !raw.permissions.every((p) => typeof p === 'string' && isPluginPermission(p))
+      !raw.permissions.every((p) => typeof p === 'string' && isNativePluginPermission(p))
     ) {
       return null
     }

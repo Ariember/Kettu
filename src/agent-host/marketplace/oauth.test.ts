@@ -3,7 +3,7 @@ import http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { describe, expect, it } from 'vitest'
 import { EXA_KEYLESS_MCP_URL, EXA_MCP_ID, EXA_OAUTH_MCP_URL } from '@shared/marketplace'
-import { publicLookup } from '../plugin-runtime/network'
+import { publicLookup } from '../host/public-address'
 import { MarketConnectionsService } from './connections'
 import { createPublicFetch } from './mcp-fetch'
 import {

@@ -94,13 +94,10 @@ pub(super) fn metadata(t: Theme, entry: &Entry) -> Div {
             Some(repo) => format!("GitHub · {repo}"),
             None => "GitHub".to_owned(),
         },
-        "plugin" => t
-            .setting("appearance.theme.plugin")
-            .replace("{{plugin}}", entry.plugin.as_deref().unwrap_or_default()),
         _ => t.setting("appearance.theme.file").to_owned(),
     };
     let version = entry.version.as_ref();
-    let source = match version.filter(|v| !v.is_empty() && entry.source != "plugin") {
+    let source = match version.filter(|v| !v.is_empty()) {
         Some(version) => format!("{label} · v{version}"),
         None => label,
     };

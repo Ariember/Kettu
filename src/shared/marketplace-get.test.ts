@@ -17,16 +17,6 @@ const skill = (over: Partial<Extract<GetFacts, { kind: 'skill' }>> = {}): GetFac
   ...over,
 })
 
-const plugin = (over: Partial<Extract<GetFacts, { kind: 'plugin' }>> = {}): GetFacts => ({
-  kind: 'plugin',
-  source: 'kettu',
-  native: false,
-  script: false,
-  mcp: false,
-  allowances: 0,
-  ...over,
-})
-
 describe('asksBeforeGetting', () => {
   it('gets themes and avatar packs at once', () => {
     expect(asksBeforeGetting({ kind: 'theme' })).toBe(false)
@@ -46,19 +36,6 @@ describe('asksBeforeGetting', () => {
     expect(asksBeforeGetting(skill({ source: 'kettu', trust: 'community' }))).toBe(true)
     expect(asksBeforeGetting(skill({ source: 'github' }))).toBe(true)
     expect(asksBeforeGetting(skill({ source: 'local' }))).toBe(true)
-  })
-
-  it('gets only content-only Marketplace plugins at once', () => {
-    expect(asksBeforeGetting(plugin())).toBe(false)
-    expect(asksBeforeGetting(plugin({ script: true }))).toBe(true)
-    expect(asksBeforeGetting(plugin({ mcp: true }))).toBe(true)
-    expect(asksBeforeGetting(plugin({ allowances: 1 }))).toBe(true)
-    expect(asksBeforeGetting(plugin({ source: 'github' }))).toBe(true)
-    expect(asksBeforeGetting(plugin({ source: 'local' }))).toBe(true)
-  })
-
-  it('always asks for a native plugin', () => {
-    expect(asksBeforeGetting(plugin({ native: true }))).toBe(true)
   })
 
   it('asks for an MCP server only when it signs in or takes keys', () => {
@@ -83,8 +60,8 @@ describe('getVerb', () => {
     for (const place of ['row', 'page'] as const) {
       expect(getVerb({ kind: 'theme' }, place)).toBe('use')
       expect(getVerb({ kind: 'skill' }, place)).toBe('install')
-      expect(getVerb({ kind: 'plugin' }, place)).toBe('install')
       expect(getVerb({ kind: 'avatar-pack' }, place)).toBe('install')
+      expect(getVerb({ kind: 'card' }, place)).toBe('install')
     }
   })
 })

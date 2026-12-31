@@ -166,6 +166,105 @@ fn page(zh: bool, dark: bool, width: f32, height: f32, page: Page) -> Harness {
 }
 
 #[test]
+fn bot_overview_opens_a_webhook_directly_and_work_skips_channel_loading() {
+    use crate::{
+        bots_live::LiveDetailTab,
+        host::{Host, Request},
+    };
+    use gpui::{point, px};
+    use serde_json::json;
+
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(zh, dark, width, height, vec![]);
+        let (mut host, requests) = Host::fixture();
+        host.ready = true;
+        let bots = || {
+            std::iter::from_fn(|| requests.try_recv().ok()).filter_map(|cmd| match cmd.request {
+                Request::Service {
+                    service: "bots",
+                    token,
+                    data,
+                } => Some((cmd.id, token, data)),
+                _ => None,
+            })
+        };
+        h.update(|app, window, cx| {
+            app.host = Some(host);
+            app.live = Some(Default::default());
+            app.page = Page::Bots;
+            app.ensure_live_bots_list(cx);
+            let (id, token, _) = bots()
+                .find(|(_, _, data)| data["action"] == "list")
+                .unwrap();
+            app.receive_bots(
+                id,
+                token,
+                Ok(json!({"bots":[{
+                "id":"orbit", "name":"Orbit", "handle":"orbit", "agentId":"codex",
+                "status":"idle", "description":"Reviews deployments.",
+                "roleHash":"a".repeat(64), "chatLevel":"read"
+            }], "requests":[]})),
+                window,
+                cx,
+            );
+            app.live_bots.selected_bot_id = Some("orbit".into());
+            app.live_bots.detail_tab = LiveDetailTab::Work;
+            cx.notify();
+        });
+        h.draw();
+        assert!(!bots().any(|(_, _, data)| data["action"] == "channelSettings"));
+        h.update(|app, _, cx| {
+            app.live_bots.detail_tab = LiveDetailTab::Overview;
+            cx.notify();
+        });
+        h.draw();
+        let (id, token, data) = bots()
+            .find(|(_, _, data)| data["action"] == "channelSettings")
+            .expect("the overview loads webhooks");
+        assert_eq!(
+            data,
+            json!({"action":"channelSettings","botId":"orbit","operation":"list"})
+        );
+        h.update(|app, window, cx| {
+            app.receive_bots(
+                id,
+                token,
+                Ok(json!({
+                    "botId":"orbit", "revision":1,
+                    "webhooks":{"available":true, "entries":[{
+                        "name":"Deploy", "instruction":"Check logs", "enabled":true,
+                        "maxLevel":"read", "authMode":"token"
+                    }]}
+                })),
+                window,
+                cx,
+            );
+        });
+        h.draw();
+        let over = point(px(width * 0.68), px(height * 0.6));
+        for _ in 0..24 {
+            if bounds("bot-webhook-row-0")
+                .is_ok_and(|r| r.top() >= px(50.) && r.bottom() <= px(height))
+            {
+                break;
+            }
+            h.window
+                .simulate_scroll(over, point(px(0.), px(-height * 0.6)));
+            h.draw();
+        }
+        let hook = bounds("bot-webhook-row-0").unwrap();
+        assert!(
+            hook.top() > px(0.) && hook.bottom() <= px(height),
+            "{hook:?}"
+        );
+        h.window.simulate_click(hook.center(), MouseButton::Left);
+        h.draw();
+        assert!(bounds("bot-webhook-detail").is_ok());
+        assert!(!bots().any(|(_, _, data)| data["action"] == "channelSettings"));
+    }
+}
+
+#[test]
 fn usage_all_time_includes_older_requests_with_unknown_usage() {
     use crate::{
         host::Host,
@@ -363,5 +462,197 @@ fn running_card_scrolls_the_jobs_into_view_without_switching_tabs() {
             bounds("segment-ov-tabs-1").unwrap()
         );
         h.read(|app, _| assert_eq!(app.page, Page::Overview));
+    }
+}
+
+#[test]
+fn native_startup_defers_background_services_until_handoff() {
+    use crate::host::{Host, Request};
+    use serde_json::json;
+
+    let mut h = Harness::new(false, false, 1380., 860., vec![]);
+    let (fixture, requests, mut dispatch) = Host::native_fixture(false, false);
+    let mut sent = h.update(|app, window, cx| {
+        app.host = Some(fixture);
+        app.live = Some(Default::default());
+        app.page = Page::Chat;
+        app.begin_startup(window, cx);
+        dispatch(app, window, cx)
+    });
+    h.draw();
+    sent.extend(h.update(&mut dispatch));
+    assert!(sent.iter().any(|a| a == "settings.get"), "{sent:?}");
+    assert!(sent.iter().any(|a| a == "usage.limits"), "{sent:?}");
+    h.update(|app, window, cx| {
+        assert!(app.native_host());
+        assert!(app.live.as_ref().unwrap().startup.is_none());
+        assert!(app.onboarding.is_none());
+        app.fixture_update(
+            json!({"op":"catalog","sessions":[],"projects":[]}),
+            window,
+            cx,
+        );
+        assert!(!app.native_host());
+    });
+    h.draw();
+    let services: Vec<_> = std::iter::from_fn(|| requests.try_recv().ok())
+        .filter_map(|command| match command.request {
+            Request::Service { service, .. } => Some(service),
+            _ => None,
+        })
+        .collect();
+    for name in ["inbox", "tasks", "usage"] {
+        assert!(
+            services.contains(&name),
+            "missing {name} after handoff: {services:?}"
+        );
+    }
+}
+
+#[test]
+fn native_global_search_and_general_settings_stay_in_rust() {
+    use crate::host::Host;
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(zh, dark, width, height, vec![]);
+        let (fixture, _, mut dispatch) = Host::native_fixture(zh, false);
+        let mut sent = h.update(|app, window, cx| {
+            app.host = Some(fixture);
+            app.live = Some(Default::default());
+            app.page = Page::Chat;
+            let sent = dispatch(app, window, cx);
+            app.navigate(Page::Settings, window, cx);
+            sent
+        });
+        h.draw();
+        sent.extend(h.update(&mut dispatch));
+        h.window.simulate_keystroke("ctrl-f");
+        for query in ["theme", "remote", "sync"] {
+            h.window.simulate_keystroke("ctrl-a");
+            h.window.simulate_input(query);
+            h.draw();
+            h.read(|app, _| assert_eq!(app.settings.search_query(), query));
+            sent.extend(h.update(&mut dispatch));
+        }
+        h.update(|app, window, cx| {
+            app.navigate(Page::Chat, window, cx);
+            app.begin_search(crate::search::Mode::Global, window, cx);
+        });
+        h.draw();
+        sent.extend(h.update(&mut dispatch));
+        h.draw();
+        sent.extend(h.update(&mut dispatch));
+        h.window.simulate_input("Oinas");
+        h.draw();
+        h.app.advance_clock(std::time::Duration::from_millis(500));
+        h.draw();
+        sent.extend(h.update(&mut dispatch));
+        assert!(sent.iter().any(|a| a == "search.search"), "{sent:?}");
+        assert!(sent.iter().any(|a| a == "search.resources"), "{sent:?}");
+        assert!(sent.iter().any(|a| a == "bots.list"), "{sent:?}");
+    }
+}
+
+#[test]
+#[ignore = "seeds persisted threads with development host modules before starting the UI"]
+fn native_saved_session_and_archive_search_stay_in_rust() {
+    use crate::host::Host;
+
+    let mut h = Harness::new(false, false, 1380., 860., vec![]);
+    let (fixture, _, mut dispatch) = Host::native_fixture(false, true);
+    let mut sent = h.update(|app, window, cx| {
+        app.demo = false;
+        app.host = Some(fixture);
+        app.live = Some(Default::default());
+        app.page = Page::Chat;
+        let sent = dispatch(app, window, cx);
+        let index = app.session_index_by_key("active-example").unwrap();
+        app.open_session(index, window, cx);
+        sent
+    });
+    for _ in 0..3 {
+        h.draw();
+        sent.extend(h.update(&mut dispatch));
+    }
+    h.read(|app, _| {
+        let session = &app.sessions[app.active];
+        assert!(session.live.current(), "{sent:?}");
+        assert!(!session.messages.is_empty(), "{sent:?}");
+    });
+    h.update(|app, window, cx| app.begin_search(crate::search::Mode::Global, window, cx));
+    h.draw();
+    for target in ["global-scope-1", "global-search-archived"] {
+        h.window
+            .simulate_click(bounds(target).unwrap().center(), MouseButton::Left);
+        h.draw();
+        sent.extend(h.update(&mut dispatch));
+    }
+    h.window.simulate_input("Handoff");
+    h.draw();
+    h.app.advance_clock(std::time::Duration::from_millis(500));
+    h.draw();
+    sent.extend(h.update(&mut dispatch));
+    h.draw();
+    assert!(sent.iter().any(|a| a == "search.search"), "{sent:?}");
+    assert!(bounds("global-selected-item").is_ok(), "{sent:?}");
+    h.window.simulate_keystroke("enter");
+    for _ in 0..3 {
+        h.draw();
+        sent.extend(h.update(&mut dispatch));
+    }
+    assert!(sent.iter().any(|a| a == "sessions.archives"), "{sent:?}");
+}
+
+#[test]
+fn native_project_open_edit_and_save_use_the_same_folder() {
+    use crate::{files_live::Document, host::Host};
+    use std::fs;
+
+    const PATH: &str = "story.txt";
+    for (zh, dark, width, height) in CASES {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("My folder");
+        fs::create_dir_all(&project).unwrap();
+        let file = project.join(PATH);
+        fs::write(&file, "first line").unwrap();
+
+        let mut h = Harness::new(zh, dark, width, height, vec![]);
+        let (fixture, _, mut dispatch) = Host::native_fixture(zh, false);
+        let mut sent = h.update(|app, window, cx| {
+            app.host = Some(fixture);
+            app.live = Some(Default::default());
+            app.page = Page::Chat;
+            let sent = dispatch(app, window, cx);
+            app.open_live_project(project.to_str().unwrap(), cx);
+            sent
+        });
+        h.draw();
+        sent.extend(h.update(&mut dispatch));
+        h.draw();
+        sent.extend(h.update(&mut dispatch));
+        h.update(|app, _, cx| {
+            assert!(app.open_live_file(PATH, true, cx), "{sent:?}");
+        });
+        h.draw();
+        sent.extend(h.update(&mut dispatch));
+        h.draw();
+        h.update(|app, window, cx| {
+            let workspace = &app.live_files.projects[&app.file_project_index().unwrap()];
+            let Document::Text(doc) = &workspace.documents[PATH] else {
+                panic!("missing text document after {sent:?}");
+            };
+            let editor = doc.editor.read(cx);
+            assert_eq!(editor.value().as_ref(), "first line");
+            editor.focus_handle(cx).focus(window, cx);
+        });
+        h.draw();
+        h.window.simulate_keystroke("ctrl-end");
+        h.window.simulate_input(" saved");
+        h.draw();
+        h.window.simulate_keystroke("ctrl-s");
+        h.draw();
+        sent.extend(h.update(&mut dispatch));
+        assert!(sent.iter().any(|a| a == "files.read"), "{sent:?}");
+        assert!(sent.iter().any(|a| a == "files.write"), "{sent:?}");
+        assert_eq!(fs::read_to_string(file).unwrap(), "first line saved");
     }
 }

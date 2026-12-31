@@ -3,7 +3,6 @@
 import os from 'node:os'
 import path from 'node:path'
 import { cp, mkdir, rename, rm, stat } from 'node:fs/promises'
-import type { PluginRemoteAnswer, PluginRemoteCall } from '@shared/plugin-remote'
 import type { HostBridgeAnswer, HostBridgeCall } from '@shared/host-dispatch'
 import type { HostToMain, NodeRuntime } from '@shared/host-control'
 import type { Platform } from '@shared/platform'
@@ -101,8 +100,6 @@ export interface HostOptions {
   usageReads?: NativeUsageReads
   /** 可选跨机调度桥覆盖（测试可直接直连另一台 TestHost，无需经过 Electron 主进程）。 */
   hostBridge?: (call: HostBridgeCall) => Promise<HostBridgeAnswer>
-  /** 可选插件远程数据原语调用覆盖（便于单元测试直连模拟端，无需经主进程转发）。 */
-  pluginRemote?: (pluginId: string, call: PluginRemoteCall) => Promise<PluginRemoteAnswer>
   usageTimings?: Partial<UsageTimings>
   /** The agents' log readers, for the manager; the worker has its own. */
   usageReaders?: readonly LogReader[]

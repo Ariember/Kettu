@@ -32,30 +32,23 @@ import {
   grantLevel,
   botMoveBundle,
   botPage,
-  externalMaxLevel,
   botWebhookInput,
   webhookId,
 } from '../bots'
 import { botGroupId, botGroupName, botIdList } from '../bot-groups'
-import { promptContent, botChannelKeyField } from '../sessions'
+import { promptContent } from '../sessions'
 import { t } from '../../i18n'
 import {
   BOT_CHAT_TITLE_CHARS,
+  BOT_CHANNEL_REPLY_CHARS,
   BOT_AVATAR_MIME_TYPES,
   type BotAvatarMimeType,
   isBotAvatarPalette,
-  normalizeBotChannelConfig,
-  type BotChannelConfig,
-  type BotChannelBindingPatch,
-  parseBotChannelProject,
-  normalizeBotChannels,
   normalizeBotGrantHolds,
-  BOT_CHANNEL_REPLY_CHARS,
   type BotWebhookInput,
   BOT_SPACE_ADD_MAX_BYTES,
 } from '@shared/bots'
 import { MAX_PROJECT_GROUPS } from '@shared/project-groups'
-import { parseRolePatch } from '@shared/bot-channel-roles'
 import { isBotDeliveryAction } from '@shared/bot-delivery'
 import {
   isValidAvatarPackId,
@@ -63,11 +56,6 @@ import {
   type PackAvatarBundle,
   validatePackAvatarBundle,
 } from '@shared/avatar-packs'
-import {
-  parseBotChannelKey,
-  isBotChannelReplyLength,
-  isBotChannelReplySend,
-} from '@shared/plugin-bot-channels'
 import { memoryDecision } from '../memory'
 import { externalBotValidators } from '../external-bots'
 import { isControlOutcome, isSurfaceAccessDecision } from '@shared/control'
@@ -297,10 +285,6 @@ export function botsValidators(
     'bots.webhookCalls': (params) => {
       const o = fields(params)
       return { ...botPage(o), webhookId: webhookId(o) }
-    },
-    'bots.channelGroups': (params) => {
-      const o = fields(params)
-      return { ...botPage(o), channelKey: botChannelKeyField(o) }
     },
     'bots.show': (params) => {
       const o = fields(params)
@@ -788,140 +772,11 @@ export function botsValidators(
     },
     'bots.detachSession': (params) => ({ sessionId: sessionId(fields(params)) }),
     'bots.copyAsMySession': (params) => ({ sessionId: sessionId(fields(params)) }),
-    'bots.channelsList': none,
-    'bots.channelConfigure': (params) => {
-      const o = fields(params)
-      const channelKey = string(o, 'channelKey', 160)
-      if (!parseBotChannelKey(channelKey)) {
-        throw invalidParams('channelKey must be a plugin Bot channel key')
-      }
-      const rawConfig = fields(o.config)
-      const normalized = normalizeBotChannelConfig(rawConfig)
-      const config: Partial<BotChannelConfig> = {}
-      if ('enabled' in rawConfig) config.enabled = normalized.enabled
-      if ('defaultBotId' in rawConfig) config.defaultBotId = normalized.defaultBotId
-      if ('ownerIds' in rawConfig) config.ownerIds = normalized.ownerIds
-      if ('allowGroupMention' in rawConfig) config.allowGroupMention = normalized.allowGroupMention
-      if ('allowedChatIds' in rawConfig) config.allowedChatIds = normalized.allowedChatIds
-      return { channelKey, config }
-    },
-    'bots.channelBind': (params) => {
-      const o = fields(params)
-      const botId = string(o, 'botId', ID_CHARS)
-      const channelKey = string(o, 'channelKey', 160)
-      if (!parseBotChannelKey(channelKey)) {
-        throw invalidParams('channelKey must be a plugin Bot channel key')
-      }
-      const raw = fields(o.binding)
-      const binding: BotChannelBindingPatch = {}
-      if ('enabled' in raw) binding.enabled = raw.enabled === true
-      if ('replyMode' in raw) {
-        // Clients from before group replies could wait sent `summary` or `full`: sent at that length.
-        if (isBotChannelReplyLength(raw.replyMode)) {
-          binding.replyMode = 'auto'
-          binding.replyLength = raw.replyMode
-        } else if (isBotChannelReplySend(raw.replyMode)) {
-          binding.replyMode = raw.replyMode
-        } else {
-          throw invalidParams('replyMode must be review_first, auto or kettu_only')
-        }
-      }
-      if ('replyLength' in raw) {
-        if (!isBotChannelReplyLength(raw.replyLength)) {
-          throw invalidParams('replyLength must be summary or full')
-        }
-        binding.replyLength = raw.replyLength
-      }
-      if ('start' in raw) {
-        if (raw.start === null) binding.start = null
-        else {
-          const start = botChatStart(raw.start)
-          if (!start.agentId) throw invalidParams('start must name an agent')
-          binding.start = start
-        }
-      }
-      if ('project' in raw) {
-        if (raw.project === null) binding.project = null
-        else {
-          const project = parseBotChannelProject(raw.project)
-          if (!project) throw invalidParams('project must name a host and a path')
-          binding.project = project
-        }
-      }
-      if ('scope' in raw) {
-        const normalized = normalizeBotChannels({
-          [channelKey]: { enabled: true, scope: raw.scope },
-        })
-        binding.scope = normalized[channelKey]?.scope ?? []
-      }
-      if (raw.maxLevel !== undefined) binding.maxLevel = externalMaxLevel(raw.maxLevel)
-      const roles = parseRolePatch(raw)
-      if (!roles) throw invalidParams('access must be ignore, ask or act by role')
-      return { botId, channelKey, binding: { ...binding, ...roles } }
-    },
     'bots.grantConfirm': (params) => {
       const o = fields(params)
       const [grant] = normalizeBotGrantHolds([o.grant])
       if (!grant) throw invalidParams('grant must name an SSH server, a channel or a webhook')
       return { botId: string(o, 'botId', ID_CHARS), grant }
-    },
-    'bots.channelTest': (params) => {
-      const o = fields(params)
-      const botId = optionalString(o, 'botId', ID_CHARS)
-      return { channelKey: botChannelKeyField(o), ...(botId ? { botId } : {}) }
-    },
-    'bots.channelPairStart': (params) => {
-      const o = fields(params)
-      const botId = optionalString(o, 'botId', ID_CHARS)
-      return { channelKey: botChannelKeyField(o), ...(botId ? { botId } : {}) }
-    },
-    'bots.channelConnect': (params) => {
-      const o = fields(params)
-      const raw = fields(o.credentials)
-      const entries = Object.entries(raw)
-      if (entries.length > 16) throw invalidParams('Too many credentials')
-      const credentials: Record<string, string> = {}
-      for (const [key, value] of entries) {
-        if (!/^[a-z][a-zA-Z0-9_]{0,63}$/.test(key) || typeof value !== 'string') {
-          throw invalidParams('credentials must be texts by field key')
-        }
-        if (value.length > 4096) throw invalidParams(`${key} is too long`)
-        credentials[key] = value
-      }
-      return {
-        botId: string(o, 'botId', ID_CHARS),
-        channelKey: botChannelKeyField(o),
-        credentials,
-      }
-    },
-    'bots.channelDisconnect': (params) => {
-      const o = fields(params)
-      return { botId: string(o, 'botId', ID_CHARS), channelKey: botChannelKeyField(o) }
-    },
-    'bots.channelOwnerUnbind': (params) => {
-      const o = fields(params)
-      return {
-        botId: string(o, 'botId', ID_CHARS),
-        channelKey: botChannelKeyField(o),
-        ownerId: string(o, 'ownerId', 200),
-      }
-    },
-    'bots.channelGroupAnswer': (params) => {
-      const o = fields(params)
-      return {
-        botId: string(o, 'botId', ID_CHARS),
-        channelKey: botChannelKeyField(o),
-        chatId: string(o, 'chatId', 200),
-        join: flag(o, 'join'),
-      }
-    },
-    'bots.channelGroupRemove': (params) => {
-      const o = fields(params)
-      return {
-        botId: string(o, 'botId', ID_CHARS),
-        channelKey: botChannelKeyField(o),
-        chatId: string(o, 'chatId', 200),
-      }
     },
     'bots.channelReplyAnswer': (params) => {
       const o = fields(params)

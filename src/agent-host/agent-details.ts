@@ -674,7 +674,6 @@ export function configLocations(
         { id: 'settings', candidates: [p.join(folder, 'settings.json')], env: null },
       ]
     }
-    case 'plugin':
     case 'external':
     case 'fake-agent':
       return []

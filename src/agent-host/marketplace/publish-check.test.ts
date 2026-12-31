@@ -8,7 +8,6 @@ import { LISTING_LINE_CHARS, PUBLISH_LIMITS } from '@shared/market-publish'
 import { THEME_PACKAGE_MAX_BYTES, THEME_PACKAGE_MAX_FILES } from '@shared/themes'
 import { hostKernel } from '../native-kernel'
 import { NativeZipError } from '../native-zip'
-import { png } from '../plugins/icon-fixture'
 import {
   checkFolder,
   describe as describeText,
@@ -87,285 +86,11 @@ describe('checkFolder', () => {
     ])
   })
 
-  it('offers a Claude Code or Codex plugin for conversion, and refuses a folder it knows nothing of', async () => {
-    for (const [manifest, harness] of [
-      ['.claude-plugin/plugin.json', 'claude-code'],
-      ['.codex-plugin/plugin.json', 'codex'],
-    ] as const) {
-      const folder = await put(
-        { [manifest]: JSON.stringify({ name: 'tools', version: '1.0.0' }), 'SKILL.md': SKILL },
-        path.join(root, manifest.split('/')[0]!),
-      )
-      const plugin = await checkFolder(folder, APP)
-      expect(plugin.kind).toBeNull()
-      expect(plugin.convertible).toBe(harness)
-      expect(plugin.files).toEqual([])
-      expect(plugin.problems.map((p) => p.message)).toEqual([
-        expect.stringContaining('plugin. The Kettu Marketplace takes Kettu plugins'),
-      ])
-    }
+  it('refuses a folder it knows nothing of', async () => {
     const other = await put({ 'README.md': 'hi' }, path.join(root, 'other'))
     const check = await checkFolder(other, APP)
     expect(check.kind).toBeNull()
-    expect(check.convertible).toBeNull()
     expect(check.problems[0]!.message).toMatch(/cannot tell what this folder is/)
-  })
-
-  describe('a Kettu plugin', () => {
-    const SCHEMA = 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json'
-    const MCP_SCHEMA = 'https://agent-plugins.org/schemas/1.0.0/mcp.schema.json'
-    const plugin = (extra: Record<string, unknown> = {}, entry: Record<string, unknown> = {}) =>
-      JSON.stringify({
-        $schema: SCHEMA,
-        name: 'review-kit',
-        version: '1.0.0',
-        description: 'Reviews a change.',
-        extensions: { 'sh.kettu': { format: 1, ...entry } },
-        ...extra,
-      })
-    const files = (): Record<string, string> => ({
-      'plugin.json': plugin(),
-      'skills/review/SKILL.md': '---\nname: review\ndescription: Reviews.\n---\nReview.\n',
-      'mcp.json': JSON.stringify({
-        $schema: MCP_SCHEMA,
-        mcpServers: {
-          tracker: { type: 'streamable-http', url: 'https://tracker.example.com/mcp' },
-        },
-      }),
-      'sh.kettu/commands/ship.md': '---\ndescription: Ships it.\n---\nShip.',
-      'sh.kettu/roles/reviewer.md': '---\ndescription: Reviews.\n---\nBe strict.',
-    })
-
-    it('is read by the plugin reader, as the install reads it', async () => {
-      await put(files())
-      const check = await checkFolder(root, APP)
-      expect(check.problems).toEqual([])
-      expect(check).toMatchObject({
-        kind: 'agent-plugin',
-        manifest: 'plugin.json',
-        slug: 'review-kit',
-        name: 'review-kit',
-        description: 'Reviews a change.',
-        version: '1.0.0',
-        convertible: null,
-        adds: [
-          { label: 'skills', items: ['review'] },
-          { label: 'servers', items: ['tracker'] },
-          { label: 'commands', items: ['ship'] },
-          { label: 'roles', items: ['reviewer'] },
-        ],
-        runs: ['https://tracker.example.com/mcp'],
-      })
-      expect(check.plugin).toMatchObject({ script: null, permissions: [] })
-      expect(check.files.map((file) => file.path)).toContain('plugin.json')
-    })
-
-    it('notes whether the Marketplace shows its icon, which never stops a publish', async () => {
-      await put(files())
-      const none = await checkFolder(root, APP)
-      expect(none.problems).toEqual([])
-      expect(none.icon).toEqual({
-        result: 'skipped',
-        path: null,
-        note: expect.stringContaining('assets/icon.png'),
-      })
-
-      await put({ 'assets/icon.png': png(128) })
-      const small = await checkFolder(root, APP)
-      expect(small.problems).toEqual([])
-      expect(small.icon).toEqual({
-        result: 'skipped',
-        path: 'assets/icon.png',
-        note: 'assets/icon.png is 128 x 128 px, not between 256 and 1024 px',
-      })
-
-      await put({ 'assets/icon.png': png(512) })
-      expect((await checkFolder(root, APP)).icon).toEqual({
-        result: 'passed',
-        path: 'assets/icon.png',
-        note: '512 x 512 px',
-      })
-    })
-
-    it('lists a script with its permissions apart from what it adds', async () => {
-      await put({
-        ...files(),
-        'plugin.json': plugin({}, { script: './sh.kettu/main.js', api: 1, permissions: ['tools'] }),
-        'sh.kettu/main.js': 'export default {}',
-      })
-      const check = await checkFolder(root, APP)
-      expect(check.problems).toEqual([])
-      expect(check.plugin?.script).toEqual({ entry: 'sh.kettu/main.js', api: 1 })
-      expect(check.adds.at(-1)).toEqual({ label: 'script', items: ['tools'] })
-    })
-
-    it('lists the systems of a program of its own, which has to be a released file', async () => {
-      const source = 'https://github.com/bea/pulse'
-      const released = {
-        platform: 'linux',
-        arch: 'x64',
-        url: `${source}/releases/download/v1/pulse`,
-        sha256: 'ab'.repeat(32),
-        size: 5,
-      }
-      const local = { platform: 'win32', arch: 'arm64', path: 'build/pulse.exe' }
-      const own = (programs: unknown[]) =>
-        plugin({}, { permissions: ['native'], native: { source, start: 'auto', programs } })
-      await put({ ...files(), 'plugin.json': own([released]) })
-      const check = await checkFolder(root, APP)
-      expect(check.problems).toEqual([])
-      expect(check.adds.at(-1)).toEqual({ label: 'native', items: ['linux x64'] })
-      expect(check.runs).toContain('pulse')
-
-      await put({ ...files(), 'plugin.json': own([released, local]) })
-      expect((await checkFolder(root, APP)).problems).toEqual([
-        expect.objectContaining({ path: 'plugin.json', message: expect.stringContaining('path') }),
-      ])
-    })
-
-    it('gives the reader’s reason when the package cannot be installed', async () => {
-      await put({ ...files(), 'plugin.json': plugin({ name: 'Not A Name' }) })
-      const check = await checkFolder(root, APP)
-      expect(check.problems).toEqual([
-        expect.objectContaining({ path: 'plugin.json', message: expect.stringContaining('name') }),
-      ])
-      expect(check.slug).toBeNull()
-    })
-
-    it('needs the manifest’s description and a version', async () => {
-      await put({
-        ...files(),
-        'plugin.json': plugin({ description: undefined, version: undefined }),
-      })
-      const check = await checkFolder(root, APP)
-      expect(check.problems.map((p) => p.message)).toEqual([
-        'It has no description.',
-        'It has no version.',
-      ])
-    })
-
-    it('blocks a skill or server an install would leave out', async () => {
-      await put({
-        ...files(),
-        'skills/bare/SKILL.md': '---\nname: bare\n---\nNo description.\n',
-        'mcp.json': JSON.stringify({
-          $schema: MCP_SCHEMA,
-          mcpServers: {
-            loose: { command: 'node' },
-            tracker: { type: 'sse', url: 'https://t.example.com/sse' },
-          },
-        }),
-      })
-      const check = await checkFolder(root, APP)
-      expect(check.problems.map((p) => [p.path, p.message])).toEqual([
-        ['skills/bare/SKILL.md', expect.stringContaining('skills/bare')],
-        ['mcp.json', expect.stringContaining('loose')],
-      ])
-    })
-
-    it('publishes a Codex plugin that is in this format as it is', async () => {
-      await put({ ...files(), '.codex-plugin/plugin.json': JSON.stringify({ name: 'old' }) })
-      const check = await checkFolder(root, APP)
-      expect(check.kind).toBe('agent-plugin')
-      expect(check.convertible).toBeNull()
-      expect(check.problems).toEqual([])
-    })
-
-    it('finds a secret in any file of it', async () => {
-      await put({ ...files(), 'notes.md': `token ghp_${'a1b2c3d4e5'.repeat(4)}\n` })
-      const check = await checkFolder(root, APP)
-      expect(check.problems.map((p) => p.path)).toEqual(['notes.md'])
-    })
-
-    it('validates catalog metadata, native descriptors, syncBackend, and extended permissions cleanly', async () => {
-      await put({
-        ...files(),
-        'plugin.json': plugin(
-          {
-            category: 'productivity',
-            i18n: { ja: { title: 'Review Kit JA', description: 'Japanese summary.' } },
-            locales: { 'zh-CN': { title: 'Review Kit ZH', description: 'Chinese summary.' } },
-          },
-          {
-            category: 'development',
-            tags: ['git', 'review', 'Git'],
-            locales: { en: { title: 'Review Kit', description: 'Reviews changes.' } },
-            native: { platforms: ['darwin'], binary: 'review-helper' },
-            script: './sh.kettu/main.js',
-            api: 1,
-            permissions: ['remote.hosts', 'remote.stream', 'remote.forward', 'usage.read'],
-            syncBackend: {
-              id: 'webdav',
-              title: { en: 'WebDAV Vault' },
-              description: { en: 'Encrypted WebDAV sync backend' },
-            },
-          },
-        ),
-        'sh.kettu/main.js': 'export default {}',
-        'sh.kettu/native.json': JSON.stringify({
-          id: 'sh.kettu.review-helper',
-          platforms: ['darwin'],
-        }),
-        'sh.kettu/templates/report/template.json': JSON.stringify({
-          name: 'Review Report',
-          type: 'document',
-          description: 'Structured review report.',
-        }),
-        'sh.kettu/templates/report/document.md': '# Report\n',
-      })
-      const check = await checkFolder(root, APP)
-      expect(check.problems).toEqual([])
-      expect(check.plugin?.warnings).toEqual([])
-      expect(check.category).toBe('development')
-      expect(check.tags).toEqual(['git', 'review'])
-      expect(check.native).toBe(true)
-      expect(check.locales).toMatchObject({
-        en: { name: 'Review Kit', description: 'Reviews changes.' },
-        'zh-CN': { name: 'Review Kit ZH', description: 'Chinese summary.' },
-        ja: { name: 'Review Kit JA', description: 'Japanese summary.' },
-      })
-      expect(check.adds).toContainEqual({ label: 'templates', items: ['report'] })
-    })
-
-    it('reports problems for invalid tags, locales, native field, or malformed native.json', async () => {
-      const badTags = await put(
-        { ...files(), 'plugin.json': plugin({}, { tags: ['ok', 'a'.repeat(33)] }) },
-        path.join(root, 'bad-tags'),
-      )
-      expect((await checkFolder(badTags, APP)).problems).toEqual([
-        expect.objectContaining({ path: 'plugin.json', message: expect.stringContaining('tags') }),
-      ])
-
-      const badLocales = await put(
-        { ...files(), 'plugin.json': plugin({ locales: { 'bad tag': { title: 'X' } } }) },
-        path.join(root, 'bad-locales'),
-      )
-      expect((await checkFolder(badLocales, APP)).problems).toEqual([
-        expect.objectContaining({
-          path: 'plugin.json',
-          message: expect.stringContaining('locales'),
-        }),
-      ])
-
-      const badNative = await put(
-        { ...files(), 'plugin.json': plugin({}, { native: {} }) },
-        path.join(root, 'bad-native'),
-      )
-      expect((await checkFolder(badNative, APP)).problems).toEqual([
-        expect.objectContaining({
-          path: 'plugin.json',
-          message: expect.stringContaining('native'),
-        }),
-      ])
-
-      const badNativeFile = await put(
-        { ...files(), 'sh.kettu/native.json': '{invalid' },
-        path.join(root, 'bad-native-file'),
-      )
-      expect((await checkFolder(badNativeFile, APP)).problems).toEqual([
-        expect.objectContaining({ path: 'sh.kettu/native.json' }),
-      ])
-    })
   })
 
   describe('a workflow', () => {
@@ -999,22 +724,25 @@ describe('a listing’s text in every kind', () => {
     expect(check.files.map((file) => file.path)).toContain('.kettu/listing.json')
   })
 
-  it('lets a plugin’s .kettu/listing.json win over its sh.kettu entry', async () => {
+  it('lets a workflow’s .kettu/listing.json win over its workflow.yaml fields', async () => {
     await put({
-      'plugin.json': JSON.stringify({
-        $schema: 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json',
-        name: 'review-kit',
-        version: '1.0.0',
-        description: 'Reviews a change.',
-        extensions: {
-          'sh.kettu': {
-            format: 1,
-            category: 'productivity',
-            tags: ['old'],
-            locales: { 'zh-CN': { title: '旧名字', description: '旧的简介。' } },
-          },
-        },
-      }),
+      'workflow.yaml': `format: 1
+name: Review kit
+description: Reviews a change.
+category: productivity
+tags: [old]
+locales:
+  zh-CN:
+    name: 旧名字
+    description: 旧的简介。
+steps:
+  - id: review
+    name: Review
+    prompt: Review the change.
+    outcomes:
+      - name: Done
+        end: done
+`,
       '.kettu/listing.json': JSON.stringify({
         category: 'dev',
         locales: { 'zh-CN': { name: '审查工具' } },
@@ -1025,7 +753,6 @@ describe('a listing’s text in every kind', () => {
     expect(check.category).toBe('dev')
     expect(check.tags).toEqual(['old'])
     expect(check.locales?.['zh-CN']).toMatchObject({ name: '审查工具', description: '旧的简介。' })
-    expect(check.plugin?.titles['zh-CN']).toBe('审查工具')
   })
 
   it('reads an MCP server’s .kettu/listing.json beside its server.json', async () => {

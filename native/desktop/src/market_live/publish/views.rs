@@ -1450,7 +1450,7 @@ impl Workbench {
                                     .when(!listing.installable, |el| {
                                         el.child(status_pill(
                                             t,
-                                            t.tr("Legacy plugin", "旧版插件"),
+                                            t.tr("Archived", "已归档"),
                                             PillTone::Warn,
                                         ))
                                     }),
@@ -1526,26 +1526,11 @@ impl Workbench {
         // Hero header
         let listing_for_edit = listing.clone();
 
-        let id_for_convert = listing.id.clone();
         let id_for_origin = listing.id.clone();
         let has_origin = listing.has_origin;
 
         let mut hero_actions = row().gap(px(8.)).flex_wrap();
-        if !taken_down && closed {
-            hero_actions = hero_actions.child(
-                button_base(
-                    "pub-detail-convert",
-                    t.tr("Convert to Kettu plugin", "转换为 Kettu 插件"),
-                    Some("PlugSocketIcon"),
-                    BtnVariant::Primary,
-                    BtnSize::Sm,
-                    t,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.request_publish_convert_listing(id_for_convert.clone(), cx);
-                })),
-            );
-        } else if !taken_down {
+        if !taken_down && !closed {
             if has_origin {
                 hero_actions = hero_actions.child(
                     button_base(
@@ -1815,8 +1800,8 @@ impl Workbench {
                             .text_size(px(12.5))
                             .text_color(t.c("shell-ink"))
                             .child(t.tr(
-                                "This legacy harness plugin no longer accepts new versions. Convert it into a Kettu plugin to keep publishing.",
-                                "该旧版插件不再接受新版本，请将其转换为 Kettu 插件以继续发布。",
+                                "This archived listing no longer accepts new versions.",
+                                "该归档条目不再接受新版本。",
                             )),
                     ),
             );

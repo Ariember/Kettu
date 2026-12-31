@@ -483,8 +483,6 @@
       "removed": "Uninstalled theme {{name}}",
       "loadFailed": "The theme “{{id}}” couldn’t load",
       "loadFailedDescription": "Kettu’s theme shows instead: {{reason}}.",
-      "pluginLoadFailed": "The plugin theme \"{{id}}\" from {{plugin}} could not load",
-      "pluginLoadFailedDescription": "It was skipped: {{reason}}.",
       "useBuiltIn": "Use Kettu",
       "restoreDefaultTitle": "Custom theme active",
       "restoreDefaultDescription": "Switch back to Kettu's built-in theme at any time.",
@@ -815,7 +813,6 @@
       "headingActivity": "Pages in Activity bar",
       "descriptionClassic": "Listed at the top of the sidebar; drag to reorder. Hidden pages still open from Search.",
       "descriptionActivity": "Shown as icons in the Activity bar; drag to reorder. Hidden pages still open from Search. New session stays at the top.",
-      "plugins": "Pages from plugins",
       "overview": "Overview",
       "artifacts": "Artifacts",
       "routines": "Routines",
@@ -842,7 +839,6 @@
       "keywords": "toolbar title bar buttons icons customize order left right show hide more",
       "move": "Move {{name}}",
       "restore": "Restore default",
-      "plugins": "Buttons from plugins",
       "items": {
         "toggle": "Sidebar",
         "history": "Back and Forward",
@@ -1061,26 +1057,6 @@
       "description": "A plan limit at 90%, used up, or reset after it was used up.",
       "keywords": "limit quota plan usage"
     },
-    "plugins": {
-      "name": "Plugins",
-      "description": "What your plugins have to say. Each shows under the plugin’s name.",
-      "keywords": "plugin extension notice alert"
-    },
-    "pluginKinds": {
-      "name": "Kinds from plugins",
-      "description": "What each plugin notifies you of. Turn a kind off, or choose its sound and when it shows.",
-      "keywords": "plugin extension kind notice sound mute background",
-      "badge": "Plugin",
-      "how": "How {{kind}} shows",
-      "when": {
-        "always": "Always",
-        "alwaysHint": "Shows even while an Oinas window is in front.",
-        "background": "Background",
-        "backgroundHint": "Shows only while no Oinas window is in front."
-      },
-      "sound": "Sound",
-      "sameSound": "Same as a finished turn"
-    },
     "toastDuration": {
       "name": "In-app notice duration",
       "description": "How long in-window session notices stay visible while Oinas is focused.",
@@ -1148,7 +1124,7 @@
         "running": "Running · Replaces system notifications while active",
         "starting": "Starting · System notifications stay active until ready",
         "off": "Off · System notifications are active",
-        "notInstalled": "Not installed · Available in Marketplace › Discover › Plugins",
+        "notInstalled": "Not installed · Available in Marketplace",
         "failed": "Stopped · System notifications are active"
       },
       "failed": {
@@ -1158,20 +1134,11 @@
         "untrusted": "The Dynamic Island binary failed signature verification. Notifications show as before."
       }
     },
-    "alsoSent": {
-      "description": "Plugin channels configured on each plugin’s Marketplace page, independent of the switches above.",
-      "keywords": "plugin channel webhook chat",
-      "none": "No notices yet",
-      "open": "Open {{plugin}}, which sends to {{channel}}",
-      "mismatchBadge": "Extra notices on",
-      "mismatchNote": "Still sends {{kinds}}, which are off in system notifications above."
-    },
     "footer": "System notifications appear only while Oinas is in the background; foreground alerts show in-window.",
     "groups": {
       "preview": "Preview",
       "when": "Notify me",
       "how": "How",
-      "alsoSent": "Also sent to",
       "inSession": "In-session alerts"
     },
     "test": "Send a test notification",
@@ -1885,9 +1852,9 @@
     },
     "commandsAndRoles": {
       "commandsName": "Your commands",
-      "commandsDescription": "Slash commands from your local folder; plugin commands appear on each plugin’s page.",
+      "commandsDescription": "Slash commands from your local folder.",
       "rolesName": "Your roles",
-      "rolesDescription": "Custom roles from your local folder; plugin roles appear on each plugin’s page.",
+      "rolesDescription": "Custom roles from your local folder.",
       "keywords": "commands roles slash prompt markdown folder custom",
       "commandsCount_one": "{{count}} command",
       "commandsCount_other": "{{count}} commands",
@@ -2870,11 +2837,7 @@
         "description": "Add custom or relay model IDs that do not appear in the built-in list.",
         "addButton": "Add model ID…"
       }
-    },
-    "fromPlugin": "From {{plugin}}",
-    "plugin": "Plugin",
-    "pluginNote": "It added this agent, which leaves with it.",
-    "openPlugin": "Open plugin"
+    }
   },
   "about": {
     "version": {
@@ -2967,8 +2930,8 @@
     },
     "autoUpdateSafeExtensions": {
       "name": "Auto-update safe extensions",
-      "description": "Automatically update skills and unchanged-permission plugins in the background. Desktop plugins, permission expansions and new workflow versions always wait for you.",
-      "keywords": "marketplace plugins skills extensions auto update background"
+      "description": "Automatically update skills and unchanged-permission extensions in the background. Native desktop features, permission expansions and new workflow versions always wait for you.",
+      "keywords": "marketplace skills extensions auto update background"
     },
     "github": {
       "name": "GitHub",
@@ -5234,16 +5197,12 @@
       "keywords": "bot memory independent layer on off"
     },
     "providers": {
-      "keywords": "memory backend provider storage routing plugin builtin markdown",
+      "keywords": "memory backend provider storage routing builtin markdown",
       "rowName": "Memory provider",
-      "noPluginsDesc": "Using Oinas built-in (Markdown files). Install a plugin to connect an external memory service.",
-      "browsePlugins": "Browse memory plugins",
       "builtin": "Built-in (Local Markdown)",
       "builtinOption": "Oinas built-in (Markdown)",
       "inherit": "Follow default backend",
       "followDefault": "Follow default ({{name}})",
-      "configurePlugin": "Configure plugin",
-      "morePlugins": "More plugins",
       "supportsLayers": "Supports {{layers}}",
       "routedPartialToast": "{{name}} only supports {{layers}} — applied as a per-layer override; other layers stay on {{defaultName}}.",
       "syncBoundaryNote": "Managed by {{provider}}. This layer is excluded from Kettu E2EE Cloud Sync.",
@@ -5301,7 +5260,6 @@
       "missingBody": "Install this plugin to restore access to this layer, or switch back to Oinas built-in. Your local Markdown files are untouched.",
       "errorTitle": "{{provider}} is unavailable",
       "errorBody": "Check the plugin’s status and settings, or switch this layer back to Oinas built-in. Your local Markdown files are untouched.",
-      "openPluginSettings": "Open plugin settings",
       "switchToBuiltin": "Switch back to Oinas built-in",
       "switchedBuiltinToast": "Switched {{layer}} back to Oinas built-in"
     },
@@ -6125,8 +6083,7 @@
         "confirmAction": "Remove"
       },
       "offEverywhere": "Off, in no menu",
-      "rename": "Rename",
-      "pluginNote": "Its key and address are set in the plugin. An agent uses it once you turn it on for that agent."
+      "rename": "Rename"
     },
     "agents": {
       "title": "Used in",
@@ -6381,7 +6338,7 @@
     }
   },
   "sync": {
-    "keywords": "cloud sync e2ee encryption recovery key master gate approval conflict snapshot rollback settings themes skills mcp workflows commands roles plugins bot routines ssh providers vault",
+    "keywords": "cloud sync e2ee encryption recovery key master gate approval conflict snapshot rollback settings themes skills mcp workflows commands roles bot routines ssh providers vault",
     "age": {
       "justNow": "just now",
       "minutesAgo": "{{count}} min ago",
@@ -6416,7 +6373,6 @@
       "gateTitle": "{{count}} executable config(s) awaiting approval",
       "badgeTodo": "Pending",
       "partMcp": "{{count}} local MCP command(s)",
-      "partPlugin": "{{count}} native plugin(s)",
       "partWorkflow": "{{count}} new/updated workflow(s)",
       "fromSource": "From {{source}}",
       "reviewGate": "Review & approve",
@@ -6461,17 +6417,13 @@
         "name": "Slash commands & agent roles",
         "description": "Custom slash-command and role Markdown files; concurrent edits keep both copies."
       },
-      "plugins": {
-        "name": "Installed plugin manifest",
-        "description": "Marketplace and GitHub plugin list plus non-secret settings; excludes local dev plugins."
-      },
       "memory": {
         "name": "Global, project & Bot memories",
         "description": "Syncs global, project (matched by repo/folder name), and Bot memory end-to-end."
       },
       "secrets": {
         "name": "E2EE Credentials Vault",
-        "description": "End-to-end encrypted provider keys, MCP, plugin, agent env, Bot, SSH, and relay secrets (no device private keys)."
+        "description": "End-to-end encrypted provider keys, MCP, agent env, Bot, SSH, and relay secrets (no device private keys)."
       },
       "hostsNetwork": {
         "name": "Hosts, SSH & relay preferences",
@@ -6530,7 +6482,7 @@
       "autoTrustHandoffName": "Auto-trust paired devices for key handoff",
       "autoTrustHandoffDesc": "Automatically share the sync master key with already-paired devices without re-checking a 6-digit code.",
       "executableGateName": "Require approval for synced executable configs",
-      "executableGateDesc": "Require local approval before activating synced stdio MCPs, plugin scripts, and workflows.",
+      "executableGateDesc": "Require local approval before activating synced stdio MCPs and workflows.",
       "snapshotsName": "Pre-sync local snapshots",
       "snapshotsCatalogDesc": "Automatic local rollback backups saved before applying remote changes.",
       "snapshotsDesc": "Keeps a local backup before a sync replaces or deletes anything here: the latest {{max}} from syncs you start and {{max}} from automatic ones.",
@@ -6538,12 +6490,11 @@
     },
     "backend": {
       "group": "Storage backend & live relay push",
-      "description": "Use Kettu’s free zero-knowledge vault, your self-hosted relay, or a storage plugin.",
+      "description": "Use Kettu’s free zero-knowledge vault or your self-hosted relay.",
       "storageName": "Offline encrypted vault backend",
       "storageDesc": "Official zero-knowledge R2 storage, included with every account.",
       "ownRelayStorageDesc": "Store encrypted sync data on your own kettu-relay without a Kettu account.",
       "manageRelay": "Relay settings",
-      "pluginStorageDesc": "Stores end-to-end encrypted ciphertext in the selected third-party backend plugin—works offline from official cloud storage.",
       "officialOption": "Kettu Cloud (Official)",
       "ownRelayOption": "Self-hosted Relay",
       "ownRelayMissingKey": "Missing access key — add it in Relay settings",
@@ -6556,8 +6507,6 @@
       "ownRelayStatefulNote": "E2EE Cloud Sync stays bound to the specific self-hosted relay you choose and will not drift automatically during relay failover.",
       "syncSupportedBadge": "Sync supported",
       "syncUnsupportedBadge": "Sync unavailable",
-      "pluginUnavailableBadge": "Plugin unavailable",
-      "pluginUnavailableDesc": "The configured storage backend plugin is no longer installed or enabled. Choose another backend or re-enable the plugin.",
       "selectBackendPlaceholder": "Choose a backend"
     },
     "danger": {
@@ -6572,7 +6521,7 @@
     "onboarding": {
       "heroGroup": "Enable cloud sync",
       "title": "Enable end-to-end encrypted workspace sync",
-      "description": "Sync preferences, themes, memories, secrets, MCP, workflows, roles, and plugins end-to-end across devices.",
+      "description": "Sync preferences, themes, memories, secrets, MCP, workflows, and roles end-to-end across devices.",
       "startFresh": "Start new cloud sync",
       "masterKeyExistsToast": "A sync master key already exists on this computer. Refreshed to the sync management page.",
       "handoffFromPeer": "Transfer key from online computer",
@@ -6580,13 +6529,13 @@
       "syncedTitle": "Synced with end-to-end encryption",
       "syncedItem1": "Preferences, themes, skills, slash commands and agent roles",
       "syncedItem2": "Global, project and Bot memories plus project metadata",
-      "syncedItem3": "E2EE Credentials Vault (provider keys, MCP/plugin/Bot/SSH secrets)",
-      "syncedItem4": "MCP definitions, workflows, plugins, SSH bookmarks and templates",
+      "syncedItem3": "E2EE Credentials Vault (provider keys, MCP/Bot/SSH secrets)",
+      "syncedItem4": "MCP definitions, workflows, SSH bookmarks and templates",
       "localOnlyTitle": "Always stays local, never uploaded",
       "localOnlyItem1": "Host Ed25519/X25519 identity keys and device private keys",
       "localOnlyItem2": "Kettu account OAuth session tokens and local backup keys",
       "localOnlyItem3": "Local absolute project paths, window bounds and direct ports",
-      "localOnlyItem4": "Full conversation transcripts, search indexes and local dev plugins",
+      "localOnlyItem4": "Full conversation transcripts and search indexes",
       "howKeyGroup": "How new devices get your key",
       "way1Title": "Option 1: Online paired-device transfer (Recommended)",
       "way1Desc": "Online paired devices receive your key over the encrypted channel (or confirm a 6-digit code).",
@@ -6598,21 +6547,15 @@
     "free": {
       "heroGroup": "Sign in or pick a backend",
       "signedOutTitle": "Sign in for free Kettu Cloud E2EE sync, or use your own backend",
-      "signedOutDesc": "Config sync needs a storage backend: sign in for free Kettu Cloud, or use a self-hosted relay or storage plugin (Git / WebDAV / S3).",
+      "signedOutDesc": "Config sync needs a storage backend: sign in for free Kettu Cloud, or use a self-hosted relay.",
       "signInAction": "Sign in to Kettu",
       "useOwnRelay": "Use self-hosted relay",
       "upgradePro": "Manage storage",
-      "browsePlugins": "Browse storage backend plugins",
       "availableGroup": "Available without signing in",
-      "pluginBackendName": "Bring-your-own storage backend plugin (Git / WebDAV / S3)",
-      "pluginBackendDesc": "Store end-to-end encrypted config in your own Git repo, WebDAV, or S3 bucket.",
-      "pluginBackendInstalledDesc_one": "1 storage backend plugin is installed. Choose it to set up end-to-end encrypted sync.",
-      "pluginBackendInstalledDesc_other": "{{count}} storage backend plugins are installed. Choose one to set up end-to-end encrypted sync.",
-      "selectPluginBackend": "Select plugin backend",
       "openMarketplace": "View in Marketplace",
       "useOwnRelayNamed": "Use {{relay}} for sync",
       "proTitle": "End-to-end encrypted cloud sync is free for every account",
-      "proDesc": "Sign in to enable Kettu Cloud zero-knowledge sync (Free 1 GB / Pro 20 GB), or use your self-hosted relay or a third-party storage plugin below."
+      "proDesc": "Sign in to enable Kettu Cloud zero-knowledge sync (Free 1 GB / Pro 20 GB), or use your self-hosted relay below."
     },
     "dialogs": {
       "cancel": "Cancel",
@@ -6621,13 +6564,11 @@
         "description": "These {{count}} item(s) run external commands, native binaries or automated workflows on this computer. Oinas never activates them automatically—check the ones you trust.",
         "empty": "No executable configs are waiting for local approval.",
         "kindMcp": "Local MCP command",
-        "kindPlugin": "Plugin",
         "kindWorkflow": "New / updated workflow",
         "source": "From {{device}}",
         "sourceWithAge": "From {{device}} · {{age}}",
         "permissionsLabel": "Elevated permissions:",
         "noteMcp": "Sanitized definition only: no database passwords or secret env vars are synced. Add credentials locally before starting.",
-        "notePlugin": "Downloads and verifies signed binaries for this platform; no plugin secrets are included.",
         "noteWorkflow": "Future edits that change this workflow’s checksum will ask for local approval again.",
         "rejectSelected": "Reject selected",
         "later": "Not now",
@@ -6683,7 +6624,6 @@
           "workflow": "Workflow conflict",
           "command": "Slash command conflict",
           "role": "Role conflict",
-          "plugin": "Plugin conflict",
           "memory": "Memory conflict",
           "secret": "Credential conflict",
           "project": "Project conflict",
@@ -7116,17 +7056,12 @@
   "roles": {
     "keywords": "role roles persona prompt instructions template custom",
     "groups": {
-      "custom": "Custom roles",
-      "plugins": "Roles from plugins"
+      "custom": "Custom roles"
     },
     "custom": {
       "description": "Saved in marketplace/roles/*.md and synced with Cloud Sync.",
       "empty": "You haven’t created any custom roles yet. Create one from scratch or start from a template below.",
       "templates": "Starter templates:"
-    },
-    "plugins": {
-      "description": "Read-only roles from installed plugins; copy to customize.",
-      "empty": "No roles provided by installed plugins."
     },
     "followCurrent": "Follow current session model",
     "needsSkills": "Skills: {{items}}",

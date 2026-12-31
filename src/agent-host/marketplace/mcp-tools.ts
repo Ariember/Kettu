@@ -28,7 +28,6 @@ import {
 } from '@shared/marketplace'
 import { botToolOf } from '@shared/bot-tools'
 import type { McpCheck } from '@shared/mcp-discovery'
-import { pluginSecretKeys } from '@shared/plugin-secret-refs'
 import { mcpFingerprint } from '@shared/mcp-fingerprint'
 import type { McpCallRecord, McpServerInsight, McpServerLog } from '@shared/mcp-insight'
 import {
@@ -273,8 +272,6 @@ export interface McpToolsDeps {
   mask(serverId: string): (text: string) => string
   /** The names of the server's inputs that have a value in the key store. */
   keysSet(serverId: string): readonly string[]
-  /** The secrets of its plugin a server names and has no value of. */
-  waitsFor(server: MarketServer): readonly string[]
   /** The agents of this host. */
   agents(): readonly AgentStatus[]
   /** The canonical path of one of Kettu's projects on this host; null when it is none. */
@@ -615,7 +612,6 @@ export class McpTools {
     const unset = specInputs(server.spec)
       .filter((input) => !set.has(input.name))
       .map((input) => input.name)
-    const waits = this.deps.waitsFor(server)
     const how =
       server.spec.type === 'http'
         ? `remote (${server.spec.transport})${server.spec.oauth ? ', signs in with OAuth' : ''}`
@@ -633,10 +629,7 @@ export class McpTools {
       `  for ${this.agentsText(server.agents)}; ${projects}\n` +
       `  ${tools ? `${tools.length} tools${off ? `, ${off} off` : ''}${held ? `, ${held} ${HELD_WORDS}` : ''}` : 'tools not listed yet'}; ` +
       `state ${state}; last check: ${checkText(check, mask)}` +
-      (unset.length ? `\n  keys the user has not filled in: ${unset.join(', ')}` : '') +
-      (waits.length
-        ? `\n  waiting for secrets the user has not filled in, in the settings of its plugin: ${waits.join(', ')}`
-        : '')
+      (unset.length ? `\n  keys the user has not filled in: ${unset.join(', ')}` : '')
     return {
       line,
       data: {
@@ -652,7 +645,7 @@ export class McpTools {
         toolsHeld: held,
         state,
         check: check ? checkSummary(check) : null,
-        keysNotSet: [...unset, ...waits],
+        keysNotSet: unset,
       },
     }
   }
@@ -678,10 +671,6 @@ export class McpTools {
       (item) => {
         if ('input' in item) {
           return `${item.name}: in the key store, ${set.has(item.name) ? 'set' : 'not set'}`
-        }
-        const secrets = server.source === 'plugin' ? pluginSecretKeys(item.value) : []
-        if (secrets.length > 0) {
-          return `${item.name}: from its plugin's secret ${secrets.join(', ')}, in the key store`
         }
         return REFERENCE.test(item.value)
           ? `${item.name}: ${item.value}`

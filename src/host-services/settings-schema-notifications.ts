@@ -7,7 +7,6 @@ import {
   NOTIFICATION_SOUND_PRESETS,
   NOTIFICATION_SOUND_TIMINGS,
 } from '@shared/notification-sounds'
-import { isPluginNoticeChoices } from '@shared/plugin-notice-choices'
 import { ISLAND_DISPLAY_MODES, ISLAND_STYLES } from '@shared/settings'
 
 type Check = (value: unknown, path: string) => string | null
@@ -73,10 +72,6 @@ const isNotificationSoundMap: Check = (value, path) => {
   return null
 }
 
-/** By kind of a plugin's notifications, how it shows. */
-const isPluginKinds: Check = (value, path) =>
-  isPluginNoticeChoices(value) ? null : `"${path}" must hold a sound and when for kinds, by name`
-
 export const NOTIFICATIONS_FIELDS: Record<string, Check> = {
   permission: isBoolean,
   turnEnded: isBoolean,
@@ -86,8 +81,6 @@ export const NOTIFICATIONS_FIELDS: Record<string, Check> = {
   botWork: isBoolean,
   updates: isBoolean,
   planLimits: isBoolean,
-  plugins: isBoolean,
-  pluginKinds: isPluginKinds,
   sound: isBoolean,
   soundTiming: oneOf(...NOTIFICATION_SOUND_TIMINGS),
   sounds: isNotificationSoundMap,

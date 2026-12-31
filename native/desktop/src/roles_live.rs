@@ -77,22 +77,6 @@ pub(crate) struct RoleNeeds {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RoleOrigin {
     pub(crate) kind: String,
-    #[serde(default)]
-    pub(crate) plugin_id: Option<String>,
-    #[serde(default)]
-    pub(crate) plugin_name: Option<String>,
-    #[serde(default)]
-    pub(crate) plugin_title: Option<String>,
-}
-
-impl RoleOrigin {
-    pub(crate) fn plugin_label(&self) -> Option<&str> {
-        self.plugin_title
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .or_else(|| self.plugin_name.as_deref().filter(|s| !s.is_empty()))
-            .or_else(|| self.plugin_id.as_deref().filter(|s| !s.is_empty()))
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -119,8 +103,8 @@ impl LiveRole {
         self.origin.kind == "user" && self.editable
     }
 
-    pub(crate) fn is_plugin(&self) -> bool {
-        self.origin.kind == "plugin"
+    fn is_valid_wire(&self) -> bool {
+        self.is_user() && is_valid_role_slug(&self.slug)
     }
 }
 
@@ -128,7 +112,6 @@ impl LiveRole {
 pub(crate) enum EditorKind {
     Create,
     Edit { previous_slug: String },
-    Copy { source_plugin: Option<String> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -431,8 +414,8 @@ pub(crate) fn roles_error_label(code: &str, t: Theme) -> &'static str {
             "该角色在本机已不存在，请刷新列表。",
         ),
         "operation_restricted" => t.tr(
-            "Plugin-provided roles are read-only and cannot be modified or deleted directly.",
-            "插件提供的角色为只读，不能直接修改或删除。",
+            "This role operation is restricted or requires confirmation.",
+            "该角色操作受限或需要先确认。",
         ),
         "empty_text" | "missing_text" => t.tr(
             "Role name and instructions cannot be empty.",
@@ -565,10 +548,6 @@ impl State {
         self.roles.iter().filter(|r| r.is_user())
     }
 
-    pub(crate) fn plugin_roles(&self) -> impl Iterator<Item = &LiveRole> {
-        self.roles.iter().filter(|r| r.is_plugin())
-    }
-
     pub(crate) fn user_slugs(&self) -> Vec<&str> {
         self.user_roles().map(|r| r.slug.as_str()).collect()
     }
@@ -635,9 +614,6 @@ impl State {
             body: draft.instructions.trim().to_owned(),
             origin: RoleOrigin {
                 kind: "user".into(),
-                plugin_id: None,
-                plugin_name: None,
-                plugin_title: None,
             },
             editable: true,
         });
@@ -675,7 +651,7 @@ impl State {
             }
             match result {
                 Ok(value) => match serde_json::from_value::<ListResponse>(value) {
-                    Ok(parsed) => {
+                    Ok(parsed) if parsed.roles.iter().all(LiveRole::is_valid_wire) => {
                         self.roles = parsed.roles;
                         self.loaded_row = Some(id);
                         self.failed_row = None;
@@ -684,7 +660,7 @@ impl State {
                         self.dirty = false;
                         return ApplyOutcome::Updated;
                     }
-                    Err(_) => {
+                    _ => {
                         self.failed_row = Some(id);
                         self.error = Some("invalid_response".into());
                         return ApplyOutcome::Updated;
@@ -709,7 +685,13 @@ impl State {
             match pending.kind {
                 MutationKind::Save { created } => match result {
                     Ok(value) => match serde_json::from_value::<SaveResponse>(value) {
-                        Ok(parsed) => {
+                        Ok(parsed)
+                            if parsed.role.is_valid_wire()
+                                && parsed
+                                    .roles
+                                    .as_ref()
+                                    .is_none_or(|all| all.iter().all(LiveRole::is_valid_wire)) =>
+                        {
                             if parsed.refreshed
                                 && let Some(all) = parsed.roles
                             {
@@ -730,7 +712,7 @@ impl State {
                             self.error = None;
                             return ApplyOutcome::Saved { created };
                         }
-                        Err(_) => {
+                        _ => {
                             self.action_error = Some("invalid_response".into());
                             return ApplyOutcome::Updated;
                         }
@@ -742,7 +724,13 @@ impl State {
                 },
                 MutationKind::Delete { slug } => match result {
                     Ok(value) => match serde_json::from_value::<DeleteResponse>(value) {
-                        Ok(parsed) if parsed.deleted_slug == slug => {
+                        Ok(parsed)
+                            if parsed.deleted_slug == slug
+                                && parsed
+                                    .roles
+                                    .as_ref()
+                                    .is_none_or(|all| all.iter().all(LiveRole::is_valid_wire)) =>
+                        {
                             if parsed.refreshed
                                 && let Some(all) = parsed.roles
                             {
@@ -1129,50 +1117,6 @@ impl Workbench {
         cx.notify();
     }
 
-    pub(crate) fn open_live_role_copy(
-        &mut self,
-        ref_name: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(role) = self
-            .live_roles
-            .roles
-            .iter()
-            .find(|r| r.ref_name == ref_name)
-            .cloned()
-        else {
-            return;
-        };
-        let existing = self.live_roles.user_slugs();
-        let copy_slug = pick_unique_copy_slug(&role.slug, &existing);
-        let agent = role.suggests.agent.clone().unwrap_or_default();
-        let effort = role.suggests.effort.clone().unwrap_or_default();
-        let source_plugin = role.origin.plugin_label().map(str::to_string);
-        let draft = RoleDraftValues {
-            title: role.title,
-            slug: copy_slug,
-            description: role.description,
-            agent: agent.clone(),
-            model: role.suggests.model.unwrap_or_default(),
-            effort: effort.clone(),
-            skills: role.needs.skills,
-            mcp: role.needs.mcp,
-            instructions: role.body,
-        };
-        self.live_roles.mode = RolesViewMode::Editor(EditorContext {
-            kind: EditorKind::Copy { source_plugin },
-            slug_touched: true,
-            show_validation: false,
-            agent,
-            effort,
-        });
-        self.live_roles.action_error = None;
-        self.settings.scroll_epoch = self.settings.scroll_epoch.wrapping_add(1);
-        self.set_live_role_editor_fields(&draft, window, cx);
-        cx.notify();
-    }
-
     pub(crate) fn close_live_role_editor(&mut self, cx: &mut Context<Self>) {
         self.live_roles.leave_editor();
         self.settings.open_menu = None;
@@ -1220,7 +1164,7 @@ impl Workbench {
         let preview = build_preview_markdown(&draft);
         let previous_slug = match &editor.kind {
             EditorKind::Edit { previous_slug } => Some(previous_slug.as_str()),
-            EditorKind::Create | EditorKind::Copy { .. } => None,
+            EditorKind::Create => None,
         };
         let existing_slugs = self.live_roles.user_slugs();
         if validate_role_draft(&draft, previous_slug, &existing_slugs, preview.len()).is_err() {
@@ -1233,7 +1177,7 @@ impl Workbench {
 
         let (mode_wire, created) = match &editor.kind {
             EditorKind::Edit { .. } => ("edit", false),
-            EditorKind::Create | EditorKind::Copy { .. } => ("create", true),
+            EditorKind::Create => ("create", true),
         };
 
         if self.live.is_none() {
@@ -1405,26 +1349,17 @@ impl Workbench {
 mod tests {
     use super::*;
 
-    fn sample_role_json(slug: &str, plugin: bool) -> Value {
+    fn sample_role_json(slug: &str) -> Value {
         json!({
-            "ref": if plugin { format!("sec:{slug}") } else { slug.to_string() },
+            "ref": slug,
             "slug": slug,
-            "title": if plugin { "Security Auditor" } else { "Code Reviewer" },
+            "title": "Code Reviewer",
             "description": "Strict checks",
             "suggests": { "agent": "codex", "model": "gpt-5", "effort": "high" },
             "needs": { "skills": ["review"], "mcp": ["github"] },
             "body": "Inspect correctness and security boundaries first.",
-            "origin": if plugin {
-                json!({
-                    "kind": "plugin",
-                    "pluginId": "plugin.sec",
-                    "pluginName": "sec",
-                    "pluginTitle": "Security Pack"
-                })
-            } else {
-                json!({ "kind": "user" })
-            },
-            "editable": !plugin
+            "origin": { "kind": "user" },
+            "editable": true
         })
     }
 
@@ -1536,20 +1471,42 @@ mod tests {
         );
         assert!(state.list_pending.is_some());
 
-        // Real list populates roles and clears error.
+        // Real list populates user roles and clears error.
         let res = state.apply_response(
             0,
             0,
             11,
             Ok(json!({
-                "roles": [sample_role_json("code-reviewer", false), sample_role_json("sec-audit", true)]
+                "roles": [sample_role_json("code-reviewer")]
             })),
         );
         assert_eq!(res, ApplyOutcome::Updated);
         assert!(state.is_loaded_for(0));
-        assert_eq!(state.roles.len(), 2);
+        assert_eq!(state.roles.len(), 1);
         assert_eq!(state.user_roles().count(), 1);
-        assert_eq!(state.plugin_roles().count(), 1);
+
+        // Legacy external plugin role payloads are rejected without mutating state.
+        let legacy_plugin_role = json!({
+            "ref": "sec:audit",
+            "slug": "audit",
+            "title": "Legacy Plugin Role",
+            "description": "Should be rejected",
+            "suggests": {},
+            "needs": { "skills": [], "mcp": [] },
+            "body": "Old plugin body.",
+            "origin": { "kind": "plugin", "pluginId": "plugin.sec" },
+            "editable": false
+        });
+        state.list_pending = Some(PendingSlot { token: 111, id: 0 });
+        let legacy_res = state.apply_response(
+            0,
+            0,
+            111,
+            Ok(json!({ "roles": [sample_role_json("code-reviewer"), legacy_plugin_role.clone()] })),
+        );
+        assert_eq!(legacy_res, ApplyOutcome::Updated);
+        assert_eq!(state.error.as_deref(), Some("invalid_response"));
+        assert_eq!(state.user_slugs(), ["code-reviewer"]);
 
         // Save with refreshed read-back closes editor and updates list.
         state.mode = RolesViewMode::Editor(EditorContext {
@@ -1569,8 +1526,8 @@ mod tests {
             0,
             12,
             Ok(json!({
-                "role": sample_role_json("architect", false),
-                "roles": [sample_role_json("architect", false), sample_role_json("sec-audit", true)],
+                "role": sample_role_json("architect"),
+                "roles": [sample_role_json("architect"), sample_role_json("code-reviewer")],
                 "refreshed": true
             })),
         );
@@ -1578,6 +1535,24 @@ mod tests {
         assert_eq!(state.mode, RolesViewMode::List);
         assert!(state.refresh_warning.is_none());
         assert!(state.roles.iter().any(|r| r.slug == "architect"));
+
+        // Save response containing a non-user/legacy role is rejected cleanly.
+        state.mutation_pending = Some(MutationPending {
+            token: 121,
+            id: 0,
+            kind: MutationKind::Save { created: false },
+        });
+        let bad_save = state.apply_response(
+            0,
+            0,
+            121,
+            Ok(json!({
+                "role": legacy_plugin_role,
+                "refreshed": false
+            })),
+        );
+        assert_eq!(bad_save, ApplyOutcome::Updated);
+        assert_eq!(state.action_error.as_deref(), Some("invalid_response"));
 
         // Save with failed read-back surfaces explicit refresh warning.
         state.mutation_pending = Some(MutationPending {
@@ -1590,7 +1565,7 @@ mod tests {
             0,
             13,
             Ok(json!({
-                "role": sample_role_json("architect", false),
+                "role": sample_role_json("architect"),
                 "refreshed": false,
                 "refreshError": "session_busy"
             })),
@@ -1610,7 +1585,7 @@ mod tests {
         // Delete error surfaces code without silently removing role.
         state
             .roles
-            .push(serde_json::from_value(sample_role_json("architect", false)).unwrap());
+            .push(serde_json::from_value(sample_role_json("architect")).unwrap());
         state.mutation_pending = Some(MutationPending {
             token: 15,
             id: 1,

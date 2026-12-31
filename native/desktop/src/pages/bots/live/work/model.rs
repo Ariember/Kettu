@@ -315,30 +315,6 @@ impl WorkMemoryProposal {
     }
 }
 
-/// Pending external channel group reply awaiting owner review (`ReplyRow`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct WorkChannelReplyWait {
-    pub(crate) channel_index: usize,
-    pub(crate) item_index: usize,
-    pub(crate) channel_title: String,
-    pub(crate) chat_title: String,
-    pub(crate) preview: String,
-    pub(crate) error: Option<String>,
-    pub(crate) can_open_chat: bool,
-    pub(crate) created_at: u64,
-}
-
-/// Pending external channel group admission request (`GroupRow`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct WorkChannelGroupAsk {
-    pub(crate) channel_index: usize,
-    pub(crate) item_index: usize,
-    pub(crate) channel_title: String,
-    pub(crate) group_name: String,
-    pub(crate) ask_text: String,
-    pub(crate) created_at: u64,
-}
-
 /// Running or waiting Workflow task owned by a Bot (`WorkflowRow`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WorkWorkflowTask {
@@ -365,8 +341,8 @@ pub(crate) struct WorkChatWaiting {
     pub(crate) updated_at: u64,
 }
 
-/// Live snapshot built by `Workbench::build_live_bot_work_extras` from `bots_live::space`,
-/// `bots_live::channels`, and `tasks_live` so the `Work` tab reuses existing state without
+/// Live snapshot built by `Workbench::build_live_bot_work_extras` from `bots_live::space`
+/// and `tasks_live` so the `Work` tab reuses existing state without
 /// duplicating caches or double-counting pending items.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct WorkTabExtras {
@@ -376,8 +352,6 @@ pub(crate) struct WorkTabExtras {
     pub(crate) rich_requests: Vec<WorkRichRequest>,
     pub(crate) targets: Vec<WorkHostTarget>,
     pub(crate) memory_proposals: Vec<WorkMemoryProposal>,
-    pub(crate) channel_replies: Vec<WorkChannelReplyWait>,
-    pub(crate) channel_groups: Vec<WorkChannelGroupAsk>,
     pub(crate) workflows: Vec<WorkWorkflowTask>,
 }
 
@@ -400,16 +374,6 @@ pub(crate) enum BotNeedsYouItem {
         at: u64,
         ask: Box<LiveBotGrantAsk>,
         request_title: Option<String>,
-    },
-    ChannelReply {
-        key: String,
-        at: u64,
-        reply: WorkChannelReplyWait,
-    },
-    ChannelGroup {
-        key: String,
-        at: u64,
-        group: WorkChannelGroupAsk,
     },
     MemoryProposal {
         key: String,
@@ -434,8 +398,6 @@ impl BotNeedsYouItem {
             Self::RequestWaitingUser { key, .. }
             | Self::RequestDelivery { key, .. }
             | Self::GrantAsk { key, .. }
-            | Self::ChannelReply { key, .. }
-            | Self::ChannelGroup { key, .. }
             | Self::MemoryProposal { key, .. }
             | Self::WorkflowNeedsYou { key, .. }
             | Self::ChatWaiting { key, .. } => key,
@@ -447,8 +409,6 @@ impl BotNeedsYouItem {
             Self::RequestWaitingUser { at, .. }
             | Self::RequestDelivery { at, .. }
             | Self::GrantAsk { at, .. }
-            | Self::ChannelReply { at, .. }
-            | Self::ChannelGroup { at, .. }
             | Self::MemoryProposal { at, .. }
             | Self::WorkflowNeedsYou { at, .. }
             | Self::ChatWaiting { at, .. } => *at,
@@ -464,8 +424,6 @@ pub(crate) struct BotNeedsYouSummary {
     pub(crate) request_waiting: usize,
     pub(crate) request_delivery: usize,
     pub(crate) grant_asks: usize,
-    pub(crate) channel_replies: usize,
-    pub(crate) channel_groups: usize,
     pub(crate) memory_proposals: usize,
     pub(crate) workflows: usize,
     pub(crate) chats_waiting: usize,
@@ -477,8 +435,6 @@ impl BotNeedsYouSummary {
         self.request_waiting
             + self.request_delivery
             + self.grant_asks
-            + self.channel_replies
-            + self.channel_groups
             + self.workflows
             + self.chats_waiting
     }
@@ -695,7 +651,7 @@ pub(super) fn session_wait_snapshots(
 
 /// Pure unified Needs-you aggregator mirroring upstream `src/shared/bot-needs-you.ts`
 /// (`aggregateBotNeedsYou`) plus pending Bot memory proposals, with strict per-key deduplication
-/// so overlapping Space / Bot / Channel / Session feeds never double-count the same item.
+/// so overlapping Space / Bot / Session feeds never double-count the same item.
 pub(crate) fn aggregate_bot_needs_you(
     bot: &LiveBot,
     requests: &[WorkRichRequest],
@@ -763,32 +719,6 @@ pub(crate) fn aggregate_bot_needs_you(
             at: ask.expires_at,
             ask: Box::new(ask.clone()),
             request_title: req_title,
-        });
-    }
-
-    for reply in &extras.channel_replies {
-        let key = format!("channel-reply:{}:{}", reply.channel_index, reply.item_index);
-        if !seen_keys.insert(key.clone()) {
-            continue;
-        }
-        summary.channel_replies += 1;
-        summary.items.push(BotNeedsYouItem::ChannelReply {
-            key,
-            at: reply.created_at,
-            reply: reply.clone(),
-        });
-    }
-
-    for group in &extras.channel_groups {
-        let key = format!("channel-group:{}:{}", group.channel_index, group.item_index);
-        if !seen_keys.insert(key.clone()) {
-            continue;
-        }
-        summary.channel_groups += 1;
-        summary.items.push(BotNeedsYouItem::ChannelGroup {
-            key,
-            at: group.created_at,
-            group: group.clone(),
         });
     }
 
@@ -1226,36 +1156,6 @@ mod tests {
                     created_at: 401,
                 },
             ],
-            channel_replies: vec![
-                WorkChannelReplyWait {
-                    channel_index: 0,
-                    item_index: 0,
-                    channel_title: "Slack".into(),
-                    chat_title: "#eng-ops".into(),
-                    preview: "Deploying hotfix".into(),
-                    error: None,
-                    can_open_chat: true,
-                    created_at: 100,
-                },
-                WorkChannelReplyWait {
-                    channel_index: 0,
-                    item_index: 0,
-                    channel_title: "Slack".into(),
-                    chat_title: "#eng-ops".into(),
-                    preview: "Duplicate".into(),
-                    error: None,
-                    can_open_chat: true,
-                    created_at: 100,
-                },
-            ],
-            channel_groups: vec![WorkChannelGroupAsk {
-                channel_index: 0,
-                item_index: 1,
-                channel_title: "Slack".into(),
-                group_name: "#qa-team".into(),
-                ask_text: "Allow bot in #qa-team?".into(),
-                created_at: 150,
-            }],
             workflows: vec![
                 WorkWorkflowTask {
                     id: "wf_1".into(),
@@ -1312,20 +1212,16 @@ mod tests {
         assert_eq!(agg.request_waiting, 1);
         assert_eq!(agg.request_delivery, 1);
         assert_eq!(agg.grant_asks, 1);
-        assert_eq!(agg.channel_replies, 1);
-        assert_eq!(agg.channel_groups, 1);
         assert_eq!(agg.memory_proposals, 1);
         assert_eq!(agg.workflows, 1);
         assert_eq!(agg.chats_waiting, 1);
-        assert_eq!(agg.tasks_total(), 7);
-        assert_eq!(agg.total(), 8);
+        assert_eq!(agg.tasks_total(), 5);
+        assert_eq!(agg.total(), 6);
 
         let keys: Vec<&str> = agg.items.iter().map(BotNeedsYouItem::key).collect();
         assert_eq!(
             keys,
             vec![
-                "channel-reply:0:0",
-                "channel-group:0:1",
                 "req:waiting:r_wait",
                 "workflow:wf_1",
                 "req:delivery:r_deliv",

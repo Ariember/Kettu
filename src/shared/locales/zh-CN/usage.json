@@ -329,7 +329,6 @@
     },
     "external": {
       "kindNative": "原生订阅",
-      "kindPlugin": "插件",
       "kindProvider": "模型服务商",
       "mergedCount_other": "已合并 {{count}} 个同账号",
       "includeInRing": "计入主圆环",
@@ -337,7 +336,7 @@
       "inRingAuto": "已计入主圆环",
       "ringShort": "主圆环",
       "manage": "管理",
-      "needsSetup": "请在插件或服务商设置中完成配置以读取套餐额度。",
+      "needsSetup": "请在服务商设置中完成配置以读取套餐额度。",
       "configure": "去配置",
       "noCards": "已连接，但暂未返回账号额度数据。",
       "pooled_other": "{{count}} 账号池",

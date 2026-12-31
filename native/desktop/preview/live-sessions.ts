@@ -14,6 +14,7 @@ import {
   type SubagentDigest,
 } from './live-protocol'
 import type { ServiceContext } from './live-services'
+import type { ArchiveResume, ArchivedHandles } from './live-sidecar'
 import { ArchivedLibrary } from './live-admin-archives'
 import { isSessionControlAction, SessionControls } from './live-session-controls'
 import {
@@ -495,7 +496,11 @@ export class SessionDirectory {
     for (const s of sessions) {
       if (s.archivedAt != null) continue
       if (userSession(s)) rows.push(this.track(s))
-      else this.deferSubagent(s)
+      else if (previous?.has(s.id) && linkableSession(s) && !s.missing) {
+        // Only a link opened in this desktop can survive a sidecar restart.
+        validateRecord(s)
+        rows.push(this.track(s, 'link'))
+      } else this.deferSubagent(s)
     }
     this.resolveSubagents(rows)
     // A saved handle can only name a row authorized by this fresh catalog.
@@ -512,8 +517,63 @@ export class SessionDirectory {
     return rows
   }
 
+  // The header only preserves identity. Check an archived session against the
+  // host lazily, so waking a single agent never enumerates every archived thread.
+  private readonly savedArchives = new Map<string, [number, string]>()
+  readonly archiveCursors: string[] = []
+
   desktopHandles(): [string, string][] {
-    return [...this.entries].map(([id, entry]) => [id, entry.summary.handle])
+    return [...this.entries].flatMap(([id, entry]): [string, string][] =>
+      entry.summary.archivedAt == null ? [[id, entry.summary.handle]] : [],
+    )
+  }
+
+  resumeArchives(state: ArchiveResume | undefined): void {
+    if (!state) return
+    for (const [key, pair] of Object.entries(state.archivedSessions ?? {})) {
+      if (!this.entries.has(key) && !this.removed.has(key) && parseEntryId(key))
+        this.savedArchives.set(key, pair)
+    }
+    for (const cursor of state.cursors ?? []) this.archiveCursors.push(cursor)
+  }
+
+  archiveState(archivedProjects: ArchivedHandles): ArchiveResume | undefined {
+    const saved = new Map(this.savedArchives)
+    for (const [id, { summary }] of this.entries) {
+      if (summary.archivedAt != null) saved.set(id, [summary.archivedAt, summary.handle])
+    }
+    if (!saved.size && !this.archiveCursors.length && !Object.keys(archivedProjects).length) return
+    return {
+      archivedProjects,
+      archivedSessions: Object.fromEntries(saved),
+      cursors: [...this.archiveCursors],
+    }
+  }
+
+  async resolveArchive(key: string, port: ServiceContext['port']): Promise<void> {
+    const saved = this.savedArchives.get(key)
+    if (!saved) return
+    const { summary } = await port.request('sessions.summary', { sessionId: key })
+    if (this.savedArchives.get(key) !== saved) return
+    if (
+      !summary ||
+      summary.id !== key ||
+      summary.archivedAt !== saved[0] ||
+      !userSession(summary)
+    ) {
+      this.savedArchives.delete(key)
+      return
+    }
+    validateRecord(summary)
+    this.track(summary)
+  }
+
+  async resolveHandles(handles: string[], port: ServiceContext['port']): Promise<void> {
+    if (!this.savedArchives.size) return
+    const keys = new Set(handles)
+    for (const [id, [, handle]] of this.savedArchives) {
+      if (keys.has(handle)) await this.resolveArchive(id, port)
+    }
   }
 
   private deferSubagent(s: SessionSummary): void {
@@ -675,7 +735,11 @@ export class SessionDirectory {
       },
       rawParentId,
     )
-    const summary = projectSummary(s, randomUUID(), parentId, accountKind)
+    const saved = this.savedArchives.get(s.id)
+    this.savedArchives.delete(s.id)
+    const handle =
+      saved && saved[0] === s.archivedAt && !this.handles.has(saved[1]) ? saved[1] : randomUUID()
+    const summary = projectSummary(s, handle, parentId, accountKind)
     const entry: Entry = {
       summary,
       rawSummary: s,
@@ -693,6 +757,7 @@ export class SessionDirectory {
   }
 
   remove(key: string): boolean {
+    this.savedArchives.delete(key)
     if (this.dropPendingSubagent(key)) this.removed.add(key)
     if (this.deferred.delete(key)) this.removed.add(key)
     const entry = this.entries.get(key)
@@ -991,8 +1056,9 @@ function busy(s: ReturnType<typeof liveSummary>): boolean {
 }
 
 export class SessionsService {
-  // Cursors contain host identifiers. Only accept pages reached through this client's list.
-  private readonly cursors: string[] = []
+  private get cursors(): string[] {
+    return this.ctx.sessionDirectory.archiveCursors
+  }
 
   private readonly library?: ArchivedLibrary
   private readonly controls: SessionControls
@@ -1014,6 +1080,15 @@ export class SessionsService {
     this.ctx.sessionDirectory.onChildrenChanged((sessions) => {
       this.ctx.emit(0, { event: 'children', sessions })
     })
+  }
+
+  restoreSearchArchives(state: unknown): void {
+    if (!this.library) throw new PreviewError('operation_restricted')
+    this.library.restoreSearchArchives(state)
+  }
+
+  hasActiveArchiveState(): boolean {
+    return this.library?.hasActiveState() === true
   }
 
   receive(event: HostEvent): void {
@@ -1608,8 +1683,13 @@ export class SessionsService {
     const req = parse(data)
     try {
       if (req.action === 'list') return await this.list(req.page)
-      if (req.action === 'inspectDelete') return await this.inspectDelete(req.handles)
+      if (req.action === 'inspectDelete') {
+        await this.ctx.sessionDirectory.resolveHandles(req.handles, this.ctx.port)
+        return await this.inspectDelete(req.handles)
+      }
       if (req.action === 'inspectArchive') return await this.inspectArchive(req.handles)
+      if (req.action === 'delete' || req.action === 'restore')
+        await this.ctx.sessionDirectory.resolveHandles([req.handle], this.ctx.port)
       const entry = await this.ctx.sessionDirectory.manage(id, req.handle, req.action)
       try {
         return await this.change(id, entry, req)

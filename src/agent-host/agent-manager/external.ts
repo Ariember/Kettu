@@ -3,7 +3,7 @@
 
 import type { AgentDefinition } from '../catalog'
 import type { Env } from '../find-command'
-import { programEnv } from '../plugin-runtime/program-env'
+import { programEnv } from '../host/program-env'
 import { Harness, Slot } from './slot'
 import type { AgentId } from '@shared/thread'
 

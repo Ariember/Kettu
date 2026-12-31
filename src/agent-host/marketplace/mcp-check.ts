@@ -65,7 +65,6 @@ export async function checkMcp(
       values[item.name] = (item.prefix ?? '') + value
     } else {
       const resolved = resolveMcpValue(server, item.value, keys, options)
-      if (resolved.missingSecret) return resultError('missing-variable', resolved.missingSecret)
       if (resolved.missing) return resultError('missing-variable', resolved.missing)
       if (resolved.value !== item.value) sensitive.add(resolved.value)
       values[item.name] = resolved.value

@@ -155,12 +155,14 @@ impl Render for Workbench {
         self.sync_file_viewer();
         self.maybe_refresh_expired_plan_ring(cx);
         if self.onboarding.is_none() && self.services_ready() {
-            self.ensure_live_inbox_loaded(cx);
-            self.ensure_workbench_slots(cx);
-            self.ensure_market_views_surfaces_loaded(cx);
+            // Overview and Tasks load on entry. Only subscribe in the background
+            // once the live agent host owns the profile.
+            if !self.native_host() {
+                self.ensure_live_inbox_loaded(cx);
+                self.ensure_live_tasks_loaded(cx);
+            }
             self.sync_workspace_scope(window, cx);
             self.sync_linked_navigation(window, cx);
-            self.ensure_live_tasks_loaded(cx);
             self.ensure_session_browser_overview(cx);
             self.sync_session_browser_focus(cx);
         }
@@ -236,10 +238,8 @@ impl Render for Workbench {
             .on_drop(cx.listener(Self::finish_bottom_terminal_drag));
 
         let mut toast_area = (0., w);
-        let mut block_surfaces = self.overlay.is_some()
-            || self.onboarding.is_some()
-            || self.layout.drawer
-            || self.plugin_confirmation_visible();
+        let mut block_surfaces =
+            self.overlay.is_some() || self.onboarding.is_some() || self.layout.drawer;
         // During the exit fade the destination must already be painted,
         // while the outgoing dialog still owns focus and hit testing.
         if self
@@ -599,27 +599,8 @@ impl Render for Workbench {
                 block_surfaces = true;
                 root = root.child(panel);
             }
-            if let Some(plugins) = self.render_island_plugins(w, cx) {
-                root = root.child(plugins);
-            }
             if let Some(overlay) = self.overlay {
                 root = root.child(self.render_overlay(overlay, w, h, window, cx));
-            }
-            if let Some(prompt) = self.render_ui_view_prompt_banner(cx) {
-                block_surfaces = true;
-                root = root.child(
-                    div()
-                        .absolute()
-                        .right(px(16.))
-                        .bottom(px(52.))
-                        .w(px((w - 32.).clamp(212., 430.)))
-                        .occlude()
-                        .child(prompt),
-                );
-            }
-            if let Some(ask) = self.render_project_add_overlay(cx) {
-                block_surfaces = true;
-                root = root.child(ask);
             }
             if self.overlay != Some(crate::actions::Overlay::Settings)
                 && let Some(import) = self.migration_dialog_overlay(window, cx)
@@ -880,32 +861,8 @@ impl Workbench {
 
     fn page_head(&self, cornered: bool, captioned: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
-        let (glyph, title): (&'static str, gpui::SharedString) = if self.page == Page::PluginView {
-            let active = self
-                .sidebar
-                .plugins
-                .active_page_key
-                .as_deref()
-                .and_then(|key| {
-                    self.plugin_slots("sidebar.page")
-                        .find(|entry| entry.key == key)
-                });
-            match active {
-                Some(entry) => (
-                    sidebar::plugins::plugin_icon_glyph(entry.icon.as_deref()),
-                    entry.title.clone().into(),
-                ),
-                None => (
-                    sidebar::page_icon(self.page),
-                    sidebar::page_label(self.page, t).into(),
-                ),
-            }
-        } else {
-            (
-                sidebar::page_icon(self.page),
-                sidebar::page_label(self.page, t).into(),
-            )
-        };
+        let glyph = sidebar::page_icon(self.page);
+        let title: gpui::SharedString = sidebar::page_label(self.page, t).into();
         row()
             .id("page-head")
             .h(px(HEADER))
@@ -1027,7 +984,6 @@ impl Workbench {
         let (width, height) = ((width - 2.).max(0.), (height - HEADER - 2.).max(0.));
         let t = self.theme;
         let kind = match self.page {
-            Page::Marketplace => "plugins",
             Page::Routines => "routines",
             Page::Bots => "bots",
             Page::Artifacts => "artifacts",
@@ -1062,7 +1018,6 @@ impl Workbench {
             Page::Marketplace | Page::Routines => {
                 self.render_catalog(self.page, width, height, window, cx)
             }
-            Page::PluginView => self.render_standalone_plugin_view_page(width, height, window, cx),
             _ => self.render_page(self.page, width, height, window, cx),
         };
         let body = col()
@@ -1922,7 +1877,6 @@ impl Pane {
             Self::Requests => t.tr("Requests", "请求"),
             Self::Surfaces => t.tr("Open in side panel", "在侧边面板里打开"),
             Self::Artifacts => t.tr("Artifacts", "产物"),
-            Self::Plugin => t.tr("Plugin panel", "插件面板"),
         }
     }
     pub(crate) fn icon(self) -> &'static str {
@@ -1941,7 +1895,6 @@ impl Pane {
             Self::Requests => "Activity01Icon",
             Self::Artifacts => "StackStarIcon",
             Self::Surfaces => "SidebarRightIcon",
-            Self::Plugin => "PuzzleIcon",
         }
     }
 }

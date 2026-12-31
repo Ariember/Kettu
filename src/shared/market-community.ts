@@ -8,7 +8,6 @@ import type { MarketCardSummary } from './market-cards'
 import { listingField, localeField, pickLocalized, textInLanguage } from './listing-locale'
 import type { CatalogServer } from './marketplace'
 import type { MarketAuthor, MarketPublisherCard, MarketTipSum } from './market-people'
-import type { ListedNative } from './plugin-native'
 import type { Workflow } from './workflow'
 import {
   LISTING_ID,
@@ -285,27 +284,6 @@ export function workflowLocalesToMarket(
   return Object.keys(out).length > 0 ? out : undefined
 }
 
-/** 将已安装插件包自带的多语言 titles / descriptions 转为 MarketLocaleText 映射。 */
-export function pluginContentsLocales(
-  contents:
-    { titles?: Record<string, string>; descriptions?: Record<string, string> } | null | undefined,
-): Record<string, MarketLocaleText> | undefined {
-  if (!contents) return undefined
-  const out: Record<string, MarketLocaleText> = {}
-  for (const [lang, value] of Object.entries(contents.titles ?? {})) {
-    const trimmed = value.trim()
-    if (trimmed) out[lang] = { ...(out[lang] ?? {}), title: trimmed }
-  }
-  for (const [lang, value] of Object.entries(contents.descriptions ?? {})) {
-    const trimmed = value.trim()
-    if (!trimmed) continue
-    const existingKey = Object.keys(out).find((k) => k.toLowerCase() === lang.toLowerCase())
-    const key = existingKey ?? lang
-    out[key] = { ...(out[key] ?? {}), description: trimmed }
-  }
-  return Object.keys(out).length > 0 ? out : undefined
-}
-
 /** One row of the directory's Community or Yours section. */
 export interface CommunityItem {
   id: string
@@ -339,11 +317,9 @@ export interface CommunityItem {
   /** A workflow's step names in order and those that wait for the user, as its publisher's check listed them. */
   steps?: string[]
   waits?: string[]
-  /** What a plugin's version holds, as its publisher's check listed it; only for a plugin. */
+  /** What a listing's version holds, as its publisher's check listed it. */
   adds?: PublishAdds[]
-  /** The programs of its own a plugin brings, with the build each came from. */
-  native?: ListedNative
-  /** A plugin's icon as a data URL, the host's checked copy of the one its version stores. */
+  /** A listing's icon as a data URL, the host's checked copy of the one its version stores. */
   icon?: string | null
   /** Summary for theme listings so cards draw without downloading the package. */
   theme?: MarketThemeSummary
@@ -385,7 +361,7 @@ export type CommunityListing =
       server: CatalogServer | null
       /** An MCP server's bundle, installed in two steps; null when it has none. */
       bundle: BundleRef | null
-      /** A plugin's icon as a data URL, as `CommunityItem.icon`; absent from older hosts. */
+      /** A listing's icon as a data URL, as `CommunityItem.icon`; absent from older hosts. */
       icon?: string | null
       /** A theme's preview image as a data URL, checked by the host. */
       themeImage?: string | null
@@ -420,8 +396,6 @@ export type CommunityStanding =
   | { state: 'unknown'; error: string }
 
 export interface CommunityInstalled {
-  /** Always empty: clients from before Kettu stopped installing harness plugins require the field. */
-  plugins: never[]
   /** By listing id, for every skill, workflow, MCP server and card installed from the Marketplace. */
   standings: Record<string, CommunityStanding>
 }

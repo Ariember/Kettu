@@ -8,7 +8,7 @@
 //   while prompting with risk badges, reasons, and fine-grained session prefix grants on risky
 //   commands and destructive file operations.
 // - `plan`: drives OMP's native read-only planning mode (`session/set_mode("plan")`).
-// - `full-access`: auto-approves OMP permission requests (after PLUG-7 plugin preflight).
+// - `full-access`: auto-approves OMP permission requests.
 //
 // Auto-approvals always answer `allow_once` (never OMP's process-sticky `allow_always`), and
 // OMP's coarse `allow_always` / `reject_always` choices are stripped from cards so live mode

@@ -87,7 +87,7 @@ export async function verifyLiveThreadInsights(
         content: [{ type: 'text', text: 'Rewritten prompt with extra context' }],
         at: 1_700_000_001_000,
         rewritten: {
-          original: 'Original prompt',
+          original: `Original unredacted prompt ${SECRET}`,
           by: [{ pluginId: 'ctx-helper', plugin: 'Context Helper' }],
         },
       },
@@ -206,6 +206,18 @@ export async function verifyLiveThreadInsights(
               older: 25,
             }
           case 'sessions.entry':
+            if (params.entryId === 'u-1') {
+              return {
+                kind: 'user',
+                id: 'u-1',
+                content: [{ type: 'text', text: 'Rewritten prompt with extra context' }],
+                at: 1_700_000_001_000,
+                rewritten: {
+                  original: `Original unredacted prompt ${SECRET}`,
+                  by: [{ pluginId: 'ctx-helper', plugin: 'Context Helper' }],
+                },
+              }
+            }
             if (params.entryId === 'th-1') {
               return {
                 kind: 'thought',
@@ -357,8 +369,6 @@ export async function verifyLiveThreadInsights(
                 { name: 'custom', tokens: null },
               ],
             }
-          case 'sessions.sendOriginal':
-            return undefined
           default:
             throw new Error(`unexpected method ${method}`)
         }
@@ -395,7 +405,7 @@ export async function verifyLiveThreadInsights(
   })
   assert.equal(calls.length, 0)
 
-  // 2. pageWindow (bounded window + rewritten + thought + digested tool + redaction).
+  // 2. pageWindow (bounded window + legacy rewritten archive safety + thought + digested tool + redaction).
   const winRes = await service.handle(0, 10, {
     action: 'pageWindow',
     before: 50,
@@ -407,8 +417,15 @@ export async function verifyLiveThreadInsights(
   assert.equal(winRes.older, 10)
   assert.equal(winRes.newer, 50)
   assert.equal(winRes.entries.length, 5)
-  assert.equal(winRes.entries[0].rewritten.original, 'Original prompt')
-  assert.equal(winRes.entries[0].rewritten.sentText, 'Rewritten prompt with extra context')
+  assert.equal(winRes.entries[0].entryId, 'u-1')
+  assert.equal(winRes.entries[0].kind, 'user')
+  assert.equal(winRes.entries[0].text, 'Rewritten prompt with extra context')
+  assert.equal('rewritten' in winRes.entries[0], false)
+  const serializedLegacyWinEntry = JSON.stringify(winRes.entries[0])
+  assert.ok(!serializedLegacyWinEntry.includes('Original unredacted prompt'))
+  assert.ok(!serializedLegacyWinEntry.includes(SECRET))
+  assert.ok(!serializedLegacyWinEntry.includes('ctx-helper'))
+  assert.ok(!serializedLegacyWinEntry.includes('Context Helper'))
   assert.equal(winRes.entries[1].kind, 'thought')
   assert.equal(winRes.entries[1].translatable, true)
   assert.ok(!winRes.entries[1].text.includes(SECRET))
@@ -440,6 +457,20 @@ export async function verifyLiveThreadInsights(
   assert.equal(entryRes.entry.contentItems[3].kind, 'text')
   assert.equal(entryRes.entry.contentItems[3].text, 'image/png')
   assert.equal(entryRes.entry.locations[0].line, 12)
+
+  // Legacy archived user entry with `rewritten` still reads cleanly without exporting plugin metadata or raw original text.
+  const userAnchor = messageAnchor('sess-root', 'u-1')
+  const userEntryRes = await service.handle(0, 121, { action: 'entry', anchor: userAnchor })
+  assert.equal(userEntryRes.action, 'entry')
+  assert.equal(userEntryRes.entry.entryId, 'u-1')
+  assert.equal(userEntryRes.entry.kind, 'user')
+  assert.equal(userEntryRes.entry.text, 'Rewritten prompt with extra context')
+  assert.equal('rewritten' in userEntryRes.entry, false)
+  const serializedLegacyFullEntry = JSON.stringify(userEntryRes.entry)
+  assert.ok(!serializedLegacyFullEntry.includes('Original unredacted prompt'))
+  assert.ok(!serializedLegacyFullEntry.includes(SECRET))
+  assert.ok(!serializedLegacyFullEntry.includes('ctx-helper'))
+  assert.ok(!serializedLegacyFullEntry.includes('Context Helper'))
 
   // 4. modelRequestsOverview + redaction of system block preview.
   const overviewRes = await service.handle(0, 13, { action: 'modelRequestsOverview' })
@@ -542,13 +573,17 @@ export async function verifyLiveThreadInsights(
   assert.equal(estRes.estimates.mcpServers.length, 2)
   assert.equal(estRes.estimates.mcpServers[1].tokens, null)
 
-  // 10. sendOriginal by opaque anchor.
-  const origRes = await service.handle(0, 25, {
-    action: 'sendOriginal',
-    anchor: expectedU1Anchor,
-  })
-  assert.equal(origRes.sent, true)
-  assert.equal(origRes.entryId, 'u-1')
+  // 10. Removed sendOriginal action is rejected before reaching the host port.
+  const callsBeforeSendOriginal = calls.length
+  await assert.rejects(
+    () =>
+      service.handle(0, 25, {
+        action: 'sendOriginal',
+        anchor: expectedU1Anchor,
+      }),
+    { name: 'PreviewError', code: 'invalid_request' },
+  )
+  assert.equal(calls.length, callsBeforeSendOriginal)
 
   // 11. Legacy host fallback for pageWindow when host returns duck-typed PortRequestError unknown_method.
   pageWindowHandler = async () => {

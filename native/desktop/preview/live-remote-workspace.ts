@@ -146,7 +146,6 @@ export interface SafeRemoteHostMeta {
 }
 
 export interface RemoteWorkspaceOptions {
-  slotAppearance?: import('./live-market-slots').SlotAppearanceStore
   cleanupTimeoutMs?: number
   onCleanupError?: (code: SafeErrorCode) => void
   /** Optional shared cross-host client tunnels manager; created lazily when omitted. */
@@ -558,7 +557,6 @@ export class RemoteWorkspaceService {
       true,
       fencedTerminalPort,
       fencedRemoteAdmin,
-      this.options.slotAppearance,
       {
         targetHostId: hostId,
         localPort: {

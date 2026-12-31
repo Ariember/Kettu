@@ -13,7 +13,7 @@ import {
 } from '@shared/avatar-packs'
 import type { MarketCall, MarketIcon, MarketResults } from '@shared/market-publish'
 import { hostKernel } from '../native-kernel'
-import { checkIcon, checkPreviewImage, iconDataUrl } from '../plugins/icon'
+import { checkIcon, checkPreviewImage, iconDataUrl } from '../image-validation'
 import type { LogFn } from '../storage'
 
 const SHA256 = /^[0-9a-f]{64}$/

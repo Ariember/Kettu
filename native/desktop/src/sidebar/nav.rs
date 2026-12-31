@@ -50,7 +50,6 @@ impl Workbench {
 
     pub(super) fn sidebar_page_active(&self, page: SidebarPage) -> bool {
         self.overlay != Some(Overlay::Settings)
-            && self.sidebar.plugins.active_page_key.is_none()
             && (self.page == SIDEBAR_PAGES[page.index()]
                 || (page == SidebarPage::Routines
                     && self.page == Page::Chat
@@ -67,7 +66,6 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.close_sidebar_popups(cx);
-        self.clear_active_plugin_sidebar_page();
         self.hide_archives();
         if page == SidebarPage::Marketplace && self.page != Page::Marketplace && self.live.is_some()
         {
@@ -137,7 +135,6 @@ impl Workbench {
                 Some(end),
                 cx.listener(|this, _, window, cx| {
                     this.close_sidebar_popups(cx);
-                    this.clear_active_plugin_sidebar_page();
                     this.hide_archives();
                     let project = this.default_draft_project();
                     this.new_session(project, window, cx);
@@ -155,48 +152,33 @@ impl Workbench {
         );
 
         let (visible, hidden) = self.activity_visible_and_hidden_pages();
-        let (visible_plugins, hidden_plugins): (Vec<_>, Vec<_>) = self
-            .ordered_sidebar_plugin_pages()
-            .into_iter()
-            .partition(|entry| !self.sidebar.plugins.is_entry_hidden(entry));
-        for item in plugins::merge_sidebar_pages_with_plugins(&visible, &visible_plugins) {
-            match item {
-                plugins::MergedSidebarPage::Builtin(page) => {
-                    let nav_page = SIDEBAR_PAGES[page.index()];
-                    let end = self.render_nav_page_end(page, demo_signed_in, signals);
-                    let row = self
-                        .render_top_nav_item(
-                            ("top-nav", page.index() + 1),
-                            page_icon(nav_page),
-                            page_label(nav_page, t),
-                            self.sidebar_page_active(page),
-                            true,
-                            m,
-                            cx,
-                            end,
-                            cx.listener(move |this, _, window, cx| {
-                                this.open_sidebar_page(page, window, cx)
-                            }),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            self.classic_page_menu(ActivityBarMenuTarget::BuiltinPage(page), cx),
-                        );
-                    nav = nav.child(row);
-                }
-                plugins::MergedSidebarPage::Plugin(entry) => {
-                    nav = nav.child(self.render_classic_plugin_page_row(entry, m, cx));
-                }
-            }
+        for page in visible {
+            let nav_page = SIDEBAR_PAGES[page.index()];
+            let end = self.render_nav_page_end(page, demo_signed_in, signals);
+            let row = self
+                .render_top_nav_item(
+                    ("top-nav", page.index() + 1),
+                    page_icon(nav_page),
+                    page_label(nav_page, t),
+                    self.sidebar_page_active(page),
+                    true,
+                    m,
+                    cx,
+                    end,
+                    cx.listener(move |this, _, window, cx| {
+                        this.open_sidebar_page(page, window, cx)
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    self.classic_page_menu(ActivityBarMenuTarget::BuiltinPage(page), cx),
+                );
+            nav = nav.child(row);
         }
 
-        if !hidden.is_empty() || !hidden_plugins.is_empty() {
+        if !hidden.is_empty() {
             let open = matches!(self.sidebar.popup, Some(SidebarPopup::ActivityMore { .. }));
-            let active = open
-                || hidden.iter().any(|&page| self.sidebar_page_active(page))
-                || hidden_plugins
-                    .iter()
-                    .any(|entry| self.is_plugin_sidebar_page_active(&entry.key));
+            let active = open || hidden.iter().any(|&page| self.sidebar_page_active(page));
             let end = if hidden.contains(&SidebarPage::Marketplace) {
                 self.render_nav_page_end(SidebarPage::Marketplace, demo_signed_in, signals)
             } else {
@@ -348,7 +330,6 @@ impl Workbench {
             None,
             cx.listener(move |this, _, window, cx| {
                 this.close_sidebar_popups(cx);
-                this.clear_active_plugin_sidebar_page();
                 this.settings
                     .open_section(crate::settings::SectionId::Appearance);
                 this.navigate(Page::Settings, window, cx);

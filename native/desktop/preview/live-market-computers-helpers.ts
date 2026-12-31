@@ -36,14 +36,6 @@ import {
 } from '@shared/native-plugins'
 import type { Platform } from '@shared/platform'
 import {
-  missingSettings,
-  pluginItem,
-  pluginState,
-  pluginText,
-  type InstalledKettuPlugin,
-  type PluginSource,
-} from '@shared/plugins'
-import {
   applyListEdit,
   type ListEdit,
   type SettingsFile,
@@ -55,7 +47,6 @@ import {
   SettingsError,
   validateSettingsPatch,
 } from '../../../src/host-services/settings-schema'
-import type { WirePluginInstallPreview } from './live-market-plugins'
 import type { RemoteMarketAdmin, WireServerInput } from './live-market-servers'
 import type { LiveNative } from './live-native'
 import type { LiveSettings } from './live-settings'
@@ -71,7 +62,6 @@ export const MAX_BATCH_KEYS = 128
 export const MAX_BATCH_HOSTS = 32
 export const MAX_PLAN_HANDLE_CHARS = 64
 
-export const COMPARE_PLAN_HANDLE_RE = /^cmpplan_[0-9a-f]{32}$/
 const NO_SKILLS_EDIT_RE = /Unknown setting "marketplace\.(mcpEdit|skillsEdit)"/
 const OFFICIAL_HANDLES = new Set(['kettu', 'kettu-labs'])
 const KNOWN_PLATFORMS: ReadonlySet<string> = new Set(['darwin', 'win32', 'linux'])
@@ -86,7 +76,6 @@ export type ThingSourceRecord =
       entry: WireWorkflowEntry
       removable: boolean
     }
-  | { kind: 'plugin'; plugin: InstalledKettuPlugin; source: PluginSource }
   | { kind: 'native'; record: NativePluginRecord }
 
 export interface HostThingEntry {
@@ -106,7 +95,6 @@ export interface HostInventory {
   marketplaceCatalog: boolean
   servers: MarketServer[]
   skills: MarketSkill[]
-  plugins: InstalledKettuPlugin[]
   workflows: WireWorkflowEntry[]
   nativePlugins: NativePluginRecord[]
   standings: Record<string, CommunityStanding>
@@ -164,7 +152,7 @@ export interface WireComputerThing {
   official: boolean
   removable: boolean
   activeMemoryLayers: string[]
-  sourceKind: 'mcp' | 'skill' | 'workflow' | 'plugin' | 'native'
+  sourceKind: 'mcp' | 'skill' | 'workflow' | 'native'
   itemId: string
   listingId: string | null
 }
@@ -184,7 +172,7 @@ export interface WireMatrixRow {
   official: boolean
   itemId: string
   listingId: string | null
-  sourceKind: 'mcp' | 'skill' | 'workflow' | 'plugin' | 'native'
+  sourceKind: 'mcp' | 'skill' | 'workflow' | 'native'
   ask: 'consent' | 'sign-in' | 'key' | null
   cells: Record<string, WireMatrixCell>
 }
@@ -205,7 +193,7 @@ export interface WireNeedsYouItem {
   why: AttentionState
   reason: string | null
   notInstalled: boolean
-  actionKind: 'retryInstall' | 'signIn' | 'checkMcp' | 'startProgram' | 'restartNative' | 'review'
+  actionKind: 'retryInstall' | 'signIn' | 'checkMcp' | 'restartNative' | 'review'
   itemId: string
   listingId: string | null
 }
@@ -276,7 +264,7 @@ export interface WireRailComputerRow {
 }
 
 export interface WireQueuedAsk {
-  askKind: 'plugin-consent' | 'mcp-oauth' | 'mcp-keys'
+  askKind: 'mcp-oauth' | 'mcp-keys'
   hostId: string | null
   hostName: string
   hostGeneration: number | null
@@ -285,7 +273,6 @@ export interface WireQueuedAsk {
   meta: string
   itemId: string
   listingId: string | null
-  pluginSource?: PluginSource
   publisher?: string | null
   official?: boolean
   inputs?: WireServerInput[]
@@ -433,14 +420,6 @@ export function projectWireServerInputs(spec: McpSpec): WireServerInput[] {
   }))
 }
 
-export function pluginKeyOfSource(source: PluginSource): string {
-  if (source.kind === 'kettu') return thingKey('plugins', source.id)
-  return thingKey(
-    'plugins',
-    `${source.kind}:${source.kind === 'github' ? source.url : source.path}`,
-  )
-}
-
 function handleLabel(origin: string | null | undefined): string | null {
   const handle = /^@([^/]+)/.exec(origin ?? '')?.[1]
   if (!handle) return null
@@ -466,10 +445,6 @@ function skillMeta(skill: MarketSkill): string {
     return formatCatalogPublisher(owner) || 'GitHub'
   }
   return 'Added by you'
-}
-
-function pluginProgramDown(plugin: InstalledKettuPlugin): boolean {
-  return plugin.enabled && plugin.program?.state === 'failed'
 }
 
 function workflowListingOrigin(
@@ -516,7 +491,6 @@ export function buildHostThingEntries(input: {
   locale: string
   servers: readonly MarketServer[]
   skills: readonly MarketSkill[]
-  plugins: readonly InstalledKettuPlugin[]
   workflows: readonly WireWorkflowEntry[]
   nativePlugins: readonly NativePluginRecord[]
   standings: Readonly<Record<string, CommunityStanding>>
@@ -573,7 +547,7 @@ export function buildHostThingEntries(input: {
       brand: null,
       official: false,
       activeMemoryLayers: [],
-      removable: !pluginItem(server.id),
+      removable: !server.id.startsWith('plugin:'),
     })
   }
 
@@ -609,59 +583,7 @@ export function buildHostThingEntries(input: {
       brand: null,
       official: false,
       activeMemoryLayers: [],
-      removable: !pluginItem(skill.id),
-    })
-  }
-
-  for (const plugin of input.plugins) {
-    const pState = pluginState(plugin)
-    const latest = plugin.held?.version ?? plugin.availableUpdate?.version ?? null
-    const hasUpdate = plugin.held !== null || Boolean(plugin.availableUpdate)
-    const title =
-      sanitizeText(
-        pluginText(
-          plugin.contents.titles,
-          plugin.contents.title || plugin.contents.name,
-          input.locale,
-        ) || plugin.contents.name,
-        MAX_TITLE_CHARS,
-      ) || plugin.id
-    const own = (plugin.contents.settings ?? []).some(
-      (setting) => setting.type === 'secret' && setting.required,
-    )
-    const publisher =
-      plugin.source.kind === 'kettu'
-        ? (handleLabel(plugin.origin) ?? 'Kettu')
-        : plugin.source.kind === 'github'
-          ? (URL.parse(plugin.source.url)?.pathname.split('/')[1] ?? 'GitHub')
-          : (plugin.contents.author ?? 'Added by you')
-
-    let shaped: ThingState = plugin.enabled ? 'ok' : 'off'
-    if (hasUpdate) shaped = plugin.held ? 'review' : 'update'
-    if (pState === 'recalled') shaped = 'recalled'
-    else if ((plugin.enabled && pState === 'error') || pluginProgramDown(plugin)) shaped = 'failed'
-    else if (plugin.enabled && missingSettings(plugin).length > 0) shaped = 'setup'
-
-    entries.push({
-      thing: {
-        key: pluginKeyOfSource(plugin.source),
-        kind: 'plugins',
-        name: title,
-        meta: sanitizeText(own ? `${publisher} · own token` : publisher, MAX_META_CHARS),
-        state: shaped,
-        version: plugin.contents.version ?? plugin.revision ?? null,
-        latest: hasUpdate ? (latest ?? plugin.revision ?? null) : null,
-        portable: plugin.source.kind !== 'local' && !plugin.development,
-        ownToken: own,
-        ask: 'consent',
-      },
-      source: { kind: 'plugin', plugin, source: plugin.source },
-      brand: null,
-      official: publisher === 'Kettu',
-      activeMemoryLayers: Array.isArray(plugin.activeMemoryLayers)
-        ? [...plugin.activeMemoryLayers]
-        : [],
-      removable: true,
+      removable: !skill.id.startsWith('plugin:'),
     })
   }
 
@@ -693,12 +615,12 @@ export function buildHostThingEntries(input: {
         listingId: origin?.listingId ?? null,
         entryId: entry.id,
         entry,
-        removable: entry.source !== LEGACY_OFFICIAL && entry.origin?.kind !== 'plugin',
+        removable: entry.source !== LEGACY_OFFICIAL,
       },
       brand: null,
       official: origin?.official === true,
       activeMemoryLayers: [],
-      removable: entry.source !== LEGACY_OFFICIAL && entry.origin?.kind !== 'plugin',
+      removable: entry.source !== LEGACY_OFFICIAL,
     })
   }
 
@@ -711,7 +633,7 @@ export function buildHostThingEntries(input: {
       entries.push({
         thing: {
           key: thingKey('native', record.id),
-          kind: 'plugins',
+          kind: 'native',
           name: sanitizeText(text.title || record.id, MAX_TITLE_CHARS) || record.id,
           meta: sanitizeText(`Desktop app · ${record.platformLabel}`, MAX_META_CHARS),
           state: record.recall?.stopped ? 'recalled' : failed ? 'failed' : update ? 'update' : 'ok',
@@ -750,10 +672,6 @@ export function projectWireThing(entry: HostThingEntry): WireComputerThing {
     case 'workflow':
       itemId = source.entryId
       listingId = source.listingId
-      break
-    case 'plugin':
-      itemId = source.plugin.id
-      listingId = source.source.kind === 'kettu' ? source.source.id : null
       break
     case 'native':
       itemId = source.record.id
@@ -809,7 +727,6 @@ export async function readLocalHostInventory(input: {
   const catalogOn = input.cloudEnabled || input.marketplaceCatalog
 
   const [
-    pluginsRes,
     workflowsRes,
     mcpChecks,
     connections,
@@ -818,7 +735,6 @@ export async function readLocalHostInventory(input: {
     skillUpdatesRes,
     nativePlugins,
   ] = await Promise.all([
-    safeRequest(input.port.request('plugins.list', undefined), { plugins: [] }),
     safeRequest(input.port.request('workflows.list', undefined), []),
     safeRequest(input.port.request('market.mcpChecks', undefined), {} as Record<string, McpCheck>),
     safeRequest(
@@ -827,13 +743,13 @@ export async function readLocalHostInventory(input: {
     ),
     safeRequest(input.port.request('market.mcpToolChanges', undefined), [] as McpToolChanges[]),
     catalogOn
-      ? safeRequest(
+      ? safeRequest<{ standings?: Record<string, CommunityStanding> }>(
           input.port.request('market.communityInstalled', {
             ...(input.refreshUpdates ? { refresh: true } : {}),
           }),
-          { plugins: [], standings: {} as Record<string, CommunityStanding> },
+          { standings: {} },
         )
-      : Promise.resolve({ plugins: [], standings: {} as Record<string, CommunityStanding> }),
+      : Promise.resolve({ standings: {} as Record<string, CommunityStanding> }),
     input.refreshUpdates && skills.length > 0
       ? safeRequest(input.port.request('market.checkSkillUpdates', {}), {
           updates: {} as Record<string, SkillUpdateInfo>,
@@ -852,7 +768,6 @@ export async function readLocalHostInventory(input: {
   }
   const standings = communityInstalled.standings ?? {}
   const skillUpdates = skillUpdatesRes.updates ?? {}
-  const plugins = pluginsRes.plugins ?? []
   const workflows = Array.isArray(workflowsRes) ? workflowsRes : []
 
   const entries = buildHostThingEntries({
@@ -860,7 +775,6 @@ export async function readLocalHostInventory(input: {
     locale: input.locale,
     servers,
     skills,
-    plugins,
     workflows,
     nativePlugins,
     standings,
@@ -878,7 +792,6 @@ export async function readLocalHostInventory(input: {
     marketplaceCatalog: input.marketplaceCatalog,
     servers,
     skills,
-    plugins,
     workflows,
     nativePlugins,
     standings,
@@ -908,7 +821,6 @@ export async function readRemoteHostInventory(input: {
   const catalogOn = cloudEnabled || marketplaceCatalog
 
   const [
-    pluginsRes,
     workflowsRes,
     mcpChecks,
     connections,
@@ -916,7 +828,6 @@ export async function readRemoteHostInventory(input: {
     communityInstalled,
     skillUpdatesRes,
   ] = await Promise.all([
-    safeRequest(input.port.request('plugins.list', undefined), { plugins: [] }),
     safeRequest(input.port.request('workflows.list', undefined), []),
     safeRequest(input.port.request('market.mcpChecks', undefined), {} as Record<string, McpCheck>),
     safeRequest(
@@ -925,13 +836,13 @@ export async function readRemoteHostInventory(input: {
     ),
     safeRequest(input.port.request('market.mcpToolChanges', undefined), [] as McpToolChanges[]),
     catalogOn
-      ? safeRequest(
+      ? safeRequest<{ standings?: Record<string, CommunityStanding> }>(
           input.port.request('market.communityInstalled', {
             ...(input.refreshUpdates ? { refresh: true } : {}),
           }),
-          { plugins: [], standings: {} as Record<string, CommunityStanding> },
+          { standings: {} },
         )
-      : Promise.resolve({ plugins: [], standings: {} as Record<string, CommunityStanding> }),
+      : Promise.resolve({ standings: {} as Record<string, CommunityStanding> }),
     input.refreshUpdates && skills.length > 0
       ? safeRequest(input.port.request('market.checkSkillUpdates', {}), {
           updates: {} as Record<string, SkillUpdateInfo>,
@@ -947,7 +858,6 @@ export async function readRemoteHostInventory(input: {
   }
   const standings = communityInstalled.standings ?? {}
   const skillUpdates = skillUpdatesRes.updates ?? {}
-  const plugins = pluginsRes.plugins ?? []
   const workflows = Array.isArray(workflowsRes) ? workflowsRes : []
 
   const entries = buildHostThingEntries({
@@ -955,7 +865,6 @@ export async function readRemoteHostInventory(input: {
     locale: input.locale,
     servers,
     skills,
-    plugins,
     workflows,
     nativePlugins: [],
     standings,
@@ -973,7 +882,6 @@ export async function readRemoteHostInventory(input: {
     marketplaceCatalog,
     servers,
     skills,
-    plugins,
     workflows,
     nativePlugins: [],
     standings,
@@ -1082,7 +990,7 @@ export async function removeSkillOnHost(input: {
   settings?: LiveSettings
   remoteAdmin?: RemoteMarketAdmin
 }): Promise<void> {
-  if (pluginItem(input.skillId)) {
+  if (input.skillId.startsWith('plugin:')) {
     throw new PreviewError('operation_restricted')
   }
   if (input.remoteAdmin) {
@@ -1188,55 +1096,6 @@ export async function installFallbackMcpOnHost(input: {
     }
   })
   return entry
-}
-
-/**
- * Security-sensitive fingerprint of an inspected plugin preview.
- * Used during multi-host plugin installs to guarantee an additional host's package does not ask
- * for broader permissions, extra servers, a different bundled program, or an unreviewed recall
- * compared to the consent card the user approved.
- */
-export function pluginConsentFingerprint(preview: WirePluginInstallPreview): string {
-  const perms = [...preview.permissions]
-    .map((p) => `${p.permission}|${p.risk}|${p.domain ?? ''}`)
-    .sort()
-  const servers = [...preview.servers]
-    .map((s) => `${s.name}|${s.serverType}|${s.host}|${s.command ?? ''}|${s.risk}`)
-    .sort()
-  const program = preview.program
-    ? `${preview.program.bar ?? ''}|${preview.program.name ?? ''}|${preview.program.fromFolder}|${preview.program.start ?? ''}|${preview.program.hostedBuild ?? ''}`
-    : ''
-  const required = [...preview.requires]
-    .map((entry) => {
-      const pkg = entry.plan
-      return {
-        plugin: entry.plugin,
-        state: entry.state,
-        perms: pkg
-          ? [...pkg.permissions].map((p) => `${p.permission}|${p.risk}|${p.domain ?? ''}`).sort()
-          : [],
-        servers: pkg
-          ? [...pkg.servers]
-              .map((s) => `${s.name}|${s.serverType}|${s.host}|${s.command ?? ''}|${s.risk}`)
-              .sort()
-          : [],
-        program: pkg?.program
-          ? `${pkg.program.bar ?? ''}|${pkg.program.name ?? ''}|${pkg.program.fromFolder}|${pkg.program.start ?? ''}|${pkg.program.hostedBuild ?? ''}`
-          : '',
-      }
-    })
-    .sort((a, b) => a.plugin.localeCompare(b.plugin))
-  return JSON.stringify({
-    installable: preview.installable,
-    refusalReason: preview.refusalReason,
-    recall: preview.recall?.id ?? null,
-    hasScript: preview.hasScript,
-    native: preview.native,
-    perms,
-    servers,
-    program,
-    required,
-  })
 }
 
 export function findInstalledMcpMatch(

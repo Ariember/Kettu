@@ -1,13 +1,6 @@
 import { fields, sessionId, string, ID_CHARS, none, absolutePath, flag, agentId } from '../fields'
 import { invalidParams } from '../../errors'
-import {
-  memoryListParams,
-  memoryScope,
-  memoryId,
-  memoryDraft,
-  memoryProviders,
-  memoryBackendId,
-} from '../memory'
+import { memoryListParams, memoryScope, memoryId, memoryDraft } from '../memory'
 import {
   isMigrationSourceId,
   MIGRATION_MAX_BOTS,
@@ -75,8 +68,6 @@ export function libraryValidators(
     },
     'memory.setEnabled': (params) => ({ enabled: flag(fields(params), 'enabled') }),
     'memory.setBotEnabled': (params) => ({ enabled: flag(fields(params), 'enabled') }),
-    'memory.setProviders': (params) => memoryProviders(params),
-    'memory.backendStatus': (params) => ({ backendId: memoryBackendId(fields(params)) }),
     'memory.importScan': none,
     'memory.import': (params) => {
       const o = fields(params)

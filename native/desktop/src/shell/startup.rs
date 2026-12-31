@@ -658,7 +658,9 @@ impl Workbench {
             && !self.live_settings.failed
             && (!self.live_settings.loaded()
                 || self.loading_native_theme()
-                || (self.onboarding.is_none() && !self.live_account_loaded()))
+                || (!self.native_host()
+                    && self.onboarding.is_none()
+                    && !self.live_account_loaded()))
     }
 
     pub(super) fn render_startup(

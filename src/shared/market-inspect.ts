@@ -6,16 +6,10 @@ import type { ThemeGithubSource, ThemeMode } from './themes'
 
 /** Structured facts attached to an inspected package so UI rows can show concise metadata. */
 export interface MarketInspectSummary {
-  /** Plugin: whether it runs a sandbox script. Skill: whether it brings something to run. */
+  /** Skill: whether it brings something to run. */
   script?: boolean
   /** Skill: the tools it lets an agent use without asking, as it names them. */
   allowedTools?: string[]
-  /** Plugin: number of declared agent tools. */
-  tools?: number
-  /** Plugin: number of declared views / side panels. */
-  views?: number
-  /** Plugin: declared permission strings (e.g. `network:api.atlassian.com`). */
-  permissions?: string[]
   /** Theme: manifest format version (1 or 2). */
   format?: 1 | 2
   /** Theme: supported color modes. */
@@ -44,7 +38,7 @@ export const isProgramFile = (path: string): boolean => PROGRAM.test(path)
 
 /** One valid or partially-valid candidate discovered inside a GitHub repo or local path. */
 export interface MarketInspectItem {
-  /** Stable selection key within an inspection result (e.g. `agent-plugin:plugins/jira`). */
+  /** Stable selection key within an inspection result (e.g. `skill:skills/review`). */
   key: string
   kind: PublishableKind
   name: string
@@ -58,8 +52,8 @@ export interface MarketInspectItem {
   /** Absolute path on the host suitable for the matching local installer or checkFolder RPC. */
   localPath?: string
   /**
-   * For a skill or plugin in a `.zip`: where it is in the archive. `localPath` is then a copy of
-   * the checked files, which `market.releaseLocal` removes when it is not installed.
+   * For a skill in a `.zip`: where it is in the archive. `localPath` is then a copy of the
+   * checked files, which `market.releaseLocal` removes when it is not installed.
    */
   unpackedFrom?: string
   /** True when this item is a single file (`.yaml`, `.json`, `.zip`, `.mcpb`). */

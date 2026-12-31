@@ -1,28 +1,16 @@
 // Unified external quota contract (v1), strict runtime validator, global N-to-1 identity
 // deduplication, sidebar de-noise selector, and deterministic composer route matching.
 //
-// Shared across Agent Host, Daemon, Desktop, Web, and plugin API definitions. Contains no
-// Node-only imports so browser/renderer bundles can execute the exact same reconciliation logic.
+// Shared across Agent Host, Daemon, Desktop, and Web. Contains no Node-only imports so
+// browser/renderer bundles can execute the exact same reconciliation logic.
 
 import { sha256 } from '@noble/hashes/sha2.js'
 import type { PlanLimit, ProviderBalance } from './agent-host'
 import { holdingLimit, limitsForModel } from './plan-limits'
-import type { PluginTexts } from './plugins'
 import type { ConfigOption } from './thread'
 
 /** External quota protocol schema version. */
 export const EXTERNAL_QUOTA_SCHEMA_VERSION = 1 as const
-
-/** Valid short identifier for `extensions["sh.kettu"].quotaSource.id`. */
-export const PLUGIN_QUOTA_SOURCE_ID = /^[a-z][a-z0-9-]{0,39}$/
-
-/** Activation trigger prefix that wakes a `quotaSource` plugin script on demand. */
-export const PLUGIN_QUOTA_TRIGGER_PREFIX = 'quotaSource:'
-
-/** Hook event name invoked on `quotaSource` plugins. */
-export const PLUGIN_QUOTA_EVENTS = {
-  read: 'quota.read',
-} as const
 
 /** Valid card identifier inside a single external quota source. */
 export const EXTERNAL_QUOTA_CARD_ID = /^[A-Za-z0-9._:/-]{1,96}$/
@@ -59,27 +47,6 @@ export const EXTERNAL_QUOTA_LIMITS = {
   maxHttpBytes: 128 * 1024,
 } as const
 
-/** Manifest `extensions["sh.kettu"].quotaSource` declaration. */
-export interface PluginQuotaSourceDecl {
-  id: string
-  /** Localized display names, with at least one non-empty locale. */
-  title: PluginTexts
-  /** Optional localized descriptions. */
-  description?: PluginTexts
-  /** Optional minimum refresh interval in seconds (clamped by host to `[15, 3600]`). */
-  minRefreshSeconds?: number
-}
-
-/** Activation trigger string for a declared `quotaSource`. */
-export function quotaSourceTrigger(sourceId: string): string {
-  return `${PLUGIN_QUOTA_TRIGGER_PREFIX}${sourceId}`
-}
-
-/** Globally unique source key for a Tier 2 plugin quota source. */
-export function pluginQuotaSourceKey(pluginId: string, sourceId: string): string {
-  return `plugin:${pluginId}:${sourceId}`
-}
-
 /** Globally unique source key for a Model Provider HTTP quota endpoint. */
 export function providerQuotaSourceKey(providerId: string): string {
   return `provider:${providerId}`
@@ -90,7 +57,7 @@ export function buildExternalQuotaCardKey(sourceKey: string, cardId: string): st
   return `ext:${sourceKey}:${cardId}`
 }
 
-export type ExternalQuotaSourceKind = 'plugin' | 'provider'
+export type ExternalQuotaSourceKind = 'provider'
 
 export type ExternalQuotaSourceState = 'ready' | 'reading' | 'needs_setup' | 'disabled' | 'error'
 
@@ -98,9 +65,8 @@ export type ExternalQuotaSourceState = 'ready' | 'reading' | 'needs_setup' | 'di
 export interface ExternalQuotaSourceRef {
   sourceKey: string
   kind: ExternalQuotaSourceKind
-  /** Short source id (`quotaSource.id` for plugins, `providerId` for model providers). */
+  /** Short source id (`providerId` for model providers). */
   id: string
-  pluginId?: string
   providerId?: string
   title: string
   description?: string | null
@@ -116,7 +82,7 @@ export interface ExternalQuotaCardRoute {
   active?: boolean
 }
 
-/** One raw external quota card emitted by a plugin `quota.read` hook or HTTP `GET /v1/kettu/quotas`. */
+/** One raw external quota card emitted by HTTP `GET /v1/kettu/quotas`. */
 export interface ExternalQuotaCardInput {
   id: string
   title: string
@@ -142,7 +108,7 @@ export interface ExternalQuotaCardInput {
   route?: ExternalQuotaCardRoute | null
 }
 
-/** Wire payload returned by both `quota.read` plugin hooks and HTTP `GET /v1/kettu/quotas`. */
+/** Wire payload returned by HTTP `GET /v1/kettu/quotas`. */
 export interface ExternalQuotaResponse {
   version: 1
   nextRefreshSeconds?: number
@@ -151,7 +117,7 @@ export interface ExternalQuotaResponse {
 
 /** Normalized, host-validated external quota card delivered to all clients. */
 export interface ExternalQuotaCard {
-  /** Namespaced unique key (`ext:plugin:...` or `ext:provider:...`). */
+  /** Namespaced unique key (`ext:provider:...`). */
   key: string
   id: string
   sourceKey: string
@@ -182,17 +148,6 @@ export interface ExternalQuotaSnapshot {
 export interface ExternalQuotaRefreshInput {
   sourceKey?: string
   force?: boolean
-}
-
-/** Sanitized Model Provider summary exposed to plugins holding `providers.read` (zero secrets). */
-export interface PluginProviderSummary {
-  id: string
-  name: string
-  kind: 'preset' | 'custom' | 'local' | 'plugin'
-  presetId: string | null
-  isLocal: boolean
-  endpoints: Partial<Record<'anthropic' | 'chat' | 'responses' | 'gemini', string>>
-  models: string[]
 }
 
 const BRAND_ALIASES: Readonly<Record<string, string>> = {
@@ -392,8 +347,8 @@ export interface ParsedExternalQuotaResponse {
 }
 
 /**
- * Strictly validates and normalizes an external quota response payload (v1) from either a
- * `quotaSource` plugin hook or a Model Provider HTTP `GET /v1/kettu/quotas` endpoint.
+ * Strictly validates and normalizes an external quota response payload (v1) from a Model Provider
+ * HTTP `GET /v1/kettu/quotas` endpoint.
  */
 export function parseExternalQuotaResponse(
   raw: unknown,
@@ -572,7 +527,7 @@ export interface MergedQuotaProvenance {
   title: string
   hostId: string | null
   observedAt: number | null
-  /** True for the source whose reading won (`latest observedAt`, tie-break `native > provider > plugin`). */
+  /** True for the source whose reading won (`latest observedAt`, tie-break `native > provider`). */
   winner: boolean
 }
 
@@ -651,7 +606,6 @@ export interface ReconciledExternalQuotas {
 const SOURCE_PRIORITY: Readonly<Record<'native' | ExternalQuotaSourceKind, number>> = {
   native: 3,
   provider: 2,
-  plugin: 1,
 }
 
 function isNewerReading(
@@ -674,10 +628,10 @@ function hostSourceGroupId(hostId: string | null, sourceKey: string): string {
  * Global N-to-1 multi-source deduplication engine:
  * - Indexes native subscription cards by `quotaAccountIdentityHash(harnessId, email)`.
  * - Merges matching single-account external cards into the native card (picking the newest full
- *   `limits` reading by `observedAt`, tie-breaking `native > provider > plugin`, inheriting
+ *   `limits` reading by `observedAt`, tie-breaking `native > provider`, inheriting
  *   `route.providerId` for composer matching, and recording full provenance). An email with several
  *   workspaces matches none of them, since an external card names only the email.
- * - Deduplicates matching single-account external cards across multiple external tools/plugins into
+ * - Deduplicates matching single-account external cards across multiple external providers into
  *   one winning card (same recency + priority tie-break), keeping pooled summary cards and
  *   unidentified anonymous cards untouched.
  * - Flags external source groups whose cards were 100% merged elsewhere (`hiddenBecauseAllMerged`)

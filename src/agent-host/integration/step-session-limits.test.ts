@@ -6,23 +6,18 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { BotGrant } from '@shared/bots'
-import { botChannelKey } from '@shared/plugin-bot-channels'
-import type { InstalledBotChannel } from '../plugins/service'
+import type { BotChannelDefinition } from '../bots/channels/types'
 import { FakeAppServer, turn } from '../testing/fake-app-server'
 import { startTestHost, type TestHost, type TestPort } from '../testing/harness'
 
 vi.setConfig({ testTimeout: 60_000 })
 
 const REFUSED = 'Plan limits are not available to this session.'
-const PLUGIN = 'p111111111111'
-const CHANNEL = botChannelKey(PLUGIN, 'telegram')
+const CHANNEL = 'plugin:telegram:telegram'
 
-const telegram: InstalledBotChannel = {
+const telegram: BotChannelDefinition = {
   channelKey: CHANNEL,
-  pluginId: PLUGIN,
-  pluginName: 'telegram-bot',
-  pluginTitle: 'Telegram',
-  pluginIcon: null,
+  title: 'Telegram',
   channel: {
     id: 'telegram',
     title: { en: 'Telegram' },
@@ -33,8 +28,6 @@ const telegram: InstalledBotChannel = {
       ownerIdentity: 'platform',
     },
   },
-  permissions: ['bots.bridge'],
-  missingRequiredSettings: [],
 }
 
 const WORKFLOW = `format: 1
@@ -68,12 +61,6 @@ async function keptFolder(): Promise<string> {
 /** The parts of the host a test reaches past its ports for. */
 interface Inside {
   channelSecretsPushed(held: Record<string, Record<string, string>>): void
-  plugins: { botChannels(): InstalledBotChannel[] }
-  pluginHost: {
-    activate(pluginId: string, trigger: string): Promise<void>
-    deliverEvent(pluginId: string, event: string, payload: unknown): Promise<void>
-    hook(pluginId: string, event: string, payload: unknown): Promise<unknown[]>
-  }
   routineTools: {
     deps: { gate?: () => 'allow' }
     call(
@@ -106,12 +93,11 @@ async function startHost(userDataPath?: string) {
   })
   hosts.push(host)
   const inside = host.host as unknown as Inside
-  vi.spyOn(inside.plugins, 'botChannels').mockReturnValue([telegram])
-  vi.spyOn(inside.pluginHost, 'activate').mockResolvedValue(undefined)
-  vi.spyOn(inside.pluginHost, 'deliverEvent').mockResolvedValue(undefined)
-  vi.spyOn(inside.pluginHost, 'hook').mockResolvedValue([
-    { ok: true, identity: { id: '111', label: 'Dev bot' } },
-  ])
+  host.host.bots.channels.setTransport({
+    channels: () => [telegram],
+    deliver: async () => {},
+    hook: async () => [{ ok: true, identity: { id: '111', label: 'Dev bot' } }],
+  })
   inside.channelSecretsPushed({})
   const window = host.connect()
   await window.request('projects.add', { path: host.project })
@@ -166,8 +152,7 @@ async function privateChat({ host, window }: { host: TestHost; window: TestPort 
     .find((item) => item.channelKey === CHANNEL)!
     .connections!.find((item) => item.botId === bot.id)!.id
   const say = (messageId: string, text: string) =>
-    bots.channels.handlePluginInbound(PLUGIN, {
-      channel: 'telegram',
+    bots.channels.receiveInbound(CHANNEL, {
       connection,
       dedupId: messageId,
       messageId,

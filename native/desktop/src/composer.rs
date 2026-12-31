@@ -26,7 +26,6 @@ mod models;
 mod motion;
 mod panes;
 mod place;
-pub(crate) mod plugin_actions;
 mod projects;
 mod resize;
 mod send;
@@ -479,8 +478,6 @@ pub(crate) enum ComposerMenu {
     Slash,
     Mention,
     GithubRef,
-    PluginActions,
-    PluginStatus,
     Branch,
     Send,
 }
@@ -2952,12 +2949,6 @@ impl Workbench {
             return;
         }
 
-        let draft_key = self.active_contributions_draft_key();
-        let plugin_mentions = if self.live.is_some() {
-            self.peek_market_contributions_draft_mentions(&draft_key, &raw)
-        } else {
-            Vec::new()
-        };
         let computers = match self.draft_computer_mentions(&raw) {
             Ok(computers) => computers,
             Err(reason) => {
@@ -2988,7 +2979,6 @@ impl Workbench {
             t,
         ) {
             Ok(message) => message
-                .with_plugin_mentions(&raw, self.live.is_some(), plugin_mentions)
                 .with_host_mentions(computers.clone())
                 .with_terminal_refs(terminal_refs),
             Err(reason) => {
@@ -3031,7 +3021,6 @@ impl Workbench {
             self.composer.input_history.clear();
             self.composer.drafts.current.dismissed_suggestion = None;
             self.composer.drafts.current.attachments.clear();
-            self.clear_market_contributions_draft_mentions(&draft_key);
             self.composer.open_menu = None;
             self.composer.drafts.current.launch_mode = LaunchMode::Chat;
             cx.notify();
@@ -3349,8 +3338,7 @@ impl Workbench {
                             )
                         })
                 })
-            })
-            .children(self.render_composer_add_plugin_section(self.active, cx));
+            });
 
         self.render_popup_surface(
             ComposerMenu::Add,
@@ -4727,13 +4715,9 @@ impl Workbench {
             if !computers {
                 self.prepare_live_mentions(window, cx);
             }
-            let query = if !computers && self.active_mention_browse_folder(cx).is_none() {
+            if !computers && self.active_mention_browse_folder(cx).is_none() {
                 self.ensure_live_bots_for_mentions(cx);
-                self.active_mention_query_at_caret(cx)
-            } else {
-                None
-            };
-            self.sync_market_contributions_mention_query(query.as_deref(), cx);
+            }
         }
         let active_draft = focused.then(|| self.composer.value(cx));
         let composing = focused && self.composer.is_composing(cx);
@@ -4792,12 +4776,6 @@ impl Workbench {
             self.prepare_worktree_menu(window, cx);
         }
         let rewind_tray = self.rewind_tray(index, width, cx);
-        let plugin_mention_chips = if focused && self.live.is_some() {
-            let draft_key = self.draft_key_for_session_row(index);
-            self.render_market_contributions_draft_chips(&draft_key, window, cx)
-        } else {
-            None
-        };
         let draft = active_draft
             .as_deref()
             .unwrap_or(&self.sessions[index].draft);
@@ -5514,7 +5492,6 @@ impl Workbench {
                 tray::GROUP_GAP + 65.
             };
             let tray_width = (width - mode_width).max(0.);
-            let plugin_items = self.render_statusbar_plugin_items(focused, tray_width, window, cx);
             let fold = tray::Profile {
                 host: if self.is_remote_workspace() {
                     tray::LABEL_GAP + measure(&self.current_computer_label()).min(120.)
@@ -5533,7 +5510,6 @@ impl Workbench {
                     })
                 }),
                 counts: counts.as_ref().map_or(0., |value| 6. + measure(value)),
-                plugins: plugin_items.as_ref().map_or(0., |(_, reserved)| *reserved),
                 meters: context
                     .map(|meter| meter.widths(&self.composer.usage, t, measure))
                     .unwrap_or_default(),
@@ -5687,7 +5663,6 @@ impl Workbench {
                             }
                         }),
                 )
-                .children(plugin_items.map(|(element, _)| element))
                 .when_some(context, |bar, meter| {
                     bar.child(self.render_context_meter(
                         meter,
@@ -6068,7 +6043,6 @@ impl Workbench {
                             }
                             this.composer.mode_highlight = None;
                             this.composer.clear_mention_browse();
-                            this.live_market.contributions.clear_mention_search_quiet();
                             this.composer.focus(window, cx);
                             cx.stop_propagation();
                             cx.notify();
@@ -6140,9 +6114,6 @@ impl Workbench {
                     })
                     .when_some(bot_handoff_sent_banner, |d, banner| d.child(banner))
                     .when_some(bot_handoff_banner, |d, banner| d.child(banner))
-                    .when_some(plugin_mention_chips, |d, chips| {
-                        d.child(div().w_full().pb(px(6.)).child(chips))
-                    })
                     .when_some(
                         draft_quotes::render_quote_chips(
                             index,
@@ -6379,11 +6350,6 @@ impl Workbench {
                                     .min_w_0()
                                     .flex_1()
                                     .justify_end()
-                                    .children(
-                                        self.render_composer_plugin_actions(
-                                            index, focused, width, cx,
-                                        ),
-                                    )
                                     .when(!starting, |d| {
                                         d.child(self.stash_toolbar(stash, focused, cx))
                                     })

@@ -11,7 +11,6 @@ import {
   type TurnUsage,
 } from '@shared/thread'
 import {
-  projectPlugin,
   type ClockRequest,
   type ScanProgress,
   type UsageLogStatus,
@@ -96,8 +95,6 @@ export interface UsageManagerDeps {
   isScratch(path: string): boolean
   /** The project a session's worktree belongs to, so its usage counts there; null for others. */
   worktreeProject?(path: string): string | null
-  /** A plugin's name, for what it asked models; one that was removed has a name too. */
-  pluginName?(pluginId: string): string
   log: LogFn
   changed(): void
   status(status: UsageStatus): void
@@ -973,9 +970,8 @@ export class UsageManager {
     const summary = await store.summary(dayStarts, from, to, sources, clock, dbFilter)
     const projects = mergeProjectsNative(
       summary.projects.map((p) => {
-        const plugin = projectPlugin(p.project)
-        if (plugin !== null) {
-          return { ...p, scratch: false, plugin: this.deps.pluginName?.(plugin) ?? plugin }
+        if (p.project?.startsWith('plugin:')) {
+          return { ...p, scratch: false }
         }
         return {
           ...p,
@@ -998,7 +994,7 @@ export class UsageManager {
   }
 
   projectOf(folder: string): string | null {
-    if (folder === '' || projectPlugin(folder) !== null || this.deps.isScratch(folder)) return null
+    if (folder === '' || folder.startsWith('plugin:') || this.deps.isScratch(folder)) return null
     return this.deps.worktreeProject?.(folder) || folder
   }
 

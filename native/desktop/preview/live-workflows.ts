@@ -241,6 +241,12 @@ const WORKTREE_KEYS = new Set(['base', 'branch', 'repositories'])
 const PLAN_PREFS_KEYS = new Set(['addReview', 'allowParallel'])
 
 const VALID_SOURCES: ReadonlySet<string> = new Set<string>([...WORKFLOW_SOURCES, LEGACY_OFFICIAL])
+const VALID_ORIGIN_KINDS: ReadonlySet<string> = new Set<string>([
+  'github',
+  'file',
+  'agent',
+  'community',
+])
 const VALID_APPROVALS: ReadonlySet<string> = new Set<string>([
   'approved',
   'pending',
@@ -361,7 +367,6 @@ export interface WireWorkflowItem {
   fileName: string | null
   readOnly: boolean
   removable: boolean
-  pluginName: string | null
   hash: string | null
   approval: 'approved' | 'pending' | 'changed' | 'official'
   enabled: boolean
@@ -1303,18 +1308,18 @@ function projectWorkflowEntry(raw: unknown): WireWorkflowItem | null {
   const rawPins = isRecord(entry.pins) ? entry.pins : {}
   const steps = projectSteps(rawWorkflow, rawPins)
 
-  const origin =
-    entry.origin && isRecord(entry.origin) ? (entry.origin as Record<string, unknown>) : null
-  const originKind =
-    origin && typeof origin.kind === 'string' ? safeDisplay(origin.kind, 32) || null : null
-  const isPlugin = entry.source === 'plugin' || originKind === 'plugin'
-  const readOnly = isPlugin || entry.source === LEGACY_OFFICIAL
-  // Matches upstream library.remove: every non-plugin, non-legacy-official workflow is removable.
+  let origin: Record<string, unknown> | null = null
+  let originKind: string | null = null
+  if (entry.origin !== null && entry.origin !== undefined) {
+    if (!isRecord(entry.origin) || typeof entry.origin.kind !== 'string') return null
+    const kind = safeDisplay(entry.origin.kind, 32)
+    if (!VALID_ORIGIN_KINDS.has(kind)) return null
+    origin = entry.origin
+    originKind = kind
+  }
+  const readOnly = entry.source === LEGACY_OFFICIAL
+  // Matches upstream library.remove: every non-legacy-official workflow is removable.
   const removable = !readOnly
-  const pluginName =
-    originKind === 'plugin' && origin && typeof origin.plugin === 'string'
-      ? safeDisplay(origin.plugin, 80) || null
-      : null
   const communityListingId =
     originKind === 'community' && origin && typeof origin.listingId === 'string'
       ? safeDisplay(origin.listingId, LISTING_ID_MAX) || null
@@ -1382,7 +1387,6 @@ function projectWorkflowEntry(raw: unknown): WireWorkflowItem | null {
     fileName,
     readOnly,
     removable,
-    pluginName,
     hash,
     approval,
     enabled,

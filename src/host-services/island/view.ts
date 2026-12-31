@@ -18,7 +18,6 @@ import type { BrowserOriginDecision } from '@shared/browser'
 import type { ComputerAppDecision } from '@shared/computer-use'
 import type { PendingRequest, PendingTool } from '@shared/pending-requests'
 import type { LimitView } from '@shared/plan-limits'
-import type { PlacedEntry } from '@shared/plugin-placed'
 import { endingWindow, expiryOf, knownExpiry } from '@shared/prompt-cache'
 import {
   activeSubagentCount,
@@ -868,7 +867,6 @@ export function buildView(
   now: number,
   update: UpdateStatus | null = null,
   limitView: LimitView = 'used',
-  lines: readonly PlacedEntry[] = [],
   wholeText = false,
 ): BuiltView {
   const owners = new Map<SessionSummary, HostState>()
@@ -969,7 +967,7 @@ export function buildView(
   }
   // The oldest request first, as the island answers them in turn.
   requests.sort((a, b) => (a.askedAt ?? Infinity) - (b.askedAt ?? Infinity))
-  const notices = buildNotices(update, hosts, now, limitView, lines)
+  const notices = buildNotices(update, hosts, now, limitView)
   return {
     view: {
       rows,

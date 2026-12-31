@@ -32,7 +32,6 @@ import type {
   HostSyncModelProviderItem,
 } from '@shared/config-sync-bridge'
 import type { MarketServer, MarketSkill } from '@shared/marketplace'
-import type { InstalledKettuPlugin } from '@shared/plugins'
 import { receiveKeptRuns } from '@shared/kept-runs'
 import type { ModelProvider, ProviderModel } from '@shared/providers'
 import type { Routine } from '@shared/routines'
@@ -312,7 +311,6 @@ class InMemoryHostAdapter implements LocalSyncAdapter {
     { id: string; kind: 'command' | 'role'; name: string; content: string }
   >()
   mcpServers = new Map<string, MarketServer>()
-  plugins = new Map<string, InstalledKettuPlugin>()
   botOwner: LocalBotOwnerIdentity | undefined = undefined
   botPersonas = new Map<string, LocalBotPersonaInput>()
   routines = new Map<string, Routine>()
@@ -342,7 +340,6 @@ class InMemoryHostAdapter implements LocalSyncAdapter {
       workflows: [...this.workflows.values()].map((w) => structuredClone(w)),
       commandsRoles: [...this.commandsRoles.values()].map((c) => structuredClone(c)),
       mcp: { servers: [...this.mcpServers.values()].map((s) => structuredClone(s)) },
-      plugins: [...this.plugins.values()].map((p) => structuredClone(p)),
       optional: {
         ...(this.botOwner ? { botOwner: structuredClone(this.botOwner) } : {}),
         ...(this.botPersonas.size > 0
@@ -416,65 +413,6 @@ class InMemoryHostAdapter implements LocalSyncAdapter {
         if (val.kind === 'server') {
           this.mcpServers.set(u.itemId, val)
         }
-      } else if (u.domain === 'plugins') {
-        const val = u.value as {
-          id: string
-          source: InstalledKettuPlugin['source']
-          name: string
-          title: string
-          version: string | null
-          revision: string | null
-          origin: string | null
-          enabled: boolean
-          values?: InstalledKettuPlugin['values']
-        }
-        this.plugins.set(u.itemId, {
-          id: `p${createHash('sha256').update(val.id).digest('hex').slice(0, 12)}`,
-          source: structuredClone(val.source),
-          development: false,
-          enabled: val.enabled,
-          installedAt: 1000,
-          updatedAt: 2000,
-          revision: val.revision,
-          origin: val.origin,
-          contents: {
-            name: val.name,
-            title: val.title,
-            description: '',
-            version: val.version,
-            author: null,
-            homepage: null,
-            repository: null,
-            license: null,
-            titles: {},
-            descriptions: {},
-            kettu: null,
-            icon: null,
-            skills: [],
-            servers: [],
-            commands: [],
-            roles: [],
-            workflows: [],
-            themes: [],
-            templates: [],
-            script: null,
-            permissions: [],
-            events: [],
-            settings: [],
-            tools: [],
-            views: [],
-            mentions: [],
-            links: [],
-            hooks: false,
-            warnings: [],
-          },
-          kept: { skills: [], servers: [], workflows: [] },
-          previous: null,
-          held: null,
-          updateError: null,
-          values: structuredClone(val.values ?? {}),
-          secretsSet: [],
-        })
       } else if (u.domain === 'optional') {
         const val = u.value as { kind: string }
         if (val.kind === 'routine') {
@@ -597,7 +535,6 @@ class InMemoryHostAdapter implements LocalSyncAdapter {
       if (d.domain === 'workflows') this.workflows.delete(d.itemId)
       if (d.domain === 'commands-roles') this.commandsRoles.delete(d.itemId)
       if (d.domain === 'mcp') this.mcpServers.delete(d.itemId)
-      if (d.domain === 'plugins') this.plugins.delete(d.itemId)
       if (d.domain === 'optional') {
         this.routines.delete(d.itemId)
         this.botPersonas.delete(d.itemId)
@@ -1134,8 +1071,8 @@ describe('ConfigSyncManager end-to-end two-device sync', () => {
     let clock = 1_700_100_000_000
 
     const githubSkillId = 'github:GaryLee271/agent-skills/skills/project-orchestration'
-    const longGithubUrl = `https://github.com/KettuAI/${'very-long-plugin-repository-name-'.repeat(4)}end`
-    const longPluginLogicalId = `github:${longGithubUrl}`
+    const longGithubSkillId = `github:KettuAI/${'very-long-skill-repository-name-'.repeat(4)}end`
+    const longSkillLogicalId = `ref:${longGithubSkillId}`
     const unicodeCmdLogicalId = 'command:中文 空格'
     const dotdotWfId = 'release..v2'
     const safeThemeId = 'nord'
@@ -1152,52 +1089,15 @@ describe('ConfigSyncManager end-to-end two-device sync', () => {
       agents: 'all',
       on: true,
     })
-    adapterA.plugins.set(longPluginLogicalId, {
-      id: 'p1234567890ab',
-      source: { kind: 'github', url: longGithubUrl },
-      development: false,
-      enabled: true,
-      installedAt: 1000,
-      updatedAt: 2000,
-      revision: 'main',
-      origin: longGithubUrl,
-      contents: {
-        name: 'long-gh-plugin',
-        title: 'Long GitHub Plugin',
-        description: '',
-        version: '1.0.0',
-        author: null,
-        homepage: null,
-        repository: null,
-        license: null,
-        titles: {},
-        descriptions: {},
-        kettu: null,
-        icon: null,
-        skills: [],
-        servers: [],
-        commands: [],
-        roles: [],
-        workflows: [],
-        themes: [],
-        templates: [],
-        script: null,
-        permissions: [],
-        events: [],
-        settings: [],
-        tools: [],
-        views: [],
-        mentions: [],
-        links: [],
-        hooks: false,
-        warnings: [],
-      },
-      kept: { skills: [], servers: [], workflows: [] },
-      previous: null,
-      held: null,
-      updateError: null,
-      values: {},
-      secretsSet: [],
+    adapterA.skillRefs.set(longSkillLogicalId, {
+      id: longGithubSkillId,
+      name: 'long-gh-skill',
+      description: 'Long GitHub Skill',
+      source: 'github',
+      origin: `https://github.com/KettuAI/${'very-long-skill-repository-name-'.repeat(4)}end`,
+      version: '1.0.0',
+      agents: 'all',
+      on: true,
     })
     adapterA.commandsRoles.set(unicodeCmdLogicalId, {
       id: '中文 空格',
@@ -1243,34 +1143,31 @@ describe('ConfigSyncManager end-to-end two-device sync', () => {
     for (const stored of vault.store.values()) {
       expect(isValidSyncItemId(stored.itemId)).toBe(true)
     }
-    // 已有合法 ID 原样透传；超长 GitHub 插件走 _h1_ 哈希截断
+    // 已有合法 ID 原样透传；超长 GitHub Skill 走 _h1_ 哈希截断
     expect(vault.store.has(`themes\0${safeThemeId}`)).toBe(true)
-    const longPluginWire = encodeSyncItemId(longPluginLogicalId)
-    expect(longPluginWire.startsWith(SYNC_HASHED_ITEM_ID_PREFIX)).toBe(true)
-    expect(vault.store.has(`plugins\0${longPluginWire}`)).toBe(true)
+    const longSkillWire = encodeSyncItemId(longSkillLogicalId)
+    expect(longSkillWire.startsWith(SYNC_HASHED_ITEM_ID_PREFIX)).toBe(true)
+    expect(vault.store.has(`skills\0${longSkillWire}`)).toBe(true)
 
     // 2. 设备 B 拉取并完整还原所有原始业务 ID 与内容（包含超长哈希键）
     const pullRes = await managerB.sync()
     expect(pullRes.status).toBe('ok')
     expect(adapterB.themes.get(safeThemeId)?.catalogVersion).toBe('1.0.0')
     expect(adapterB.skillRefs.get(`ref:${githubSkillId}`)?.id).toBe(githubSkillId)
-    expect(adapterB.plugins.get(longPluginLogicalId)?.source).toEqual({
-      kind: 'github',
-      url: longGithubUrl,
-    })
+    expect(adapterB.skillRefs.get(longSkillLogicalId)?.id).toBe(longGithubSkillId)
     expect(adapterB.commandsRoles.get(unicodeCmdLogicalId)?.content).toBe('# Unicode command')
     expect(adapterB.workflows.get(dotdotWfId)?.id).toBe(dotdotWfId)
 
-    // 3. 设备 A 更新超长 URL 插件与带 `..` 的 workflow 并再次同步，验证幂等与稳定更新
+    // 3. 设备 A 更新带 `..` 的 workflow 并再次同步，验证幂等与稳定更新
     adapterA.workflows.get(dotdotWfId)!.content = 'steps:\n  - verify\n'
     expect((await managerA.sync()).status).toBe('ok')
     expect((await managerB.sync()).status).toBe('ok')
     expect(adapterB.workflows.get(dotdotWfId)?.content).toBe('steps:\n  - verify\n')
 
-    // 4. 删除旧条目场景：设备 A 删除合法透传条目、GitHub Skill、超长 _h1_ 插件、Unicode 命令与 `..` workflow
+    // 4. 删除旧条目场景：设备 A 删除合法透传条目、GitHub Skill、超长 _h1_ Skill、Unicode 命令与 `..` workflow
     adapterA.themes.delete(safeThemeId)
     adapterA.skillRefs.delete(`ref:${githubSkillId}`)
-    adapterA.plugins.delete(longPluginLogicalId)
+    adapterA.skillRefs.delete(longSkillLogicalId)
     adapterA.commandsRoles.delete(unicodeCmdLogicalId)
     adapterA.workflows.delete(dotdotWfId)
 
@@ -1283,7 +1180,7 @@ describe('ConfigSyncManager end-to-end two-device sync', () => {
     expect(delPull.status).toBe('ok')
     expect(adapterB.themes.has(safeThemeId)).toBe(false)
     expect(adapterB.skillRefs.has(`ref:${githubSkillId}`)).toBe(false)
-    expect(adapterB.plugins.has(longPluginLogicalId)).toBe(false)
+    expect(adapterB.skillRefs.has(longSkillLogicalId)).toBe(false)
     expect(adapterB.commandsRoles.has(unicodeCmdLogicalId)).toBe(false)
     expect(adapterB.workflows.has(dotdotWfId)).toBe(false)
   })
@@ -1449,53 +1346,6 @@ describe('ConfigSyncManager end-to-end two-device sync', () => {
       name: 'review',
       content: '# Review',
     })
-    adapterA.plugins.set('kettu:demo-plugin', {
-      id: 'p111111111111',
-      source: { kind: 'kettu', id: 'demo-plugin' },
-      development: false,
-      enabled: true,
-      installedAt: 1000,
-      updatedAt: 2000,
-      revision: null,
-      origin: 'kettu:demo-plugin',
-      contents: {
-        name: 'demo-plugin',
-        title: 'Demo Plugin',
-        description: '',
-        version: '1.0.0',
-        author: null,
-        homepage: null,
-        repository: null,
-        license: null,
-        titles: {},
-        descriptions: {},
-        kettu: null,
-        icon: null,
-        skills: [],
-        servers: [],
-        commands: [],
-        roles: [],
-        workflows: [],
-        themes: [],
-        templates: [],
-        script: null,
-        permissions: [],
-        events: [],
-        settings: [],
-        tools: [],
-        views: [],
-        mentions: [],
-        links: [],
-        hooks: false,
-        warnings: [],
-      },
-      kept: { skills: [], servers: [], workflows: [] },
-      previous: null,
-      held: null,
-      updateError: null,
-      values: {},
-      secretsSet: [],
-    })
     adapterA.routines.set('routine:r-all-1', {
       id: 'r-all-1',
       name: 'Nightly Check',
@@ -1596,11 +1446,12 @@ describe('ConfigSyncManager end-to-end two-device sync', () => {
       expect(isValidSyncItemId(stored.itemId)).toBe(true)
       pushedDomains.add(stored.domain)
     }
-    for (const domain of CONFIG_SYNC_DOMAINS) {
+    const expectedDomains = CONFIG_SYNC_DOMAINS
+    for (const domain of expectedDomains) {
       expect(pushedDomains.has(domain), `missing pushed domain "${domain}"`).toBe(true)
     }
     expect(CONFIG_SYNC_COLLECTION_DOMAINS).toHaveLength(CONFIG_SYNC_DOMAINS.length - 1)
-    expect((await managerA.getObjectStats()).syncedDomainCount).toBe(CONFIG_SYNC_DOMAINS.length)
+    expect((await managerA.getObjectStats()).syncedDomainCount).toBe(expectedDomains.length)
 
     // 2. 设备 A 无改动幂等再同步（首轮推进游标不重写本地，再同步零拉取零推送零删除）
     const resyncA = await managerA.sync()
@@ -1624,7 +1475,7 @@ describe('ConfigSyncManager end-to-end two-device sync', () => {
     expect(adapterB.hostsNetwork?.relayPrefs?.relayRegions).toEqual(['sg', 'jp'])
     expect(adapterB.tasksBoard.get('project:kettu')?.pinnedAt).toBe(1700000000000)
     expect((adapterB.settings.appearance as Record<string, unknown>).theme).toBe('dark')
-    expect((await managerB.getObjectStats()).syncedDomainCount).toBe(CONFIG_SYNC_DOMAINS.length)
+    expect((await managerB.getObjectStats()).syncedDomainCount).toBe(expectedDomains.length)
 
     const resyncB = await managerB.sync()
     expect(resyncB.status).toBe('ok')
@@ -4609,7 +4460,7 @@ describe('ConfigSyncManager end-to-end two-device sync', () => {
     expect(retryRes.pushed).toBe(1)
   })
 
-  it('syncs plugins with non-sensitive setting keys, skips only PEM-containing free-text items without tombstoning, and respects enabledDomains (#7542)', async () => {
+  it('skips only PEM-containing free-text items without tombstoning and respects enabledDomains (#7542)', async () => {
     const dirA = await makeTempDir('kettu-sync-7542-a-')
     const dirB = await makeTempDir('kettu-sync-7542-b-')
     const vault = new FakeSyncVaultServer('kettu-cloud')
@@ -4621,61 +4472,6 @@ describe('ConfigSyncManager end-to-end two-device sync', () => {
     let clock = 1_705_000_000_000
 
     adapterA.settings = { appearance: { theme: 'dark' } }
-    adapterA.plugins.set('kettu:acme/cli-helper', {
-      id: 'p112233445566',
-      source: { kind: 'kettu', id: 'acme/cli-helper' },
-      development: false,
-      enabled: true,
-      installedAt: 1000,
-      updatedAt: 2000,
-      revision: '1.0.0',
-      origin: '@acme/cli-helper',
-      contents: {
-        name: 'cli-helper',
-        title: 'CLI Helper',
-        description: 'Plugin with common non-sensitive setting keys',
-        version: '1.0.0',
-        author: 'Acme',
-        homepage: null,
-        repository: null,
-        license: 'MIT',
-        titles: {},
-        descriptions: {},
-        kettu: null,
-        icon: null,
-        skills: [],
-        servers: [],
-        commands: [],
-        roles: [],
-        workflows: [],
-        themes: [],
-        templates: [],
-        script: null,
-        permissions: [],
-        events: [],
-        settings: [],
-        tools: [],
-        views: [],
-        mentions: [],
-        links: [],
-        hooks: false,
-        warnings: [],
-      },
-      kept: { skills: [], servers: [], workflows: [] },
-      previous: null,
-      held: null,
-      updateError: null,
-      values: {
-        binaryPath: '/opt/acme/bin/helper',
-        shellPath: '/bin/zsh',
-        configDir: '.acme-helper',
-        memory: true,
-        sessions: '12',
-        threads: '4',
-        accessToken: 'must-be-stripped-token',
-      },
-      secretsSet: [],
-    })
     adapterA.memories.set('global:ssh-prose', {
       kind: 'memory',
       layer: 'global',
@@ -4709,7 +4505,7 @@ describe('ConfigSyncManager end-to-end two-device sync', () => {
       content: '-----BEGIN OPENSSH PRIVATE KEY-----\nsecret-material',
     })
 
-    const activeDomains: ConfigSyncDomain[] = ['settings', 'plugins', 'memory', 'commands-roles']
+    const activeDomains: ConfigSyncDomain[] = ['settings', 'memory', 'commands-roles']
     const managerA = new ConfigSyncManager({
       accountId: 'acc-7542',
       deviceId: 'dev-a',
@@ -4745,14 +4541,6 @@ describe('ConfigSyncManager end-to-end two-device sync', () => {
     const pullB = await managerB.sync()
     expect(pullB.status).toBe('ok')
     expect((adapterB.settings.appearance as Record<string, unknown>)?.theme).toBe('dark')
-    expect(adapterB.plugins.get('kettu:acme/cli-helper')?.values).toEqual({
-      binaryPath: '/opt/acme/bin/helper',
-      shellPath: '/bin/zsh',
-      configDir: '.acme-helper',
-      memory: true,
-      sessions: '12',
-      threads: '4',
-    })
     expect(adapterB.memories.get('global:ssh-prose')?.body).toContain(
       '-----BEGIN RSA PRIVATE KEY-----',
     )
@@ -6235,7 +6023,6 @@ describe('ConfigSyncManager keeps variables of added agents on their device (#93
             values: {},
             oauth: {},
             agentEnv: structuredClone(env),
-            pluginSecrets: {},
           }),
           applySyncSecrets: async (patch) => {
             for (const [id, values] of Object.entries(patch.agentEnv ?? {})) {

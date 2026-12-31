@@ -157,12 +157,15 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
-  # The protocol bridge downloads on demand. Go cross-compiles every manifest target from Windows.
+  # Build each on-demand helper on the matching native runner.
   protocol-bridge:
-    name: Protocol bridge
+    name: Protocol bridge ${{ matrix.target }}
     needs: version
     if: inputs.target == 'full-signed'
-    runs-on: ${{ vars.WINDOWS_RUNNER || 'windows-latest' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.version.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
     permissions:
       contents: read
     steps:
@@ -170,24 +173,36 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: native/bridge/go.mod
-          cache-dependency-path: native/bridge/go.sum
-      - name: Build every target
+      - name: Build protocol bridge
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           version="$(node -p "require('./native/bridge/version.json').version")"
-          for target in darwin/arm64 darwin/x64 linux/arm64 linux/x64 win32/arm64 win32/x64; do
-            os="${target%/*}"
-            arch="${target#*/}"
-            name="kettu-protocol-bridge-$version-$os-$arch"
-            if [ "$os" = win32 ]; then name="$name.exe"; fi
-            node native/bridge/build.mjs protocol-bridge --os "$os" --arch "$arch" --name "$name"
-          done
-          ls -l protocol-bridge
+          os="${TARGET%-*}"
+          arch="${TARGET##*-}"
+          if [ "$os" = linux ]; then
+            sudo apt-get update
+            sudo apt-get install -y musl-tools
+            case "$arch" in
+              x64) export KETTU_BRIDGE_RUST_TARGET=x86_64-unknown-linux-musl ;;
+              arm64) export KETTU_BRIDGE_RUST_TARGET=aarch64-unknown-linux-musl ;;
+              *) exit 1 ;;
+            esac
+            rustup target add "$KETTU_BRIDGE_RUST_TARGET"
+          fi
+          name="kettu-protocol-bridge-$version-$os-$arch"
+          if [ "$os" = win32 ]; then name="$name.exe"; fi
+          node native/bridge/build.mjs protocol-bridge --os "$os" --arch "$arch" --name "$name"
+          if [ "$os" = linux ]; then
+            if readelf -l "protocol-bridge/$name" | grep -q INTERP; then
+              echo "Protocol bridge requires a dynamic linker" >&2
+              exit 1
+            fi
+            "protocol-bridge/$name" --version
+          fi
       - uses: actions/upload-artifact@v7
         with:
-          name: release-protocol-bridge
+          name: release-protocol-bridge-${{ matrix.target }}
           path: protocol-bridge/kettu-protocol-bridge-*
           if-no-files-found: error
 
@@ -214,7 +229,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-      # Main CI already runs Vitest, the GPUI suite and the Go race detector on every push.
+      # Main CI already runs Vitest, the GPUI suite and the Rust bridge tests on every push.
       - name: Require successful main CI for the build commit
         timeout-minutes: 45
         env:
@@ -243,9 +258,11 @@ jobs:
       - name: Collect protocol bridge assets
         if: inputs.target == 'full-signed'
         run: |
+          mkdir -p artifacts/release-protocol-bridge
+          cp artifacts/release-protocol-bridge-*/* artifacts/release-protocol-bridge/
           find artifacts/release-protocol-bridge -name 'kettu-protocol-bridge-*' \
             ! -name '*.meta.json' -exec cp {} release/ \;
-          bridges="$(find release -name 'kettu-protocol-bridge-*' | wc -l)"
+          bridges="$(find release -name 'kettu-protocol-bridge-*' ! -name '*.licenses.txt' | wc -l)"
           if [ "$bridges" != 6 ]; then
             echo "The release has $bridges protocol bridge builds, expected 6" >&2
             exit 1

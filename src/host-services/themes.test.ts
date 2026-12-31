@@ -15,7 +15,6 @@ import path from 'node:path'
 import { rawZip as makeRawZip } from '../agent-host/zip-fixtures'
 import JSZip from 'jszip'
 import { afterEach, describe, expect, it } from 'vitest'
-import { PLUGIN_THEMES_VERSION } from '@shared/plugin-themes'
 import type { MarketCall, MarketListing } from '@shared/market-publish'
 import {
   BUILTIN_THEME_ID,
@@ -29,7 +28,6 @@ import {
   checkThemeZipBytes,
   readCapped,
   readCappedHandle,
-  readPluginThemes,
   readThemeFile,
   readThemeFolder,
   readThemePackageFolder,
@@ -116,17 +114,14 @@ describe('ThemeStore and theme package installation', () => {
     roots.push(root)
     const dir = path.join(root, 'themes')
     const sourcesFile = path.join(root, 'theme-sources.json')
-    const pluginFile = path.join(root, 'plugin-themes.json')
     const selected: string[] = []
     const store = new ThemeStore(
       await readThemeFolder(dir),
       await readThemeSources(sourcesFile),
-      await readPluginThemes(pluginFile),
       BUILTIN_THEME_ID,
       {
         dir,
         sourcesFile,
-        pluginFile,
         ...(market ? { market } : {}),
         select: (id) => {
           selected.push(id)
@@ -135,7 +130,7 @@ describe('ThemeStore and theme package installation', () => {
         changed: () => {},
       },
     )
-    return { root, dir, sourcesFile, pluginFile, store, selected }
+    return { root, dir, sourcesFile, store, selected }
   }
 
   it('installs format 1 json, format 2 folder, and wrapped format 2 zip, and switches cleanly on replace and remove', async () => {
@@ -268,66 +263,6 @@ describe('ThemeStore and theme package installation', () => {
       ok: false,
       error: { code: 'unsafe-path', file: 'assets/bg.png', line: 1 },
     })
-  })
-
-  it('validates plugin themes with the same checks and exposes broken plugin themes visibly', async () => {
-    const env = await makeEnv()
-
-    const pluginRoot = path.join(env.root, 'plugins', 'studio-pack', 'sh.kettu', 'themes')
-    const goodDir = path.join(pluginRoot, 'nebula')
-    const badDir = path.join(pluginRoot, 'broken-css')
-    await mkdir(path.join(goodDir, 'assets'), { recursive: true })
-    await mkdir(path.join(badDir, 'assets'), { recursive: true })
-
-    await writeFile(path.join(goodDir, 'theme.json'), V2_MANIFEST('Nebula'), 'utf8')
-    await writeFile(path.join(goodDir, 'theme.css'), V2_CSS, 'utf8')
-    await writeFile(path.join(goodDir, 'assets', 'bg.png'), PNG_BYTES)
-    await writeFile(path.join(goodDir, 'assets', 'font.woff2'), WOFF2_BYTES)
-
-    await writeFile(path.join(badDir, 'theme.json'), V2_MANIFEST('Broken Css'), 'utf8')
-    await writeFile(path.join(badDir, 'theme.css'), '@import "https://evil.test/x.css";\n', 'utf8')
-    await writeFile(path.join(badDir, 'assets', 'bg.png'), PNG_BYTES)
-    await writeFile(path.join(badDir, 'assets', 'font.woff2'), WOFF2_BYTES)
-
-    const pluginId = 'p0123456789ab'
-    await writeFile(
-      env.pluginFile,
-      JSON.stringify({
-        version: PLUGIN_THEMES_VERSION,
-        themes: [
-          {
-            id: `${pluginId}--nebula`,
-            pluginId,
-            plugin: 'Studio Pack',
-            file: path.join(goodDir, 'theme.json'),
-          },
-          {
-            id: `${pluginId}--broken-css`,
-            pluginId,
-            plugin: 'Studio Pack',
-            file: path.join(badDir, 'theme.json'),
-          },
-        ],
-      }),
-      'utf8',
-    )
-
-    const state = await env.store.refresh()
-    expect(state.installed.map((t) => t.id)).toEqual([`${pluginId}--nebula`])
-    expect(state.installed[0]?.plugin).toEqual({ id: pluginId, title: 'Studio Pack' })
-    expect(state.installed[0]?.hasCss).toBe(true)
-
-    expect(state.failedPlugins).toEqual([
-      {
-        id: `${pluginId}--broken-css`,
-        plugin: { id: pluginId, title: 'Studio Pack' },
-        failure: {
-          code: 'invalid',
-          error: { code: 'css-import', file: 'theme.css', line: 1 },
-        },
-      },
-    ])
-    expect(env.store.hostThemes().failedPlugins).toEqual(state.failedPlugins)
   })
 
   it('installs and updates Marketplace theme packages with full checks without switching on update', async () => {
@@ -760,15 +695,13 @@ describe('ThemeStore and theme package installation', () => {
     await writeFile(path.join(pkgDir, 'assets', 'lens.svg'), filterSvg, 'utf8')
     await writeFile(path.join(pkgDir, 'assets', 'disp.png'), PNG_BYTES)
 
-    const [folder, sources, plugin] = await Promise.all([
+    const [folder, sources] = await Promise.all([
       readThemeFolder(env.dir),
       readThemeSources(env.sourcesFile),
-      readPluginThemes(env.pluginFile),
     ])
-    const store = new ThemeStore(folder, sources, plugin, 'liquid-glass', {
+    const store = new ThemeStore(folder, sources, 'liquid-glass', {
       dir: env.dir,
       sourcesFile: env.sourcesFile,
-      pluginFile: env.pluginFile,
       select: () => {},
       changed: () => {},
     })
@@ -861,7 +794,6 @@ describe('ThemeStore refresh caching, single-flight coalescing, and invalidation
 
   async function setupPackFixture(options?: {
     onStart?: (forced: boolean) => void | Promise<void>
-    withPlugin?: boolean
     withTweak?: boolean
   }) {
     const root = await mkdtemp(path.join(os.tmpdir(), 'kettu-themes-cache-'))
@@ -869,32 +801,10 @@ describe('ThemeStore refresh caching, single-flight coalescing, and invalidation
     const dir = path.join(root, 'themes')
     const tweaksDir = path.join(root, 'theme-tweaks')
     const sourcesFile = path.join(root, 'theme-sources.json')
-    const pluginFile = path.join(root, 'plugin-themes.json')
 
     await writePackage(dir, 'alpha-pack', 'Alpha Pack')
     await writePackage(dir, 'beta-pack', 'Beta Pack')
     await writePackage(dir, 'gamma-pack', 'Gamma Pack')
-
-    const pluginId = 'p0123456789ab'
-    let pluginThemeDir: string | null = null
-    if (options?.withPlugin) {
-      pluginThemeDir = await writePackage(path.join(root, 'plugin-src'), 'nebula', 'Nebula Pack')
-      await writeFile(
-        pluginFile,
-        JSON.stringify({
-          version: PLUGIN_THEMES_VERSION,
-          themes: [
-            {
-              id: `${pluginId}--nebula`,
-              pluginId,
-              plugin: 'Studio Pack',
-              file: path.join(pluginThemeDir, 'theme.json'),
-            },
-          ],
-        }),
-        'utf8',
-      )
-    }
 
     if (options?.withTweak) {
       const alphaTweakDir = path.join(tweaksDir, 'alpha-pack')
@@ -907,28 +817,23 @@ describe('ThemeStore refresh caching, single-flight coalescing, and invalidation
       await writeFile(path.join(alphaTweakDir, 'theme.css'), V2_CSS, 'utf8')
     }
 
-    const [folder, sources, plugin] = await Promise.all([
+    const [folder, sources] = await Promise.all([
       readThemeFolder(dir),
       readThemeSources(sourcesFile),
-      readPluginThemes(pluginFile),
     ])
     const initialTweaks = await readThemeTweaksFolder(
       tweaksDir,
-      (id) =>
-        folder.installed.find((item) => item.id === id) ??
-        plugin.installed.find((item) => item.id === id) ??
-        null,
-      (id) => folder.packageRoots?.get(id) ?? plugin.packageRoots?.get(id) ?? null,
+      (id) => folder.installed.find((item) => item.id === id) ?? null,
+      (id) => folder.packageRoots?.get(id) ?? null,
     )
 
     const statsLog: ThemeRefreshStats[] = []
     let publishCount = 0
-    const store = new ThemeStore(folder, sources, plugin, BUILTIN_THEME_ID, {
+    const store = new ThemeStore(folder, sources, BUILTIN_THEME_ID, {
       dir,
       tweaksDir,
       initialTweaks,
       sourcesFile,
-      pluginFile,
       select: (id) => store.choose(id),
       changed: () => {
         publishCount += 1
@@ -947,9 +852,6 @@ describe('ThemeStore refresh caching, single-flight coalescing, and invalidation
       dir,
       tweaksDir,
       sourcesFile,
-      pluginFile,
-      pluginId,
-      pluginThemeDir,
       store,
       statsLog,
       getPublishCount: () => publishCount,
@@ -957,7 +859,7 @@ describe('ThemeStore refresh caching, single-flight coalescing, and invalidation
   }
 
   it('reuses validated fingerprints with zero file reads across repeated refresh and theme-call list/path reads', async () => {
-    const fx = await setupPackFixture({ withPlugin: true, withTweak: true })
+    const fx = await setupPackFixture({ withTweak: true })
 
     await fx.store.refresh()
     const list1 = await answerThemeCall({ kind: 'list' }, { themes: fx.store })
@@ -972,7 +874,6 @@ describe('ThemeStore refresh caching, single-flight coalescing, and invalidation
         'alpha-pack',
         'beta-pack',
         'gamma-pack',
-        `${fx.pluginId}--nebula`,
       ])
     }
     expect(pathRes).toEqual({
@@ -986,8 +887,6 @@ describe('ThemeStore refresh caching, single-flight coalescing, and invalidation
         filesOpened: 0,
         userThemesRead: 0,
         userThemesCached: 3,
-        pluginThemesRead: 0,
-        pluginThemesCached: 1,
         tweaksRead: 0,
         tweaksCached: 1,
       })
@@ -1332,24 +1231,20 @@ describe('ThemeStore refresh caching, single-flight coalescing, and invalidation
     const dir = path.join(root, 'themes')
     const tweaksDir = path.join(root, 'theme-tweaks')
     const sourcesFile = path.join(root, 'theme-sources.json')
-    const pluginFile = path.join(root, 'plugin-themes.json')
-    const pluginId = 'p0123456789ab'
 
     await writePackage(dir, 'alpha-pack', 'Alpha Pack')
     await writePackage(dir, 'beta-pack', 'Beta Pack')
     await writePackage(dir, 'gamma-pack', 'Gamma Pack')
 
-    const [folder, sources, plugin] = await Promise.all([
+    const [folder, sources] = await Promise.all([
       readThemeFolder(dir),
       readThemeSources(sourcesFile),
-      readPluginThemes(pluginFile),
     ])
     const statsLog: ThemeRefreshStats[] = []
-    const store = new ThemeStore(folder, sources, plugin, BUILTIN_THEME_ID, {
+    const store = new ThemeStore(folder, sources, BUILTIN_THEME_ID, {
       dir,
       tweaksDir,
       sourcesFile,
-      pluginFile,
       select: (id) => store.choose(id),
       changed: () => {},
       onRefreshScan: async (event) => {
@@ -1369,23 +1264,8 @@ describe('ThemeStore refresh caching, single-flight coalescing, and invalidation
     await readDoneGate
     expect(starts).toBe(1)
 
-    // Plugin writes plugin-themes.json AFTER scan #1 already read the old (empty) plugin index.
-    const pluginThemeDir = await writePackage(path.join(root, 'plugin-new'), 'prism', 'Prism Pack')
-    await writeFile(
-      pluginFile,
-      JSON.stringify({
-        version: PLUGIN_THEMES_VERSION,
-        themes: [
-          {
-            id: `${pluginId}--prism`,
-            pluginId,
-            plugin: 'Prism Plugin',
-            file: path.join(pluginThemeDir, 'theme.json'),
-          },
-        ],
-      }),
-      'utf8',
-    )
+    // External writer adds a new theme AFTER scan #1 already read the themes folder.
+    await writePackage(dir, 'prism-pack', 'Prism Pack')
 
     const followUp = store.refresh({ rescan: true })
     releaseFirstEnd()
@@ -1393,21 +1273,17 @@ describe('ThemeStore refresh caching, single-flight coalescing, and invalidation
     const finalState = await followUp
 
     expect(starts).toBe(2)
-    expect(firstState.installed.map((t) => t.id)).not.toContain(`${pluginId}--prism`)
-    expect(finalState.installed.map((t) => t.id)).toContain(`${pluginId}--prism`)
+    expect(firstState.installed.map((t) => t.id)).not.toContain('prism-pack')
+    expect(finalState.installed.map((t) => t.id)).toContain('prism-pack')
     expect(statsLog[0]).toMatchObject({
       forced: false,
       userThemesRead: 0,
       userThemesCached: 3,
-      pluginThemesRead: 0,
-      pluginThemesCached: 0,
     })
     expect(statsLog[1]).toMatchObject({
       forced: false,
-      userThemesRead: 0,
+      userThemesRead: 1,
       userThemesCached: 3,
-      pluginThemesRead: 1,
-      pluginThemesCached: 0,
     })
   })
 })
@@ -1427,18 +1303,15 @@ describe('ThemeStore export validation and round-trip import (#8069)', () => {
     const dir = path.join(root, 'themes')
     const tweaksDir = path.join(root, 'theme-tweaks')
     const sourcesFile = path.join(root, 'theme-sources.json')
-    const pluginFile = path.join(root, 'plugin-themes.json')
     await mkdir(dir, { recursive: true })
-    const [folder, sources, plugin] = await Promise.all([
+    const [folder, sources] = await Promise.all([
       readThemeFolder(dir),
       readThemeSources(sourcesFile),
-      readPluginThemes(pluginFile),
     ])
-    const store = new ThemeStore(folder, sources, plugin, BUILTIN_THEME_ID, {
+    const store = new ThemeStore(folder, sources, BUILTIN_THEME_ID, {
       dir,
       tweaksDir,
       sourcesFile,
-      pluginFile,
       select: (id) => store.choose(id),
       changed: () => {},
     })
@@ -1801,17 +1674,14 @@ describe('ThemeStore export validation and round-trip import (#8069)', () => {
     roots.push(root)
     const dir = path.join(root, 'themes')
     const sourcesFile = path.join(root, 'theme-sources.json')
-    const pluginFile = path.join(root, 'plugin-themes.json')
     const tweaksDir = path.join(root, 'theme-tweaks')
     const store = new ThemeStore(
       await readThemeFolder(dir),
       await readThemeSources(sourcesFile),
-      await readPluginThemes(pluginFile),
       BUILTIN_THEME_ID,
       {
         dir,
         sourcesFile,
-        pluginFile,
         tweaksDir,
         market,
         select: () => {},
@@ -1913,7 +1783,6 @@ describe('ThemeStore active theme stability during updates and refreshes (#6958)
     const dir = path.join(root, 'themes')
     const tweaksDir = path.join(root, 'theme-tweaks')
     const sourcesFile = path.join(root, 'theme-sources.json')
-    const pluginFile = path.join(root, 'plugin-themes.json')
     const listingId = 'aurora2345'
 
     const v1Css = '.surface { background-image: url("assets/bg.png"); color: #111; }\n'
@@ -1942,13 +1811,11 @@ describe('ThemeStore active theme stability during updates and refreshes (#6958)
     const store = new ThemeStore(
       await readThemeFolder(dir),
       await readThemeSources(sourcesFile),
-      await readPluginThemes(pluginFile),
       BUILTIN_THEME_ID,
       {
         dir,
         tweaksDir,
         sourcesFile,
-        pluginFile,
         market: marketWithPackage(listingId, () => activeRelease),
         select: (id) => store.choose(id),
         changed: (state) => {
@@ -2031,7 +1898,6 @@ describe('ThemeStore active theme stability during updates and refreshes (#6958)
     const dir = path.join(root, 'themes')
     const tweaksDir = path.join(root, 'theme-tweaks')
     const sourcesFile = path.join(root, 'theme-sources.json')
-    const pluginFile = path.join(root, 'plugin-themes.json')
 
     await mkdir(path.join(dir, 'aurora-pack', 'assets'), { recursive: true })
     await writeFile(path.join(dir, 'aurora-pack', 'theme.json'), V2_MANIFEST('Aurora Pack'), 'utf8')
@@ -2065,13 +1931,11 @@ describe('ThemeStore active theme stability during updates and refreshes (#6958)
     const store = new ThemeStore(
       await readThemeFolder(dir),
       await readThemeSources(sourcesFile),
-      await readPluginThemes(pluginFile),
       'aurora-pack',
       {
         dir,
         tweaksDir,
         sourcesFile,
-        pluginFile,
         select: (id) => store.choose(id),
         changed: (state) => {
           changedStates.push(structuredClone(state))
@@ -2140,7 +2004,6 @@ describe('ThemeStore active theme stability during updates and refreshes (#6958)
     const dir = path.join(root, 'themes')
     const tweaksDir = path.join(root, 'theme-tweaks')
     const sourcesFile = path.join(root, 'theme-sources.json')
-    const pluginFile = path.join(root, 'plugin-themes.json')
 
     await mkdir(path.join(dir, 'aurora-pack', 'assets'), { recursive: true })
     await writeFile(path.join(dir, 'aurora-pack', 'theme.json'), V2_MANIFEST('Aurora Pack'), 'utf8')
@@ -2156,13 +2019,11 @@ describe('ThemeStore active theme stability during updates and refreshes (#6958)
     const store = new ThemeStore(
       await readThemeFolder(dir),
       await readThemeSources(sourcesFile),
-      await readPluginThemes(pluginFile),
       'aurora-pack',
       {
         dir,
         tweaksDir,
         sourcesFile,
-        pluginFile,
         transientFailureRetryMs: 0,
         select: (id) => store.choose(id),
         changed: (state) => {

@@ -15,7 +15,6 @@ const NOT_A_VERSION = new Set([
   'folderOrBundle',
   'unknownFolder',
   'manyBundles',
-  'harnessPlugin',
   'scriptNotAllowed',
 ])
 

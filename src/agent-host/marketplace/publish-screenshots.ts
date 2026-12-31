@@ -8,7 +8,7 @@ import type {
   MineListing,
   PublishScreenshot,
 } from '@shared/market-publish'
-import { checkPreviewImage } from '../plugins/icon'
+import { checkPreviewImage } from '../image-validation'
 import { MarketCallError } from './market-call-error'
 
 type ScreenshotUpload = Omit<Extract<MarketCall, { kind: 'screenshot' }>, 'kind' | 'id'>

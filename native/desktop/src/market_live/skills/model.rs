@@ -147,12 +147,6 @@ pub(crate) struct InstalledSkill {
     #[serde(default)]
     pub(crate) on: bool,
     #[serde(default)]
-    pub(crate) plugin_id: Option<String>,
-    #[serde(default)]
-    pub(crate) plugin_name: Option<String>,
-    #[serde(default)]
-    pub(crate) plugin_off: bool,
-    #[serde(default)]
     pub(crate) can_remove: bool,
     #[serde(default)]
     pub(crate) can_update: bool,

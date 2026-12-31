@@ -35,12 +35,13 @@ Oinas is a desktop workbench for terminal coding agents — it implements no age
 
 In this fork, the entire desktop UI in [`native/desktop`](./native/desktop) is rewritten in **Rust** using [**GPUI**](https://github.com/zed-industries/gpui), keeping I/O and agent runtime work off the UI thread while preserving compatibility with Kettu's existing host layer:
 
-| Layer                       | Technology  | Responsibility                                                                                                            |
-| :-------------------------- | :---------- | :------------------------------------------------------------------------------------------------------------------------ |
-| **Native Desktop UI**       | Rust + GPUI | Windowing, sidebar, split panes, composer, streaming Markdown, tool & approval cards, Files, Git, Terminal, and menus     |
-| **HTML previews**           | WebView     | Windows embeds WebView2. macOS and Linux open offline previews in separate WebKit windows.                                |
-| **Bundled Local Runtime**   | Node.js     | Packaged alongside the executable (`runtime/`) so installed and unpacked builds run without a global Node.js installation |
-| **Reused Kettu Host Layer** | TypeScript  | Agent protocols (`agent-host`), PTY terminals (`terminal-host`), QuickJS plugins (`plugin-host`), devices, and remote     |
+| Layer                       | Technology  | Responsibility                                                                                                                                       |
+| :-------------------------- | :---------- | :--------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Native Desktop UI**       | Rust + GPUI | Windowing, sidebar, split panes, composer, streaming Markdown, tool & approval cards, Files, Git, Terminal, and menus                                |
+| **HTML previews**           | WebView     | Windows embeds WebView2. macOS and Linux open offline previews in separate WebKit windows.                                                           |
+| **Local host**              | Rust        | Files, multi-root projects, terminals, search, preferences, session history, usage and artifacts. Agent and online services start Node.js on demand. |
+| **Bundled Local Runtime**   | Node.js     | Packaged alongside the executable (`runtime/`) so installed and unpacked builds run without a global Node.js installation                            |
+| **Reused Kettu Host Layer** | TypeScript  | Agent protocols (`agent-host`), PTY terminals (`terminal-host`), devices, and remote                                                                 |
 
 ### Measured Footprint & Speed (Windows x64)
 
@@ -60,7 +61,7 @@ _Benchmarks measure local UI and service startup only (excluding model inference
 
 - **Multi-agent workbench**: Run local coding agents side by side across split panes with automatic Git worktrees, context hand-offs, forks, rewind/undo, side questions (`/btw`), and mid-turn steering.
 - **Inline approvals & structured cards**: Review syntax-highlighted diffs, tool actions, multi-step questions, URL authorization cards, and declarative GenUI inline. In local `--live` sessions, open HTML GenUI cards on demand in an isolated offline WebView.
-- **Integrated project & session panels**: Multi-tab **Files** editor, **Git** status/diffs/PR creation, per-session **Terminal** (side panel or bottom dock), **Overview**, **Tasks**, **Board**, **Swarm**, **Artifacts** & **Deck**, **Routines**, **Workflows**, **Marketplace** (plugins, skills, MCP servers), **Bots**, local **Devices**, **Usage**, **Themes**, and **Settings**.
+- **Integrated project & session panels**: Multi-tab **Files** editor, **Git** status/diffs/PR creation, per-session **Terminal** (side panel or bottom dock), **Overview**, **Tasks**, **Board**, **Swarm**, **Artifacts** & **Deck**, **Routines**, **Workflows**, **Marketplace** (skills, MCP servers, workflows), **Bots**, local **Devices**, **Usage**, **Themes**, and **Settings**.
 - **Local-first & explicit remote access**: Everything on your own machine and LAN works without an account. Outbound remote hosts, file browsing, Remote Desktop viewer/sharing, and inbound mobile pairing remain off until explicitly enabled and confirmed.
 
 ### Key Differences from Upstream
@@ -150,12 +151,11 @@ For official signed desktop releases, mobile clients, and companion projects mai
 | [**KettuAI/android**](https://github.com/KettuAI/android)     | Native Kotlin & Jetpack Compose app for Android (Android 8.0+)                   |
 | [**KettuAI/harmonyos**](https://github.com/KettuAI/harmonyos) | Community-driven native ArkTS & ArkUI app for HarmonyOS NEXT (API 23+)           |
 | [**KettuAI/relay**](https://github.com/KettuAI/relay)         | Lightweight Go self-hosted relay server (`kettu-relay`) for E2E encrypted remote |
-| [**KettuAI/plugins**](https://github.com/KettuAI/plugins)     | Official sandboxed plugins for the Kettu Marketplace (`@kettu-labs`)             |
 | [**KettuAI/workflows**](https://github.com/KettuAI/workflows) | Official multi-agent workflow definitions for the Kettu Marketplace              |
 | [**KettuAI/themes**](https://github.com/KettuAI/themes)       | Community and official color themes catalog                                      |
 
 ## License & Attribution
 
 - **Upstream credit**: Derived from [**KettuAI/Kettu**](https://github.com/KettuAI/Kettu), originally authored by `@Amigoer` and contributors.
-- **Source license**: Licensed under [AGPL-3.0](./LICENSE) with the affectUI additional permission in [LICENSE-EXCEPTION](./LICENSE-EXCEPTION). The plugin API types and examples in [`packages/plugin-api`](./packages/plugin-api) are licensed under [MIT](./packages/plugin-api/LICENSE). Third-party font, icon, and asset notices are preserved in [`native/desktop/assets/LICENSES.txt`](./native/desktop/assets/LICENSES.txt).
+- **Source license**: Licensed under [AGPL-3.0](./LICENSE) with the affectUI additional permission in [LICENSE-EXCEPTION](./LICENSE-EXCEPTION). Third-party font, icon, and asset notices are preserved in [`native/desktop/assets/LICENSES.txt`](./native/desktop/assets/LICENSES.txt).
 - **Trademarks**: The Kettu name, logo, and official brand assets belong to KettuAI and are not covered by the source license. Independent builds from this fork are unofficial and not affiliated with or endorsed by KettuAI.

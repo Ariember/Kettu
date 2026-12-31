@@ -1,5 +1,5 @@
 //! Publish Review page: Edit/Preview mode, automated checks,
-//! multi-package candidate selection, legacy plugin conversion, and file/diff inspection.
+//! multi-package candidate selection, and file/diff inspection.
 
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, Div, FontWeight, ObjectFit, SharedString, Window, div, img, px};
@@ -15,10 +15,10 @@ use crate::ui::{Theme, col, icon, row};
 use super::{
     ActiveDialog, ActiveView, LISTING_ABOUT_MAX, LISTING_CATEGORIES_MAX, LISTING_EXAMPLES_MAX,
     LISTING_LINE_MAX, LISTING_NAME_MAX, LISTING_NOTES_MAX, LISTING_SCREENSHOTS_MAX,
-    PUBLISH_CATEGORIES, ReviewMode, ReviewState, WireMineListing, WirePluginConversion,
-    WirePublishAsk, WirePublishFlow, WirePublishProblem, WriteListingTextArgs, category_label,
-    format_bytes, kind_label, language_label, line_chars, parse_example_lines, valid_https_url,
-    valid_license_id, valid_one_line, visibility_label,
+    PUBLISH_CATEGORIES, ReviewMode, ReviewState, WireMineListing, WirePublishAsk, WirePublishFlow,
+    WirePublishProblem, WriteListingTextArgs, category_label, format_bytes, kind_label,
+    language_label, line_chars, parse_example_lines, valid_https_url, valid_license_id,
+    valid_one_line, visibility_label,
 };
 
 struct ReviewEditInputs<'a> {
@@ -137,10 +137,7 @@ fn build_check_rows(
             .to_owned(),
     );
 
-    let mut runs = ask.runs.clone();
-    if let Some(entry) = &ask.plugin_script_entry {
-        runs.push(entry.clone());
-    }
+    let runs = ask.runs.clone();
     if runs.is_empty() {
         rows.push(CheckRow {
             tone: CheckTone::Ok,
@@ -194,66 +191,6 @@ fn build_check_rows(
 
     rows.sort_by_key(|r| r.tone != CheckTone::Bad);
     rows
-}
-
-fn render_conversion_card(conv: &WirePluginConversion, t: Theme) -> Div {
-    let mut card = card_surface(t)
-        .p(px(14.))
-        .gap(px(8.))
-        .border_color(t.c("tone-amber-edge"))
-        .child(
-            row()
-                .gap(px(8.))
-                .child(icon("PlugSocketIcon", 15., t.c("shell-ink")))
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.c("shell-ink"))
-                        .child(if t.zh {
-                            format!("已从 {} 插件转换为 Kettu 插件", conv.from)
-                        } else {
-                            format!("Converted from {} plugin to Kettu plugin", conv.from)
-                        }),
-                ),
-        );
-
-    if !conv.carried.is_empty() {
-        let mut carried = row().gap(px(6.)).flex_wrap();
-        for g in &conv.carried {
-            carried = carried.child(status_pill(
-                t,
-                format!("{}: {}", g.label, g.items.len()),
-                PillTone::Ok,
-            ));
-        }
-        card = card.child(carried);
-    }
-    if !conv.left_out.is_empty() {
-        let mut list = col().gap(px(4.));
-        for item in &conv.left_out {
-            list = list.child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(t.c("tone-amber"))
-                    .child(format!("• [{}] {}: {}", item.kind, item.name, item.message)),
-            );
-        }
-        card = card.child(list);
-    }
-    if !conv.notes.is_empty() {
-        let mut notes = col().gap(px(3.));
-        for note in &conv.notes {
-            notes = notes.child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(t.c("shell-muted"))
-                    .child(format!("{}: {}", note.name, note.message)),
-            );
-        }
-        card = card.child(notes);
-    }
-    card
 }
 
 impl Workbench {
@@ -638,60 +575,7 @@ impl Workbench {
             );
         }
 
-        // Case A: Convertible Claude Code / Codex plugin
-        if let Some(from_harness) = &flow.convertible {
-            let flow_id_conv = flow.flow_id.clone();
-            root = root.child(
-                card_surface(t)
-                    .p(px(18.))
-                    .gap(px(10.))
-                    .child(
-                        row()
-                            .gap(px(8.))
-                            .child(icon("PlugSocketIcon", 18., t.c("shell-ink")))
-                            .child(
-                                div()
-                                    .text_size(px(15.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.c("shell-ink"))
-                                    .child(if t.zh {
-                                        format!("检测到 {from_harness} 插件，需转换为 Kettu 插件")
-                                    } else {
-                                        format!(
-                                            "Detected {from_harness} plugin — convert to Kettu plugin"
-                                        )
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(t.c("shell-muted"))
-                            .child(t.tr(
-                                "Conversion copies skills, commands, roles, and MCP servers into a new Kettu plugin folder without changing the original files.",
-                                "转换会将技能、命令、角色与 MCP 服务复制到新的 Kettu 插件目录中，不会修改原文件。",
-                            )),
-                    )
-                    .child(
-                        row().child(
-                            button_base(
-                                "pub-rev-convert-btn",
-                                t.tr("Convert to Kettu plugin", "转换为 Kettu 插件"),
-                                Some("PlugSocketIcon"),
-                                BtnVariant::Primary,
-                                BtnSize::Md,
-                                t,
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.request_publish_convert_flow(flow_id_conv.clone(), cx);
-                            })),
-                        ),
-                    ),
-            );
-            return root.into_any_element();
-        }
-
-        // Case B: Multi-package candidate picker (local multi-folder or staged .zip)
+        // Multi-package candidate picker (local multi-folder or staged .zip)
         if flow.ask.is_none() && !flow.candidates.is_empty() {
             let mut list = card_surface(t).overflow_hidden();
             for (idx, cand) in flow.candidates.iter().enumerate() {
@@ -800,11 +684,6 @@ impl Workbench {
             }
             return root.child(card).into_any_element();
         };
-
-        // Conversion summary banner if converted
-        if let Some(conv) = review.conversion_banner.as_ref().or(ask.converted.as_ref()) {
-            root = root.child(render_conversion_card(conv, t));
-        }
 
         let main_col = if review.mode == ReviewMode::Preview {
             let preview_data = ReviewPreviewData {
@@ -1944,8 +1823,8 @@ impl Workbench {
             );
         }
 
-        // What an install adds & plugin permissions
-        if !ask.adds.is_empty() || !ask.plugin_permissions.is_empty() {
+        // What an install adds
+        if !ask.adds.is_empty() {
             let mut adds_card = card_surface(t).p(px(14.)).gap(px(8.)).child(
                 div()
                     .text_size(px(13.5))
@@ -1966,39 +1845,6 @@ impl Workbench {
                                 .child(group.items.join(", ")),
                         ),
                 );
-            }
-            if !ask.plugin_permissions.is_empty() {
-                adds_card = adds_card.child(
-                    col()
-                        .gap(px(4.))
-                        .pt(px(4.))
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .font_weight(ui_medium(t))
-                                .text_color(t.c("shell-ink"))
-                                .child(t.tr("Declared script permissions", "声明的脚本权限")),
-                        )
-                        .child(
-                            div()
-                                .font_family("JetBrains Mono")
-                                .text_size(px(11.5))
-                                .text_color(t.c("shell-muted"))
-                                .child(ask.plugin_permissions.join(", ")),
-                        ),
-                );
-            }
-            if !ask.plugin_notes.is_empty() {
-                let mut notes_col = col().gap(px(3.));
-                for note in &ask.plugin_notes {
-                    notes_col = notes_col.child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(t.c("shell-faint"))
-                            .child(note.clone()),
-                    );
-                }
-                adds_card = adds_card.child(notes_col);
             }
             col_el = col_el.child(adds_card);
         }

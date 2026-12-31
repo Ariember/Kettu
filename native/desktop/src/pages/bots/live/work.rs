@@ -1,5 +1,5 @@
 //! Live Bot Work tab: unified upstream-aligned `Needs you` section (waiting requests,
-//! delivery decisions, grant asks, waiting Bot chats, pending channel replies & group asks,
+//! delivery decisions, grant asks, waiting Bot chats,
 //! memory proposals, waiting workflows), reusable Space delivery cards (`Merge` / `Push & PR` /
 //! `Open PR` / `Hold` / `Continue` / `Discard`) and extra request actions (`Move to computer`,
 //! `Detach to project`, `Clean up`), running `WorkflowRow` list, `Archived` work view,
@@ -35,9 +35,9 @@ use crate::{
 
 use super::request_status_colors;
 use model::{
-    WorkChannelGroupAsk, WorkChannelReplyWait, WorkHostTarget, WorkMemoryProposal, WorkRichRequest,
-    WorkSubView, WorkWorkflowTask, aggregate_bot_needs_you, collect_bot_session_ids,
-    matches_work_search, merge_work_requests, session_wait_snapshots,
+    WorkHostTarget, WorkMemoryProposal, WorkRichRequest, WorkSubView, WorkWorkflowTask,
+    aggregate_bot_needs_you, collect_bot_session_ids, matches_work_search, merge_work_requests,
+    session_wait_snapshots,
 };
 
 pub(super) struct WorkView {
@@ -48,9 +48,7 @@ pub(super) struct WorkView {
 }
 
 impl Workbench {
-    /// Ensures live delivery/task metadata, pending memory proposals, channel pending replies &
-    /// asking groups, and Bot-owned workflow summaries are loaded on demand for `bot_id` without
-    /// triggering workspace file scans or duplicate RPCs.
+    /// Load deliveries, memory proposals and workflows without scanning the workspace.
     pub(crate) fn ensure_live_bot_work(
         &mut self,
         bot_id: &str,
@@ -58,12 +56,11 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.ensure_bot_space_work_loaded(bot_id, window, cx);
-        self.ensure_bot_channels_for_work(bot_id, cx);
         self.ensure_live_tasks_loaded(cx);
     }
 
-    /// Builds a live `WorkTabExtras` snapshot for `bot` directly from `bots_live::space`,
-    /// `bots_live::channels`, and `tasks_live`, avoiding duplicate caches and double counting.
+    /// Builds a live `WorkTabExtras` snapshot for `bot` directly from `bots_live::space`
+    /// and `tasks_live`, avoiding duplicate caches and double counting.
     pub(crate) fn build_live_bot_work_extras(&self, bot: &LiveBot) -> WorkTabExtras {
         let space = self.bot_space_work_snapshot(&bot.id);
         let rich_requests: Vec<WorkRichRequest> = space
@@ -81,37 +78,6 @@ impl Workbench {
             .iter()
             .map(WorkMemoryProposal::from_space_proposal)
             .collect();
-
-        let mut channel_replies = Vec::new();
-        let mut channel_groups = Vec::new();
-        if let Some(pending) = self.bot_channel_pending_for(&bot.id) {
-            channel_replies = pending
-                .pending_replies
-                .into_iter()
-                .map(|r| WorkChannelReplyWait {
-                    channel_index: r.channel_index,
-                    item_index: r.reply_index,
-                    channel_title: r.channel_title,
-                    chat_title: r.chat_title,
-                    preview: r.body_preview,
-                    error: r.error,
-                    can_open_chat: r.can_open_chat,
-                    created_at: r.created_at,
-                })
-                .collect();
-            channel_groups = pending
-                .asking_groups
-                .into_iter()
-                .map(|g| WorkChannelGroupAsk {
-                    channel_index: g.channel_index,
-                    item_index: g.group_index,
-                    channel_title: g.channel_title,
-                    group_name: g.group_name,
-                    ask_text: g.ask_text,
-                    created_at: g.at,
-                })
-                .collect();
-        }
 
         let bot_sids = collect_bot_session_ids(bot, &self.live_bots.requests, &rich_requests);
         let workflows: Vec<WorkWorkflowTask> = self
@@ -140,8 +106,6 @@ impl Workbench {
             rich_requests,
             targets,
             memory_proposals,
-            channel_replies,
-            channel_groups,
             workflows,
         }
     }
@@ -279,7 +243,6 @@ impl Workbench {
                                 if !busy {
                                     if space_loaded {
                                         this.refresh_bot_space_work(&bid_sync, cx);
-                                        this.ensure_bot_channels_for_work(&bid_sync, cx);
                                         this.refresh_live_tasks(cx);
                                     } else {
                                         this.ensure_live_bot_work(&bid_sync, window, cx);
@@ -811,8 +774,8 @@ impl Workbench {
                 "Clock01Icon",
                 t.tr("No work items", "暂无工作记录"),
                 t.tr(
-                    "Work sessions, deliveries, waiting chats, and channel approvals for this Bot appear here.",
-                    "此 Bot 派发的工作会话、交付卡片、等待对话与渠道待审都会显示在这里。",
+                    "Work sessions, deliveries, and waiting chats for this Bot appear here.",
+                    "此 Bot 的工作会话、交付卡片和等待回复的对话都会显示在这里。",
                 ),
                 t,
             ));

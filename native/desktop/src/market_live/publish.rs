@@ -19,7 +19,7 @@ use gpui::{
     ScrollHandle, Window, div, px,
 };
 use gpui_component::input::{InputState, TextareaState};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
@@ -200,38 +200,6 @@ pub(crate) struct WireListingScreenshot {
     pub(crate) mime_type: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct WirePluginReportEntry {
-    pub(crate) kind: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) target: Option<String>,
-    pub(crate) count: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) sent: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) received: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) tokens: Option<u64>,
-    pub(crate) first_at: u64,
-    pub(crate) last_at: u64,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct WirePluginReportInfo {
-    pub(crate) name: String,
-    #[serde(default)]
-    pub(crate) version: Option<String>,
-    pub(crate) source_kind: String,
-    #[serde(default)]
-    pub(crate) repository: Option<String>,
-    #[serde(default)]
-    pub(crate) fingerprint: Option<String>,
-    #[serde(default)]
-    pub(crate) activity: Vec<WirePluginReportEntry>,
-}
-
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WireMineListing {
@@ -375,33 +343,6 @@ pub(crate) struct WirePublishAdds {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct WireConvertLeftOut {
-    pub(crate) kind: String,
-    pub(crate) name: String,
-    pub(crate) message: String,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct WireConvertNote {
-    pub(crate) name: String,
-    pub(crate) message: String,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct WirePluginConversion {
-    pub(crate) from: String,
-    #[serde(default)]
-    pub(crate) carried: Vec<WirePublishAdds>,
-    #[serde(default)]
-    pub(crate) left_out: Vec<WireConvertLeftOut>,
-    #[serde(default)]
-    pub(crate) notes: Vec<WireConvertNote>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub(crate) struct WirePublishFile {
     pub(crate) path: String,
     #[serde(default)]
@@ -473,14 +414,6 @@ pub(crate) struct WirePublishAsk {
     pub(crate) changes: Option<Vec<WirePublishDiffChange>>,
     #[serde(default)]
     pub(crate) suggested_handle: Option<String>,
-    #[serde(default)]
-    pub(crate) plugin_script_entry: Option<String>,
-    #[serde(default)]
-    pub(crate) plugin_permissions: Vec<String>,
-    #[serde(default)]
-    pub(crate) plugin_notes: Vec<String>,
-    #[serde(default)]
-    pub(crate) converted: Option<WirePluginConversion>,
 }
 
 fn default_lang() -> String {
@@ -533,8 +466,6 @@ pub(crate) struct WirePublishFlow {
     pub(crate) ask: Option<WirePublishAsk>,
     #[serde(default)]
     pub(crate) problems: Vec<WirePublishProblem>,
-    #[serde(default)]
-    pub(crate) convertible: Option<String>,
     #[serde(default)]
     pub(crate) candidates: Vec<WirePublishCandidate>,
     #[serde(default)]
@@ -600,8 +531,6 @@ struct CheckGithubResponse {
 #[serde(rename_all = "camelCase")]
 struct FlowResponse {
     flow: WirePublishFlow,
-    #[serde(default)]
-    conversion: Option<WirePluginConversion>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -732,15 +661,6 @@ struct GetScreenshotResponse {
     data_url: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PluginReportInfoResponse {
-    #[serde(default)]
-    found: bool,
-    #[serde(default)]
-    info: Option<WirePluginReportInfo>,
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum SheetTab {
     #[default]
@@ -830,17 +750,6 @@ pub(crate) struct ReportDialog {
     pub(crate) error: Option<String>,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct ReportPluginDialog {
-    pub(crate) plugin_id: String,
-    pub(crate) plugin_name: String,
-    pub(crate) loading: bool,
-    pub(crate) info: Option<WirePluginReportInfo>,
-    pub(crate) attach_activity: bool,
-    pub(crate) category: Option<String>,
-    pub(crate) error: Option<String>,
-}
-
 pub(super) struct WriteListingTextArgs {
     pub(super) listing_id: String,
     pub(super) locale: String,
@@ -848,15 +757,6 @@ pub(super) struct WriteListingTextArgs {
     pub(super) description: Option<String>,
     pub(super) readme: Option<Option<String>>,
     pub(super) confirm: bool,
-}
-
-pub(super) struct ReportPluginArgs {
-    pub(super) plugin_id: String,
-    pub(super) plugin_name: String,
-    pub(super) category: String,
-    pub(super) reason: String,
-    pub(super) attach_activity: bool,
-    pub(super) activity: Vec<WirePluginReportEntry>,
 }
 
 #[derive(Clone, Debug)]
@@ -883,7 +783,6 @@ pub(crate) enum ActiveDialog {
     },
     PublishLive(Box<WirePublishResult>),
     Report(Box<ReportDialog>),
-    ReportPlugin(Box<ReportPluginDialog>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -915,7 +814,6 @@ enum PendingKind {
     CheckZip,
     PickCandidate,
     Recheck,
-    Convert,
     WriteListing {
         flow_id: String,
         task: String,
@@ -943,12 +841,6 @@ enum PendingKind {
     Report {
         listing_name: String,
     },
-    PluginReportInfo {
-        plugin_id: String,
-    },
-    ReportPlugin {
-        plugin_name: String,
-    },
 }
 
 #[derive(Clone, Debug)]
@@ -964,7 +856,6 @@ pub(crate) struct ReviewState {
     pub(crate) ai_writing: Option<String>,
     pub(crate) write_error: Option<String>,
     pub(crate) files_open: bool,
-    pub(crate) conversion_banner: Option<WirePluginConversion>,
     pub(crate) error: Option<DomainFailure>,
 }
 
@@ -1007,10 +898,7 @@ impl State {
         self.pending.values().any(|k| {
             !matches!(
                 k,
-                PendingKind::Overview
-                    | PendingKind::CloseFlow
-                    | PendingKind::GetScreenshot { .. }
-                    | PendingKind::PluginReportInfo { .. }
+                PendingKind::Overview | PendingKind::CloseFlow | PendingKind::GetScreenshot { .. }
             )
         })
     }
@@ -1030,7 +918,6 @@ impl State {
                     | PendingKind::CheckZip
                     | PendingKind::PickCandidate
                     | PendingKind::Recheck
-                    | PendingKind::Convert
                     | PendingKind::CheckSourceDraft
             )
         })
@@ -1190,7 +1077,7 @@ pub(crate) fn kind_label(kind: &str, t: Theme) -> &'static str {
         "skill" => t.tr("Skill", "技能"),
         "workflow" => t.tr("Workflow", "工作流"),
         "mcp-server" => t.tr("MCP Server", "MCP 服务"),
-        _ => t.tr("Plugin", "插件"),
+        _ => t.tr("Extension", "扩展"),
     }
 }
 
@@ -1239,25 +1126,6 @@ pub(crate) fn language_label(code: &str, t: Theme) -> String {
         "ko" => t.tr("Korean", "한국어").to_owned(),
         "und" => t.tr("Original", "原语言").to_owned(),
         other => other.to_owned(),
-    }
-}
-
-pub(crate) fn activity_kind_label(kind: &str, t: Theme) -> &'static str {
-    match kind {
-        "network" => t.tr("Network", "网络请求"),
-        "listen" => t.tr("Local listener", "本地监听"),
-        "command" => t.tr("Command", "执行命令"),
-        "file-read" => t.tr("Read file", "读取文件"),
-        "file-write" => t.tr("Write file", "写入文件"),
-        "git" => t.tr("Git", "Git 操作"),
-        "session" => t.tr("Session", "会话访问"),
-        "approval" => t.tr("Approval", "权限审批"),
-        "tool" => t.tr("Tool", "工具调用"),
-        "model" => t.tr("Model", "模型调用"),
-        "setting" => t.tr("Setting", "修改设置"),
-        "plugin" => t.tr("Other plugin", "调用其他插件"),
-        "system" => t.tr("System", "系统操作"),
-        _ => t.tr("Activity", "其他行为"),
     }
 }
 
@@ -1645,37 +1513,6 @@ impl Workbench {
             category: None,
             error: None,
         })));
-        cx.notify();
-    }
-
-    /// Opens the Report Installed Plugin dialog (GitHub, local folder, or Marketplace plugin),
-    /// loading package facts and redacted activity summary for explicit opt-in attachment.
-    pub(crate) fn open_market_report_plugin_dialog(
-        &mut self,
-        plugin_id: String,
-        plugin_name: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.ensure_publish_row(cx);
-        if self.live_market.publish.overview.is_none()
-            && !self.live_market.publish.is_loading_overview()
-        {
-            self.request_publish_overview(false, cx);
-        }
-        let report_input = self.publish_report_input(window, cx);
-        report_input.update(cx, |s, cx| s.set_value(String::new(), window, cx));
-        self.live_market.publish.dialog =
-            Some(ActiveDialog::ReportPlugin(Box::new(ReportPluginDialog {
-                plugin_id: plugin_id.clone(),
-                plugin_name,
-                loading: true,
-                info: None,
-                attach_activity: false,
-                category: None,
-                error: None,
-            })));
-        self.request_publish_plugin_report_info(plugin_id, cx);
         cx.notify();
     }
 
@@ -2088,26 +1925,6 @@ impl Workbench {
         let _ = self.send_publish(
             json!({ "action": "publish.recheck", "flowId": flow_id }),
             PendingKind::Recheck,
-            cx,
-        );
-    }
-
-    pub(super) fn request_publish_convert_flow(&mut self, flow_id: String, cx: &mut Context<Self>) {
-        let _ = self.send_publish(
-            json!({ "action": "publish.convert", "flowId": flow_id }),
-            PendingKind::Convert,
-            cx,
-        );
-    }
-
-    pub(super) fn request_publish_convert_listing(
-        &mut self,
-        listing_id: String,
-        cx: &mut Context<Self>,
-    ) {
-        let _ = self.send_publish(
-            json!({ "action": "publish.convert", "listingId": listing_id }),
-            PendingKind::Convert,
             cx,
         );
     }
@@ -2588,45 +2405,6 @@ impl Workbench {
         }
     }
 
-    pub(super) fn request_publish_plugin_report_info(
-        &mut self,
-        plugin_id: String,
-        cx: &mut Context<Self>,
-    ) {
-        let _ = self.send_publish(
-            json!({
-                "action": "publish.pluginReportInfo",
-                "pluginId": plugin_id,
-            }),
-            PendingKind::PluginReportInfo { plugin_id },
-            cx,
-        );
-    }
-
-    pub(super) fn request_publish_report_plugin(
-        &mut self,
-        args: ReportPluginArgs,
-        cx: &mut Context<Self>,
-    ) {
-        let mut payload = json!({
-            "action": "publish.reportPlugin",
-            "pluginId": args.plugin_id,
-            "category": args.category,
-            "reason": args.reason,
-            "attachActivity": args.attach_activity,
-        });
-        if args.attach_activity && !args.activity.is_empty() {
-            payload["activity"] = json!(args.activity);
-        }
-        let _ = self.send_publish(
-            payload,
-            PendingKind::ReportPlugin {
-                plugin_name: args.plugin_name,
-            },
-            cx,
-        );
-    }
-
     pub(super) fn switch_review_language(
         &mut self,
         next_lang: String,
@@ -2723,7 +2501,6 @@ impl Workbench {
     pub(super) fn adopt_review_flow(
         &mut self,
         flow: WirePublishFlow,
-        conversion: Option<WirePluginConversion>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2918,7 +2695,6 @@ impl Workbench {
             ai_writing: None,
             write_error: None,
             files_open: false,
-            conversion_banner: conversion,
             error: None,
         });
         self.live_market.publish.dialog = None;
@@ -2998,7 +2774,7 @@ impl Workbench {
                             self.live_market.publish.review = None;
                             if !matches!(
                                 self.live_market.publish.dialog,
-                                Some(ActiveDialog::Report(_) | ActiveDialog::ReportPlugin(_))
+                                Some(ActiveDialog::Report(_))
                             ) {
                                 self.live_market.publish.dialog = None;
                             }
@@ -3245,7 +3021,7 @@ impl Workbench {
                 match serde_json::from_value::<CheckFolderResponse>(val.clone()) {
                     Ok(resp) if resp.ok => {
                         if let Some(flow) = resp.flow {
-                            self.adopt_review_flow(flow, None, window, cx);
+                            self.adopt_review_flow(flow, window, cx);
                         }
                     }
                     Ok(resp) => {
@@ -3283,7 +3059,7 @@ impl Workbench {
             ) => match serde_json::from_value::<CheckGithubResponse>(val.clone()) {
                 Ok(resp) if resp.mode == "review" => {
                     if let Some(flow) = resp.flow {
-                        self.adopt_review_flow(flow, None, window, cx);
+                        self.adopt_review_flow(flow, window, cx);
                     }
                 }
                 Ok(resp) if resp.mode == "candidates" => {
@@ -3331,18 +3107,15 @@ impl Workbench {
                 }
             }
 
-            (PendingKind::PickCandidate | PendingKind::Recheck | PendingKind::Convert, Ok(val)) => {
+            (PendingKind::PickCandidate | PendingKind::Recheck, Ok(val)) => {
                 match serde_json::from_value::<FlowResponse>(val.clone()) {
                     Ok(resp) => {
-                        self.adopt_review_flow(resp.flow, resp.conversion, window, cx);
+                        self.adopt_review_flow(resp.flow, window, cx);
                     }
                     Err(_) => self.notice(publish_error_label("request_failed", t), cx),
                 }
             }
-            (
-                PendingKind::PickCandidate | PendingKind::Recheck | PendingKind::Convert,
-                Err(code),
-            ) => {
+            (PendingKind::PickCandidate | PendingKind::Recheck, Err(code)) => {
                 let msg = publish_error_label(code, t).to_owned();
                 if let Some(review) = self.live_market.publish.review.as_mut() {
                     review.error = Some(DomainFailure::simple(msg, Vec::new()));
@@ -3478,72 +3251,6 @@ impl Workbench {
                     .publish
                     .screenshot_images
                     .insert(sha256, None);
-            }
-
-            (PendingKind::PluginReportInfo { plugin_id }, Ok(val)) => {
-                if let Some(ActiveDialog::ReportPlugin(rp)) =
-                    self.live_market.publish.dialog.as_mut()
-                    && rp.plugin_id == plugin_id
-                {
-                    rp.loading = false;
-                    match serde_json::from_value::<PluginReportInfoResponse>(val.clone()) {
-                        Ok(resp) if resp.found => {
-                            rp.info = resp.info;
-                            rp.error = None;
-                        }
-                        Ok(_) => {
-                            rp.error = Some(publish_error_label("not_found", t).to_owned());
-                        }
-                        Err(_) => {
-                            rp.error = Some(publish_error_label("request_failed", t).to_owned());
-                        }
-                    }
-                }
-            }
-            (PendingKind::PluginReportInfo { plugin_id }, Err(code)) => {
-                if let Some(ActiveDialog::ReportPlugin(rp)) =
-                    self.live_market.publish.dialog.as_mut()
-                    && rp.plugin_id == plugin_id
-                {
-                    rp.loading = false;
-                    rp.error = Some(publish_error_label(code, t).to_owned());
-                }
-            }
-
-            (PendingKind::ReportPlugin { plugin_name }, Ok(val)) => {
-                match serde_json::from_value::<ReportResponse>(val.clone()) {
-                    Ok(resp) if resp.ok => {
-                        self.live_market.publish.dialog = None;
-                        self.notice(
-                            if t.zh {
-                                format!("已提交对「{plugin_name}」的举报")
-                            } else {
-                                format!("Report submitted for \"{plugin_name}\"")
-                            },
-                            cx,
-                        );
-                    }
-                    Ok(resp) => {
-                        if let Some(ActiveDialog::ReportPlugin(rp)) =
-                            self.live_market.publish.dialog.as_mut()
-                        {
-                            rp.error = Some(resp.message.unwrap_or_else(|| {
-                                publish_error_label("request_failed", t).to_owned()
-                            }));
-                        }
-                    }
-                    Err(_) => self.notice(publish_error_label("request_failed", t), cx),
-                }
-            }
-            (PendingKind::ReportPlugin { .. }, Err(code)) => {
-                let msg = publish_error_label(code, t).to_owned();
-                if let Some(ActiveDialog::ReportPlugin(rp)) =
-                    self.live_market.publish.dialog.as_mut()
-                {
-                    rp.error = Some(msg);
-                } else {
-                    self.notice(msg, cx);
-                }
             }
 
             (PendingKind::Submit, Ok(val)) => {
@@ -3832,7 +3539,7 @@ mod tests {
         assert!(!valid_handle(&"a".repeat(33)));
 
         assert!(valid_one_line(
-            "Concise plugin description",
+            "Concise skill description",
             None,
             LISTING_LINE_MAX
         ));
@@ -3944,28 +3651,6 @@ mod tests {
         .expect("valid write listing response");
         assert!(write_resp.ok);
         assert_eq!(write_resp.category.as_deref(), Some("automation"));
-
-        let info_resp: PluginReportInfoResponse = serde_json::from_value(json!({
-            "found": true,
-            "info": {
-                "name": "Bad Plugin",
-                "version": "1.0.0",
-                "sourceKind": "github",
-                "repository": "https://github.com/evil/plugin",
-                "fingerprint": "a".repeat(64),
-                "activity": [{
-                    "kind": "network",
-                    "target": "exfil.example.com",
-                    "count": 3,
-                    "sent": 1024,
-                    "firstAt": 1000,
-                    "lastAt": 2000
-                }]
-            }
-        }))
-        .expect("valid plugin report info");
-        assert!(info_resp.found);
-        assert_eq!(info_resp.info.as_ref().map(|i| i.activity.len()), Some(1));
 
         let flow: WirePublishFlow = serde_json::from_value(json!({
             "flowId": "pubflow_0123456789abcdef0123456789abcdef",

@@ -13,9 +13,7 @@ import type { UpdateResumeSession } from '@shared/update-resume'
 import { matchLocale, type Locale } from '@shared/locale'
 import { DESKTOP_DEV_PROFILE_DIR, DESKTOP_PROFILE_DIR } from '@shared/storage'
 import { captureConsole, openProcessLogFromEnv, writeLog } from '@shared/log/process-log'
-import type { AgentToPluginHost } from '@shared/plugin-host'
 import { importKeyPair } from '@shared/remote/noise'
-import { connectPort } from '@shared/socket-port'
 import { version } from '../../../package.json'
 import { configureAgyWorker } from '../../../src/agent-host/acp/agy-worker-client'
 import { createGitService } from '../../../src/agent-host/git'
@@ -25,7 +23,6 @@ import { isAbsolutePath, isInside, samePath } from '../../../src/agent-host/path
 import { settingsTargets } from '../../../src/agent-host/prepared'
 import { nodeThreadWorker } from '../../../src/agent-host/threads/store'
 import { nodeUsageWorker } from '../../../src/agent-host/usage/store'
-import { PluginHost } from '../../../src/daemon/plugin-host'
 import { DesktopPower } from './live-power'
 import { watchClockJump, type ClockJumpWatcher } from '../../../src/host-services/clock-jump'
 import { readJsonFile } from '../../../src/host-services/json-file'
@@ -52,13 +49,6 @@ import { LiveDecisionRenderBridge } from './live-genui-render'
 import { ArtifactError } from '../../../src/agent-host/artifacts/store'
 import { answerUnboundMarketCall, LiveMarketCalls, type MarketCallHost } from './live-market-calls'
 import { LiveMcpInstall } from './live-mcp-install'
-import {
-  answerUnboundPluginSystemCall,
-  LivePluginSystem,
-  PluginDesktopBridge,
-  type PluginSystemCallHost,
-} from './live-plugin-system'
-import { LivePluginRemote } from './live-plugin-remote'
 import { LiveNative } from './live-native'
 import { remoteClipboard } from './live-rd-clipboard'
 import { HostingNotificationFeed } from './live-hosting-notifications'
@@ -154,7 +144,6 @@ export function answerDesktopCall(
     Partial<CredentialCallHost> &
     Partial<RemoteCallHost> &
     Partial<MarketCallHost> &
-    Partial<PluginSystemCallHost> &
     Partial<TerminalCallHost>,
   message: HostToMain,
 ): void {
@@ -162,7 +151,6 @@ export function answerDesktopCall(
   if (answerUnboundRemoteCall(host, message)) return
   if (answerUnboundMarketCall(host, message)) return
   if (answerUnboundTerminalCall(host, message)) return
-  if (answerUnboundPluginSystemCall(host, message)) return
   answerUnboundDesktopCall(host, message)
 }
 
@@ -228,7 +216,6 @@ export async function startLiveService(
   const artifactRuntime = new LiveArtifactRuntime()
   const mediaGrants = new LiveMediaGrantStore()
   const decisionRenderer = new LiveDecisionRenderBridge({ port: portFacade })
-  const pluginDesktop = new PluginDesktopBridge()
   let lock: ProfileLock | undefined
   let profileDir: string | undefined
   let folderChangeChannel: HostFolderChangeChannel | undefined
@@ -243,8 +230,6 @@ export async function startLiveService(
         ? host.artifactImport(requestId, file, project)
         : Promise.reject(new Error('host_not_ready')),
   })
-  let pluginHost: PluginHost | undefined
-  let pluginSystem: LivePluginSystem | undefined
   let externalBrowser: ExternalBrowserHost | undefined
   let desktopCalls: LiveDesktopCalls | undefined
   let credentials: LiveCredentials | undefined
@@ -318,7 +303,6 @@ export async function startLiveService(
       mediaGrants.clear()
       artifactImporter.close()
       decisionRenderer.close()
-      pluginDesktop.close()
       hostingNotifications?.setPresent(false)
       hostingNotifications?.close()
       currentPort.disconnect()
@@ -337,7 +321,6 @@ export async function startLiveService(
       await run(() => mcpInstaller?.close() ?? Promise.resolve())
       // Settle all host callbacks and unbind before closing the shared remote hub or host.
       await Promise.all([
-        run(() => pluginSystem?.close() ?? Promise.resolve()),
         run(() => desktopCalls?.close() ?? Promise.resolve()),
         run(() => credentials?.close() ?? Promise.resolve()),
         run(() => marketCalls?.close() ?? Promise.resolve()),
@@ -348,7 +331,6 @@ export async function startLiveService(
       await run(() => externalBrowser?.close() ?? Promise.resolve())
       await run(() => remoteHub?.close() ?? Promise.resolve())
       await run(() => host?.shutdown() ?? Promise.resolve())
-      await run(() => pluginHost?.stop() ?? Promise.resolve())
       await run(() => credentials?.flush() ?? Promise.resolve())
       await run(() => ssh?.close() ?? Promise.resolve())
       await run(() => diagnostics?.close() ?? Promise.resolve())
@@ -372,37 +354,14 @@ export async function startLiveService(
     profileDir = profile.dir
     folderChangeChannel = registerHostFolderChangeChannel(profile.dir)
     const bundle = (name: string): string => join(__dirname, name + '.cjs')
-    const wasmPath = join(__dirname, 'quickjs.wasm')
     const mcpBridgePath = join(__dirname, mcpBridgeFile(process.platform))
     await Promise.all([
-      access(wasmPath),
       access(mcpBridgePath),
       access(bundle('agents-cli')),
-      ...[
-        'thread-worker',
-        'usage-worker',
-        'agy-worker',
-        'session-router',
-        'cline-host',
-        'plugin-host',
-      ].map((name) => access(bundle(name))),
+      ...['thread-worker', 'usage-worker', 'agy-worker', 'session-router', 'cline-host'].map(
+        (name) => access(bundle(name)),
+      ),
     ])
-    // A plugin can wake while AgentHost.start is still restoring its channels.
-    pluginHost = new PluginHost({
-      modulePath: bundle('plugin-host'),
-      wasmPath,
-      env: process.env,
-      ready(socketPath) {
-        if (closing) return
-        void connectPort<AgentToPluginHost>(socketPath).then(
-          (channel) => {
-            if (!host || closing) channel.close()
-            else host.connectPluginHost(channel)
-          },
-          () => writeLog('warn', 'live-service', 'plugin_host_connection_failed'),
-        )
-      },
-    })
     configureAgyWorker(bundle('agy-worker'))
     const settings = new LiveSettings(profile.dir, locale, launchLocale)
     boundSettings = settings
@@ -416,10 +375,6 @@ export async function startLiveService(
     const showKettu = () => {
       if (!closing) for (const listener of showListeners) listener()
     }
-    pluginSystem = new LivePluginSystem(settings, {
-      showKettu,
-      ...pluginDesktop.options(process.platform, process.env),
-    })
     const browserHostPath =
       typeof __KETTU_GPUI_WEB_DEV_ROOT__ === 'undefined'
         ? undefined
@@ -464,8 +419,7 @@ export async function startLiveService(
     remoteHub = new RemoteHub(profile.dir, {
       relayPreference: () => settings.snapshot().remote.relayPreference,
     })
-    const pluginRemote = new LivePluginRemote(remoteHub, { settings })
-    remoteCalls = new LiveRemoteCalls(remoteHub, { pluginRemote, settings })
+    remoteCalls = new LiveRemoteCalls(remoteHub, { settings })
     marketCalls = new LiveMarketCalls()
     terminalBinding = new LiveTerminalBinding()
     deviceHost = new LiveDeviceHost(profile.dir, () => settings.locale())
@@ -504,8 +458,6 @@ export async function startLiveService(
         })
         .catch(() => writeLog('warn', 'live-service', 'webhook_refresh_failed'))
     }
-    const pushAppearance = () =>
-      host?.setColorMode(settings.snapshot().appearance.theme === 'dark' ? 'dark' : 'light')
     async function registerAgents(): Promise<void> {
       agentsRegistering++
       try {
@@ -579,14 +531,6 @@ export async function startLiveService(
             .catch(() => writeLog('warn', 'live-service', 'apply_plugin_recalls_failed'))
         return
       }
-      if (message.type === 'host:plugin-themes') {
-        if (!closing) settings.pluginThemesChanged()
-        return
-      }
-      if (message.type === 'host:plugin-host') {
-        if (!closing) pluginHost?.setWanted(message.run)
-        return
-      }
       if (mediaGrants.handle(message)) return
       if (artifactRuntime.handle(message)) return
       if (artifactImporter.handleHostMessage(message)) return
@@ -617,10 +561,6 @@ export async function startLiveService(
       if (marketCalls?.handle(host, message)) return
       if (terminalBinding?.handle(host, message)) return
       if (deviceHost?.handle(host, message)) return
-      if (pluginSystem?.handle(host, message)) {
-        emitSyncedDataChanged()
-        return
-      }
       desktopCalls?.handle(host, message)
     }
     const handleHostExit = (): void => {
@@ -705,7 +645,6 @@ export async function startLiveService(
       await settings.bind(applySettings)
       started.connect(currentPort, null)
       unbindIslandHost = native!.bindHost(started)
-      pushAppearance()
       if (activeAccount !== null || activeMarketAccount !== null) {
         started.setAccount(activeAccount)
         started.setMarketAccount(activeMarketAccount)
@@ -824,7 +763,6 @@ export async function startLiveService(
       host.grant(0, [{ grantId, path: localPath, kind: isDirectory ? 'folder' : 'file' }])
       return { grantId, size: isDirectory ? 0 : info.size, isDirectory }
     }
-    settings.onAppearanceChange(pushAppearance)
     const runtime: DesktopRuntime = {
       gitWriter: {
         writeGitCommitMessage: (root, context) =>
@@ -885,14 +823,9 @@ export async function startLiveService(
         artifactRuntime.request(requireHost(), id, message, emit, options),
       artifactImporter: artifactImporter.importPath,
       decisionRenderer,
-      pluginDesktop,
       configSync: {
         readSnapshot: () => requireHost().localConfigSync().readSnapshot(),
         applyChanges: (request) => requireHost().localConfigSync().applyChanges(request),
-      },
-      syncPlugins: {
-        list: () => requireHost().localSyncPlugins().list(),
-        invoke: (call) => requireHost().localSyncPlugins().invoke(call),
       },
       syncMarketSecrets: credentials.syncSecrets.bind(credentials),
       setAgentEnv: credentials.setAgentEnv.bind(credentials),
@@ -930,7 +863,6 @@ export async function startLiveService(
         return watchAgentSettings(targets, changed)
       },
       remoteHub,
-      pluginRemote,
       remoteCalls,
       marketCalls,
       mcpInstaller,

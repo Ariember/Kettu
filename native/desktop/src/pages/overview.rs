@@ -1,6 +1,5 @@
 mod live;
 mod panorama;
-pub(super) mod plugin_cards;
 mod review;
 use std::sync::Arc;
 
@@ -115,8 +114,6 @@ pub(crate) struct OverviewState {
     resolved_log: Vec<ResolvedRecord>,
     notes: Vec<(ReviewKey, Entity<InputState>)>,
     live: live::LiveOverviewUi,
-    pub(super) plugin_cards: plugin_cards::PluginCardsState,
-    pub(super) inline_plugins: plugin_cards::PluginCardsState,
 }
 
 impl OverviewState {
@@ -395,9 +392,6 @@ impl Workbench {
             .sync_rows(&all_items, active_tab, self.host.is_some());
         if self.host.is_none() {
             self.ensure_overview_input(window, cx);
-        }
-        if active_tab == OverviewTab::Panorama {
-            self.sync_overview_plugin_cards(cx);
         }
         let topbar =
             self.render_overview_topbar(active_tab, pending_count, resolved.len(), width, cx);
@@ -1769,12 +1763,6 @@ impl Workbench {
             deliveries_section = deliveries_section.child(list_card);
         }
 
-        let plugin_cards = self.render_plugin_card_slot(
-            plugin_cards::CardSlotKind::Overview,
-            (width - if narrow { 32.0 } else { 64.0 }).min(1040.0),
-            cx,
-        );
-
         self.pages
             .overview
             .panorama
@@ -1786,8 +1774,7 @@ impl Workbench {
                     .gap(px(24.0))
                     .child(pulse_row)
                     .child(running_section)
-                    .child(deliveries_section)
-                    .when_some(plugin_cards, |el, cards| el.child(cards)),
+                    .child(deliveries_section),
                 narrow,
                 t,
             )

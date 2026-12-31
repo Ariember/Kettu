@@ -288,7 +288,6 @@ function makeTarget(
   answer: (request: PermissionRequest) => Promise<PermissionAnswer> = async () => ({
     optionId: 'allow_once',
   }),
-  pluginDeny: ((request: PermissionRequest) => Promise<PermissionAnswer | null>) | null = null,
 ) {
   let thread: ThreadState = threadFromSnapshot({
     session: {
@@ -340,12 +339,6 @@ function makeTarget(
     },
     send: () => {},
     startMode: () => null,
-    ...(pluginDeny
-      ? {
-          hasPermissionPlugins: () => true,
-          checkPermissionPlugin: pluginDeny,
-        }
-      : {}),
   }
 
   return { target, asked, thread: () => thread }
@@ -839,7 +832,7 @@ describe('OMP permission helpers', () => {
 })
 
 describe('AcpConnection OMP managed permission modes and elicitations', () => {
-  it('synthesizes 4 modes, hot-switches without restarts, gates permissions with PLUG-7, and drives Plan mode', async () => {
+  it('synthesizes 4 modes, hot-switches without restarts, gates permissions, and drives Plan mode', async () => {
     const omp = connectOmp()
     await omp.connection.initialize('0.1.0')
     expect(omp.clientCapabilities()).toMatchObject({ elicitation: OMP_ELICITATION })
@@ -856,13 +849,7 @@ describe('AcpConnection OMP managed permission modes and elicitations', () => {
     })
 
     let nextAnswer: PermissionAnswer = { optionId: 'allow_once' }
-    let pluginVeto = false
-    const seen = makeTarget(
-      opened.sessionId,
-      opened.config,
-      async () => nextAnswer,
-      async () => (pluginVeto ? { optionId: 'reject_once' } : null),
-    )
+    const seen = makeTarget(opened.sessionId, opened.config, async () => nextAnswer)
     omp.connection.register(opened.sessionId, seen.target)
 
     // Safe bash auto-allows via allow_once (never allow_always) in Auto mode.
@@ -874,17 +861,6 @@ describe('AcpConnection OMP managed permission modes and elicitations', () => {
     })
     expect(safeRes).toEqual({ outcome: { outcome: 'selected', optionId: 'allow_once' } })
     expect(seen.asked).toHaveLength(0)
-
-    // PLUG-7 plugin preflight can veto even an auto-allowed safe command.
-    pluginVeto = true
-    const vetoed = await omp.askPermission(opened.sessionId, {
-      toolCallId: 'b2',
-      title: 'git status',
-      kind: 'execute',
-      rawInput: { command: 'git status' },
-    })
-    expect(vetoed).toEqual({ outcome: { outcome: 'selected', optionId: 'reject_once' } })
-    pluginVeto = false
 
     // Risky bash prompts with fine-grained session grant; accepting it returns allow_once and caches in Kettu.
     nextAnswer = { optionId: OMP_SESSION_ALLOW_OPTION_ID }

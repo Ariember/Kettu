@@ -30,7 +30,6 @@ struct Skill {
     on: bool,
     version: Option<String>,
     update: Option<String>,
-    plugin: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -184,15 +183,6 @@ impl Workbench {
                     .iter()
                     .find(|w| w.listing_key.as_ref() == Some(&listing_key))
                     .map(|w| w.id.as_str())
-            }
-            "plugin" | "agent-plugin" => {
-                let origin = format!("@{}/{}", item.handle, item.slug);
-                overview
-                    .plugins
-                    .installed
-                    .iter()
-                    .find(|p| p.origin.as_deref() == Some(&origin))
-                    .map(|p| p.id.as_str())
             }
             _ => None,
         }
@@ -460,7 +450,7 @@ impl Workbench {
         tools: &[&LiveBuiltinMcpTool],
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        if group == "plugins" || tools.iter().all(|tool| tool.locked) {
+        if tools.iter().all(|tool| tool.locked) {
             return None;
         }
         let on = tools.iter().any(|tool| !tool.locked && !tool.off);
@@ -479,7 +469,7 @@ impl Workbench {
         tool: &LiveBuiltinMcpTool,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Stateful<Div>> {
-        if tool.locked || tool.group == "plugins" {
+        if tool.locked {
             return None;
         }
         Some(self.installed_switch(
@@ -558,7 +548,6 @@ impl Workbench {
             let source = match item.source.as_str() {
                 "github" => "GitHub",
                 "kettu" => t.tr("Kettu Marketplace", "Kettu 市场"),
-                "plugin" => t.tr("Plugin", "插件"),
                 "catalog" => t.tr("Skill catalog", "技能目录"),
                 _ => t.tr("Local", "本机"),
             };
@@ -593,25 +582,6 @@ impl Workbench {
                             window,
                             cx,
                         );
-                    })),
-                );
-            }
-            if let Some(plugin) = item.plugin.clone() {
-                buttons = buttons.child(
-                    button_base(
-                        ("skill-plugin", index),
-                        t.tr("View plugin", "查看插件"),
-                        None,
-                        BtnVariant::Secondary,
-                        BtnSize::Xs,
-                        t,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.open_live_market_detail(
-                            LiveDetailTarget::InstalledPlugin(plugin.clone()),
-                            cx,
-                        )
                     })),
                 );
             }

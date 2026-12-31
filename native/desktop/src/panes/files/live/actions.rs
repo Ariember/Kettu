@@ -64,7 +64,6 @@ pub(super) fn open_tab_at_line(
         ws.cancel_delete();
         ws.confirm = None;
         ws.error = None;
-        ws.preview_menu_open = false;
         ui.tree_edit = None;
         if parsed.is_external {
             ws.multi_root.expanded_roots.insert(parsed.root.to_owned());

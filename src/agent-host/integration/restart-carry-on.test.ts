@@ -27,7 +27,7 @@ const CHAT = 'plugin:chat:main'
 const GO_ON = 'from where you left off'
 
 async function makeBot(h: RunningHost, draft: Partial<BotDraft> = {}): Promise<string> {
-  await h.request('bots.channelConfigure', { channelKey: CHAT, config: { enabled: true } })
+  await h.channelConfigure(CHAT, { enabled: true })
   const { id } = await h.request('bots.create', {
     name: 'Ops',
     handle: 'ops',
@@ -39,11 +39,7 @@ async function makeBot(h: RunningHost, draft: Partial<BotDraft> = {}): Promise<s
 }
 
 const allow = (h: RunningHost, botId: string, member: 'act' | 'ask') =>
-  h.request('bots.channelBind', {
-    botId,
-    channelKey: CHAT,
-    binding: { enabled: true, access: { member } },
-  })
+  h.channelBind(botId, CHAT, { enabled: true, access: { member } })
 
 const CHOSEN = { model: 'deep', thought_level: 'high', mode: 'bypassPermissions' }
 

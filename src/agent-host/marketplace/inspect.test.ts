@@ -54,14 +54,6 @@ const VALID_THEME_JSON = JSON.stringify({
   ],
 })
 
-const VALID_PLUGIN_JSON = JSON.stringify({
-  $schema: 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json',
-  name: 'jira-workspace',
-  version: '1.2.0',
-  description: 'Inspect and update Jira issues from Kettu.',
-  extensions: { 'sh.kettu': { format: 1, title: 'Jira Workspace' } },
-})
-
 const VALID_SKILL_MD =
   '---\nname: pr-security-review\ndescription: Audits authentication and dependency boundaries.\n---\n\n# PR Security Review\n'
 
@@ -188,13 +180,10 @@ describe('parseGithubInput', () => {
 })
 
 describe('inspectGithubRepo', () => {
-  it('discovers multi-package repositories without double-reporting nested plugin assets', async () => {
+  it('discovers multi-package repositories for themes, skills, and workflows', async () => {
     const gz = gzipSync(
       tarball([
         { name: 'repo-main/README.md', data: '# Extensions\n' },
-        { name: 'repo-main/plugins/jira/plugin.json', data: VALID_PLUGIN_JSON },
-        // Internal skill inside plugin must not be reported separately.
-        { name: 'repo-main/plugins/jira/skills/internal/SKILL.md', data: VALID_SKILL_MD },
         { name: 'repo-main/themes/nordic/theme.json', data: VALID_THEME_JSON },
         { name: 'repo-main/themes/nordic/README.md', data: '# Nordic\n' },
         { name: 'repo-main/skills/pr-security-review/SKILL.md', data: VALID_SKILL_MD },
@@ -212,7 +201,6 @@ describe('inspectGithubRepo', () => {
     expect(result.repo).toBe('kettu-extensions')
     expect(result.commit).toBe(COMMIT)
     expect(result.items.map((item) => [item.kind, item.subpath, item.valid])).toEqual([
-      ['agent-plugin', 'plugins/jira', true],
       ['skill', 'skills/pr-security-review', true],
       ['theme', 'themes/nordic', true],
       ['workflow', 'workflows/release-checklist.yaml', true],
@@ -304,7 +292,6 @@ describe('extractGithubThemeFiles', () => {
 describe('inspectLocalPath & readSafeZipFiles', () => {
   it('auto-detects local multi-package directories and single files', async () => {
     await put({
-      'plugins/jira/plugin.json': VALID_PLUGIN_JSON,
       'themes/nordic/theme.json': VALID_THEME_JSON,
       'skills/audit/SKILL.md': VALID_SKILL_MD,
       'workflows/release.yaml': VALID_WORKFLOW_YAML,
@@ -312,7 +299,6 @@ describe('inspectLocalPath & readSafeZipFiles', () => {
     const multi = await inspectLocalPath(root, APP)
     expect(multi.isFile).toBe(false)
     expect(multi.items.map((item) => [item.kind, item.subpath, item.valid])).toEqual([
-      ['agent-plugin', 'plugins/jira', true],
       ['skill', 'skills/audit', true],
       ['theme', 'themes/nordic', true],
       ['workflow', 'workflows/release.yaml', true],
@@ -489,12 +475,6 @@ describe('inspectLocalPath & readSafeZipFiles', () => {
     expect(invalidThemeRes.items[0]?.valid).toBe(false)
     expect(invalidThemeRes.items[0]?.problem).toMatch(/name/i)
     expect(invalidThemeRes.items[0]?.problem).not.toMatch(/^invalid-field\b/)
-
-    const barePluginManifest = path.join(root, 'plugin.json')
-    await writeFile(barePluginManifest, VALID_PLUGIN_JSON, 'utf8')
-    const barePluginRes = await inspectLocalPath(barePluginManifest, APP)
-    expect(barePluginRes.items).toEqual([])
-    expect(barePluginRes.problem).toMatch(/folder|\.zip/i)
   })
 
   it('parses server.json consistently across local folder, single file, zip, and GitHub, and reports problems when unrunnable', async () => {

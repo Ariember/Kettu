@@ -268,7 +268,6 @@ pub(crate) fn render_layout_page(
             None,
         ))
         .child(ordering::sidebar(this, cx))
-        .children(this.plugin_slot_preferences("sidebar.page", cx))
         .child(group_head(
             t,
             t.setting("appearance.groups.toolbar"),
@@ -277,7 +276,6 @@ pub(crate) fn render_layout_page(
             Some(t.setting("appearance.toolbar.descriptionBand")),
         ))
         .child(ordering::toolbar(this, cx))
-        .children(this.plugin_slot_preferences("topbar.action", cx))
 }
 
 fn theme_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {

@@ -4,11 +4,9 @@
 import type { CatalogServer, MarketCatalog, MarketSearch, SkillCategory } from './marketplace'
 import type { MarketDirectorySort, PublishableKind } from './market-publish'
 
-export type DiscoverSearchKind =
-  'all' | 'plugins' | 'skills' | 'mcp' | 'workflow' | 'cards' | 'themes'
+export type DiscoverSearchKind = 'all' | 'skills' | 'mcp' | 'workflow' | 'cards' | 'themes'
 
 export const DISCOVER_SEARCH_KINDS: readonly Exclude<DiscoverSearchKind, 'all'>[] = [
-  'plugins',
   'skills',
   'mcp',
   'workflow',
@@ -46,7 +44,6 @@ export function parseCatalogSort(value: unknown): CatalogSort {
 export function parseCategorySortPrefs(raw: unknown): Record<SortableMarketCategory, CatalogSort> {
   const source = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
   return {
-    plugins: parseCatalogSort(source.plugins),
     skills: parseCatalogSort(source.skills),
     mcp: parseCatalogSort(source.mcp),
     workflow: parseCatalogSort(source.workflow),
@@ -132,9 +129,6 @@ export const MCP_CATEGORY_ORDER: readonly McpCategory[] = [
 /** What a workflow is for. */
 export type WorkflowUse = 'build' | 'fix' | 'review' | 'care' | 'plan'
 
-/** Where a plugin shows itself. */
-export type PluginUse = 'channels' | 'notices' | 'panels' | 'desktop'
-
 interface ListedWords {
   name: string
   description?: string | null
@@ -159,26 +153,6 @@ export function inferWorkflowUse(input: ListedWords): WorkflowUse {
     for (const [use, words] of WORKFLOW_WORDS) if (words.test(text)) return use
   }
   return 'build'
-}
-
-/** Sorts a plugin by where it shows itself, from its name, category and tags. */
-export function inferPluginUse(input: ListedWords): PluginUse {
-  const text = `${named(input)} ${(input.description ?? '').toLowerCase()}`
-  const category = (input.category ?? '').toLowerCase()
-  if (
-    category === 'bots' ||
-    /\b(bot|bots|channel|telegram|discord|slack|feishu|lark|wecom|dingtalk)\b/.test(named(input))
-  ) {
-    return 'channels'
-  }
-  if (
-    category === 'notifications' ||
-    /\b(notif\w*|alerts?|push|webhook|pushover|ntfy)\b/.test(text)
-  ) {
-    return 'notices'
-  }
-  if (/\b(menu bar|island|tray|desktop|widget|screen)\b/.test(text)) return 'desktop'
-  return 'panels'
 }
 
 export type ThemeModeFilter = 'all' | 'both' | 'light' | 'dark'
@@ -851,12 +825,10 @@ export function shouldShowOtherCategoryFallback(opts: {
   )
 }
 
-export type SmartAddKind =
-  'auto' | 'plugins' | 'skills' | 'mcp' | 'workflow' | 'cards' | 'themes' | 'avatars'
+export type SmartAddKind = 'auto' | 'skills' | 'mcp' | 'workflow' | 'cards' | 'themes' | 'avatars'
 
 export const SMART_ADD_KINDS: readonly SmartAddKind[] = [
   'auto',
-  'plugins',
   'skills',
   'mcp',
   'workflow',
@@ -877,8 +849,6 @@ export function defaultSmartAddTab(kind: SmartAddKind): SmartAddTab {
 /** Maps an Installed page subtab to the matching SmartAdd pre-selected category. */
 export function smartAddKindForInstalledSubtab(subtab: string): SmartAddKind {
   switch (subtab) {
-    case 'plugins':
-      return 'plugins'
     case 'mcp':
       return 'mcp'
     case 'skills':
@@ -898,8 +868,6 @@ export function smartAddKindForInstalledSubtab(subtab: string): SmartAddKind {
 
 export function smartAddKindToPublishableKind(kind: SmartAddKind): PublishableKind | null {
   switch (kind) {
-    case 'plugins':
-      return 'agent-plugin'
     case 'skills':
       return 'skill'
     case 'mcp':

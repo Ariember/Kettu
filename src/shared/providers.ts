@@ -24,7 +24,7 @@ export type ProviderPresetCategory = 'partner' | 'official' | 'coding_plan' | 'a
 
 export type ProviderCatalogGroup = 'partner' | 'common' | 'coding_plan' | 'more' | 'local'
 
-export type ProviderKind = 'preset' | 'custom' | 'local' | 'plugin'
+export type ProviderKind = 'preset' | 'custom' | 'local'
 
 export const MODEL_REASONING_LEVELS = [
   'none',

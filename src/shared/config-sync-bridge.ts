@@ -1,12 +1,11 @@
 // 主进程与 agent-host 之间配置 E2EE 云同步桥接的共享数据契约：
-// 统一定义 5 个由 agent-host 托管的同步域（plugins、skills.custom、optional.bots、
-// optional.routines、optional.providers）的快照读取与应用载荷，严格隔离敏感凭据。
+// 统一定义由 agent-host 托管的同步域（skills.custom、optional.bots、
+// optional.routines、optional.providers 等）的快照读取与应用载荷，严格隔离敏感凭据。
 
 import { sha256 } from '@noble/hashes/sha2.js'
 import { harnessOf, isHarnessId, type AgentId, type HarnessId } from './agents'
 import type { Bot, BotAvatar, BotRelocationInfo, BotSyncMode } from './bots'
-import type { MemoryProvidersConfig, MemorySource } from './memory'
-import type { InstalledKettuPlugin, PluginSettingValue } from './plugins'
+import type { MemorySource } from './memory'
 import type { ProjectIcon } from './project-icon'
 import type { ProjectScript } from './project-scripts'
 import type {
@@ -69,7 +68,6 @@ export function withLocalAgentChoice(
 
 /** Scopes temporarily or intentionally excluded from sync snapshots so missing items are never tombstoned. */
 export type SyncUnavailableScope =
-  | 'plugins'
   | 'skills.custom'
   | 'optional.botPersonas'
   | 'optional.routines'
@@ -116,31 +114,6 @@ export interface HostSyncCustomSkillItem {
   agents: 'all' | HarnessId[]
   on: boolean
   files: Array<{ relativePath: string; content: string }>
-}
-
-/** 附带原生能力/原生二进制/本地命令特征标记的已安装插件快照（供主进程 S6 门禁识别）。 */
-export interface HostSyncInstalledPlugin extends InstalledKettuPlugin {
-  /** 插件是否声明原生能力（`contents.native`），或包含原生二进制/本地 stdio MCP 命令。 */
-  hasNativeBinary?: boolean
-}
-
-/** 经 provider 脱敏后的便携插件条目（不含本地开发插件与任何密钥设置）。 */
-export interface HostSyncPluginItem {
-  id: string
-  source: { kind: 'kettu'; id: string } | { kind: 'github'; url: string }
-  name: string
-  title: string
-  version: string | null
-  revision: string | null
-  origin: string | null
-  enabled: boolean
-  values: Record<string, PluginSettingValue>
-  toolAgents?: 'all' | HarnessId[]
-  channelKinds?: Record<string, string[]>
-  hasScript: boolean
-  hasNativeBinary?: boolean
-  permissions: string[]
-  needsCredentials: boolean
 }
 
 /** 从 agent-host 导出的单条 Bot 原始元数据与 ROLE.md 内容。 */
@@ -317,7 +290,6 @@ export interface HostSyncMemoryProject {
 
 /** agent-host 返回给主进程的真实状态快照。 */
 export interface HostSyncSnapshot {
-  plugins: HostSyncInstalledPlugin[]
   customSkills: HostSyncCustomSkillInput[]
   botPersonas: HostSyncBotPersonaSnapshot[]
   routines: Routine[]
@@ -326,11 +298,7 @@ export interface HostSyncSnapshot {
   /** The memories that are gone because they were deleted; any other may still exist. */
   deletedMemories?: HostSyncDeletedMemory[]
   memoryProjects?: HostSyncMemoryProject[]
-  /** Memory backend routing config (`defaultBackend` + `layerOverrides`) synced under `settings`. */
-  memoryProviders?: MemoryProvidersConfig
   projectMetas?: HostSyncProjectMetaItem[]
-  /** 插件自带的只读工作流 ID 列表，供主进程同步适配器排除插件工作流导出。 */
-  pluginWorkflowIds?: string[]
   /** 单模块读取失败导致暂时不可用的子域列表，避免被误判为本机已删除。 */
   unavailableScopes: SyncUnavailableScope[]
   warnings: string[]
@@ -348,8 +316,6 @@ export interface HostSyncApplyRequest {
   refreshWorkflows?: boolean
   /** 同步删除的工作流 ID 列表，供 WorkflowLibrary 清理元数据记录与审批副本。 */
   workflowDeletes?: string[]
-  pluginUpserts?: HostSyncPluginItem[]
-  pluginDeletes?: string[]
   botUpserts?: HostSyncBotPersonaItem[]
   botDeletes?: string[]
   routineUpserts?: HostSyncRoutineItem[]
@@ -363,8 +329,6 @@ export interface HostSyncApplyRequest {
     projectKey?: string | null
     botId?: string | null
   }>
-  /** Synced memory backend routing config from the `settings` E2EE sync domain. */
-  memoryProviders?: MemoryProvidersConfig
   projectMetaUpserts?: HostSyncProjectMetaItem[]
 }
 
@@ -393,8 +357,6 @@ export interface HostSyncApplyOutcomes {
   providerMoves?: HostSyncApplyItemOutcome[]
   customSkillUpserts?: HostSyncApplyItemOutcome[]
   customSkillDeletes?: HostSyncApplyItemOutcome[]
-  pluginUpserts?: HostSyncApplyItemOutcome[]
-  pluginDeletes?: HostSyncApplyItemOutcome[]
   botUpserts?: HostSyncApplyItemOutcome[]
   botDeletes?: HostSyncApplyItemOutcome[]
   routineUpserts?: HostSyncApplyItemOutcome[]

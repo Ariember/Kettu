@@ -943,7 +943,7 @@ export class RequestCards {
   }
 
   /**
-   * An agent wants to install or switch a Marketplace extension (plugin, skill, or theme): adds a
+   * An agent wants to install or switch a Marketplace extension (skill or theme): adds a
    * confirmation card to the thread that waits for the user and settles on answer, expiry, or turn end.
    */
   extensionAsked(

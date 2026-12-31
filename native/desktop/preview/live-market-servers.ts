@@ -73,7 +73,6 @@ import {
   type McpTerminalRow,
   type McpTerminalTarget,
 } from '@shared/mcp-terminal'
-import { pluginItem } from '@shared/plugins'
 import { toolDiffDigest } from '../../../src/agent-host/mcp-router/tool-diff-digest'
 import {
   mergeSettings,
@@ -1742,7 +1741,7 @@ export class MarketServers {
       const current = await this.loadKeptServers(true)
       const existing = current.find((s) => s.id === serverId)
       if (!existing) throw new PreviewError('not_found')
-      if (existing.source === 'plugin' || pluginItem(existing.id) !== null) {
+      if (existing.source === 'plugin' || existing.id.startsWith('plugin:')) {
         throw new PreviewError('operation_restricted')
       }
       await this.applyRemoteMcpEdit({ remove: [existing.id] })
@@ -1754,7 +1753,7 @@ export class MarketServers {
     await this.settings.mutate((current) => {
       const existing = current.marketplace.mcp.find((s) => s.id === serverId)
       if (!existing) throw new PreviewError('not_found')
-      if (existing.source === 'plugin' || pluginItem(existing.id) !== null) {
+      if (existing.source === 'plugin' || existing.id.startsWith('plugin:')) {
         throw new PreviewError('operation_restricted')
       }
       const patch = validateSettingsPatch({ marketplace: { mcpEdit: { remove: [existing.id] } } })
@@ -2119,7 +2118,10 @@ export class MarketServers {
       ]),
     ])
 
-    const communityListed = communityPage?.state === 'listed' ? communityPage : null
+    const communityListed =
+      communityPage?.state === 'listed' && communityPage.listing.kind === 'mcp-server'
+        ? communityPage
+        : null
     const communityServer = communityListed?.server ?? null
     const effectiveCatalog = catalogItem ?? communityServer
 
@@ -2257,7 +2259,7 @@ export class MarketServers {
     const keys = isRecord(keysRes.value) ? (keysRes.value as MarketKeyState) : {}
     const keysSet = Array.isArray(keys[serverId]) ? keys[serverId] : []
 
-    const fromPlugin = installed.source === 'plugin' || pluginItem(installed.id) !== null
+    const fromPlugin = installed.source === 'plugin' || installed.id.startsWith('plugin:')
     const canEditEndpoint =
       !fromPlugin &&
       (installed.spec.type === 'stdio' ||
@@ -2541,6 +2543,9 @@ export class MarketServers {
       }
     }
     const listing = page.listing
+    if (listing.kind !== 'mcp-server') {
+      throw new PreviewError('operation_restricted')
+    }
     const serverId = kettuId(listingId)
     const kept = await this.loadKeptServers(true)
     const serverDetail =
@@ -2637,7 +2642,11 @@ export class MarketServers {
     let httpUrl: string | null = null
     if (listingId) {
       const page = await this.fetchCommunityPage(listingId, false)
-      if (page?.state === 'listed' && page.server?.spec.type === 'http') {
+      if (
+        page?.state === 'listed' &&
+        page.listing.kind === 'mcp-server' &&
+        page.server?.spec.type === 'http'
+      ) {
         httpUrl = page.server.spec.url
       }
     } else {
@@ -2798,7 +2807,10 @@ export class MarketServers {
   ): Promise<WireServerDetail> {
     if (!(await this.isCloudEnabled())) throw new PreviewError('operation_restricted')
     const page = await this.fetchCommunityPage(listingId, true)
-    if (!page || page.state !== 'listed' || !page.server) {
+    if (page?.state === 'listed' && page.listing.kind !== 'mcp-server') {
+      throw new PreviewError('operation_restricted')
+    }
+    if (!page || page.state !== 'listed' || !page.server || page.listing.installable === false) {
       throw new PreviewError('not_found')
     }
     const serverId = kettuId(listingId)
@@ -3067,6 +3079,10 @@ export class MarketServers {
     autoCommitIfReady: boolean,
   ): Promise<WireBundlePrepareResult> {
     if (!(await this.isCloudEnabled())) throw new PreviewError('operation_restricted')
+    const cachedPage = this.communityCache.get(listingId)
+    if (cachedPage?.state === 'listed' && cachedPage.listing.kind !== 'mcp-server') {
+      throw new PreviewError('operation_restricted')
+    }
     const serverId = kettuId(listingId)
     const [plan, keysRes, agentsRes] = await Promise.all([
       this.ctx.port.request('market.bundlePrepare', { id: listingId }),
@@ -3184,7 +3200,7 @@ export class MarketServers {
       const listingId = listingIdOf(installed.id)
       if (listingId) {
         const page = await this.fetchCommunityPage(listingId, true)
-        if (page?.state === 'listed') {
+        if (page?.state === 'listed' && page.listing.kind === 'mcp-server') {
           latestVersion = page.server?.version || page.listing.version || null
         }
       }

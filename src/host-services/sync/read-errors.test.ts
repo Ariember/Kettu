@@ -93,11 +93,6 @@ async function makeDevice(
   let dirFsOps: SyncDirFsOps | undefined
   const none = async () => []
   const bridge = new AgentHostSyncBridge({
-    plugins: {
-      listForSync: none,
-      syncUpsert: async () => ({ status: 'skipped' }),
-      syncRemove: async () => ({ removed: false }),
-    },
     marketSkills: {
       exportCustomSkillsForSync: () => skills.exportCustomSkillsForSync(skillFsOps),
       syncUpsertCustomSkill: skills.syncUpsertCustomSkill.bind(skills),
@@ -225,7 +220,7 @@ describe('readMarkdownDir and readWorkflowsDir error classification (#12421)', (
       unavailable: false,
       warnings: [],
     })
-    expect(await readWorkflowsDir(join(dir, 'missing-wfs'), new Set())).toEqual({
+    expect(await readWorkflowsDir(join(dir, 'missing-wfs'))).toEqual({
       items: [],
       failedItemIds: [],
       unavailable: false,
@@ -243,7 +238,7 @@ describe('readMarkdownDir and readWorkflowsDir error classification (#12421)', (
       expect(unreadableCmdDir.items).toEqual([])
       expect(unreadableCmdDir.warnings).toHaveLength(1)
 
-      const unreadableWfDir = await readWorkflowsDir(wfDir, new Set(), {
+      const unreadableWfDir = await readWorkflowsDir(wfDir, {
         readdir: async () => {
           throw errnoError(code)
         },
@@ -264,7 +259,7 @@ describe('readMarkdownDir and readWorkflowsDir error classification (#12421)', (
       expect(failedCmd.items.map((item) => item.id)).toEqual(['deploy'])
 
       // Single workflow file failure blocks lower-priority ship.yml fallback and records failedItemIds.
-      const failedWf = await readWorkflowsDir(wfDir, new Set(), {
+      const failedWf = await readWorkflowsDir(wfDir, {
         readFile: async (filePath, encoding) => {
           if (filePath.endsWith('ship.yaml')) throw errnoError(code)
           return readFile(filePath, encoding)
@@ -287,7 +282,7 @@ describe('readMarkdownDir and readWorkflowsDir error classification (#12421)', (
     expect(enoentCmd.items.map((item) => item.id)).toEqual(['deploy'])
 
     // Mid-read ENOENT on ship.yaml falls through to ship.yml cleanly without failing.
-    const enoentWf = await readWorkflowsDir(wfDir, new Set(), {
+    const enoentWf = await readWorkflowsDir(wfDir, {
       readFile: async (filePath, encoding) => {
         if (filePath.endsWith('ship.yaml')) throw errnoError('ENOENT')
         return readFile(filePath, encoding)
@@ -591,7 +586,7 @@ describe('dot-prefixed commands, roles, and workflows exclusion (#12422)', () =>
       warnings: [],
     })
 
-    const wfs = await readWorkflowsDir(wfDir, new Set())
+    const wfs = await readWorkflowsDir(wfDir)
     expect(wfs).toEqual({
       items: [
         {

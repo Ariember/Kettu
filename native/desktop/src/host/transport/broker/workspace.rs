@@ -21,8 +21,11 @@ fn updates(
 
 #[derive(Default)]
 pub(super) struct Directory {
+    catalog_loaded: bool,
     projects: std::collections::HashSet<String>,
     sessions: HashMap<String, (String, String)>,
+    archived_sessions: std::collections::HashSet<String>,
+    unavailable_sessions: std::collections::HashSet<String>,
     bound: HashMap<usize, String>,
 }
 
@@ -36,9 +39,55 @@ fn safe_path(path: &str) -> bool {
             .any(|p| matches!(p, std::path::Component::ParentDir))
 }
 
+fn normalize_workspace_key(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    let body = if trimmed.is_empty() { path } else { trimmed };
+    if cfg!(windows) {
+        body.replace('\\', "/").to_lowercase()
+    } else {
+        body.to_owned()
+    }
+}
+
+pub(super) fn same_workspace_path(a: &str, b: &str) -> bool {
+    normalize_workspace_key(a) == normalize_workspace_key(b)
+}
+
+fn within_workspace_path(outer: &str, inner: &str) -> bool {
+    let outer_key = normalize_workspace_key(outer);
+    let inner_key = normalize_workspace_key(inner);
+    if inner_key == outer_key {
+        return true;
+    }
+    if outer_key.ends_with('/') {
+        inner_key.starts_with(&outer_key)
+    } else {
+        inner_key.len() > outer_key.len()
+            && inner_key.starts_with(&outer_key)
+            && inner_key.as_bytes()[outer_key.len()] == b'/'
+    }
+}
+
+fn is_bare_root(path: &str) -> bool {
+    if cfg!(windows) {
+        let trimmed = path.trim_end_matches(['\\', '/']);
+        let bytes = trimmed.as_bytes();
+        bytes.is_empty() || (bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    } else {
+        path.trim_end_matches('/').is_empty()
+    }
+}
+
+fn safe_worktree_path(path: &str) -> bool {
+    safe_path(path) && !path.trim().is_empty() && !is_bare_root(path)
+}
+
 impl Directory {
     pub(super) fn from_catalog(catalog: &Value, resume: &Resume) -> Self {
-        let mut dir = Self::default();
+        let mut dir = Self {
+            catalog_loaded: true,
+            ..Self::default()
+        };
         for row in catalog["projects"].as_array().into_iter().flatten() {
             if row["missing"] == false
                 && let Some(path) = row["path"].as_str().filter(|p| safe_path(p))
@@ -50,30 +99,48 @@ impl Directory {
             let (Some(key), Some(base)) = (row["id"].as_str(), row["projectPath"].as_str()) else {
                 continue;
             };
-            if row["scratch"] == true
-                || !row["archivedAt"].is_null()
-                || !dir.projects.contains(base)
-            {
+            if !row["archivedAt"].is_null() {
+                dir.archived_sessions.insert(key.to_owned());
                 continue;
             }
-            let project = if let Some(tree) = row.get("worktree") {
-                let Some(path) = tree["path"].as_str().filter(|p| safe_path(p)) else {
+            if row["scratch"] == true || !dir.projects.contains(base) {
+                dir.unavailable_sessions.insert(key.to_owned());
+                continue;
+            }
+            let project = if let Some(tree) = row.get("worktree").filter(|v| !v.is_null()) {
+                let Some(path) = tree["path"].as_str().filter(|p| safe_worktree_path(p)) else {
+                    dir.unavailable_sessions.insert(key.to_owned());
                     continue;
                 };
-                if tree["state"] != "ready" {
+                if tree["state"] != "ready"
+                    || !tree["branch"]
+                        .as_str()
+                        .is_some_and(|b| !b.trim().is_empty() && !b.chars().any(char::is_control))
+                {
+                    dir.unavailable_sessions.insert(key.to_owned());
                     continue;
                 }
                 let cwd = match tree.get("cwd") {
-                    None => path,
-                    Some(Value::String(s)) if safe_path(s) && Path::new(s).starts_with(path) => s,
-                    _ => continue,
+                    None | Some(Value::Null) => path,
+                    Some(Value::String(s))
+                        if safe_worktree_path(s) && within_workspace_path(path, s) =>
+                    {
+                        s
+                    }
+                    _ => {
+                        dir.unavailable_sessions.insert(key.to_owned());
+                        continue;
+                    }
                 };
-                if cwd != path
+                if !same_workspace_path(cwd, path)
                     && !std::fs::canonicalize(cwd)
                         .ok()
                         .zip(std::fs::canonicalize(path).ok())
-                        .is_some_and(|(dir, root)| dir.starts_with(root))
+                        .is_some_and(|(dir, root)| {
+                            within_workspace_path(&root.to_string_lossy(), &dir.to_string_lossy())
+                        })
                 {
+                    dir.unavailable_sessions.insert(key.to_owned());
                     continue;
                 }
                 cwd
@@ -91,6 +158,15 @@ impl Directory {
             }
         }
         dir
+    }
+
+    pub(super) fn available_projects(&self, resume: &Resume) -> Vec<(String, String)> {
+        resume
+            .projects
+            .iter()
+            .filter(|(path, _)| self.projects.contains(path))
+            .cloned()
+            .collect()
     }
 
     fn scope(&self, id: usize, project: &str, main: bool) -> Option<Scope> {
@@ -114,10 +190,96 @@ impl Directory {
             session: None,
         })
     }
+
+    fn terminal_input(
+        &self,
+        terminals: &Mutex<Terminals>,
+        profile: &Path,
+        settings: &Value,
+        cmd: &CommandLine,
+    ) -> Option<Response> {
+        let Request::Service {
+            service: "terminal",
+            token,
+            data,
+        } = &cmd.request
+        else {
+            return None;
+        };
+        if *token == 0
+            || !matches!(
+                data["action"].as_str(),
+                Some("input" | "resize" | "scroll" | "clear" | "search" | "rename")
+            )
+            || !data["terminal"].as_str()?.starts_with("native-")
+        {
+            return None;
+        }
+        let scope = self.scope(cmd.id, data["project"].as_str()?, false)?;
+        let mut frame = json!({
+            "op":"service","v":VERSION,"id":cmd.id,"service":"terminal","token":token
+        });
+        match terminals
+            .lock()
+            .ok()?
+            .handle(profile, settings, &scope, data)
+        {
+            Ok(value) => frame["data"] = value,
+            Err(reason) => frame["error"] = json!(reason),
+        }
+        serde_json::from_value(frame).ok()
+    }
+
+    fn files_scope(&self, id: usize, project: &str) -> ResultOf<Scope> {
+        if project.starts_with("kettu-host:") {
+            return Err("needs_host");
+        }
+        if project.is_empty() || project.len() > 32_768 || !safe_path(project) {
+            return Err("invalid_path");
+        }
+        if let Some(key) = self.bound.get(&id) {
+            if let Some((base, workspace)) = self.sessions.get(key) {
+                if !same_workspace_path(workspace, project) {
+                    return Err("project_unavailable");
+                }
+                return Ok(Scope {
+                    id,
+                    project: workspace.clone(),
+                    base: base.clone(),
+                    session: Some(key.clone()),
+                });
+            }
+            if self.archived_sessions.contains(key) {
+                return Err("session_closed");
+            }
+            if self.unavailable_sessions.contains(key) {
+                return Err("project_unavailable");
+            }
+            return Err("needs_host");
+        }
+        if let Some(found) = self
+            .projects
+            .iter()
+            .find(|registered| same_workspace_path(registered, project))
+        {
+            return Ok(Scope {
+                id,
+                project: found.clone(),
+                base: found.clone(),
+                session: None,
+            });
+        }
+        if self.catalog_loaded {
+            Err("project_unavailable")
+        } else {
+            Err("needs_host")
+        }
+    }
 }
 
 pub(super) struct Workspace {
     pub directory: Directory,
+    pub files: files::Files,
     pub git: Git,
     pub terminals: Arc<Mutex<Terminals>>,
 }
@@ -126,6 +288,7 @@ impl Workspace {
     pub fn new(tx: &Sender<Event>, terminals: Arc<Mutex<Terminals>>) -> Self {
         Self {
             directory: Directory::default(),
+            files: files::Files::new(),
             git: Git::new(updates(tx, "git")),
             terminals,
         }
@@ -139,6 +302,8 @@ impl Workspace {
         if self.directory.bound.get(&id).map(String::as_str) != session {
             if self.directory.bound.contains_key(&id) {
                 self.detach(id)
+            } else {
+                self.files.detach(id);
             }
             match session {
                 Some(key) => {
@@ -152,6 +317,7 @@ impl Workspace {
     }
 
     pub fn detach(&mut self, id: usize) {
+        self.files.detach(id);
         self.git.detach(id);
         if let Ok(mut terminals) = self.terminals.lock() {
             terminals.detach(id)
@@ -168,6 +334,32 @@ impl Workspace {
         data: &Value,
         inbox: &mut Inbox,
     ) -> ResultOf<Value> {
+        if service == "files" {
+            if !data.is_object() {
+                return Err("invalid_request");
+            }
+            let Some(project) = data.get("project").and_then(Value::as_str) else {
+                return Err("invalid_request");
+            };
+            let scope = self.directory.files_scope(id, project)?;
+            let mut handle = || {
+                self.files.handle_scoped_with_session(
+                    profile,
+                    Path::new(&scope.base),
+                    Path::new(&scope.project),
+                    id,
+                    scope.session.as_deref(),
+                    data,
+                )
+            };
+            if !self.terminals.lock().is_ok_and(|tabs| tabs.has_tabs()) {
+                return handle();
+            }
+            return inbox.during_workspace_io(handle, |cmd| {
+                self.directory
+                    .terminal_input(&self.terminals, profile, settings, cmd)
+            });
+        }
         let project = data["project"].as_str().ok_or("needs_host")?;
         let main = service == "git"
             && matches!(
@@ -213,7 +405,7 @@ impl Workspace {
                 let directory = &self.directory;
                 let terminals = &self.terminals;
                 let cancellation = Cancellation::default();
-                inbox.during_git(
+                inbox.during_workspace_io(
                     || {
                         if cancellable {
                             cancellation.run(data, handle)
@@ -226,7 +418,8 @@ impl Workspace {
                             service,
                             token,
                             data: other,
-                        } = &cmd.request else {
+                        } = &cmd.request
+                        else {
                             return None;
                         };
                         if *service == "git"
@@ -239,30 +432,10 @@ impl Workspace {
                             return serde_json::from_value(json!({
                                 "op":"service", "v":VERSION, "id":id, "service":"git",
                                 "token":token, "data":{"cancelled":cancelled}
-                            })).ok();
+                            }))
+                            .ok();
                         }
-                        if *service != "terminal" {
-                            return None;
-                        }
-                        let data = other;
-                        if *token == 0
-                            || !matches!(
-                                data["action"].as_str(),
-                                Some("input" | "resize" | "scroll" | "clear" | "search" | "rename")
-                            )
-                            || !data["terminal"].as_str()?.starts_with("native-")
-                        {
-                            return None;
-                        }
-                        let scope = directory.scope(cmd.id, data["project"].as_str()?, false)?;
-                        let mut frame = json!({
-                            "op":"service","v":VERSION,"id":cmd.id,"service":"terminal","token":token
-                        });
-                        match terminals.lock().ok()?.handle(profile, settings, &scope, data) {
-                            Ok(value) => frame["data"] = value,
-                            Err(reason) => frame["error"] = json!(reason),
-                        }
-                        serde_json::from_value(frame).ok()
+                        directory.terminal_input(terminals, profile, settings, cmd)
                     },
                 )
             }
@@ -271,9 +444,6 @@ impl Workspace {
                 .lock()
                 .map_err(|_| "session_closed")?
                 .handle(profile, settings, &scope, data),
-            "files" if data.get("root").is_none() => {
-                files::files(Path::new(project), data).map_err(|_| "needs_host")
-            }
             _ => Err("needs_host"),
         }
     }
@@ -414,5 +584,338 @@ impl Bridge {
             *data = Value::Null;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn make_workspace(catalog: Value, resume: &Resume) -> (Workspace, Receiver<Event>) {
+        let (tx, rx) = bounded(16);
+        let mut ws = Workspace::new(&tx, Workspace::terminals(&tx));
+        ws.directory = Directory::from_catalog(&catalog, resume);
+        (ws, rx)
+    }
+
+    #[test]
+    fn files_service_supports_multi_root_writes_and_never_replays_failed_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile");
+        let primary = tmp.path().join("primary");
+        let secondary = tmp.path().join("secondary");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(profile.join("state")).unwrap();
+        fs::create_dir_all(&primary).unwrap();
+        fs::create_dir_all(&secondary).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(primary.join("a.txt"), "one\n").unwrap();
+        fs::write(secondary.join("b.txt"), "two\n").unwrap();
+        fs::write(outside.join("c.txt"), "three\n").unwrap();
+
+        fs::write(
+            profile.join("state/projects.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "projects": [{
+                    "path": primary,
+                    "name": "Primary",
+                    "folders": [secondary],
+                    "addedAt": 100,
+                    "lastOpenedAt": 100
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let catalog = json!({
+            "projects": [{"path": primary, "name": "Primary", "missing": false}],
+            "sessions": []
+        });
+        let resume = Resume::new(Some(&catalog));
+        let (mut ws, _events) = make_workspace(catalog, &resume);
+        let (_cmd_tx, cmd_rx) = bounded(4);
+        let (resp_tx, _resp_rx) = bounded(4);
+        let mut inbox = Inbox {
+            requests: &cmd_rx,
+            responses: &resp_tx,
+            queued: VecDeque::new(),
+        };
+
+        // `roots` resolves multi-root folders natively.
+        let roots = ws
+            .service(
+                &profile,
+                &json!({}),
+                0,
+                "files",
+                1,
+                &json!({"action": "roots", "project": primary}),
+                &mut inbox,
+            )
+            .unwrap();
+        assert_eq!(roots["roots"].as_array().unwrap().len(), 2);
+
+        // Reading and writing a secondary root works natively.
+        let read = ws
+            .service(
+                &profile,
+                &json!({}),
+                0,
+                "files",
+                2,
+                &json!({"action": "read", "project": primary, "root": secondary, "path": "b.txt", "editor": true}),
+                &mut inbox,
+            )
+            .unwrap();
+        assert_eq!(read["text"], "two\n");
+        let ver = read["version"].as_str().unwrap().to_owned();
+
+        let wrote = ws
+            .service(
+                &profile,
+                &json!({}),
+                0,
+                "files",
+                3,
+                &json!({
+                    "action": "write",
+                    "project": primary,
+                    "root": secondary,
+                    "path": "b.txt",
+                    "version": ver,
+                    "text": "updated\n",
+                    "editor": true,
+                }),
+                &mut inbox,
+            )
+            .unwrap();
+        assert_eq!(wrote["size"], 8);
+        assert_eq!(
+            fs::read_to_string(secondary.join("b.txt")).unwrap(),
+            "updated\n"
+        );
+
+        // Stale version returns terminal `conflict`, never `needs_host`.
+        assert_eq!(
+            ws.service(
+                &profile,
+                &json!({}),
+                0,
+                "files",
+                4,
+                &json!({
+                    "action": "write",
+                    "project": primary,
+                    "root": secondary,
+                    "path": "b.txt",
+                    "version": ver,
+                    "text": "stale\n",
+                    "editor": true,
+                }),
+                &mut inbox,
+            ),
+            Err("conflict")
+        );
+
+        // Unlisted root and path traversal return terminal errors, never `needs_host`.
+        assert_eq!(
+            ws.service(
+                &profile,
+                &json!({}),
+                0,
+                "files",
+                5,
+                &json!({"action": "read", "project": primary, "root": outside, "path": "c.txt"}),
+                &mut inbox,
+            ),
+            Err("operation_restricted")
+        );
+        assert_eq!(
+            ws.service(
+                &profile,
+                &json!({}),
+                0,
+                "files",
+                6,
+                &json!({"action": "read", "project": primary, "path": "../outside/c.txt"}),
+                &mut inbox,
+            ),
+            Err("invalid_path")
+        );
+
+        // Host-dependent actions still delegate via `needs_host` before side effects.
+        assert_eq!(
+            ws.service(
+                &profile,
+                &json!({}),
+                0,
+                "files",
+                7,
+                &json!({"action": "reveal", "project": primary, "path": "a.txt"}),
+                &mut inbox,
+            ),
+            Err("needs_host")
+        );
+    }
+
+    #[test]
+    fn files_service_enforces_worktree_isolation_and_bound_session_scope() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile");
+        let main_proj = tmp.path().join("main");
+        let extra = tmp.path().join("extra");
+        let wt_root = tmp.path().join("wt-root");
+        let wt_cwd = wt_root.join("sub");
+        fs::create_dir_all(profile.join("state")).unwrap();
+        fs::create_dir_all(&main_proj).unwrap();
+        fs::create_dir_all(&extra).unwrap();
+        fs::create_dir_all(&wt_cwd).unwrap();
+        fs::write(main_proj.join("main.txt"), "main\n").unwrap();
+        fs::write(extra.join("extra.txt"), "extra\n").unwrap();
+        fs::write(wt_cwd.join("work.txt"), "work\n").unwrap();
+
+        fs::write(
+            profile.join("state/projects.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "projects": [{
+                    "path": main_proj,
+                    "name": "Main",
+                    "folders": [extra],
+                    "addedAt": 100,
+                    "lastOpenedAt": 100
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let catalog = json!({
+            "projects": [{"path": main_proj, "name": "Main", "missing": false}],
+            "sessions": [
+                {
+                    "id": "s-wt",
+                    "projectPath": main_proj,
+                    "archivedAt": null,
+                    "worktree": {
+                        "path": wt_root,
+                        "cwd": wt_cwd,
+                        "branch": "feat/wt",
+                        "state": "ready"
+                    }
+                },
+                {
+                    "id": "s-archived",
+                    "projectPath": main_proj,
+                    "archivedAt": 12345
+                },
+                {
+                    "id": "s-not-ready",
+                    "projectPath": main_proj,
+                    "archivedAt": null,
+                    "worktree": {
+                        "path": wt_root,
+                        "branch": "feat/creating",
+                        "state": "creating"
+                    }
+                }
+            ]
+        });
+        let resume = Resume::new(Some(&catalog));
+        let (mut ws, _events) = make_workspace(catalog, &resume);
+        ws.bind(1, Some("s-wt"));
+        ws.bind(2, Some("s-archived"));
+        ws.bind(3, Some("s-not-ready"));
+
+        let (_cmd_tx, cmd_rx) = bounded(4);
+        let (resp_tx, _resp_rx) = bounded(4);
+        let mut inbox = Inbox {
+            requests: &cmd_rx,
+            responses: &resp_tx,
+            queued: VecDeque::new(),
+        };
+
+        // Bound worktree row reads inside its worktree cwd.
+        let read_wt = ws
+            .service(
+                &profile,
+                &json!({}),
+                1,
+                "files",
+                1,
+                &json!({"action": "read", "project": wt_cwd, "path": "work.txt"}),
+                &mut inbox,
+            )
+            .unwrap();
+        assert_eq!(read_wt["text"], "work\n");
+
+        // Worktree row cannot pivot to base project or its secondary folders via `root`.
+        assert_eq!(
+            ws.service(
+                &profile,
+                &json!({}),
+                1,
+                "files",
+                2,
+                &json!({"action": "read", "project": wt_cwd, "root": main_proj, "path": "main.txt"}),
+                &mut inbox,
+            ),
+            Err("operation_restricted")
+        );
+        assert_eq!(
+            ws.service(
+                &profile,
+                &json!({}),
+                1,
+                "files",
+                3,
+                &json!({"action": "read", "project": wt_cwd, "root": extra, "path": "extra.txt"}),
+                &mut inbox,
+            ),
+            Err("operation_restricted")
+        );
+
+        // Worktree row requesting the main project directly is refused with `project_unavailable`.
+        assert_eq!(
+            ws.service(
+                &profile,
+                &json!({}),
+                1,
+                "files",
+                4,
+                &json!({"action": "read", "project": main_proj, "path": "main.txt"}),
+                &mut inbox,
+            ),
+            Err("project_unavailable")
+        );
+
+        // Archived and non-ready worktree rows are refused without waking Node.
+        assert_eq!(
+            ws.service(
+                &profile,
+                &json!({}),
+                2,
+                "files",
+                5,
+                &json!({"action": "stat", "project": main_proj, "path": "main.txt"}),
+                &mut inbox,
+            ),
+            Err("session_closed")
+        );
+        assert_eq!(
+            ws.service(
+                &profile,
+                &json!({}),
+                3,
+                "files",
+                6,
+                &json!({"action": "stat", "project": main_proj, "path": "main.txt"}),
+                &mut inbox,
+            ),
+            Err("project_unavailable")
+        );
     }
 }

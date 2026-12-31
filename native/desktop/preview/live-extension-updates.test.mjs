@@ -73,38 +73,6 @@ function makeNativeRecord(id, remoteDesktopId, overrides = {}) {
   }
 }
 
-function makePlugin(id, overrides = {}) {
-  return {
-    id,
-    enabled: true,
-    development: false,
-    source: { kind: 'kettu', id: `list_${id}` },
-    revision: '1'.repeat(40),
-    contents: {
-      name: id,
-      title: `Plugin ${id}`,
-      titles: {},
-      description: 'Test plugin',
-      descriptions: {},
-      version: '1.0.0',
-      native: false,
-      permissions: [],
-      skills: [],
-      servers: [],
-      workflows: [],
-      commands: [],
-      roles: [],
-      themes: [],
-      templates: [],
-      tools: [],
-      settings: [],
-    },
-    held: null,
-    availableUpdate: null,
-    ...overrides,
-  }
-}
-
 async function run() {
   const {
     ExtensionUpdates,
@@ -171,22 +139,6 @@ async function run() {
     },
   }
 
-  let pluginsState = [
-    makePlugin('p_routine', {
-      availableUpdate: { version: '1.2.0', revision: '2'.repeat(40) },
-    }),
-    makePlugin('p_held', {
-      held: {
-        version: '2.0.0',
-        revision: '3'.repeat(40),
-        permissions: ['net:example.com'],
-        servers: [],
-        script: false,
-        native: false,
-      },
-    }),
-  ]
-
   let nativeState = [
     makeNativeRecord(REMOTE_DESKTOP_PLUGIN_ID, REMOTE_DESKTOP_PLUGIN_ID, {
       activeSessionCount: 1,
@@ -229,24 +181,6 @@ async function run() {
     async request(method, params) {
       calls.push(`${method}:${JSON.stringify(params ?? null)}`)
       switch (method) {
-        case 'plugins.list':
-        case 'plugins.checkUpdates':
-          return { plugins: pluginsState }
-        case 'plugins.applyUpdate': {
-          const target = pluginsState.find((p) => p.id === params.pluginId)
-          assert.equal(params.pluginId, 'p_routine')
-          pluginsState = pluginsState.map((p) =>
-            p.id === params.pluginId
-              ? {
-                  ...p,
-                  revision: '2'.repeat(40),
-                  contents: { ...p.contents, version: '1.2.0' },
-                  availableUpdate: null,
-                }
-              : p,
-          )
-          return target
-        }
         case 'workflows.list':
           return [
             {
@@ -373,19 +307,16 @@ async function run() {
   // Aggregate supported update kinds, including native plugins.
   const first = await updater.summary(true)
   assert.equal(first.failed, false)
-  // Two native extensions, one plugin, one skill and two MCP servers.
-  assert.equal(first.available, 6)
-  // Attention/review: 1 held plugin + 1 community workflow = 2
-  assert.equal(first.review, 2)
+  // Two native extensions, one skill and two MCP servers.
+  assert.equal(first.available, 5)
+  // Attention/review: 1 community workflow = 1
+  assert.equal(first.review, 1)
   assert.equal(first.deferred, 0)
-  assert.equal(first.updates.length, 8)
+  assert.equal(first.updates.length, 6)
 
   const byKey = new Map(first.updates.map((item) => [item.key, item]))
   assert.equal(byKey.get(`native:${REMOTE_DESKTOP_PLUGIN_ID}`)?.batchEligible, true)
   assert.equal(byKey.get(`native:${PROTOCOL_BRIDGE_PLUGIN_ID}`)?.batchEligible, true)
-  assert.equal(byKey.get('plugin:p_routine')?.batchEligible, true)
-  assert.equal(byKey.get('plugin:p_held')?.needsReview, true)
-  assert.equal(byKey.get('plugin:p_held')?.batchEligible, false)
   assert.equal(byKey.get(`skill:kettu:${skillListing}`)?.batchEligible, true)
   assert.equal(byKey.get(`mcp:kettu:${mcpCleanListing}`)?.batchEligible, true)
   assert.equal(byKey.get('workflow:wf-community')?.needsReview, true)
@@ -393,11 +324,11 @@ async function run() {
   assert.equal(byKey.has(`theme:${themeListing}`), false)
 
   // 2. Batch updateAll applies routine updates across kinds, defers active-session native,
-  // marks input-asking MCP as needs-review, and never auto-applies held plugin or workflow.
+  // marks input-asking MCP as needs-review, and never auto-applies workflow.
   const batch = await updater.updateAll()
   assert.equal(batch.action, 'updateAllExtensions')
   assert.deepEqual(batch.counts, {
-    updated: 4, // Native extension, plugin, skill and MCP server.
+    updated: 3, // Native extension, skill and MCP server.
     deferred: 1, // remote-desktop native (activeSessionCount === 1)
     needsReview: 1, // keyed MCP (requires API key input)
     failed: 0,
@@ -410,7 +341,7 @@ async function run() {
   assert.equal(settingsSnapshot.marketplace.mcp[0].version, '1.5.0')
   assert.equal(settingsSnapshot.marketplace.mcp[1].version, '1.0.0')
   assert.equal(batch.summary.deferred, 1)
-  assert.equal(batch.summary.review, 2) // held plugin + workflow still waiting review
+  assert.equal(batch.summary.review, 1) // workflow still waiting review
   assert.equal(batch.summary.available, 1) // keyed MCP still available until reviewed
 
   // 3. Failure isolation: a failing native update does not block or corrupt summary failure state.

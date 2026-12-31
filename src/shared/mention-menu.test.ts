@@ -28,7 +28,6 @@ describe('resolveMentionMenuLayout', () => {
       hasBrowseFilesEntry: true,
       fileCount: 4,
       browserTabCount: 0,
-      pluginVisible: false,
     })
 
     expect(layout).toEqual({
@@ -55,7 +54,6 @@ describe('resolveMentionMenuLayout', () => {
       hasBrowseFilesEntry: true,
       fileCount: 0,
       browserTabCount: 0,
-      pluginVisible: false,
     })
 
     expect(layout.showTopZone).toBe(true)
@@ -77,7 +75,6 @@ describe('resolveMentionMenuLayout', () => {
       hasBrowseFilesEntry: false,
       fileCount: 10,
       browserTabCount: 0,
-      pluginVisible: false,
     })
 
     expect(layout).toEqual({
@@ -104,7 +101,6 @@ describe('resolveMentionMenuLayout', () => {
       hasBrowseFilesEntry: true,
       fileCount: 2,
       browserTabCount: 0,
-      pluginVisible: false,
     })
 
     expect(withFiles).toEqual({
@@ -129,7 +125,6 @@ describe('resolveMentionMenuLayout', () => {
       hasBrowseFilesEntry: false,
       fileCount: 0,
       browserTabCount: 0,
-      pluginVisible: false,
     })
 
     expect(emptyBotWithoutFiles.showSessionsGroup).toBe(true)
@@ -150,7 +145,6 @@ describe('resolveMentionMenuLayout', () => {
       hasBrowseFilesEntry: true,
       fileCount: 2,
       browserTabCount: 0,
-      pluginVisible: false,
     })
 
     expect(regular).toEqual({
@@ -177,7 +171,6 @@ describe('resolveMentionMenuLayout', () => {
       hasBrowseFilesEntry: true,
       fileCount: 5,
       browserTabCount: 1,
-      pluginVisible: true,
     })
 
     expect(secondLevel).toEqual({
@@ -205,7 +198,6 @@ describe('resolveMentionMenuLayout', () => {
       hasBrowseFilesEntry: true,
       fileCount: 5,
       browserTabCount: 0,
-      pluginVisible: false,
     })
 
     expect(hostBrowse).toEqual({
@@ -232,7 +224,6 @@ describe('resolveMentionMenuLayout', () => {
       hasBrowseFilesEntry: false,
       fileCount: 5,
       browserTabCount: 0,
-      pluginVisible: false,
     })
 
     expect(layout.showTopZone).toBe(false)
@@ -253,7 +244,6 @@ describe('Reference artifacts in the @ menu', () => {
     hasBrowseFilesEntry: false,
     fileCount: 0,
     browserTabCount: 0,
-    pluginVisible: false,
   }
 
   it('opens the resource zone for the entry or a match and stands alone while browsing', () => {

@@ -77,7 +77,7 @@ const SAVE_QUOTA_PREFS_KEYS = new Set([
   'ringSources',
   'collapsedSources',
 ])
-const SOURCE_KEY_RE = /^(plugin:[A-Za-z0-9._:/-]{1,120}|provider:[a-z0-9][a-z0-9_-]{0,63})$/
+const SOURCE_KEY_RE = /^provider:[a-z0-9][a-z0-9_-]{0,63}$/
 const EXTERNAL_SOURCE_STATES: ReadonlySet<string> = new Set<ExternalQuotaSourceState>([
   'ready',
   'reading',
@@ -250,7 +250,6 @@ export interface WireExternalQuotaSource {
   sourceKey: string
   kind: ExternalQuotaSourceKind
   id: string
-  pluginId?: string
   providerId?: string
   title: string
   description?: string | null
@@ -886,7 +885,7 @@ function sanitizeProvenance(items: readonly MergedQuotaProvenance[]): WireQuotaP
 
 function sanitizeExternalSource(raw: ExternalQuotaSourceRef): WireExternalQuotaSource | null {
   if (!isRecord(raw)) return null
-  if (raw.kind !== 'plugin' && raw.kind !== 'provider') return null
+  if (raw.kind !== 'provider') return null
   if (typeof raw.sourceKey !== 'string' || !SOURCE_KEY_RE.test(raw.sourceKey)) return null
   const id = safeDisplayLabel(raw.id, 96)
   const title = safeDisplayLabel(raw.title, 120)
@@ -895,7 +894,6 @@ function sanitizeExternalSource(raw: ExternalQuotaSourceRef): WireExternalQuotaS
     typeof raw.state === 'string' && EXTERNAL_SOURCE_STATES.has(raw.state)
       ? (raw.state as ExternalQuotaSourceState)
       : 'error'
-  const pluginId = raw.pluginId ? safeDisplayLabel(raw.pluginId, 120) : null
   const providerId = raw.providerId ? safeDisplayLabel(raw.providerId, 80) : null
   const description = raw.description ? safeDisplayLabel(raw.description, 200) : null
   const minRefreshSeconds =
@@ -908,7 +906,6 @@ function sanitizeExternalSource(raw: ExternalQuotaSourceRef): WireExternalQuotaS
     sourceKey: raw.sourceKey,
     kind: raw.kind,
     id,
-    ...(pluginId ? { pluginId } : {}),
     ...(providerId ? { providerId } : {}),
     title,
     ...(description ? { description } : {}),

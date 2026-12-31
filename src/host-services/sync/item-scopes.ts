@@ -120,7 +120,6 @@ export function isScopeUnavailable(
     }
   }
   if (scopes.size === 0) return false
-  if (domain === 'plugins') return scopes.has('plugins')
   if (domain === 'workflows') return scopes.has('workflows')
   if (domain === 'commands-roles') {
     if (hasSyncPrefixToken(itemId, 'command:')) return scopes.has('commandsRoles.commands')
@@ -155,7 +154,6 @@ export function isScopeUnavailable(
       hasSyncPrefixToken(itemId, 'mcp-values:') ||
       hasSyncPrefixToken(itemId, 'mcp-oauth:') ||
       hasSyncPrefixToken(itemId, 'agent-env:') ||
-      hasSyncPrefixToken(itemId, 'plugin-secret:') ||
       hasSyncPrefixToken(itemId, 'bot-webhook-secret:') ||
       hasSyncPrefixToken(itemId, 'bot-channel-secret:')
     ) {

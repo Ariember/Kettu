@@ -6,15 +6,17 @@
 //! Fails closed with `Err("needs_host")` whenever exact fidelity or safety cannot
 //! be guaranteed without the live Node agent host.
 
+use crate::desktop::agents::catalog::{harness_of, is_agent_id};
 use std::collections::HashSet;
 use std::fs;
-use std::io::Read;
 use std::path::{Component, Path};
 use std::time::Duration;
 
+#[cfg(test)]
+use super::entries::ENTRY_GZIP_PREFIX;
+use super::entries::read_column;
+#[cfg(test)]
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use flate2::bufread::MultiGzDecoder;
-use rusqlite::types::ValueRef;
 use rusqlite::{Connection, params};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -27,13 +29,10 @@ const MAX_SESSION_INDEX: usize = 10_000;
 const MAX_ENTRY_ID_UNITS: usize = 256;
 const MAX_SESSIONS_JSON_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_WIRE_FRAME_BYTES: usize = 16 * 1024 * 1024;
-const MAX_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
-const MAX_STRING_UNITS: usize = (1 << 29) - 24;
 const MAX_REPLAY_ROWS: usize = 50_000;
 const MAX_SAFE_INT: i64 = 9_007_199_254_740_991;
 const SQLITE_BUSY_TIMEOUT_MS: u64 = 250;
 
-const ENTRY_GZIP_PREFIX: &str = "KTGZ:";
 const PAGE_ENTRIES: i64 = 60;
 const PAGE_LIMIT: i64 = 500;
 
@@ -55,77 +54,6 @@ const CODEX_COLLABORATION_OPTION_ID: &str = "collaboration_mode";
 const KETTU_SERVER: &str = "kettu";
 const GATEWAY_TOOL_NAME: &str = "call_kettu_tool";
 const SPEED_BASIS: &str = "overall";
-
-const HARNESS_IDS: &[&str] = &[
-    "claude-code",
-    "codex",
-    "opencode",
-    "pi",
-    "auggie",
-    "codebuddy",
-    "deepagents",
-    "dimcode",
-    "dirac",
-    "glm",
-    "nova",
-    "qoder",
-    "qoder-cn",
-    "sigit",
-    "agoragentic",
-    "autohand",
-    "antigravity",
-    "gemini",
-    "copilot",
-    "qwen",
-    "grok",
-    "cline",
-    "droid",
-    "bob",
-    "minimax",
-    "cursor",
-    "kimi",
-    "amp",
-    "goose",
-    "kilo",
-    "omp",
-    "hermes",
-    "muse",
-    "codewhale",
-    "deepseek",
-    "harn",
-    "kimchi",
-    "devin",
-    "cortex-code",
-    "corust-agent",
-    "crow-cli",
-    "junie",
-    "mistral-vibe",
-    "poolside",
-    "stakpak",
-    "vtcode",
-    "fast-agent",
-    "minion",
-    "zcode",
-    "kiro",
-    "trae",
-    "deveco",
-    "doubao",
-    "gitlab-duo",
-    "plugin",
-    "external",
-    "fake-agent",
-];
-
-const MULTI_AGENT_HARNESSES: &[&str] = &[
-    "claude-code",
-    "codex",
-    "deepseek",
-    "codebuddy",
-    "antigravity",
-    "zcode",
-    "kiro",
-    "trae",
-];
 
 const FULL_ACCESS_MODES: &[&str] = &[
     "bypassPermissions",
@@ -433,60 +361,6 @@ fn message_anchor(session_id: &str, entry_id: &str) -> String {
         .expect("serializing string tuple cannot fail");
     let digest = Sha256::digest(payload.as_bytes());
     hex_lower(&digest[..])
-}
-
-fn harness_of(agent_id: &str) -> &str {
-    match agent_id.find('~') {
-        Some(idx) => &agent_id[..idx],
-        None => agent_id,
-    }
-}
-
-fn is_harness_id(value: &str) -> bool {
-    HARNESS_IDS.contains(&value)
-}
-
-fn is_lower_alnum_dash(s: &str, max_len: usize) -> bool {
-    let bytes = s.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= max_len
-        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
-}
-
-fn is_lower_hex(s: &str, exact_len: usize) -> bool {
-    s.len() == exact_len
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-fn is_agent_id(value: &str) -> bool {
-    if is_harness_id(value) {
-        return true;
-    }
-    let Some((prefix, rest)) = value.split_once('~') else {
-        return false;
-    };
-    if prefix == "plugin" {
-        // plugin~p<12-hex>-<1..24 lower alnum/dash starting with alnum>
-        let Some((pid, name)) = rest.split_once('-') else {
-            return false;
-        };
-        return pid.len() == 13
-            && pid.starts_with('p')
-            && is_lower_hex(&pid[1..], 12)
-            && is_lower_alnum_dash(name, 24);
-    }
-    if prefix == "external" {
-        // external~(muse|cue|dots)-<12-hex>
-        let Some((provider, hex)) = rest.split_once('-') else {
-            return false;
-        };
-        return matches!(provider, "muse" | "cue" | "dots") && is_lower_hex(hex, 12);
-    }
-    MULTI_AGENT_HARNESSES.contains(&prefix) && is_lower_alnum_dash(rest, 40)
 }
 
 fn is_full_access_mode(value: &str, agent_id: &str) -> bool {
@@ -1123,24 +997,13 @@ fn read_decoded_entries(
         if entries.len() >= MAX_REPLAY_ROWS {
             return Err(ERR_NEEDS_HOST);
         }
-        if schema.has_json_zstd {
-            // zstd is not linked into kettu-host-core; fail closed so no row is ever lost.
-            if !matches!(row.get_ref(1).map_err(|_| ERR_NEEDS_HOST)?, ValueRef::Null) {
-                return Err(ERR_NEEDS_HOST);
-            }
-        }
-        let raw_json = row
-            .get_ref(0)
-            .map_err(|_| ERR_NEEDS_HOST)?
-            .as_str()
-            .map_err(|_| ERR_NEEDS_HOST)?;
-        let decoded = decode_entry_json(raw_json)?;
+        let decoded = read_column(row, 0, schema.has_json_zstd)?;
         decoded_bytes = decoded_bytes.saturating_add(decoded.len());
         if decoded_bytes > MAX_WIRE_FRAME_BYTES * 2 {
             return Err(ERR_NEEDS_HOST);
         }
         let mut parsed: Value = serde_json::from_str(&decoded).map_err(|_| ERR_NEEDS_HOST)?;
-        if !raw_json.starts_with(ENTRY_GZIP_PREFIX) && decoded.contains("\"blob\"") {
+        if decoded.contains("\"blob\"") {
             resolve_entry_image_blob_refs(conn, schema, blobs_dir, session_id, &mut parsed)?;
         }
         entries.push(parsed);
@@ -1172,57 +1035,15 @@ fn read_earlier_plan(
     if pos >= from {
         return Ok(None);
     }
-    if schema.has_json_zstd
-        && !matches!(row.get_ref(2).map_err(|_| ERR_NEEDS_HOST)?, ValueRef::Null)
-    {
-        return Err(ERR_NEEDS_HOST);
-    }
-    let raw_json = row
-        .get_ref(1)
-        .map_err(|_| ERR_NEEDS_HOST)?
-        .as_str()
-        .map_err(|_| ERR_NEEDS_HOST)?;
-    let decoded = decode_entry_json(raw_json)?;
+    let decoded = read_column(row, 1, schema.has_json_zstd)?;
     let mut parsed: Value = serde_json::from_str(&decoded).map_err(|_| ERR_NEEDS_HOST)?;
-    if !raw_json.starts_with(ENTRY_GZIP_PREFIX) && decoded.contains("\"blob\"") {
+    if decoded.contains("\"blob\"") {
         resolve_entry_image_blob_refs(conn, schema, blobs_dir, session_id, &mut parsed)?;
     }
     if parsed.get("kind").and_then(Value::as_str) != Some("plan") {
         return Err(ERR_NEEDS_HOST);
     }
     Ok(Some(parsed))
-}
-
-/// Decodes a `KTGZ:<base64>` RFC 1952 gzip (single- or multi-member) entry or passes
-/// plaintext UTF-8 JSON through unchanged. Rejects truncated, corrupt, trailing-garbage,
-/// oversized, or non-UTF-8 payloads without exposing content.
-fn decode_entry_json(raw: &str) -> Result<String, &'static str> {
-    let Some(payload) = raw.strip_prefix(ENTRY_GZIP_PREFIX) else {
-        return Ok(raw.to_owned());
-    };
-    if payload.is_empty() {
-        return Err(ERR_NEEDS_HOST);
-    }
-    let compressed = STANDARD
-        .decode(payload.as_bytes())
-        .map_err(|_| ERR_NEEDS_HOST)?;
-    if compressed.is_empty() {
-        return Err(ERR_NEEDS_HOST);
-    }
-    let mut decoder = MultiGzDecoder::new(compressed.as_slice());
-    let mut decompressed = Vec::new();
-    (&mut decoder)
-        .take((MAX_DECOMPRESSED_BYTES as u64) + 1)
-        .read_to_end(&mut decompressed)
-        .map_err(|_| ERR_NEEDS_HOST)?;
-    if decompressed.len() > MAX_DECOMPRESSED_BYTES || !decoder.into_inner().is_empty() {
-        return Err(ERR_NEEDS_HOST);
-    }
-    let json = String::from_utf8(decompressed).map_err(|_| ERR_NEEDS_HOST)?;
-    if json.len() > MAX_STRING_UNITS && utf16_len(&json) > MAX_STRING_UNITS {
-        return Err(ERR_NEEDS_HOST);
-    }
-    Ok(json)
 }
 
 fn external_blob_exists(blobs_dir: &Path, hash: &str, expected_size: i64) -> bool {
@@ -1634,7 +1455,8 @@ fn check_stored_session_supported(
     record: &SessionRecordInfo,
     stored: &ParsedStoredSession,
 ) -> Result<(), &'static str> {
-    if stored.has_swarm || stored.side_chat_non_empty {
+    // A rewind needs the live restore/put-back controls at first render.
+    if record.rewound || stored.has_swarm || stored.side_chat_non_empty {
         return Err(ERR_NEEDS_HOST);
     }
     // Historical subagents missing effort trigger external subagentRecord lookup on Node.
@@ -5217,8 +5039,23 @@ mod tests {
         .unwrap();
         drop(conn);
 
-        // zstd row must fail closed.
+        // A truncated zstd row must fail closed.
         assert_eq!(open(tmp.path(), 0, 1, "sess-z"), Err(ERR_NEEDS_HOST));
+        let entry = json!({"kind":"agent", "id":"e:0", "markdown":"Compressed replay"});
+        let bytes = zstd::stream::encode_all(entry.to_string().as_bytes(), 1).unwrap();
+        let conn = Connection::open(tmp.path().join("state/threads.db")).unwrap();
+        conn.execute(
+            "UPDATE entries SET json_zstd=?1 WHERE session_id='sess-z'",
+            [bytes],
+        )
+        .unwrap();
+        drop(conn);
+        let replay = open(tmp.path(), 0, 1, "sess-z").unwrap();
+        assert!(
+            serde_json::to_string(&replay)
+                .unwrap()
+                .contains("Compressed replay")
+        );
         // Invalid epoch 0 or > u32::MAX must fail closed.
         assert_eq!(open(tmp.path(), 0, 0, "sess-z"), Err(ERR_NEEDS_HOST));
         assert_eq!(
@@ -5228,7 +5065,10 @@ mod tests {
         // Invalid before cursor must fail closed.
         assert_eq!(page(tmp.path(), 0, 1, "sess-z", 0), Err(ERR_NEEDS_HOST));
         // Corrupt KTGZ must fail closed.
-        assert_eq!(decode_entry_json("KTGZ:!!!bad!!!"), Err(ERR_NEEDS_HOST));
+        assert_eq!(
+            super::super::entries::decode_entry_row("KTGZ:!!!bad!!!", None),
+            Err(ERR_NEEDS_HOST)
+        );
 
         // Review entry kind must fail closed rather than dropping a card.
         let tmp2 = TempProfile::new("review-entry");

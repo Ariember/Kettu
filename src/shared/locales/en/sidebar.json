@@ -54,7 +54,6 @@
     "hiddenMeta": "Hidden",
     "marketplaceAttention_one": "1 Marketplace item needs review",
     "marketplaceAttention_other": "{{count}} Marketplace items need review",
-    "pluginNew": "Something new",
     "marketplaceUpdates_one": "1 extension update available",
     "marketplaceUpdates_other": "{{count}} extension updates available"
   },
@@ -201,7 +200,6 @@
     "loading": "Loading…",
     "loadingArchived": "Loading archived sessions…",
     "searching": "Searching conversations…",
-    "searchingPlugins": "Plugins are searching…",
     "minChars": "Type at least 2 characters to search conversations.",
     "failed": "Could not search conversations",
     "failedOnHosts": "Could not search conversations on {{hosts}}",
@@ -234,10 +232,7 @@
     "indexing": "Indexing conversations ({{percent}}%). What is built can be searched.",
     "hostsSlow": "Still waiting for: {{hosts}}",
     "announce_one": "{{count}} conversation found",
-    "announce_other": "{{count}} conversations found",
-    "pluginAction": "Action",
-    "pluginPage": "Page",
-    "pluginSetting": "{{plugin}} · Marketplace"
+    "announce_other": "{{count}} conversations found"
   },
   "project": {
     "missing": "Folder not found",
@@ -1287,7 +1282,6 @@
     "failed": "Not saved: {{error}}",
     "missing": "Folder not found",
     "onlyHere": "This project only",
-    "pluginOff": "Its plugin is off",
     "readOnly": "Read-only",
     "from": "From {{source}}",
     "openFile": "Open file",
@@ -1509,7 +1503,7 @@
     "refusedTitle": "Cannot restart “{{title}}”",
     "refusedBody": "A new session starts with the current extensions and can read this one.",
     "title": "Restart “{{title}}”?",
-    "body": "The agent stops and opens this session again with the current plugins, skills and MCP tools. The conversation stays as it is.",
+    "body": "The agent stops and opens this session again with the current skills and MCP tools. The conversation stays as it is.",
     "bodyTurn": "The session is working. Stop it and restart now, or restart once this turn ends? Requests waiting for you are dismissed if you stop it. Queued messages are sent after the restart.",
     "afterTurn": "After this turn",
     "stopNow": "Stop and restart",

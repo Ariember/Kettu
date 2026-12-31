@@ -338,22 +338,10 @@ pub(crate) fn aggregate_marketplace_signals(
     now_ms: u64,
 ) -> (usize, usize) {
     let mut attention = 0usize;
-    let mut updates = 0usize;
+    let updates = 0usize;
     let mut attention_servers: HashSet<&str> = HashSet::new();
 
     if let Some(overview) = overview {
-        for plugin in &overview.plugins.installed {
-            let needs_attention = plugin.has_held_update
-                || plugin.has_update_error
-                || plugin.state == "error"
-                || plugin.script_state.as_deref() == Some("error")
-                || (plugin.enabled && plugin.missing_settings_count > 0);
-            if needs_attention {
-                attention = attention.saturating_add(1);
-            } else if plugin.has_update {
-                updates = updates.saturating_add(1);
-            }
-        }
         for server in &overview.mcp.servers {
             let needs_attention = server.pending_tool_changes > 0
                 || server.run_state == "error"
@@ -699,34 +687,13 @@ pub(crate) fn resolve_sessions_tooltip_state(
 pub(super) enum ActivityBarMenuTarget {
     General,
     BuiltinPage(SidebarPage),
-    PluginPage(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ActivityPageDrag(usize);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ActivityPluginPageDrag(usize);
-
 #[derive(Clone, Copy, Debug)]
 struct ActivityViewSash;
-
-/// Resolves the corner badge for the Activity bar's "More" button across hidden built-in pages
-/// and hidden plugin pages. Waiting/attention counts sum into one orange pill; otherwise the
-/// highest-priority signal wins (plugin blue badges sit at quiet priority `10`).
-pub(crate) fn resolve_hidden_pages_badge_with_plugins(
-    hidden_pages: &[SidebarPage],
-    hidden_plugin_badges: &[crate::sidebar::plugins::PluginBadge],
-    input: &ActivityPageSignalsInput,
-) -> Option<ActivityBarBadge> {
-    if let Some(builtin) = resolve_hidden_pages_badge(hidden_pages, input) {
-        return Some(builtin);
-    }
-    hidden_plugin_badges
-        .first()
-        .copied()
-        .map(super::plugins::plugin_activity_badge)
-}
 
 // ---------------------------------------------------------------------------
 // Rendering helpers
@@ -1359,7 +1326,6 @@ impl Workbench {
             })
             .on_click(cx.listener(|this, _, window, cx| {
                 this.close_sidebar_popups(cx);
-                this.clear_active_plugin_sidebar_page();
                 this.hide_archives();
                 let project = this.default_draft_project();
                 this.new_session(project, window, cx);
@@ -1458,7 +1424,6 @@ impl Workbench {
                     }
                 }
                 SessionsClickAction::OpenTarget { target, open_panel } => {
-                    this.clear_active_plugin_sidebar_page();
                     match target {
                         LastViewedTarget::Bot => {
                             this.navigate(Page::Bots, window, cx);
@@ -1489,165 +1454,46 @@ impl Workbench {
             }),
         );
 
-        // 3. Customizable draggable built-in & plugin pages list (interleaved by `entry.position`)
-        let all_plugin_pages = self.ordered_sidebar_plugin_pages();
-        let mut visible_plugin_pages = Vec::new();
-        let mut hidden_plugin_pages = Vec::new();
-        for entry in all_plugin_pages {
-            if self.sidebar.plugins.is_entry_hidden(entry) {
-                hidden_plugin_pages.push(entry);
-            } else {
-                visible_plugin_pages.push(entry);
-            }
-        }
-
-        let mut page_buttons = Vec::with_capacity(visible_pages.len() + visible_plugin_pages.len());
+        // 3. Customizable draggable built-in pages list
+        let mut page_buttons = Vec::with_capacity(visible_pages.len());
         let visible_for_drop = visible_pages.clone();
         let can_drag_pages = visible_pages.len() > 1;
-        let visible_plugin_keys: Vec<String> = visible_plugin_pages
-            .iter()
-            .map(|entry| entry.key.clone())
-            .collect();
-        let can_drag_plugins = visible_plugin_pages.len() > 1;
-        let mut builtin_vis_idx = 0usize;
-        let mut plugin_vis_idx = 0usize;
 
-        for item in
-            super::plugins::merge_sidebar_pages_with_plugins(&visible_pages, &visible_plugin_pages)
-        {
-            match item {
-                super::plugins::MergedSidebarPage::Builtin(sp) => {
-                    let vis_idx = builtin_vis_idx;
-                    builtin_vis_idx += 1;
-                    let nav_page = sidebar_page_to_page(sp);
-                    let label = page_label(nav_page, t);
-                    let detail = self.page_signal_detail(sp, &signals, params.demo_signed_in);
-                    let tip = SharedString::from(match detail {
-                        Some(d) => format!("{label} · {d}"),
-                        None => label.to_owned(),
-                    });
-                    let is_current = self.sidebar_page_active(sp);
-                    let ranked = resolve_activity_page_signal(sp, &signals);
-                    let accent = t.c("shell-accent");
-                    let vis_snapshot = visible_for_drop.clone();
+        for (vis_idx, sp) in visible_pages.iter().copied().enumerate() {
+            let nav_page = sidebar_page_to_page(sp);
+            let label = page_label(nav_page, t);
+            let detail = self.page_signal_detail(sp, &signals, params.demo_signed_in);
+            let tip = SharedString::from(match detail {
+                Some(d) => format!("{label} · {d}"),
+                None => label.to_owned(),
+            });
+            let is_current = self.sidebar_page_active(sp);
+            let ranked = resolve_activity_page_signal(sp, &signals);
+            let accent = t.c("shell-accent");
+            let vis_snapshot = visible_for_drop.clone();
 
-                    let btn =
-                        activity_bar_btn(("ab-page", sp.index()), tip.clone(), tip, is_current, t)
-                            .child(activity_glyph(page_icon(nav_page), is_current, t))
-                            .when_some(ranked.as_ref(), |el, sig| {
-                                el.child(render_corner_badge(&sig.badge, t))
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_sidebar_page(sp, window, cx);
-                            }))
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    this.sidebar.popup = Some(SidebarPopup::ActivityBarMenu {
-                                        target: ActivityBarMenuTarget::BuiltinPage(sp),
-                                        pos: ev.position,
-                                    });
-                                    cx.notify();
-                                }),
-                            )
-                            .when(can_drag_pages, |el| {
-                                el.on_drag(ActivityPageDrag(vis_idx), |_, _, _, cx| {
-                                    cx.new(|_| Empty)
-                                })
-                                .drag_over::<ActivityPageDrag>(move |style, source, _, _| {
-                                    if source.0 == vis_idx {
-                                        style
-                                    } else if source.0 > vis_idx {
-                                        style.border_t(px(2.)).border_color(accent)
-                                    } else {
-                                        style.border_b(px(2.)).border_color(accent)
-                                    }
-                                })
-                                .on_drop(cx.listener(
-                                    move |this, source: &ActivityPageDrag, _, cx| {
-                                        if let Some(next) = reorder_visible_sidebar_pages(
-                                            this.settings.sidebar_order,
-                                            &vis_snapshot,
-                                            source.0,
-                                            vis_idx,
-                                        ) {
-                                            this.settings.sidebar_order = next;
-                                            this.sync_live_settings(cx);
-                                            cx.notify();
-                                        }
-                                    },
-                                ))
-                            });
-                    page_buttons.push(btn);
-                }
-                super::plugins::MergedSidebarPage::Plugin(entry) => {
-                    let vis_idx = plugin_vis_idx;
-                    plugin_vis_idx += 1;
-                    let is_current = self.is_plugin_sidebar_page_active(&entry.key);
-                    let badge = self.sidebar.plugins.badge_for(&entry.plugin_id, &entry.id);
-                    let corner_badge = badge.map(super::plugins::plugin_activity_badge);
-                    let detail = badge.map(|b| b.detail_text(t)).or_else(|| {
-                        entry
-                            .description
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|d| !d.is_empty())
-                            .map(str::to_owned)
-                    });
-                    let tip = SharedString::from(match detail {
-                        Some(d) => format!("{} · {d}", entry.title),
-                        None => entry.title.clone(),
-                    });
-                    let accent = t.c("shell-accent");
-                    let key_click = entry.key.clone();
-                    let key_ctx = entry.key.clone();
-                    let entry_click = entry.clone();
-                    let vis_keys_drop = visible_plugin_keys.clone();
-
-                    let btn = activity_bar_btn(
-                        SharedString::from(format!("ab-plugin-page:{}", entry.key)),
-                        tip.clone(),
-                        tip,
-                        is_current,
-                        t,
-                    )
-                    .child(activity_glyph(
-                        super::plugins::plugin_icon_glyph(entry.icon.as_deref()),
-                        is_current,
-                        t,
-                    ))
-                    .when_some(corner_badge.as_ref(), |el, b| {
-                        el.child(render_corner_badge(b, t))
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.close_sidebar_popups(cx);
-                        this.hide_archives();
-                        this.sidebar.plugins.active_page_key = Some(key_click.clone());
-                        this.invoke_plugin_slot(
-                            entry_click.clone(),
-                            serde_json::Value::Null,
-                            window,
-                            cx,
-                        );
+            let btn = activity_bar_btn(("ab-page", sp.index()), tip.clone(), tip, is_current, t)
+                .child(activity_glyph(page_icon(nav_page), is_current, t))
+                .when_some(ranked.as_ref(), |el, sig| {
+                    el.child(render_corner_badge(&sig.badge, t))
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_sidebar_page(sp, window, cx);
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.sidebar.popup = Some(SidebarPopup::ActivityBarMenu {
+                            target: ActivityBarMenuTarget::BuiltinPage(sp),
+                            pos: ev.position,
+                        });
                         cx.notify();
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.sidebar.popup = Some(SidebarPopup::ActivityBarMenu {
-                                target: ActivityBarMenuTarget::PluginPage(key_ctx.clone()),
-                                pos: ev.position,
-                            });
-                            cx.notify();
-                        }),
-                    )
-                    .when(can_drag_plugins, |el| {
-                        el.on_drag(ActivityPluginPageDrag(vis_idx), |_, _, _, cx| {
-                            cx.new(|_| Empty)
-                        })
-                        .drag_over::<ActivityPluginPageDrag>(move |style, source, _, _| {
+                    }),
+                )
+                .when(can_drag_pages, |el| {
+                    el.on_drag(ActivityPageDrag(vis_idx), |_, _, _, cx| cx.new(|_| Empty))
+                        .drag_over::<ActivityPageDrag>(move |style, source, _, _| {
                             if source.0 == vis_idx {
                                 style
                             } else if source.0 > vis_idx {
@@ -1656,38 +1502,27 @@ impl Workbench {
                                 style.border_b(px(2.)).border_color(accent)
                             }
                         })
-                        .on_drop(cx.listener(
-                            move |this, source: &ActivityPluginPageDrag, _, cx| {
-                                if this.sidebar.plugins.reorder_visible_pages(
-                                    &vis_keys_drop,
-                                    source.0,
-                                    vis_idx,
-                                ) {
-                                    this.sync_live_settings(cx);
-                                    cx.notify();
-                                }
-                            },
-                        ))
-                    });
-                    page_buttons.push(btn);
-                }
-            }
+                        .on_drop(cx.listener(move |this, source: &ActivityPageDrag, _, cx| {
+                            if let Some(next) = reorder_visible_sidebar_pages(
+                                this.settings.sidebar_order,
+                                &vis_snapshot,
+                                source.0,
+                                vis_idx,
+                            ) {
+                                this.settings.sidebar_order = next;
+                                this.sync_live_settings(cx);
+                                cx.notify();
+                            }
+                        }))
+                });
+            page_buttons.push(btn);
         }
 
-        // 4. More button when any available built-in or plugin page is hidden
+        // 4. More button when any available built-in page is hidden
         let more_open = matches!(self.sidebar.popup, Some(SidebarPopup::ActivityMore { .. }));
-        let has_hidden_any = !hidden_pages.is_empty() || !hidden_plugin_pages.is_empty();
-        let more_active = more_open
-            || hidden_pages.iter().any(|&p| self.sidebar_page_active(p))
-            || hidden_plugin_pages
-                .iter()
-                .any(|entry| self.is_plugin_sidebar_page_active(&entry.key));
-        let hidden_plugin_badges: Vec<crate::sidebar::plugins::PluginBadge> = hidden_plugin_pages
-            .iter()
-            .filter_map(|entry| self.sidebar.plugins.badge_for(&entry.plugin_id, &entry.id))
-            .collect();
-        let more_badge =
-            resolve_hidden_pages_badge_with_plugins(&hidden_pages, &hidden_plugin_badges, &signals);
+        let has_hidden_any = !hidden_pages.is_empty();
+        let more_active = more_open || hidden_pages.iter().any(|&p| self.sidebar_page_active(p));
+        let more_badge = resolve_hidden_pages_badge(&hidden_pages, &signals);
         let more_btn = has_hidden_any.then(|| {
             let more_label = SharedString::from(t.tr("More pages", "更多页面"));
             activity_bar_btn("ab-more", more_label.clone(), more_label, more_active, t)
@@ -2355,54 +2190,30 @@ impl Workbench {
     ) -> Vec<AnyElement> {
         let t = self.theme;
         let available = self.activity_available_pages();
-        let plugin_pages = self.ordered_sidebar_plugin_pages();
         let mut items: Vec<AnyElement> = Vec::new();
 
         let clicked_builtin = match target {
             ActivityBarMenuTarget::BuiltinPage(page) => Some(*page),
-            ActivityBarMenuTarget::PluginPage(_) | ActivityBarMenuTarget::General => None,
+            ActivityBarMenuTarget::General => None,
         };
 
-        if !matches!(target, ActivityBarMenuTarget::General) {
-            match target {
-                ActivityBarMenuTarget::BuiltinPage(page) => {
-                    let page = *page;
-                    items.push(
-                        self.render_popup_item(
-                            "ab-ctx-hide",
-                            "ViewOffSlashIcon",
-                            t.tr("Hide from Activity bar", "从活动栏隐藏"),
-                            None,
-                            cx.listener(move |this, _, _, cx| {
-                                this.settings.sidebar_pages[page.index()] = false;
-                                this.sync_live_settings(cx);
-                                this.close_sidebar_popups(cx);
-                                cx.notify();
-                            }),
-                        )
-                        .into_any_element(),
-                    );
-                }
-                ActivityBarMenuTarget::PluginPage(key) => {
-                    let key_owned = key.clone();
-                    items.push(
-                        self.render_popup_item(
-                            "ab-ctx-hide",
-                            "ViewOffSlashIcon",
-                            t.tr("Hide from Activity bar", "从活动栏隐藏"),
-                            None,
-                            cx.listener(move |this, _, _, cx| {
-                                this.sidebar.plugins.set_page_hidden(&key_owned, true);
-                                this.sync_live_settings(cx);
-                                this.close_sidebar_popups(cx);
-                                cx.notify();
-                            }),
-                        )
-                        .into_any_element(),
-                    );
-                }
-                ActivityBarMenuTarget::General => {}
-            }
+        if let ActivityBarMenuTarget::BuiltinPage(page) = target {
+            let page = *page;
+            items.push(
+                self.render_popup_item(
+                    "ab-ctx-hide",
+                    "ViewOffSlashIcon",
+                    t.tr("Hide from Activity bar", "从活动栏隐藏"),
+                    None,
+                    cx.listener(move |this, _, _, cx| {
+                        this.settings.sidebar_pages[page.index()] = false;
+                        this.sync_live_settings(cx);
+                        this.close_sidebar_popups(cx);
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+            );
             items.push(menu_divider(t).into_any_element());
             items.push(
                 div()
@@ -2452,47 +2263,6 @@ impl Workbench {
                         .into_any_element(),
                 );
             }
-            for entry in plugin_pages {
-                let shown = !self.sidebar.plugins.is_entry_hidden(entry);
-                let label = SharedString::from(entry.title.clone());
-                let entry_toggle = entry.clone();
-                items.push(
-                    row()
-                        .id(SharedString::from(format!(
-                            "ab-ctx-toggle-plugin:{}",
-                            entry.key
-                        )))
-                        .role(Role::CheckBox)
-                        .aria_label(label.clone())
-                        .aria_toggled(shown.into())
-                        .w_full()
-                        .h(px(30.))
-                        .px(px(8.))
-                        .gap(px(8.))
-                        .rounded(px(7.))
-                        .cursor_pointer()
-                        .focusable()
-                        .tab_stop(true)
-                        .focus_visible(|s| s.bg(t.c("shell-select")))
-                        .hover(|s| s.bg(t.c("shell-hover")))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.sidebar.plugins.toggle_entry_hidden(&entry_toggle);
-                            this.sync_live_settings(cx);
-                            cx.notify();
-                        }))
-                        .child(
-                            row()
-                                .size(px(16.))
-                                .justify_center()
-                                .flex_shrink_0()
-                                .when(shown, |el| {
-                                    el.child(icon("Tick02Icon", 14., t.c("shell-ink")))
-                                }),
-                        )
-                        .child(div().flex_1().min_w_0().truncate().child(label))
-                        .into_any_element(),
-                );
-            }
             items.push(menu_divider(t).into_any_element());
         }
 
@@ -2522,7 +2292,6 @@ impl Workbench {
                 None,
                 cx.listener(move |this, _, window, cx| {
                     this.close_sidebar_popups(cx);
-                    this.clear_active_plugin_sidebar_page();
                     this.settings
                         .open_section(crate::settings::SectionId::Appearance);
                     this.navigate(Page::Settings, window, cx);
@@ -2599,90 +2368,6 @@ impl Workbench {
             })
             .collect();
 
-        for entry in self.ordered_sidebar_plugin_pages() {
-            if !self.sidebar.plugins.is_entry_hidden(entry) {
-                continue;
-            }
-            let active = self.is_plugin_sidebar_page_active(&entry.key);
-            let title = SharedString::from(entry.title.clone());
-            let key_click = entry.key.clone();
-            let entry_click = entry.clone();
-            let badge = self.sidebar.plugins.badge_for(&entry.plugin_id, &entry.id);
-            rows.push(
-                row()
-                    .id(SharedString::from(format!("ab-more-plugin:{}", entry.key)))
-                    .role(Role::MenuItem)
-                    .aria_label(title.clone())
-                    .w_full()
-                    .h(px(30.))
-                    .px(px(8.))
-                    .gap(px(8.))
-                    .rounded(px(7.))
-                    .cursor_pointer()
-                    .focusable()
-                    .tab_stop(true)
-                    .focus_visible(|s| s.bg(t.c("shell-select")))
-                    .when(active, |el| {
-                        el.bg(t.c("shell-select"))
-                            .font_weight(crate::ui::text_medium(&title))
-                    })
-                    .hover(|s| s.bg(t.c("shell-hover")))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.close_sidebar_popups(cx);
-                        this.hide_archives();
-                        this.sidebar.plugins.active_page_key = Some(key_click.clone());
-                        this.invoke_plugin_slot(
-                            entry_click.clone(),
-                            serde_json::Value::Null,
-                            window,
-                            cx,
-                        );
-                        cx.notify();
-                    }))
-                    .child(
-                        row()
-                            .size(px(16.))
-                            .justify_center()
-                            .flex_shrink_0()
-                            .child(icon(
-                                super::plugins::plugin_icon_glyph(entry.icon.as_deref()),
-                                15.,
-                                if active {
-                                    t.c("shell-ink")
-                                } else {
-                                    t.c("shell-muted")
-                                },
-                            )),
-                    )
-                    .child(div().flex_1().min_w_0().truncate().child(title))
-                    .when(active, |el| {
-                        el.child(icon("Tick02Icon", 14., t.c("shell-muted")))
-                    })
-                    .when_some(badge, |el, b| match b.classic_label() {
-                        Some(count_text) => el.child(
-                            row()
-                                .min_w(px(16.))
-                                .h(px(16.))
-                                .px(px(5.))
-                                .rounded_full()
-                                .bg(t.c("shell-accent"))
-                                .justify_center()
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.c("on-fill"))
-                                .child(count_text),
-                        ),
-                        None => el.child(
-                            div()
-                                .size(px(6.5))
-                                .rounded_full()
-                                .bg(t.c("shell-accent"))
-                                .flex_shrink_0(),
-                        ),
-                    })
-                    .into_any_element(),
-            );
-        }
         rows.push(menu_divider(t).into_any_element());
         rows.push(self.customize_sidebar_item(first, cx));
         rows
@@ -2910,30 +2595,6 @@ mod tests {
                 tone: ActivityBadgeTone::Danger,
             })
         );
-        // Hidden plugin blue badge appears when no built-in hidden page outranks it,
-        // and yields to orange waiting counts when both are present.
-        assert_eq!(
-            resolve_hidden_pages_badge_with_plugins(
-                &[],
-                &[crate::sidebar::plugins::PluginBadge::Count(5)],
-                &ActivityPageSignalsInput::default(),
-            ),
-            Some(ActivityBarBadge::Count {
-                label: "5".into(),
-                blue: true,
-            })
-        );
-        assert_eq!(
-            resolve_hidden_pages_badge_with_plugins(
-                &[SidebarPage::Overview],
-                &[crate::sidebar::plugins::PluginBadge::Count(5)],
-                &input,
-            ),
-            Some(ActivityBarBadge::Count {
-                label: "4".into(),
-                blue: false,
-            })
-        );
     }
 
     #[test]
@@ -3045,51 +2706,6 @@ mod tests {
     fn marketplace_and_remote_desktop_signal_aggregation_tracks_live_counts() {
         let overview: crate::market_live::MarketOverview =
             serde_json::from_value(serde_json::json!({
-                "plugins": {
-                    "installed": [
-                        {
-                            "id": "p-update",
-                            "name": "p-update",
-                            "title": "Routine Update",
-                            "version": "1.0.0",
-                            "sourceKind": "marketplace",
-                            "enabled": true,
-                            "state": "active",
-                            "hasUpdate": true
-                        },
-                        {
-                            "id": "p-held",
-                            "name": "p-held",
-                            "title": "Held Update",
-                            "version": "1.0.0",
-                            "sourceKind": "marketplace",
-                            "enabled": true,
-                            "state": "active",
-                            "hasUpdate": true,
-                            "hasHeldUpdate": true
-                        },
-                        {
-                            "id": "p-missing",
-                            "name": "p-missing",
-                            "title": "Needs Setup",
-                            "version": "1.0.0",
-                            "sourceKind": "marketplace",
-                            "enabled": true,
-                            "state": "active",
-                            "missingSettingsCount": 2
-                        },
-                        {
-                            "id": "p-disabled",
-                            "name": "p-disabled",
-                            "title": "Disabled Missing",
-                            "version": "1.0.0",
-                            "sourceKind": "marketplace",
-                            "enabled": false,
-                            "state": "disabled",
-                            "missingSettingsCount": 1
-                        }
-                    ]
-                },
                 "mcp": {
                     "servers": [
                         {
@@ -3131,8 +2747,8 @@ mod tests {
         );
 
         let (attention, updates) = aggregate_marketplace_signals(Some(&overview), &oauth, now_ms);
-        assert_eq!(attention, 5);
-        assert_eq!(updates, 1);
+        assert_eq!(attention, 3);
+        assert_eq!(updates, 0);
 
         // Remote Desktop signals: None -> (0,0,0)
         assert_eq!(aggregate_remote_desktop_signals(None), (0, 0, 0));

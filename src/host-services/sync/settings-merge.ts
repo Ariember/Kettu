@@ -1,4 +1,3 @@
-import { normalizeMemoryProvidersConfig } from '@shared/plugin-memory'
 import { DEFAULT_SETTINGS, MAX_LINK_SITES, USAGE_INDICATORS } from '@shared/settings'
 import { MAX_CUSTOM_MODELS_PER_AGENT } from '@shared/workflow-custom-models'
 import { canonicalJson, compareLwwClock } from './merge'
@@ -25,12 +24,10 @@ const MERGED_SETTINGS: ReadonlySet<string> = new Set<PortableSettingKey>([
   'appearance.themeMix',
   'appearance.themeComponents',
   'appearance.sidebarHidden',
-  'appearance.pluginSlots',
   'appearance.trayWidgets',
   'appearance.fonts',
   'thread.alwaysOpenIn',
   'notifications.sounds',
-  'notifications.pluginKinds',
   'workflow.customModels',
   'workflow.customModelTiers',
   'startModes',
@@ -39,7 +36,6 @@ const MERGED_SETTINGS: ReadonlySet<string> = new Set<PortableSettingKey>([
   'startedSessions',
   'bots',
   'usage.indicators',
-  'memory.providers',
 ])
 
 /**
@@ -80,10 +76,7 @@ const MAX_HISTORY = 5
 
 /** The factory defaults, keyed like the exported portable settings. */
 export function settingDefaults(): Readonly<Record<string, unknown>> {
-  return {
-    ...extractPortableSettings(DEFAULT_SETTINGS),
-    'memory.providers': normalizeMemoryProvidersConfig(undefined),
-  }
+  return extractPortableSettings(DEFAULT_SETTINGS)
 }
 
 /** Whether a record of the setting carries the `merges` mark. */

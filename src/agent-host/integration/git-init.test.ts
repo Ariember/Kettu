@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { isDirectRemoteMethod, isOtherHostMethod } from '@shared/host-sessions'
-import { HOST_METHODS_OPEN } from '@shared/plugin-exposure'
 import { forbiddenToDevices } from '@shared/remote/allow-list'
 import type { PortDevice } from '@shared/remote/device'
 import { createGitService } from '../git'
@@ -100,10 +99,7 @@ describe('git.init', () => {
     expect(await hasGitDir(child)).toBe(false)
   })
 
-  it('shares git.write rights with commits and fails cleanly when the folder is not writable', async () => {
-    expect(HOST_METHODS_OPEN['git.write']).toContain('git.init')
-    expect(HOST_METHODS_OPEN['git.read']).not.toContain('git.init')
-
+  it('fails cleanly when the folder is not writable', async () => {
     if (process.platform === 'win32' || process.getuid?.() === 0) return
 
     const { window } = await setup()

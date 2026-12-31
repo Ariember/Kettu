@@ -242,10 +242,8 @@ export interface ConfigSyncServiceDeps {
   adapter: LocalSyncAdapter & {
     setBotSyncContext?: (context: DesktopBotSyncContext) => void
   }
-  /** 可选：自定义后端工厂（测试或第三方插件存储后端注入）。 */
+  /** 可选：自定义后端工厂（用于测试注入）。 */
   createBackend?: (backendId: string, accountId: string) => SyncStorageBackend
-  /** 可选：列出已安装的第三方同步后端插件选项。 */
-  listPluginBackends?: () => ConfigSyncBackendOption[]
   /** Legacy single enabled self-hosted relay sync config callback. */
   getOwnRelaySyncConfig?: () => OwnRelaySyncConfig | null
   /** Lists all enabled self-hosted relay sync configs (each bound to `'own-relay:<id>'`). */
@@ -404,8 +402,6 @@ export class ConfigSyncService {
   private lastError: string | null = null
   private lastVaultGeneration = 0
   private syncing = false
-  /** The plugin backend and its settings, as last seen. */
-  private seenPlugin: string | null = null
   private auto: AutoSync | null = null
   /** The sync that runs by itself, which one the user asks for follows. */
   private automaticSync: Promise<void> | null = null
@@ -510,7 +506,7 @@ export class ConfigSyncService {
         if (!this.syncing) this.auto?.ended('retry')
         throw error
       }
-      // Its relay or plugin is not there yet, which the state already says.
+      // Its relay is not there yet, which the state already says.
       if (!manager) this.auto?.ended('retry')
       else await this.runSyncInternal(manager, { automatic: true })
       await this.emitChanged()
@@ -558,22 +554,6 @@ export class ConfigSyncService {
   onOnlinePeersChanged(): void {
     if (this.stopped || this.listeners.size === 0) return
     void this.emitChanged()
-  }
-
-  /** 已安装或启停的第三方同步后端插件列表发生变化时，实时刷新并推送下拉列表状态。 */
-  async onPluginBackendsChanged(): Promise<void> {
-    if (this.stopped) return
-    await this.ensureLoaded()
-    await this.reconcileManager()
-    await this.emitChanged()
-    const { backendId } = this.config
-    const plugin = this.deps.listPluginBackends?.().find(({ id }) => id === backendId)
-    const seen = plugin && `${plugin.id} ${plugin.settingsRevision ?? 0}`
-    // Its settings may hold the right password now. Not there, it is being loaded again.
-    if (seen && seen !== this.seenPlugin) {
-      this.seenPlugin = seen
-      this.auto?.accountChanged()
-    }
   }
 
   /** 接收来自 remote-host 的在线热推变更通知并触发本地同步合并。 */
@@ -789,7 +769,7 @@ export class ConfigSyncService {
       if (this.config.backendId === OFFICIAL_BACKEND_ID && plan === 'signedOut') {
         throw new Error(
           this.deps.officialUnavailable ??
-            'Sign in to your Kettu account or choose a self-hosted / plugin sync backend',
+            'Sign in to your Kettu account or choose a self-hosted sync backend',
         )
       }
       if (await this.keyStore.hasKey(this.storageAccountId())) {
@@ -1416,13 +1396,6 @@ export class ConfigSyncService {
         seen.add(OWN_RELAY_SYNC_BACKEND_ID)
       }
     }
-    const plugins = this.deps.listPluginBackends?.() ?? []
-    for (const item of plugins) {
-      if (!seen.has(item.id)) {
-        seen.add(item.id)
-        out.push(item)
-      }
-    }
     return out
   }
 
@@ -1519,15 +1492,7 @@ export class ConfigSyncService {
       if (option) return unavailableBackendErrorMessage(option)
       return 'Self-hosted relay sync backend is not available or lacks sync support'
     }
-    const backends = availableBackends ?? this.deps.listPluginBackends?.() ?? []
-    const pluginOption = backends.find((item) => item.id === backendId && item.kind === 'plugin')
-    if (!pluginOption) {
-      return `Sync backend plugin "${backendId}" is not installed or enabled`
-    }
-    if (pluginOption.disabled) {
-      return unavailableBackendErrorMessage(pluginOption)
-    }
-    return null
+    return `Unsupported sync storage backend: ${backendId}`
   }
 
   private reconcileManager(forceRebuild = false): Promise<ConfigSyncManager | null> {

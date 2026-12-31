@@ -23,7 +23,7 @@ import {
   type Json,
 } from '../types'
 import { isPrivateDnsError } from '../../marketplace/mcp-fetch'
-import { isPublicHost } from '../../plugin-runtime/public-address'
+import { isPublicHost } from '../../host/public-address'
 import type { CueApi } from './api'
 import { cueAnswer, readCueEvents } from './events'
 

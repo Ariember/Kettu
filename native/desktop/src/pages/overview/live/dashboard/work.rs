@@ -1,6 +1,6 @@
 use super::super::flow::{self, Mode};
 use super::*;
-use crate::{pages::overview::plugin_cards::CardSlotKind, tasks_live::StepState};
+use crate::tasks_live::StepState;
 use gpui_component::scroll::ScrollableElement as _;
 
 enum Row {
@@ -16,7 +16,6 @@ enum Row {
     Idle(usize),
     Empty,
     Away,
-    Plugins,
 }
 
 impl Row {
@@ -28,7 +27,6 @@ impl Row {
             Self::Idle(_) => Anchor::Idle,
             Self::Empty => Anchor::Empty,
             Self::Away => Anchor::Away,
-            Self::Plugins => Anchor::Plugins,
         }
     }
 }
@@ -101,7 +99,6 @@ fn lines(model: &Model, ui: &Dashboard) -> Vec<Row> {
             }
         }
     }
-    rows.push(Row::Plugins);
     rows
 }
 
@@ -323,11 +320,6 @@ impl Workbench {
                 )
             }
             Row::Away => frame.children(self.away_card(model, cx)),
-            Row::Plugins => frame.py(px(12.)).children(self.render_plugin_card_slot(
-                CardSlotKind::Overview,
-                inner,
-                cx,
-            )),
             Row::Empty => {
                 let loading = !self.live_inbox.loaded() && self.live_inbox.loading()
                     || self.live_tasks.is_list_loading();

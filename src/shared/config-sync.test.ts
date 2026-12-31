@@ -1,4 +1,4 @@
-// 配置 E2EE 云同步页面状态机与多后端选择纯函数单元测试（覆盖 Free 全面解禁、自建 Relay 与第三方插件后端）。
+// 配置 E2EE 云同步页面状态机与多后端选择纯函数单元测试（覆盖 Free 全面解禁与自建 Relay）。
 
 import { describe, expect, it } from 'vitest'
 import enSettings from './locales/en/settings.json'
@@ -16,12 +16,9 @@ import {
   isSyncDialogActionError,
   isSyncMasterKeyExistsError,
   isUsingOwnRelaySyncBackend,
-  isUsingPluginSyncBackend,
   isValidSyncItemId,
-  listInstalledPluginBackends,
   OFFICIAL_SYNC_BACKEND_ID,
   OWN_RELAY_SYNC_BACKEND_ID,
-  resolveFreePluginBackendRowState,
   resolveSyncActionErrorTarget,
   resolveSyncHandoffDialogView,
   resolveSyncMasterStatusRowView,
@@ -57,24 +54,6 @@ const OWN_RELAY_BACKEND: ConfigSyncBackendOption = {
   requiresPro: false,
 }
 
-const PLUGIN_S3: ConfigSyncBackendOption = {
-  id: 'plugin-s3',
-  name: 'S3 Sync',
-  kind: 'plugin',
-  pluginId: 'sh.kettu.sync-s3',
-  description: 'Store encrypted blobs in your S3 bucket',
-  requiresPro: false,
-}
-
-const PLUGIN_WEBDAV: ConfigSyncBackendOption = {
-  id: 'plugin-webdav',
-  name: 'WebDAV Sync',
-  kind: 'plugin',
-  pluginId: 'sh.kettu.sync-webdav',
-  description: 'Store encrypted blobs via WebDAV',
-  requiresPro: false,
-}
-
 function makeState(overrides: Partial<ConfigSyncState> = {}): ConfigSyncState {
   return {
     enabled: true,
@@ -97,7 +76,6 @@ function makeState(overrides: Partial<ConfigSyncState> = {}): ConfigSyncState {
       mcp: true,
       workflows: true,
       'commands-roles': true,
-      plugins: true,
       memory: true,
       secrets: true,
       'hosts-network': true,
@@ -143,7 +121,7 @@ describe('配置云同步设置页三态推导与多后端选择（Free/Pro 全�
     ).toBe('free')
   })
 
-  it('未登录 / 本地模式选定自建 Relay 或第三方插件后端时可直接进入 onboarding 或 active', () => {
+  it('未登录 / 本地模式选定自建 Relay 后端时可直接进入 onboarding 或 active', () => {
     const ownRelayOnboarding = makeState({
       plan: 'signedOut',
       cloudOff: true,
@@ -153,7 +131,6 @@ describe('配置云同步设置页三态推导与多后端选择（Free/Pro 全�
       availableBackends: [OFFICIAL_BACKEND, OWN_RELAY_BACKEND],
     })
     expect(isUsingOwnRelaySyncBackend(ownRelayOnboarding)).toBe(true)
-    expect(isUsingPluginSyncBackend(ownRelayOnboarding)).toBe(false)
     expect(resolveSyncPageMode(ownRelayOnboarding)).toBe('onboarding')
     expect(shouldShowOnboardingBackendRow(ownRelayOnboarding)).toBe(true)
 
@@ -164,71 +141,42 @@ describe('配置云同步设置页三态推导与多后端选择（Free/Pro 全�
     })
     expect(resolveSyncPageMode(ownRelayActive)).toBe('active')
 
-    const pluginActive = makeState({
-      plan: 'signedOut',
-      enabled: true,
-      keyInitialized: true,
-      backendId: PLUGIN_S3.id,
-      availableBackends: [OFFICIAL_BACKEND, PLUGIN_S3],
-    })
-    expect(isUsingPluginSyncBackend(pluginActive)).toBe(true)
-    expect(resolveSyncPageMode(pluginActive)).toBe('active')
-
-    // 未登录态卸载插件后干净回退到 free（登录/选后端引导）态
-    const uninstalledPlugin = makeState({
+    // Missing/unknown backend cleanly reports unavailable.
+    const missingSignedOut = makeState({
       plan: 'signedOut',
       enabled: false,
       status: 'error',
-      error: 'Sync backend plugin "plugin-s3" is not installed or enabled',
+      error: 'Sync backend is unavailable',
       keyInitialized: true,
-      backendId: PLUGIN_S3.id,
-      availableBackends: [OFFICIAL_BACKEND, PLUGIN_WEBDAV],
+      backendId: 'own-relay:removed',
+      availableBackends: [OFFICIAL_BACKEND],
     })
-    expect(isUsingPluginSyncBackend(uninstalledPlugin)).toBe(false)
-    expect(isConfiguredSyncBackendAvailable(uninstalledPlugin)).toBe(false)
-    expect(resolveSyncPageMode(uninstalledPlugin)).toBe('free')
+    expect(isConfiguredSyncBackendAvailable(missingSignedOut)).toBe(false)
+    expect(resolveSyncPageMode(missingSignedOut)).toBe('free')
 
     // Signed-in accounts keep the status and backend picker view accessible when the selected
-    // plugin backend disappears so users see the error and can pick a replacement backend.
-    const signedInRemovedPlugin = makeState({
+    // backend disappears so users see the error and can pick a replacement backend.
+    const signedInRemoved = makeState({
       plan: 'free',
       enabled: false,
       status: 'error',
-      error: 'Sync backend plugin "plugin-s3" is not installed or enabled',
+      error: 'Sync backend is unavailable',
       keyInitialized: true,
-      backendId: PLUGIN_S3.id,
+      backendId: 'own-relay:removed',
       availableBackends: [OFFICIAL_BACKEND],
     })
-    expect(isConfiguredSyncBackendAvailable(signedInRemovedPlugin)).toBe(false)
-    expect(resolveSyncPageMode(signedInRemovedPlugin)).toBe('active')
-    expect(shouldShowOnboardingBackendRow(signedInRemovedPlugin)).toBe(true)
-
-    // Disabled plugin entries also count as unavailable.
-    const disabledPlugin = makeState({
-      plan: 'signedOut',
-      enabled: false,
-      keyInitialized: false,
-      backendId: PLUGIN_S3.id,
-      availableBackends: [OFFICIAL_BACKEND, { ...PLUGIN_S3, disabled: true }],
-    })
-    expect(isUsingPluginSyncBackend(disabledPlugin)).toBe(false)
-    expect(isConfiguredSyncBackendAvailable(disabledPlugin)).toBe(false)
-    expect(resolveSyncPageMode(disabledPlugin)).toBe('free')
+    expect(isConfiguredSyncBackendAvailable(signedInRemoved)).toBe(false)
+    expect(resolveSyncPageMode(signedInRemoved)).toBe('active')
+    expect(shouldShowOnboardingBackendRow(signedInRemoved)).toBe(true)
   })
 
-  it('能正确构建官方、自建 Relay 与插件后端选项，不再附加任何 Pro 付费墙提示', () => {
+  it('能正确构建官方与自建 Relay 后端选项，不再附加任何 Pro 付费墙提示', () => {
     const multiState = makeState({
       plan: 'free',
       enabled: false,
       keyInitialized: false,
       backendId: OFFICIAL_SYNC_BACKEND_ID,
-      availableBackends: [OFFICIAL_BACKEND, OWN_RELAY_BACKEND, PLUGIN_S3, PLUGIN_WEBDAV],
-    })
-    expect(listInstalledPluginBackends(multiState)).toEqual([PLUGIN_S3, PLUGIN_WEBDAV])
-    expect(resolveFreePluginBackendRowState(multiState)).toEqual({
-      hasInstalledPlugins: true,
-      pluginBackends: [PLUGIN_S3, PLUGIN_WEBDAV],
-      selectedBackendId: '',
+      availableBackends: [OFFICIAL_BACKEND, OWN_RELAY_BACKEND],
     })
     expect(
       buildSyncBackendOptions(multiState, {
@@ -242,8 +190,6 @@ describe('配置云同步设置页三态推导与多后端选择（Free/Pro 全�
         label: '自建 Relay',
         hint: 'https://relay.example.com',
       },
-      { value: PLUGIN_S3.id, label: PLUGIN_S3.name, hint: PLUGIN_S3.description },
-      { value: PLUGIN_WEBDAV.id, label: PLUGIN_WEBDAV.name, hint: PLUGIN_WEBDAV.description },
     ])
   })
 
@@ -316,16 +262,6 @@ describe('配置云同步设置页三态推导与多后端选择（Free/Pro 全�
       availableBackends: [OFFICIAL_BACKEND, OWN_RELAY_BACKEND],
     })
     expect(resolveSyncPageMode(pausedOwnRelay)).toBe('active')
-
-    const pausedPlugin = makeState({
-      plan: 'signedOut',
-      enabled: false,
-      status: 'disabled',
-      keyInitialized: true,
-      backendId: PLUGIN_S3.id,
-      availableBackends: [OFFICIAL_BACKEND, PLUGIN_S3],
-    })
-    expect(resolveSyncPageMode(pausedPlugin)).toBe('active')
   })
 
   it('derives paused status row state with muted dot, disabled Sync now hint, and active master switch (#6405)', () => {
@@ -389,8 +325,8 @@ describe('配置云同步设置页三态推导与多后端选择（Free/Pro 全�
       makeState({
         enabled: false,
         status: 'error',
-        error: 'Sync backend plugin "plugin-s3" is not installed or enabled',
-        backendId: PLUGIN_S3.id,
+        error: 'Sync backend is unavailable',
+        backendId: 'own-relay:removed',
         availableBackends: [OFFICIAL_BACKEND],
       }),
     )
@@ -567,7 +503,7 @@ describe('配置云同步设置页三态推导与多后端选择（Free/Pro 全�
           enabled: false,
           keyInitialized: true,
           relayPushEnabled: true,
-          backendId: PLUGIN_S3.id,
+          backendId: 'own-relay:removed',
           availableBackends: [OFFICIAL_BACKEND],
         }),
       ),
@@ -594,18 +530,6 @@ describe('配置云同步设置页三态推导与多后端选择（Free/Pro 全�
         }),
       ),
     ).toBe(false)
-    expect(
-      shouldShowSyncRelayPushRow(
-        makeState({
-          plan: 'signedOut',
-          enabled: false,
-          keyInitialized: false,
-          relayPushEnabled: true,
-          backendId: PLUGIN_S3.id,
-          availableBackends: [OFFICIAL_BACKEND, PLUGIN_S3],
-        }),
-      ),
-    ).toBe(false)
 
     // Active sync management mode (enabled or paused) keeps the relay push acceleration row.
     for (const plan of ['free', 'pro'] as const) {
@@ -627,17 +551,6 @@ describe('配置云同步设置页三态推导与多后端选择（Free/Pro 全�
           keyInitialized: true,
           backendId: OWN_RELAY_SYNC_BACKEND_ID,
           availableBackends: [OFFICIAL_BACKEND, OWN_RELAY_BACKEND],
-        }),
-      ),
-    ).toBe(true)
-    expect(
-      shouldShowSyncRelayPushRow(
-        makeState({
-          plan: 'signedOut',
-          enabled: true,
-          keyInitialized: true,
-          backendId: PLUGIN_S3.id,
-          availableBackends: [OFFICIAL_BACKEND, PLUGIN_S3],
         }),
       ),
     ).toBe(true)
@@ -850,7 +763,6 @@ describe('sync action error routing', () => {
     'reset-vault',
     'onboarding-hero',
     'free-hero',
-    'free-plugin-backend',
     'dialog-gate',
     'dialog-key',
     'dialog-conflict',
@@ -875,7 +787,6 @@ describe('sync action error routing', () => {
       ['reset-vault', 'reset-vault'],
       ['enable-fresh', 'onboarding-hero'],
       ['set-backend:own-relay', 'free-hero'],
-      ['set-backend:plugin', 'free-plugin-backend'],
       ['resolve-gate', 'dialog-gate'],
       ['restore-code', 'dialog-key'],
       ['request-handoff', 'dialog-key'],
@@ -941,7 +852,6 @@ describe('sync action error routing', () => {
       'require-executable-gate',
       'set-backend',
       'set-backend:own-relay',
-      'set-backend:plugin',
       'relay-push',
       'reset-vault',
       'enable-fresh',

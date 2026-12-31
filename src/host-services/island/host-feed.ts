@@ -13,7 +13,6 @@ import type {
   SessionSummary,
 } from '@shared/agent-host'
 import { pendingRequests, type PendingRequest } from '@shared/pending-requests'
-import { PLACED_EVENTS, PLACED_METHODS } from '@shared/plugin-placed'
 import { userWaitingCount } from '@shared/session-groups'
 import type { AgentId } from '@shared/thread'
 import type { TaskSummary } from '@shared/workflow'
@@ -33,8 +32,6 @@ export const ISLAND_HOST_METHODS = [
   'permissions.respond',
   'browser.answerOrigin',
   'computer.answerApp',
-  // The lines of plugins the user put on the island, of this computer's host alone.
-  ...PLACED_METHODS,
 ] as const satisfies readonly HostMethod[]
 
 export type IslandHostMethod = (typeof ISLAND_HOST_METHODS)[number]
@@ -50,7 +47,6 @@ export const ISLAND_HOST_EVENTS = [
   'task.removed',
   'bot.changed',
   'bot.removed',
-  ...PLACED_EVENTS,
 ] as const satisfies readonly HostEvent['type'][]
 
 const ISLAND_HOST_EVENT_SET: ReadonlySet<string> = new Set(ISLAND_HOST_EVENTS)

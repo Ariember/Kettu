@@ -1,17 +1,16 @@
 {
   "page": {
     "title": "市场",
-    "description": "给你的智能体用的插件、技能、MCP 服务器和工作流，来自你所用工具的开发者，以及社区。",
-    "descriptionThisMac": "给这台 Mac 上的智能体用的插件、技能、MCP 服务器和工作流，来自你所用工具的开发者，以及社区。",
-    "descriptionThisComputer": "给这台电脑上的智能体用的插件、技能、MCP 服务器和工作流，来自你所用工具的开发者，以及社区。",
-    "descriptionOn": "给 {{host}} 上的智能体用的插件、技能、MCP 服务器和工作流，来自你所用工具的开发者，以及社区。",
-    "descriptionAllMac": "显示全部电脑时，这里管理的是这台 Mac。选择某一台电脑，就能管理它的插件、技能、MCP 服务器和工作流。",
-    "descriptionAllComputer": "显示全部电脑时，这里管理的是这台电脑。选择某一台电脑，就能管理它的插件、技能、MCP 服务器和工作流。",
+    "description": "给你的智能体用的技能、MCP 服务器和工作流，来自你所用工具的开发者，以及社区。",
+    "descriptionThisMac": "给这台 Mac 上的智能体用的技能、MCP 服务器和工作流，来自你所用工具的开发者，以及社区。",
+    "descriptionThisComputer": "给这台电脑上的智能体用的技能、MCP 服务器和工作流，来自你所用工具的开发者，以及社区。",
+    "descriptionOn": "给 {{host}} 上的智能体用的技能、MCP 服务器和工作流，来自你所用工具的开发者，以及社区。",
+    "descriptionAllMac": "显示全部电脑时，这里管理的是这台 Mac。选择某一台电脑，就能管理它的技能、MCP 服务器和工作流。",
+    "descriptionAllComputer": "显示全部电脑时，这里管理的是这台电脑。选择某一台电脑，就能管理它的技能、MCP 服务器和工作流。",
     "search": "搜索市场",
     "tabs": {
       "skills": "技能",
       "workflow": "工作流",
-      "plugins": "插件",
       "themes": "外观",
       "cards": "卡片"
     },
@@ -30,10 +29,6 @@
     "workflowGithub": "来自 GitHub 的工作流…",
     "workflowGithubLine": "GitHub 仓库中的一个文件",
     "workflowFileLine": "这台电脑上的一个 .yaml 文件",
-    "pluginGithub": "来自 GitHub 的插件…",
-    "pluginGithubLine": "一个仓库，或仓库中的一个文件夹",
-    "pluginFolder": "来自文件夹的插件…",
-    "pluginFolderLine": "含有 plugin.json 的文件夹，用来开发插件",
     "themeFileLine": "安装主题包文件夹、.zip 压缩包或格式 1 JSON 文件。"
   },
   "sections": {
@@ -59,9 +54,7 @@
       "official": "官方",
       "verified": "认证发布者",
       "community": "社区"
-    },
-    "plugins": "插件",
-    "officialPlugins": "官方插件"
+    }
   },
   "row": {
     "install": "安装",
@@ -150,7 +143,6 @@
     "kept": "MCP 服务器",
     "noMatch": "已安装的服务器中没有匹配“{{query}}”的。",
     "forAgents_other": "用于 {{count}} 个智能体",
-    "plugins": "插件",
     "skills": "技能",
     "noSkills": "Oinas 还没有保存任何技能。可以在“技能”中安装。",
     "noServers": "Oinas 还没有保存任何 MCP 服务器。可以在“MCP 服务器”中安装。",
@@ -160,10 +152,7 @@
     "mcpConfig": "MCP 配置",
     "offIn": "在 {{agents}} 中已关闭",
     "notCreated": "{{path}} · 尚未创建",
-    "workflows": "工作流",
-    "kettuPlugins": "插件",
-    "noPlugins": "Oinas 还没有插件。可以从“插件”安装，或用“添加”从 GitHub 或文件夹加入。",
-    "noPluginsWeb": "Oinas 还没有插件。可以从“插件”安装，或用“添加”从 GitHub 加入。"
+    "workflows": "工作流"
   },
   "kettu": {
     "note": "产物、会话和浏览器都通过 Oinas 自带的服务器提供给每个智能体。",
@@ -264,7 +253,6 @@
   },
   "kind": {
     "mcp": "MCP 服务器",
-    "plugin": "插件",
     "skill": "技能",
     "workflow": "工作流",
     "theme": "主题",
@@ -280,7 +268,7 @@
   },
   "addMenu": {
     "githubTitle": "从 GitHub 仓库…",
-    "githubDesc": "插件、技能、主题、工作流或 MCP 服务器",
+    "githubDesc": "技能、主题、工作流或 MCP 服务器",
     "localTitle": "从文件夹或文件…",
     "localDesc": "这台电脑上的文件夹、.zip 或 .mcpb",
     "mcpTitle": "通过地址或命令添加 MCP 服务器…",
@@ -330,784 +318,12 @@
     "skillRepository": "无法读取 {{repository}}：{{error}}",
     "skillRepositoryStale": "无法重新读取 {{repository}}，下面的可能不是最新的：{{error}}",
     "skillRepositories_other": "有 {{count}} 个技能仓库没能读到，部分技能可能缺失或不是最新的：{{error}}",
-    "harnessPlugins": "Claude Code 和 Codex 的插件现在由 Claude Code 和 Codex 自己管理，已安装的插件在那里照常可用。Kettu 插件在每个智能体上都能用。",
-    "harnessPluginsDismiss": "知道了",
-    "plugins": "无法读取插件：{{error}}"
+    "harnessPlugins": "Claude Code 和 Codex 的插件现在由 Claude Code 和 Codex 自己管理，已安装的插件在那里照常可用。",
+    "harnessPluginsDismiss": "知道了"
   },
   "empty": {
     "themesTitle": "暂无可显示的主题",
     "themes": "市场里还没有上架主题。你仍可以点「+」从文件或文件夹添加主题。"
-  },
-  "plugin": {
-    "hooksWarning": "包含 hook：它们会在这台电脑上自行运行命令，不受智能体沙盒限制。",
-    "facts": {
-      "installs": "安装次数"
-    },
-    "adds": "包含",
-    "willAdd": "将会加入",
-    "permission": {
-      "sessionsSummary": {
-        "name": "查看会话",
-        "description": "查看每个会话的标题、项目、智能体、模型、分支、PR、状态和进度，不含对话内容。"
-      },
-      "tools": {
-        "name": "给智能体工具",
-        "description": "往 Oinas 的工具服务里加工具。智能体调用前会像用其他工具一样先问你。"
-      },
-      "promptAttach": {
-        "name": "给消息附内容",
-        "description": "在消息发出前附上文字，附了什么在消息上看得到。"
-      },
-      "requestsCheck": {
-        "name": "预检授权请求",
-        "description": "先看一遍智能体的授权请求和要用的工具，可以拦下或交给你，不能批准。"
-      },
-      "sessionsContent": {
-        "name": "读取对话",
-        "description": "读取你的会话里说过的所有内容，以及智能体正在写和正在运行的内容。"
-      },
-      "requestsAnswer": {
-        "name": "转达回答",
-        "description": "收到智能体要运行的命令，并转达你在别处（比如聊天应用里）对它们的回答，只能允许一次或拒绝，不能总是允许。"
-      },
-      "sessionsStart": {
-        "name": "开会话、发消息",
-        "description": "开会话并给它们发消息。权限不会比你自己的新会话更宽，除非你在插件主页放宽。"
-      },
-      "botsBridge": {
-        "name": "能代表你给 Bot 下指令",
-        "description": "把聊天软件里的消息交给你的 Bot，再把回答发回去。哪些话算你说的，由这个插件认。要你批准的事只在 Oinas 里批。"
-      },
-      "networkCustom": {
-        "name": "访问自定义或内网地址",
-        "description": "仅允许连接到你在该插件 URL 设置中亲手填写的服务地址（含自定义端口或内网服务）。"
-      },
-      "kettuConnector": {
-        "name": "接入 Kettu Cloud Connector",
-        "description": "使用当前 Kettu 账号连接官方云中继（connectors.kettu.sh），接收并回复外部 Webhook 提及。"
-      },
-      "remoteHosts": {
-        "name": "查看已配对主机",
-        "description": "读取已配对主机的摘要信息（ID、名称、平台和在线状态），不包含网络地址、密钥或账号令牌。"
-      },
-      "remoteStream": {
-        "name": "向已配对主机建立加密数据流",
-        "description": "通过独立数据面与已配对主机建立按插件命名空间隔离的加密字节流，并向其收件箱投递插件自有已下载文件。"
-      },
-      "remoteForward": {
-        "name": "请求回环端口转发",
-        "description": "向已显式允许的已配对主机请求受控的本机回环端口转发。"
-      },
-      "desktopControl": {
-        "name": "查看屏幕并控制键鼠",
-        "description": "在明确开启远程桌面后，采集此电脑屏幕画面并注入鼠标、滚轮与键盘输入。"
-      },
-      "providersRead": {
-        "name": "查看已配置的模型服务商",
-        "description": "仅读取模型服务商的脱敏摘要（名称、端点地址与模型列表），绝不包含 API key 或自定义请求头。"
-      },
-      "usageRead": {
-        "name": "读取用量和额度",
-        "description": "查看智能体用了多少 Token、估算费用（按模型和项目），以及各个订阅还剩多少额度。不含对话、邮箱和凭证。"
-      },
-      "projectsAdd": {
-        "name": "请求添加项目",
-        "description": "通过确认卡片请求将本地文件夹添加为 Oinas 项目；未经你确认不会添加任何文件夹。"
-      },
-      "sessionsControl": {
-        "name": "控制任何会话",
-        "description": "给你的任何会话发消息，停止、归档、改名、另开分支会话，换智能体、模型和权限模式，但不会比你在插件主页允许的更宽。它发的消息会写明来自这个插件。"
-      },
-      "promptRewrite": {
-        "name": "改写要发出的消息",
-        "description": "改写或拦下你要发出的消息。消息上看得到改了什么，也能换回你写的原文。"
-      },
-      "routingChoose": {
-        "name": "选择账号",
-        "description": "决定一条消息由哪个账号回答，只在你允许互相接替、用同一模型的账号里选。你自己选过的优先。"
-      },
-      "requestsDecide": {
-        "name": "按规则替你批准",
-        "description": "按你在插件里定的规则批准或拒绝智能体的请求。你在插件主页打开后才生效，每次都写明是它批的。"
-      },
-      "filesRead": {
-        "name": "读取项目文件",
-        "description": "读取、搜索和监听你项目里的所有文件。"
-      },
-      "filesWrite": {
-        "name": "修改项目文件",
-        "description": "新建、修改、移动和删除你项目里的文件。删掉的进废纸篓。"
-      },
-      "filesAnywhere": {
-        "name": "这台电脑上的任何文件",
-        "description": "项目之外的文件也能碰，只要你的账号能打开。Oinas 自己的数据和保存密钥、登录信息的地方除外。"
-      },
-      "processRun": {
-        "name": "运行程序",
-        "description": "在这台电脑上运行任何程序和命令。你能做的它都能做，包括读取存着登录信息的文件；Oinas 只看得到它启动了什么。"
-      },
-      "native": {
-        "name": "带自己的程序",
-        "description": "在这台电脑上以你的身份运行它自己的程序。你能做的它都能做，包括读取存着登录信息的文件；这里的权限管不住它，Oinas 也看不到它做了什么。"
-      },
-      "terminal": {
-        "name": "使用终端",
-        "description": "在 Oinas 里打开终端，输入内容，读取显示的结果。"
-      },
-      "gitRead": {
-        "name": "查看 Git",
-        "description": "查看你项目的分支、改动过的文件内容、历史和 Pull Request。"
-      },
-      "gitWrite": {
-        "name": "操作 Git",
-        "description": "以你的身份提交、推送、拉取、切换分支、丢弃改动，创建和合并 Pull Request。"
-      },
-      "systemNotify": {
-        "name": "发送通知",
-        "description": "以它的名字显示系统通知。"
-      },
-      "systemOpen": {
-        "name": "打开链接和文件",
-        "description": "你点了它的内容之后，在浏览器里打开网页，或用常用的应用打开文件。"
-      },
-      "systemClipboard": {
-        "name": "使用剪贴板",
-        "description": "读取你复制的内容，也能往剪贴板里放东西。"
-      },
-      "systemShortcuts": {
-        "name": "全局快捷键",
-        "description": "别的应用在前面时，也能响应快捷键。"
-      },
-      "background": {
-        "name": "在后台运行",
-        "description": "随 Oinas 启动，或定时醒来。"
-      },
-      "networkAny": {
-        "name": "连接任何网站",
-        "description": "连接互联网上的任何地址，不限于它列出的。"
-      },
-      "networkListen": {
-        "name": "接收请求",
-        "description": "在这台电脑上开一个地址，别的程序可以向它发请求。你在插件主页允许后，局域网才能访问。"
-      },
-      "modelsAsk": {
-        "name": "调用模型",
-        "description": "用你的额度向模型提问，用了多少在用量页看得到。"
-      },
-      "providersRegister": {
-        "name": "添加模型服务商",
-        "description": "添加和修改智能体能用的模型服务商。你选用之后，智能体发出的内容会交给它。"
-      },
-      "agentsRegister": {
-        "name": "添加智能体",
-        "description": "添加开会话时可以选的智能体。它是插件指定的程序，由 Oinas 在这台电脑上以你的权限启动。"
-      },
-      "extensionsRegister": {
-        "name": "添加扩展",
-        "description": "添加技能、斜杠命令和 MCP 服务器（可以运行程序），安装或开关其他扩展。它添加的随它一起移除。"
-      },
-      "pluginsCall": {
-        "name": "调用其他插件",
-        "description": "调用其他插件公开的功能。"
-      },
-      "workspaceRead": {
-        "name": "查看 Oinas 里有什么",
-        "description": "查看项目、任务、工作流、定时任务、产物、智能体、Bot、MCP 服务器、命令和角色的清单，不含里面的内容。"
-      },
-      "projectsPaths": {
-        "name": "查看项目位置",
-        "description": "查看你的项目在这台电脑上的文件夹路径。"
-      },
-      "artifacts": {
-        "name": "使用产物",
-        "description": "读取、创建和修改产物，以及产物里保存的数据。"
-      },
-      "memory": {
-        "name": "使用 Oinas 的记忆",
-        "description": "读取和修改 Oinas 为智能体记住的内容。"
-      },
-      "automation": {
-        "name": "自动执行任务",
-        "description": "创建、修改和运行定时任务、工作流和任务，权限不会比你在插件主页允许的更宽。"
-      },
-      "botsManage": {
-        "name": "管理 Bot",
-        "description": "创建、修改你的 Bot，给它们派活，读取它们的工作。权限不会比你在插件主页允许的更宽。"
-      },
-      "settingsWrite": {
-        "name": "修改 Oinas 的设置",
-        "description": "读取和修改 Oinas 的设置，包括智能体。远程连接和安全相关的除外。"
-      },
-      "browserControl": {
-        "name": "使用内置浏览器",
-        "description": "打开和读取网页，点击、输入，包括你已登录的网站。"
-      },
-      "devicesControl": {
-        "name": "使用模拟器和手机",
-        "description": "查看和控制连接在这台电脑上的模拟器和手机。"
-      },
-      "computerControl": {
-        "name": "操控桌面",
-        "description": "查看屏幕，在这台电脑的应用里点击和输入。"
-      },
-      "ssh": {
-        "name": "使用 SSH 服务器",
-        "description": "在你添加的服务器上运行命令、读取文件。"
-      },
-      "network": {
-        "name": "网络",
-        "description": "通过 https 连接 {{domain}}。"
-      },
-      "networkSubdomains": {
-        "name": "网络",
-        "description": "通过 https 连接任何匹配 {{domain}} 的域名。"
-      }
-    },
-    "program": {
-      "heading": "它自己的程序",
-      "from": "{{name}}，来自 {{repository}}",
-      "fromNone": "来自 {{repository}}",
-      "built": "由 GitHub 上的 {{workflow}} 用提交 {{commit}} 构建。",
-      "builtOwn": "由 {{workflow}} 用提交 {{commit}} 构建，但用的是作者自己的机器，作者能改动构建出来的东西。",
-      "unbuilt": "Oinas 会核对它就是插件写明的那个文件，但不知道它是怎么构建的。",
-      "folder": "插件文件夹里的 {{path}}。",
-      "fromFolder": "来自插件的文件夹",
-      "seeBuild": "查看构建",
-      "seeSource": "查看源码",
-      "mac": {
-        "title": "第一次打开前，macOS 会检查它",
-        "both": "Apple 检查过的应用，macOS 会问你一次；没检查过的会被拦下，要在「系统设置 › 隐私与安全性」里允许。",
-        "asks": "Apple 检查过这个应用，macOS 会问你一次。",
-        "refuses": "Apple 没有检查过这个应用，macOS 会拦下它。要允许它，打开「系统设置 › 隐私与安全性」，点它旁边的「仍要打开」。"
-      },
-      "bar": {
-        "system": "它的程序不能在这台电脑上运行",
-        "systemNote": "它只有 {{systems}} 的版本。在这里只能用插件的其他内容。",
-        "screen": "它的程序需要屏幕",
-        "screenNote": "这台电脑上的 Oinas 没有桌面应用，所以程序不会在这里启动。"
-      },
-      "state": {
-        "stopped": "未运行",
-        "starting": "正在启动",
-        "running": "运行中",
-        "down": "已停止",
-        "failed": "启动失败"
-      },
-      "auto": "随插件启动，关掉插件就退出。",
-      "demand": "插件的脚本需要时才启动。",
-      "downTitle": "{{name}} 总是自己退出",
-      "failedTitle": "{{name}} 没能启动",
-      "startAgain": "重新启动",
-      "downloading": "正在下载 {{name}}，{{size}}。",
-      "startFailed": "没能启动 {{name}} 的程序：{{error}}"
-    },
-    "install": {
-      "replaceTitle": "替换 {{name}}",
-      "fromFolder": "这台电脑上的文件夹",
-      "fromZip": "这台电脑上的 .zip 文件",
-      "dev": "开发中",
-      "failed": "无法安装：{{error}}",
-      "skipsSkill": "会跳过技能 {{name}}：已经添加过同名的技能，来自 {{from}}。"
-    },
-    "holds": {
-      "heading": "会添加什么",
-      "skills_other": "{{count}} 个技能",
-      "commands_other": "{{count}} 个命令",
-      "roles_other": "{{count}} 个角色",
-      "workflows_other": "{{count}} 个工作流",
-      "themes_other": "{{count}} 个主题",
-      "templates_other": "{{count}} 个模板",
-      "workflowNote": "每个工作流都要你批准后才能开始需求",
-      "settings": "它自己的设置",
-      "views_other": "{{count}} 个视图",
-      "channels_other": "{{count}} 个通知渠道",
-      "channelsNote": "只收到你选的通知，默认一个都不发",
-      "botChannels_other": "{{count}} 个 Bot 频道",
-      "botChannelsNote": "在 Bot 设置中将该频道接入你的 Bot",
-      "viewsNote": "由 Oinas 绘制，插件只提供数据",
-      "tools_other": "{{count}} 个给智能体的工具",
-      "toolsNote": "智能体调用前会像用其他工具一样先问你",
-      "mentions_other": "{{count}} 个 @ 来源",
-      "mentionsNote": "在输入框里输入 @ 时搜索",
-      "links_other": "{{count}} 种链接",
-      "linksNote": "在回复里画成引用",
-      "actions_other": "{{count}} 个搜索操作",
-      "actionsNote": "列在搜索里",
-      "slot": {
-        "sidebar": {
-          "page_other": "{{count}} 个侧边栏页面"
-        },
-        "message": {
-          "action_other": "{{count}} 个消息操作"
-        },
-        "artifact": {
-          "action_other": "{{count}} 个产物操作"
-        },
-        "browser": {
-          "action_other": "{{count}} 个浏览器操作"
-        },
-        "topbar": {
-          "action_other": "{{count}} 个工具栏按钮"
-        },
-        "statusbar": {
-          "item_other": "{{count}} 行输入框下方的状态"
-        },
-        "board": {
-          "status_other": "{{count}} 项看板状态"
-        },
-        "tray": {
-          "widget_other": "{{count}} 个菜单栏组件"
-        },
-        "island": {
-          "item_other": "{{count}} 行灵动岛内容"
-        },
-        "usage": {
-          "card_other": "{{count}} 张用量卡片"
-        },
-        "composer": {
-          "action_other": "{{count}} 个输入框操作"
-        },
-        "menu": {
-          "item_other": "{{count}} 个菜单项"
-        },
-        "thread": {
-          "tool-card_other": "{{count}} 张工具调用卡片"
-        },
-        "file": {
-          "preview_other": "{{count}} 种文件预览"
-        },
-        "code": {
-          "fence_other": "{{count}} 种代码块画法"
-        },
-        "export": {
-          "format_other": "{{count}} 种导出格式"
-        },
-        "search": {
-          "source_other": "{{count}} 个搜索来源"
-        },
-        "notice": {
-          "kind_other": "{{count}} 类通知"
-        }
-      },
-      "slotNote": {
-        "sidebar": {
-          "page": "由 Oinas 绘制，插件只提供数据"
-        },
-        "message": {
-          "action": "点按时才拿到这段文字"
-        },
-        "artifact": {
-          "action": "点按时才拿到标题和类型"
-        },
-        "browser": {
-          "action": "点按时才拿到网页的地址和标题"
-        },
-        "topbar": {
-          "action": "你添加后才会显示"
-        },
-        "statusbar": {
-          "item": "由 Oinas 绘制，插件只提供文字"
-        },
-        "board": {
-          "status": "由 Oinas 绘制，插件只提供文字"
-        },
-        "tray": {
-          "widget": "你添加后才会显示"
-        },
-        "island": {
-          "item": "你打开后才会显示"
-        },
-        "usage": {
-          "card": "由 Oinas 绘制，插件只提供数据"
-        },
-        "composer": {
-          "action": "点按时才拿到你的草稿"
-        },
-        "menu": {
-          "item": "点按时才拿到菜单对应的内容"
-        },
-        "thread": {
-          "tool-card": "只用于它自己的工具"
-        },
-        "file": {
-          "preview": "你用它打开这类文件时，会拿到文件内容"
-        },
-        "code": {
-          "fence": "会拿到它绘制的代码块"
-        },
-        "export": {
-          "format": "会拿到你用这种格式导出的内容"
-        },
-        "search": {
-          "source": "会拿到你在搜索中输入的内容"
-        },
-        "notice": {
-          "kind": "每一类都可以单独关掉"
-        }
-      },
-      "syncBackend": "云同步存储后端：{{title}}",
-      "syncBackendNote": "可在「设置 › 云同步」中选择作为端到端加密存储后端",
-      "quotaSource": "外部额度数据源：{{title}}",
-      "quotaSourceNote": "以只读方式在「用量 › 套餐额度」与侧边栏额度环中展示外部额度",
-      "memoryBackend": "记忆提供方：{{title}}",
-      "memoryBackendNote": "支持{{layers}}记忆。在「设置 › 记忆」中选用后会收到记忆全文。",
-      "connects": "连接到哪里",
-      "server": "MCP 服务器 {{name}}",
-      "connectsTo": "连接到 {{host}}",
-      "runs": "运行 {{command}}"
-    },
-    "script": {
-      "heading": "它的脚本可以做什么",
-      "noPermissions": "除了它自己的设置和存储，不要求任何权限",
-      "runs": "在这台电脑上运行脚本",
-      "runsNote": "在它自己的隔离沙盒里，只能用到下面的权限允许的东西。",
-      "stopsTools": "在工具运行前拦下它，只对 {{agents}} 有效",
-      "stopsToolsNote": "其他智能体用工具前不会等 Oinas，只有请求授权时它才拦得住。",
-      "listedNote": "安装前会列出它要的权限，要求更多权限的更新会等你决定。",
-      "none": "不运行代码",
-      "noneNote": "它只添加自己的内容，自己不会运行任何东西。"
-    },
-    "risk": {
-      "caution": "注意",
-      "high": "高"
-    },
-    "allows": {
-      "in": "来自 {{items}}",
-      "addedIn": "智能体不经询问就能用，来自 {{items}}",
-      "unknown": "会让智能体做什么，Oinas 看不出来"
-    },
-    "note": {
-      "script": "脚本不能读取你的文件、运行命令，也不能访问列出之外的网站。要求更多权限的更新会等你决定。",
-      "noScript": "它添加上面的内容，不运行任何代码。",
-      "hooksTitle": "钩子",
-      "hooks": "它的钩子是为其他工具写的，Oinas 不会运行。",
-      "warnings": "已略过：{{list}}"
-    },
-    "update": {
-      "titleNoVersion": "更新 {{name}}",
-      "lineNoVersion": "它要求的权限比现在这个版本多",
-      "lineProgramNoVersion": "它带来了新的程序",
-      "newInNoVersion": "这次更新新增",
-      "nowScript": "现在会运行脚本",
-      "addedServer": "新增 MCP 服务器 {{name}}",
-      "changedServer": "更改 MCP 服务器 {{name}}",
-      "native": "新增或更改原生扩展声明",
-      "nativeNote": "声明了原生可执行文件或宿主机原生扩展能力。",
-      "program": "带来新的程序",
-      "programNote": "更新时 Oinas 会下载这台电脑要用的那一个。它以你的身份运行，你能做的它都能做。",
-      "unchanged": "没有变化的权限",
-      "stay": "留在当前版本"
-    },
-    "download": {
-      "compact": "{{done}} / {{total}}",
-      "filesRead": "已下载 {{done}} / {{total}} 个文件"
-    },
-    "toast": {
-      "inspectFailed": "无法读取插件：{{error}}",
-      "confirmReady": "{{name}} 等待确认安装",
-      "confirmReadyMore_other": "{{name}} 及另外 {{count}} 个插件等待确认安装",
-      "review": "查看",
-      "disconnectedOne": "与 {{computer}} 的连接已断开，{{name}} 未安装。",
-      "disconnectedMany": "与 {{computer}} 的连接已断开，{{names}} 未安装。",
-      "reloaded": "已重新载入 {{name}}",
-      "reloadFailed": "无法重新载入 {{name}}：{{error}}",
-      "updateCheckFailed": "无法检查 {{name}} 的更新：{{error}}",
-      "updateHeld": "{{name}} 有一个要求更多权限的更新，查看后才会更新。",
-      "updateAvailable": "{{name}} 有新版本 v{{version}} 可用。",
-      "updated": "{{name}} 已更新到 {{version}}",
-      "upToDate": "{{name}} 已是最新版本",
-      "rollBackFailed": "无法回退 {{name}}：{{error}}",
-      "rolledBack": "{{name}} 已回退到 {{version}}"
-    },
-    "item": {
-      "heading": "这个插件里有",
-      "added": "脚本添加的",
-      "skill": "技能",
-      "server": "MCP 服务器",
-      "command": "命令",
-      "role": "角色",
-      "workflow": "工作流",
-      "theme": "主题",
-      "template": "模板",
-      "templateType": {
-        "document": "文档",
-        "slides": "幻灯片",
-        "sheet": "表格",
-        "diagram": "图"
-      },
-      "templateFiles_other": "{{count}} 个起始文件",
-      "templateSummaryFiles": "{{summary}} · {{files}}",
-      "open": "管理"
-    },
-    "row": {
-      "asksForMore": "{{version}} 要求更多权限",
-      "asksForMoreNoVersion": "有一个更新要求更多权限",
-      "asksNote": "它需要已安装版本没有的权限，更新之前什么都不会变。",
-      "newProgram": "{{version}} 带来新的程序",
-      "newProgramNoVersion": "有一个更新带来新的程序",
-      "newProgramNote": "它以你的身份在 Oinas 的沙箱外运行，更新之前什么都不会变。",
-      "items_other": "{{count}} 项内容",
-      "updateError": "无法检查更新：{{error}}",
-      "skipped_other": "跳过了 {{count}} 个技能",
-      "skippedSkill": "技能 {{name}} 没有添加：已经添加过同名的技能，来自 {{from}}。智能体用的是那一个。",
-      "setUp": "设置"
-    },
-    "menu": {
-      "reload": "重新载入",
-      "checkUpdates": "检查更新",
-      "rollBack": "回退",
-      "rollBackTo": "回退到 {{version}}"
-    },
-    "remove": {
-      "title": "卸载 {{name}}？",
-      "body": "它带来的技能、命令、角色、MCP 和 Workflow 都会删掉。",
-      "memoryGuard": "它正在托管{{layers}}记忆。卸载后这层记忆切回 Oinas 内置的 Markdown，你的本地文件和远端数据都不删。",
-      "confirm": "卸载"
-    },
-    "memoryLayer": {
-      "global": "全局",
-      "project": "项目",
-      "bot": "Bot"
-    },
-    "from": {
-      "name": "来自 {{plugin}}",
-      "unknown": "某个插件"
-    },
-    "state": {
-      "ready": "可用",
-      "needsSetup": "需要设置",
-      "off": "已关",
-      "error": "出错",
-      "program": "程序已停止",
-      "needs": "需要 {{what}}",
-      "recalled": "已召回"
-    },
-    "page": {
-      "required": "必填",
-      "settings": "设置",
-      "missing": "填好 {{what}} 就能用了。",
-      "notices": "要发的通知",
-      "noticesIndependent": "仅作用于当前插件渠道，与「设置 › 通知」中的系统通知开关相互独立。",
-      "noticesMatchSystem": "照系统通知的选择",
-      "noticesMatchSystemHint": "单次复制「设置 › 通知」中当前打开的通知类型，后续修改仍互不影响。",
-      "noticesMatchesSystem": "当前已与系统通知的选择一致",
-      "noticesMatched": "已按系统通知复制",
-      "noticesHint": "打开的几类通知会发到这里。不选的话什么都不会发。",
-      "status": "状态",
-      "where": "出现在哪",
-      "crashed": "它的脚本一分钟内崩溃了三次，已被停下。把插件关掉再打开，就会重新启动。"
-    },
-    "controls": {
-      "heading": "允许它自己做的事",
-      "sessionsAtOnce": {
-        "name": "同时进行的会话",
-        "description": "它开的会话最多同时进行几个。"
-      },
-      "sessionsPerDay": {
-        "name": "每天开的会话",
-        "description": "它在 24 小时内最多开几个会话。"
-      },
-      "widestMode": {
-        "name": "最宽的权限模式",
-        "description": "它开的或改动的会话、定时任务和 Bot，权限都不会比这更宽。",
-        "default": "和我的新会话一样",
-        "default-to-auto": "同我的新会话，最高自动"
-      },
-      "approves": {
-        "name": "按它的规则替我批准",
-        "description": "它的规则可以直接批准智能体的一次请求，不再问你。有任何拒绝时以拒绝为准，每次批准都会写在会话里。"
-      }
-    },
-    "where": {
-      "sidePanel": "侧边面板",
-      "slot": {
-        "sidebar": {
-          "page": "侧边栏"
-        },
-        "message": {
-          "action": "消息"
-        },
-        "artifact": {
-          "action": "产物查看器"
-        },
-        "browser": {
-          "action": "浏览器"
-        },
-        "topbar": {
-          "action": "工具栏"
-        },
-        "statusbar": {
-          "item": "输入框下方"
-        },
-        "board": {
-          "status": "看板"
-        },
-        "tray": {
-          "widget": "菜单栏面板"
-        },
-        "island": {
-          "item": "灵动岛"
-        },
-        "usage": {
-          "card": "用量"
-        },
-        "composer": {
-          "action": "输入框"
-        },
-        "menu": {
-          "item": "菜单"
-        },
-        "thread": {
-          "tool-card": "工具调用"
-        },
-        "file": {
-          "preview": "文件"
-        },
-        "code": {
-          "fence": "代码块"
-        },
-        "export": {
-          "format": "导出"
-        },
-        "search": {
-          "source": "搜索"
-        },
-        "notice": {
-          "kind": "通知"
-        }
-      },
-      "openPage": "打开",
-      "mentions": "@ 菜单",
-      "mentionNote": "提到一项，它给的内容随消息一起发出",
-      "replies": "回复",
-      "links": "链接画成引用",
-      "linksNote": "{{hosts}}，悬停时有卡片",
-      "search": "搜索",
-      "agentsPlace": "智能体",
-      "tools_other": "{{count}} 个工具",
-      "agents_other": "{{count}} 个智能体",
-      "noAgent": "不给任何智能体",
-      "chooseAgents": "选择哪些智能体能用 {{name}} 的工具",
-      "openInSession": "在上一个会话里打开",
-      "bots": "Bots",
-      "botChannelNote": "在 Bot 设置中将该频道接入你的 Bot。",
-      "openBots": "前往 Bots",
-      "sync": "设置 › 云同步",
-      "syncProvider": "云同步存储后端",
-      "openSync": "打开云同步设置",
-      "quota": "用量 › 套餐额度",
-      "quotaSource": "外部额度数据源",
-      "openQuota": "查看套餐额度",
-      "memory": "设置 › 记忆",
-      "memoryProvider": "记忆提供方",
-      "memoryProviderNote": "{{title}} · {{layers}}",
-      "openMemory": "打开记忆设置",
-      "switch": "显示“{{title}}”",
-      "macOnly": "仅 Mac 版",
-      "itsComputer": "在它所在的电脑上设置"
-    },
-    "field": {
-      "notSet": "未设置",
-      "choose": "选择…",
-      "change": "更换…",
-      "clear": "清空{{name}}",
-      "nonePicked": "未选",
-      "notNumber": "请输入数字。",
-      "range": "取值 {{min}} 到 {{max}}。",
-      "atLeast": "最小 {{min}}。",
-      "atMost": "最大 {{max}}。",
-      "step": "从 {{from}} 起，每次加减 {{step}}。",
-      "hex": "{{name}}（十六进制）",
-      "invalidHex": "请输入 3 位或 6 位十六进制颜色（如 #3b82f6）。",
-      "providers": "模型服务商",
-      "agents": "智能体",
-      "unsupportedModel": "该模型不支持插件模型调用，请改选模型服务商或切换为“未设置”。",
-      "noAskProviders": "暂无可用的模型服务商。请在设置 › 模型服务商中添加，或保持“未设置”以使用默认轻量模型。"
-    },
-    "opens": {
-      "folder": {
-        "both": "插件可以读取和更改这个文件夹里的内容。",
-        "read": "插件可以读取这个文件夹里的内容。",
-        "write": "插件可以更改这个文件夹里的内容。",
-        "nothing": "插件打不开主文件夹、整个磁盘或网络路径，请选择别的文件夹。",
-        "unchosen": "由你亲自选择后，插件才能打开这个文件夹。"
-      },
-      "file": {
-        "both": "插件可以读取和更改这个文件。",
-        "read": "插件可以读取这个文件。",
-        "write": "插件可以更改这个文件。",
-        "nothing": "插件打不开网络路径上的文件，请选择别的文件。",
-        "unchosen": "由你亲自选择后，插件才能打开这个文件。"
-      }
-    },
-    "background": {
-      "heading": "后台运行",
-      "start": "随 Oinas 启动",
-      "startNote": "Oinas 启动时加载它的脚本，并一直保持运行。",
-      "everyMinutes_other": "每 {{count}} 分钟唤醒一次",
-      "everyHours_other": "每 {{count}} 小时唤醒一次",
-      "once": "唤醒一次",
-      "next": "下次：{{when}}",
-      "waits": "打开这个插件后重新开始。",
-      "notYet": "还没有唤醒过",
-      "lastWoke": "上次唤醒：{{when}}",
-      "shortcut": "快捷键",
-      "shortcutNote": "插件打开时，在任何应用里都能用。"
-    },
-    "needs": {
-      "heading": "需要的插件",
-      "installed": "已安装",
-      "off": "已安装，但已关闭。打开后这个插件才能正常工作。",
-      "missing": "没有安装，这个插件可能无法正常工作。",
-      "unavailable": "没有找到可安装的版本，需要你自己添加后这个插件才能正常工作。",
-      "alsoInstalls": "同时安装 {{name}}",
-      "install_other": "安装 {{count}} 个插件"
-    },
-    "offers": {
-      "heading": "供其他插件使用",
-      "address": "其他插件用这个名字调用它：",
-      "copy": "复制名字"
-    },
-    "secret": {
-      "set": "已设置",
-      "notSet": "未设置",
-      "setAction": "设置",
-      "change": "更改",
-      "clear": "清除",
-      "save": "保存",
-      "cancel": "取消",
-      "placeholder": "粘贴密钥"
-    },
-    "diagnostics": {
-      "heading": "运行日志与诊断",
-      "recentOutput": "近期输出",
-      "entryCount_other": "{{count}} 条记录",
-      "errorCount_other": "{{count}} 条错误",
-      "hint": "内存中保留最近 {{limit}} 条日志，所有密钥均已自动脱敏。",
-      "filterLabel": "按日志级别筛选",
-      "filter": {
-        "all": "全部",
-        "warn": "警告",
-        "error": "错误"
-      },
-      "refresh": "刷新日志",
-      "copy": "复制诊断",
-      "copied": "诊断信息已复制",
-      "clear": "清空",
-      "loading": "正在加载日志…",
-      "empty": "暂无运行日志。",
-      "emptyFilter": "当前筛选条件下没有日志。"
-    },
-    "listen": {
-      "title": "接收请求",
-      "none": "没有打开的地址",
-      "noneNote": "插件的脚本需要时会打开一个。",
-      "off": "开启插件后才能使用。",
-      "onNetwork": "{{name}}（局域网）",
-      "copy": "复制 {{name}} 的地址",
-      "lan": "允许局域网访问",
-      "lanNote": "同一网络里的其他设备知道地址就能发请求。"
-    }
   },
   "skill": {
     "blocked": "这个技能装不了：{{reason}}。",
@@ -1387,7 +603,7 @@
       "back": "回到你的条目",
       "installOff": "要安装，请到它自己的条目页，不在这个预览里装。"
     },
-    "takenDownKept": "{{name}} 已从 Kettu 市场下架。装好的照常使用，不再更新。只有被 Kettu 召回的插件会关掉。",
+    "takenDownKept": "{{name}} 已从 Kettu 市场下架。装好的照常使用，不再更新。只有被 Kettu 召回的条目会关掉。",
     "byYou": "{{handle}} · 你",
     "trust": "社区",
     "kettu": "Kettu",
@@ -1395,7 +611,6 @@
     "onlyMe": "只有我",
     "kinds": {
       "mcp": "MCP 服务器",
-      "plugin": "插件",
       "skill": "技能",
       "workflow": "工作流"
     },
@@ -1418,7 +633,7 @@
     "ask": "让智能体发布",
     "askLine": "开一个会话来发布一个文件夹",
     "folderLine": "Oinas 检查后请你确认",
-    "askPrompt": "检查这个项目里的 Skill、插件或 MCP 服务器，把它发布到 Kettu 市场。",
+    "askPrompt": "检查这个项目里的 Skill 或 MCP 服务器，把它发布到 Kettu 市场。",
     "askVersionPromptAnywhere": "把 {{name}} 的新版本发布到 Kettu 市场，并写几句更新说明。",
     "me": {
       "storage": "私有存储：{{used}} / {{limit}}"
@@ -1444,8 +659,7 @@
     },
     "menu": {
       "listAgain": "重新上架",
-      "delete": "删除…",
-      "convert": "转换成 Kettu 插件"
+      "delete": "删除…"
     },
     "empty": {
       "title": "分享你为智能体做的东西",
@@ -1464,10 +678,7 @@
       "folder": {
         "checking": "正在检查 {{folder}}…",
         "nothing": "这里没有能发布的",
-        "nothingText": "Oinas 能发布带 SKILL.md、.claude-plugin 或 .codex-plugin 文件夹、或 server.json 的文件夹。",
-        "convertTitle": "这是 {{harness}} 的插件",
-        "convertText": "Kettu 市场收的是 Kettu 插件。Oinas 可以在它旁边的新文件夹里做出一个，这个文件夹不会改动。发布之前，你先看过带过来了什么。",
-        "convert": "转换成 Kettu 插件"
+        "nothingText": "Oinas 能发布带 SKILL.md、workflow.yaml、theme.json 或 server.json 的文件夹。"
       },
       "details": {
         "hint": {
@@ -1506,7 +717,7 @@
       "takenDown": "Kettu 已把它下架：{{reason}} 它不在市场里了，也不能再发新版本；你仍能修改它、撤回版本或删除它。",
       "missingTitle": "这不是你发布的",
       "missingText": "它可能已被删除。",
-      "closed": "这个 Claude Code 或 Codex 的插件不再接收新版本，也不能再安装。转换成 Kettu 插件就能接着发布；这一项本身保持原样。"
+      "closed": "这个 Claude Code 或 Codex 的插件不再接收新版本，也不能再安装；这一项本身保持原样。"
     },
     "checks": {
       "paths": {
@@ -1516,10 +727,6 @@
       "skill": {
         "title": "SKILL.md",
         "detail": "有名字和描述"
-      },
-      "plugin": {
-        "title": "plugin.json",
-        "detail": "{{harness}} 插件的清单"
       },
       "secrets": {
         "title": "没有密钥",
@@ -1584,8 +791,7 @@
     },
     "runtimeNote": {
       "workflows": "关闭后仅影响普通会话；运行中的工作流步骤仍会强制保留上报与选人工具。",
-      "bots": "关闭后仅影响普通会话；已启用的 Bot 主会话与工作会话仍保留协作所需工具。",
-      "plugins": "来自已安装的 Kettu 插件，请在「已安装 › 插件」页面管理。"
+      "bots": "关闭后仅影响普通会话；已启用的 Bot 主会话与工作会话仍保留协作所需工具。"
     },
     "contextCard": {
       "title": "上下文占用估算",
@@ -1613,8 +819,7 @@
       "routines": "定时任务",
       "mcp": "MCP 服务器",
       "bots": "Bots",
-      "ssh": "SSH 服务器",
-      "plugins": "插件"
+      "ssh": "SSH 服务器"
     },
     "new": "新",
     "whileSignedIn": "登录 Kettu 时提供",
@@ -1622,7 +827,6 @@
     "more": "+ 其他 {{count}} 个",
     "marketTools": {
       "marketplace_check": "读一个文件夹，认出它是什么，跑一遍发布时的检查。不上传。",
-      "marketplace_convert": "把 Claude Code 或 Codex 的插件转换成 Kettu 插件，写到它旁边的新文件夹里，原来的不会改动。",
       "marketplace_publish": "把一个文件夹发布成新的一项，或者你已有一项的新版本。",
       "marketplace_mine": "列出你发布的：版本、谁能看到、安装数和问题。",
       "marketplace_unlist": "把你的公开条目从市场下架，装了的人照常能用。",
@@ -2000,8 +1204,7 @@
       "heldBanner": "{{count}} 个工具在 {{date}} 变了，接受之前不交给智能体",
       "noteBanner": "{{count}} 个工具在 {{date}} 变了。来源可信，只提示，智能体照常能用。",
       "byAgentBanner": "{{count}} 个工具在 {{date}} 变了。这个服务器由各个智能体自己跑，Oinas 拦不住。",
-      "reviewChanges": "查看变化",
-      "secretsLine": "把它所属的插件填好以后，它才能启动。"
+      "reviewChanges": "查看变化"
     },
     "heldTag": "{{count}} 个工具有变化，已扣下",
     "changedTag": "{{count}} 个工具有变化",
@@ -2115,12 +1318,10 @@
     "attentionBar": "当前主机有 {{count}} 项需要处理",
     "attentionMcp": "MCP（{{count}}）",
     "attentionSkills": "技能（{{count}}）",
-    "attentionPlugins": "插件（{{count}}）",
     "searchInstalled": "筛选已安装项",
     "installedFilter": "已安装分类",
     "installedTabs": {
       "overview": "总览",
-      "plugins": "插件",
       "mcp": "MCP",
       "skills": "技能",
       "workflows": "工作流",
@@ -2128,7 +1329,6 @@
       "builtin": "内置与外部"
     },
     "overviewSub": {
-      "plugins": "已安装的 Kettu 插件",
       "mcp": "Oinas 内置与托管服务器",
       "skills": "托管技能与内置技能",
       "workflows": "本地工作流与审批状态",
@@ -2138,38 +1338,16 @@
     "commands": {
       "title": "斜杠命令",
       "openFolder": "打开目录",
-      "note": "来自本机 Oinas 命令目录与已装插件的 Markdown 命令定义。",
+      "note": "来自本机 Oinas 命令目录的 Markdown 命令定义。",
       "empty": "当前主机还没有自定义斜杠命令。"
     },
     "roles": {
       "title": "角色",
       "openFolder": "打开目录",
-      "note": "来自本机 Oinas 角色目录与已装插件的可复用会话角色。",
+      "note": "来自本机 Oinas 角色目录的可复用会话角色。",
       "empty": "当前主机还没有自定义角色。"
     },
     "publishHere": "发布到市场…",
-    "plugins": {
-      "thisComputer": "本机原生（This computer）",
-      "thisComputerNote": "在本机桌面端独立运行的客户端原生功能，可按需装卸。",
-      "workspaceAndAgent": "工作区与智能体（Workspace & Agent）",
-      "runtime": {
-        "all": "全部运行形态",
-        "native": "本机原生",
-        "workspace": "工作区与智能体",
-        "content": "纯内容包"
-      },
-      "sort": {
-        "official": "官方优先",
-        "popular": "热门优先",
-        "recent": "最近更新"
-      },
-      "scenarios": {
-        "desktop-ui": "桌面与交互",
-        "bots": "通讯与 Bot 渠道",
-        "devops": "项目管理与研发运维",
-        "productivity": "效率与实用工具"
-      }
-    },
     "workflows": {
       "importButton": "导入…",
       "scenarios": {
@@ -2464,10 +1642,6 @@
       "decideMany": "{{count}} 次",
       "stepYourAgent": "你的智能体"
     },
-    "plugin": {
-      "addsToKettu": "为 Oinas 添加",
-      "whatItAdds": "包含的能力"
-    },
     "adds": {
       "native": "自己的程序",
       "columns": "表格的列"
@@ -2476,10 +1650,10 @@
       "mcp": "通过地址或命令添加 MCP 服务器",
       "mcpDesc": "输入 URL，或 npx、uvx、docker 等启动命令",
       "github": "从 GitHub 仓库添加",
-      "githubDesc": "通过仓库链接添加技能、插件或工作流",
+      "githubDesc": "通过仓库链接添加技能或工作流",
       "thisComputer": "这台电脑",
       "folder": "从{{computer}}的文件夹添加",
-      "folderDesc": "选择技能、插件、工作流或 .mcpb 扩展包",
+      "folderDesc": "选择技能、工作流或 .mcpb 扩展包",
       "import": "导入智能体已配置的能力",
       "importFound_other": "在 {{agents}} 中发现 {{count}} 项",
       "importFoundGeneric_other": "在你的智能体中发现 {{count}} 项",
@@ -2540,7 +1714,7 @@
     },
     "signedOut": {
       "title": "与 Oinas 社区分享你的作品",
-      "body": "登录 Kettu 账号即可发布技能、工作流、插件和 MCP 服务器，并查看安装数据。不登录也可以自由浏览与安装。",
+      "body": "登录 Kettu 账号即可发布技能、工作流和 MCP 服务器，并查看安装数据。不登录也可以自由浏览与安装。",
       "createAccount": "创建账号",
       "card1Title": "一步完成发布",
       "card1Body": "直接选择已在使用的技能或工作流，Oinas 会在发布前自动完成检查。",
@@ -2569,13 +1743,13 @@
       }
     },
     "discover": {
-      "creatorBanner": "在本地或 GitHub 写好了插件、主题、Skill 或工作流？可直接安装调试，或发布到市场共享。",
+      "creatorBanner": "在本地或 GitHub 写好了主题、Skill 或工作流？可直接安装调试，或发布到市场共享。",
       "creatorAdd": "从 GitHub / 本地添加",
       "creatorPublish": "发布作品"
     },
     "smartAdd": {
       "title": "添加到{{computer}}",
-      "subtitle": "无需先选插件、主题还是 Skill——贴入链接或选择文件夹/文件后自动识别。",
+      "subtitle": "无需先选主题还是 Skill——贴入链接或选择文件夹/文件后自动识别。",
       "tabGithub": "GitHub 仓库",
       "tabGithubSub": "单包或多包自动扫描",
       "tabLocal": "本机文件夹 / 文件",
@@ -2585,7 +1759,7 @@
       "tabImport": "从 Agent 导入",
       "tabImportFound": "发现 {{count}} 项可导入",
       "tabImportNone": "扫描其他 Agent",
-      "githubEmpty": "该仓库中未发现可识别的 Kettu 插件、主题、Skill、工作流或 MCP 服务器。",
+      "githubEmpty": "该仓库中未发现可识别的主题、Skill、工作流或 MCP 服务器。",
       "summaryTools": "{{count}} 个工具",
       "summaryViews": "{{count}} 个面板",
       "summaryPerms": "{{count}} 项权限",
@@ -3097,8 +2271,7 @@
       "connectedOn": "已在 {{host}} 连接 {{name}}，所选智能体均可使用",
       "workflowInstalledOn": "已将 {{name}} 安装到 {{host}}，立即可用",
       "workflowAddedOn": "已将 {{name}} 添加到 {{host}}，批准后即可使用",
-      "themeInstalledOn": "已将主题「{{name}}」安装到 {{host}}",
-      "pluginInstalledOn": "已将插件「{{name}}」安装到 {{host}}"
+      "themeInstalledOn": "已将主题「{{name}}」安装到 {{host}}"
     },
     "remoteThemes": {
       "remove": "移除",
@@ -3118,12 +2291,6 @@
     },
     "skill": {
       "moreFiles_other": "及另外 {{count}} 个文件 · {{size}}"
-    },
-    "plugin": {
-      "worksWithBots": "你的 Bot",
-      "worksWithKettu": "Kettu",
-      "reachesNowhere": "无外网访问",
-      "whatItAdds": "它会给 Oinas 增加什么"
     },
     "workflow": {
       "anyAgent": "你已安装的任意智能体",
@@ -3256,17 +2423,11 @@
     "enterCodeAt": "请在以下页面输入验证码：",
     "waitingExpired": "验证码已过期 · 请取消后重试",
     "signInFailedTitle": "无法登录 {{name}}",
-    "installFailedTitle": "无法安装 {{name}}",
-    "plugin": {
-      "connectDomainTitle": "连接到 {{domain}}",
-      "connectDomainDetail": "仅通过 HTTPS 连接，不访问其他地址。",
-      "blockedTitle": "无法安装 {{name}}"
-    }
+    "installFailedTitle": "无法安装 {{name}}"
   },
   "installedView": {
     "signInAgain": "重新登录",
     "agentsCount_other": "{{count}} 个智能体",
-    "pluginAsksNewPermissions": "{{version}} 请求了新的权限。",
     "tabs": {
       "skills": "技能"
     },
@@ -3355,8 +2516,7 @@
       "settings": "设置",
       "computer": "桌面应用",
       "ssh": "SSH 服务器",
-      "reports": "问题反馈",
-      "plugins": "插件工具"
+      "reports": "问题反馈"
     },
     "groupDescriptions": {
       "sessions": "把活分给别的会话和智能体一起做",
@@ -3375,8 +2535,7 @@
       "settings": "帮你找设置、改设置，你开口才会动",
       "computer": "帮你操作这台电脑上的应用，你开口才会动",
       "ssh": "在你存好的服务器上跑命令、看文件",
-      "reports": "出了问题，帮你写好反馈，由你来发",
-      "plugins": "你装的插件带来的能力"
+      "reports": "出了问题，帮你写好反馈，由你来发"
     },
     "presetLines": {
       "full": "每一项都开，什么活都能干",
@@ -3502,7 +2661,6 @@
       "themesNote": "主题跟随你的账号出现在每台电脑上，所以这里不列出。每个窗口各自选择主题。",
       "empty": "这些电脑上还没有安装任何内容。",
       "kind": {
-        "plugins": "插件",
         "mcp": "MCP 服务器",
         "skills": "技能",
         "workflows": "工作流"
@@ -3541,7 +2699,6 @@
         "skillBody": "移除后，{{computer}} 上的智能体将不再使用该技能。随时可以重新安装。",
         "mcpBody": "{{computer}} 上的新会话将不再带上它，保存在 {{computer}} 上的密钥也会一起删除。",
         "mcpOauthBody": "{{computer}} 上的新会话将不再带上它，Oinas 也会在 {{computer}} 上退出它的登录并清除令牌。",
-        "pluginBody": "在 {{computer}} 上，它带来的内容会一起移除：技能、MCP 服务器、命令、角色和工作流。",
         "workflowBody": "将从 {{computer}} 的工作流库中删除它；正在运行的任务不受影响。"
       },
       "notConnected": "未连接",
@@ -3563,7 +2720,7 @@
         "folder": "选择文件夹",
         "zip": "选择 .zip 文件"
       },
-      "manifests": "Oinas 通过清单文件识别类型：SKILL.md、plugin.json、theme.json、workflow.yaml 或 server.json。",
+      "manifests": "Oinas 通过清单文件识别类型：SKILL.md、theme.json、workflow.yaml 或 server.json。",
       "formatGuide": "格式说明",
       "error": {
         "fetch": "无法拉取该仓库",
@@ -3658,7 +2815,7 @@
     "readyCount": "{{count}} 项可用",
     "readyAndChecked": "{{count}} 项可用 · {{time}}检查过",
     "upToDateTitle": "全部已是最新",
-    "upToDateSubtitle": "已安装的插件、技能、MCP 服务器、工作流和主题都已是最新版本。",
+    "upToDateSubtitle": "已安装的技能、MCP 服务器、工作流和主题都已是最新版本。",
     "upToDateChecked": "全部已是最新 · {{time}}检查过",
     "asksForMore": "请求更多权限",
     "autoUpdateNote": "不扩大已批准权限的更新会自动安装。你可以在此处更改：",
@@ -3781,7 +2938,6 @@
   "get": {
     "ready": {
       "installed": "已安装 {{name}}",
-      "pluginNeeds": "填好 {{setting}} 就能用",
       "chooseBotTitle": "给哪个 Bot 换头像？",
       "chooseBotBody": "选一个 Bot，会打开它的头像选择。",
       "undo": "撤销",
@@ -3836,7 +2992,6 @@
     },
     "uninstall": {
       "secrets": "{{names}}",
-      "neededBy_other": "{{names}}需要这个插件。卸载后，用到它的功能会失败。",
       "secretsNote": "钥匙串里保存的那一份。",
       "skills_other": "它带的 {{count}} 个技能",
       "servers_other": "它带的 {{count}} 个 MCP 服务器",
@@ -4062,39 +3217,6 @@
     "toastOneHost": "Kettu 召回了 {{host}} 上的 {{name}}，它已关掉",
     "toastMany": "Kettu 召回了 {{count}} 台电脑上的 {{name}}，它已关掉"
   },
-  "activity": {
-    "heading": "它做过什么",
-    "clear": "清空",
-    "clearTitle": "清空 {{name}} 做过的事？",
-    "clearBody": "这台电脑上的记录会删掉，找不回来。插件本身不变。",
-    "empty": "还没有。它连接过的地址、操作过的会话和别的事，做了就会列在这里。",
-    "note": "只记在这台电脑上，除非你附在报告里，不会发到别处。Oinas 只看得到插件通过 Oinas 做的事；它启动的程序（包括 MCP 服务器）自己做了什么，这里没有。",
-    "sent": "发出 {{size}}",
-    "received": "收到 {{size}}",
-    "read": "读取 {{size}}",
-    "written": "写入 {{size}}",
-    "tokens_other": "{{n}} token",
-    "times_other": "{{n}} 次",
-    "others": "其余合计",
-    "unnamed": "未命名",
-    "more_other": "再显示 {{n}} 条",
-    "kind": {
-      "network_other": "连接过 {{n}} 个地址",
-      "listen_other": "在 {{n}} 个地址接收过请求",
-      "command_other": "运行过 {{n}} 条命令",
-      "file-read_other": "读取过 {{n}} 个文件",
-      "file-write_other": "修改过 {{n}} 个文件",
-      "git_other": "操作过 {{n}} 个文件夹的 Git",
-      "session_other": "操作过 {{n}} 个会话",
-      "approval_other": "回答过 {{n}} 个请求",
-      "tool_other": "用过 Oinas 的 {{n}} 个工具",
-      "model_other": "调用过 {{n}} 个模型",
-      "setting_other": "改过 {{n}} 项设置",
-      "plugin_other": "用过 {{n}} 个其他插件",
-      "called_other": "被 {{n}} 个其他插件调用过",
-      "system_other": "用过 {{n}} 项系统功能"
-    }
-  },
   "report": {
     "signedOut": "登录 Kettu 后才能发送报告。",
     "reason": "原因",
@@ -4109,7 +3231,6 @@
     "attach": "附上它做过什么",
     "attachNote": "只有网站名、程序名和缩短的路径，不含会话标题。",
     "alsoSent": "还会发送",
-    "plugin": "插件",
     "source": "来源",
     "folder": "这台电脑上的文件夹",
     "fingerprint": "文件指纹",
@@ -4125,7 +3246,6 @@
       "tool": "Oinas 工具",
       "model": "模型",
       "setting": "设置",
-      "plugin": "插件",
       "system": "系统"
     }
   },
@@ -4164,7 +3284,6 @@
       "mcp": "MCP 服务器",
       "skills": "技能",
       "workflow": "工作流",
-      "plugins": "插件",
       "themes": "外观",
       "builtin": "Oinas 内置",
       "cards": "卡片"
@@ -4173,7 +3292,6 @@
       "mcp": "连上你在用的服务，智能体就能直接读写里面的内容。",
       "skills": "教智能体一种做法，用得上的时候它自己会用。",
       "workflow": "把一件事拆成几步按顺序做，关键的地方停下来等你。",
-      "plugins": "给 Oinas 加新功能，比如在 Telegram 里回你消息。",
       "themes": "换一套主题，或者给 Bot 换个头像。",
       "cards": "智能体在回复里能画的东西，用得上时它自己会画。"
     },
@@ -4181,7 +3299,6 @@
       "mcp": "MCP 服务器",
       "skill": "技能",
       "workflow": "工作流",
-      "plugin": "插件",
       "theme": "主题",
       "avatarPack": "Bot 头像",
       "card": "卡片"
@@ -4344,7 +3461,6 @@
       "key": "要填密钥",
       "keyOptional": "密钥可不填",
       "values": "要填几项",
-      "partOf": "所属插件",
       "scripts": "说明和脚本",
       "scope": "生效范围",
       "size": "大小",
@@ -4609,7 +3725,7 @@
       "found_other": "找到 {{value}} 项",
       "install_other": "安装 {{value}} 项",
       "usesUnasked": "可以不经询问使用 {{what}}",
-      "pickFolder": "选一个文件夹，插件、技能、主题、头像都认得",
+      "pickFolder": "选一个文件夹，技能、主题、头像都认得",
       "pickFile": "选一个主题或工作流文件",
       "chooseFolder": "选文件夹",
       "chooseFile": "选文件",
@@ -4837,7 +3953,7 @@
       "noInstalls": "还没有人安装",
       "installsWeek_other": "{{value}} 次安装，本周 {{week}}",
       "unlistedNote": "装了的人照常能用",
-      "emptyLine": "技能、插件、工作流、主题或头像，可以给所有人，也可以只给自己。",
+      "emptyLine": "技能、工作流、主题或头像，可以给所有人，也可以只给自己。",
       "withdrawLine": "市场上的文件会删掉，你电脑里的文件夹不受影响。",
       "closed": "它不能再发新版本",
       "heldTitle": "{{version}} 在审核",

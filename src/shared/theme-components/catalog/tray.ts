@@ -9,28 +9,26 @@ export const TRAY_COMPONENTS = {
       'A widget of the menu bar panel, in each of its sizes (from 0.1.99). Kettu arranges the widgets, keeps each to its place and draws the handles to move, resize and remove them. A press on one does `open`, except on `pages`, `limits` and the large `usage`, which hold several things to press.',
     fields: {
       kind: text(
-        '`new-session`, `open-kettu`, `pages`, `remote`, `island`, `sound`, `prevent-sleep`, `theme`, `usage`, `limits`, `routines` or `plugin`',
+        '`new-session`, `open-kettu`, `pages`, `remote`, `island`, `sound`, `prevent-sleep`, `theme`, `usage`, `limits` or `routines`',
       ),
       size: text(
-        'Columns by rows: `1x1`, `2x1` and `4x1` are one row, 50 pixels high, or 40 for a `4x1` of `new-session`, `routines` or a plugin; `2x2` is 108 high; `4x2` and `4x2-bars` are as high as what they show',
+        'Columns by rows: `1x1`, `2x1` and `4x1` are one row, 50 pixels high, or 40 for a `4x1` of `new-session` or `routines`; `2x2` is 108 high; `4x2` and `4x2-bars` are as high as what they show',
       ),
       state: text(
-        '`on`, `off`, `busy`, `warning` or `failed` for a switch; `ready`, `busy`, `empty` or `failed` for `usage`, `limits` and a plugin; `ready`, `busy`, `waiting` or `failed` for `routines`; `ready` for the rest',
+        '`on`, `off`, `busy`, `warning` or `failed` for a switch; `ready`, `busy`, `empty` or `failed` for `usage` and `limits`; `ready`, `busy`, `waiting` or `failed` for `routines`; `ready` for the rest',
       ),
-      title: text('Its name, or the line a plugin gives'),
+      title: text('Its name'),
       short: text('Its name or its state in a word or two, for the smallest size'),
       note: optional(text('How it stands, in words')),
       next: optional(text('When the next routine runs')),
       shortcut: optional(text('Its keys, such as `⌘N`')),
       settings: optional(text('What the button to its settings is called; only a switch has one')),
-      value: optional(text('Its figure, such as the cost of the range or the value of a plugin')),
+      value: optional(text('Its figure, such as the cost of the range')),
       unit: optional(text('What the figure of `usage` counts, in words')),
       detail: optional(text('What stands with the figure, such as the tokens')),
       saved: optional(text('What came from the prompt cache, or what that saved')),
       age: optional(text('How old what it shows is, once it is old')),
       refreshing: flag('Whether newer figures are being read'),
-      progress: optional(number('How far something of a plugin is, 0 to 100')),
-      tone: optional(text('Tone a plugin gives: `info`, `success`, `warning` or `danger`')),
       message: optional(text('What to say in place of the figures, when it is empty or failed')),
       hint: optional(text('A line under that')),
       button: optional(

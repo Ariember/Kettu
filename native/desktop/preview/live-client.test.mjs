@@ -165,7 +165,9 @@ export async function verifyLiveClient(LiveClient) {
     sessions: [...resume.sessions, ['removed', '00000000-0000-4000-9000-000000000001']],
   })
   assert.deepEqual(revived[0], catalog)
-  await next.restoreRows(resume)
+  const worktrees = { v: 1, nextVersion: 7 }
+  await next.restoreRows({ ...resume, worktrees })
+  assert.deepEqual(next.sleepState()?.worktrees, worktrees)
   assert.equal(paramsFor('sessions.create').length, 0)
   assert.equal(paramsFor('sessions.prompt').length, 0)
   await next.close()
@@ -2891,27 +2893,7 @@ export async function verifyAgentOrderAndRemoteClient(LiveClient, exportsObj = {
   await remoteClient.close()
 }
 
-async function verifyPluginMentionsAndRemoteMarket(LiveClient) {
-  const pluginId = 'p112233445566'
-  const mention = {
-    pluginId,
-    source: 'issues',
-    item: 'ENG-42',
-    word: 'ENG-42',
-    name: 'Fix GPUI scroll anchor',
-  }
-  const expectedMentionRef = {
-    type: 'ref',
-    ref: {
-      kind: 'plugin',
-      pluginId,
-      source: 'issues',
-      item: 'ENG-42',
-      word: 'ENG-42',
-      name: 'Fix GPUI scroll anchor',
-    },
-  }
-
+async function verifyRemoteMarketAndPrompts(LiveClient) {
   for (const remote of [false, true]) {
     const project = remote ? '/srv/remote-repo' : path.resolve('.')
     const createdSession = {
@@ -2991,33 +2973,6 @@ async function verifyPluginMentionsAndRemoteMarket(LiveClient) {
               thumb: null,
               blob: null,
             }
-          case 'plugins.refs':
-            return {
-              plugins: [
-                {
-                  pluginId,
-                  name: 'linear-helper',
-                  title: 'Linear Helper',
-                  revision: 'r1',
-                  mentions: [{ id: 'issues', title: { en: 'Issues' } }],
-                  links: [{ id: 'issue-link', patterns: ['https://linear.app/*/issue/{key}'] }],
-                  tools: [],
-                },
-              ],
-            }
-          case 'plugins.mentionSearch':
-            return {
-              ok: true,
-              items: [{ id: 'ENG-42', title: 'Fix GPUI scroll anchor', word: 'ENG-42' }],
-              truncated: false,
-            }
-          case 'plugins.linkCard':
-            return {
-              ok: true,
-              card: { template: 'summary', title: 'ENG-42: Fix GPUI scroll anchor' },
-            }
-          case 'plugins.resources':
-            return { items: [] }
           case 'avatarPacks.list':
             return { packs: [] }
           case 'bots.list':
@@ -3064,8 +3019,7 @@ async function verifyPluginMentionsAndRemoteMarket(LiveClient) {
         project,
         agent: 'codex',
         epoch: 1,
-        text: 'Create with @ENG-42',
-        pluginMentions: [mention],
+        text: 'Create session',
       }),
     )
     await client.drain()
@@ -3074,8 +3028,7 @@ async function verifyPluginMentionsAndRemoteMarket(LiveClient) {
         v: 1,
         id: 0,
         op: 'prompt',
-        text: 'Follow up @ENG-42',
-        pluginMentions: [mention],
+        text: 'Follow up',
         ...(remote
           ? { attachments: [{ kind: 'file', path: 'src/app.ts', size: 12, modified: 100 }] }
           : {}),
@@ -3088,54 +3041,32 @@ async function verifyPluginMentionsAndRemoteMarket(LiveClient) {
         op: 'queue',
         token: 9,
         now: false,
-        text: 'Queued @ENG-42',
-        pluginMentions: [mention],
+        text: 'Queued follow up',
       }),
     )
     await client.drain()
 
     const createCall = calls.find(([m]) => m === 'sessions.create')
-    assert.deepEqual(createCall?.[1]?.prompt, [
-      { type: 'text', text: 'Create with @ENG-42' },
-      expectedMentionRef,
-    ])
+    assert.deepEqual(createCall?.[1]?.prompt, [{ type: 'text', text: 'Create session' }])
     const promptCall = calls.find(([m]) => m === 'sessions.prompt')
     assert.ok(
       promptCall,
       `expected sessions.prompt (${remote ? 'remote' : 'local'}): ${JSON.stringify(frames)}`,
     )
-    assert.deepEqual(promptCall?.[1]?.content?.slice(0, 2), [
-      { type: 'text', text: 'Follow up @ENG-42' },
-      expectedMentionRef,
-    ])
+    assert.deepEqual(promptCall?.[1]?.content?.slice(0, 1), [{ type: 'text', text: 'Follow up' }])
     if (remote) {
-      assert.equal(promptCall?.[1]?.content?.[2]?.ref?.kind, 'attachment')
+      assert.equal(promptCall?.[1]?.content?.[1]?.ref?.kind, 'attachment')
     }
     const queueCall = calls.find(([m]) => m === 'sessions.queue')
     for (const call of [createCall, promptCall, queueCall]) {
       if (remote) assert.ok(call[1].requestId)
       else assert.equal('requestId' in call[1], false)
     }
-    assert.deepEqual(queueCall?.[1]?.content, [
-      { type: 'text', text: 'Queued @ENG-42' },
-      expectedMentionRef,
-    ])
+    assert.deepEqual(queueCall?.[1]?.content, [{ type: 'text', text: 'Queued follow up' }])
 
     if (remote) {
       frames.length = 0
       for (const [token, data] of [
-        [20, { action: 'contributions.refs' }],
-        [21, { action: 'contributions.mentionSearch', pluginId, source: 'issues', query: 'ENG' }],
-        [
-          22,
-          {
-            action: 'contributions.linkCard',
-            pluginId,
-            link: 'issue-link',
-            url: 'https://linear.app/eng/issue/ENG-42',
-          },
-        ],
-        [23, { action: 'contributions.resources', kind: 'commands' }],
         [24, { action: 'avatars.state' }],
         [25, { action: 'avatars.installFolder', path: '/srv/remote-avatars/pack' }],
       ]) {
@@ -3147,27 +3078,9 @@ async function verifyPluginMentionsAndRemoteMarket(LiveClient) {
       const byToken = new Map(
         frames.filter((f) => f.op === 'service' && f.service === 'market').map((f) => [f.token, f]),
       )
-      assert.equal(byToken.get(20)?.data?.supported, true)
-      assert.equal(byToken.get(20)?.data?.plugins?.[0]?.pluginId, pluginId)
-      assert.equal(byToken.get(21)?.data?.ok, true)
-      assert.equal(byToken.get(22)?.data?.ok, true)
-      assert.equal(byToken.get(23)?.data?.supported, true)
       assert.equal(byToken.get(24)?.data?.action, 'avatars.state')
       assert.equal(byToken.get(25)?.data?.ok, true)
       assert.equal(byToken.get(25)?.data?.pack?.id, 'remote-doodles')
-
-      frames.length = 0
-      client.receive({ type: 'plugins.changed' })
-      assert.ok(
-        frames.some(
-          (f) =>
-            f.op === 'service' &&
-            f.service === 'market' &&
-            f.token === 0 &&
-            f.data?.event === 'contributions.changed',
-        ),
-        'remote LiveClient must forward plugins.changed into contributions.changed',
-      )
     }
 
     await client.close()
@@ -3188,7 +3101,7 @@ if (import.meta.main) {
     await verifyTerminalRowAndReplyCommand(LiveClient)
     await verifySummaryCacheProjection(LiveClient)
     await verifyAgentOrderAndRemoteClient(LiveClient, module)
-    await verifyPluginMentionsAndRemoteMarket(LiveClient)
+    await verifyRemoteMarketAndPrompts(LiveClient)
   })
   console.log('Live client checks passed.')
 }

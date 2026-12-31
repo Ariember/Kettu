@@ -7,8 +7,7 @@ import path from 'node:path'
 
 const SECRET = 'secret-role-canary-9182'
 const HOST_ROLES_DIR = '/Users/private/Library/Application Support/Kettu/marketplace/roles'
-const PLUGIN_FILE =
-  '/Users/private/Library/Application Support/Kettu/marketplace/plugins/review/roles/security.md'
+const OUTSIDE_ROLE_FILE = '/Users/private/Library/Application Support/Kettu/outside/security.md'
 
 function makeHostRole(overrides = {}) {
   const slug = overrides.slug ?? 'code-reviewer'
@@ -36,29 +35,8 @@ export async function verifyLiveRoles(RolesService, PortRequestError) {
 
   const userStore = new Map()
   userStore.set('code-reviewer', makeHostRole())
-  const pluginRoles = [
-    makeHostRole({
-      ref: 'sec:security-auditor',
-      slug: 'security-auditor',
-      title: 'Security Auditor',
-      description: 'Checks auth and sandboxes',
-      suggests: { agent: 'claude-code' },
-      needs: { skills: ['threat-model'], mcp: ['sast'] },
-      body: 'Audit privilege boundaries carefully.',
-      origin: {
-        kind: 'plugin',
-        id: 'plugin.sec',
-        name: 'sec',
-        title: 'Security Pack',
-      },
-      file: PLUGIN_FILE,
-    }),
-  ]
 
-  const allRoles = () => [
-    ...[...userStore.values()].map((r) => structuredClone(r)),
-    ...pluginRoles.map((r) => structuredClone(r)),
-  ]
+  const allRoles = () => [...userStore.values()].map((r) => structuredClone(r))
 
   const ctx = {
     port: {
@@ -73,6 +51,25 @@ export async function verifyLiveRoles(RolesService, PortRequestError) {
             }
             if (malformedMode === 'envelope') return { roles: 'not-an-array' }
             if (malformedMode === 'item') return { roles: [{ slug: '../escape', ref: 'x' }] }
+            if (malformedMode === 'legacy_plugin') {
+              return {
+                roles: [
+                  ...allRoles(),
+                  makeHostRole({
+                    ref: 'sec:audit',
+                    slug: 'audit',
+                    origin: {
+                      kind: 'plugin',
+                      pluginId: 'legacy.sec',
+                      pluginName: 'sec',
+                      pluginTitle: 'Security Pack',
+                    },
+                    file: OUTSIDE_ROLE_FILE,
+                  }),
+                ],
+                rolesDir: HOST_ROLES_DIR,
+              }
+            }
             return {
               roles: allRoles(),
               rolesDir: HOST_ROLES_DIR,
@@ -142,7 +139,7 @@ export async function verifyLiveRoles(RolesService, PortRequestError) {
     )
     const show = (data) => viewer.handle(0, 1, { action: 'show', ...data })
     await assert.rejects(show({ slug: '../escape' }), { code: 'invalid_request' })
-    await assert.rejects(show({ path: PLUGIN_FILE }), { code: 'unexpected_field' })
+    await assert.rejects(show({ path: OUTSIDE_ROLE_FILE }), { code: 'unexpected_field' })
     await assert.rejects(show({ slug: 'security-auditor' }), { code: 'not_found' })
     assert.deepEqual(await show({}), { shown: true })
     const file = path.join(rolesDir, 'code-reviewer.md')
@@ -159,21 +156,18 @@ export async function verifyLiveRoles(RolesService, PortRequestError) {
     const serialized = JSON.stringify(value)
     assert.equal(serialized.includes(SECRET), false, 'secret leaked into wire payload')
     assert.equal(serialized.includes(HOST_ROLES_DIR), false, 'host rolesDir leaked')
-    assert.equal(serialized.includes(PLUGIN_FILE), false, 'host plugin file path leaked')
+    assert.equal(serialized.includes(OUTSIDE_ROLE_FILE), false, 'outside role file path leaked')
   }
 
-  // 1. Real list projects user & plugin roles without host file paths or unknown fields.
+  // 1. Real list projects user roles without host file paths or unknown fields.
   const listed = await service.handle(0, 1, { action: 'list' })
   assertNoLeak(listed)
-  assert.equal(listed.roles.length, 2)
+  assert.equal(listed.roles.length, 1)
   assert.equal(listed.roles[0].slug, 'code-reviewer')
   assert.equal(listed.roles[0].editable, true)
   assert.deepEqual(listed.roles[0].needs, { skills: ['review-kit'], mcp: ['github'] })
   assert.equal('file' in listed.roles[0], false)
   assert.equal('rolesDir' in listed, false)
-  assert.equal(listed.roles[1].origin.kind, 'plugin')
-  assert.equal(listed.roles[1].origin.pluginTitle, 'Security Pack')
-  assert.equal(listed.roles[1].editable, false)
 
   // 2. Host failures and malformed envelopes must surface errors (never fake empty list).
   failList = true
@@ -193,6 +187,12 @@ export async function verifyLiveRoles(RolesService, PortRequestError) {
   })
   malformedMode = 'item'
   await assert.rejects(() => service.handle(0, 4, { action: 'list' }), {
+    name: 'PreviewError',
+    code: 'request_failed',
+  })
+  // Legacy external host responses carrying removed plugin origins must fail closed.
+  malformedMode = 'legacy_plugin'
+  await assert.rejects(() => service.handle(0, 41, { action: 'list' }), {
     name: 'PreviewError',
     code: 'request_failed',
   })
@@ -304,7 +304,7 @@ export async function verifyLiveRoles(RolesService, PortRequestError) {
   assert.equal(created.refreshed, true)
   assert.equal(created.role.slug, 'architect')
   assert.deepEqual(created.role.needs, { skills: ['adr'], mcp: ['linear'] })
-  assert.equal(created.roles.length, 3)
+  assert.equal(created.roles.length, 2)
 
   // 5. Partial edit preserves existing role dependencies (`needs`) when omitted, and supports rename.
   const edited = await service.handle(0, 8, {
@@ -329,7 +329,7 @@ export async function verifyLiveRoles(RolesService, PortRequestError) {
     true,
   )
 
-  // 6. Edit rejects rename conflict, plugin role edit, and missing role edit.
+  // 6. Edit rejects rename conflict and missing role edit.
   await assert.rejects(
     () =>
       service.handle(0, 9, {
@@ -341,18 +341,6 @@ export async function verifyLiveRoles(RolesService, PortRequestError) {
         body: 'Cannot rename onto existing user slug.',
       }),
     { name: 'PreviewError', code: 'conflict' },
-  )
-  await assert.rejects(
-    () =>
-      service.handle(0, 10, {
-        action: 'save',
-        mode: 'edit',
-        previousSlug: 'security-auditor',
-        slug: 'security-auditor',
-        title: 'Plugin Override',
-        body: 'Cannot edit plugin role.',
-      }),
-    { name: 'PreviewError', code: 'operation_restricted' },
   )
   await assert.rejects(
     () =>
@@ -391,13 +379,9 @@ export async function verifyLiveRoles(RolesService, PortRequestError) {
   assert.equal(savedWithoutRefresh.refreshError, 'session_busy')
   assert.deepEqual(savedWithoutRefresh.role.needs, { skills: ['adr'], mcp: ['linear', 'github'] })
 
-  // 8. Delete requires explicit confirmation, blocks plugin roles, rejects missing, and reads back.
+  // 8. Delete requires explicit confirmation, rejects missing, and reads back.
   await assert.rejects(
     () => service.handle(0, 13, { action: 'delete', slug: 'architect', confirmed: false }),
-    { name: 'PreviewError', code: 'operation_restricted' },
-  )
-  await assert.rejects(
-    () => service.handle(0, 14, { action: 'delete', slug: 'security-auditor', confirmed: true }),
     { name: 'PreviewError', code: 'operation_restricted' },
   )
   await assert.rejects(

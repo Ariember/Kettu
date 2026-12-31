@@ -1245,6 +1245,43 @@ fn is_authorized_in_registered_project(
     }
 }
 
+// Project metadata and the Git view must agree about nested and added roots.
+pub(in crate::desktop) fn project_repositories(
+    path: &str,
+    folders: &[String],
+    ignored: &[String],
+    remembered: &[String],
+) -> Vec<Value> {
+    let record = ProjectRecord {
+        path: path.into(),
+        folders: folders.to_vec(),
+        ignore_repositories: ignored.to_vec(),
+        remembered_repositories: remembered.to_vec(),
+        archived: false,
+    };
+    let mut targets =
+        collect_registered_targets(&record, path, false, HOST_IS_WINDOWS, &super::run);
+    let mut rows = Vec::new();
+    let mut insert = |root: &str, source: &str, git: bool| {
+        let mut row = json!({"path":root,"name":safe_name(&folder_name(root, HOST_IS_WINDOWS), root),"source":source,"git":git});
+        if !is_existing_dir(root) {
+            row["missing"] = json!(true);
+        }
+        rows.push(row);
+    };
+    let has_root = targets.first().is_some_and(|target| target.root == path);
+    insert(path, "root", has_root);
+    for target in targets.drain(..).skip(usize::from(has_root)) {
+        insert(&target.root, target.source.as_str(), true);
+    }
+    for extra in folders {
+        if !is_in_repository(extra, HOST_IS_WINDOWS) || !is_existing_dir(extra) {
+            insert(extra, "added", false);
+        }
+    }
+    rows
+}
+
 fn collect_registered_targets<R>(
     record: &ProjectRecord,
     root_str: &str,

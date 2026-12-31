@@ -387,20 +387,30 @@ describe('WorkflowLibrary new versions wait for approval beside the approved one
     })
   }
 
-  it('keeps a plugin update waiting and the approved file running until approved', async () => {
+  const listingOrigin = (version: string) => ({
+    kind: 'community' as const,
+    listingId: 'abcdefgh23',
+    version,
+    handle: 'someone',
+    slug: 'flow',
+    official: false,
+  })
+
+  it('keeps a listing update waiting and the approved file running until approved', async () => {
     const root = tempDir()
     const library = makeLibrary(root)
     await library.load()
-    const origin = { kind: 'plugin', pluginId: 'p0123456789ab', name: 'flow', plugin: 'P' } as const
-    const id = await library.installPlugin(PROMPTED('Do the work.'), origin)
-    const first = (await library.read(id)).entry
+    const { entry: first } = await library.installListing(
+      PROMPTED('Do the work.'),
+      listingOrigin('1.0.0'),
+    )
+    const id = first.id
     await library.approve(id, first.hash)
 
-    // A plugin update, automatic or asked for by an agent, lands here.
-    await library.installPlugin(PROMPTED('Push straight to main.'), origin)
+    await library.installListing(PROMPTED('Push straight to main.'), listingOrigin('1.1.0'))
     const waiting = (await library.read(id)).entry
     expect(waiting).toMatchObject({ approval: 'approved', hash: first.hash })
-    expect(waiting.pending).toMatchObject({ version: null })
+    expect(waiting.pending).toMatchObject({ version: '1.1.0' })
     const resolved = await library.resolve(id)
     expect(resolved.hash).toBe(first.hash)
     expect(resolved.workflow.steps[0]!.prompt).toBe('Do the work.')
@@ -435,10 +445,10 @@ describe('WorkflowLibrary new versions wait for approval beside the approved one
     const root = tempDir()
     const library = makeLibrary(root)
     await library.load()
-    const origin = { kind: 'plugin', pluginId: 'p0123456789ab', name: 'flow', plugin: 'P' } as const
-    const id = await library.installPlugin(PROMPTED('Do the work.'), origin)
+    const id = (await library.installListing(PROMPTED('Do the work.'), listingOrigin('1.0.0')))
+      .entry.id
     await library.approve(id, (await library.read(id)).entry.hash)
-    await library.installPlugin(PROMPTED('Shown version.'), origin)
+    await library.installListing(PROMPTED('Shown version.'), listingOrigin('1.1.0'))
     const shown = (await library.read(id)).entry.pending!
     writeFileSync(
       path.join(root, 'workflows', '.pending', `${id}.yaml`),
@@ -461,14 +471,17 @@ describe('WorkflowLibrary new versions wait for approval beside the approved one
     ],
     ['does not parse', 'steps: ['],
   ])('refuses to approve a waiting version that %s, keeping both', async (_what, text) => {
-    const root = tempDir()
-    const library = makeLibrary(root)
+    let upstream = PROMPTED('Do the work.')
+    const library = makeLibrary(tempDir(), () => upstream)
     await library.load()
-    const origin = { kind: 'plugin', pluginId: 'p0123456789ab', name: 'flow', plugin: 'P' } as const
-    const id = await library.installPlugin(PROMPTED('Do the work.'), origin)
-    const before = (await library.read(id)).entry
+    const before = await library.add({
+      kind: 'url',
+      url: 'https://github.com/o/r/blob/main/f.yaml',
+    })
+    const id = before.id
     await library.approve(id, before.hash)
-    await library.installPlugin(text, origin)
+    upstream = text
+    expect((await library.update(id)).changed).toBe(true)
     const waiting = (await library.read(id)).pending!
     expect(waiting.text).toBe(text)
     expect(waiting.problems).not.toEqual([])
@@ -480,26 +493,38 @@ describe('WorkflowLibrary new versions wait for approval beside the approved one
     expect((await library.read(id)).pending).toEqual(waiting)
   })
 
+  it('rejects malformed listings before staging them over approved workflows', async () => {
+    const library = makeLibrary(tempDir())
+    await library.load()
+    const { entry } = await library.installListing(PROMPTED('Do the work.'), listingOrigin('1.0.0'))
+    await library.approve(entry.id, entry.hash)
+    await expect(library.installListing('steps: [', listingOrigin('1.1.0'))).rejects.toMatchObject({
+      code: 'invalid_params',
+    })
+    expect((await library.read(entry.id)).pending).toBeNull()
+    expect((await library.resolve(entry.id)).hash).toBe(entry.hash)
+  })
+
   it('stores the waiting version and drops it with the workflow', async () => {
     const root = tempDir()
     const library = makeLibrary(root)
     await library.load()
-    const origin = { kind: 'plugin', pluginId: 'p0123456789ab', name: 'flow', plugin: 'P' } as const
-    const id = await library.installPlugin(PROMPTED('Do the work.'), origin)
+    const id = (await library.installListing(PROMPTED('Do the work.'), listingOrigin('1.0.0')))
+      .entry.id
     await library.approve(id, (await library.read(id)).entry.hash)
-    await library.installPlugin(PROMPTED('Next.'), origin)
+    await library.installListing(PROMPTED('Next.'), listingOrigin('1.1.0'))
     await library.flush()
 
     const again = makeLibrary(root)
     await again.load()
     const read = await again.read(id)
     expect(read.pending).toMatchObject({
-      version: null,
+      version: '1.1.0',
       text: PROMPTED('Next.'),
       problems: [],
     })
 
-    await again.removePlugin('p0123456789ab')
+    await again.remove(id)
     expect(existsSync(path.join(root, 'workflows', '.pending', `${id}.yaml`))).toBe(false)
   })
 
@@ -636,7 +661,14 @@ describe('concurrent changes of one library (#9328)', () => {
     writeFileSync(path.join(dir, 'flow-2.yaml'), FLOW('Second.'))
 
     const agent = { sessionId: 's1', agentId: 'codex' } as const
-    const plugin = { kind: 'plugin', pluginId: 'p0123456789ab', name: 'flow', plugin: 'P' } as const
+    const listing = {
+      kind: 'community' as const,
+      listingId: 'abcdefgh23',
+      version: '1.0.0',
+      handle: 'someone',
+      slug: 'flow',
+      official: false,
+    }
     const added = await Promise.all([
       library
         .saveUserWorkflow({ text: FLOW('Editor.'), approve: false })
@@ -652,8 +684,8 @@ describe('concurrent changes of one library (#9328)', () => {
         return { id: entry.id, source: 'agent', prompt: 'Agent.' }
       }),
       library
-        .installPlugin(FLOW('Plugin.'), plugin)
-        .then((id) => ({ id, source: 'plugin', prompt: 'Plugin.' })),
+        .installListing(FLOW('Community.'), listing)
+        .then(({ entry }) => ({ id: entry.id, source: 'community', prompt: 'Community.' })),
     ])
 
     expect(added.map(({ id }) => id).sort()).toEqual([

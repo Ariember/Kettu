@@ -1,45 +1,33 @@
-// Kettu's memory: what agents learned about the user and a project, kept by the host in two layers
-// and handed to every agent the same way, whatever its harness.
+// Kettu's memory: what agents learned about the user, a project, or a Bot, kept by the host in
+// local Markdown layers and handed to every agent the same way, whatever its harness.
 
 import type { AgentId } from './agents'
-import {
-  isValidPluginMemoryEntryId,
-  type MemoryBackendId,
-  type MemoryLayerOverrides,
-  type MemoryProvidersConfig,
-  type MemoryProvidersPatch,
-  type MemoryProvidersUpdate,
-  type PluginMemoryBackendInfo,
-  type PluginMemoryBackendState,
-  type PluginMemoryCapabilities,
-} from './plugin-memory'
-
-export type {
-  MemoryBackendId,
-  MemoryLayerOverrides,
-  MemoryProvidersConfig,
-  MemoryProvidersPatch,
-  MemoryProvidersUpdate,
-  PluginMemoryBackendInfo,
-  PluginMemoryBackendState,
-  PluginMemoryCapabilities,
-}
 
 /** Global memory applies everywhere, project memory belongs to a repo, and bot memory belongs to a single Bot (priority: project > bot > global). */
 export type MemoryLayer = 'global' | 'project' | 'bot'
+
+/** All supported memory layers in canonical order. */
+export const MEMORY_LAYERS = ['global', 'project', 'bot'] as const satisfies readonly MemoryLayer[]
+
+const MEMORY_LAYER_SET: ReadonlySet<string> = new Set(MEMORY_LAYERS)
+
+/** Whether `value` is one of the 3 memory layers (`global`, `project`, `bot`). */
+export function isMemoryLayer(value: unknown): value is MemoryLayer {
+  return typeof value === 'string' && MEMORY_LAYER_SET.has(value)
+}
 
 /** Memory scope: global, per-project path, or per-Bot ID. */
 export type MemoryScope =
   { layer: 'global' } | { layer: 'project'; project: string } | { layer: 'bot'; botId: string }
 
-/** Who last wrote an entry: an agent in a session, a plugin (`plugin:<id>`), or the user when both are null. */
+/** Who last wrote an entry: an agent in a session, or the user when both are null. */
 export interface MemorySource {
   agentId: AgentId | null
   sessionId: string | null
 }
 
 export interface MemoryEntry {
-  /** Its file's name without `.md` for builtin entries, or the provider's entry ID; unique in its layer. */
+  /** Its file's name without `.md`; unique in its layer. */
   id: string
   title: string
   /** One line, the entry's line in the index every session is handed. */
@@ -48,9 +36,9 @@ export interface MemoryEntry {
   createdAt: number
   updatedAt: number
   source: MemorySource
-  /** True when the backing memory provider marks this entry read-only. */
+  /** True when the entry is marked read-only. */
   readOnly?: boolean
-  /** Optional `https://` link to view this entry in an external memory provider. */
+  /** Optional `https://` link associated with this entry. */
   externalUrl?: string
 }
 
@@ -62,6 +50,7 @@ export interface MemoryDraft {
 }
 
 export const MEMORY_ID = /^[a-z0-9][a-z0-9-]{0,63}$/
+export const MEMORY_ENTRY_ID = /^[A-Za-z0-9._:/-]{1,128}$/
 export const MEMORY_TITLE_CHARS = 80
 export const MEMORY_DESCRIPTION_CHARS = 200
 export const MEMORY_BODY_CHARS = 8_000
@@ -86,25 +75,8 @@ export interface MemoryProject {
   path: string
   name: string
   count: number
-  /**
-   * True when the count is not known: an external backend's is not eagerly fetched, and a built-in
-   * layer's folder could not be read.
-   */
+  /** True when the count is not known (for example, the folder could not be read). */
   countUnknown?: boolean
-}
-
-/** Availability state of a memory layer's effective backend. */
-export type MemoryLayerBackendState = PluginMemoryBackendState | 'missing'
-
-/** Effective backend resolution and health metadata for one memory layer. */
-export interface MemoryLayerBackendStatus {
-  backendId: MemoryBackendId
-  /** True when set via an explicit `layerOverrides` entry rather than inheriting `defaultBackend`. */
-  overridden: boolean
-  state: MemoryLayerBackendState
-  capabilities: PluginMemoryCapabilities | null
-  error?: string | null
-  statusText?: string | null
 }
 
 /** Paged memory query result returned by `memory.query`. */
@@ -113,17 +85,6 @@ export interface MemoryListResult {
   hasMore: boolean
   total?: number
   mode?: 'keyword' | 'semantic'
-}
-
-/** Live backend health probe returned by `memory.backendStatus`. */
-export interface MemoryBackendStatusResponse {
-  backendId: MemoryBackendId
-  state: MemoryLayerBackendState
-  healthy: boolean
-  summary?: string
-  counts?: { global?: number; project?: number; bot?: number }
-  quota?: { used?: number; limit?: number }
-  error?: string | null
 }
 
 /** What Settings › Memory shows first. */
@@ -135,17 +96,12 @@ export interface MemoryOverview {
   projects: MemoryProject[]
   /** Entries in the agents' own memories, for projects Kettu knows, not imported yet. */
   importable: number
-  /** Active backend routing configuration (`defaultBackend` and optional per-layer overrides). */
-  providers?: MemoryProvidersConfig
-  /** Installed memory backend plugins with their live state, layers, and capabilities. */
-  availableBackends?: PluginMemoryBackendInfo[]
-  /** Effective backend resolution and health state for each memory layer. */
-  layers?: Record<MemoryLayer, MemoryLayerBackendStatus>
 }
 
-/** Whether `value` is a valid memory entry ID (builtin or external backend ID). */
+/** Whether `value` is a valid memory entry ID (no path traversal segments). */
 export function isMemoryEntryId(value: unknown): value is string {
-  return isValidPluginMemoryEntryId(value)
+  if (typeof value !== 'string' || !MEMORY_ENTRY_ID.test(value)) return false
+  return !/(?:^|\/)\.\.(?:\/|$)/.test(value)
 }
 
 /** An entry an agent's own memory holds, as the import dialog lists it. */

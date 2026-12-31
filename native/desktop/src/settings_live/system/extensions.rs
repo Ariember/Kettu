@@ -44,10 +44,7 @@ impl ExtensionUpdateItem {
         !self.key.is_empty()
             && self.key.len() <= 240
             && !self.key.contains(char::is_control)
-            && matches!(
-                self.kind.as_str(),
-                "plugin" | "native" | "skill" | "mcp" | "workflow"
-            )
+            && matches!(self.kind.as_str(), "native" | "skill" | "mcp" | "workflow")
             && !self.id.is_empty()
             && self.id.len() <= 220
             && !self.id.contains(char::is_control)
@@ -325,7 +322,6 @@ impl State {
             InstalledFilter::All | InstalledFilter::Cards | InstalledFilter::Builtin => {
                 return None;
             }
-            InstalledFilter::Plugins => "plugins",
             InstalledFilter::Skills => "skills",
             InstalledFilter::Mcp => "mcp",
             InstalledFilter::Workflows => "workflows",
@@ -412,7 +408,7 @@ impl Workbench {
         }
         self.check_installed_updates(cx);
         self.request_live_market_overview(cx);
-        self.refresh_market_nativeext(false, cx);
+        self.refresh_market_nativeext(cx);
         cx.notify();
     }
 
@@ -442,7 +438,7 @@ impl Workbench {
                         self.notice(msg, cx);
                         if !self.is_remote_workspace() {
                             self.request_live_market_overview(cx);
-                            self.refresh_market_nativeext(false, cx);
+                            self.refresh_market_nativeext(cx);
                         }
                     }
                     Err(_) => {
@@ -541,8 +537,8 @@ impl Workbench {
             .map(|s| s.names.clone())
             .unwrap_or_else(|| {
                 t.tr(
-                    "Plugins, skills, servers, and workflows are managed in Marketplace.",
-                    "插件、技能、服务和工作流统一在市场中管理。",
+                    "Skills, MCP servers, and workflows are managed in Marketplace.",
+                    "技能、MCP 服务和工作流统一在市场中管理。",
                 )
                 .to_owned()
             });
@@ -699,7 +695,7 @@ mod tests {
             "names": "Remote Desktop, Alpha Skill",
             "failed": false,
             "byKind": {
-                "plugins": { "updates": 1, "attention": 0 },
+                "native": { "updates": 1, "attention": 0 },
                 "skills": { "updates": 1, "attention": 0 },
                 "workflows": { "updates": 0, "attention": 1 }
             },

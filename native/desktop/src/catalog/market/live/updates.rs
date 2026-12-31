@@ -1,5 +1,5 @@
-//! Multi-kind Marketplace Updates view covering all 6 extension kinds (plugins, Tier 3 native
-//! plugins, skills, MCP servers, and workflows), batch "Update all", and remote-host
+//! Multi-kind Marketplace Updates view covering supported extension kinds (Tier 3 native
+//! extensions, skills, MCP servers, and workflows), batch "Update all", and remote-host
 //! compatibility without contradictory "All caught up" states.
 
 use std::collections::HashSet;
@@ -18,7 +18,7 @@ use crate::catalog::widgets::{
     BtnSize, BtnVariant, PillTone, button_base, card_surface, item_tile_sized, status_pill,
     text_medium,
 };
-use crate::market_live::{ExtensionPanel, LiveDetailTarget, LiveInstalledPlugin, now_unix_ms};
+use crate::market_live::{ExtensionPanel, now_unix_ms};
 use crate::ui::{Theme, col, icon, row};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -47,7 +47,6 @@ struct UnifiedUpdateRow {
 
 fn collect_unified_updates(
     summary_items: &[ExtensionUpdateItem],
-    installed_plugins: &[LiveInstalledPlugin],
     remote: bool,
 ) -> Vec<UnifiedUpdateRow> {
     let mut rows: Vec<UnifiedUpdateRow> = Vec::new();
@@ -55,37 +54,11 @@ fn collect_unified_updates(
 
     if !remote {
         for item in summary_items {
-            if matches!(
-                item.kind.as_str(),
-                "plugin" | "native" | "skill" | "mcp" | "workflow"
-            ) && seen.insert(item.key.clone())
+            if matches!(item.kind.as_str(), "native" | "skill" | "mcp" | "workflow")
+                && seen.insert(item.key.clone())
             {
                 rows.push(UnifiedUpdateRow { item: item.clone() });
             }
-        }
-    }
-
-    for plugin in installed_plugins {
-        if !plugin.has_update && !plugin.has_held_update {
-            continue;
-        }
-        let key = format!("plugin:{}", plugin.id);
-        if seen.insert(key.clone()) {
-            rows.push(UnifiedUpdateRow {
-                item: ExtensionUpdateItem {
-                    key,
-                    kind: "plugin".to_owned(),
-                    id: plugin.id.clone(),
-                    title: plugin.title.clone(),
-                    current_version: plugin.version.clone(),
-                    next_version: None,
-                    needs_review: plugin.has_held_update,
-                    deferred: false,
-                    batch_eligible: !plugin.has_held_update
-                        && !plugin.development
-                        && !plugin.native,
-                },
-            });
         }
     }
 
@@ -95,7 +68,6 @@ fn collect_unified_updates(
 fn kind_badge_label(kind: &str, t: Theme) -> &'static str {
     match kind {
         "native" => t.tr("Native", "原生扩展"),
-        "plugin" => t.tr("Plugin", "插件"),
         "skill" => t.tr("Skill", "技能"),
         "mcp" => t.tr("MCP server", "MCP 服务器"),
         "workflow" => t.tr("Workflow", "工作流"),
@@ -109,7 +81,6 @@ fn tile_for_update_kind(kind: &str, id: &str) -> TileBrand {
         "native" => TileBrand::Kettu,
         "skill" => TileBrand::ReviewViolet,
         "workflow" => TileBrand::WorkflowTeal,
-        "plugin" => TileBrand::DesignTeal,
         _ => super::tile_for_brand(None, id, kind),
     }
 }
@@ -132,7 +103,7 @@ fn version_transition_label(current: Option<&str>, next: Option<&str>, t: Theme)
 impl Workbench {
     pub(super) fn render_live_market_updates(
         &self,
-        overview: &MarketOverview,
+        _overview: &MarketOverview,
         cx: &mut gpui::Context<Self>,
     ) -> Div {
         let t = self.theme;
@@ -145,7 +116,7 @@ impl Workbench {
 
         let summary_items: Vec<ExtensionUpdateItem> =
             serde_json::from_value(ext.validated_updates_value()).unwrap_or_default();
-        let unified = collect_unified_updates(&summary_items, &overview.plugins.installed, remote);
+        let unified = collect_unified_updates(&summary_items, remote);
         let native_fallback_count =
             if !remote && !unified.iter().any(|row| row.item.kind == "native") {
                 self.market_nativeext_pending_update_count()
@@ -256,8 +227,8 @@ impl Workbench {
                                 .line_height(px(18.))
                                 .text_color(t.c("shell-muted"))
                                 .child(t.tr(
-                                    "Showing updates for plugins on this remote host. Native extensions are updated on this computer.",
-                                    "当前显示此远端宿主机的插件更新。客户端原生扩展请在本机工作区更新。",
+                                    "Native extensions and local updates are managed on this computer.",
+                                    "原生扩展和本机更新请在本机工作区管理。",
                                 )),
                         ),
                 ),
@@ -270,25 +241,12 @@ impl Workbench {
             let mut rendered_rows: Vec<AnyElement> = Vec::with_capacity(total_rows);
             for (idx, row_data) in unified.iter().enumerate() {
                 let has_border = idx > 0;
-                if row_data.item.kind == "plugin"
-                    && let Some(plugin) = overview
-                        .plugins
-                        .installed
-                        .iter()
-                        .find(|p| p.id == row_data.item.id)
-                {
-                    rendered_rows.push(
-                        self.render_live_market_plugin_row(plugin, has_border, cx)
-                            .into_any_element(),
-                    );
-                } else {
-                    rendered_rows.push(self.render_multi_kind_update_row(
-                        &row_data.item,
-                        idx,
-                        has_border,
-                        cx,
-                    ));
-                }
+                rendered_rows.push(self.render_multi_kind_update_row(
+                    &row_data.item,
+                    idx,
+                    has_border,
+                    cx,
+                ));
             }
             if native_fallback_count > 0 {
                 let has_border = !rendered_rows.is_empty();
@@ -411,9 +369,9 @@ impl Workbench {
                             .text_size(px(t.ui))
                             .text_color(t.c("text-secondary"))
                             .child(t.tr(
-                                "Plugins, native extensions, skills, MCP servers, and workflows are up to date.",
-                                "插件、原生扩展、技能、MCP 服务器和工作流均已是最新版本。",
-                            )),
+                            "Native extensions, skills, MCP servers, and workflows are up to date.",
+                            "原生扩展、技能、MCP 服务器和工作流均已是最新版本。",
+                        )),
                     ),
             );
         }
@@ -639,9 +597,6 @@ fn open_update_item_page(
             this.live_market.extension_panel = Some(ExtensionPanel::Native);
             this.open_market_nativeext_plugin(id.to_owned(), window, cx);
         }
-        "plugin" => {
-            this.open_live_market_detail(LiveDetailTarget::InstalledPlugin(id.to_owned()), cx);
-        }
         "skill" => {
             this.show_market_skills(window, cx);
             this.open_market_skill_installed(id.to_owned(), window, cx);
@@ -660,25 +615,9 @@ fn open_update_item_page(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::market_live::LiveInstalledPlugin;
-    use serde_json::json;
-
-    fn sample_plugin(id: &str, has_update: bool, has_held_update: bool) -> LiveInstalledPlugin {
-        serde_json::from_value(json!({
-            "id": id,
-            "name": id,
-            "title": format!("Plugin {id}"),
-            "version": "1.0.0",
-            "hasUpdate": has_update,
-            "hasHeldUpdate": has_held_update,
-            "enabled": true,
-            "state": "ready"
-        }))
-        .expect("sample installed plugin")
-    }
 
     #[test]
-    fn collect_unified_updates_merges_and_deduplicates_all_six_kinds() {
+    fn collect_unified_updates_merges_supported_extension_kinds() {
         let summary_items = vec![
             ExtensionUpdateItem {
                 key: "plugin:p1".to_owned(),
@@ -703,6 +642,17 @@ mod tests {
                 batch_eligible: true,
             },
             ExtensionUpdateItem {
+                key: "skill:s1".to_owned(),
+                kind: "skill".to_owned(),
+                id: "s1".to_owned(),
+                title: "Review Skill".to_owned(),
+                current_version: Some("1.0.0".to_owned()),
+                next_version: Some("1.1.0".to_owned()),
+                needs_review: false,
+                deferred: false,
+                batch_eligible: true,
+            },
+            ExtensionUpdateItem {
                 key: "theme:th1".to_owned(),
                 kind: "theme".to_owned(),
                 id: "th1".to_owned(),
@@ -714,28 +664,19 @@ mod tests {
                 batch_eligible: true,
             },
         ];
-        let plugins = vec![
-            sample_plugin("p1", true, false),
-            sample_plugin("p2", false, true),
-        ];
 
-        let local = collect_unified_updates(&summary_items, &plugins, false);
-        assert_eq!(local.len(), 3);
+        let local = collect_unified_updates(&summary_items, false);
+        assert_eq!(local.len(), 2);
         assert!(
             local
                 .iter()
                 .any(|r| r.item.key == "native:sh.kettu.remote-desktop")
         );
+        assert!(local.iter().any(|r| r.item.key == "skill:s1"));
+        assert!(!local.iter().any(|r| r.item.kind == "plugin"));
         assert!(!local.iter().any(|r| r.item.key == "theme:th1"));
-        assert!(
-            local
-                .iter()
-                .any(|r| r.item.key == "plugin:p2" && r.item.needs_review)
-        );
 
-        // Remote workspace excludes local summary items and retains remote host plugins only.
-        let remote = collect_unified_updates(&summary_items, &plugins, true);
-        assert_eq!(remote.len(), 2);
-        assert!(remote.iter().all(|r| r.item.kind == "plugin"));
+        let remote = collect_unified_updates(&summary_items, true);
+        assert!(remote.is_empty());
     }
 }

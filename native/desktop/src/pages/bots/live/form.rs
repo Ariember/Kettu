@@ -255,8 +255,8 @@ impl Workbench {
         } else {
             (
                 t.tr(
-                    "Add channels and webhooks later in Settings › Channels & triggers",
-                    "入口和 Webhook 建好后在它的「设置 › 入口与触发」里加",
+                    "Add webhooks later on the Bot’s Overview tab",
+                    "创建后可在机器人的「概览」页添加 Webhook",
                 )
                 .into(),
                 false,

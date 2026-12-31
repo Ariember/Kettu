@@ -97,7 +97,6 @@ struct Registration {
 #[derive(Clone, Copy)]
 enum Target {
     Desktop(Action),
-    Plugin(u64),
 }
 
 impl Drop for Registration {
@@ -128,7 +127,6 @@ impl Binding {
 
 #[derive(Default)]
 pub(crate) struct State {
-    plugins: BTreeMap<u64, Registration>,
     bindings: [Binding; 4],
     manager: Option<Rc<GlobalHotKeyManager>>,
     was_active: bool,
@@ -181,7 +179,6 @@ impl State {
                             Target::Desktop(Action::CaptureArea) => {
                                 this.start_area_capture(true, window, cx)
                             }
-                            Target::Plugin(id) => this.plugin_desktop_event(id, "pressed", cx),
                         }
                     })),
                     Ok(Ok(()))
@@ -195,34 +192,6 @@ impl State {
             key: shortcut,
             _events: events,
         })
-    }
-
-    pub(crate) fn bind_plugin(
-        &mut self,
-        id: u64,
-        combo: &str,
-        window: &mut Window,
-        cx: &mut Context<Workbench>,
-    ) -> bool {
-        if wayland() || self.plugins.contains_key(&id) || self.plugins.len() >= 256 {
-            return false;
-        }
-        let Some(shortcut) = key(combo).filter(|k| !k.mods.is_empty()) else {
-            return false;
-        };
-        let Ok(reg) = self.register(shortcut, Target::Plugin(id), window, cx) else {
-            return false;
-        };
-        self.plugins.insert(id, reg);
-        true
-    }
-
-    pub(crate) fn release_plugin(&mut self, id: u64) {
-        self.plugins.remove(&id);
-    }
-
-    pub(crate) fn clear_plugins(&mut self) {
-        self.plugins.clear();
     }
 }
 
@@ -322,11 +291,10 @@ impl Workbench {
                 Err(status) => binding.status = status,
             }
         }
-        if state.plugins.is_empty()
-            && state
-                .bindings
-                .iter()
-                .all(|binding| binding.registration.is_none())
+        if state
+            .bindings
+            .iter()
+            .all(|binding| binding.registration.is_none())
         {
             state.manager = None;
         }

@@ -1,155 +1,19 @@
 //! Length-prefixed binary stream framing for Noise transports (SSH, WSL, direct TCP, loopback).
 //! Each frame is a 2-byte big-endian unsigned length prefix followed by the payload bytes.
 
+use kettu_host_core::transport::framer::{
+    DEFAULT_MAX_BUFFERED_BYTES, FramerError, StreamFramer,
+    encode_stream_frame as encode_frame_bytes,
+};
 use napi::Status;
 use napi::bindgen_prelude::{Buffer, Error, Result, Uint8Array};
 use napi_derive::napi;
 
-const HEADER_BYTES: usize = 2;
-const MAX_NOISE_MESSAGE: usize = u16::MAX as usize;
-const DEFAULT_MAX_BUFFERED_BYTES: usize = 4 * 1024 * 1024;
-const MAX_CONFIGURED_BUFFER_BYTES: usize = 64 * 1024 * 1024;
-
-// Limit JS objects as well as raw bytes when many tiny frames arrive together.
-const MAX_BATCH: usize = 128;
-const COMPACT_THRESHOLD: usize = 8 * 1024;
-const SHRINK_CAPACITY_THRESHOLD: usize = 128 * 1024;
-const SHRINK_TARGET_CAPACITY: usize = HEADER_BYTES + MAX_NOISE_MESSAGE;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FramerError {
-    MessageTooLong,
-    InvalidBufferLimit,
-    BufferLimitExceeded,
-}
-
 fn to_napi_error(error: FramerError) -> Error {
-    match error {
-        FramerError::MessageTooLong => Error::new(Status::InvalidArg, "Noise message is too long"),
-        FramerError::InvalidBufferLimit => {
-            Error::new(Status::InvalidArg, "Invalid stream framer buffer limit")
-        }
-        FramerError::BufferLimitExceeded => {
-            Error::from_reason("Stream framer buffer limit exceeded")
-        }
-    }
-}
-
-/// Frames one Noise message with its 2-byte big-endian length header in a single allocation.
-fn encode_frame_bytes(payload: &[u8]) -> std::result::Result<Vec<u8>, FramerError> {
-    let length = u16::try_from(payload.len()).map_err(|_| FramerError::MessageTooLong)?;
-    let mut framed = Vec::with_capacity(HEADER_BYTES + payload.len());
-    framed.extend_from_slice(&length.to_be_bytes());
-    framed.extend_from_slice(payload);
-    Ok(framed)
-}
-
-/// Incremental bounded deframer for 2-byte big-endian length-prefixed binary streams.
-struct StreamFramer {
-    pending: Vec<u8>,
-    head: usize,
-    max_buffered_bytes: usize,
-}
-
-impl StreamFramer {
-    fn new(max_buffered_bytes: usize) -> std::result::Result<Self, FramerError> {
-        if !(HEADER_BYTES..=MAX_CONFIGURED_BUFFER_BYTES).contains(&max_buffered_bytes) {
-            return Err(FramerError::InvalidBufferLimit);
-        }
-        Ok(Self {
-            pending: Vec::new(),
-            head: 0,
-            max_buffered_bytes,
-        })
-    }
-
-    fn buffered_len(&self) -> usize {
-        self.pending.len() - self.head
-    }
-
-    fn reset(&mut self) {
-        self.pending.clear();
-        self.pending.shrink_to_fit();
-        self.head = 0;
-    }
-
-    fn compact(&mut self) {
-        if self.head == 0 {
-            return;
-        }
-        let remaining = self.buffered_len();
-        if remaining == 0 {
-            self.pending.clear();
-        } else {
-            self.pending.copy_within(self.head.., 0);
-            self.pending.truncate(remaining);
-        }
-        self.head = 0;
-    }
-
-    fn maybe_shrink(&mut self) {
-        if self.pending.is_empty() && self.pending.capacity() > SHRINK_CAPACITY_THRESHOLD {
-            self.pending.shrink_to(SHRINK_TARGET_CAPACITY);
-        }
-    }
-
-    fn decode(bytes: &[u8]) -> (Vec<Vec<u8>>, usize) {
-        let mut out = Vec::new();
-        let mut consumed = 0;
-        while out.len() < MAX_BATCH && bytes.len() - consumed >= HEADER_BYTES {
-            let size = u16::from_be_bytes([bytes[consumed], bytes[consumed + 1]]) as usize;
-            let start = consumed + HEADER_BYTES;
-            let Some(frame) = bytes.get(start..start + size) else {
-                break;
-            };
-            out.push(frame.to_vec());
-            consumed = start + size;
-        }
-        (out, consumed)
-    }
-
-    /// Buffers raw bytes without decoding (used while a transport is paused).
-    fn buffer(&mut self, chunk: &[u8]) -> std::result::Result<(), FramerError> {
-        if chunk.is_empty() {
-            return Ok(());
-        }
-        let next_len = self
-            .buffered_len()
-            .checked_add(chunk.len())
-            .ok_or(FramerError::BufferLimitExceeded)?;
-        if next_len > self.max_buffered_bytes {
-            return Err(FramerError::BufferLimitExceeded);
-        }
-        if self.head > 0
-            && (self.head >= COMPACT_THRESHOLD
-                || self.pending.len().saturating_add(chunk.len()) > self.max_buffered_bytes)
-        {
-            self.compact();
-        }
-        self.pending.extend_from_slice(chunk);
-        Ok(())
-    }
-
-    fn drain(&mut self) -> Vec<Vec<u8>> {
-        let (out, consumed) = Self::decode(&self.pending[self.head..]);
-        self.head += consumed;
-        if self.head == self.pending.len() {
-            self.pending.clear();
-            self.head = 0;
-            self.maybe_shrink();
-        }
-        out
-    }
-
-    fn push(&mut self, chunk: &[u8]) -> std::result::Result<Vec<Vec<u8>>, FramerError> {
-        if self.buffered_len() > 0 {
-            self.buffer(chunk)?;
-            return Ok(self.drain());
-        }
-        // Whole frames in the incoming chunk need no intermediate copy.
-        let (out, consumed) = Self::decode(chunk);
-        self.buffer(&chunk[consumed..])?;
-        Ok(out)
+    if error.is_invalid_arg() {
+        Error::new(Status::InvalidArg, error.message())
+    } else {
+        Error::from_reason(error.message())
     }
 }
 
@@ -207,6 +71,10 @@ impl NativeStreamFramer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kettu_host_core::transport::framer::{
+        FRAME_HEADER_BYTES as HEADER_BYTES, MAX_BATCH, MAX_CONFIGURED_BUFFER_BYTES,
+        MAX_NOISE_MESSAGE,
+    };
 
     #[test]
     fn encodes_and_decodes_boundary_lengths() {

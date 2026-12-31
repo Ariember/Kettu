@@ -4,7 +4,7 @@ use super::{
 };
 use std::fs;
 
-fn ask(
+pub(super) fn ask(
     connection: &Connection,
     service: &'static str,
     token: u32,
@@ -106,7 +106,7 @@ fn terminal_input_can_complete_during_git_and_binding_changes_wait() {
             })
             .unwrap();
     }
-    let result = inbox.during_git(
+    let result = inbox.during_workspace_io(
         move || {
             started
                 .recv_timeout(Duration::from_secs(5))
@@ -152,6 +152,18 @@ fn git_and_pty_stay_native_until_an_explicit_wake() {
     assert_eq!(status["kind"], "repo");
     assert_eq!(status["branch"], "main");
     assert_eq!(status["files"][0]["path"], "story.txt");
+    let changes = request("files", 101, json!({"action":"changes"}), false).unwrap();
+    assert_eq!(changes["files"][0]["path"], "story.txt");
+    let file_diff = request(
+        "files",
+        102,
+        json!({"action":"diff","path":"story.txt"}),
+        false,
+    )
+    .unwrap();
+    assert_eq!(file_diff["kind"], "text");
+    assert_eq!(file_diff["additions"], 1);
+    assert_eq!(file_diff["deletions"], 1);
     let repos = request(
         "git",
         4,
@@ -262,14 +274,46 @@ fn git_and_pty_stay_native_until_an_explicit_wake() {
     });
     let result = request("terminal", 15, search, false).unwrap();
     assert!(result["total"].as_u64().unwrap() >= 1);
+    let manifest = ask(
+        &connection,
+        "settings",
+        103,
+        json!({"action":"themeState","icons":["Folder"]}),
+        false,
+    )
+    .unwrap();
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    pdf.resize(512 * 1024 + 16, b' ');
+    fs::write(folder.join("transfer.pdf"), &pdf).unwrap();
+    let start = request(
+        "files",
+        104,
+        json!({"action":"viewerPart","path":"transfer.pdf","offset":0,"stream":null}),
+        false,
+    )
+    .unwrap();
+    assert_eq!(start["end"], 512 * 1024);
     ask(
         &connection,
         "settings",
         16,
-        json!({"action":"siteVisits","op":"load"}),
+        json!({"action":"workflowSettings"}),
         true,
     )
     .unwrap();
+    let end = request("files", 105, json!({"action":"viewerPart","path":"transfer.pdf","offset":start["end"],"stream":start["stream"]}), true).unwrap();
+    assert_eq!(end["end"], pdf.len());
+    assert_eq!(end["stream"], start["stream"]);
+    let theme = &manifest["manifest"];
+    let preview = ask(
+        &connection,
+        "settings",
+        106,
+        json!({"action":"themePreview","id":theme["chosen"],"generation":theme["generation"]}),
+        true,
+    )
+    .unwrap();
+    assert_eq!(preview["preview"]["generation"], theme["generation"]);
     let result = request("terminal", 17, json!({"action":"list"}), true).unwrap();
     assert!(
         result["tabs"]
@@ -732,7 +776,7 @@ fn history_and_subrepo_diffs_survive_the_handoff_to_node() {
         &connection,
         "settings",
         8,
-        json!({"action":"siteVisits","op":"load"}),
+        json!({"action":"workflowSettings"}),
         true,
     )
     .unwrap();
@@ -760,4 +804,530 @@ fn history_and_subrepo_diffs_survive_the_handoff_to_node() {
     });
     assert_eq!(request(12, invalid, true).unwrap_err(), "invalid_request");
     finish(connection);
+}
+
+// Seed the current production schema before opening the isolated broker.
+fn seed_threads(profile: &Path, ids: &[&str]) {
+    let status = std::process::Command::new("node")
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .args(["--input-type=module", "-e", r#"
+import { withHostModules } from './native/desktop/preview/host-import.mjs'
+const [file, ...ids] = process.argv.slice(1)
+await withHostModules(async load => {
+  const { ThreadDb } = await load('../../../src/agent-host/threads/db.ts')
+  const { EMPTY_SESSION } = await load('../../../src/agent-host/threads/model.ts')
+  const db = ThreadDb.open(file, () => {}, Date.now)
+  try {
+    const entries = [
+      {kind:'user',id:'u1',content:[{type:'text',text:'Check the fixture'}]},
+      {kind:'agent',id:'a1',markdown:'Saved response',attachments:[],streaming:false},
+      {kind:'turn_end',id:'t1',stopReason:'end_turn',durationMs:1},
+    ].map((entry,pos) => ({pos,entry}))
+    for (const id of ids) db.write(id, {head:{agentId:'codex',acpSessionId:'saved-session'},session:EMPTY_SESSION,entries})
+  } finally {
+    db.close()
+  }
+})
+"#])
+        .arg(profile.join("state/threads.db"))
+        .args(ids)
+        .status()
+        .unwrap();
+    assert!(status.success(), "thread fixture initialization failed");
+}
+
+#[test]
+#[ignore = "checks worktree view versions across a real local host handoff"]
+fn worktree_version_and_scope_survive_the_handoff() {
+    let tmp = tempfile::tempdir().unwrap();
+    let parent = tmp.path().join("profile");
+    let repo = tmp.path().join("project");
+    fixture(&parent, &repo);
+    let checkout = tmp.path().join("project-worktrees").join("topic");
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let base = git(&["rev-parse", "HEAD"]);
+    git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "topic",
+        checkout.to_str().unwrap(),
+    ]);
+    let path = resolve_profile(Some(&parent), false).unwrap();
+    let lock = ProfileLock::acquire(&path).unwrap();
+    let now = now_ms();
+    fs::write(
+        path.join("state/sessions.json"),
+        serde_json::to_vec(&json!({
+            "version":1,"sessions":[{
+                "id":"worktree-example","agentId":"codex","acpSessionId":"saved-session",
+                "origin":"user","parentId":null,"projectPath":repo,"title":"Topic",
+                "createdAt":now-2000,"updatedAt":now-1000,"lastViewedAt":now-1000,
+                "description":null,"branch":null,
+                "worktree":{"path":checkout,"branch":"topic","base":"main","baseOid":base}
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    seed_threads(&path, &["worktree-example"]);
+    lock.release().unwrap();
+    let connection = cold(&parent);
+    connection
+        .commands
+        .send_blocking(CommandLine {
+            v: VERSION,
+            id: 0,
+            request: Request::Open {
+                epoch: 1,
+                session: "worktree-example".into(),
+            },
+        })
+        .unwrap();
+    let inspect = ask(
+        &connection,
+        "worktrees",
+        3,
+        json!({"action":"inspect"}),
+        false,
+    )
+    .unwrap();
+    assert_eq!(inspect["kind"], "worktree");
+    let view = &inspect["version"];
+    let file = ask(
+        &connection,
+        "files",
+        4,
+        json!({"action":"read","path":"story.txt","project":checkout,"editor":true}),
+        false,
+    )
+    .unwrap();
+    let checked_out = fs::read_to_string(checkout.join("story.txt")).unwrap();
+    assert_eq!(checked_out.lines().collect::<Vec<_>>(), ["one"]);
+    assert_eq!(file["text"], checked_out);
+    assert_ne!(
+        file["text"],
+        fs::read_to_string(repo.join("story.txt")).unwrap()
+    );
+    let log = json!({"action":"setupLog","version":view});
+    let local = ask(&connection, "worktrees", 5, log.clone(), false).unwrap();
+    ask(
+        &connection,
+        "settings",
+        6,
+        json!({"action":"workflowSettings"}),
+        true,
+    )
+    .unwrap();
+    let remote = ask(&connection, "worktrees", 7, log, true).unwrap();
+    assert_eq!(&remote["version"], view);
+    assert_eq!(local["log"], remote["log"]);
+    let fresh = ask(
+        &connection,
+        "worktrees",
+        8,
+        json!({"action":"inspect"}),
+        true,
+    )
+    .unwrap();
+    assert!(fresh["version"].as_u64().unwrap() > view.as_u64().unwrap());
+    assert!(
+        ask(
+            &connection,
+            "worktrees",
+            9,
+            json!({"action":"setupLog","version":view}),
+            true
+        )
+        .is_err()
+    );
+    finish(connection);
+}
+
+fn seed_archive(path: &Path, folder: &Path, with_active: bool) {
+    fs::create_dir_all(folder).unwrap();
+    fs::create_dir_all(path.join("state")).unwrap();
+    let now = now_ms();
+    fs::write(path.join("state/projects.json"), serde_json::to_vec(&json!({
+        "version":1,"projects":[{"path":folder,"name":"Fixture","addedAt":now-3000,"lastOpenedAt":now}]
+    })).unwrap()).unwrap();
+    let session = |id: &str, title: &str, archived_at: Option<i64>| {
+        json!({
+            "id":id,"agentId":"codex","acpSessionId":"saved-session",
+            "origin":"user","parentId":null,"projectPath":folder,"title":title,
+            "createdAt":now-2000,"updatedAt":now-1000,"archivedAt":archived_at,
+            "lastViewedAt":now-1000,"description":null,"branch":null
+        })
+    };
+    let mut sessions = vec![session("archived-example", "Handoff document", Some(now))];
+    let mut ids = vec!["archived-example"];
+    if with_active {
+        sessions.push(session("active-example", "Local notes", None));
+        ids.push("active-example");
+    }
+    fs::write(
+        path.join("state/sessions.json"),
+        serde_json::to_vec(&json!({
+            "version":1,"sessions":sessions
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    seed_threads(path, &ids);
+}
+
+#[test]
+#[ignore = "hands an archived search result to the real local service"]
+fn archive_search_preserves_only_read_access_after_waking_node() {
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = tmp.path().join("folder");
+    let parent = tmp.path().join("profile");
+    let path = resolve_profile(Some(&parent), false).unwrap();
+    let lock = ProfileLock::acquire(&path).unwrap();
+    fs::write(
+        path.join("settings.json"),
+        br#"{"version":1,"onboarding":{"done":true,"step":"welcome"}}"#,
+    )
+    .unwrap();
+    seed_archive(&path, &folder, false);
+    lock.release().unwrap();
+    let connection = cold(&parent);
+    let search = ask(
+        &connection,
+        "search",
+        3,
+        json!({
+            "action":"search","query":"handoff","includeArchived":true
+        }),
+        false,
+    )
+    .unwrap();
+    let results = &search["archives"];
+    let row = &results["items"][0];
+    assert_eq!(row["title"], "Handoff document");
+    ask(
+        &connection,
+        "settings",
+        4,
+        json!({"action":"workflowSettings"}),
+        true,
+    )
+    .unwrap();
+    let read = ask(&connection, "sessions", 5, json!({
+        "action":"archives","request":"read","key":row["key"],"revision":results["revision"],"older":false
+    }), true).unwrap();
+    assert_eq!(read["key"], row["key"]);
+    assert!(read["entries"].to_string().contains("Saved response"));
+    assert!(ask(&connection, "sessions", 6, json!({
+        "action":"archives","request":"restore","keys":[row["key"]],"revision":results["revision"],"confirmed":true
+    }), true).is_err());
+    finish(connection);
+}
+
+#[test]
+fn daily_services_share_the_locked_profile_and_never_wake_node() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("local workspace");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("story.txt"), "first\n").unwrap();
+    let parent = temp.path().join("local profile");
+    let connection = cold(&parent);
+    let token = std::cell::Cell::new(2);
+    let request = |service, data| {
+        token.set(token.get() + 1);
+        ask(&connection, service, token.get(), data, false)
+    };
+    let added = request("projects", json!({"action":"addProject","path":folder})).unwrap();
+    let handle = &added["project"]["handle"];
+    let path = &added["project"]["path"];
+    assert_eq!(added["project"]["name"], "local workspace");
+    let changes = request("projects", json!({"action":"folderChange"})).unwrap();
+    assert!(changes["change"]["current"].is_null());
+    let agent = request("files", json!({"action":"agentFolder","project":path})).unwrap();
+    assert_eq!(agent, json!({"folder":null}));
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    pdf.resize(512 * 1024 + 16, b' ');
+    fs::write(folder.join("preview.pdf"), &pdf).unwrap();
+    let first = request(
+        "files",
+        json!({"action":"viewerPart","project":path,"path":"preview.pdf","offset":0,"stream":null}),
+    )
+    .unwrap();
+    assert_eq!(first["mimeType"], "application/pdf");
+    assert_eq!(first["end"], 512 * 1024);
+    let last = request("files", json!({"action":"viewerPart","project":path,"path":"preview.pdf","offset":first["end"],"stream":first["stream"]})).unwrap();
+    assert_eq!(last["end"], pdf.len());
+    let deleted = request("files",json!({"action":"delete","project":path,"paths":["missing.txt"],"permanently":false,"confirmed":true})).unwrap();
+    assert_eq!(deleted["status"], "done");
+    assert!(request("files",json!({"action":"delete","project":path,"paths":["story.txt"],"permanently":false,"confirmed":false})).is_err());
+    let pinned = request(
+        "projects",
+        json!({"action":"pin","handle":handle,"pinned":true}),
+    )
+    .unwrap();
+    assert_eq!(&pinned["project"]["handle"], handle);
+    assert!(pinned["project"]["pinnedAt"].is_u64());
+    let read = request(
+        "files",
+        json!({"action":"read","project":path,"path":"story.txt","editor":true}),
+    )
+    .unwrap();
+    assert_eq!(read["text"], "first\n");
+    let write = json!({"action":"write","project":path,"path":"story.txt","editor":true,"version":read["version"],"text":"second\n"});
+    let written = request("files", write.clone()).unwrap();
+    assert_eq!(written["size"], 7);
+    let changes = request("files", json!({"action":"changes","project":path})).unwrap();
+    assert_eq!(changes, json!({"files":[],"truncated":false}));
+    assert!(request("files", write).is_err());
+    assert_eq!(
+        fs::read_to_string(folder.join("story.txt")).unwrap(),
+        "second\n"
+    );
+    request(
+        "settings",
+        json!({"action":"patch","patch":{"general":{"language":"zh-CN"}}}),
+    )
+    .unwrap();
+    let settings = request("settings", json!({"action":"get"})).unwrap();
+    assert_eq!(settings["general"]["language"], "zh-CN");
+    let system = request("settings", json!({"action":"systemName"})).unwrap();
+    assert!(
+        system["system"]
+            .as_str()
+            .is_some_and(|name| !name.is_empty())
+    );
+    let theme = request("settings", json!({"action":"themeState"})).unwrap();
+    assert!(theme["manifest"]["generation"].is_u64());
+    let visits = request("settings", json!({"action":"siteVisits","op":"load"})).unwrap();
+    assert!(visits.is_object());
+    let search = request("search", json!({"action":"search","query":"hello"})).unwrap();
+    assert_eq!(search["hits"], json!([]));
+    let usage = request("usage", json!({"action":"load","range":"7"})).unwrap();
+    assert!(usage.is_object());
+    for action in ["limits", "externalQuotas"] {
+        let cached = request("usage", json!({"action":action})).unwrap();
+        assert_eq!(cached["limits"], usage["limits"]);
+        assert_eq!(cached["quotaPrefs"], usage["quotaPrefs"]);
+    }
+    for service in ["sessions", "artifacts", "reminders", "routines"] {
+        let data = if service == "sessions" {
+            json!({"action":"list","page":0})
+        } else {
+            json!({"action":"list"})
+        };
+        let list = request(service, data).unwrap();
+        assert_eq!(list["action"], "list", "{service}");
+    }
+    let vault = request("ssh", json!({"action":"get"})).unwrap();
+    assert!(vault.is_object());
+    finish(connection);
+    let reopened = cold(&parent);
+    let settings = ask(&reopened, "settings", 3, json!({"action":"get"}), false).unwrap();
+    assert_eq!(settings["general"]["language"], "zh-CN");
+    let listed = ask(&reopened, "projects", 4, json!({"action":"list"}), false).unwrap();
+    assert_eq!(
+        listed["projects"][0]["pinnedAt"],
+        pinned["project"]["pinnedAt"]
+    );
+    finish(reopened);
+}
+
+#[test]
+fn opening_a_folder_at_launch_registers_it_without_starting_an_agent_host() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("opened from launch");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("live.txt"), "native").unwrap();
+    let connection = cold(&temp.path().join("desktop"));
+    for (id, path) in [(3, folder.clone()), (4, folder.join("live.txt"))] {
+        connection
+            .commands
+            .send_blocking(CommandLine {
+                v: VERSION,
+                id,
+                request: Request::AddProject {
+                    path: path.to_string_lossy().into_owned(),
+                },
+            })
+            .unwrap();
+        match receive(&connection, 10) {
+            Update::Project { id: 3, project } => {
+                assert_eq!(project.name, "opened from launch");
+                assert_eq!(id, 3);
+                let read = ask(
+                    &connection,
+                    "files",
+                    4,
+                    json!({"action":"read","project":project.path,"path":"live.txt","editor":true}),
+                    false,
+                )
+                .unwrap();
+                assert_eq!(read["text"], "native");
+            }
+            Update::Failure(_) => assert_eq!(id, 4),
+            _ => panic!("unexpected sidecar or launch response"),
+        }
+    }
+    let listed = ask(&connection, "projects", 5, json!({"action":"list"}), false).unwrap();
+    assert_eq!(listed["projects"].as_array().unwrap().len(), 1);
+    finish(connection);
+}
+
+#[test]
+fn an_overdue_reminder_is_delivered_once_without_starting_a_sidecar() {
+    let root = tempfile::tempdir().unwrap();
+    let path = resolve_profile(Some(root.path()), false).unwrap();
+    let _lock = ProfileLock::acquire(&path).unwrap();
+    let state = path.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let now = now_ms();
+    for (name, rows) in [
+        (
+            "sessions",
+            json!([{
+                "id":"sess-1", "agentId":"codex", "acpSessionId":"acp-1", "title":"Local", "origin":"user"
+            }]),
+        ),
+        (
+            "reminders",
+            json!([{
+                "id":"due-1","sessionId":"sess-1","at":now-1000, "setAt":now-2000,
+                "updatedAt":now-2000,"status":"pending"
+            }]),
+        ),
+    ] {
+        fs::write(
+            state.join(format!("{name}.json")),
+            serde_json::to_vec(&json!({"version":1,(name):rows})).unwrap(),
+        )
+        .unwrap();
+    }
+    let (responses, events) = bounded(4);
+    let mut local = Local::load(Target::Live { zh: false }, &path).unwrap();
+    assert!(local.wake.next().is_some_and(|at| at <= now_ms()));
+    // A listener that starts at the same time must receive the pending row.
+    let original = fs::read(state.join("reminders.json")).unwrap();
+    local.raw["remote"] = json!({"enabled":true});
+    local.reschedule(&path);
+    assert!(local.wake.host_due(now_ms()));
+    assert!(!local.poll_deadlines(&path, &responses).unwrap());
+    assert!(events.is_empty());
+    assert_eq!(fs::read(state.join("reminders.json")).unwrap(), original);
+    let mut local = Local::load(Target::Live { zh: false }, &path).unwrap();
+    assert!(local.dispatch_due(&path, &responses).unwrap());
+    let Update::Service(frame) = events.try_recv().unwrap().unwrap().update else {
+        panic!("missing reminder notification")
+    };
+    let (token, result) = frame.service_reply();
+    assert_eq!(token, 0);
+    let event = result.unwrap();
+    assert_eq!(event["event"], "changed");
+    assert_eq!(event["reminder"]["id"], "due-1");
+    assert_eq!(event["reminder"]["status"], "due");
+    let mut reopened = Local::load(Target::Live { zh: false }, &path).unwrap();
+    assert!(reopened.wake.next().is_none());
+    assert!(reopened.dispatch_due(&path, &responses).unwrap());
+    assert!(events.is_empty());
+}
+
+#[cfg(feature = "visual-tests")]
+impl crate::host::Host {
+    /// Drive the real local dispatcher with requests issued by the workbench.
+    /// Fail on the first request that would have started a sidecar.
+    pub(crate) fn native_fixture(
+        zh: bool,
+        with_history: bool,
+    ) -> (
+        Self,
+        Receiver<CommandLine>,
+        impl FnMut(
+            &mut crate::Workbench,
+            &mut gpui::Window,
+            &mut gpui::Context<crate::Workbench>,
+        ) -> Vec<String>,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let path = resolve_profile(Some(root.path()), false).unwrap();
+        let lock = ProfileLock::acquire(&path).unwrap();
+        fs::write(
+            path.join("settings.json"),
+            br#"{"version":1,"onboarding":{"done":true,"step":"welcome"}}"#,
+        )
+        .unwrap();
+        if with_history {
+            seed_archive(&path, &root.path().join("History"), true);
+        }
+        let (host, requests) = Self::fixture();
+        let (responses, events) = bounded(32);
+        let mut local = Local::load(Target::Live { zh }, &path).unwrap();
+        let catalog = catalog::catalog(&path).unwrap();
+        let mut resume = Resume::new(Some(&catalog));
+        let mut workspace = Workspace::new(&responses, Workspace::terminals(&responses));
+        workspace.directory = Directory::from_catalog(&catalog, &resume);
+        local.agents = Some(agents::agents(&path, &local.registered_agents()).unwrap());
+        native(&responses).unwrap();
+        for frame in [catalog, local.agents.clone().unwrap()] {
+            emit(&responses, serde_json::from_value(frame).unwrap()).unwrap();
+        }
+        (host, requests.clone(), move |app, window, cx| {
+            let _profile = (&lock, &root);
+            let mut sent = Vec::new();
+            let mut delegated = Vec::new();
+            let mut inbox = Inbox {
+                requests: &requests,
+                responses: &responses,
+                queued: VecDeque::new(),
+            };
+            loop {
+                while let Ok(event) = events.try_recv() {
+                    app.apply_update(event.unwrap().update, window, cx).unwrap();
+                }
+                let Some(command) = inbox
+                    .queued
+                    .pop_front()
+                    .or_else(|| requests.try_recv().ok())
+                else {
+                    break;
+                };
+                let action = match &command.request {
+                    Request::Service { service, data, .. } => {
+                        format!("{service}.{}", data["action"].as_str().unwrap_or_default())
+                    }
+                    _ => serde_json::to_value(&command).unwrap()["op"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                };
+                assert!(sent.len() < 100, "repeated request: {action}");
+                let Some(replies) =
+                    local.answer(&path, &mut resume, &command, &mut workspace, &mut inbox)
+                else {
+                    delegated.push(action);
+                    continue;
+                };
+                for reply in replies {
+                    if let Update::Service(frame) = &reply.update {
+                        assert_eq!(frame.local_error(), None, "{action}");
+                    }
+                    emit(&responses, reply).unwrap();
+                }
+                sent.push(action);
+            }
+            assert!(
+                delegated.is_empty(),
+                "unexpected sidecar for {delegated:?} after {sent:?}"
+            );
+            sent
+        })
+    }
 }

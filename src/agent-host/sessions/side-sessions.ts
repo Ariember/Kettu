@@ -24,6 +24,7 @@ import {
   type Patch,
   type SessionView,
   type ThreadEntry,
+  type ToolEntry,
 } from '@shared/thread'
 import type { SessionSummary } from '@shared/agent-host'
 import type { AgentRuntime } from '../agent-manager/deps'
@@ -47,7 +48,6 @@ import { forkSlice } from './fork'
 import type { Live } from './live'
 import { settled } from '../threads/model'
 import { unknownSession } from './notices'
-import { requestedTool } from './plugin-requests'
 import { mainNews, readUpTo, sideInstructions, sideReminder } from './side-prompt'
 import { SIDE_STOPPED, sideVerdict } from './side-gate'
 import type { SideRecord } from './side-record'
@@ -122,6 +122,24 @@ const FORKS_CLOSED = new Set(['claude-code', 'codex'])
 /** A digest's text at most, and what of the side chat it is written from. */
 const DIGEST_CHARS = 4_000
 const DIGEST_SOURCE_BYTES = 60_000
+
+/** The tool entry a request belongs to, with what the request itself adds to it. */
+function requestedTool(live: Live, request: PermissionRequest): ToolEntry | undefined {
+  const { patches } = request.output
+  const added = patches.find(
+    (patch) => patch.op === 'entry.add' && patch.entry.id === request.toolEntryId,
+  )
+  const base =
+    live.thread.byId[request.toolEntryId] ??
+    (added?.op === 'entry.add' ? (added.entry as ThreadEntry) : undefined)
+  if (base?.kind !== 'tool') return undefined
+  const updated = patches.find(
+    (patch) => patch.op === 'entry.update' && patch.id === request.toolEntryId,
+  )
+  return updated?.op === 'entry.update'
+    ? { ...base, ...(updated.changes as Partial<ToolEntry>) }
+    : base
+}
 
 export class SideSessions {
   constructor(private readonly host: SideSessionsHost) {}

@@ -761,15 +761,6 @@ impl Workbench {
             }
             return true;
         }
-        if event == "skillsPluginsChanged" {
-            if self.live_market.skills.snapshot.is_some() {
-                self.request_skills_state(false, cx);
-            }
-            if let Some(target) = self.live_market.skills.active_detail.clone() {
-                self.open_skill_detail_target(target, cx);
-            }
-            return true;
-        }
         false
     }
 

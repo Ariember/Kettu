@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use kettu_host_core::transport::transfer::finalize_sha256_hex;
 use napi::bindgen_prelude::{Buffer, Env, Error, PromiseRaw, Result};
 use napi_derive::napi;
 use sha2::{Digest, Sha256};
@@ -18,7 +19,8 @@ use crate::host_paths::{
 
 use super::{
     DEFAULT_CHUNK_BYTES, FileWorker, MAX_CHUNK_BYTES, TransferError, TransferResult,
-    canonicalize_strip, os_error_code, parse_safe_u64,
+    canonicalize_strip, os_error_code, parse_safe_u64, transfer_error_from_io,
+    transfer_error_into_napi,
 };
 
 #[napi(object)]
@@ -88,7 +90,7 @@ fn map_open_io_error(err: &io::Error, detail: &'static str) -> TransferError {
         "ENOENT" | "ENOTDIR" => TransferError::NotFound,
         "EACCES" | "EPERM" => TransferError::Forbidden,
         "EISDIR" => TransferError::IsDirectory,
-        _ => TransferError::from_io(err, detail),
+        _ => transfer_error_from_io(err, detail),
     }
 }
 
@@ -237,7 +239,7 @@ impl DownloadState {
                 return Err(TransferError::Closed);
             }
             let n = read_once_at(&self.file, &mut buf[filled..], file_offset + filled as u64)
-                .map_err(|e| TransferError::from_io(&e, "Failed to read file chunk"))?;
+                .map_err(|e| transfer_error_from_io(&e, "Failed to read file chunk"))?;
             if n == 0 {
                 break;
             }
@@ -282,7 +284,7 @@ impl DownloadState {
             }
             let want = remaining.min(scratch.len() as u64) as usize;
             let n = read_once_at(&self.file, &mut scratch[..want], pos)
-                .map_err(|e| TransferError::from_io(&e, "Failed to hash file"))?;
+                .map_err(|e| transfer_error_from_io(&e, "Failed to hash file"))?;
             if n == 0 {
                 return Err(TransferError::EndedEarly {
                     sent: self.length - remaining,
@@ -293,13 +295,7 @@ impl DownloadState {
             pos += n as u64;
             remaining -= n as u64;
         }
-        let digest = hasher.finalize();
-        let mut hex = String::with_capacity(64);
-        for byte in digest {
-            use std::fmt::Write as _;
-            let _ = write!(&mut hex, "{byte:02x}");
-        }
-        Ok(hex)
+        Ok(finalize_sha256_hex(hasher))
     }
 }
 
@@ -398,7 +394,7 @@ impl NativeTransferReader {
             relative_offset,
             "relativeOffset must be a non-negative safe integer",
         )
-        .map_err(TransferError::into_napi)?;
+        .map_err(transfer_error_into_napi)?;
         let want = (count as usize).min(MAX_CHUNK_BYTES);
         let inner = Arc::clone(&self.inner);
         env.spawn_future(async move { inner.read_at(rel, want).await })
@@ -438,12 +434,12 @@ pub fn transfer_open_download_file<'env>(
     path: String,
     options: Option<NativeDownloadOpenOptions>,
 ) -> Result<PromiseRaw<'env, NativeTransferReader>> {
-    let params = DownloadOpenParams::from_options(options).map_err(TransferError::into_napi)?;
+    let params = DownloadOpenParams::from_options(options).map_err(transfer_error_into_napi)?;
     env.spawn_future(async move {
         let state = tokio::task::spawn_blocking(move || DownloadState::open(&path, params))
             .await
             .map_err(|_| Error::from_reason("TRANSFER_IO:EIO: Download open task failed"))?
-            .map_err(TransferError::into_napi)?;
+            .map_err(transfer_error_into_napi)?;
         Ok(NativeTransferReader {
             inner: Arc::new(ReaderShared::new(state)),
         })

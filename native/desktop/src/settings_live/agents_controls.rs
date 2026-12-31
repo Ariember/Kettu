@@ -861,11 +861,9 @@ impl Workbench {
             && page.role_key.as_ref().is_some_and(|(e, rev, prev)| {
                 *e == epoch
                     && *rev == revision
-                    && prev.iter().eq(self
-                        .live_roles
-                        .user_roles()
-                        .chain(self.live_roles.plugin_roles())
-                        .map(|role| &role.suggests))
+                    && prev
+                        .iter()
+                        .eq(self.live_roles.user_roles().map(|role| &role.suggests))
             })
         {
             return;
@@ -873,7 +871,6 @@ impl Workbench {
         let roles: Vec<_> = self
             .live_roles
             .user_roles()
-            .chain(self.live_roles.plugin_roles())
             .map(|role| role.suggests.clone())
             .collect();
         let values: Vec<_> = roles

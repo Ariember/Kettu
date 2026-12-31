@@ -6,31 +6,19 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { botChats } from '@shared/bots'
-import { botChannelKey } from '@shared/plugin-bot-channels'
 import { DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
 import type { FromChannel, UserContent } from '@shared/thread'
-import type { InstalledBotChannel } from '../plugins/service'
+import type { BotChannelDefinition } from './channels/types'
 import { BotManager } from './manager'
 import { CHANNEL_TURN_MS } from './channel-order'
 import { BotStorage } from './storage'
 
-const TG = 'p111111111111'
-const TG_KEY = botChannelKey(TG, 'telegram')
-const GH = 'p222222222222'
-const GH_KEY = botChannelKey(GH, 'github')
+const TG_KEY = 'plugin:telegram:telegram'
+const GH_KEY = 'plugin:github:github'
 
-const plugin = {
-  pluginIcon: null,
-  permissions: ['bots.bridge'],
-  missingRequiredSettings: [],
-} satisfies Partial<InstalledBotChannel>
-
-const telegram: InstalledBotChannel = {
-  ...plugin,
+const telegram: BotChannelDefinition = {
   channelKey: TG_KEY,
-  pluginId: TG,
-  pluginName: 'telegram-bot',
-  pluginTitle: 'Telegram',
+  title: 'Telegram',
   channel: {
     id: 'telegram',
     title: { en: 'Telegram' },
@@ -43,12 +31,9 @@ const telegram: InstalledBotChannel = {
   },
 }
 
-const github: InstalledBotChannel = {
-  ...plugin,
+const github: BotChannelDefinition = {
   channelKey: GH_KEY,
-  pluginId: GH,
-  pluginName: 'github-bot',
-  pluginTitle: 'GitHub',
+  title: 'GitHub',
   channel: {
     id: 'github',
     title: { en: 'GitHub' },
@@ -141,8 +126,8 @@ describe('messages of one channel conversation', () => {
         addHandoffEntry: () => null,
         updateHandoffEntry: () => {},
       },
-      channelPlugins: {
-        installedChannels: () => [telegram, github],
+      channelTransport: {
+        channels: () => [telegram, github],
         lendFiles: () => {
           throw new Error('No files are sent here')
         },
@@ -176,8 +161,7 @@ describe('messages of one channel conversation', () => {
       .connections!.find((c) => c.botId === bot.id)!
     let n = 0
     const say = (text: string, over: Record<string, unknown> = {}) =>
-      manager.channels.handlePluginInbound(TG, {
-        channel: 'telegram',
+      manager.channels.receiveInbound(TG_KEY, {
         connection: conn.id,
         dedupId: `m-${++n}`,
         chatId: 'dm-1',
@@ -203,8 +187,7 @@ describe('messages of one channel conversation', () => {
     await manager.bindChannel(bot.id, GH_KEY, { enabled: true, maxLevel: 'full' })
     let n = 0
     const comment = (text: string, over: Record<string, unknown> = {}) =>
-      manager.channels.handlePluginInbound(GH, {
-        channel: 'github',
+      manager.channels.receiveInbound(GH_KEY, {
         dedupId: `gh-${++n}`,
         chatId: 'KettuAI/Kettu',
         threadId: 'pr-12',

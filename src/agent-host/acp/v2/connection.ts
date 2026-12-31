@@ -84,7 +84,6 @@ import {
   hasToolContent,
   isStopReason,
   mergeConfig,
-  previewContext,
   type MapperOutput,
 } from '../../session-updates'
 import { AcpMetrics } from '../acp-metrics'
@@ -810,30 +809,6 @@ export class AcpV2Connection implements AgentConnection {
             mappedOptions.find((option) => option.kind === 'allow_once') ??
             mappedOptions.find((option) => option.kind === 'allow_always')
           if (allowOption) {
-            // Respect PLUG-7: permission plugins may still deny before auto-allowing.
-            if (target.hasPermissionPlugins?.() && target.checkPermissionPlugin) {
-              const mapped = mapV2PermissionRequest(permissionParams, previewContext(context), {
-                sessionId: ctx.params.sessionId,
-                terminals: this.terminals,
-                echoedUserMessages: run.echoedUserMessages,
-              })
-              const denied = await target.checkPermissionPlugin(
-                {
-                  toolCallId: mapped.toolCallId,
-                  toolEntryId: mapped.entryId,
-                  output: mapped.output,
-                  options: mapped.options,
-                  ...(mapped.reason ? { reason: mapped.reason } : {}),
-                },
-                ctx.signal,
-              )
-              if (denied !== null) {
-                const picked = optionAnswer(denied)
-                return picked === 'cancelled'
-                  ? { outcome: { outcome: 'cancelled' as const } }
-                  : { outcome: { outcome: 'selected' as const, optionId: picked.optionId } }
-              }
-            }
             return { outcome: { outcome: 'selected' as const, optionId: allowOption.id } }
           }
         }

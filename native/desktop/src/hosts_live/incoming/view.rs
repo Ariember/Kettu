@@ -394,11 +394,11 @@ fn render_identity(app: &Workbench, s: &Snapshot, cx: &mut Context<Workbench>) -
             if app.live.is_some() {
                 app.ensure_live_market_loaded(cx);
                 app.live_market.space = Some(MarketSpace::Discover);
-                app.live_market.discover_kind = Some(MarketKindFilter::Plugins);
+                app.live_market.discover_kind = Some(MarketKindFilter::All);
                 app.open_live_market_detail(LiveDetailTarget::RemoteDesktop, cx);
             } else {
                 app.catalog.market_space = MarketSpace::Discover;
-                app.catalog.discover_kind = MarketKindFilter::Plugins;
+                app.catalog.discover_kind = MarketKindFilter::All;
                 app.catalog.market_view =
                     MarketSubView::ItemDetail(REMOTE_DESKTOP_PLUGIN_ID.to_owned());
             }

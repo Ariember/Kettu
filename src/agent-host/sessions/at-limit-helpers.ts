@@ -26,13 +26,11 @@ import type {
   UserContent,
 } from '@shared/thread'
 import type { PortDevice } from '@shared/remote/device'
-import type { PluginRoute } from '../plugin-runtime/hooks'
 import type { SessionRecord } from '../storage'
 import type { ThreadPage } from '../threads/model'
 import type { ThreadStore } from '../threads/store'
 import type { SessionManagerDeps } from './deps'
 import type { Live, Turn } from './live'
-import type { PluginRouting } from './plugin-routing'
 
 export type UserEntry = Extract<ThreadEntry, { kind: 'user' }>
 export type MessageFrom = UserEntry['from']
@@ -107,24 +105,6 @@ export function toSelectedBackup(choice: AtLimitTakeoverChoice): SelectedLimitBa
   }
 }
 
-/**
- * The stand-ins a plugin may route a turn to: accounts of the same agent with the same model. The
- * steps to other agents are the user's choice for a used-up quota, not for a plugin's.
- */
-export function routableAccounts(
-  current: { agentId: AgentId; model: string | null },
-  accounts: SelectedLimitBackupAccount[],
-): SelectedLimitBackupAccount[] {
-  const { agentId, model } = current
-  if (model === null) return []
-  const canonical = normalizeCanonicalModelId(model) || model
-  return accounts.filter(
-    (account) =>
-      harnessOf(account.agentId) === harnessOf(agentId) &&
-      (account.modelValue === model || account.canonicalModelId === canonical),
-  )
-}
-
 /** Merges pre-send switch target options without leaking incompatible options across harnesses. */
 export function preSendSwitchOptions(
   preSendSwitch: CreateSwitch,
@@ -143,13 +123,11 @@ export interface CreateSwitch {
   backup: SelectedLimitBackupAccount
   takeover?: AtLimitTakeoverChoice
   skipped?: AtLimitSkippedStep[]
-  why:
-    | PluginRoute
-    | {
-        reason: PreSendAccountSwitchReason
-        limit: LastTurnLimit | null
-        preSend: true
-      }
+  why: {
+    reason: PreSendAccountSwitchReason
+    limit: LastTurnLimit | null
+    preSend: true
+  }
 }
 
 export interface AtLimitHost {
@@ -157,7 +135,6 @@ export interface AtLimitHost {
   readonly records: Map<string, SessionRecord>
   readonly live: Map<string, Live>
   readonly nonLimitFailedTurns: Set<string>
-  readonly pluginRouting: () => PluginRouting
   isStopped(): boolean
   now(): number
   isArchived(record: SessionRecord): boolean

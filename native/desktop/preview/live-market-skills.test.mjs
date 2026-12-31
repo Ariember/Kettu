@@ -46,15 +46,6 @@ export async function verifyLiveMarketSkills({
       writeQueue = run.catch(() => {})
       return run
     },
-    applyPluginMarketplaceEdit(edit) {
-      return this.mutate((current) => ({
-        ...current,
-        marketplace: {
-          ...current.marketplace,
-          skills: [...current.marketplace.skills, ...(edit.skillsEdit?.put ?? [])],
-        },
-      }))
-    },
   }
   const rpcCalls = []
   const emitted = []
@@ -123,7 +114,6 @@ export async function verifyLiveMarketSkills({
   let localConflictExisting = null
   let catalogVersion = officialCommit
   let restoreCalls = 0
-  let samplePluginEnabled = false
   let customSkillFilesOverride = null
   const syncDigest = 'sha256-new-tools-digest-1234'
 
@@ -131,20 +121,6 @@ export async function verifyLiveMarketSkills({
     async request(method, params) {
       rpcCalls.push([method, params])
       switch (method) {
-        case 'plugins.list':
-          return {
-            plugins: [
-              {
-                id: 'p0123456789ab',
-                enabled: samplePluginEnabled,
-                contents: {
-                  name: 'sample',
-                  title: 'Sample Pack',
-                  titles: { zh: '示例插件包' },
-                },
-              },
-            ],
-          }
         case 'agents.list':
           return [
             { id: 'claude-code', name: 'Claude Code', disabled: false },
@@ -903,75 +879,6 @@ export async function verifyLiveMarketSkills({
       true,
     )
 
-    // Plugin-owned skills cannot be removed independently, reflect parent plugin state,
-    // and cannot be toggled while the parent plugin is disabled.
-    await settings.applyPluginMarketplaceEdit({
-      skillsEdit: {
-        put: [
-          {
-            id: 'plugin:p0123456789ab:bundled',
-            name: 'bundled',
-            description: 'From plugin',
-            source: 'plugin',
-            origin: 'sample',
-            version: '1.0.0',
-            agents: 'all',
-            on: true,
-          },
-        ],
-      },
-    })
-    const pluginOffState = await svc.handle(0, 310, { action: 'skills.state' })
-    const pluginSkill = pluginOffState.installed.find(
-      (s) => s.id === 'plugin:p0123456789ab:bundled',
-    )
-    assert.equal(pluginSkill.pluginId, 'p0123456789ab')
-    assert.equal(pluginSkill.pluginName, 'Sample Pack')
-    assert.equal(pluginSkill.pluginOff, true)
-    assert.equal(pluginSkill.canRemove, false)
-
-    await assert.rejects(
-      () =>
-        svc.handle(0, 311, {
-          action: 'skills.setEnabled',
-          skillId: 'plugin:p0123456789ab:bundled',
-          enabled: false,
-        }),
-      { code: 'operation_restricted' },
-    )
-    const batchSkipPluginOff = await svc.handle(0, 312, {
-      action: 'skills.setEnabledBatch',
-      skillIds: ['plugin:p0123456789ab:bundled'],
-      enabled: false,
-    })
-    assert.equal(batchSkipPluginOff.changedCount, 0)
-
-    // Enabling the parent plugin emits skillsPluginsChanged and unlocks toggling.
-    samplePluginEnabled = true
-    svc.receive({ type: 'plugins.changed' })
-    assert.ok(emitted.some(([, data]) => data?.event === 'skillsPluginsChanged'))
-    const pluginOnState = await svc.handle(0, 313, { action: 'skills.state' })
-    const unlockedSkill = pluginOnState.installed.find(
-      (s) => s.id === 'plugin:p0123456789ab:bundled',
-    )
-    assert.equal(unlockedSkill.pluginOff, false)
-    const toggledPluginSkill = await svc.handle(0, 314, {
-      action: 'skills.setEnabled',
-      skillId: 'plugin:p0123456789ab:bundled',
-      enabled: false,
-    })
-    assert.equal(toggledPluginSkill.enabled, false)
-
-    await assert.rejects(
-      () =>
-        svc.handle(0, 31, {
-          action: 'skills.uninstall',
-          skillId: 'plugin:p0123456789ab:bundled',
-          confirm: true,
-        }),
-      { code: 'operation_restricted' },
-    )
-
     // 11b. High-fidelity Markdown/files/allowlist: preserves multilingual text, emoji,
     // safe documentation links (while scrubbing URL credentials/tokens), >12000B SKILL.md
     // up to 256 KiB via skills.detailChunk, >120 files, 200-char allowed-tools, and
@@ -1180,6 +1087,17 @@ export async function verifyLiveMarketSkills({
     })
     assert.equal(remoteGhInstalled.status, 'installed')
     assert.equal(remoteSkillsList.length, 1)
+    const [kept] = remoteSkillsList
+    remoteSkillsList.push(
+      { ...kept, id: 'old-skill', source: 'plugin' },
+      { ...kept, id: 'plugin:p1234567890ab:old' },
+    )
+    const filtered = await remoteSkillsSvc.handle(0, 3174, { action: 'skills.state' })
+    assert.deepEqual(
+      filtered.installed.map((skill) => skill.id),
+      [kept.id],
+    )
+    assert.equal(remoteSkillsList.length, 3, 'listing must not rewrite the remote profile')
     await remoteSkillsSvc.close()
 
     // 12. Read-only / missing LiveSettings mode allows read actions and rejects mutations.

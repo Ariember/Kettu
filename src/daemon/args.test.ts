@@ -117,7 +117,7 @@ describe('kettu logs --process', () => {
       expect(logs('--process', name), name).toEqual({
         kind: 'usage',
         message:
-          'The process is daemon, agent-host, remote-host, terminal-host, plugin-host or ' +
+          'The process is daemon, agent-host, remote-host, terminal-host or ' +
           `device-host, not '${name}'`,
       })
     }

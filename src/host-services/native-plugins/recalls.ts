@@ -18,13 +18,8 @@ import {
   recallsOf,
   type HeldRecall,
   type RecallSubject,
-} from '../../agent-host/plugins/recall-match'
-import {
-  emptyRecallsFile,
-  parseRecallsFile,
-  PluginRecalls,
-  recallsPath,
-} from '../../agent-host/plugins/recalls'
+} from './recall-match'
+import { emptyRecallsFile, parseRecallsFile, PluginRecalls, recallsPath } from './recall-store'
 import type { LogFn } from '../../agent-host/storage'
 import { locale, t } from '../i18n'
 import { NativePluginError } from './manifest'

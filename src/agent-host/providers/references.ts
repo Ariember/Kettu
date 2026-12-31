@@ -3,7 +3,6 @@
 // turned on here: a provider is off for an agent until the user turns it on there.
 
 import type { ProviderMoved } from '@shared/agent-providers'
-import { pluginProvider } from '@shared/plugin-additions'
 import type { ModelProvider } from '@shared/providers'
 
 export interface ProviderReferencesDeps {
@@ -67,13 +66,11 @@ export class ProviderReferences {
 
   /**
    * Takes away what the agents use of providers that are gone. Without the whole list they may
-   * only be unread, so they stay, unused. A plugin may add its own again.
+   * only be unread, so they stay, unused.
    */
   private async dropMissing(): Promise<void> {
     const listed = new Set(this.deps.providers().map((provider) => provider.id))
-    const missing = new Set(
-      this.deps.allBound().filter((id) => !listed.has(id) && pluginProvider(id) === null),
-    )
+    const missing = new Set(this.deps.allBound().filter((id) => !listed.has(id)))
     if (missing.size === 0) this.deps.trustList()
     if (!this.deps.listComplete()) return
     for (const id of missing) await this.deps.unbind(id)

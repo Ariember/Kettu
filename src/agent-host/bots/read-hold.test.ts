@@ -20,7 +20,7 @@ import type { AgentId, ConfigOption, FromSession } from '@shared/thread'
 import type { AgentManager } from '../agents'
 import type { AgentConnection, PromptResult, SessionTarget } from '../connection'
 import { Diagnostics } from '../diagnostics'
-import type { InstalledBotChannel } from '../plugins/service'
+import type { BotChannelDefinition } from './channels/types'
 import type { Projects } from '../projects'
 import type { ScratchFolders } from '../scratch'
 import type { RoutineSessionStart } from '../routines/hooks'
@@ -46,12 +46,9 @@ const MODES: Partial<Record<AgentId, string[]>> = {
 }
 const CHANNEL = 'plugin:chat:main'
 /** A channel where people who are not the owner are members. */
-const CHAT_CHANNEL: InstalledBotChannel = {
+const CHAT_CHANNEL: BotChannelDefinition = {
   channelKey: CHANNEL,
-  pluginId: 'chat',
-  pluginName: 'chat-bot',
-  pluginTitle: 'Chat',
-  pluginIcon: null,
+  title: 'Chat',
   channel: {
     id: 'main',
     title: { en: 'Chat' },
@@ -61,8 +58,6 @@ const CHAT_CHANNEL: InstalledBotChannel = {
       { id: 'lead', title: { en: 'Lead' }, default: 'act' },
     ],
   },
-  permissions: ['bots.bridge'],
-  missingRequiredSettings: [],
 }
 /** What only Kettu shows: the names of the Bot's places, its entry and its agent. */
 const PRIVATE = /\bFar\b|\bapp\b|\bapi\b|\bCI\b|\bOps\b|\bAgent\b|\/srv/
@@ -310,8 +305,8 @@ async function startHost(agentId: AgentId = 'codex', refuses: string[] = []) {
       void told.push(`${note.title}\n${note.body}`),
     log: () => {},
     reportDebounceMs: 1,
-    channelPlugins: {
-      installedChannels: () => [CHAT_CHANNEL],
+    channelTransport: {
+      channels: () => [CHAT_CHANNEL],
       deliver: async () => {},
       hook: async () => [],
     },

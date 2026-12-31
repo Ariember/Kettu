@@ -23,7 +23,7 @@ import type { AgentId, ConfigOption } from '@shared/thread'
 import type { AgentManager } from '../agents'
 import type { AgentConnection, PromptResult, SessionTarget } from '../connection'
 import { Diagnostics } from '../diagnostics'
-import type { InstalledBotChannel } from '../plugins/service'
+import type { BotChannelDefinition } from './channels/types'
 import type { Projects } from '../projects'
 import type { ScratchFolders } from '../scratch'
 import { SessionManager } from '../sessions'
@@ -44,12 +44,9 @@ const MODES: Partial<Record<AgentId, string[]>> = {
 const CHANNEL = 'plugin:chat:main'
 const FROM_MEMBER = { kind: 'channel', channelKey: CHANNEL, role: 'member', access: 'act' } as const
 /** A channel where people who are not the owner are members. */
-const CHAT_CHANNEL: InstalledBotChannel = {
+const CHAT_CHANNEL: BotChannelDefinition = {
   channelKey: CHANNEL,
-  pluginId: 'chat',
-  pluginName: 'chat-bot',
-  pluginTitle: 'Chat',
-  pluginIcon: null,
+  title: 'Chat',
   channel: {
     id: 'main',
     title: { en: 'Chat' },
@@ -59,8 +56,6 @@ const CHAT_CHANNEL: InstalledBotChannel = {
       { id: 'lead', title: { en: 'Lead' }, default: 'act' },
     ],
   },
-  permissions: ['bots.bridge'],
-  missingRequiredSettings: [],
 }
 const OUTDATED = 'Nothing was sent. Update Oinas on Far to 0.1.43 or later.'
 const TOLD_OUTDATED = 'Oinas on the other computer is too old, so the message was not delivered.'
@@ -299,9 +294,9 @@ async function startHost(agentId: AgentId = 'codex', steering = false) {
     emit: () => {},
     log: () => {},
     reportDebounceMs: 1,
-    channelPlugins: {
-      installedChannels: () => [CHAT_CHANNEL],
-      deliver: async (_plugin, _trigger, _event, payload) => {
+    channelTransport: {
+      channels: () => [CHAT_CHANNEL],
+      deliver: async (_channelKey, _event, payload) => {
         const { messageId, payload: said } = payload as ChannelAnswer
         answers.push({ messageId, payload: { body: said.body } })
       },

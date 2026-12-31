@@ -4,7 +4,7 @@ import { classifyHost } from '@shared/network-host'
 
 const MAX_BROWSER_URL_CHARS = 16_384
 
-// Reserved and local-only host suffixes matching plugin-runtime's public-host policy.
+// Reserved and local-only host suffixes excluded by the public host policy.
 const PRIVATE_HOST_SUFFIXES = [
   'localhost',
   'local',

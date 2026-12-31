@@ -86,7 +86,6 @@
     "exportConversation": "导出对话",
     "exportUsage": "导出用量",
     "exportBot": "导出 Bot",
-    "exportPlugin": "导出",
     "exportRuns": "{{name}} 会被当成程序运行，因此没有保存",
     "chooseAgentFolder": "选择智能体的配置目录",
     "chooseMcpbFile": "选择本地 MCP 包（.mcpb）",
@@ -142,7 +141,6 @@
     "testTitle": "Oinas",
     "testBody": "通知已开启。智能体需要你时，会这样提醒你。",
     "onHost": "{{host}} · {{title}}",
-    "fromPlugin": "{{plugin}} · {{title}}",
     "allowOnce": "允许一次",
     "open": "打开",
     "discoveryTitle": "有设备请求添加",
@@ -230,8 +228,7 @@
       "sourceTaken": "仓库的这个目录已经发布成另一个条目了。",
       "sourceChanged": "这个条目来自另一个仓库目录。从那个目录发布，或者给这个换个名字。",
       "slugTaken": "你已经有一个同名的条目，没法认领这一个。",
-      "alreadyYours": "这个条目已经是你的了。",
-      "noPluginReports": "Kettu 市场暂时还收不了从 GitHub 或文件夹安装的插件的举报，过段时间再试。"
+      "alreadyYours": "这个条目已经是你的了。"
     }
   },
   "nativePlugins": {
@@ -405,8 +402,6 @@
     "tooManySkills": "Oinas 最多保存 {{max}} 个 Skill",
     "repeatedServer": "已经有一个叫“{{name}}”的服务器",
     "repeatedSkill": "已经有一个叫“{{name}}”的 Skill",
-    "pluginItem": "“{{name}}”是随插件装上的，只能随插件一起移除。请移除这个插件。",
-    "pluginItemAdded": "“{{name}}”只能由插件添加",
     "agentName": "智能体的名字要在 1 到 {{max}} 个字符之间",
     "scratchRoot": {
       "empty": "无项目会话默认目录必须是有效的绝对路径。",

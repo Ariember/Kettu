@@ -54,23 +54,7 @@ import {
   type McpToolInfo,
   type SessionMcpServer,
 } from '@shared/mcp-insight'
-import { channelTrigger, PLUGIN_CHANNEL_EVENT } from '@shared/plugin-channels'
-import {
-  PLUGIN_REMOTE_MESSAGE_EVENT,
-  type PluginRemoteAnswer,
-  type PluginRemoteCall,
-} from '@shared/plugin-remote'
-import type { PluginSyncBackendCall } from '@shared/plugin-sync'
-import { serverSecretKeys } from '@shared/plugin-secret-refs'
-import { PLUGIN_THEMES_FILE } from '@shared/plugin-themes'
-import {
-  PLUGIN_LOG_BUFFER_LIMIT,
-  type AgentToPluginHost,
-  type PluginDeadline,
-} from '@shared/plugin-host'
-import type { InstalledKettuPlugin } from '@shared/plugins'
-import { authorOfCaller, pluginOfCaller } from '@shared/plugin-caller'
-import { createRedactor, type Redactor } from '@shared/log/redact'
+import { createRedactor } from '@shared/log/redact'
 import { writeReport } from '@shared/log/report-bundle'
 import { parseReportRequest } from '@shared/report'
 import {
@@ -135,7 +119,6 @@ import type {
   ThemeCallAnswer,
   ThemeCallResult,
 } from '@shared/host-control'
-import { unansweredCall } from '@shared/host-reach'
 import { effectiveIdleArchiveDays } from '@shared/idle-archive'
 import { CONTENT_ENTRIES, CURRENT_FORMATS, type ArtifactExportFormat } from '@shared/artifact-types'
 import {
@@ -150,7 +133,6 @@ import { sessionModel } from '@shared/session-groups'
 import type { PortChannel } from '@shared/port-channel'
 import type { FromPort } from '@shared/port-rpc'
 import type { PortDevice } from '@shared/remote/device'
-import type { MemoryProvidersConfig } from '@shared/plugin-memory'
 import { DEFAULT_SETTINGS, piPermissionModesEnabled, type HostSettings } from '@shared/settings'
 import {
   runOf,
@@ -204,7 +186,6 @@ import { AgentTrees } from './agent-trees'
 import type { DiagramExportPictures } from '@shared/diagram-embed'
 import { readDocumentFile, readImport, readSheetFile, readSlidesFile } from './artifacts/import'
 import { createDiagramArtifact, resolveEmbeddedDiagrams } from './artifacts/embedded-diagrams'
-import { PluginTemplates } from './artifacts/plugin-templates'
 import { ArtifactConsents } from './artifacts/runtime/consent'
 import type { DeclaredArtifact } from './artifacts/runtime/calls'
 import { ArtifactWriters } from './artifacts/writers'
@@ -338,19 +319,12 @@ import {
   trustedSource,
 } from './mcp-router/tool-changes'
 import type { CodexRequest } from './codex/rpc'
-import { OwnPluginsService } from './marketplace/own-plugins'
 import { MarketSkillsService, skillFor, skillsCatalogFile } from './marketplace/skills'
 import { SkillUsageStore, skillUsageFile } from './marketplace/skill-usage'
 import { extractUsedSkillNamesFromEntry } from '@shared/skill-usage'
 import { CommandsService } from './commands/service'
 import { RolesService } from './roles/service'
-import { PluginRecalls, recallsFile } from './plugins/recalls'
-import { pluginReportCall } from './plugins/report'
-import { PluginsService } from './plugins/service'
-import { PluginThemeIndex } from './plugins/theme-index'
-import { pluginsFile as kettuPluginsFile } from './plugins/store'
 import { PublishDrafts } from './marketplace/publish-drafts'
-import { PluginConverter } from './marketplace/plugin-conversions'
 import {
   extractGithubThemeFiles,
   inspectGithubToAdd,
@@ -380,7 +354,6 @@ import { spaceHold } from './bots/temp-rounds'
 import { BotTools, HANDOFF_TO_BOT } from './bots/tools'
 import { BotWorkUserSends } from './bots/user-send'
 import { workStateOf } from './bots/work-state'
-import { memoryRowPatch } from './settings/memory-rows'
 import {
   SETTINGS_WAIT_MS,
   SettingsTools,
@@ -399,7 +372,6 @@ import {
   serverHeaders,
   type MarketKeys,
 } from './marketplace/servers'
-import { missingSecrets, withPluginSecrets } from './marketplace/plugin-keys'
 import {
   McpDiscoveryService,
   readConfiguredMcpNames,
@@ -426,21 +398,10 @@ import { isInside, pathKey, samePath } from './paths'
 import { NO_CHOICE, type EncodingChoice } from './text-encoding/decode'
 import { isInsisted, readRemembered } from './text-encoding/remembered'
 import { FileEncodingStore } from './text-encoding/store'
-import { PluginChannels } from './plugin-runtime/channels'
-import { CardImageProxy } from './plugin-runtime/card-images'
-import { PluginHostClient } from './plugin-runtime/client'
-import { PluginHooks, type RequestFacts } from './plugin-runtime/hooks'
-import { WorkspaceWatch } from './plugin-runtime/workspace-watch'
-import { InstalledScripts } from './plugin-runtime/installed'
-import { PluginRefs } from './plugin-runtime/refs'
-import { PluginFiles } from './plugin-runtime/files'
-import { OutboundFiles } from './plugin-runtime/outbound-files'
-import { PluginProjectAddService } from './plugin-runtime/projects-api'
-import { agentLimitWindows } from './plugin-runtime/usage-api'
-import { createPluginApi, type ColorMode } from './plugin-runtime/functions'
-import { PluginActivityStore } from './plugin-runtime/activity'
+import { agentLimitWindows } from './host/agent-limit-windows'
+import { CardImageProxy } from './host/card-images'
+import { createBinaryHttpsTransport, createCustomBinaryTransport } from './host/https-transport'
 import { botSshDeps, givenTools } from './host/bot-ssh'
-import { pluginCatalog } from './host/plugin-catalog'
 import { avatarHandlers } from './host/avatar-handlers'
 import { botGroupHandlers } from './host/bot-group-handlers'
 import { cardHandlers } from './host/card-handlers'
@@ -448,27 +409,9 @@ import { CardDrafts } from './reply-cards/drafts'
 import { ReplyCardStore } from './reply-cards/store'
 import { CardTools } from './reply-cards/tools'
 import { HostExternalBots } from './host/external-bots'
-import { pluginChoiceHandlers } from './host/plugin-choices'
-import { createPluginControl } from './host/plugin-control'
-import { PluginEventSender } from './host/plugin-events'
-import { createPluginData } from './host/plugin-data'
-import { createPluginDomains, optionParts, type PluginHostParts } from './host/plugin-domains'
-import { createPluginNative } from './host/plugin-native'
-import { PluginInterface } from './host/plugin-interface'
-import { createPluginViews } from './host/plugin-views'
-import { createBinaryHttpsTransport } from './plugin-runtime/network'
-import { PluginSystemBridge } from './plugin-runtime/system-bridge'
-import { findListing } from './plugins/requirements'
-import { PluginStorage } from './plugin-runtime/storage'
-import { PluginMemoryBackendDispatcher } from './plugin-runtime/memory-backend'
-import { PluginQuotaSourceDispatcher } from './plugin-runtime/quota-source'
 import { ExternalQuotaRegistry } from './external-quotas'
-import { PluginSyncBackendDispatcher } from './plugin-runtime/sync-backend'
 import { AgentHostSyncBridge } from './sync-bridge'
 import { watchSyncedChanges, type SyncedChanges } from './sync-changes'
-import { PluginTools } from './plugin-runtime/tools'
-import { createPluginTransports, type PluginTransports } from './plugin-runtime/transports'
-import { PluginWebSockets } from './plugin-runtime/ws'
 import { WebPreviewService } from './web-preview'
 import { PreparedRecords, preparedFile, settingsTargets } from './prepared'
 import { processControl } from './process-tree'
@@ -547,7 +490,7 @@ import {
 import { STEP_HARNESSES } from './workflow/picks'
 import { createTaskGit } from './workflow/git'
 import { optionsOfPick, pickOfOptions, workflowAgents } from './workflow/host-agents'
-import { approveForAgent, saveForAgent } from './workflow/agent-approval'
+import { saveForAgent } from './workflow/agent-approval'
 import { WorkflowLibrary, workflowsFile } from './workflow/library'
 import { WorkflowSuggestions, suggestionsFile } from './workflow/suggestions'
 import { needsYouBody } from './workflow/ask-user'
@@ -588,7 +531,6 @@ import type {
 import { EnvironmentService } from './shell-env'
 import { hasUsableBoundProvider, type AgentProvidersConfig } from '@shared/agent-providers'
 import { ProviderLibrary, type ProviderLibraryService } from './providers'
-import { refuseOfPlugin, type ProviderPatch } from './plugin-runtime/provider-additions'
 import { mergeProviderToolOptions } from './providers/tool-options'
 import {
   ProtocolBridgeInstallError,
@@ -716,8 +658,6 @@ import {
   LIMIT_MERGE_MS,
   LIMIT_FAILED_WITHIN_MS,
   FAILURE_CHECK_MS,
-  PLUGIN_REMOTE_INBOX_SEND_TIMEOUT_MS,
-  PLUGIN_REMOTE_TIMEOUT_MS,
   LAST_EDITS_MS,
   OPTIONS_FRESH_MS,
 } from './host/timings'
@@ -812,8 +752,6 @@ export class AgentHost {
   private readonly runtimeRequests: RuntimeRequests
   /** The types artifacts are made from: their formats, guidance and exports. */
   readonly artifactTypes = new ArtifactTypes()
-  /** Validated artifact templates provided by enabled plugins. */
-  private readonly pluginTemplates: PluginTemplates
   readonly hub: PortHub
   /** This start of the host, told with what counts from it: the sessions' snapshots and patches. */
   private readonly epoch = randomBytes(6).toString('base64url')
@@ -865,11 +803,6 @@ export class AgentHost {
   private readonly mainPaused: () => boolean
   /** What cloud sync covers and changed here; a quit has it told at once. */
   readonly syncedChanges: SyncedChanges
-  /** 插件远程数据原语调用挂起表（`host:plugin-remote-call` ↔ `plugin-remote-result`）。 */
-  private readonly pluginRemoteCalls = new Map<number, (answer: PluginRemoteAnswer) => void>()
-  private nextPluginRemoteCall = 1
-  private lastPluginStateJson = ''
-  private enabledPluginIds = new Set<string>()
   private dispatcherNeedsBridgeEvents = false
   private botWorking = false
   private tasksNeedBridgeEvents = false
@@ -909,8 +842,6 @@ export class AgentHost {
   private readonly browserAskAnsweredPending = new Set<string>()
   /** The values of the Marketplace servers' inputs from main, held only in memory. */
   private marketKeys: MarketKeys = new Map()
-  /** The servers' own inputs in the key store; `marketKeys` has the plugins' secrets as well. */
-  private marketInputs: MarketKeys = new Map()
   /**
    * Servers of a folder's own files the user let start, which Kettu runs as it does the library's,
    * by id, with the values their files give; kept in memory only, and read again at each attach.
@@ -948,19 +879,6 @@ export class AgentHost {
   /** Who waits for the library to hold a change, checked as each settings change arrives. */
   private libraryWaiters = new Set<() => boolean>()
   private agentEnvKeys: Record<string, Record<string, string>> = {}
-  /** The secrets the plugins declare, by plugin then key, as main's key store holds them. */
-  private pluginSecrets: Record<string, Record<string, string>> = {}
-  /**
-   * The memory routing an undoable uninstall reset, by plugin: what it was and what the reset left,
-   * so Undo can put it back while nothing changed it since.
-   */
-  private readonly heldRouting = new Map<
-    string,
-    { before: MemoryProvidersConfig; after: MemoryProvidersConfig }
-  >()
-  /** Plugin secret changes awaiting main's answer: null once the store holds it, else why not. */
-  private readonly pluginSecretCalls = new Map<number, (error: string | null) => void>()
-  private nextPluginSecretCall = 1
   /** The secrets of the Bots' webhook entries, by entry id, as main's key store holds them. */
   private botWebhookSecrets: Record<string, string> = {}
   private readonly botWebhookSecretCalls = new Map<number, (error: string | null) => void>()
@@ -1012,7 +930,6 @@ export class AgentHost {
   /** The sign-ins sent to main that no push has carried back yet, by server id. */
   private readonly unkept = new Map<string, { state: string | null; pushes: number }>()
   /** The plugins Claude Code and Codex agents have of their own, which Kettu only lists. */
-  private readonly ownPlugins: OwnPluginsService
   /** The skills catalog, the skills Kettu keeps, and what each agent gets of them. */
   private readonly marketSkills: MarketSkillsService
   /** Per-skill last-used timestamps kept for the Installed › Skills view. */
@@ -1028,11 +945,9 @@ export class AgentHost {
     void this.marketCommunity.countNamed(...call)
   })
   private readonly marketBundles: MarketBundlesService
-  private readonly plugins: PluginsService
-  private readonly pluginRecalls: PluginRecalls
-  /** Kettu's own slash commands: the plugins' and the user's own. */
+  /** Kettu's own slash commands from the user's folder. */
   private readonly commands: CommandsService
-  /** Kettu's own roles: the plugins' and the user's own. */
+  /** Kettu's own roles from the user's folder. */
   private readonly roles: RolesService
   /** The host's Kettu account from main, while signed in with Kettu's services on. */
   private marketAccount: MarketAccount | null = null
@@ -1092,7 +1007,7 @@ export class AgentHost {
   /** The MCP library tools of Kettu's MCP service. */
   private readonly botAdds: BotAdds
   private readonly mcpTools: McpTools
-  /** Built-in Marketplace extension tools (Plugins, Skills, Themes). */
+  /** Built-in Marketplace extension tools (Skills, Themes). */
   private readonly extensionTools: ExtensionTools
   /** Long-lived cross-computer Bot coordinator and MCP tool group. */
   readonly bots: BotManager
@@ -1147,273 +1062,11 @@ export class AgentHost {
   private readonly githubPublish: GithubPublish
   /** The Marketplace tools of Kettu's MCP service. */
   private readonly marketTools: MarketTools
-  private readonly pluginConverter: PluginConverter
-  /** What each plugin's script keeps for itself, in its own folder. */
-  private readonly pluginStorage = new PluginStorage(
-    (pluginId) => this.plugins.folderOf(pluginId),
-    (level, message) => writeLog(level, 'plugins', message),
-  )
-  /** The themes the plugins that are on bring, listed where main or the daemon reads them. */
-  private readonly pluginThemes: PluginThemeIndex
-  /** What plugins' scripts reach over http, through the agents' current proxy. */
-  private readonly pluginNet: PluginTransports
-  /** What plugins downloaded with `network.download`, until they hand it to Kettu. */
-  private readonly pluginFiles = new PluginFiles()
-  /** The files of the messages plugins are sending now, which `network.upload` reads. */
-  private readonly outboundFiles = new OutboundFiles()
-  /** User-confirmed project additions requested by plugins via `projects.add`. */
-  private readonly pluginProjectAdds = new PluginProjectAddService({
-    platform: () => this.options.platform,
-    userDataPath: () => this.options.userDataPath,
-    hostName: () => this.localHostName(),
-    projects: () => this.projects.list(),
-    addProject: (canonicalPath, options) =>
-      this.projects.add(canonicalPath, { ...options, own: true }),
-    pluginInfo: (pluginId) => this.plugins.infoOf(pluginId, this.settings.locale),
-    interactivePorts: () => this.hub.interactivePorts(),
-    isInteractivePort: (portId) => this.hub.isInteractivePort(portId),
-    broadcast: (event) => this.hub.broadcast(event),
-    log: (level, message) => writeLog(level, 'plugins', message),
-  })
-  /** Safe image validator/proxy shared by plugin link cards and default web link previews. */
+  /** Safe image validator/proxy for public web link previews. */
   private readonly cardImages: CardImageProxy
   /** Automatic Open Graph / meta preview service for ordinary public web links. */
   private readonly webPreviews: WebPreviewService
-  /** Host-managed WebSockets opened by plugins via `network.ws.*`. */
-  private readonly pluginWebSockets: PluginWebSockets
-  /** What each plugin did, as its calls report it. */
-  private readonly pluginActivity = new PluginActivityStore({
-    folder: (pluginId) => this.plugins.folderOf(pluginId),
-    clean: (target) => this.redactPluginLog(target),
-    log: (level, message) => writeLog(level, 'plugins', message),
-  })
-  /** Projects, sessions and use as plugins may see them. */
-  private readonly pluginData = createPluginData(() => ({
-    platform: this.options.platform,
-    projects: this.projects,
-    sessions: this.sessions,
-    usage: this.usage,
-    scratch: (folder) => this.scratch.contains(folder),
-  }))
-  /** Sessions as plugins may start and steer them, and what the user set about each plugin. */
-  private readonly pluginControl = createPluginControl(() => ({
-    activity: this.pluginActivity,
-    agents: this.agents,
-    defaultAgent: this.settings.defaultAgent,
-    optionsOf: (agentId) => this.toolAgentOptions(agentId),
-    plugins: this.plugins,
-    projects: this.projects,
-    sessions: this.sessions,
-    dispatcher: this.dispatcher,
-  }))
-  /** The parts of Kettu plugins may use, each with what it cleans up when a plugin stops. */
-  private readonly pluginDomains = createPluginDomains(() => this.pluginParts())
-  /** What plugins ask of the system, which main does and answers. */
-  readonly pluginSystem = new PluginSystemBridge((message) => this.options.send(message))
-  /** The plugin host, which runs the scripts of the installed plugins that are on. */
-  private readonly pluginHost: PluginHostClient = new PluginHostClient({
-    want: (run) => this.options.send({ type: 'host:plugin-host', run }),
-    functions: createPluginApi({
-      locale: () => this.settings.locale,
-      colorMode: () => this.colorMode,
-      sessions: { ...this.pluginData.sessions, ...this.pluginControl.sessions },
-      own: {
-        setting: (pluginId, key) => this.plugins.settingValue(pluginId, key),
-        secret: (pluginId, key) => this.pluginSecret(pluginId, key),
-        storage: this.pluginStorage,
-        setStatus: (pluginId, value) => this.plugins.setStatus(pluginId, value),
-      },
-      channels: {
-        answer: (pluginId, request, decision, from) =>
-          this.pluginChannels.answer(pluginId, request, decision, from),
-      },
-      transport: (request) => this.pluginNet.text(request),
-      customOrigins: (pluginId) => this.pluginNetworkOrigins(pluginId),
-      customTransport: (request) => this.pluginNet.customText(request),
-      isSyncBackend: (pluginId) => this.plugins.syncBackendOf(pluginId) !== null,
-      answered: (pluginId, status) => this.pluginSyncBackends.noteAnswer(pluginId, status),
-      files: this.pluginFiles,
-      outboundFiles: this.outboundFiles,
-      binaryTransport: (request) => this.pluginNet.binary(request),
-      customBinaryTransport: (request) => this.pluginNet.customBinary(request),
-      ws: new Proxy({} as PluginWebSockets, {
-        get: (_, prop) => {
-          const target = this.pluginWebSockets as unknown as Record<PropertyKey, unknown>
-          const val = target[prop]
-          return typeof val === 'function' ? val.bind(this.pluginWebSockets) : val
-        },
-      }),
-      bots: {
-        list: (pluginId, options) => this.bots.channels.handlePluginList(pluginId, options),
-        inbound: (pluginId, message) => this.bots.channels.handlePluginInbound(pluginId, message),
-        channelStatus: (pluginId, options) =>
-          this.bots.channels.handlePluginStatus(pluginId, options),
-        credentials: (pluginId, options) =>
-          this.bots.channels.handlePluginCredentials(pluginId, options),
-      },
-      connector: {
-        session: async () => {
-          const res = await this.botRemoteCall({ kind: 'account_context' })
-          const { hostId, accessToken } = parseBotAccountContext(res, os.hostname())
-          return {
-            signedIn: accessToken !== null,
-            connectorUrl: connectorUrl(),
-            hostId,
-            accessToken,
-          }
-        },
-      },
-      remote: {
-        call: (pluginId, call) => this.pluginRemoteCall(pluginId, call),
-      },
-      usage: {
-        hostId: () => os.hostname(),
-        cachedLimits: (agentId) => this.agents.cachedUsageLimits(agentId),
-        agentOrder: () => this.settings.agentOrder,
-        buckets: this.pluginData.buckets,
-      },
-      providers: {
-        list: () => this.providerLibrary.list(),
-      },
-      quota: {
-        hasQuotaSource: (pluginId) => this.plugins.quotaSourceOf(pluginId) !== null,
-        onInvalidate: (pluginId) => this.externalQuotas.invalidatePlugin(pluginId),
-      },
-      projects: this.pluginProjectAdds,
-      projectRefs: this.pluginData.refs,
-      domains: this.pluginDomains.calls,
-    }),
-    activity: { record: (pluginId, fact) => this.pluginActivity.record(pluginId, fact) },
-    onStatus: (statuses, dropped = []) => {
-      const active = new Set<string>()
-      for (const st of statuses) {
-        if (st.state === 'active') {
-          active.add(st.id)
-          this.pluginDomains.loaded(st.id)
-        } else {
-          this.pluginWebSockets.closeAll(st.id)
-          this.pluginFiles.clear(st.id)
-          this.pluginProjectAdds.pluginStopped(st.id)
-          this.pluginDomains.stopped(st.id)
-        }
-      }
-      for (const id of dropped) {
-        if (active.has(id)) continue
-        this.pluginWebSockets.closeAll(id)
-        this.pluginFiles.clear(id)
-        this.pluginProjectAdds.pluginStopped(id)
-        this.pluginDomains.stopped(id)
-      }
-      // Wait for an in-flight script reload pass to finish before broadcasting so windows never
-      // read during the unregister -> register window.
-      if (!this.pluginScripts.syncing) {
-        this.memory.invalidateOverviewCache()
-        this.externalQuotas?.reconcileSources()
-        this.hub.broadcast({ type: 'plugins.changed' })
-      }
-    },
-    redact: (_pluginId, text) => this.redactPluginLog(text),
-    log: (level, message) => writeLog(level, 'plugins', message),
-  })
-  private readonly pluginScripts = new InstalledScripts(this.pluginHost, (pluginId, error) =>
-    writeLog('warn', 'plugins', `Could not unload ${pluginId}: ${(error as Error).message}`),
-  )
-  private readonly pluginNative = createPluginNative(
-    () => this.pluginParts(),
-    this.pluginScripts,
-    this.pluginDomains,
-  )
-  /** Waits for any queued script sync to settle before waking a plugin script. */
-  private readonly readyPluginHost = {
-    activate: async (pluginId: string, trigger: string): Promise<void> => {
-      await this.pluginScripts.whenReady()
-      return this.pluginHost.activate(pluginId, trigger)
-    },
-    call: (pluginId: string, name: string, args: unknown[]) =>
-      this.pluginHost.call(pluginId, name, args),
-    hookReply: (pluginId: string, name: string, payload: unknown, deadline?: PluginDeadline) =>
-      this.pluginHost.hookReply(pluginId, name, payload, deadline),
-  }
-  /** The tools of the plugins that are on, which Kettu's MCP service lists. */
-  private readonly pluginTools = new PluginTools({
-    installed: () => this.plugins.tools(),
-    agentOf: (sessionId) => this.sessions.sessionAgent(sessionId),
-    holdOf: (sessionId) => this.sessions.routineHold(sessionId),
-    client: this.readyPluginHost,
-    log: (level, message) => writeLog(level, 'plugins', message),
-  })
-  /** What a plugin's mention sources and links ask of its script, and what it answers. */
-  private readonly pluginRefs = new PluginRefs({
-    client: this.readyPluginHost,
-    source: (pluginId) => this.plugins.refSources().find((s) => s.pluginId === pluginId) ?? null,
-    permissions: (pluginId) => this.plugins.permissionsOf(pluginId),
-    customOrigins: (pluginId) => this.plugins.customOrigins(pluginId),
-    images: { resolve: (raw, auth) => this.cardImages.resolve(raw, auth) },
-    locale: () => this.settings.locale,
-    log: (level, message) => writeLog(level, 'plugins', message),
-  })
-  /** The window's color mode, from main; null under the daemon, which has no window. */
-  private colorMode: ColorMode | null = null
-  private pluginSyncSeq = 0
-  private lastPluginTools = ''
-  private pluginSecretsLoaded = false
-  private pluginLogRedactor: Redactor | null = null
-  private readonly pendingPluginSecrets = new Map<string, number>()
-  private readonly pluginEvents = new PluginEventSender(this.pluginHost, (level, message) =>
-    writeLog(level, 'plugins', message),
-  )
-  /** Kettu's own events as the plugins that name them hear of them. */
-  private readonly pluginHooks = new PluginHooks({
-    client: this.pluginHost,
-    refs: this.pluginRefs,
-    infos: this.pluginData.infos,
-    ...this.pluginControl.hooks,
-    log: (level, message) => writeLog(level, 'plugins', message),
-  })
-  /** Tells plugins which of the lists they read changed. */
-  private readonly pluginWorkspace = new WorkspaceWatch({
-    wanted: () => this.pluginHooks.wants('workspace.changed'),
-    tell: (lists) => this.pluginHooks.emit('workspace.changed', null, { lists }),
-    fromPlugins: (kind) => this.plugins.resources(kind),
-  })
-  /** Kettu's notices as the channels of plugins hear of them, and the answers relayed from there. */
-  private readonly pluginChannels = new PluginChannels({
-    routes: () => this.plugins.channelRoutes(),
-    deliver: (pluginId, channel, notice) =>
-      this.pluginHooks.tell(pluginId, channelTrigger(channel), PLUGIN_CHANNEL_EVENT, notice),
-    relay: (sessionId, requestId, optionId, relay) =>
-      this.sessions.relayPermission(sessionId, requestId, optionId, relay),
-    title: (pluginId) => this.plugins.titleOf(pluginId),
-    plain: (kind) => t(`plugins.channelTitle.${kind}`),
-  })
-  /** What a plugin's views are asked of its script, and what it answers. */
-  private readonly pluginViews = createPluginViews(() => this.pluginParts(), {
-    client: this.readyPluginHost,
-    images: { resolve: (raw, auth) => this.cardImages.resolve(raw, auth) },
-    inFolder: (folder, sessionId, read) => this.filesReadCall(folder, sessionId, read),
-  })
-  /** What plugins put into the interface, and the clicks they answer. */
-  private readonly pluginInterface = new PluginInterface(() => this.pluginParts(), this.pluginViews)
-  /** 第三方插件提供的可插拔 E2EE 云同步存储后端调度器。 */
-  private readonly pluginSyncBackends = new PluginSyncBackendDispatcher({
-    client: this.readyPluginHost,
-    syncBackendOf: (pluginId) => this.plugins.syncBackendOf(pluginId),
-    log: (level, message) => writeLog(level, 'plugins', message),
-  })
-  /** Dispatcher for pluggable `memoryBackend` plugins. */
-  private readonly pluginMemoryBackends = new PluginMemoryBackendDispatcher({
-    client: this.readyPluginHost,
-    memoryBackendOf: (pluginId) => this.plugins.memoryBackendOf(pluginId),
-    log: (level, message) => writeLog(level, 'plugins', message),
-  })
-  /** Dispatcher for pluggable `quotaSource` plugins. */
-  private readonly pluginQuotaSources = new PluginQuotaSourceDispatcher({
-    client: this.readyPluginHost,
-    quotaSourceOf: (pluginId) => this.plugins.quotaSourceOf(pluginId, this.settings.locale),
-    log: (level, message) => writeLog(level, 'plugins', message),
-    redact: (text) => this.redactPluginLog(text),
-  })
-  /** Unified registry for external quota sources (Tier 2 `quotaSource` plugins + HTTP `quotaSpec`). */
+  /** Unified registry for external quota sources (HTTP `quotaSpec`). */
   private readonly externalQuotas: ExternalQuotaRegistry
   private lastProcesses = '[]'
   private activityTimer: NodeJS.Timeout | null = null
@@ -1534,22 +1187,16 @@ export class AgentHost {
     const publicNet = createPublicFetch(viaProxy)
     this.net = net
     this.publicNet = publicNet
-    this.pluginNet = createPluginTransports(viaProxy)
+    const publicBinaryTransport = createBinaryHttpsTransport({ ...viaProxy, allowHttp: true })
+    const localBinaryTransport = createCustomBinaryTransport(viaProxy)
     this.cardImages = new CardImageProxy({
       transport: createBinaryHttpsTransport(viaProxy),
-      customTransport: this.pluginNet.customBinary,
-      publicTransport: this.pluginNet.binary,
+      publicTransport: publicBinaryTransport,
     })
     this.webPreviews = new WebPreviewService({
-      transport: this.pluginNet.binary,
+      transport: publicBinaryTransport,
       images: this.cardImages,
       log: (level, message) => writeLog(level, 'host', message),
-    })
-    this.pluginWebSockets = new PluginWebSockets({
-      deliver: (pluginId, event, payload) => this.pluginEvents.to(pluginId, event, payload),
-      customOrigins: (pluginId) => this.pluginNetworkOrigins(pluginId),
-      ...viaProxy,
-      log: (level, message) => writeLog(level, 'plugins', message),
     })
     this.media = new MediaService({
       platform,
@@ -1609,13 +1256,6 @@ export class AgentHost {
       check: (folder, github) => this.marketTools.checkFolder(folder, null, github),
       access: (repository) => this.marketTools.githubAccess(repository),
     })
-    this.pluginConverter = new PluginConverter({
-      call: (call) => this.marketCall(call),
-      appVersion: options.appVersion,
-      folder: path.join(options.userDataPath, 'plugin-conversions'),
-      platform: options.platform,
-      staging: this.publishStaging,
-    })
     const marketIcons = new MarketIcons({
       dir: path.join(options.userDataPath, 'marketplace-icons'),
       log,
@@ -1655,7 +1295,6 @@ export class AgentHost {
           throw error
         }
       },
-      converter: this.pluginConverter,
       appVersion: options.appVersion,
       home: options.homeDir ?? os.homedir(),
       icon: (icon) => marketIcons.waited(icon),
@@ -1664,15 +1303,6 @@ export class AgentHost {
       platform,
       read: () => this.settingsCall({ kind: 'read' }),
       apply: (patch) => this.settingsCall({ kind: 'change', patch }),
-      pluginCeiling: (id, agentId) => this.sessions.steering.ceiling(id, agentId, null),
-      setPluginSetting: async (pluginId, key, value) => {
-        await this.plugins.setSettingScalar(pluginId, key, value)
-      },
-      setMemorySetting: async (id, value) => {
-        const patch = memoryRowPatch(id, value)
-        if (patch) await this.memory.setProviders({ patch })
-        this.hub.broadcast({ type: 'plugins.changed' })
-      },
       local: () => this.settingsLocal(),
       directAccess: (sessionId) => this.sessions.directConfigAccess(sessionId),
       gate: (sessionId, action) => this.sessions.gate(sessionId, action),
@@ -1886,7 +1516,6 @@ export class AgentHost {
       mask: (serverId) => this.mcpMask(serverId),
       keysSet: (serverId) =>
         keyState(this.settings.marketplace.mcp, this.marketKeys)[serverId] ?? [],
-      waitsFor: (server) => missingSecrets(server, this.marketKeys.get(server.id)),
       agents: () => this.agents.statuses(),
       project: async (value) => {
         const found = this.projects.find(value)
@@ -1947,31 +1576,6 @@ export class AgentHost {
         return { items, error: catalog.error }
       },
       mcpServers: () => this.settings.marketplace.mcp,
-      listPlugins: () => this.plugins.list(),
-      inspectPlugin: (source) => this.plugins.inspect(source),
-      pluginChanges: (token) => this.plugins.changes(token),
-      installPlugin: async (token) => {
-        const plugin = await this.plugins.install(token)
-        await this.pluginScripts.whenReady()
-        // A script stopped for crashing runs again once its folder is loaded again.
-        if (plugin.contents.script) await this.pluginHost.enable(plugin.id)
-        return this.plugins.view(plugin.id)
-      },
-      startPlugin: async (id) => {
-        const script = this.plugins.scripts().find((item) => item.id === id)
-        if (!script) return 'no-script'
-        const trigger = script.activation[0]
-        if (trigger === undefined) return 'no-trigger'
-        await this.pluginHost.activate(id, trigger)
-        return 'started'
-      },
-      pluginLogs: (id) => this.pluginHost.logs(id),
-      pluginView: (id, view, params) => this.pluginViews.data(id, view, params),
-      pluginAction: (id, action) => this.pluginViews.run(id, action),
-      discardPlugin: (token) => this.plugins.discard(token),
-      uninstallPlugin: (id) => this.plugins.uninstall(id),
-      setPluginEnabled: (id, enabled) => this.pluginNative.setEnabled(id, enabled),
-      setPluginToolAgents: (id, agents) => this.plugins.setToolAgents(id, agents),
       listSkills: () => this.settings.marketplace.skills,
       builtinSkills: () => this.marketSkills.builtinSkills().skills,
       disabledBuiltinSkills: () => this.settings.marketplace.disabledBuiltinSkills ?? [],
@@ -2026,16 +1630,6 @@ export class AgentHost {
       gate: (sessionId, action) => this.sessions.gate(sessionId, action),
       fullAccess: (sessionId) => this.sessions.isSessionFullAccess(sessionId),
       isBotWork: (sessionId) => this.sessions.isBotWork(sessionId),
-      approvePluginWorkflows: (call, workflowIds, version) =>
-        approveForAgent(
-          {
-            library: this.workflowLibrary,
-            record: (sessionId, approved) => this.sessions.workflowApproved(sessionId, approved),
-          },
-          call,
-          (entry) => workflowIds.includes(entry.id),
-          { version },
-        ),
       recorded: (sessionId, ask, outcome, restore) =>
         this.sessions.extensionRecorded(sessionId, ask, outcome, restore),
       ask: (sessionId, ask) => this.sessions.extensionAsked(sessionId, ask, EXTENSION_WAIT_MS),
@@ -2082,20 +1676,11 @@ export class AgentHost {
       countSessions: (botId) => this.bots.countSessions(botId),
       allowAgentHandoff: () => this.settings.bots?.allowAgentHandoff !== false,
       canCreateBot: (sessionId) =>
-        (pluginOfCaller(sessionId) !== null && this.sessions.turnOrigin(sessionId) !== 'outside') ||
-        (this.sessions.isUserMessageTurn(sessionId) && !this.bots.isHandoffMainTurn(sessionId)),
+        this.sessions.isUserMessageTurn(sessionId) && !this.bots.isHandoffMainTurn(sessionId),
       mustConfirmCreateBot: (sessionId) => this.sessions.isSubOrDerivedSession(sessionId),
       canOpenBotChat: (sessionId) =>
         this.sessions.isUserBotMainTurn(sessionId) && this.bots.canOpenSiblingChat(sessionId),
       openBotChat: (params) => this.bots.openSiblingChat(params),
-      canSendBotChannelMessage: (sessionId) =>
-        this.sessions.isUserMessageTurn(sessionId) &&
-        !this.sessions.isSubOrDerivedSession(sessionId) &&
-        this.bots.canSendProactiveChannelMessage(sessionId),
-      listBotChannelTargets: (botId) => this.bots.listPairedChannelTargets(botId),
-      sendBotChannelMessage: (params) => this.bots.sendProactiveChannelMessage(params),
-      answersChannel: (sessionId) => this.bots.answersChannel(sessionId),
-      attachReplyFiles: (sessionId, paths) => this.bots.attachReplyFiles(sessionId, paths),
       createProposer: (sessionId, grants) =>
         this.bots.enrichCreateProposal({
           sessionId,
@@ -2279,7 +1864,6 @@ export class AgentHost {
       log,
       fetch: net,
       publicFetch: publicNet,
-      declaredLocal: (server) => this.plugins.declaresLocal(server),
       processes: { platform, trees: this.trees },
     })
     this.mcpDiscovery = new McpDiscoveryService({
@@ -2357,12 +1941,6 @@ export class AgentHost {
       importOwn: (target, items) => this.importOwnMcp(target, items),
       giveTo: (agentId, serverIds) => this.giveMcpTo(agentId, serverIds),
       changed: () => this.hub.broadcast({ type: 'market.discoveryChanged' }),
-    })
-    this.ownPlugins = new OwnPluginsService({
-      platform,
-      agents: () => this.installedAgents(['claude-code', 'codex']),
-      program: (agentId) => this.agents.harnessProgram(agentId),
-      appServer: (agentId) => this.appServer(agentId),
     })
     this.marketCommunity = new MarketCommunityService({
       userDataPath: options.userDataPath,
@@ -2593,18 +2171,10 @@ export class AgentHost {
       claudeAgents: () => this.claudeAgents(),
       botName: (botId) => this.bots.nameOf(botId),
       locale: () => this.settings.locale,
-      plugins: {
-        memoryBackends: (locale) => this.plugins.memoryBackends(locale),
-        memoryBackendOf: (pluginId) => this.plugins.memoryBackendOf(pluginId),
-      },
-      dispatcher: this.pluginMemoryBackends,
     })
     this.memory.onChange(() => this.hub.broadcast({ type: 'memory.changed' }))
     this.externalQuotas = new ExternalQuotaRegistry({
       locale: () => this.settings.locale,
-      pluginQuotaSources: (locale) => this.plugins.quotaSources(locale),
-      readPluginQuota: (pluginId, reason, force) =>
-        this.pluginQuotaSources.read(pluginId, reason, force),
       listProviders: () => this.providerLibrary.list(),
       providerSecretKey: (providerId) => this.providerLibrary.getSecretKey(providerId),
       fetchFn: net,
@@ -2624,103 +2194,18 @@ export class AgentHost {
       }),
       log,
       changed: () => this.broadcast({ type: 'workflows.changed' }),
-      pluginOn: (pluginId) => this.plugins.on(pluginId),
       fetch: net,
-    })
-    this.pluginThemes = new PluginThemeIndex({
-      file: path.join(options.userDataPath, PLUGIN_THEMES_FILE),
-      resources: () => this.plugins.resources('themes'),
-      changed: () => options.send({ type: 'host:plugin-themes' }),
-      log: (level, message) => writeLog(level, 'plugins', message),
-    })
-    this.plugins = new PluginsService({
-      userDataPath: options.userDataPath,
-      file: kettuPluginsFile(options.userDataPath, log),
-      unpacked: this.marketSkills.unpacked,
-      log,
-      appVersion: options.appVersion,
-      platform,
-      settings: async () => {
-        const { marketplace } = (await this.settingsCall({ kind: 'read' })).file
-        return { skills: marketplace.skills, servers: marketplace.mcp }
-      },
-      editSettings: async ({ skills, servers }) => {
-        await this.settingsCall({
-          kind: 'change',
-          plugins: true,
-          patch: {
-            marketplace: {
-              ...(skills ? { skillsEdit: skills } : {}),
-              ...(servers ? { mcpEdit: servers } : {}),
-            },
-          },
-        })
-      },
-      keepSkill: (id, name, files) => this.marketSkills.keepFiles(id, name, files),
-      workflows: {
-        install: (text, origin) => this.workflowLibrary.installPlugin(text, origin),
-        remove: (pluginId, keep) => this.workflowLibrary.removePlugin(pluginId, keep),
-        changed: () => this.workflowLibrary.pluginChanged(),
-      },
-      kettu: (id) => this.marketCommunity.downloadPlugin(id, (e) => this.hub.broadcast(e)),
-      listing: (id) => this.marketCommunity.listing(id),
-      listingNamed: (publisher, name) =>
-        findListing((query) => this.marketCommunity.directory(query), publisher, name),
-      settingTargets: {
-        homeDir: options.homeDir ?? os.homedir(),
-        platform,
-        hasAgent: (id) => this.agents.has(id as AgentId),
-        hasProvider: (id) => this.providerLibrary.get(id) !== null,
-      },
-      count: (id, version, reason) => void this.marketCommunity.count(id, version, reason),
-      page: (pluginId) => this.pluginDomains.page(pluginId),
-      scriptState: (pluginId) =>
-        this.pluginHost.status().find((plugin) => plugin.id === pluginId)?.state ?? 'idle',
-      desktop: options.isDesktopApp === true,
-      program: (pluginId) => this.pluginNative.programs.status(pluginId),
-      secretsSet: (pluginId) => Object.keys(this.pluginSecrets[pluginId] ?? {}),
-      removed: (pluginId, options) => this.pluginRemoved(pluginId, options?.keepSecrets === true),
-      purged: (pluginId) => {
-        this.heldRouting.delete(pluginId)
-        this.clearPluginSecrets(pluginId)
-      },
-      activeMemoryLayers: (pluginId) => this.memory.activeLayersForPlugin(pluginId),
-      settingChanged: async (pluginId, key) => {
-        await this.pluginSettingEvent(pluginId, key, false)
-        void this.bots.syncChannels()
-      },
-      autoUpdateSafeExtensions: () => this.settings.autoUpdateSafeExtensions !== false,
-      changed: () => {
-        this.syncPluginsChanged()
-        void this.pluginThemes.sync()
-        void this.bots.syncChannels()
-      },
-      fetch: net,
-      recalls: { list: () => this.pluginRecalls.list(), fresh: () => this.pluginRecalls.fresh() },
-    })
-    this.pluginRecalls = new PluginRecalls({
-      file: recallsFile(options.userDataPath, log),
-      fetch: (etag) => this.marketCall({ kind: 'recalls', etag }),
-      allowed: () => this.settings.marketplaceCatalog !== false,
-      apply: (list) => {
-        this.applyRecalls()
-        options.send({ type: 'host:plugin-recalls', list })
-      },
-      log,
     })
     this.roles = new RolesService({
       userDataPath: options.userDataPath,
-      plugins: () => this.plugins.resources('roles'),
       kept: () => ({
         skills: this.settings.marketplace.skills,
         mcp: this.settings.marketplace.mcp,
       }),
-      changed: () => this.pluginWorkspace.note('roles'),
       log,
     })
     this.commands = new CommandsService({
       userDataPath: options.userDataPath,
-      plugins: () => this.plugins.resources('commands'),
       kept: () => ({
         skills: this.settings.marketplace.skills,
         mcp: this.settings.marketplace.mcp,
@@ -2838,7 +2323,7 @@ export class AgentHost {
               library: this.workflowLibrary,
               record: (id, approved) => this.sessions.workflowApproved(id, approved),
             },
-            { sessionId: authorOfCaller(sessionId), direct: true },
+            { sessionId, direct: true },
             text,
             agentId,
           )
@@ -2851,12 +2336,7 @@ export class AgentHost {
       store: this.artifacts,
       writers: this.artifactWriters,
       types: this.artifactTypes,
-      templates: (this.pluginTemplates = new PluginTemplates({
-        resources: () => this.plugins.resources('templates'),
-        log,
-      })),
       sessionTitle: (sessionId) => this.sessions.title(sessionId),
-      pluginTitle: (pluginId) => this.plugins.titleOf(pluginId),
       runningTurn: (sessionId) => this.sessions.runningTurn(sessionId),
       documentCreated: async (id) => {
         if (!this.settings.documentProjectFiles) return null
@@ -2897,13 +2377,7 @@ export class AgentHost {
           )
         },
         written: (sessionId, write) => {
-          const { action, title, undo } = write
-          const plugin = pluginOfCaller(sessionId)
-          if (plugin === null) this.sessions.memoryWritten(sessionId, write)
-          else if (action === 'forget' && undo !== null) {
-            const name = this.plugins.titleOf(plugin) ?? plugin
-            this.hub.broadcast({ type: 'memory.forgotten', plugin: name, title, undo })
-          }
+          this.sessions.memoryWritten(sessionId, write)
         },
         proposed: (sessionId, proposal) =>
           this.sessions.memoryProposed(sessionId, proposal, (entryId) => {
@@ -3018,7 +2492,6 @@ export class AgentHost {
       inbox: this.inboxTools,
       fileAccess: this.fileAccessTools,
       ssh: this.sshTools,
-      plugins: this.pluginTools,
       skills: {
         of: (sessionId) => {
           if (isExternalStarter(sessionId)) return this.marketSkills.externalSkills()
@@ -3133,7 +2606,6 @@ export class AgentHost {
         starterRank: (sessionId) =>
           this.sessions.has(sessionId) ? this.sessions.starterRank(sessionId) : null,
         inheritanceScope: (callerId, target) => this.sessions.inheritanceScope(callerId, target),
-        plugins: () => this.sessions.steering,
         offersFullAccess: (agentId) => this.agents.offersFullAccess(agentId),
         piPermissionModes: () => piPermissionModesEnabled(this.settings),
         startMode: (agentId) => startModeIn(this.settings, agentId),
@@ -3301,8 +2773,6 @@ export class AgentHost {
       },
       isScratch: (folder) => this.scratch.contains(folder),
       worktreeProject: (folder) => this.sessions.worktreeProject(folder),
-      pluginName: (pluginId) =>
-        this.plugins.titleOf(pluginId, this.settings.locale) ?? t('plugins.removed'),
       log,
       changed: () => this.hub.broadcast({ type: 'usage.changed' }),
       status: (status) => this.hub.broadcast({ type: 'usage.status', status }),
@@ -3337,7 +2807,6 @@ export class AgentHost {
       launcher: options.launcher ?? processLauncher(platform),
       settings: () => this.settings,
       gateways: this.gateways,
-      toolPlugins: () => this.pluginHooks.wants('session.beforeTool'),
       reportsDir: path.join(options.userDataPath, 'agent-reports'),
       adaptersDir,
       sessionRouterPath: options.sessionRouterPath ?? null,
@@ -3562,14 +3031,7 @@ export class AgentHost {
       library: () => this.settings.marketplace,
       bot: (botId) => this.bots.toolFields(botId),
       botAbove: (record) => this.sessions.botAbove(record),
-      ready: (serverId) => {
-        const server = this.settings.marketplace.mcp.find((item) => item.id === serverId)
-        const keys = this.marketKeys.get(serverId)
-        return [
-          this.marketConnections.view()[serverId]?.state ?? '',
-          server ? missingSecrets(server, keys).length : '',
-        ].join(':')
-      },
+      ready: (serverId) => this.marketConnections.view()[serverId]?.state ?? '',
     })
     this.sessionSkills = new SessionSkills({
       library: () => this.settings.marketplace,
@@ -3585,7 +3047,7 @@ export class AgentHost {
       userDataPath: options.userDataPath,
       drawings: {
         homeDir: options.homeDir ?? os.homedir(),
-        net: { public: this.pluginNet.binary, local: this.pluginNet.customBinary },
+        net: { public: publicBinaryTransport, local: localBinaryTransport },
       },
       agents: this.agents,
       sessionStart: (sessionId) => this.sessionStart(sessionId),
@@ -3990,7 +3452,6 @@ export class AgentHost {
         resolve: (ref) => this.roles.resolve(ref),
         find: (ref) => this.roles.find(ref),
       },
-      plugins: this.pluginHooks,
       commands: {
         expand: (text, own) => this.commands.expand(text, own),
         extra: (agentId, needs, of) => this.sessionSkills.extra(agentId, needs, of),
@@ -4328,18 +3789,13 @@ export class AgentHost {
             this.hub.send([portId], { type: 'session.viewers', sessionId, viewers })
           }
         },
-        attention: (sessionId, kind, title, body, request, facts, meta) => {
+        attention: (sessionId, kind, title, body, request, _facts, meta) => {
           if (kind === 'error') this.sessionFailed(sessionId)
           const agentId = this.sessions.has(sessionId)
             ? this.sessions.summary(sessionId).agentId
             : undefined
           // A side chat is shown beside its session, so clicks open the parent and its side chat.
           const main = this.sessions.sessionInfo(sessionId)?.sideOf
-          if (kind !== 'turn-ended' && !main && this.pluginHooks.wants('session.needsUser')) {
-            this.pluginHooks.emit('session.needsUser', this.sessions.summary(sessionId), {
-              reason: kind,
-            })
-          }
           const bot = this.sessions.botRefOf(sessionId)
           const sideFocused = main
             ? (() => {
@@ -4358,28 +3814,25 @@ export class AgentHost {
                   ? 'waiting'
                   : null
           if (bot && moment && !this.bots.notifies(bot.botId, moment)) return
-          this.attend(
-            {
-              type: 'host:attention',
-              sessionId: main ?? sessionId,
-              ...(main ? { sideSessionId: sessionId } : {}),
-              kind,
-              ...(agentId ? { agentId } : {}),
-              ...(meta?.changedFiles ? { changedFiles: meta.changedFiles } : {}),
-              ...(meta?.backgroundTasks ? { backgroundTasks: meta.backgroundTasks } : {}),
-              ...(meta?.soundScenario ? { soundScenario: meta.soundScenario } : {}),
-              ...(meta?.parts ? { parts: meta.parts } : {}),
-              ...(meta?.inboxItemId ? { inboxItemId: meta.inboxItemId } : {}),
-              title,
-              body,
-              ...(request?.allow && !main
-                ? { allowOnce: { requestId: request.id, optionId: request.allow.optionId } }
-                : {}),
-              ...(request && !main ? { request } : {}),
-              front: this.front(sessionId),
-            },
-            facts,
-          )
+          this.attend({
+            type: 'host:attention',
+            sessionId: main ?? sessionId,
+            ...(main ? { sideSessionId: sessionId } : {}),
+            kind,
+            ...(agentId ? { agentId } : {}),
+            ...(meta?.changedFiles ? { changedFiles: meta.changedFiles } : {}),
+            ...(meta?.backgroundTasks ? { backgroundTasks: meta.backgroundTasks } : {}),
+            ...(meta?.soundScenario ? { soundScenario: meta.soundScenario } : {}),
+            ...(meta?.parts ? { parts: meta.parts } : {}),
+            ...(meta?.inboxItemId ? { inboxItemId: meta.inboxItemId } : {}),
+            title,
+            body,
+            ...(request?.allow && !main
+              ? { allowOnce: { requestId: request.id, optionId: request.allow.optionId } }
+              : {}),
+            ...(request && !main ? { request } : {}),
+            front: this.front(sessionId),
+          })
         },
         badge: (count) => options.send({ type: 'host:badge', count }),
         waiting: (sessions) => {
@@ -4449,10 +3902,10 @@ export class AgentHost {
         },
         run: (run) => this.broadcast({ type: 'routine.run', run }),
         working: (working) => options.send({ type: 'host:routines-working', working }),
-        attention: (kind, sessionId, title, body, full) => {
+        attention: (kind, sessionId, title, body) => {
           if (kind !== 'permission' && this.inboxController.isSessionMuted(sessionId)) return
           const front = this.front(sessionId)
-          this.attend({ type: 'host:attention', sessionId, kind, title, body, front }, null, full)
+          this.attend({ type: 'host:attention', sessionId, kind, title, body, front })
         },
         paused: (agentId, title, body) =>
           this.attend({ type: 'host:attention', kind: 'routine-paused', agentId, title, body }),
@@ -4564,7 +4017,6 @@ export class AgentHost {
           this.sessions.has(sessionId) ? this.sessions.starterRank(sessionId) : null,
         nativeCallerLevel: (sessionId) =>
           this.sessions.has(sessionId) ? this.sessions.nativeCallerLevel(sessionId) : null,
-        pluginCeiling: (id, agentId) => this.sessions.steering.ceiling(id, agentId, null),
         botRefOf: (sessionId) => this.sessions.botRefOf(sessionId),
         syncBotModelOptions: (sessionId, changes) =>
           this.sessions.syncBotModelOptions(sessionId, changes),
@@ -4744,22 +4196,6 @@ export class AgentHost {
         updateHandoffEntry: (sessionId, entryId, changes) =>
           this.sessions.updateBotHandoffEntry(sessionId, entryId, changes),
       },
-      channelPlugins: {
-        installedChannels: () => this.plugins.botChannels(),
-        deliver: async (pluginId, trigger, event, payload) => {
-          await this.readyPluginHost.activate(pluginId, trigger)
-          await this.pluginHost.deliverEvent(pluginId, event, payload)
-        },
-        hook: async (pluginId, trigger, event, payload) => {
-          await this.readyPluginHost.activate(pluginId, trigger)
-          return this.pluginHost.hook(pluginId, event, payload, 'call')
-        },
-        hookReply: async (pluginId, trigger, event, payload, deadline = 'call') => {
-          await this.readyPluginHost.activate(pluginId, trigger)
-          return this.pluginHost.hookReply(pluginId, event, payload, deadline)
-        },
-        lendFiles: (pluginId, files, use) => this.outboundFiles.lend(pluginId, files, use),
-      },
       remote: (call) => this.botRemoteCall(call),
       onRemoteEventsNeeded: (needed) =>
         this.options.send({ type: 'host:bot-remote-events', needed }),
@@ -4807,25 +4243,6 @@ export class AgentHost {
       isBotMuted: (botId) => this.agentInbox.isMuted({ kind: 'bot', id: botId }),
       channelCredentials,
       external: this.externalBots.accounts,
-      legacyChannelSettings: {
-        read: (pluginId, fields) => {
-          if (!this.pluginSecretsLoaded) return null
-          const secrets = this.pluginSecrets[pluginId] ?? {}
-          const plain = this.plugins.storedValues(pluginId)
-          const out: Record<string, string> = {}
-          for (const field of fields) {
-            const value = field.type === 'secret' ? secrets[field.key] : plain[field.key]
-            if (typeof value === 'string' && value.trim() !== '') out[field.key] = value.trim()
-          }
-          return out
-        },
-        clear: async (pluginId, fields) => {
-          for (const field of fields) {
-            if (field.type !== 'secret' || !this.pluginSecrets[pluginId]?.[field.key]) continue
-            await this.askPluginSecret(pluginId, field.key, null)
-          }
-        },
-      },
       webhooks: {
         secret: (entryId) =>
           Object.hasOwn(this.botWebhookSecrets, entryId) ? this.botWebhookSecrets[entryId]! : null,
@@ -5034,21 +4451,8 @@ export class AgentHost {
           this.scheduleActivity()
         },
         attention: (task, kind) => this.taskAttention(task, kind),
-        step: (event, info) => {
+        step: () => {
           this.scheduleActivity()
-          const name = event === 'started' ? 'task.stepStarted' : 'task.stepEnded'
-          if (!this.pluginHooks.wants(name)) return
-          const step = {
-            id: info.stepId,
-            name: info.stepName,
-            round: info.round,
-            agent: info.agentId,
-            outcome: info.outcome,
-          }
-          const { taskId: id, title, workflowName: workflow, projectPath: project } = info
-          void this.pluginData
-            .taskEvent({ id, title, workflow, project }, project)
-            .then(({ task, extra }) => this.pluginHooks.emit(name, null, { task, step }, {}, extra))
         },
         ended: (view, written) => {
           this.scheduleActivity()
@@ -5143,19 +4547,6 @@ export class AgentHost {
       events: {
         changed: (watch) => {
           this.broadcast({ type: 'autofix.changed', watch })
-          this.pluginHooks.emit('autofix.changed', null, {
-            prUrl: watch.prUrl,
-            owner: watch.owner,
-            repo: watch.repo,
-            number: watch.number,
-            phase: watch.phase,
-            attemptCount: watch.attemptCount,
-            failCount: watch.failCount,
-            pushedSha: watch.pushedSha,
-            haltReason: watch.haltReason,
-            summary: watch.summary,
-            updatedAt: watch.updatedAt,
-          })
         },
       },
       log,
@@ -5234,7 +4625,6 @@ export class AgentHost {
       closed: (portId) => this.portClosed(portId),
       broadcasted: (event) => {
         this.syncedChanges.saw(event)
-        this.pluginWorkspace.saw(event)
       },
       onRequestActivity: (active) => this.housekeeping.noteRequestActivity(active),
       log,
@@ -5308,9 +4698,7 @@ export class AgentHost {
           })
         : (options.git ?? null)
     if (this.git) this.wireGit(this.git)
-    // 聚合 plugins、skills.custom、bots、routines、providers 五个真实 Store 供主进程云同步调用。
     this.syncBridge = new AgentHostSyncBridge({
-      plugins: this.plugins,
       marketSkills: this.marketSkills,
       bots: this.bots,
       routines: this.routines,
@@ -5349,7 +4737,6 @@ export class AgentHost {
         this.hub.broadcast({ type: 'market.skillTerminalChanged' })
         this.sessions.libraryChanged(() => true)
       },
-      onPluginsChanged: () => this.pluginScripts.whenReady(),
       log,
     })
   }
@@ -5392,7 +4779,6 @@ export class AgentHost {
         routines: () => host.routines.load({ deferActiveReconcile: true }),
         memory: () => host.memory.load(),
         workflowLibrary: () => host.workflowLibrary.load(),
-        plugins: () => host.plugins.load(),
         workflowSuggestions: () => host.workflowSuggestions.load(),
         userDataPath: options.userDataPath,
         log: (level, message) => writeLog(level, 'host', message),
@@ -5408,9 +4794,7 @@ export class AgentHost {
       { quick: true },
     )
     host.agentProvidersData = loadedAgentProviders
-    // Before anything starts a session, so the agents plugins added are there.
     const startedUp = Promise.withResolvers<void>()
-    await startup.run('plugin-domains', () => host.pluginDomains.start(startedUp.promise))
     // Not before the start is over: its first read goes over every thread, and what the start asks
     // of the same worker would wait for it.
     void startedUp.promise
@@ -5493,30 +4877,6 @@ export class AgentHost {
     void host.providerLibrary.codexModels.refresh()
     void host.marketSkills.sync()
     void host.skillUsage.syncInstalled(host.settings.marketplace.skills)
-    const finishPlugins = async (): Promise<void> => {
-      host.plugins.start()
-      host.applyRecalls()
-      host.pluginRecalls.start()
-      host.lastPluginTools = JSON.stringify(host.plugins.tools())
-      await host.pluginScripts.sync(host.plugins.scripts())
-      host.enabledPluginIds = new Set(
-        Object.keys(host.plugins.pluginPermissionSnapshot().permissions),
-      )
-      host.pushPluginState()
-      void host.pluginThemes.sync()
-    }
-    // Read recalls before registering scripts; if bounded out, scripts stay off until recalls finish.
-    const recallsStep = await startup.run(
-      'plugin-recalls',
-      async () => {
-        await host.pluginRecalls.read()
-        await host.plugins.holdRecalled().catch((error: unknown) => {
-          writeLog('error', 'plugins', `Could not hold back plugins: ${(error as Error).message}`)
-        })
-      },
-      { onLateSuccess: () => finishPlugins() },
-    )
-    if (!recallsStep.timedOut) await startup.run('plugin-scripts', finishPlugins, { quick: true })
     host.housekeeping.sendFolders()
     const worktreesChecked = host.sessions.checkWorktrees()
     host.usage.start()
@@ -5604,12 +4964,6 @@ export class AgentHost {
         : {}),
     })
     return host
-  }
-
-  /** The library, for a change of the user's to this provider. */
-  private changeable(id: string, patch?: ProviderPatch): ProviderLibraryService {
-    refuseOfPlugin(id, (plugin) => this.plugins.titleOf(plugin, this.settings.locale), patch)
-    return this.providers
   }
 
   /** 将曾使用旧版 API Key 表单的 Claude Code / Codex 平滑迁移至统一静态模型服务商库。 */
@@ -5707,7 +5061,6 @@ export class AgentHost {
     this.gitUnsubscribe = [
       git.onChanged((status) => {
         this.sendToRetainers(status.projectPath, { type: 'git.changed', status })
-        this.pluginDomains.gitChanged(status)
       }),
       git.onPullRequest((projectPath, pr) => {
         this.sendToRetainers(projectPath, { type: 'git.pr', projectPath, pr })
@@ -5825,22 +5178,9 @@ export class AgentHost {
     this.lastFailed.set(this.sessions.summary(sessionId).agentId, { sessionId, at: Date.now() })
   }
 
-  /** Tells main, which shows the notice and pushes it to devices, then the plugin channels. */
-  private attend(
-    message: Extract<HostToMain, { type: 'host:attention' }>,
-    facts?: RequestFacts | null,
-    full?: string,
-  ): void {
+  /** Tells main, which shows the notice and pushes it to devices. */
+  private attend(message: Extract<HostToMain, { type: 'host:attention' }>): void {
     this.options.send(message)
-    try {
-      this.pluginChannels.notice(message, facts, full)
-    } catch (error) {
-      writeLog(
-        'warn',
-        'plugins',
-        `A notice could not go to the channels: ${(error as Error).message}`,
-      )
-    }
   }
 
   private sendLimitNotice(notice: LimitNotice): void {
@@ -6058,7 +5398,6 @@ export class AgentHost {
     this.mcpDrafts.delete(portId)
     this.runtimeRequests.portClosed(portId)
     this.consents.portClosed(portId)
-    this.pluginProjectAdds.portClosed()
     this.deviceBrowser.portClosed(portId)
     this.sshSignIns.portClosed(portId)
     this.browserTurns.portClosed(portId)
@@ -6088,28 +5427,20 @@ export class AgentHost {
     if (JSON.stringify(previous.marketplace.mcp) !== JSON.stringify(next.marketplace.mcp)) {
       // What a server gave can no longer be read once it leaves the library.
       for (const sessionId of this.sessionMcp.keys()) this.toolNamesOf(sessionId)
-      this.pluginWorkspace.note('mcpServers')
     }
-    if (previous.defaultAgent !== next.defaultAgent) this.pluginWorkspace.note('agents')
     this.settings = next
     if (this.localHostName() !== previousHostName) {
       this.bots.hostNameChanged()
     }
     if ((previous.marketplaceCatalog !== false) !== (next.marketplaceCatalog !== false)) {
       this.marketCommunity.clearCache()
-      void this.pluginRecalls.refresh()
     }
     if (!previous.downloadService && next.downloadService) {
       void this.providerLibrary.refreshManifest()
     }
-    // A skill or server of a recalled plugin that was turned on by itself goes off again.
-    if (this.plugins.anyRecalled()) this.applyRecalls()
     if (setLocale(next.locale)) {
       this.broadcast({ type: 'environment.changed', info: this.env.info() })
       this.sessions.localeChanged()
-      this.pluginInterface.localeChanged()
-      this.pluginEvents.toAll('app.locale', { locale: next.locale })
-      this.pushPluginState()
     }
     const proxyChanged = JSON.stringify(previous.proxy) !== JSON.stringify(next.proxy)
     const prevOwnUrls =
@@ -7132,11 +6463,6 @@ export class AgentHost {
     facts['archived.sessions'] = this.sessions.archivedSessionCount()
     facts['memory.enabled'] = this.memory.enabled
     facts['memory.botEnabled'] = this.memory.botEnabled
-    const memoryProviders = this.memory.providersConfig()
-    facts['memory.defaultBackend'] = memoryProviders.defaultBackend
-    facts['memory.layerOverrides.global'] = memoryProviders.layerOverrides?.global ?? null
-    facts['memory.layerOverrides.project'] = memoryProviders.layerOverrides?.project ?? null
-    facts['memory.layerOverrides.bot'] = memoryProviders.layerOverrides?.bot ?? null
     facts['agents.workflow-suggest'] = this.workflowLibrary.suggest
     try {
       facts['artifacts.page-permissions'] = (await this.consents.list()).length
@@ -7149,10 +6475,6 @@ export class AgentHost {
     } catch {
       // As above.
     }
-    const plugins = pluginCatalog(await this.plugins.list(), this.settings.locale, facts)
-    const memoryBackends = this.plugins
-      .memoryBackends(this.settings.locale)
-      .map(({ id, name, layers }) => ({ id, name, layers }))
     return {
       agents: statuses.map((status) => ({
         id: status.id,
@@ -7161,8 +6483,6 @@ export class AgentHost {
       })),
       harnesses: [...harnesses].map(([id, name]) => ({ id, name })),
       modes,
-      plugins,
-      memoryBackends,
       facts,
     }
   }
@@ -7498,7 +6818,7 @@ export class AgentHost {
 
   /** The agent a tool's caller stands for: a caller without a session, the user's default one. */
   private callerAgent(callerId: string): AgentId | null {
-    return isExternalStarter(callerId) || pluginOfCaller(callerId) !== null
+    return isExternalStarter(callerId)
       ? (this.settings.defaultAgent ?? 'claude-code')
       : this.sessions.sessionAgent(callerId)
   }
@@ -7564,7 +6884,7 @@ export class AgentHost {
         .catch(() => {}),
     )
     this.browserRoutes.removeSessions([connId])
-    if (this.browserSites.has(connId) || pluginOfCaller(connId) !== null) {
+    if (this.browserSites.has(connId)) {
       this.browserTurnEnded(connId)
       this.browserSites.delete(connId)
       if (this.options.hasMainBrowser === true) {
@@ -7754,7 +7074,6 @@ export class AgentHost {
           bearer: bearer ?? undefined,
           fetch: this.net,
           publicFetch: this.publicNet,
-          declaredLocal: this.plugins.declaresLocal(server),
           log: (level, message) => this.diagnostics.log(level, message),
           listed: (tools) => this.mcpToolChanges.seen(server.id, tools, 'list'),
         }),
@@ -7823,7 +7142,6 @@ export class AgentHost {
     values: unknown,
     oauth?: unknown,
     agentEnv?: unknown,
-    pluginSecrets?: unknown,
     sealKey?: unknown,
     webhookSecrets?: unknown,
     channelSecrets?: unknown,
@@ -7874,7 +7192,8 @@ export class AgentHost {
       this.diagnostics.log('warn', 'host:market-keys was not a map of values; ignored')
       return
     }
-    this.marketInputs = keys
+    const beforeKeys = this.marketKeys
+    this.marketKeys = keys
     const previousAgentEnv = this.agentEnvKeys
     if (typeof agentEnv === 'object' && agentEnv !== null && !Array.isArray(agentEnv)) {
       this.agentEnvKeys = Object.fromEntries(
@@ -7910,36 +7229,9 @@ export class AgentHost {
         })
       }
     }
-    this.marketKeysChanged()
+    this.marketKeysChanged(this.settings.marketplace.mcp, beforeKeys)
     if (signIns) this.signInsPushed(signIns)
     this.hub.broadcast({ type: 'market.keysChanged' })
-    const secrets = parseMarketKeys(pluginSecrets ?? {})
-    if (secrets) {
-      const held = Object.fromEntries(
-        [...secrets].map(([id, inputs]) => [id, Object.fromEntries(inputs)]),
-      )
-      const firstLoad = !this.pluginSecretsLoaded
-      this.pluginSecretsLoaded = true
-      const changedIds = [
-        ...new Set([...Object.keys(this.pluginSecrets), ...Object.keys(held)]),
-      ].filter(
-        (id) => JSON.stringify(this.pluginSecrets[id] ?? {}) !== JSON.stringify(held[id] ?? {}),
-      )
-      if (changedIds.length > 0) {
-        this.pluginSecrets = held
-        this.marketKeysChanged()
-        const external = changedIds.filter((id) => !this.pendingPluginSecrets.has(id))
-        if (firstLoad) {
-          this.memory.invalidateOverviewCache()
-          this.hub.broadcast({ type: 'plugins.changed' })
-        } else if (external.length > 0) {
-          for (const id of external) {
-            void this.pluginDomains.changed(id, 'settings')
-            void this.plugins.secretChanged(id)
-          }
-        }
-      }
-    }
   }
 
   /**
@@ -8263,33 +7555,15 @@ export class AgentHost {
     })
   }
 
-  /**
-   * The servers, their inputs or the secrets their plugins may use changed: what the servers get
-   * follows. A server already checked is checked again when its plugin's secret changed.
-   */
-  private marketKeysChanged(servers = this.settings.marketplace.mcp): void {
-    const before = this.marketKeys
+  /** The servers or their inputs changed: what the servers get follows. */
+  private marketKeysChanged(
+    servers = this.settings.marketplace.mcp,
+    before = this.marketKeys,
+  ): void {
     const now = this.settings.marketplace.mcp
-    const next = withPluginSecrets(this.marketInputs, now, (pluginId, key) =>
-      this.plugins.usesSecret(pluginId, key) ? (this.pluginSecrets[pluginId]?.[key] ?? null) : null,
-    )
     const values = (held: MarketKeys) => JSON.stringify([...held].map(([id, of]) => [id, ...of]))
-    if (servers === now && values(before) === values(next)) return
-    this.marketKeys = next
+    if (servers === now && values(before) === values(this.marketKeys)) return
     this.marketChanged(servers, before)
-    for (const server of now) {
-      if (!server.on || serverSecretKeys(server).length === 0) continue
-      const held = (keys: MarketKeys) => JSON.stringify([...(keys.get(server.id) ?? [])])
-      if (held(before) === held(next) || !this.mcpCheckStates.has(server.id)) continue
-      const again = () => {
-        const current = this.settings.marketplace.mcp.find((item) => item.id === server.id)
-        if (current?.on)
-          void this.checkMcpServer(current, this.marketKeys.get(server.id) ?? new Map())
-      }
-      const going = this.mcpChecking.get(server.id)
-      if (going) void going.then(again)
-      else again()
-    }
   }
 
   private marketChanged(servers: HostSettings['marketplace']['mcp'], keys: MarketKeys): void {
@@ -8464,252 +7738,6 @@ export class AgentHost {
     }
   }
 
-  /** `host:color-mode`: the window's color mode, from main at start and whenever it changes. */
-  setColorMode(mode: ColorMode): void {
-    if (this.colorMode === mode) return
-    this.colorMode = mode
-    this.pluginEvents.toAll('app.colorMode', { colorMode: mode })
-  }
-
-  /** What the parts of the plugin API reach of the host. */
-  private pluginParts(): PluginHostParts {
-    return {
-      ...optionParts(this.options),
-      settings: this.settings,
-      updateSettings: (next) => this.updateSettings(next),
-      agents: this.agents,
-      agentOptions: this.pluginControl.agentOptions,
-      artifacts: this.artifacts,
-      artifactService: this.artifactService,
-      bots: this.bots,
-      commands: this.commands,
-      files: this.files,
-      git: this.git,
-      hostFs: this.hostFs,
-      hub: this.hub,
-      memory: this.memory,
-      native: this.pluginNative.programs,
-      pluginHost: this.pluginHost,
-      plugins: this.plugins,
-      pluginViews: this.pluginViews,
-      pluginFrames: this.pluginInterface.frames,
-      pluginTools: this.pluginTools,
-      projects: this.projects,
-      projectRefs: this.pluginData.refs,
-      providers: this.providerLibrary,
-      roles: this.roles,
-      routines: this.routines,
-      sessions: this.sessions,
-      sessionInfos: this.pluginData.infos,
-      sessionStarts: this.pluginControl.starts,
-      tasks: this.tasks,
-      usage: this.usage,
-      workflows: this.workflowLibrary,
-      activity: this.pluginActivity,
-      ...this.pluginInterface.shown,
-      http: (request) => this.pluginNet.open(request),
-      customOrigins: (pluginId) => this.pluginNetworkOrigins(pluginId),
-      downloads: this.pluginFiles,
-      secret: (pluginId, key) => this.pluginSecret(pluginId, key),
-      light: {
-        preferred: () => this.preferredAgent(null),
-        candidates: () => this.lightCandidates(null),
-        withProvider: (target, run) => this.runLightWithProvider(target, null, null, run),
-      },
-      providerRemoved: (providerId) => this.providerReferences.removed(providerId),
-      agentRemoved: async (agentId) => {
-        if (!this.agents.has(agentId)) return
-        await this.agents.removePluginAgent(agentId)
-        await this.sessions.agentsRemoved([agentId])
-      },
-      system: this.pluginSystem,
-      wake: (pluginId, trigger) => this.readyPluginHost.activate(pluginId, trigger),
-      trash: (paths) => this.trash(paths),
-      tell: (pluginId, event, payload) => this.pluginEvents.to(pluginId, event, payload),
-      env: this.env,
-      processes: this.trees,
-      redact: (text) => this.redactPluginLog(text),
-      log: (level, message) => writeLog(level, 'plugins', message),
-    }
-  }
-
-  /** A secret a plugin's script reads; null while it is not set. */
-  private pluginSecret(pluginId: string, key: string): string | null {
-    if (!this.plugins.declaresSecret(pluginId, key)) {
-      throw new Error(t('plugins.noSecret', { key: key.slice(0, 100) }))
-    }
-    return this.pluginSecrets[pluginId]?.[key] ?? null
-  }
-
-  /**
-   * Syncs plugin scripts first, then broadcasts `plugins.changed` and notifies live MCP sessions
-   * when plugin tools changed so clients never hit an unload/register race window.
-   */
-  private syncPluginsChanged(): void {
-    // 若有插件被禁用或卸载，立即通知远端宿主清理其归属的活跃端口隧道
-    const currentEnabled = new Set(Object.keys(this.plugins.pluginPermissionSnapshot().permissions))
-    for (const prevId of this.enabledPluginIds) {
-      if (!currentEnabled.has(prevId)) {
-        this.options.send({ type: 'host:plugin-tunnels-close', pluginId: prevId })
-      }
-    }
-    this.enabledPluginIds = currentEnabled
-
-    const seq = ++this.pluginSyncSeq
-    this.memory.invalidateOverviewCache()
-    this.marketKeysChanged()
-    this.externalQuotas?.reconcileSources()
-    void this.pluginScripts.sync(this.plugins.scripts()).then(() => {
-      if (seq !== this.pluginSyncSeq) return
-      void this.pluginDomains.listed()
-      this.pushPluginState()
-      this.hub.broadcast({ type: 'plugins.changed' })
-      this.sessions.toolPluginsChanged(this.pluginHooks.wants('session.beforeTool'))
-      const nextTools = JSON.stringify(this.plugins.tools())
-      if (nextTools !== this.lastPluginTools) {
-        this.lastPluginTools = nextTools
-        void this.artifactService.notifyToolsChanged()
-      }
-    })
-    // A program that is to end does so at once; one that starts waits for its script.
-    this.pluginNative.programs.sync()
-  }
-
-  /** 向主进程上报当前已启用插件的同步后端列表与权限快照（带序列化去重）。 */
-  private pushPluginState(): void {
-    const listed = this.plugins.syncBackends(this.settings.locale)
-    const syncBackends = this.pluginSyncBackends.withRevisions(listed)
-    const { permissions, titles } = this.plugins.pluginPermissionSnapshot()
-    const payload = { syncBackends, permissions, titles }
-    const serialized = JSON.stringify(payload)
-    if (serialized === this.lastPluginStateJson) return
-    this.lastPluginStateJson = serialized
-    this.options.send({ type: 'host:plugin-state', ...payload })
-  }
-
-  /** Sets or, with null, clears a secret of a plugin in the key store, which main or the daemon keeps. */
-  async setPluginSecret(
-    pluginId: string,
-    key: string,
-    value: string | null,
-  ): Promise<InstalledKettuPlugin> {
-    if (!this.plugins.declaresSecret(pluginId, key)) {
-      throw new HostError('invalid_params', t('plugins.noSecret', { key }))
-    }
-    const before = this.pluginSecrets[pluginId]?.[key] ?? null
-    this.pendingPluginSecrets.set(pluginId, (this.pendingPluginSecrets.get(pluginId) ?? 0) + 1)
-    try {
-      await this.askPluginSecret(pluginId, key, value)
-    } finally {
-      const left = (this.pendingPluginSecrets.get(pluginId) ?? 1) - 1
-      if (left <= 0) this.pendingPluginSecrets.delete(pluginId)
-      else this.pendingPluginSecrets.set(pluginId, left)
-    }
-    if (before !== value) {
-      await this.pluginSettingEvent(pluginId, key, true)
-      const updated = await this.plugins.secretChanged(pluginId)
-      void this.bots.syncChannels()
-      if (updated) return updated
-    }
-    return this.plugins.view(pluginId)
-  }
-
-  /**
-   * The origins outside its `network:` domains a plugin with `network.custom` may reach: those its
-   * URL settings and its Bot channel connections name.
-   */
-  private pluginNetworkOrigins(pluginId: string): string[] {
-    return [
-      ...new Set([
-        ...this.plugins.customOrigins(pluginId),
-        ...this.bots.channels.connectionOrigins(pluginId),
-      ]),
-    ]
-  }
-
-  /** Redacts secret values, common credential shapes, and the home directory in plugin logs. */
-  private redactPluginLog(text: string): string {
-    if (!this.pluginLogRedactor) {
-      this.pluginLogRedactor = createRedactor({
-        home: os.homedir(),
-        platform: this.options.platform,
-        secrets: () => this.allPluginSecretValues(),
-      })
-    }
-    return this.pluginLogRedactor(text)
-  }
-
-  private *allPluginSecretValues(): Iterable<string> {
-    yield* logSecrets()
-    for (const values of Object.values(this.pluginSecrets)) yield* Object.values(values)
-  }
-
-  /** Holds the installed plugins against the recalls, behind whatever else changes them. */
-  private applyRecalls(): void {
-    void this.plugins
-      .applyRecalls()
-      .catch((error: unknown) =>
-        writeLog('error', 'plugins', `Could not apply the recalls: ${(error as Error).message}`),
-      )
-  }
-
-  /** A removed plugin takes what it kept: its secrets, storage, and active memory routing. */
-  private async pluginRemoved(pluginId: string, keepSecrets = false): Promise<void> {
-    // Wait for the script unload queued by `syncPluginsChanged()` so the runtime is stopped before
-    // `PluginsService` deletes the plugin's folder on disk.
-    await this.pluginScripts.whenReady()
-    await this.pluginNative.programs.gone(pluginId)
-    this.pluginStorage.forget(pluginId)
-    await this.pluginActivity.close(pluginId)
-    this.pluginChannels.forget(pluginId)
-    this.pluginWebSockets.closeAll(pluginId)
-    this.pluginFiles.clear(pluginId)
-    this.pluginHost.clearLogs(pluginId)
-    this.options.send({ type: 'host:plugin-tunnels-close', pluginId })
-    this.heldRouting.delete(pluginId)
-    const before = this.memory.providersConfig()
-    await this.memory
-      .onPluginUninstalled(pluginId)
-      .then((reset) => {
-        if (reset && keepSecrets) {
-          this.heldRouting.set(pluginId, { before, after: this.memory.providersConfig() })
-        }
-      })
-      .catch((error: unknown) =>
-        writeLog(
-          'warn',
-          'memory',
-          `Could not reset memory routing after removing ${pluginId}: ${(error as Error).message}`,
-        ),
-      )
-    if (!keepSecrets) this.clearPluginSecrets(pluginId)
-  }
-
-  /** Clears an uninstalled plugin's secrets from the key store. */
-  private clearPluginSecrets(pluginId: string): void {
-    if (this.pluginSecrets[pluginId] === undefined) return
-    this.askPluginSecret(pluginId, null, null).catch((error: unknown) =>
-      writeLog(
-        'warn',
-        'plugins',
-        `Could not clear the secrets of ${pluginId}: ${(error as Error).message}`,
-      ),
-    )
-  }
-
-  private async askPluginSecret(
-    pluginId: string,
-    key: string | null,
-    value: string | null,
-  ): Promise<void> {
-    const callId = this.nextPluginSecretCall++
-    const error = await new Promise<string | null>((resolve) => {
-      this.pluginSecretCalls.set(callId, resolve)
-      this.options.send({ type: 'host:plugin-secret', callId, pluginId, key, value })
-    })
-    if (error !== null) throw new HostError('unavailable', `${t('plugins.secretNotKept')} ${error}`)
-  }
-
   /** Main's copy of the Bot channel credentials; left out when there are none. */
   private channelSecretsPushed(raw: unknown): void {
     const held: Record<string, Record<string, string>> = {}
@@ -8818,33 +7846,6 @@ export class AgentHost {
     resolve(error)
   }
 
-  /** `plugin-secret-result`: main's or the daemon's answer to a secret's change. */
-  pluginSecretResult(callId: number, error: string | null): void {
-    const resolve = this.pluginSecretCalls.get(callId)
-    if (!resolve) return
-    this.pluginSecretCalls.delete(callId)
-    resolve(error)
-  }
-
-  /** Tells a plugin whose script is loaded that one of its settings changed; a secret only by key. */
-  private async pluginSettingEvent(pluginId: string, key: string, secret: boolean): Promise<void> {
-    if (this.pluginSyncBackends.noteSettings(pluginId)) this.pushPluginState()
-    await this.pluginDomains.changed(pluginId, 'settings')
-    if (this.pluginHost.status().find((plugin) => plugin.id === pluginId)?.state !== 'active') {
-      return
-    }
-    const value = secret ? null : this.plugins.settingValue(pluginId, key)
-    await this.pluginHost
-      .deliverEvent(pluginId, 'settings.changed', { key, secret, value })
-      .catch((error: unknown) =>
-        writeLog(
-          'warn',
-          'plugins',
-          `Could not tell ${pluginId} of ${key}: ${(error as Error).message}`,
-        ),
-      )
-  }
-
   /** The computer slept or woke, so the routines' timer starts over from the wall clock. */
   power(state: 'suspend' | 'resume'): void {
     // While runs are held the schedule stays stopped, and goes on once they are released.
@@ -8875,7 +7876,7 @@ export class AgentHost {
   /**
    * Synchronous authoritative check for whether this host has in-flight sessions, running
    * background/bot/routine/workflow work, active approvals or host calls, installs/downloads,
-   * live SSH state, active plugin work, or connected remote devices.
+   * live SSH state, or connected remote devices.
    */
   get hasActiveWork(): boolean {
     return (
@@ -8904,7 +7905,6 @@ export class AgentHost {
       this.localComputerHold !== null ||
       this.remoteComputerHold !== null ||
       this.consents.hasPending() ||
-      this.pluginProjectAdds.hasPending() ||
       this.settingsTools.hasPending() ||
       this.routineTools.hasPending() ||
       this.mcpTools.hasPending() ||
@@ -8917,10 +7917,8 @@ export class AgentHost {
       this.deviceCalls.size > 0 ||
       this.terminalCalls.size > 0 ||
       this.bridgeCalls.hasPending() ||
-      this.pluginRemoteCalls.size > 0 ||
       this.mcpInstallCalls.size > 0 ||
       this.mcpBackupKeyCalls.size > 0 ||
-      this.pluginSecretCalls.size > 0 ||
       this.botWebhookSecretCalls.size > 0 ||
       this.botChannelSecretCalls.size > 0 ||
       this.providerKeyCalls.size > 0 ||
@@ -8942,9 +7940,7 @@ export class AgentHost {
       this.protocolBridgeStatus.state === 'downloading' ||
       this.sshDraftProbes.size > 0 ||
       this.sshSignIns.hasActive() ||
-      this.sshTools.hasActiveWork() ||
-      this.pluginWebSockets.hasOpenSockets() ||
-      this.pluginHost.hasActiveWork()
+      this.sshTools.hasActiveWork()
     )
   }
 
@@ -8978,15 +7974,7 @@ export class AgentHost {
     return this.syncBridge.forLocalDesktop()
   }
 
-  /** Only for the desktop's local encrypted storage adapter. Never registered on a port. */
-  localSyncPlugins() {
-    return {
-      list: () => this.plugins.syncBackends(this.settings.locale),
-      invoke: (call: PluginSyncBackendCall) => this.pluginSyncBackends.invoke(call),
-    }
-  }
-
-  /** `host:sync-snapshot-request`：读取 agent-host 托管的 5 个云同步域快照并回复主进程。 */
+  /** `host:sync-snapshot-request`：读取 agent-host 托管的云同步域快照并回复主进程。 */
   async readConfigSyncSnapshot(requestId: number): Promise<void> {
     try {
       const snapshot = await this.syncBridge.readSnapshot()
@@ -10264,11 +9252,13 @@ export class AgentHost {
   /** `host:browser-origin-ask`: main's page waits for a new origin, which the thread shows. */
   browserOriginAsked(requestId: number, sessionId: string, origin: string): void {
     // 外部 MCP 没有 Kettu 会话线程承载域名审批卡，立即拒绝未预授权的外部站点，避免卡死超时。
-    // A plugin has none either, and the user agreed to `browser.control` when they installed it.
-    const plugin = pluginOfCaller(sessionId) !== null
-    if (plugin || isExternalStarter(sessionId)) {
-      const decision = plugin ? 'session' : 'deny'
-      this.options.send({ type: 'host:browser-origin-decide', sessionId, requestId, decision })
+    if (isExternalStarter(sessionId)) {
+      this.options.send({
+        type: 'host:browser-origin-decide',
+        sessionId,
+        requestId,
+        decision: 'deny',
+      })
       return
     }
     this.sessions.browserOriginAsked(sessionId, requestId, origin)
@@ -10296,12 +9286,11 @@ export class AgentHost {
 
   /** Inspects a session holding a device lease for diagnostics, takeover gating, and reconciliation. */
   inspectDeviceLeaseHolder(sessionId: string): DeviceLeaseHolder {
-    const plugin = pluginOfCaller(sessionId) !== null
-    if (plugin || isExternalStarter(sessionId)) {
+    if (isExternalStarter(sessionId)) {
       const connected = this.artifactService.hasExternalSession(sessionId)
       return {
         sessionId,
-        title: plugin ? this.sessions.sessionTitle(sessionId) : 'External MCP',
+        title: 'External MCP',
         status: connected ? 'external' : 'missing',
         running: connected,
         showing: false,
@@ -10460,73 +9449,9 @@ export class AgentHost {
     this.tasks.onRemoteEvent(event)
   }
 
-  /** `host:sync-backend-call`: 响应主进程发起的第三方插件云同步后端调用并回传结果。 */
-  async handleSyncBackendCall(requestId: number, call: PluginSyncBackendCall): Promise<void> {
-    const answer = await this.pluginSyncBackends.invoke(call)
-    this.options.send({ type: 'host:sync-backend-result', requestId, answer })
-  }
-
-  /** 将插件发起的远程数据原语调用转发给主进程（或测试直连回调），并实施超时保护。 */
-  pluginRemoteCall(pluginId: string, call: PluginRemoteCall): Promise<PluginRemoteAnswer> {
-    if (this.options.pluginRemote) {
-      return this.options.pluginRemote(pluginId, call)
-    }
-    const callId = this.nextPluginRemoteCall++
-    const timeoutMs =
-      call.kind === 'inbox.send' ? PLUGIN_REMOTE_INBOX_SEND_TIMEOUT_MS : PLUGIN_REMOTE_TIMEOUT_MS
-    return new Promise<PluginRemoteAnswer>((resolve) => {
-      const timer = setTimeout(() => {
-        if (!this.pluginRemoteCalls.delete(callId)) return
-        resolve({
-          ok: false,
-          code: 'timeout',
-          message: unansweredCall(
-            `Plugin remote call timed out after ${timeoutMs} ms (${call.kind}).`,
-            this.mainPaused(),
-          ),
-        })
-      }, timeoutMs)
-      timer.unref?.()
-      this.pluginRemoteCalls.set(callId, (answer) => {
-        clearTimeout(timer)
-        resolve(answer)
-      })
-      this.options.send({ type: 'host:plugin-remote-call', callId, pluginId, call })
-    })
-  }
-
-  /** `plugin-remote-result`: 接收主进程返回的插件远程数据原语执行结果。 */
-  pluginRemoteResult(callId: number, answer: PluginRemoteAnswer): void {
-    const resolve = this.pluginRemoteCalls.get(callId)
-    if (!resolve) return
-    this.pluginRemoteCalls.delete(callId)
-    resolve(answer)
-  }
-
-  /** `host:plugin-remote-message`: 将远端同插件发来的 Tier 2 轻量消息按命名空间隔离投递。 */
-  deliverPluginRemoteMessage(
-    pluginId: string,
-    fromHostId: string,
-    channel: string,
-    payload: unknown,
-  ): void {
-    if (!this.plugins.on(pluginId)) return
-    if (!this.plugins.permissionsOf(pluginId).includes('remote.stream')) return
-    this.pluginHooks.tell(pluginId, PLUGIN_REMOTE_MESSAGE_EVENT, PLUGIN_REMOTE_MESSAGE_EVENT, {
-      fromHostId,
-      channel,
-      payload,
-    })
-  }
-
   /** `host:terminal-handed-back`: the user handed a terminal back; the thread says for how long. */
   terminalHandedBack(sessionId: string, durationMs: number): void {
     this.sessions.controlHandedBack(sessionId, 'terminal', durationMs)
-  }
-
-  /** `host:plugin-port`: the plugin host is ready and this is its port. */
-  connectPluginHost(port: PortChannel<AgentToPluginHost>): void {
-    this.pluginHost.attach(port)
   }
 
   /** `device-result`: the device host's answer to a call this host forwarded. */
@@ -10566,14 +9491,6 @@ export class AgentHost {
     }
     this.terminalCalls.clear()
     this.bridgeCalls.stop()
-    for (const resolve of this.pluginRemoteCalls.values()) {
-      resolve({
-        ok: false,
-        code: 'unavailable',
-        message: 'Oinas stopped before the remote host answered.',
-      })
-    }
-    this.pluginRemoteCalls.clear()
     for (const resolve of this.marketCalls.values()) {
       resolve({
         error: { code: 'network', status: null, message: 'Oinas stopped before it answered.' },
@@ -10588,7 +9505,6 @@ export class AgentHost {
     this.revealCalls.clear()
     for (const resolve of this.openBrowserCalls.values()) resolve(false)
     this.openBrowserCalls.clear()
-    this.pluginSystem.dispose()
     for (const resolve of this.decisionRenderCalls.values()) resolve(null)
     this.decisionRenderCalls.clear()
     for (const resolve of this.fileAccessProbeCalls.values()) resolve('unknown')
@@ -10605,9 +9521,6 @@ export class AgentHost {
       call.settle({ path: null, error: { code: 'unknown', message: 'Oinas stopped' } })
     }
     this.protocolBridgeCalls.clear()
-    for (const resolve of this.pluginSecretCalls.values())
-      resolve('Oinas stopped before it answered.')
-    this.pluginSecretCalls.clear()
     for (const resolve of this.botChannelSecretCalls.values())
       resolve('Oinas stopped before it answered.')
     this.botChannelSecretCalls.clear()
@@ -10687,9 +9600,6 @@ export class AgentHost {
       ['writing skills', () => this.marketSkills.flush()],
       ['writing skill usage', () => this.skillUsage.flush()],
       ['writing bundles', () => this.marketBundles.flush()],
-      ['writing plugins', () => this.plugins.flush()],
-      ['writing what plugins did', () => this.pluginActivity.flush()],
-      ['writing plugin recalls', () => this.pluginRecalls.flush()],
       ['writing publish drafts', () => this.publishDrafts.flush()],
       ['writing workflows', () => this.workflowLibrary.flush()],
       ['writing workflow suggestions', () => this.workflowSuggestions.flush()],
@@ -10727,9 +9637,6 @@ export class AgentHost {
       const routinesSaved = this.routines.shutdown()
       this.webhookConnector.dispose()
       const botsSaved = this.bots.dispose()
-      this.pluginWebSockets.dispose()
-      this.pluginFiles.dispose()
-      this.pluginProjectAdds.dispose()
       const reopenItems = this.fileAccessTools.pendingReopenItems()
       this.fileAccessTools.shutdown()
       this.idleArchiver.stop()
@@ -10743,11 +9650,6 @@ export class AgentHost {
       this.gatewayWatch.stop()
       this.agentProviders.dispose()
       this.idleRelease.stop()
-      this.plugins.stop()
-      this.pluginRecalls.stop()
-      this.pluginHost.stop()
-      const pluginPartsStopped = this.pluginDomains.dispose()
-      this.pluginWorkspace.dispose()
       this.load.stop()
       this.usage.stop()
       this.artifacts.stop()
@@ -10758,7 +9660,7 @@ export class AgentHost {
       const execStopped = this.execRunner.killAll()
       const gitStopped = this.git?.dispose()
       // Their stages wait for them later; until then a failure must not count as unhandled.
-      for (const early of [execStopped, pluginPartsStopped, gitStopped]) early?.catch(() => {})
+      for (const early of [execStopped, gitStopped]) early?.catch(() => {})
       await runQuitStage(
         [
           ['saving routines', () => routinesSaved],
@@ -10802,7 +9704,7 @@ export class AgentHost {
       )
       await runQuitStage(
         [
-          ['stopping commands', () => Promise.all([execStopped, pluginPartsStopped])],
+          ['stopping commands', () => execStopped],
           ['stopping git', () => gitStopped],
           ['stopping agents', () => this.agents.stopAll()],
           ['stopping the protocol bridge', () => this.protocolBridge.stop()],
@@ -11301,7 +10203,6 @@ export class AgentHost {
           throw new HostError('not_found', 'The server has no such instance')
         }
       },
-      'market.ownPlugins': ({ refresh }) => this.ownPlugins.plugins(refresh === true),
       'market.skills': ({ refresh, cached }) =>
         this.marketSkills.skills(refresh === true, cached === true),
       'market.skillRepository': ({ id, refresh }) =>
@@ -11428,10 +10329,7 @@ export class AgentHost {
           const stagedDir = await this.publishStaging.stageLocalZipFile(folder)
           try {
             const plan = await this.marketTools.checkFolder(stagedDir, draftId ?? null)
-            const keep =
-              Boolean(plan.ask) ||
-              Boolean(plan.convertible) ||
-              Boolean(plan.candidates && plan.candidates.length > 0)
+            const keep = Boolean(plan.ask) || Boolean(plan.candidates && plan.candidates.length > 0)
             if (!keep) {
               await this.publishStaging.discard(stagedDir)
               return { ...plan, sourceLabel: path.basename(folder) }
@@ -11529,10 +10427,7 @@ export class AgentHost {
         )
         try {
           const plan = await this.marketTools.checkFolder(stagedDir, null)
-          const keep =
-            Boolean(plan.ask) ||
-            Boolean(plan.convertible) ||
-            Boolean(plan.candidates && plan.candidates.length > 0)
+          const keep = Boolean(plan.ask) || Boolean(plan.candidates && plan.candidates.length > 0)
           if (!keep) {
             await this.publishStaging.discard(stagedDir)
             return { ...plan, sourceLabel: fileName }
@@ -11547,8 +10442,6 @@ export class AgentHost {
         await this.publishStaging.discard(targetPath)
       },
       'market.writeListing': (params) => this.writeListingText(params),
-      'market.convertFolder': ({ path: folder }) => this.pluginConverter.folder(folder),
-      'market.convertListing': ({ id }) => this.pluginConverter.listing(id),
       'market.publishFolder': async ({
         path: folder,
         draftId,
@@ -12197,8 +11090,6 @@ export class AgentHost {
           sessions.emptyRetry.retry(params, portId, fromDevice(device)),
         )
       },
-      'sessions.sendOriginal': ({ sessionId, entryId }, { portId }) =>
-        this.userSends.run(sessionId, () => sessions.sendOriginal(sessionId, entryId, portId)),
       'sessions.sendNow': ({ sessionId, itemId }) => {
         sessions.assertUserWritable(sessionId)
         return this.userSends.run(sessionId, () => sessions.sendNow(sessionId, itemId))
@@ -12210,7 +11101,6 @@ export class AgentHost {
       'sessions.blob': ({ sessionId, hash }) => sessions.blob(sessionId, hash),
       'sessions.setConfigOption': ({ sessionId, optionId, value, remember }) => {
         sessions.assertUserWritable(sessionId)
-        if (remember !== false) sessions.pluginRouting.userPicked(sessionId)
         return sessions.setConfigOption(sessionId, optionId, value, { remember })
       },
       'sessions.refreshModels': ({ sessionId }) => sessions.refreshModels(sessionId),
@@ -12312,7 +11202,6 @@ export class AgentHost {
       'bots.requests': (params) => this.bots.pages.requests(params),
       'bots.keptWork': ({ botId }) => this.bots.pages.keptWork(botId),
       'bots.webhookCalls': (params) => this.bots.pages.webhookCalls(params),
-      'bots.channelGroups': (params) => this.bots.pages.channelGroups(params),
       'bots.show': ({ botId, chatSessionId, opened }, { portId }) =>
         this.bots.show(botId, portId, chatSessionId ?? null, opened),
       'bots.create': (draft) => this.bots.create(draft),
@@ -12399,31 +11288,7 @@ export class AgentHost {
       ...botRemoteHandoffRpcHandlers(this.bots, sessions.sends),
       'bots.detachSession': ({ sessionId }) => this.bots.detachSession(sessionId),
       'bots.copyAsMySession': ({ sessionId }) => this.bots.copyAsMySession(sessionId),
-      'bots.channelsList': () => this.bots.listChannels(),
-      'bots.channelConfigure': ({ channelKey, config }) =>
-        this.bots.configureChannel(channelKey, config),
       'bots.grantConfirm': ({ botId, grant }) => this.bots.confirmGrant(botId, grant),
-      'bots.channelBind': ({ botId, channelKey, binding }) =>
-        this.bots.bindChannel(botId, channelKey, binding),
-      'bots.channelTest': ({ channelKey, botId }) => this.bots.testChannel(channelKey, botId),
-      'bots.channelPairStart': ({ channelKey, botId }) =>
-        this.bots.startChannelPairing(channelKey, botId),
-      'bots.channelConnect': ({ botId, channelKey, credentials }) =>
-        this.bots.connectChannel(botId, channelKey, credentials),
-      'bots.channelDisconnect': ({ botId, channelKey }) =>
-        this.bots.disconnectChannel(botId, channelKey),
-      'bots.channelOwnerUnbind': async ({ botId, channelKey, ownerId }) => {
-        await this.bots.unbindChannelOwner(botId, channelKey, ownerId)
-        return { ok: true as const }
-      },
-      'bots.channelGroupAnswer': async ({ botId, channelKey, chatId, join }) => {
-        await this.bots.answerChannelGroup(botId, channelKey, chatId, join)
-        return { ok: true as const }
-      },
-      'bots.channelGroupRemove': async ({ botId, channelKey, chatId }) => {
-        await this.bots.removeChannelGroup(botId, channelKey, chatId)
-        return { ok: true as const }
-      },
       'bots.channelReplyAnswer': ({ botId, replyId, action, text }) =>
         this.bots.answerChannelReply(botId, replyId, action, text),
       'bots.webhookCreate': ({ botId, webhook }) => this.bots.createWebhook(botId, webhook),
@@ -12450,101 +11315,7 @@ export class AgentHost {
             this.sessions.answerMemory(sessionId, entryId, decision, fromDevice(device)),
           ),
         ),
-      'plugins.list': async () => ({ plugins: await this.plugins.list() }),
-      'plugins.inspect': ({ source }) => this.plugins.inspect(source),
-      'plugins.install': async ({ token, acceptRecall, required }) => {
-        const plugin = await this.plugins.install(token, acceptRecall, required)
-        await this.pluginScripts.whenReady()
-        return plugin
-      },
-      'plugins.discard': ({ token }) => this.plugins.discard(token),
-      'plugins.uninstall': async ({ pluginId, undoable }) => {
-        await this.plugins.uninstall(pluginId, { undoable: undoable === true })
-        await this.pluginScripts.whenReady()
-      },
-      'plugins.restore': async ({ pluginId }) => {
-        const plugin = await this.plugins.restore(pluginId)
-        await this.pluginScripts.whenReady()
-        const routing = this.heldRouting.get(pluginId)
-        this.heldRouting.delete(pluginId)
-        if (routing) {
-          await this.memory
-            .restoreProviders(routing.after, routing.before)
-            .catch((error: unknown) =>
-              writeLog(
-                'warn',
-                'memory',
-                `Could not put back memory routing for ${pluginId}: ${(error as Error).message}`,
-              ),
-            )
-        }
-        return plugin
-      },
-      ...this.pluginNative.handlers,
-      ...pluginChoiceHandlers(this.plugins, this.pluginDomains),
-      'plugins.setSecret': ({ pluginId, key, value }) => this.setPluginSecret(pluginId, key, value),
-      'plugins.checkUpdates': async ({ pluginId }) => {
-        const plugins = await this.plugins.checkUpdates(pluginId)
-        await this.pluginScripts.whenReady()
-        return { plugins }
-      },
-      'plugins.applyUpdate': async ({ pluginId, expectedUpdate }) => {
-        const plugin = await this.plugins.applyUpdate(pluginId, expectedUpdate)
-        await this.pluginScripts.whenReady()
-        return plugin
-      },
-      'plugins.declineUpdate': ({ pluginId, expectedUpdate }) =>
-        this.plugins.declineUpdate(pluginId, expectedUpdate),
-      'plugins.restoreUpdate': ({ pluginId }) => this.plugins.restoreUpdate(pluginId),
-      'plugins.rollBack': async ({ pluginId, expectedUpdate }) => {
-        const plugin = await this.plugins.rollBack(pluginId, expectedUpdate)
-        await this.pluginScripts.whenReady()
-        return plugin
-      },
-      ...this.pluginInterface.handlers,
-      'plugins.refs': () => ({ plugins: this.plugins.refSources() }),
-      'plugins.mentionSearch': ({ pluginId, source, query, locale }) =>
-        this.pluginRefs.search(pluginId, source, query, locale),
-      'plugins.linkCard': ({ pluginId, link, url, locale }) =>
-        this.pluginRefs.card(pluginId, link, url, locale),
       'links.preview': ({ url }) => this.webPreviews.preview(url),
-      'plugins.resources': async ({ kind }) => ({ items: await this.plugins.resources(kind) }),
-      'plugins.templates': async () => ({
-        templates: (await this.pluginTemplates.list()).map((template) => ({
-          id: template.id,
-          pluginId: template.pluginId,
-          name: template.id.slice(template.id.indexOf(':') + 1),
-          title: template.title,
-          summary: template.summary,
-          type: template.type,
-          files: template.files.map((file) => file.path),
-        })),
-      }),
-      'plugins.logs': ({ pluginId }) => ({
-        logs: this.pluginHost.logs(pluginId),
-        limit: PLUGIN_LOG_BUFFER_LIMIT,
-      }),
-      'plugins.clearLogs': ({ pluginId }) => {
-        this.pluginHost.clearLogs(pluginId)
-      },
-      'plugins.activity': async ({ pluginId }) => {
-        await this.plugins.view(pluginId)
-        return { entries: await this.pluginActivity.list(pluginId) }
-      },
-      'plugins.clearActivity': async ({ pluginId }) => {
-        await this.plugins.view(pluginId)
-        await this.pluginActivity.clear(pluginId)
-      },
-      'plugins.report': async ({ pluginId, ...report }) => {
-        const [plugin, fingerprint] = await Promise.all([
-          this.plugins.view(pluginId),
-          this.plugins.fingerprint(pluginId),
-        ])
-        await this.marketCommunity.report(pluginReportCall(plugin, fingerprint, report))
-      },
-      'plugins.pendingProjectAdds': () => ({ asks: this.pluginProjectAdds.pendingAsks() }),
-      'plugins.answerProjectAdd': ({ requestId, allow }, { portId }) =>
-        this.pluginProjectAdds.answer(requestId, allow, portId),
       'commands.list': async () => ({ commands: await this.commands.list() }),
       'roles.list': async () => ({ roles: await this.roles.list() }),
       'roles.listEditable': async () => {
@@ -13381,13 +12152,6 @@ export class AgentHost {
             void this.ownSkillsChanged()
           }
         }),
-      'memory.setProviders': (providers) =>
-        memoryCall(async () => {
-          const updated = await memory.setProviders(providers)
-          this.hub.broadcast({ type: 'plugins.changed' })
-          return updated
-        }),
-      'memory.backendStatus': ({ backendId }) => memoryCall(() => memory.backendStatus(backendId)),
       'memory.importScan': () => memoryCall(() => memory.importScan()),
       'memory.import': ({ sources, global }) => memoryCall(() => memory.import(sources, global)),
       'computer.stop': async ({ sessionId }) => {
@@ -13575,15 +12339,13 @@ export class AgentHost {
       'providers.get': ({ providerId }) => this.providers.get(providerId),
       'providers.presets': (params) => this.providers.presets(params ?? undefined),
       'providers.create': (input) => this.providers.create(input),
-      'providers.update': ({ providerId, patch }) =>
-        this.changeable(providerId, patch).update(providerId, patch),
-      'providers.setKey': ({ providerId, apiKey }) =>
-        this.changeable(providerId).setKey(providerId, apiKey),
+      'providers.update': ({ providerId, patch }) => this.providers.update(providerId, patch),
+      'providers.setKey': ({ providerId, apiKey }) => this.providers.setKey(providerId, apiKey),
       'providers.confirmKey': ({ providerId, endpoints }) =>
         this.providers.confirmKey(providerId, endpoints),
-      'providers.clearKey': ({ providerId }) => this.changeable(providerId).clearKey(providerId),
+      'providers.clearKey': ({ providerId }) => this.providers.clearKey(providerId),
       'providers.remove': async ({ providerId }) => {
-        await this.changeable(providerId).remove(providerId)
+        await this.providers.remove(providerId)
         await this.providerReferences.removed(providerId)
       },
       'providers.test': (input) => this.providers.test(input),

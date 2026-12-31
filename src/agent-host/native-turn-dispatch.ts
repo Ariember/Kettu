@@ -32,7 +32,6 @@ export type TurnDispatchStopReason =
   | 'queue_paused'
   | 'status_not_eligible'
   | 'waits_for_worktree'
-  | 'plugin_routing_waiting'
   | 'status_not_sendable'
   | 'agent_disabled'
 
@@ -52,7 +51,6 @@ export interface TurnDispatchPreflight {
   queueLen: number
   queuePaused: boolean
   waitsForWorktree: boolean
-  pluginRoutingWaiting: boolean
 }
 
 export interface TurnDispatchHelpersContext {
@@ -77,7 +75,7 @@ export interface TurnDispatchStep {
 
 export interface NativeTurnDispatchHandle {
   submitPreflight(input: TurnDispatchPreflight): TurnDispatchStep
-  submitRouting(preSendSwitch: boolean, routesNext: boolean): TurnDispatchStep
+  submitRouting(preSendSwitch: boolean): TurnDispatchStep
   submitAvailability(agentDisabled: boolean, chatAboveCeiling: boolean): TurnDispatchStep
   submitExpiry(firstDueIndex?: number | null): TurnDispatchStep
   submitHelpersAndContext(input: TurnDispatchHelpersContext): TurnDispatchStep

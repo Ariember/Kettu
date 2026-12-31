@@ -12,7 +12,6 @@ import { GUIDE_TOOL, kettuSkills } from '../guide/guide'
 import { answerOf, DeviceBrowserCalls } from '../device-browser'
 import { isThreadEntry } from '@shared/thread'
 import type { MarketTools } from '../marketplace/publish-tools'
-import type { PluginTools } from '../plugin-runtime/tools'
 import { SUGGEST_MARKER_PROMPT, SUGGEST_PROMPT, SUGGEST_TOOL } from '../next-message'
 import { PLAN_PROMPT, PLAN_TOOL } from '../plan-tool'
 import {
@@ -131,9 +130,6 @@ describe('the servers a session attaches with', () => {
       'list_extensions',
       'install_extension',
       'switch_extension',
-      'create_plugin',
-      'reload_plugin',
-      'check_plugin',
       'find_settings',
       'open_settings',
       'change_settings',
@@ -874,7 +870,6 @@ describe('the Marketplace tools', () => {
     signedIn.current = true
     expect(listed()).toEqual([
       'marketplace_check',
-      'marketplace_convert',
       'marketplace_publish',
       'marketplace_mine',
       'marketplace_unlist',
@@ -987,7 +982,8 @@ describe('an agent given the tiered list', () => {
     const names = tools.map((tool) => tool.name)
     for (const name of HELD) expect(names).not.toContain(name)
     // Not run unasked elsewhere, so not held back.
-    expect(names).toContain('marketplace_convert')
+    expect(names).not.toContain('marketplace_convert')
+    expect(names).toContain('list_workflows')
     expect(names).toContain('create_artifact')
     expect(names).toContain('terminal_run')
     const gateway = tools.find((tool) => tool.name === GATEWAY_TOOL)!
@@ -1002,7 +998,7 @@ describe('an agent given the tiered list', () => {
     expect(texts(ran)).toBe('ran create_routine')
     const described = await viaTiered(service, { tool: 'change_settings' })
     expect(texts(described)).toContain('Arguments of change_settings (JSON Schema): {')
-    for (const tool of ['terminal_run', 'marketplace_convert', 'create_artifact']) {
+    for (const tool of ['terminal_run', 'list_workflows', 'create_artifact']) {
       const refused = await viaTiered(service, { tool, arguments: {} })
       expect(refused.isError).toBe(true)
       expect(texts(refused)).toContain(`${tool} is in your function list: call it directly.`)
@@ -1182,115 +1178,15 @@ describe('an agent that drops tools past a budget of its own', () => {
   })
 })
 
-describe("a plugin's tools", () => {
-  const tool: Tool = {
-    name: 'acme__lookup',
-    description: 'Looks a word up.',
-    inputSchema: { type: 'object', properties: { query: { type: 'string' } } },
-  }
-  const calls: unknown[] = []
-  const plugins = {
-    listed: () => [tool],
-    has: (name: string) => name === tool.name,
-    argumentsWrong: (_name: string, input: unknown) =>
-      Object.keys(input as object).some((key) => key !== 'query'),
-    call: (name: string, input: unknown): CallToolResult => {
-      calls.push([name, input])
-      if ((input as { query?: string }).query === 'boom') {
-        return {
-          content: [{ type: 'text', text: 'lookup failed: the script broke' }],
-          isError: true,
-        }
-      }
-      if (Object.keys(input as object).some((key) => key !== 'query')) {
-        return { content: [{ type: 'text', text: 'Unknown argument "word".' }], isError: true }
-      }
-      return { content: [{ type: 'text', text: 'found' }] }
-    },
-  } as unknown as PluginTools
-
-  async function withPlugins(): Promise<ArtifactService> {
-    const deps = {
-      log: () => {},
-      plan: {},
-      sessions: {},
-      plugins,
-    } as unknown as ArtifactServiceDeps
-    const service = new ArtifactService(deps)
-    services.push(service)
-    await service.start()
-    return service
-  }
-
-  it('are listed in their own group, asked about, and never allowed without asking', async () => {
-    const service = await withPlugins()
-    expect(service.toolSummaries().find((entry) => entry.name === tool.name)).toMatchObject({
-      group: 'plugins',
-    })
-    for (const server of service.servers('s1', '/repo')) {
-      expect(server.type === 'stdio' ? [] : (server.autoAllow ?? [])).not.toContain(tool.name)
-      expect(server.type === 'stdio' ? [] : (server.autoModeAllow ?? [])).not.toContain(tool.name)
-    }
-    const { tools } = await rpc<{ tools: Tool[] }>(service, 'tools/list', {})
-    expect(tools.map((entry) => entry.name)).toContain(tool.name)
-  })
-
-  it('run as a direct call does, and an error of the script is an error result', async () => {
-    const service = await withPlugins()
-    const ok = await rpc<CallToolResult>(service, 'tools/call', {
-      name: tool.name,
-      arguments: { query: 'clock' },
-    })
-    expect(texts(ok)).toBe('found')
-    const failed = await rpc<CallToolResult>(service, 'tools/call', {
-      name: tool.name,
-      arguments: { query: 'boom' },
-    })
-    expect(failed.isError).toBe(true)
-    expect(texts(failed)).toContain('the script broke')
-  })
-
-  it('reach an agent given the short list through the gateway, which describes them first', async () => {
-    const service = await withPlugins()
-    const { result } = await answer<{ tools: Tool[] }>(service, 'tools/list', {}, true)
-    expect(result!.tools.map((entry) => entry.name)).not.toContain(tool.name)
-    const described = await viaGateway(service, { tool: tool.name })
-    expect(texts(described)).toContain(`Arguments of ${tool.name} (JSON Schema): {`)
-    const ran = await viaGateway(service, { tool: tool.name, arguments: { query: 'clock' } })
-    expect(texts(ran)).toBe('found')
-  })
-
-  it('come back through the gateway with their arguments only when the call was wrong', async () => {
-    const service = await withPlugins()
-    const broke = await viaGateway(service, { tool: tool.name, arguments: { query: 'boom' } })
-    expect(broke.isError).toBe(true)
-    expect(texts(broke)).toBe('lookup failed: the script broke')
-    const wrong = await viaGateway(service, { tool: tool.name, arguments: { word: 'clock' } })
-    expect(wrong.isError).toBe(true)
-    expect(texts(wrong)).toContain(`Arguments of ${tool.name} (JSON Schema): {`)
-    const describedWithNulls = await viaGateway(service, {
-      tool: tool.name,
-      server: null,
-      arguments: null,
-    })
-    expect(describedWithNulls.isError).toBeUndefined()
-    expect(texts(describedWithNulls)).toContain(`Arguments of ${tool.name} (JSON Schema): {`)
-  })
-
+describe('stateful MCP sessions and tool list notifications', () => {
   it('pushes notifications/tools/list_changed to live MCP sessions and isolates sessions per grant', async () => {
-    const listedTools: Tool[] = []
-    const dynamicPlugins = {
-      listed: () => [...listedTools],
-      has: (name: string) => listedTools.some((entry) => entry.name === name),
-      argumentsWrong: () => false,
-      call: () => ({ content: [{ type: 'text', text: 'ok' }] }),
-    } as unknown as PluginTools
+    let reportDisabled = true
     const deps = {
       log: () => {},
       appVersion: '0.1.36',
       plan: {},
       sessions: {},
-      plugins: dynamicPlugins,
+      builtinFilter: () => (reportDisabled ? { disabledGroups: ['reports'] } : {}),
     } as unknown as ArtifactServiceDeps
     const service = new ArtifactService(deps)
     services.push(service)
@@ -1317,7 +1213,7 @@ describe("a plugin's tools", () => {
     try {
       expect(client.getServerCapabilities()?.tools).toMatchObject({ listChanged: true })
       const before = await client.listTools()
-      expect(before.tools.map((entry) => entry.name)).not.toContain(tool.name)
+      expect(before.tools.map((entry) => entry.name)).not.toContain('report_problem')
 
       // Session 2 initializes without opening a GET SSE stream: notifyToolsChanged must still
       // succeed without throwing or disrupting session 1.
@@ -1347,8 +1243,8 @@ describe("a plugin's tools", () => {
       })
       expect(crossGrant.status).toBe(404)
 
-      // Add a plugin tool and notify live sessions.
-      listedTools.push(tool)
+      // Enable the reports group and notify live sessions.
+      reportDisabled = false
       await service.notifyToolsChanged()
       await new Promise<void>((resolve, reject) => {
         const deadline = Date.now() + 10_000
@@ -1360,7 +1256,7 @@ describe("a plugin's tools", () => {
         check()
       })
       const after = await client.listTools()
-      expect(after.tools.map((entry) => entry.name)).toContain(tool.name)
+      expect(after.tools.map((entry) => entry.name)).toContain('report_problem')
 
       // Revoking session 2 tears down its stateful MCP session.
       service.revoke('s2')
@@ -1669,6 +1565,7 @@ describe('structuredContent text fallback through call_kettu_tool', () => {
 
 describe('MCP tool exposure by session role', () => {
   it('crops SESSION_TOOLS and BOT_TOOLS cleanly for normal, bot_main, and derived child sessions', async () => {
+    let channelTransport = false
     const infoById: Record<
       string,
       {
@@ -1691,7 +1588,6 @@ describe('MCP tool exposure by session role', () => {
       appVersion: '0.0.0-test',
       store: { list: async () => [] },
       types: { list: async () => [], get: async () => null },
-      templates: { list: () => [] },
       sessionTitle: () => 'Session',
       runningTurn: () => false,
       sessionOf: () => null,
@@ -1718,6 +1614,9 @@ describe('MCP tool exposure by session role', () => {
         },
       },
       bots: {
+        get supportsChannelPush() {
+          return channelTransport
+        },
         call: async () => ({ content: [{ type: 'text', text: 'ok' }] }),
       },
     } as unknown as ArtifactServiceDeps
@@ -1746,6 +1645,13 @@ describe('MCP tool exposure by session role', () => {
     }
 
     // 普通顶层会话：完整 SESSION_TOOLS + 交接/管理类 BOT 工具，严禁 Bot 专属派活工具
+    const noTransport = await listAndCall('user-top')
+    expect(noTransport.listed).toContain('list_bots')
+    for (const name of ['list_bot_channel_targets', 'send_bot_channel_message']) {
+      expect(noTransport.listed).not.toContain(name)
+      expect((await noTransport.call(name)).result.isError).toBe(true)
+    }
+    channelTransport = true
     const userTop = await listAndCall('user-top')
     expect(userTop.listed).toContain('list_targets')
     expect(userTop.listed).toContain('start_session')
@@ -1888,7 +1794,6 @@ describe('MCP tool exposure by session role', () => {
       log: () => {},
       appVersion: '0.1.65',
       store: { list: async () => [], get: async () => null },
-      templates: { list: () => [] },
       sessionTitle: () => 'Session',
       runningTurn: () => false,
       sessionOf: () => null,
@@ -2067,7 +1972,6 @@ describe('workflow report_step MCP deadline, AbortSignal propagation, and sessio
       appVersion: '0.0.0-test',
       store: { list: async () => [] },
       types: { list: async () => [], get: async () => null },
-      templates: { list: () => [] },
       sessionTitle: () => 'Step session',
       runningTurn: () => false,
       sessionOf: () => null,

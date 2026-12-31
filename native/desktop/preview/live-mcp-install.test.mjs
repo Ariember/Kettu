@@ -104,7 +104,6 @@ function createMockHost() {
         values,
         oauth,
         agentEnv,
-        pluginSecrets,
         backupKey,
         botWebhookSecrets,
         botChannelSecrets,
@@ -115,7 +114,6 @@ function createMockHost() {
           values,
           oauth,
           agentEnv,
-          pluginSecrets,
           backupKey,
           botWebhookSecrets,
           botChannelSecrets,
@@ -207,8 +205,6 @@ export async function verifyLiveMcpInstall({
       }
       appliedHostSettings.push(structuredClone(next))
     })
-    // Seed a plugin-owned server to test plugin-vs-manual isolation and conflict detection.
-    await settings.applyPluginMarketplaceEdit({ mcpEdit: { put: [PLUGIN_SERVER] } })
 
     const dummy = createDummyCipher({ available: true })
     const creds = await LiveCredentials.load({
@@ -238,7 +234,7 @@ export async function verifyLiveMcpInstall({
       true,
     )
     assert.deepEqual(mock.installReplies.get(10), ['mcp_install_unauthorized'])
-    assert.equal(installer.servers().length, 1) // Only the seeded plugin server.
+    assert.equal(installer.servers().length, 0)
 
     // 3. Authorized HTTPS install succeeds, encrypts secret, strips nothing needed, and returns
     //    defensive read-only clones from servers().
@@ -351,8 +347,8 @@ export async function verifyLiveMcpInstall({
 
     // servers() returns a cloned read-only snapshot; mutating it does not affect settings.
     const snap = installer.servers()
-    assert.equal(snap.length, 2)
-    snap[1].name = 'tampered'
+    assert.equal(snap.length, 1)
+    snap[0].name = 'tampered'
     assert.equal(installer.servers().find((s) => s.id === serverId1)?.name, 'docs')
 
     // 4. Discovered stdio npx install strips non-project importedFrom (no local paths in settings)
@@ -533,11 +529,11 @@ export async function verifyLiveMcpInstall({
     assert.deepEqual(order, ['A:start', 'A:end', 'B:start', 'B:end'])
 
     // 6. Conflict protection:
-    // 6a. Manual-vs-plugin name conflict throws PreviewError('conflict') without writing keys.
+    // 6a. Duplicate manual server name conflict throws PreviewError('conflict') without writing keys.
     const keysBeforeConflict = await readFile(keysPath, 'utf8')
     await assert.rejects(
       () =>
-        installer.approve({ name: 'shared', spec: HTTP_SPEC }, async () => {
+        installer.approve({ name: 'docs', spec: HTTP_SPEC }, async () => {
           installer.handle(mock.host, {
             type: 'host:mcp-install',
             callId: 50,
@@ -545,7 +541,7 @@ export async function verifyLiveMcpInstall({
               {
                 server: makeManualServer(
                   'manual:55555555-5555-4555-8555-555555555555',
-                  'shared',
+                  'docs',
                   HTTP_SPEC,
                 ),
                 secrets: { Authorization: `Bearer ${CANARY}-conflict` },
@@ -835,7 +831,7 @@ export async function verifyLiveMcpInstall({
       const baseSettings = new LiveSettings(catalogProfile, 'en')
       await baseSettings.load()
       let currentSettings = structuredClone(baseSettings.snapshot())
-      currentSettings.marketplace.mcp = [structuredClone(PLUGIN_SERVER)]
+      currentSettings.marketplace.mcp = []
       const catalogSettings = {
         snapshot: () => currentSettings,
         async mutate(transform) {
@@ -942,26 +938,6 @@ export async function verifyLiveMcpInstall({
         () => catalogInstaller.setKeys(communityServer.id, { UNDECLARED: 'x' }),
         { name: 'PreviewError', code: 'invalid_request' },
       )
-
-      // Plugin server cannot be uninstalled or have its spec mutated via updateServer/removeServer.
-      await assert.rejects(() => catalogInstaller.removeServer(PLUGIN_SERVER.id), {
-        name: 'PreviewError',
-        code: 'operation_restricted',
-      })
-      await assert.rejects(
-        () =>
-          catalogInstaller.updateServer(PLUGIN_SERVER.id, (cur) => ({
-            ...cur,
-            spec: pySpec,
-          })),
-        { name: 'PreviewError', code: 'operation_restricted' },
-      )
-      // Plugin server CAN toggle toolsOff / on.
-      const toggledPlugin = await catalogInstaller.updateServer(PLUGIN_SERVER.id, (cur) => ({
-        ...cur,
-        toolsOff: ['plugin_tool_x'],
-      }))
-      assert.deepEqual(toggledPlugin.toolsOff, ['plugin_tool_x'])
 
       // Removing community server prunes its keys.
       await catalogInstaller.removeServer(communityServer.id)

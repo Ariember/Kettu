@@ -3,8 +3,7 @@
 //! - Install on other computers / On your computers rail sheet
 //! - Per-computer MCP keys/inputs form
 //! - Per-computer MCP OAuth (device code & browser) sign-in flow
-//! - Plugin permission consent sheet (multi-host + recall acknowledgement)
-//! - Remove confirmation dialog (with plugin active memory layer warning & OAuth sign-out notice)
+//! - Remove confirmation dialog (with OAuth sign-out notice)
 
 use std::collections::BTreeMap;
 
@@ -13,15 +12,15 @@ use gpui::{AnyElement, ClipboardItem, Context, Div, SharedString, Window, div, p
 
 use crate::Workbench;
 use crate::catalog::widgets::{
-    BtnSize, BtnVariant, PillTone, button_base, card_surface, item_tile, kettu_input, status_pill,
-    text_medium, toggle_switch,
+    BtnSize, BtnVariant, button_base, card_surface, item_tile, kettu_input, text_medium,
+    toggle_switch,
 };
 use crate::market_live::now_unix_ms;
 use crate::ui::{Theme, col, icon, row};
 
 use super::model::{
-    ComputersModal, RemoveConfirmTarget, WireComputerWhy, WireMcpOAuthState,
-    WirePluginInspectResponse, WireQueuedAsk, WireRailRowState,
+    ComputersModal, RemoveConfirmTarget, WireComputerWhy, WireMcpOAuthState, WireQueuedAsk,
+    WireRailRowState,
 };
 use super::view::{computer_sub_line, platform_label, tile_for_thing};
 use super::{host_id_from_key, host_key};
@@ -57,15 +56,8 @@ fn why_text(why: &WireComputerWhy, t: Theme) -> String {
     }
 }
 
-fn setup_thing_subtitle(kind: &str, ask: Option<&str>, own_token: bool, t: Theme) -> &'static str {
+fn setup_thing_subtitle(kind: &str, ask: Option<&str>, _own_token: bool, t: Theme) -> &'static str {
     match kind {
-        "plugins" => {
-            if own_token {
-                t.tr("Plugin · its own bot token", "插件 · 需要自己的机器人令牌")
-            } else {
-                t.tr("Plugin · you confirm it", "插件 · 由你确认")
-            }
-        }
         "mcp" => match ask {
             Some("sign-in") => t.tr("MCP server · you sign in", "MCP 服务器 · 需要你登录"),
             Some("key") => t.tr("MCP server · asks for a key", "MCP 服务器 · 需要密钥"),
@@ -91,9 +83,6 @@ impl Workbench {
             Some(ComputersModal::McpKeys(ask)) => self.render_mcp_keys_sheet(&ask, cx),
             Some(ComputersModal::McpOAuth { ask, oauth, error }) => {
                 self.render_mcp_oauth_sheet(&ask, oauth.as_ref(), error.as_deref(), cx)
-            }
-            Some(ComputersModal::PluginConsent(inspected)) => {
-                self.render_plugin_consent_sheet(&inspected, cx)
             }
             Some(ComputersModal::RemoveConfirm(target)) => {
                 self.render_remove_confirm_dialog(&target, cx)
@@ -764,7 +753,6 @@ impl Workbench {
         let install_kind = match rail.kind.as_str() {
             "skills" => "skill",
             "workflows" => "workflow",
-            "plugins" => "plugin",
             other => other,
         }
         .to_owned();
@@ -1228,320 +1216,6 @@ impl Workbench {
             )
     }
 
-    fn render_plugin_consent_sheet(
-        &self,
-        inspected: &WirePluginInspectResponse,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let t = self.theme;
-        let preview = &inspected.preview;
-        let title = if t.zh {
-            format!("安装插件「{}」", preview.title)
-        } else {
-            format!("Install plugin “{}”", preview.title)
-        };
-        let subtitle = format!(
-            "{} · {} · {}",
-            preview.publisher, preview.version, inspected.host_name
-        );
-
-        let mut body = col()
-            .id("cmp-plugin-body")
-            .w_full()
-            .max_h(px(440.))
-            .overflow_y_scroll()
-            .p(px(18.))
-            .gap(px(12.));
-
-        if !preview.installable {
-            body = body.child(
-                row()
-                    .w_full()
-                    .p(px(12.))
-                    .rounded(px(9.))
-                    .bg(t.c("tone-red-fill"))
-                    .border_1()
-                    .border_color(t.c("tone-red-edge"))
-                    .gap(px(8.))
-                    .child(icon("AlertCircleIcon", 16., t.c("tone-red")))
-                    .child(div().text_size(px(13.)).text_color(t.c("tone-red")).child(
-                        preview.blocked_reason.clone().unwrap_or_else(|| {
-                            preview.refusal_reason.clone().unwrap_or_else(|| {
-                                t.tr("This plugin cannot be installed.", "无法安装此插件。")
-                                    .to_owned()
-                            })
-                        }),
-                    )),
-            );
-        }
-
-        // Recall notice requires explicit acknowledgement.
-        if let Some(recall) = &preview.recall {
-            let ack = self.live_market.computers.plugin_accept_recall;
-            body = body.child(
-                col()
-                    .w_full()
-                    .p(px(12.))
-                    .rounded(px(9.))
-                    .bg(t.c("tone-red-fill"))
-                    .border_1()
-                    .border_color(t.c("tone-red-edge"))
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(text_medium(&recall.reason))
-                            .text_color(t.c("tone-red"))
-                            .child(format!(
-                                "{}: {}",
-                                t.tr("Recalled package", "已撤回的插件"),
-                                recall.reason
-                            )),
-                    )
-                    .when_some(recall.advice.clone(), |c, adv| {
-                        c.child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(t.c("shell-text"))
-                                .child(adv),
-                        )
-                    })
-                    .child(
-                        row()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(toggle_switch("cmp-plugin-recall-ack", ack, t).on_click(
-                                cx.listener(|this, _, _window, cx| {
-                                    this.live_market.computers.plugin_accept_recall =
-                                        !this.live_market.computers.plugin_accept_recall;
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(div().text_size(px(12.)).text_color(t.c("shell-ink")).child(
-                                t.tr(
-                                    "I understand the recall warning and still want to install",
-                                    "我已了解撤回警告，仍要继续安装",
-                                ),
-                            )),
-                    ),
-            );
-        }
-
-        // Permissions list.
-        if !preview.permissions.is_empty() {
-            let mut perms = col().w_full().gap(px(6.)).child(
-                div()
-                    .text_size(px(12.5))
-                    .font_weight(text_medium(t.tr("Permissions", "权限")))
-                    .text_color(t.c("shell-muted"))
-                    .child(t.tr("Permissions", "权限")),
-            );
-            for perm in &preview.permissions {
-                let tone = match perm.risk.as_str() {
-                    "high" => PillTone::Bad,
-                    "caution" => PillTone::Warn,
-                    _ => PillTone::Neutral,
-                };
-                let label = perm
-                    .domain
-                    .as_ref()
-                    .map(|d| format!("{} ({d})", perm.permission))
-                    .unwrap_or_else(|| perm.permission.clone());
-                perms = perms.child(
-                    row()
-                        .w_full()
-                        .justify_between()
-                        .items_center()
-                        .px(px(10.))
-                        .py(px(6.))
-                        .rounded(px(7.))
-                        .border_1()
-                        .border_color(t.c("border-subtle"))
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .text_color(t.c("shell-ink"))
-                                .child(label),
-                        )
-                        .child(status_pill(t, perm.risk.clone(), tone)),
-                );
-            }
-            body = body.child(perms);
-        }
-
-        // Bundled MCP servers & program summary.
-        if !preview.servers.is_empty() {
-            let names = preview
-                .servers
-                .iter()
-                .map(|s| format!("{} ({})", s.name, s.server_type))
-                .collect::<Vec<_>>()
-                .join(", ");
-            body = body.child(
-                div()
-                    .text_size(px(12.5))
-                    .text_color(t.c("shell-text"))
-                    .child(format!(
-                        "{}: {names}",
-                        t.tr("Bundled MCP servers", "自带 MCP 服务器")
-                    )),
-            );
-        }
-        if let Some(prog) = &preview.program {
-            let label = prog.name.as_deref().unwrap_or("program");
-            body = body.child(
-                div()
-                    .text_size(px(12.5))
-                    .text_color(t.c("shell-text"))
-                    .child(format!("{}: {label}", t.tr("Bundled program", "自带程序"))),
-            );
-        }
-
-        // Multi-host selector (primary + eligible other online hosts).
-        if !inspected.eligible_other_host_ids.is_empty()
-            && let Some(ov) = &self.live_market.computers.overview
-        {
-            let mut host_list = col().w_full().gap(px(6.)).child(
-                div()
-                    .text_size(px(12.5))
-                    .font_weight(text_medium(t.tr("Install on", "安装到")))
-                    .text_color(t.c("shell-muted"))
-                    .child(t.tr("Install on", "安装到")),
-            );
-            let mut candidates: Vec<Option<String>> = vec![inspected.host_id.clone()];
-            candidates.extend(inspected.eligible_other_host_ids.iter().cloned());
-            for (idx, h_id) in candidates.into_iter().enumerate() {
-                let h_name = ov
-                    .computers
-                    .iter()
-                    .find(|c| c.id == h_id)
-                    .map(|c| c.name.clone())
-                    .unwrap_or_else(|| {
-                        h_id.clone()
-                            .unwrap_or_else(|| t.tr("This computer", "这台电脑").to_owned())
-                    });
-                let hk = host_key(h_id.as_deref());
-                let checked = self
-                    .live_market
-                    .computers
-                    .plugin_selected_hosts
-                    .contains(&hk);
-                host_list = host_list.child(
-                    row()
-                        .w_full()
-                        .justify_between()
-                        .items_center()
-                        .px(px(10.))
-                        .py(px(6.))
-                        .rounded(px(7.))
-                        .border_1()
-                        .border_color(t.c("border-subtle"))
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .text_color(t.c("shell-ink"))
-                                .child(h_name),
-                        )
-                        .child(
-                            toggle_switch(("cmp-plugin-host", idx), checked, t).on_click(
-                                cx.listener(move |this, _, _window, cx| {
-                                    if !this.live_market.computers.plugin_selected_hosts.remove(&hk)
-                                    {
-                                        this.live_market
-                                            .computers
-                                            .plugin_selected_hosts
-                                            .insert(hk.clone());
-                                    }
-                                    cx.notify();
-                                }),
-                            ),
-                        ),
-                );
-            }
-            body = body.child(host_list);
-        }
-
-        let recall_ok = preview.recall.is_none() || self.live_market.computers.plugin_accept_recall;
-        let selected_count = self.live_market.computers.plugin_selected_hosts.len();
-        let can_install = preview.installable
-            && inspected.handle.is_some()
-            && recall_ok
-            && selected_count > 0
-            && !self.live_market.computers.is_busy();
-        let handle_opt = inspected.handle.clone();
-        let recall_id = preview.recall.as_ref().map(|r| r.id.clone());
-
-        col()
-            .w_full()
-            .child(self.sheet_header(title, subtitle, cx))
-            .child(body)
-            .child(
-                row()
-                    .w_full()
-                    .px(px(18.))
-                    .py(px(12.))
-                    .border_t_1()
-                    .border_color(t.c("border-subtle"))
-                    .justify_end()
-                    .gap(px(8.))
-                    .child(
-                        button_base(
-                            "cmp-plugin-discard",
-                            t.tr("Cancel", "取消"),
-                            None,
-                            BtnVariant::Secondary,
-                            BtnSize::Sm,
-                            t,
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.dismiss_computers_modal(window, cx);
-                        })),
-                    )
-                    .when(can_install, |r| {
-                        let install_btn_label = if selected_count > 1 {
-                            if t.zh {
-                                format!("安装到 {selected_count} 台电脑")
-                            } else {
-                                format!("Install on {selected_count} computers")
-                            }
-                        } else {
-                            t.tr("Install plugin", "安装插件").to_owned()
-                        };
-                        r.child(
-                            button_base(
-                                "cmp-plugin-confirm-install",
-                                install_btn_label,
-                                None,
-                                BtnVariant::Primary,
-                                BtnSize::Sm,
-                                t,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _window, cx| {
-                                    let Some(handle) = handle_opt.clone() else {
-                                        return;
-                                    };
-                                    let host_ids: Vec<Option<String>> = this
-                                        .live_market
-                                        .computers
-                                        .plugin_selected_hosts
-                                        .iter()
-                                        .map(|k| host_id_from_key(k))
-                                        .collect();
-                                    this.request_computers_plugin_install(
-                                        handle,
-                                        host_ids,
-                                        recall_id.clone(),
-                                        cx,
-                                    );
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                    }),
-            )
-    }
-
     fn render_remove_confirm_dialog(
         &self,
         target: &RemoveConfirmTarget,
@@ -1580,19 +1254,6 @@ impl Workbench {
                     )
                 }
             }
-            "plugins" => {
-                if t.zh {
-                    format!(
-                        "在 {} 上，它带来的技能、MCP 服务器、命令、角色和工作流会一起移除。",
-                        target.host_name
-                    )
-                } else {
-                    format!(
-                        "Everything it added on {} (skills, MCP servers, commands, roles, workflows) will be removed.",
-                        target.host_name
-                    )
-                }
-            }
             "workflows" => {
                 if t.zh {
                     format!(
@@ -1621,30 +1282,12 @@ impl Workbench {
             }
         };
 
-        let mut body = col().w_full().p(px(18.)).gap(px(10.)).child(
+        let body = col().w_full().p(px(18.)).gap(px(10.)).child(
             div()
                 .text_size(px(13.))
                 .text_color(t.c("shell-text"))
                 .child(body_text),
         );
-
-        if !target.active_memory_layers.is_empty() {
-            let layers = target.active_memory_layers.join(", ");
-            let guard = if t.zh {
-                format!("此插件当前仍承担记忆层：{layers}。")
-            } else {
-                format!("This plugin is currently active for memory layers: {layers}.")
-            };
-            body = body.child(
-                div()
-                    .p(px(10.))
-                    .rounded(px(8.))
-                    .bg(t.c("info-tint"))
-                    .text_size(px(12.5))
-                    .text_color(t.c("shell-ink"))
-                    .child(guard),
-            );
-        }
 
         let target_clone = target.clone();
         col()

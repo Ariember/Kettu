@@ -424,7 +424,7 @@ impl GlobalAction {
                 "open routines schedule cron timer 打开定时任务 定时任务 计划 定时"
             }
             Self::OpenMarketplace => {
-                "open marketplace market plugins skills mcp 打开市场 市场 插件 技能"
+                "open marketplace market skills mcp workflows 打开市场 市场 技能 工作流"
             }
             Self::OpenWorkflows => {
                 "open workflows workflow library pipeline flow yaml 打开工作流 工作流 工作流库 编排"
@@ -492,28 +492,10 @@ pub(super) enum GlobalTarget {
     LiveArtifact(String),
     LiveRoutine(String),
     Section(SectionId),
-    PluginSetting {
-        plugin_id: String,
-        setting_key: String,
-    },
     Action(GlobalAction),
     SwitchScope(GlobalScope),
     ExpandScope(GlobalScope),
     ExpandActions,
-    ExpandPluginGroup(String),
-    PluginSidebarPage(Box<crate::market_live::slots::Entry>),
-    PluginDeclaredAction {
-        plugin_id: String,
-        action_id: String,
-        title: String,
-    },
-    PluginHome(String),
-    PluginSearchResult {
-        entry: Box<crate::market_live::slots::Entry>,
-        row_id: String,
-        open: Option<super::plugins::PluginSearchOpen>,
-        url: Option<String>,
-    },
 }
 
 #[derive(Clone, Debug)]
@@ -585,8 +567,6 @@ struct GlobalCacheKey {
     sidebar_pages: [bool; 7],
     history_token: Option<u32>,
     resources_stamp: LiveResourcesStamp,
-    plugin_search_revision: u64,
-    plugin_slots_stamp: u64,
     active_session: usize,
     catalog_revision: u64,
     query: String,
@@ -1089,16 +1069,6 @@ impl Workbench {
             } else {
                 LiveResourcesStamp::default()
             },
-            plugin_search_revision: if include_local {
-                self.finder.plugins.revision
-            } else {
-                0
-            },
-            plugin_slots_stamp: if include_local {
-                self.plugin_search_slots_stamp()
-            } else {
-                0
-            },
             active_session: self.active,
             catalog_revision: if live || !include_local {
                 0
@@ -1409,7 +1379,6 @@ impl Workbench {
         self.finder.global.cache_key = Some(key);
         if live && include_local {
             self.collect_live_resource_candidates(t, &mut candidates);
-            self.collect_plugin_setting_candidates(t, &mut candidates);
         }
         // In a fresh workspace the built-in templates belong to the marketplace.
         // User-created or edited drafts remain searchable before the first chat.
@@ -1605,7 +1574,6 @@ impl Workbench {
             Scope(GlobalScope),
             ExpandScope(GlobalScope),
             ExpandActions,
-            ExpandPlugin(String),
         }
 
         let mut blocks = Vec::new();
@@ -1652,9 +1620,6 @@ impl Workbench {
                         GlobalTarget::ExpandScope(target_scope)
                     }
                     MoreAction::ExpandActions => GlobalTarget::ExpandActions,
-                    MoreAction::ExpandPlugin(plugin_id) => {
-                        GlobalTarget::ExpandPluginGroup(plugin_id)
-                    }
                 };
                 let row_ix = rows.len();
                 rows.push(GlobalRow {
@@ -1671,15 +1636,6 @@ impl Workbench {
                 child_cursor += 1;
             }
         };
-
-        let plugin_groups = if scope == GlobalScope::All && include_local {
-            self.collect_plugin_groups(&trimmed, &words, t)
-        } else {
-            Vec::new()
-        };
-        for group in &plugin_groups {
-            counts[GlobalScope::All.index()] += group.candidates.len();
-        }
 
         if scope != GlobalScope::All {
             let target_kind = EntryKind::GROUP_ORDER
@@ -1749,57 +1705,8 @@ impl Workbench {
                 actions.len(),
                 None,
             );
-            for group in plugin_groups {
-                let total = group.candidates.len();
-                if total == 0 {
-                    continue;
-                }
-                let expanded = self
-                    .finder
-                    .plugins
-                    .expanded_plugins
-                    .contains(&group.plugin_id);
-                let take = if expanded {
-                    total
-                } else {
-                    total.min(ALL_GROUP_LIMIT)
-                };
-                push_group(
-                    group.plugin_name,
-                    &group.candidates[..take],
-                    total,
-                    (!expanded).then_some(MoreAction::ExpandPlugin(group.plugin_id)),
-                );
-            }
         } else {
-            // Follow upstream `GLOBAL_GROUP_ORDER`:
-            // session..project, action, plugin groups, then settings sections.
             for (slot, kind) in EntryKind::GROUP_ORDER.into_iter().enumerate() {
-                if kind == EntryKind::Section {
-                    for group in &plugin_groups {
-                        let total = group.candidates.len();
-                        if total == 0 {
-                            continue;
-                        }
-                        let expanded = self
-                            .finder
-                            .plugins
-                            .expanded_plugins
-                            .contains(&group.plugin_id);
-                        let take = if expanded {
-                            total
-                        } else {
-                            total.min(ALL_GROUP_LIMIT)
-                        };
-                        push_group(
-                            group.plugin_name.clone(),
-                            &group.candidates[..take],
-                            total,
-                            (!expanded)
-                                .then_some(MoreAction::ExpandPlugin(group.plugin_id.clone())),
-                        );
-                    }
-                }
                 let list = &by_kind[slot];
                 if list.is_empty() {
                     continue;
@@ -2017,43 +1924,7 @@ impl Workbench {
                     }
                 }
             }
-            GlobalTarget::PluginSetting {
-                plugin_id,
-                setting_key,
-            } => {
-                self.dismiss(window, cx);
-                self.open_market_plugin_setting(plugin_id, setting_key, window, cx);
-            }
             GlobalTarget::Action(action) => self.run_global_action(action, window, cx),
-            GlobalTarget::ExpandPluginGroup(plugin_id) => {
-                self.finder.plugins.expand_plugin(plugin_id);
-                self.finder.global.forget_rows();
-                if let Some(inp) = self.finder.global_input.clone() {
-                    inp.update(cx, |s, cx| s.focus(window, cx));
-                }
-                cx.notify();
-            }
-            GlobalTarget::PluginSidebarPage(entry) => {
-                self.execute_plugin_sidebar_page(*entry, window, cx);
-            }
-            GlobalTarget::PluginDeclaredAction {
-                plugin_id,
-                action_id,
-                title,
-            } => {
-                self.execute_plugin_declared_action(plugin_id, action_id, title, window, cx);
-            }
-            GlobalTarget::PluginHome(plugin_id) => {
-                self.open_plugin_search_home(plugin_id, window, cx);
-            }
-            GlobalTarget::PluginSearchResult {
-                entry,
-                row_id,
-                open,
-                url,
-            } => {
-                self.execute_plugin_search_result(*entry, row_id, open, url, window, cx);
-            }
         }
     }
 
@@ -2206,17 +2077,6 @@ impl Workbench {
             self.finder.history = Default::default();
             None
         };
-        if live && include_local {
-            self.ensure_market_views_surfaces_loaded(cx);
-        }
-        let plugin_searching = if !include_local || notice.is_some_and(Notice::invalid_query) {
-            if !include_local {
-                self.finder.plugins.clear_all();
-            }
-            false
-        } else {
-            self.sync_plugin_search_query(trimmed, composing, scope, cx)
-        };
         let resource_banner = if !include_local || notice.is_some_and(Notice::invalid_query) {
             None
         } else {
@@ -2228,16 +2088,11 @@ impl Workbench {
             self.sync_global_results(trimmed);
         }
 
-        let notice = notice
-            .filter(|n| {
-                n.invalid_query()
-                    || matches!(scope, GlobalScope::All | GlobalScope::Conversations)
-                    || (scope == GlobalScope::Sessions && self.finder.global.include_archived)
-            })
-            .or_else(|| {
-                (plugin_searching && self.finder.global.rows.is_empty())
-                    .then_some(Notice::Searching)
-            });
+        let notice = notice.filter(|n| {
+            n.invalid_query()
+                || matches!(scope, GlobalScope::All | GlobalScope::Conversations)
+                || (scope == GlobalScope::Sessions && self.finder.global.include_archived)
+        });
         let resource_banner = resource_banner.filter(|banner| {
             !(matches!(banner, ResourceBanner::LoadingMore) && notice == Some(Notice::Searching))
         });
@@ -2347,7 +2202,6 @@ impl Workbench {
                             this.finder.global.clear_results();
                             this.finder.global.clear_expanded();
                             this.finder.history = Default::default();
-                            this.finder.plugins.on_query_edited();
                             this.clear_workspace_search();
                             cx.notify();
                         }))
@@ -2502,7 +2356,6 @@ impl Workbench {
                                         !this.finder.global.include_archived;
                                     this.finder.global.clear_results();
                                     this.finder.global.clear_expanded();
-                                    this.finder.plugins.expanded_plugins.clear();
                                     focus_for_arch.update(cx, |state, cx| state.focus(window, cx));
                                     cx.notify();
                                 }))
@@ -2901,19 +2754,6 @@ impl Workbench {
                 .line_height(px(16. * scale))
                 .text_color(muted(t))
                 .child(hints)
-                .when(
-                    plugin_searching && !self.finder.global.rows.is_empty() && notice.is_none(),
-                    |f| {
-                        f.child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(11.5 * scale))
-                                .text_color(muted(t))
-                                .child(t.tr("Searching plugins…", "正在搜索插件…")),
-                        )
-                    },
-                )
                 .when(include_archived && show_archived_toggle, |f| {
                     f.child(
                         div()
@@ -3135,7 +2975,6 @@ impl Workbench {
                                     this.finder.global.include_archived = true;
                                     this.finder.global.clear_results();
                                     this.finder.global.clear_expanded();
-                                    this.finder.plugins.expanded_plugins.clear();
                                     focus_inp.update(cx, |state, cx| state.focus(window, cx));
                                     cx.notify();
                                 }))

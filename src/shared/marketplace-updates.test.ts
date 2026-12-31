@@ -9,7 +9,6 @@ import {
   summarizeBatchUpdateOutcomes,
 } from './marketplace-updates'
 import type { NativePluginRecord } from './native-plugins'
-import type { InstalledKettuPlugin } from './plugins'
 import type { WireWorkflowEntry, Workflow } from './workflow'
 
 function makeWorkflow(overrides: Partial<Workflow> = {}): Workflow {
@@ -91,56 +90,6 @@ function makeNativePlugin(overrides: Partial<NativePluginRecord> = {}): NativePl
   }
 }
 
-function makePlugin(overrides: Partial<InstalledKettuPlugin> = {}): InstalledKettuPlugin {
-  return {
-    id: 'p1234567890ab',
-    source: { kind: 'kettu', id: 'listing-plugin' },
-    development: false,
-    enabled: true,
-    installedAt: 1,
-    updatedAt: 1,
-    revision: '1.0.0',
-    origin: '@kettu-labs/linear',
-    contents: {
-      name: 'linear',
-      title: 'Linear',
-      description: 'Linear plugin',
-      version: '1.0.0',
-      author: 'Kettu',
-      homepage: null,
-      repository: null,
-      license: null,
-      titles: {},
-      descriptions: {},
-      kettu: null,
-      icon: null,
-      skills: [],
-      servers: [],
-      commands: [],
-      roles: [],
-      workflows: [],
-      themes: [],
-      templates: [],
-      script: null,
-      permissions: [],
-      events: [],
-      settings: [],
-      tools: [],
-      views: [],
-      mentions: [],
-      links: [],
-      hooks: false,
-      warnings: [],
-    },
-    kept: { skills: [], servers: [], workflows: [] },
-    previous: null,
-    held: null,
-    availableUpdate: null,
-    updateError: null,
-    ...overrides,
-  }
-}
-
 function makeWorkflowEntry(overrides: Partial<WireWorkflowEntry> = {}): WireWorkflowEntry {
   const wf = makeWorkflow()
   return {
@@ -192,7 +141,6 @@ describe('deriveMarketplaceUpdateSummary & deriveSidebarMarketplaceSignal', () =
     const summary = deriveMarketplaceUpdateSummary({
       includeLocalNative: true,
       nativePlugins: [makeNativePlugin({ updateAvailable: false })],
-      plugins: [makePlugin()],
       workflows: [makeWorkflowEntry()],
     })
     expect(summary.attentionCount).toBe(0)
@@ -219,11 +167,6 @@ describe('deriveMarketplaceUpdateSummary & deriveSidebarMarketplaceSignal', () =
           },
           updateAvailable: true,
           updateDeferred: false,
-        }),
-      ],
-      plugins: [
-        makePlugin({
-          availableUpdate: { version: '1.1.0', revision: '1.1.0', foundAt: 10 },
         }),
       ],
       keptSkills: [
@@ -276,16 +219,16 @@ describe('deriveMarketplaceUpdateSummary & deriveSidebarMarketplaceSignal', () =
     // A new workflow version is read before it runs, and the approved one works until then.
     expect(summary.attentionCount).toBe(0)
     expect(summary.deferredUpdateCount).toBe(1)
-    expect(summary.updateCount).toBe(6)
+    expect(summary.updateCount).toBe(5)
     expect(summary.workflowsHeld).toBe(1)
     expect(summary.byKind).toEqual({
-      plugins: { attention: 0, updates: 2 },
+      plugins: { attention: 0, updates: 1 },
       skills: { attention: 0, updates: 1 },
       mcp: { attention: 0, updates: 1 },
       workflows: { attention: 0, updates: 1 },
       themes: { attention: 0, updates: 1 },
     })
-    expect(deriveSidebarMarketplaceSignal(summary)).toEqual({ kind: 'updates', count: 6 })
+    expect(deriveSidebarMarketplaceSignal(summary)).toEqual({ kind: 'updates', count: 5 })
   })
 
   it('prioritizes fox-orange attention count over routine updates when blocking items exist', () => {
@@ -297,17 +240,6 @@ describe('deriveMarketplaceUpdateSummary & deriveSidebarMarketplaceSignal', () =
           runState: { state: 'failed', reason: 'crashed', detail: 'Exited' },
         }),
       ],
-      plugins: [
-        makePlugin({
-          held: {
-            version: '2.0.0',
-            revision: '2.0.0',
-            script: true,
-            permissions: ['tools'],
-            foundAt: 2,
-          },
-        }),
-      ],
       workflows: [
         makeWorkflowEntry({ id: 'wf-high', approval: 'approved' }),
         makeWorkflowEntry({ id: 'wf-changed', approval: 'changed' }),
@@ -317,14 +249,13 @@ describe('deriveMarketplaceUpdateSummary & deriveSidebarMarketplaceSignal', () =
       },
     })
 
-    expect(summary.attentionCount).toBe(3)
+    expect(summary.attentionCount).toBe(2)
     expect(summary.updateCount).toBe(2)
-    expect(summary.pluginsHeld).toBe(1)
     expect(summary.workflowsHeld).toBe(1)
-    expect(summary.readyUpdateCount).toBe(3)
-    expect(summary.byKind.plugins).toEqual({ attention: 2, updates: 1 })
+    expect(summary.readyUpdateCount).toBe(2)
+    expect(summary.byKind.plugins).toEqual({ attention: 1, updates: 1 })
     expect(summary.byKind.workflows).toEqual({ attention: 1, updates: 1 })
-    expect(deriveSidebarMarketplaceSignal(summary)).toEqual({ kind: 'attention', count: 3 })
+    expect(deriveSidebarMarketplaceSignal(summary)).toEqual({ kind: 'attention', count: 2 })
   })
 })
 

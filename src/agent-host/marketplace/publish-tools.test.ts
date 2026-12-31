@@ -143,10 +143,6 @@ function createHarness(options: {
     },
     agentOf: () => 'claude-code',
     sessionTitle: () => 'Test session',
-    converter: {
-      folder: vi.fn(),
-      conversionOf: () => null,
-    },
     appVersion: '0.1.61',
     home: os.homedir(),
   }

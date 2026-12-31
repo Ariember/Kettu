@@ -27,7 +27,7 @@ import {
   type ProjectIconSourceMimeType,
 } from '@shared/project-icon'
 import { isInside } from './paths'
-import { iconSize, iconType } from './plugins/icon'
+import { iconSize, iconType } from './image-validation'
 
 /** Maximum number of auto-detected logo/favicon candidates returned per project scan. */
 export const MAX_DETECTED_PROJECT_ICONS = 8

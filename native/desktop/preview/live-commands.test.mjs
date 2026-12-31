@@ -6,7 +6,6 @@ import path from 'node:path'
 const SECRET = 'secret-command-canary-7731'
 const SECRET_PATH =
   '/Users/private/Library/Application Support/Kettu/marketplace/commands/review.md'
-const PLUGIN_ID = 'p0123456789ab'
 
 export async function verifyLiveCommands(CommandsService, PreviewError, PortRequestError) {
   const calls = []
@@ -79,6 +78,11 @@ export async function verifyLiveCommands(CommandsService, PreviewError, PortRequ
             inputHint: '<scope>',
             kind: 'skill',
           },
+          {
+            name: 'github:review-pr',
+            description: 'Review PR via MCP skill',
+            kind: 'skill',
+          },
         ],
       },
     ],
@@ -105,6 +109,17 @@ export async function verifyLiveCommands(CommandsService, PreviewError, PortRequ
             }
             if (malformedCommandsList === 'envelope') return { commands: 'invalid' }
             if (malformedCommandsList === 'item') return { commands: [{ name: 'bad/name' }] }
+            if (malformedCommandsList === 'legacy_plugin') {
+              return {
+                commands: [
+                  {
+                    name: 'audit',
+                    description: 'Legacy plugin command',
+                    origin: { kind: 'plugin', pluginId: 'p0123456789ab', pluginName: 'sec' },
+                  },
+                ],
+              }
+            }
             return {
               commands: [
                 {
@@ -119,28 +134,6 @@ export async function verifyLiveCommands(CommandsService, PreviewError, PortRequ
                   name: 'audit',
                   description: 'User audit prompt',
                   origin: { kind: 'user' },
-                },
-                {
-                  name: 'audit',
-                  description: 'Security pack audit',
-                  inputHint: '<target>',
-                  origin: {
-                    kind: 'plugin',
-                    id: PLUGIN_ID,
-                    name: 'sec',
-                    title: 'Security Pack',
-                  },
-                  file: SECRET_PATH,
-                },
-                {
-                  name: 'deploy-check',
-                  description: 'Verify release readiness',
-                  origin: {
-                    kind: 'plugin',
-                    id: PLUGIN_ID,
-                    name: 'ops',
-                    title: 'Ops Kit',
-                  },
                 },
               ],
               commandsDir: SECRET_PATH,
@@ -200,7 +193,6 @@ export async function verifyLiveCommands(CommandsService, PreviewError, PortRequ
     const serialized = JSON.stringify(value)
     assert.equal(serialized.includes(SECRET), false, 'secret leaked')
     assert.equal(serialized.includes(SECRET_PATH), false, 'path leaked')
-    assert.equal(serialized.includes(PLUGIN_ID), false, 'plugin id leaked')
     assert.equal(serialized.includes('sess-alpha'), false, 'sessionId leaked')
     assert.equal(serialized.includes('acp-secret'), false, 'acpSessionId leaked')
   }
@@ -216,16 +208,15 @@ export async function verifyLiveCommands(CommandsService, PreviewError, PortRequ
     listed.commands.map((c) => [c.name, c.kind, c.sourceKind, c.sourceLabel ?? null]),
     [
       ['user:review', 'command', 'user', null],
-      ['user:audit', 'command', 'user', null],
-      ['sec:audit', 'command', 'plugin', 'Security Pack'],
-      ['deploy-check', 'command', 'plugin', 'Ops Kit'],
+      ['audit', 'command', 'user', null],
       ['compact', 'command', 'agent', 'Claude Code'],
       ['review', 'command', 'agent', 'Claude Code'],
       ['security-audit', 'skill', 'agent', 'Claude Code'],
+      ['github:review-pr', 'skill', 'agent', 'Claude Code'],
     ],
   )
   assert.equal(listed.commands[0].inputHint, '[files]')
-  assert.equal(listed.commands[6].inputHint, '<scope>')
+  assert.equal(listed.commands[4].inputHint, '<scope>')
 
   // 2. Draft row returns Kettu commands and marks agentState='draft' without snapshot RPC.
   const draft = await service.handle(1, 2, { action: 'list' })
@@ -234,7 +225,7 @@ export async function verifyLiveCommands(CommandsService, PreviewError, PortRequ
   assert.equal(draft.agentState, 'draft')
   assert.deepEqual(
     draft.commands.map((c) => c.name),
-    ['review', 'user:audit', 'sec:audit', 'deploy-check'],
+    ['review', 'audit'],
   )
 
   // 3. Fallback to sessions.snapshot when replica view is unavailable, and surface snapshot failures honestly.
@@ -256,7 +247,7 @@ export async function verifyLiveCommands(CommandsService, PreviewError, PortRequ
   assertNoLeak(snapshotFailed)
   assert.equal(snapshotFailed.agentState, 'failed')
   assert.equal(snapshotFailed.agentError, 'snapshot_failed')
-  assert.equal(snapshotFailed.commands.length, 4)
+  assert.equal(snapshotFailed.commands.length, 2)
 
   // 4. commands.list errors and malformed responses reject cleanly (never fake empty list).
   failCommandsList = true
@@ -277,6 +268,12 @@ export async function verifyLiveCommands(CommandsService, PreviewError, PortRequ
   })
   malformedCommandsList = 'item'
   await assert.rejects(() => service.handle(0, 7, { action: 'list' }), {
+    name: 'PreviewError',
+    code: 'request_failed',
+  })
+  // Legacy external plugin command origin must be rejected rather than promoted to user command.
+  malformedCommandsList = 'legacy_plugin'
+  await assert.rejects(() => service.handle(0, 71, { action: 'list' }), {
     name: 'PreviewError',
     code: 'request_failed',
   })
@@ -337,14 +334,6 @@ export async function verifyLiveCommands(CommandsService, PreviewError, PortRequ
   })
   assert.deepEqual(emitted, [{ id: 0, data: { event: 'changed', scope: 'session' } }])
   assertNoLeak(emitted)
-
-  emitted.length = 0
-  service.receive({ type: 'plugins.changed' })
-  assert.equal(emitted.length >= 2, true)
-  assert.equal(
-    emitted.every((entry) => entry.data.event === 'changed' && entry.data.scope === 'all'),
-    true,
-  )
 
   // 9. Verify only strictly allowlisted read-only host methods were invoked.
   const methods = new Set(calls.map(([m]) => m))

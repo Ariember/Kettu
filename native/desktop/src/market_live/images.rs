@@ -666,8 +666,9 @@ mod tests {
 
     #[test]
     fn kind_filter_only_requests_visual_kinds() {
-        assert!(market_tile_kind_supports_image("agent-plugin"));
-        assert!(market_tile_kind_supports_image("plugin"));
+        assert!(market_tile_kind_supports_image("community"));
+        assert!(!market_tile_kind_supports_image("agent-plugin"));
+        assert!(!market_tile_kind_supports_image("plugin"));
         assert!(!market_tile_kind_supports_image("theme"));
         assert!(!market_tile_kind_supports_image("avatar-pack"));
         assert!(!market_tile_kind_supports_image("skill"));

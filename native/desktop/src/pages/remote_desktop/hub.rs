@@ -1024,7 +1024,7 @@ impl Workbench {
                             this.navigate(Page::Marketplace, window, cx);
                             this.ensure_live_market_loaded(cx);
                             this.live_market.space = Some(MarketSpace::Discover);
-                            this.live_market.discover_kind = Some(MarketKindFilter::Plugins);
+                            this.live_market.discover_kind = Some(MarketKindFilter::All);
                             this.open_live_market_detail(LiveDetailTarget::RemoteDesktop, cx);
                             cx.notify();
                         }))

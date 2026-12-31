@@ -761,273 +761,9 @@ describe('createValidators', () => {
     rejects(() => posix['market.keys']({ serverId: 'x' }))
   })
 
-  it('validates no method that managed harness plugins, and takes only refresh to list them', () => {
+  it('exposes no methods for listing or managing harness plugins', () => {
     for (const method of REMOVED_PLUGIN_METHODS) expect(posix).not.toHaveProperty([method])
-    expect(posix['market.ownPlugins']({ refresh: true, other: 1 })).toEqual({ refresh: true })
-    expect(posix['market.ownPlugins'](undefined)).toEqual({})
-  })
-
-  it('checks where a plugin comes from, and what names an installed or inspected one', () => {
-    const inspect = (source: unknown) => posix['plugins.inspect']({ source })
-    expect(inspect({ kind: 'local', path: '/home/me/plugin' })).toEqual({
-      source: { kind: 'local', path: '/home/me/plugin' },
-    })
-    expect(inspect({ kind: 'github', url: 'https://github.com/a/b/tree/main/x' })).toEqual({
-      source: { kind: 'github', url: 'https://github.com/a/b/tree/main/x' },
-    })
-    expect(inspect({ kind: 'kettu', id: 'abcdefgh23', extra: 1 })).toEqual({
-      source: { kind: 'kettu', id: 'abcdefgh23' },
-    })
-    rejects(() => inspect({ kind: 'local', path: 'relative/plugin' }))
-    rejects(() => inspect({ kind: 'github', url: 'https://example.com/a/b' }))
-    rejects(() => inspect({ kind: 'kettu', id: '../x' }))
-    rejects(() => inspect({ kind: 'catalog', id: 'a/b:c' }))
-    rejects(() => inspect('https://github.com/a/b'))
-    const token = '00000000-0000-4000-8000-000000000000'
-    expect(posix['plugins.install']({ token })).toEqual({ token })
-    rejects(() => posix['plugins.install']({ token: '../x' }))
-    rejects(() => posix['plugins.discard']({}))
-    const pluginId = 'p0123456789ab'
-    expect(posix['plugins.setEnabled']({ pluginId, enabled: false })).toEqual({
-      pluginId,
-      enabled: false,
-    })
-    rejects(() => posix['plugins.setEnabled']({ pluginId }))
-    expect(posix['plugins.setEnabled']({ pluginId, enabled: true, acceptRecall: 'r-1' })).toEqual({
-      pluginId,
-      enabled: true,
-      acceptRecall: 'r-1',
-    })
-    expect(posix['plugins.install']({ token, acceptRecall: 'r-1' })).toEqual({
-      token,
-      acceptRecall: 'r-1',
-    })
-    rejects(() => posix['plugins.install']({ token, acceptRecall: '' }))
-    rejects(() => posix['plugins.setEnabled']({ pluginId, enabled: true, acceptRecall: true }))
-    const activity = [{ kind: 'network', target: 'a.example.com', count: 1, firstAt: 1, lastAt: 2 }]
-    const report = { pluginId, category: 'malicious', reason: 'It sent my keys away.' }
-    expect(posix['plugins.report']({ ...report, activity })).toEqual({ ...report, activity })
-    rejects(() => posix['plugins.report']({ ...report, category: 'spam' }))
-    rejects(() => posix['plugins.report']({ ...report, reason: ' ' }))
-    rejects(() => posix['plugins.report']({ ...report, activity: [{ kind: 'network' }] }))
-    expect(posix['plugins.uninstall']({ pluginId, undoable: true })).toEqual({
-      pluginId,
-      undoable: true,
-    })
-    rejects(() => posix['plugins.uninstall']({ pluginId, undoable: 'yes' }))
-    for (const method of [
-      'plugins.uninstall',
-      'plugins.restore',
-      'plugins.activity',
-      'plugins.clearActivity',
-      'plugins.reload',
-      'plugins.applyUpdate',
-      'plugins.declineUpdate',
-      'plugins.restoreUpdate',
-      'plugins.rollBack',
-      'plugins.logs',
-      'plugins.clearLogs',
-    ] as const) {
-      expect(posix[method]({ pluginId })).toEqual({ pluginId })
-      rejects(() => posix[method]({ pluginId: '../p0123456789ab' }))
-      rejects(() => posix[method]({}))
-    }
-    for (const method of [
-      'plugins.applyUpdate',
-      'plugins.declineUpdate',
-      'plugins.rollBack',
-    ] as const) {
-      const request = { pluginId, expectedUpdate: 'f'.repeat(64) }
-      expect(posix[method](request)).toEqual(request)
-      for (const bad of [null, true, 'old', 'z'.repeat(64), '1'.repeat(65)]) {
-        rejects(() => posix[method]({ pluginId, expectedUpdate: bad }))
-      }
-    }
-    expect(posix['plugins.checkUpdates'](undefined)).toEqual({})
-    expect(posix['plugins.checkUpdates']({ pluginId })).toEqual({ pluginId })
-    rejects(() => posix['plugins.checkUpdates']({ pluginId: 'x' }))
-    expect(posix['plugins.resources']({ kind: 'roles' })).toEqual({ kind: 'roles' })
-    rejects(() => posix['plugins.resources']({ kind: 'scripts' }))
-    expect(posix['plugins.pendingProjectAdds'](undefined)).toBeUndefined()
-    expect(posix['plugins.answerProjectAdd']({ requestId: 'req_1', allow: true })).toEqual({
-      requestId: 'req_1',
-      allow: true,
-    })
-    expect(posix['plugins.answerProjectAdd']({ requestId: 'req_2', allow: false })).toEqual({
-      requestId: 'req_2',
-      allow: false,
-    })
-    rejects(() => posix['plugins.answerProjectAdd']({ requestId: '', allow: true }))
-    rejects(() => posix['plugins.answerProjectAdd']({ requestId: 'req_1' }))
-    rejects(() => posix['plugins.answerProjectAdd']({ requestId: 'req_1', allow: 'yes' }))
-  })
-
-  it('checks which plugin view is opened and what an action sends', () => {
-    const pluginId = 'p0123456789ab'
-    expect(posix['plugins.viewData']({ pluginId, viewId: 'issues' })).toEqual({
-      pluginId,
-      viewId: 'issues',
-      params: {},
-    })
-    expect(
-      posix['plugins.viewData']({ pluginId, viewId: 'issue', params: { id: '3' } }).params,
-    ).toEqual({ id: '3' })
-    rejects(() => posix['plugins.viewData']({ pluginId, viewId: '../x' }))
-    rejects(() => posix['plugins.viewData']({ pluginId: 'x', viewId: 'issues' }))
-    rejects(() => posix['plugins.viewData']({ pluginId, viewId: 'issues', params: { id: 3 } }))
-    const asked = {
-      pluginId,
-      viewId: 'issues',
-      params: {},
-      sessionId: 's1',
-      projectPath: '/work/app',
-      tables: { runs: { page: 2 } },
-      known: ['ab12'],
-    }
-    expect(posix['plugins.viewData']({ ...asked, junk: 1 })).toEqual(asked)
-    // The language of the app that asks; one Kettu does not speak is as if it were left out.
-    const zh = { ...asked, locale: 'zh-CN' }
-    expect(posix['plugins.viewData'](zh)).toEqual(zh)
-    for (const locale of ['fr', '', 1, null, {}, 'zh-CN\n']) {
-      expect(posix['plugins.viewData']({ ...asked, locale })).toEqual(asked)
-    }
-    rejects(() => posix['plugins.viewData']({ ...asked, projectPath: 'app' }))
-    rejects(() => posix['plugins.viewData']({ ...asked, tables: { runs: { page: '2' } } }))
-    rejects(() => posix['plugins.viewData']({ ...asked, known: [1] }))
-    expect(
-      posix['plugins.viewAction']({
-        pluginId,
-        viewId: 'label',
-        action: 'save',
-        row: 'r1',
-        values: { on: true, note: 'x' },
-        junk: 1,
-      }),
-    ).toEqual({
-      pluginId,
-      viewId: 'label',
-      params: {},
-      action: 'save',
-      row: 'r1',
-      values: { on: true, note: 'x' },
-    })
-    rejects(() => posix['plugins.viewAction']({ pluginId, viewId: 'label' }))
-    rejects(() => posix['plugins.viewAction']({ pluginId, viewId: 'label', action: 'a b' }))
-    rejects(() =>
-      posix['plugins.viewAction']({ pluginId, viewId: 'label', action: 'save', values: { a: {} } }),
-    )
-    rejects(() =>
-      posix['plugins.viewAction']({ pluginId, viewId: 'label', action: 'save', block: 'a b' }),
-    )
-  })
-
-  it('checks which plugin action Search runs', () => {
-    const pluginId = 'p0123456789ab'
-    expect(posix['plugins.actionRun']({ pluginId, actionId: 'create', junk: 1 })).toEqual({
-      pluginId,
-      actionId: 'create',
-    })
-    rejects(() => posix['plugins.actionRun']({ pluginId }))
-    rejects(() => posix['plugins.actionRun']({ pluginId, actionId: 'a b' }))
-    rejects(() => posix['plugins.actionRun']({ pluginId: 'x', actionId: 'create' }))
-
-    const run = (subject: unknown, more: Record<string, unknown> = {}) =>
-      posix['plugins.slotRun']({ pluginId, entryId: 'sum', subject, ...more })
-    expect(run({ kind: 'text', text: 'a', junk: 1 }, { sessionId: 's1', junk: 1 })).toEqual({
-      pluginId,
-      entryId: 'sum',
-      subject: { kind: 'text', text: 'a' },
-      sessionId: 's1',
-    })
-    // A name and password in a page's address are the user's own.
-    const page = { kind: 'page', url: 'https://me:secret@example.com/a?b=1', title: 'A' }
-    expect(run(page).subject).toEqual({ ...page, url: 'https://example.com/a?b=1' })
-    for (const url of ['file:///etc/passwd', 'chrome://settings', 'javascript:alert(1)', 'x', 7]) {
-      rejects(() => run({ ...page, url }))
-    }
-    rejects(() => run({ kind: 'text', text: 'x'.repeat(150_001) }))
-    rejects(() => run({ kind: 'artifact' }))
-    rejects(() => run({ kind: 'terminal', id: 's1' }))
-    rejects(() => run(null))
-    rejects(() => run({ kind: 'text', text: 'a' }, { entryId: 'A b' }))
-    rejects(() => run({ kind: 'text', text: 'a' }, { pluginId: 'x' }))
-  })
-
-  it('takes only what each entry of a plugin is clicked on', () => {
-    const entry = { pluginId: 'p0123456789ab', entryId: 'sum' }
-    const run = (subject: unknown) => posix['plugins.slotRun']({ ...entry, subject }).subject
-    for (const subject of [
-      { kind: 'draft', text: '' },
-      { kind: 'draft', text: 'a', cut: true },
-      { kind: 'draft', text: 'a', projectPath: '/home/me/notes' },
-      { kind: 'session', id: 's1' },
-      { kind: 'project', path: '/home/me/notes' },
-      { kind: 'item' },
-      { kind: 'item', id: 'tests' },
-      { kind: 'result', id: 'r1' },
-      { kind: 'window' },
-    ]) {
-      expect(run({ ...subject, junk: 1 })).toEqual(subject)
-    }
-    rejects(() => run({ kind: 'draft', text: 'x'.repeat(150_001) }))
-    rejects(() => run({ kind: 'draft', text: 'a', projectPath: 'notes' }))
-    rejects(() => run({ kind: 'draft' }))
-    rejects(() => run({ kind: 'session' }))
-    rejects(() => run({ kind: 'project', path: 'notes' }))
-    rejects(() => run({ kind: 'item', id: 'x'.repeat(101) }))
-    rejects(() => run({ kind: 'result' }))
-  })
-
-  it('checks what a view of a plugin is shown for', () => {
-    const view = { pluginId: 'p0123456789ab', viewId: 'table' }
-    const about = (given: unknown) => posix['plugins.viewData']({ ...view, about: given }).about
-    for (const given of [
-      { kind: 'card', entry: 'minutes' },
-      { kind: 'file', entry: 'csv', projectPath: '/home/me/notes', path: 'a/b.csv' },
-      { kind: 'file', entry: 'csv', projectPath: '/home/me/notes', path: 'b.csv', sessionId: 's1' },
-      { kind: 'code', entry: 'csv', language: 'csv', code: 'a,b' },
-      { kind: 'tool', entry: 'look', sessionId: 's1', callId: 'c1' },
-    ]) {
-      expect(about({ ...given, junk: 1 })).toEqual(given)
-    }
-    rejects(() => about({ kind: 'page', entry: 'csv' }))
-    rejects(() => about({ kind: 'card' }))
-    rejects(() => about({ kind: 'card', entry: 'A b' }))
-    rejects(() => about({ kind: 'file', entry: 'csv', projectPath: 'notes', path: 'b.csv' }))
-    const file = { kind: 'file', entry: 'csv', projectPath: '/home/me/notes' }
-    rejects(() => about(file))
-    rejects(() => about({ ...file, path: '/etc/passwd' }))
-    const code = 'x'.repeat(200_001)
-    rejects(() => about({ kind: 'code', entry: 'csv', language: 'csv', code }))
-    rejects(() => about({ kind: 'tool', entry: 'look', sessionId: 's1' }))
-  })
-
-  it('checks what the entries of plugins are asked for', () => {
-    const entry = { pluginId: 'p0123456789ab', entryId: 'sum' }
-    const items = posix['plugins.slotItems']
-    expect(items({ ...entry, sessionId: 's1', fresh: true, junk: 1 })).toEqual({
-      ...entry,
-      sessionId: 's1',
-      fresh: true,
-    })
-    rejects(() => items({ ...entry, entryId: 'A b' }))
-    rejects(() => items({ ...entry, fresh: 'yes' }))
-
-    expect(posix['plugins.placed']({ slot: 'tray.widget', junk: 1 })).toEqual({
-      slot: 'tray.widget',
-    })
-    rejects(() => posix['plugins.placed']({ slot: 'board.status' }))
-
-    const search = posix['plugins.slotSearch']
-    expect(search({ ...entry, query: 'a', junk: 1 })).toEqual({ ...entry, query: 'a' })
-    rejects(() => search({ ...entry, query: 'x'.repeat(501) }))
-
-    const save = posix['plugins.slotExport']
-    const given = { ...entry, of: 'artifact', title: 'A', type: 'document', text: '# A' }
-    expect(save({ ...given, junk: 1 })).toEqual(given)
-    expect(save({ ...given, title: 'x'.repeat(400) }).title).toHaveLength(300)
-    rejects(() => save({ ...given, of: 'file' }))
-    rejects(() => save({ ...given, text: 7 }))
+    expect(posix).not.toHaveProperty(['market.ownPlugins'])
   })
 
   it('checks where a skill to add comes from', () => {
@@ -1077,11 +813,9 @@ describe('createValidators', () => {
       posix['market.community']({ q: ' notes ', kind: 'skill', cursor: 'c1', refresh: true }),
     ).toEqual({ q: 'notes', kind: 'skill', cursor: 'c1', refresh: true })
     expect(posix['market.community']({ kind: 'theme' })).toEqual({ kind: 'theme' })
-    expect(posix['market.community']({ kind: 'agent-plugin' })).toEqual({ kind: 'agent-plugin' })
+    rejects(() => posix['market.community']({ kind: 'agent-plugin' }))
     rejects(() => posix['market.community']({ kind: 'plugin' }))
     rejects(() => posix['market.community']({ kind: 'widget' }))
-    expect(posix['plugins.templates'](undefined)).toBeUndefined()
-    rejects(() => posix['plugins.templates']({ pluginId: 'acme' }))
     rejects(() => posix['market.community']({ q: 'a\nb' }))
     rejects(() => posix['market.community']({ q: 'x'.repeat(101) }))
     expect(posix['market.community']({ cursor: 'MTIuYWJjZGVmZ2gyMw' })).toEqual({
@@ -4686,7 +4420,7 @@ describe('memory requests', () => {
     rejects(() => posix['memory.moveToGlobal']({ project: 'repo', id: 'runs-tests' }))
   })
 
-  it('validates memory.list pagination/query, memory.query, memory.get, memory.setProviders, and memory.backendStatus', () => {
+  it('validates memory.list pagination/query, memory.query, and memory.get', () => {
     expect(posix['memory.list']({ scope: project, query: 'pnpm', offset: 10, limit: 50 })).toEqual({
       scope: project,
       query: 'pnpm',
@@ -4709,68 +4443,6 @@ describe('memory requests', () => {
       id: 'Mem0:abc_1',
     })
     rejects(() => posix['memory.get']({ scope: project, id: '../etc' }))
-
-    const pluginBackend = 'plugin:p0123456789ab:mem0'
-    expect(
-      posix['memory.setProviders']({
-        defaultBackend: 'builtin',
-        layerOverrides: { global: pluginBackend, project: null },
-      }),
-    ).toEqual({
-      defaultBackend: 'builtin',
-      layerOverrides: { global: pluginBackend, project: null },
-    })
-    expect(
-      posix['memory.setProviders']({
-        defaultBackend: pluginBackend,
-        layerOverrides: { global: 'builtin' },
-        patch: { defaultBackend: pluginBackend },
-      }),
-    ).toEqual({
-      defaultBackend: pluginBackend,
-      layerOverrides: { global: 'builtin' },
-      patch: { defaultBackend: pluginBackend },
-    })
-    expect(
-      posix['memory.setProviders']({
-        patch: { layerOverrides: { global: pluginBackend, project: null, bot: undefined } },
-      }),
-    ).toEqual({
-      patch: { layerOverrides: { global: pluginBackend, project: null } },
-    })
-    rejects(() => posix['memory.setProviders']({ defaultBackend: 'unknown-backend' }))
-    rejects(() =>
-      posix['memory.setProviders']({
-        defaultBackend: 'builtin',
-        layerOverrides: { workspace: 'builtin' },
-      }),
-    )
-    rejects(() => posix['memory.setProviders']({ patch: {} }))
-    rejects(() => posix['memory.setProviders']({ patch: { layerOverrides: {} } }))
-    rejects(() =>
-      posix['memory.setProviders']({ patch: { layerOverrides: { global: undefined } } }),
-    )
-    rejects(() => posix['memory.setProviders']({ patch: null }))
-    rejects(() => posix['memory.setProviders']({ patch: { defaultBackend: 'unknown-backend' } }))
-    rejects(() =>
-      posix['memory.setProviders']({
-        patch: { layerOverrides: { workspace: 'builtin' } },
-      }),
-    )
-    rejects(() =>
-      posix['memory.setProviders']({
-        layerOverrides: { global: 'builtin' },
-        patch: { layerOverrides: { global: 'builtin' } },
-      }),
-    )
-
-    expect(posix['memory.backendStatus']({ backendId: 'builtin' })).toEqual({
-      backendId: 'builtin',
-    })
-    expect(posix['memory.backendStatus']({ backendId: pluginBackend })).toEqual({
-      backendId: pluginBackend,
-    })
-    rejects(() => posix['memory.backendStatus']({ backendId: 'plugin:bad' }))
   })
 
   it('takes an answer to a proposed global write and an Undo', () => {
@@ -6662,13 +6334,6 @@ describe('worktree requests', () => {
       limit: 100,
     })
     expect(posix['bots.requests']({ botId, sessionId: 's-1' })).toEqual({ botId, sessionId: 's-1' })
-    expect(
-      posix['bots.channelGroups']({ botId, channelKey: 'plugin:p1:telegram', before: null }),
-    ).toEqual({
-      botId,
-      channelKey: 'plugin:p1:telegram',
-      before: null,
-    })
     for (const limit of [0, 101, 1.5, '5']) rejects(() => posix['bots.chats']({ botId, limit }))
     for (const cursor of [{ at: 5 }, { at: 'x', id: 'a' }, 'chat-1']) {
       rejects(() => posix['bots.requests']({ botId, before: cursor }))
@@ -7316,23 +6981,11 @@ describe('worktree requests', () => {
     )
   })
 
-  it('validates bots.channelBind and webhook maxLevel including full and rejects invalid levels (#3752, #6469)', () => {
+  it('validates webhook maxLevel including full and rejects invalid levels (#3752, #6469)', () => {
     const botId = 'bot-aabbcc112233'
-    const channelKey = 'plugin:telegram:main'
     const webhookId = 'A'.repeat(24)
 
     for (const maxLevel of ['read', 'write', 'commands', 'full'] as const) {
-      expect(
-        posix['bots.channelBind']({
-          botId,
-          channelKey,
-          binding: { maxLevel, extra: true },
-        }),
-      ).toEqual({
-        botId,
-        channelKey,
-        binding: { maxLevel },
-      })
       expect(
         posix['bots.webhookCreate']({
           botId,
@@ -7355,61 +7008,7 @@ describe('worktree requests', () => {
       })
     }
 
-    expect(
-      posix['bots.channelBind']({
-        botId,
-        channelKey,
-        binding: {
-          enabled: true,
-          replyMode: 'summary',
-          scope: ['owner/repo'],
-          maxLevel: 'commands',
-        },
-      }),
-    ).toEqual({
-      botId,
-      channelKey,
-      binding: {
-        enabled: true,
-        replyMode: 'auto',
-        replyLength: 'summary',
-        scope: ['owner/repo'],
-        maxLevel: 'commands',
-      },
-    })
-
-    expect(
-      posix['bots.channelBind']({
-        botId,
-        channelKey,
-        binding: { enabled: true },
-      }),
-    ).toEqual({
-      botId,
-      channelKey,
-      binding: { enabled: true },
-    })
-
-    expect(
-      posix['bots.channelBind']({
-        botId,
-        channelKey,
-        binding: { enabled: true, maxLevel: undefined },
-      }),
-    ).toEqual({
-      botId,
-      channelKey,
-      binding: { enabled: true },
-    })
-
     for (const bad of ['admin', '', null, 123, true]) {
-      rejects(() =>
-        posix['bots.channelBind']({
-          botId,
-          channelKey,
-          binding: { maxLevel: bad },
-        }),
-      )
       rejects(() =>
         posix['bots.webhookCreate']({
           botId,

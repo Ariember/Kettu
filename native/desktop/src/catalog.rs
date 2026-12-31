@@ -123,7 +123,6 @@ impl McpCategory {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MarketKindFilter {
     All,
-    Plugins,
     Skills,
     Mcp,
     Workflows,
@@ -131,18 +130,11 @@ pub(crate) enum MarketKindFilter {
 
 impl MarketKindFilter {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 5] = [
-        Self::All,
-        Self::Plugins,
-        Self::Skills,
-        Self::Mcp,
-        Self::Workflows,
-    ];
+    pub(crate) const ALL: [Self; 4] = [Self::All, Self::Skills, Self::Mcp, Self::Workflows];
 
     pub(crate) fn matches(self, kind: MarketKind) -> bool {
         match self {
             Self::All => true,
-            Self::Plugins => kind == MarketKind::Plugin,
             Self::Skills => kind == MarketKind::Skill,
             Self::Mcp => kind == MarketKind::Mcp,
             Self::Workflows => kind == MarketKind::Workflow,
@@ -152,7 +144,6 @@ impl MarketKindFilter {
     pub(crate) fn label(self, t: Theme) -> &'static str {
         match self {
             Self::All => t.tr("All", "全部"),
-            Self::Plugins => t.tr("Plugins", "插件"),
             Self::Skills => t.tr("Skills", "技能"),
             Self::Mcp => t.tr("MCP servers", "MCP 服务器"),
             Self::Workflows => t.tr("Workflows", "工作流"),
@@ -171,10 +162,6 @@ impl MarketKindFilter {
             Self::All => t.tr(
                 "Install once. Works in every agent on this computer.",
                 "安装一次，这台电脑上的每个智能体都能使用。",
-            ),
-            Self::Plugins => t.tr(
-                "Extensions that add messaging channels, tools, and integrations to every agent.",
-                "为你的所有智能体增加消息频道、工具与集成能力的扩展。",
             ),
             Self::Skills => t.tr(
                 "Reusable instructions and domain expertise your agents pick up automatically.",
@@ -198,7 +185,6 @@ pub(crate) enum InstalledFilter {
     Mcp,
     Skills,
     Workflows,
-    Plugins,
     Themes,
     Cards,
     Builtin,
@@ -215,12 +201,11 @@ impl InstalledFilter {
     ];
 
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::All,
         Self::Mcp,
         Self::Skills,
         Self::Workflows,
-        Self::Plugins,
         Self::Themes,
         Self::Cards,
         Self::Builtin,
@@ -229,7 +214,6 @@ impl InstalledFilter {
     pub(crate) fn matches(self, kind: MarketKind) -> bool {
         match self {
             Self::All => true,
-            Self::Plugins => kind == MarketKind::Plugin,
             Self::Skills => kind == MarketKind::Skill,
             Self::Mcp => kind == MarketKind::Mcp,
             Self::Workflows => kind == MarketKind::Workflow,
@@ -243,7 +227,6 @@ impl InstalledFilter {
             Self::Mcp => t.tr("MCP servers", "MCP 服务器"),
             Self::Skills => t.tr("Skills", "技能"),
             Self::Workflows => t.tr("Workflows", "工作流"),
-            Self::Plugins => t.tr("Plugins", "插件"),
             Self::Themes => t.tr("Appearance", "外观"),
             Self::Cards => t.tr("Cards", "卡片"),
             Self::Builtin => t.tr("Built in", "Oinas 内置"),
@@ -256,7 +239,6 @@ impl InstalledFilter {
             Self::Mcp => "mcp",
             Self::Skills => "skills",
             Self::Workflows => "workflows",
-            Self::Plugins => "plugins",
             Self::Themes => "themes",
             Self::Cards => "cards",
             Self::Builtin => "builtin",
@@ -595,13 +577,12 @@ impl Workbench {
             subs.push(cx.subscribe_in(
                 &market_search,
                 window,
-                |this, input, ev: &InputEvent, window, cx| {
+                |this, input, ev: &InputEvent, _, cx| {
                     if matches!(ev, InputEvent::Change) {
                         let query = input.read(cx).value().to_string();
                         if this.page == Page::Marketplace && !query.trim().is_empty() {
                             if this.live.is_some() {
                                 if this.live_market.active_detail.is_some() {
-                                    this.close_market_controls(window, cx);
                                     this.close_live_market_detail(cx);
                                 }
                             } else if matches!(

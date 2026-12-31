@@ -2,7 +2,7 @@ use crate::ui::Theme;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MarketKind {
-    Plugin,
+    Native,
     Skill,
     Mcp,
     Workflow,
@@ -11,7 +11,7 @@ pub(crate) enum MarketKind {
 impl MarketKind {
     pub(crate) fn label(self, t: Theme) -> &'static str {
         match self {
-            Self::Plugin => t.tr("Plugin", "插件"),
+            Self::Native => t.tr("Native extension", "原生组件"),
             Self::Skill => t.tr("Skill", "技能"),
             Self::Mcp => "MCP",
             Self::Workflow => t.tr("Workflow", "工作流"),
@@ -21,7 +21,7 @@ impl MarketKind {
     #[allow(dead_code)]
     pub(crate) fn plural_label(self, t: Theme) -> &'static str {
         match self {
-            Self::Plugin => t.tr("Plugins", "插件"),
+            Self::Native => t.tr("Native extensions", "原生组件"),
             Self::Skill => t.tr("Skills", "技能"),
             Self::Mcp => t.tr("MCP servers", "MCP 服务器"),
             Self::Workflow => t.tr("Workflows", "工作流"),
@@ -80,7 +80,7 @@ impl MarketItem {
     pub(crate) fn is_discoverable(&self, demo: bool) -> bool {
         match (self.kind, self.id) {
             (MarketKind::Mcp, _) => true,
-            (MarketKind::Plugin, REMOTE_DESKTOP_PLUGIN_ID) => {
+            (MarketKind::Native, REMOTE_DESKTOP_PLUGIN_ID) => {
                 cfg!(any(windows, target_os = "macos"))
             }
             _ => demo,
@@ -873,7 +873,7 @@ pub(crate) fn initial_market_items() -> Vec<MarketItem> {
         // src/host-services/native-plugins/host.ts — createRemoteDesktopManifestEntry.
         MarketItem {
             id: REMOTE_DESKTOP_PLUGIN_ID,
-            kind: MarketKind::Plugin,
+            kind: MarketKind::Native,
             featured: true,
             tile: TileBrand::RemoteDesktop,
             name_en: "Remote Desktop",
@@ -885,34 +885,12 @@ pub(crate) fn initial_market_items() -> Vec<MarketItem> {
             updated_zh: "—",
             desc_en: "Stream this computer’s screen and control mouse and keyboard from Oinas on another computer or a paired Kettu web or mobile client over end-to-end encryption.",
             desc_zh: "通过端到端加密通道，从你已配对的桌面、网页或移动设备实时查看并操控此电脑的桌面画面。",
-            runs_en: "Native plugin · macOS and Windows",
-            runs_zh: "原生插件 · macOS 与 Windows",
+            runs_en: "Native extension · macOS and Windows",
+            runs_zh: "原生组件 · macOS 与 Windows",
             endpoint: REMOTE_DESKTOP_PLUGIN_ID,
             installed: false,
             enabled: false,
             agents: Vec::new(),
-            workflow_id: None,
-        },
-        MarketItem {
-            id: "telegram-bot",
-            kind: MarketKind::Plugin,
-            featured: true,
-            tile: TileBrand::Telegram,
-            name_en: "Telegram Bot",
-            name_zh: "Telegram Bot 渠道",
-            publisher: "Kettu",
-            verified: true,
-            version: "1.1.0",
-            updated_en: "4 days ago",
-            updated_zh: "4 天前",
-            desc_en: "Connect Telegram to Oinas Bots via local long polling for two-way chat and task dispatch.",
-            desc_zh: "通过本机直连长轮询，把 Telegram 接入 Oinas Bots 进行双向对话与任务分派。",
-            runs_en: "Runs in Oinas plugin host",
-            runs_zh: "在 Oinas 插件宿主运行",
-            endpoint: "kettu-plugin://kettu/telegram-bot",
-            installed: false,
-            enabled: true,
-            agents: all_agents.clone(),
             workflow_id: None,
         },
         MarketItem {
@@ -936,28 +914,6 @@ pub(crate) fn initial_market_items() -> Vec<MarketItem> {
             enabled: true,
             agents: all_agents.clone(),
             workflow_id: Some("wf-tdd"),
-        },
-        MarketItem {
-            id: "feishu-lark",
-            kind: MarketKind::Plugin,
-            featured: true,
-            tile: TileBrand::Feishu,
-            name_en: "Feishu / Lark Bot",
-            name_zh: "飞书 / Lark Bot 渠道",
-            publisher: "Kettu",
-            verified: true,
-            version: "1.2.1",
-            updated_en: "6 days ago",
-            updated_zh: "6 天前",
-            desc_en: "Connect Feishu / Lark via official long connection to Oinas Bots with interactive two-way cards.",
-            desc_zh: "通过飞书 / Lark 官方长连接，把飞书接入 Oinas Bots 并以互动卡片双向交互。",
-            runs_en: "Runs in Oinas plugin host",
-            runs_zh: "在 Oinas 插件宿主运行",
-            endpoint: "kettu-plugin://kettu/feishu-lark",
-            installed: false,
-            enabled: true,
-            agents: all_agents.clone(),
-            workflow_id: None,
         },
         MarketItem {
             id: "wf-feature-dev",

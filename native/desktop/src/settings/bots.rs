@@ -7,7 +7,6 @@ use super::controls::{
 };
 use crate::{
     Page, Workbench,
-    catalog::{MarketKindFilter, MarketSpace, MarketSubView},
     ui::{col, row},
 };
 
@@ -28,30 +27,6 @@ impl Default for BotPolicy {
 }
 
 impl Workbench {
-    pub(crate) fn open_channel_plugins(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.page_available(Page::Marketplace) {
-            return;
-        }
-        if self.overlay == Some(crate::actions::Overlay::Settings) {
-            self.close_settings(window, cx);
-        }
-        self.navigate(Page::Marketplace, window, cx);
-        self.catalog.market_space = MarketSpace::Discover;
-        self.catalog.discover_kind = MarketKindFilter::Plugins;
-        self.catalog.market_view = MarketSubView::Directory;
-        if let Some(search) = self.catalog.inputs.market_search.clone() {
-            search.update(cx, |field, cx| field.set_value(String::new(), window, cx));
-        }
-        if self.live.is_some() {
-            self.close_live_market_detail(cx);
-            self.live_market.space = Some(MarketSpace::Discover);
-            self.live_market.discover_kind = Some(MarketKindFilter::Plugins);
-            self.live_market.expanded_section = None;
-            self.request_live_market_search(String::new(), MarketKindFilter::Plugins, cx);
-        }
-        cx.notify();
-    }
-
     pub(crate) fn render_bot_mcp_tools_group(&mut self, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         if self.live.is_some() {
@@ -156,36 +131,25 @@ pub(super) fn render(
         this.ensure_live_bots_list(cx);
     }
     let state = this.settings.row_state();
-    let manage = row()
-        .gap(px(8.))
-        .flex_wrap()
-        .child(secondary_btn(
+    let manage = row().gap(px(8.)).flex_wrap().child(
+        primary_btn(
             t,
-            "settings-bot-plugins",
-            t.tr("Channel plugins", "渠道插件"),
-            Some("PlugSocketIcon"),
+            "settings-bot-new",
+            t.tr("New Bot", "新建 Bot"),
+            Some("Add01Icon"),
             cx,
-            |this, window, cx| this.open_channel_plugins(window, cx),
-        ))
-        .child(
-            primary_btn(
-                t,
-                "settings-bot-new",
-                t.tr("New Bot", "新建 Bot"),
-                Some("Add01Icon"),
-                cx,
-                |this, window, cx| {
-                    this.close_settings(window, cx);
-                    this.navigate(Page::Bots, window, cx);
-                    if this.live.is_some() {
-                        this.open_live_bot_create(window, cx);
-                    }
-                },
-            )
-            .px(px(10.))
-            .border_1()
-            .border_color(t.c("control-on").opacity(0.17)),
-        );
+            |this, window, cx| {
+                this.close_settings(window, cx);
+                this.navigate(Page::Bots, window, cx);
+                if this.live.is_some() {
+                    this.open_live_bot_create(window, cx);
+                }
+            },
+        )
+        .px(px(10.))
+        .border_1()
+        .border_color(t.c("control-on").opacity(0.17)),
+    );
     let sorted = this.live_bots.sorted_bots();
     let mut quick = row().flex_wrap().gap(px(6.));
     for (i, bot) in sorted.into_iter().take(3).enumerate() {

@@ -33,10 +33,10 @@ export const hostSettingFields: Record<string, readonly SettingId[]> = {
     'agents.started-unarchived',
     'conversation.auto-archive-finished-sessions',
   ],
-  roles: ['agents.user-roles', 'roles.plugins'],
+  roles: ['agents.user-roles'],
   harnesses: ['harnesses.installed'],
   providers: ['providers.list'],
-  memory: ['memory.enabled', 'memory.botEnabled', 'memory.defaultBackend'],
+  memory: ['memory.enabled', 'memory.botEnabled'],
   workflows: [
     'agents.workflow-enabled',
     'agents.workflow-suggest',

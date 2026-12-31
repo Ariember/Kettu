@@ -1848,7 +1848,7 @@ impl Workbench {
 
     /// Triggers a one-shot background refresh when the active ring's window reset time has passed.
     pub(crate) fn maybe_refresh_expired_plan_ring(&mut self, cx: &mut Context<Self>) {
-        if self.live.is_none() || !self.services_ready() {
+        if self.live.is_none() || self.native_host() || !self.services_ready() {
             return;
         }
         let Some(resolved) = self.resolve_sidebar_plan_ring(false) else {

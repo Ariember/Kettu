@@ -7,7 +7,6 @@ import path from 'node:path'
 import { addLogSecret, removeLogSecret } from '@shared/log/process-log'
 import { hostFetch } from '../network'
 import type { HostSyncModelProviderItem } from '@shared/config-sync-bridge'
-import { pluginProvider } from '@shared/plugin-additions'
 import { providerNewModels } from '@shared/provider-new-models'
 import { keepPriceCleared } from '@shared/provider-price'
 import {
@@ -255,11 +254,16 @@ function headersReentered(current: Record<string, string>, next: Record<string, 
   return kept.length > 0 && kept.every(([name, value]) => current[name] !== value)
 }
 
+const LEGACY_PLUGIN_PROVIDER_ID_RE = /^(p[0-9a-f]{12})-([a-z0-9][a-z0-9_-]{0,47})$/
+
+/** Whether a provider id matches the retired own-plugin provider id format (`p<12hex>-<name>`). */
+export function isLegacyPluginProviderId(providerId: string): boolean {
+  return LEGACY_PLUGIN_PROVIDER_ID_RE.test(providerId)
+}
+
 /** Why a provider that is not there any more cannot be used. */
 export function providerGoneError(providerId: string): Error {
-  return pluginProvider(providerId)
-    ? new HostError('unavailable', t('modelProviders.pluginGone'))
-    : new Error(`Provider ${providerId} not found`)
+  return new Error(`Provider ${providerId} not found`)
 }
 
 export function unconfirmedKeyError(name: string): HostError {
@@ -767,7 +771,7 @@ export class ProviderLibrary implements ProviderLibraryService {
       id: stored.id,
       name: stored.name,
       icon: stored.icon,
-      kind: isLocal && stored.kind !== 'plugin' ? 'local' : stored.kind,
+      kind: isLocal ? 'local' : stored.kind,
       presetId: stored.presetId,
       ...(stored.routeId ? { routeId: stored.routeId } : {}),
       ...(stored.endpointsModified ? { endpointsModified: true } : {}),
@@ -1105,7 +1109,7 @@ export class ProviderLibrary implements ProviderLibraryService {
       id,
       name: input.name,
       icon: input.icon ?? preset?.icon ?? (isLocal ? 'local' : 'custom'),
-      kind: pluginProvider(id) ? 'plugin' : isLocal ? 'local' : preset ? 'preset' : 'custom',
+      kind: isLocal ? 'local' : preset ? 'preset' : 'custom',
       presetId: preset ? preset.id : (input.presetId ?? null),
       ...(resolvedRoute
         ? { routeId: resolvedRoute.id }
@@ -1243,12 +1247,7 @@ export class ProviderLibrary implements ProviderLibraryService {
         ...(patch.budget !== undefined
           ? { budget: patch.budget ? { ...patch.budget } : null }
           : {}),
-        kind:
-          isLocal && current.kind !== 'plugin'
-            ? 'local'
-            : current.kind === 'local' && !isLocal
-              ? 'custom'
-              : current.kind,
+        kind: isLocal ? 'local' : current.kind === 'local' ? 'custom' : current.kind,
         balanceSpec: nextBalanceSpec,
         balance: isLocal || balanceSpecChanged || connectionConfigChanged ? null : current.balance,
         quotaSpec:
@@ -1501,6 +1500,8 @@ export class ProviderLibrary implements ProviderLibraryService {
     if (
       typeof item.id !== 'string' ||
       !PROVIDER_ID_RE.test(item.id) ||
+      isLegacyPluginProviderId(item.id) ||
+      (item.providerKind as string) === 'plugin' ||
       typeof item.name !== 'string' ||
       item.name.trim().length === 0
     ) {
@@ -1603,15 +1604,13 @@ export class ProviderLibrary implements ProviderLibraryService {
             mergedHeaders[k] = v
           }
         }
-        const nextKind: ProviderKind =
-          isLocal && item.providerKind !== 'plugin'
-            ? 'local'
-            : item.providerKind === 'preset' ||
-                item.providerKind === 'custom' ||
-                item.providerKind === 'local' ||
-                item.providerKind === 'plugin'
-              ? item.providerKind
-              : current.kind
+        const nextKind: ProviderKind = isLocal
+          ? 'local'
+          : item.providerKind === 'preset' ||
+              item.providerKind === 'custom' ||
+              item.providerKind === 'local'
+            ? item.providerKind
+            : current.kind
 
         const connectionConfigChanged =
           !sameEndpoints(current.endpoints, endpoints) ||
@@ -1654,17 +1653,15 @@ export class ProviderLibrary implements ProviderLibraryService {
         }
       }
 
-      const kind: ProviderKind =
-        isLocal && item.providerKind !== 'plugin'
-          ? 'local'
-          : item.providerKind === 'preset' ||
-              item.providerKind === 'custom' ||
-              item.providerKind === 'local' ||
-              item.providerKind === 'plugin'
-            ? item.providerKind
-            : preset
-              ? 'preset'
-              : 'custom'
+      const kind: ProviderKind = isLocal
+        ? 'local'
+        : item.providerKind === 'preset' ||
+            item.providerKind === 'custom' ||
+            item.providerKind === 'local'
+          ? item.providerKind
+          : preset
+            ? 'preset'
+            : 'custom'
 
       const created: StoredProvider = {
         id: item.id,

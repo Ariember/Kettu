@@ -1,14 +1,15 @@
-//! Retain plugin keys in ordered settings, even when their plugin is disabled.
-use super::PAGES;
+//! Deserialize and serialize built-in sidebar and toolbar placement settings,
+//! dropping any unknown or retired entries on load.
 use crate::settings::{Settings, SidebarPage, Toolbar, ToolbarItem};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Item<T> {
     Builtin(T),
-    Extension(String),
+    Unknown(IgnoredAny),
 }
 
 #[derive(Default, Deserialize)]
@@ -20,69 +21,31 @@ pub(super) struct Placement {
     toolbar_hidden: Option<Vec<Item<ToolbarItem>>>,
 }
 
-#[derive(Default)]
-struct Extra(Vec<(usize, String)>);
-
-impl Extra {
-    fn separate<T: Copy>(&mut self, items: Option<&[Item<T>]>, fallback: Vec<T>) -> Vec<T> {
-        let Some(items) = items else { return fallback };
-        items
-            .iter()
-            .enumerate()
-            .filter_map(|(index, item)| match item {
-                Item::Builtin(id) => Some(*id),
-                Item::Extension(key) => {
-                    self.0.push((index, key.clone()));
-                    None
-                }
-            })
-            .collect()
-    }
-
-    fn merge<T: Serialize>(&self, items: &[T]) -> Value {
-        let mut result: Vec<Value> = items.iter().map(|item| json!(item)).collect();
-        for (index, key) in &self.0 {
-            result.insert((*index).min(result.len()), Value::String(key.clone()));
-        }
-        Value::Array(result)
-    }
+fn builtin_only<T: Copy>(items: Option<&[Item<T>]>, fallback: Vec<T>) -> Vec<T> {
+    let Some(items) = items else { return fallback };
+    items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Builtin(id) => Some(*id),
+            Item::Unknown(_) => None,
+        })
+        .collect()
 }
 
 #[derive(Default)]
-pub(crate) struct Positions {
-    sidebar: Extra,
-    hidden_pages: Extra,
-    left: Extra,
-    right: Extra,
-    hidden: Extra,
-}
+pub(crate) struct Positions;
 
 impl Placement {
-    pub(super) fn install(&self, settings: &mut Settings, hidden: &[String]) {
-        let mut extra = Positions::default();
-        extra.hidden_pages.0 = hidden
-            .iter()
-            .enumerate()
-            .filter(|(_, name)| !PAGES.contains(&name.as_str()))
-            .map(|(i, name)| (i, name.clone()))
-            .collect();
-        let pages = extra
-            .sidebar
-            .separate(self.sidebar_order.as_deref(), SidebarPage::ALL.to_vec());
+    pub(super) fn install(&self, settings: &mut Settings, _hidden: &[String]) {
+        let pages = builtin_only(self.sidebar_order.as_deref(), SidebarPage::ALL.to_vec());
         settings.sidebar_order = pages.try_into().unwrap_or(SidebarPage::ALL);
         let defaults = Toolbar::default();
         settings.toolbar = Toolbar {
-            left: extra
-                .left
-                .separate(self.toolbar_left.as_deref(), defaults.left),
-            right: extra
-                .right
-                .separate(self.toolbar_right.as_deref(), defaults.right),
-            hidden: extra
-                .hidden
-                .separate(self.toolbar_hidden.as_deref(), defaults.hidden),
+            left: builtin_only(self.toolbar_left.as_deref(), defaults.left),
+            right: builtin_only(self.toolbar_right.as_deref(), defaults.right),
+            hidden: builtin_only(self.toolbar_hidden.as_deref(), defaults.hidden),
         };
-        settings.plugin_positions = extra;
+        settings.plugin_positions = Positions;
     }
 }
 
@@ -93,11 +56,11 @@ impl Positions {
         hidden: &[&str],
         map: &mut serde_json::Map<String, Value>,
     ) {
-        map.insert("sidebarOrder".into(), self.sidebar.merge(&s.sidebar_order));
-        map.insert("sidebarHidden".into(), self.hidden_pages.merge(hidden));
-        map.insert("toolbarLeft".into(), self.left.merge(&s.toolbar.left));
-        map.insert("toolbarRight".into(), self.right.merge(&s.toolbar.right));
-        map.insert("toolbarHidden".into(), self.hidden.merge(&s.toolbar.hidden));
+        map.insert("sidebarOrder".into(), json!(&s.sidebar_order));
+        map.insert("sidebarHidden".into(), json!(hidden));
+        map.insert("toolbarLeft".into(), json!(&s.toolbar.left));
+        map.insert("toolbarRight".into(), json!(&s.toolbar.right));
+        map.insert("toolbarHidden".into(), json!(&s.toolbar.hidden));
     }
 }
 
@@ -107,40 +70,51 @@ mod tests {
     use crate::settings_live::{Snapshot, capture, delta};
 
     #[test]
-    fn plugin_positions_survive_builtin_reorders_and_visibility_changes() {
+    fn builtin_placement_round_trips_and_drops_unknown_entries() {
         let mut file = capture(&Settings::default());
+        let expected_sidebar = file["appearance"]["sidebarOrder"].clone();
+        let expected_left = file["appearance"]["toolbarLeft"].clone();
+        let expected_right = file["appearance"]["toolbarRight"].clone();
+        let expected_hidden = file["appearance"]["toolbarHidden"].clone();
+
         let a = &mut file["appearance"];
-        let key = "p0123456789ab/page";
-        let button = "p0123456789ab/action";
+        let legacy_page = "legacy/page";
+        let legacy_button = "legacy/action";
         a["sidebarOrder"]
             .as_array_mut()
             .unwrap()
-            .insert(2, json!(key));
-        a["sidebarHidden"] = json!([key]);
+            .insert(2, json!(legacy_page));
+        a["sidebarHidden"] = json!([legacy_page]);
         a["toolbarRight"]
             .as_array_mut()
             .unwrap()
-            .insert(1, json!(button));
+            .insert(1, json!(legacy_button));
         a["toolbarHidden"]
             .as_array_mut()
             .unwrap()
-            .insert(0, json!(button));
-        a["trayWidgets"] = json!([{"kind":"p0123456789ab/widget","size":"small"}]);
-        a["projectSort"] = json!("activity");
-        let snapshot: Snapshot = serde_json::from_value(file.clone()).unwrap();
+            .insert(0, json!(legacy_button));
+
+        let snapshot: Snapshot = serde_json::from_value(file).unwrap();
         let mut s = Settings::default();
         snapshot.install(&mut s);
         let original = capture(&s);
-        assert_eq!(original["appearance"], file["appearance"]);
+        assert_eq!(original["appearance"]["sidebarOrder"], expected_sidebar);
+        assert_eq!(original["appearance"]["sidebarHidden"], json!([]));
+        assert_eq!(original["appearance"]["toolbarLeft"], expected_left);
+        assert_eq!(original["appearance"]["toolbarRight"], expected_right);
+        assert_eq!(original["appearance"]["toolbarHidden"], expected_hidden);
+
         s.sidebar_order.swap(0, 3);
         s.sidebar_pages[4] = false;
         s.toolbar.right.swap(1, 2);
         let changes = delta(&original, &capture(&s)).unwrap();
         let patch = &changes["appearance"];
-        assert_eq!(patch["sidebarOrder"][2], key);
-        assert_eq!(patch["sidebarHidden"], json!([key, "usage"]));
-        assert_eq!(patch["toolbarRight"][1], button);
-        assert_eq!(patch["toolbarLeft"], file["appearance"]["toolbarLeft"]);
+        assert_eq!(
+            patch["sidebarOrder"].as_array().unwrap().len(),
+            SidebarPage::ALL.len()
+        );
+        assert_eq!(patch["sidebarHidden"], json!(["usage"]));
+        assert_eq!(patch["toolbarLeft"], expected_left);
         assert!(patch.get("toolbarHidden").is_none());
     }
 }

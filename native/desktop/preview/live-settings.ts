@@ -19,7 +19,6 @@ import {
 import { compactSpec, inCompactRange, takesAutoCompact } from '@shared/auto-compact'
 import { resolveLocale, type Locale } from '@shared/locale'
 import type { MarketServer } from '@shared/marketplace'
-import { pluginItem } from '@shared/plugins'
 import { validateGlobalShortcut } from '@shared/shortcuts'
 import {
   DEFAULT_SETTINGS,
@@ -31,7 +30,6 @@ import {
   type SettingsPatch,
   type HostSettings,
 } from '@shared/settings'
-import { isInside } from '../../../src/agent-host/paths'
 import { readJsonFile, writeFileAtomic } from '../../../src/host-services/json-file'
 import {
   agentName,
@@ -83,7 +81,6 @@ import { AgentSignIn, resolveTerminalSignIn } from './live-agent-signin'
 import { GoogleAgentLogin } from './live-agent-google'
 import { LiveThemes, isThemeAction } from './live-themes'
 import { ExtensionUpdates, type NativeUpdatesProvider } from './live-extension-updates'
-import { PluginUpdates } from './live-plugin-updates'
 import { InstalledReleaseNotes } from './live-release-notes'
 import { DesktopUpdates, type DesktopUpdatesRuntime } from './live-desktop-updates'
 import { managedSkillsForDisk, restoreManagedSkills } from './live-kept-skills'
@@ -139,170 +136,13 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null
 }
 
-const SECRET_HEADER_NAME =
-  /^(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key|x-auth-token|x-access-token)$|(?:secret|token|password|passwd|credential|apikey|api[-_]key|private[-_]key|access[-_]key)/i
-const SECRET_ENV_NAME =
-  /(?:secret|token|password|passwd|credential|api[_-]?key|private[_-]?key|access[_-]?key|auth[_-]?header)/i
-const SECRET_VALUE_PATTERN = /^(?:bearer|basic|token)\s+\S/i
-
-function isLoopbackHost(hostname: string): boolean {
-  return hostname === 'localhost' || hostname === '[::1]' || /^127(\.\d{1,3}){3}$/.test(hostname)
-}
-
-function hasParentSegment(filePath: string): boolean {
-  return filePath.split(/[\\/]/).includes('..')
-}
-
-function isInsidePluginRoot(targetPath: string, pluginRoot: string): boolean {
-  if (hasParentSegment(targetPath)) return false
-  return isInside(targetPath, pluginRoot, process.platform)
-}
-
-function checkPluginAgents(agents: unknown): 'ok' | 'invalid' | 'unsupported' {
-  if (agents === 'all') return 'ok'
-  if (!Array.isArray(agents)) return 'invalid'
-  for (const id of agents) {
-    if (!isAgentId(id)) return 'invalid'
-    if (harnessOf(id) === 'fake-agent') return 'unsupported'
-  }
-  return 'ok'
-}
-
-function checkPluginSkillEntry(raw: unknown): 'ok' | 'invalid' | 'unsupported' {
-  if (!isPlainObject(raw)) return 'invalid'
-  if (raw.source !== 'plugin') return 'unsupported'
-  if (typeof raw.id !== 'string' || pluginItem(raw.id) === null) return 'unsupported'
-  return checkPluginAgents(raw.agents)
-}
-
-function checkPluginServerEntry(raw: unknown, profile: string): 'ok' | 'invalid' | 'unsupported' {
-  if (!isPlainObject(raw)) return 'invalid'
-  if (raw.source !== 'plugin') return 'unsupported'
-  if (typeof raw.id !== 'string') return 'unsupported'
-  const parsedId = pluginItem(raw.id)
-  if (parsedId === null) return 'unsupported'
-  if (
-    Object.hasOwn(raw, 'importedFrom') ||
-    Object.hasOwn(raw, 'importedWith') ||
-    Object.hasOwn(raw, 'projects')
-  ) {
-    return 'unsupported'
-  }
-  const agentsStatus = checkPluginAgents(raw.agents)
-  if (agentsStatus !== 'ok') return agentsStatus
-
-  const spec = raw.spec
-  if (!isPlainObject(spec)) return 'invalid'
-  if (spec.type === 'http') {
-    if (Object.hasOwn(spec, 'oauth')) return 'unsupported'
-    if (typeof spec.url !== 'string' || /\s/.test(spec.url)) return 'invalid'
-    const parsedUrl = URL.parse(spec.url)
-    if (!parsedUrl || !parsedUrl.hostname) return 'invalid'
-    if (parsedUrl.username !== '' || parsedUrl.password !== '' || parsedUrl.hash !== '') {
-      return 'unsupported'
-    }
-    if (
-      parsedUrl.protocol !== 'https:' &&
-      !(parsedUrl.protocol === 'http:' && isLoopbackHost(parsedUrl.hostname))
-    ) {
-      return 'unsupported'
-    }
-    if (!Array.isArray(spec.headers)) return 'invalid'
-    for (const entry of spec.headers) {
-      if (!isPlainObject(entry)) return 'invalid'
-      if (Object.hasOwn(entry, 'input')) {
-        if (entry.secret === true && Object.hasOwn(entry, 'default') && entry.default !== '') {
-          return 'unsupported'
-        }
-        continue
-      }
-      if (typeof entry.name !== 'string' || typeof entry.value !== 'string') return 'invalid'
-      if (SECRET_HEADER_NAME.test(entry.name) || SECRET_VALUE_PATTERN.test(entry.value)) {
-        return 'unsupported'
-      }
-    }
-    return 'ok'
-  }
-  if (spec.type === 'stdio') {
-    const pluginRoot = join(profile, 'marketplace', 'kettu-plugins', parsedId.pluginId)
-    if (typeof spec.command !== 'string' || spec.command.length === 0) return 'invalid'
-    const isBareCommand =
-      !/[/\\\s\0]/.test(spec.command) && spec.command !== '.' && spec.command !== '..'
-    if (!isBareCommand && !isInsidePluginRoot(spec.command, pluginRoot)) {
-      return 'unsupported'
-    }
-    if (!Array.isArray(spec.args) || !spec.args.every((arg) => typeof arg === 'string')) {
-      return 'invalid'
-    }
-    if (!Array.isArray(spec.env)) return 'invalid'
-    for (const entry of spec.env) {
-      if (!isPlainObject(entry)) return 'invalid'
-      if (entry.name === 'PLUGIN_ROOT' || entry.name === 'PLUGIN_DATA') {
-        if (Object.hasOwn(entry, 'input')) return 'unsupported'
-        if (typeof entry.value !== 'string') return 'invalid'
-        if (!isInsidePluginRoot(entry.value, pluginRoot)) return 'unsupported'
-        continue
-      }
-      if (Object.hasOwn(entry, 'input')) {
-        if (entry.secret === true && Object.hasOwn(entry, 'default') && entry.default !== '') {
-          return 'unsupported'
-        }
-        continue
-      }
-      if (typeof entry.name !== 'string' || typeof entry.value !== 'string') return 'invalid'
-      if (
-        entry.value.length > 0 &&
-        (SECRET_ENV_NAME.test(entry.name) || SECRET_VALUE_PATTERN.test(entry.value))
-      ) {
-        return 'unsupported'
-      }
-    }
-    return 'ok'
-  }
-  return 'invalid'
-}
-
-function checkPluginListEdit(
-  raw: unknown,
-  kind: 'skill' | 'server',
-  profile: string,
-): Record<string, unknown> {
-  if (!isPlainObject(raw)) throw new PreviewError('invalid_request')
-  const keys = Object.keys(raw)
-  if (keys.length === 0) throw new PreviewError('invalid_request')
-  for (const key of keys) {
-    if (key !== 'put' && key !== 'remove') throw new PreviewError('unexpected_field')
-  }
-  const clean: Record<string, unknown> = {}
-  if (Object.hasOwn(raw, 'put')) {
-    if (!Array.isArray(raw.put)) throw new PreviewError('invalid_request')
-    for (const entry of raw.put) {
-      const status =
-        kind === 'skill' ? checkPluginSkillEntry(entry) : checkPluginServerEntry(entry, profile)
-      if (status === 'unsupported') throw new PreviewError('unexpected_field')
-      if (status === 'invalid') throw new PreviewError('invalid_request')
-    }
-    clean.put = structuredClone(raw.put)
-  }
-  if (Object.hasOwn(raw, 'remove')) {
-    if (!Array.isArray(raw.remove)) throw new PreviewError('invalid_request')
-    for (const id of raw.remove) {
-      if (typeof id !== 'string') throw new PreviewError('invalid_request')
-      if (pluginItem(id) === null) throw new PreviewError('unexpected_field')
-    }
-    clean.remove = [...(raw.remove as string[])]
-  }
-  return clean
-}
-
-function partitionMarketplaceMcp(
-  servers: readonly MarketServer[],
-  profile: string,
-): { pluginMcp: MarketServer[]; manualMcp: MarketServer[]; marketServers: MarketServer[] } {
+function partitionMarketplaceMcp(servers: readonly MarketServer[]): {
+  manualMcp: MarketServer[]
+  marketServers: MarketServer[]
+} {
   if (!Array.isArray(servers) || servers.length > MAX_MARKET_SERVERS) {
     throw new PreviewError('invalid_request')
   }
-  const pluginMcp: MarketServer[] = []
   const manualMcp: MarketServer[] = []
   const marketServers: MarketServer[] = []
   const seenIds = new Set<string>()
@@ -318,10 +158,7 @@ function partitionMarketplaceMcp(
     seenIds.add(raw.id)
     seenNames.add(raw.name)
     if (raw.source === 'plugin') {
-      const status = checkPluginServerEntry(raw, profile)
-      if (status === 'unsupported') throw new PreviewError('unexpected_field')
-      if (status !== 'ok') throw new PreviewError('invalid_request')
-      pluginMcp.push(item)
+      continue
     } else if (isManualMcpServer(raw)) {
       manualMcp.push(item)
     } else if (
@@ -341,7 +178,7 @@ function partitionMarketplaceMcp(
       throw new PreviewError('invalid_request')
     }
   }
-  return { pluginMcp, manualMcp, marketServers }
+  return { manualMcp, marketServers }
 }
 
 function checkDesktopShortcuts(
@@ -1050,37 +887,6 @@ export class LiveSettings {
       }
       if (addedAgents.length > 0) nextHasAgentEdits = true
     }
-    if (pluginMarketplace !== undefined) {
-      if (!isPlainObject(pluginMarketplace)) throw new PreviewError('host_start_failed')
-      const keys = Object.keys(pluginMarketplace)
-      if (keys.length === 0 || keys.some((key) => key !== 'skills' && key !== 'mcp')) {
-        throw new PreviewError('host_start_failed')
-      }
-      const marketplacePatch: Record<string, unknown> = {}
-      if (Object.hasOwn(pluginMarketplace, 'skills')) {
-        if (!Array.isArray(pluginMarketplace.skills)) throw new PreviewError('host_start_failed')
-        for (const item of pluginMarketplace.skills) {
-          if (checkPluginSkillEntry(item) !== 'ok') throw new PreviewError('host_start_failed')
-        }
-        marketplacePatch.skills = pluginMarketplace.skills
-      }
-      if (Object.hasOwn(pluginMarketplace, 'mcp')) {
-        if (!Array.isArray(pluginMarketplace.mcp)) throw new PreviewError('host_start_failed')
-        for (const item of pluginMarketplace.mcp) {
-          if (checkPluginServerEntry(item, this.profile) !== 'ok') {
-            throw new PreviewError('host_start_failed')
-          }
-        }
-        marketplacePatch.mcp = pluginMarketplace.mcp
-      }
-      try {
-        next = mergeSettings(next, validateSettingsPatch({ marketplace: marketplacePatch }), {
-          plugins: true,
-        })
-      } catch {
-        throw new PreviewError('host_start_failed')
-      }
-    }
     if (managedSkills !== undefined) {
       next = restoreManagedSkills(next, managedSkills)
     }
@@ -1096,7 +902,7 @@ export class LiveSettings {
           next,
           validateSettingsPatch({ marketplace: { mcpEdit: { put: manualMcp } } }),
         )
-        partitionMarketplaceMcp(next.marketplace.mcp, this.profile)
+        partitionMarketplaceMcp(next.marketplace.mcp)
       } catch {
         throw new PreviewError('host_start_failed')
       }
@@ -1127,17 +933,21 @@ export class LiveSettings {
           const mcp = [...next.marketplace.mcp, ...marketServers]
           const patch = validateSettingsPatch({ marketplace: { mcp } })
           next = mergeSettings(next, patch)
-          partitionMarketplaceMcp(next.marketplace.mcp, this.profile)
+          partitionMarketplaceMcp(next.marketplace.mcp)
         }
         if (serverOrder !== undefined) {
           const all = new Map(next.marketplace.mcp.map((item) => [item.id, item]))
+          const order =
+            pluginMarketplace !== undefined && Array.isArray(serverOrder)
+              ? serverOrder.filter((id) => typeof id !== 'string' || !id.startsWith('plugin:'))
+              : serverOrder
           if (
-            !Array.isArray(serverOrder) ||
-            serverOrder.length !== all.size ||
-            new Set(serverOrder).size !== all.size
+            !Array.isArray(order) ||
+            order.length !== all.size ||
+            new Set(order).size !== all.size
           )
             throw new PreviewError('host_start_failed')
-          next.marketplace.mcp = serverOrder.map((id) => {
+          next.marketplace.mcp = order.map((id) => {
             const item = all.get(id)
             if (!item) throw new PreviewError('host_start_failed')
             return item
@@ -1292,10 +1102,6 @@ export class LiveSettings {
     if (failed !== undefined) {
       throw failed instanceof PreviewError ? failed : new PreviewError('request_failed')
     }
-  }
-
-  pluginThemesChanged(): void {
-    this.emitExternalChange(this.current, false, true)
   }
 
   private emitExternalChange(
@@ -1491,26 +1297,14 @@ export class LiveSettings {
     }
     const managedSkills = managedSkillsForDisk(settings)
     if (managedSkills) extra.managedSkills = managedSkills
-    const pluginSkills = settings.marketplace.skills.filter(
-      (item) => checkPluginSkillEntry(item) === 'ok',
-    )
-    const { pluginMcp, manualMcp, marketServers } = partitionMarketplaceMcp(
-      settings.marketplace.mcp,
-      this.profile,
-    )
-    if (pluginSkills.length > 0 || pluginMcp.length > 0) {
-      extra.pluginMarketplace = { skills: pluginSkills, mcp: pluginMcp }
-    }
+    const { manualMcp, marketServers } = partitionMarketplaceMcp(settings.marketplace.mcp)
     if (manualMcp.length > 0) {
       extra.manualMcp = manualMcp
     }
     extra.marketServers = await this.storedServers(marketServers)
-    if (
-      [...pluginMcp, ...manualMcp, ...marketServers].some(
-        (item, index) => item.id !== settings.marketplace.mcp[index]?.id,
-      )
-    ) {
-      extra.serverOrder = settings.marketplace.mcp.map((item) => item.id)
+    const activeMcp = settings.marketplace.mcp.filter((item) => item.source !== 'plugin')
+    if ([...manualMcp, ...marketServers].some((item, index) => item.id !== activeMcp[index]?.id)) {
+      extra.serverOrder = activeMcp.map((item) => item.id)
     }
     await writeFileAtomic(
       this.file,
@@ -1555,7 +1349,7 @@ export class LiveSettings {
     } catch (error) {
       throw error instanceof PreviewError ? error : new PreviewError('invalid_request')
     }
-    partitionMarketplaceMcp(next.marketplace.mcp, this.profile)
+    partitionMarketplaceMcp(next.marketplace.mcp)
     if (next.marketplace !== this.current.marketplace) managedSkillsForDisk(next)
     // Refuse an unprotectable proxy before applying its credentials to the host.
     if (next.proxy !== this.current.proxy) await this.network.stored(next.proxy)
@@ -1753,37 +1547,13 @@ export class LiveSettings {
     })
   }
 
-  // Narrow internal entry point for AgentHost PluginsService marketplace edits.
-  // Never reachable over the GPUI wire; enforces plugin-only ownership, profile
-  // path containment, no plaintext secrets, schema validation and atomic writes.
+  // Only the host settings channel can edit skills and MCP entries here.
+  // Keep validation and the write queue shared with other marketplace changes.
   async applyHostMarketplaceEdit(edit: unknown, copies: boolean): Promise<void> {
     const patch = validateSettingsPatch({ marketplace: edit })
     await this.serializeWrite(async () => {
       await this.mutateLocked((current) => mergeSettings(current, patch, { copies }))
       this.emitExternalChange(this.current, false, true)
-    })
-  }
-
-  async applyPluginMarketplaceEdit(edit: unknown): Promise<void> {
-    return this.serializeWrite(async () => {
-      if (!this.apply || this.unavailable) throw new PreviewError('operation_restricted')
-      if (!isPlainObject(edit)) throw new PreviewError('invalid_request')
-      const keys = Object.keys(edit)
-      if (keys.length === 0) throw new PreviewError('invalid_request')
-      for (const key of keys) {
-        if (key !== 'skillsEdit' && key !== 'mcpEdit') throw new PreviewError('unexpected_field')
-      }
-      const marketplace: Record<string, unknown> = {}
-      if (Object.hasOwn(edit, 'skillsEdit')) {
-        marketplace.skillsEdit = checkPluginListEdit(edit.skillsEdit, 'skill', this.profile)
-      }
-      if (Object.hasOwn(edit, 'mcpEdit')) {
-        marketplace.mcpEdit = checkPluginListEdit(edit.mcpEdit, 'server', this.profile)
-      }
-      await this.mutateLocked((current) => {
-        const validated = validateSettingsPatch({ marketplace })
-        return mergeSettings(current, validated, { plugins: true })
-      })
     })
   }
 
@@ -2012,7 +1782,6 @@ export class SettingsService {
   private readonly agentFolders: LiveAgentFolders
   private readonly star: RepositoryStar
   private readonly extensionUpdates: ExtensionUpdates
-  private readonly pluginUpdates: PluginUpdates
   private readonly releaseNotes: InstalledReleaseNotes
   private readonly desktopUpdates: DesktopUpdates
   private readonly unsubscribeDiagnostics?: () => void
@@ -2054,7 +1823,6 @@ export class SettingsService {
     this.workspaces = new WorkspacesService(settings)
     this.star = new RepositoryStar(ctx)
     this.extensionUpdates = new ExtensionUpdates(ctx, settings, native)
-    this.pluginUpdates = new PluginUpdates(ctx)
     this.releaseNotes = new InstalledReleaseNotes(ctx.profile, settings)
     const submitBetaReport =
       diagnostics && reportAccess
@@ -2173,7 +1941,6 @@ export class SettingsService {
   async close(): Promise<void> {
     await this.migration.close()
     this.star.close()
-    this.pluginUpdates.close()
     this.extensionUpdates.installed.close()
     this.releaseNotes.close()
     this.desktopUpdates.close()
@@ -2949,10 +2716,6 @@ export class SettingsService {
     if (action === 'installedItem') {
       await this.agentsReady()
       return this.extensionUpdates.installed.handle(data)
-    }
-    if (action === 'pluginUpdate') {
-      await this.agentsReady()
-      return this.pluginUpdates.handle(id, data)
     }
     if (action === 'updateAllExtensions') {
       if (Object.keys(data).length !== 1) throw new PreviewError('unexpected_field')

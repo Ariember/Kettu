@@ -2,13 +2,31 @@
 // from the thread, since a client cannot name the attachments of a message that already went.
 
 import { emptyReplyRetry } from '@shared/empty-reply'
+import { splitPrompt } from '@shared/prompt-blocks'
 import type { FromDevice, UserContent } from '@shared/thread'
 import { notFound } from '../errors'
 import type { Sends } from '../sends'
 import { canSend } from './agent-tasks'
 import type { Live } from './live'
 import { busyError } from './notices'
-import { asWritten } from './plugin-messages'
+
+/** Restores legacy stored user content whose text was rewritten before being sent. */
+export function asWritten(entry: { content: UserContent[] }): UserContent[] {
+  const { content } = entry
+  const rewritten = 'rewritten' in entry ? entry.rewritten : null
+  if (
+    !rewritten ||
+    typeof rewritten !== 'object' ||
+    !('original' in rewritten) ||
+    typeof rewritten.original !== 'string'
+  )
+    return content
+  const joined = content.flatMap((part) => (part.type === 'text' ? [part.text] : [])).join('\n\n')
+  const { blocks } = splitPrompt(joined)
+  const text = `${rewritten.original}${blocks}`
+  const rest = content.filter((part) => part.type !== 'text')
+  return text.trim() === '' ? rest : [{ type: 'text', text }, ...rest]
+}
 
 export interface EmptyRetryHost {
   readonly sends: Sends
@@ -48,10 +66,8 @@ export class EmptyRetry {
         if (!canSend(status)) throw busyError(status)
         const prompt = emptyReplyRetry(thread, entryId)
         if (!prompt) throw notFound('The latest turn did not end with this empty reply')
-        // Plugins that changed it get the user's own words again, as they did the first time.
-        const content = prompt.rewritten
-          ? asWritten(prompt.content, prompt.rewritten)
-          : prompt.content
+        // Legacy stored entries that were rewritten before sending still retry the original words.
+        const content = asWritten(prompt)
         await this.host.queue(sessionId, content, portId, device, language)
       } finally {
         this.sending.delete(sessionId)

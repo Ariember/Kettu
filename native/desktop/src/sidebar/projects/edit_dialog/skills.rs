@@ -333,14 +333,10 @@ impl Workbench {
                                 if busy || !skill.can_toggle {
                                     toggle = toggle.opacity(0.45).cursor_default();
                                     if !skill.can_toggle {
-                                        let reason = if skill.plugin_disabled {
-                                            t.tr("Enable this plugin first.", "请先启用所属插件。")
-                                        } else {
-                                            t.tr(
-                                                "Enable this skill in Marketplace first.",
-                                                "请先在市场中启用此技能。",
-                                            )
-                                        };
+                                        let reason = t.tr(
+                                            "Enable this skill in Marketplace first.",
+                                            "请先在市场中启用此技能。",
+                                        );
                                         toggle = toggle.tooltip(move |window, cx| {
                                             Tooltip::new(reason).build(window, cx)
                                         });

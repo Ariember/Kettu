@@ -258,7 +258,7 @@ describe('summarizeListDescription', () => {
 })
 
 describe('communityPaginationMeta & buildSearchKindChips (#7157)', () => {
-  const zeroCounts = { all: 0, plugins: 0, skills: 0, mcp: 0, workflow: 0, cards: 0, themes: 0 }
+  const zeroCounts = { all: 0, skills: 0, mcp: 0, workflow: 0, cards: 0, themes: 0 }
 
   it('tracks cursor pagination state across initial load, next page, error, and exhaustion', () => {
     expect(communityPaginationMeta(undefined)).toEqual({
@@ -336,7 +336,6 @@ describe('communityPaginationMeta & buildSearchKindChips (#7157)', () => {
     expect(onAll.effectiveKind).toBe('all')
     expect(onAll.chips).toEqual([
       { kind: 'all', count: 24, open: true, selected: true },
-      { kind: 'plugins', count: 0, open: false, selected: false },
       { kind: 'skills', count: 24, open: true, selected: false },
       { kind: 'mcp', count: 0, open: false, selected: false },
       { kind: 'workflow', count: 0, open: false, selected: false },
@@ -620,13 +619,11 @@ describe('recently updated sort & server pagination (#10155)', () => {
 
     expect(
       parseCategorySortPrefs({
-        plugins: 'recent',
         skills: 'az',
         mcp: 'invalid',
         themes: 'recent',
       }),
     ).toEqual({
-      plugins: 'recent',
       skills: 'az',
       mcp: 'popular',
       workflow: 'popular',
@@ -743,7 +740,6 @@ describe('recently updated sort & server pagination (#10155)', () => {
 describe('category-scoped search transitions (#9810)', () => {
   it('scopes search to the active category page and leaves Discover/Installed/Published unscoped', () => {
     expect(tabToSearchKind('skills')).toBe('skills')
-    expect(tabToSearchKind('plugins')).toBe('plugins')
     expect(tabToSearchKind('mcp')).toBe('mcp')
     expect(tabToSearchKind('workflow')).toBe('workflow')
     expect(tabToSearchKind('themes')).toBe('themes')
@@ -829,7 +825,6 @@ describe('header Add button & SmartAdd pre-selection (#9814)', () => {
   it('maps categories and Installed subtabs to matching default source tabs', () => {
     expect(SMART_ADD_KINDS).toEqual([
       'auto',
-      'plugins',
       'skills',
       'mcp',
       'workflow',
@@ -838,14 +833,12 @@ describe('header Add button & SmartAdd pre-selection (#9814)', () => {
       'avatars',
     ])
     expect(defaultSmartAddTab('auto')).toBe('github')
-    expect(defaultSmartAddTab('plugins')).toBe('github')
     expect(defaultSmartAddTab('skills')).toBe('github')
     expect(defaultSmartAddTab('workflow')).toBe('github')
     expect(defaultSmartAddTab('mcp')).toBe('mcp')
     expect(defaultSmartAddTab('themes')).toBe('local')
     expect(defaultSmartAddTab('avatars')).toBe('local')
 
-    expect(smartAddKindForInstalledSubtab('plugins')).toBe('plugins')
     expect(smartAddKindForInstalledSubtab('mcp')).toBe('mcp')
     expect(smartAddKindForInstalledSubtab('skills')).toBe('skills')
     expect(smartAddKindForInstalledSubtab('workflows')).toBe('workflow')
@@ -856,19 +849,19 @@ describe('header Add button & SmartAdd pre-selection (#9814)', () => {
 
   it('prefers matching valid inspected items when a category is pre-selected', () => {
     const inspected = [
-      { key: 'p1', kind: 'agent-plugin', valid: true },
+      { key: 'w1', kind: 'workflow', valid: true },
       { key: 's1', kind: 'skill', valid: true },
       { key: 's2', kind: 'skill', valid: true },
       { key: 't1', kind: 'theme', valid: false },
     ] as const
     // GitHub scan (selectAllByDefault = false): pre-selects matching skills when skills is chosen.
     expect(preferredInspectKeys(inspected, 'skills', false)).toEqual(['s1', 's2'])
-    expect(preferredInspectKeys(inspected, 'plugins', false)).toEqual(['p1'])
+    expect(preferredInspectKeys(inspected, 'workflow', false)).toEqual(['w1'])
     // When pre-selected category has no valid match, falls back to first valid item (GitHub) or all valid (local).
-    expect(preferredInspectKeys(inspected, 'themes', false)).toEqual(['p1'])
-    expect(preferredInspectKeys(inspected, 'themes', true)).toEqual(['p1', 's1', 's2'])
+    expect(preferredInspectKeys(inspected, 'themes', false)).toEqual(['w1'])
+    expect(preferredInspectKeys(inspected, 'themes', true)).toEqual(['w1', 's1', 's2'])
     // Auto keeps original behavior.
-    expect(preferredInspectKeys(inspected, 'auto', false)).toEqual(['p1'])
-    expect(preferredInspectKeys(inspected, 'auto', true)).toEqual(['p1', 's1', 's2'])
+    expect(preferredInspectKeys(inspected, 'auto', false)).toEqual(['w1'])
+    expect(preferredInspectKeys(inspected, 'auto', true)).toEqual(['w1', 's1', 's2'])
   })
 })

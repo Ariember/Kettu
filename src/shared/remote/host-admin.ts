@@ -69,7 +69,6 @@ import type {
   ThemeTweakRecord,
 } from '../theme-tweaks'
 import type {
-  FailedPluginTheme,
   InstalledTheme,
   ThemeFileError,
   ThemeInstallResult,
@@ -1073,8 +1072,6 @@ export type ArtifactRecord = (typeof ARTIFACT_RECORDS)[number]
 export interface HostThemes {
   installed: InstalledTheme[]
   failed: { id: string; failure: ThemeLoadFailure; marketplace?: ThemeMarketplaceSource }[]
-  /** Plugin themes that failed validation, shown to the user rather than silently dropped. */
-  failedPlugins?: FailedPluginTheme[]
   /** Per-theme user tweaks keyed by theme id (including `kettu` for the built-in theme). */
   tweaks?: Record<string, ThemeTweakRecord>
 }

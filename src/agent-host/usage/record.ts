@@ -32,8 +32,8 @@ export function recordRows(turn: RecordedTurn): UsageRow[] {
 }
 
 /**
- * The rows of a small request Kettu made for itself, such as a title, which is no turn of a
- * session, or made for a plugin, whose `pluginProject` it then counts under.
+ * The rows of a small request Oinas made for itself, such as a title, which is no turn of a
+ * session.
  */
 export function recordHidden(
   agentId: AgentId,

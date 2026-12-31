@@ -4,9 +4,7 @@ use std::collections::{HashMap, HashSet};
 use gpui::Context;
 
 use super::{
-    MemoryBackendCounts, MemoryBackendStatus, MemoryCapabilities, MemoryDraft, MemoryEntry,
-    MemoryLayerState, MemoryLayerStatus, MemoryLayers, MemoryOverview, MemoryProject, MemoryScope,
-    MemoryView, ProjectItem,
+    MemoryDraft, MemoryEntry, MemoryOverview, MemoryProject, MemoryScope, MemoryView, ProjectItem,
 };
 use crate::Workbench;
 
@@ -45,7 +43,6 @@ impl Preview {
             created_at,
             updated_at: now,
             source_agent_id: None,
-            source_kind: Some("user".into()),
             source_session_id: None,
             read_only: false,
             external_url: None,
@@ -55,22 +52,6 @@ impl Preview {
             .or_default()
             .insert(0, entry.clone());
         Some(entry)
-    }
-}
-
-fn local_layer() -> MemoryLayerStatus {
-    MemoryLayerStatus {
-        backend_id: "builtin".into(),
-        backend_name: "builtin".into(),
-        external: false,
-        overridden: false,
-        state: MemoryLayerState::Ready,
-        capabilities: MemoryCapabilities {
-            semantic_search: false,
-            write: true,
-            update: true,
-            delete: true,
-        },
     }
 }
 
@@ -98,16 +79,10 @@ impl Workbench {
             self.live_memory.overview = Some(MemoryOverview {
                 enabled: true,
                 bot_enabled: Some(true),
-                routing: Default::default(),
                 importable: 0,
                 global_count: 0,
                 global_entries: Some(Vec::new()),
                 projects,
-                layers: MemoryLayers {
-                    global: local_layer(),
-                    project: local_layer(),
-                    bot: Some(local_layer()),
-                },
             });
             self.live_memory.overview_loaded = true;
             self.live_memory.reconcile_selected_project();
@@ -149,7 +124,6 @@ impl Workbench {
             }
         }
         items.sort_by_key(|item| std::cmp::Reverse(item.entry.updated_at));
-        memory.catalog.project_total = Some(items.len());
         memory.catalog.projects = items;
         memory.catalog.project_loaded = true;
         memory.catalog.project_more = false;
@@ -270,34 +244,6 @@ impl Workbench {
             loading: false,
             error: None,
         };
-        cx.notify();
-    }
-
-    pub(super) fn preview_backend_status(&mut self, backend_id: String, cx: &mut Context<Self>) {
-        let entries = &self.live_memory.catalog.preview.entries;
-        let global = entries.get(&MemoryScope::Global).map_or(0, Vec::len);
-        let project: usize = entries
-            .iter()
-            .filter(|(scope, _)| matches!(scope, MemoryScope::Project { .. }))
-            .map(|(_, items)| items.len())
-            .sum();
-        self.live_memory.backend_status_error = None;
-        self.live_memory.backend_statuses.insert(
-            backend_id.clone(),
-            MemoryBackendStatus {
-                backend_id,
-                state: MemoryLayerState::Ready,
-                healthy: true,
-                summary: None,
-                counts: Some(MemoryBackendCounts {
-                    global: Some(global),
-                    project: Some(project),
-                    bot: Some(0),
-                }),
-                quota: None,
-                has_error: false,
-            },
-        );
         cx.notify();
     }
 

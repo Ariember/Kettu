@@ -98,7 +98,7 @@ export function withPublicContext<
   return next
 }
 
-/** A model a client or a plugin sent back, as it is stored. */
+/** A model a client sent back, as it is stored. */
 export function storedModel(model: ProviderModel): ProviderModel {
   const kept = { ...model }
   delete kept.makerFacts

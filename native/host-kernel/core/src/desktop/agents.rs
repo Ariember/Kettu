@@ -2,7 +2,7 @@
 //! `settings.agentsOverview` generation without spawning CLIs or accessing the network.
 
 mod cache;
-mod catalog;
+pub(super) mod catalog;
 mod detect;
 mod overview;
 
@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use cache::{load_profile_cache, project_live_models, project_live_modes, safe_text};
 use catalog::{
     AGENT_COLORS, AGENT_NAME_CHARS, CATALOG, find_harness, harness_of, is_agent_id,
-    is_plugin_or_external_agent, is_retired_harness, is_trackable_builtin_agent, sort_agent_ids,
+    is_retired_harness, is_trackable_builtin_agent, sort_agent_ids,
 };
 use detect::{DetectEnv, Detector, HarnessDetection};
 
@@ -398,7 +398,7 @@ pub(crate) fn parse_settings(raw: &Value) -> Result<ParsedSettings, &'static str
             && harness_of(id) != "fake-agent"
             && !is_retired_harness(id)
         {
-            if is_plugin_or_external_agent(id) {
+            if harness_of(id) == "external" {
                 out.needs_host_for_default = true;
             } else {
                 out.default_agent = Some(id.to_string());
@@ -964,7 +964,7 @@ mod tests {
     }
 
     #[test]
-    fn default_agent_ask_mode_and_plugin_delegation() {
+    fn default_agent_ask_mode_and_external_delegation() {
         let tmp = TempDir::new("defaults");
         let env = synthetic_env(tmp.path(), vec![], cfg!(windows));
 
@@ -980,17 +980,24 @@ mod tests {
         let frame = agents_with_env(tmp.path(), &ask_settings, &env).expect("ask mode ok");
         assert!(frame.get("defaultAgent").is_none());
 
-        let plugin_settings = json!({
+        let obsolete = json!({
+            "version":1,"agentRegistrationVersion":1,
+            "general":{"defaultAgent":"plugin~p0123456789ab-helper"}
+        });
+        let frame = agents_with_env(tmp.path(), &obsolete, &env).unwrap();
+        assert!(frame.get("defaultAgent").is_none());
+        assert!(!is_agent_id("plugin") && !is_agent_id("plugin~p0123456789ab-helper"));
+        let external_settings = json!({
             "version": 1,
             "agentRegistrationVersion": 1,
             "general": {
-                "defaultAgent": "plugin~p0123456789ab-helper"
+                "defaultAgent": "external~muse-0123456789ab"
             }
         });
         assert_eq!(
-            agents_with_env(tmp.path(), &plugin_settings, &env),
+            agents_with_env(tmp.path(), &external_settings, &env),
             Err("needs_host")
         );
-        assert!(overview::build_overview(tmp.path(), &plugin_settings, &env).is_none());
+        assert!(overview::build_overview(tmp.path(), &external_settings, &env).is_none());
     }
 }

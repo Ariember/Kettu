@@ -4,7 +4,6 @@ mod history_hits;
 mod index;
 mod live;
 mod outline;
-mod plugins;
 mod rail;
 mod resources;
 
@@ -47,10 +46,6 @@ pub(crate) fn archive_highlight(text: &str, query: &str, t: crate::Theme) -> Any
     )
 }
 
-pub(crate) fn plugin_icon_glyph(name: Option<&str>) -> Option<&'static str> {
-    plugins::plugin_view_icon_glyph(name)
-}
-
 #[derive(Default)]
 pub(crate) struct Search {
     global_input: Option<Entity<InputState>>,
@@ -61,7 +56,6 @@ pub(crate) struct Search {
     index: IndexStore,
     global: GlobalState,
     history: live::History,
-    plugins: plugins::PluginSearchState,
     resources: resources::LiveResources,
     reveal: Option<live::Reveal>,
     find: FindState,
@@ -126,7 +120,6 @@ impl Workbench {
                         this.finder.global.clear_results();
                         this.finder.global.clear_expanded();
                         this.finder.history = Default::default();
-                        this.finder.plugins.on_query_edited();
                         if should_clear_workspace_search_for_query(&input.read(cx).value()) {
                             this.clear_workspace_search();
                         }
@@ -264,9 +257,7 @@ impl Workbench {
         match mode {
             Mode::Global => {
                 self.finder.global.reset_for_open();
-                self.finder.plugins.reset_for_open();
                 self.finder.resources.clear_errors_for_reopen();
-                self.clear_market_views_surfaces_error_for_reopen();
                 if let Some(inp) = self.finder.global_input.clone() {
                     inp.update(cx, |s, cx| {
                         s.set_value(String::new(), window, cx);
@@ -526,7 +517,6 @@ impl Workbench {
                     self.finder.global.clear_results();
                     self.finder.global.clear_expanded();
                     self.finder.history = Default::default();
-                    self.finder.plugins.on_query_edited();
                     self.clear_workspace_search();
                     cx.notify();
                 } else {

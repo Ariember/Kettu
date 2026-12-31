@@ -543,13 +543,11 @@ pub(super) fn handle_stage_keydown(
         && let Some(ws) = this.live_files.projects.get_mut(&index)
         && (ws.stage_menu_open
             || ws.encoding_menu_open
-            || ws.preview_menu_open
             || ws.history.open
             || ws.hover.active.is_some())
     {
         ws.stage_menu_open = false;
         ws.encoding_menu_open = false;
-        ws.preview_menu_open = false;
         ws.history.open = false;
         ws.hover.dismiss();
         window.prevent_default();

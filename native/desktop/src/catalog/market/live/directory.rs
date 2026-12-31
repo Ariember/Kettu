@@ -73,55 +73,6 @@ impl Workbench {
             )
     }
 
-    pub(super) fn render_directory_filters(&self, cx: &mut gpui::Context<Self>) -> Div {
-        let t = self.theme;
-        let state = &self.live_market.directory;
-        let mut chips = row().flex_wrap().gap(px(6.));
-        for (tier, label) in [
-            (Some(1), t.tr("Declarative", "声明式")),
-            (Some(2), t.tr("Sandboxed", "沙盒脚本")),
-            (Some(3), t.tr("Native", "原生程序")),
-        ] {
-            chips = chips.child(render_filter_chip(
-                SharedString::from(format!("market-tier-{tier:?}")),
-                label,
-                None,
-                None,
-                state.tier == tier,
-                t,
-                move |this, cx| {
-                    let current = &mut this.live_market.directory.tier;
-                    *current = if *current == tier { None } else { tier };
-                    cx.notify();
-                },
-                cx,
-            ));
-        }
-        let mut filters = col().mt(px(12.)).gap(px(7.)).child(chips);
-        if !state.categories.is_empty() {
-            let mut categories = row().gap(px(6.)).flex_wrap();
-            for category in &state.categories {
-                let key = category.clone();
-                let selected = state.category.as_ref() == Some(&key);
-                categories = categories.child(render_filter_chip(
-                    format!("market-category-{key}"),
-                    key.clone(),
-                    None,
-                    None,
-                    selected,
-                    t,
-                    move |this, cx| {
-                        this.live_market.directory.category = (!selected).then(|| key.clone());
-                        cx.notify();
-                    },
-                    cx,
-                ));
-            }
-            filters = filters.child(categories);
-        }
-        filters
-    }
-
     pub(super) fn render_market_publisher(
         &self,
         overview: &MarketOverview,

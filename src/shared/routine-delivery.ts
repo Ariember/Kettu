@@ -34,8 +34,6 @@ export type RoutineChatBlock = 'reply_only' | 'needs_thread'
 /** A chat of the Bot's that cannot be picked. */
 export interface BlockedRoutineChat extends RoutineDelivery {
   why: RoutineChatBlock
-  /** The channel's plugin, when a newer version of it can send there. */
-  updatePluginId?: string
 }
 
 /** The chats of a Bot, those its Routines can send to and the others. */

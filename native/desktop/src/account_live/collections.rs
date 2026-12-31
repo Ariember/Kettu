@@ -12,7 +12,6 @@ pub(super) enum Collection {
     Mcp,
     Workflows,
     CommandsRoles,
-    Plugins,
     Memory,
     Secrets,
     HostsNetwork,
@@ -25,13 +24,12 @@ pub(super) enum Collection {
 }
 
 impl Collection {
-    pub(super) const ALL: [Self; 15] = [
+    pub(super) const ALL: [Self; 14] = [
         Self::Themes,
         Self::Skills,
         Self::Mcp,
         Self::Workflows,
         Self::CommandsRoles,
-        Self::Plugins,
         Self::Memory,
         Self::Secrets,
         Self::HostsNetwork,
@@ -59,7 +57,6 @@ impl Collection {
             Self::Mcp => "domain-mcp",
             Self::Workflows => "domain-workflows",
             Self::CommandsRoles => "domain-commands-roles",
-            Self::Plugins => "domain-plugins",
             Self::Memory => "domain-memory",
             Self::Secrets => "domain-secrets",
             Self::HostsNetwork => "domain-hosts-network",
@@ -78,7 +75,6 @@ impl Collection {
             Self::Mcp => t.setting("sync.core.mcp.name"),
             Self::Workflows => t.setting("sync.core.workflows.name"),
             Self::CommandsRoles => t.setting("sync.core.commandsRoles.name"),
-            Self::Plugins => t.setting("sync.core.plugins.name"),
             Self::Memory => t.setting("sync.core.memory.name"),
             Self::Secrets => t.setting("sync.core.secrets.name"),
             Self::HostsNetwork => t.setting("sync.core.hostsNetwork.name"),
@@ -97,7 +93,6 @@ impl Collection {
             Self::Mcp => t.setting("sync.core.mcp.description"),
             Self::Workflows => t.setting("sync.core.workflows.description"),
             Self::CommandsRoles => t.setting("sync.core.commandsRoles.description"),
-            Self::Plugins => t.setting("sync.core.plugins.description"),
             Self::Memory => t.setting("sync.core.memory.description"),
             Self::Secrets => t.setting("sync.core.secrets.description"),
             Self::HostsNetwork => t.setting("sync.core.hostsNetwork.description"),
@@ -149,13 +144,23 @@ impl Serialize for Choices {
 }
 impl<'de> Deserialize<'de> for Choices {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let values = BTreeMap::<Collection, bool>::deserialize(deserializer)?;
+        let values = BTreeMap::<String, bool>::deserialize(deserializer)?;
         let mut choices = Self::default();
-        for (key, on) in values {
-            if !on
-                || (key == Collection::BotPersonasBackupOnly
-                    && !choices.has(Collection::BotPersonas))
-            {
+        let mut parsed = Vec::with_capacity(values.len());
+        for (raw, on) in values {
+            if raw == "plugins" {
+                continue;
+            }
+            let key: Collection = serde_json::from_value(serde_json::Value::String(raw))
+                .map_err(|_| serde::de::Error::custom("Invalid sync selection"))?;
+            if !on {
+                return Err(serde::de::Error::custom("Invalid sync selection"));
+            }
+            parsed.push(key);
+        }
+        parsed.sort();
+        for key in parsed {
+            if key == Collection::BotPersonasBackupOnly && !choices.has(Collection::BotPersonas) {
                 return Err(serde::de::Error::custom("Invalid sync selection"));
             }
             choices.toggle(key);
@@ -238,9 +243,26 @@ impl Decision {
     }
 }
 
+fn deserialize_supported_collections<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<Collection>, D::Error> {
+    let raw = Vec::<String>::deserialize(deserializer)?;
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        if item == "plugins" {
+            continue;
+        }
+        let col: Collection = serde_json::from_value(serde_json::Value::String(item))
+            .map_err(|_| serde::de::Error::custom("Invalid supported collection"))?;
+        out.push(col);
+    }
+    Ok(out)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Summary {
+    #[serde(deserialize_with = "deserialize_supported_collections")]
     supported: Vec<Collection>,
     #[serde(default)]
     pub(super) changes: Vec<Change>,

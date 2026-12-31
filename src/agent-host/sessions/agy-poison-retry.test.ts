@@ -16,7 +16,6 @@ import {
 } from '../connection'
 import { Diagnostics } from '../diagnostics'
 import { setLocale } from '../i18n'
-import type { PluginHooks } from '../plugin-runtime/hooks'
 import type { Projects } from '../projects'
 import type { ScratchFolders } from '../scratch'
 import { SessionManager } from '../sessions'
@@ -112,7 +111,6 @@ interface HarnessOptions {
     target: SessionTarget | undefined
   }) => Promise<PromptResult>
   connection?: AgentConnection
-  pluginAttachments?: () => ReturnType<PluginHooks['attachments']>
   mcpGuide?: string
   memoryText?: string
 }
@@ -266,22 +264,6 @@ function createHarness(options: HarnessOptions) {
     },
   ) as unknown as SessionEvents
 
-  const plugins: Partial<PluginHooks> | undefined = options.pluginAttachments
-    ? {
-        wants: (event) => event === 'session.beforeSend',
-        mentions: async () => [],
-        rewrite: async (_session, { text }) => ({
-          held: null,
-          text,
-          by: [],
-          attached: [],
-          asked: new Set(),
-        }),
-        attachments: async () => options.pluginAttachments!(),
-        emit: () => {},
-      }
-    : undefined
-
   const storedThreads = new Map<string, StoredThread>()
   const threads: Partial<ThreadStore> = {
     load: async (id) => storedThreads.get(id) ?? null,
@@ -354,7 +336,6 @@ function createHarness(options: HarnessOptions) {
         startedSessions: { working: 5, reports: 10, unarchived: null },
       }) as ReturnType<SessionManagerDeps['settings']>,
     ...(options.optionsStore ? { options: options.optionsStore } : {}),
-    ...(plugins ? { plugins: plugins as PluginHooks } : {}),
     ...(options.mcpGuide
       ? {
           mcp: {
@@ -503,22 +484,10 @@ describe('Antigravity poisoned process eviction and bounded auto-retry (#5834)',
     ])
   })
 
-  it('retries poisoned zero-output prompt errors with bounded backoff without duplicating attachments or preamble', async () => {
-    let pluginHookCalls = 0
+  it('retries poisoned zero-output prompt errors with bounded backoff without duplicating preamble', async () => {
     const h = createHarness({
       mcpGuide: 'KETTU_GUIDE_MARKER',
       memoryText: 'KETTU_MEMORY_MARKER',
-      pluginAttachments: async () => {
-        pluginHookCalls++
-        return [
-          {
-            pluginId: 'p1',
-            plugin: 'Context Plugin',
-            title: 'Extra',
-            text: 'PLUGIN_CONTEXT_ONCE',
-          },
-        ]
-      },
       onPrompt: async ({ attempt }) => {
         if (attempt <= 2) {
           throw new AgentRequestError('agent_error', POISONED_MODEL_ERROR)
@@ -545,7 +514,6 @@ describe('Antigravity poisoned process eviction and bounded auto-retry (#5834)',
     expect(h.counts().promptCount).toBe(3)
     expect(h.counts().closeSessionCount).toBe(2)
     expect(h.counts().resumeCount).toBe(2)
-    expect(pluginHookCalls).toBe(1)
 
     const textOf = (blocks: readonly PromptBlock[]) =>
       blocks.flatMap((b) => (b.type === 'text' ? [b.text] : [])).join('\n')
@@ -554,17 +522,8 @@ describe('Antigravity poisoned process eviction and bounded auto-retry (#5834)',
     expect(textOf(h.promptBlocksSent[0]!)).toContain('KETTU_MEMORY_MARKER')
     expect(textOf(h.promptBlocksSent[1]!)).not.toContain('KETTU_MEMORY_MARKER')
     expect(textOf(h.promptBlocksSent[2]!)).not.toContain('KETTU_MEMORY_MARKER')
-    // Plugin attachment text is preserved once per wire attempt and never duplicated on the user entry.
-    for (const blocks of h.promptBlocksSent) {
-      const matches = textOf(blocks).match(/PLUGIN_CONTEXT_ONCE/g) ?? []
-      expect(matches).toHaveLength(1)
-    }
 
     const snap = await h.sessions.snapshot(created.id)
-    const userEntry = snap.entries.find(
-      (entry): entry is Extract<ThreadEntry, { kind: 'user' }> => entry.kind === 'user',
-    )
-    expect(userEntry?.attached).toHaveLength(1)
     expect(snap.session.error).toBeNull()
   })
 

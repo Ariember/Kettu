@@ -19,8 +19,6 @@ import {
 import { isAnimatedGif } from '@shared/image-info'
 import { redactLogText } from '@shared/log/process-log'
 import { REDACTED } from '@shared/log/redact'
-import { PLUGIN_REF_ID, PLUGIN_REF_LIMITS, type PluginMentionRef } from '@shared/plugin-refs'
-import { PLUGIN_ID } from '@shared/plugins'
 import type { Attachment, UserContent } from '@shared/thread'
 import {
   binaryAttachmentMime,
@@ -56,7 +54,6 @@ export interface TerminalMentionRef {
 export interface LiveMessage {
   text: string
   attachments?: Selection[]
-  pluginMentions?: PluginMentionRef[]
   terminalRefs?: TerminalMentionRef[]
 }
 
@@ -168,37 +165,6 @@ export function parseAttachments(value: unknown): Selection[] {
   const encoded = items.reduce((sum, item) => sum + ('data' in item ? item.data.length : 0), 0)
   check(encoded <= 4 * Math.ceil(IMAGE_BYTES / 3) + 4 * items.length)
   return items
-}
-
-function pluginMention(value: unknown): PluginMentionRef {
-  check(value && typeof value === 'object' && !Array.isArray(value))
-  const item = value as Record<string, unknown>
-  fields(item, 'pluginId', 'source', 'item', 'word', 'name')
-  const { pluginId, source, item: itemId, word, name } = item
-  check(
-    typeof pluginId === 'string' &&
-      PLUGIN_ID.test(pluginId) &&
-      typeof source === 'string' &&
-      PLUGIN_REF_ID.test(source) &&
-      typeof itemId === 'string' &&
-      itemId.length > 0 &&
-      itemId.length <= PLUGIN_REF_LIMITS.itemId &&
-      !/[\p{Cc}\p{Cs}]/u.test(itemId) &&
-      typeof word === 'string' &&
-      word.length > 0 &&
-      word.length <= PLUGIN_REF_LIMITS.itemWord &&
-      !/[\s\p{Cc}\p{Cs}]/u.test(word) &&
-      typeof name === 'string' &&
-      name.length > 0 &&
-      name.length <= PLUGIN_REF_LIMITS.itemTitle &&
-      !/[\p{Cc}\p{Cs}]/u.test(name),
-  )
-  return { pluginId, source, item: itemId, word, name }
-}
-
-export function parsePluginMentions(value: unknown): PluginMentionRef[] {
-  check(Array.isArray(value) && value.length > 0 && value.length <= PLUGIN_REF_LIMITS.perMessage)
-  return value.map(pluginMention)
 }
 
 const MAX_TERMINAL_REFS_PER_MESSAGE = 32
@@ -449,21 +415,6 @@ export async function sendLiveMessage<T>(
   options: SendLiveMessageOptions = {},
 ): Promise<T> {
   const content: UserContent[] = message.text ? [{ type: 'text', text: message.text }] : []
-  if (message.pluginMentions) {
-    for (const ref of message.pluginMentions) {
-      content.push({
-        type: 'ref',
-        ref: {
-          kind: 'plugin',
-          pluginId: ref.pluginId,
-          source: ref.source,
-          item: ref.item,
-          word: ref.word,
-          name: ref.name,
-        },
-      })
-    }
-  }
   if (message.terminalRefs) {
     for (const ref of message.terminalRefs) {
       content.push({

@@ -598,7 +598,6 @@ export interface StartupStoresLoaders {
   routines(): Promise<void>
   memory(): Promise<void>
   workflowLibrary(): Promise<void>
-  plugins(): Promise<unknown>
   workflowSuggestions(): Promise<void>
   userDataPath: string
   log: LogFn
@@ -664,7 +663,6 @@ export function loadStartupStores(
       startup.subStep('store.routines', loaders.routines),
       loaders.memory(),
       loaders.workflowLibrary(),
-      startup.subStep('store.plugins', loaders.plugins),
       loaders.workflowSuggestions(),
       startup.subStep('store.providers', loaders.providerLibrary),
       loaders.agentInbox(),

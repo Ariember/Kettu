@@ -64,16 +64,6 @@ import {
 import { parseFromChannel, type FromChannel } from './from-channel'
 import type { QueuedComments } from './queued-comments'
 import type { Platform } from './platform'
-import type { PluginItemRef } from './plugin-item-ref'
-import {
-  isPluginApproval,
-  isPluginAttached,
-  isPluginRewritten,
-  type PluginApprovalEntry,
-  type PluginAttached,
-  type PluginRewritten,
-} from './thread-plugins'
-export type { PluginAttached } from './thread-plugins'
 import type { WorkflowPermissionMode } from './permission-modes'
 import type { LastRequest } from './model-requests'
 import type { PromptCacheDrop, TurnCacheTotals } from './prompt-cache'
@@ -142,7 +132,6 @@ import type {
   VersionHoldReason,
 } from './market-publish'
 import type { MemoryAction, MemoryDraft, MemoryLayer, MemoryWriteStatus } from './memory'
-import type { PluginConversion } from './plugin-convert'
 import type { ProjectConfigSkippedView } from './project-config-consent'
 import {
   isPermissionScope,
@@ -769,11 +758,6 @@ export interface FromSession {
   role?: string
   /** Where they asked, when chats of the platform share a session. */
   askedIn?: BotAskedIn
-  /**
-   * A plugin sent it, by its id; `title` is then the plugin's and `sessionId` its starter mark,
-   * which is no session. The thread names the plugin, never the user.
-   */
-  plugin?: string
 }
 
 /** What a Bot's work session waits on when Kettu wakes the Bot's chat to decide it. */
@@ -1154,7 +1138,6 @@ export function parseFromSession(value: unknown): FromSession | undefined {
     ...(isBotTurnAccess(raw.access) ? { access: raw.access } : {}),
     ...(typeof raw.role === 'string' && BOT_ROLE_ID.test(raw.role) ? { role: raw.role } : {}),
     ...(askedIn ? { askedIn } : {}),
-    ...(typeof raw.plugin === 'string' && raw.plugin !== '' ? { plugin: raw.plugin } : {}),
   }
 }
 
@@ -1261,57 +1244,31 @@ export function isStackableCommand(command: Pick<SlashCommand, 'kind' | 'stackab
 }
 
 /**
- * Where a command Kettu keeps in a file comes from: a plugin, whose `name` qualifies its commands
- * as `name:command`, or the user's own folder.
+ * Where a command Kettu keeps in a file comes from: the user's own folder.
  */
-export type CommandOrigin =
-  { kind: 'plugin'; id: string; name: string; title: string } | { kind: 'user' }
+export type CommandOrigin = { kind: 'user' }
 
-/** What qualifies a command's name where two share it: `name:command`. */
+/** What qualifies a command's name where two share it: `user:command`. */
 export function commandQualifier(origin: CommandOrigin): string {
-  return origin.kind === 'plugin' ? origin.name : 'user'
+  return origin.kind
 }
 
-/**
- * The qualified invocation name of a Kettu file command: `qualifier:name`, or
- * `qualifier:name#pluginId` when multiple commands share `qualifier:name`.
- */
-export function qualifiedCommandName(
-  name: string,
-  origin: CommandOrigin,
-  disambiguate = false,
-): string {
-  const qualified = `${commandQualifier(origin)}:${name}`
-  return disambiguate && origin.kind === 'plugin' && origin.id !== ''
-    ? `${qualified}#${origin.id}`
-    : qualified
+/** The qualified invocation name of a Kettu file command: `user:name`. */
+export function qualifiedCommandName(name: string, origin: CommandOrigin): string {
+  return `${commandQualifier(origin)}:${name}`
 }
 
 /** Parsed components of a typed slash command token (without its leading `/`). */
 export interface ParsedCommandInvocation {
   qualifier: string | null
   name: string
-  pluginId: string | null
 }
 
-/**
- * Splits a slash command token (without its leading `/`) into optional qualifier, command name,
- * and optional disambiguating plugin id (`qualifier:name#pluginId`).
- */
+/** Splits a slash command token (without its leading `/`) into optional qualifier and command name. */
 export function parseCommandInvocation(token: string): ParsedCommandInvocation {
   const colon = token.indexOf(':')
-  if (colon <= 0) return { qualifier: null, name: token, pluginId: null }
-  const qualifier = token.slice(0, colon)
-  const rest = token.slice(colon + 1)
-  const hash = rest.indexOf('#')
-  if (hash > 0 && hash < rest.length - 1) {
-    return {
-      qualifier,
-      name: rest.slice(0, hash),
-      pluginId: rest.slice(hash + 1),
-    }
-  }
-  return { qualifier, name: rest, pluginId: null }
+  if (colon <= 0) return { qualifier: null, name: token }
+  return { qualifier: token.slice(0, colon), name: token.slice(colon + 1) }
 }
 
 /** Where a command in the slash list comes from; `kettu` is one the app itself provides. */
@@ -1319,7 +1276,7 @@ export type CommandSource = CommandOrigin | { kind: 'kettu' }
 
 /** A command of Kettu's as the host expanded it: the message the agent got in its place. */
 export interface CommandRun {
-  /** The command's own name, without any plugin before it. */
+  /** The command's own name. */
   name: string
   origin: CommandOrigin
   sent: string
@@ -1360,12 +1317,8 @@ export type ThreadEntry =
        * Codex's turn id, which an edit from this message cuts the agent's session at.
        */
       agentRef?: string
-      /** What plugins attached to the message before it went to the agent; the text stays as written. */
-      attached?: PluginAttached[]
       /** For a side chat's message: up to when it read the main chat, and the turns new since. */
       read?: { at: number; turns?: number }
-      /** Plugins changed the text before it went to the agent; `content` is what they made of it. */
-      rewritten?: PluginRewritten
       /** Structured metadata for a message that handed over an artifact comment batch. */
       commentBatch?: CommentBatchMessage
       /**
@@ -1475,7 +1428,7 @@ export type ThreadEntry =
   | SettingsChangeEntry // Kettu's own record of an agent's change to Kettu's settings, and its answer
   | RoutineChangeEntry // Kettu's own record of an agent's change to a Routine, and its answer
   | McpChangeEntry // Kettu's own record of an agent adding or switching an MCP server, and its answer
-  | ExtensionChangeEntry // Kettu's own record of an agent installing or toggling an extension (plugin, skill, theme)
+  | ExtensionChangeEntry // Kettu's own record of an agent installing or toggling an extension (skill, theme)
   | BotChangeEntry // Confirmation card for an agent proposing to create, update or delete a Bot
   | BotTargetAccessEntry // Just-in-time target computer/project authorization card for a Bot
   | BotDispatchEntry // Status card for a local or cross-computer session dispatched by a Bot
@@ -1488,8 +1441,6 @@ export type ThreadEntry =
   | BotSshAccessEntry // A Bot's ask for an SSH server or to run commands on one, and its answer
   | BotDeliveryEntry // A Bot's code change ready to deliver, and the steps it went through
   | TaskDeliveryEntry // Kettu's own record of a task this session started ending, and what it delivered
-  | PluginDenialEntry // Kettu's own record of a plugin denying a permission request
-  | PluginApprovalEntry // Kettu's own record of a plugin approving one by the rules the user let it use
   | RemoteDelegationEntry // Kettu's own record of a manual cross-host delegation and its outcome
   | GenUiEntry // In-session interactive Generative UI card rendered by the agent
   | DecisionEntry // Visual option comparison card posted by `request_decision`
@@ -1529,20 +1480,6 @@ export interface ConfigWarningDetail {
   details?: string
   /** Official configuration documentation link for resolving the warning. */
   docsUrl?: string
-}
-
-/**
- * A plugin denied a permission request, which the agent was told. `request` is the command, or the
- * tool's title for any other request; `after`: the agent's entry before it, for a replay.
- */
-export interface PluginDenialEntry {
-  kind: 'plugin_denial'
-  id: string
-  pluginId: string
-  plugin: string
-  request: string
-  reason: string
-  after: string | null
 }
 
 /**
@@ -2062,19 +1999,8 @@ export interface MarketPublishEntry {
   workflow?: Workflow
   /** Minimum Kettu version required to read/run this version (e.g. `0.1.109`), when higher than baseline. */
   minKettuVersion?: string
-  /**
-   * A Kettu plugin's script, if it has one, with the permissions it declares, and what an install
-   * would leave out of the package; absent for the other kinds.
-   */
-  plugin?: {
-    script: { entry: string; api: number } | null
-    permissions: string[]
-    notes: string[]
-  }
   /** Theme package verification metadata for the publish wizard; absent for non-theme kinds. */
   theme?: PublishThemeCheckSummary
-  /** A plugin Kettu made from a Claude Code or Codex plugin: what came over and what did not. */
-  converted?: PluginConversion
   /**
    * The task whose workflow this generalizes, when its agent says so: whether the steps and arrows
    * stayed, the agent's sentence on what it changed, and both files to compare.
@@ -2178,11 +2104,7 @@ export interface SettingChangeItem {
   to: { value: SettingScalar; text: string }
   /** What an always-asking row opens up, said on the card. */
   warning?: string
-  /**
-   * Where View in Settings opens: the section, an agent's or harness's page, and the row; for a
-   * plugin's setting, `marketplace` and the plugin's page there. Lines written before have
-   * `plugins` for those.
-   */
+  /** The section, optional agent or harness, and row for View in Settings. */
   section: CatalogSection
   item: string | null
   row: string
@@ -2361,14 +2283,14 @@ export interface McpChangeEntry {
 }
 
 /** Extension kinds manageable by built-in Marketplace extension tools. */
-export type ExtensionKind = 'plugin' | 'skill' | 'theme'
+export type ExtensionKind = 'skill' | 'theme'
 export type ExtensionTrust = 'official' | 'verified' | 'community' | 'private' | 'external'
 export type ExtensionRiskLevel = 'low' | 'caution' | 'high'
 
-/** Preview of a plugin, skill, or theme an agent asks to install or just installed. */
+/** Preview of a skill or theme an agent asks to install or just installed. */
 export interface ExtensionInstallPreview {
   kind: ExtensionKind
-  /** Installed id once installed (pluginId, skill id, or theme id); null before confirmation. */
+  /** Installed id once installed (skill id or theme id); null before confirmation. */
   installedId: string | null
   /** Marketplace listing id (or catalog skill id); null for external GitHub/local sources. */
   listingId: string | null
@@ -2385,22 +2307,7 @@ export interface ExtensionInstallPreview {
   activate?: boolean
   /** Skill-only: target agents (`'all'` or explicit agent ids). */
   agents?: 'all' | AgentId[]
-  /** Plugin runtime tier (1 content-only, 2 sandbox script, 3 native binary). */
-  runtimeTier?: 1 | 2 | 3
-  counts?: {
-    skills?: number
-    servers?: number
-    commands?: number
-    roles?: number
-    workflows?: number
-    themes?: number
-    templates?: number
-  }
-  servers?: { name: string; type: 'stdio' | 'streamable-http' | 'sse'; runs: string }[]
-  hasScript?: boolean
-  permissions?: { permission: string; risk: 'normal' | 'caution' | 'high' }[]
-  hasHooks?: boolean
-  /** What a skill's `allowed-tools`, or a plugin's skills and commands, allow without asking. */
+  /** What a skill's `allowed-tools` allows without asking. */
   allowedTools?: string[]
 }
 
@@ -2416,11 +2323,8 @@ export interface ExtensionSwitchItem {
 
 /** Snapshot recorded after `install_extension` or `switch_extension` for one-click Undo. */
 export type ExtensionRestore =
-  | { kind: 'uninstall_plugin'; pluginId: string; installedAt: number }
   | { kind: 'uninstall_skill'; skillId: string; skillName: string; agents: 'all' | AgentId[] }
   | { kind: 'uninstall_theme'; themeId: string; previousThemeId: string | null }
-  | { kind: 'plugin_enabled'; pluginId: string; from: boolean; to: boolean }
-  | { kind: 'plugin_agents'; pluginId: string; from: 'all' | AgentId[]; to: 'all' | AgentId[] }
   | { kind: 'skill_enabled'; skillId: string; from: boolean; to: boolean }
   | { kind: 'skill_agents'; skillId: string; from: 'all' | AgentId[]; to: 'all' | AgentId[] }
   | { kind: 'builtin_skill_enabled'; skillName: string; from: boolean; to: boolean }
@@ -2433,7 +2337,7 @@ export type ExtensionChangeOutcome =
   | { kind: 'failed'; message: string }
 
 /**
- * An agent's installation or toggle of a Marketplace extension (plugin, skill, or theme): a card
+ * An agent's installation or toggle of a Marketplace extension (skill or theme): a card
  * while waiting for user approval (`outcome` null), or a settled inline receipt with Open & Undo.
  */
 export interface ExtensionChangeEntry {
@@ -2959,17 +2863,14 @@ export interface ToolEntry {
   permission: PendingPermission | null
   permissionResult:
     // by: answered within a scope, a Routine's, a task step's or a Bot's level (results stored
-    // before 'bot' say 'routine' for a Bot too); device: answered on a paired device; relayed:
-    // answered through a plugin's channel; name: a question's answer;
-    // questions: what each question of an ask got, in the agent's order
+    // before 'bot' say 'routine' for a Bot too); device: answered on a paired device;
+    // name: a question's answer; questions: what each question of an ask got, in the agent's order
     | {
         optionId: string
         kind: PermissionKind
         // side: refused since the side chat it is in may change nothing
         by?: 'routine' | 'task' | 'bot' | 'side'
         device?: FromDevice
-        // A plugin relayed the answer, which the user gave where `from` says
-        relayed?: { plugin: string; from: string | null }
         name?: string
         questions?: AnsweredQuestion[]
         // The note sent with the answer, such as what to change in a plan
@@ -3195,9 +3096,7 @@ export type StopReason = 'end_turn' | 'max_tokens' | 'max_turn_requests' | 'refu
 export type UserContent =
   // `command`: the text starts with one of Kettu's commands, which the host expanded; the text
   // stays what the user typed.
-  // `asWritten`: the user sent the text again after a plugin changed it, so none is asked this time.
-  | { type: 'text'; text: string; command?: CommandRun; asWritten?: true }
-  | { type: 'ref'; ref: ContentRef }
+  { type: 'text'; text: string; command?: CommandRun } | { type: 'ref'; ref: ContentRef }
 export type ContentRef =
   | { kind: 'image'; mimeType: string; data: string }
   // An image the host keeps in its thread store, whose bytes `sessions.blob` reads by `blob`,
@@ -3213,7 +3112,6 @@ export type ContentRef =
   | { kind: 'terminal'; terminalId: string; name: string }
   | { kind: 'page'; tabId: string; name: string }
   | { kind: 'device'; deviceId: string; name: string }
-  | PluginItemRef
   | { kind: 'unsupported'; label: string }
 
 export interface Attachment {
@@ -4177,14 +4075,6 @@ function isContentRef(value: unknown): value is ContentRef {
       return typeof value.tabId === 'string' && typeof value.name === 'string'
     case 'device':
       return typeof value.deviceId === 'string' && typeof value.name === 'string'
-    case 'plugin':
-      return (
-        typeof value.pluginId === 'string' &&
-        typeof value.source === 'string' &&
-        typeof value.item === 'string' &&
-        typeof value.word === 'string' &&
-        typeof value.name === 'string'
-      )
     case 'attachment':
       return isAttachment(value.attachment)
     case 'unsupported':
@@ -4217,14 +4107,7 @@ export function isAttachment(value: unknown): value is Attachment {
 }
 
 function isCommandOrigin(value: unknown): value is CommandOrigin {
-  if (!isRecord(value)) return false
-  if (value.kind === 'user') return true
-  return (
-    value.kind === 'plugin' &&
-    typeof value.id === 'string' &&
-    typeof value.name === 'string' &&
-    typeof value.title === 'string'
-  )
+  return isRecord(value) && value.kind === 'user'
 }
 
 function isCommandRun(value: unknown): value is CommandRun {
@@ -4475,8 +4358,6 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
       return (
         isListOf(value.content, isUserContent) &&
         isValidUserRefAndQuickReply(value) &&
-        (value.attached === undefined || isListOf(value.attached, isPluginAttached)) &&
-        (value.rewritten === undefined || isPluginRewritten(value.rewritten)) &&
         (value.channel === undefined || parseFromChannel(value.channel) !== undefined)
       )
     case 'session_message':
@@ -4942,16 +4823,6 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
           value.state === 'failed') &&
         (value.after === null || typeof value.after === 'string')
       )
-    case 'plugin_denial':
-      return (
-        typeof value.pluginId === 'string' &&
-        typeof value.plugin === 'string' &&
-        typeof value.request === 'string' &&
-        typeof value.reason === 'string' &&
-        (value.after === null || typeof value.after === 'string')
-      )
-    case 'plugin_approval':
-      return isPluginApproval(value)
     case 'remote_delegation':
       return (
         typeof value.delegationId === 'string' &&
@@ -5260,7 +5131,7 @@ function isMcpChangeOutcome(value: unknown): value is McpChangeOutcome {
 }
 
 function isExtensionKind(value: unknown): value is ExtensionKind {
-  return value === 'plugin' || value === 'skill' || value === 'theme'
+  return value === 'skill' || value === 'theme'
 }
 
 function isExtensionAgents(value: unknown): value is 'all' | AgentId[] {
@@ -5297,47 +5168,6 @@ function isExtensionInstallPreview(value: unknown): value is ExtensionInstallPre
   if (value.activate !== undefined && typeof value.activate !== 'boolean') return false
   if (value.agents !== undefined && !isExtensionAgents(value.agents)) return false
   if (
-    value.runtimeTier !== undefined &&
-    value.runtimeTier !== 1 &&
-    value.runtimeTier !== 2 &&
-    value.runtimeTier !== 3
-  ) {
-    return false
-  }
-  if (value.counts !== undefined) {
-    if (!isRecord(value.counts)) return false
-    for (const v of Object.values(value.counts)) {
-      if (v !== undefined && typeof v !== 'number') return false
-    }
-  }
-  if (
-    value.servers !== undefined &&
-    (!Array.isArray(value.servers) ||
-      !value.servers.every(
-        (s) =>
-          isRecord(s) &&
-          typeof s.name === 'string' &&
-          (s.type === 'stdio' || s.type === 'streamable-http' || s.type === 'sse') &&
-          typeof s.runs === 'string',
-      ))
-  ) {
-    return false
-  }
-  if (value.hasScript !== undefined && typeof value.hasScript !== 'boolean') return false
-  if (
-    value.permissions !== undefined &&
-    (!Array.isArray(value.permissions) ||
-      !value.permissions.every(
-        (p) =>
-          isRecord(p) &&
-          typeof p.permission === 'string' &&
-          (p.risk === 'normal' || p.risk === 'caution' || p.risk === 'high'),
-      ))
-  ) {
-    return false
-  }
-  if (value.hasHooks !== undefined && typeof value.hasHooks !== 'boolean') return false
-  if (
     value.allowedTools !== undefined &&
     (!Array.isArray(value.allowedTools) || !value.allowedTools.every((t) => typeof t === 'string'))
   ) {
@@ -5361,8 +5191,6 @@ function isExtensionSwitchItem(value: unknown): value is ExtensionSwitchItem {
 function isExtensionRestore(value: unknown): value is ExtensionRestore {
   if (!isRecord(value)) return false
   switch (value.kind) {
-    case 'uninstall_plugin':
-      return typeof value.pluginId === 'string' && typeof value.installedAt === 'number'
     case 'uninstall_skill':
       return (
         typeof value.skillId === 'string' &&
@@ -5373,18 +5201,6 @@ function isExtensionRestore(value: unknown): value is ExtensionRestore {
       return (
         typeof value.themeId === 'string' &&
         (value.previousThemeId === null || typeof value.previousThemeId === 'string')
-      )
-    case 'plugin_enabled':
-      return (
-        typeof value.pluginId === 'string' &&
-        typeof value.from === 'boolean' &&
-        typeof value.to === 'boolean'
-      )
-    case 'plugin_agents':
-      return (
-        typeof value.pluginId === 'string' &&
-        isExtensionAgents(value.from) &&
-        isExtensionAgents(value.to)
       )
     case 'skill_enabled':
       return (
@@ -5868,10 +5684,7 @@ export function toPendingInterSessionTasks(
     ) {
       continue
     }
-    // A plugin's message comes from no session.
-    const sourceSessionId = item.from?.plugin
-      ? undefined
-      : item.from?.sessionId?.trim() || undefined
+    const sourceSessionId = item.from?.sessionId?.trim() || undefined
     const rawLabel =
       item.from?.bot?.name?.trim() ||
       item.from?.title?.trim() ||

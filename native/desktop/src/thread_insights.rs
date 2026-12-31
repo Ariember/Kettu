@@ -1,11 +1,10 @@
 //! In-session thread insights state, `insights` desktop service client, and
 //! live event/reply handling for GPUI `--live` mode.
 //!
-//! Covers all 9 upstream thread-insight RPCs:
+//! Covers all 8 upstream thread-insight RPCs:
 //! `sessions.pageWindow`, `sessions.entry`, `sessions.modelRequestsOverview`,
 //! `sessions.outputs`, `sessions.outlineTitles` (+ `sessions.outline`),
-//! `sessions.translateThought`, `sessions.usages`, `sessions.contextEstimates`,
-//! and `sessions.sendOriginal`.
+//! `sessions.translateThought`, `sessions.usages`, and `sessions.contextEstimates`.
 pub(crate) mod model;
 mod view;
 
@@ -19,15 +18,14 @@ use serde_json::{Value, json};
 use model::{
     EntryKind, MAX_CACHED_THOUGHT_TRANSLATIONS, THOUGHT_TRANSLATE_MAX_CHARS,
     WireContextEstimatesReply, WireEntryReply, WireOutlineReply, WireOutlineTitlesReply,
-    WireOutputsReply, WireOverviewReply, WirePageWindowReply, WireSendOriginalReply,
-    WireTranslateThoughtReply, WireUsagesReply, detect_newly_finished_thought,
-    thought_needs_translation,
+    WireOutputsReply, WireOverviewReply, WirePageWindowReply, WireTranslateThoughtReply,
+    WireUsagesReply, detect_newly_finished_thought, thought_needs_translation,
 };
 pub(crate) use model::{
     InsightsTab, OutlineEntry, SessionInsights, ThoughtTranslation, ThoughtViewMode,
 };
 
-use crate::{Workbench, host::live};
+use crate::Workbench;
 
 const DEFAULT_WINDOW_STEP: u64 = 60;
 
@@ -69,10 +67,6 @@ enum PendingOp {
     },
     ContextEstimates {
         id: usize,
-    },
-    SendOriginal {
-        id: usize,
-        entry_id: String,
     },
 }
 
@@ -120,7 +114,6 @@ impl State {
             row.outputs.loading = false;
             row.estimates.loading = false;
             row.usages.loading = false;
-            row.sending_original.clear();
             for tr in row.thoughts.values_mut() {
                 tr.loading = false;
             }
@@ -226,11 +219,6 @@ impl State {
                 row.estimates.loading = false;
                 row.estimates.error = Some(code.to_owned());
                 ApplyOutcome::Updated
-            }
-            PendingOp::SendOriginal { id, entry_id } => {
-                let row = self.entry_mut(*id, None);
-                row.sending_original.remove(entry_id);
-                ApplyOutcome::NotifyError(code.to_owned())
             }
         }
     }
@@ -527,19 +515,6 @@ impl State {
                 row.stale.remove("contextEstimates");
                 ApplyOutcome::Updated
             }
-            PendingOp::SendOriginal { id, entry_id } => {
-                let Ok(reply) = serde_json::from_value::<WireSendOriginalReply>(value.clone())
-                else {
-                    return self.apply_error(op, "request_failed");
-                };
-                if reply.action != "sendOriginal" || reply.entry_id != *entry_id || !reply.sent {
-                    return self.apply_error(op, "request_failed");
-                }
-                let row = self.entry_mut(*id, Some(&reply.handle));
-                row.sending_original.remove(entry_id);
-                row.sent_original.insert(entry_id.clone());
-                ApplyOutcome::SentOriginal
-            }
         }
     }
 }
@@ -555,8 +530,7 @@ impl PendingOp {
             | Self::OutlineTitles { id }
             | Self::TranslateThought { id, .. }
             | Self::Usages { id }
-            | Self::ContextEstimates { id }
-            | Self::SendOriginal { id, .. } => *id,
+            | Self::ContextEstimates { id } => *id,
         }
     }
 }
@@ -571,8 +545,6 @@ enum ApplyOutcome {
         entry_id: String,
         text: String,
     },
-    SentOriginal,
-    NotifyError(String),
 }
 
 impl Workbench {
@@ -1140,52 +1112,6 @@ impl Workbench {
         }
     }
 
-    pub(crate) fn toggle_rewritten_diff(
-        &mut self,
-        id: usize,
-        entry_id: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let row = self.thread_insights.entry_mut(id, None);
-        if !row.expanded_rewritten.remove(entry_id) {
-            row.expanded_rewritten.insert(entry_id.to_owned());
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn send_original_message(
-        &mut self,
-        id: usize,
-        entry_id: String,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let handle = self.session_handle_for_insights(id);
-        let row = self.thread_insights.entry_mut(id, handle.as_deref());
-        if row.sending_original.contains(&entry_id) {
-            return false;
-        }
-        row.sending_original.insert(entry_id.clone());
-        let payload = match handle {
-            Some(ref h) => json!({ "action": "sendOriginal", "handle": h, "entryId": entry_id }),
-            None => json!({ "action": "sendOriginal", "entryId": entry_id }),
-        };
-        if !self.send_insight(
-            id,
-            payload,
-            PendingOp::SendOriginal {
-                id,
-                entry_id: entry_id.clone(),
-            },
-            cx,
-        ) {
-            if let Some(r) = self.thread_insights.rows.get_mut(&id) {
-                r.sending_original.remove(&entry_id);
-            }
-            return false;
-        }
-        true
-    }
-
     pub(crate) fn load_session_outputs(&mut self, id: usize, cx: &mut Context<Self>) -> bool {
         let handle = self.session_handle_for_insights(id);
         let row = self.thread_insights.entry_mut(id, handle.as_deref());
@@ -1345,17 +1271,6 @@ impl Workbench {
             ApplyOutcome::AutoTranslateThought { id, entry_id, text } => {
                 self.on_live_thought_finished(id, entry_id, text, cx);
             }
-            ApplyOutcome::SentOriginal => {
-                self.notice(
-                    self.theme
-                        .tr("Sent your original message.", "已按原消息重新发送。"),
-                    cx,
-                );
-            }
-            ApplyOutcome::NotifyError(code) => {
-                let msg = live::label(&code, self.theme);
-                self.notice(msg, cx);
-            }
         }
         cx.notify();
         true
@@ -1422,7 +1337,6 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use model::{DiffOp, word_diff};
 
     #[test]
     fn outline_and_outline_titles_apply_and_merge_titles() {
@@ -1461,13 +1375,15 @@ mod tests {
     }
 
     #[test]
-    fn page_window_entry_thought_and_send_original_lifecycle() {
+    fn page_window_entry_and_thought_lifecycle() {
         let mut state = State::default();
         let win_op = PendingOp::PageWindow {
             id: 2,
             handle: Some("h-2".into()),
             auto_translate_poll: false,
         };
+        // Legacy archives may still carry a `rewritten` field; deserialization ignores it
+        // cleanly and displays the entry body text without exposing plugin metadata.
         let win_reply = json!({
             "action": "pageWindow",
             "handle": "h-2",
@@ -1502,9 +1418,48 @@ mod tests {
             state.apply_reply(&win_op, &Ok(win_reply)),
             ApplyOutcome::Updated
         );
-        assert_eq!(state.row(2).unwrap().window.entries.len(), 2);
+        let entries = &state.row(2).unwrap().window.entries;
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].entry_id, "u-1");
+        assert_eq!(entries[0].text, "Rewritten prompt");
 
-        // Full entry inspection.
+        // Full entry inspection (including legacy `rewritten` field tolerance).
+        let row = state.entry_mut(2, Some("h-2"));
+        row.inspecting_entry = Some("u-1".into());
+        row.loading_entry = true;
+        let legacy_user_op = PendingOp::Entry {
+            id: 2,
+            entry_id: "u-1".into(),
+        };
+        let legacy_user_reply = json!({
+            "action": "entry",
+            "handle": "h-2",
+            "entry": {
+                "entryId": "u-1",
+                "anchor": "anc-u1",
+                "kind": "user",
+                "text": "Rewritten prompt",
+                "hasDigest": false,
+                "translatable": false,
+                "rewritten": {
+                    "by": [{ "pluginId": "p1", "plugin": "Helper" }],
+                    "original": "Original prompt",
+                    "sentText": "Rewritten prompt"
+                },
+                "contentItems": [],
+                "locations": [],
+                "truncated": false
+            }
+        });
+        assert_eq!(
+            state.apply_reply(&legacy_user_op, &Ok(legacy_user_reply)),
+            ApplyOutcome::Updated
+        );
+        assert_eq!(
+            state.row(2).unwrap().full_entry.as_ref().unwrap().text,
+            "Rewritten prompt"
+        );
+
         let row = state.entry_mut(2, Some("h-2"));
         row.inspecting_entry = Some("tool-1".into());
         row.loading_entry = true;
@@ -1566,24 +1521,6 @@ mod tests {
         let tr = state.row(2).unwrap().thoughts.get("th-1").unwrap();
         assert_eq!(tr.view, ThoughtViewMode::Translation);
         assert_eq!(tr.translation.as_deref(), Some("检查缓存"));
-
-        // Send original.
-        let send_op = PendingOp::SendOriginal {
-            id: 2,
-            entry_id: "u-1".into(),
-        };
-        let send_reply = json!({
-            "action": "sendOriginal",
-            "handle": "h-2",
-            "entryId": "u-1",
-            "anchor": "anc-u1",
-            "sent": true
-        });
-        assert_eq!(
-            state.apply_reply(&send_op, &Ok(send_reply)),
-            ApplyOutcome::SentOriginal
-        );
-        assert!(state.row(2).unwrap().sent_original.contains("u-1"));
     }
 
     #[test]
@@ -1688,19 +1625,6 @@ mod tests {
         assert!(!state.row(0).unwrap().outputs.loading);
         state.drop_session(0);
         assert!(state.row(0).is_none());
-    }
-
-    #[test]
-    fn word_diff_handles_ascii_and_cjk() {
-        let parts = word_diff("检查上下文", "检查并验证上下文");
-        assert!(
-            parts
-                .iter()
-                .any(|p| p.op == DiffOp::Added && p.text.contains("并验证"))
-        );
-        let same = word_diff("hello world", "hello world");
-        assert_eq!(same.len(), 1);
-        assert_eq!(same[0].op, DiffOp::Equal);
     }
 
     #[test]

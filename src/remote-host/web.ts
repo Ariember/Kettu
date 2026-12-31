@@ -17,10 +17,7 @@ import {
   ARTIFACT_PERMISSIONS_POLICY,
   NO_LINK_LOOKUPS,
   SANDBOX_DIRECTIVE,
-  SANDBOX_FRAME_PATHS,
-  SANDBOX_SHELL_HTML,
   artifactCsp,
-  sandboxFrameHeaders,
 } from '@shared/artifact-policy'
 import { VIEWER_PREFIX, viewerBase, viewerPage } from '@shared/artifact-types'
 import { fileAnswer } from '@shared/byte-range'
@@ -295,7 +292,6 @@ export class WebServer {
     const url = URL.parse(request.url ?? '', 'http://host')
     const frame = url ? framePath(url.pathname) : null
     if (url && frame) return this.frame(request, response, frame, url.searchParams)
-    if (url?.pathname === SANDBOX_FRAME_PATHS.plugin) return pluginShell(request, response)
     const files = await this.load()
     const index = files?.get('/index.html')
     if (!files || !index) {
@@ -588,17 +584,6 @@ async function readRoot(
     files.set(`/${relative}`, { file, type })
   }
   return files
-}
-
-/** The empty document a plugin's own page or a card is written into, on an origin of its own. */
-function pluginShell(request: IncomingMessage, response: ServerResponse): void {
-  const body = Buffer.from(SANDBOX_SHELL_HTML)
-  response.writeHead(200, {
-    'Content-Type': 'text/html; charset=utf-8',
-    'Content-Length': body.length,
-    ...sandboxFrameHeaders('plugin'),
-  })
-  response.end(request.method === 'HEAD' ? undefined : body)
 }
 
 const MAX_ETAG_CACHE_ENTRIES = 512

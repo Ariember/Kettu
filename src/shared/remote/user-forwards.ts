@@ -44,6 +44,16 @@ export interface ActiveUserForwardTunnel {
   openedAt: number
 }
 
+/** Client-side loopback forward tunnel handle opened against a paired host's `core:forward`. */
+export interface RemoteForwardTunnel {
+  id: string
+  hostId: string
+  localHost: '127.0.0.1'
+  localPort: number
+  remotePort: number
+  createdAt: number
+}
+
 /** 主机侧受控回环端口转发的实时状态快照。 */
 export interface UserForwardsStatus {
   enabled: boolean

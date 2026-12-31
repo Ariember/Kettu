@@ -1,8 +1,30 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
+
+function archiveSignature(s) {
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        s.id,
+        s.origin,
+        s.parentId,
+        s.agentId,
+        s.projectPath,
+        s.projectOwner,
+        s.scratch,
+        s.archivedAt,
+        s.updatedAt,
+        s.title,
+        s.bot?.botId,
+        s.bot?.requestId,
+      ]),
+    )
+    .digest('hex')
+}
 
 // The actual sessions dispatcher and directory with a private fake port. All
 // mutation targets are in this Map, never on the user's host.
@@ -640,4 +662,464 @@ export async function verifyArchivedSettings({
     await service.close()
     await rm(profile, { recursive: true, force: true })
   }
+}
+
+export async function verifySearchArchivesHandoff({ ArchivedLibrary, validateSearchArchives }) {
+  // 1. Static import hygiene: live-sidecar.ts imports validateSearchArchives, so
+  // live-admin-archives.ts must not statically pull in heavy host modules.
+  const source = await readFile(new URL('./live-admin-archives.ts', import.meta.url), 'utf8')
+  for (const heavy of ['./live-account', './live-projects', './live-bots', 'json-file']) {
+    const staticRe = new RegExp(
+      `^\\s*import\\s+(?!type\\b)[^;\\n]*['"][^'"]*${heavy.replace('.', '\\.')}`,
+      'm',
+    )
+    assert.equal(staticRe.test(source), false, `unexpected static value import of ${heavy}`)
+  }
+
+  // 2. Cross-language SHA-256 signature parity check with Rust archive_signature().
+  const knownSig = archiveSignature({
+    id: 'arch-root',
+    origin: 'user',
+    parentId: null,
+    agentId: 'codex',
+    projectPath: '/ws/Orbit',
+    projectOwner: undefined,
+    scratch: false,
+    archivedAt: 5000,
+    updatedAt: 9000,
+    title: 'Deploy "v2" \\ Café',
+    bot: undefined,
+  })
+  assert.equal(knownSig, '342e7a6713c8bdc7492eb3ed810ba5dcb199a5796fd1fef272d78beee4939fa7')
+
+  // 3. Strict validation in validateSearchArchives.
+  const sigA = 'a'.repeat(64)
+  const sigB = 'b'.repeat(64)
+  const validBase = {
+    revision: 1,
+    ttlMs: 120_000,
+    items: [
+      { key: 0x1000_0001, id: 'first', signature: sigA, agent: 'codex', project: '/ws/Test' },
+      {
+        key: 0x1000_0002,
+        id: 'child',
+        signature: sigB,
+        ancestor: sigA,
+        agent: 'claude-code',
+        project: '/ws/Test',
+      },
+    ],
+    history: { key: 0x1000_0001, older: 15 },
+  }
+  validateSearchArchives(validBase)
+  validateSearchArchives({
+    revision: 2,
+    ttlMs: 0,
+    items: [{ key: 0x1000_0001, id: 'first', signature: sigA, agent: 'codex', project: '' }],
+    history: { key: 0x1000_0001, older: 0 },
+  })
+
+  const customProto = Object.create({ injected: true })
+  Object.assign(customProto, validBase)
+  for (const invalid of [
+    null,
+    undefined,
+    42,
+    'bad',
+    [],
+    new Map(),
+    customProto,
+    { ...validBase, rows: [] },
+    { ...validBase, entries: [] },
+    { ...validBase, revision: 0 },
+    { ...validBase, revision: -1 },
+    { ...validBase, revision: 1.5 },
+    { ...validBase, ttlMs: -1 },
+    { ...validBase, ttlMs: 300_001 },
+    { ...validBase, ttlMs: 0 }, // ttlMs=0 with 2 items must fail
+    { revision: 1, ttlMs: 0, items: [validBase.items[0]] }, // ttlMs=0 without history must fail
+    { ...validBase, items: [] },
+    {
+      ...validBase,
+      items: Array.from({ length: 151 }, (_, i) => ({
+        key: i + 1,
+        id: `s-${i}`,
+        signature: sigA,
+        agent: 'codex',
+        project: '/ws/Test',
+      })),
+    },
+    {
+      ...validBase,
+      items: [validBase.items[0], { ...validBase.items[0], id: 'other' }], // duplicate key
+    },
+    {
+      ...validBase,
+      items: [{ ...validBase.items[0], key: 0 }],
+    },
+    {
+      ...validBase,
+      items: [{ ...validBase.items[0], key: 0x1_0000_0000_0000 }],
+    },
+    {
+      ...validBase,
+      items: [{ ...validBase.items[0], deletable: true }],
+    },
+    {
+      ...validBase,
+      items: [{ ...validBase.items[0], owner: 'issued-project' }],
+    },
+    {
+      ...validBase,
+      items: [{ ...validBase.items[0], id: 'bad\nid' }],
+    },
+    {
+      ...validBase,
+      items: [{ ...validBase.items[0], signature: 'not-a-sha256' }],
+    },
+    {
+      ...validBase,
+      items: [{ ...validBase.items[0], signature: 'A'.repeat(64) }],
+    },
+    {
+      ...validBase,
+      items: [{ ...validBase.items[0], ancestor: sigA }], // self-ancestor rejected
+    },
+    {
+      ...validBase,
+      items: [{ ...validBase.items[0], ancestor: undefined }],
+    },
+    {
+      ...validBase,
+      items: [{ ...validBase.items[0], agent: 'fake-agent' }],
+    },
+    {
+      ...validBase,
+      items: [{ ...validBase.items[0], agent: 'not-an-agent' }],
+    },
+    {
+      ...validBase,
+      items: [{ ...validBase.items[0], project: '/ws/bad\x00path' }],
+    },
+    {
+      ...validBase,
+      items: [{ ...validBase.items[0], project: 'p'.repeat(4097) }],
+    },
+    {
+      ...validBase,
+      history: { key: 0x1000_9999, older: 5 }, // unknown history key
+    },
+    {
+      ...validBase,
+      history: { key: 0x1000_0001, older: null },
+    },
+    {
+      ...validBase,
+      history: { key: 0x1000_0001, older: -1 },
+    },
+    {
+      ...validBase,
+      history: { key: 0x1000_0001, older: 5, rows: [] },
+    },
+  ]) {
+    assert.throws(() => validateSearchArchives(invalid), /Invalid search archives/)
+  }
+
+  // 4. End-to-end Rust -> Node read-only handoff & hasActiveState() lifecycle.
+  const profile = await mkdtemp(join(tmpdir(), 'archive-handoff-'))
+  const project = join(profile, 'private-ancestor', 'Test')
+  const records = new Map()
+  const seed = (id, fields = {}) =>
+    records.set(id, {
+      id,
+      agentId: 'codex',
+      projectPath: project,
+      origin: 'user',
+      title: 'Title ' + id,
+      status: 'closed',
+      scratch: false,
+      parentId: null,
+      permissionCount: 0,
+      createdAt: 1,
+      updatedAt: 9,
+      archivedAt: 10,
+      pinnedAt: null,
+      ...fields,
+    })
+  seed('root', { title: 'Root archived' })
+  seed('child', { agentId: 'claude-code', parentId: 'root', archivedAt: null, title: 'Child' })
+  let snapshotProjectOverride = null
+  const pageCalls = []
+  const snapshotCalls = []
+  const ctx = {
+    profile,
+    projectForPin: () => undefined,
+    projectDirectory: {
+      forUnarchive: (h) => (h === 'issued' ? { path: project, archivedAt: 42 } : undefined),
+      syncArchived: () => {},
+    },
+    port: {
+      async request(method, params) {
+        if (method === 'sessions.summary') {
+          const summary = records.get(params.sessionId) ?? null
+          const related = params.sessionId === 'child' ? [records.get('root')] : []
+          return { summary, related }
+        }
+        if (method === 'sessions.snapshot') {
+          snapshotCalls.push(params.sessionId)
+          const base = records.get(params.sessionId)
+          return {
+            session: snapshotProjectOverride
+              ? { ...base, projectPath: snapshotProjectOverride }
+              : base,
+            older: 15,
+            entries: [
+              { kind: 'user', id: 'u-recent', content: [{ type: 'text', text: 'Recent' }] },
+            ],
+          }
+        }
+        if (method === 'sessions.page') {
+          pageCalls.push(params)
+          assert.equal(params.before, 15)
+          return {
+            entries: [{ kind: 'agent', id: 'a-old', markdown: 'Older page from Node' }],
+            older: null,
+          }
+        }
+        if (method === 'sessions.listArchived') {
+          return {
+            total: 1,
+            totalArchived: 1,
+            nextCursor: null,
+            items: [{ summary: records.get('root'), parentTitle: null, subSessionCount: 0 }],
+            projectFacets: [{ projectPath: project, count: 1 }],
+            agentFacets: [{ agentId: 'codex', count: 1 }],
+          }
+        }
+        if (method === 'sessions.list') return [...records.values()]
+        if (method === 'projects.list') return [{ name: 'Test', path: project, archivedAt: 42 }]
+        if (method === 'tasks.list') {
+          return [
+            {
+              id: 'task-arch-1',
+              title: 'Task',
+              workflowName: 'WF',
+              status: 'done',
+              projectPath: project,
+              archivedAt: 100,
+              updatedAt: 100,
+              steps: [],
+            },
+          ]
+        }
+        assert.fail(`unexpected method ${method}`)
+      },
+    },
+  }
+
+  const library = new ArchivedLibrary(ctx, profile, () => {})
+  try {
+    assert.equal(library.hasActiveState(), false)
+
+    const rootKey = 0x2000_0001
+    const childKey = 0x2000_0002
+    const exportedFromRust = {
+      revision: 1,
+      ttlMs: 120_000,
+      items: [
+        {
+          key: rootKey,
+          id: 'root',
+          signature: archiveSignature(records.get('root')),
+          agent: 'codex',
+          project,
+        },
+        {
+          key: childKey,
+          id: 'child',
+          signature: archiveSignature(records.get('child')),
+          ancestor: archiveSignature(records.get('root')),
+          agent: 'claude-code',
+          project,
+        },
+      ],
+      history: { key: rootKey, older: 15 },
+    }
+    library.restoreSearchArchives(exportedFromRust)
+    assert.equal(library.hasActiveState(), true)
+
+    // Continuing read(older: true) on the opened Rust key works on the same revision.
+    const olderPage = await library.handle({
+      request: 'read',
+      revision: 1,
+      key: rootKey,
+      older: true,
+    })
+    assert.equal(olderPage.revision, 1)
+    assert.equal(olderPage.key, rootKey)
+    assert.equal(olderPage.more, false)
+    assert.deepEqual(olderPage.entries, [{ kind: 'agent', text: 'Older page from Node' }])
+    assert.deepEqual(pageCalls, [{ sessionId: 'root', before: 15 }])
+
+    // Opening another search hit with read(older: false) works on the same revision.
+    const childPage = await library.handle({
+      request: 'read',
+      revision: 1,
+      key: childKey,
+      older: false,
+    })
+    assert.equal(childPage.revision, 1)
+    assert.equal(childPage.key, childKey)
+    assert.equal(childPage.more, true)
+    assert.deepEqual(childPage.entries, [{ kind: 'user', text: 'Recent' }])
+
+    // Read-only guarantee: restored search keys never authorize restore, review, or delete.
+    await assert.rejects(
+      () => library.handle({ request: 'restore', revision: 1, keys: [rootKey], confirmed: true }),
+      { code: 'invalid_request' },
+    )
+    library.restoreSearchArchives(exportedFromRust)
+    await assert.rejects(
+      () => library.handle({ request: 'review', revision: 1, keys: [rootKey] }),
+      { code: 'invalid_request' },
+    )
+    library.restoreSearchArchives(exportedFromRust)
+    await assert.rejects(
+      () => library.handle({ request: 'delete', revision: 1, nonce: 'forged', confirmed: true }),
+      { code: 'operation_restricted' },
+    )
+
+    // Even when management rows are populated at the same revision, restored search keys
+    // stay strictly inside searchRows and cannot authorize restore or review.
+    const listed = await library.handle({
+      request: 'list',
+      query: '',
+      project: 0,
+      agent: 0,
+      revision: 0,
+      more: false,
+    })
+    assert.equal(listed.items.length, 1)
+    library.restoreSearchArchives({ ...exportedFromRust, revision: listed.revision })
+    await assert.rejects(
+      () =>
+        library.handle({
+          request: 'restore',
+          revision: listed.revision,
+          keys: [rootKey],
+          confirmed: true,
+        }),
+      { code: 'operation_restricted' },
+    )
+    library.restoreSearchArchives({ ...exportedFromRust, revision: listed.revision })
+    await assert.rejects(
+      () => library.handle({ request: 'review', revision: listed.revision, keys: [rootKey] }),
+      { code: 'operation_restricted' },
+    )
+
+    // Re-restore on a clean library instance for projectPath, ancestor, expiry, and lifecycle checks.
+    library.close()
+    const fresh = new ArchivedLibrary(ctx, profile, () => {})
+    try {
+      fresh.restoreSearchArchives(exportedFromRust)
+      snapshotProjectOverride = join(profile, 'other-project')
+      await assert.rejects(
+        () => fresh.handle({ request: 'read', revision: 1, key: childKey, older: false }),
+        { code: 'conflict' },
+      )
+      snapshotProjectOverride = null
+
+      records.get('root').archivedAt = null
+      const snapsBefore = snapshotCalls.length
+      await assert.rejects(
+        () => fresh.handle({ request: 'read', revision: 1, key: childKey, older: false }),
+        { code: 'conflict' },
+      )
+      assert.equal(snapshotCalls.length, snapsBefore)
+      records.get('root').archivedAt = 10
+
+      // Expired search grant with open history (ttlMs: 0): older:true succeeds, then once
+      // exhausted hasActiveState() drops to false; older:false fails with conflict.
+      fresh.restoreSearchArchives({
+        revision: 1,
+        ttlMs: 0,
+        items: [exportedFromRust.items[0]],
+        history: { key: rootKey, older: 15 },
+      })
+      assert.equal(fresh.hasActiveState(), true)
+      const afterExpiryOlder = await fresh.handle({
+        request: 'read',
+        revision: 1,
+        key: rootKey,
+        older: true,
+      })
+      assert.equal(afterExpiryOlder.more, false)
+      assert.equal(fresh.hasActiveState(), false)
+      await assert.rejects(
+        () => fresh.handle({ request: 'read', revision: 1, key: rootKey, older: false }),
+        { code: 'conflict' },
+      )
+
+      // Unexpired search grant without history becomes inactive once TTL elapses.
+      fresh.restoreSearchArchives({
+        revision: 1,
+        ttlMs: 60_000,
+        items: [exportedFromRust.items[0]],
+      })
+      assert.equal(fresh.hasActiveState(), true)
+      const realNow = Date.now
+      try {
+        Date.now = () => realNow() + 120_000
+        assert.equal(fresh.hasActiveState(), false)
+        await assert.rejects(
+          () => fresh.handle({ request: 'read', revision: 1, key: rootKey, older: false }),
+          { code: 'conflict' },
+        )
+      } finally {
+        Date.now = realNow
+      }
+
+      // Cancel clears searchRows/history and drops hasActiveState() back to false.
+      fresh.restoreSearchArchives(exportedFromRust)
+      assert.equal(fresh.hasActiveState(), true)
+      await fresh.handle({ request: 'cancel', revision: 1 })
+      assert.equal(fresh.hasActiveState(), false)
+
+      // Management states keep hasActiveState() true, and expired removal does not pin awake.
+      await fresh.handle({ request: 'reviewProject', revision: 1, handle: 'issued' })
+      assert.equal(fresh.hasActiveState(), true)
+      try {
+        Date.now = () => realNow() + 90_000
+        assert.equal(fresh.hasActiveState(), false)
+      } finally {
+        Date.now = realNow
+      }
+      await fresh.handle({ request: 'cancel', revision: 1 })
+      assert.equal(fresh.hasActiveState(), false)
+
+      await fresh.handle({ request: 'listTasks' })
+      assert.equal(fresh.hasActiveState(), true)
+
+      fresh.close()
+      assert.equal(fresh.hasActiveState(), false)
+    } finally {
+      fresh.close()
+    }
+  } finally {
+    library.close()
+    await rm(profile, { recursive: true, force: true })
+  }
+}
+
+if (import.meta.main) {
+  const { withHostModules } = await import('./host-import.mjs')
+  await withHostModules(async (load) => {
+    const archives = await load('live-admin-archives.ts')
+    await verifySearchArchivesHandoff(archives)
+    const sessions = await load('live-sessions.ts')
+    const { SearchService } = await load('live-search.ts')
+    const { LiveServices } = await load('live-services.ts')
+    await verifyArchivedSettings({ ...sessions, SearchService, LiveServices })
+  })
+  console.log('Live admin archives checks passed.')
 }

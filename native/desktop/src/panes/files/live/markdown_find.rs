@@ -68,29 +68,6 @@ impl Workbench {
         if !is_markdown_path(parsed.path) {
             return None;
         }
-        let is_agent_tab = ws.agent_tabs.contains(&active.path);
-        let ext_key = crate::files_live::preview_extension_key(parsed.path);
-        let preview_entries = crate::files_live::match_file_preview_entries(
-            self.plugin_slots("file.preview"),
-            parsed.path,
-            is_agent_tab,
-            true,
-        );
-        let chosen_preview_key = self
-            .live_files
-            .plugin_slots
-            .preview_choices
-            .get(&ext_key)
-            .map(String::as_str);
-        if crate::files_live::resolve_file_preview_choice(
-            &preview_entries,
-            chosen_preview_key,
-            false,
-        )
-        .is_some()
-        {
-            return None;
-        }
         Some((index, active.path.clone()))
     }
 

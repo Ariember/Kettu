@@ -4,7 +4,6 @@
 import {
   botChats,
   type Bot,
-  type BotChannelGroupView,
   type BotChat,
   type BotRequest,
   type BotView,
@@ -74,20 +73,6 @@ export interface BotWebhookCallsResult {
   calls: BotWebhookDelivery[]
   /** The work those calls started or joined, for what it became. */
   requests: BotRequest[]
-  before: BotPageCursor | null
-}
-
-export interface BotChannelGroupsQuery {
-  botId: string
-  channelKey: string
-  before?: BotPageCursor | null
-  limit?: number
-}
-
-export interface BotChannelGroupsResult {
-  groups: BotChannelGroupView[]
-  /** The latest open chat of each of those groups. */
-  chats: BotChat[]
   before: BotPageCursor | null
 }
 

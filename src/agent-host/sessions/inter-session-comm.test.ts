@@ -1946,7 +1946,6 @@ describe('inter-session directive vs passive notification framing (#8045)', () =
     // 5. Delegated and automated sessions still disable default-mode user input:
     //    - local start_session (startedBy)
     //    - remote start_session (remoteStartedBy)
-    //    - plugin-started session (startedBy: plugin:...)
     //    - routine run (origin: 'routine')
     //    - native subagent (origin: 'subagent')
     const delegatedId = await sessions.startFromTool(parent.id, {
@@ -1978,18 +1977,6 @@ describe('inter-session directive vs passive notification framing (#8045)', () =
       expect((await sessions.open(remoteDelegated.id)).session.status).toBe('ready'),
     )
 
-    const pluginSessionId = await sessions.steering.start('demo-plugin', {
-      agentId: 'codex',
-      projectPath: '/repo',
-      prompt: 'Plugin automated task',
-    })
-    await vi.waitFor(() => expect(fake.prompts).toHaveLength(6))
-    expect(fake.openedOptions[5]?.options?.disableDefaultModeRequestUserInput).toBe(true)
-    fake.prompts[5]!.done.resolve({ stopReason: 'end_turn' })
-    await vi.waitFor(async () =>
-      expect((await sessions.open(pluginSessionId)).session.status).toBe('ready'),
-    )
-
     const routineRun = await sessions.createRun({
       agentId: 'codex',
       projectPath: '/repo',
@@ -1999,9 +1986,9 @@ describe('inter-session directive vs passive notification framing (#8045)', () =
       scope: { level: 'read', web: false },
       prompt: 'Run routine',
     })
-    await vi.waitFor(() => expect(fake.prompts).toHaveLength(7))
-    expect(fake.openedOptions[6]?.options?.disableDefaultModeRequestUserInput).toBe(true)
-    fake.prompts[6]!.done.resolve({ stopReason: 'end_turn' })
+    await vi.waitFor(() => expect(fake.prompts).toHaveLength(6))
+    expect(fake.openedOptions[5]?.options?.disableDefaultModeRequestUserInput).toBe(true)
+    fake.prompts[5]!.done.resolve({ stopReason: 'end_turn' })
     await vi.waitFor(async () =>
       expect((await sessions.open(routineRun.id)).session.status).toBe('ready'),
     )

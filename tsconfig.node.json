@@ -31,7 +31,6 @@
     "src/agent-host/**/*",
     "src/terminal-host/**/*",
     "src/device-host/**/*",
-    "src/plugin-host/**/*",
     "src/remote-host/**/*",
     "src/daemon/**/*"
   ],

@@ -148,9 +148,7 @@ impl Workbench {
 
     pub(crate) fn artifact_viewer_escape(&mut self, cx: &mut Context<Self>) -> bool {
         let state = &mut self.live_artifacts;
-        if state.plugin_menu_open {
-            state.plugin_menu_open = false;
-        } else if state.slides_presenting {
+        if state.slides_presenting {
             if state.slides_grid {
                 state.slides_grid = false;
             } else {

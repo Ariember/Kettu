@@ -7,7 +7,6 @@ import {
   hasCommunityLocaleText,
   itemText,
   mergeCommunityLocales,
-  pluginContentsLocales,
   resolveCommunityAbout,
   workflowLocalesToMarket,
   type CommunityItem,
@@ -19,7 +18,7 @@ function makeItem(overrides: Partial<CommunityItem> = {}): CommunityItem {
     handle: 'kettu-labs',
     slug: 'telegram-bot',
     name: 'Telegram Bot',
-    kind: 'agent-plugin',
+    kind: 'skill',
     description: 'Bidirectional Telegram Bot channel for Kettu Bots over direct long polling.',
     visibility: 'public',
     official: true,
@@ -36,7 +35,7 @@ function makeListing(overrides: Partial<MarketListing> = {}): MarketListing {
     handle: 'kettu-labs',
     slug: 'telegram-bot',
     name: 'Telegram Bot',
-    kind: 'agent-plugin',
+    kind: 'skill',
     description: 'Bidirectional Telegram Bot channel for Kettu Bots over direct long polling.',
     about:
       'Bidirectional Telegram Bot channel for Kettu Bots over direct long polling without exposing a public port.',
@@ -227,21 +226,18 @@ describe('mergeCommunityLocales & local package locale adapters', () => {
       },
     })
 
-    const merged = mergeCommunityLocales(
-      item,
-      pluginContentsLocales({
-        titles: { 'zh-CN': '本地插件中文名', en: 'Local Plugin EN' },
-        descriptions: { 'zh-CN': '本地中文短简介' },
-      }),
-    )
+    const merged = mergeCommunityLocales(item, {
+      'zh-CN': { title: '本地技能中文名', description: '本地中文短简介' },
+      en: { title: 'Local Skill EN' },
+    })
 
     expect(merged.locales?.['zh-cn']).toEqual({
-      title: '本地插件中文名',
+      title: '本地技能中文名',
       description: '本地中文短简介',
       about: '云端中文长简介',
     })
     expect(merged.locales?.en).toEqual({
-      title: 'Local Plugin EN',
+      title: 'Local Skill EN',
     })
   })
 

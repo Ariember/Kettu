@@ -67,7 +67,7 @@ describe('collectLocalSkillFolders', () => {
       { kind: 'skill', localPath: '/Users/me/.agents/skills/alpha' },
       { kind: 'theme', localPath: '/Users/me/themes/nord' },
       { kind: 'skill', localPath: '/Users/me/.agents/skills/beta' },
-      { kind: 'agent-plugin', localPath: '/Users/me/plugins/demo' },
+      { kind: 'workflow', localPath: '/Users/me/workflows/demo' },
       { kind: 'skill', localPath: '/Users/me/.agents/skills/gamma' },
       { kind: 'skill', localPath: '/Users/me/.agents/skills/beta' },
       { kind: 'skill', localPath: '' },

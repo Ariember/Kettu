@@ -448,18 +448,6 @@ describe('turnPhase and writingEntryId boundary parity', () => {
       },
     },
     {
-      label: 'plugin_denial',
-      entry: {
-        kind: 'plugin_denial',
-        id: 'pd:1',
-        pluginId: 'plug-1',
-        plugin: 'Plugin',
-        request: 'Write file',
-        reason: 'Denied',
-        after: 'a:1',
-      },
-    },
-    {
       label: 'remote_delegation',
       entry: {
         kind: 'remote_delegation',

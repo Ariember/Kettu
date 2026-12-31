@@ -12,7 +12,6 @@ import type {
 import type { Locale } from '@shared/locale'
 import type { MarketAccount, MarketCall, MarketCallAnswer } from '@shared/market-publish'
 import type { McpInstallEntry } from '@shared/mcp-discovery'
-import type { PluginRecallList } from '@shared/plugin-recalls'
 import type { ProjectFolderMove } from '@shared/project-move'
 import { isDirectStatus, isPort } from '@shared/remote/address'
 import type { DiscoveryRequestEvent } from '@shared/remote/discovery'
@@ -196,11 +195,10 @@ export interface HostsOptions {
   themeCall?(call: unknown): Promise<ThemeCallAnswer>
   /** The installed protocol converter's binary, downloaded first when missing. */
   ensureProtocolBridge?(onProgress: (percent: number) => void): Promise<string>
-  /** Keeps a plugin's secret in the key store, or clears it; null once the store holds it. */
+  /** Imports discovered MCP servers into the daemon's settings and key store. */
   installMcp?(entries: McpInstallEntry[]): Promise<string | null>
   /** Makes the key store's backup key if it has none: null once it is there, else why not. */
   mcpBackupKey?(): Promise<string | null>
-  pluginSecret?(pluginId: unknown, key: unknown, value: unknown): Promise<string | null>
   /** Keeps a Bot webhook entry's secret in the key store, or clears it; null once it holds it. */
   botWebhookSecret?(entryId: unknown, value: unknown): Promise<string | null>
   botChannelSecret?(connectionId: unknown, values: unknown): Promise<string | null>
@@ -209,10 +207,6 @@ export interface HostsOptions {
   firstStart?(harnesses: unknown): void
   /** The user started a session with this agent, or switched one to it. */
   agentUsed?(agentId: unknown): void
-  /** The themes plugins bring changed, so the daemon reads them again. */
-  pluginThemes?(): void
-  /** The recalls of malicious plugins, for the native ones the daemon runs. */
-  pluginRecalls?(list: PluginRecallList): void
   /** The host's X25519 private key, in base64, for the remote host alone. */
   privateKey: string
   /** Standalone device X25519 private key (base64) for outbound connections; disables client when absent. */
@@ -267,8 +261,6 @@ export interface HostsOptions {
   syncPeerNotified?(notification: RemoteSyncPeerNotificationWire): void
   /** Inbound sync master key handoff confirmation prompt (auto-approved when high trust is on). */
   syncHandoffConfirm?(prompt: RemoteSyncHandoffConfirmPrompt): void
-  /** Emitted when the agent-host enabled third-party sync backend plugin list changes. */
-  pluginSyncBackendsChanged?(): void
   /** Emitted when self-hosted relay capability probing finishes or updates. */
   ownRelayCapsChanged?(): void
   /** Optional overrides for sub-host RPC timeouts (defaults to shared timeout constants). */

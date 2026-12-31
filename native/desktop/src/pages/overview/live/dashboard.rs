@@ -38,7 +38,6 @@ enum Anchor {
     Idle,
     Away,
     Empty,
-    Plugins,
 }
 
 impl VirtualRows {
@@ -420,7 +419,6 @@ impl Workbench {
         self.sync_overview_viewer(Some(&model), cx);
         self.sync_overview_layout(cx);
         if !inbox {
-            self.sync_overview_plugin_cards(cx);
             self.prepare_overview_inspector(&model, window, cx);
         }
         let top = self.dashboard_bar(&model, width, cx);

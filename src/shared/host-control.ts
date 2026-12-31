@@ -31,7 +31,6 @@ import type { MediaGrantRecord } from './media'
 import type { NotificationSoundScenario } from './notification-sounds'
 import type { Platform } from './platform'
 import type { PlanLimitNoticeLevel } from './plan-limits'
-import type { PluginSystemAnswer, PluginSystemCall, PluginSystemEvent } from './plugin-system'
 import type { PortError } from './port-rpc'
 import type { ProtocolBridgeFailureCode } from './protocol-bridge'
 import type { DeviceActivity, PairedVia } from './remote/activity'
@@ -65,12 +64,6 @@ import type {
   HostSyncSnapshot,
 } from './config-sync-bridge'
 import type { PluginRecallList } from './plugin-recalls'
-import type { PluginRemoteAnswer, PluginRemoteCall } from './plugin-remote'
-import type {
-  PluginSyncBackendAnswer,
-  PluginSyncBackendCall,
-  PluginSyncBackendInfo,
-} from './plugin-sync'
 import type { ClientForwardTunnel, RemoteTransferItem } from './remote/transfers'
 import type { ActiveUserForwardTunnel, DiscoveredLoopbackPort } from './remote/user-forwards'
 import type { InboxRecentItem } from './remote/inbox'
@@ -209,11 +202,9 @@ export type MainToHost =
       values: Record<string, Record<string, string>>
       oauth?: Record<string, string>
       agentEnv?: Record<string, Record<string, string>>
-      // The secrets the plugins declare, by plugin id then key; read by the plugin's own script only.
-      pluginSecrets?: Record<string, Record<string, string>>
       // The secrets of Bots' webhook entries, by entry id; they only check calls' signatures.
       botWebhookSecrets?: Record<string, string>
-      // Each Bot channel connection's credentials, by connection id; read by its plugin only.
+      // Stored Bot channel connection credentials, by connection id.
       botChannelSecrets?: Record<string, Record<string, string>>
       // The key that seals the backups of agents' MCP files, once host:mcp-backup-key made one.
       backupKey?: string
@@ -291,7 +282,6 @@ export type MainToHost =
     }
   | { type: 'host:power'; state: 'suspend' | 'resume' }
   // The window's color mode, right after host:init at every start and whenever it changes.
-  | { type: 'host:color-mode'; mode: 'light' | 'dark' }
   // On Windows, whether the computer runs on battery, for its load; sent at start and on change.
   | { type: 'host:battery'; onBattery: boolean }
   /** `verbose`: detailed records, which the debug level alone does not write. */
@@ -322,10 +312,6 @@ export type MainToHost =
   | { type: 'reveal-path-result'; callId: number; ok: boolean }
   // `host:open-browser` 的应答：主进程是否成功在宿主机系统默认浏览器中打开链接。
   | { type: 'open-browser-result'; callId: number; ok: boolean }
-  // The answer to a host:plugin-system: what a plugin asked of the system, done or why not.
-  | { type: 'plugin-system-result'; callId: number; answer: PluginSystemAnswer }
-  // The user clicked a plugin's notification, or pressed a combination a plugin holds.
-  | { type: 'plugin-system-event'; event: PluginSystemEvent }
   // The answer to a host:resolve-proxy: PAC proxy string from the OS/Chromium proxy stack, or null.
   | { type: 'proxy-result'; callId: number; proxy: string | null }
   // How far the download a host:protocol-bridge started has come, 0 to 100.
@@ -343,8 +329,6 @@ export type MainToHost =
   | { type: 'settings-result'; callId: number; answer: SettingsCallAnswer }
   // The answer to a host:theme-call.
   | { type: 'theme-result'; callId: number; answer: ThemeCallAnswer }
-  // The answer to a host:plugin-secret: null once the key store holds the change, else why not.
-  | { type: 'plugin-secret-result'; callId: number; error: string | null }
   // The answer to a host:bot-webhook-secret: null once the key store holds the change, else why not.
   | { type: 'bot-webhook-secret-result'; callId: number; error: string | null }
   // The answer to a host:bot-channel-secret: null once the key store holds the change, else why not.
@@ -375,8 +359,6 @@ export type MainToHost =
   | { type: 'host:device-handed-back'; sessionId: string; durationMs: number }
   // The user handed back a terminal the session's agent started.
   | { type: 'host:terminal-handed-back'; sessionId: string; durationMs: number }
-  // The plugin host is ready to accept the agent host's connection.
-  | { type: 'host:plugin-port'; socketPath: string }
   // Result of a cross-computer Bot bridge call returned from main.
   | { type: 'bot-remote-result'; callId: number; answer: BotRemoteAnswer }
   // Remote host online/offline and session state updates forwarded from main to BotManager.
@@ -402,18 +384,6 @@ export type MainToHost =
   | { type: 'host:sync-apply-request'; requestId: number; request: HostSyncApplyRequest }
   // Before a quit: a synced change the host still holds back is told now, then host:sync-changes.
   | { type: 'host:sync-changes-request'; requestId: number }
-  // 主进程调用 agent-host 执行已启用第三方同步后端插件的 `sync.*` 事件，由 host:sync-backend-result 应答。
-  | { type: 'host:sync-backend-call'; requestId: number; call: PluginSyncBackendCall }
-  // 主进程向 agent-host 返回插件远程数据原语调用结果。
-  | { type: 'plugin-remote-result'; callId: number; answer: PluginRemoteAnswer }
-  // 主进程将来自远端配对主机的同插件 Tier 2 轻量消息派发给 agent-host。
-  | {
-      type: 'host:plugin-remote-message'
-      pluginId: string
-      fromHostId: string
-      channel: string
-      payload: unknown
-    }
   | { type: 'file-access-probe-result'; callId: number; status: FileAccessStatus }
   | {
       type: 'file-access-pick-copy-result'
@@ -454,11 +424,10 @@ export interface SettingsSnapshot {
   facts: SettingFacts
 }
 
-/** `plugins`: the change is the plugin service's own, the only one that may remove a plugin's items. */
+/** `copies`: the change is the skill service's own patch. */
 export type SettingsCall =
   | { kind: 'read' }
-  // `plugins` and `copies` are for the plugin and skill services' own patches.
-  | { kind: 'change'; patch: SettingsPatch; plugins?: true; copies?: true }
+  | { kind: 'change'; patch: SettingsPatch; copies?: true }
   | { kind: 'addAgent'; harnessId: HarnessId; name: string; configDir: string }
 
 /** The snapshot after the call, or why the owner refused the change, which changed nothing. */
@@ -470,9 +439,8 @@ export interface HostThemeSummary {
   id: string
   name: string
   active: boolean
-  source: 'builtin' | 'marketplace' | 'plugin' | 'file' | 'github'
+  source: 'builtin' | 'marketplace' | 'file' | 'github'
   listingId?: string
-  pluginId?: string
   handle?: string
   official?: boolean
   github?: ThemeGithubSource
@@ -937,9 +905,6 @@ export type HostToMain =
   | { type: 'host:reveal-path'; callId: number; path: string; isDirectory: boolean }
   // 请求主进程在宿主机系统默认浏览器中打开受信任的 http(s) 登录链接；由 open-browser-result 应答。
   | { type: 'host:open-browser'; callId: number; url: string }
-  // What a plugin's script asks of the system, which only main reaches; answered by
-  // plugin-system-result.
-  | { type: 'host:plugin-system'; callId: number; call: PluginSystemCall }
   // Ask main to bring the desktop window back to the foreground after a browser OAuth callback settles.
   | { type: 'host:focus-window' }
   // Ask main or the daemon to resolve the OS system proxy for an http(s) URL; answered by proxy-result.
@@ -947,15 +912,6 @@ export type HostToMain =
   // Ask main or the daemon for the installed protocol converter, downloading it first when missing;
   // answered by protocol-bridge-result, after protocol-bridge-progress while it downloads.
   | { type: 'host:protocol-bridge'; callId: number }
-  // Keeps a plugin's secret in the key store, or with a null value clears it; with a null key it
-  // clears every secret of the plugin. Answered by plugin-secret-result, after host:market-keys.
-  | {
-      type: 'host:plugin-secret'
-      callId: number
-      pluginId: string
-      key: string | null
-      value: string | null
-    }
   // Keeps a Bot webhook entry's secret in the key store, or with a null value clears it.
   // Answered by bot-webhook-secret-result, after host:market-keys.
   | { type: 'host:bot-webhook-secret'; callId: number; entryId: string; value: string | null }
@@ -990,11 +946,7 @@ export type HostToMain =
   | { type: 'host:computer-hold'; hold: ComputerHold | null }
   // Null when no session holds a window, or the driver could not find it.
   | { type: 'host:computer-frame'; requestId: number; frame: ComputerFrame | null }
-  // Whether a plugin's script needs the plugin host; answered by host:plugin-port once it runs.
-  | { type: 'host:plugin-host'; run: boolean }
-  // The index of the themes plugins bring changed, so the themes are read again.
-  | { type: 'host:plugin-themes' }
-  // The recalls of malicious plugins as last read, for the native ones, which main or the daemon runs.
+  // The recalls of malicious native components as last read, for the native ones, which main or the daemon runs.
   | { type: 'host:plugin-recalls'; list: PluginRecallList }
   // Append one host-local Managed SSH audit record to ssh-audit.jsonl.
   | { type: 'host:ssh-audit'; record: SshAuditRecord }
@@ -1025,23 +977,10 @@ export type HostToMain =
   // Something cloud sync covers may have changed in the agent host's stores.
   | { type: 'host:sync-local-changed' }
   | { type: 'host:sync-changes'; requestId: number }
-  // agent-host 推送当前已启用插件的同步后端列表与权限快照（插件启停/增删或语言变化时触发）。
-  | {
-      type: 'host:plugin-state'
-      syncBackends: PluginSyncBackendInfo[]
-      permissions: Record<string, string[]>
-      titles?: Record<string, string>
-    }
-  // agent-host 回传第三方同步后端插件执行 `sync.*` 事件的校验结果。
-  | { type: 'host:sync-backend-result'; requestId: number; answer: PluginSyncBackendAnswer }
   // Answer to host:storage-rebuild-search-request after the thread workers finish rebuilding search.db.
   | { type: 'host:storage-rebuild-search'; requestId: number; ok: boolean; error?: string }
   // Answer to host:prepare-agent-remove-request once the agent process and refreshes have settled.
   | { type: 'host:prepare-agent-remove'; requestId: number; ok: boolean; error?: string }
-  // agent-host 向主进程发起插件远程数据原语调用（`remote.*`），由 plugin-remote-result 应答。
-  | { type: 'host:plugin-remote-call'; callId: number; pluginId: string; call: PluginRemoteCall }
-  // 插件被禁用或卸载时，通知主进程关闭该插件在 remote-host 中残留的全部端口隧道。
-  | { type: 'host:plugin-tunnels-close'; pluginId: string }
   // Ask main to probe macOS Full Disk Access from a fresh child process.
   | { type: 'host:file-access-probe'; callId: number }
   // Ask main to open the single-file picker and copy the picked file into session attachment storage.
@@ -1481,16 +1420,6 @@ export type MainToRemoteHost =
   | { type: 'remote-host:sync-handoff-confirm'; prompt: RemoteSyncHandoffConfirmPrompt }
   // 对出向 `remote-host:sync-handoff-request` 的应答。
   | { type: 'remote-host:sync-handoff-result'; requestId: number; result: RemoteSyncHandoffResult }
-  // 对 `remote-host:plugin-remote-call` 的应答。
-  | { type: 'remote-host:plugin-remote-result'; requestId: number; answer: PluginRemoteAnswer }
-  // 收到对端已配对主机发往本机同 ID 插件的 Tier 2 轻量消息。
-  | {
-      type: 'remote-host:plugin-remote-message'
-      pluginId: string
-      fromHostId: string
-      channel: string
-      payload: unknown
-    }
   | { type: 'remote-host:reset'; requestId: number }
   // The answer to remote-host:admin-call under the same id.
   | ({ type: 'remote-host:admin-result'; requestId: number } & AdminAnswer)
@@ -1520,21 +1449,6 @@ export type MainToRemoteHost =
   | { type: 'remote-host:window-pace'; windowId: number; paceMs: number }
   // 回答 remote-host:delegate-daemon：返回代签发的 daemon 凭证或失败原因。
   | ({ type: 'remote-host:daemon-delegated'; requestId: number } & DelegateDaemonAnswer)
-  // 主进程向 remote-host 同步已启用插件的权限快照与标题（用于 PluginStreamBus 鉴权与活跃隧道展示）。
-  | {
-      type: 'remote-host:plugin-permissions'
-      permissions: Record<string, string[]>
-      titles?: Record<string, string>
-    }
-  // 主进程向 remote-host 转发插件远程数据原语调用，由 remote-host:plugin-remote-result 应答。
-  | {
-      type: 'remote-host:plugin-remote-call'
-      requestId: number
-      pluginId: string
-      call: PluginRemoteCall
-    }
-  // 插件被禁用或卸载时，要求 remote-host 立即关闭该插件归属的全部端口隧道。
-  | { type: 'remote-host:plugin-tunnels-close'; pluginId: string }
   // 内置客户端端口隧道：打开、关闭、列举与探测远端主机监听端口。
   | {
       type: 'remote-host:client-tunnel-open'
@@ -1867,16 +1781,6 @@ export type RemoteHostToMain =
   | { type: 'remote-host:sync-handoff-confirm'; prompt: RemoteSyncHandoffConfirmPrompt }
   // 对出向 `remote-host:sync-handoff-request` 的应答。
   | { type: 'remote-host:sync-handoff-result'; requestId: number; result: RemoteSyncHandoffResult }
-  // 对 `remote-host:plugin-remote-call` 的应答。
-  | { type: 'remote-host:plugin-remote-result'; requestId: number; answer: PluginRemoteAnswer }
-  // 收到对端已配对主机发往本机同 ID 插件的 Tier 2 轻量消息。
-  | {
-      type: 'remote-host:plugin-remote-message'
-      pluginId: string
-      fromHostId: string
-      channel: string
-      payload: unknown
-    }
   | { type: 'remote-host:reset'; requestId: number }
   | { type: 'remote-host:stop-serving'; requestId: number }
   | { type: 'remote-host:stopped' }

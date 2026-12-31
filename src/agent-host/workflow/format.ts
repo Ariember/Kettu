@@ -240,7 +240,7 @@ function readTools(value: unknown, path: string, p: Problems): WorkflowStep['too
   return tools
 }
 
-/** A step's role: the reference of a role, a name or a plugin's name and the role's, or null. */
+/** A step's role: the reference of a role, or null. */
 function readRole(value: unknown, path: string, p: Problems): string | null {
   if (value === undefined || value === null) return null
   if (typeof value !== 'string' || !TOOL_NAME.test(value)) {

@@ -1,5 +1,5 @@
 // The language a Marketplace listing's text is shown in, and how long one of its lines may be.
-// Every kind of listing (plugin, skill, MCP server, workflow, theme, avatar pack) and every place
+// Every kind of listing (skill, MCP server, workflow, theme, avatar pack, card) and every place
 // that shows one (lists, search, item pages, the publish page) resolves its text here, so a line
 // is always one whole text in one language.
 

@@ -10,7 +10,6 @@ const ctx = (platform: CatalogContext['platform']): CatalogContext => ({
   agents: [{ id: 'codex', name: 'Codex', harnessId: 'codex' }],
   harnesses: [{ id: 'codex', name: 'Codex' }],
   modes: {},
-  plugins: [],
 })
 
 describe('the systems a setting is for', () => {

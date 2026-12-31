@@ -55,11 +55,7 @@ import type { BotWorkPermissionSnapshot } from '../sessions/deps'
 import type { LeavingBotChats, MovedBotChats } from '../sessions/moved-bot-chats'
 import type { ToolDelivery } from '../session-tools/types'
 import type { LogFn } from '../storage'
-import type {
-  BotChannelCredentials,
-  BotChannelPluginTransport,
-  LegacyChannelSettings,
-} from './channels/manager'
+import type { BotChannelCredentials, BotChannelTransport } from './channels/manager'
 import type { TurnOrigin } from '../turn-origin'
 import type { ChatTurn } from './channel-chats'
 import type { BotWorkChange } from './delivery'
@@ -300,8 +296,6 @@ export interface BotSessionBridge {
    * `agents.pi.permissionModes !== true`). Returns `null` for all other sessions (fail-closed).
    */
   nativeCallerLevel?(sessionId: string): BotGrantLevel | null
-  /** How far the user lets a plugin's sessions with the agent go, for a job it hands to a Bot. */
-  pluginCeiling?(pluginId: string, agentId: AgentId): Promise<ModeRank>
   /** Bot ownership metadata for a local session, if it belongs to a Bot. */
   botRefOf?(sessionId: string): BotSessionRef | null
   /** Applies updated Bot `model` / `effort` settings to an already-live idle main session. */
@@ -572,11 +566,9 @@ export interface BotManagerDeps {
   sessions: BotSessionBridge
   /** What some Bot's sessions may use over SSH may have changed. */
   sshAccessChanged?(): void
-  channelPlugins?: BotChannelPluginTransport
+  channelTransport?: BotChannelTransport
   /** Each Bot channel connection's credentials in the home computer's key store. */
   channelCredentials?: BotChannelCredentials
-  /** What older channel plugin versions kept in their own settings, to hand to one Bot. */
-  legacyChannelSettings?: LegacyChannelSettings
   remote?(call: BotRemoteCall): Promise<BotRemoteAnswer>
   /** Notifies the host process when local Bots start or stop needing remote host/session events. */
   onRemoteEventsNeeded?(needed: boolean): void

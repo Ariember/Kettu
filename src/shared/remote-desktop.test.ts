@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { isOtherHostMethod } from './host-sessions'
-import { describePermission, isPluginPermission } from './plugins'
+import { isNativePluginPermission } from './native-plugins'
 import {
   avcCodecFromConfig,
   decodeRemoteDesktopVideoFrame,
@@ -48,15 +48,11 @@ describe('remote-desktop protocol codecs & validators', () => {
     expect(isRemoteDesktopNoticeCode('unknown_notice')).toBe(false)
   })
 
-  it('declares desktop.control as a high-risk plugin permission', () => {
-    expect(isPluginPermission('desktop.control')).toBe(true)
-    expect(describePermission('desktop.control')).toEqual({
-      permission: 'desktop.control',
-      risk: 'high',
-      nameKey: 'plugin.permission.desktopControl.name',
-      descriptionKey: 'plugin.permission.desktopControl.description',
-      params: {},
-    })
+  it('declares desktop.control as a recognized native plugin permission', () => {
+    expect(isNativePluginPermission('desktop.control')).toBe(true)
+    expect(isNativePluginPermission('remote.stream')).toBe(true)
+    expect(isNativePluginPermission('remote.hosts')).toBe(true)
+    expect(isNativePluginPermission('unknown.perm')).toBe(false)
   })
 
   it('round-trips 24-byte Big-Endian rd/video packets for all 4 frame kinds and large timestamps', () => {

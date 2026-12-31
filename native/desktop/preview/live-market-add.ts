@@ -1,10 +1,10 @@
 // Unified Marketplace "+ Add" & "Import from your agents" live service (`add.*`).
 // Aligns with upstream SmartAddDialog (add-dialogs.tsx + market-add-host.tsx) and
 // ImportFromAgentsDialog (import-dialog.tsx + @shared/marketplace-import):
-// - Multi-kind GitHub/URL and Local folder/file/.zip discovery across plugins, skills,
+// - Multi-kind GitHub/URL and Local folder/file/.zip discovery across skills,
 //   MCP bundles (.mcpb), MCP servers, local avatar packs and workflows.
 // - Direct workflow installation for staged valid handles. Other kinds
-//   hand off to their existing native GPUI flows (plugin consent preview, skill preview,
+//   hand off to their existing native GPUI flows (skill preview,
 //   local .mcpb bundle installer and manual MCP paste/review).
 // - Unified "Import from your agents" scan & batch import combining external MCP servers
 //   (through LiveMcpInstall.approve on local host) and external agent skills.
@@ -54,11 +54,9 @@ const MAX_DESC_CHARS = 1_024
 const MAX_PROBLEM_CHARS = 1_024
 const MAX_STAGED_HANDLES = 512
 
-const VALID_KINDS = new Set<PublishableKind>(['agent-plugin', 'skill', 'mcp-server', 'workflow'])
+const VALID_KINDS = new Set<PublishableKind>(['skill', 'mcp-server', 'workflow'])
 
-export function isDesktopMarketKind(
-  kind: unknown,
-): kind is Exclude<PublishableKind, 'theme' | 'avatar-pack'> {
+export function isDesktopMarketKind(kind: unknown): kind is 'skill' | 'mcp-server' | 'workflow' {
   return VALID_KINDS.has(kind as PublishableKind)
 }
 
@@ -431,9 +429,9 @@ function projectSummary(summary: MarketInspectSummary | undefined): WireAddInspe
   const raw = summary ?? {}
   return {
     script: raw.script === true,
-    tools: typeof raw.tools === 'number' && Number.isFinite(raw.tools) ? Math.max(0, raw.tools) : 0,
-    views: typeof raw.views === 'number' && Number.isFinite(raw.views) ? Math.max(0, raw.views) : 0,
-    permissionsCount: Array.isArray(raw.permissions) ? raw.permissions.length : 0,
+    tools: 0,
+    views: 0,
+    permissionsCount: 0,
     steps: typeof raw.steps === 'number' && Number.isFinite(raw.steps) ? Math.max(0, raw.steps) : 0,
     waits: typeof raw.waits === 'number' && Number.isFinite(raw.waits) ? Math.max(0, raw.waits) : 0,
     fileCount:

@@ -34,11 +34,6 @@ import {
   type OwnRelayCapabilitiesLike,
 } from './live-bot-account-context'
 import type { RemoteEvent, RemoteHub } from './live-remote-hub'
-import {
-  answerUnboundPluginRemoteCall,
-  type LivePluginRemote,
-  type PluginRemoteHost,
-} from './live-plugin-remote'
 import { PreviewError } from './protocol'
 import type { HostRequester } from './replica'
 
@@ -47,13 +42,11 @@ export type { BotAccountContextBindings, BotAccountTokenSource, BotOwnRelaySecre
 export type RemoteCallHost = Pick<
   AgentHost,
   'hostBridgeResult' | 'hostBridgeEvent' | 'botRemoteResult' | 'botRemoteEvent'
-> &
-  Partial<PluginRemoteHost>
+>
 
 export interface LiveRemoteCallsOptions {
   perHostTimeoutMs?: number
   hostName?: () => string
-  pluginRemote?: LivePluginRemote
   settings?: { snapshot(): SettingsFile }
   ownRelayCapabilities?: OwnRelayCapabilitiesLike
   ownRelayProbeWaitMs?: number
@@ -339,7 +332,6 @@ export function answerUnboundRemoteCall(
   host: Partial<RemoteCallHost>,
   message: HostToMain,
 ): boolean {
-  if (answerUnboundPluginRemoteCall(host, message)) return true
   switch (message.type) {
     case 'host:bridge-call':
       if (!Number.isSafeInteger(message.callId)) return true
@@ -384,7 +376,6 @@ export class LiveRemoteCalls {
   private readonly closeSignal: Promise<void>
   private readonly hostName: () => string
   private readonly perHostTimeoutMs: number | undefined
-  private readonly pluginRemote: LivePluginRemote | undefined
   private readonly settings: { snapshot(): SettingsFile } | undefined
   private readonly ownRelayCapabilities: OwnRelayCapabilitiesLike
   private readonly ownRelayProbeWaitMs: number | undefined
@@ -399,7 +390,6 @@ export class LiveRemoteCalls {
   ) {
     this.hostName = options.hostName ?? hostname
     this.perHostTimeoutMs = options.perHostTimeoutMs
-    this.pluginRemote = options.pluginRemote
     this.settings = options.settings
     this.ownRelayCapabilities = options.ownRelayCapabilities ?? new OwnRelayCapabilities()
     this.ownRelayProbeWaitMs = options.ownRelayProbeWaitMs
@@ -446,21 +436,11 @@ export class LiveRemoteCalls {
   bind(host: RemoteCallHost): void {
     if (this.closed) return
     this.attachHost(host)
-    if (
-      this.pluginRemote &&
-      typeof host.pluginRemoteResult === 'function' &&
-      typeof host.deliverPluginRemoteMessage === 'function'
-    ) {
-      this.pluginRemote.bind(host as PluginRemoteHost)
-    }
   }
 
   handle(host: RemoteCallHost, message: HostToMain): boolean {
     if (!this.closed && !this.host && hasEventReceivers(host)) {
       this.attachHost(host)
-    }
-    if (this.pluginRemote?.handle(host, message)) {
-      return true
     }
     switch (message.type) {
       case 'host:bridge-events':
@@ -511,10 +491,7 @@ export class LiveRemoteCalls {
     for (const abort of [...this.pending.values()]) abort()
     this.pending.clear()
     this.resolveClose()
-    await Promise.allSettled([
-      ...(this.pluginRemote ? [this.pluginRemote.close()] : []),
-      ...this.inFlight,
-    ])
+    await Promise.allSettled([...this.inFlight])
   }
 
   private attachHost(host: RemoteCallHost): void {

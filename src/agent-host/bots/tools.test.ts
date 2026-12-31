@@ -2769,7 +2769,6 @@ describe('list_bot_channel_targets and send_bot_channel_message (#7500)', () => 
     expect(await list({})).not.toContain('cannotSend')
     const replyOnly = { proactiveSend: null, cannotSend: 'reply_only' } as const
     expect(await list(replyOnly)).toContain('cannotSend=this channel can only answer messages')
-    expect(await list({ ...replyOnly, updatePluginId: 'p1' })).toContain('an update of its plugin')
     expect(await list({ cannotSend: 'needs_thread' })).toContain('threadId')
   })
 

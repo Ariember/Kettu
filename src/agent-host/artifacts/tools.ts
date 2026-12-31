@@ -50,7 +50,6 @@ import {
 } from '@shared/artifact-comments'
 import { CLI_AGENTS_DEFAULT_LABEL, CLI_AGENTS_STARTER } from '@shared/cli-agents'
 import { isExternalStarter } from '@shared/external-mcp'
-import { pluginOfStarter } from '@shared/plugin-caller'
 import {
   ARTIFACT_TYPES,
   type ArtifactTypeInfo,
@@ -65,7 +64,6 @@ import { readSource, SourceError } from './sources'
 import { HostError } from '../errors'
 import { CanvasUnsavedError } from './live-canvas'
 import { ArtifactError, type ArtifactStore, type FoundVersion, type SessionTurn } from './store'
-import type { PluginTemplate, PluginTemplates } from './plugin-templates'
 import { ArtifactTypes, ContentError } from './types/registry'
 import { prepareDiagramFromStore } from './diagram-files'
 import { checkNewDiagramRefs } from './embedded-diagrams'
@@ -107,16 +105,13 @@ export interface ExternalCallerInfo {
   starterId: string
   /** 客户端展示名（如 `claude-code`、`cursor` 或 `External MCP`）。 */
   label: string
-  /** 接入传输类型；`plugin` 为插件脚本经 `tools.call` 发起。 */
-  transport: 'bridge' | 'http' | 'plugin'
+  /** 接入传输类型。 */
+  transport: 'bridge' | 'http'
 }
 
 /** How a caller without a session says which project a tool works in, for the error that asks. */
-export function projectHint({ transport }: ExternalCallerInfo): string {
-  return transport === 'plugin'
-    ? 'Name the project in the call: tools.call(name, input, { project }).'
-    : 'Connect from a registered project folder (stdio bridge) or pass the X-Kettu-Project HTTP header.'
-}
+const projectHint =
+  'Connect from a registered project folder (stdio bridge) or pass the X-Kettu-Project HTTP header.'
 
 /**
  * The session a call is from, and its project or scratch folder: all it reaches, and the working
@@ -137,8 +132,6 @@ export interface ArtifactToolsDeps {
   store: ArtifactStore
   /** A session's title, null for one without a title, or undefined for one Kettu forgot. */
   sessionTitle(sessionId: string): string | null | undefined
-  /** The title of the plugin that wrote an artifact; null for one that is gone. */
-  pluginTitle?(pluginId: string): string | null
   /**
    * The session's running turn, compared by identity, so that what it reads or writes counts as
    * using the artifact only while that same turn runs. Null between turns.
@@ -148,8 +141,6 @@ export interface ArtifactToolsDeps {
   platform?: Platform
   /** The type packages; the built-in ones by default. */
   types?: ArtifactTypes
-  /** The templates of the plugins that are on; without it no template is listed. */
-  templates?: Pick<PluginTemplates, 'list' | 'starters'>
   /**
    * A session made a document: the path in its project it was also saved at and is kept in sync
    * with, or null when the host saves no new document into its project.
@@ -333,14 +324,6 @@ const FORMAT: Schema = {
   type: 'integer',
   minimum: 1,
   description: "The version of the type's content format.",
-}
-const TEMPLATE: Schema = {
-  type: 'string',
-  maxLength: 200,
-  description:
-    "A plugin's template that list_artifact_types lists; its type is the template's. The " +
-    'artifact begins from its starter files, and the files you give replace the ones of the ' +
-    'same path.',
 }
 
 export const TOOLS: Tool[] = [
@@ -597,8 +580,7 @@ export const TOOLS: Tool[] = [
     description:
       'Lists the types an artifact can be made from, such as a document, a slide deck, a sheet or a ' +
       'diagram, which ' +
-      "Oinas shows with a viewer of its own and exports, and the templates of the user's plugins, " +
-      'each of a type and marked with its plugin; read_artifact_type explains one.',
+      'Oinas shows with a viewer of its own and exports; read_artifact_type explains one.',
     inputSchema: object({}),
     outputSchema: output({
       types: {
@@ -611,8 +593,6 @@ export const TOOLS: Tool[] = [
             format: FORMAT,
             entry: { type: 'string', description: 'The file holding the content.' },
             exports: { type: 'array', items: { type: 'string' } },
-            template: { type: 'string', description: 'The template id, for one of a plugin.' },
-            plugin: { type: 'string', description: 'The plugin a template comes from.' },
           },
           ['type', 'title', 'summary', 'format', 'entry', 'exports'],
         ),
@@ -625,12 +605,10 @@ export const TOOLS: Tool[] = [
     title: 'Read artifact type',
     description:
       'Returns how to write an artifact of a type: its guidance, or one of its reference pages ' +
-      'when reference names it, and with template what that template adds. Read the guidance ' +
-      'before create_artifact_from_type.',
+      'when reference names it. Read the guidance before create_artifact_from_type.',
     inputSchema: object(
       {
         type: TYPE,
-        template: TEMPLATE,
         reference: {
           type: 'string',
           maxLength: 64,
@@ -639,22 +617,16 @@ export const TOOLS: Tool[] = [
       },
       ['type'],
     ),
-    outputSchema: output(
-      {
-        type: TYPE,
-        format: FORMAT,
-        entry: { type: 'string' },
-        text: { type: 'string' },
-        references: {
-          type: 'array',
-          items: object({ name: { type: 'string' }, title: { type: 'string' } }, ['name', 'title']),
-        },
-        template: { type: 'string' },
-        plugin: { type: 'string' },
-        starter_files: { type: 'array', items: { type: 'string' } },
+    outputSchema: output({
+      type: TYPE,
+      format: FORMAT,
+      entry: { type: 'string' },
+      text: { type: 'string' },
+      references: {
+        type: 'array',
+        items: object({ name: { type: 'string' }, title: { type: 'string' } }, ['name', 'title']),
       },
-      ['template', 'plugin', 'starter_files'],
-    ),
+    }),
     annotations: { ...ON_ARTIFACTS, readOnlyHint: true },
   },
   {
@@ -662,12 +634,11 @@ export const TOOLS: Tool[] = [
     title: 'Create artifact from type',
     description:
       'Makes a new artifact of a type at version 1 from its content files, checked against the ' +
-      "type's format; a refusal says what to fix. read_artifact_type explains the files. With " +
-      "template it begins from a plugin's starter files, and files is only what you change.",
-    inputSchema: object(
-      { type: TYPE, template: TEMPLATE, title: TITLE, files: filesSchema('typed'), note: NOTE },
-      ['type', 'title'],
-    ),
+      "type's format; a refusal says what to fix. read_artifact_type explains the files.",
+    inputSchema: object({ type: TYPE, title: TITLE, files: filesSchema('typed'), note: NOTE }, [
+      'type',
+      'title',
+    ]),
     outputSchema: output({
       id: ID,
       version: VERSION,
@@ -1199,18 +1170,6 @@ function failure(error: ToolError): CallToolResult {
   }
 }
 
-/** What a template says to the agent that reads it, before its type's own guidance. */
-function templateText(template: PluginTemplate): string {
-  const starts =
-    template.files.length > 0
-      ? `It begins from ${template.files.map((file) => file.path).join(', ')}; give files only ` +
-        'for what you change or add, each replacing the starter file of its path.'
-      : 'It has no starter files; write them as the type says.'
-  return `Template ${template.id} of the plugin ${template.plugin} makes a ${template.type}: ${template.summary} ${template.guidance} ${starts}`
-    .replace(/\s+/g, ' ')
-    .trim()
-}
-
 export class ArtifactTools {
   /** When each session's latest writes were made, for the rate limit. */
   private readonly writes = new Map<string, number[]>()
@@ -1293,12 +1252,9 @@ export class ArtifactTools {
         args(input, [])
         return this.listTypes()
       case 'read_artifact_type':
-        return this.readType(args(input, ['type', 'template', 'reference']))
+        return this.readType(args(input, ['type', 'reference']))
       case 'create_artifact_from_type':
-        return this.createFromType(
-          caller,
-          args(input, ['type', 'template', 'title', 'files', 'note']),
-        )
+        return this.createFromType(caller, args(input, ['type', 'title', 'files', 'note']))
       default:
         throw new Error(`Unknown tool ${name}`)
     }
@@ -1349,8 +1305,6 @@ export class ArtifactTools {
     if (sessionId === null || sessionId === NO_SESSION) return 'user'
     if (sessionId === CLI_AGENTS_STARTER) return CLI_AGENTS_DEFAULT_LABEL
     if (isExternalStarter(sessionId)) return 'External MCP'
-    const pluginId = pluginOfStarter(sessionId)
-    if (pluginId !== null) return this.deps.pluginTitle?.(pluginId) ?? 'A plugin'
     const known = this.deps.sessionTitle(sessionId)
     if (known === undefined) return 'Deleted session'
     return known ?? 'Untitled session'
@@ -1367,9 +1321,7 @@ export class ArtifactTools {
   /** 创建产物必须落入明确的项目目录，禁止生成 `project: ''` 孤儿产物。 */
   private requireProject(caller: Caller): string {
     if (caller.external && caller.project === '') {
-      throw invalid(
-        `Creating an artifact outside a session needs a project. ${projectHint(caller.external)}`,
-      )
+      throw invalid(`Creating an artifact outside a session needs a project. ${projectHint}`)
     }
     return caller.project
   }
@@ -1660,7 +1612,7 @@ export class ArtifactTools {
     if (caller.external && dir === '') {
       throw new ToolError(
         'invalid',
-        `${path}: reading a source file needs a project’s folder. ${projectHint(caller.external)}`,
+        `${path}: reading a source file needs a project’s folder. ${projectHint}`,
       )
     }
     try {
@@ -2243,25 +2195,6 @@ export class ArtifactTools {
     return name
   }
 
-  /** The template `o.template` names, or null when it names none; it must be of the type given. */
-  private async templateOf(o: Args): Promise<PluginTemplate | null> {
-    if (isBlankOptional(o.template)) return null
-    const found =
-      typeof o.template === 'string'
-        ? (await this.deps.templates?.list())?.find((template) => template.id === o.template)
-        : undefined
-    if (!found || !this.types.get(found.type)) {
-      throw invalid(
-        `There is no template ${JSON.stringify(o.template).slice(0, 100)}; ` +
-          'list_artifact_types lists them.',
-      )
-    }
-    if (!isBlankOptional(o.type) && o.type !== found.type) {
-      throw invalid(`The template ${found.id} makes a ${found.type}; give that as type.`)
-    }
-    return found
-  }
-
   private async listTypes(): Promise<CallToolResult> {
     const types: Record<string, unknown>[] = this.types.list().map((type) => ({
       type: type.name,
@@ -2271,37 +2204,14 @@ export class ArtifactTools {
       entry: CONTENT_ENTRIES[type.name],
       exports: [...type.exports],
     }))
-    const templates = ((await this.deps.templates?.list()) ?? []).filter((template) =>
-      this.types.get(template.type),
-    )
-    for (const template of templates) {
-      types.push({
-        type: template.type,
-        title: template.title,
-        summary: template.summary,
-        format: this.types.current(template.type),
-        entry: CONTENT_ENTRIES[template.type],
-        exports: [...this.types.exports(template.type)],
-        template: template.id,
-        plugin: template.plugin,
-      })
-    }
-    const lines = types.map((type) =>
-      type.template
-        ? `Template ${String(type.template)} of the plugin ${String(type.plugin)}, a ` +
-          `${String(type.type)}: ${String(type.summary)}`
-        : `${String(type.type)}: ${String(type.summary)}`,
-    )
-    return result(
-      `${lines.join(' ')} Read one with read_artifact_type before you make it` +
-        `${templates.length > 0 ? ', giving template for a template' : ''}.`,
-      { types },
-    )
+    const lines = types.map((type) => `${String(type.type)}: ${String(type.summary)}`)
+    return result(`${lines.join(' ')} Read one with read_artifact_type before you make it.`, {
+      types,
+    })
   }
 
   private async readType(o: Args): Promise<CallToolResult> {
-    const template = await this.templateOf(o)
-    const name = template ? template.type : this.typeOf(o)
+    const name = this.typeOf(o)
     const type = this.types.get(name)!
     const references = Object.entries(type.references).map(([key, page]) => ({
       name: key,
@@ -2319,7 +2229,6 @@ export class ArtifactTools {
       text = type.references[reference]!.text
     } else {
       text += ` References: ${references.map((page) => `${page.name} (${page.title})`).join(', ')}.`
-      if (template) text = `${templateText(template)} ${text}`
     }
     return result(text, {
       type: name,
@@ -2327,39 +2236,16 @@ export class ArtifactTools {
       entry: CONTENT_ENTRIES[name],
       text,
       references,
-      ...(template
-        ? {
-            template: template.id,
-            plugin: template.plugin,
-            starter_files: template.files.map((file) => file.path),
-          }
-        : {}),
     })
   }
 
   private async createFromType(caller: Caller, o: Args): Promise<CallToolResult> {
-    const template = await this.templateOf(o)
-    const name = template ? template.type : this.typeOf(o)
+    const name = this.typeOf(o)
     const input = { title: title(o), note: note(o) }
-    if ((o.files === undefined || o.files === null || isEmptyArray(o.files)) && !template) {
+    if (o.files === undefined || o.files === null || isEmptyArray(o.files)) {
       throw invalid(`Give files, ${CONTENT_ENTRIES[name]} among them.`)
     }
-    const given = fileSpecs(o, false, template !== null)
-    let specs: FileSpec[] = given
-    if (template) {
-      let starters: { path: string; data: Buffer }[]
-      try {
-        starters = await this.deps.templates!.starters(template)
-      } catch (error) {
-        throw invalid(`The template ${template.id} could not be read: ${(error as Error).message}`)
-      }
-      specs = [
-        ...starters
-          .filter((file) => !given.some((spec) => spec.path === file.path))
-          .map((file): FileSpec => ({ path: file.path, bytes: file.data })),
-        ...given,
-      ]
-    }
+    const specs = fileSpecs(o, false, false)
     const project = this.requireProject(caller)
     const type = { name, format: this.types.current(name) }
     return this.limited(caller, async () => {
@@ -2379,7 +2265,6 @@ export class ArtifactTools {
         name === 'document' ? ((await this.deps.documentCreated?.(id)) ?? null) : null
       return result(
         `Created ${id} version ${version} from the ${name} type` +
-          `${template ? ` and the template ${template.id} of the plugin ${template.plugin}` : ''}` +
           `${filesText(draft.files)}. Oinas shows it with its viewer; change it with ` +
           `update_artifact.${placesText(id, places, 'Its places')}` +
           notesText(draft.notes) +

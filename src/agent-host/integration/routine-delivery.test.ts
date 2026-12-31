@@ -1,13 +1,11 @@
 // Where a Bot's Routine sends its results: only to the chat its owner picked, as long as the Bot may
 // still write there, and nothing but the owner's own call sets or changes that chat.
 
-import { mkdir, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { botChannelKey, PLUGIN_BOT_CHANNEL_EVENTS } from '@shared/plugin-bot-channels'
 import type { RoutineDelivery } from '@shared/routine-delivery'
 import type { RoutineDraft } from '@shared/routines'
 import {
@@ -15,24 +13,18 @@ import {
   type PortableRoutineItem,
 } from '../../host-services/sync/provider'
 import type { ArtifactService } from '../artifacts/service'
+import { BOT_CHANNEL_EVENTS, type BotChannelDefinition } from '../bots/channels/types'
 import type { BotManager } from '../bots/manager'
-import type { PluginHostClient } from '../plugin-runtime/client'
-import type { InstalledBotChannel } from '../plugins/service'
 import type { RoutinesManager } from '../routines/manager'
 import { FakeAppServer, turn } from '../testing/fake-app-server'
 import { startTestHost, type TestHost, type TestPort } from '../testing/harness'
-import { tempFolder } from '../testing/temp'
 
 vi.setConfig({ testTimeout: 60_000 })
 
-const PLUGIN = 'p111111111111'
-const CHANNEL = botChannelKey(PLUGIN, 'telegram')
-const TELEGRAM: InstalledBotChannel = {
+const CHANNEL = 'plugin:telegram:telegram'
+const TELEGRAM: BotChannelDefinition = {
   channelKey: CHANNEL,
-  pluginId: PLUGIN,
-  pluginName: 'telegram-bot',
-  pluginTitle: 'Telegram',
-  pluginIcon: null,
+  title: 'Telegram',
   channel: {
     id: 'telegram',
     title: { en: 'Telegram' },
@@ -42,8 +34,6 @@ const TELEGRAM: InstalledBotChannel = {
       ownerIdentity: 'platform',
     },
   },
-  permissions: ['bots.bridge'],
-  missingRequiredSettings: [],
 }
 
 /** As the log's masking knows it; each test host has a home folder of its own. */
@@ -54,8 +44,6 @@ const PRIVATE = { channelKey: CHANNEL, chatId: 'dm-1' }
 
 interface Inside {
   channelSecretsPushed(held: Record<string, Record<string, string>>): void
-  plugins: { botChannels(): InstalledBotChannel[] }
-  pluginHost: PluginHostClient
   routines: RoutinesManager
   artifactService: ArtifactService
   bots: BotManager
@@ -93,22 +81,26 @@ async function startHost(answer: string | null = RESULT) {
   const inside = host.host as unknown as Inside
   const sent: Sent[] = []
   const answerSend = (event: string, payload: unknown) => {
-    if (event === PLUGIN_BOT_CHANNEL_EVENTS.send) {
+    if (event === BOT_CHANNEL_EVENTS.send) {
       sent.push(payload as Sent)
       return [{ ok: true, messageId: `out-${sent.length}` }]
     }
     return [{ ok: true, identity: { id: '111', label: 'Dev bot' } }]
   }
-  vi.spyOn(inside.plugins, 'botChannels').mockReturnValue([TELEGRAM])
-  vi.spyOn(inside.pluginHost, 'activate').mockResolvedValue(undefined)
-  vi.spyOn(inside.pluginHost, 'deliverEvent').mockResolvedValue(undefined)
-  vi.spyOn(inside.pluginHost, 'hook').mockImplementation(async (_id, event, payload) =>
+  const deliver = vi.fn(async () => {})
+  const hook = vi.fn(async (_channelKey: string, event: string, payload: unknown) =>
     answerSend(event, payload),
   )
-  vi.spyOn(inside.pluginHost, 'hookReply').mockImplementation(async (_id, event, payload) => ({
+  const hookReply = vi.fn(async (_channelKey: string, event: string, payload: unknown) => ({
     answers: answerSend(event, payload),
     errors: [],
   }))
+  inside.bots.channels.setTransport({
+    channels: () => [TELEGRAM],
+    deliver,
+    hook,
+    hookReply,
+  })
   inside.channelSecretsPushed({})
   const window = host.connect()
   await window.request('projects.add', { path: host.project })
@@ -134,8 +126,7 @@ async function startHost(answer: string | null = RESULT) {
     .connections!.find((item) => item.botId === botId)!.id
   let count = 0
   const say = (text: string, over: Record<string, unknown> = {}) =>
-    bots.channels.handlePluginInbound(PLUGIN, {
-      channel: 'telegram',
+    bots.channels.receiveInbound(CHANNEL, {
       connection,
       dedupId: `m-${++count}`,
       messageId: `m-${count}`,
@@ -190,6 +181,7 @@ async function startHost(answer: string | null = RESULT) {
     bots,
     botId,
     sent,
+    transport: { deliver, hook, hookReply },
     say,
     inGroup,
     makeRoutine,
@@ -290,8 +282,8 @@ describe('the chat a Routine sends its results to', () => {
     expect(h.sent[0]!.payload.body).toContain('Upstream 500')
     // Nor does an alert of the failure reach the owner's private chat by the way replies go.
     await new Promise((done) => setTimeout(done, 100))
-    const { hook, hookReply, deliverEvent } = h.inside.pluginHost
-    const out = [hook, hookReply, deliverEvent].flatMap((each) => vi.mocked(each).mock.calls)
+    const { hook, hookReply, deliver } = h.transport
+    const out = [...hook.mock.calls, ...hookReply.mock.calls, ...deliver.mock.calls]
     expect(JSON.stringify(out)).toContain('Morning check failed')
     expect(JSON.stringify(out)).not.toContain('Routine failed')
   })
@@ -461,51 +453,6 @@ describe('nothing but the owner’s own call sets or changes that chat', () => {
       .call(caller, 'routines.setDelivery', { routineId: h.id, to: OTHER })
       .catch(() => ({ isError: true }))
     expect(answer).toMatchObject({ isError: true })
-    expect(await h.chats()).toEqual({ 'Morning check': PICKED })
-  })
-
-  it('a plugin', async () => {
-    const h = await picked({ pluginHost: true })
-    const folder = await tempFolder('kettu-routine-delivery-')
-    await mkdir(folder, { recursive: true })
-    await writeFile(
-      path.join(folder, 'main.js'),
-      `exports.api = (name, ...args) => kettu.call(name, ...args)`,
-    )
-    await writeFile(
-      path.join(folder, 'plugin.json'),
-      JSON.stringify({
-        $schema: 'https://agent-plugins.org/schemas/1.1.0/plugin.schema.json',
-        name: 'night-shift',
-        version: '1.0.0',
-        extensions: {
-          'sh.kettu': {
-            format: 1,
-            api: 1,
-            script: './main.js',
-            permissions: ['tools', 'automation', 'bots.manage'],
-            actions: [{ id: 'go', title: { en: 'Go' } }],
-          },
-        },
-      }),
-    )
-    const source = { kind: 'local' as const, path: folder }
-    const { token } = await h.window.request('plugins.inspect', { source })
-    const { id: plugin } = await h.window.request('plugins.install', { token })
-    await h.inside.pluginHost.activate(plugin, 'action:go')
-    const api = (name: string, ...args: unknown[]) =>
-      h.inside.pluginHost.call(plugin, 'api', [name, ...args]) as Promise<{ failed?: boolean }>
-    const where = { project: h.host.project }
-
-    const refused = async (call: Promise<{ failed?: boolean }>) =>
-      expect(await call.catch(() => ({ failed: true }))).toMatchObject({ failed: true })
-    await refused(api('routines.setDelivery', { routineId: h.id, to: OTHER }))
-    await refused(api('tools.call', 'create_routine', { ...NEW, deliverTo: OTHER }, where))
-    const change = { routine: h.id, prompt: 'x' }
-    await refused(api('tools.call', 'update_routine', { ...change, deliverTo: OTHER }, where))
-    expect(await api('tools.call', 'update_routine', change, where)).toMatchObject({
-      failed: false,
-    })
     expect(await h.chats()).toEqual({ 'Morning check': PICKED })
   })
 

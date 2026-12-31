@@ -226,7 +226,7 @@ Commands:
   sync now [--accept-reset]    Run a bidirectional E2EE sync immediately (or accept a remote vault reset)
   sync on|off                  Enable or pause E2EE cloud sync
   sync domain <name> on|off    Enable or disable a specific sync domain
-  sync backend <id>            Switch sync backend (kettu-cloud, own-relay, or plugin id)
+  sync backend <id>            Switch sync backend (kettu-cloud or own-relay)
   sync auto-trust on|off       Auto-approve paired device key handoff over Noise
   sync gate on|off             Require explicit approval for synced executable assets
   sync reset --yes             Reset the encrypted remote sync vault and increment generation
@@ -975,7 +975,7 @@ function parseSync(rest: string[], yes: boolean): Command {
   }
   if (action === 'backend') {
     if (arg1 === undefined) {
-      return { kind: 'usage', message: 'Name a backend id (kettu-cloud, own-relay, or plugin id)' }
+      return { kind: 'usage', message: 'Name a backend id (kettu-cloud or own-relay)' }
     }
     if (arg2 !== undefined) return { kind: 'usage', message: `Unexpected argument ${quote(arg2)}` }
     return { kind: 'sync-set-backend', backendId: arg1 }

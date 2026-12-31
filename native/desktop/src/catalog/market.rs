@@ -77,7 +77,7 @@ impl DiscoverGroup {
 
     fn purpose(item: &MarketItem) -> Self {
         match (item.kind, item.tile) {
-            (MarketKind::Plugin, _) => Self::Bots,
+            (MarketKind::Native, _) => Self::Bots,
             (_, TileBrand::DesignTeal | TileBrand::Figma) => Self::Design,
             (_, TileBrand::Notion) => Self::Documents,
             _ => Self::Development,
@@ -89,7 +89,7 @@ fn discover_items<'a>(items: &'a [MarketItem], demo: bool, query: &str) -> Vec<&
     let mut visible: Vec<_> = items
         .iter()
         .filter(|it| {
-            it.kind != MarketKind::Plugin && it.is_discoverable(demo) && it.matches_query(query)
+            it.kind != MarketKind::Native && it.is_discoverable(demo) && it.matches_query(query)
         })
         .collect();
     if !query.trim().is_empty() {
@@ -98,7 +98,7 @@ fn discover_items<'a>(items: &'a [MarketItem], demo: bool, query: &str) -> Vec<&
                 !item.verified,
                 match item.kind {
                     MarketKind::Mcp => 0,
-                    MarketKind::Plugin => 1,
+                    MarketKind::Native => 1,
                     MarketKind::Skill => 2,
                     MarketKind::Workflow => 3,
                 },
@@ -241,11 +241,6 @@ impl Workbench {
                 self.catalog.market_view = MarketSubView::Directory;
                 self.catalog.market_space = MarketSpace::Discover;
                 self.catalog.discover_kind = MarketKindFilter::All;
-            }
-            RailNavTarget::Plugins => {
-                self.catalog.market_view = MarketSubView::Directory;
-                self.catalog.market_space = MarketSpace::Discover;
-                self.catalog.discover_kind = MarketKindFilter::Plugins;
             }
             RailNavTarget::Skills => {
                 self.catalog.market_view = MarketSubView::Directory;
@@ -1591,12 +1586,7 @@ mod tests {
         for kind in ["mcp-server", "workflow", "skill"] {
             assert!(live::community_matches_filter(kind, MarketKindFilter::All));
         }
-        let kinds = [
-            MarketKind::Plugin,
-            MarketKind::Mcp,
-            MarketKind::Skill,
-            MarketKind::Workflow,
-        ];
+        let kinds = [MarketKind::Mcp, MarketKind::Skill, MarketKind::Workflow];
         for kind in kinds {
             assert_eq!(
                 MarketKindFilter::ALL
@@ -1613,10 +1603,21 @@ mod tests {
                 2
             );
         }
+        assert!(MarketKindFilter::All.matches(MarketKind::Native));
+        assert!(InstalledFilter::All.matches(MarketKind::Native));
+        let items = initial_market_items();
+        for kind in kinds {
+            assert!(items.iter().any(|item| item.kind == kind));
+        }
+        let mut native = items.iter().filter(|item| item.kind == MarketKind::Native);
+        let desktop = native.next().expect("remote desktop stays available");
+        assert_eq!(desktop.id, crate::catalog::data::REMOTE_DESKTOP_PLUGIN_ID);
+        assert_eq!(desktop.tile, TileBrand::RemoteDesktop);
+        assert!(native.next().is_none());
         assert!(
-            initial_market_items()
+            items
                 .iter()
-                .all(|item| kinds.contains(&item.kind))
+                .all(|item| kinds.contains(&item.kind) || item.id == desktop.id)
         );
     }
 

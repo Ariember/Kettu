@@ -22,16 +22,6 @@ const RAW = `https://raw.githubusercontent.com/ada/kit/${COMMIT}`
 const BLOB = `https://github.com/ada/kit/blob/${COMMIT}`
 
 const SKILL = '---\nname: tidy-notes\ndescription: Tidies notes. Keeps the links.\n---\n\n# Tidy\n'
-const PLUGIN = {
-  $schema: 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json',
-  name: 'issue-kit',
-  version: '1.2.0',
-  description: 'Reads issues.',
-  license: 'Apache-2.0',
-  homepage: 'https://kit.example',
-  keywords: ['git', 'issues'],
-  extensions: { 'sh.kettu': { format: 1, title: 'Issue Kit' } },
-}
 const SERVER = {
   name: 'io.example/notes',
   title: 'Notes',
@@ -213,44 +203,19 @@ describe('the download', () => {
 })
 
 describe('the items of a repository', () => {
-  const claude = JSON.stringify({ name: 'lint-kit', version: '1.0.0', description: 'Lints.' })
-
-  it('are those its Claude Code marketplace lists, never outside the repository', async () => {
-    const { publish } = setup({
-      '.claude-plugin/marketplace.json': JSON.stringify({
-        name: 'kit',
-        plugins: [
-          { name: 'lint-kit', source: './plugins/lint' },
-          { name: 'out', source: '../../etc' },
-          { name: 'elsewhere', source: { source: 'github', repo: 'eve/kit' } },
-          { name: 'notes', source: './more' },
-        ],
-      }),
-      'plugins/lint/.claude-plugin/plugin.json': claude,
-      'plugins/lint/skills/x/SKILL.md': SKILL,
-      'more/one/SKILL.md': SKILL,
-      'unlisted/SKILL.md': SKILL,
-    })
-    const { candidates } = await publish.plan({ url: 'ada/kit' })
-    expect(candidates?.map(({ kind, name, subpath }) => [kind, name, subpath])).toEqual([
-      ['agent-plugin', 'Lint kit', 'plugins/lint'],
-      ['skill', 'tidy-notes', 'more/one'],
-    ])
-  })
-
-  it('include avatar packs, MCP bundles and harness plugins found by walking it', async () => {
+  it('include avatar packs, skills, and MCP bundles found by walking it', async () => {
     const zip = new JSZip()
     zip.file('manifest.json', JSON.stringify({ name: 'notes', version: '1.0.0' }))
     const { publish } = setup({
       'faces/avatars.json': '{}',
-      'codex/.codex-plugin/plugin.json': claude,
+      'skills/notes/SKILL.md': SKILL,
       'bundles/notes.mcpb': await zip.generateAsync({ type: 'nodebuffer' }),
     })
     const { candidates } = await publish.plan({ url: 'ada/kit' })
     expect(candidates).toMatchObject([
       { kind: 'mcp-server', subpath: 'bundles/notes.mcpb', name: 'notes', version: '1.0.0' },
-      { kind: 'agent-plugin', subpath: 'codex' },
       { kind: 'avatar-pack', subpath: 'faces' },
+      { kind: 'skill', subpath: 'skills/notes' },
     ])
   })
 })
@@ -328,34 +293,12 @@ describe('the fields of an item', () => {
     expect(manifest.locales?.['zh-CN']?.readme).toBe(readmes!['zh-CN'])
   })
 
-  it('of a Kettu plugin', async () => {
-    const { ask, origins, listing } = await plan({
-      'plugin.json': JSON.stringify(PLUGIN),
-      'CHANGELOG.md': '# Changes\n\n## [1.2.0] - 2026-01-01\n\n- Faster\n\n## 1.1.0\n\n- Older\n',
-    })
-    expect(ask).toMatchObject({ version: '1.2.0', notes: '- Faster' })
-    expect(listing).toMatchObject({
-      license: 'Apache-2.0',
-      homepage: 'https://kit.example',
-      category: 'development',
-      tags: ['git', 'issues'],
-    })
-    const file = { file: 'plugin.json' }
-    expect(origins).toMatchObject({
-      version: file,
-      license: file,
-      homepage: file,
-      category: file,
-      notes: { file: 'CHANGELOG.md' },
-    })
-  })
-
   it('keep a fenced example whole in the notes the changelog gives', async () => {
     const part =
       'Upgrade steps\n```sh\n# Install the new CLI\nnpm install example@2\n```\n- Also fixes startup.'
     const { ask, origins } = await plan({
-      'plugin.json': JSON.stringify(PLUGIN),
-      'CHANGELOG.md': `## 1.2.0\n${part}\n## 1.1.0\n- Older\n`,
+      'server.json': JSON.stringify(SERVER),
+      'CHANGELOG.md': `## 2.0.0\n${part}\n## 1.1.0\n- Older\n`,
     })
     expect(ask?.notes).toBe(part)
     expect(origins?.notes).toEqual({ file: 'CHANGELOG.md' })
@@ -393,11 +336,9 @@ describe('the fields of an item', () => {
 
   it('take the version and notes a release gives what names none', async () => {
     const url = 'https://github.com/ada/kit/releases/tag/v3.1.0'
-    const unversioned = { ...PLUGIN, version: undefined }
     for (const files of [
       { 'SKILL.md': SKILL },
       { 'theme.json': JSON.stringify(THEME) },
-      { 'plugin.json': JSON.stringify(unversioned) },
     ] as Files[]) {
       const { ask, origins, problems, sent } = await plan(files, url)
       expect(problems).toEqual([])
@@ -430,18 +371,6 @@ describe('the fields of an item', () => {
     const bare = await plan(theme)
     expect(bare.ask?.item.description).toBe('A kit from GitHub.')
     expect(bare.origins?.description).toEqual({ repository: true })
-  })
-
-  it('of a Claude Code plugin, kept for the plugin it converts into', async () => {
-    const { publish } = setup({
-      '.claude-plugin/plugin.json': JSON.stringify({ name: 'lint', license: 'MIT' }),
-    })
-    const plan = await publish.plan({ url: 'ada/kit' })
-    expect(plan.convertible).toBe('claude-code')
-    expect(staging.githubOf(plan.stagedPath!)?.manifest).toMatchObject({
-      path: '.claude-plugin/plugin.json',
-      license: 'MIT',
-    })
   })
 
   it('leave the publish as it was while GitHub answers nothing but the archive', async () => {
@@ -791,10 +720,10 @@ describe('a listing that follows its repository', () => {
     const { publish } = service({})
     const plan = await publish.plan({ url: 'ada/kit', subpath: '', commit: COMMIT })
     expect(plan.problems).toEqual([])
-    const plugin = setup({ 'plugin.json': JSON.stringify(PLUGIN) })
+    const server = setup({ 'server.json': JSON.stringify(SERVER) })
     const url = 'https://github.com/ada/kit/releases/tag/v3.1.0'
-    const other = await plugin.publish.plan({ url, follow: 'release' })
+    const other = await server.publish.plan({ url, follow: 'release' })
     expect(other.problems.map((item) => item.message).join()).toContain('v3.1.0')
-    expect((await plugin.publish.plan({ url })).problems).toEqual([])
+    expect((await server.publish.plan({ url })).problems).toEqual([])
   })
 })

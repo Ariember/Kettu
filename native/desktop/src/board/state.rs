@@ -16,7 +16,6 @@ use super::{
         BOARD_STATUS_DEFAULT_LIMIT, BoardSectionId as Section, CommandRunKind, Entry, IndexedEntry,
         PlanProgress, Revision, RunState, index_messages, move_visible_section,
     },
-    plugin_status::{BOARD_PLUGIN_STATUS_LIMIT, PluginStatusRow, PluginStatusTone},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,7 +98,6 @@ pub(super) enum Row {
     Git,
     BgTask(usize),
     Item(usize),
-    PluginStatus(usize),
     Demo(usize),
     Drawer(Section),
 }
@@ -152,11 +150,6 @@ pub(crate) struct BoardState {
     pub(super) subagents: Vec<LiveSubagent>,
     pub(super) sub_shown: Vec<usize>,
     pub(super) sub_history: Vec<usize>,
-    pub(super) plugin_status: Vec<PluginStatusRow>,
-    pub(super) plugin_status_shown: Vec<usize>,
-    pub(super) plugin_status_history: Vec<usize>,
-    pub(super) plugin_status_failed: bool,
-    pub(super) plugin_status_attention: bool,
     pub(super) claimed_msg_ix: BTreeSet<usize>,
     pub(super) project: ProjectInfo,
     pub(super) live_project: Option<super::live::LiveProjectView>,
@@ -193,11 +186,6 @@ impl Default for BoardState {
             subagents: Vec::new(),
             sub_shown: Vec::new(),
             sub_history: Vec::new(),
-            plugin_status: Vec::new(),
-            plugin_status_shown: Vec::new(),
-            plugin_status_history: Vec::new(),
-            plugin_status_failed: false,
-            plugin_status_attention: false,
             claimed_msg_ix: BTreeSet::new(),
             project: ProjectInfo::default(),
             live_project: None,
@@ -286,11 +274,6 @@ impl BoardState {
             self.subagents.clear();
             self.sub_shown.clear();
             self.sub_history.clear();
-            self.plugin_status.clear();
-            self.plugin_status_shown.clear();
-            self.plugin_status_history.clear();
-            self.plugin_status_failed = false;
-            self.plugin_status_attention = false;
             self.claimed_msg_ix.clear();
             self.live_project = None;
             self.git_query_key = None;
@@ -360,36 +343,11 @@ impl BoardState {
         self.list.remeasure();
     }
 
-    pub(super) fn sync_plugin_status(&mut self, next: Vec<PluginStatusRow>) {
-        if self.plugin_status == next {
-            return;
-        }
-        self.prepared = None;
-        self.plugin_status = next;
-        self.plugin_status_shown.clear();
-        self.plugin_status_history.clear();
-        self.plugin_status_failed = false;
-        self.plugin_status_attention = false;
-        for (ix, row) in self.plugin_status.iter().enumerate() {
-            let is_failed = row.is_error || row.tone == PluginStatusTone::Danger;
-            let is_attention = is_failed || row.tone == PluginStatusTone::Warning;
-            self.plugin_status_failed |= is_failed;
-            self.plugin_status_attention |= is_attention;
-            if ix < BOARD_PLUGIN_STATUS_LIMIT {
-                self.plugin_status_shown.push(ix);
-            } else {
-                self.plugin_status_history.push(ix);
-            }
-        }
-        self.list.remeasure();
-    }
-
     pub(super) fn section_shown_len(&self, id: Section) -> usize {
         let base = self.groups[id.index()].shown.len();
         match id {
             Section::Agents => base + self.sub_shown.len(),
             Section::Terminals => base + self.bg_shown.len(),
-            Section::Status => base + self.plugin_status_shown.len(),
             _ => base,
         }
     }
@@ -399,7 +357,6 @@ impl BoardState {
         match id {
             Section::Agents => base + self.sub_history.len(),
             Section::Terminals => base + self.bg_history.len(),
-            Section::Status => base + self.plugin_status_history.len(),
             _ => base,
         }
     }
@@ -424,7 +381,6 @@ impl BoardState {
     pub(super) fn section_failed(&self, id: Section) -> bool {
         self.groups[id.index()].failed
             || (id == Section::Terminals && self.bg_failed)
-            || (id == Section::Status && self.plugin_status_failed)
             || (id == Section::Git
                 && self
                     .live_project
@@ -772,14 +728,6 @@ impl BoardState {
                 rows.extend(self.bg_shown.iter().copied().map(Row::BgTask));
             }
             rows.extend(group.shown.iter().copied().map(Row::Item));
-            if id == Section::Status {
-                rows.extend(
-                    self.plugin_status_shown
-                        .iter()
-                        .copied()
-                        .map(Row::PluginStatus),
-                );
-            }
             if history_len > 0 {
                 if !self.section_history_only(id) {
                     rows.push(Row::Drawer(id));
@@ -797,14 +745,6 @@ impl BoardState {
                         rows.extend(self.bg_history.iter().copied().map(Row::BgTask));
                     }
                     rows.extend(group.history.iter().copied().map(Row::Item));
-                    if id == Section::Status {
-                        rows.extend(
-                            self.plugin_status_history
-                                .iter()
-                                .copied()
-                                .map(Row::PluginStatus),
-                        );
-                    }
                 }
             }
         }
@@ -1207,76 +1147,5 @@ mod tests {
         assert!(!board.project_open());
         board.select_session(0);
         assert!(board.project_open());
-    }
-
-    #[test]
-    fn plugin_status_rows_partition_after_four_and_surface_status_section() {
-        use super::super::plugin_status::parse_plugin_status_item;
-        use crate::market_live::slots::Entry as SlotEntry;
-        use serde_json::json;
-
-        let entry = SlotEntry {
-            plugin_id: "acme.ci".into(),
-            plugin_name: "CI Radar".into(),
-            slot: "board.status".into(),
-            id: "ci".into(),
-            key: "acme.ci:board.status:ci".into(),
-            title: "CI".into(),
-            description: None,
-            icon: Some("rocket".into()),
-            view: Some("runs".into()),
-            when: BTreeMap::new(),
-            shown: true,
-            offered: false,
-            ..Default::default()
-        };
-        let rows: Vec<_> = (0..6)
-            .map(|n| {
-                let tone = if n == 5 { "danger" } else { "info" };
-                parse_plugin_status_item(
-                    &entry,
-                    json!({ "id": format!("r{n}"), "text": format!("Job {n}"), "tone": tone }),
-                    n,
-                )
-                .unwrap()
-            })
-            .collect();
-
-        let mut board = snapshot(&[]);
-        board.sync_plugin_status(rows);
-        board.prepare_rows(None);
-        assert_eq!(board.visible, [Section::Status]);
-        assert_eq!(board.section_shown_len(Section::Status), 4);
-        assert_eq!(board.section_history_len(Section::Status), 2);
-        assert!(board.section_failed(Section::Status));
-        assert_eq!(
-            board.rows,
-            [
-                Row::Header(Section::Status),
-                Row::PluginStatus(0),
-                Row::PluginStatus(1),
-                Row::PluginStatus(2),
-                Row::PluginStatus(3),
-                Row::Drawer(Section::Status),
-            ]
-        );
-        board.toggle(Section::Status, true);
-        board.prepare_rows(None);
-        assert_eq!(
-            board.rows,
-            [
-                Row::Header(Section::Status),
-                Row::PluginStatus(0),
-                Row::PluginStatus(1),
-                Row::PluginStatus(2),
-                Row::PluginStatus(3),
-                Row::Drawer(Section::Status),
-                Row::PluginStatus(4),
-                Row::PluginStatus(5),
-            ]
-        );
-        board.select_session(1);
-        assert!(board.plugin_status.is_empty());
-        assert!(!board.section_failed(Section::Status));
     }
 }

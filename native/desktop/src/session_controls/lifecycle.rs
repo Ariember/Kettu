@@ -453,7 +453,8 @@ impl Workbench {
             .ready()
             .map(|p| p.prepared_handle.clone());
         self.session_controls.lifecycle.prepared = PreparedPhase::Idle;
-        if !self.services_ready() {
+        // The local broker never prewarms an agent on an empty draft.
+        if (handle.is_none() && self.native_host()) || !self.services_ready() {
             cx.notify();
             return false;
         }

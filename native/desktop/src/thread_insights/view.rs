@@ -3,9 +3,9 @@
 use gpui::{Context, Div, FontWeight, Role, Stateful, div, prelude::*, px, relative};
 
 use super::model::{
-    ContextEstimates, DiffOp, EntryKind, FamilyUsageRollup, FullEntry, InsightEntry, InsightsTab,
+    ContextEstimates, EntryKind, FamilyUsageRollup, FullEntry, InsightEntry, InsightsTab,
     ModelRequestsOverview, OutlineEntry, SessionInsights, SessionOutputs, ThoughtViewMode,
-    format_currency, format_duration, format_thought_attribution, word_diff,
+    format_currency, format_duration, format_thought_attribution,
 };
 use crate::{
     Workbench,
@@ -377,10 +377,10 @@ impl Workbench {
         Some(div().w_full().child(card))
     }
 
-    /// Main native GPUI Thread Insights panel/drawer covering all 9 upstream
+    /// Main native GPUI Thread Insights panel/drawer covering all 8 upstream
     /// capabilities (`pageWindow`, `entry`, `modelRequestsOverview`, `outputs`,
     /// `outline` + `outlineTitles`, `translateThought`, `usages`,
-    /// `contextEstimates`, `sendOriginal`). Returns `None` when closed or not live.
+    /// `contextEstimates`). Returns `None` when closed or not live.
     pub(crate) fn render_thread_insights(
         &self,
         id: usize,
@@ -443,7 +443,7 @@ impl Workbench {
 
         let body = match tab {
             InsightsTab::Outline => self.render_outline_tab(id, row_state, narrow, ready, cx),
-            InsightsTab::Entries => self.render_entries_tab(id, row_state, narrow, ready, cx),
+            InsightsTab::Entries => self.render_entries_tab(id, row_state, ready, cx),
             InsightsTab::Outputs => self.render_outputs_tab(id, row_state, narrow, ready, cx),
             InsightsTab::Context => self.render_context_tab(id, row_state, ready, cx),
             InsightsTab::Requests => self.render_requests_tab(id, row_state, narrow, ready, cx),
@@ -672,7 +672,6 @@ impl Workbench {
         &self,
         id: usize,
         state: Option<&SessionInsights>,
-        narrow: bool,
         ready: bool,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -692,8 +691,8 @@ impl Workbench {
                     .text_size(px(11.5))
                     .text_color(t.c("text-tertiary"))
                     .child(t.tr(
-                        "History window · Thoughts · Digested tools · Rewritten messages",
-                        "历史窗口 · 思考翻译 · 完整条目 · 插件改写还原",
+                        "History window · Thoughts · Digested tools",
+                        "历史窗口 · 思考翻译 · 完整条目",
                     )),
             )
             .child(
@@ -779,15 +778,15 @@ impl Workbench {
                 "Message01Icon",
                 t.tr("No entries loaded", "暂无已加载条目"),
                 t.tr(
-                    "Load the current or an earlier history window to inspect full tool output, translate thoughts, or restore rewritten prompts.",
-                    "加载当前或更早的历史窗口，以查看完整工具输出、翻译思考摘要或按原消息重发。",
+                    "Load the current or an earlier history window to inspect full tool output or translate thoughts.",
+                    "加载当前或更早的历史窗口，以查看完整工具输出或翻译思考摘要。",
                 ),
                 t,
             ));
         }
 
         for (ix, entry) in entries.iter().enumerate() {
-            stack = stack.child(self.render_insight_entry_card(id, ix, entry, narrow, ready, cx));
+            stack = stack.child(self.render_insight_entry_card(id, ix, entry, ready, cx));
         }
         stack
     }
@@ -797,7 +796,6 @@ impl Workbench {
         id: usize,
         ix: usize,
         entry: &InsightEntry,
-        narrow: bool,
         ready: bool,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -1001,141 +999,6 @@ impl Workbench {
                         .child(meta),
                 );
             }
-        }
-
-        if let Some(rewritten) = entry.rewritten.as_ref() {
-            let expanded = state.is_some_and(|s| s.expanded_rewritten.contains(&entry.entry_id));
-            let sending = state.is_some_and(|s| s.sending_original.contains(&entry.entry_id));
-            let sent_ok = state.is_some_and(|s| s.sent_original.contains(&entry.entry_id));
-            let names: Vec<&str> = rewritten.by.iter().map(|b| b.plugin.as_str()).collect();
-            let plugins = names.join(", ");
-            let note_text = if t.zh {
-                format!("由插件 {plugins} 改写")
-            } else {
-                format!("Changed by {plugins}")
-            };
-            let eid_toggle = entry.entry_id.clone();
-            let eid_send = entry.entry_id.clone();
-
-            let mut note_bar = col()
-                .w_full()
-                .gap(px(6.))
-                .pt(px(4.))
-                .border_t_1()
-                .border_color(t.c("border-subtle"))
-                .child(
-                    row()
-                        .w_full()
-                        .justify_between()
-                        .gap(px(6.))
-                        .flex_wrap()
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(t.c("text-tertiary"))
-                                .child(note_text),
-                        )
-                        .child(
-                            row()
-                                .gap(px(5.))
-                                .child(
-                                    pill_button(
-                                        ("insights-rewrite-diff", id * 4096 + ix),
-                                        None,
-                                        if expanded {
-                                            t.tr("Hide changes", "收起改动")
-                                        } else {
-                                            t.tr("Show changes", "查看改动")
-                                        },
-                                        expanded,
-                                        true,
-                                        t,
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.toggle_rewritten_diff(id, &eid_toggle, cx);
-                                        },
-                                    )),
-                                )
-                                .child(
-                                    pill_button(
-                                        ("insights-send-original", id * 4096 + ix),
-                                        Some("ArrowUpRight01Icon"),
-                                        if sending {
-                                            t.tr("Sending…", "发送中…")
-                                        } else if sent_ok {
-                                            t.tr("Sent original", "已按原文发送")
-                                        } else {
-                                            t.tr("Send original", "按原文发送")
-                                        },
-                                        sent_ok,
-                                        ready && !sending,
-                                        t,
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.send_original_message(id, eid_send.clone(), cx);
-                                        },
-                                    )),
-                                ),
-                        ),
-                );
-
-            if expanded {
-                let parts = word_diff(&rewritten.original, &rewritten.sent_text);
-                let mut diff_wrap = row()
-                    .w_full()
-                    .flex_wrap()
-                    .p(px(6.))
-                    .rounded(px(6.))
-                    .bg(t.c("bg-subtle"))
-                    .gap(px(2.));
-                for part in parts {
-                    let chip = match part.op {
-                        DiffOp::Equal => div()
-                            .text_size(px(11.5))
-                            .text_color(t.c("text-secondary"))
-                            .child(part.text),
-                        DiffOp::Removed => div()
-                            .px(px(2.))
-                            .rounded(px(3.))
-                            .bg(t.c("diff-del-word"))
-                            .text_size(px(11.5))
-                            .text_color(t.c("code-danger"))
-                            .child(part.text),
-                        DiffOp::Added => div()
-                            .px(px(2.))
-                            .rounded(px(3.))
-                            .bg(t.c("diff-add-word"))
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.c("shell-ink"))
-                            .child(part.text),
-                    };
-                    diff_wrap = diff_wrap.child(chip);
-                }
-                if !narrow {
-                    note_bar = note_bar.child(diff_wrap);
-                } else {
-                    note_bar = note_bar.child(
-                        col()
-                            .w_full()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(t.c("text-tertiary"))
-                                    .child(format!(
-                                        "{}: {}",
-                                        t.tr("Original", "原文"),
-                                        rewritten.original
-                                    )),
-                            )
-                            .child(diff_wrap),
-                    );
-                }
-            }
-            card = card.child(note_bar);
         }
 
         card

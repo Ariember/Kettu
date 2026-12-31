@@ -12,7 +12,6 @@ mod navigation;
 mod peek;
 mod pin;
 pub(crate) mod plan_ring;
-pub(crate) mod plugins;
 mod project_menu;
 pub(crate) mod projects;
 mod projects_menu;
@@ -199,7 +198,6 @@ pub(crate) enum SessionSortMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum HoveredItem {
     Nav((&'static str, usize)),
-    PluginPage(String),
     More(String),
     Task(String, &'static str),
     BotsHead,
@@ -229,10 +227,6 @@ enum SidebarPopup {
     },
     Requests {
         key: String,
-    },
-    PluginPageMenu {
-        key: String,
-        pos: Point<Pixels>,
     },
     Projects(projects_menu::Menu),
     Pin(pin::Menu),
@@ -444,7 +438,6 @@ pub(crate) struct SidebarState {
     pub(crate) project_sort: ProjectSortMode,
     project_sort_synced: bool,
     project_filters: Vec<rows::StatusFilter>,
-    pub(crate) plugins: plugins::State,
     pub(crate) pinned_sort: SessionSortMode,
     pub(crate) collapsed_projects: HashSet<String>,
     pub(crate) pinned_projects: Vec<String>,
@@ -512,7 +505,6 @@ impl Default for SidebarState {
             project_sort: ProjectSortMode::Manual,
             project_sort_synced: false,
             project_filters: Vec::new(),
-            plugins: plugins::State::default(),
             pinned_sort: SessionSortMode::Activity,
             collapsed_projects: HashSet::new(),
             pinned_projects: Vec::new(),
@@ -582,7 +574,6 @@ impl SidebarState {
         self.pin = Default::default();
         self.plan_hover = Default::default();
         self.plan_ring_hovered = false;
-        self.plugins.project_menu_expanded = false;
         self.popup.take().is_some() || closed_preview
     }
 
@@ -671,7 +662,6 @@ pub(crate) fn page_label(page: Page, t: Theme) -> &'static str {
         Page::Settings => t.tr("Settings", "设置"),
         Page::RemoteDesktop => t.tr("Remote Desktop", "远程桌面"),
         Page::Bots => t.tr("Bots", "Bot"),
-        Page::PluginView => t.tr("Plugin view", "插件页面"),
     }
 }
 
@@ -862,7 +852,6 @@ pub(crate) fn page_icon(page: Page) -> &'static str {
         Page::Settings => "Settings01Icon",
         Page::RemoteDesktop => "ComputerIcon",
         Page::Bots => "BotIcon",
-        Page::PluginView => "PuzzleIcon",
     }
 }
 
@@ -874,10 +863,7 @@ fn show_top_nav_page(
     remote_workspace: bool,
     current_page: Page,
 ) -> bool {
-    if !enabled
-        || (remote_workspace && !page.available_on_host())
-        || matches!(page, Page::Bots | Page::PluginView)
-    {
+    if !enabled || (remote_workspace && !page.available_on_host()) || matches!(page, Page::Bots) {
         return false;
     }
     if live {
@@ -1281,7 +1267,7 @@ impl Workbench {
     }
 
     pub(crate) fn corner_controls_right_x(&self) -> f32 {
-        let layout = self.resolve_folded_toolbar(0., None);
+        let layout = self.settings.toolbar.fold(0., IS_MAC, None);
         let corner_start = if IS_MAC { 92. } else { 8. };
         let history_w = if self
             .settings
@@ -1297,13 +1283,13 @@ impl Workbench {
     }
 
     pub(crate) fn render_corner(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let layout = self.resolve_folded_toolbar(0., None);
+        let layout = self.settings.toolbar.fold(0., IS_MAC, None);
         self.render_toolbar_corner(layout.left, None, cx)
     }
 
     fn render_toolbar_corner(
         &self,
-        left: Vec<toolbar::ResolvedToolbarItem<'_>>,
+        left: Vec<crate::settings::ToolbarItem>,
         activity_dot: Option<Hsla>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1382,7 +1368,7 @@ impl Workbench {
             )
             .children(
                 left.into_iter()
-                    .map(|item| self.render_resolved_toolbar_button(item, true, activity_dot, cx))
+                    .map(|item| self.toolbar_button(item, true, activity_dot, cx))
                     .collect::<Vec<_>>(),
             )
     }
@@ -1782,19 +1768,16 @@ impl Workbench {
             None
         };
 
-        let layout =
-            self.resolve_folded_toolbar(self.layout.sidebar, self.sidebar.toolbar_fold_count.get());
+        let layout = self.settings.toolbar.fold(
+            self.layout.sidebar,
+            IS_MAC,
+            self.sidebar.toolbar_fold_count.get(),
+        );
         self.sidebar.toolbar_fold_count.set(Some(layout.more.len()));
         let more = !layout.more.is_empty();
         let more_dot = layout
             .more
-            .iter()
-            .any(|item| {
-                matches!(
-                    item,
-                    toolbar::ResolvedToolbarItem::Builtin(crate::settings::ToolbarItem::Activity)
-                )
-            })
+            .contains(&crate::settings::ToolbarItem::Activity)
             .then_some(dot_color)
             .flatten();
         let show_corner = !hide_corner
@@ -1833,9 +1816,7 @@ impl Workbench {
                         layout
                             .right
                             .into_iter()
-                            .map(|item| {
-                                self.render_resolved_toolbar_button(item, false, dot_color, cx)
-                            })
+                            .map(|item| self.toolbar_button(item, false, dot_color, cx))
                             .collect::<Vec<_>>(),
                     ),
             )
@@ -3632,7 +3613,6 @@ impl Workbench {
                                 this.rename_session(index, false, window, cx);
                                 return;
                             }
-                            this.clear_active_plugin_sidebar_page();
                             this.open_session(index, window, cx);
                         }
                     }))
@@ -3701,7 +3681,6 @@ impl Workbench {
                             t,
                             move |this, window, cx| {
                                 this.sidebar.close_popups();
-                                this.clear_active_plugin_sidebar_page();
                                 this.open_session(index, window, cx);
                                 this.toggle_board(Some(true), window, cx);
                             },
@@ -4595,31 +4574,25 @@ impl Workbench {
             SidebarPopup::Projects(menu) => self.render_projects_menu(menu, cx),
             SidebarPopup::Pin(menu) => self.render_pin_menu(menu, cx),
             SidebarPopup::Toolbar { pos } => {
-                let layout = self.resolve_folded_toolbar(
+                let layout = self.settings.toolbar.fold(
                     self.layout.sidebar,
+                    IS_MAC,
                     self.sidebar.toolbar_fold_count.get(),
                 );
                 let mut menu = card_shell("popup-toolbar", 226., cx);
-                for item in layout.more {
-                    match item {
-                        toolbar::ResolvedToolbarItem::Builtin(builtin) => {
-                            let enabled = self.toolbar_enabled(builtin);
-                            menu = menu.child(div().when(!enabled, |el| el.opacity(0.45)).child(
-                                self.render_popup_item(
-                                    ("toolbar-more-item", builtin as usize),
-                                    builtin.glyph(),
-                                    builtin.label(t),
-                                    builtin.shortcut(&self.settings),
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.run_toolbar_item(builtin, window, cx)
-                                    }),
-                                ),
-                            ));
-                        }
-                        toolbar::ResolvedToolbarItem::Plugin(entry) => {
-                            menu = menu.child(self.render_toolbar_plugin_popup_item(entry, cx));
-                        }
-                    }
+                for builtin in layout.more {
+                    let enabled = self.toolbar_enabled(builtin);
+                    menu = menu.child(div().when(!enabled, |el| el.opacity(0.45)).child(
+                        self.render_popup_item(
+                            ("toolbar-more-item", builtin as usize),
+                            builtin.glyph(),
+                            builtin.label(t),
+                            builtin.shortcut(&self.settings),
+                            cx.listener(move |this, _, window, cx| {
+                                this.run_toolbar_item(builtin, window, cx)
+                            }),
+                        ),
+                    ));
                 }
                 menu = menu.child(menu_divider(t)).child(self.render_popup_item(
                     "toolbar-customize",
@@ -4808,40 +4781,6 @@ impl Workbench {
                     card_shell("popup-activity-more", 216.0, cx)
                         .role(Role::Menu)
                         .children(self.render_activity_more_items(&signals, demo_signed_in, cx)),
-                ),
-            SidebarPopup::PluginPageMenu { key, pos } => anchored()
-                .position(pos)
-                .anchor(Anchor::TopLeft)
-                .snap_to_window_with_margin(px(8.))
-                .child(
-                    card_shell("popup-plugin-page-menu", 224.0, cx)
-                        .child(self.render_popup_item(
-                            "plugin-page-hide",
-                            "ViewOffSlashIcon",
-                            t.tr("Hide from sidebar", "从侧边栏隐藏"),
-                            None,
-                            cx.listener(move |this, _, _, cx| {
-                                this.sidebar.plugins.set_page_hidden(&key, true);
-                                this.sync_live_settings(cx);
-                                this.close_sidebar_popups(cx);
-                                cx.notify();
-                            }),
-                        ))
-                        .child(menu_divider(t))
-                        .child(self.render_popup_item(
-                            "plugin-page-customize",
-                            "SlidersHorizontalIcon",
-                            t.tr("Customize sidebar", "自定义侧边栏"),
-                            None,
-                            cx.listener(|this, _, window, cx| {
-                                this.close_sidebar_popups(cx);
-                                this.clear_active_plugin_sidebar_page();
-                                this.settings
-                                    .open_section(crate::settings::SectionId::Appearance);
-                                this.navigate(Page::Settings, window, cx);
-                                this.flash_setting("appearance-sidebar-pins", cx);
-                            }),
-                        )),
                 ),
             SidebarPopup::PinnedSort { pos } => anchored()
                 .position(pos)

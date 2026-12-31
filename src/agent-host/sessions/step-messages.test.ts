@@ -189,23 +189,13 @@ async function working({ agent, sessions }: Started) {
 /** Lets everything a delivery would do happen. */
 const settled = () => new Promise((resolve) => setTimeout(resolve, 60))
 
-const plugin: FromSession = {
-  sessionId: 'plugin:demo',
-  title: 'Demo',
-  report: false,
-  plugin: 'demo',
-}
-
 describe('a message without `now`', () => {
-  it.each([
-    ['another session', undefined],
-    ['a plugin', plugin],
-  ])('from %s waits for the answer and for the allowed call', async (_name, from) => {
+  it('from another session waits for the answer and for the allowed call', async () => {
     const started = await start()
     const { agent } = started
     const { ask, answer, end, send } = await working(started)
     await ask('call-1')
-    expect(await send('Hello', false, from)).toEqual({ delivered: 'queued' })
+    expect(await send('Hello', false, undefined)).toEqual({ delivered: 'queued' })
     await answer('call-1', 'allow')
     await settled()
     expect(agent.steers).toEqual([])

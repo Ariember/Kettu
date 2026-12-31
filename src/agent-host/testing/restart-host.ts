@@ -8,6 +8,7 @@ import path from 'node:path'
 import { build } from 'vite'
 import type { HostMethod, HostParams, HostResult } from '@shared/agent-host'
 import type { BotRequest, BotRequestSource } from '@shared/bots'
+import type { BotChannelBindingPatch, BotChannelConfig } from '../bots/channels/types'
 import { testKernelDefines } from '../../../native/host-kernel/build.mjs'
 import { pageRuntime } from '../../../tools/build/page-runtime.ts'
 
@@ -21,6 +22,8 @@ export type HoldPoint =
 
 export type ChildCall =
   | { kind: 'request'; method: string; params: unknown }
+  | { kind: 'channelConfigure'; channelKey: string; config: Partial<BotChannelConfig> }
+  | { kind: 'channelBind'; botId: string; channelKey: string; binding: BotChannelBindingPatch }
   | { kind: 'dispatch'; botId: string; source: BotRequestSource; title: string }
   | { kind: 'say'; botId: string; id: string; text: string; access: 'act' | 'ask' }
   | { kind: 'finish'; text: string }
@@ -89,6 +92,8 @@ export interface RunningHost {
   prompts: AgentPrompt[]
   answers: { messageId: string | null; body: string }[]
   request<M extends HostMethod>(method: M, params: HostParams<M>): Promise<HostResult<M>>
+  channelConfigure(channelKey: string, config: Partial<BotChannelConfig>): Promise<unknown>
+  channelBind(botId: string, channelKey: string, binding: BotChannelBindingPatch): Promise<unknown>
   /** A message in the shared app's one thread, by the ID the app gave it. */
   say(botId: string, id: string, text: string, access?: 'act' | 'ask'): Promise<unknown>
   /** Starts work in the Bot's own folder that `source` asked for. */
@@ -189,6 +194,10 @@ export async function startRestartHost(
       return news.filter((item) => item.type === 'answer')
     },
     request: (method, params) => call({ kind: 'request', method, params }),
+    channelConfigure: (channelKey, config) =>
+      call({ kind: 'channelConfigure', channelKey, config }),
+    channelBind: (botId, channelKey, binding) =>
+      call({ kind: 'channelBind', botId, channelKey, binding }),
     say: (botId, id, text, access = 'act') => call({ kind: 'say', botId, id, text, access }),
     dispatch: (botId, source, title) => call({ kind: 'dispatch', botId, source, title }),
     hold: (point) => call({ kind: 'hold', point }),

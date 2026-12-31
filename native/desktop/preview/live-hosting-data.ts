@@ -161,7 +161,7 @@ export class HostingData {
     })
   }
 
-  /** Live inbox directory, config, and verified recent transfers for `LivePluginRemote`. */
+  /** Live inbox directory, config, and verified recent transfers. */
   inboxSnapshot(): {
     resolvedDir: string
     config: SettingsFile['remote']['inbox']

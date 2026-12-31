@@ -22,7 +22,6 @@ import {
   type PublishManifest,
   type SourceFollow,
 } from '@shared/market-publish'
-import { HARNESS_MANIFESTS } from '../plugins/convert'
 import { frontmatter } from './frontmatter'
 import type { GithubRepository, RepositoryInfo, RepositoryRelease } from './github-tree'
 import { problem } from './localized-error'
@@ -65,15 +64,7 @@ export interface GithubItem {
   draft: { listing: string; id: string } | null
 }
 
-const MANIFESTS = [
-  'plugin.json',
-  ...HARNESS_MANIFESTS.map(({ file }) => file),
-  'SKILL.md',
-  'server.json',
-  'workflow.yaml',
-  'theme.json',
-  'avatars.json',
-]
+const MANIFESTS = ['SKILL.md', 'server.json', 'workflow.yaml', 'theme.json', 'avatars.json']
 
 /**
  * Reads what the table needs of `subpath`, a folder or a file of the repository. `only` says it is
@@ -268,7 +259,7 @@ export function applyGithubFields(check: FolderCheck, item: GithubItem): Listing
   if (check.tags.length > 0) origins.tags = listing.tags ? fromListing : fromManifest
 
   const facts = check.listing
-  const ownLicense = facts.license ?? licenseId(check.plugin?.license) ?? manifest.license
+  const ownLicense = facts.license ?? manifest.license
   const fileLicense = item.license ? licenseOfText(item.license.text) : null
   facts.license = ownLicense ?? fileLicense ?? licenseId(info?.license)
   if (facts.license) {

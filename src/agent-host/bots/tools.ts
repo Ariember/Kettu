@@ -826,7 +826,7 @@ export const BOT_TOOLS: Tool[] = [
     name: SEND_BOT_CHANNEL_MESSAGE,
     title: 'Send a proactive message to a paired Bot channel target',
     description:
-      'Proactively delivers an outbound message through an installed Bot channel plugin ' +
+      'Proactively delivers an outbound message through an available Bot channel ' +
       '(via botChannel.send) to a verified paired owner DM or allowlisted/joined group chat ' +
       'returned by list_bot_channel_targets. Works ONLY during a direct user-initiated turn in ' +
       'a personal Bot chat or top-level user session; external channel messages, webhooks, ' +
@@ -846,8 +846,7 @@ export const BOT_TOOLS: Tool[] = [
           type: 'string',
           minLength: 1,
           maxLength: 300,
-          description:
-            'Global plugin channel key (plugin:<pluginId>:<channelId>) from list_bot_channel_targets.',
+          description: 'Channel key from list_bot_channel_targets.',
         },
         chatId: {
           type: 'string',
@@ -1745,6 +1744,14 @@ export class BotTools {
   private readonly channelSendTurnCounts = new Map<string, number>()
 
   constructor(private readonly deps: BotToolsDeps) {}
+
+  get supportsChannelPush(): boolean {
+    return Boolean(
+      this.deps.canSendBotChannelMessage &&
+      this.deps.listBotChannelTargets &&
+      this.deps.sendBotChannelMessage,
+    )
+  }
 
   /** Whether Kettu's shared gate lets `action` through without a card in `sessionId`. */
   private passes(sessionId: string, action: GateAction): boolean {
@@ -2918,8 +2925,7 @@ export class BotTools {
   }
 
   private async handoff(caller: Caller, o: Record<string, unknown>): Promise<CallToolResult> {
-    const effectiveSessionId =
-      caller.external?.transport === 'plugin' ? caller.external.starterId : caller.sessionId
+    const effectiveSessionId = caller.sessionId
     return executeHandoffTool({
       deps: this.deps,
       callerSessionId: caller.sessionId,
@@ -3175,11 +3181,11 @@ export class BotTools {
     }
 
     if (typeof o.channelKey !== 'string' || !o.channelKey.trim()) {
-      throw new Refusal('channelKey must be a non-empty plugin channel key.')
+      throw new Refusal('channelKey must be a non-empty channel key.')
     }
     const channelKey = o.channelKey.trim()
     if (channelKey.length > 300 || /[\r\n\0]/.test(channelKey)) {
-      throw new Refusal('channelKey must be a valid plugin channel key without control characters.')
+      throw new Refusal('channelKey must be a valid channel key without control characters.')
     }
     if (typeof o.chatId !== 'string' || !o.chatId.trim()) {
       throw new Refusal('chatId must be a non-empty paired or allowlisted target chatId.')
@@ -3269,13 +3275,13 @@ export class BotTools {
     }
 
     if (!res.ok) {
-      if (res.code !== 'delivery_failed' && res.code !== 'plugin_error') {
+      if (res.code !== 'delivery_failed' && res.code !== 'channel_error') {
         refundTurnSlot()
       }
       const message =
         res.error ??
         (res.unsupported
-          ? 'The target channel plugin does not support proactive outbound messaging (botChannel.send).'
+          ? 'The target channel does not support proactive outbound messaging (botChannel.send).'
           : 'Failed to deliver proactive Bot channel message.')
       return errResult(message, res.code ?? 'delivery_failed', {
         ok: false,

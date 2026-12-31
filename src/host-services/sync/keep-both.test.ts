@@ -19,8 +19,10 @@ const ACCOUNT = {
   subscription: 'none',
 } as unknown as AccountStatus
 
+type SyncableDomain = ConfigSyncDomain
+
 /** One item of each domain, whose text is what the computers disagree about. */
-const ITEMS: Record<ConfigSyncDomain, (text: string) => unknown> = {
+const ITEMS: Record<SyncableDomain, (text: string) => unknown> = {
   settings: (text) => ({ settings: { general: { sessionTitleConstraints: text } } }),
   themes: (text) => ({ themes: [{ id: 'paper', catalogVersion: text }] }),
   skills: (text) => ({
@@ -56,27 +58,6 @@ const ITEMS: Record<ConfigSyncDomain, (text: string) => unknown> = {
   workflows: (text) => ({ workflows: [{ id: 'deploy', name: 'deploy', content: text }] }),
   'commands-roles': (text) => ({
     commandsRoles: [{ id: 'ship', kind: 'command', name: 'ship', content: text }],
-  }),
-  plugins: (text) => ({
-    plugins: [
-      {
-        id: 'notes',
-        source: { kind: 'kettu', id: 'notes' },
-        development: false,
-        enabled: true,
-        revision: null,
-        origin: null,
-        contents: {
-          name: 'notes',
-          title: 'Notes',
-          version: '1.0.0',
-          script: null,
-          settings: [],
-          servers: [],
-        },
-        values: { greeting: text },
-      },
-    ],
   }),
   optional: (text) => ({
     optional: {
@@ -126,7 +107,7 @@ afterEach(async () => {
 
 /** Two computers that both edited the item since their last sync, to `ours` and to `theirs`. */
 async function conflicted(
-  domain: ConfigSyncDomain,
+  domain: SyncableDomain,
   [ours, theirs, before] = VERSIONS[domain] ?? ['mine', 'theirs', 'before'],
 ) {
   const vault = new FakeVault()
@@ -338,14 +319,4 @@ describe.each([
     expect(texts['Ship-Conflict-Other']).toBe(binary)
     expect(Object.values(texts).sort()).toEqual(['mine 1', binary, 'theirs 1'])
   })
-})
-
-it('does not give a copy the name of a workflow of a plugin (#9809)', async () => {
-  const { here, keepBoth } = await withFiles('workflows', 'workflows', '.yaml')
-  const entries = { 'ship-conflict-other': { source: 'plugin' } }
-  await mkdir(join(here.root, 'state'), { recursive: true })
-  await writeFile(join(here.root, 'state', 'workflows.json'), JSON.stringify({ entries }))
-  await keepBoth(1)
-  expect(Object.keys(await here.texts())).not.toContain('ship-conflict-other')
-  expect(Object.values(await here.texts()).sort()).toEqual(['mine 1', 'theirs 1'])
 })

@@ -21,7 +21,6 @@ const PASSIVE_RPC_METHODS: ReadonlySet<string> = new Set([
   'usage.limits',
   'usage.history',
   'routines.list',
-  'plugins.list',
 ])
 
 const ACTIVE_SESSION_STATUSES: ReadonlySet<string> = new Set([

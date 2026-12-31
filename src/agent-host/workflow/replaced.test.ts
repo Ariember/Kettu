@@ -4,7 +4,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { MAX_CONFIG_BACKUPS } from '../config-backup'
 import { approveForAgent } from './agent-approval'
-import { WorkflowLibrary, workflowsFile, type CommunityOrigin, type PluginOrigin } from './library'
+import { WorkflowLibrary, workflowsFile, type CommunityOrigin } from './library'
 
 const dirs: string[] = []
 
@@ -189,12 +189,6 @@ describe('approving a waiting version over the user’s own edits (#9098)', () =
 
 describe('a new version that arrives over the user’s own edits (#9344)', () => {
   const THIRD = FLOW('Third version.')
-  const PLUGIN: PluginOrigin = {
-    kind: 'plugin',
-    pluginId: 'p0123456789ab',
-    name: 'flow',
-    plugin: 'P',
-  }
   const LISTING = (version: string): CommunityOrigin => ({
     kind: 'community',
     listingId: 'abcdefgh23',
@@ -205,7 +199,7 @@ describe('a new version that arrives over the user’s own edits (#9344)', () =>
   })
 
   /** Each source at its first version, with `next` bringing the text its source has now. */
-  async function source(kind: 'plugin' | 'marketplace' | 'github') {
+  async function source(kind: 'marketplace' | 'github') {
     const root = mkdtempSync(path.join(os.tmpdir(), 'kettu-wf-upstream-'))
     dirs.push(root)
     const upstream = { text: FIRST }
@@ -214,7 +208,6 @@ describe('a new version that arrives over the user’s own edits (#9344)', () =>
     const bring = async (text: string): Promise<string> => {
       upstream.text = text
       version++
-      if (kind === 'plugin') return library.installPlugin(text, PLUGIN)
       if (kind === 'marketplace') {
         return (await library.installListing(text, LISTING(`1.0.${version}`))).entry.id
       }
@@ -249,7 +242,7 @@ describe('a new version that arrives over the user’s own edits (#9344)', () =>
     }
   }
 
-  it.each(['plugin', 'marketplace', 'github'] as const)(
+  it.each(['marketplace', 'github'] as const)(
     'sets a %s update aside, whether or not the workflow was approved',
     async (kind) => {
       for (const approved of [true, false]) {
@@ -277,7 +270,7 @@ describe('a new version that arrives over the user’s own edits (#9344)', () =>
   )
 
   it('replaces a file nobody edited or approved, as before', async () => {
-    const s = await source('plugin')
+    const s = await source('marketplace')
     await s.next(SECOND)
     expect(s.text()).toBe(SECOND)
     expect((await s.library.read(s.id)).entry).toMatchObject({ approval: 'pending', pending: null })
@@ -327,7 +320,7 @@ describe('a new version that arrives over the user’s own edits (#9344)', () =>
     }
   })
 
-  it.each(['plugin', 'marketplace', 'github'] as const)(
+  it.each(['marketplace', 'github'] as const)(
     'keeps the user’s file and offers a %s version again only once there is a newer one',
     async (kind) => {
       const s = await source(kind)
@@ -378,7 +371,7 @@ describe('a new version that arrives over the user’s own edits (#9344)', () =>
   })
 
   it('never lets an agent approve edits its own call did not bring', async () => {
-    const s = await source('plugin')
+    const s = await source('marketplace')
     await s.approve()
     writeFileSync(s.file, MINE, 'utf8')
     for (const text of [FIRST, SECOND]) {

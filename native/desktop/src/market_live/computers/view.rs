@@ -57,7 +57,7 @@ pub(super) fn tile_for_thing(brand: Option<&str>, key: &str, kind: &str) -> Tile
         match kind {
             "skills" | "skill" => TileBrand::ReviewViolet,
             "workflows" | "workflow" => TileBrand::WorkflowTeal,
-            "plugins" | "plugin" | "native" => TileBrand::DesignTeal,
+            "native" => TileBrand::DesignTeal,
             _ => TileBrand::Kettu,
         }
     }
@@ -99,10 +99,10 @@ pub(super) fn computer_sub_line(computer: &WireComputerFacts, t: Theme) -> Strin
 
 pub(super) fn kind_group_label(kind: &str, t: Theme) -> &'static str {
     match kind {
-        "plugins" => t.tr("Plugins", "插件"),
         "mcp" => t.tr("MCP servers", "MCP 服务器"),
         "skills" => t.tr("Skills", "技能"),
         "workflows" => t.tr("Workflows", "工作流"),
+        "native" => t.tr("Native extensions", "原生组件"),
         _ => t.tr("Items", "条目"),
     }
 }
@@ -829,7 +829,6 @@ impl Workbench {
                                                 meta: meta.clone(),
                                                 item_id: item_id.clone(),
                                                 listing_id: listing_id.clone(),
-                                                plugin_source: None,
                                                 publisher: None,
                                                 official: None,
                                                 inputs: Vec::new(),
@@ -850,7 +849,6 @@ impl Workbench {
                                             let rail_kind = match kind_str.as_str() {
                                                 "skills" => "skill",
                                                 "workflows" => "workflow",
-                                                "plugins" => "plugin",
                                                 other => other,
                                             };
                                             this.open_market_computers_install_item(
@@ -969,7 +967,12 @@ impl Workbench {
                     .child(empty_msg),
             );
         } else {
-            for (g_idx, group) in ov.matrix.iter().enumerate() {
+            for (g_idx, group) in ov
+                .matrix
+                .iter()
+                .filter(|g| matches!(g.kind.as_str(), "skills" | "mcp" | "workflows" | "native"))
+                .enumerate()
+            {
                 table = table.child(
                     row()
                         .w_full()
@@ -1035,14 +1038,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Div {
         let t = self.theme;
-        let rail_kind = match mrow.source_kind.as_str() {
-            "mcp" => "mcp",
-            "skill" => "skill",
-            "workflow" => "workflow",
-            "native" => "native",
-            _ => "plugin",
-        }
-        .to_owned();
+        let rail_kind = mrow.source_kind.clone();
         let rail_id = mrow.item_id.clone();
         let rail_title = mrow.name.clone();
         let row_busy = self.live_market.computers.is_item_busy(&mrow.key);
@@ -1168,14 +1164,7 @@ impl Workbench {
                             "recalled" => t.tr("Recalled", "已撤回"),
                             _ => t.tr("Failed", "失败"),
                         };
-                        let open_kind = match mrow.source_kind.as_str() {
-                            "mcp" => "mcp",
-                            "skill" => "skill",
-                            "workflow" => "workflow",
-                            "native" => "native",
-                            _ => "plugin",
-                        }
-                        .to_owned();
+                        let open_kind = mrow.source_kind.clone();
                         let open_id = mrow.item_id.clone();
                         let open_title = mrow.name.clone();
                         slot = slot.child(

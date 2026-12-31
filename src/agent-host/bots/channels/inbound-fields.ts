@@ -1,4 +1,4 @@
-// What a channel plugin sends of a message, read into the fields the channel manager works with.
+// What a channel sends of a message, read into the fields the channel manager works with.
 
 import { BOT_OWNER_ROLE, type BotTurnAccess } from '@shared/bot-channel-roles'
 import { BOT_CHAT_TITLE_CHARS } from '@shared/bots'
@@ -62,7 +62,7 @@ const TITLE_BREAKS = /[\s\p{Cc}]+/gu
 const TITLE_HIDDEN = /[\u061c\u200b\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff\p{Cs}]/gu
 
 /**
- * The title a plugin gives a private chat, as one line safe to show: whole characters only, up to
+ * The title a channel gives a private chat, as one line safe to show: whole characters only, up to
  * the length a chat's title keeps; null when nothing readable is left.
  */
 export function privateChatTitle(value: unknown): string | null {
@@ -104,7 +104,7 @@ export function parseInboundText(raw: unknown): { text: string; truncated: boole
   return { text, truncated: text.length < raw.length }
 }
 
-/** A file's bytes as a plugin sent them in base64; null when it is not base64 or too large. */
+/** A file's bytes encoded as base64; null when it is not base64 or too large. */
 function base64File(raw: unknown): Uint8Array | null {
   // Base64 of the largest file allowed, and nothing that is not base64.
   if (typeof raw !== 'string' || raw.length > Math.ceil(CHANNEL_INBOUND_FILE_MAX_BYTES / 3) * 4) {
@@ -120,9 +120,8 @@ export interface ParsedInboundFiles {
 }
 
 /**
- * The files a plugin sent with a message: as base64, or as the bytes the plugin API took for the
- * handles of what the plugin downloaded. Ones that cannot be read or are too large are counted as
- * dropped, and at most `CHANNEL_INBOUND_MAX_FILES` are taken.
+ * The files a channel sent with a message: as base64 or raw bytes. Ones that cannot be read or are
+ * too large are counted as dropped, and at most `CHANNEL_INBOUND_MAX_FILES` are taken.
  */
 export function parseInboundFiles(raw: unknown): ParsedInboundFiles {
   if (!Array.isArray(raw)) return { files: [], dropped: 0 }

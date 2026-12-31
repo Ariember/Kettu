@@ -17,7 +17,7 @@ import {
 import { hostFetch } from '../network'
 import { HostError } from '../errors'
 import { t } from '../i18n'
-import { isPublicHost } from '../plugin-runtime/network'
+import { isPublicHost } from '../host/public-address'
 import type { LogFn } from '../storage'
 import { LocalizedError, logText } from '../localized-error'
 import { allowsLocalMcpFetch, defaultPublicFetch } from './mcp-fetch'

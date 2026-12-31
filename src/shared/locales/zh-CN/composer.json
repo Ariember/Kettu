@@ -744,19 +744,7 @@
     "kbdSelectFile": "选中文件",
     "kbdOpenFolder": "进入目录",
     "kbdParentFolder": "返回上级",
-    "kbdBackMenu": "返回菜单",
-    "pluginSearching": "正在搜索…",
-    "pluginLimit_other": "一条消息最多提及 {{count}} 个插件提供的项目",
-    "pluginError": {
-      "not_found": "这个来源已不可用",
-      "disabled": "插件因多次崩溃已被关闭",
-      "crashed": "插件因占用时间或内存过多被停止",
-      "timeout": "插件响应超时",
-      "unavailable": "插件当前没有运行",
-      "failed": "插件无法完成搜索",
-      "invalid": "插件返回了 Oinas 无法使用的内容",
-      "request_failed": "没能完成搜索"
-    }
+    "kbdBackMenu": "返回菜单"
   },
   "githubRefs": {
     "heading": "Issue 与 PR",

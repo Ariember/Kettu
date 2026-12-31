@@ -111,7 +111,7 @@ describe('MarketApi requests', () => {
     const manifest: PublishManifest = {
       slug: 'personal-skills',
       name: 'Personal skills',
-      kind: 'agent-plugin',
+      kind: 'skill',
       description: 'Personal multi-skill package.',
       version: '1.0.0',
       visibility: 'private',
@@ -611,7 +611,7 @@ describe('MarketApi icons', () => {
   })
 
   it('reads a listing’s icon, and none from another site or of another type', async () => {
-    const item = { ...LISTING, kind: 'agent-plugin', version: '1.0.0', versions: ['1.0.0'] }
+    const item = { ...LISTING, kind: 'skill', version: '1.0.0', versions: ['1.0.0'] }
     const items = [
       { ...item, icon: ICON },
       { ...item, icon: { ...ICON, url: `https://elsewhere.example${ICON_PATH}` } },
@@ -838,7 +838,7 @@ describe('runMarketCall', () => {
       handle: 'kettu-labs',
       slug: 'telegram-bot',
       name: 'Telegram Bot',
-      kind: 'agent-plugin',
+      kind: 'workflow',
       description: 'Direct long polling Telegram Bot.',
       about: 'Bidirectional Telegram Bot channel for Kettu Bots.',
       locales: {
@@ -1355,7 +1355,7 @@ describe('the listing a shared address names', () => {
     handle: 'alex',
     slug: 'weekly-report',
     name: 'Weekly report',
-    kind: 'agent-plugin',
+    kind: 'workflow',
     official: false,
     visibility: 'public',
     shareUrl: 'https://kettu.sh/marketplace/@alex/weekly-report',
@@ -1439,57 +1439,36 @@ describe('the listing a shared address names', () => {
   })
 })
 
-describe('a report of a plugin', () => {
-  const activity = [{ kind: 'network', target: 'a.example.com', count: 1, firstAt: 1, lastAt: 1 }]
-  const report = {
-    source: 'github',
-    repository: 'https://github.com/bea/kit',
-    fingerprint: 'ab'.repeat(32),
-    name: 'kit',
-    version: null,
-    category: 'steals_data',
-    reason: 'It sent my keys away.',
-  }
-
-  it('is taken only with what a report may hold', () => {
-    const call = (change: object) =>
-      marketCallOf({ kind: 'plugin-report', report: { ...report, ...change } })
-    expect(call({})).not.toBeNull()
-    expect(call({ activity })).not.toBeNull()
-    for (const bad of [
-      { source: 'kettu' },
-      { repository: 'https://evil.example/bea/kit' },
-      { fingerprint: 'short' },
-      { category: 'spam' },
-      { reason: '' },
-      { activity: [{ kind: 'network' }] },
-    ]) {
-      expect(call(bad), JSON.stringify(bad)).toBeNull()
-    }
+describe('reporting a listing', () => {
+  it('validates listing report calls and rejects standalone plugin-report calls', () => {
     const listed = { kind: 'report', id: 'abcdefgh23', message: 'x' }
     expect(marketCallOf(listed)).not.toBeNull()
-    expect(marketCallOf({ ...listed, category: 'broken', activity })).not.toBeNull()
+    expect(marketCallOf({ ...listed, category: 'broken' })).not.toBeNull()
     expect(marketCallOf({ ...listed, category: 'spam' })).toBeNull()
+    expect(
+      marketCallOf({
+        kind: 'plugin-report',
+        report: {
+          source: 'github',
+          fingerprint: 'ab'.repeat(32),
+          name: 'kit',
+          version: null,
+          category: 'steals_data',
+          reason: 'It sent my keys away.',
+        },
+      }),
+    ).toBeNull()
   })
 
-  it('goes to the listing with the new fields beside the message, or by its package', async () => {
+  it('goes to the listing with the new fields beside the message', async () => {
     const { fetch, sent } = fake(() => json(201, {}))
     await api(fetch).report('abcdefgh23', { message: 'x', category: 'broken' })
-    await api(fetch).reportPlugin(report as never)
     expect(sent.map(({ url, init }) => [url, JSON.parse(init.body as string)])).toEqual([
       [
         `${BASE}/api/v1/marketplace/listings/abcdefgh23/reports`,
         { message: 'x', category: 'broken' },
       ],
-      [`${BASE}/api/v1/marketplace/plugin-reports`, report],
     ])
-  })
-
-  it('says the Marketplace takes none yet when the service is older', async () => {
-    const { fetch } = fake(() => json(404, {}))
-    await expect(api(fetch).reportPlugin(report as never)).rejects.toMatchObject({
-      failure: { code: 'not_found', status: 404, message: expect.stringContaining('report') },
-    })
   })
 })
 

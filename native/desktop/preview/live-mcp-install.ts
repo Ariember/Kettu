@@ -21,7 +21,6 @@ import {
 } from '@shared/marketplace'
 import type { McpInstallEntry } from '@shared/mcp-discovery'
 import { redactMcpPreviewUrl, redactMcpPreviewUrlsInText } from '@shared/mcp-terminal'
-import { pluginItem } from '@shared/plugins'
 import type { SettingsFile } from '@shared/settings'
 import type { AgentHost } from '../../../src/agent-host/host'
 import {
@@ -208,7 +207,7 @@ export function isSupportedManualServer(value: unknown): value is MarketServer {
   if (typeof value.name !== 'string' || !MARKET_NAME.test(value.name) || value.name === 'kettu') {
     return false
   }
-  if (pluginItem(value.id) !== null) return false
+  if (value.id.startsWith('plugin:')) return false
   if (!isValidAgents(value.agents)) return false
   if (typeof value.on !== 'boolean') return false
   if (formatMcpTarget(value.spec as McpSpec) === null) return false
@@ -327,7 +326,7 @@ function validateCatalogOrManagedServer(raw: unknown): MarketServer {
   if (cloned.source !== 'registry' && cloned.source !== 'kettu' && cloned.source !== 'manual') {
     throw new PreviewError('operation_restricted')
   }
-  if (typeof cloned.id !== 'string' || pluginItem(cloned.id) !== null) {
+  if (typeof cloned.id !== 'string' || cloned.id.startsWith('plugin:')) {
     throw new PreviewError('operation_restricted')
   }
   if (!isValidAgents(cloned.agents)) {
@@ -587,7 +586,7 @@ export class LiveMcpInstall {
         await this.settings.mutate((current) => {
           const existing = current.marketplace.mcp.find((item) => item.id === serverId)
           if (!existing) throw new PreviewError('not_found')
-          if (existing.source === 'plugin' || pluginItem(existing.id) !== null) {
+          if (existing.source === 'plugin' || existing.id.startsWith('plugin:')) {
             throw new PreviewError('operation_restricted')
           }
           removed = structuredClone(existing)

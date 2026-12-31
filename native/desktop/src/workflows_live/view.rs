@@ -1079,9 +1079,7 @@ impl Workbench {
                                 .when(wf.read_only, |el| {
                                     el.child(status_pill(
                                         t,
-                                        wf.plugin_name.clone().unwrap_or_else(|| {
-                                            t.tr("Read-only", "只读").to_string()
-                                        }),
+                                        t.tr("Read-only", "只读"),
                                         PillTone::Neutral,
                                     ))
                                 }),
@@ -6320,7 +6318,11 @@ impl Workbench {
             return None;
         }
         let session_id = self.live_session_id_for(session_ix)?;
-        self.ensure_workflow_suggestions_loaded(&session_id, cx);
+        // The native catalog counts waiting workflow cards as permission requests.
+        // Defer background refreshes until the agent host owns the session.
+        if !self.native_host() || self.sessions[session_ix].live.permissions > 0 {
+            self.ensure_workflow_suggestions_loaded(&session_id, cx);
+        }
         let cards: Vec<WireWorkflowSuggestion> = self
             .live_workflows
             .session_suggestions(&session_id)

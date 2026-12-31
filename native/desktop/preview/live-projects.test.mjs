@@ -1507,8 +1507,6 @@ async function verifyProjectMcpControls(
           assert.deepEqual(params, { folder: realDir })
           consentAllowed = true
           return undefined
-        case 'plugins.list':
-          return { plugins: [{ id: 'p0123456789ab', enabled: false }] }
         case 'projects.update':
           if (params.folders !== undefined) {
             projectRow.folders = params.folders
@@ -1559,9 +1557,10 @@ async function verifyProjectMcpControls(
   const offSrv = mcp.managed.find((s) => s.id === 'manual:22222222-2222-4222-8222-222222222222')
   assert.equal(offSrv.scope, 'disabled-global')
   assert.equal(offSrv.canToggle, false)
-  const plugSrv = mcp.managed.find((s) => s.id === 'plugin:p0123456789ab:mcp')
-  assert.equal(plugSrv.pluginDisabled, true)
-  assert.equal(plugSrv.canToggle, false)
+  assert.equal(
+    mcp.managed.find((s) => s.id === 'plugin:p0123456789ab:mcp'),
+    undefined,
+  )
 
   // 3. toggleMcp reverse-edits server projects scope rule cleanly; globally off servers reject.
   const toggledOff = await service.handle(0, 3, {
@@ -1623,7 +1622,10 @@ async function verifyProjectMcpControls(
   assert.deepEqual(skills.own, [
     { name: 'format', description: 'Format source.', folder: '.agents/skills/format' },
   ])
-  assert.equal(skills.managed.find((s) => s.id === pluginSkill.id).pluginDisabled, true)
+  assert.equal(
+    skills.managed.find((s) => s.id === pluginSkill.id),
+    undefined,
+  )
   assert.equal(skills.managed.find((s) => s.id === disabledSkill.id).canToggle, false)
   assert.equal(
     skills.managed.some((s) => 'origin' in s),
@@ -1638,7 +1640,7 @@ async function verifyProjectMcpControls(
   )
   await assert.rejects(
     () => changeSkills([pluginSkill.id], true),
-    (err) => err?.code === 'operation_restricted',
+    (err) => err?.code === 'not_found',
   )
   await assert.rejects(
     () => changeSkills(['format'], false),

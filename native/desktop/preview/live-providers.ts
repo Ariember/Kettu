@@ -175,12 +175,7 @@ const CURRENCY_RE = /^[A-Z]{3}$/
 const OPAQUE_DISCOVERED_ID_RE = /^disc_[a-f0-9-]{36}$/
 const OPAQUE_SYNC_TOKEN_RE = /^sync_[a-f0-9-]{36}$/
 
-const PROVIDER_KINDS: ReadonlySet<string> = new Set<ProviderKind>([
-  'preset',
-  'custom',
-  'local',
-  'plugin',
-])
+const PROVIDER_KINDS: ReadonlySet<string> = new Set<ProviderKind>(['preset', 'custom', 'local'])
 const CONNECTION_STATES: ReadonlySet<string> = new Set<ProviderConnectionState>([
   'unknown',
   'connected',
@@ -1383,7 +1378,7 @@ function projectProvider(raw: ModelProvider): WireProvider | null {
     isRecord(raw.balance) &&
     typeof raw.balance.error === 'string' &&
     raw.balance.error.length > 0
-  const readOnly = kind === 'plugin'
+  const readOnly = false
 
   const rawStatus = isRecord(raw.status) ? raw.status : undefined
   const status: ProviderConnectionState =
@@ -2095,7 +2090,6 @@ export class ProvidersService {
       throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
     }
     if (!live) throw new PreviewError('not_found')
-    if (live.kind === 'plugin') throw new PreviewError('operation_restricted')
 
     const liveHosts = safeProtocolHosts(isRecord(live.endpoints) ? live.endpoints : {})
     if (!isDeepStrictEqual(liveHosts, expectedHosts)) {
@@ -2674,16 +2668,6 @@ export class ProvidersService {
     const current = await this.readSnapshotBody()
     const existing = current.rawProviders.get(req.providerId)
     if (!existing) throw new PreviewError('not_found')
-    const isPlugin = existing.kind === 'plugin'
-    // Align with host refuseOfPlugin: only plugin-owned identity/connection fields are refused;
-    // users can still toggle disabled, dismiss turnedOn, or change newModels policy.
-    const pluginOwnedEdit =
-      req.name !== undefined ||
-      req.endpoints !== undefined ||
-      req.authKind !== undefined ||
-      req.routeId !== undefined ||
-      req.followPresetUpdates !== undefined
-    if (isPlugin && pluginOwnedEdit) throw new PreviewError('operation_restricted')
 
     let resolvedRouteEndpoints: ProviderEndpoints | undefined
     if (req.routeId !== undefined) {
@@ -2827,7 +2811,6 @@ export class ProvidersService {
     const current = await this.readSnapshotBody()
     const existing = current.rawProviders.get(providerId)
     if (!existing) throw new PreviewError('not_found')
-    if (existing.kind === 'plugin') throw new PreviewError('operation_restricted')
 
     let rawResult: unknown
     try {
@@ -2856,7 +2839,6 @@ export class ProvidersService {
     const current = await this.readSnapshotBody()
     const existing = current.rawProviders.get(providerId)
     if (!existing) throw new PreviewError('not_found')
-    if (existing.kind === 'plugin') throw new PreviewError('operation_restricted')
 
     let rawResult: unknown
     try {
@@ -3088,7 +3070,6 @@ export class ProvidersService {
     const current = await this.readSnapshotBody()
     const existing = current.rawProviders.get(providerId)
     if (!existing) throw new PreviewError('not_found')
-    if (existing.kind === 'plugin') throw new PreviewError('operation_restricted')
 
     try {
       await this.ctx.port.request('providers.remove', { providerId })

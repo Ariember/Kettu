@@ -51,7 +51,7 @@ fn market(zh: bool, dark: bool, width: f32, height: f32) -> (Harness, Receiver<C
             };
             app.receive_market(command.id, token, Ok(reply), window, cx);
         }
-        app.live_market.discover_kind = Some(MarketKindFilter::Plugins);
+        app.live_market.discover_kind = Some(MarketKindFilter::All);
         cx.notify();
     });
     h.draw();
@@ -85,6 +85,13 @@ fn click(h: &mut Harness, id: &str, width: f32, height: f32) {
 fn native_card_and_install_button_require_explicit_consent() {
     for (zh, dark, width, height) in CASES {
         let (mut h, commands) = market(zh, dark, width, height);
+        h.update(|app, window, cx| {
+            if let Some(input) = app.catalog.inputs.market_search.clone() {
+                input.update(cx, |s, cx| s.set_value("Remote Desktop", window, cx));
+            }
+            cx.notify();
+        });
+        h.draw();
         if zh {
             click(
                 &mut h,
@@ -126,44 +133,6 @@ fn native_card_and_install_button_require_explicit_consent() {
         }
         assert!(bounds("market-native-cancel").is_err());
     }
-}
-
-#[test]
-fn editing_an_install_source_discards_the_late_preview_handle() {
-    let (mut h, commands) = market(false, true, 680., 640.);
-    h.update(|app, window, cx| {
-        app.open_live_plugin_github_install(Some("kettu:plugaaaa23".into()), window, cx);
-    });
-    h.draw();
-    let (id, token) = std::iter::from_fn(|| commands.try_recv().ok())
-        .find_map(|command| match command.request {
-            Request::Service {
-                service: "market",
-                token,
-                data,
-            } if data["action"] == "inspectPlugin" => Some((command.id, token)),
-            _ => None,
-        })
-        .expect("opening a listing should request inspection");
-    h.window.simulate_input("x");
-    h.draw();
-    h.update(|app, window, cx| {
-        app.receive_market(
-            id,
-            token,
-            Ok(json!({
-                "action":"inspectPlugin", "installable":true, "handle":"stale-plan",
-                "name":"original", "title":"Original", "listingId":"plugaaaa23"
-            })),
-            window,
-            cx,
-        );
-        assert!(app.live_market.install.install_preview.is_none());
-    });
-    assert_eq!(
-        actions(&commands, "discardPluginPlan"),
-        [json!({"action":"discardPluginPlan","handle":"stale-plan"})]
-    );
 }
 
 #[test]

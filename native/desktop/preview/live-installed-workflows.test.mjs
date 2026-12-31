@@ -71,9 +71,6 @@ export async function verifyInstalledWorkflows(LiveSettings, LiveClient) {
   const port = {
     async request(method, params) {
       switch (method) {
-        case 'plugins.list':
-        case 'plugins.checkUpdates':
-          return { plugins: [] }
         case 'workflows.list':
           return structuredClone([current, github, githubPrivate])
         case 'market.communityInstalled':

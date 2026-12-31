@@ -8,7 +8,6 @@ pub(crate) mod markdown;
 pub(crate) use markdown::reply::Memory as ReplyMemory;
 mod motion;
 pub(crate) use markdown::command as reply_command;
-mod plugin_actions;
 pub(crate) mod quote;
 mod selection;
 mod sticky;
@@ -256,7 +255,6 @@ pub(crate) struct ThreadState {
     copied: Option<(CopiedTarget, u64)>,
     copy_seq: u64,
     quote_mark_seq: u64,
-    plugin_menu: Option<plugin_actions::ThreadPluginMenu>,
     turn_usage_popover: Option<turn_usage::TurnUsagePopover>,
 }
 
@@ -1943,7 +1941,6 @@ impl Workbench {
             .child(fade_layer)
             .child(sticky)
             .child(selection_overlay)
-            .children(self.render_thread_plugin_menu(session_ix, cx))
             .children(self.render_turn_usage_popover(session_ix, cx))
             .children(jump);
         div()
@@ -1986,27 +1983,6 @@ impl Workbench {
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let assistant_links_md = if self.live.is_some() {
-            self.sessions.get(session_ix).and_then(|s| {
-                let is_last = msg_ix + 1 == s.messages.len();
-                let streaming_tail = s.running && !s.waiting && is_last;
-                if streaming_tail {
-                    return None;
-                }
-                match s.messages.get(msg_ix) {
-                    Some(Message::Assistant(raw_md)) if raw_md.contains("https://") => {
-                        Some(raw_md.clone())
-                    }
-                    _ => None,
-                }
-            })
-        } else {
-            None
-        };
-        let plugin_link_cards = assistant_links_md.as_deref().and_then(|md| {
-            let scope = session_ix.saturating_mul(100_000).saturating_add(msg_ix);
-            self.render_market_contributions_reply_links(scope, md, cx)
-        });
         let Some(session) = self.sessions.get(session_ix) else {
             return div().into_any_element();
         };
@@ -2184,35 +2160,6 @@ impl Workbench {
             )
         });
         let actions_opacity = actions.as_ref().map_or(0., |a| a.opacity);
-        let user_plugin_actions = match msg {
-            Message::User(text) => self.render_message_plugin_actions(
-                "user",
-                session_ix,
-                msg_ix,
-                focused,
-                actions_opacity,
-                || gpui::SharedString::from(text.clone()),
-                cx,
-            ),
-            _ => Vec::new(),
-        };
-        let assistant_plugin_actions = match (msg, &reply_text) {
-            (Message::Assistant(_), Some(reply_markdown)) => self.render_message_plugin_actions(
-                "agent",
-                session_ix,
-                msg_ix,
-                focused,
-                actions_opacity,
-                || reply_markdown.clone(),
-                cx,
-            ),
-            _ => Vec::new(),
-        };
-
-        let fence_slots = matches!(msg, Message::Assistant(_))
-            .then(|| markdown::CodeFenceSlots::from_workbench(self));
-        let tool_slots = matches!(msg, Message::Tool { .. })
-            .then(|| cards::ToolCardSlots::from_workbench(self, session_ix, msg_ix));
         let child = match msg {
             Message::Subagent { session_id } => self
                 .subagent_index(session_ix, session_id)
@@ -2337,7 +2284,6 @@ impl Workbench {
                     track.expanded_prompts.contains(&msg_ix),
                     edit_mode,
                     rewind_panel,
-                    user_plugin_actions,
                     window,
                     cx,
                 )
@@ -2353,12 +2299,9 @@ impl Workbench {
 
                 let writing = is_last && phase == Some(turn::Phase::Writing);
                 let viewport = viewport.filter(|_| {
-                    !fence_slots
+                    !reply_commands
                         .as_ref()
-                        .is_some_and(|slots| !slots.entries.is_empty())
-                        && !reply_commands
-                            .as_ref()
-                            .is_some_and(|commands| !commands.blocks.is_empty())
+                        .is_some_and(|commands| !commands.blocks.is_empty())
                 });
                 let rctx = MarkdownRenderCtx {
                     card_revision: session.reply_cards.revision.get(),
@@ -2400,7 +2343,6 @@ impl Workbench {
                         window,
                     },
                     reply_commands.as_ref(),
-                    fence_slots.as_ref(),
                     cx,
                 );
                 let mut wrapper = col().w_full().min_w_0().child(md_view);
@@ -2414,9 +2356,6 @@ impl Workbench {
                         window,
                         cx,
                     ));
-                }
-                if let Some(cards) = plugin_link_cards {
-                    wrapper = wrapper.child(cards);
                 }
                 if let Some(reply_markdown) = reply_text {
                     let mut footer = col().w_full().min_w_0().pt(px(6.));
@@ -2462,7 +2401,6 @@ impl Workbench {
                         archived,
                         fork_anchor,
                         card,
-                        assistant_plugin_actions,
                         turn_meta_tail,
                         cx,
                     )));
@@ -2551,7 +2489,6 @@ impl Workbench {
                                     focused: card.focused && !closing_group,
                                     ..card
                                 },
-                                tool_slots.as_ref(),
                                 window,
                                 cx,
                             );
@@ -2610,7 +2547,6 @@ impl Workbench {
                                 show_all,
                             },
                             card,
-                            tool_slots.as_ref(),
                             window,
                             cx,
                         )
@@ -2736,17 +2672,8 @@ impl Workbench {
                 .thread
                 .copied
                 .is_some_and(|(target, _)| target == CopiedTarget::Selection);
-            let plugin_pills = this.render_selection_plugin_actions(session_ix, cx);
-            cards::render_selection_toolbar(
-                session_ix,
-                archived,
-                max_width,
-                this.theme,
-                copied,
-                plugin_pills,
-                cx,
-            )
-            .into_any_element()
+            cards::render_selection_toolbar(session_ix, archived, max_width, this.theme, copied, cx)
+                .into_any_element()
         });
         canvas(
             move |viewport: Bounds<Pixels>, window, cx| -> Option<AnyElement> {
@@ -3019,11 +2946,6 @@ impl Workbench {
                     return;
                 }
                 if self.thread.turn_usage_popover.take().is_some() {
-                    cx.notify();
-                    cx.stop_propagation();
-                    return;
-                }
-                if self.thread.plugin_menu.take().is_some() {
                     cx.notify();
                     cx.stop_propagation();
                     return;

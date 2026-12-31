@@ -10,7 +10,6 @@ import { parseSessionBrowserTabs, type SessionBrowserTab } from '@shared/browser
 import { isControlOutcome } from '@shared/control'
 import { isAgentId } from '@shared/thread'
 import type { HostToMain, MainToHost } from '@shared/host-control'
-import type { AgentToPluginHost } from '@shared/plugin-host'
 import { isProtocolBridgeFailureCode } from '@shared/protocol-bridge'
 import type { ControlChannel, PortChannel } from '@shared/port-channel'
 import type { FromPort } from '@shared/port-rpc'
@@ -34,8 +33,6 @@ export interface StartedAgentHost {
     events?: readonly string[] | null,
     windowId?: number | null,
   ): void
-  /** The plugin host's port, once that process is ready. */
-  connectPluginHost(port: PortChannel<AgentToPluginHost>): void
 }
 
 function isGrant(value: unknown): value is AttachmentGrant {
@@ -146,9 +143,9 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
   }
 
   /**
-   * Delivers `*-result` replies and `connectPluginHost` directly to the constructed host instance
+   * Delivers `*-result` replies directly to the constructed host instance
    * without waiting for `AgentHost.start()` to settle, preventing circular deadlocks if any
-   * startup call awaits IPC or wakes a plugin.
+   * startup call awaits IPC.
    */
   function withCreatedHost(run: (host: AgentHost) => unknown): boolean {
     if (createdHost) {
@@ -180,7 +177,6 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
             message.values,
             message.oauth,
             message.agentEnv,
-            message.pluginSecrets,
             message.backupKey,
             message.botWebhookSecrets,
             message.botChannelSecrets,
@@ -258,14 +254,6 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
           withCreatedHost((h) => h.mcpInstallResult(message.callId, message.error))
         }
         break
-      case 'plugin-secret-result':
-        if (
-          Number.isSafeInteger(message.callId) &&
-          (message.error === null || typeof message.error === 'string')
-        ) {
-          withCreatedHost((h) => h.pluginSecretResult(message.callId, message.error))
-        }
-        break
       case 'bot-webhook-secret-result':
         if (
           Number.isSafeInteger(message.callId) &&
@@ -307,14 +295,6 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
         if (Number.isSafeInteger(message.callId) && typeof message.ok === 'boolean') {
           withCreatedHost((h) => h.openBrowserResult(message.callId, message.ok))
         }
-        break
-      case 'plugin-system-result':
-        if (Number.isSafeInteger(message.callId)) {
-          withCreatedHost((h) => h.pluginSystem.answered(message.callId, message.answer))
-        }
-        break
-      case 'plugin-system-event':
-        withCreatedHost((h) => h.pluginSystem.happened(message.event))
         break
       case 'decision-render-result':
         if (
@@ -452,23 +432,6 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
           withHost((h) => void h.applyConfigSyncChanges(message.requestId, message.request))
         }
         break
-      case 'host:sync-backend-call':
-        if (
-          Number.isSafeInteger(message.requestId) &&
-          typeof message.call === 'object' &&
-          message.call !== null
-        ) {
-          const { requestId, call } = message
-          const dispatched = withHost((h) => void h.handleSyncBackendCall(requestId, call))
-          if (!dispatched) {
-            send({
-              type: 'host:sync-backend-result',
-              requestId,
-              answer: { ok: false, code: 'unavailable', message: 'Agent host is not ready' },
-            })
-          }
-        }
-        break
       case 'host:report-request':
         if (Number.isSafeInteger(message.requestId)) withHost((h) => void h.report(message))
         break
@@ -568,25 +531,6 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
           withHost((h) => h.hostBridgeEvent(message.event))
         }
         break
-      case 'plugin-remote-result':
-        if (
-          Number.isSafeInteger(message.callId) &&
-          typeof message.answer === 'object' &&
-          message.answer !== null
-        ) {
-          withCreatedHost((h) => h.pluginRemoteResult(message.callId, message.answer))
-        }
-        break
-      case 'host:plugin-remote-message':
-        if (
-          typeof message.pluginId === 'string' &&
-          typeof message.fromHostId === 'string' &&
-          typeof message.channel === 'string'
-        ) {
-          const { pluginId, fromHostId, channel, payload } = message
-          withHost((h) => h.deliverPluginRemoteMessage(pluginId, fromHostId, channel, payload))
-        }
-        break
       case 'host:browser-waiting':
         if (Number.isSafeInteger(message.callId) && typeof message.waiting === 'boolean') {
           withHost((h) => h.browserWaiting(message.callId, message.waiting))
@@ -678,11 +622,6 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
       case 'host:power':
         withHost((h) => h.power(message.state))
         break
-      case 'host:color-mode':
-        if (message.mode === 'light' || message.mode === 'dark') {
-          withHost((h) => h.setColorMode(message.mode))
-        }
-        break
       case 'host:battery':
         if (typeof message.onBattery === 'boolean') {
           const { onBattery } = message
@@ -747,9 +686,6 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
   return {
     connect: (port, device, events = null, windowId = null) => {
       if (!withHost((h) => h.connect(port, device, events, windowId))) port.close()
-    },
-    connectPluginHost: (port) => {
-      if (!withCreatedHost((h) => h.connectPluginHost(port))) port.close()
     },
   }
 }

@@ -59,7 +59,7 @@ export interface ComponentLayout {
   readonly at?: readonly string[]
   /** Its entries by id, for `order`, `hide` and `hover`. */
   readonly items?: readonly string[]
-  /** Whether plugins and users add entries, so ids beyond `items` are fine. */
+  /** Whether users add entries, so ids beyond `items` are fine. */
   readonly open?: boolean
   /** Whether it can be left out altogether. */
   readonly hideable?: boolean

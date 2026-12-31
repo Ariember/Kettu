@@ -207,7 +207,6 @@ describe('sync/config.json corrupt and incompatible version handling (#12854)', 
       await restarted.getState()
       await restarted.syncNow()
       await restarted.onAccountChanged()
-      await restarted.onPluginBackendsChanged()
       await restarted.getRecoveryCode()
       expect(await exists(configPath)).toBe(false)
 
@@ -417,6 +416,25 @@ describe('sync/config.json corrupt and incompatible version handling (#12854)', 
         roService.stop()
         await chmod(roSyncDir, 0o700)
       }
+    }
+  })
+
+  it('ignores retired legacy coreDomains.plugins key in an existing v1 config file without quarantining', () => {
+    const parsed = parsePersistedSyncConfig({
+      version: 1,
+      enabled: true,
+      coreDomains: {
+        settings: true,
+        plugins: true,
+        skills: false,
+      },
+    })
+    expect(parsed.ok).toBe(true)
+    if (parsed.ok) {
+      expect(parsed.config.enabled).toBe(true)
+      expect(parsed.config.coreDomains.settings).toBe(true)
+      expect(parsed.config.coreDomains.skills).toBe(false)
+      expect('plugins' in parsed.config.coreDomains).toBe(false)
     }
   })
 })

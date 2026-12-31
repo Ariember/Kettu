@@ -4,7 +4,7 @@
 //   session's current effective permission rank (including Full access when granted to the parent)
 //   as both its ceiling and default, while still allowing a narrower mode to be chosen and never
 //   escalating above the parent.
-// - Across projects or hosts (or without a verified ranked parent session, such as plugins,
+// - Across projects or hosts (or without a verified ranked parent session, such as routines,
 //   workflows, or unranked harnesses), Full access is never inherited automatically and the child
 //   stays capped to STARTED_MAX (3) and the target agent's configured start mode.
 
@@ -262,16 +262,11 @@ export function startedCeiling(
   return Math.min(starter ?? STARTED_MAX, agent, STARTED_MAX) as ModeRank
 }
 
-/**
- * The ceiling of a session's start: a plugin's is the mode the user allowed it, or else the one
- * the user's own new session of the agent starts in; any other starter's is `startedCeiling`.
- */
 export function heldCeiling(
-  hold: { starter: ModeRank | null; scope: StartedScope; byPlugin?: true },
+  hold: { starter: ModeRank | null; scope: StartedScope },
   harness: RankedHarness,
   agentMode: string,
 ): ModeRank {
-  if (hold.byPlugin) return hold.starter ?? modeRank(harness, agentMode) ?? 1
   return startedCeiling(hold.starter, harness, agentMode, hold.scope)
 }
 

@@ -365,7 +365,7 @@ impl Workbench {
         self.read_role_models(false, cx);
         let page = &self.live_settings.agents_extra.controls.page;
         let mut labels = page.role_lines.iter();
-        let mut display = |role: &LiveRole| {
+        let display = |role: &LiveRole| {
             let mut item = role.clone();
             if let Some(Some(line)) = labels.next() {
                 item.suggests.model = Some(line.clone());
@@ -373,10 +373,8 @@ impl Workbench {
             }
             item
         };
-        let user_roles: Vec<LiveRole> = self.live_roles.user_roles().map(&mut display).collect();
-        let plugin_roles: Vec<LiveRole> = self.live_roles.plugin_roles().map(display).collect();
+        let user_roles: Vec<LiveRole> = self.live_roles.user_roles().map(display).collect();
         let user_count = user_roles.len();
-        let plugin_count = plugin_roles.len();
 
         let state = self.settings.row_state();
         let mut custom_section = state.apply(
@@ -422,34 +420,6 @@ impl Workbench {
                     narrow,
                     busy,
                     self.live.is_some(),
-                    cx,
-                ));
-            }
-        }
-        let mut plugin_section = state.apply(
-            card(t, false).id("roles-plugins"),
-            "roles-plugins",
-            t,
-            true,
-            t.setting("roles.groups.plugins"),
-        );
-        if plugin_roles.is_empty() {
-            plugin_section = plugin_section.child(
-                div()
-                    .px(px(16.))
-                    .py(px(14.))
-                    .child(empty_role_text(t, "roles.plugins.empty")),
-            );
-        } else {
-            for (idx, role) in plugin_roles.into_iter().enumerate() {
-                let agent_label = self.resolve_role_agent_label(&role);
-                plugin_section = plugin_section.child(render_plugin_role_row(
-                    t,
-                    idx,
-                    role,
-                    agent_label,
-                    narrow,
-                    busy,
                     cx,
                 ));
             }
@@ -506,14 +476,6 @@ impl Workbench {
                 Some(t.setting("roles.custom.description")),
             ))
             .child(custom_section)
-            .child(group_head(
-                t,
-                t.setting("roles.groups.plugins"),
-                Some(plugin_count),
-                None,
-                Some(t.setting("roles.plugins.description")),
-            ))
-            .child(plugin_section)
     }
 
     fn render_live_role_editor(
@@ -544,7 +506,7 @@ impl Workbench {
         let preview_bytes = preview.len();
         let previous_slug = match &editor.kind {
             EditorKind::Edit { previous_slug } => Some(previous_slug.as_str()),
-            EditorKind::Create | EditorKind::Copy { .. } => None,
+            EditorKind::Create => None,
         };
         let existing_slugs = self.live_roles.user_slugs();
         let validation = validate_role_draft(&draft, previous_slug, &existing_slugs, preview_bytes);
@@ -573,17 +535,9 @@ impl Workbench {
 
         let page_title = t.setting(match &editor.kind {
             EditorKind::Edit { .. } => "roles.editor.editTitle",
-            EditorKind::Copy { .. } => "roles.editor.copyTitle",
             EditorKind::Create => "roles.editor.newTitle",
         });
-        let page_subtitle = match &editor.kind {
-            EditorKind::Copy {
-                source_plugin: Some(plugin),
-            } => t
-                .setting("roles.editor.copySubtitle")
-                .replace("{{plugin}}", plugin),
-            _ => t.setting("roles.editor.subtitle").to_owned(),
-        };
+        let page_subtitle = t.setting("roles.editor.subtitle");
 
         let mut agent_options = vec![(
             String::new(),
@@ -965,7 +919,7 @@ impl Workbench {
                     },
                 ))
             }
-            EditorKind::Create | EditorKind::Copy { .. } => None,
+            EditorKind::Create => None,
         };
 
         let save_label = if saving {
@@ -1022,7 +976,7 @@ impl Workbench {
                 "btn-live-roles-back",
                 t.setting("sections.roles"),
                 page_title,
-                &page_subtitle,
+                page_subtitle,
                 cx,
                 |this, _, cx| this.close_live_role_editor(cx),
             ))
@@ -1188,7 +1142,7 @@ fn render_user_role_row(
     let del_slug = role.slug.clone();
     let del_title = role.title.clone();
 
-    let info = render_role_info(t, &role, agent_label.as_deref(), None);
+    let info = render_role_info(t, &role, agent_label.as_deref());
     let show_slug = role.slug.clone();
     let delete_name = t
         .setting("roles.deleteConfirm.title")
@@ -1275,62 +1229,7 @@ fn render_user_role_row(
     })
 }
 
-fn render_plugin_role_row(
-    t: Theme,
-    idx: usize,
-    role: LiveRole,
-    agent_label: Option<String>,
-    narrow: bool,
-    busy: bool,
-    cx: &mut Context<Workbench>,
-) -> Div {
-    let copy_ref = role.ref_name.clone();
-    let plugin_label = role.origin.plugin_label().map(str::to_string);
-    let info = render_role_info(t, &role, agent_label.as_deref(), plugin_label.as_deref());
-    let action = secondary_btn(
-        t,
-        ("btn-live-role-copy", idx),
-        t.setting("roles.actions.copyAsCustom"),
-        Some("Copy01Icon"),
-        cx,
-        move |this, window, cx| {
-            if !busy {
-                this.open_live_role_copy(&copy_ref, window, cx);
-            }
-        },
-    );
-
-    let body = if narrow {
-        col()
-            .py(px(12.))
-            .px(px(14.))
-            .gap(px(10.))
-            .child(info)
-            .child(row().child(action))
-    } else {
-        row()
-            .min_h(px(64.))
-            .py(px(12.))
-            .pl(px(16.))
-            .pr(px(12.))
-            .gap(px(12.))
-            .justify_between()
-            .items_start()
-            .child(info)
-            .child(div().flex_shrink_0().child(action))
-    };
-
-    body.when(idx > 0, |el| {
-        el.border_t(px(0.5)).border_color(t.c("border-subtle"))
-    })
-}
-
-fn render_role_info(
-    t: Theme,
-    role: &LiveRole,
-    agent_label: Option<&str>,
-    plugin_label: Option<&str>,
-) -> Div {
+fn render_role_info(t: Theme, role: &LiveRole, agent_label: Option<&str>) -> Div {
     let mut config_parts = Vec::new();
     if let Some(a) = agent_label.filter(|s| !s.is_empty()) {
         config_parts.push(a);
@@ -1345,12 +1244,6 @@ fn render_role_info(
         t.setting("roles.followCurrent").to_string()
     } else {
         config_parts.join(" · ")
-    };
-
-    let code_label = if role.is_plugin() {
-        role.ref_name.as_str()
-    } else {
-        role.slug.as_str()
     };
 
     let mut pills = row().flex_wrap().gap(px(6.)).mt(px(4.)).child(status_pill(
@@ -1396,10 +1289,7 @@ fn render_role_info(
                                 .text_color(t.c("shell-strong"))
                                 .child(SharedString::from(role.title.clone())),
                         )
-                        .when_some(plugin_label, |el, plugin| {
-                            el.child(status_pill(t, PillTone::Neutral, plugin))
-                        })
-                        .child(code_badge(t, code_label)),
+                        .child(code_badge(t, role.slug.as_str())),
                 )
                 .when(!role.description.is_empty(), |el| {
                     el.child(

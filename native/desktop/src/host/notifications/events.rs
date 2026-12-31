@@ -1,7 +1,6 @@
 //! Classify local AgentHost events without replaying display text or account identifiers.
 mod foreground;
 mod hosting;
-pub(crate) mod island;
 
 use super::*;
 use serde::Deserialize;
@@ -72,9 +71,6 @@ enum Event {
         #[serde(default)]
         stage: Option<UpdateStage>,
     },
-    Plugin {
-        plugin: String,
-    },
 }
 
 impl Attention {
@@ -140,7 +136,6 @@ enum Target {
     Usage,
     Overview,
     Updates,
-    Marketplace,
     Pairing(u64),
     Joined { id: String, added_at: Option<i64> },
 }
@@ -356,33 +351,6 @@ impl Workbench {
                 });
                 window.request_attention();
             }
-            Event::Plugin { plugin } => {
-                if !self.settings.notify_plugins {
-                    return;
-                }
-                if let Some(preset) = prefs.tone(Scenario::TurnEnded, focused) {
-                    self.play_notification_tone(Scenario::TurnEnded, preset, cx);
-                }
-                let fallback = self.theme.tr("A plugin", "一个插件");
-                let name = hosting::display_label(&plugin, "", fallback);
-                let body = if self.theme.zh {
-                    format!("来自 {name} 的通知。")
-                } else {
-                    format!("Notification from {name}.")
-                };
-                let Some(host) = &mut self.host else { return };
-                let tag = host.notifications.other_targets.post(Target::Marketplace);
-                ensure_app_identity(cx);
-                cx.show_system_notification(SystemNotification {
-                    tag: SharedString::from(tag),
-                    title: SharedString::from(name.to_owned()),
-                    body: SharedString::from(body),
-                    actions: Vec::new(),
-                });
-                if !focused {
-                    window.request_attention();
-                }
-            }
         }
     }
 
@@ -417,7 +385,6 @@ impl Workbench {
                     .open_section(crate::settings::SectionId::Updates);
                 self.navigate(Page::Settings, window, cx);
             }
-            Target::Marketplace => self.navigate(Page::Marketplace, window, cx),
             Target::Pairing(_) => {
                 // Activation reveals the dialog without answering the request.
                 cx.notify();
@@ -592,7 +559,7 @@ mod tests {
     }
 
     #[test]
-    fn update_and_plugin_events_decode_cleanly() {
+    fn update_events_decode_cleanly() {
         assert!(matches!(
             serde_json::from_value::<Event>(json!({"event": "update"})).unwrap(),
             Event::Update { stage: None }
@@ -610,10 +577,5 @@ mod tests {
                 stage: Some(UpdateStage::Ready)
             }
         ));
-        assert!(matches!(
-            serde_json::from_value::<Event>(json!({"event": "plugin", "plugin": "Slack"})).unwrap(),
-            Event::Plugin { plugin } if plugin == "Slack"
-        ));
-        assert!(Settings::default().notify_plugins);
     }
 }

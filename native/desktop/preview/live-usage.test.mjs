@@ -454,7 +454,7 @@ async function runVerifyLiveUsage(UsageService, tempProfile) {
   assert.equal(todayRes.limits[0].provenance.length, 2)
   // External quotas contain pooled card & error flag without leaking SECRET/EMAIL/LOG_PATH.
   assert.equal(todayRes.externalQuotas.totalMergedCount, 1)
-  assert.equal(todayRes.externalQuotas.groups.length, 2)
+  assert.equal(todayRes.externalQuotas.groups.length, 1)
   const relayGroup = todayRes.externalQuotas.groups.find(
     (g) => g.source.sourceKey === 'provider:relay-1',
   )
@@ -463,11 +463,6 @@ async function runVerifyLiveUsage(UsageService, tempProfile) {
   assert.equal(relayGroup.cards[0].pooledCount, 4)
   assert.equal(relayGroup.cards[0].activeRoute, true)
   assert.equal(relayGroup.cards[0].hasError, true)
-  const pluginGroup = todayRes.externalQuotas.groups.find(
-    (g) => g.source.sourceKey === 'plugin:quota-ext:main',
-  )
-  assert.equal(pluginGroup.source.state, 'error')
-  assert.equal(pluginGroup.source.hasError, true)
   // Scratch project path is cleared; named project carries basename.
   assert.equal(todayRes.summary.projects[0].project, logProject)
   assert.equal(todayRes.summary.projects[0].name, 'logged-project')
@@ -591,7 +586,7 @@ async function runVerifyLiveUsage(UsageService, tempProfile) {
   assert.ok(!extJson.includes(EMAIL))
   assert.ok(!extJson.includes(LOG_PATH))
   assert.equal(extRes.action, 'externalQuotas')
-  assert.equal(extRes.externalQuotas.groups.length, 2)
+  assert.equal(extRes.externalQuotas.groups.length, 1)
   assert.ok(calls.some(([m]) => m === 'usage.externalQuotas'))
 
   calls.length = 0
@@ -712,14 +707,14 @@ async function runVerifyLiveUsage(UsageService, tempProfile) {
     quotaSort: 'custom',
     cardOrder: ['antigravity', 'codex', 'codex'],
     ringSources: ['provider:relay-1'],
-    collapsedSources: ['plugin:quota-ext:main'],
+    collapsedSources: ['provider:quota-ext'],
   })
   assert.equal(savedPrefs.action, 'saveQuotaPrefs')
   assert.deepEqual(savedPrefs.quotaPrefs, {
     quotaSort: 'custom',
     cardOrder: ['antigravity', 'codex'],
     ringSources: ['provider:relay-1'],
-    collapsedSources: ['plugin:quota-ext:main'],
+    collapsedSources: ['provider:quota-ext'],
   })
 
   const rawPrefsFile = JSON.parse(

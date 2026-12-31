@@ -199,13 +199,11 @@ impl Workbench {
 
     pub(crate) fn has_blocking_non_overlay_popup(&self) -> bool {
         self.is_tray_panel_open()
-            || self.is_market_views_open()
             || self.live_market.publish.has_overlay()
             || self.live_ssh.sign_in.current().is_some()
             || self.remote_folder_picker_open()
             || self.edit_project_dialog_open()
             || self.migration_dialog_open()
-            || self.has_market_view_prompt()
             || self.report_dialog_open()
             || self.installed_notes_open()
             || self.hosting_dialog_open()
@@ -405,17 +403,6 @@ impl Workbench {
             if self.remote_folder_picker_editing_path() {
                 return;
             }
-        }
-        if matches_binding(&event.keystroke, "Esc")
-            && !is_ime_preedit(&event.keystroke)
-            && self.has_market_view_prompt()
-        {
-            if !event.is_held {
-                self.dismiss_market_view_prompt(cx);
-            }
-            window.prevent_default();
-            cx.stop_propagation();
-            return;
         }
         if self.report_dialog_open() {
             if matches_binding(&event.keystroke, "Esc")
@@ -653,8 +640,7 @@ impl Workbench {
             }
             if self.overlay.is_none()
                 && self.page == crate::Page::Marketplace
-                && (self.dismiss_plugin_review(cx)
-                    || self.dismiss_marketplace_popups(window, cx)
+                && (self.dismiss_marketplace_popups(window, cx)
                     || self.dismiss_market_extension(window, cx))
             {
                 cx.notify();

@@ -237,7 +237,7 @@ const PENDING_SESSIONS = 32
 const PENDING_DELIVERIES = 2000
 const PENDING_TTL_MS = 60_000
 const CLOSED_SESSIONS = 256
-const PLUGIN_CHECKED_TOOLS_LIMIT = 256
+const STEP_APPROVED_TOOLS_LIMIT = 256
 /** Accepted pages that have not reported done; the oldest is forgotten past this. */
 const OPEN_PAGES = 64
 const TITLE_CONTEXT = 1000
@@ -577,9 +577,7 @@ interface Session {
   autoAllowedTools: ReadonlySet<string>
   /** Kettu built-in tools auto-allowed for this session (also honored behind `call_kettu_tool`). */
   kettuAutoAllow: ReadonlySet<string>
-  /** Tool use IDs already cleared by permission plugins in `PreToolUse` to avoid double checks. */
-  pluginCheckedTools: Set<string>
-  /** Tool use IDs already manually approved for workflow `allowed_paths` in `PreToolUse`. */
+  /** Tool use IDs already approved in `PreToolUse` (workflow `allowed_paths` or read-only side chat). */
   stepApprovedTools: Set<string>
   /** Whether this process was opened with native `promptSuggestions: true`. */
   suggestionsEnabled: boolean
@@ -1688,7 +1686,6 @@ export class ClaudeConnection implements AgentConnection {
       stoppedTasks: new Set(),
       autoAllowedTools: new Set(),
       kettuAutoAllow: new Set(),
-      pluginCheckedTools: new Set(),
       stepApprovedTools: new Set(),
       suggestionsEnabled: false,
       suggestionsPaused: false,
@@ -1884,10 +1881,7 @@ export class ClaudeConnection implements AgentConnection {
     if (preToolUseMatcher) {
       preToolUseHooks.push({
         matcher: preToolUseMatcher,
-        hooks: [
-          (hookInput, toolUseId, { signal }) =>
-            this.preToolUse(session, hookInput, toolUseId, signal),
-        ],
+        hooks: [(hookInput) => this.preToolUse(session, hookInput)],
       })
     }
     if (stepPathMatcher) {
@@ -1900,12 +1894,12 @@ export class ClaudeConnection implements AgentConnection {
       })
     }
     if (!bare) preToolUseHooks.push(writeOptionHook(() => session.choices.mode))
-    // Every tool goes past the plugins that may stop one, whatever its permission says.
+    // Every tool goes past the session tool fence (such as a read-only side chat), whatever its permission says.
     if (!bare) {
       preToolUseHooks.push({
         hooks: [
           (hookInput, toolUseId, { signal }) =>
-            this.showToPlugins(session, hookInput, toolUseId, signal),
+            this.checkBeforeTool(session, hookInput, toolUseId, signal),
         ],
       })
     }
@@ -2232,7 +2226,6 @@ export class ClaudeConnection implements AgentConnection {
     this.clearWakeupHandoff(session)
     if (session.turn) clearTurnTimers(session.turn)
     session.stoppedTasks.clear()
-    session.pluginCheckedTools.clear()
     resetSteerState(session)
     const { query, input, process: child } = session
     session.query = null
@@ -2294,7 +2287,6 @@ export class ClaudeConnection implements AgentConnection {
     if (current) {
       this.clearWakeupHandoff(session)
       session.stoppedTasks.clear()
-      session.pluginCheckedTools.clear()
       resetSteerState(session)
       session.query = null
       session.input?.close()
@@ -4008,18 +4000,9 @@ export class ClaudeConnection implements AgentConnection {
     return session.autoAllowedTools.has(toolName)
   }
 
-  private rememberPluginChecked(session: Session, toolUseId: string): void {
-    if (!toolUseId) return
-    if (session.pluginCheckedTools.size >= PLUGIN_CHECKED_TOOLS_LIMIT) {
-      const oldest = session.pluginCheckedTools.values().next().value
-      if (oldest !== undefined) session.pluginCheckedTools.delete(oldest)
-    }
-    session.pluginCheckedTools.add(toolUseId)
-  }
-
   private rememberStepApproved(session: Session, toolUseId: string): void {
     if (!toolUseId) return
-    if (session.stepApprovedTools.size >= PLUGIN_CHECKED_TOOLS_LIMIT) {
+    if (session.stepApprovedTools.size >= STEP_APPROVED_TOOLS_LIMIT) {
       const oldest = session.stepApprovedTools.values().next().value
       if (oldest !== undefined) session.stepApprovedTools.delete(oldest)
     }
@@ -4134,11 +4117,11 @@ export class ClaudeConnection implements AgentConnection {
   }
 
   /**
-   * Shows a tool to the plugins that may stop it before it runs. Claude Code takes the strictest
-   * answer of its hooks, so what another one allowed still stops here. A question and a plan are
-   * the user's to answer already.
+   * Checks a tool against the session's tool fence (such as a read-only side chat) before it runs.
+   * Claude Code takes the strictest answer of its hooks, so what another one allowed still stops
+   * here. A question and a plan are the user's to answer already.
    */
-  private async showToPlugins(
+  private async checkBeforeTool(
     session: Session,
     hookInput: PreToolUseHookInput,
     toolUseId: string | undefined,
@@ -4150,7 +4133,7 @@ export class ClaudeConnection implements AgentConnection {
     const target = this.targets.get(targetId)
     if (
       !target?.beforeTool ||
-      !target.hasToolPlugins?.() ||
+      !target.hasToolFence?.() ||
       toolName === 'AskUserQuestion' ||
       toolName === 'ExitPlanMode' ||
       isClaudeRowlessCall(toolName)
@@ -4183,7 +4166,7 @@ export class ClaudeConnection implements AgentConnection {
         signal,
       )
       .catch(() => ({ stop: CANCELLED }))
-    // Plan mode keeps its own rules: the user's yes to a plugin does not let a tool past them.
+    // Plan mode keeps its own rules: a tool-fence approval does not let a tool past them.
     if (!answer || ('approved' in answer && session.choices.mode === 'plan')) return {}
     if ('approved' in answer) {
       this.rememberStepApproved(session, id)
@@ -4203,8 +4186,6 @@ export class ClaudeConnection implements AgentConnection {
   private async preToolUse(
     session: Session,
     hookInput: PreToolUseHookInput,
-    toolUseId: string | undefined,
-    signal: AbortSignal,
   ): Promise<PreToolUseHookOutput> {
     const toolName = hookInput.tool_name
     const input = toolInputRecord(hookInput.tool_input)
@@ -4212,53 +4193,7 @@ export class ClaudeConnection implements AgentConnection {
 
     const own = hookInput.agent_id && this.children.get(hookInput.agent_id) === session.id
     const targetId = own ? hookInput.agent_id! : session.id
-    const target = this.targets.get(targetId)
-    if (!target) return {}
-
-    const effectiveToolUseId = toolUseId ?? hookInput.tool_use_id
-    if (target.hasPermissionPlugins?.() && target.checkPermissionPlugin) {
-      const ctx = previewContext(target.context())
-      const output = session.mapper.permissionTool(
-        ctx,
-        { type: 'tool_use', id: effectiveToolUseId, name: toolName, input },
-        targetId,
-        { preview: true },
-      )
-      const entryId = toolEntryId(ctx, effectiveToolUseId)
-      const options = permissionOptions(toolName, {}, session.modes)
-      let denied: PermissionAnswer | null
-      try {
-        denied = await target.checkPermissionPlugin(
-          {
-            toolCallId: effectiveToolUseId,
-            toolEntryId: entryId,
-            output,
-            options,
-          },
-          signal,
-        )
-      } catch {
-        return {
-          hookSpecificOutput: {
-            hookEventName: 'PreToolUse',
-            permissionDecision: 'deny',
-            permissionDecisionReason: CANCELLED,
-          },
-        }
-      }
-      if (denied !== null) {
-        const picked = optionAnswer(denied)
-        return {
-          hookSpecificOutput: {
-            hookEventName: 'PreToolUse',
-            permissionDecision: 'deny',
-            permissionDecisionReason:
-              picked === 'cancelled' ? CANCELLED : (picked.note ?? REJECTED),
-          },
-        }
-      }
-      this.rememberPluginChecked(session, effectiveToolUseId)
-    }
+    if (!this.targets.has(targetId)) return {}
 
     return {
       hookSpecificOutput: {
@@ -4295,45 +4230,7 @@ export class ClaudeConnection implements AgentConnection {
           toolName !== 'AskUserQuestion' &&
           toolName !== 'ExitPlanMode'))
     ) {
-      const rowless = isClaudeRowlessCall(toolName)
-      const needsPluginCheck =
-        Boolean(target.hasPermissionPlugins?.() && target.checkPermissionPlugin) &&
-        !session.pluginCheckedTools.delete(permission.toolUseID)
-      if (needsPluginCheck) {
-        const ctx = previewContext(target.context())
-        const output = session.mapper.permissionTool(
-          ctx,
-          { type: 'tool_use', id: permission.toolUseID, name: toolName, input },
-          targetId,
-          { preview: true },
-        )
-        const entryId = toolEntryId(ctx, permission.toolUseID)
-        const options = permissionOptions(toolName, permission, session.modes)
-        let denied: PermissionAnswer | null
-        try {
-          denied = await target.checkPermissionPlugin!(
-            {
-              toolCallId: permission.toolUseID,
-              toolEntryId: entryId,
-              output,
-              options,
-              ...(toolName === 'PowerShell' ? { shell: 'powershell' as const } : {}),
-            },
-            permission.signal,
-          )
-        } catch {
-          return permissionResult(null, input, permission)
-        }
-        if (denied !== null) {
-          const picked = optionAnswer(denied)
-          return permissionResult(
-            picked === 'cancelled' ? null : picked.optionId,
-            input,
-            permission,
-          )
-        }
-      }
-      if (!rowless) {
+      if (!isClaudeRowlessCall(toolName)) {
         const output = session.mapper.permissionTool(
           target.context(),
           { type: 'tool_use', id: permission.toolUseID, name: toolName, input },

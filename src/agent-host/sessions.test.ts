@@ -22,8 +22,6 @@ import type { AgentStatus, PlanLimit, SessionSummary } from '@shared/agent-host'
 import { EXTERNAL_MCP_STARTER } from '@shared/external-mcp'
 import { KETTU_ALLOW_SESSION_OPTION_ID } from '@shared/permission-modes'
 import type { Platform } from '@shared/platform'
-import { pluginCallerId } from '@shared/plugin-caller'
-import { PLUGIN_CONTROLS_DEFAULT } from '@shared/plugin-controls'
 import { needsYou } from '@shared/session-groups'
 import {
   harnessOf,
@@ -175,7 +173,6 @@ function manager(
     worktrees?: Partial<WorktreeManager>
     timings?: Partial<SessionTimings>
     settingsTargets?: SessionManagerDeps['settingsTargets']
-    plugins?: SessionManagerDeps['plugins']
     memory?: SessionManagerDeps['memory']
     botMainContext?: SessionManagerDeps['botMainContext']
     restoreBotChat?: SessionManagerDeps['restoreBotChat']
@@ -275,7 +272,6 @@ function manager(
     ...(extra.worktrees ? { worktrees: extra.worktrees as WorktreeManager } : {}),
     ...(extra.timings ? { timings: extra.timings } : {}),
     ...(extra.settingsTargets ? { settingsTargets: extra.settingsTargets } : {}),
-    ...(extra.plugins ? { plugins: extra.plugins } : {}),
     ...(extra.memory ? { memory: extra.memory } : {}),
     ...(extra.botMainContext ? { botMainContext: extra.botMainContext } : {}),
     ...(extra.restoreBotChat ? { restoreBotChat: extra.restoreBotChat } : {}),
@@ -23249,7 +23245,6 @@ describe('workflow step permissions and session-scoped always-allow (#3312)', ()
     await sessions.open(openCodeInteractive.id)
     expect(sessions.sessionPermissionRank(openCodeInteractive.id)).toBeNull()
     expect(sessions.sessionPermissionRank('no-such-session')).toBeNull()
-    expect(sessions.sessionPermissionRank(pluginCallerId('demo', 1))).toBe(4)
   })
 
   it('applies step ceiling strictly as a narrowing cap without widening agent defaults or erasing unranked modes (#12171)', async () => {
@@ -34993,7 +34988,6 @@ describe('sessions.retry switchAgent & auto-switch backup account on plan limit 
         continueAfterLimit?: boolean
         autoSwitchAccountOnLimit?: boolean
         concurrencyRetryBackoffMs?: number
-        plugins?: SessionManagerDeps['plugins']
       } = {},
     ) => {
       syncOptionsStore()
@@ -35003,7 +34997,6 @@ describe('sessions.retry switchAgent & auto-switch backup account on plan limit 
           now: () => clock,
           threads,
           options: optionsStore,
-          ...(opts.plugins ? { plugins: opts.plugins } : {}),
           ...(opts.concurrencyRetryBackoffMs !== undefined
             ? { timings: { concurrencyRetryBackoffMs: opts.concurrencyRetryBackoffMs } }
             : {}),
@@ -35498,60 +35491,6 @@ describe('sessions.retry switchAgent & auto-switch backup account on plan limit 
     } finally {
       sessions.shutdown()
     }
-  })
-
-  it('sends a turn to the account a plugin chose, only among the ones the user lets take over', async () => {
-    const repo = path.join(dir, 'repo-plugin-routing')
-    await mkdir(repo, { recursive: true })
-    const run = async (autoSwitchAccountOnLimit: boolean) => {
-      const h = createMultiAccountHarness(1_800_000_000_000)
-      h.setPromptHandler(async (agentId, _acpId, _blocks, target) => {
-        h.emitReply(target, `Reply from ${agentId}`)
-        return { stopReason: 'end_turn', tokens: null }
-      })
-      const route = vi.fn<NonNullable<SessionManagerDeps['plugins']>['route']>(async () => ({
-        pluginId: 'p1',
-        plugin: 'Router',
-        use: 'antigravity~2',
-        reason: 'It has more room',
-      }))
-      const plugins = {
-        wants: (event: string) => event === 'session.beforeRoute',
-        emit: () => {},
-        route,
-      } as unknown as NonNullable<SessionManagerDeps['plugins']>
-      const { sessions } = h.makeManager({ autoSwitchAccountOnLimit, plugins })
-      try {
-        await sessions.load()
-        const { id } = await sessions.create({
-          agentId: 'antigravity',
-          projectPath: repo,
-          prompt: [{ type: 'text', text: 'First turn' }],
-        })
-        await vi.waitFor(() => expect(sessions.summary(id).lastTurn?.reason).toBe('end_turn'))
-        await sessions.prompt(id, [{ type: 'text', text: 'Second turn' }])
-        await vi.waitFor(() => expect(h.promptCalls).toHaveLength(2))
-        await vi.waitFor(() => expect(sessions.summary(id).status).toBe('ready'))
-        const { entries } = await sessions.open(id)
-        return { route, ran: h.promptCalls.map((call) => call.agentId), entries }
-      } finally {
-        sessions.shutdown()
-      }
-    }
-
-    const on = await run(true)
-    expect(on.ran).toEqual(['antigravity', 'antigravity~2'])
-    expect(on.route).toHaveBeenCalledTimes(1)
-    const offer = on.route.mock.calls[0]![1]
-    expect(offer.current.agent).toBe('antigravity')
-    expect(offer.candidates.map((one) => one.agent)).toContain('antigravity~2')
-    const notice = JSON.stringify(on.entries.filter((entry) => entry.kind === 'notice'))
-    expect(notice).toContain('Router')
-    expect(notice).toContain('It has more room')
-
-    const off = await run(false)
-    expect(off.route).not.toHaveBeenCalled()
-    expect(off.ran).toEqual(['antigravity', 'antigravity'])
   })
 
   it('recognizes Antigravity quota errors directly without waiting for cached limits refresh and triggers auto-switch or continue (#6460)', async () => {
@@ -38453,216 +38392,6 @@ describe('session.beforeSend slash command handling', () => {
         commands,
       ),
     ).toBe(true)
-  })
-
-  it('fires session.beforeSend on /skill and task-bearing slash prompts while skipping control commands', async () => {
-    const repo = path.join(dir, 'repo-before-send')
-    await mkdir(repo, { recursive: true })
-    const sentPrompts: Array<Array<{ type: string; text?: string }>> = []
-    const sessionCommands = [
-      { name: 'compact', description: 'Compact conversation history' },
-      { name: 'permission', description: 'Change permission mode' },
-      { name: 'status', description: 'Show session status' },
-      {
-        name: 'dsh-team',
-        description: 'Inspect project structure as a team',
-        kind: 'skill' as const,
-      },
-    ]
-    const connection = {
-      isClosed: false,
-      closed: new Promise<void>(() => {}),
-      hiddenSessions: false,
-      unpromptedSessions: true,
-      newSession: async () => ({ sessionId: 'before-send-1', config: [] }),
-      resumeSession: async () => ({ config: [] }),
-      loadSession: async () => ({ config: [] }),
-      forkSession: async () => ({ sessionId: 'before-send-fork', config: [] }),
-      closeSession: async () => {},
-      deleteSession: async () => {},
-      listSessions: async () => ({ sessions: [], nextCursor: null }),
-      register: (_id: string, target: SessionTarget) => {
-        target.apply({
-          patches: [{ op: 'session.update', changes: { commands: sessionCommands } }],
-          effects: [],
-        })
-      },
-      unregister: () => {},
-      reopen: () => {},
-      rootOf: (id: string) => id,
-      prompt: async (_id: string, blocks: readonly { type: string; text?: string }[]) => {
-        sentPrompts.push(blocks.map((block) => ({ ...block })))
-        return { stopReason: 'end_turn' as StopReason, tokens: null, models: [] }
-      },
-      collect: async () => [],
-      steer: async () => 'promptRequired' as const,
-      injectHistory: async () => false,
-      cancel: async () => {},
-      setMode: async () => {},
-      setConfigOption: async () => [],
-      authenticate: async () => {},
-      logout: async () => {},
-      close: () => {},
-    } as unknown as AgentConnection
-    const runtime = {
-      connection,
-      init: {
-        name: 'Test Agent',
-        version: '1.0.0',
-        capabilities: {
-          loadSession: false,
-          listSessions: false,
-          resumeSession: true,
-          closeSession: true,
-          deleteSession: false,
-          forkSession: false,
-          forkAtMessage: false,
-          ownTitles: null,
-          logout: false,
-          steering: false,
-          mcpHttp: false,
-          mcpSse: false,
-          mcpStdio: false,
-          prompt: { image: false, audio: false, embeddedContext: false },
-        },
-        authMethods: [],
-        raw: {},
-      },
-      kettu: false,
-    } as unknown as AgentRuntime
-
-    const seenBeforeSend: string[] = []
-    const { sessions } = manager(
-      { find: () => undefined },
-      {
-        agents: {
-          ensureReady: async () => runtime,
-          start: async () => runtime,
-          runtime: () => runtime,
-          name: () => 'Test Agent',
-          signedIn: () => {},
-          status: () => ({ capabilities: runtime.init.capabilities }),
-        },
-        memory: {
-          enabled: true,
-          index: async () => '<kettu-memory>shared memory</kettu-memory>',
-          save: async () => {
-            throw new Error('unused')
-          },
-          remove: async () => {
-            throw new Error('unused')
-          },
-          undo: async () => 'gone',
-        },
-        plugins: {
-          wants: (event) => event === 'session.beforeSend',
-          emit: () => {},
-          attachments: async (_summary, text) => {
-            seenBeforeSend.push(text)
-            return [
-              {
-                pluginId: 'p-title',
-                plugin: 'session-title',
-                title: 'Title instruction',
-                text: 'Pick a concise session title.',
-              },
-            ]
-          },
-          mentions: async () => [],
-          check: async () => null,
-          title: (id) => id,
-          controls: () => PLUGIN_CONTROLS_DEFAULT,
-          rewrite: async (_session, { text }) => ({
-            held: null,
-            text,
-            by: [],
-            attached: [],
-            asked: new Set<string>(),
-          }),
-          approved: () => {},
-          beforeTool: async () => null,
-          route: async () => null,
-        },
-      },
-    )
-
-    await sessions.load()
-    const created = await sessions.create({ agentId: 'claude-code', projectPath: repo }, 'port-1')
-    await vi.waitFor(async () => {
-      const opened = await sessions.open(created.id)
-      expect(opened.session.commands.some((c) => c.name === 'dsh-team')).toBe(true)
-    })
-
-    const sendAndWait = async (text: string): Promise<Array<{ type: string; text?: string }>> => {
-      const expected = sentPrompts.length + 1
-      await sessions.prompt(created.id, [{ type: 'text', text }])
-      await vi.waitFor(() => expect(sentPrompts).toHaveLength(expected))
-      await vi.waitFor(() => expect(sessions.summary(created.id).status).toBe('ready'))
-      return sentPrompts.at(-1)!
-    }
-
-    // 1. Registered skill with task prompt fires session.beforeSend and keeps /skill at block 0
-    // without prepending memory preamble ahead of the slash command.
-    const skillWithTask = await sendAndWait('/dsh-team inspect project layout and stack')
-    expect(skillWithTask).toHaveLength(2)
-    expect(skillWithTask[0]).toEqual({
-      type: 'text',
-      text: '/dsh-team inspect project layout and stack',
-    })
-    expect(skillWithTask[1]?.text).toContain('Added by the plugin "session-title"')
-    expect(skillWithTask[1]?.text).toContain('Pick a concise session title.')
-
-    // 2. Registered bare skill (kind === 'skill') also fires session.beforeSend.
-    const bareSkill = await sendAndWait('/dsh-team')
-    expect(bareSkill).toHaveLength(2)
-    expect(bareSkill[0]).toEqual({ type: 'text', text: '/dsh-team' })
-    expect(bareSkill[1]?.text).toContain('Pick a concise session title.')
-
-    // 3. Unlisted slash invocation carrying a real task prompt fires session.beforeSend.
-    const unlistedWithTask = await sendAndWait('/custom-workflow analyze src/agent-host')
-    expect(unlistedWithTask).toHaveLength(2)
-    expect(unlistedWithTask[0]).toEqual({
-      type: 'text',
-      text: '/custom-workflow analyze src/agent-host',
-    })
-    expect(unlistedWithTask[1]?.text).toContain('Pick a concise session title.')
-
-    // 4. Bare control commands and parameterized control commands skip session.beforeSend.
-    for (const control of [
-      '/clear',
-      '/compact',
-      '/compact focus on auth',
-      '/login',
-      '/model',
-      '/model opus',
-      '/permission',
-      '/permission read-only',
-      '/cost',
-      '/status',
-      '/exit',
-    ]) {
-      const blocks = await sendAndWait(control)
-      expect(blocks, control).toEqual([{ type: 'text', text: control }])
-    }
-
-    expect(seenBeforeSend).toEqual([
-      '/dsh-team inspect project layout and stack',
-      '/dsh-team',
-      '/custom-workflow analyze src/agent-host',
-    ])
-
-    const snap = await sessions.open(created.id)
-    const firstUser = snap.entries.find((entry) => entry.kind === 'user')
-    expect(firstUser).toMatchObject({
-      kind: 'user',
-      attached: [
-        {
-          pluginId: 'p-title',
-          plugin: 'session-title',
-          items: [{ title: 'Title instruction', text: 'Pick a concise session title.' }],
-        },
-      ],
-    })
   })
 })
 

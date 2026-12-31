@@ -300,7 +300,7 @@ describe('AgentManager hidden session activity', () => {
       dir: root,
       model: { small: true, model: null },
       prompt: 'Summarize this',
-      name: 'plugin question',
+      name: 'summary question',
       log: () => {},
       timeoutMs: 60_000,
     })

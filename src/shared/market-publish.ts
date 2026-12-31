@@ -12,28 +12,37 @@ import type {
   MarketPublisherCard,
   MarketTipSum,
 } from './market-people'
-import type { PluginReportEntry } from './plugin-activity'
-import type { ListedNative } from './plugin-native'
-import type { PluginReportBody, PluginReportCategory } from './plugin-recalls'
 
 /** Listing kinds that can be published or installed in Kettu. */
 export const PUBLISHABLE_KINDS = [
   'skill',
   'workflow',
   'mcp-server',
-  'agent-plugin',
   'theme',
   'avatar-pack',
   'card',
 ] as const
 export type PublishableKind = (typeof PUBLISHABLE_KINDS)[number]
 
-/**
- * Every listing kind the Marketplace API may return: `'plugin'` is a legacy harness plugin
- * (closed to new versions and not installable), kept read-only for historical records and
- * conversion; `'agent-plugin'` is a Kettu plugin in the Agent Plugins format.
- */
-export type PublishKind = PublishableKind | 'plugin'
+/** Retired kinds can still arrive in a listing. They cannot be published or installed. */
+export type PublishKind = PublishableKind | 'plugin' | 'agent-plugin'
+
+export const MARKET_REPORT_CATEGORIES = [
+  'steals_data',
+  'malicious',
+  'not_as_described',
+  'broken',
+  'infringing',
+  'other',
+] as const
+export type MarketReportCategory = (typeof MARKET_REPORT_CATEGORIES)[number]
+
+export function isMarketReportCategory(value: unknown): value is MarketReportCategory {
+  return (MARKET_REPORT_CATEGORIES as readonly unknown[]).includes(value)
+}
+
+/** The most a listing report says in the user's own words. */
+export const MARKET_REPORT_REASON_CHARS = 2_000
 
 export function isPublishableKind(value: unknown): value is PublishableKind {
   return (PUBLISHABLE_KINDS as readonly unknown[]).includes(value)
@@ -543,8 +552,6 @@ export interface MarketListing {
   /** When an agent uses a card, and what its columns hold. */
   card?: MarketCardSummary
   adds?: PublishAdds[]
-  /** The programs of its own a plugin brings, with the build each came from. */
-  native?: ListedNative
   server?: Record<string, unknown>
   installs: number
   updatedAt: string
@@ -715,10 +722,8 @@ export type MarketCall =
       kind: 'report'
       id: string
       message: string
-      category?: PluginReportCategory
-      activity?: PluginReportEntry[]
+      category?: MarketReportCategory
     }
-  | { kind: 'plugin-report'; report: PluginReportBody }
   | { kind: 'recalls'; etag: string | null }
   | { kind: 'text'; id: string; locale: string; text: ListingTextWrite }
   | { kind: 'screenshot'; id: string; type: MarketIconType; data: string }
@@ -751,7 +756,6 @@ export interface MarketResults {
   icon: { data: string; sha256: string | null }
   install: null
   report: null
-  'plugin-report': null
   recalls: MarketRecalls
   text: MineListing
   screenshot: MineListing

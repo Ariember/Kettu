@@ -40,7 +40,6 @@ mod frame;
 mod gallery;
 mod images;
 mod office;
-mod plugin_actions;
 mod runtime;
 mod slides;
 mod sync;

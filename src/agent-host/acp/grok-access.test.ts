@@ -1,5 +1,5 @@
 // Grok ACP 权限模式托管测试：覆盖四档模式合成、按会话隔离的 `_x.ai/yolo_mode_changed`
-// 通知、Plan 模式协同、模型切换保留模式、旧版 Full access 请求兜底（含 PLUG-7）与原生兼容。
+// 通知、Plan 模式协同、模型切换保留模式、旧版 Full access 请求兜底与原生兼容。
 
 import {
   agent,
@@ -217,7 +217,6 @@ function makeTarget(
   initialConfig: ConfigOption[],
   options?: {
     onPermission?: (req: PermissionRequest) => Promise<PermissionAnswer>
-    onPluginCheck?: (req: PermissionRequest) => Promise<PermissionAnswer | null>
   },
 ) {
   let thread: ThreadState = threadFromSnapshot({
@@ -268,12 +267,6 @@ function makeTarget(
       if (options?.onPermission) return options.onPermission(req)
       return { optionId: 'allow' }
     },
-    ...(options?.onPluginCheck
-      ? {
-          hasPermissionPlugins: () => true,
-          checkPermissionPlugin: options.onPluginCheck,
-        }
-      : {}),
     startMode: () => null,
     send: () => {},
   }
@@ -579,7 +572,7 @@ describe('AcpConnection 对 Grok 权限模式的托管', () => {
     mock.connection.close()
   })
 
-  it('完全访问兜底自动放行旧版 CLI 残留的权限请求，同时严格遵守 PLUG-7 插件拒绝', async () => {
+  it('完全访问兜底自动放行旧版 CLI 残留的权限请求', async () => {
     const mock = connectGrok()
     await mock.connection.initialize('0.1.54')
 
@@ -591,23 +584,13 @@ describe('AcpConnection 对 Grok 权限模式的托管', () => {
     expect(defaultResp).toEqual({ outcome: { outcome: 'selected', optionId: 'allow' } })
     expect(tDefault.asked).toHaveLength(1)
 
-    // 2. 完全访问模式下无插件拦截时直接放行，不向用户弹窗。
+    // 2. 完全访问模式下直接放行，不向用户弹窗。
     const sFull = await mock.connection.newSession('/repo', { fullAccess: true })
     const tFull = makeTarget(sFull.config)
     mock.connection.register(sFull.sessionId, tFull.target)
     const fullResp = await mock.requestPermission(sFull.sessionId)
     expect(fullResp).toEqual({ outcome: { outcome: 'selected', optionId: 'allow' } })
     expect(tFull.asked).toHaveLength(0)
-
-    // 3. 完全访问模式下若权限插件拒绝（PLUG-7），必须尊重插件拒绝决定。
-    const sGuarded = await mock.connection.newSession('/repo', { fullAccess: true })
-    const tGuarded = makeTarget(sGuarded.config, {
-      onPluginCheck: async () => ({ optionId: 'reject' }),
-    })
-    mock.connection.register(sGuarded.sessionId, tGuarded.target)
-    const guardedResp = await mock.requestPermission(sGuarded.sessionId)
-    expect(guardedResp).toEqual({ outcome: { outcome: 'selected', optionId: 'reject' } })
-    expect(tGuarded.asked).toHaveLength(0)
 
     mock.connection.close()
   })

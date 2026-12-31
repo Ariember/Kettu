@@ -1632,6 +1632,7 @@ export class MarketSkillsService {
   /** Whether a session gets a skill whose files are here, without a step's own. */
   private gives(skill: MarketSkill, agentId: AgentId, { carry, project }: SkillReach): boolean {
     return (
+      skill.source !== 'plugin' &&
       carriesTool('skill', skill, carry ?? null, agentId, project) &&
       this.present.has(keptFolder(skill))
     )
@@ -1643,6 +1644,7 @@ export class MarketSkillsService {
       .settings()
       .filter(
         (skill) =>
+          skill.source !== 'plugin' &&
           carriesTool('skill', skill, carry, agentId) &&
           !carriesTool('skill', skill, carry, agentId, project) &&
           !step.includes(skill.name) &&

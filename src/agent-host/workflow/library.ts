@@ -2,7 +2,7 @@
 // `<userData>/workflows`. A library workflow is usable only while its file's hash is the one the
 // user approved, so an agent cannot write itself an unchecked flow. The user's pins and the workflow
 // switches in Settings live beside it in `state/workflows.json`, never in the workflow files.
-// A new version of an approved workflow, from its listing, plugin or GitHub file, waits beside it
+// A new version of an approved workflow, from its listing or GitHub file, waits beside it
 // until the user approves that version; until then tasks keep running the approved file. One that
 // arrives over a file the user edited waits too, whether or not theirs is approved: they take it,
 // which keeps a copy of theirs first that Undo puts back, or keep their own.
@@ -13,7 +13,6 @@ import { mkdir, readdir, readFile, rm, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { isAgentId } from '@shared/agents'
 import { HANDLE, LISTING_ID, VERSION } from '@shared/market-publish'
-import { PLUGIN_ID, PLUGIN_ITEM_NAME } from '@shared/plugins'
 import {
   isAutoModelCandidate,
   isStepPick,
@@ -230,24 +229,10 @@ function originOf(value: unknown): WorkflowOrigin | null | undefined {
       official: value.official === true,
     }
   }
-  if (
-    value.kind === 'plugin' &&
-    typeof value.pluginId === 'string' &&
-    PLUGIN_ID.test(value.pluginId) &&
-    typeof value.name === 'string' &&
-    PLUGIN_ITEM_NAME.test(value.name) &&
-    typeof value.plugin === 'string'
-  ) {
-    const { pluginId, name, plugin } = value
-    return { kind: 'plugin', pluginId, name, plugin }
-  }
   return undefined
 }
 
 const SOURCES: ReadonlySet<unknown> = new Set<WorkflowSource>(WORKFLOW_SOURCES)
-
-/** Where a workflow a plugin brought came from. */
-export type PluginOrigin = Extract<WorkflowOrigin, { kind: 'plugin' }>
 
 /** Where a workflow from the Kettu Marketplace came from. */
 export type CommunityOrigin = Extract<WorkflowOrigin, { kind: 'community' }>
@@ -261,10 +246,10 @@ export function parseWorkflowsFile(data: Record<string, unknown>): WorkflowsFile
     const origin = originOf(raw.origin)
     if (
       !SOURCES.has(raw.source) ||
+      raw.source === 'plugin' ||
       origin === undefined ||
       // Only a listing's install is the Kettu Marketplace's, and it always names its listing.
       (raw.source === 'community') !== (origin?.kind === 'community') ||
-      (raw.source === 'plugin') !== (origin?.kind === 'plugin') ||
       typeof raw.addedAt !== 'number' ||
       !isNullableString(raw.approved)
     ) {
@@ -379,8 +364,6 @@ export interface WorkflowLibraryDeps {
   fetch?: typeof fetch
   now?: () => number
   changed?(): void
-  /** Whether a plugin is on; a workflow of one that is off is not listed and cannot start a task. */
-  pluginOn?(pluginId: string): boolean
 }
 
 /** A workflow a task can lock: what it is and the hash of the file it came from. */
@@ -531,10 +514,9 @@ export class WorkflowLibrary {
 
   // Reading.
 
-  /** The library but the workflows of plugins that are off, which come back when they are on. */
+  /** All workflows in the library. */
   async list(): Promise<WorkflowEntry[]> {
-    const library = await this.readLibrary()
-    const visible = library.filter((read) => !this.pluginOff(read.id))
+    const visible = await this.readLibrary()
     await Promise.all(
       visible.map((read) => {
         const record = this.data.entries[read.id]
@@ -669,10 +651,6 @@ export class WorkflowLibrary {
 
   private async removeNow(workflowId: string): Promise<void> {
     if (!ID.test(workflowId)) throw notFound(t('workflow.notFound'))
-    const origin = this.data.entries[workflowId]?.origin
-    if (origin?.kind === 'plugin') {
-      throw new HostError('restricted', t('plugins.fromPlugin', { plugin: origin.plugin }))
-    }
     await this.removeWorkflowFiles(workflowId)
     await rm(this.approvedFileOf(workflowId), { force: true })
     await rm(this.pendingFileOf(workflowId), { force: true })
@@ -738,7 +716,6 @@ export class WorkflowLibrary {
   /**
    * Creates or overwrites a user-authored workflow YAML from the editor and optionally approves
    * the saved revision. Invalid YAML is refused before modifying or creating any file on disk.
-   * Plugin-owned workflows remain read-only.
    */
   saveUserWorkflow(params: WorkflowSaveParams): Promise<WorkflowSaveResult> {
     return this.queued(() => this.saveUserFile(params))
@@ -765,9 +742,6 @@ export class WorkflowLibrary {
       const existing = await this.readOne(id)
       const record = this.data.entries[id]
       if (existing.text === null && !record) throw notFound(t('workflow.notFound'))
-      if (record?.origin?.kind === 'plugin') {
-        throw new HostError('restricted', t('plugins.fromPlugin', { plugin: record.origin.plugin }))
-      }
       await mkdir(this.deps.dir, { recursive: true })
       await this.overwrite(existing, text)
       const nextRecord: LibraryRecord = record ?? {
@@ -856,67 +830,8 @@ export class WorkflowLibrary {
   }
 
   /**
-   * Writes a plugin's workflow as a new one, unapproved, or brings it to the one it has by that
-   * name, beside a file that is approved or may hold the user's edits. Resolves to its id.
-   */
-  async installPlugin(text: string, origin: PluginOrigin): Promise<string> {
-    if (Buffer.byteLength(text, 'utf8') > WORKFLOW_FILE_BYTES)
-      throw invalidParams(t('workflow.tooLarge'))
-    return this.queued(async () => {
-      const id = Object.entries(this.data.entries).find(
-        ([, record]) =>
-          record.origin?.kind === 'plugin' &&
-          record.origin.pluginId === origin.pluginId &&
-          record.origin.name === origin.name,
-      )?.[0]
-      if (id === undefined) return (await this.write(text, 'plugin', origin)).id
-      await this.replaceOrStage(id, this.data.entries[id]!, text, { ...origin })
-      this.save()
-      this.deps.changed?.()
-      return id
-    })
-  }
-
-  /** Removes a plugin's workflows, but for those it names in `keep`. */
-  removePlugin(pluginId: string, keep: readonly string[] = []): Promise<void> {
-    return this.queued(() => this.removePluginNow(pluginId, keep))
-  }
-
-  private async removePluginNow(pluginId: string, keep: readonly string[]): Promise<void> {
-    let removed = false
-    for (const [id, record] of Object.entries(this.data.entries)) {
-      const { origin } = record
-      if (origin?.kind !== 'plugin' || origin.pluginId !== pluginId) continue
-      if (keep.includes(origin.name)) continue
-      await this.removeWorkflowFiles(id)
-      await rm(this.approvedFileOf(id), { force: true })
-      await rm(this.pendingFileOf(id), { force: true })
-      await this.replaced.dropAll(id)
-      this.approvedSynced.delete(id)
-      delete this.data.entries[id]
-      delete this.data.pins[id]
-      removed = true
-    }
-    if (!removed) return
-    this.save()
-    this.deps.changed?.()
-  }
-
-  /** A plugin was turned on or off, which changes whether its workflows can be used. */
-  pluginChanged(): void {
-    this.deps.changed?.()
-  }
-
-  /** Ids of read-only workflows installed by plugins (excluded from cloud sync export). */
-  pluginWorkflowIds(): string[] {
-    return Object.entries(this.data.entries)
-      .filter(([, record]) => record.source === 'plugin' || record.origin?.kind === 'plugin')
-      .map(([id]) => id)
-  }
-
-  /**
    * Refreshes the library after cloud sync writes or removes user workflow files on disk,
-   * cleaning up stale metadata/approved snapshots for deleted non-plugin workflows and notifying UI.
+   * cleaning up stale metadata/approved snapshots for deleted workflows and notifying UI.
    */
   syncRefresh(deletedIds: readonly string[] = []): Promise<void> {
     const ids = [...deletedIds]
@@ -925,8 +840,6 @@ export class WorkflowLibrary {
       for (const rawId of ids) {
         const id = rawId.toLowerCase()
         if (!ID.test(id)) continue
-        const record = this.data.entries[id]
-        if (record?.origin?.kind === 'plugin' || record?.source === 'plugin') continue
         await rm(this.approvedFileOf(id), { force: true }).catch(() => {})
         await rm(this.pendingFileOf(id), { force: true }).catch(() => {})
         await this.replaced.dropAll(id).catch(() => {})
@@ -1561,10 +1474,6 @@ export class WorkflowLibrary {
     if (read.workflow) {
       problems.push(...toolProblems(read.workflow, this.deps.knownTools(), this.pins(read.id)))
     }
-    const from = record?.origin
-    if (from?.kind === 'plugin' && this.pluginOff(read.id)) {
-      problems.push(fileProblem('', 'workflowFile.pluginOff', { plugin: from.plugin }))
-    }
     const approval: WorkflowEntry['approval'] =
       record?.approved == null ? 'pending' : record.approved === read.hash ? 'approved' : 'changed'
     let changedAt: number | null = null
@@ -1605,11 +1514,6 @@ export class WorkflowLibrary {
         ? { kept: { version: kept.origin?.kind === 'community' ? kept.origin.version : null } }
         : {}),
     }
-  }
-
-  private pluginOff(workflowId: string): boolean {
-    const from = this.data.entries[workflowId]?.origin
-    return from?.kind === 'plugin' && this.deps.pluginOn?.(from.pluginId) === false
   }
 
   /**

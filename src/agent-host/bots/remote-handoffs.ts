@@ -221,7 +221,6 @@ export interface RemoteBotHandoffsHost {
 /** Computes caller permission ceiling and parent handoff linkage for local or cross-host handoffs. */
 export async function resolveHandoffCallerContext(params: {
   sessionId: string
-  targetAgentId: Bot['agentId']
   outsideLevel: BotGrantLevel | null
   sourceMainBot: Bot | undefined
   sourceWorkRequest: BotRequest | undefined
@@ -229,7 +228,6 @@ export async function resolveHandoffCallerContext(params: {
   workspaceBaseLevel(bot: Bot, sessionId: string): BotGrantLevel
   starterRank(sessionId: string): ModeRank | null
   nativeCallerLevel?(sessionId: string): BotGrantLevel | null
-  pluginLevel(sessionId: string, agentId: Bot['agentId']): Promise<BotGrantLevel>
   sessionTitle?(sessionId: string): string | null | undefined
 }): Promise<{
   callerLevel: BotGrantLevel
@@ -239,14 +237,7 @@ export async function resolveHandoffCallerContext(params: {
   parentHandoffId?: string
   senderLabel: string | null
 }> {
-  const {
-    sessionId,
-    targetAgentId,
-    outsideLevel,
-    sourceMainBot,
-    sourceWorkRequest,
-    activeMainHandoff,
-  } = params
+  const { sessionId, outsideLevel, sourceMainBot, sourceWorkRequest, activeMainHandoff } = params
   const starterRank = params.starterRank(sessionId)
   const nativeCallerLevel =
     !sourceMainBot && !sourceWorkRequest && starterRank === null
@@ -263,7 +254,7 @@ export async function resolveHandoffCallerContext(params: {
         ? grantLevelOfModeRank(starterRank)
         : nativeCallerLevel !== null
           ? nativeCallerLevel
-          : await params.pluginLevel(sessionId, targetAgentId)
+          : 'read'
   const sourceRequestId =
     sourceWorkRequest &&
     !BOT_TERMINAL_STATUSES.has(sourceWorkRequest.status) &&

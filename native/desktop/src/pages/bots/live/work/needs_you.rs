@@ -1,6 +1,6 @@
 //! Unified upstream-aligned `Needs you` section (`RequestWaitingUser`, `RequestDelivery`,
-//! `GrantAsk`, `ChannelReply`, `ChannelGroup`, `MemoryProposal`, `WorkflowNeedsYou`,
-//! `ChatWaiting`) and active `WorkflowRow` list for the live Bot `Work` tab.
+//! `GrantAsk`, `MemoryProposal`, `WorkflowNeedsYou`, `ChatWaiting`) and active `WorkflowRow`
+//! list for the live Bot `Work` tab.
 
 use gpui::{Context, Div, FontWeight, SharedString, div, prelude::*, px};
 
@@ -14,9 +14,24 @@ use crate::{
 };
 
 use super::model::{
-    BotNeedsYouItem, BotNeedsYouSummary, WorkChannelGroupAsk, WorkChannelReplyWait,
-    WorkChatWaiting, WorkMemoryProposal, WorkRichRequest, WorkWorkflowTask,
+    BotNeedsYouItem, BotNeedsYouSummary, WorkChatWaiting, WorkMemoryProposal, WorkRichRequest,
+    WorkWorkflowTask,
 };
+
+fn visible_needs_you_counts(
+    summary: &BotNeedsYouSummary,
+) -> (usize, [(&'static str, &'static str, usize); 6]) {
+    let total = summary.total();
+    let category_pills: [(&'static str, &'static str, usize); 6] = [
+        ("Delivery", "待交付", summary.request_delivery),
+        ("Waiting", "待确认", summary.request_waiting),
+        ("Grants", "待授权", summary.grant_asks),
+        ("Chats", "待回复对话", summary.chats_waiting),
+        ("Memory", "记忆提议", summary.memory_proposals),
+        ("Workflows", "工作流", summary.workflows),
+    ];
+    (total, category_pills)
+}
 
 impl Workbench {
     /// Renders the unified `Needs you` section at the top of the `Work` tab.
@@ -28,7 +43,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Div {
         let t = self.theme;
-        let total = summary.total();
+        let (total, category_pills) = visible_needs_you_counts(summary);
 
         let mut header = row()
             .flex_wrap()
@@ -47,19 +62,6 @@ impl Workbench {
                 t.c("warning"),
             ));
 
-        let category_pills: [(&str, &str, usize); 7] = [
-            ("Delivery", "待交付", summary.request_delivery),
-            ("Waiting", "待确认", summary.request_waiting),
-            ("Grants", "待授权", summary.grant_asks),
-            ("Chats", "待回复对话", summary.chats_waiting),
-            (
-                "Channels",
-                "渠道待审",
-                summary.channel_replies + summary.channel_groups,
-            ),
-            ("Memory", "记忆提议", summary.memory_proposals),
-            ("Workflows", "工作流", summary.workflows),
-        ];
         for (en, zh, count) in category_pills {
             if count > 0 {
                 let lbl: SharedString = if t.zh {
@@ -90,12 +92,6 @@ impl Workbench {
                     busy,
                     cx,
                 ),
-                BotNeedsYouItem::ChannelReply { reply, .. } => {
-                    self.render_needs_you_channel_reply_card(reply, idx, busy, cx)
-                }
-                BotNeedsYouItem::ChannelGroup { group, .. } => {
-                    self.render_needs_you_channel_group_card(bot, group, idx, busy, cx)
-                }
                 BotNeedsYouItem::MemoryProposal { proposal, .. } => {
                     self.render_needs_you_memory_proposal_card(&bot.id, proposal, idx, busy, cx)
                 }
@@ -824,244 +820,6 @@ impl Workbench {
             .child(acts)
     }
 
-    /// Upstream `ReplyRow` attention card: held group reply waiting for owner confirmation,
-    /// wired directly to `Workbench::answer_bot_pending_reply` and `jump_to_bot_pending_reply`.
-    fn render_needs_you_channel_reply_card(
-        &self,
-        reply: &WorkChannelReplyWait,
-        idx: usize,
-        busy: bool,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let t = self.theme;
-        let title: SharedString = if t.zh {
-            format!("待审核回复 · {}", reply.chat_title).into()
-        } else {
-            format!("Reply waiting for review · {}", reply.chat_title).into()
-        };
-        let detail: SharedString = if !reply.preview.is_empty() {
-            reply.preview.clone().into()
-        } else if t.zh {
-            format!("发往「{}」的群回复正在等你确认后再发出。", reply.chat_title).into()
-        } else {
-            format!(
-                "A reply for \"{}\" is held until you approve sending it.",
-                reply.chat_title
-            )
-            .into()
-        };
-
-        let ch_idx = reply.channel_index;
-        let item_idx = reply.item_index;
-        let can_open_chat = reply.can_open_chat;
-
-        let acts = row()
-            .flex_wrap()
-            .gap(px(6.0))
-            .child(
-                action_btn(
-                    ("ny-ch-reply-send", idx),
-                    Some("Tick02Icon"),
-                    t.tr("Send", "确认发送"),
-                    true,
-                    t,
-                )
-                .when(busy, |el| el.opacity(0.55))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.answer_bot_pending_reply(ch_idx, item_idx, true, cx);
-                })),
-            )
-            .child(
-                action_btn(
-                    ("ny-ch-reply-keep", idx),
-                    None,
-                    t.tr("Keep in Oinas", "留在 Oinas"),
-                    false,
-                    t,
-                )
-                .when(busy, |el| el.opacity(0.55))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.answer_bot_pending_reply(ch_idx, item_idx, false, cx);
-                })),
-            )
-            .child(
-                action_btn(
-                    ("ny-ch-reply-open", idx),
-                    Some(if can_open_chat {
-                        "BubbleChatIcon"
-                    } else {
-                        "ArrowUpRight01Icon"
-                    }),
-                    if can_open_chat {
-                        t.tr("Handle in chat", "去对话处理")
-                    } else {
-                        t.tr("Review & edit", "查看与编辑")
-                    },
-                    false,
-                    t,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.jump_to_bot_pending_reply(ch_idx, item_idx, can_open_chat, cx);
-                })),
-            );
-
-        surface_card(t)
-            .p(px(13.0))
-            .gap(px(7.0))
-            .border_color(t.c("warning"))
-            .child(
-                row()
-                    .flex_wrap()
-                    .gap(px(7.0))
-                    .child(icon("Message01Icon", 14.0, t.c("warning")))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.c("text-primary"))
-                            .child(title),
-                    )
-                    .child(pill_badge(
-                        t.tr("Channel reply", "待审群回复"),
-                        t.c("warning-tint"),
-                        t.c("warning"),
-                    ))
-                    .when(!reply.channel_title.is_empty(), |el| {
-                        el.child(pill_badge(
-                            reply.channel_title.clone(),
-                            t.c("bg-subtle"),
-                            t.c("text-secondary"),
-                        ))
-                    }),
-            )
-            .child(
-                div()
-                    .whitespace_normal()
-                    .text_size(px(12.0))
-                    .text_color(t.c("text-secondary"))
-                    .child(detail),
-            )
-            .when_some(reply.error.as_deref(), |el, err| {
-                el.child(
-                    row()
-                        .gap(px(5.0))
-                        .text_size(px(11.5))
-                        .text_color(t.c("danger"))
-                        .child(icon("Alert02Icon", 12.5, t.c("danger")))
-                        .child(err.to_owned()),
-                )
-            })
-            .child(acts)
-    }
-
-    /// Upstream `GroupRow` attention card: external group asking to admit this Bot,
-    /// wired directly to `Workbench::answer_bot_asking_group` and `jump_to_bot_channel`.
-    fn render_needs_you_channel_group_card(
-        &self,
-        bot: &LiveBot,
-        group: &WorkChannelGroupAsk,
-        idx: usize,
-        busy: bool,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let t = self.theme;
-        let title: SharedString = if t.zh {
-            format!("「{}」请求邀请 {} 入群", group.group_name, bot.name).into()
-        } else {
-            format!("\"{}\" wants {} to join", group.group_name, bot.name).into()
-        };
-        let ch_idx = group.channel_index;
-        let item_idx = group.item_index;
-
-        surface_card(t)
-            .p(px(13.0))
-            .gap(px(7.0))
-            .border_color(t.c("warning"))
-            .child(
-                row()
-                    .flex_wrap()
-                    .gap(px(7.0))
-                    .child(icon("BubbleChatIcon", 14.0, t.c("warning")))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.c("text-primary"))
-                            .child(title),
-                    )
-                    .child(pill_badge(
-                        t.tr("Group request", "入群审批"),
-                        t.c("warning-tint"),
-                        t.c("warning"),
-                    ))
-                    .when(!group.channel_title.is_empty(), |el| {
-                        el.child(pill_badge(
-                            group.channel_title.clone(),
-                            t.c("bg-subtle"),
-                            t.c("text-secondary"),
-                        ))
-                    }),
-            )
-            .when(!group.ask_text.is_empty(), |el| {
-                el.child(
-                    div()
-                        .whitespace_normal()
-                        .text_size(px(12.0))
-                        .text_color(t.c("text-secondary"))
-                        .child(group.ask_text.clone()),
-                )
-            })
-            .child(
-                row()
-                    .flex_wrap()
-                    .gap(px(6.0))
-                    .child(
-                        action_btn(
-                            ("ny-ch-grp-join", idx),
-                            Some("Tick02Icon"),
-                            t.tr("Join", "同意加入"),
-                            true,
-                            t,
-                        )
-                        .when(busy, |el| el.opacity(0.55))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.answer_bot_asking_group(ch_idx, item_idx, true, cx);
-                        })),
-                    )
-                    .child(
-                        action_btn(
-                            ("ny-ch-grp-dec", idx),
-                            Some("Cancel01Icon"),
-                            t.tr("Decline", "拒绝"),
-                            false,
-                            t,
-                        )
-                        .when(busy, |el| el.opacity(0.55))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.answer_bot_asking_group(ch_idx, item_idx, false, cx);
-                        })),
-                    )
-                    .child(
-                        action_btn(
-                            ("ny-ch-grp-channel", idx),
-                            Some("ArrowUpRight01Icon"),
-                            t.tr("Channel settings", "查看渠道"),
-                            false,
-                            t,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.jump_to_bot_channel(ch_idx, cx);
-                        })),
-                    ),
-            )
-    }
-
     /// Pending Bot memory proposal attention card wired directly to `bots_live::space`.
     fn render_needs_you_memory_proposal_card(
         &self,
@@ -1435,5 +1193,37 @@ impl Workbench {
             wrap = wrap.child(self.render_workflow_row_card(wf, false, wi, cx));
         }
         Some(wrap)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BotNeedsYouSummary, visible_needs_you_counts};
+
+    #[test]
+    fn needs_you_counts_include_every_visible_category() {
+        let summary = BotNeedsYouSummary {
+            request_delivery: 1,
+            request_waiting: 2,
+            grant_asks: 1,
+            memory_proposals: 1,
+            workflows: 1,
+            chats_waiting: 2,
+            ..Default::default()
+        };
+
+        let (total, pills) = visible_needs_you_counts(&summary);
+        assert_eq!(total, 8);
+        assert_eq!(
+            pills,
+            [
+                ("Delivery", "待交付", 1),
+                ("Waiting", "待确认", 2),
+                ("Grants", "待授权", 1),
+                ("Chats", "待回复对话", 2),
+                ("Memory", "记忆提议", 1),
+                ("Workflows", "工作流", 1),
+            ]
+        );
     }
 }

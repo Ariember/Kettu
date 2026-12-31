@@ -68,7 +68,7 @@ pub(super) fn update_project(
     save(&path, &data)
 }
 
-fn valid_template(template: &str) -> bool {
+pub(super) fn valid_template(template: &str) -> bool {
     if template.encode_utf16().count() > 200 || !safe_text(template) {
         return false;
     }

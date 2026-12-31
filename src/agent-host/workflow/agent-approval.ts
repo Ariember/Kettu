@@ -1,6 +1,5 @@
-// Workflows an agent's tool call brought into the library, such as those of a plugin it installed
-// or one it wrote for the user to keep. Where Kettu's shared gate lets the session approve
-// workflows (Full access and Auto), each new version is approved at once and the thread says which
+// Workflows an agent's tool call brought into the library, such as one it wrote for the user to
+// keep. Where Oinas's shared gate lets the session approve workflows (Full access and Auto), each new version is approved at once and the thread says which
 // one; any other session leaves them at the approval gate, or the card, for the user to decide.
 
 import type { ApprovedWorkflowNotice } from '@shared/thread'
@@ -34,7 +33,7 @@ export interface AgentApproval {
  * A workflow that does not read or has problems is left for the user, beside the version approved
  * before when there is one, and so is a version that may replace the user's own edits, or a file
  * that is not what its source wrote; `held` says why. `version` names the version in the thread
- * when the library does not know it, such as a plugin's; `saved` marks one the call saved, which
+ * when the library does not know it; `saved` marks one the call saved, which
  * the thread's Undo removes from the library again.
  */
 export async function approveForAgent(

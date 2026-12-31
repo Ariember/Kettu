@@ -12,7 +12,7 @@ export interface SettingsOwner {
   /** What the owner reads beyond the file; never a secret's value. */
   facts(): SettingFacts
   /** Runs before committing a change patch (e.g. disk checks or OS login-item sync). */
-  beforeChange?(patch: unknown, options: { plugins: boolean }): Promise<void> | void
+  beforeChange?(patch: unknown): Promise<void> | void
   /** A change was applied, for the action records. */
   changed?(patch: unknown): void
   /** Registers an existing isolated config directory as an independent Kettu Agent without copying credentials. */
@@ -49,10 +49,9 @@ export async function answerSettingsCall(
       return { error: (error as Error).message }
     }
   } else if (call.kind === 'change') {
-    const plugins = call.plugins === true
     try {
-      await owner.beforeChange?.(call.patch, { plugins })
-      owner.settings.update(call.patch, { plugins, copies: call.copies === true })
+      await owner.beforeChange?.(call.patch)
+      owner.settings.update(call.patch, { copies: call.copies === true })
     } catch (error) {
       return { error: (error as Error).message }
     }

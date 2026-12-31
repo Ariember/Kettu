@@ -23,8 +23,6 @@ import {
   type ReduceMotion,
 } from '@shared/settings'
 import { harnessOf, type AgentId } from '@shared/thread'
-import type { PlacedEntry } from '@shared/plugin-placed'
-import type { PluginSlotKey } from '@shared/plugin-slot-key'
 import type { UpdateStatus } from '@shared/updates'
 import { islandT, t } from '../i18n'
 import {
@@ -52,7 +50,6 @@ import {
   type PopKind,
 } from './protocol'
 import type { NoticeAction } from './notices'
-import { PlacedLines } from './placed-lines'
 import {
   buildIslandSnapshot,
   buildOfflineSnapshot,
@@ -158,8 +155,6 @@ export interface IslandBridgeDeps {
   updateStatus(): UpdateStatus | null
   /** Plan limit percentage display mode; defaults to `'used'` when omitted. */
   limitView?: () => LimitView
-  /** The lines of plugins the user put on the island; none when omitted. */
-  pluginLines?: () => PluginSlotKey[]
   /** A notice was clicked: restart into the update, or open the page it is about. */
   noticeAction(action: NoticeAction): void
   status(state: IslandState): void
@@ -273,16 +268,6 @@ export class IslandBridge {
   private limitsReadAt = -Infinity
   private readonly hosts = new Map<string, Host>()
   private local: IslandConnection | null = null
-  private lines: PlacedEntry[] = []
-  private readonly placed = new PlacedLines({
-    request: (method, params) =>
-      this.local?.request(method, params) ?? Promise.reject(new Error('Not connected')),
-    changed: (entries) => {
-      this.lines = entries
-      this.changed()
-    },
-    warn: (error) => this.deps.log.warn(`Could not read a plugin's line: ${errorLog(error)}`),
-  })
   private locale: string
   private colorMode: ColorMode
   private reduceMotion: ReduceMotion
@@ -364,7 +349,6 @@ export class IslandBridge {
   /** The settings changed: the switch, the language, the limit view, the style, or the color mode. */
   settingsChanged(): void {
     this.apply()
-    this.followLines(true)
     const locale = this.deps.locale()
     const limitView = this.deps.limitView?.() ?? 'used'
     const limitViewChanged = limitView !== this.limitView
@@ -659,7 +643,6 @@ export class IslandBridge {
   private setPhase(phase: Phase): void {
     if (phase === this.phase) return
     this.phase = phase
-    this.followLines()
     this.deps.status(this.state())
   }
 
@@ -931,27 +914,22 @@ export class IslandBridge {
         return
       case 'open':
         this.expanded = false
-        this.placed.collapsed()
         this.open(message.row)
         return
       case 'openRequest':
         this.expanded = false
-        this.placed.collapsed()
         this.openRequest(message.request)
         return
       case 'notice':
         this.expanded = false
-        this.placed.collapsed()
         this.notice(message.notice)
         return
       case 'newSession':
         this.expanded = false
-        this.placed.collapsed()
         this.deps.open({ kind: 'new-session' })
         return
       case 'expanded':
         this.expanded = true
-        this.placed.expanded()
         if (this.dirtyWhileCollapsed || this.flushTimer !== null) {
           this.flushNow(true)
         }
@@ -959,7 +937,6 @@ export class IslandBridge {
         return
       case 'collapsed':
         this.expanded = false
-        this.placed.collapsed()
         return
       case 'answer':
         void this.answer(message.id, message.request, message.option, message.seen)
@@ -1110,12 +1087,10 @@ export class IslandBridge {
     const connection = this.deps.connectLocal(
       (event) => {
         feed.event(event)
-        this.placed.event(event)
       },
       () => {
         if (this.local !== connection) return
         this.local = null
-        this.followLines()
         feed.clear()
         this.hosts.delete(LOCAL)
       },
@@ -1123,7 +1098,6 @@ export class IslandBridge {
     if (!connection) return
     this.local = connection
     this.hosts.set(LOCAL, { key: LOCAL, host: null, feed, request: connection.request })
-    this.followLines()
     feed.load().then(
       // A reloaded host is sent whole, as after the agent host restarted.
       () => {
@@ -1132,12 +1106,6 @@ export class IslandBridge {
       (error: unknown) =>
         this.deps.log.warn(`Could not read this computer's sessions: ${errorLog(error)}`),
     )
-  }
-
-  /** Follows the plugins' lines while the island runs, and again once the user picks others. */
-  private followLines(again = false): void {
-    const shown = this.local !== null && this.phase !== 'off' && this.phase !== 'failed'
-    this.placed.follow(shown ? (this.deps.pluginLines?.() ?? []) : [], again)
   }
 
   private addRemote(id: string, name: string, open: boolean): void {
@@ -1335,7 +1303,6 @@ export class IslandBridge {
         now,
         this.deps.updateStatus(),
         this.limitView,
-        this.lines,
         this.wholeText,
       )
     } catch (error) {

@@ -22,7 +22,6 @@ pub(crate) enum CommandKind {
 pub(crate) enum CommandSource {
     Kettu,
     User,
-    Plugin(SharedString),
     Agent(Option<SharedString>),
 }
 
@@ -31,13 +30,6 @@ impl CommandSource {
         match self {
             Self::Kettu => t.tr("Oinas", "Oinas").into(),
             Self::User => t.tr("Yours", "我的").into(),
-            Self::Plugin(title) => {
-                if title.is_empty() {
-                    t.tr("Plugin", "插件").into()
-                } else {
-                    title.clone()
-                }
-            }
             Self::Agent(Some(name)) if !name.is_empty() => name.clone(),
             Self::Agent(_) => t.tr("Agent", "智能体").into(),
         }
@@ -277,7 +269,6 @@ fn parse_list_response(value: Value) -> Result<ParsedList, &'static str> {
         let source = match item.source_kind.as_str() {
             "kettu" => CommandSource::Kettu,
             "user" => CommandSource::User,
-            "plugin" => CommandSource::Plugin(label.unwrap_or_default()),
             "agent" => CommandSource::Agent(label),
             _ => return Err("request_failed"),
         };
@@ -535,15 +526,24 @@ mod tests {
                     "kind": "skill",
                     "sourceKind": "agent",
                     "sourceLabel": "Claude Code"
+                },
+                {
+                    "name": "github:review-pr",
+                    "description": "Review pull request via MCP",
+                    "kind": "skill",
+                    "sourceKind": "agent",
+                    "sourceLabel": "Claude Code"
                 }
             ]
         }))
         .unwrap();
         assert_eq!(ok.agent_state, AgentState::Loaded);
-        assert_eq!(ok.commands.len(), 2);
+        assert_eq!(ok.commands.len(), 3);
         assert_eq!(ok.commands[0].command, "/user:review");
         assert_eq!(ok.commands[0].input_hint.as_deref(), Some("[files]"));
         assert_eq!(ok.commands[1].kind, CommandKind::Skill);
+        assert_eq!(ok.commands[2].command, "/github:review-pr");
+        assert_eq!(ok.commands[2].kind, CommandKind::Skill);
 
         assert!(parse_list_response(json!({ "action": "other" })).is_err());
         assert!(
@@ -554,15 +554,29 @@ mod tests {
             }))
             .is_err()
         );
+        // Legacy external plugin command source must be rejected.
+        assert!(
+            parse_list_response(json!({
+                "action": "list",
+                "agentState": "loaded",
+                "commands": [{
+                    "name": "sec:audit",
+                    "description": "Legacy plugin command",
+                    "sourceKind": "plugin",
+                    "sourceLabel": "Sec"
+                }]
+            }))
+            .is_err()
+        );
     }
 
     #[test]
     fn filters_prefix_first_then_substring_and_prioritizes_swarm() {
         let list = vec![
             sample_command(
-                "sec:audit",
-                CommandKind::Command,
-                CommandSource::Plugin("Sec".into()),
+                "mcp:audit",
+                CommandKind::Skill,
+                CommandSource::Agent(Some("Claude Code".into())),
             ),
             sample_command("audit", CommandKind::Command, CommandSource::User),
             sample_command("swarm", CommandKind::Command, CommandSource::Agent(None)),
@@ -572,13 +586,13 @@ mod tests {
         let audit = filter_commands(&list, "AUD");
         assert_eq!(
             audit.iter().map(|c| c.name.as_ref()).collect::<Vec<_>>(),
-            vec!["audit", "sec:audit"]
+            vec!["audit", "mcp:audit"]
         );
 
         let all = filter_commands(&list, "");
         assert_eq!(
             all.iter().map(|c| c.name.as_ref()).collect::<Vec<_>>(),
-            vec!["swarm board", "swarm", "sec:audit", "audit", "compact"]
+            vec!["swarm board", "swarm", "mcp:audit", "audit", "compact"]
         );
     }
 

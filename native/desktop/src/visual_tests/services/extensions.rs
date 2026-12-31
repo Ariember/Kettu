@@ -1,7 +1,7 @@
 use super::{PROJECT, Value, json};
 
 pub(super) const BOT: &str = "orbit-releases";
-pub(super) const PLUGIN: &str = "2vvizkluv2";
+pub(super) const LISTING: &str = "2vvizkluv2";
 
 fn listing(id: &str, slug: &str, name: &str, kind: &str, description: &str) -> Value {
     json!({
@@ -20,18 +20,11 @@ fn listing(id: &str, slug: &str, name: &str, kind: &str, description: &str) -> V
 
 pub(super) fn market(action: &str, data: &Value) -> Value {
     let github = listing(
-        PLUGIN,
+        LISTING,
         "github",
         "GitHub",
-        "plugin",
+        "mcp-server",
         "Connect repositories and review pull requests.",
-    );
-    let telegram = listing(
-        "lbqgphgn6n",
-        "telegram",
-        "Telegram",
-        "plugin",
-        "Chat with your bots from Telegram.",
     );
     let skill = listing(
         "rj8au33wwj",
@@ -47,10 +40,8 @@ pub(super) fn market(action: &str, data: &Value) -> Value {
         "workflow",
         "Summarize changes since the last release.",
     );
-    let remote =
-        json!({"catalog":"ready","skills":"ready","ownPlugins":"disabled","community":"ready"});
-    let community =
-        json!({"items":[github,telegram,skill,workflow],"featured":[github,telegram],"total":4});
+    let remote = json!({"catalog":"ready","skills":"ready","community":"ready"});
+    let community = json!({"items":[github,skill,workflow],"featured":[github,skill],"total":3});
     match action {
         "nativeext.overview" => json!({"action":action,"localAvailable":true,"nativePlugins":[]}),
         "overview" => json!({
@@ -60,19 +51,14 @@ pub(super) fn market(action: &str, data: &Value) -> Value {
         "discover" => json!({"remote":remote}),
         "communityPage" => community,
         "detail" => {
-            assert_eq!(data["id"], PLUGIN);
+            assert_eq!(data["id"], LISTING);
             json!({
-                "kind":"community", "id":PLUGIN,
+                "kind":"community", "id":LISTING,
                 "detail":{"kind":"community","state":"listed","item":github,
                     "about":"## GitHub\n\nConnect **repositories** to the workspace.\n\n- Read issues\n- Review pull requests",
-                    "canPreviewInstall": true,
                     "adds":[{"label":"Tools","items":["List issues","Review changes"]}]}
             })
         }
-        "views.list" => {
-            json!({"action":"views.list","plugins":[],"badges":{},"pendingProjectAdds":[]})
-        }
-        "slots.list" => json!({"entries":[]}),
         "images.get" => json!({"found":false}),
         "images.batch" => {
             json!({"results":vec![json!({"found":false}); data["items"].as_array().unwrap().len()]})

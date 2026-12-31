@@ -1,5 +1,5 @@
-// Cross-host client port tunnels & loopback port discovery over official Kettu remote contracts:
-// - Data Lane `core:forward` (via PluginForwardsManager with built-in owner) for local 127.0.0.1 tunnels
+// Cross-host client port tunnels & loopback port discovery over official Oinas remote contracts:
+// - Data Lane `core:forward` (via ClientForwardsManager, scoped per remote host) for local 127.0.0.1 tunnels
 // - Host-admin `forwards.listPorts` with Data Lane `core:ports` fallback for loopback port discovery
 // - Host-admin `host.info` (`features.remoteDataControl`), `forwards.status`, `forwards.disconnectAll`,
 //   and `settings.update` (`allowUserForwards` / `allowLanForwards`) with generation fencing.
@@ -22,21 +22,21 @@ import {
   sanitizeProcessName,
   type ActiveUserForwardTunnel,
   type DiscoveredLoopbackPort,
+  type RemoteForwardTunnel,
   type UserForwardsStatus,
 } from '@shared/remote/user-forwards'
 import { DEFAULT_SETTINGS, type SettingsPatch } from '@shared/settings'
 import { validateSettingsPatch } from '../../../src/host-services/settings-schema'
-import type { OpenDataStreamOptions } from '../../../src/remote-host/data-lane'
 import {
-  PluginForwardsManager,
-  type PluginForwardListenLoopbackFn,
-} from '../../../src/remote-host/plugin-forwards'
+  ClientForwardsManager,
+  type ClientForwardListenLoopbackFn,
+} from '../../../src/remote-host/client-tunnels'
+import type { OpenDataStreamOptions } from '../../../src/remote-host/data-lane'
 import { discoverRemoteLoopbackPorts } from '../../../src/remote-host/user-forwards'
 import type { RemoteDataControlPort, RemoteEvent, RemoteHostRow } from './live-remote-hub'
 import type { Service } from './live-services'
 import { PreviewError, toSafeErrorCode } from './protocol'
 
-const BUILTIN_TUNNEL_OWNER = '__kettu_builtin__'
 const MAX_HOST_ID_CHARS = 128
 const MAX_TUNNEL_ID_CHARS = 128
 const MAX_TARGET_CHARS = 256
@@ -92,8 +92,8 @@ export interface RemoteTunnelsHub {
 
 export interface LiveRemoteTunnelsOptions {
   /** Optional loopback TCP listener factory for deterministic isolated tests. */
-  listenLoopback?: PluginForwardListenLoopbackFn
-  /** Optional local reserved-port guard (prevents binding Kettu's own internal ports). */
+  listenLoopback?: ClientForwardListenLoopbackFn
+  /** Optional local reserved-port guard (prevents binding Oinas's own internal ports). */
   isBlockedLocalPort?: (port: number) => boolean
   /** Optional override for Data Lane `core:ports` discovery (for deterministic tests). */
   discoverPorts?: (hostId: string, generation: number) => Promise<DiscoveredLoopbackPort[]>
@@ -217,7 +217,7 @@ function isUnsupportedRpc(error: unknown): boolean {
 }
 
 export class LiveRemoteTunnelsService {
-  private readonly manager: PluginForwardsManager
+  private readonly manager: ClientForwardsManager
   private readonly hubUnsub: () => void
   private readonly tunnelGeneration = new Map<string, number>()
   private closed = false
@@ -226,13 +226,13 @@ export class LiveRemoteTunnelsService {
     private readonly hub: RemoteTunnelsHub,
     private readonly options: LiveRemoteTunnelsOptions = {},
   ) {
-    this.manager = new PluginForwardsManager({
+    this.manager = new ClientForwardsManager({
       openDataStream: (hostId, target, meta, opts) => {
         const expectedGen = this.tunnelGeneration.get(hostId)
-        if (
-          expectedGen !== undefined &&
-          typeof this.hub.openDataStreamForGeneration === 'function'
-        ) {
+        if (expectedGen === undefined) {
+          return Promise.reject(new PreviewError('session_closed'))
+        }
+        if (typeof this.hub.openDataStreamForGeneration === 'function') {
           return this.hub.openDataStreamForGeneration(hostId, expectedGen, target, meta, opts)
         }
         return this.hub.openDataStream(hostId, target, meta, opts)
@@ -248,29 +248,44 @@ export class LiveRemoteTunnelsService {
     })
   }
 
+  private pruneHostGenerationIfIdle(hostId: string): void {
+    if (
+      !this.manager.hasActiveForHost(hostId) &&
+      !this.manager.listPendingOwnerIds().includes(hostId)
+    ) {
+      this.tunnelGeneration.delete(hostId)
+    }
+  }
+
   /** Lists active built-in client tunnels currently open for `hostId` (or all hosts when omitted). */
   listClientTunnels(hostId?: string): ClientForwardTunnel[] {
     if (this.closed) return []
-    return this.manager.listClientTunnels(BUILTIN_TUNNEL_OWNER, hostId)
+    if (hostId !== undefined) {
+      return this.manager.listClientTunnels(hostId, hostId)
+    }
+    const out: ClientForwardTunnel[] = []
+    for (const trackedHostId of this.tunnelGeneration.keys()) {
+      out.push(...this.manager.listClientTunnels(trackedHostId, trackedHostId))
+    }
+    out.sort((a, b) => a.createdAt - b.createdAt || a.localPort - b.localPort)
+    return out
   }
 
-  /** Closes every local built-in client tunnel targeting `hostId`. */
+  /** Cancels in-flight opens and closes every local built-in client tunnel targeting `hostId`. */
   closeHost(hostId: string): void {
-    const existing = this.manager.listClientTunnels(BUILTIN_TUNNEL_OWNER, hostId)
-    for (const tunnel of existing) {
-      this.manager.close(BUILTIN_TUNNEL_OWNER, tunnel.id)
-    }
     this.tunnelGeneration.delete(hostId)
+    this.manager.closeByOwner(hostId, 'Remote host connection reset')
   }
 
   /** Closes non-loopback client tunnels targeting `hostId` (e.g. when LAN forwarding is turned off). */
   private closeNonLoopbackForHost(hostId: string): void {
-    const existing = this.manager.listClientTunnels(BUILTIN_TUNNEL_OWNER, hostId)
+    const existing = this.manager.listClientTunnels(hostId, hostId)
     for (const tunnel of existing) {
       if (!isLoopbackForwardHost(tunnel.remoteHost)) {
-        this.manager.close(BUILTIN_TUNNEL_OWNER, tunnel.id)
+        this.manager.close(hostId, tunnel.id)
       }
     }
+    this.pruneHostGenerationIfIdle(hostId)
   }
 
   /** Disposes all local client tunnels and hub subscriptions. */
@@ -279,7 +294,7 @@ export class LiveRemoteTunnelsService {
     this.closed = true
     this.hubUnsub()
     this.tunnelGeneration.clear()
-    this.manager.closeAll('Desktop remote tunnels closed')
+    this.manager.dispose('Desktop remote tunnels closed')
   }
 
   private assertGeneration(hostId: string, generation: number): RemoteDataControlPort {
@@ -488,18 +503,37 @@ export class LiveRemoteTunnelsService {
             localPort = data.localPort
           }
 
+          const prevGen = this.tunnelGeneration.get(hostId)
+          if (prevGen !== undefined && prevGen !== generation) {
+            this.closeHost(hostId)
+          }
           this.tunnelGeneration.set(hostId, generation)
-          const openedRaw = await this.manager.open(BUILTIN_TUNNEL_OWNER, {
-            hostId,
-            ...(remoteHost ? { remoteHost } : {}),
-            remotePort,
-            ...(localPort !== undefined ? { localPort } : {}),
-          })
-          // If generation changed while awaiting preflight/bind, immediately tear down the new tunnel.
+          let openedRaw: RemoteForwardTunnel
+          try {
+            openedRaw = await this.manager.open(hostId, {
+              hostId,
+              ...(remoteHost ? { remoteHost } : {}),
+              remotePort,
+              ...(localPort !== undefined ? { localPort } : {}),
+            })
+          } catch (openErr) {
+            this.pruneHostGenerationIfIdle(hostId)
+            this.assertGeneration(hostId, generation)
+            throw openErr
+          }
+          // If generation changed or the host reset while awaiting preflight/bind, immediately tear down the new tunnel.
           try {
             this.assertGeneration(hostId, generation)
+            if (this.tunnelGeneration.get(hostId) !== generation) {
+              throw new PreviewError('session_closed')
+            }
           } catch (genErr) {
-            this.manager.close(BUILTIN_TUNNEL_OWNER, openedRaw.id)
+            try {
+              this.manager.close(hostId, openedRaw.id)
+            } catch {
+              // Tunnel may already have been closed by a concurrent host reset.
+            }
+            this.pruneHostGenerationIfIdle(hostId)
             throw genErr
           }
           const opened: ClientForwardTunnel = this.listClientTunnels(hostId).find(
@@ -522,7 +556,8 @@ export class LiveRemoteTunnelsService {
           const tunnelId = parseId(data.tunnelId, MAX_TUNNEL_ID_CHARS)
           const owned = this.listClientTunnels(hostId).some((item) => item.id === tunnelId)
           if (!owned) throw new PreviewError('not_found')
-          this.manager.close(BUILTIN_TUNNEL_OWNER, tunnelId)
+          this.manager.close(hostId, tunnelId)
+          this.pruneHostGenerationIfIdle(hostId)
           const snapshot = await this.buildSnapshot(port, hostId, generation)
           return { snapshot, closedId: tunnelId }
         }

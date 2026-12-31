@@ -4,11 +4,6 @@ import type {
   HostSyncApplyResult,
   HostSyncSnapshot,
 } from '@shared/config-sync-bridge'
-import type {
-  PluginSyncBackendAnswer,
-  PluginSyncBackendCall,
-  PluginSyncBackendInfo,
-} from '@shared/plugin-sync'
 // The daemon's side of the hosts, as main's AgentHost, TerminalHost and RemoteHost are the app's:
 // their init, what they ask of main, and what is left after a crash. The daemon has no windows,
 // notifications, tray or browser, so what serves those is not answered; remote access is always on,
@@ -29,8 +24,6 @@ import {
 } from '@shared/host-dispatch'
 import { formatPortErrorMessage } from '@shared/port-rpc'
 import { isProjectMoves } from '@shared/project-move'
-import type { PluginRemoteAnswer, PluginRemoteCall } from '@shared/plugin-remote'
-import { withoutDesktop } from '@shared/plugin-system'
 import {
   TERMINAL_CALL_TIMEOUT_MS,
   type TerminalCall,
@@ -121,7 +114,6 @@ import { handleHostBridgeCall } from '../host-services/host-bridge'
 import { t } from '../host-services/i18n'
 import { createLogger } from '../host-services/log'
 import { safeHome } from './paths'
-import { readRecallList } from '../agent-host/plugins/recall-match'
 import { protocolBridgeFailure } from '../host-services/native-plugins/protocol-bridge'
 import { marketCallOf } from '../host-services/market-api'
 import type { MarketKeysPush } from '../host-services/market-keys'
@@ -140,7 +132,6 @@ import {
 } from '../host-services/webhook-route'
 import { ControlError, type DeviceSummary, type HostName, type HostStatus } from './control'
 import { DaemonHostPool } from './host-pool'
-import { PluginHost } from './plugin-host'
 import { ForkedHost } from './forked-host'
 import {
   MAX_STRING,
@@ -193,7 +184,6 @@ export class Hosts {
   private readonly terminal: ForkedHost<MainToTerminalHost, TerminalHostToMain>
   private readonly deviceHost: ForkedHost<MainToDeviceHost, DeviceHostToMain>
   private readonly remote: ForkedHost<MainToRemoteHost, RemoteHostToMain>
-  private readonly pluginHost: PluginHost
   private readonly hostPool: DaemonHostPool
   private remoteHosts: KnownHostStatus[] = []
   private remoteHostsReady = false
@@ -284,10 +274,6 @@ export class Hosts {
   private remoteGeneration = 0
   /** The agent host's log level since detailed records last changed; a restart takes it again. */
   private logLevel: { level: 'debug' | 'info'; verbose: boolean } | null = null
-  /** 最近一次从 agent-host 同步的已启用插件权限与标题，remote-host 重启后自动重放。 */
-  private pluginPermissions: Record<string, string[]> = {}
-  private pluginTitles: Record<string, string> = {}
-  private pluginSyncBackends: PluginSyncBackendInfo[] = []
   private readonly syncSnapshotRequests = new Map<
     number,
     (snapshot: HostSyncSnapshot | null) => void
@@ -301,11 +287,6 @@ export class Hosts {
     (result: HostSyncApplyResult | null) => void
   >()
   private nextSyncApplyId = 1
-  private readonly syncBackendRequests = new Map<
-    number,
-    (answer: PluginSyncBackendAnswer) => void
-  >()
-  private nextSyncBackendId = 1
   private readonly rebuildSearchRequests = new HostAckRequests()
   private readonly prepareAgentRemoveRequests = new HostAckRequests()
   private readonly ownRelayCaps: OwnRelayCapabilities
@@ -494,15 +475,6 @@ export class Hosts {
       },
       onExit: () => this.deviceHostExited(),
     })
-    // Plugins' scripts: started when the agent host wakes the first one.
-    this.pluginHost = new PluginHost({
-      modulePath: bundle('plugin-host.cjs'),
-      wasmPath: bundle('quickjs.wasm'),
-      env: options.env,
-      inspector: (url) => options.inspector?.('plugin-host', url),
-      timings: options.timings,
-      ready: (socketPath) => this.agent.post({ type: 'host:plugin-port', socketPath }),
-    })
     this.hostPool = new DaemonHostPool({
       warn: (message) => log.warn(message),
       opened: (hostId) => {
@@ -640,15 +612,6 @@ export class Hosts {
       shutdownMessage: { type: 'remote-host:shutdown', reason: 'stopping' },
       readyType: 'remote-host:ready',
       stoppedType: 'remote-host:stopped',
-      onReady: () => {
-        if (Object.keys(this.pluginPermissions).length > 0) {
-          this.remote.post({
-            type: 'remote-host:plugin-permissions',
-            permissions: this.pluginPermissions,
-            titles: this.pluginTitles,
-          })
-        }
-      },
       onMessage: (message) => this.receiveRemote(message),
       onExit: () => {
         this.remoteGeneration += 1
@@ -908,11 +871,6 @@ export class Hosts {
     })
   }
 
-  /** 返回当前已启用插件声明的第三方同步后端列表副本。 */
-  listPluginSyncBackends(): PluginSyncBackendInfo[] {
-    return this.pluginSyncBackends.map((item) => ({ ...item }))
-  }
-
   /** Asks agent-host to rebuild and compact search.db online without modifying threads.db. */
   rebuildSearchIndex(timeoutMs = 120_000): Promise<void> {
     return this.rebuildSearchRequests.sendRebuildSearch(
@@ -934,39 +892,6 @@ export class Hosts {
       (requestId, release) =>
         this.agent.post({ type: 'host:prepare-agent-remove-request', requestId, agentId, release }),
     )
-  }
-
-  /** 经 agent-host 调用指定第三方同步后端插件的 `sync.*` 事件处理器。 */
-  invokePluginSyncBackend(
-    call: PluginSyncBackendCall,
-    timeoutMs = 30_000,
-  ): Promise<PluginSyncBackendAnswer> {
-    if (this.agent.state !== 'ready') {
-      return Promise.resolve({
-        ok: false,
-        code: 'unavailable',
-        message: 'Agent host is not ready',
-      })
-    }
-    const requestId = this.nextSyncBackendId++
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        this.syncBackendRequests.delete(requestId)
-        resolve({ ok: false, code: 'timeout', message: 'Sync backend plugin call timed out' })
-      }, timeoutMs)
-      this.syncBackendRequests.set(requestId, (answer) => {
-        clearTimeout(timer)
-        resolve(answer)
-      })
-      if (!this.agent.post({ type: 'host:sync-backend-call', requestId, call })) {
-        this.syncBackendRequests.get(requestId)?.({
-          ok: false,
-          code: 'unavailable',
-          message: 'Agent host is not ready',
-        })
-        this.syncBackendRequests.delete(requestId)
-      }
-    })
   }
 
   /** 经 remote-host 向在线配对主机热推配置同步增量通知。 */
@@ -2230,29 +2155,6 @@ export class Hosts {
     })
   }
 
-  /** 将 daemon 中插件发起的远程数据原语调用转发至 remote-host 并回传结果。 */
-  private async pluginRemoteCall(
-    callId: number,
-    pluginId: string,
-    call: PluginRemoteCall,
-  ): Promise<void> {
-    const timeoutMs = call.kind === 'inbox.send' ? 120_000 : 30_000
-    const reply = await this.request(
-      (requestId) => ({
-        type: 'remote-host:plugin-remote-call',
-        requestId,
-        pluginId,
-        call,
-      }),
-      timeoutMs,
-    )
-    const answer: PluginRemoteAnswer =
-      reply?.type === 'remote-host:plugin-remote-result'
-        ? reply.answer
-        : { ok: false, code: 'unavailable', message: 'Remote host did not answer plugin call' }
-    this.agent.post({ type: 'plugin-remote-result', callId, answer })
-  }
-
   /** Runs an agent's terminal call on the terminal host, starting it on the first one. */
   private terminalCall(callId: number, call: TerminalCall, timeoutMs?: number): Promise<void> {
     return this.forwardSubhostCall({
@@ -2355,7 +2257,6 @@ export class Hosts {
       this.remote.stop().then(() => Promise.all([this.agent.stop(), this.hostPool.stop()])),
       this.terminal.stop(),
       this.deviceHost.stop(),
-      this.pluginHost.stop(),
     ])
     this.terminalExited()
     this.deviceHostExited()
@@ -2459,23 +2360,7 @@ export class Hosts {
       case 'remote-host:discovered':
       case 'remote-host:ports-list':
       case 'remote-host:reverse-host':
-      case 'remote-host:plugin-remote-result':
         this.requests.get(message.requestId)?.(message)
-        break
-      case 'remote-host:plugin-remote-message':
-        if (
-          typeof message.pluginId === 'string' &&
-          typeof message.fromHostId === 'string' &&
-          typeof message.channel === 'string'
-        ) {
-          this.agent.post({
-            type: 'host:plugin-remote-message',
-            pluginId: message.pluginId,
-            fromHostId: message.fromHostId,
-            channel: message.channel,
-            payload: message.payload,
-          })
-        }
         break
       case 'remote-host:user-forwards-changed':
         if (Array.isArray(message.tunnels)) {
@@ -2589,62 +2474,6 @@ export class Hosts {
               }
             }
           }
-        }
-        break
-      case 'host:plugin-host':
-        this.pluginHost.setWanted(message.run === true)
-        break
-      case 'host:plugin-themes':
-        this.options.pluginThemes?.()
-        break
-      case 'host:plugin-recalls': {
-        const list = readRecallList(message.list)
-        if (list) this.options.pluginRecalls?.(list)
-        break
-      }
-      case 'host:plugin-state':
-        this.pluginSyncBackends = Array.isArray(message.syncBackends)
-          ? message.syncBackends.filter(
-              (item): item is PluginSyncBackendInfo =>
-                typeof item === 'object' &&
-                item !== null &&
-                typeof item.id === 'string' &&
-                typeof item.pluginId === 'string' &&
-                typeof item.name === 'string',
-            )
-          : []
-        this.options.pluginSyncBackendsChanged?.()
-        this.pluginPermissions =
-          typeof message.permissions === 'object' &&
-          message.permissions !== null &&
-          !Array.isArray(message.permissions)
-            ? message.permissions
-            : {}
-        this.pluginTitles =
-          typeof message.titles === 'object' &&
-          message.titles !== null &&
-          !Array.isArray(message.titles)
-            ? message.titles
-            : {}
-        this.remote.post({
-          type: 'remote-host:plugin-permissions',
-          permissions: this.pluginPermissions,
-          titles: this.pluginTitles,
-        })
-        break
-      case 'host:plugin-tunnels-close':
-        if (typeof message.pluginId === 'string' && message.pluginId.length > 0) {
-          this.remote.post({ type: 'remote-host:plugin-tunnels-close', pluginId: message.pluginId })
-        }
-        break
-      case 'host:plugin-remote-call':
-        if (
-          Number.isSafeInteger(message.callId) &&
-          typeof message.pluginId === 'string' &&
-          typeof message.call === 'object' &&
-          message.call !== null
-        ) {
-          void this.pluginRemoteCall(message.callId, message.pluginId, message.call)
         }
         break
       case 'host:device-call':
@@ -2802,17 +2631,6 @@ export class Hosts {
         )
         break
       }
-      case 'host:plugin-secret':
-        if (Number.isSafeInteger(message.callId)) {
-          const { callId } = message
-          const run = this.options.pluginSecret
-          void (
-            run
-              ? run(message.pluginId, message.key, message.value)
-              : Promise.resolve('The daemon keeps no secrets for plugins.')
-          ).then((error) => this.agent.post({ type: 'plugin-secret-result', callId, error }))
-        }
-        break
       case 'host:bot-webhook-secret':
         if (Number.isSafeInteger(message.callId)) {
           const { callId } = message
@@ -2880,12 +2698,6 @@ export class Hosts {
               ok: ok === true,
             }),
           )
-        }
-        break
-      case 'host:plugin-system':
-        if (Number.isSafeInteger(message.callId)) {
-          const { callId, call } = message
-          this.agent.post({ type: 'plugin-system-result', callId, answer: withoutDesktop(call) })
         }
         break
       case 'host:focus-window':
@@ -2992,14 +2804,6 @@ export class Hosts {
         if (resolve) {
           this.syncApplyRequests.delete(message.requestId)
           resolve(message.result ?? null)
-        }
-        break
-      }
-      case 'host:sync-backend-result': {
-        const resolve = this.syncBackendRequests.get(message.requestId)
-        if (resolve) {
-          this.syncBackendRequests.delete(message.requestId)
-          resolve(message.answer)
         }
         break
       }
@@ -3123,8 +2927,6 @@ export class Hosts {
   }
 
   private agentExited(clean: boolean): void {
-    // The plugins it woke are gone with it; its next process asks again.
-    this.pluginHost.setWanted(false)
     this.wantsHostBridgeEvents = false
     this.wantsBotRemoteEvents = false
     // Drop in-flight sub-host call waiters belonging to the exited agent host so late replies or
@@ -3148,16 +2950,8 @@ export class Hosts {
     this.syncedChanges.end()
     for (const answer of [...this.syncApplyRequests.values()]) answer(null)
     this.syncApplyRequests.clear()
-    for (const answer of [...this.syncBackendRequests.values()]) {
-      answer({ ok: false, code: 'unavailable', message: 'Agent host exited' })
-    }
-    this.syncBackendRequests.clear()
     this.rebuildSearchRequests.failAll('Agent host exited')
     this.prepareAgentRemoveRequests.failAll('Agent host exited')
-    if (this.pluginSyncBackends.length > 0) {
-      this.pluginSyncBackends = []
-      this.options.pluginSyncBackendsChanged?.()
-    }
     const roots = this.agentProcesses
     this.agentProcesses = []
     // After a clean stop the host has stopped every agent itself.

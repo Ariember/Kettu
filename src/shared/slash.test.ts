@@ -197,120 +197,44 @@ describe('slashPopoverAt and active-typing slash completion (#6165)', () => {
   })
 })
 
-describe('mergeCommands and command invocation disambiguation (#7487)', () => {
-  const alphaOrigin: CommandOrigin = {
-    kind: 'plugin',
-    id: 'p111111111111',
-    name: 'kit',
-    title: 'Alpha',
-  }
-  const betaOrigin: CommandOrigin = {
-    kind: 'plugin',
-    id: 'p222222222222',
-    name: 'kit',
-    title: 'Beta',
-  }
-  const otherOrigin: CommandOrigin = {
-    kind: 'plugin',
-    id: 'p333333333333',
-    name: 'other',
-    title: 'Other',
-  }
+describe('mergeCommands and command invocation parsing', () => {
+  const userOrigin: CommandOrigin = { kind: 'user' }
 
-  it('parses bare, qualified, disambiguated, and malformed slash invocations safely', () => {
+  it('parses bare, qualified, and malformed slash invocations safely', () => {
     expect(parseCommandInvocation('review')).toEqual({
       qualifier: null,
       name: 'review',
-      pluginId: null,
     })
-    expect(parseCommandInvocation('kit:review')).toEqual({
-      qualifier: 'kit',
+    expect(parseCommandInvocation('user:review')).toEqual({
+      qualifier: 'user',
       name: 'review',
-      pluginId: null,
-    })
-    expect(parseCommandInvocation('kit:review#p222222222222')).toEqual({
-      qualifier: 'kit',
-      name: 'review',
-      pluginId: 'p222222222222',
-    })
-    expect(parseCommandInvocation('kit:review#')).toEqual({
-      qualifier: 'kit',
-      name: 'review#',
-      pluginId: null,
-    })
-    expect(parseCommandInvocation('kit:#p222222222222')).toEqual({
-      qualifier: 'kit',
-      name: '#p222222222222',
-      pluginId: null,
     })
     expect(parseCommandInvocation(':review')).toEqual({
       qualifier: null,
       name: ':review',
-      pluginId: null,
     })
-    expect(qualifiedCommandName('review', alphaOrigin, false)).toBe('kit:review')
-    expect(qualifiedCommandName('review', alphaOrigin, true)).toBe('kit:review#p111111111111')
-    expect(qualifiedCommandName('review', { kind: 'user' }, true)).toBe('user:review')
+    expect(qualifiedCommandName('review', userOrigin)).toBe('user:review')
   })
 
-  it('only appends #pluginId when multiple commands share qualifier:name or collide with agent/builtin', () => {
+  it('qualifies user commands when they collide with agent or builtin commands', () => {
     const kettu: KettuCommand[] = [
-      { name: 'review', description: 'Alpha', origin: alphaOrigin },
-      { name: 'review', description: 'Beta', origin: betaOrigin },
-      { name: 'review', description: 'Other', origin: otherOrigin },
-      { name: 'deploy', description: 'Unique deploy', origin: alphaOrigin },
+      { name: 'review', description: 'User review', origin: userOrigin },
+      { name: 'deploy', description: 'Unique deploy', origin: userOrigin },
     ]
-    const merged = mergeCommands({ builtin: [], kettu, agent: [] })
-    expect(merged.map((c) => c.name)).toEqual([
-      'kit:review#p111111111111',
-      'kit:review#p222222222222',
-      'other:review',
-      'deploy',
-    ])
-    expect(new Set(slashKeys(merged).values()).size).toBe(merged.length)
-
-    // When an agent already owns both `review` and `kit:review`, a single plugin `kit` still
-    // disambiguates so it is not shadowed by the agent's `kit:review`.
-    const agentShadowed = mergeCommands({
+    const merged = mergeCommands({
       builtin: [],
-      kettu: [{ name: 'review', description: 'Alpha', origin: alphaOrigin }],
-      agent: [
-        { name: 'review', description: 'Agent review' },
-        { name: 'kit:review', description: 'Agent namespaced review' },
-      ],
+      kettu,
+      agent: [{ name: 'review', description: 'Agent review' }],
     })
-    expect(agentShadowed.map((c) => c.name)).toEqual([
-      'kit:review#p111111111111',
-      'review',
-      'kit:review',
-    ])
-  })
-
-  it('replaces a previously chosen disambiguated command cleanly when switching plugins via applySlashChoice', () => {
-    const kettu: KettuCommand[] = [
-      { name: 'review', description: 'Alpha', origin: alphaOrigin },
-      { name: 'review', description: 'Beta', origin: betaOrigin },
-    ]
-    const merged = mergeCommands({ builtin: [], kettu, agent: [] })
-    const [alpha, beta] = merged
-    const pickedAlpha = applySlashChoice('/rev', { start: 0, query: 'rev' }, alpha!, merged)
-    expect(pickedAlpha.text).toBe('/kit:review#p111111111111 ')
-
-    const withMidSlash = `${pickedAlpha.text}check /rev`
-    const switchedToBeta = applySlashChoice(
-      withMidSlash,
-      { start: withMidSlash.indexOf('/rev'), query: 'rev' },
-      beta!,
-      merged,
-    )
-    expect(switchedToBeta.text).toBe('/kit:review#p222222222222 check ')
+    expect(merged.map((c) => c.name)).toEqual(['user:review', 'deploy', 'review'])
+    expect(new Set(slashKeys(merged).values()).size).toBe(merged.length)
   })
 
   it('merges agent skills and Kettu commands for blank Bot draft chats while omitting /btw (#7486)', () => {
     const merged = botDraftSlashCommands({
       kettu: [
         { name: 'btw', description: 'User btw', origin: { kind: 'user' } },
-        { name: 'deploy', description: 'Deploy flow', origin: alphaOrigin },
+        { name: 'deploy', description: 'Deploy flow', origin: userOrigin },
       ],
       agent: [
         { name: 'btw', description: 'Side question' },

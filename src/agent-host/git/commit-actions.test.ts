@@ -11,7 +11,6 @@ import {
 } from '@shared/git'
 import { HOST_REQUEST_LIMITS } from '@shared/host-request-limits'
 import { isDirectRemoteMethod, isOtherHostMethod } from '@shared/host-sessions'
-import { HOST_METHODS_OPEN } from '@shared/plugin-exposure'
 import type { PortChannel } from '@shared/port-channel'
 import { forbiddenToDevices } from '@shared/remote/allow-list'
 import type { PortDevice } from '@shared/remote/device'
@@ -204,10 +203,8 @@ describe('commit action validation and stderr parsing', () => {
     ])
   })
 
-  it('grants paired computers and plugins the same access tier as git.commitChanges', () => {
+  it('grants paired computers the same access tier as git.commitChanges', () => {
     const hostMethodSet = new Set<string>(HOST_METHODS)
-    const gitWriteOpen = new Set<string>(HOST_METHODS_OPEN['git.write'])
-    const gitReadOpen = new Set<string>(HOST_METHODS_OPEN['git.read'])
 
     expect(forbiddenToDevices('git.commitChanges', { projectPath: '/repo' })).toBe(false)
     for (const method of GIT_COMMIT_ACTION_METHODS) {
@@ -215,11 +212,6 @@ describe('commit action validation and stderr parsing', () => {
       expect(forbiddenToDevices(method, { projectPath: '/repo' })).toBe(false)
       expect(isOtherHostMethod(method)).toBe(true)
       expect(isDirectRemoteMethod(method)).toBe(true)
-      expect(
-        method === 'git.compareWorkingTree' || method === 'git.compareCommits'
-          ? gitReadOpen.has(method)
-          : gitWriteOpen.has(method),
-      ).toBe(true)
       expect(method in HOST_REQUEST_LIMITS).toBe(true)
     }
   })

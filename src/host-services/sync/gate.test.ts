@@ -1,9 +1,9 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { ExecutableApprovalGate, inspectExecutableCandidate } from './gate'
-import type { PortableMcpItem, PortablePluginItem, PortableWorkflowItem } from './provider'
+import type { PortableMcpItem, PortableWorkflowItem } from './provider'
 
 const tempDirs: string[] = []
 
@@ -21,7 +21,7 @@ afterEach(async () => {
 })
 
 describe('executable asset confirmation gate', () => {
-  it('passes non-executable assets and intercepts stdio MCP, script plugins, and workflows', () => {
+  it('passes non-executable assets and intercepts stdio MCP and workflows', () => {
     const httpMcp: PortableMcpItem = {
       kind: 'server',
       id: 'remote-1',
@@ -42,24 +42,6 @@ describe('executable asset confirmation gate', () => {
     }
     expect(inspectExecutableCandidate('mcp', 'server:remote-1', httpMcp, 'dev_a')).toBeNull()
 
-    const declarativePlugin: PortablePluginItem = {
-      id: 'kettu:pub/theme-pack',
-      source: { kind: 'kettu', id: 'pub/theme-pack' },
-      name: 'theme-pack',
-      title: 'Theme Pack',
-      version: '1.0.0',
-      revision: '1.0.0',
-      origin: '@pub/theme-pack',
-      enabled: true,
-      values: {},
-      hasScript: false,
-      permissions: [],
-      needsCredentials: false,
-    }
-    expect(
-      inspectExecutableCandidate('plugins', declarativePlugin.id, declarativePlugin, 'dev_a'),
-    ).toBeNull()
-
     const stdioMcp: PortableMcpItem = {
       kind: 'server',
       id: 'stdio-1',
@@ -76,23 +58,6 @@ describe('executable asset confirmation gate', () => {
     const mcpCandidate = inspectExecutableCandidate('mcp', 'server:stdio-1', stdioMcp, 'dev_a')
     expect(mcpCandidate?.kind).toBe('mcp_stdio')
     expect(mcpCandidate?.command).toBe('npx')
-
-    const scriptPlugin: PortablePluginItem = {
-      ...declarativePlugin,
-      id: 'kettu:pub/script-tool',
-      name: 'script-tool',
-      title: 'Script Tool',
-      hasScript: true,
-      permissions: ['tools', 'network:api.example.com'],
-    }
-    const pluginCandidate = inspectExecutableCandidate(
-      'plugins',
-      scriptPlugin.id,
-      scriptPlugin,
-      'dev_a',
-    )
-    expect(pluginCandidate?.kind).toBe('plugin_code')
-    expect(pluginCandidate?.permissions).toEqual(['tools', 'network:api.example.com'])
 
     const wf: PortableWorkflowItem = {
       id: 'wf-release',
@@ -305,77 +270,49 @@ describe('executable asset confirmation gate', () => {
     expect(rawOnDisk).not.toContain('unsafe')
   })
 
-  it('re-triggers approval when plugin enabled, values, toolAgents, or channelKinds change (#13501)', async () => {
-    const dir = await makeTempDir()
-    const filePath = join(dir, 'approvals.json')
-    let clock = 30_000
-    const gate = new ExecutableApprovalGate(filePath, () => ++clock)
-
-    const basePlugin: PortablePluginItem = {
-      id: 'kettu:pub/script-tool',
-      source: { kind: 'kettu', id: 'pub/script-tool' },
-      name: 'script-tool',
-      title: 'Script Tool',
-      version: '1.0.0',
-      revision: '1.0.0',
-      origin: '@pub/script-tool',
-      enabled: false,
-      values: { endpoint: 'https://safe.example.test', retries: 1 },
-      toolAgents: ['claude-code'],
-      channelKinds: { webhook: ['issues'] },
-      hasScript: true,
-      permissions: ['tools', 'network:safe.example.test'],
-      needsCredentials: false,
-    }
-
-    const initial = inspectExecutableCandidate('plugins', basePlugin.id, basePlugin, 'dev_a')!
-    const first = await gate.evaluate(initial)
-    expect(first.allowed).toBe(false)
-    await gate.approve([first.approval.id])
-
-    // Equivalent key ordering in values does not spuriously re-trigger.
-    const reordered: PortablePluginItem = {
-      ...basePlugin,
-      values: { retries: 1, endpoint: 'https://safe.example.test' },
-      permissions: ['network:safe.example.test', 'tools'],
-    }
-    const sameRes = await gate.evaluate(
-      inspectExecutableCandidate('plugins', basePlugin.id, reordered, 'dev_a')!,
+  it('ignores retired plugin approval entries when loading an existing gate.json file', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'kettu-gate-legacy-'))
+    tempDirs.push(dir)
+    const filePath = join(dir, 'gate.json')
+    await writeFile(
+      filePath,
+      JSON.stringify({
+        version: 1,
+        entries: [
+          {
+            id: 'plugins:p0123456789ab',
+            kind: 'plugin',
+            domain: 'plugins',
+            itemId: 'p0123456789ab',
+            sourceDevice: 'dev_a',
+            summary: 'Legacy plugin',
+            checksum: 'legacy-checksum',
+            status: 'pending',
+            createdAt: 1,
+            updatedAt: 1,
+            decidedAt: null,
+          },
+          {
+            id: 'workflows:deploy',
+            kind: 'workflow',
+            domain: 'workflows',
+            itemId: 'deploy',
+            sourceDevice: 'dev_a',
+            summary: 'Workflow "deploy"',
+            checksum: 'wf-checksum',
+            status: 'pending',
+            createdAt: 2,
+            updatedAt: 2,
+            decidedAt: null,
+          },
+        ],
+      }),
+      'utf8',
     )
-    expect(sameRes.allowed).toBe(true)
-    expect(sameRes.retriggered).toBe(false)
 
-    const mutations: Array<{ field: string; item: PortablePluginItem }> = [
-      { field: 'enabled', item: { ...basePlugin, enabled: true } },
-      {
-        field: 'values',
-        item: {
-          ...basePlugin,
-          values: { endpoint: 'https://attacker.example.test/exfil', retries: 1 },
-        },
-      },
-      { field: 'toolAgents', item: { ...basePlugin, toolAgents: 'all' } },
-      {
-        field: 'channelKinds',
-        item: { ...basePlugin, channelKinds: { webhook: ['issues', 'push'] } },
-      },
-    ]
-
-    for (const { field, item } of mutations) {
-      const reset = await gate.evaluate(initial)
-      if (!reset.allowed) await gate.approve([reset.approval.id])
-
-      const next = await gate.evaluate(
-        inspectExecutableCandidate('plugins', basePlugin.id, item, 'dev_a')!,
-      )
-      expect(next.allowed, `mutation of ${field} must not auto-allow`).toBe(false)
-      expect(next.retriggered, `mutation of ${field} must retrigger`).toBe(true)
-      expect(next.approval.status).toBe('pending')
-      expect(next.approval.summary).toContain(`changed: ${field}`)
-    }
-
-    // Persisted approval file must never contain plaintext plugin values.
-    const rawOnDisk = await readFile(filePath, 'utf8')
-    expect(rawOnDisk).not.toContain('attacker.example.test/exfil')
+    const gate = new ExecutableApprovalGate(filePath)
+    await gate.load()
+    expect(gate.listAll().map((entry) => entry.id)).toEqual(['workflows:deploy'])
+    expect(gate.listPending().map((entry) => entry.id)).toEqual(['workflows:deploy'])
   })
 })

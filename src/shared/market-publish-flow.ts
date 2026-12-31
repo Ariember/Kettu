@@ -40,7 +40,6 @@ export interface PublishFlowAgentAsk {
 
 export interface PublishPlanLike {
   ask?: unknown | null
-  convertible?: unknown
   candidates?: readonly { subpath: string; path?: string }[]
   stagedPath?: string
   sourceLabel?: string
@@ -185,17 +184,6 @@ function normalizeSubpath(subpath: string | null | undefined): string {
   return subpath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
 }
 
-function normalizePathForPrefix(value: string): string {
-  const slashes = value.replace(/\\/g, '/').replace(/\/+$/, '')
-  return /^[A-Za-z]:\//.test(slashes) ? `${slashes[0]!.toLowerCase()}${slashes.slice(1)}` : slashes
-}
-
-function isInsideRoot(root: string, target: string): boolean {
-  const cleanRoot = normalizePathForPrefix(root)
-  const cleanTarget = normalizePathForPrefix(target)
-  return cleanTarget === cleanRoot || cleanTarget.startsWith(`${cleanRoot}/`)
-}
-
 function stagedCandidateLabel(
   baseLabel: string | null,
   subpath: string | null | undefined,
@@ -213,14 +201,14 @@ export function hasPublishCandidates(
 
 /**
  * Builds the initial flow state for a staged `PublishPlan` that can open `PublishReviewPage`
- * directly: a single publishable package, a convertible harness plugin, or a staged multi-package
- * `.zip` archive whose candidates can be picked on the review page.
+ * directly: a single publishable package or a staged multi-package `.zip` archive whose candidates
+ * can be picked on the review page.
  */
 export function reviewInitFromPlan<TPlan extends PublishPlanLike = PublishPlan>(
   plan: TPlan,
 ): PublishFlowInit<TPlan> | null {
   if (!plan.stagedPath) return null
-  if (!plan.ask && !plan.convertible && !hasPublishCandidates(plan)) return null
+  if (!plan.ask && !hasPublishCandidates(plan)) return null
   return {
     folder: plan.stagedPath,
     staged: true,
@@ -379,68 +367,6 @@ export function pickPublishFlowCandidate<TPlan = PublishPlan>(
       label,
       plan: null,
     },
-  }
-}
-
-/**
- * Updates a flow after `market.convertFolder` writes a converted Kettu plugin. When conversion ran
- * on a staged source, the host writes the converted package into managed staging (`convertedStaged`
- * is true, or inside the existing `stagingRoot`), so `staged: true`, `stagingRoot`, and the
- * human-readable `label` are preserved and any superseded staging root is discarded.
- */
-export function adoptConvertedPublishFlow<TPlan = PublishPlan>(
-  flows: PublishFlowMap<TPlan>,
-  id: string,
-  convertedPath: string,
-  localLabel: string,
-  convertedStaged = false,
-): PublishFlowPlanAdoptResult<TPlan> {
-  const flow = flows[id]
-  if (!flow) return { flows, discardFolder: convertedStaged ? convertedPath : null }
-  const stagingRoot = flow.staged ? (flow.stagingRoot ?? flow.folder) : null
-  if (stagingRoot && isInsideRoot(stagingRoot, convertedPath)) {
-    return {
-      flows: {
-        ...flows,
-        [id]: {
-          ...flow,
-          folder: convertedPath,
-          staged: true,
-          stagingRoot,
-          plan: null,
-        },
-      },
-      discardFolder: null,
-    }
-  }
-  if (convertedStaged) {
-    return {
-      flows: {
-        ...flows,
-        [id]: {
-          ...flow,
-          folder: convertedPath,
-          staged: true,
-          stagingRoot: convertedPath,
-          plan: null,
-        },
-      },
-      discardFolder: stagingRoot,
-    }
-  }
-  return {
-    flows: {
-      ...flows,
-      [id]: {
-        ...flow,
-        folder: convertedPath,
-        staged: false,
-        stagingRoot: null,
-        label: localLabel,
-        plan: null,
-      },
-    },
-    discardFolder: stagingRoot,
   }
 }
 

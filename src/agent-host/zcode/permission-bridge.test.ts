@@ -27,12 +27,10 @@ afterEach(async () => {
   }
 })
 
-function createTarget(
-  onPermission: (req: PermissionRequest) => Promise<PermissionAnswer>,
-  options: {
-    pluginDeny?: (req: PermissionRequest) => Promise<PermissionAnswer | null>
-  } = {},
-): { target: SessionTarget; thread: () => ThreadState } {
+function createTarget(onPermission: (req: PermissionRequest) => Promise<PermissionAnswer>): {
+  target: SessionTarget
+  thread: () => ThreadState
+} {
   let state = threadFromSnapshot({
     session: {
       id: 'sess-1',
@@ -75,12 +73,6 @@ function createTarget(
       state = applyPatches(state, out.patches)
     },
     requestPermission: onPermission,
-    ...(options.pluginDeny
-      ? {
-          hasPermissionPlugins: () => true,
-          checkPermissionPlugin: options.pluginDeny,
-        }
-      : {}),
     send: () => {},
     startMode: () => null,
   }
@@ -270,36 +262,28 @@ describe('evaluateZCodePreToolUse', () => {
     expect(requests).toHaveLength(3)
   })
 
-  it('respects plan, edit, yolo, destructive risk, and permission plugin denials', async () => {
+  it('respects plan, edit, yolo, auto-allow, and destructive risk policies', async () => {
     const seen: PermissionRequest[] = []
-    const { target } = createTarget(
-      async (req) => {
-        seen.push(req)
-        return { optionId: 'allow' }
-      },
-      {
-        pluginDeny: async (req) =>
-          req.mcpTool?.tool === 'blocked_by_plugin'
-            ? { optionId: 'reject', note: 'Blocked by security plugin' }
-            : null,
-      },
-    )
+    const { target } = createTarget(async (req) => {
+      seen.push(req)
+      return { optionId: 'allow' }
+    })
     const mapper = new ZCodeTurnMapper()
     const makeCtx = () => ({
       target,
       announceTool: (id: string, name: string, rawInput: unknown, ctx: MapperContext) =>
         mapper.announceTool(id, name, rawInput, ctx),
-      autoAllowedTools: new Set(['mcp__kettu__blocked_by_plugin']),
+      autoAllowedTools: new Set(['mcp__kettu__read_kettu_guide']),
       alwaysAllowedTools: new Set<string>(),
       serverNames: new Map([['kettu', 'kettu']]),
       signal: new AbortController().signal,
     })
 
-    // Plugin precheck can deny even an autoAllow tool.
+    // Auto-allowed Kettu MCP tool passes directly without prompting.
     expect(
       await evaluateZCodePreToolUse(
         {
-          toolName: 'mcp__kettu__blocked_by_plugin',
+          toolName: 'mcp__kettu__read_kettu_guide',
           toolCallId: 'p1',
           toolInput: {},
           mode: 'build',
@@ -309,8 +293,8 @@ describe('evaluateZCodePreToolUse', () => {
     ).toEqual({
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
-        permissionDecision: 'deny',
-        permissionDecisionReason: 'Blocked by security plugin',
+        permissionDecision: 'allow',
+        permissionDecisionReason: 'Allowed by Oinas session policy',
       },
     })
 

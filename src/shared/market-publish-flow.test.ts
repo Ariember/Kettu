@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest'
 import {
-  adoptConvertedPublishFlow,
   adoptPublishFlowPlan,
   canShowPublishFlow,
   classifySheetPlan,
@@ -23,7 +22,6 @@ import {
 
 interface TestPlan extends PublishPlanLike {
   ask?: { id: string } | null
-  convertible?: 'claude-code' | 'codex'
   candidates?: { kind: string; name: string; subpath: string; path?: string }[]
   problems: { text?: string; message?: string }[]
   stagedPath?: string
@@ -101,8 +99,8 @@ describe('market publish flow lifecycle', () => {
 
   it('keeps a draft publish flow alive when navigating to Open session and returning', () => {
     let { flows } = createPublishFlow<TestPlan>({}, 'flow-draft', {
-      folder: '/workspace/agent-plugin',
-      label: 'agent-plugin',
+      folder: '/workspace/my-skill',
+      label: 'my-skill',
       draftId: 'draft-42',
       plan: { problems: [] },
     })
@@ -113,7 +111,7 @@ describe('market publish flow lifecycle', () => {
     expect(unmount.discardFolder).toBeNull()
     expect(unmount.flows['flow-draft']).toMatchObject({
       id: 'flow-draft',
-      folder: '/workspace/agent-plugin',
+      folder: '/workspace/my-skill',
       draftId: 'draft-42',
       edits: { notes: 'Fix edge case' },
     })
@@ -444,165 +442,6 @@ describe('multi-package .zip publish flows', () => {
     const cancelled = closePublishFlowRecord(flows, 'flow-monorepo', 'cancel')
     expect(cancelled.closed).toBe(true)
     expect(cancelled.discardFolder).toBeNull()
-  })
-
-  it('preserves staged=true, stagingRoot, and clean label when converting a staged folder into a new managed staging dir (#7693)', () => {
-    const originalRoot = '/tmp/kettu-publish-staging/uuid-original'
-    const convertedRoot = '/tmp/kettu-publish-staging/uuid-converted'
-
-    // 1. Root-level staged GitHub/zip plugin converted into a fresh PublishStaging directory.
-    const rootCreated = createPublishFlow<TestPlan>({}, 'flow-root', {
-      folder: originalRoot,
-      staged: true,
-      stagingRoot: originalRoot,
-      label: 'github.com/acme/claude-plugin@1a2b3c4',
-    })
-    const adopted = adoptConvertedPublishFlow(
-      rootCreated.flows,
-      'flow-root',
-      convertedRoot,
-      convertedRoot,
-      true,
-    )
-    expect(adopted.discardFolder).toBe(originalRoot)
-    expect(adopted.flows['flow-root']).toMatchObject({
-      folder: convertedRoot,
-      staged: true,
-      stagingRoot: convertedRoot,
-      label: 'github.com/acme/claude-plugin@1a2b3c4',
-      plan: null,
-    })
-    // Fix with Agent and display label never leak the temporary staging path.
-    expect(publishFlowFixProjectPath(adopted.flows['flow-root']!)).toBeNull()
-    expect(publishFlowSourceLabel(adopted.flows['flow-root']!, 'Publish')).toBe(
-      'github.com/acme/claude-plugin@1a2b3c4',
-    )
-
-    // Cancelling after conversion discards the NEW converted staging directory.
-    const cancelled = closePublishFlowRecord(adopted.flows, 'flow-root', 'cancel')
-    expect(cancelled.closed).toBe(true)
-    expect(cancelled.discardFolder).toBe(convertedRoot)
-
-    // 2. Multi-package .zip subpackage converted into a fresh PublishStaging directory.
-    const subCreated = createPublishFlow<TestPlan>({}, 'flow-sub-staged', {
-      folder: `${originalRoot}/plugins/claude-pack`,
-      staged: true,
-      stagingRoot: originalRoot,
-      label: 'bundle.zip/plugins/claude-pack',
-    })
-    const subAdopted = adoptConvertedPublishFlow(
-      subCreated.flows,
-      'flow-sub-staged',
-      convertedRoot,
-      convertedRoot,
-      true,
-    )
-    expect(subAdopted.discardFolder).toBe(originalRoot)
-    expect(subAdopted.flows['flow-sub-staged']).toMatchObject({
-      folder: convertedRoot,
-      staged: true,
-      stagingRoot: convertedRoot,
-      label: 'bundle.zip/plugins/claude-pack',
-      plan: null,
-    })
-    expect(
-      closePublishFlowRecord(subAdopted.flows, 'flow-sub-staged', 'cancel').discardFolder,
-    ).toBe(convertedRoot)
-
-    // 3. Flow closed while staged conversion was in flight discards the orphaned staged directory.
-    const orphanStaged = adoptConvertedPublishFlow(
-      {},
-      'closed-flow',
-      convertedRoot,
-      convertedRoot,
-      true,
-    )
-    expect(orphanStaged.discardFolder).toBe(convertedRoot)
-    const orphanLocal = adoptConvertedPublishFlow(
-      {},
-      'closed-flow',
-      '/Users/dev/plugin-kettu',
-      '~/plugin-kettu',
-      false,
-    )
-    expect(orphanLocal.discardFolder).toBeNull()
-
-    // 4. Non-staged local folder conversion keeps staged=false, updates label, and never discards.
-    const localCreated = createPublishFlow<TestPlan>({}, 'flow-local', {
-      folder: '/Users/dev/my-plugin',
-      staged: false,
-      label: '~/my-plugin',
-    })
-    const localAdopted = adoptConvertedPublishFlow(
-      localCreated.flows,
-      'flow-local',
-      '/Users/dev/my-plugin-kettu',
-      '~/my-plugin-kettu',
-      false,
-    )
-    expect(localAdopted.discardFolder).toBeNull()
-    expect(localAdopted.flows['flow-local']).toMatchObject({
-      folder: '/Users/dev/my-plugin-kettu',
-      staged: false,
-      stagingRoot: null,
-      label: '~/my-plugin-kettu',
-      plan: null,
-    })
-    expect(publishFlowFixProjectPath(localAdopted.flows['flow-local']!)).toBe(
-      '/Users/dev/my-plugin-kettu',
-    )
-    expect(
-      closePublishFlowRecord(localAdopted.flows, 'flow-local', 'cancel').discardFolder,
-    ).toBeNull()
-  })
-
-  it('preserves stagingRoot when converting a subpackage inside a staged archive, and discards root when output is outside', () => {
-    const stagedRoot = '/tmp/kettu-publish-staging/conv-1'
-    const { flows } = createPublishFlow<TestPlan>({}, 'flow-sub', {
-      folder: `${stagedRoot}/plugins/claude-pack`,
-      staged: true,
-      stagingRoot: stagedRoot,
-      label: 'bundle.zip/plugins/claude-pack',
-    })
-
-    // Conversion writes sibling `${root}-kettu` inside stagedRoot: do NOT delete stagedRoot!
-    const insideResult = adoptConvertedPublishFlow(
-      flows,
-      'flow-sub',
-      `${stagedRoot}/plugins/claude-pack-kettu`,
-      `${stagedRoot}/plugins/claude-pack-kettu`,
-    )
-    expect(insideResult.discardFolder).toBeNull()
-    expect(insideResult.flows['flow-sub']).toMatchObject({
-      folder: `${stagedRoot}/plugins/claude-pack-kettu`,
-      staged: true,
-      stagingRoot: stagedRoot,
-      label: 'bundle.zip/plugins/claude-pack',
-      plan: null,
-    })
-    expect(publishFlowFixProjectPath(insideResult.flows['flow-sub']!)).toBeNull()
-
-    // Non-staged fallback (e.g. legacy host writing outside stagedRoot without staged=true).
-    const rootCreated = createPublishFlow<TestPlan>({}, 'flow-root', {
-      folder: stagedRoot,
-      staged: true,
-      stagingRoot: stagedRoot,
-      label: 'plugin.zip',
-    })
-    const outsideResult = adoptConvertedPublishFlow(
-      rootCreated.flows,
-      'flow-root',
-      `${stagedRoot}-kettu`,
-      '~/plugin-kettu',
-    )
-    expect(outsideResult.discardFolder).toBe(stagedRoot)
-    expect(outsideResult.flows['flow-root']).toMatchObject({
-      folder: `${stagedRoot}-kettu`,
-      staged: false,
-      stagingRoot: null,
-      label: '~/plugin-kettu',
-      plan: null,
-    })
   })
 })
 

@@ -409,7 +409,7 @@ describe('dsh full-access permission upgrades', () => {
     return { child, received, request, notify }
   }
 
-  it('auto-approves root and subagent approval/request after upgrading from read-only to danger-full-access, while respecting PLUG-7', async () => {
+  it('auto-approves root and subagent approval/request after upgrading from read-only to danger-full-access', async () => {
     const proc = fakeDsh()
     const connection = new DshConnection({
       def: DEEPSEEK,
@@ -433,7 +433,6 @@ describe('dsh full-access permission upgrades', () => {
     await connection.setConfigOption(opened.sessionId, 'mode', 'read-only')
 
     const asked: PermissionRequest[] = []
-    let pluginDeny = false
     const makeTarget = (): SessionTarget => ({
       context: () =>
         ({
@@ -450,8 +449,6 @@ describe('dsh full-access permission upgrades', () => {
         asked.push(req)
         return { optionId: 'allow-once' }
       },
-      hasPermissionPlugins: () => pluginDeny,
-      checkPermissionPlugin: async () => (pluginDeny ? { optionId: 'reject' } : null),
       send: () => {},
       requeue: () => {},
       startMode: () => null,
@@ -486,16 +483,6 @@ describe('dsh full-access permission upgrades', () => {
         callId: 'c-2',
       }),
     ).toEqual({ outcome: 'allowed-once' })
-    expect(asked).toHaveLength(0)
-
-    // PLUG-7：插件预检拒绝时返回 rejected。
-    pluginDeny = true
-    expect(
-      await proc.request('approval/request', {
-        sessionId: opened.sessionId,
-        callId: 'c-3',
-      }),
-    ).toEqual({ outcome: 'rejected' })
     expect(asked).toHaveLength(0)
 
     proc.notify('session.event', {

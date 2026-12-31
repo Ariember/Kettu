@@ -30,11 +30,9 @@ fn kind_icon(kind: WorkspaceKind) -> &'static str {
         WorkspaceKind::Routines => "TimeScheduleIcon",
         WorkspaceKind::Artifacts => "StackStarIcon",
         WorkspaceKind::Bots => "BotIcon",
-        WorkspaceKind::Plugins => "Store01Icon",
         WorkspaceKind::Workflows => "FlowIcon",
         WorkspaceKind::Projects => "Folder01Icon",
         WorkspaceKind::Search => "Search01Icon",
-        WorkspaceKind::PluginResult => "PuzzleIcon",
     }
 }
 
@@ -45,12 +43,10 @@ fn kind_badge_label(t: Theme, kind: WorkspaceKind) -> &'static str {
         WorkspaceKind::Routines => t.tr("Routine", "例程"),
         WorkspaceKind::Artifacts => t.tr("Artifact", "作品"),
         WorkspaceKind::Bots => "Bot",
-        WorkspaceKind::Plugins => t.tr("Plugin", "插件"),
         WorkspaceKind::Workflows => t.tr("Workflow", "工作流"),
         WorkspaceKind::Conversations => t.tr("Conversation", "对话"),
         WorkspaceKind::Projects => t.tr("Project", "项目"),
         WorkspaceKind::Search => t.tr("Result", "结果"),
-        WorkspaceKind::PluginResult => t.tr("Plugin", "插件"),
     }
 }
 
@@ -61,12 +57,10 @@ fn empty_label(t: Theme, kind: WorkspaceKind) -> &'static str {
         WorkspaceKind::Routines => t.tr("No routines", "暂无例程"),
         WorkspaceKind::Artifacts => t.tr("No artifacts", "暂无作品"),
         WorkspaceKind::Bots => t.tr("No Bots", "暂无 Bot"),
-        WorkspaceKind::Plugins => t.tr("No installed plugins", "暂无已安装插件"),
         WorkspaceKind::Workflows => t.tr("No workflows", "暂无工作流"),
         WorkspaceKind::Conversations => t.tr("No matching conversations", "未找到匹配的对话"),
         WorkspaceKind::Projects => t.tr("No projects", "暂无项目"),
         WorkspaceKind::Search => t.tr("No matches", "无匹配结果"),
-        WorkspaceKind::PluginResult => t.tr("No plugin results", "暂无插件结果"),
     }
 }
 
@@ -1079,23 +1073,6 @@ impl Workbench {
             let ago = item_time_label(t, item.updated_at, now_ms);
             let status = format_item_status(t, item);
             let archived_session = item.archived && target_kind == WorkspaceKind::Sessions;
-            let plugin_target = if target_kind == WorkspaceKind::PluginResult {
-                item.plugin_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|plugin_id| crate::host::remote::RemotePluginSearchTarget {
-                        plugin_id: plugin_id.to_owned(),
-                        entry_id: item.entry_id.clone().unwrap_or_default(),
-                        row_id: item.row_id.clone().unwrap_or_default(),
-                        open_home: item.open_home,
-                        view: item.view.clone(),
-                        params: item.params.clone(),
-                        url: item.url.clone(),
-                    })
-            } else {
-                None
-            };
 
             let row_el = activate_button(
                 t,
@@ -1103,9 +1080,7 @@ impl Workbench {
                 &title,
                 cx,
                 move |this, window, cx| {
-                    let action = if let Some(plugin) = plugin_target.clone() {
-                        TargetAction::PluginSearchResult(plugin)
-                    } else if archived_session {
+                    let action = if archived_session {
                         TargetAction::ArchivedSession {
                             session_id: item_id.clone(),
                         }

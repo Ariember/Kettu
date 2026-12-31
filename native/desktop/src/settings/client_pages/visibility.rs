@@ -29,15 +29,8 @@ impl Workbench {
         results: &mut SearchResults,
         cx: &mut Context<Self>,
     ) {
-        if results.per_section[SectionId::Account.index()] > 0 {
+        if !self.native_host() && results.per_section[SectionId::Account.index()] > 0 {
             self.prepare_account_catalog(results.hits.iter().any(|hit| hit.part == "sync"), cx);
-        }
-        if results
-            .hits
-            .iter()
-            .any(|hit| hit.row_id == "notify-plugin-channels")
-        {
-            self.load_notification_channels(cx);
         }
         results.retain(|hit| match hit.section {
             SectionId::Account => self.account_setting_visible(hit.row_id),
@@ -48,7 +41,7 @@ impl Workbench {
             SectionId::Notifications => match hit.row_id {
                 "notify-island" => true,
                 "notify-dock-badge" => !cfg!(target_os = "linux"),
-                "notify-plugin-channels" => self.notification_channels_visible(),
+                "notify-plugins" | "notify-plugin-channels" => false,
                 _ => true,
             },
             _ => true,

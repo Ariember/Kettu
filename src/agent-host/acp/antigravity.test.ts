@@ -4162,64 +4162,12 @@ describe('agy 托管 Auto 模式、本会话总是允许与插件预检', () => 
     connection.close()
   })
 
-  it('遵循 PLUG-7：即便在 Auto 模式下命中自动放行，插件预检钩子仍可拒绝工具调用', async () => {
-    const answersSent: unknown[] = []
-    const { connection } = connect(
-      '1.5.17',
-      async (client, sessionId) => {
-        const tc = {
-          sessionUpdate: 'tool_call',
-          toolCallId: 'tc-plugin-block',
-          name: 'edit_file',
-          kind: 'edit' as const,
-          status: 'pending' as const,
-          title: 'Edit src/app.ts',
-          rawInput: { Path: '/repo/src/app.ts' },
-        }
-        await client.notify(methods.client.session.update, update(sessionId, tc))
-        answersSent.push(
-          await client.request(methods.client.session.requestPermission, {
-            sessionId,
-            toolCall: tc,
-            options: OPTIONS,
-          } as never),
-        )
-      },
-      [],
-      true,
-      'end_turn',
-      { platform: 'darwin' },
-    )
-
-    await connection.initialize('1.0.0')
-    const { sessionId } = await connection.newSession('/repo')
-    const base = threadTarget()
-    const pluginChecks: string[] = []
-    const target: SessionTarget = {
-      ...base.target,
-      hasPermissionPlugins: () => true,
-      checkPermissionPlugin: async (req) => {
-        pluginChecks.push(req.toolCallId)
-        return { optionId: 'deny' }
-      },
-    }
-    connection.register(sessionId, target)
-    await connection.setConfigOption(sessionId, 'mode', 'auto')
-    await connection.prompt(sessionId, [{ type: 'text', text: 'go' }])
-
-    expect(pluginChecks).toEqual(['tc-plugin-block'])
-    expect(base.asked).toEqual([])
-    expect(answersSent).toEqual([{ outcome: { outcome: 'selected', optionId: 'deny' } }])
-    connection.close()
-  })
-
-  it('在回合运行期间挂起切换完全访问时立即自动放行工具权限（遵守 PLUG-7），取消挂起后恢复弹窗', async () => {
+  it('在回合运行期间挂起切换完全访问时立即自动放行工具权限，取消挂起后恢复弹窗', async () => {
     const agy = flaggedAgy('1.5.9', '--dangerously-skip-permissions')
     const { connection } = agy
     await connection.initialize('1.0.0')
     const { sessionId } = await connection.newSession('/repo')
 
-    let denyByPlugin = false
     const asked: PermissionRequest[] = []
     const base = threadTarget()
     const target: SessionTarget = {
@@ -4229,8 +4177,6 @@ describe('agy 托管 Auto 模式、本会话总是允许与插件预检', () => 
         base.target.apply(req.output)
         return { optionId: 'deny' }
       },
-      hasPermissionPlugins: () => denyByPlugin,
-      checkPermissionPlugin: async () => (denyByPlugin ? { optionId: 'deny' } : null),
     }
     const initConfig = await connection.setConfigOption(sessionId, 'mode', 'default')
     target.apply({
@@ -4270,106 +4216,11 @@ describe('agy 托管 Auto 模式、本会话总是允许与插件预检', () => 
     expect(autoAllowed).toEqual({ outcome: { outcome: 'selected', optionId: 'allow' } })
     expect(asked).toHaveLength(0)
 
-    // PLUG-7：插件拒绝时仍需拦下。
-    denyByPlugin = true
-    const pluginDenied = await askTool('tc-full-pending-2', 'rm -rf secret')
-    expect(pluginDenied).toEqual({ outcome: { outcome: 'selected', optionId: 'deny' } })
-    expect(asked).toHaveLength(0)
-    denyByPlugin = false
-
     // 用户取消挂起切回 default 后，后续请求恢复弹窗。
     await connection.setConfigOption(sessionId, 'mode', 'default')
     const backToAsk = await askTool('tc-after-cancel', 'echo hi')
     expect(asked.map((r) => r.toolCallId)).toEqual(['tc-after-cancel'])
     expect(backToAsk).toEqual({ outcome: { outcome: 'selected', optionId: 'deny' } })
-
-    release()
-    await turn
-    connection.close()
-  })
-
-  it('preserves open thoughts and scope claims when an auto-allowed permission plugin preflight allows', async () => {
-    const agy = flaggedAgy(
-      '1.5.9',
-      '--dangerously-skip-permissions',
-      false,
-      {},
-      { platform: 'darwin' },
-    )
-    const { connection } = agy
-    await connection.initialize('1.0.0')
-    const { sessionId } = await connection.newSession('/repo')
-
-    let now = 1_000
-    const base = threadTarget()
-    const pluginChecks: string[] = []
-    const target: SessionTarget = {
-      ...base.target,
-      context: () => ({ ...base.target.context(), now }),
-      hasPermissionPlugins: () => true,
-      checkPermissionPlugin: async (req) => {
-        pluginChecks.push(req.toolCallId)
-        return null
-      },
-    }
-    connection.register(sessionId, target)
-    await connection.setConfigOption(sessionId, 'mode', 'auto')
-
-    let client!: AgentContext
-    agy.send(async (agent) => {
-      client = agent
-    })
-    const release = agy.hold()
-    const turn = connection.prompt(sessionId, [{ type: 'text', text: 'think then auto-allow' }])
-    await vi.waitFor(() => expect(client).toBeDefined())
-
-    // Start a streaming thought.
-    await client.notify(
-      methods.client.session.update,
-      update(sessionId, {
-        sessionUpdate: 'agent_thought_chunk',
-        content: { type: 'text', text: 'Considering safe read' },
-      }),
-    )
-    await vi.waitFor(() => expect(base.target.context().scope.thoughts.size).toBe(1))
-    const [thoughtId] = [...base.target.context().scope.thoughts.keys()]
-    expect(thoughtId).toBeDefined()
-
-    // Auto-allowed tool runs checkPermissionPlugin, which returns null (allow).
-    now = 1_400
-    const autoAnswer = await client.request(methods.client.session.requestPermission, {
-      sessionId,
-      toolCall: {
-        sessionUpdate: 'tool_call',
-        toolCallId: 'tc-auto-read',
-        name: 'view_file',
-        kind: 'read',
-        status: 'pending',
-        title: 'Read README.md',
-        rawInput: { AbsolutePath: '/repo/README.md' },
-      },
-      options: OPTIONS,
-    } as never)
-    expect(autoAnswer).toEqual({ outcome: { outcome: 'selected', optionId: 'allow' } })
-    expect(pluginChecks).toEqual(['tc-auto-read'])
-    // The discarded preview must not have stripped the thought or claimed the tool ID on live scope.
-    expect(base.target.context().scope.thoughts.get(thoughtId!)).toBe(1_000)
-    expect(base.target.context().scope.tools.has('tc-auto-read')).toBe(false)
-    expect(base.target.context().scope.claimed.has('t:tc-auto-read')).toBe(false)
-
-    // The next visible update settles the thought with its real elapsed duration.
-    now = 1_900
-    await client.notify(
-      methods.client.session.update,
-      update(sessionId, {
-        sessionUpdate: 'agent_message_chunk',
-        content: { type: 'text', text: 'Done' },
-      }),
-    )
-    await vi.waitFor(() => {
-      const entry = base.target.context().thread.byId[thoughtId!]
-      expect(entry).toMatchObject({ kind: 'thought', streaming: false, durationMs: 900 })
-    })
 
     release()
     await turn

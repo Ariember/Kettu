@@ -44,7 +44,6 @@ function makeState(overrides: Partial<ConfigSyncState> = {}): ConfigSyncState {
       mcp: true,
       workflows: true,
       'commands-roles': true,
-      plugins: true,
       memory: true,
       secrets: true,
       'hosts-network': true,
@@ -200,20 +199,20 @@ describe('kettu sync CLI report formatting', () => {
     expect(mismatchReport).toContain('Cloud sync: on (generation_mismatch)')
     expect(mismatchReport).toContain('kettu sync now --accept-reset')
 
-    const missingPluginReport = syncStatusReport(
+    const missingBackendReport = syncStatusReport(
       makeState({
         enabled: false,
         status: 'error',
-        backendId: 'plugin:p112233445566:webdav',
+        backendId: 'own-relay:missing',
         availableBackends: [
           { id: 'kettu-cloud', name: 'Kettu Cloud', kind: 'official', requiresPro: false },
         ],
-        error: 'Sync backend plugin "plugin:p112233445566:webdav" is not installed or enabled',
+        error: 'Configured sync storage backend "own-relay:missing" is not available',
       }),
     )
-    expect(missingPluginReport).toContain('Cloud sync: off (error)')
-    expect(missingPluginReport).toContain('Backend:    plugin:p112233445566:webdav (unavailable)')
-    expect(missingPluginReport).toContain('kettu sync backend <id>')
+    expect(missingBackendReport).toContain('Cloud sync: off (error)')
+    expect(missingBackendReport).toContain('Backend:    own-relay:missing (unavailable)')
+    expect(missingBackendReport).toContain('kettu sync backend <id>')
   })
 })
 
@@ -346,8 +345,16 @@ describe('kettu sync now and sync on guardrails (#11107)', () => {
       keyStore: new InMemorySyncKeyStore(),
       adapter: emptyAdapter,
       createBackend: () => fakeBackend,
-      listPluginBackends: () => [
-        { id: 'plugin:test:fake', name: 'Fake Sync', kind: 'plugin', requiresPro: false },
+      listOwnRelaySyncConfigs: () => [
+        {
+          id: 'default',
+          name: 'Self-hosted Relay',
+          url: 'https://relay.example.test',
+          pin: null,
+          supportsSync: true,
+          getAccessKey: async () => 'secret-key',
+          fetch,
+        },
       ],
     })
     try {
@@ -393,16 +400,16 @@ describe('kettu sync now and sync on guardrails (#11107)', () => {
       ).toBe(0)
       expect(warningsOff).toEqual([])
 
-      // Switching to an available local plugin backend without a key still warns/fails as locked.
-      await service.setBackend('plugin:test:fake')
-      const pluginWarnings: string[] = []
+      // Switching to an available local self-hosted backend without a key still warns/fails as locked.
+      await service.setBackend('own-relay')
+      const localWarnings: string[] = []
       expect(
         reportSyncSetEnabled(true, await service.setEnabled(true), {
           write: () => {},
-          warn: (msg) => pluginWarnings.push(msg),
+          warn: (msg) => localWarnings.push(msg),
         }),
       ).toBe(0)
-      expect(pluginWarnings[0]).toMatch(/master key/i)
+      expect(localWarnings[0]).toMatch(/master key/i)
 
       // Initializing a master key on the fake backend lets sync now succeed cleanly.
       await service.enableFresh()

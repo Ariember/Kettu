@@ -95,7 +95,6 @@ impl Workbench {
         self.focus.focus(window, cx);
         let state = &mut self.live_artifacts;
         state.slides_presenting = false;
-        state.plugin_menu_open = false;
         state.viewer.menu = (state.viewer.menu != Some(menu)).then_some(menu);
         if state.viewer.menu == Some(Menu::Share) && !self.is_remote_workspace() {
             self.send_publishing("artifactSharing", serde_json::json!({}), cx);
@@ -1026,7 +1025,6 @@ impl Workbench {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.live_artifacts.viewer.menu = None;
-                    this.live_artifacts.plugin_menu_open = false;
                     cx.stop_propagation();
                     cx.notify();
                 }),
@@ -1264,7 +1262,6 @@ impl Workbench {
             let ren_id = id.clone();
             let ren_title = title.clone();
             panel = panel
-                .children(self.render_live_artifact_plugin_actions(d, cx))
                 .child(rule(t))
                 .child(
                     menu_row(

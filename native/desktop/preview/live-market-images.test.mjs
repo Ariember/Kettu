@@ -58,26 +58,23 @@ export async function verifyLiveMarketImages({ MarketImages, validateRasterDataU
   // Oversized raster payload
   assert.equal(validateRasterDataUrl(PNG_1X1_URL, 10), null, 'oversized payload must be rejected')
 
-  // 2. Record community items, installed plugin icons and screenshots.
+  // 2. Record community items, icons and screenshots.
   const images = new MarketImages()
 
-  const pluginSum = images.recordInstalledPlugin({
-    id: 'p0123456789ab',
-    contents: { icon: PNG_1X1_URL },
-  })
-  assert.deepEqual(pluginSum, {
+  const itemSum = images.record('p0123456789ab', { icon: PNG_1X1_URL })
+  assert.deepEqual(itemSum, {
     hasIcon: true,
     screenshotCount: 0,
     revision: 1,
   })
 
   // Re-recording identical icon does not churn revision.
-  const pluginSumSame = images.record('p0123456789ab', { icon: PNG_1X1_URL })
-  assert.equal(pluginSumSame.revision, 1)
+  const itemSumSame = images.record('p0123456789ab', { icon: PNG_1X1_URL })
+  assert.equal(itemSumSame.revision, 1)
 
   // Updating icon increments revision.
-  const pluginSumUpdated = images.record('p0123456789ab', { icon: PNG_1X1_WHITE_URL })
-  assert.equal(pluginSumUpdated.revision, 2)
+  const itemSumUpdated = images.record('p0123456789ab', { icon: PNG_1X1_WHITE_URL })
+  assert.equal(itemSumUpdated.revision, 2)
 
   // Community item icon and screenshots merge from detail.
   const listingSum = images.recordCommunityItem({
@@ -268,7 +265,7 @@ export async function verifyLiveMarketImages({ MarketImages, validateRasterDataU
   // 8. receive() is safe no-op and close() releases memory and rejects subsequent calls.
   images.record('listing123', { icon: JPEG_URL })
   assert.equal(images.summary('listing123').hasIcon, true)
-  images.receive({ event: 'plugins.changed' })
+  images.receive({ event: 'market.changed' })
   await images.close()
   assert.equal(images.summary('listing123').hasIcon, false)
   await assert.rejects(

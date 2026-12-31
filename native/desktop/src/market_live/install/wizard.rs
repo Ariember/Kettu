@@ -1,11 +1,11 @@
 //! Unified Smart "+ Add" modal wizard (`GitHub / Link`, `Local / .zip`, `MCP Server`).
 //! Mirrors upstream `SmartAddDialog` (`add-dialogs.tsx`) & `useMarketAddController`
 //! (`market-add-host.tsx`): inspects any GitHub repo/URL or local folder/file/`.zip` across
-//! plugins, skills, MCP bundles (`.mcpb`), MCP servers, and workflows,
+//! skills, MCP bundles (`.mcpb`), MCP servers, and workflows,
 //! refuses invalid manifests, and routes each chosen item directly to its native GPUI workflow
 //! without adding duplicate confirmations.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 
 use gpui::prelude::*;
 use gpui::{
@@ -25,13 +25,14 @@ use crate::{
             text_medium,
         },
     },
-    market_live::market_error_label,
+    market_live::{LiveCommunityItem, LiveDetailPayload, MarketDetailResponse, market_error_label},
     ui::{Theme, col, icon, row, scrollbar},
 };
 
 use super::{
-    PastedPluginLink, PendingToken, PluginInstallModalMode, format_bytes_compact,
-    normalize_pasted_local_path, parse_pasted_plugin_link,
+    PastedMarketLink, PendingToken, format_bytes_compact, is_kettu_listing_id,
+    kettu_share_code_address, kettu_shared_address, normalize_pasted_local_path,
+    parse_pasted_market_link,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,17 +134,173 @@ struct WireLocalMcpPrepareResponse {
     paste_text: Option<String>,
 }
 
-#[derive(Clone, Debug)]
-pub(super) struct PendingPluginStep {
-    pub(super) mode: PluginInstallModalMode,
-    pub(super) source: Value,
-    pub(super) open_after: bool,
-}
-
 #[derive(Clone, Copy, Debug)]
 struct PendingInstallAction {
     token: PendingToken,
     open_after: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PendingKettuLookupKind {
+    Detail { id: String },
+    SharedAddress { address: String },
+}
+
+#[derive(Clone, Debug)]
+struct PendingKettuLookup {
+    token: PendingToken,
+    kind: PendingKettuLookupKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KettuListingRouteKind {
+    Skill,
+    McpServer,
+    Workflow,
+}
+
+impl KettuListingRouteKind {
+    fn as_wire(self) -> &'static str {
+        match self {
+            Self::Skill => "skill",
+            Self::McpServer => "mcp-server",
+            Self::Workflow => "workflow",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireSharedListingResponse {
+    action: String,
+    address: String,
+    state: String,
+    #[serde(default)]
+    id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SharedListingOutcome {
+    ResolvedId(String),
+    Error(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum KettuDetailOutcome {
+    Route {
+        id: String,
+        kind: KettuListingRouteKind,
+    },
+    Error(String),
+}
+
+fn kettu_route_kind(kind: &str) -> Option<KettuListingRouteKind> {
+    match kind {
+        "skill" => Some(KettuListingRouteKind::Skill),
+        "mcp-server" => Some(KettuListingRouteKind::McpServer),
+        "workflow" => Some(KettuListingRouteKind::Workflow),
+        _ => None,
+    }
+}
+
+fn find_cached_kettu_listing<'a>(
+    items: impl Iterator<Item = &'a LiveCommunityItem>,
+    id: Option<&str>,
+    handle_slug: Option<(&str, &str)>,
+) -> Option<(String, String)> {
+    items
+        .filter(|item| is_kettu_listing_id(&item.id))
+        .find(|item| {
+            if let Some(target_id) = id {
+                return item.id == target_id;
+            }
+            if let Some((handle, slug)) = handle_slug {
+                return item.handle.eq_ignore_ascii_case(handle)
+                    && item.slug.eq_ignore_ascii_case(slug);
+            }
+            false
+        })
+        .map(|item| (item.id.clone(), item.kind.clone()))
+}
+
+fn interpret_shared_listing_response(
+    expected_address: &str,
+    result: &Result<Value, String>,
+) -> SharedListingOutcome {
+    match result {
+        Err(code) => SharedListingOutcome::Error(code.clone()),
+        Ok(val) => match serde_json::from_value::<WireSharedListingResponse>(val.clone()) {
+            Ok(resp) if resp.action == "sharedListing" && resp.address == expected_address => {
+                match resp.state.as_str() {
+                    "found" => match resp.id.as_deref().filter(|id| is_kettu_listing_id(id)) {
+                        Some(id) => SharedListingOutcome::ResolvedId(id.to_owned()),
+                        None => SharedListingOutcome::Error("request_failed".to_owned()),
+                    },
+                    "newer" => SharedListingOutcome::Error("operation_restricted".to_owned()),
+                    "taken-down" => SharedListingOutcome::Error("listing_taken_down".to_owned()),
+                    "gone" => SharedListingOutcome::Error("not_found".to_owned()),
+                    _ => SharedListingOutcome::Error("request_failed".to_owned()),
+                }
+            }
+            _ => SharedListingOutcome::Error("request_failed".to_owned()),
+        },
+    }
+}
+
+fn interpret_kettu_detail_response(
+    expected_id: &str,
+    result: &Result<Value, String>,
+) -> KettuDetailOutcome {
+    match result {
+        Err(code) => KettuDetailOutcome::Error(code.clone()),
+        Ok(val) => {
+            if val
+                .get("action")
+                .is_some_and(|a| a.as_str() != Some("detail"))
+            {
+                return KettuDetailOutcome::Error("request_failed".to_owned());
+            }
+            match serde_json::from_value::<MarketDetailResponse>(val.clone()) {
+                Ok(resp)
+                    if resp.kind == "community"
+                        && resp.id == expected_id
+                        && is_kettu_listing_id(&resp.id) =>
+                {
+                    match resp.detail {
+                        Some(LiveDetailPayload::Community { state, item, .. }) => {
+                            match state.as_str() {
+                                "listed" => {
+                                    let Some(item) = item else {
+                                        return KettuDetailOutcome::Error("not_found".to_owned());
+                                    };
+                                    if item.id != expected_id || !is_kettu_listing_id(&item.id) {
+                                        return KettuDetailOutcome::Error(
+                                            "request_failed".to_owned(),
+                                        );
+                                    }
+                                    match kettu_route_kind(&item.kind) {
+                                        Some(kind) => {
+                                            KettuDetailOutcome::Route { id: item.id, kind }
+                                        }
+                                        None => KettuDetailOutcome::Error(
+                                            "operation_restricted".to_owned(),
+                                        ),
+                                    }
+                                }
+                                "taken-down" => {
+                                    KettuDetailOutcome::Error("listing_taken_down".to_owned())
+                                }
+                                "gone" => KettuDetailOutcome::Error("not_found".to_owned()),
+                                _ => KettuDetailOutcome::Error("request_failed".to_owned()),
+                            }
+                        }
+                        _ => KettuDetailOutcome::Error("request_failed".to_owned()),
+                    }
+                }
+                _ => KettuDetailOutcome::Error("request_failed".to_owned()),
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -157,6 +314,7 @@ pub(crate) struct WizardState {
     _mcp_sub: Option<Subscription>,
     picking_path: bool,
     inspect_pending: Option<PendingToken>,
+    kettu_lookup_pending: Option<PendingKettuLookup>,
     source_changed: bool,
     pub(crate) result: Option<WireAddInspectResponse>,
     pub(crate) selected_keys: BTreeSet<String>,
@@ -165,9 +323,6 @@ pub(crate) struct WizardState {
     local_mcp_pending: Vec<PendingToken>,
     workflow_pending: Vec<PendingInstallAction>,
     avatar_pending: Vec<PendingInstallAction>,
-    pub(super) pending_plugins: VecDeque<PendingPluginStep>,
-    pub(super) plugin_batch_total: usize,
-    pub(super) plugin_batch_index: usize,
     scroll: ScrollHandle,
 }
 
@@ -178,6 +333,7 @@ impl WizardState {
 
     pub(crate) fn is_busy(&self) -> bool {
         self.inspect_pending.is_some()
+            || self.kettu_lookup_pending.is_some()
             || !self.local_mcp_pending.is_empty()
             || !self.workflow_pending.is_empty()
             || !self.avatar_pending.is_empty()
@@ -185,6 +341,7 @@ impl WizardState {
 
     pub(crate) fn clear_results(&mut self) {
         self.inspect_pending = None;
+        self.kettu_lookup_pending = None;
         self.source_changed = false;
         self.result = None;
         self.selected_keys.clear();
@@ -237,7 +394,6 @@ fn avatar_install_result(value: &Value) -> Result<&str, Option<&str>> {
 
 fn kind_icon(kind: &str) -> &'static str {
     match kind {
-        "agent-plugin" => "PuzzleIcon",
         "skill" => "SparklesIcon",
         "workflow" => "WorkflowSquare03Icon",
         "avatar-pack" => "BotIcon",
@@ -245,17 +401,8 @@ fn kind_icon(kind: &str) -> &'static str {
     }
 }
 
-fn kind_badge(item: &WireAddInspectItem, is_local: bool, t: Theme) -> &'static str {
+fn kind_badge(item: &WireAddInspectItem, t: Theme) -> &'static str {
     match item.kind.as_str() {
-        "agent-plugin" => {
-            if is_local && !item.is_file {
-                t.tr("Plugin (folder)", "插件（目录）")
-            } else if item.summary.script {
-                t.tr("Plugin + script", "插件（含脚本）")
-            } else {
-                t.tr("Plugin", "插件")
-            }
-        }
         "skill" => t.tr("Skill", "技能"),
         "workflow" => t.tr("Workflow", "工作流"),
         "avatar-pack" => t.tr("Avatar pack", "头像包"),
@@ -275,7 +422,6 @@ fn selection_kind_summary(
     selected: &BTreeSet<String>,
     t: Theme,
 ) -> String {
-    let mut plugins = 0usize;
     let mut skills = 0usize;
     let mut workflows = 0usize;
     let mut avatars = 0usize;
@@ -285,7 +431,6 @@ fn selection_kind_summary(
             continue;
         }
         match item.kind.as_str() {
-            "agent-plugin" => plugins += 1,
             "skill" => skills += 1,
             "workflow" => workflows += 1,
             "avatar-pack" => avatars += 1,
@@ -305,7 +450,6 @@ fn selection_kind_summary(
             });
         }
     };
-    push(plugins, "plugin", "plugins", "插件");
     push(skills, "skill", "skills", "技能");
     push(mcps, "MCP", "MCPs", "MCP");
     push(workflows, "workflow", "workflows", "工作流");
@@ -313,7 +457,7 @@ fn selection_kind_summary(
     parts.join(" · ")
 }
 
-fn item_summary_line(item: &WireAddInspectItem, is_local: bool, t: Theme) -> String {
+fn item_summary_line(item: &WireAddInspectItem, t: Theme) -> String {
     let mut parts: Vec<String> = Vec::new();
     if !item.subpath.is_empty() {
         parts.push(item.subpath.clone());
@@ -336,35 +480,6 @@ fn item_summary_line(item: &WireAddInspectItem, is_local: bool, t: Theme) -> Str
 
     if item.valid {
         match item.kind.as_str() {
-            "agent-plugin" => {
-                if item.summary.tools > 0 {
-                    parts.push(if t.zh {
-                        format!("{} 个工具", item.summary.tools)
-                    } else {
-                        format!("{} tools", item.summary.tools)
-                    });
-                }
-                if item.summary.views > 0 {
-                    parts.push(if t.zh {
-                        format!("{} 个视图", item.summary.views)
-                    } else {
-                        format!("{} views", item.summary.views)
-                    });
-                }
-                if item.summary.permissions_count > 0 {
-                    parts.push(if t.zh {
-                        format!("{} 项权限", item.summary.permissions_count)
-                    } else {
-                        format!("{} permissions", item.summary.permissions_count)
-                    });
-                }
-                if is_local && !item.is_file {
-                    parts.push(
-                        t.tr("Edits apply on reload", "修改目录内容后重载即可生效")
-                            .to_owned(),
-                    );
-                }
-            }
             "workflow" => {
                 if item.summary.steps > 0 {
                     parts.push(if t.zh {
@@ -420,6 +535,7 @@ impl Workbench {
         let wizard = &mut self.live_market.install.wizard;
         // Keep the token until we can release a late local archive on its host.
         wizard.source_changed = wizard.inspect_pending.is_some();
+        wizard.kettu_lookup_pending = None;
         wizard.result = None;
         wizard.selected_keys.clear();
         wizard.error = None;
@@ -548,14 +664,9 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.ensure_live_market_loaded(cx);
-        self.discard_modal_plugin_preview_quiet(cx);
-        self.live_market.install.modal_mode = None;
         self.live_market.install.agent_import.close();
         self.release_wizard_unpacked_local_quiet(cx);
         self.live_market.install.wizard.clear_results();
-        self.live_market.install.wizard.pending_plugins.clear();
-        self.live_market.install.wizard.plugin_batch_total = 0;
-        self.live_market.install.wizard.plugin_batch_index = 0;
         self.live_market.install.wizard.tab = Some(SmartAddTab::Github);
         let input = self.ensure_wizard_github_input(window, cx);
         input.update(cx, |state, cx| state.focus(window, cx));
@@ -577,14 +688,9 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.ensure_live_market_loaded(cx);
-        self.discard_modal_plugin_preview_quiet(cx);
-        self.live_market.install.modal_mode = None;
         self.live_market.install.agent_import.close();
         self.release_wizard_unpacked_local_quiet(cx);
         self.live_market.install.wizard.clear_results();
-        self.live_market.install.wizard.pending_plugins.clear();
-        self.live_market.install.wizard.plugin_batch_total = 0;
-        self.live_market.install.wizard.plugin_batch_index = 0;
         self.live_market.install.wizard.tab = Some(SmartAddTab::Local);
         let input = self.ensure_wizard_local_input(window, cx);
         input.update(cx, |state, cx| state.focus(window, cx));
@@ -606,14 +712,9 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.ensure_live_market_loaded(cx);
-        self.discard_modal_plugin_preview_quiet(cx);
-        self.live_market.install.modal_mode = None;
         self.live_market.install.agent_import.close();
         self.release_wizard_unpacked_local_quiet(cx);
         self.live_market.install.wizard.clear_results();
-        self.live_market.install.wizard.pending_plugins.clear();
-        self.live_market.install.wizard.plugin_batch_total = 0;
-        self.live_market.install.wizard.plugin_batch_index = 0;
         self.live_market.install.wizard.tab = Some(SmartAddTab::Mcp);
         let input = self.ensure_wizard_mcp_input(window, cx);
         input.update(cx, |state, cx| state.focus(window, cx));
@@ -623,7 +724,7 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Closes whichever unified Add / Agent Import / Plugin Install modal is active.
+    /// Closes whichever unified Add / Agent Import modal is active.
     pub(crate) fn close_market_add_wizard(&mut self, cx: &mut Context<Self>) {
         if self.live_market.install.is_busy() {
             return;
@@ -631,34 +732,8 @@ impl Workbench {
         self.release_wizard_unpacked_local_quiet(cx);
         self.live_market.install.wizard.clear_results();
         self.live_market.install.wizard.tab = None;
-        self.live_market.install.wizard.pending_plugins.clear();
-        self.live_market.install.wizard.plugin_batch_total = 0;
-        self.live_market.install.wizard.plugin_batch_index = 0;
         self.live_market.install.agent_import.close();
-        if self.live_market.install.modal_mode.is_some() {
-            self.close_live_plugin_install_modal(cx);
-        }
         cx.notify();
-    }
-
-    /// Launches the next queued plugin install preview when a multi-package wizard batch
-    /// selected multiple plugins. Returns `true` if a queued plugin was started.
-    pub(super) fn advance_wizard_plugin_queue(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(step) = self.live_market.install.wizard.pending_plugins.pop_front() else {
-            self.live_market.install.wizard.plugin_batch_total = 0;
-            self.live_market.install.wizard.plugin_batch_index = 0;
-            return false;
-        };
-        self.live_market.install.wizard.plugin_batch_index = self
-            .live_market
-            .install
-            .wizard
-            .plugin_batch_index
-            .saturating_add(1);
-        self.live_market.install.plugin_suppress_nav = !step.open_after;
-        self.live_market.install.modal_mode = Some(step.mode);
-        self.request_live_plugin_modal_inspect(step.source, cx);
-        true
     }
 
     fn route_kettu_listing_by_kind(
@@ -668,23 +743,38 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.live_market.install.wizard.tab = None;
-        self.live_market.install.wizard.clear_results();
-        match kind {
-            Some("skill") => {
+        if !is_kettu_listing_id(&id) {
+            self.live_market.install.wizard.error = Some("invalid_request".to_owned());
+            cx.notify();
+            return;
+        }
+        match kind.and_then(kettu_route_kind) {
+            Some(KettuListingRouteKind::Skill) => {
+                self.live_market.install.wizard.tab = None;
+                self.live_market.install.wizard.clear_results();
                 self.show_market_skills(window, cx);
                 self.open_market_skill_community(id, window, cx);
             }
-            Some("mcp-server") => {
+            Some(KettuListingRouteKind::McpServer) => {
+                self.live_market.install.wizard.tab = None;
+                self.live_market.install.wizard.clear_results();
                 self.open_market_servers_community(id, window, cx);
             }
-            Some("workflow") => {
+            Some(KettuListingRouteKind::Workflow) => {
+                self.live_market.install.wizard.tab = None;
+                self.live_market.install.wizard.clear_results();
                 self.open_live_community_workflow(id, window, cx);
             }
-            _ => {
-                self.live_market.install.plugin_suppress_nav = false;
-                self.live_market.install.modal_mode = Some(PluginInstallModalMode::Github);
-                self.request_live_plugin_modal_inspect(json!({ "kind": "kettu", "id": id }), cx);
+            None => {
+                self.live_market.install.wizard.error = Some(
+                    if kind.is_some() {
+                        "operation_restricted"
+                    } else {
+                        "not_found"
+                    }
+                    .to_owned(),
+                );
+                cx.notify();
             }
         }
     }
@@ -699,22 +789,95 @@ impl Workbench {
         id: Option<&str>,
         handle_slug: Option<(&str, &str)>,
     ) -> Option<(String, String)> {
-        let ov = self.live_market.overview.as_ref()?;
-        ov.community
-            .items
-            .iter()
-            .chain(ov.community.yours.iter())
-            .find(|item| {
-                if let Some(target_id) = id {
-                    return item.id == target_id;
-                }
-                if let Some((handle, slug)) = handle_slug {
-                    return item.handle.eq_ignore_ascii_case(handle)
-                        && item.slug.eq_ignore_ascii_case(slug);
-                }
-                false
-            })
-            .map(|item| (item.id.clone(), item.kind.clone()))
+        let ov_items = self
+            .live_market
+            .overview
+            .as_ref()
+            .into_iter()
+            .flat_map(|ov| {
+                ov.community
+                    .items
+                    .iter()
+                    .chain(ov.community.yours.iter())
+                    .chain(ov.community.featured.iter())
+            });
+        let dir_items = self
+            .live_market
+            .overview
+            .as_ref()
+            .and_then(|ov| self.directory_data(ov))
+            .into_iter()
+            .flat_map(|page| page.items.iter().chain(page.yours.iter()));
+        let search_items = self
+            .live_market
+            .search_result
+            .as_ref()
+            .into_iter()
+            .flat_map(|res| res.community.iter());
+        find_cached_kettu_listing(
+            ov_items.chain(dir_items).chain(search_items),
+            id,
+            handle_slug,
+        )
+    }
+
+    fn request_market_add_kettu_listing_detail(
+        &mut self,
+        listing_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.is_none() || !self.services_ready() || self.live_market.install.is_busy() {
+            return;
+        }
+        let id = self.active;
+        if self.live_market.bound_row != Some(id) {
+            return;
+        }
+        if !is_kettu_listing_id(&listing_id) {
+            self.live_market.install.wizard.error = Some("invalid_request".to_owned());
+            cx.notify();
+            return;
+        }
+        self.live_market.install.wizard.clear_results();
+        if let Some(token) = self.send_service(
+            "market",
+            id,
+            json!({ "action": "detail", "kind": "community", "id": listing_id }),
+            cx,
+        ) {
+            self.live_market.install.wizard.kettu_lookup_pending = Some(PendingKettuLookup {
+                token: PendingToken { id, token },
+                kind: PendingKettuLookupKind::Detail { id: listing_id },
+            });
+        } else {
+            self.live_market.install.wizard.error = Some("request_failed".to_owned());
+        }
+        cx.notify();
+    }
+
+    fn request_market_add_kettu_shared_listing(&mut self, address: String, cx: &mut Context<Self>) {
+        if self.live.is_none() || !self.services_ready() || self.live_market.install.is_busy() {
+            return;
+        }
+        let id = self.active;
+        if self.live_market.bound_row != Some(id) {
+            return;
+        }
+        self.live_market.install.wizard.clear_results();
+        if let Some(token) = self.send_service(
+            "market",
+            id,
+            json!({ "action": "sharedListing", "address": address }),
+            cx,
+        ) {
+            self.live_market.install.wizard.kettu_lookup_pending = Some(PendingKettuLookup {
+                token: PendingToken { id, token },
+                kind: PendingKettuLookupKind::SharedAddress { address },
+            });
+        } else {
+            self.live_market.install.wizard.error = Some("request_failed".to_owned());
+        }
+        cx.notify();
     }
 
     fn submit_market_add_github_input(
@@ -723,27 +886,43 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match parse_pasted_plugin_link(&raw) {
-            PastedPluginLink::KettuListingId(id) => {
-                let kind = self
-                    .resolve_kettu_listing_by_id_or_slug(Some(&id), None)
-                    .map(|(_, kind)| kind);
-                self.route_kettu_listing_by_kind(id, kind.as_deref(), window, cx);
+        if self.live_market.install.is_busy() {
+            return;
+        }
+        match parse_pasted_market_link(&raw) {
+            PastedMarketLink::KettuListingId(id) => {
+                if let Some((resolved_id, kind)) =
+                    self.resolve_kettu_listing_by_id_or_slug(Some(&id), None)
+                {
+                    self.route_kettu_listing_by_kind(resolved_id, Some(kind.as_str()), window, cx);
+                } else {
+                    self.request_market_add_kettu_listing_detail(id, cx);
+                }
             }
-            PastedPluginLink::KettuHandleSlug { handle, slug } => {
+            PastedMarketLink::KettuHandleSlug { handle, slug } => {
                 if let Some((id, kind)) =
                     self.resolve_kettu_listing_by_id_or_slug(None, Some((&handle, &slug)))
                 {
                     self.route_kettu_listing_by_kind(id, Some(kind.as_str()), window, cx);
+                } else if let Some(address) = kettu_shared_address(&handle, &slug) {
+                    self.request_market_add_kettu_shared_listing(address, cx);
                 } else {
                     self.live_market.install.wizard.error = Some("not_found".to_owned());
                     cx.notify();
                 }
             }
-            PastedPluginLink::LocalPath(clean_path) => {
+            PastedMarketLink::KettuShareCode(code) => {
+                if let Some(address) = kettu_share_code_address(&code) {
+                    self.request_market_add_kettu_shared_listing(address, cx);
+                } else {
+                    self.live_market.install.wizard.error = Some("not_found".to_owned());
+                    cx.notify();
+                }
+            }
+            PastedMarketLink::LocalPath(clean_path) => {
                 self.open_market_add_local(Some(clean_path), window, cx);
             }
-            PastedPluginLink::Github(url) => {
+            PastedMarketLink::Github(url) => {
                 self.request_market_add_inspect_github(url, cx);
             }
         }
@@ -929,36 +1108,11 @@ impl Workbench {
 
         let mut local_skill_folders: Vec<String> = Vec::new();
         let mut github_skill_count = 0usize;
-        let mut routed_plugins: Vec<PendingPluginStep> = Vec::new();
         let mut routed_mcpb_path: Option<String> = None;
         let mut routed_mcp_url: Option<String> = None;
 
         for item in &chosen {
             match item.kind.as_str() {
-                "agent-plugin" => {
-                    if is_local {
-                        if let Some(ref p) = item.local_path {
-                            routed_plugins.push(PendingPluginStep {
-                                mode: PluginInstallModalMode::Local,
-                                source: json!({ "kind": "local", "path": p }),
-                                open_after: single,
-                            });
-                        }
-                    } else {
-                        let url = item
-                            .github_url
-                            .clone()
-                            .filter(|u| !u.is_empty())
-                            .unwrap_or_else(|| canonical_url.clone());
-                        if !url.is_empty() {
-                            routed_plugins.push(PendingPluginStep {
-                                mode: PluginInstallModalMode::Github,
-                                source: json!({ "kind": "github", "url": url }),
-                                open_after: single,
-                            });
-                        }
-                    }
-                }
                 "skill" => {
                     if is_local {
                         if let Some(ref p) = item.local_path {
@@ -1063,19 +1217,6 @@ impl Workbench {
         } else if let Some(mcp_url) = routed_mcp_url {
             self.handoff_wizard_mcp_paste(mcp_url, window, cx);
         }
-        if !routed_plugins.is_empty() {
-            self.live_market.install.wizard.pending_plugins.clear();
-            self.live_market.install.wizard.plugin_batch_total = routed_plugins.len();
-            self.live_market.install.wizard.plugin_batch_index = 0;
-            for step in routed_plugins {
-                self.live_market
-                    .install
-                    .wizard
-                    .pending_plugins
-                    .push_back(step);
-            }
-            let _ = self.advance_wizard_plugin_queue(cx);
-        }
         cx.notify();
     }
 
@@ -1088,6 +1229,62 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> bool {
         let row_matches = self.active == id && self.live_market.bound_row == Some(id);
+
+        if let Some(pending) = self
+            .live_market
+            .install
+            .wizard
+            .kettu_lookup_pending
+            .take_if(|p| p.token.id == id && p.token.token == token)
+        {
+            if !row_matches || self.live_market.install.wizard.tab != Some(SmartAddTab::Github) {
+                return true;
+            }
+            match pending.kind {
+                PendingKettuLookupKind::SharedAddress { address } => {
+                    match interpret_shared_listing_response(&address, result) {
+                        SharedListingOutcome::ResolvedId(listing_id) => {
+                            if let Some((cached_id, kind)) =
+                                self.resolve_kettu_listing_by_id_or_slug(Some(&listing_id), None)
+                            {
+                                self.route_kettu_listing_by_kind(
+                                    cached_id,
+                                    Some(kind.as_str()),
+                                    window,
+                                    cx,
+                                );
+                            } else {
+                                self.request_market_add_kettu_listing_detail(listing_id, cx);
+                            }
+                        }
+                        SharedListingOutcome::Error(code) => {
+                            self.live_market.install.wizard.error = Some(code);
+                            cx.notify();
+                        }
+                    }
+                }
+                PendingKettuLookupKind::Detail { id: listing_id } => {
+                    match interpret_kettu_detail_response(&listing_id, result) {
+                        KettuDetailOutcome::Route {
+                            id: resolved_id,
+                            kind,
+                        } => {
+                            self.route_kettu_listing_by_kind(
+                                resolved_id,
+                                Some(kind.as_wire()),
+                                window,
+                                cx,
+                            );
+                        }
+                        KettuDetailOutcome::Error(code) => {
+                            self.live_market.install.wizard.error = Some(code);
+                            cx.notify();
+                        }
+                    }
+                }
+            }
+            return true;
+        }
 
         if self
             .live_market
@@ -1305,7 +1502,13 @@ impl Workbench {
         let t = self.theme;
         let narrow = self.market_sheet_width(window) <= 760.;
         let busy = self.live_market.install.wizard.is_busy();
-        let scanning = self.live_market.install.wizard.inspect_pending.is_some();
+        let scanning = self.live_market.install.wizard.inspect_pending.is_some()
+            || self
+                .live_market
+                .install
+                .wizard
+                .kettu_lookup_pending
+                .is_some();
         let picking = self.live_market.install.wizard.picking_path;
         let scroll = self.live_market.install.wizard.scroll.clone();
 
@@ -1589,6 +1792,10 @@ impl Workbench {
                     "No installable skill, .mcpb bundle, workflow, or avatar pack found at this path.",
                     "该路径下未检测到可安装的技能、.mcpb 工具包、工作流或头像包。",
                 ),
+                "listing_taken_down" => t.tr(
+                    "This Marketplace listing has been taken down.",
+                    "该市场条目已下架。",
+                ),
                 other => market_error_label(other, t),
             };
             body = body.child(
@@ -1616,7 +1823,6 @@ impl Workbench {
         if let Some(resp) = self.live_market.install.wizard.result.clone()
             && !resp.items.is_empty()
         {
-            let is_local = resp.source_kind == "local";
             let valid_keys: Vec<String> = resp
                 .items
                 .iter()
@@ -1739,7 +1945,7 @@ impl Workbench {
                         .contains(&item.key);
                 let key_clone = item.key.clone();
                 let can_toggle = selectable && item.valid;
-                let summary_line = item_summary_line(item, is_local, t);
+                let summary_line = item_summary_line(item, t);
                 let leading_visual =
                     icon(kind_icon(&item.kind), 15., t.c("shell-ink")).into_any_element();
 
@@ -1829,12 +2035,8 @@ impl Workbench {
                                                     )
                                                     .child(status_pill(
                                                         t,
-                                                        kind_badge(item, is_local, t),
-                                                        if item.kind == "agent-plugin" {
-                                                            PillTone::Info
-                                                        } else {
-                                                            PillTone::Neutral
-                                                        },
+                                                        kind_badge(item, t),
+                                                        PillTone::Neutral,
                                                     ))
                                                     .when_some(item.version.clone(), |r, ver| {
                                                         r.child(status_pill(
@@ -2176,5 +2378,195 @@ mod tests {
         .expect("valid local mcp prepare");
         assert_eq!(mcp.name, "Demo Server");
         assert_eq!(mcp.paste_text.as_deref(), Some("https://mcp.demo.test"));
+    }
+
+    #[test]
+    fn cached_kettu_listing_lookup_includes_featured_and_rejects_non_ids() {
+        let items: Vec<LiveCommunityItem> = serde_json::from_value(json!([
+            {
+                "id": "skllaaaa23",
+                "handle": "kettu-labs",
+                "slug": "featured-skill",
+                "name": "Featured Skill",
+                "kind": "skill"
+            },
+            {
+                "id": "@kettu-labs/not-an-id",
+                "handle": "kettu-labs",
+                "slug": "spoofed",
+                "name": "Spoofed",
+                "kind": "skill"
+            }
+        ]))
+        .expect("valid community items");
+
+        assert_eq!(
+            find_cached_kettu_listing(items.iter(), Some("skllaaaa23"), None),
+            Some(("skllaaaa23".to_owned(), "skill".to_owned()))
+        );
+        assert_eq!(
+            find_cached_kettu_listing(items.iter(), None, Some(("Kettu-Labs", "Featured-Skill"))),
+            Some(("skllaaaa23".to_owned(), "skill".to_owned()))
+        );
+        assert_eq!(
+            find_cached_kettu_listing(items.iter(), None, Some(("kettu-labs", "spoofed"))),
+            None
+        );
+    }
+
+    #[test]
+    fn interprets_kettu_detail_responses_for_supported_and_rejected_kinds() {
+        for (kind, expected) in [
+            ("skill", KettuListingRouteKind::Skill),
+            ("mcp-server", KettuListingRouteKind::McpServer),
+            ("workflow", KettuListingRouteKind::Workflow),
+        ] {
+            let payload = Ok(json!({
+                "action": "detail",
+                "kind": "community",
+                "id": "skllaaaa23",
+                "missing": false,
+                "detail": {
+                    "kind": "community",
+                    "state": "listed",
+                    "item": {
+                        "id": "skllaaaa23",
+                        "handle": "kettu-labs",
+                        "slug": "demo",
+                        "name": "Demo",
+                        "kind": kind
+                    }
+                }
+            }));
+            assert_eq!(
+                interpret_kettu_detail_response("skllaaaa23", &payload),
+                KettuDetailOutcome::Route {
+                    id: "skllaaaa23".to_owned(),
+                    kind: expected,
+                }
+            );
+        }
+
+        for rejected in ["agent-plugin", "plugin", "theme", "avatar-pack"] {
+            let payload = Ok(json!({
+                "action": "detail",
+                "kind": "community",
+                "id": "plugaaaa23",
+                "missing": false,
+                "detail": {
+                    "kind": "community",
+                    "state": "listed",
+                    "item": {
+                        "id": "plugaaaa23",
+                        "handle": "kettu-labs",
+                        "slug": "legacy",
+                        "name": "Legacy",
+                        "kind": rejected
+                    }
+                }
+            }));
+            assert_eq!(
+                interpret_kettu_detail_response("plugaaaa23", &payload),
+                KettuDetailOutcome::Error("operation_restricted".to_owned())
+            );
+        }
+
+        let taken_down = Ok(json!({
+            "action": "detail",
+            "kind": "community",
+            "id": "tttttttttt",
+            "missing": false,
+            "detail": { "kind": "community", "state": "taken-down", "item": null }
+        }));
+        assert_eq!(
+            interpret_kettu_detail_response("tttttttttt", &taken_down),
+            KettuDetailOutcome::Error("listing_taken_down".to_owned())
+        );
+
+        let gone = Ok(json!({
+            "action": "detail",
+            "kind": "community",
+            "id": "gggggggggg",
+            "missing": true,
+            "detail": { "kind": "community", "state": "gone", "item": null }
+        }));
+        assert_eq!(
+            interpret_kettu_detail_response("gggggggggg", &gone),
+            KettuDetailOutcome::Error("not_found".to_owned())
+        );
+
+        assert_eq!(
+            interpret_kettu_detail_response("plugaaaa23", &Err("operation_restricted".to_owned())),
+            KettuDetailOutcome::Error("operation_restricted".to_owned())
+        );
+    }
+
+    #[test]
+    fn interprets_shared_listing_responses_without_allowing_non_id_impersonation() {
+        let found = Ok(json!({
+            "action": "sharedListing",
+            "address": "@kettu-labs/review-kit",
+            "state": "found",
+            "id": "skllaaaa23"
+        }));
+        assert_eq!(
+            interpret_shared_listing_response("@kettu-labs/review-kit", &found),
+            SharedListingOutcome::ResolvedId("skllaaaa23".to_owned())
+        );
+
+        let spoofed = Ok(json!({
+            "action": "sharedListing",
+            "address": "@kettu-labs/review-kit",
+            "state": "found",
+            "id": "@kettu-labs/review-kit"
+        }));
+        assert_eq!(
+            interpret_shared_listing_response("@kettu-labs/review-kit", &spoofed),
+            SharedListingOutcome::Error("request_failed".to_owned())
+        );
+
+        let mismatched_address = Ok(json!({
+            "action": "sharedListing",
+            "address": "@other/item",
+            "state": "found",
+            "id": "skllaaaa23"
+        }));
+        assert_eq!(
+            interpret_shared_listing_response("@kettu-labs/review-kit", &mismatched_address),
+            SharedListingOutcome::Error("request_failed".to_owned())
+        );
+
+        let newer = Ok(json!({
+            "action": "sharedListing",
+            "address": "s/8hQ2mK7xLpRt",
+            "state": "newer",
+            "id": null
+        }));
+        assert_eq!(
+            interpret_shared_listing_response("s/8hQ2mK7xLpRt", &newer),
+            SharedListingOutcome::Error("operation_restricted".to_owned())
+        );
+
+        let taken_down = Ok(json!({
+            "action": "sharedListing",
+            "address": "s/8hQ2mK7xLpRt",
+            "state": "taken-down",
+            "id": null
+        }));
+        assert_eq!(
+            interpret_shared_listing_response("s/8hQ2mK7xLpRt", &taken_down),
+            SharedListingOutcome::Error("listing_taken_down".to_owned())
+        );
+
+        let gone = Ok(json!({
+            "action": "sharedListing",
+            "address": "s/8hQ2mK7xLpRt",
+            "state": "gone",
+            "id": null
+        }));
+        assert_eq!(
+            interpret_shared_listing_response("s/8hQ2mK7xLpRt", &gone),
+            SharedListingOutcome::Error("not_found".to_owned())
+        );
     }
 }

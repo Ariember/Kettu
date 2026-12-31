@@ -37,7 +37,6 @@ impl Scope {
         let mut value = json!({"action":"communityPage"});
         let kind = match self.kind {
             MarketKindFilter::All => None,
-            MarketKindFilter::Plugins => Some("agent-plugin"),
             MarketKindFilter::Skills => Some("skill"),
             MarketKindFilter::Mcp => Some("mcp-server"),
             MarketKindFilter::Workflows => Some("workflow"),
@@ -244,10 +243,6 @@ impl Workbench {
         self.live_market.inbox_drawer_open = false;
         self.catalog.add_menu_open = false;
         if self.page == Page::Marketplace {
-            if self.is_market_views_open() {
-                self.clear_active_plugin_sidebar_page();
-                self.close_market_views(cx);
-            }
             if self.is_market_servers_open() {
                 self.close_market_servers(cx);
             }
@@ -302,11 +297,7 @@ impl Workbench {
             } else {
                 self.live_market.sort
             },
-            tier: if !searching && kind == MarketKindFilter::Plugins {
-                state.tier
-            } else {
-                None
-            },
+            tier: None,
             category: if !searching {
                 state.category.clone()
             } else {
@@ -584,19 +575,19 @@ impl Workbench {
 mod tests {
     use super::*;
     fn page(ids: &[&str], next: Option<&str>) -> LiveCommunityData {
-        serde_json::from_value(json!({"items":ids.iter().map(|id|json!({"id":id,"slug":"demo","handle":"test","name":"demo","kind":"agent-plugin"})).collect::<Vec<_>>(),"next":next,"total":5})).unwrap()
+        serde_json::from_value(json!({"items":ids.iter().map(|id|json!({"id":id,"slug":"demo","handle":"test","name":"demo","kind":"workflow"})).collect::<Vec<_>>(),"next":next,"total":5})).unwrap()
     }
 
     #[test]
     fn search_chips_are_temporary_and_navigation_wins_over_restoring_the_tab() {
-        use MarketKindFilter::{All, Mcp, Plugins, Skills};
+        use MarketKindFilter::{All, Mcp, Skills, Workflows};
         use MarketSpace::{Discover, Installed};
         let mut state = State::default();
         assert_eq!(state.search_kind(Discover, Skills, true), Skills);
         assert_eq!(state.search_kind(Discover, Mcp, true), Mcp);
         assert_eq!(state.search_kind(Discover, Mcp, false), Skills);
         assert_eq!(state.search_kind(Installed, Skills, true), All);
-        assert_eq!(state.search_kind(Installed, Plugins, true), Plugins);
+        assert_eq!(state.search_kind(Installed, Workflows, true), Workflows);
         state.leave_filters();
         assert_eq!(state.search_kind(Discover, Mcp, false), Mcp);
     }
@@ -621,7 +612,7 @@ mod tests {
     fn request_retains_scope_without_null_fields() {
         let mut scope = Scope {
             query: "".into(),
-            kind: MarketKindFilter::Plugins,
+            kind: MarketKindFilter::Skills,
             sort: MarketSort::Recent,
             tier: Some(3),
             publisher: Some("example".into()),
@@ -629,7 +620,7 @@ mod tests {
         };
         assert_eq!(
             scope.request(Some("cursor"), false),
-            json!({"action":"communityPage","cursor":"cursor","publisher":"example","kind":"agent-plugin","sort":"recent","runtimeTier":3,"category":"tools"})
+            json!({"action":"communityPage","cursor":"cursor","publisher":"example","kind":"skill","sort":"recent","runtimeTier":3,"category":"tools"})
         );
         scope.kind = MarketKindFilter::All;
         scope.query = "Git".into();

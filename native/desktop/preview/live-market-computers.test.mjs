@@ -1,9 +1,9 @@
 // Run alone with `node native/desktop/preview/live-market-computers.test.mjs`.
 // Verifies MarketComputers (`computers.*`) across synthetic local + remote hosts:
 // Compare matrix, offline cache, forbidden host isolation, skill name conflict, MCP fingerprint,
-// settingsGeneration enforcement, skill/workflow/MCP/plugin multi-host installs, per-host OAuth
-// with fresh rollback & push events, plugin consent + `package_changed` guard, Set Up Like batch
-// + FIFO interactive asks, update/remove/retry, and close() cleanup. Zero real devices touched.
+// settingsGeneration enforcement, skill/workflow/MCP multi-host installs, per-host OAuth
+// with fresh rollback & push events, Set Up Like batch + FIFO interactive asks,
+// update/remove/retry, and close() cleanup. Zero real devices touched.
 import assert from 'node:assert/strict'
 import console from 'node:console'
 import { mkdir, mkdtemp, rm } from 'node:fs/promises'
@@ -34,11 +34,9 @@ function makeSyntheticHost({
   agents = ['claude-code', 'codex'],
   servers = [],
   skills = [],
-  plugins = [],
   workflows = [],
   catalog = [],
   communityListings = {},
-  pluginInspectPlan = null,
   oldHostWorkflowApprove = false,
   PortRequestError,
 }) {
@@ -52,7 +50,6 @@ function makeSyntheticHost({
     generation,
     servers: structuredClone(servers),
     skills: structuredClone(skills),
-    plugins: structuredClone(plugins),
     workflows: structuredClone(workflows),
     keys: new Map(),
     mcpChecks: {},
@@ -60,12 +57,8 @@ function makeSyntheticHost({
     mcpToolChanges: [],
     standings: {},
     skillUpdates: {},
-    discardedTokens: [],
     cancelledLogins: [],
     checkedMcps: [],
-    startedPrograms: [],
-    appliedUpdates: [],
-    uninstalledPlugins: [],
     removedWorkflows: [],
     approvedWorkflows: [],
     detectedSignInCalls: 0,
@@ -136,8 +129,6 @@ function makeSyntheticHost({
             available: true,
             registered: true,
           }))
-        case 'plugins.list':
-          return { plugins: structuredClone(state.plugins) }
         case 'workflows.list':
           return structuredClone(state.workflows)
         case 'market.mcpChecks':
@@ -250,93 +241,6 @@ function makeSyntheticHost({
             oauth: { flow: 'browser' },
             serverUrl: params.url ?? 'https://mcp.example.test',
           }
-        case 'plugins.inspect': {
-          const tokenSuffix = state.id === 'mac-work' ? '1' : state.id === 'linux-srv' ? '2' : '0'
-          const base = pluginInspectPlan
-            ? structuredClone(pluginInspectPlan)
-            : {
-                token: `${HOST_TOKEN_CANARY}${tokenSuffix}`,
-                source: params.source,
-                replaces: null,
-                contents: {
-                  name: 'acme-helper',
-                  title: 'Acme Helper',
-                  description: 'Synthetic plugin',
-                  version: '2.0.0',
-                  author: '@acme',
-                  script: { entry: 'index.js', api: 1 },
-                  permissions: ['tools.read'],
-                  events: [],
-                  skills: [],
-                  servers: [],
-                  commands: [],
-                  roles: [],
-                  workflows: [],
-                  themes: [],
-                  templates: [],
-                  tools: [],
-                  views: [],
-                  settings: [],
-                },
-                required: [],
-                skippedSkills: [],
-                recall: null,
-                program: null,
-                warnings: [],
-              }
-          base.token = `${HOST_TOKEN_CANARY}${tokenSuffix}`
-          base.source = params.source
-          return base
-        }
-        case 'plugins.install': {
-          const installed = {
-            id: 'p1234567890ab',
-            source: { kind: 'kettu', id: 'acmehelp23' },
-            origin: '@acme/helper',
-            enabled: true,
-            development: false,
-            revision: '2.0.0',
-            held: null,
-            availableUpdate: null,
-            recall: null,
-            program: null,
-            activeMemoryLayers: ['project'],
-            contents: {
-              name: 'acme-helper',
-              title: 'Acme Helper',
-              description: 'Synthetic plugin',
-              version: '2.0.0',
-              author: '@acme',
-              permissions: ['tools.read'],
-              events: [],
-              skills: [],
-              servers: [],
-              commands: [],
-              roles: [],
-              workflows: [],
-              themes: [],
-              templates: [],
-              tools: [],
-              views: [],
-              settings: [],
-            },
-          }
-          state.plugins = [...state.plugins.filter((p) => p.id !== installed.id), installed]
-          return structuredClone(installed)
-        }
-        case 'plugins.discard':
-          state.discardedTokens.push(params.token)
-          return undefined
-        case 'plugins.applyUpdate':
-          state.appliedUpdates.push(params.pluginId)
-          return undefined
-        case 'plugins.uninstall':
-          state.uninstalledPlugins.push(params.pluginId)
-          state.plugins = state.plugins.filter((p) => p.id !== params.pluginId)
-          return undefined
-        case 'plugins.startProgram':
-          state.startedPrograms.push(params.pluginId)
-          return undefined
         default:
           throw new Error(`Unexpected host method on ${state.id}: ${method}`)
       }
@@ -496,72 +400,6 @@ export async function verifyMarketComputers({
       name: 'My MacBook',
       platform: process.platform,
       catalog: catalogList,
-      plugins: [
-        {
-          id: 'p1234567890ab',
-          source: { kind: 'kettu', id: 'acmehelp23' },
-          origin: '@acme/helper',
-          enabled: true,
-          development: false,
-          revision: '2.0.0',
-          held: null,
-          availableUpdate: { version: '2.1.0' },
-          recall: null,
-          program: null,
-          activeMemoryLayers: ['project'],
-          contents: {
-            name: 'acme-helper',
-            title: 'Acme Helper',
-            description: 'Helper',
-            version: '2.0.0',
-            author: '@acme',
-            permissions: ['tools.read'],
-            events: [],
-            skills: [],
-            servers: [],
-            commands: [],
-            roles: [],
-            workflows: [],
-            themes: [],
-            templates: [],
-            tools: [],
-            views: [],
-            settings: [],
-          },
-        },
-        {
-          id: 'p9999999999cd',
-          source: { kind: 'kettu', id: 'botplugn23' },
-          origin: '@acme/bot-plugin',
-          enabled: true,
-          development: false,
-          revision: '1.0.0',
-          held: { version: '1.1.0' },
-          availableUpdate: null,
-          recall: null,
-          program: { state: 'failed', problem: 'Exited with code 1' },
-          activeMemoryLayers: [],
-          contents: {
-            name: 'bot-plugin',
-            title: 'Bot Plugin',
-            description: 'Needs own bot token',
-            version: '1.0.0',
-            author: '@acme',
-            permissions: ['tools.read'],
-            events: [],
-            skills: [],
-            servers: [],
-            commands: [],
-            roles: [],
-            workflows: [],
-            themes: [],
-            templates: [],
-            tools: [],
-            views: [],
-            settings: [{ key: 'botToken', type: 'secret', required: true, title: 'Bot Token' }],
-          },
-        },
-      ],
       workflows: [
         {
           id: 'wf-deploy',
@@ -597,7 +435,6 @@ export async function verifyMarketComputers({
       catalog: catalogList,
       servers: [],
       skills: [],
-      plugins: [],
       workflows: [],
       PortRequestError,
     })
@@ -639,36 +476,6 @@ export async function verifyMarketComputers({
         },
       ],
       oldHostWorkflowApprove: true,
-      // Different permissions for `package_changed` guard test!
-      pluginInspectPlan: {
-        token: `${HOST_TOKEN_CANARY}2`,
-        replaces: null,
-        contents: {
-          name: 'acme-helper',
-          title: 'Acme Helper',
-          description: 'Synthetic plugin',
-          version: '2.0.0',
-          author: '@acme',
-          script: { entry: 'index.js', api: 1 },
-          permissions: ['tools.read', 'process.run'],
-          events: [],
-          skills: [],
-          servers: [],
-          commands: [],
-          roles: [],
-          workflows: [],
-          themes: [],
-          templates: [],
-          tools: [],
-          views: [],
-          settings: [],
-        },
-        required: [],
-        skippedSkills: [],
-        recall: null,
-        program: null,
-        warnings: [],
-      },
       PortRequestError,
     })
 
@@ -839,9 +646,15 @@ export async function verifyMarketComputers({
         (n) => n.key === 'native:sh.kettu.remote-desktop' && n.actionKind === 'restartNative',
       ),
     )
+
+    const attention = ov1.needsYou.find((item) => item.key === 'native:sh.kettu.remote-desktop')
+    assert.equal(attention.kind, 'native')
+    assert.equal(attention.itemId, 'sh.kettu.remote-desktop')
+    const nativeGroup = ov1.matrix.find((group) => group.kind === 'native')
     assert.ok(
-      ov1.needsYou.some((n) => n.key === 'plugins:botplugn23' && n.actionKind === 'startProgram'),
+      nativeGroup.rows.some((row) => row.key === attention.key && row.sourceKind === 'native'),
     )
+    assert.ok(!ov1.matrix.some((group) => group.kind === 'plugins'))
 
     // Take win-offline offline -> cached inventory remains visible, no '+' add cell on offline column.
     offlineWin.state.online = false
@@ -877,19 +690,10 @@ export async function verifyMarketComputers({
     assert.equal(guestSkillRow.row.kind, 'cannot')
     assert.equal(guestSkillRow.row.why.kind, 'not-yours')
 
-    const installedPlugin = await service.handle(0, 4, {
-      action: 'computers.itemRail',
-      kind: 'plugin',
-      id: 'p1234567890ab',
-    })
-    assert.equal(installedPlugin.itemKey, 'plugins:acmehelp23')
-    assert.equal(installedPlugin.rows.find((r) => r.computer.id === null).installed, true)
-    assert.deepEqual(installedPlugin.pluginSource, { kind: 'kettu', id: 'acmehelp23' })
-
     const nativeRail = await service.handle(0, 4, {
       action: 'computers.itemRail',
-      kind: 'native',
-      id: 'sh.kettu.remote-desktop',
+      kind: attention.kind,
+      id: attention.itemId,
     })
     assert.equal(
       nativeRail.rows.find((r) => r.computer.id === 'linux-srv').row.why.kind,
@@ -1040,46 +844,6 @@ export async function verifyMarketComputers({
     assert.equal(detected.oauthFlow, 'browser')
     assert.equal(macWork.state.detectedSignInCalls, 1)
 
-    // 5. Plugin consent + multi-host `package_changed` guard.
-    const pluginAsk = await service.handle(0, 16, {
-      action: 'computers.installOn',
-      thingKey: 'plugins:acmehelp23',
-      hostIds: ['mac-work', 'linux-srv'],
-    })
-    assert.equal(pluginAsk.status, 'needsConsent')
-    assert.equal(pluginAsk.queuedAsks.length, 2)
-
-    const inspected = await service.handle(0, 17, {
-      action: 'computers.pluginInspect',
-      hostId: 'mac-work',
-      thingKey: 'plugins:acmehelp23',
-      expectedGeneration: 2,
-    })
-    assertNoSecrets(inspected, 'pluginInspect')
-    assert.match(inspected.handle, /^cmpplan_[0-9a-f]{32}$/)
-    assert.ok(inspected.eligibleOtherHostIds.includes('linux-srv'))
-
-    const batchPlugin = await service.handle(0, 18, {
-      action: 'computers.pluginInstall',
-      handle: inspected.handle,
-      hostIds: ['mac-work', 'linux-srv'],
-      expectedGenerations: { 'mac-work': 2, 'linux-srv': 5 },
-    })
-    assert.equal(batchPlugin.allFailed, false, JSON.stringify(batchPlugin.results))
-    assert.equal(batchPlugin.shouldClose, true)
-    const macPluginRes = batchPlugin.results.find((r) => r.hostId === 'mac-work')
-    const linuxPluginRes = batchPlugin.results.find((r) => r.hostId === 'linux-srv')
-    assert.equal(macPluginRes.ok, true)
-    assert.equal(linuxPluginRes.ok, false)
-    assert.equal(linuxPluginRes.errorCode, 'conflict')
-    assert.equal(linuxPluginRes.reason, 'package_changed')
-    assert.equal(
-      linuxServer.state.discardedTokens.length,
-      1,
-      'mismatched additional host plan token must be discarded immediately',
-    )
-    assert.equal(linuxServer.state.plugins.length, 0)
-
     // 6. Set up like plan & run (non-interactive installs immediately; interactive items queue FIFO).
     const plan = await service.handle(0, 19, {
       action: 'computers.setupLikePlan',
@@ -1090,12 +854,6 @@ export async function verifyMarketComputers({
     assert.equal(plan.to.id, 'mac-work')
     assert.ok(plan.missing.some((m) => m.key === `mcp:${plainMcpServer.id}`))
     assert.ok(plan.missing.some((m) => m.key === 'workflows:deployfl23'))
-    assert.ok(plan.missing.some((m) => m.key === 'plugins:botplugn23'))
-    assert.equal(
-      plan.defaultPicks.includes('plugins:botplugn23'),
-      false,
-      'ownToken plugin must be unchecked in defaultPicks',
-    )
 
     await assert.rejects(
       () =>
@@ -1114,32 +872,15 @@ export async function verifyMarketComputers({
       fromHostId: null,
       toHostId: 'mac-work',
       toGeneration: 2,
-      keys: [`mcp:${plainMcpServer.id}`, 'workflows:deployfl23', 'plugins:botplugn23'],
+      keys: [`mcp:${plainMcpServer.id}`, 'workflows:deployfl23'],
     })
     assert.equal(setupRun.done, 2)
-    assert.equal(setupRun.asks, 1)
+    assert.equal(setupRun.asks, 0)
     assert.equal(setupRun.failed, 0)
-    assert.equal(setupRun.queuedAsks[0].askKind, 'plugin-consent')
-    assert.equal(setupRun.queuedAsks[0].thingKey, 'plugins:botplugn23')
     assert.ok(macWork.state.servers.some((s) => s.id === plainMcpServer.id))
     assert.ok(macWork.state.workflows.some((w) => w.origin?.listingId === 'deployfl23'))
 
     // 7. Updates, removals, attention retries, and close() cleanup.
-    const updNormalPlugin = await service.handle(0, 22, {
-      action: 'computers.updateItem',
-      hostId: null,
-      thingKey: 'plugins:acmehelp23',
-    })
-    assert.equal(updNormalPlugin.outcome, 'updated')
-    assert.deepEqual(localHost.state.appliedUpdates, ['p1234567890ab'])
-
-    const updHeldPlugin = await service.handle(0, 23, {
-      action: 'computers.updateItem',
-      hostId: null,
-      thingKey: 'plugins:botplugn23',
-    })
-    assert.equal(updHeldPlugin.outcome, 'needsReview')
-
     const updWorkflow = await service.handle(0, 24, {
       action: 'computers.updateItem',
       hostId: null,
@@ -1164,14 +905,7 @@ export async function verifyMarketComputers({
     assert.equal(updNativeNow.outcome, 'updated')
     assert.equal(nativeState.updated, true)
 
-    // Retry attention: startProgram + restartNative + checkMcp.
-    await service.handle(0, 27, {
-      action: 'computers.retryAttention',
-      hostId: null,
-      thingKey: 'plugins:botplugn23',
-    })
-    assert.deepEqual(localHost.state.startedPrograms, ['p9999999999cd'])
-
+    // Retry attention: restartNative + checkMcp.
     await service.handle(0, 28, {
       action: 'computers.retryAttention',
       hostId: null,
@@ -1211,22 +945,10 @@ export async function verifyMarketComputers({
       false,
     )
 
-    // Stage a plugin plan and verify close() discards it on host and unsubscribes hub.
-    const stagedBeforeClose = await service.handle(0, 32, {
-      action: 'computers.pluginInspect',
-      hostId: 'mac-work',
-      thingKey: 'plugins:botplugn23',
-      expectedGeneration: 2,
-    })
-    assert.ok(stagedBeforeClose.handle)
     assert.equal(hubListeners.size, 1)
 
     await service.close()
     assert.equal(hubListeners.size, 0, 'close() must unsubscribe from RemoteHub')
-    assert.ok(
-      macWork.state.discardedTokens.length >= 1,
-      'close() must discard staged plugin plan tokens on remote host',
-    )
 
     console.log('live-market-computers.test.mjs: all assertions passed')
   } finally {

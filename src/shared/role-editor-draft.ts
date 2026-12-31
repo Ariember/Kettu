@@ -2,7 +2,7 @@
 
 import { stringify } from 'yaml'
 import type { EditableKettuRole, RoleNeeds, RoleSuggests, SaveKettuRoleParams } from './agent-host'
-import { PLUGIN_ITEM_NAME } from './plugins'
+import { RESOURCE_ITEM_NAME } from './item-name'
 
 export const ROLE_FILE_BYTES = 32 * 1024
 export const ROLE_TITLE_CHARS = 100
@@ -97,8 +97,7 @@ export function uniqueRoleCopySlug(slug: string, taken: ReadonlySet<string>): st
 }
 
 /**
- * An unsaved copy of a role, the user's own or a plugin's. Its slug avoids plugins' roles too: a
- * user's role comes first under a shared name, so the copy would take over the original's.
+ * An unsaved copy of a role, with a slug that avoids existing roles.
  */
 export function roleCopyDraft(
   role: EditableKettuRole,
@@ -205,7 +204,7 @@ export function autoRoleSlug(title: string, taken: ReadonlySet<string>): string 
 }
 
 export function validRoleSlug(slug: string): boolean {
-  return PLUGIN_ITEM_NAME.test(slug) && !slug.includes('..')
+  return RESOURCE_ITEM_NAME.test(slug) && !slug.includes('..')
 }
 
 export function roleSlugError(slug: string): RoleSlugValidationError | null {

@@ -160,7 +160,6 @@ pub(super) fn pending(
         let (id, title, badge, tone, button, description) = if is_gate {
             let parts = [
                 (Collection::Mcp, t.setting("sync.pending.partMcp")),
-                (Collection::Plugins, t.setting("sync.pending.partPlugin")),
                 (
                     Collection::Workflows,
                     t.setting("sync.pending.partWorkflow"),

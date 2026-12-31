@@ -2828,7 +2828,6 @@ export async function verifyLiveHosts(HostsService, pairingLink, initialPart) {
         if (method === 'routines.list') return { routines: [], problem: null }
         if (method === 'artifacts.list') return []
         if (method === 'bots.list') return { bots: [], requests: [], channels: [] }
-        if (method === 'plugins.list') return { plugins: [] }
         if (method === 'sessions.search') return { hits: [] }
         const err = new Error('unknown_method')
         err.name = 'PortRequestError'

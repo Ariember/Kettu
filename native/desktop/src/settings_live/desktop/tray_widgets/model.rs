@@ -163,35 +163,28 @@ impl BuiltinKind {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum WidgetKind {
     Builtin(BuiltinKind),
-    Plugin(String),
 }
 
 impl WidgetKind {
     pub(crate) fn as_wire(&self) -> &str {
         match self {
             Self::Builtin(kind) => kind.as_wire(),
-            Self::Plugin(key) => key.as_str(),
         }
     }
 
     pub(crate) fn from_wire(raw: &str) -> Option<Self> {
-        if let Some(kind) = BuiltinKind::from_wire(raw) {
-            return Some(Self::Builtin(kind));
-        }
-        is_plugin_slot_key(raw).then(|| Self::Plugin(raw.to_owned()))
+        BuiltinKind::from_wire(raw).map(Self::Builtin)
     }
 
     pub(crate) fn allowed_sizes(&self) -> &'static [WidgetSize] {
         match self {
             Self::Builtin(kind) => kind.allowed_sizes(),
-            Self::Plugin(_) => &[WidgetSize::S2x1, WidgetSize::S4x1],
         }
     }
 
     pub(crate) fn default_size(&self) -> WidgetSize {
         match self {
             Self::Builtin(kind) => kind.default_size(),
-            Self::Plugin(_) => WidgetSize::S2x1,
         }
     }
 
@@ -337,32 +330,6 @@ impl PresetId {
     }
 }
 
-/// Validates `^p[0-9a-f]{12}/[a-z][a-z0-9-]{0,39}$` matching `src/shared/plugin-slot-key.ts`.
-pub(crate) fn is_plugin_slot_key(raw: &str) -> bool {
-    let Some((plugin_id, entry_id)) = raw.split_once('/') else {
-        return false;
-    };
-    if entry_id.contains('/') {
-        return false;
-    }
-    let valid_plugin = plugin_id.len() == 13
-        && plugin_id.starts_with('p')
-        && plugin_id.as_bytes()[1..]
-            .iter()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-    if !valid_plugin {
-        return false;
-    }
-    let bytes = entry_id.as_bytes();
-    if bytes.is_empty() || bytes.len() > 40 {
-        return false;
-    }
-    bytes[0].is_ascii_lowercase()
-        && bytes[1..]
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
-}
-
 /// Lenient reader mirroring `readTrayWidgets` in `src/shared/tray-widgets.ts`.
 pub(crate) fn read_widgets(raw: &[Value], fallback_on_empty: bool) -> Vec<WidgetItem> {
     if raw.is_empty() {
@@ -485,39 +452,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validates_plugin_slot_keys_matching_shared_contract() {
-        assert!(is_plugin_slot_key("p0123456789ab/tile"));
-        assert!(is_plugin_slot_key("pabcdef012345/status-bar-1"));
-        assert!(!is_plugin_slot_key("p0123456789a/tile"));
-        assert!(!is_plugin_slot_key("p0123456789AB/tile"));
-        assert!(!is_plugin_slot_key("p0123456789ab/1tile"));
-        assert!(!is_plugin_slot_key("p0123456789ab/tile/extra"));
-        assert!(!is_plugin_slot_key("not-a-key"));
-    }
-
-    #[test]
-    fn lenient_reader_dedupes_coerces_invalid_sizes_and_preserves_plugin_tiles() {
+    fn lenient_reader_dedupes_coerces_invalid_sizes_and_ignores_unknown_tiles() {
         let raw = vec![
             json!({ "kind": "new-session", "size": "4x2" }),
             json!({ "kind": "new-session", "size": "2x1" }),
             json!({ "kind": "unknown-future", "size": "2x1" }),
             json!({ "kind": "p0123456789ab/ci-tile", "size": "4x1" }),
-            json!({ "kind": "p0123456789ab/bad-size", "size": "1x1" }),
         ];
         let items = read_widgets(&raw, true);
         assert_eq!(
             items,
-            vec![
-                WidgetItem::builtin(BuiltinKind::NewSession, WidgetSize::S4x1),
-                WidgetItem {
-                    kind: WidgetKind::Plugin("p0123456789ab/ci-tile".into()),
-                    size: WidgetSize::S4x1,
-                },
-                WidgetItem {
-                    kind: WidgetKind::Plugin("p0123456789ab/bad-size".into()),
-                    size: WidgetSize::S2x1,
-                },
-            ]
+            vec![WidgetItem::builtin(
+                BuiltinKind::NewSession,
+                WidgetSize::S4x1
+            )]
         );
         assert_eq!(read_widgets(&[], true), PresetId::Balanced.items());
         assert!(read_widgets(&[], false).is_empty());
@@ -530,22 +478,20 @@ mod tests {
         let wire = write_widgets(&balanced);
         assert_eq!(read_widgets(&wire, false), balanced);
 
-        let plugin = WidgetKind::Plugin("p0123456789ab/tile".into());
-        let with_plugin = add_widget(&balanced, plugin.clone());
-        assert_eq!(with_plugin.len(), balanced.len() + 1);
-        assert_eq!(matching_preset(&with_plugin), None);
+        let extra = WidgetKind::Builtin(BuiltinKind::Routines);
+        let with_extra = add_widget(&balanced, extra.clone());
+        assert_eq!(with_extra.len(), balanced.len() + 1);
+        assert_eq!(matching_preset(&with_extra), None);
         // Adding same widget again is a no-op.
-        assert_eq!(add_widget(&with_plugin, plugin.clone()), with_plugin);
+        assert_eq!(add_widget(&with_extra, extra.clone()), with_extra);
 
-        let resized = cycle_widget_size(&with_plugin, &plugin);
+        let resized = cycle_widget_size(&with_extra, &extra);
         assert_eq!(resized.last().unwrap().size, WidgetSize::S4x1);
-        let cycled_back = cycle_widget_size(&resized, &plugin);
-        assert_eq!(cycled_back.last().unwrap().size, WidgetSize::S2x1);
 
-        let moved = move_widget(&with_plugin, with_plugin.len() - 1, -1);
-        assert_eq!(moved[moved.len() - 2].kind, plugin);
+        let moved = move_widget(&with_extra, with_extra.len() - 1, -1);
+        assert_eq!(moved[moved.len() - 2].kind, extra);
 
-        let removed = remove_widget(&moved, &plugin);
+        let removed = remove_widget(&moved, &extra);
         assert_eq!(matching_preset(&removed), Some(PresetId::Balanced));
 
         let rows = pack_rows(&balanced);

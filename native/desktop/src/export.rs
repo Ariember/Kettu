@@ -2,12 +2,10 @@
 //! Export the loaded snapshot only when it contains the full thread. Omit
 //! tool output, private reasoning, draft text and unsent queue entries.
 mod markdown;
-mod plugins;
 
 pub(crate) use markdown::{
     append_block, assistant_markdown, attachment_line, code_span, message_markdown, one_line,
 };
-pub(crate) use plugins::{ArtifactSourceFetch, State, plugin_export_icon_glyph};
 
 use crate::{
     Message, Session, Workbench,

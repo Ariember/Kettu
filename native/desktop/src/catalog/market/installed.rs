@@ -22,7 +22,7 @@ use crate::catalog::{InstalledFilter, MarketKind, MarketKindFilter, MarketSpace,
 use crate::host::live::Availability;
 use crate::market_live::{
     ExtensionPanel, LiveBuiltinMcp, LiveBuiltinMcpAgent, LiveBuiltinMcpTool, LiveDetailTarget,
-    MarketOverview, RemoteSource, RemoteSourceState, now_unix_ms,
+    MarketOverview, now_unix_ms,
 };
 use crate::settings::TokenUnit;
 use crate::settings::themes::InstalledThemeSummary;
@@ -30,7 +30,7 @@ use crate::ui::agents::agent_mark;
 use crate::ui::{Theme, col, icon, row};
 
 /// Display order for Built into Kettu capability groups (everyday tools first).
-pub(crate) const BUILTIN_GROUP_DISPLAY_ORDER: [&str; 18] = [
+pub(crate) const BUILTIN_GROUP_DISPLAY_ORDER: [&str; 17] = [
     "artifacts",
     "sessions",
     "browser",
@@ -48,7 +48,6 @@ pub(crate) const BUILTIN_GROUP_DISPLAY_ORDER: [&str; 18] = [
     "settings",
     "ssh",
     "reports",
-    "plugins",
 ];
 
 /// How many built-in groups preview on Installed > All before the "All N" jump button.
@@ -298,9 +297,9 @@ pub(crate) fn builtin_group_meta(id: &str, t: Theme) -> BuiltinGroupMeta {
             guide_skill: None,
         },
         _ => BuiltinGroupMeta {
-            icon: "PuzzleIcon",
-            title: t.tr("Plugin tools", "插件工具"),
-            desc: t.tr("What the plugins you installed add", "你装的插件带来的能力"),
+            icon: "PlugSocketIcon",
+            title: t.tr("Other tools", "其他工具"),
+            desc: t.tr("Additional built-in capabilities", "其他内置能力"),
             guide_skill: None,
         },
     }
@@ -315,10 +314,6 @@ fn builtin_group_runtime_note(id: &str, t: Theme) -> &'static str {
         "bots" | "sessions" => t.tr(
             "Changes apply to new sessions. Running sessions keep their current tools.",
             "更改对新会话生效，正在运行的会话保持原有工具。",
-        ),
-        "plugins" => t.tr(
-            "Managed per plugin. Turn a plugin off on the Plugins tab to hide its tools.",
-            "由对应插件管理，可在「插件」标签中关闭对应插件。",
         ),
         _ => t.tr(
             "New sessions pick up changes automatically.",
@@ -373,9 +368,6 @@ pub(crate) fn summarize_builtin_context(parts: &[BuiltinPart<'_>]) -> (u64, u64)
     let mut eager_bytes = 0u64;
     let mut core_bytes = 0u64;
     for part in parts {
-        if part.id == "plugins" {
-            continue;
-        }
         for tool in &part.tools {
             if tool.off {
                 continue;
@@ -908,7 +900,6 @@ impl Workbench {
                 InstalledFilter::Mcp => Some(counts.mcp),
                 InstalledFilter::Skills => Some(counts.skills),
                 InstalledFilter::Workflows => Some(counts.workflows),
-                InstalledFilter::Plugins => Some(counts.plugins),
                 InstalledFilter::Themes => Some(looks_count),
                 InstalledFilter::Cards => Some(BUILTIN_CARD_ENGINE_COUNT),
             }
@@ -933,21 +924,6 @@ impl Workbench {
                             || s.check_state.as_deref() == Some("error")
                     });
                     warn.then_some(FilterChipDot::Warn)
-                }
-                InstalledFilter::Plugins => {
-                    let warn = overview.plugins.installed.iter().any(|p| {
-                        matches!(p.state.as_str(), "needsSetup" | "error" | "recalled")
-                            || p.has_held_update
-                    });
-                    if warn {
-                        Some(FilterChipDot::Warn)
-                    } else if overview.plugins.installed.iter().any(|p| p.has_update)
-                        || self.market_nativeext_pending_update_count() > 0
-                    {
-                        Some(FilterChipDot::Update)
-                    } else {
-                        None
-                    }
                 }
                 _ => None,
             }
@@ -1023,7 +999,6 @@ impl Workbench {
             InstalledFilter::Mcp => self.render_live_installed_mcp(overview, cx),
             InstalledFilter::Skills => self.render_live_installed_skills(overview, cx),
             InstalledFilter::Workflows => self.render_live_installed_workflows(overview, cx),
-            InstalledFilter::Plugins => self.render_live_installed_plugins(overview, cx),
             InstalledFilter::Themes => self.render_live_installed_looks(cx),
             InstalledFilter::Cards => render_builtin_cards_shelf(t),
         };
@@ -1080,11 +1055,7 @@ impl Workbench {
         };
 
         let parts = collect_builtin_parts(&builtin);
-        let available_groups: BTreeSet<&str> = parts
-            .iter()
-            .filter(|p| p.id != "plugins")
-            .map(|p| p.id)
-            .collect();
+        let available_groups: BTreeSet<&str> = parts.iter().map(|p| p.id).collect();
         let matched_preset = match_builtin_preset(
             &builtin.disabled_groups,
             &builtin.disabled_tools,
@@ -1348,7 +1319,6 @@ impl Workbench {
         installed_row_list(t).children(parts.iter().map(|part| {
             let meta = builtin_group_meta(part.id, t);
             let group_id = part.id.to_owned();
-            let own = part.id != "plugins";
             let open = self.live_market.builtin_expanded_groups.contains(part.id);
             let focused = focus == Some(part.id);
             let on_count = part.tools.iter().filter(|tool| !tool.off).count();
@@ -1381,6 +1351,7 @@ impl Workbench {
 
             let toggle_group_id = group_id.clone();
             let expand_group_id = group_id.clone();
+            let is_on = on_count > 0;
             let header = crate::ui::test_target(row(), &format!("builtin-group-row-{}", part.id))
                 .id(SharedString::from(format!(
                     "live-builtin-group-{}",
@@ -1447,33 +1418,23 @@ impl Workbench {
                                 .child(subtitle),
                         ),
                 )
-                .when(own, |el| {
-                    let is_on = on_count > 0;
-                    el.child(
-                        crate::ui::test_target(row(), &format!("builtin-group-sw-{}", part.id))
-                            .child(
-                                toggle_switch(
-                                    SharedString::from(format!("builtin-group-sw-{}", part.id)),
-                                    is_on,
-                                    t,
-                                )
-                                .aria_label(meta.title)
-                                .when(!can_edit, |s| s.opacity(0.5).cursor_default())
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        if this.can_edit_installed() {
-                                            this.toggle_builtin_mcp_group(
-                                                toggle_group_id.clone(),
-                                                !is_on,
-                                                cx,
-                                            );
-                                        }
-                                    },
-                                )),
-                            ),
-                    )
-                });
+                .child(
+                    crate::ui::test_target(row(), &format!("builtin-group-sw-{}", part.id)).child(
+                        toggle_switch(
+                            SharedString::from(format!("builtin-group-sw-{}", part.id)),
+                            is_on,
+                            t,
+                        )
+                        .aria_label(meta.title)
+                        .when(!can_edit, |s| s.opacity(0.5).cursor_default())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if this.can_edit_installed() {
+                                this.toggle_builtin_mcp_group(toggle_group_id.clone(), !is_on, cx);
+                            }
+                        })),
+                    ),
+                );
 
             let mut wrapper = col().w_full().child(header);
             if open {
@@ -1487,7 +1448,7 @@ impl Workbench {
                 } else {
                     note.to_owned()
                 };
-                let guide_skill = if own { meta.guide_skill } else { None };
+                let guide_skill = meta.guide_skill;
 
                 let mut drawer = col()
                     .w_full()
@@ -1578,33 +1539,28 @@ impl Workbench {
                                     .text_color(t.c("text-tertiary"))
                                     .child(tool_tok),
                             )
-                            .when(own, |el| {
-                                el.child(
-                                    toggle_switch(
-                                        SharedString::from(format!(
-                                            "builtin-tool-sw-{}",
-                                            tool.name
-                                        )),
-                                        !tool_off,
-                                        t,
-                                    )
-                                    .aria_label(tool.name.clone())
-                                    .when(!can_edit, |s| s.opacity(0.5).cursor_default())
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            if this.can_edit_installed() {
-                                                this.toggle_builtin_mcp_tool(
-                                                    tool_group.clone(),
-                                                    tool_name.clone(),
-                                                    tool_off,
-                                                    cx,
-                                                );
-                                            }
-                                        },
-                                    )),
+                            .child(
+                                toggle_switch(
+                                    SharedString::from(format!("builtin-tool-sw-{}", tool.name)),
+                                    !tool_off,
+                                    t,
                                 )
-                            }),
+                                .aria_label(tool.name.clone())
+                                .when(!can_edit, |s| s.opacity(0.5).cursor_default())
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if this.can_edit_installed() {
+                                            this.toggle_builtin_mcp_tool(
+                                                tool_group.clone(),
+                                                tool_name.clone(),
+                                                tool_off,
+                                                cx,
+                                            );
+                                        }
+                                    },
+                                )),
+                            ),
                     );
                 }
 
@@ -1843,7 +1799,39 @@ impl Workbench {
             first_shelf = false;
         }
 
-        // 4. Appearance (only shown in All when user installed themes or avatar packs exist)
+        // 4. Native desktop extensions (Remote Desktop, Dynamic Island, etc.)
+        if !self.is_remote_workspace() {
+            let native_rows = self.render_live_native_plugin_rows(cx);
+            if !native_rows.is_empty() {
+                has_user_things = true;
+                let native_cnt = native_rows.len();
+                stack = stack.child(
+                    installed_shelf(
+                        t.tr("Native extensions", "原生扩展"),
+                        Some(SharedString::from(native_cnt.to_string())),
+                        Some(
+                            shelf_quiet_action(
+                                "inst-all-native-mgr",
+                                t.tr("Manage", "管理"),
+                                t,
+                                |this, window, cx| {
+                                    this.live_market.extension_panel = Some(ExtensionPanel::Native);
+                                    this.open_market_nativeext(window, cx);
+                                },
+                                cx,
+                            )
+                            .into_any_element(),
+                        ),
+                        first_shelf,
+                        t,
+                    )
+                    .child(installed_row_list(t).children(native_rows)),
+                );
+                first_shelf = false;
+            }
+        }
+
+        // 5. Appearance (only shown in All when user installed themes or avatar packs exist)
         if looks_count > 0 {
             has_user_things = true;
             stack = stack.child(
@@ -1886,7 +1874,7 @@ impl Workbench {
         }
 
         // Found elsewhere shelf
-        if let Some(found) = self.render_live_found_shelf(overview, None, first_shelf, cx) {
+        if let Some(found) = self.render_live_found_shelf(overview, first_shelf, cx) {
             stack = stack.child(found);
             first_shelf = false;
         }
@@ -1966,11 +1954,6 @@ impl Workbench {
             ));
             stack = stack.child(list);
         }
-        if let Some(found) =
-            self.render_live_found_shelf(overview, Some(InstalledFilter::Mcp), false, cx)
-        {
-            stack = stack.child(found);
-        }
         stack
     }
 
@@ -2043,9 +2026,7 @@ impl Workbench {
             ));
         }
 
-        if let Some(found) =
-            self.render_live_found_shelf(overview, Some(InstalledFilter::Skills), false, cx)
-        {
+        if let Some(found) = self.render_live_found_shelf(overview, false, cx) {
             stack = stack.child(found);
         }
 
@@ -2081,110 +2062,6 @@ impl Workbench {
             },
             cx,
         )
-    }
-
-    fn render_live_installed_plugins(
-        &self,
-        overview: &MarketOverview,
-        cx: &mut gpui::Context<Self>,
-    ) -> Div {
-        let t = self.theme;
-        let mut stack = col().w_full().gap(px(14.));
-        if overview.plugins.has_error {
-            stack = stack.child(self.render_live_market_notice(
-                t.tr("Some things couldn't be read", "有些内容没读到"),
-                t.tr(
-                    "Could not read installed plugins on this host.",
-                    "无法读取宿主机插件列表。",
-                ),
-                Some(("live-inst-retry-plugins", t.tr("Try again", "重试"), false)),
-                cx,
-            ));
-        }
-
-        let native_rows = self.render_live_native_plugin_rows(cx);
-        let has_native = !native_rows.is_empty();
-        let total = native_rows.len() + overview.plugins.installed.len();
-
-        if total == 0 && !overview.plugins.has_error {
-            stack = stack.child(render_installed_empty(
-                Some(InstalledFilter::Plugins),
-                t,
-                |this, cx| {
-                    this.live_market.space = Some(MarketSpace::Discover);
-                    this.live_market.discover_kind = Some(MarketKindFilter::Plugins);
-                    cx.notify();
-                },
-                cx,
-            ));
-        } else if total > 0 {
-            let list = installed_row_list(t).children(native_rows).children(
-                overview
-                    .plugins
-                    .installed
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, plugin)| {
-                        self.render_live_market_plugin_row(plugin, has_native || idx > 0, cx)
-                    }),
-            );
-            stack = stack.child(list);
-        }
-
-        if !self.is_remote_workspace() {
-            let quiet_tools = row()
-                .w_full()
-                .flex_wrap()
-                .justify_end()
-                .gap(px(4.))
-                .child(shelf_quiet_action(
-                    "inst-plugins-resources-mgr",
-                    t.tr("Plugin resources", "插件资源"),
-                    t,
-                    |this, _, cx| {
-                        this.live_market.extension_panel = Some(ExtensionPanel::Resources);
-                        this.ensure_market_contributions_loaded(cx);
-                        cx.notify();
-                    },
-                    cx,
-                ))
-                .child(shelf_quiet_action(
-                    "inst-plugins-slots-mgr",
-                    t.tr("Plugin entries", "插件入口"),
-                    t,
-                    |this, _, cx| {
-                        this.live_market.extension_panel = Some(ExtensionPanel::Slots);
-                        cx.notify();
-                    },
-                    cx,
-                ))
-                .child(shelf_quiet_action(
-                    "inst-plugins-native-mgr",
-                    t.tr("Native extensions", "原生扩展"),
-                    t,
-                    |this, window, cx| {
-                        this.live_market.extension_panel = Some(ExtensionPanel::Native);
-                        this.open_market_nativeext(window, cx);
-                    },
-                    cx,
-                ))
-                .child(shelf_quiet_action(
-                    "inst-plugins-pages-mgr",
-                    t.tr("Plugin pages", "插件页面"),
-                    t,
-                    |this, window, cx| this.open_market_views_list(window, cx),
-                    cx,
-                ));
-            stack = stack.child(quiet_tools);
-        }
-
-        if let Some(found) =
-            self.render_live_found_shelf(overview, Some(InstalledFilter::Plugins), false, cx)
-        {
-            stack = stack.child(found);
-        }
-
-        stack
     }
 
     fn render_live_native_plugin_rows(&self, cx: &mut gpui::Context<Self>) -> Vec<AnyElement> {
@@ -2644,63 +2521,22 @@ impl Workbench {
         list
     }
 
-    /// Upstream `FoundShelf` ("Found elsewhere"): external agent plugins/skills with "Import all".
+    /// Upstream `FoundShelf` ("Found elsewhere"): external agent skills with "Import all".
     fn render_live_found_shelf(
         &self,
         overview: &MarketOverview,
-        only: Option<InstalledFilter>,
         first: bool,
         cx: &mut gpui::Context<Self>,
     ) -> Option<Div> {
         let t = self.theme;
         let scale = t.ui_scale();
-        let show_skills = matches!(only, None | Some(InstalledFilter::Skills));
-        let show_plugins = only == Some(InstalledFilter::Plugins);
-
-        let skills = if show_skills {
-            overview.skills.own.as_slice()
-        } else {
-            &[]
-        };
-        let plugins = if show_plugins {
-            overview.plugins.own.as_slice()
-        } else {
-            &[]
-        };
-
-        if skills.is_empty() && plugins.is_empty() {
-            if show_plugins && overview.remote.own_plugins == RemoteSourceState::Loading {
-                return Some(installed_shelf(
-                    t.tr("Found elsewhere", "在别处发现的"),
-                    Some(SharedString::from(t.tr(
-                        "Checking agents' own folders…",
-                        "正在检查智能体自己的目录…",
-                    ))),
-                    None,
-                    first,
-                    t,
-                ));
-            }
-            if show_plugins
-                && (overview.remote.own_plugins == RemoteSourceState::Error
-                    || overview.plugins.own_has_error)
-            {
-                return Some(self.render_market_remote_retry_row(
-                    "retry-own-plugins-found",
-                    t.tr(
-                        "Could not read external CLI plugins.",
-                        "无法读取外部智能体 CLI 插件列表。",
-                    ),
-                    RemoteSource::OwnPlugins,
-                    cx,
-                ));
-            }
+        let skills = overview.skills.own.as_slice();
+        if skills.is_empty() {
             return None;
         }
 
         let mut list = installed_row_list(t);
-        let mut idx = 0usize;
-        for skill in skills {
+        for (idx, skill) in skills.iter().enumerate() {
             let skill_sub = if !skill.description.is_empty() {
                 skill.description.clone()
             } else if skill.from_plugin {
@@ -2768,62 +2604,6 @@ impl Workbench {
                         })),
                     ),
             );
-            idx += 1;
-        }
-
-        for plugin in plugins {
-            let plugin_sub = match &plugin.version {
-                Some(ver) => format!("{} · {} · v{ver}", plugin.harness, plugin.scope),
-                None => format!("{} · {}", plugin.harness, plugin.scope),
-            };
-            list = list.child(
-                row()
-                    .w_full()
-                    .min_h(px(60. * scale))
-                    .px(px(12.))
-                    .py(px(8.))
-                    .gap(px(12.))
-                    .rounded(px(10.))
-                    .when(!plugin.enabled, |el| el.opacity(0.6))
-                    .when(idx > 0, |el| {
-                        el.border_t_1().border_color(t.c("border-subtle"))
-                    })
-                    .child(glyph_tile("PuzzleIcon", t))
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(1.))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(13.5 * scale))
-                                    .font_weight(text_medium(&plugin.id))
-                                    .text_color(t.c("fill-ink"))
-                                    .child(plugin.id.clone()),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(12.5 * scale))
-                                    .text_color(t.c("text-tertiary"))
-                                    .child(plugin_sub),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .flex_none()
-                            .gap(px(6.))
-                            .child(agent_mark(&plugin.agent_id, 14., t))
-                            .child(
-                                div()
-                                    .text_size(px(12.5 * scale))
-                                    .text_color(t.c("text-secondary"))
-                                    .child(plugin.agent_id.clone()),
-                            ),
-                    ),
-            );
-            idx += 1;
         }
 
         let end = Some(
@@ -2862,7 +2642,7 @@ impl Workbench {
             .catalog
             .market_items
             .iter()
-            .filter(|it| it.installed && it.kind != MarketKind::Plugin)
+            .filter(|it| it.installed && it.kind != MarketKind::Native)
             .collect();
 
         let mcp_cnt = installed
@@ -2877,10 +2657,6 @@ impl Workbench {
             .iter()
             .filter(|it| it.kind == MarketKind::Workflow)
             .count();
-        let plugins_cnt = installed
-            .iter()
-            .filter(|it| it.kind == MarketKind::Plugin)
-            .count();
         let themes_cnt: usize = 0;
 
         let subtitle = t.tr(
@@ -2894,7 +2670,6 @@ impl Workbench {
                 InstalledFilter::Mcp => Some(mcp_cnt),
                 InstalledFilter::Skills => Some(skills_cnt),
                 InstalledFilter::Workflows => Some(wf_cnt),
-                InstalledFilter::Plugins => Some(plugins_cnt),
                 InstalledFilter::Themes => Some(themes_cnt),
                 InstalledFilter::Cards => Some(BUILTIN_CARD_ENGINE_COUNT),
             }
@@ -3053,7 +2828,6 @@ impl Workbench {
                                 InstalledFilter::Mcp => MarketKindFilter::Mcp,
                                 InstalledFilter::Skills => MarketKindFilter::Skills,
                                 InstalledFilter::Workflows => MarketKindFilter::Workflows,
-                                InstalledFilter::Plugins => MarketKindFilter::Plugins,
                                 _ => MarketKindFilter::All,
                             };
                             cx.notify();

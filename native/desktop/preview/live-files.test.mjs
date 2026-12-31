@@ -3546,6 +3546,893 @@ export async function verifyLiveFiles(FilesService) {
   }
 }
 
+async function verifyViewerResume({ FilesService, parseResume, createServer, baseConfig }) {
+  const PART_BYTES = 512 * 1024
+  const VALID_STREAM = '11111111-2222-4333-8444-555555555555'
+  const OTHER_STREAM = 'aaaaaaaa-bbbb-4ccc-9ddd-eeeeeeeeeeee'
+  const sha256Hex = (buf) => createHash('sha256').update(buf).digest('hex')
+  const makeWav = (totalBytes, fillByte = 0x41) => {
+    const buf = Buffer.alloc(totalBytes, fillByte)
+    buf.write('RIFF', 0, 'ascii')
+    buf.writeUInt32LE(Math.max(0, totalBytes - 8), 4)
+    buf.write('WAVE', 8, 'ascii')
+    buf.write('fmt ', 12, 'ascii')
+    buf.writeUInt32LE(16, 16)
+    buf.writeUInt16LE(1, 20)
+    buf.writeUInt16LE(1, 22)
+    buf.writeUInt32LE(44100, 24)
+    buf.writeUInt32LE(88200, 28)
+    buf.writeUInt16LE(2, 32)
+    buf.writeUInt16LE(16, 34)
+    buf.write('data', 36, 'ascii')
+    buf.writeUInt32LE(Math.max(0, totalBytes - 44), 40)
+    return buf
+  }
+  const makePdf = (totalBytes, tag = 'A') => {
+    const head = Buffer.from(`%PDF-1.4\n% ${tag}\n`, 'ascii')
+    const tail = Buffer.from('\n%%EOF\n', 'ascii')
+    const pad = Buffer.alloc(Math.max(0, totalBytes - head.length - tail.length), 0x20)
+    return Buffer.concat([head, pad, tail])
+  }
+
+  const localDir = await mkdtemp(path.join(tmpdir(), 'kettu-files-viewer-resume-'))
+  try {
+    const priDir = path.join(localDir, 'primary')
+    const secDir = path.join(localDir, 'secondary')
+    const outDir = path.join(localDir, 'outside')
+    await mkdir(path.join(priDir, 'audio'), { recursive: true })
+    await mkdir(path.join(secDir, 'docs'), { recursive: true })
+    await mkdir(outDir, { recursive: true })
+
+    const wavBytes = makeWav(PART_BYTES * 2 + 1234, 0x33)
+    const wavSha = sha256Hex(wavBytes)
+    const pdfBytes = makePdf(PART_BYTES + 4096, 'SEC')
+    const pdfSha = sha256Hex(pdfBytes)
+    const wavDiskPath = path.join(priDir, 'audio', 'clip.wav')
+    const pdfDiskPath = path.join(secDir, 'docs', 'manual.pdf')
+    const outsideFilePath = path.join(outDir, 'secret.wav')
+    await writeFile(wavDiskPath, wavBytes)
+    await writeFile(pdfDiskPath, pdfBytes)
+    await writeFile(outsideFilePath, wavBytes)
+
+    const canonicalPri = await realpath(priDir)
+    const canonicalSec = await realpath(secDir)
+    const nowBase = Date.now()
+
+    // 1. parseResume strict validation of Resume.viewer
+    const baseResume = (overrides = {}) => ({
+      projects: [[canonicalPri, '00000000-0000-4000-8000-000000000001']],
+      sessions: [['sess-1', '00000000-0000-4000-8000-000000000002']],
+      rows: {
+        1: { op: 'open', id: 1, epoch: 1, session: 'sess-1' },
+      },
+      visible: true,
+      ...overrides,
+    })
+    const validViewer = (overrides = {}) => ({
+      id: 1,
+      session: 'sess-1',
+      project: canonicalPri,
+      root: canonicalPri,
+      path: 'audio/clip.wav',
+      stream: VALID_STREAM,
+      mimeType: 'audio/wav',
+      size: wavBytes.length,
+      offset: PART_BYTES,
+      sha256: wavSha,
+      expiresAt: nowBase + 25_000,
+      ...overrides,
+    })
+
+    const parsedBound = parseResume(JSON.stringify(baseResume({ viewer: validViewer() })))
+    assert.deepEqual(parsedBound.viewer, validViewer())
+
+    const parsedDraft = parseResume(
+      JSON.stringify(
+        baseResume({
+          rows: {},
+          viewer: validViewer({
+            id: 0,
+            session: null,
+            root: canonicalSec,
+            path: 'docs/manual.pdf',
+            mimeType: 'application/pdf',
+            size: pdfBytes.length,
+            sha256: pdfSha,
+          }),
+        }),
+      ),
+    )
+    assert.equal(parsedDraft.viewer.session, null)
+    assert.equal(parsedDraft.viewer.root, canonicalSec)
+
+    for (const badViewer of [
+      null,
+      [],
+      'viewer',
+      { ...validViewer(), extra: true },
+      { ...validViewer(), bytes: 'AAAA' },
+      (() => {
+        const v = validViewer()
+        delete v.sha256
+        return v
+      })(),
+      validViewer({ id: -1 }),
+      validViewer({ id: 1.5 }),
+      validViewer({ id: 0x1_0000_0000 }),
+      validViewer({ session: '' }),
+      validViewer({ session: 'bad\nsession' }),
+      validViewer({ session: 'sess-2' }), // contradicts rows["1"]
+      validViewer({ session: null }), // contradicts open rows["1"]
+      validViewer({ id: 9, session: 'sess-1' }), // row 9 is not open on sess-1
+      validViewer({ project: 'relative/path' }),
+      validViewer({ project: `${canonicalPri}/../escape` }),
+      validViewer({ project: `kettu-host:${'a'.repeat(32)}:${canonicalPri}` }),
+      validViewer({ project: '\\\\server\\share\\proj' }),
+      validViewer({ root: 'relative/root' }),
+      validViewer({ root: `${canonicalPri}\0bad` }),
+      validViewer({ path: '../outside.wav' }),
+      validViewer({ path: 'audio\\clip.wav' }),
+      validViewer({ path: '.env' }),
+      validViewer({ path: '.ssh/id_rsa' }),
+      validViewer({ path: 'audio/\u202eclip.wav' }),
+      validViewer({ stream: 'not-a-uuid' }),
+      validViewer({ stream: '11111111-2222-1333-8444-555555555555' }), // UUIDv1, not v4
+      validViewer({ mimeType: 'image/png' }),
+      validViewer({ mimeType: 'text/plain' }),
+      validViewer({ mimeType: 'application/octet-stream' }),
+      validViewer({ size: PART_BYTES }), // must be > offset
+      validViewer({ mimeType: 'application/pdf', size: 25_000_001 }),
+      validViewer({ mimeType: 'audio/wav', size: 128 * 1024 * 1024 + 1 }),
+      validViewer({ offset: 0 }),
+      validViewer({ offset: PART_BYTES + 1 }),
+      validViewer({ offset: -PART_BYTES }),
+      validViewer({ offset: wavBytes.length }),
+      validViewer({ sha256: wavSha.toUpperCase() }),
+      validViewer({ sha256: wavSha.slice(0, 63) }),
+      validViewer({ sha256: 'z'.repeat(64) }),
+      validViewer({ expiresAt: 0 }),
+      validViewer({ expiresAt: -10 }),
+      validViewer({ expiresAt: 123.45 }),
+    ]) {
+      assert.throws(
+        () => parseResume(JSON.stringify(baseResume({ viewer: badViewer }))),
+        /Invalid desktop viewer/,
+        `expected parseResume to reject ${JSON.stringify(badViewer)}`,
+      )
+    }
+
+    // 2. Direct FilesService continuation: real disk reads, grant checks, multi-root, mutation,
+    //    expiry, replay, concurrency, unbind, new preview, and remote refusal.
+    let clock = 1_700_000_000_000
+    let boundMap = new Map([[1, 'sess-1']])
+    let projectActive = true
+    let multiRootEnabled = true
+    let overrideMime = null
+    let overrideKind = null
+    let overrideTooLarge = false
+    let overrideGrantSize = null
+    let pauseNextRead = null
+    const readCalls = []
+
+    const makeService = (extraOptions = {}, extraCtx = {}) =>
+      new FilesService(
+        {
+          workspace(rowId, candidate) {
+            if (!projectActive) throw new Error('project_unavailable')
+            if (candidate !== canonicalPri) throw new Error('project_unavailable')
+            if (rowId === 1 && boundMap.get(1) === undefined) throw new Error('session_closed')
+            return canonicalPri
+          },
+          boundSession(rowId) {
+            if (rowId === 1) return boundMap.get(1)
+            if (rowId === 0) return null
+            return undefined
+          },
+          emit() {},
+          port: {
+            async request(method, params) {
+              if (method === 'projects.list') {
+                return [
+                  {
+                    path: canonicalPri,
+                    name: 'primary',
+                    folders: multiRootEnabled ? [canonicalPri, canonicalSec] : [canonicalPri],
+                    missing: false,
+                    lastOpenedAt: 1,
+                  },
+                ]
+              }
+              if (method === 'files.read') {
+                readCalls.push(params)
+                if (pauseNextRead) {
+                  const gate = pauseNextRead
+                  pauseNextRead = null
+                  await gate
+                }
+                const abs = path.join(params.projectPath, ...params.path.split('/'))
+                const info = await stat(abs)
+                const isPdf = params.path.endsWith('.pdf')
+                const currentBytes = await (await import('node:fs/promises')).readFile(abs)
+                if (overrideKind === 'text') {
+                  return {
+                    kind: 'text',
+                    path: params.path,
+                    size: info.size,
+                    text: 'changed to text',
+                    editable: true,
+                    version: sha256Hex(currentBytes),
+                  }
+                }
+                return {
+                  kind: 'media',
+                  path: params.path,
+                  grant: {
+                    url: '',
+                    kind: overrideKind ?? (isPdf ? 'document' : 'audio'),
+                    mimeType: overrideMime ?? (isPdf ? 'application/pdf' : 'audio/wav'),
+                    size: overrideGrantSize ?? info.size,
+                    mtimeMs: info.mtimeMs,
+                    version: grantVersion(
+                      currentBytes,
+                      Math.trunc(info.mtimeMs),
+                      Math.trunc(info.ctimeMs),
+                    ),
+                    ...(overrideTooLarge ? { tooLarge: true } : {}),
+                  },
+                }
+              }
+              throw new Error(`unexpected port call: ${method}`)
+            },
+          },
+          ...extraCtx,
+        },
+        {
+          allowLocalFileActions: true,
+          now: () => clock,
+          ...extraOptions,
+        },
+      )
+
+    const svc = makeService()
+    let tok = 0
+    const call = (action, extra = {}, id = 1) =>
+      svc.handle(id, ++tok, { project: canonicalPri, action, ...extra })
+
+    try {
+      // Service requests can never inject resume metadata or arbitrary bytes.
+      await assert.rejects(
+        call('viewerPart', {
+          path: 'audio/clip.wav',
+          offset: PART_BYTES,
+          stream: VALID_STREAM,
+          sha256: wavSha,
+        }),
+        { code: 'invalid_request' },
+      )
+      await assert.rejects(
+        call('viewerPart', {
+          path: 'audio/clip.wav',
+          offset: PART_BYTES,
+          stream: VALID_STREAM,
+          bytes: 'AAAA',
+        }),
+        { code: 'invalid_request' },
+      )
+      await assert.rejects(call('restoreViewer', { viewer: validViewer() }), {
+        code: 'invalid_request',
+      })
+      assert.equal(readCalls.length, 0)
+
+      // Restore valid continuation: zero I/O during restoreViewer, clamps >30s expiresAt.
+      svc.restoreViewer(
+        validViewer({
+          expiresAt: clock + 600_000,
+        }),
+      )
+      assert.equal(readCalls.length, 0)
+      assert.equal(svc.hasActiveViewer(), true)
+
+      // Wrong row, wrong path, wrong stream, wrong offset, wrong root all reject WITHOUT files.read
+      // and leave the valid resumed viewer intact.
+      await assert.rejects(
+        call('viewerPart', { path: 'audio/clip.wav', offset: PART_BYTES, stream: VALID_STREAM }, 0),
+        { code: 'operation_restricted' },
+      )
+      await assert.rejects(
+        call('viewerPart', { path: 'audio/other.wav', offset: PART_BYTES, stream: VALID_STREAM }),
+        { code: 'operation_restricted' },
+      )
+      await assert.rejects(
+        call('viewerPart', { path: 'audio/clip.wav', offset: PART_BYTES, stream: OTHER_STREAM }),
+        { code: 'operation_restricted' },
+      )
+      await assert.rejects(
+        call('viewerPart', {
+          path: 'audio/clip.wav',
+          offset: PART_BYTES * 2,
+          stream: VALID_STREAM,
+        }),
+        { code: 'operation_restricted' },
+      )
+      await assert.rejects(
+        call('viewerPart', {
+          path: 'audio/clip.wav',
+          root: canonicalSec,
+          offset: PART_BYTES,
+          stream: VALID_STREAM,
+        }),
+        { code: 'operation_restricted' },
+      )
+      assert.equal(readCalls.length, 0)
+      assert.equal(svc.hasActiveViewer(), true)
+
+      // Concurrent duplicate continuation: second call rejects immediately; only 1 files.read runs.
+      let releaseRead
+      pauseNextRead = new Promise((resolve) => {
+        releaseRead = resolve
+      })
+      const firstCont = call('viewerPart', {
+        path: 'audio/clip.wav',
+        offset: PART_BYTES,
+        stream: VALID_STREAM,
+      })
+      await new Promise((resolve) => setImmediate(resolve))
+      await assert.rejects(
+        call('viewerPart', { path: 'audio/clip.wav', offset: PART_BYTES, stream: VALID_STREAM }),
+        { code: 'operation_restricted' },
+      )
+      releaseRead()
+      const part1 = await firstCont
+      assert.equal(readCalls.length, 1)
+      assert.equal(part1.stream, VALID_STREAM)
+      assert.equal(part1.offset, PART_BYTES)
+      assert.equal(part1.end, PART_BYTES * 2)
+      assert.equal(part1.size, wavBytes.length)
+      assert.equal(part1.mimeType, 'audio/wav')
+      assert.deepEqual(
+        Buffer.from(part1.data, 'base64'),
+        wavBytes.subarray(PART_BYTES, PART_BYTES * 2),
+      )
+      assert.equal(svc.hasActiveViewer(), true)
+
+      // Replaying chunk 1 after advancing to chunk 2 is rejected.
+      await assert.rejects(
+        call('viewerPart', { path: 'audio/clip.wav', offset: PART_BYTES, stream: VALID_STREAM }),
+        { code: 'operation_restricted' },
+      )
+
+      // Sliding 30s TTL refreshed on part 1: advance 29_999ms -> still valid for final chunk.
+      clock += 29_999
+      assert.equal(svc.hasActiveViewer(), true)
+      const part2 = await call('viewerPart', {
+        path: 'audio/clip.wav',
+        offset: PART_BYTES * 2,
+        stream: VALID_STREAM,
+      })
+      assert.equal(readCalls.length, 1, 'subsequent chunks serve from materialized active viewer')
+      assert.equal(part2.end, wavBytes.length)
+      assert.deepEqual(
+        Buffer.from(part2.data, 'base64'),
+        wavBytes.subarray(PART_BYTES * 2, wavBytes.length),
+      )
+      assert.equal(svc.hasActiveViewer(), false)
+
+      // Replay after completion is rejected.
+      await assert.rejects(
+        call('viewerPart', {
+          path: 'audio/clip.wav',
+          offset: PART_BYTES * 2,
+          stream: VALID_STREAM,
+        }),
+        { code: 'operation_restricted' },
+      )
+
+      // Multi-root continuation on unbound draft row (id=0, session=null).
+      readCalls.length = 0
+      svc.restoreViewer(
+        validViewer({
+          id: 0,
+          session: null,
+          project: canonicalPri,
+          root: canonicalSec,
+          path: 'docs/manual.pdf',
+          mimeType: 'application/pdf',
+          size: pdfBytes.length,
+          offset: PART_BYTES,
+          sha256: pdfSha,
+          expiresAt: clock + 20_000,
+        }),
+      )
+      // Omitting root (primary) must fail without files.read.
+      await assert.rejects(
+        call(
+          'viewerPart',
+          { path: 'docs/manual.pdf', offset: PART_BYTES, stream: VALID_STREAM },
+          0,
+        ),
+        { code: 'operation_restricted' },
+      )
+      assert.equal(readCalls.length, 0)
+      const secPart = await call(
+        'viewerPart',
+        {
+          path: 'docs/manual.pdf',
+          root: canonicalSec,
+          offset: PART_BYTES,
+          stream: VALID_STREAM,
+        },
+        0,
+      )
+      assert.equal(readCalls.length, 1)
+      assert.equal(readCalls[0].projectPath, canonicalSec)
+      assert.equal(secPart.end, pdfBytes.length)
+      assert.deepEqual(Buffer.from(secPart.data, 'base64'), pdfBytes.subarray(PART_BYTES))
+      assert.equal(svc.hasActiveViewer(), false)
+
+      // Revoked multi-root fails before files.read.
+      readCalls.length = 0
+      multiRootEnabled = false
+      const svcNoMulti = makeService()
+      svcNoMulti.restoreViewer(
+        validViewer({
+          id: 0,
+          session: null,
+          project: canonicalPri,
+          root: canonicalSec,
+          path: 'docs/manual.pdf',
+          mimeType: 'application/pdf',
+          size: pdfBytes.length,
+          offset: PART_BYTES,
+          sha256: pdfSha,
+          expiresAt: clock + 20_000,
+        }),
+      )
+      await assert.rejects(
+        svcNoMulti.handle(0, 1, {
+          project: canonicalPri,
+          root: canonicalSec,
+          action: 'viewerPart',
+          path: 'docs/manual.pdf',
+          offset: PART_BYTES,
+          stream: VALID_STREAM,
+        }),
+        { code: 'operation_restricted' },
+      )
+      assert.equal(readCalls.length, 0)
+      await svcNoMulti.close()
+      multiRootEnabled = true
+
+      // File mutation past 64 KiB head hash window (same size, same head hash) caught by full sha256!
+      readCalls.length = 0
+      const mutatedWav = Buffer.from(wavBytes)
+      mutatedWav[PART_BYTES + 100] ^= 0xff
+      await writeFile(wavDiskPath, mutatedWav)
+      svc.restoreViewer(validViewer({ expiresAt: clock + 20_000 }))
+      await assert.rejects(
+        call('viewerPart', { path: 'audio/clip.wav', offset: PART_BYTES, stream: VALID_STREAM }),
+        { code: 'conflict' },
+      )
+      assert.equal(svc.hasActiveViewer(), false)
+      // Restoring original file still cannot replay the consumed continuation.
+      await writeFile(wavDiskPath, wavBytes)
+      await assert.rejects(
+        call('viewerPart', { path: 'audio/clip.wav', offset: PART_BYTES, stream: VALID_STREAM }),
+        { code: 'operation_restricted' },
+      )
+
+      // Size change, MIME change, non-media replacement, and tooLarge are rejected properly.
+      svc.restoreViewer(validViewer({ expiresAt: clock + 20_000 }))
+      overrideMime = 'audio/mpeg'
+      await assert.rejects(
+        call('viewerPart', { path: 'audio/clip.wav', offset: PART_BYTES, stream: VALID_STREAM }),
+        { code: 'conflict' },
+      )
+      overrideMime = null
+
+      svc.restoreViewer(validViewer({ expiresAt: clock + 20_000 }))
+      overrideGrantSize = wavBytes.length + 1
+      await assert.rejects(
+        call('viewerPart', { path: 'audio/clip.wav', offset: PART_BYTES, stream: VALID_STREAM }),
+        { code: 'conflict' },
+      )
+      overrideGrantSize = null
+
+      svc.restoreViewer(validViewer({ expiresAt: clock + 20_000 }))
+      overrideKind = 'text'
+      await assert.rejects(
+        call('viewerPart', { path: 'audio/clip.wav', offset: PART_BYTES, stream: VALID_STREAM }),
+        { code: 'operation_restricted' },
+      )
+      overrideKind = null
+
+      svc.restoreViewer(validViewer({ expiresAt: clock + 20_000 }))
+      overrideTooLarge = true
+      await assert.rejects(
+        call('viewerPart', { path: 'audio/clip.wav', offset: PART_BYTES, stream: VALID_STREAM }),
+        { code: 'text_too_long' },
+      )
+      overrideTooLarge = false
+
+      // Clamped expiry: expiresAt far in future still expires at +30_000ms with zero files.read.
+      readCalls.length = 0
+      svc.restoreViewer(validViewer({ expiresAt: clock + 999_999 }))
+      clock += 29_999
+      assert.equal(svc.hasActiveViewer(), true)
+      clock += 1
+      assert.equal(svc.hasActiveViewer(), false)
+      await assert.rejects(
+        call('viewerPart', { path: 'audio/clip.wav', offset: PART_BYTES, stream: VALID_STREAM }),
+        { code: 'operation_restricted' },
+      )
+      assert.equal(readCalls.length, 0)
+
+      // Opening a new preview (even one that fails) clears any pending resumed viewer.
+      svc.restoreViewer(validViewer({ expiresAt: clock + 20_000 }))
+      assert.equal(svc.hasActiveViewer(), true)
+      await assert.rejects(call('viewerPart', { path: '.env', offset: 0, stream: null }), {
+        code: 'operation_restricted',
+      })
+      // Sensitive path failed before clearing; now test a valid path with offset:0 & stream:null.
+      overrideKind = 'text'
+      await assert.rejects(
+        call('viewerPart', { path: 'audio/clip.wav', offset: 0, stream: null }),
+        { code: 'operation_restricted' },
+      )
+      overrideKind = null
+      assert.equal(svc.hasActiveViewer(), false)
+      await assert.rejects(
+        call('viewerPart', { path: 'audio/clip.wav', offset: PART_BYTES, stream: VALID_STREAM }),
+        { code: 'operation_restricted' },
+      )
+
+      // Session rebind, session removal, archive, detachRow, and project revocation all clear viewer.
+      svc.restoreViewer(validViewer({ expiresAt: clock + 20_000 }))
+      svc.detachRow(99)
+      assert.equal(svc.hasActiveViewer(), true)
+      svc.detachRow(1)
+      assert.equal(svc.hasActiveViewer(), false)
+
+      svc.restoreViewer(validViewer({ expiresAt: clock + 20_000 }))
+      svc.receive({ type: 'session.removed', sessionId: 'sess-1' })
+      assert.equal(svc.hasActiveViewer(), false)
+
+      svc.restoreViewer(validViewer({ expiresAt: clock + 20_000 }))
+      svc.receive({
+        type: 'session.summary',
+        summary: {
+          id: 'sess-1',
+          agentId: 'codex',
+          projectPath: canonicalPri,
+          title: null,
+          createdAt: 1,
+          pinnedAt: null,
+          archivedAt: 123,
+        },
+      })
+      assert.equal(svc.hasActiveViewer(), false)
+
+      svc.restoreViewer(validViewer({ expiresAt: clock + 20_000 }))
+      boundMap.set(1, 'sess-other')
+      assert.equal(svc.hasActiveViewer(), false)
+      boundMap.set(1, 'sess-1')
+
+      svc.restoreViewer(validViewer({ expiresAt: clock + 20_000 }))
+      projectActive = false
+      svc.receive({ type: 'projects.changed', projects: [] })
+      assert.equal(svc.hasActiveViewer(), false)
+      projectActive = true
+
+      // Symlink replacement on disk is blocked by resolveProjectEntry even with matching grant.
+      try {
+        const linkPath = path.join(priDir, 'audio', 'link.wav')
+        await symlink(outsideFilePath, linkPath)
+        svc.restoreViewer(validViewer({ path: 'audio/link.wav', expiresAt: clock + 20_000 }))
+        await assert.rejects(
+          call('viewerPart', { path: 'audio/link.wav', offset: PART_BYTES, stream: VALID_STREAM }),
+          { code: 'operation_restricted' },
+        )
+        assert.equal(svc.hasActiveViewer(), false)
+      } catch (err) {
+        if (!['EPERM', 'EACCES', 'ENOTSUP'].includes(err?.code)) throw err
+      }
+
+      // Remote workspace refuses restoreViewer completely.
+      const remoteSvc = makeService({ remote: true }, { remoteWorkspace: true })
+      remoteSvc.restoreViewer(validViewer({ expiresAt: clock + 20_000 }))
+      assert.equal(remoteSvc.hasActiveViewer(), false)
+      await remoteSvc.close()
+    } finally {
+      await svc.close()
+    }
+
+    // 3. End-to-end LiveClient + LiveServices + parseResume lazy-loading & canSleep tests.
+    let liveFilesLoads = 0
+    const lazyServer = await createServer({
+      ...baseConfig,
+      plugins: [
+        {
+          name: 'track-live-files-load',
+          enforce: 'pre',
+          load(id) {
+            if (id.replace(/\\/g, '/').endsWith('/live-files.ts')) {
+              liveFilesLoads += 1
+            }
+          },
+        },
+      ],
+    })
+    try {
+      const { LiveClient } = await lazyServer.ssrLoadModule(
+        path.join(import.meta.dirname, 'live-client.ts'),
+      )
+      const { parseResume: lazyParseResume } = await lazyServer.ssrLoadModule(
+        path.join(import.meta.dirname, 'live-sidecar.ts'),
+      )
+
+      const makePort = (calls) => ({
+        async request(method, params) {
+          calls.push([method, params])
+          switch (method) {
+            case 'projects.list':
+              return [
+                {
+                  path: canonicalPri,
+                  name: 'primary',
+                  folders: [canonicalPri, canonicalSec],
+                  missing: false,
+                  lastOpenedAt: 1,
+                },
+              ]
+            case 'sessions.list':
+              return [
+                {
+                  id: 'sess-1',
+                  agentId: 'codex',
+                  projectPath: canonicalPri,
+                  title: 'Test',
+                  createdAt: 1,
+                  updatedAt: 2,
+                  pinnedAt: null,
+                  archivedAt: null,
+                  permissionCount: 0,
+                  status: 'closed',
+                  origin: 'user',
+                },
+              ]
+            case 'sessions.open':
+              return {
+                session: {
+                  id: 'sess-1',
+                  agentId: 'codex',
+                  projectPath: canonicalPri,
+                  title: 'Test',
+                  createdAt: 1,
+                  updatedAt: 2,
+                  pinnedAt: null,
+                  archivedAt: null,
+                  permissionCount: 0,
+                  status: 'closed',
+                  origin: 'user',
+                  config: [],
+                  queue: [],
+                  queuePaused: false,
+                  usage: null,
+                },
+                entries: [],
+                older: null,
+                plan: null,
+                seq: 1,
+              }
+            case 'sessions.watch':
+            case 'sessions.unwatch':
+            case 'sessions.show':
+              return
+            case 'files.read': {
+              const abs = path.join(params.projectPath, ...params.path.split('/'))
+              const info = await stat(abs)
+              const currentBytes = await (await import('node:fs/promises')).readFile(abs)
+              return {
+                kind: 'media',
+                path: params.path,
+                grant: {
+                  url: '',
+                  kind: 'audio',
+                  mimeType: 'audio/wav',
+                  size: info.size,
+                  mtimeMs: info.mtimeMs,
+                  version: grantVersion(
+                    currentBytes,
+                    Math.trunc(info.mtimeMs),
+                    Math.trunc(info.ctimeMs),
+                  ),
+                },
+              }
+            }
+            default:
+              throw new Error(`unexpected port call: ${method}`)
+          }
+        },
+      })
+
+      // 3a. Regular cold start WITHOUT viewer never imports live-files.ts and can sleep.
+      const callsA = []
+      const clientA = new LiveClient(makePort(callsA), () => {})
+      const resumeNoViewer = lazyParseResume(JSON.stringify(baseResume()))
+      await clientA.start(resumeNoViewer)
+      await clientA.restoreRows(resumeNoViewer)
+      assert.equal(liveFilesLoads, 0, 'normal cold start must not load live-files.ts')
+      assert.equal(
+        callsA.some(([m]) => m === 'files.read'),
+        false,
+      )
+      assert.ok(clientA.sleepState(), 'normal cold start without viewer must allow sleep')
+      await clientA.close()
+
+      // 3b. Cold start WITH short-TTL viewer blocks sleep without loading live-files.ts,
+      //     and allows sleep once idle-expired (still without loading live-files.ts).
+      const callsB = []
+      const clientB = new LiveClient(makePort(callsB), () => {})
+      const shortResume = lazyParseResume(
+        JSON.stringify(baseResume({ viewer: validViewer({ expiresAt: Date.now() + 250 }) })),
+      )
+      await clientB.start(shortResume)
+      await clientB.restoreRows(shortResume)
+      assert.equal(liveFilesLoads, 0, 'cold restore with viewer must stay lazy')
+      assert.equal(
+        callsB.some(([m]) => m === 'files.read'),
+        false,
+        'cold restore with viewer must not read file immediately',
+      )
+      assert.equal(clientB.sleepState(), undefined, 'unexpired resumed viewer must block sleep')
+      await new Promise((resolve) => setTimeout(resolve, 320))
+      assert.ok(clientB.sleepState(), 'idle-expired viewer must allow sleep')
+      assert.equal(liveFilesLoads, 0, 'expired unused viewer must never load live-files.ts')
+      await clientB.close()
+
+      // 3c. Cold start WITH viewer -> detach row -> clears viewer & allows sleep immediately.
+      const callsC = []
+      const framesC = []
+      const clientC = new LiveClient(makePort(callsC), (frame) => framesC.push(frame))
+      const detachResume = lazyParseResume(
+        JSON.stringify(baseResume({ viewer: validViewer({ expiresAt: Date.now() + 25_000 }) })),
+      )
+      await clientC.start(detachResume)
+      await clientC.restoreRows(detachResume)
+      assert.equal(clientC.sleepState(), undefined)
+      clientC.processLine(JSON.stringify({ v: 1, op: 'detach', id: 1, epoch: 1 }))
+      await clientC.drain()
+      assert.ok(clientC.sleepState(), 'detaching owner row must clear viewer and allow sleep')
+      await clientC.close()
+
+      // 3d. Cold start WITH viewer -> continuation lazily loads FilesService, streams all chunks,
+      //     keeps sleep blocked mid-stream, and allows sleep after completion.
+      const callsD = []
+      const framesD = []
+      const clientD = new LiveClient(makePort(callsD), (frame) => framesD.push(frame))
+      const activeResume = lazyParseResume(
+        JSON.stringify(baseResume({ viewer: validViewer({ expiresAt: Date.now() + 25_000 }) })),
+      )
+      await clientD.start(activeResume)
+      await clientD.restoreRows(activeResume)
+      assert.equal(liveFilesLoads, 0)
+      assert.equal(clientD.sleepState(), undefined)
+
+      framesD.length = 0
+      clientD.processLine(
+        JSON.stringify({
+          v: 1,
+          op: 'service',
+          service: 'files',
+          id: 1,
+          token: 10,
+          data: {
+            action: 'viewerPart',
+            project: canonicalPri,
+            path: 'audio/clip.wav',
+            offset: PART_BYTES,
+            stream: VALID_STREAM,
+          },
+        }),
+      )
+      await clientD.drain()
+      assert.equal(liveFilesLoads, 1, 'continuation must lazily load live-files.ts once')
+      const reply1 = framesD.find((f) => f.op === 'service' && f.token === 10)
+      assert.ok(reply1 && !reply1.error, `expected chunk 1 reply, got ${JSON.stringify(reply1)}`)
+      assert.equal(reply1.data.offset, PART_BYTES)
+      assert.equal(reply1.data.end, PART_BYTES * 2)
+      assert.equal(clientD.sleepState(), undefined, 'mid-stream active viewer must block sleep')
+
+      framesD.length = 0
+      clientD.processLine(
+        JSON.stringify({
+          v: 1,
+          op: 'service',
+          service: 'files',
+          id: 1,
+          token: 11,
+          data: {
+            action: 'viewerPart',
+            project: canonicalPri,
+            path: 'audio/clip.wav',
+            offset: PART_BYTES * 2,
+            stream: VALID_STREAM,
+          },
+        }),
+      )
+      await clientD.drain()
+      const reply2 = framesD.find((f) => f.op === 'service' && f.token === 11)
+      assert.ok(reply2 && !reply2.error)
+      assert.equal(reply2.data.end, wavBytes.length)
+      assert.deepEqual(
+        Buffer.concat([
+          wavBytes.subarray(0, PART_BYTES),
+          Buffer.from(reply1.data.data, 'base64'),
+          Buffer.from(reply2.data.data, 'base64'),
+        ]),
+        wavBytes,
+      )
+      assert.ok(clientD.sleepState(), 'completed viewer stream must allow sleep')
+
+      // 3e. Node-started active viewerPart also blocks sleep until completed.
+      framesD.length = 0
+      clientD.processLine(
+        JSON.stringify({
+          v: 1,
+          op: 'service',
+          service: 'files',
+          id: 1,
+          token: 12,
+          data: {
+            action: 'viewerPart',
+            project: canonicalPri,
+            path: 'audio/clip.wav',
+            offset: 0,
+            stream: null,
+          },
+        }),
+      )
+      await clientD.drain()
+      const fresh0 = framesD.find((f) => f.op === 'service' && f.token === 12)
+      assert.ok(fresh0 && !fresh0.error)
+      assert.equal(fresh0.data.end, PART_BYTES)
+      assert.equal(clientD.sleepState(), undefined, 'active Node viewer must block sleep')
+      let nextOff = fresh0.data.end
+      let nextTok = 13
+      while (nextOff < wavBytes.length) {
+        framesD.length = 0
+        const curTok = nextTok++
+        clientD.processLine(
+          JSON.stringify({
+            v: 1,
+            op: 'service',
+            service: 'files',
+            id: 1,
+            token: curTok,
+            data: {
+              action: 'viewerPart',
+              project: canonicalPri,
+              path: 'audio/clip.wav',
+              offset: nextOff,
+              stream: fresh0.data.stream,
+            },
+          }),
+        )
+        await clientD.drain()
+        const chunkReply = framesD.find((f) => f.op === 'service' && f.token === curTok)
+        assert.ok(chunkReply && !chunkReply.error)
+        nextOff = chunkReply.data.end
+      }
+      assert.ok(clientD.sleepState(), 'completed Node viewer must allow sleep')
+      await clientD.close()
+    } finally {
+      await lazyServer.close()
+    }
+  } finally {
+    await rm(localDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 25 })
+  }
+}
+
 if (import.meta.main) {
   // Keep the module runner alive for the on-demand Office imports.
   const { createServer } = await import('vite')
@@ -3600,6 +4487,15 @@ if (import.meta.main) {
   try {
     const module = await server.ssrLoadModule(path.join(import.meta.dirname, 'live-files.ts'))
     await verifyLiveFiles(module.FilesService)
+    const { parseResume } = await server.ssrLoadModule(
+      path.join(import.meta.dirname, 'live-sidecar.ts'),
+    )
+    await verifyViewerResume({
+      FilesService: module.FilesService,
+      parseResume,
+      createServer,
+      baseConfig: config,
+    })
     const { encodeLiveJsonFrame } = await server.ssrLoadModule(
       path.join(import.meta.dirname, 'live-protocol.ts'),
     )

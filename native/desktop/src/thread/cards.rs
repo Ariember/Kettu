@@ -32,13 +32,11 @@ mod git;
 pub(crate) mod hook_failure;
 mod memory;
 mod permissions;
-pub(crate) mod plugin_slot;
 mod project_mcp;
 mod quote;
 mod subagent;
 use crate::host::review::{Outcome, Risk};
 pub(super) use edit::UserEdits;
-pub(super) use plugin_slot::ToolCardSlots;
 pub(super) use subagent::render_subagent;
 pub(crate) use subagent::subagent_summary;
 
@@ -514,7 +512,6 @@ pub(super) fn render_user_message(
     expanded: bool,
     edit_mode: UserEditMode,
     rewind_panel: Option<Div>,
-    plugin_actions: Vec<AnyElement>,
     window: &mut gpui::Window,
     cx: &mut Context<Workbench>,
 ) -> Div {
@@ -764,8 +761,7 @@ pub(super) fn render_user_message(
                         t,
                     }),
             )
-        })
-        .children(plugin_actions);
+        });
     let footer = row()
         .when_some(card.actions_focus, |d, handle| d.track_focus(handle))
         .min_w_0()
@@ -878,7 +874,6 @@ pub(super) fn render_assistant_footer(
     archived: bool,
     fork_anchor: Option<String>,
     card: CardContext<'_>,
-    plugin_actions: Vec<AnyElement>,
     turn_meta_tail: Option<AnyElement>,
     cx: &mut Context<Workbench>,
 ) -> Div {
@@ -941,7 +936,6 @@ pub(super) fn render_assistant_footer(
                     .child(icon("GitForkIcon", 16., t.c("icon-default"))),
             )
         })
-        .children(plugin_actions)
         .children(turn_meta_tail)
 }
 
@@ -2395,7 +2389,6 @@ pub(super) fn render_tool_message(
     body: &str,
     opts: ToolViewOpts<'_>,
     card: CardContext<'_>,
-    tool_slots: Option<&ToolCardSlots>,
     window: &mut gpui::Window,
     cx: &mut Context<Workbench>,
 ) -> Div {
@@ -2412,11 +2405,8 @@ pub(super) fn render_tool_message(
         Some(info) => described_tool(title, body, info, t),
         None => inspect_tool(title, body, opts.is_running_step, t),
     };
-    let tool_kind = opts.info.map(|info| info.kind.as_str());
     let pictures = opts.info.map_or(&[][..], |info| info.images.as_slice());
     let generated = opts.info.is_some_and(|info| info.generated_images);
-    let matched_slot = tool_slots.and_then(|slots| slots.match_tool(title, body, tool_kind));
-    let slot_show_raw = tool_slots.is_some_and(|slots| slots.is_raw_mode((session_ix, msg_ix)));
     let active_running = meta.status == ToolStatus::Running
         || (meta.kind == ToolKind::Thought && opts.is_running_step);
     let diff_badge = meta
@@ -2526,8 +2516,8 @@ pub(super) fn render_tool_message(
         }));
     }
 
-    if !opts.expanded || (!meta.has_real_body && matched_slot.is_none()) {
-        let can_open = meta.has_real_body || matched_slot.is_some();
+    if !opts.expanded || !meta.has_real_body {
+        let can_open = meta.has_real_body;
         let compact = div().w_full().min_w_0().child(
             row()
                 .id(("tool-row", msg_ix as u64))
@@ -2626,26 +2616,6 @@ pub(super) fn render_tool_message(
                         }),
                 )
                 .when_some(diff_badge, |d, badge| d.child(badge))
-                .when_some(matched_slot.as_ref(), |d, matched| {
-                    d.child(
-                        row()
-                            .flex_none()
-                            .gap(px(4.))
-                            .px(px(6.))
-                            .py(px(1.5))
-                            .rounded(px(4.))
-                            .bg(t.c("bg-subtle"))
-                            .child(icon("PuzzleIcon", 11., t.c("control-on")))
-                            .child(
-                                div()
-                                    .max_w(px(100.))
-                                    .truncate()
-                                    .text_size(px(10.5))
-                                    .text_color(t.c("text-secondary"))
-                                    .child(matched.entry.plugin_name.clone()),
-                            ),
-                    )
-                })
                 .when(opts.on_rail, |d| d.child(div().flex_1()))
                 .when_some(status_badge, |d, badge| d.child(badge))
                 .when_some(
@@ -2906,23 +2876,6 @@ pub(super) fn render_tool_message(
         Vec::new()
     };
 
-    let slot_render = matched_slot
-        .as_ref()
-        .map(|matched| plugin_slot::ToolCardRender {
-            session_ix,
-            msg_ix,
-            entry: matched.entry,
-            tool_name: &matched.tool,
-            status: meta.status,
-            session_id: tool_slots.and_then(|s| s.session_id.as_deref()),
-            call_id: tool_slots.and_then(|s| s.call_id.as_deref()),
-            has_raw_body: meta.has_real_body,
-            show_raw: slot_show_raw,
-        });
-    let show_plugin_card = slot_render
-        .as_ref()
-        .is_some_and(|sr| !(sr.show_raw && sr.has_raw_body));
-
     let (copy_val, selectable, total_lines) = if use_structured_failure {
         let joined = failure_sections
             .iter()
@@ -2932,21 +2885,19 @@ pub(super) fn render_tool_message(
         (SharedString::from(joined), None, 0)
     } else {
         let key = ((session_ix as u64) << 32) | msg_ix as u64;
-        let highlight = meta.kind != ToolKind::Plan && !show_plugin_card;
+        let highlight = meta.kind != ToolKind::Plan;
         let output = window.use_keyed_state(("tool-output", key), cx, |_, _| ToolOutput::default());
         output.update(cx, |output, _| output.sync(body, opts.show_all, highlight));
         let output = output.read(cx);
-        let selectable = (!show_plugin_card).then(|| {
-            SelectableText::new(
-                ("tool-body", msg_ix as u64),
-                SelectableId { msg_ix, seg_ix: 0 },
-                output.shown.clone(),
-                output.styles(t),
-                None,
-                t.c("selection"),
-                selection.clone(),
-            )
-        });
+        let selectable = Some(SelectableText::new(
+            ("tool-body", msg_ix as u64),
+            SelectableId { msg_ix, seg_ix: 0 },
+            output.shown.clone(),
+            output.styles(t),
+            None,
+            t.c("selection"),
+            selection.clone(),
+        ));
         (output.formatted.clone(), selectable, output.lines)
     };
     let over_limit = total_lines > TOOL_PREVIEW_LINES;
@@ -3093,9 +3044,7 @@ pub(super) fn render_tool_message(
         .w_full()
         .min_w_0()
         .map(|d| {
-            if show_plugin_card && let Some(ref sr) = slot_render {
-                d.child(plugin_slot::render_tool_card_body(sr, t, cx))
-            } else if use_structured_failure {
+            if use_structured_failure {
                 let mut container = col().w_full().min_w_0();
                 if parsed_hook.is_some() {
                     container = container.child(
@@ -3310,7 +3259,7 @@ pub(super) fn render_tool_message(
                 )
             }
         })
-        .when(!show_plugin_card && over_limit, |d| {
+        .when(over_limit, |d| {
             let rem = total_lines - TOOL_PREVIEW_LINES;
             let toggle_text = if is_capped {
                 if t.zh {
@@ -3351,9 +3300,6 @@ pub(super) fn render_tool_message(
                     ))
                     .child(toggle_text),
             )
-        })
-        .when_some(slot_render.as_ref(), |d, sr| {
-            d.child(plugin_slot::render_tool_card_footer(sr, t, cx))
         });
 
     wrap_rail(header.child(enter(details)).mb(px(6.)))
@@ -4745,7 +4691,6 @@ pub(super) fn render_selection_toolbar(
     max_width: gpui::Pixels,
     t: Theme,
     copied: bool,
-    plugin_pills: Vec<AnyElement>,
     cx: &mut Context<Workbench>,
 ) -> gpui::Stateful<Div> {
     let quote_tip = t.tr("Quote in composer", "引用到输入框");
@@ -4834,8 +4779,7 @@ pub(super) fn render_selection_toolbar(
                         },
                     ))
                     .child(copy_label),
-            )
-            .children(plugin_pills),
+            ),
         float_shadows(t),
     )
 }

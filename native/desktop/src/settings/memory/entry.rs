@@ -3,25 +3,12 @@ use crate::settings::select;
 
 const ACTIONS: &str = "memory-entry-actions";
 
-fn layer<'a>(ov: &'a MemoryOverview, scope: &MemoryScope) -> &'a MemoryLayerStatus {
-    match scope {
-        MemoryScope::Global => &ov.layers.global,
-        MemoryScope::Project { .. } => &ov.layers.project,
-    }
-}
-
 pub(super) fn writer_icon(entry: &MemoryEntry, t: Theme) -> impl IntoElement {
     let glyph = entry
         .source_agent_id
         .as_deref()
         .map(crate::usage_live::live_agent_mark)
-        .unwrap_or_else(|| {
-            if entry.is_plugin_source() {
-                "PuzzleIcon"
-            } else {
-                "UserIcon"
-            }
-        });
+        .unwrap_or("UserIcon");
     icon(glyph, 14., t.c("shell-muted"))
 }
 
@@ -73,12 +60,6 @@ impl Workbench {
                 .child(icon(glyph, 13., t.c("shell-text")))
                 .child(div().truncate().child(name.to_owned())),
         );
-        if let Some(ov) = &self.live_memory.overview {
-            let status = layer(ov, scope);
-            if status.external {
-                tags = tags.child(self.memory_source_pill(ov, status, "memory-entry-source", cx));
-            }
-        }
         if read_only {
             tags = tags.child(status_pill(
                 t,
@@ -105,7 +86,6 @@ impl Workbench {
 
     pub(super) fn render_live_memory_detail(
         &self,
-        ov: &MemoryOverview,
         args: DetailViewArgs,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -119,13 +99,6 @@ impl Workbench {
         } = args;
         let Some(entry) = entry else {
             let page = self.memory_article(&scope, false, None, cx);
-            if layer(ov, &scope).is_degraded() {
-                return page.child(card(t, false).mt(px(14.)).child(self.degraded_memory_panel(
-                    ov,
-                    matches!(scope, MemoryScope::Project { .. }),
-                    cx,
-                )));
-            }
             if loading {
                 return page.child(
                     div()
@@ -154,13 +127,9 @@ impl Workbench {
             }
             return page.child(error_banner(t, t.setting("memory.entry.gone"), None));
         };
-        let status = layer(ov, &scope);
-        let can_edit = status.is_ready() && status.capabilities.update && !entry.read_only;
-        let can_delete = status.is_ready() && status.capabilities.delete && !entry.read_only;
-        let can_move = can_delete
-            && matches!(scope, MemoryScope::Project { .. })
-            && ov.layers.global.is_ready()
-            && ov.layers.global.capabilities.write;
+        let can_edit = !entry.read_only;
+        let can_delete = !entry.read_only;
+        let can_move = can_delete && matches!(scope, MemoryScope::Project { .. });
         let mut actions = row().gap(px(4.)).flex_shrink_0();
         if let Some(url) = entry.external_url.clone() {
             actions = actions.child(secondary_btn(
@@ -384,36 +353,11 @@ impl Workbench {
 
     pub(super) fn render_live_memory_editor(
         &self,
-        ov: &MemoryOverview,
         scope: MemoryScope,
         entry_id: Option<String>,
         cx: &mut Context<Self>,
     ) -> Div {
         let t = self.theme;
-        let status = layer(ov, &scope);
-        if status.is_degraded() {
-            return self.memory_article(&scope, false, None, cx).child(
-                card(t, false).mt(px(14.)).child(self.degraded_memory_panel(
-                    ov,
-                    matches!(scope, MemoryScope::Project { .. }),
-                    cx,
-                )),
-            );
-        }
-        let writable = if entry_id.is_none() {
-            status.capabilities.write
-        } else {
-            status.capabilities.update
-        };
-        if !writable {
-            return self.memory_article(&scope, true, None, cx).child(
-                div()
-                    .mt(px(14.))
-                    .text_size(px(t.ui))
-                    .text_color(t.c("shell-muted"))
-                    .child(t.setting("memory.errors.readOnly")),
-            );
-        }
         let memory = &self.live_memory;
         let page = self.memory_article(&scope, false, None, cx);
         let Some(inputs) = &memory.inputs else {

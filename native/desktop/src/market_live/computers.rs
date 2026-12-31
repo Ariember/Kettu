@@ -1,8 +1,7 @@
 //! Live Marketplace cross-computer module (`crate::market_live::computers`).
 //! Implements Compare Computers (2..4 side-by-side), Install on Other Computers (item rail +
 //! multi-host picker + skill conflicts + MCP fingerprint), and "Set up <to> like <from>"
-//! with FIFO interactive ask queue (plugin permission consent, MCP per-computer keys, and
-//! MCP per-computer OAuth sign-in).
+//! with FIFO interactive ask queue (MCP per-computer keys and MCP per-computer OAuth sign-in).
 
 mod dialogs;
 mod model;
@@ -19,8 +18,8 @@ use crate::Workbench;
 use self::model::{
     ComputersModal, ComputersPushEvent, PendingKind, PendingRequest, RemoveConfirmTarget,
     WireComputersOverview, WireInstallOnResponse, WireItemRailResponse,
-    WireMcpOAuthConnectResponse, WirePluginBatchInstallResponse, WirePluginInspectResponse,
-    WireQueuedAsk, WireSetupLikePlanResponse, WireSetupLikeRunResponse, WireUpdateItemResponse,
+    WireMcpOAuthConnectResponse, WireQueuedAsk, WireSetupLikePlanResponse,
+    WireSetupLikeRunResponse, WireUpdateItemResponse,
 };
 use super::{market_error_label, mcp_oauth_error_label};
 
@@ -54,10 +53,6 @@ pub(crate) struct State {
     pub(crate) key_inputs: BTreeMap<String, Entity<InputState>>,
     pub(crate) key_validation_error: Option<String>,
 
-    // Plugin consent multi-host checkboxes & recall acknowledgement.
-    pub(crate) plugin_selected_hosts: BTreeSet<String>,
-    pub(crate) plugin_accept_recall: bool,
-
     pub(crate) oauth_code_copied: bool,
     pub(crate) scroll: ScrollHandle,
     pending: HashMap<u32, PendingRequest>,
@@ -73,14 +68,14 @@ impl State {
     pub(crate) fn is_busy(&self) -> bool {
         self.pending
             .values()
-            .any(|p| !matches!(p.kind, PendingKind::Overview | PendingKind::PluginDiscard))
+            .any(|p| !matches!(p.kind, PendingKind::Overview))
     }
 
     pub(crate) fn is_item_busy(&self, thing_key: &str) -> bool {
         self.pending.values().any(|p| match &p.kind {
-            PendingKind::InstallOn { thing_key: k }
-            | PendingKind::PluginInspect { thing_key: k }
-            | PendingKind::UpdateItem { thing_key: k } => k == thing_key,
+            PendingKind::InstallOn { thing_key: k } | PendingKind::UpdateItem { thing_key: k } => {
+                k == thing_key
+            }
             _ => false,
         })
     }
@@ -163,7 +158,7 @@ impl Workbench {
     }
 
     /// One-click entry point from any Marketplace item page ("On your computers" / "Install on
-    /// other computers"). `kind` is `"mcp"`, `"skill"`, `"plugin"`, `"workflow"`, or `"native"`.
+    /// other computers"). `kind` is `"mcp"`, `"skill"`, `"workflow"`, or `"native"`.
     pub(crate) fn open_market_computers_install_item(
         &mut self,
         kind: impl Into<String>,
@@ -182,7 +177,7 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Discards staged plugin plans and cancels any active OAuth flow when leaving the page.
+    /// Cancels any active OAuth flow when leaving the page.
     pub(crate) fn close_market_computers(&mut self, cx: &mut Context<Self>) {
         self.cleanup_active_computers_modal(cx);
         self.live_market.computers.modal = None;
@@ -213,20 +208,14 @@ impl Workbench {
 
     pub(super) fn cleanup_active_computers_modal(&mut self, cx: &mut Context<Self>) {
         let current = self.live_market.computers.modal.clone();
-        match current {
-            Some(ComputersModal::PluginConsent(inspected)) => {
-                if let Some(handle) = inspected.handle {
-                    self.request_computers_plugin_discard(Some(handle), cx);
-                }
-            }
-            Some(ComputersModal::McpOAuth {
-                ask,
-                oauth: Some(oauth),
-                ..
-            }) if matches!(oauth.phase.as_str(), "starting" | "waiting") => {
-                self.request_computers_oauth_cancel(ask.host_id, ask.item_id, cx);
-            }
-            _ => {}
+        if let Some(ComputersModal::McpOAuth {
+            ask,
+            oauth: Some(oauth),
+            ..
+        }) = current
+            && matches!(oauth.phase.as_str(), "starting" | "waiting")
+        {
+            self.request_computers_oauth_cancel(ask.host_id, ask.item_id, cx);
         }
     }
 
@@ -235,8 +224,6 @@ impl Workbench {
         self.live_market.computers.modal = None;
         self.live_market.computers.key_inputs.clear();
         self.live_market.computers.key_validation_error = None;
-        self.live_market.computers.plugin_selected_hosts.clear();
-        self.live_market.computers.plugin_accept_recall = false;
         self.live_market.computers.oauth_code_copied = false;
         self.advance_computers_ask_queue(window, cx);
         cx.notify();
@@ -379,64 +366,6 @@ impl Workbench {
             payload["toGeneration"] = json!(host_gen);
         }
         self.send_computers_request(PendingKind::SetupLikeRun, payload, cx);
-    }
-
-    pub(super) fn request_computers_plugin_inspect(
-        &mut self,
-        host_id: Option<String>,
-        thing_key: String,
-        source: Option<Value>,
-        expected_generation: Option<u64>,
-        cx: &mut Context<Self>,
-    ) {
-        let mut payload = json!({
-            "action": "computers.pluginInspect",
-            "hostId": host_id,
-            "thingKey": thing_key,
-        });
-        if let Some(src) = source {
-            payload["source"] = src;
-        }
-        if let Some(host_gen) = expected_generation {
-            payload["expectedGeneration"] = json!(host_gen);
-        }
-        self.send_computers_request(PendingKind::PluginInspect { thing_key }, payload, cx);
-    }
-
-    pub(super) fn request_computers_plugin_install(
-        &mut self,
-        handle: String,
-        host_ids: Vec<Option<String>>,
-        accept_recall: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let expected_gens = self
-            .live_market
-            .computers
-            .expected_generations_json(&host_ids);
-        let mut payload = json!({
-            "action": "computers.pluginInstall",
-            "handle": handle,
-            "hostIds": host_ids,
-            "expectedGenerations": expected_gens,
-            "includeRequired": true,
-        });
-        if let Some(recall) = accept_recall {
-            payload["acceptRecall"] = json!(recall);
-        }
-        self.send_computers_request(PendingKind::PluginInstall, payload, cx);
-    }
-
-    pub(super) fn request_computers_plugin_discard(
-        &mut self,
-        handle: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let mut payload = json!({ "action": "computers.pluginDiscard" });
-        if let Some(h) = handle {
-            payload["handle"] = json!(h);
-        }
-        self.send_computers_request(PendingKind::PluginDiscard, payload, cx);
     }
 
     pub(super) fn request_computers_oauth_connect(
@@ -591,15 +520,6 @@ impl Workbench {
             return;
         };
         match ask.ask_kind.as_str() {
-            "plugin-consent" => {
-                self.request_computers_plugin_inspect(
-                    ask.host_id.clone(),
-                    ask.thing_key.clone(),
-                    ask.plugin_source.clone(),
-                    ask.host_generation,
-                    cx,
-                );
-            }
             "mcp-keys" => {
                 self.live_market.computers.key_inputs.clear();
                 self.live_market.computers.key_validation_error = None;
@@ -845,7 +765,6 @@ impl Workbench {
                                 let kind = match rail.kind.as_str() {
                                     "skills" => "skill",
                                     "workflows" => "workflow",
-                                    "plugins" => "plugin",
                                     other => other,
                                 };
                                 self.request_computers_item_rail(
@@ -945,99 +864,6 @@ impl Workbench {
                         Some(market_error_label(code, self.theme).to_owned());
                 }
             },
-            PendingKind::PluginInspect { .. } => match result {
-                Ok(value) => {
-                    match serde_json::from_value::<WirePluginInspectResponse>(value.clone()) {
-                        Ok(inspected) => {
-                            self.live_market.computers.plugin_selected_hosts.clear();
-                            self.live_market
-                                .computers
-                                .plugin_selected_hosts
-                                .insert(host_key(inspected.host_id.as_deref()));
-                            self.live_market.computers.plugin_accept_recall = false;
-                            self.live_market.computers.action_error = None;
-                            self.live_market.computers.modal =
-                                Some(ComputersModal::PluginConsent(inspected));
-                        }
-                        Err(_) => {
-                            self.live_market.computers.action_error = Some(
-                                self.theme
-                                    .tr(
-                                        "Could not parse plugin inspection preview.",
-                                        "无法解析插件权限预览。",
-                                    )
-                                    .to_owned(),
-                            );
-                            self.advance_computers_ask_queue(window, cx);
-                        }
-                    }
-                }
-                Err(code) => {
-                    self.live_market.computers.action_error =
-                        Some(market_error_label(code, self.theme).to_owned());
-                    self.advance_computers_ask_queue(window, cx);
-                }
-            },
-            PendingKind::PluginInstall => match result {
-                Ok(value) => {
-                    match serde_json::from_value::<WirePluginBatchInstallResponse>(value.clone()) {
-                        Ok(resp) => {
-                            let ok_count = resp.results.iter().filter(|r| r.ok).count();
-                            let pkg_changed = resp
-                                .results
-                                .iter()
-                                .any(|r| r.reason.as_deref() == Some("package_changed"));
-                            if resp.should_close {
-                                self.live_market.computers.modal = None;
-                                self.live_market.computers.plugin_selected_hosts.clear();
-                                self.live_market.computers.plugin_accept_recall = false;
-                                self.advance_computers_ask_queue(window, cx);
-                            }
-                            if pkg_changed {
-                                self.notice(
-                                    self.theme.tr(
-                                        "Another computer's copy asks for different permissions, so it wasn't installed there.",
-                                        "另一台电脑上的版本需要的权限不同，因此未安装到那台电脑。",
-                                    ),
-                                    cx,
-                                );
-                            } else if ok_count > 0 {
-                                let msg = if self.theme.zh {
-                                    format!("插件已在 {ok_count} 台电脑上安装就绪。")
-                                } else {
-                                    format!("Plugin installed on {ok_count} computer(s).")
-                                };
-                                self.notice(msg, cx);
-                            } else {
-                                self.live_market.computers.action_error = Some(
-                                    self.theme
-                                        .tr(
-                                            "Plugin install failed on all selected computers.",
-                                            "所选电脑上的插件安装均未成功。",
-                                        )
-                                        .to_owned(),
-                                );
-                            }
-                            self.request_computers_overview(false, cx);
-                        }
-                        Err(_) => {
-                            self.live_market.computers.action_error = Some(
-                                self.theme
-                                    .tr(
-                                        "Plugin install returned unexpected payload.",
-                                        "插件安装返回了意外的数据。",
-                                    )
-                                    .to_owned(),
-                            );
-                        }
-                    }
-                }
-                Err(code) => {
-                    self.live_market.computers.action_error =
-                        Some(market_error_label(code, self.theme).to_owned());
-                }
-            },
-            PendingKind::PluginDiscard => {}
             PendingKind::McpOAuthConnect { host_id, server_id } => match result {
                 Ok(value) => {
                     match serde_json::from_value::<WireMcpOAuthConnectResponse>(value.clone()) {

@@ -256,8 +256,6 @@ import type { ArtifactExportFormat, ArtifactOf, ArtifactTypeInfo } from './artif
 import type { SheetResults } from './artifact-sheet'
 import type { BotDeliveryAction } from './bot-delivery'
 import type {
-  BotChannelGroupsQuery,
-  BotChannelGroupsResult,
   BotChatsQuery,
   BotChatsResult,
   BotKeptWork,
@@ -269,9 +267,6 @@ import type {
 import type {
   BotAvatarMimeType,
   BotAvatarPalette,
-  BotChannelBindingPatch,
-  BotChannelConfig,
-  BotChannelView,
   BotChanges,
   BotChatStart,
   BotDraft,
@@ -281,7 +276,6 @@ import type {
   BotList,
   BotMoveBundle,
   BotMoveInResult,
-  BotPairingCode,
   BotWorkVisibility,
   BotRequest,
   BotSessionRef,
@@ -379,7 +373,6 @@ import type { ProtocolBridgeStatus } from './protocol-bridge'
 export type { ProjectScript, ProjectScriptIcon } from './project-scripts'
 export type { SessionInterrupted, SessionInterruptedReason, TurnWaitState } from './thread'
 import type {
-  AgentOwnPlugins,
   BuiltinSkillsResult,
   CatalogServer,
   CommandsAndRolesResult,
@@ -437,6 +430,7 @@ import type {
   MarketProblem,
   MarketPublished,
   MarketPublisher,
+  MarketReportCategory,
   MarketRuntimeTier,
   MarketSharedListing,
   MarketVersionFiles,
@@ -452,9 +446,7 @@ import type {
   SourceFollow,
 } from './market-publish'
 import type { MarketPeopleAnswer, MarketPeopleCall } from './market-people'
-import type { PluginReportEntry } from './plugin-activity'
 import type { UnreadableNotice } from './unreadable'
-import type { ConvertFrom, PluginConverted } from './plugin-convert'
 import type {
   BundlePlan,
   CommunityDirectory,
@@ -464,12 +456,7 @@ import type {
   CommunityNeeds,
   CommunityWorkflow,
 } from './market-community'
-import type { WebLinkPreviewResult } from './plugin-refs'
-import { PLUGIN_METHODS, type PluginContract } from './plugin-contract'
-import type { PluginReportCategory } from './plugin-recalls'
-import type { PluginUiEvent } from './plugin-slot-content'
-import type { PluginFrameToldEvent, PluginViewChangedEvent } from './plugin-views'
-import type { PluginEvent } from './plugins'
+import type { WebLinkPreviewResult } from './link-card'
 import type { MediaAuthorization, MediaOpenResult } from './media'
 import type {
   McpCallQuery,
@@ -485,16 +472,12 @@ import type {
 import type { ModelRequestRaw, ModelRequestsOverview, ModelRequestsPage } from './model-requests'
 import type {
   MemoryDecision,
-  MemoryBackendId,
-  MemoryBackendStatusResponse,
   MemoryDraft,
   MemoryEntry,
   MemoryImportResult,
   MemoryImportScan,
   MemoryListResult,
   MemoryOverview,
-  MemoryProvidersConfig,
-  MemoryProvidersUpdate,
   MemoryScope,
 } from './memory'
 import type { GitDiscussionsContract } from './git-discussions'
@@ -1103,8 +1086,6 @@ export interface AgentStatus {
   harnessId: HarnessId
   harnessName: string
   isDefault: boolean
-  /** The plugin that added it, whose agent leaves with it; `icon` is an image URL. */
-  plugin?: { id: string; name: string; icon: string | null }
   registered?: boolean // absent on older hosts; catalog entries are not necessarily agents
   uninstalled?: boolean // removed from Kettu; Install brings it back
   /** The command that removes the user's own program, when its install route has one. */
@@ -1473,7 +1454,7 @@ export interface AgentConfigItem {
 }
 
 /** Kettu 内置 MCP 工具在市场详情页上的能力分组。 */
-export type McpToolGroup = KettuBuiltinGroup | 'plugins'
+export type McpToolGroup = KettuBuiltinGroup
 
 export interface McpToolSummary {
   name: string
@@ -1544,8 +1525,6 @@ export interface PublishPlan {
   /** A skill's `SKILL.md` as it reads, unless it is too long to show. */
   skillFile?: string
   problems: MarketProblem[]
-  /** The folder is a plugin of this harness, which converts into a Kettu plugin. */
-  convertible?: ConvertFrom
   /** Multi-package root folder or GitHub repo: valid publishable subpackages to choose from. */
   candidates?: PublishCandidate[]
   /** Managed temp folder staged from a GitHub snapshot or `.zip` archive; passed to `publishFolder`. */
@@ -2445,7 +2424,6 @@ export type SessionCreateWorktree =
 
 export interface HostContract
   extends
-    PluginContract,
     ArtifactEditsContract,
     ArtifactCommentsContract,
     DiagramEmbedContract,
@@ -2695,7 +2673,6 @@ export interface HostContract
     result: void
   }
   // The plugins each Claude Code and Codex agent has of its own, which Kettu only lists.
-  'market.ownPlugins': { params: { refresh?: boolean }; result: AgentOwnPlugins }
   // The skills catalog and each agent's own skills.
   'market.skills': { params: { refresh?: boolean; cached?: boolean }; result: MarketSkills }
   // One repository of the skills catalog, `<owner>/<repo>`, read as market.skills reads each.
@@ -2838,8 +2815,7 @@ export interface HostContract
     params: {
       id: string
       message: string
-      category?: PluginReportCategory
-      activity?: PluginReportEntry[]
+      category?: MarketReportCategory
     }
     result: void
   }
@@ -2925,10 +2901,6 @@ export interface HostContract
   }
   // Removes a previously staged publish temp directory when the user cancels or steps back.
   'market.discardPublishStaging': { params: { path: string }; result: void }
-  // A Claude Code or Codex plugin's folder, or one of the account's own listings of such a plugin,
-  // written as a Kettu plugin into a new folder; the original is not changed.
-  'market.convertFolder': { params: { path: string }; result: PluginConverted }
-  'market.convertListing': { params: { id: string }; result: PluginConverted }
   // A lightweight model writes a listing's text in place on the publish page, saving nothing:
   // `prepare` translates the name and one line into `languages` and picks one of `categories`;
   // `readme` writes the README in `language` from the folder's own files.
@@ -3221,7 +3193,6 @@ export interface HostContract
   'bots.requests': { params: BotRequestsQuery; result: BotRequestsResult }
   'bots.keptWork': { params: { botId: string }; result: BotKeptWork }
   'bots.webhookCalls': { params: BotWebhookCallsQuery; result: BotWebhookCallsResult }
-  'bots.channelGroups': { params: BotChannelGroupsQuery; result: BotChannelGroupsResult }
   /**
    * Reports which Bot workbench this port currently shows (null when viewing another page), and
    * which of its chats by session ID (the main chat when absent). `opened` says whether the user
@@ -3415,71 +3386,15 @@ export interface HostContract
     params: { sessionId: string }
     result: { session: SessionSummary; hostId: string | null }
   }
-  /** Lists all installed Bot channel plugins with shared config and live connection status. */
-  'bots.channelsList': { params: void; result: BotChannelView[] }
-  /** Updates host-level shared config (enabled, defaultBotId, ownerIds, group rules) for a channel plugin. */
-  'bots.channelConfigure': {
-    params: { channelKey: string; config: Partial<BotChannelConfig> }
-    result: BotChannelView
-  }
-  /**
-   * Updates a single Bot's entry on an installed channel plugin: on or off, how group replies go
-   * back, its ceiling, scope, the agent its new chats start on and its project.
-   */
-  'bots.channelBind': {
-    params: { botId: string; channelKey: string; binding: BotChannelBindingPatch }
-    result: BotView
-  }
   /** The user confirms an authorization an update raised, which then takes effect as it is. */
   'bots.grantConfirm': {
     params: { botId: string; grant: BotGrantRef }
     result: BotView
   }
-  /** Joins, or declines, a group the Bot's own bot was mentioned in; joining takes that mention. */
-  'bots.channelGroupAnswer': {
-    params: { botId: string; channelKey: string; chatId: string; join: boolean }
-    result: { ok: true }
-  }
-  /** Takes a group off an entry's list; a later mention there asks the owner again. */
-  'bots.channelGroupRemove': {
-    params: { botId: string; channelKey: string; chatId: string }
-    result: { ok: true }
-  }
-  /** Sends a group reply kept for the owner, with the owner's copy when given, or keeps it in Kettu. */
+  /** Keep a pending reply in Oinas or send the text approved by the owner. */
   'bots.channelReplyAnswer': {
     params: { botId: string; replyId: string; action: 'send' | 'keep'; text?: string }
     result: BotView
-  }
-  /**
-   * Runs the channel plugin's `botChannel.test` hook: on that Bot's own connection when `botId` is
-   * given, else on a shared app's settings.
-   */
-  'bots.channelTest': {
-    params: { channelKey: string; botId?: string }
-    result: { ok: boolean; label?: string; error?: string; conflict?: boolean }
-  }
-  /** Makes a 6-digit `/pair <code>` code for that Bot's own connection, or for a shared app. */
-  'bots.channelPairStart': {
-    params: { channelKey: string; botId?: string }
-    result: BotPairingCode
-  }
-  /**
-   * Connects a Bot's own bot or app to a chat channel with its credentials, which go to the key
-   * store; credentials left out keep what is kept. Refused for a bot another Bot uses.
-   */
-  'bots.channelConnect': {
-    params: { botId: string; channelKey: string; credentials: Record<string, string> }
-    result: BotView
-  }
-  /** Disconnects a Bot's own bot or app and forgets its credentials. */
-  'bots.channelDisconnect': {
-    params: { botId: string; channelKey: string }
-    result: BotView
-  }
-  /** Unbinds an owner account from a Bot's own connection. */
-  'bots.channelOwnerUnbind': {
-    params: { botId: string; channelKey: string; ownerId: string }
-    result: { ok: true }
   }
   /** Adds a webhook entry; the result holds its secret, which nothing shows again. */
   'bots.webhookCreate': {
@@ -4262,8 +4177,6 @@ export interface HostContract
     params: { sessionId: string; entryId: string }
     result: { interrupted: boolean }
   }
-  /** Sends a message plugins changed again as the user wrote it, queued while a turn runs. */
-  'sessions.sendOriginal': { params: { sessionId: string; entryId: string }; result: void }
   /**
    * Sends the message of the latest turn again as it was, where that turn ended with an empty
    * reply; `entryId` is its `turn_end`. Refused while a turn runs.
@@ -5070,14 +4983,6 @@ export interface HostContract
   // Off: no index and no memory tools, and each harness keeps its own memory as it had it.
   'memory.setEnabled': { params: { enabled: boolean }; result: void }
   'memory.setBotEnabled': { params: { enabled: boolean }; result: void }
-  // Updates per-layer memory backend routing (`defaultBackend` + optional `layerOverrides`),
-  // supporting either full replacement config or a backward-compatible incremental `patch`.
-  'memory.setProviders': { params: MemoryProvidersUpdate; result: MemoryProvidersConfig }
-  // Probes live health, counts, and quota for `'builtin'` or an installed memory backend plugin.
-  'memory.backendStatus': {
-    params: { backendId: MemoryBackendId }
-    result: MemoryBackendStatusResponse
-  }
   // What the agents' own memories hold for projects Kettu knows, not yet imported.
   'memory.importScan': { params: void; result: MemoryImportScan }
   // Copies those sources into their projects' memory; `global` names the entries the user ticked
@@ -5459,7 +5364,6 @@ export const HOST_METHODS = [
   'market.mcpToolChanges',
   'market.mcpToolDiff',
   'market.acceptMcpTools',
-  'market.ownPlugins',
   'market.skills',
   'market.skillRepository',
   'market.addSkill',
@@ -5526,8 +5430,6 @@ export const HOST_METHODS = [
   'market.unpinField',
   'market.checkZipPublish',
   'market.discardPublishStaging',
-  'market.convertFolder',
-  'market.convertListing',
   'market.publishFolder',
   'projects.list',
   'projects.refreshMissing',
@@ -5666,7 +5568,6 @@ export const HOST_METHODS = [
   'sessions.discardUnqueued',
   'sessions.steer',
   'sessions.interruptSteer',
-  'sessions.sendOriginal',
   'sessions.retryEmpty',
   'sessions.sendNow',
   'sessions.resumeQueue',
@@ -5716,7 +5617,6 @@ export const HOST_METHODS = [
   'bots.requests',
   'bots.keptWork',
   'bots.webhookCalls',
-  'bots.channelGroups',
   'bots.show',
   'bots.create',
   'bots.update',
@@ -5768,17 +5668,7 @@ export const HOST_METHODS = [
   ...BOT_REMOTE_HANDOFF_METHODS,
   'bots.detachSession',
   'bots.copyAsMySession',
-  'bots.channelsList',
-  'bots.channelConfigure',
-  'bots.channelBind',
   'bots.grantConfirm',
-  'bots.channelTest',
-  'bots.channelPairStart',
-  'bots.channelConnect',
-  'bots.channelDisconnect',
-  'bots.channelOwnerUnbind',
-  'bots.channelGroupAnswer',
-  'bots.channelGroupRemove',
   'bots.channelReplyAnswer',
   'bots.webhookCreate',
   'bots.webhookUpdate',
@@ -5792,7 +5682,6 @@ export const HOST_METHODS = [
   'bots.spaceAdd',
   'bots.memoryProposals',
   'bots.answerMemoryProposal',
-  ...PLUGIN_METHODS,
   'links.preview',
   'commands.list',
   'roles.list',
@@ -6056,8 +5945,6 @@ export const HOST_METHODS = [
   'memory.moveToGlobal',
   'memory.setEnabled',
   'memory.setBotEnabled',
-  'memory.setProviders',
-  'memory.backendStatus',
   'memory.importScan',
   'memory.import',
   'computer.stop',
@@ -6195,7 +6082,6 @@ export type HostEvent =
   | { type: 'market.skillTerminalChanged' }
   // How many files of a catalog skill the host has read, a few times a second while it reads them.
   | { type: 'market.skillProgress'; id: string; done: number; total: number }
-  | { type: 'market.pluginProgress'; id: string; done: number; total: number }
   | { type: 'market.mcpCheckChanged'; serverId: string; check: McpCheck }
   | { type: 'market.mcpToolsChanged'; serverId: string; changes: McpToolChanges | null }
   | { type: 'market.keysChanged' } // the Marketplace's keys changed; a page showing them reads again
@@ -6203,10 +6089,6 @@ export type HostEvent =
   | { type: 'market.publishedChanged' }
   // To the windows showing a session: its agent's open_settings, Settings at a row.
   | { type: 'settings.open'; section: CatalogSection; item: string | null; row: string }
-  | PluginEvent
-  | PluginUiEvent
-  | PluginFrameToldEvent
-  | PluginViewChangedEvent // a plugin has new data for its views; a window showing one reads it again
   | { type: 'memory.changed' } // Kettu's memory or its switch changed; a page showing it reads again
   | { type: 'cards.changed' } // The cards for replies changed; a view of them reads them again
   // A server's sign-in changed; `loginId` and `error` close a Connect the window started.
@@ -6282,7 +6164,6 @@ export type HostEvent =
   | { type: 'bot.requestsRemoved'; botId: string; requestIds: string[] }
   | BotRemoteHandoffEvent
   | { type: 'bot.memoryProposals'; botId: string; proposals: BotMemoryProposal[] } // Bot memories waiting for the user
-  | { type: 'bot.channelsChanged'; channels: BotChannelView[] } // Plugin Bot channel states or config changed
   | { type: 'bot.targetsChanged' } // This computer's target metadata (such as its display name) changed
   // To the port of the desktop app that sent the turn: a call for its main to run on the session's
   // page, answered by `browser.answer`.

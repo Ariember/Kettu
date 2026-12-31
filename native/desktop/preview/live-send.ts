@@ -89,12 +89,7 @@ export class LiveSends {
       ...(remote
         ? {
             scope,
-            messageFp: fingerprint([
-              message.text,
-              message.attachments,
-              message.pluginMentions,
-              message.terminalRefs,
-            ]),
+            messageFp: fingerprint([message.text, message.attachments, message.terminalRefs]),
             optionsFp: fingerprint([method, options]),
             candidateRequestId: randomUUID(),
           }

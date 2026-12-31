@@ -9,7 +9,6 @@ use super::{
     ATTACHMENT_LIMIT, Attachment, AttachmentKind, Composer, SessionComposerState, Theme, Workbench,
     format_bytes, host_attachment_notice, mentions::TerminalMentionRef, row,
 };
-use crate::market_live::contributions::model::PluginMentionRef;
 use gpui::{App, Context, Div, Image, ObjectFit, Window, div, prelude::*, px};
 pub(crate) use host_sync::{
     AttachmentHeldReply, AttachmentInspector, AttachmentInspectorKind, AttachmentUpdateReply,
@@ -43,7 +42,6 @@ pub(super) struct ReturnedDraft {
     text: String,
     items: Vec<Attachment>,
     quotes: Vec<super::draft_quotes::DraftQuote>,
-    plugin_mentions: Vec<PluginMentionRef>,
 }
 
 impl ReturnedDraft {
@@ -51,7 +49,6 @@ impl ReturnedDraft {
         !self.text.trim().is_empty()
             || self.items.iter().any(attachment_has_content)
             || !self.quotes.is_empty()
-            || !self.plugin_mentions.is_empty()
     }
 }
 
@@ -71,8 +68,6 @@ pub(crate) struct Submission {
     pub(crate) text: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     attachments: Vec<Selection>,
-    #[serde(skip_serializing_if = "Vec::is_empty", rename = "pluginMentions")]
-    plugin_mentions: Vec<PluginMentionRef>,
     #[serde(skip_serializing_if = "Vec::is_empty", rename = "terminalRefs")]
     terminal_refs: Vec<TerminalMentionRef>,
     #[serde(skip_serializing_if = "Vec::is_empty", rename = "hostMentions")]
@@ -97,7 +92,6 @@ impl Submission {
             reply_card: None,
             text,
             attachments: Vec::new(),
-            plugin_mentions: Vec::new(),
             terminal_refs: Vec::new(),
             host_mentions: Vec::new(),
             quick_reply: None,
@@ -110,7 +104,6 @@ impl Submission {
         raw: String,
         items: Vec<Attachment>,
         quotes: Vec<super::draft_quotes::DraftQuote>,
-        plugin_mentions: Vec<PluginMentionRef>,
     ) -> Self {
         let attachments = items
             .iter()
@@ -120,7 +113,6 @@ impl Submission {
         Self {
             text: raw.clone(),
             attachments,
-            plugin_mentions: plugin_mentions.clone(),
             terminal_refs: Vec::new(),
             host_mentions: Vec::new(),
             quick_reply: None,
@@ -130,7 +122,6 @@ impl Submission {
                 text: raw,
                 items,
                 quotes,
-                plugin_mentions,
             })),
         }
     }
@@ -151,29 +142,6 @@ impl Submission {
 
     pub(super) fn with_terminal_refs(mut self, terminal_refs: Vec<TerminalMentionRef>) -> Self {
         self.terminal_refs = terminal_refs;
-        self
-    }
-
-    pub(super) fn with_plugin_mentions(
-        mut self,
-        raw: &str,
-        live: bool,
-        plugin_mentions: Vec<PluginMentionRef>,
-    ) -> Self {
-        if plugin_mentions.is_empty() {
-            return self;
-        }
-        self.plugin_mentions = plugin_mentions.clone();
-        if let Some(draft) = self.draft.as_mut() {
-            draft.plugin_mentions = plugin_mentions;
-        } else if live {
-            self.draft = Some(Box::new(ReturnedDraft {
-                text: raw.to_owned(),
-                items: Vec::new(),
-                quotes: Vec::new(),
-                plugin_mentions,
-            }));
-        }
         self
     }
 
@@ -263,7 +231,6 @@ impl Submission {
         Ok(Self {
             text,
             attachments,
-            plugin_mentions: Vec::new(),
             terminal_refs: Vec::new(),
             host_mentions: Vec::new(),
             quick_reply: None,
@@ -274,7 +241,6 @@ impl Submission {
                     text: raw.to_owned(),
                     items: items.to_vec(),
                     quotes: quotes.to_vec(),
-                    plugin_mentions: Vec::new(),
                 })
             }),
         })
@@ -348,11 +314,7 @@ impl SessionComposerState {
             || self.returned.iter().any(ReturnedDraft::has_content)
     }
 
-    fn receive(
-        &mut self,
-        draft: ReturnedDraft,
-        occupied: bool,
-    ) -> Option<(String, Vec<PluginMentionRef>)> {
+    fn receive(&mut self, draft: ReturnedDraft, occupied: bool) -> Option<String> {
         if occupied
             || !self.attachments.is_empty()
             || !self.quotes.is_empty()
@@ -366,31 +328,22 @@ impl SessionComposerState {
         self.attachments = draft.items;
         self.quotes.clear();
         self.quotes.restore(draft.quotes);
-        Some((draft.text, draft.plugin_mentions))
+        Some(draft.text)
     }
 
-    fn restore_next(
-        &mut self,
-        text: String,
-        current_mentions: Vec<PluginMentionRef>,
-    ) -> Option<(String, Vec<PluginMentionRef>)> {
+    fn restore_next(&mut self, text: String) -> Option<String> {
         let draft = self.returned.pop_front()?;
         let items = std::mem::replace(&mut self.attachments, draft.items);
         let quotes = self.quotes.take_all();
         self.quotes.restore(draft.quotes);
-        if !items.is_empty()
-            || !quotes.is_empty()
-            || !text.is_empty()
-            || !current_mentions.is_empty()
-        {
+        if !items.is_empty() || !quotes.is_empty() || !text.is_empty() {
             self.returned.push_back(ReturnedDraft {
                 text,
                 items,
                 quotes,
-                plugin_mentions: current_mentions,
             });
         }
-        Some((draft.text, draft.plugin_mentions))
+        Some(draft.text)
     }
 }
 
@@ -841,8 +794,7 @@ impl Workbench {
             if (self.live.is_none() && state.quotes.is_empty())
                 || (state.selecting.is_none()
                     && state.attachments.is_empty()
-                    && state.quotes.is_empty()
-                    && message.plugin_mentions.is_empty())
+                    && state.quotes.is_empty())
             {
                 self.return_draft(id, message.text, window, cx);
                 self.note_live_draft_recovered(id, cx);
@@ -852,7 +804,6 @@ impl Workbench {
                 text: message.text,
                 items: Vec::new(),
                 quotes: Vec::new(),
-                plugin_mentions: message.plugin_mentions,
             }
         };
         let occupied = if self.active == id {
@@ -861,16 +812,12 @@ impl Workbench {
             !self.sessions[id].draft.is_empty()
         };
         let state = self.composer.drafts.get_mut(self.active, id);
-        if let Some((text, plugin_mentions)) = state.receive(draft, occupied) {
+        if let Some(text) = state.receive(draft, occupied) {
             if self.active == id {
                 self.sessions[id].draft = text.clone();
                 self.composer.set_value(text, window, cx);
             } else {
                 self.sessions[id].draft = text;
-            }
-            if !plugin_mentions.is_empty() {
-                let draft_key = self.draft_key_for_session_row(id);
-                self.restore_market_contributions_draft_mentions(&draft_key, plugin_mentions);
             }
             self.note_live_draft_recovered(id, cx);
         }
@@ -882,20 +829,9 @@ impl Workbench {
             return;
         }
         let text = self.composer.value(cx);
-        let draft_key = self.active_contributions_draft_key();
-        let current_mentions = self.peek_market_contributions_draft_mentions(&draft_key, &text);
-        let Some((restored, restored_mentions)) = self
-            .composer
-            .drafts
-            .current
-            .restore_next(text, current_mentions)
-        else {
+        let Some(restored) = self.composer.drafts.current.restore_next(text) else {
             return;
         };
-        self.clear_market_contributions_draft_mentions(&draft_key);
-        if !restored_mentions.is_empty() {
-            self.restore_market_contributions_draft_mentions(&draft_key, restored_mentions);
-        }
         self.sessions[self.active].draft = restored.clone();
         self.composer.set_value(restored, window, cx);
         self.note_live_draft_recovered(self.active, cx);
@@ -1275,26 +1211,17 @@ mod tests {
         assert_eq!(state.receive(draft.clone(), true), None);
         assert!(state.attachments.is_empty());
         assert_eq!(
-            state
-                .restore_next("next".into(), Vec::new())
-                .map(|(text, _)| text)
-                .as_deref(),
+            state.restore_next("next".into()).as_deref(),
             Some("  raw  ")
         );
         assert_eq!(state.attachments, original);
         assert_eq!(
-            state
-                .restore_next("updated".into(), Vec::new())
-                .map(|(text, _)| text)
-                .as_deref(),
+            state.restore_next("updated".into()).as_deref(),
             Some("next")
         );
         assert!(state.attachments.is_empty());
         assert_eq!(
-            state
-                .restore_next(String::new(), Vec::new())
-                .map(|(text, _)| text)
-                .as_deref(),
+            state.restore_next(String::new()).as_deref(),
             Some("updated")
         );
         assert_eq!(state.attachments, original);
@@ -1303,10 +1230,7 @@ mod tests {
         assert_eq!(state.returned.len(), 1);
         let mut empty = SessionComposerState::default();
         assert_eq!(
-            empty
-                .receive(draft.clone(), false)
-                .map(|(text, _)| text)
-                .as_deref(),
+            empty.receive(draft.clone(), false).as_deref(),
             Some("  raw  ")
         );
         assert_eq!(empty.attachments, original);
@@ -1316,52 +1240,6 @@ mod tests {
         };
         assert_eq!(selecting.receive(draft, false), None);
         assert!(selecting.attachments.is_empty());
-    }
-
-    #[test]
-    fn failed_send_preserves_and_restores_plugin_mentions() {
-        let mention = PluginMentionRef {
-            plugin_id: "p112233445566".into(),
-            source: "issues".into(),
-            item: "ENG-42".into(),
-            word: "ENG-42".into(),
-            name: "Fix GPUI scroll anchor".into(),
-        };
-        let message = Submission::compose("Check @ENG-42", &[], &[], true, theme())
-            .unwrap()
-            .with_plugin_mentions("Check @ENG-42", true, vec![mention.clone()]);
-        assert_eq!(
-            to_value(Request::Prompt {
-                text: message.clone()
-            })
-            .unwrap(),
-            json!({
-                "op": "prompt",
-                "text": "Check @ENG-42",
-                "pluginMentions": [{
-                    "pluginId": "p112233445566",
-                    "source": "issues",
-                    "item": "ENG-42",
-                    "word": "ENG-42",
-                    "name": "Fix GPUI scroll anchor"
-                }]
-            })
-        );
-        let draft = *message.draft.unwrap();
-        let mut state = SessionComposerState::default();
-        assert_eq!(state.receive(draft.clone(), true), None);
-        let (restored_text, restored_mentions) =
-            state.restore_next("other".into(), Vec::new()).unwrap();
-        assert_eq!(restored_text, "Check @ENG-42");
-        assert_eq!(restored_mentions, vec![mention.clone()]);
-        let (swapped_text, swapped_mentions) = state
-            .restore_next("Check @ENG-42".into(), restored_mentions)
-            .unwrap();
-        assert_eq!(swapped_text, "other");
-        assert!(swapped_mentions.is_empty());
-        let (back_text, back_mentions) = state.restore_next(String::new(), Vec::new()).unwrap();
-        assert_eq!(back_text, "Check @ENG-42");
-        assert_eq!(back_mentions, vec![mention]);
     }
 
     #[test]
@@ -1422,19 +1300,19 @@ mod tests {
         assert!(state.has_unsent_draft());
 
         // Restore atomically swaps current text into `returned` and brings back the quote chip.
-        let (restored_text, _) = state.restore_next("新草稿".into(), Vec::new()).unwrap();
+        let restored_text = state.restore_next("新草稿".into()).unwrap();
         assert_eq!(restored_text, "请解释原因");
         assert_eq!(state.quotes.items(), std::slice::from_ref(&quote));
 
         // Swapping back restores "新草稿" and puts the quote draft back into `returned`.
-        let (swapped_text, _) = state.restore_next("请解释原因".into(), Vec::new()).unwrap();
+        let swapped_text = state.restore_next("请解释原因".into()).unwrap();
         assert_eq!(swapped_text, "新草稿");
         assert!(state.quotes.is_empty());
         assert_eq!(state.returned.len(), 1);
 
         // Receiving into an empty state restores text and quote chips immediately.
         let mut empty = SessionComposerState::default();
-        let (immediate_text, _) = empty.receive(draft, false).unwrap();
+        let immediate_text = empty.receive(draft, false).unwrap();
         assert_eq!(immediate_text, "请解释原因");
         assert_eq!(empty.quotes.items(), &[quote]);
         assert!(empty.has_unsent_draft());
@@ -1460,7 +1338,6 @@ mod tests {
             text: "   ".into(),
             items: Vec::new(),
             quotes: Vec::new(),
-            plugin_mentions: Vec::new(),
         });
         assert!(!drafts.current.has_unsent_draft());
 
@@ -1507,7 +1384,6 @@ mod tests {
             text: "retry me".into(),
             items: Vec::new(),
             quotes: Vec::new(),
-            plugin_mentions: Vec::new(),
         });
         assert!(
             drafts

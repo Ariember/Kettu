@@ -8,7 +8,6 @@ import { MAX_PINNED_MODELS } from '@shared/agent-host'
 import { logFolder } from '@shared/log/process-log'
 import { ARTIFACT_RECORDS, type HostUpdatesUnavailableReason } from '@shared/remote/host-admin'
 import { AGENTS_FOLDER, KETTU_HOME_FOLDER } from '@shared/storage'
-import { PLUGIN_THEMES_FILE } from '@shared/plugin-themes'
 import { BUILTIN_THEME_ID } from '@shared/themes'
 import { AgentFolders } from '../host-services/agent-folders'
 import { Avatars } from '../host-services/avatars'
@@ -23,7 +22,6 @@ import { t } from '../host-services/i18n'
 import type { SettingsListener, SettingsStore } from '../host-services/settings'
 import { nodeSystemNameForRun } from '../host-services/system-name'
 import {
-  readPluginThemes,
   readThemeFolder,
   readThemeSources,
   readThemeTweaksFolder,
@@ -165,7 +163,6 @@ export async function startDaemonAdmin({
   const themesDir = path.join(dataPath, 'themes')
   const themeTweaksDir = path.join(dataPath, 'theme-tweaks')
   const sourcesFile = path.join(dataPath, 'theme-sources.json')
-  const pluginFile = path.join(dataPath, PLUGIN_THEMES_FILE)
   let admin: HostAdmin | null = null
   const avatarFetch = proxiedFetch(
     () => settings.get().proxy,
@@ -176,25 +173,20 @@ export async function startDaemonAdmin({
   const themes =
     sharedThemes ??
     (await (async () => {
-      const [themeFolder, themeSources, pluginThemes] = await Promise.all([
+      const [themeFolder, themeSources] = await Promise.all([
         readThemeFolder(themesDir),
         readThemeSources(sourcesFile),
-        readPluginThemes(pluginFile),
       ])
       const initialTweaks = await readThemeTweaksFolder(
         themeTweaksDir,
-        (id) =>
-          themeFolder.installed.find((item) => item.id === id) ??
-          pluginThemes.installed.find((item) => item.id === id) ??
-          null,
-        (id) => themeFolder.packageRoots?.get(id) ?? pluginThemes.packageRoots?.get(id) ?? null,
+        (id) => themeFolder.installed.find((item) => item.id === id) ?? null,
+        (id) => themeFolder.packageRoots?.get(id) ?? null,
       )
-      return new ThemeStore(themeFolder, themeSources, pluginThemes, BUILTIN_THEME_ID, {
+      return new ThemeStore(themeFolder, themeSources, BUILTIN_THEME_ID, {
         dir: themesDir,
         tweaksDir: themeTweaksDir,
         initialTweaks,
         sourcesFile,
-        pluginFile,
         // The daemon has no window to show a theme in; each device shows the one it chose.
         select: () => {},
         changed: () => admin?.themesChanged(themes.hostThemes()),

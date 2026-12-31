@@ -13,7 +13,6 @@ export const guardrailEntries = {
     keywords: 'general.toolLoopAbortCap.keywords',
     part: 'host',
     access: 'ask',
-    plugins: 'closed',
     warning: 'agentSettings.warning.toolLoopAbortCap',
     kind: 'choice',
     options: [

@@ -17,6 +17,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use kettu_host_core::transport::transfer::{
+    DEFAULT_CHUNK_BYTES, MAX_ASSEMBLER_BYTES, MAX_CHUNK_BYTES, MAX_UPLOAD_READ_BYTES,
+    TransferError, TransferResult, parse_safe_u64,
+};
 use napi::Status;
 use napi::bindgen_prelude::Error;
 
@@ -31,103 +35,20 @@ pub use upload::{
     transfer_clear_uploads, transfer_open_part_writer, transfer_open_upload_temp,
 };
 
-pub(crate) const DEFAULT_CHUNK_BYTES: usize = 64 * 1024;
-pub(crate) const MAX_CHUNK_BYTES: usize = 1024 * 1024;
-pub(crate) const MAX_ASSEMBLER_BYTES: usize = 64 * 1024 * 1024;
-pub(crate) const MAX_UPLOAD_READ_BYTES: usize = 64 * 1024 * 1024;
-pub(crate) const MAX_SAFE_JS_INT_F64: f64 = 9_007_199_254_740_991.0;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum TransferError {
-    InvalidArg(&'static str),
-    OutsideProject,
-    RealpathMismatch,
-    NotFound,
-    Forbidden,
-    IsDirectory,
-    NotFile,
-    OffsetExceedsSize,
-    EndedEarly {
-        sent: u64,
-        expected: u64,
-    },
-    SizeOverflow,
-    SizeMismatch {
-        received: u64,
-        expected: u64,
-    },
-    PersistedSizeMismatch {
-        expected: u64,
-        actual: u64,
-    },
-    CollisionLimit,
-    Closed,
-    Io {
-        code: &'static str,
-        detail: &'static str,
-    },
-}
-
-impl TransferError {
-    pub(crate) fn from_io(err: &io::Error, detail: &'static str) -> Self {
-        Self::Io {
-            code: os_error_code(err),
-            detail,
-        }
-    }
-
-    pub(crate) fn into_napi(self) -> Error {
-        // Error strings are surfaced across N-API and may reach logs or remote peers.
-        // Never include raw filesystem paths or payload bytes here.
-        match self {
-            Self::InvalidArg(msg) => Error::new(Status::InvalidArg, msg),
-            Self::OutsideProject => {
-                Error::from_reason("TRANSFER_OUTSIDE_PROJECT: File path escapes project root")
-            }
-            Self::RealpathMismatch => Error::from_reason(
-                "TRANSFER_REALPATH_MISMATCH: File path changed after authorization",
-            ),
-            Self::NotFound => Error::from_reason("TRANSFER_NOT_FOUND: File not found"),
-            Self::Forbidden => Error::from_reason("TRANSFER_FORBIDDEN: Permission denied"),
-            Self::IsDirectory => {
-                Error::from_reason("TRANSFER_IS_DIRECTORY: Target path is a directory")
-            }
-            Self::NotFile => {
-                Error::from_reason("TRANSFER_NOT_FILE: Target path is not a regular file")
-            }
-            Self::OffsetExceedsSize => {
-                Error::from_reason("TRANSFER_OFFSET_EXCEEDS_SIZE: offset exceeds file size")
-            }
-            Self::EndedEarly { sent, expected } => Error::from_reason(format!(
-                "TRANSFER_ENDED_EARLY: File ended early while reading (sent {sent} of {expected} bytes)"
-            )),
-            Self::SizeOverflow => {
-                Error::from_reason("TRANSFER_SIZE_OVERFLOW: Received more bytes than declared size")
-            }
-            Self::SizeMismatch { received, expected } => Error::from_reason(format!(
-                "TRANSFER_SIZE_MISMATCH: Incomplete transfer: received {received} of {expected} bytes"
-            )),
-            Self::PersistedSizeMismatch { expected, actual } => Error::from_reason(format!(
-                "TRANSFER_PERSISTED_SIZE_MISMATCH: Persisted file size mismatch: expected {expected} bytes on disk, found {actual}"
-            )),
-            Self::CollisionLimit => Error::from_reason(
-                "TRANSFER_COLLISION_LIMIT: Too many filename collisions in target directory",
-            ),
-            Self::Closed => Error::from_reason("TRANSFER_CLOSED: Transfer handle is closed"),
-            Self::Io { code, detail } => {
-                Error::from_reason(format!("TRANSFER_IO:{code}: {detail}"))
-            }
-        }
+pub(crate) fn transfer_error_from_io(err: &io::Error, detail: &'static str) -> TransferError {
+    TransferError::Io {
+        code: os_error_code(err),
+        detail,
     }
 }
 
-pub(crate) type TransferResult<T> = std::result::Result<T, TransferError>;
-
-pub(crate) fn parse_safe_u64(value: f64, msg: &'static str) -> TransferResult<u64> {
-    if !value.is_finite() || value < 0.0 || value > MAX_SAFE_JS_INT_F64 || value.fract() != 0.0 {
-        return Err(TransferError::InvalidArg(msg));
+pub(crate) fn transfer_error_into_napi(err: TransferError) -> Error {
+    // Error strings are surfaced across N-API and may reach logs or remote peers.
+    // Never include raw filesystem paths or payload bytes here.
+    match err {
+        TransferError::InvalidArg(msg) => Error::new(Status::InvalidArg, msg),
+        other => Error::from_reason(other.reason()),
     }
-    Ok(value as u64)
 }
 
 pub(crate) fn canonicalize_strip(path: &Path) -> io::Result<String> {
@@ -171,7 +92,7 @@ impl<T: Send + 'static> FileWorker<T> {
         operation: impl FnOnce(&mut T, &AtomicBool) -> TransferResult<U> + Send + 'static,
     ) -> napi::Result<U> {
         if self.is_cancelled() {
-            return Err(TransferError::Closed.into_napi());
+            return Err(transfer_error_into_napi(TransferError::Closed));
         }
         let mut slot = self.slot.clone().lock_owned().await;
         let cancelled = self.cancelled.clone();
@@ -190,7 +111,7 @@ impl<T: Send + 'static> FileWorker<T> {
         })
         .await
         .map_err(|_| Error::from_reason("TRANSFER_IO:EIO: File transfer task failed"))?
-        .map_err(TransferError::into_napi)
+        .map_err(transfer_error_into_napi)
     }
 
     async fn close(
@@ -210,7 +131,7 @@ impl<T: Send + 'static> FileWorker<T> {
         })
         .await
         .map_err(|_| Error::from_reason("TRANSFER_IO:EIO: File transfer close failed"))?
-        .map_err(TransferError::into_napi)
+        .map_err(transfer_error_into_napi)
     }
 }
 
@@ -228,14 +149,15 @@ impl<T: Send + 'static> Drop for FileWorker<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::assembler::ByteAssembler;
     use super::download::{DownloadOpenParams, DownloadState};
     use super::upload::{
-        PartWriterParams, WriterState, clear_uploads_sync, format_collision_filename,
-        open_part_writer_sync, open_upload_temp_sync,
+        PartWriterParams, WriterState, clear_uploads_sync, open_part_writer_sync,
+        open_upload_temp_sync,
     };
     use super::*;
-    use sha2::{Digest, Sha256};
+    use kettu_host_core::transport::transfer::{
+        ByteAssembler, format_collision_filename, sha256_hex,
+    };
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -248,16 +170,6 @@ mod tests {
         ));
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
-    }
-
-    fn sha256_hex(bytes: &[u8]) -> String {
-        let digest = Sha256::digest(bytes);
-        let mut out = String::with_capacity(64);
-        for b in digest {
-            use std::fmt::Write as _;
-            let _ = write!(&mut out, "{b:02x}");
-        }
-        out
     }
 
     #[test]

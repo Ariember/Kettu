@@ -1,6 +1,6 @@
 // `.kettu/listing.json`, the optional file in a listing's folder for what its own manifest has no
 // place for, and the per-language READMEs every kind of listing may carry. Both are read the same
-// way for plugins, skills, MCP servers, workflows, themes and avatar packs.
+// way for skills, MCP servers, workflows, themes, avatar packs and cards.
 
 import {
   languageTag,

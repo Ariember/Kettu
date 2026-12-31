@@ -12,7 +12,7 @@
 
 1. 把验证过的提交推到 `main`，打开 [Actions → Release](https://github.com/Ariember/Oinas/actions/workflows/release.yml)，点击 **Run workflow**，选择 `main`。
 2. 在 `version` 填入新版本号，例如 `1.2.3`。工作流只在构建目录中设置版本号，发布时为该提交打上 `v1.2.3` 标签。只想试打包时，留空版本号并保持 `publish` 未勾选，在运行记录里下载构建产物。
-3. 按下表选择 `target`，默认是 `win32-x64`。选择 `all` 同时构建六个安装包，选择 `full-signed` 还会附带协议桥和已签名的插件清单。`channel` 选正式版 `stable` 或预发布版 `beta`，发布说明 `notes` 可留空。
+3. 按下表选择 `target`，默认是 `win32-x64`。选择 `all` 同时构建六个安装包，选择 `full-signed` 还会附带协议桥和已签名的原生组件清单。`channel` 选正式版 `stable` 或预发布版 `beta`，发布说明 `notes` 可留空。
 4. 运行工作流。默认生成[发布草稿](https://github.com/Ariember/Oinas/releases)，核对安装包和 `sha256sums.txt` 后点击 **Publish release**。如需测试和上传成功后自动发布，在启动时勾选 `publish`。
 
 | 桌面系统 | x64 目标     | ARM64 目标     | 安装包                   |
@@ -80,7 +80,7 @@
 
 ### 许可证、依赖与商标边界
 
-- **开源协议与 CLA**：本仓库代码采用 [AGPL-3.0](./LICENSE) 许可（含 [LICENSE-EXCEPTION](./LICENSE-EXCEPTION) 中的 affectUI 附加许可；`packages/plugin-api` 采用 [MIT](./packages/plugin-api/LICENSE)）。签署 [KettuAI CLA](https://github.com/KettuAI/.github/blob/main/CLA.md) 后，你仍保留自己代码的著作权，同时向项目方授予开源及商业再授权所需的许可。
+- **开源协议与 CLA**：本仓库代码采用 [AGPL-3.0](./LICENSE) 许可（含 [LICENSE-EXCEPTION](./LICENSE-EXCEPTION) 中的 affectUI 附加许可）。签署 [KettuAI CLA](https://github.com/KettuAI/.github/blob/main/CLA.md) 后，你仍保留自己代码的著作权，同时向项目方授予开源及商业再授权所需的许可。
 - **第三方依赖与代码复用**：未经维护者在 Issue 中提前同意，禁止新增第三方依赖；新依赖与复用代码仅限 MIT / Apache-2.0 / BSD / ISC 等宽松商业友好协议，严禁搬运外部 GPL/AGPL 或无许可证代码。
 - **商标声明**：Kettu 名称、Logo 及官方品牌资产归 KettuAI 所有，修改后的衍生分发不得冒用官方名义。
 

@@ -55,12 +55,11 @@ import { listingTextIssues } from '@shared/listing-locale'
 import type { PublishListingFacts } from '@shared/listing-manifest'
 import type { ListingOrigins } from '@shared/market-inspect'
 import type { Platform } from '@shared/platform'
-import type { PluginConverted } from '@shared/plugin-convert'
 import { WORKFLOW_FILE_BYTES } from '@shared/workflow'
 import type { MarketPublishAsk, MarketPublishChange, MarketPublishOutcome } from '@shared/thread'
 import type { Caller } from '../artifacts/tools'
 import { HostError } from '../errors'
-import { checkPreviewImage } from '../plugins/icon'
+import { checkPreviewImage } from '../image-validation'
 import { t } from '../i18n'
 import { pathKey } from '../paths'
 import { writeFileAtomic } from '../storage'
@@ -77,7 +76,6 @@ import { lineChanges, lineList } from './line-changes'
 import { numbered, picksVersion } from './version-number'
 import { forAgent, problemOf, problemWith } from './localized-error'
 import { MarketCallError } from './market-call-error'
-import type { PluginConverter } from './plugin-conversions'
 import { pickScreenshots, showScreenshots } from './publish-screenshots'
 import {
   checkFolder,
@@ -86,21 +84,18 @@ import {
   skillFileOf,
   type CheckedFile,
   type FolderCheck,
-  type IconNote,
 } from './publish-check'
 import type { NewDraft, PublishedVersion } from './publish-drafts'
 import type { GateAction, GateDecision } from '../permission-gates'
 
 export const MARKET_CHECK = 'marketplace_check'
-export const MARKET_CONVERT = 'marketplace_convert'
 export const MARKET_PUBLISH = 'marketplace_publish'
 export const MARKET_MINE = 'marketplace_mine'
 export const MARKET_UNLIST = 'marketplace_unlist'
 export const MARKET_DELETE = 'marketplace_delete'
 /**
  * They run without the agent's own permission prompt: check and mine only read, and publish,
- * unlist and delete wait for the user in Kettu's card, so the card is the only ask. Convert writes
- * a folder, so it keeps the agent's own prompt.
+ * unlist and delete wait for the user in Kettu's card, so the card is the only ask.
  */
 export const MARKET_AUTO_ALLOW = [
   MARKET_CHECK,
@@ -151,20 +146,15 @@ export const MARKET_TOOLS: Tool[] = [
     description:
       'Checks a folder before it is published to the Kettu Marketplace, uploading nothing. It ' +
       'tells what the folder is (a skill with SKILL.md, a workflow with workflow.yaml and an ' +
-      'optional README.md, an MCP server with server.json, an MCP bundle .mcpb file, or a ' +
-      'plugin with plugin.json), its name, description and version, the files that would ' +
-      'upload and their size, what an install adds and runs (for a workflow, its steps, those ' +
-      'that wait for the user and the MCP servers and Skills they name; for a plugin, its ' +
-      'skills, servers, commands, roles and workflows, and the permissions of its script (private ' +
-      'packages go live for the user right away once safety checks pass, while public script or ' +
-      'high-risk plugins go to manual review), and whether the Marketplace shows its icon, ' +
-      'assets/icon.png, .webp or .jpg, square, 256 to 1024 px and at most 512 KB, which never ' +
-      'keeps it from being published), whether the user published it before, and ' +
-      'every problem that keeps it from being published, such as a missing field, a ' +
-      'workflow.yaml the workflow format refuses, too many files or a secret in a file. A ' +
-      'Claude Code or Codex plugin is not published as it is: convert it with ' +
-      'marketplace_convert. Fix the problems, then check again. Pass path, or for a task’s ' +
-      'workflow Oinas asked you to publish, workflow and from_task.',
+      'optional README.md, an MCP server with server.json, an MCP bundle .mcpb file, a theme ' +
+      'with theme.json, a Bot avatar pack with avatars.json, or a reply card with card.json), ' +
+      'its name, description and version, the files that would upload and their size, what an ' +
+      'install adds and runs (for a workflow, its steps, those that wait for the user and the ' +
+      'MCP servers and Skills they name), whether the user published it before, and every ' +
+      'problem that keeps it from being published, such as a missing field, a workflow.yaml the ' +
+      'workflow format refuses, too many files or a secret in a file. Fix the problems, then ' +
+      'check again. Pass path, or for a task’s workflow Oinas asked you to publish, workflow ' +
+      'and from_task.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -175,32 +165,6 @@ export const MARKET_TOOLS: Tool[] = [
       additionalProperties: false,
     },
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-  },
-  {
-    name: MARKET_CONVERT,
-    title: 'Convert a Claude Code or Codex plugin to a Kettu plugin',
-    description:
-      'Turns the Claude Code or Codex plugin in a folder into a Kettu plugin and writes it to a ' +
-      'new folder next to it, leaving the original as it is. Skills are copied as they are, MCP ' +
-      'servers are written in the standard form, commands become Oinas commands and agents ' +
-      'become roles. Hooks do not come over: the result names each one left out and why, and ' +
-      'so it does anything else it could not carry. Then check the new folder with ' +
-      'marketplace_check and publish it; the user reviews what was converted in the publish ' +
-      'card. Publish it only when the user asked.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        path: {
-          type: 'string',
-          minLength: 1,
-          maxLength: PATH_CHARS,
-          description: 'The plugin’s folder, absolute or from the session’s folder.',
-        },
-      },
-      required: ['path'],
-      additionalProperties: false,
-    },
-    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   },
   {
     name: MARKET_PUBLISH,
@@ -402,12 +366,9 @@ export interface MarketToolsDeps {
    * workflow and that ended done; null for any other.
    */
   taskWorkflowFolder?(taskId: string): string | null
-  /** Converts harness plugins into Kettu plugins and remembers what each conversion left out. */
-  converter: Pick<PluginConverter, 'folder' | 'conversionOf'>
-  /** The Kettu version, which a plugin's own range of versions is checked against. */
+  /** The Oinas version for checking version requirements. */
   appVersion: string
   home: string
-  /** A plugin version's icon as a data URL, checked; without it Published shows no icons. */
   icon?(icon: MarketIcon | null | undefined): Promise<string | null>
 }
 
@@ -606,7 +567,6 @@ const KIND_NAMES: Record<PublishableKind, string> = {
   skill: 'skill',
   workflow: 'workflow',
   'mcp-server': 'MCP server',
-  'agent-plugin': 'plugin',
   theme: 'theme',
   'avatar-pack': 'Bot avatar pack',
   card: 'card for replies',
@@ -664,8 +624,6 @@ export class MarketTools {
       switch (name) {
         case MARKET_CHECK:
           return await this.check(caller, input)
-        case MARKET_CONVERT:
-          return await this.convert(caller, input)
         case MARKET_PUBLISH:
           return await this.publish(caller, input, deadline)
         case MARKET_MINE:
@@ -710,24 +668,12 @@ export class MarketTools {
         error: null,
         drafts: waiting(mine),
         origins,
-        icons: await this.iconsOf(mine),
+        icons: {},
       }
     } catch (error) {
       if (!(error instanceof MarketCallError)) throw error
       return { account, mine: null, error: userText(error.failure), drafts, origins }
     }
-  }
-
-  /** The account's plugins' icons as data URLs, by listing id. */
-  private async iconsOf(mine: MarketMine): Promise<Record<string, string>> {
-    const icon = this.deps.icon
-    if (!icon) return {}
-    const found = await Promise.all(
-      mine.listings
-        .filter((listing) => listing.kind === 'agent-plugin' && listing.icon)
-        .map(async (listing) => [listing.id, await icon(listing.icon)] as const),
-    )
-    return Object.fromEntries(found.filter((entry): entry is [string, string] => entry[1] !== null))
   }
 
   /**
@@ -765,7 +711,6 @@ export class MarketTools {
       ...(plan.listing && picksVersion(plan) ? { picksVersion: true } : {}),
       ...skillFileOf(plan.check),
       problems,
-      ...(plan.check.convertible ? { convertible: plan.check.convertible } : {}),
       ...(plan.check.candidates.length > 0 ? { candidates: plan.check.candidates } : {}),
     }
   }
@@ -1125,8 +1070,6 @@ export class MarketTools {
           `Needs Oinas ${check.minKettuVersion} or later (sets limits.parallel); older versions cannot read this workflow.`,
         )
       }
-      if (check.plugin) lines.push(...pluginLines(check.plugin))
-      if (check.icon) lines.push(iconLine(check.icon))
       if (check.theme?.hints) {
         lines.push(
           'Advice, which does not stop the publish:',
@@ -1154,17 +1097,10 @@ export class MarketTools {
     if (problems.length > 0) {
       lines.push('Problems to fix:', ...problems.map(problemLine))
     }
-    if (check.convertible) {
-      lines.push(
-        'Call marketplace_convert with this path for a Kettu plugin made from it, written to a ' +
-          'new folder next to this one, which stays as it is. Then check that folder.',
-      )
-    }
     return {
       content: [{ type: 'text', text: lines.join('\n') }],
       structuredContent: {
         ready: problems.length === 0,
-        ...(check.convertible ? { convertible: check.convertible } : {}),
         kind: check.kind,
         name: check.name,
         slug: check.slug,
@@ -1178,14 +1114,6 @@ export class MarketTools {
         limits: { files: limits.files, bytes: limits.bytes },
         adds: check.adds,
         runs: check.runs,
-        ...(check.plugin
-          ? {
-              script: check.plugin.script,
-              permissions: check.plugin.permissions,
-              leftOut: check.plugin.warnings,
-            }
-          : {}),
-        ...(check.icon ? { icon: check.icon } : {}),
         ...(check.theme?.hints ? { hints: forAgent(check.theme.hints) } : {}),
         ...(check.listing
           ? {
@@ -1195,34 +1123,6 @@ export class MarketTools {
             }
           : {}),
         problems: forAgent(problems),
-      },
-    }
-  }
-
-  /** Writes a Kettu plugin made from the harness plugin in a folder, next to it. */
-  private async convert(caller: Caller, input: unknown): Promise<CallToolResult> {
-    const o = fields(input, ['path'])
-    const given = text(o, 'path', PATH_CHARS, true)!
-    let converted: PluginConverted
-    try {
-      converted = await this.deps.converter.folder(path.resolve(this.where(caller), given))
-    } catch (error) {
-      if (error instanceof HostError) throw new Refusal('refused', error.message)
-      throw error
-    }
-    return {
-      content: [{ type: 'text', text: convertedLines(converted).join('\n') }],
-      structuredContent: {
-        path: converted.path,
-        name: converted.name,
-        from: converted.conversion.from,
-        carried: converted.conversion.carried,
-        leftOut: converted.conversion.leftOut.map(({ kind, name, message }) => ({
-          kind,
-          name,
-          reason: message,
-        })),
-        notes: converted.conversion.notes.map(({ name, message }) => ({ name, note: message })),
       },
     }
   }
@@ -1429,7 +1329,6 @@ export class MarketTools {
     return {
       ...(check.kind === 'workflow' ? await this.workflowOf(check, from) : {}),
       ...(check.minKettuVersion ? { minKettuVersion: check.minKettuVersion } : {}),
-      ...(check.plugin ? this.pluginOf(plan) : {}),
       ...(check.theme ? { theme: check.theme } : {}),
       action: 'publish',
       item: {
@@ -1458,20 +1357,6 @@ export class MarketTools {
         !plan.mine || plan.mine.publisher || !account
           ? null
           : { suggested: suggestHandle(account) },
-    }
-  }
-
-  /** What a Kettu plugin's card adds: its script, what an install leaves out, and a conversion. */
-  private pluginOf(plan: Plan): Pick<MarketAsk, 'plugin' | 'converted'> {
-    const contents = plan.check.plugin!
-    const converted = this.deps.converter.conversionOf(plan.target)
-    return {
-      plugin: {
-        script: contents.script,
-        permissions: contents.permissions,
-        notes: contents.warnings,
-      },
-      ...(converted ? { converted } : {}),
     }
   }
 
@@ -2329,64 +2214,6 @@ function workflowLines(adds: readonly PublishAdds[]): string[] {
   return lines
 }
 
-/** Whether the Marketplace would show the plugin's icon; a skipped icon never stops a publish. */
-function iconLine(icon: IconNote): string {
-  if (icon.result === 'passed') {
-    return `Icon: ${icon.path}, ${icon.note}; the Marketplace shows it from this version on.`
-  }
-  return (
-    `Icon skipped, which does not stop the publish: ${icon.note}. The Marketplace shows a ` +
-    'puzzle glyph for it until a version carries assets/icon.png, .webp or .jpg that is ' +
-    'square, 256 to 1024 px a side and at most 512 KB.'
-  )
-}
-
-/** A plugin's script with its permissions, and what an install would leave out, for the agent. */
-function pluginLines(plugin: NonNullable<FolderCheck['plugin']>): string[] {
-  const lines: string[] = []
-  if (plugin.script) {
-    lines.push(
-      `Runs a script, ${plugin.script.entry}, with ${
-        plugin.permissions.length > 0
-          ? `the permissions ${plugin.permissions.join(', ')}`
-          : 'no permissions'
-      }. Private listings go live right away; public script plugins require manual review.`,
-    )
-  }
-  if (plugin.warnings.length > 0) {
-    lines.push('An install leaves out:', ...plugin.warnings.map((warning) => `- ${warning}`))
-  }
-  return lines
-}
-
-/** What a conversion made, carried over and left out, for the agent. */
-function convertedLines({ path: folder, name, conversion }: PluginConverted): string[] {
-  const lines = [`Converted to the Kettu plugin "${name}", written to ${folder}.`]
-  const carried = conversion.carried.map((group) => `${group.items.length} ${group.label}`)
-  lines.push(
-    carried.length > 0 ? `Carried over: ${carried.join(', ')}.` : 'Nothing was carried over.',
-  )
-  if (conversion.leftOut.length > 0) {
-    lines.push(
-      'Left out:',
-      ...conversion.leftOut.map(({ kind, name: item, message }) => `- ${kind} ${item}: ${message}`),
-    )
-  }
-  if (conversion.notes.length > 0) {
-    lines.push(
-      'Changed on the way:',
-      ...conversion.notes.map(
-        ({ name: item, message }) => `- ${item ? `${item}: ` : ''}${message}`,
-      ),
-    )
-  }
-  lines.push(
-    'The original folder was not changed. Check the new folder with marketplace_check, then ' +
-      'publish it if the user asks; the card shows them what came over and what did not.',
-  )
-  return lines
-}
-
 /** Format one scan or review-gate finding with its matched rule, file path and line. */
 function findingLine(finding: VersionFinding): string {
   const tag = finding.rule ? `[${finding.rule}] ` : finding.source === 'model' ? '[model] ' : ''
@@ -2528,7 +2355,7 @@ function manifestLocales(
 ): NonNullable<PublishManifest['locales']> {
   const out: NonNullable<PublishManifest['locales']> = {}
   for (const [language, entry] of Object.entries(locales)) {
-    const name = (entry.name ?? entry.title)?.trim()
+    const name = entry.name?.trim()
     const description = entry.description?.trim()
     if (!name && !description) continue
     out[language] = { ...(name ? { name } : {}), ...(description ? { description } : {}) }
@@ -2542,9 +2369,8 @@ function manifestLocales(
  */
 function firstListingText(check: FolderCheck): Partial<PublishManifest> {
   const facts = check.listing
-  const homepage = facts?.homepage ?? check.plugin?.homepage ?? null
-  const license = facts?.license ?? check.plugin?.license ?? null
-  const repository = check.plugin?.repository ?? null
+  const homepage = facts?.homepage ?? null
+  const license = facts?.license ?? null
   return {
     ...(check.category ? { category: check.category } : {}),
     ...(check.tags.length > 0 ? { tags: check.tags } : {}),
@@ -2553,7 +2379,6 @@ function firstListingText(check: FolderCheck): Partial<PublishManifest> {
     ...(facts?.examples ? { examples: facts.examples } : {}),
     ...(homepage ? { homepage } : {}),
     ...(license ? { license } : {}),
-    ...(repository ? { repository } : {}),
     ...(facts && facts.screenshots.length > 0 ? { screenshots: facts.screenshots } : {}),
   }
 }

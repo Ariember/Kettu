@@ -17,7 +17,6 @@ import { parseDiffFromFile } from '@pierre/diffs'
 import { afterEach, describe, expect, it } from 'vitest'
 import { extractDiffChangeRefs, type DiffChangeRef } from '@shared/diff-change'
 import { isDirectRemoteMethod, isOtherHostMethod } from '@shared/host-sessions'
-import { HOST_METHODS_OPEN } from '@shared/plugin-exposure'
 import { forbiddenToDevices } from '@shared/remote/allow-list'
 import { HostError } from '../errors'
 import { encodeAs } from '../testing/encode'
@@ -886,15 +885,13 @@ describe('git single-change revert & undo (#11096)', () => {
     ).rejects.toMatchObject({ code: 'conflict', data: { reason: 'stale' } })
   })
 
-  it('matches git.discardChanges permissions for paired hosts and plugin capabilities', () => {
+  it('matches git.discardChanges permissions for paired hosts', () => {
     for (const method of ['git.revertDiffChange', 'git.undoRevertDiffChange'] as const) {
       expect(isOtherHostMethod(method)).toBe(isOtherHostMethod('git.discardChanges'))
       expect(isDirectRemoteMethod(method)).toBe(isDirectRemoteMethod('git.discardChanges'))
       expect(forbiddenToDevices(method, { projectPath: '/repo' })).toBe(
         forbiddenToDevices('git.discardChanges', { projectPath: '/repo' }),
       )
-      expect(HOST_METHODS_OPEN['git.write']).toContain(method)
-      expect(HOST_METHODS_OPEN['git.read']).not.toContain(method)
     }
   })
 })

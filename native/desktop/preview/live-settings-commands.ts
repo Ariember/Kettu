@@ -1,10 +1,11 @@
-// Settings > Agents exposes user slash commands, never plugin entries or arbitrary paths.
+// Settings > Agents exposes user slash commands, never arbitrary paths.
 import { lstat, mkdir, realpath } from 'node:fs/promises'
 import path from 'node:path'
-import { PLUGIN_ITEM_NAME } from '@shared/plugins'
 import type { ServiceContext } from './live-services'
 import { revealLocalPath } from './live-file-actions'
 import { PreviewError, toSafeErrorCode } from './protocol'
+
+const COMMAND_ITEM_NAME = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,62}[A-Za-z0-9])?$/
 
 export async function handleUserCommands(ctx: ServiceContext, data: Record<string, unknown>) {
   const reveal = data.action === 'agentShowCommand'
@@ -12,7 +13,7 @@ export async function handleUserCommands(ctx: ServiceContext, data: Record<strin
     throw new PreviewError('unexpected_field')
   if (
     data.name !== undefined &&
-    (typeof data.name !== 'string' || !PLUGIN_ITEM_NAME.test(data.name))
+    (typeof data.name !== 'string' || !COMMAND_ITEM_NAME.test(data.name))
   )
     throw new PreviewError('invalid_request')
 
@@ -30,7 +31,7 @@ export async function handleUserCommands(ctx: ServiceContext, data: Record<strin
       .filter((item) => item.origin === 'user')
       .map((item) => {
         if (
-          !PLUGIN_ITEM_NAME.test(item.name) ||
+          !COMMAND_ITEM_NAME.test(item.name) ||
           typeof item.description !== 'string' ||
           typeof item.file !== 'string' ||
           path.resolve(item.file) !== path.join(expected, item.name + '.md')

@@ -253,18 +253,8 @@ function slashCommandOf(value: unknown): SlashCommand | null {
   if (isRecord(value.source)) {
     if (value.source.kind === 'user') {
       source = { kind: 'user' }
-    } else if (
-      value.source.kind === 'plugin' &&
-      typeof value.source.id === 'string' &&
-      typeof value.source.name === 'string' &&
-      typeof value.source.title === 'string'
-    ) {
-      source = {
-        kind: 'plugin',
-        id: value.source.id,
-        name: value.source.name,
-        title: value.source.title,
-      }
+    } else if (value.source.kind === 'plugin') {
+      return null
     } else if (value.source.kind === 'kettu') {
       if (kind === 'skill') return null
       source = { kind: 'kettu' }

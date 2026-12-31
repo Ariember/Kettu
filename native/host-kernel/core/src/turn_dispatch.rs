@@ -40,7 +40,7 @@ impl SessionStatus {
         matches!(self, Self::Ready | Self::Closed)
     }
 
-    /// Statuses allowed to run pre-send account switch and plugin routing checks.
+    /// Statuses allowed to run pre-send account switch checks.
     pub const fn allows_pre_send_routing(self) -> bool {
         matches!(
             self,
@@ -79,7 +79,6 @@ pub enum StopReason {
     QueuePaused,
     StatusNotEligible,
     WaitsForWorktree,
-    PluginRoutingWaiting,
     StatusNotSendable,
     AgentDisabled,
 }
@@ -101,7 +100,6 @@ impl StopReason {
             Self::QueuePaused => "queue_paused",
             Self::StatusNotEligible => "status_not_eligible",
             Self::WaitsForWorktree => "waits_for_worktree",
-            Self::PluginRoutingWaiting => "plugin_routing_waiting",
             Self::StatusNotSendable => "status_not_sendable",
             Self::AgentDisabled => "agent_disabled",
         }
@@ -150,14 +148,12 @@ pub struct PreflightInput {
     pub queue_len: u32,
     pub queue_paused: bool,
     pub waits_for_worktree: bool,
-    pub plugin_routing_waiting: bool,
 }
 
-/// Lazy at-limit pre-send switch and plugin routing observations.
+/// Lazy at-limit pre-send switch observations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RoutingInput {
     pub pre_send_switch: bool,
-    pub routes_next: bool,
 }
 
 /// Lazy agent-disabled and bot chat ceiling observations.
@@ -287,7 +283,7 @@ impl TurnDispatchMachine {
     }
 
     /// Evaluates restart hold, lifecycle/host guards, subagent/agent gates,
-    /// queue/pause/status/worktree eligibility, and pending plugin routing.
+    /// queue/pause/status/worktree eligibility.
     pub fn submit_preflight(
         &mut self,
         input: &PreflightInput,
@@ -331,8 +327,6 @@ impl TurnDispatchMachine {
             Some(StopReason::StatusNotEligible)
         } else if input.waits_for_worktree {
             Some(StopReason::WaitsForWorktree)
-        } else if input.plugin_routing_waiting {
-            Some(StopReason::PluginRoutingWaiting)
         } else {
             None
         };
@@ -348,13 +342,13 @@ impl TurnDispatchMachine {
         Ok(DispatchAction::NeedRouting)
     }
 
-    /// Evaluates pre-send at-limit switch / plugin routing and enforces `canSend(status)`.
+    /// Evaluates pre-send at-limit switch and enforces `canSend(status)`.
     pub fn submit_routing(&mut self, input: RoutingInput) -> Result<DispatchAction, DispatchError> {
         if self.phase != Phase::AwaitingRouting {
             return Err(DispatchError::InvalidPhase);
         }
 
-        if input.pre_send_switch || input.routes_next {
+        if input.pre_send_switch {
             self.phase = Phase::Done;
             return Ok(DispatchAction::RunPreSendSwitch {
                 chosen: self.chosen,
@@ -575,7 +569,6 @@ mod tests {
             queue_len: 2,
             queue_paused: false,
             waits_for_worktree: false,
-            plugin_routing_waiting: false,
         }
     }
 
@@ -588,7 +581,6 @@ mod tests {
         assert_eq!(
             m.submit_routing(RoutingInput {
                 pre_send_switch: false,
-                routes_next: false,
             }),
             Ok(DispatchAction::NeedAvailability)
         );
@@ -665,10 +657,6 @@ mod tests {
                 |p| p.waits_for_worktree = true,
                 StopReason::WaitsForWorktree,
             ),
-            (
-                |p| p.plugin_routing_waiting = true,
-                StopReason::PluginRoutingWaiting,
-            ),
         ];
 
         for (mutate, expected) in cases {
@@ -714,25 +702,10 @@ mod tests {
             assert_eq!(
                 routed.submit_routing(RoutingInput {
                     pre_send_switch: true,
-                    routes_next: false,
                 }),
                 Ok(DispatchAction::RunPreSendSwitch { chosen: true })
             );
             assert_eq!(routed.phase(), Phase::Done);
-
-            // Plugin route triggers pre-send switch when switch eval was false.
-            let mut plugin_routed = TurnDispatchMachine::new(false);
-            assert_eq!(
-                plugin_routed.submit_preflight(&pre),
-                Ok(DispatchAction::NeedRouting)
-            );
-            assert_eq!(
-                plugin_routed.submit_routing(RoutingInput {
-                    pre_send_switch: false,
-                    routes_next: true,
-                }),
-                Ok(DispatchAction::RunPreSendSwitch { chosen: false })
-            );
 
             // Without a route, non-sendable status stops before availability/ceiling.
             let mut stopped = TurnDispatchMachine::new(false);
@@ -743,7 +716,6 @@ mod tests {
             assert_eq!(
                 stopped.submit_routing(RoutingInput {
                     pre_send_switch: false,
-                    routes_next: false,
                 }),
                 Ok(DispatchAction::Stop(StopReason::StatusNotSendable))
             );
@@ -763,7 +735,6 @@ mod tests {
         assert_eq!(
             disabled.submit_routing(RoutingInput {
                 pre_send_switch: false,
-                routes_next: false,
             }),
             Ok(DispatchAction::NeedAvailability)
         );
@@ -784,7 +755,6 @@ mod tests {
         assert_eq!(
             capped.submit_routing(RoutingInput {
                 pre_send_switch: false,
-                routes_next: false,
             }),
             Ok(DispatchAction::NeedAvailability)
         );

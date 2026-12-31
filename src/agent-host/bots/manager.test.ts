@@ -16,11 +16,10 @@ import {
   type BotRemoteAnswer,
   type BotRequest,
 } from '@shared/bots'
-import { botChannelKey } from '@shared/plugin-bot-channels'
 import { DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
 import type { FromChannel, FromSession, ToolEntry, UserContent } from '@shared/thread'
 import type { Routine, RoutineReportPolicy, RoutineRun } from '@shared/routines'
-import type { InstalledBotChannel } from '../plugins/service'
+import type { BotChannelDefinition } from './channels/types'
 import { SessionManager } from '../sessions'
 import type { BotWorkPermissionSnapshot } from '../sessions/deps'
 import { BotManager } from './manager'
@@ -34,15 +33,11 @@ import {
   STORED_TERMINAL_SUMMARY_CHARS,
 } from './storage'
 
-const TG_PLUGIN = 'p111111111111'
-const TG_KEY = botChannelKey(TG_PLUGIN, 'telegram')
+const TG_KEY = 'plugin:telegram:telegram'
 
-const telegramChannel: InstalledBotChannel = {
+const telegramChannel: BotChannelDefinition = {
   channelKey: TG_KEY,
-  pluginId: TG_PLUGIN,
-  pluginName: 'telegram-bot',
-  pluginTitle: 'Telegram',
-  pluginIcon: null,
+  title: 'Telegram',
   channel: {
     id: 'telegram',
     title: { en: 'Telegram' },
@@ -53,8 +48,6 @@ const telegramChannel: InstalledBotChannel = {
       ownerIdentity: 'platform',
     },
   },
-  permissions: ['bots.bridge'],
-  missingRequiredSettings: [],
 }
 
 function makeHostSettings(): HostSettings {
@@ -228,8 +221,8 @@ function createHarness(tmpDir: string) {
       emit: () => {},
       log: () => {},
       reportDebounceMs: 5,
-      channelPlugins: {
-        installedChannels: () => [telegramChannel],
+      channelTransport: {
+        channels: () => [telegramChannel],
         deliver: async () => {},
         hook: async () => [{ ok: true, identity: { id: '111', label: 'Bot B' } }],
       },
@@ -561,8 +554,7 @@ describe('BotManager openSiblingChat (open_bot_chat)', () => {
       .find((c) => c.channelKey === TG_KEY)!
       .connections!.find((c) => c.botId === botB.id)!
     const { code } = manager.channels.startPairing(TG_KEY, botB.id)
-    await manager.channels.handlePluginInbound(TG_PLUGIN, {
-      channel: 'telegram',
+    await manager.channels.receiveInbound(TG_KEY, {
       connection: conn.id,
       dedupId: 'pair-1',
       chatId: 'dm-1',
@@ -571,8 +563,7 @@ describe('BotManager openSiblingChat (open_bot_chat)', () => {
       isDirect: true,
       text: `/pair ${code}`,
     })
-    await manager.channels.handlePluginInbound(TG_PLUGIN, {
-      channel: 'telegram',
+    await manager.channels.receiveInbound(TG_KEY, {
       connection: conn.id,
       dedupId: 'm-dm-1',
       chatId: 'dm-1',
@@ -582,8 +573,7 @@ describe('BotManager openSiblingChat (open_bot_chat)', () => {
       messageId: 'msg-dm-1',
       text: 'DM from Telegram',
     })
-    await manager.channels.handlePluginInbound(TG_PLUGIN, {
-      channel: 'telegram',
+    await manager.channels.receiveInbound(TG_KEY, {
       connection: conn.id,
       dedupId: 'm-grp-1',
       chatId: 'grp-1',

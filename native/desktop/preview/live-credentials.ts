@@ -25,7 +25,6 @@ export type CredentialCallHost = Pick<
   AgentHost,
   | 'setMarketKeys'
   | 'mcpBackupKeyResult'
-  | 'pluginSecretResult'
   | 'botWebhookSecretResult'
   | 'botChannelSecretResult'
   | 'providerKeyResult'
@@ -125,7 +124,6 @@ function pushMarketKeys(host: Pick<AgentHost, 'setMarketKeys'>, contents: Market
       contents.values,
       contents.oauth,
       contents.agentEnv,
-      contents.pluginSecrets,
       contents.backupKey,
       contents.botWebhookSecrets,
       contents.botChannelSecrets,
@@ -157,10 +155,6 @@ export function answerUnboundCredentialCall(
     case 'host:mcp-backup-key':
       return refuseUnboundCall(message.callId, () =>
         host.mcpBackupKeyResult?.(message.callId, 'credentials_unavailable'),
-      )
-    case 'host:plugin-secret':
-      return refuseUnboundCall(message.callId, () =>
-        host.pluginSecretResult?.(message.callId, 'credentials_unavailable'),
       )
     case 'host:bot-webhook-secret':
       return refuseUnboundCall(message.callId, () =>
@@ -245,16 +239,6 @@ export class LiveCredentials {
           },
         )
         return true
-      case 'host:plugin-secret':
-        if (!Number.isSafeInteger(message.callId)) return true
-        this.handleCall(
-          'plugin-secret',
-          message.callId,
-          host,
-          (error) => host.pluginSecretResult(message.callId, error),
-          () => this.store.setPluginSecret(message.pluginId, message.key, message.value),
-        )
-        return true
       case 'host:bot-webhook-secret':
         if (!Number.isSafeInteger(message.callId)) return true
         this.handleCall(
@@ -322,7 +306,6 @@ export class LiveCredentials {
         values,
         oauth,
         agentEnv,
-        pluginSecrets,
         botWebhookSecrets,
         botChannelSecrets,
       } = this.store.contentsForHost()
@@ -332,7 +315,6 @@ export class LiveCredentials {
         mcpValues: values,
         mcpOauth: oauth,
         agentEnv,
-        pluginSecrets,
         botWebhookSecrets,
         botChannelSecrets,
       }

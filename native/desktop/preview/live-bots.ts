@@ -58,8 +58,6 @@ import {
   type BotAvatarPalette,
   type BotAvatarPreset,
   type BotChanges,
-  type BotChannelConnectionState,
-  type BotChannelView,
   type BotChat,
   type BotChatStart,
   type BotCollab,
@@ -174,13 +172,7 @@ const SOURCE_KINDS = new Set<BotRequestSourceKind>([
 ])
 
 const BOT_STATUSES = new Set<BotStatus>(['needs_you', 'running', 'paused', 'idle'])
-const CHANNEL_STATES = new Set<BotChannelConnectionState>([
-  'off',
-  'connecting',
-  'connected',
-  'reconnecting',
-  'error',
-])
+type BotChannelConnectionState = 'off' | 'connecting' | 'connected' | 'reconnecting' | 'error'
 
 const LIST_KEYS = new Set(['action'])
 const GET_KEYS = new Set(['action', 'botId'])
@@ -1851,111 +1843,7 @@ function classifyBotError(error: unknown, fallback: SafeErrorCode): SafeErrorCod
   return toSafeErrorCode(error, fallback)
 }
 
-interface SanitizedChannelMeta {
-  shortLabel: string
-  title: string
-  mode: 'shared' | 'connections'
-  sharedState: BotChannelConnectionState
-  sharedEnabled: boolean
-  defaultBotId: string | null
-  perBot: Map<string, { state: BotChannelConnectionState; active: boolean; conflict: boolean }>
-}
-
-function safeChannelState(value: unknown): BotChannelConnectionState {
-  return typeof value === 'string' && CHANNEL_STATES.has(value as BotChannelConnectionState)
-    ? (value as BotChannelConnectionState)
-    : 'off'
-}
-
-function sanitizeChannelViews(
-  channels: readonly BotChannelView[] | undefined,
-  locale: string,
-): Map<string, SanitizedChannelMeta> {
-  const out = new Map<string, SanitizedChannelMeta>()
-  if (!Array.isArray(channels)) return out
-  for (const ch of channels.slice(0, 32)) {
-    if (!ch || typeof ch.channelKey !== 'string' || !ch.channelKey) continue
-    const rawTitle =
-      (isRecord(ch.title) && typeof ch.title[locale] === 'string' ? ch.title[locale] : null) ??
-      (isRecord(ch.title) && typeof ch.title.en === 'string' ? ch.title.en : null) ??
-      ch.pluginTitle
-    const title = cleanSingleLine(rawTitle, 40) || 'Channel'
-    const shortLabel = cleanSingleLine(ch.shortLabel, 12) || title.slice(0, 4).toUpperCase()
-    const mode = ch.mode === 'connections' ? 'connections' : 'shared'
-    const perBot = new Map<
-      string,
-      { state: BotChannelConnectionState; active: boolean; conflict: boolean }
-    >()
-    if (Array.isArray(ch.connections)) {
-      for (const conn of ch.connections.slice(0, MAX_LIST_BOTS)) {
-        if (!conn || typeof conn.botId !== 'string' || !conn.botId) continue
-        perBot.set(conn.botId, {
-          state: safeChannelState(conn.state),
-          active: conn.active === true,
-          conflict: conn.conflict === true,
-        })
-      }
-    }
-    out.set(ch.channelKey, {
-      shortLabel,
-      title,
-      mode,
-      sharedState: safeChannelState(ch.state),
-      sharedEnabled: ch.config?.enabled === true,
-      defaultBotId:
-        typeof ch.config?.defaultBotId === 'string' && ch.config.defaultBotId
-          ? ch.config.defaultBotId
-          : null,
-      perBot,
-    })
-  }
-  return out
-}
-
-function projectBotChannels(
-  bot: BotView,
-  channelMeta: ReadonlyMap<string, SanitizedChannelMeta>,
-): WireBotChannelStatus[] {
-  const bindings = isRecord(bot.channels) ? bot.channels : {}
-  const keys = new Set<string>(Object.keys(bindings))
-  for (const [key, meta] of channelMeta) {
-    if (meta.perBot.has(bot.id)) keys.add(key)
-  }
-  const out: WireBotChannelStatus[] = []
-  for (const key of keys) {
-    const meta = channelMeta.get(key)
-    if (!meta) continue
-    const rawBinding = bindings[key]
-    const boundEnabled = isRecord(rawBinding) && rawBinding.enabled === true
-    if (meta.mode === 'connections') {
-      const conn = meta.perBot.get(bot.id)
-      if (!conn && !boundEnabled) continue
-      out.push({
-        shortLabel: meta.shortLabel,
-        title: meta.title,
-        state: conn ? conn.state : 'off',
-        enabled: conn ? conn.active : false,
-        conflict: conn ? conn.conflict : false,
-      })
-    } else if (boundEnabled) {
-      out.push({
-        shortLabel: meta.shortLabel,
-        title: meta.title,
-        state: meta.sharedEnabled ? meta.sharedState : 'off',
-        enabled: meta.sharedEnabled,
-        conflict: false,
-      })
-    }
-    if (out.length >= 16) break
-  }
-  return out
-}
-
-function projectBot(
-  bot: BotView,
-  channelMeta: ReadonlyMap<string, SanitizedChannelMeta> = new Map(),
-  holdRefsOut?: Map<string, BotGrantRef>,
-): WireBot | null {
+function projectBot(bot: BotView, holdRefsOut?: Map<string, BotGrantRef>): WireBot | null {
   if (typeof bot.id !== 'string' || !bot.id || hasControlOrSurrogate(bot.id)) return null
   if (!isRealAgent(bot.agentId)) return null
   const name = cleanSingleLine(bot.name, BOT_NAME_CHARS) || 'Bot'
@@ -2071,13 +1959,7 @@ function projectBot(
     const archived = chat.archived === true
     const channelMetaTitle =
       isChannel && chat.channel
-        ? cleanSingleLine(
-            chat.channel.keyTitle ||
-              chat.channel.chatTitle ||
-              channelMeta.get(chat.channel.channelKey)?.title ||
-              '',
-            120,
-          )
+        ? cleanSingleLine(chat.channel.keyTitle || chat.channel.chatTitle || '', 120)
         : ''
     const ceiling = isChannel && chat.channel ? botChatCeiling(bot, chat) : 'full'
     const wireChat: WireBotChat = {
@@ -2139,13 +2021,12 @@ function projectBot(
         typeof item.channelKey === 'string' &&
         item.channelKey
       ) {
-        const meta = channelMeta.get(item.channelKey)
         const holdId = `h_${idx++}`
         holdRefsOut?.set(holdId, { kind: 'channel', channelKey: item.channelKey })
         grantHolds.push({
           id: holdId,
           kind: 'channel',
-          label: meta?.title ?? 'Channel',
+          label: 'Channel',
           was,
         })
       } else if (item.kind === 'webhook' && typeof item.webhookId === 'string' && item.webhookId) {
@@ -2258,14 +2139,6 @@ function projectBot(
         }
       : null
 
-  let isChannelDefault = false
-  for (const meta of channelMeta.values()) {
-    if (meta.sharedEnabled && meta.defaultBotId === bot.id) {
-      isChannelDefault = true
-      break
-    }
-  }
-
   const ownTools: WireBotToolSummary[] = Array.isArray(bot.ownTools)
     ? bot.ownTools.slice(0, 200).map((item) => ({
         kind: item.kind,
@@ -2312,7 +2185,6 @@ function projectBot(
     idleEligible: isBotIdleEligible(bot, {
       now: Date.now(),
       hasRoutine: false,
-      isChannelDefault,
     }),
     roleMarkdown: cleanMultiline(bot.roleMarkdown, BOT_ROLE_CHARS),
     roleHash,
@@ -2335,7 +2207,7 @@ function projectBot(
     relocatedTo,
     createdBy,
     channelChatCount,
-    channels: projectBotChannels(bot, channelMeta),
+    channels: [],
     activeCount: nonNegInt(bot.activeCount),
     needsYouCount: nonNegInt(bot.needsYouCount),
     pendingHostCount: nonNegInt(bot.pendingHostCount),
@@ -3654,9 +3526,7 @@ function projectCommands(raw: unknown): WireSlashCommand[] {
 export class BotsService {
   private readonly bots = new Map<string, WireBot>()
   private readonly rawBots = new Map<string, BotView>()
-  private readonly botChannelKeys = new Map<string, Set<string>>()
   private readonly botHoldRefs = new Map<string, Map<string, BotGrantRef>>()
-  private channelMeta = new Map<string, SanitizedChannelMeta>()
   private readonly requests = new Map<string, WireBotRequest>()
   private readonly sessionToBot = new Map<string, string>()
   private closing = false
@@ -3709,19 +3579,12 @@ export class BotsService {
   private trackBot(bot: BotView, options?: { resetPages?: boolean }): WireBot | null {
     const merged = options?.resetPages ? bot : mergeBotChatPages(this.rawBots.get(bot.id), bot)
     const holds = new Map<string, BotGrantRef>()
-    const projected = projectBot(merged, this.channelMeta, holds)
+    const projected = projectBot(merged, holds)
     if (!projected) return null
     this.rawBots.set(projected.id, merged)
     this.bots.set(projected.id, projected)
     if (holds.size > 0) this.botHoldRefs.set(projected.id, holds)
     else this.botHoldRefs.delete(projected.id)
-    const keys = new Set<string>()
-    if (isRecord(merged.channels)) {
-      for (const [key, binding] of Object.entries(merged.channels)) {
-        if (isRecord(binding) && binding.enabled === true) keys.add(key)
-      }
-    }
-    this.botChannelKeys.set(projected.id, keys)
     if (projected.mainSessionId) {
       this.sessionToBot.set(projected.mainSessionId, projected.id)
     }
@@ -3744,7 +3607,6 @@ export class BotsService {
   private removeBot(botId: string): void {
     this.bots.delete(botId)
     this.rawBots.delete(botId)
-    this.botChannelKeys.delete(botId)
     this.botHoldRefs.delete(botId)
     for (const [reqId, req] of this.requests) {
       if (req.botId === botId) this.requests.delete(reqId)
@@ -4838,11 +4700,9 @@ export class BotsService {
     const { botGroups, botGroupsSupported } = await this.readBotGroupsForList()
     this.bots.clear()
     this.rawBots.clear()
-    this.botChannelKeys.clear()
     this.botHoldRefs.clear()
     this.requests.clear()
     this.sessionToBot.clear()
-    this.channelMeta = sanitizeChannelViews(result.channels, this.locale())
 
     const bots: WireBot[] = []
     for (const rawBot of (Array.isArray(result.bots) ? result.bots : []).slice(0, MAX_LIST_BOTS)) {
@@ -5643,7 +5503,7 @@ export class BotsService {
           if (cachedRaw) {
             const merged = addBotChats(cachedRaw, { chats: [found], before: null })
             this.rawBots.set(botId, merged)
-            const projected = projectBot(merged, this.channelMeta)
+            const projected = projectBot(merged)
             if (projected) this.bots.set(botId, projected)
           }
         }
@@ -5839,7 +5699,7 @@ export class BotsService {
         nextRaw = { ...cachedRaw, chats: cachedRaw.chats.filter((c) => c.id !== chatId) }
       }
       this.rawBots.set(botId, nextRaw)
-      const projected = projectBot(nextRaw, this.channelMeta)
+      const projected = projectBot(nextRaw)
       if (projected) this.bots.set(botId, projected)
     }
     const chats: WireBotChat[] = []
@@ -5857,13 +5717,7 @@ export class BotsService {
       const isArchived = chat.archived === true
       const channelMetaTitle =
         isChannel && chat.channel
-          ? cleanSingleLine(
-              chat.channel.keyTitle ||
-                chat.channel.chatTitle ||
-                this.channelMeta.get(chat.channel.channelKey)?.title ||
-                '',
-              120,
-            )
+          ? cleanSingleLine(chat.channel.keyTitle || chat.channel.chatTitle || '', 120)
           : ''
       const ceiling =
         cachedRaw && isChannel && chat.channel ? botChatCeiling(cachedRaw, chat) : 'full'
@@ -7003,51 +6857,6 @@ export class BotsService {
         }
         break
       }
-      case 'bot.channelsChanged': {
-        // Project only safe read-only connection states; strip all credentials, pairing codes,
-        // owner IDs, allowed chat IDs, and raw error details before caching or emitting.
-        this.channelMeta = sanitizeChannelViews(event.channels, this.locale())
-        const byBot: Record<string, WireBotChannelStatus[]> = {}
-        for (const [botId, bot] of this.bots) {
-          const boundKeys = this.botChannelKeys.get(botId) ?? new Set<string>()
-          const keys = new Set<string>(boundKeys)
-          for (const [key, meta] of this.channelMeta) {
-            if (meta.perBot.has(botId)) keys.add(key)
-          }
-          const statuses: WireBotChannelStatus[] = []
-          for (const key of keys) {
-            const meta = this.channelMeta.get(key)
-            if (!meta) continue
-            const bound = boundKeys.has(key)
-            if (meta.mode === 'connections') {
-              const conn = meta.perBot.get(botId)
-              if (!conn && !bound) continue
-              statuses.push({
-                shortLabel: meta.shortLabel,
-                title: meta.title,
-                state: conn ? conn.state : 'off',
-                enabled: conn ? conn.active : false,
-                conflict: conn ? conn.conflict : false,
-              })
-            } else if (bound) {
-              statuses.push({
-                shortLabel: meta.shortLabel,
-                title: meta.title,
-                state: meta.sharedEnabled ? meta.sharedState : 'off',
-                enabled: meta.sharedEnabled,
-                conflict: false,
-              })
-            }
-            if (statuses.length >= 16) break
-          }
-          bot.channels = statuses
-          byBot[botId] = statuses
-        }
-        if (Object.keys(byBot).length > 0) {
-          this.ctx.emit(0, { event: 'channelStates', byBot })
-        }
-        break
-      }
       case 'bot.groupsChanged': {
         this.ctx.emit(0, { event: 'botGroupsChanged', state: parseBotGroups(event.state) })
         break
@@ -7071,9 +6880,7 @@ export class BotsService {
     this.channels?.close()
     this.bots.clear()
     this.rawBots.clear()
-    this.botChannelKeys.clear()
     this.botHoldRefs.clear()
-    this.channelMeta.clear()
     this.requests.clear()
     this.sessionToBot.clear()
   }

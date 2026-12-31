@@ -352,7 +352,6 @@
     },
     "external": {
       "kindNative": "Subscription",
-      "kindPlugin": "Plugin",
       "kindProvider": "Model API",
       "mergedCount_one": "{{count}} merged into existing card",
       "mergedCount_other": "{{count}} merged into existing cards",
@@ -361,7 +360,7 @@
       "inRingAuto": "Shown in main ring",
       "ringShort": "Ring",
       "manage": "Manage",
-      "needsSetup": "Finish setup in plugin or provider settings to read plan quotas.",
+      "needsSetup": "Finish setup in provider settings to read plan quotas.",
       "configure": "Configure",
       "noCards": "Connected, but no quota accounts were returned.",
       "pooled_one": "{{count}} account",

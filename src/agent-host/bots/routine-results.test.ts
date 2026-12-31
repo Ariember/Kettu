@@ -100,13 +100,13 @@ describe('a result in messages', () => {
 })
 
 describe('a chat that takes no result (#10928)', () => {
-  const blocked = { proactiveSend: false, cannotSend: 'reply_only', updatePluginId: 'p1' } as const
+  const blocked = { proactiveSend: false, cannotSend: 'reply_only' } as const
 
   it('is listed apart with the reason, and cannot be picked', async () => {
     const { results } = setup([], undefined, blocked)
     expect(await results.choices('bot-1')).toEqual({
       targets: [],
-      blocked: [{ ...TO, why: 'reply_only', updatePluginId: 'p1' }],
+      blocked: [{ ...TO, why: 'reply_only' }],
     })
     await expect(results.pick(TO)).rejects.toThrow('cannot send a result')
     const open = setup([]).results

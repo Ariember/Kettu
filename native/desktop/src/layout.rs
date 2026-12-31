@@ -128,21 +128,10 @@ pub struct Frame {
     pub height: f32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PluginPaneTarget {
-    pub(crate) plugin_id: String,
-    pub(crate) view_id: String,
-    pub(crate) title: Option<String>,
-    pub(crate) icon: Option<String>,
-    pub(crate) params: std::collections::BTreeMap<String, String>,
-}
-
 pub struct Panel {
     pub current: Option<Pane>,
     last: Pane,
     pub tabs: Vec<Pane>,
-    pub(crate) plugin_panes: Vec<PluginPaneTarget>,
-    pub(crate) active_plugin_pane: Option<usize>,
     pub(crate) bottom_terminal_open: bool,
     pub(super) narrow_parked_bottom_terminal: bool,
     pub(crate) floating_board_open: bool,
@@ -158,8 +147,6 @@ impl Default for Panel {
             current: None,
             last: Pane::Surfaces,
             tabs: vec![],
-            plugin_panes: vec![],
-            active_plugin_pane: None,
             bottom_terminal_open: false,
             narrow_parked_bottom_terminal: false,
             floating_board_open: false,
@@ -182,89 +169,9 @@ impl Panel {
         self.current = pane;
     }
 
-    pub(crate) fn open_plugin_pane(&mut self, target: PluginPaneTarget) {
-        if let Some(idx) = self
-            .plugin_panes
-            .iter()
-            .position(|p| p.plugin_id == target.plugin_id && p.view_id == target.view_id)
-        {
-            self.plugin_panes[idx] = target;
-            self.active_plugin_pane = Some(idx);
-        } else {
-            self.plugin_panes.push(target);
-            self.active_plugin_pane = Some(self.plugin_panes.len() - 1);
-        }
-        self.select(Some(Pane::Plugin));
-    }
-
-    pub(crate) fn active_plugin_pane(&self) -> Option<&PluginPaneTarget> {
-        self.active_plugin_pane
-            .and_then(|idx| self.plugin_panes.get(idx))
-            .or_else(|| self.plugin_panes.last())
-    }
-
-    pub(crate) fn select_plugin_pane(&mut self, index: usize) -> bool {
-        if index >= self.plugin_panes.len() {
-            return false;
-        }
-        self.active_plugin_pane = Some(index);
-        self.select(Some(Pane::Plugin));
-        true
-    }
-
-    pub(crate) fn has_plugin_pane(&self, plugin_id: &str, view_id: &str) -> bool {
-        self.plugin_panes
-            .iter()
-            .any(|p| p.plugin_id == plugin_id && p.view_id == view_id)
-    }
-
-    pub(crate) fn close_plugin_pane(&mut self, index: usize, collapse_empty: bool) -> bool {
-        if index >= self.plugin_panes.len() {
-            return false;
-        }
-        self.plugin_panes.remove(index);
-        if self.plugin_panes.is_empty() {
-            self.active_plugin_pane = None;
-            self.close(Pane::Plugin, collapse_empty);
-        } else {
-            let next = match self.active_plugin_pane {
-                Some(active) if active == index => index.min(self.plugin_panes.len() - 1),
-                Some(active) if active > index => active - 1,
-                Some(active) => active.min(self.plugin_panes.len() - 1),
-                None => self.plugin_panes.len() - 1,
-            };
-            self.active_plugin_pane = Some(next);
-        }
-        true
-    }
-
-    #[allow(dead_code)] // Mirrors upstream `dropGonePluginPanes` for startup/reload cleanup.
-    pub(crate) fn drop_missing_plugin_panes(
-        &mut self,
-        present: &std::collections::HashSet<(String, String)>,
-        collapse_empty: bool,
-    ) {
-        let mut idx = 0;
-        while idx < self.plugin_panes.len() {
-            let keep = present.contains(&(
-                self.plugin_panes[idx].plugin_id.clone(),
-                self.plugin_panes[idx].view_id.clone(),
-            ));
-            if keep {
-                idx += 1;
-            } else {
-                self.close_plugin_pane(idx, collapse_empty);
-            }
-        }
-    }
-
     fn close(&mut self, tab: Pane, collapse_empty: bool) {
         if tab == Pane::Terminal {
             self.narrow_parked_bottom_terminal = false;
-        }
-        if tab == Pane::Plugin {
-            self.plugin_panes.clear();
-            self.active_plugin_pane = None;
         }
         let Some(index) = self.tabs.iter().position(|&other| other == tab) else {
             return;
@@ -960,7 +867,6 @@ impl Workbench {
             Pane::Deck if self.live.is_some() => self.live_artifacts.deck.clear_active(),
             Pane::Devices => self.leave_live_devices(cx),
             Pane::Git => self.close_turn_review(cx),
-            Pane::Plugin => self.on_plugin_side_pane_closed(cx),
             _ => {}
         }
         if self.pane != next {
@@ -1463,82 +1369,5 @@ mod tests {
         assert_eq!(layout.sidebar, 289.);
         layout.resize(Divider::Sidebar, 600., 1400.);
         assert_eq!(layout.sidebar, 480.);
-    }
-
-    #[test]
-    fn panel_plugin_panes_track_per_session_tabs_switch_and_collapse() {
-        let mut panel = Panel::default();
-        panel.select(Some(Pane::Files));
-        panel.open_plugin_pane(PluginPaneTarget {
-            plugin_id: "linear".into(),
-            view_id: "issues".into(),
-            title: Some("Issues".into()),
-            icon: None,
-            params: std::collections::BTreeMap::from([("team".into(), "eng".into())]),
-        });
-        assert_eq!(panel.current, Some(Pane::Plugin));
-        assert_eq!(panel.tabs, vec![Pane::Files, Pane::Plugin]);
-        assert!(panel.has_plugin_pane("linear", "issues"));
-        assert_eq!(
-            panel.active_plugin_pane().map(|p| p.view_id.as_str()),
-            Some("issues")
-        );
-
-        // Opening a second pane keeps both open and switches active index.
-        panel.open_plugin_pane(PluginPaneTarget {
-            plugin_id: "ci".into(),
-            view_id: "runs".into(),
-            title: Some("CI Runs".into()),
-            icon: None,
-            params: std::collections::BTreeMap::new(),
-        });
-        assert_eq!(panel.plugin_panes.len(), 2);
-        assert_eq!(panel.active_plugin_pane, Some(1));
-
-        // Re-opening existing (plugin_id, view_id) updates params in-place without duplicates.
-        panel.open_plugin_pane(PluginPaneTarget {
-            plugin_id: "linear".into(),
-            view_id: "issues".into(),
-            title: Some("Issues".into()),
-            icon: None,
-            params: std::collections::BTreeMap::from([("team".into(), "core".into())]),
-        });
-        assert_eq!(panel.plugin_panes.len(), 2);
-        assert_eq!(panel.active_plugin_pane, Some(0));
-        assert_eq!(
-            panel
-                .active_plugin_pane()
-                .and_then(|p| p.params.get("team"))
-                .map(String::as_str),
-            Some("core")
-        );
-
-        // Closing one plugin pane keeps Pane::Plugin open with the remaining view.
-        assert!(panel.close_plugin_pane(0, true));
-        assert_eq!(panel.current, Some(Pane::Plugin));
-        assert_eq!(panel.plugin_panes.len(), 1);
-        assert_eq!(
-            panel.active_plugin_pane().map(|p| p.view_id.as_str()),
-            Some("runs")
-        );
-
-        // Closing the last plugin pane removes Pane::Plugin and falls back to Files.
-        assert!(panel.close_plugin_pane(0, true));
-        assert!(panel.plugin_panes.is_empty());
-        assert_eq!(panel.tabs, vec![Pane::Files]);
-        assert_eq!(panel.current, Some(Pane::Files));
-
-        // drop_missing_plugin_panes removes uninstalled/disabled panes cleanly.
-        panel.open_plugin_pane(PluginPaneTarget {
-            plugin_id: "gone".into(),
-            view_id: "pane".into(),
-            title: None,
-            icon: None,
-            params: std::collections::BTreeMap::new(),
-        });
-        let present = std::collections::HashSet::new();
-        panel.drop_missing_plugin_panes(&present, true);
-        assert!(panel.plugin_panes.is_empty());
-        assert_eq!(panel.tabs, vec![Pane::Files]);
     }
 }

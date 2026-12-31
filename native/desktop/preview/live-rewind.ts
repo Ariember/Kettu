@@ -317,12 +317,7 @@ function inspectLosslessUserEntry(
   if (!isOwnPrompt(entry)) {
     return { ok: false, reason: 'not_editable' }
   }
-  if (
-    entry.device !== undefined ||
-    entry.channel !== undefined ||
-    entry.shown === true ||
-    (entry.attached !== undefined && entry.attached.length > 0)
-  ) {
+  if (entry.device !== undefined || entry.channel !== undefined || entry.shown === true) {
     return { ok: false, reason: 'not_editable' }
   }
   if (!Array.isArray(entry.content) || entry.content.length === 0) {

@@ -230,23 +230,14 @@ export class AccountService {
     private readonly syncRelay?: import('./live-sync-relay').LiveSyncRelay,
     backendCipher = liveIdentityCipher,
   ) {
-    if (runtime?.profile === ctx.profile && runtime.syncPlugins && runtime.syncRelaySecrets) {
+    if (runtime?.profile === ctx.profile && runtime.syncRelaySecrets) {
       this.backends = new LocalSyncBackends({
         profile: ctx.profile,
         cipher: backendCipher,
         checkStore,
         owner: () => this.backendOwner(),
         remote: () => runtime.settings.snapshot().remote,
-        plugins: runtime.syncPlugins,
         keys: runtime.syncRelaySecrets,
-        ...(runtime.pluginRemote
-          ? {
-              pluginState: runtime.pluginRemote,
-              onPluginBackendsChanged: ({ currentUnavailable }) => {
-                if (currentUnavailable) this.invalidatePluginSync()
-              },
-            }
-          : {}),
       })
     }
     if (this.runtime?.settings.onCloudChange) {
@@ -329,16 +320,6 @@ export class AccountService {
       this.sync?.invalidate()
     } catch {
       // Isolate sync invalidation errors from account lifecycle.
-    }
-  }
-
-  private invalidatePluginSync(): void {
-    if (this.shutdown.signal.aborted) return
-    this.abortSyncOperations()
-    try {
-      this.sync?.invalidate()
-    } catch {
-      // Isolate sync invalidation errors from plugin state updates.
     }
   }
 
@@ -676,7 +657,6 @@ export class AccountService {
         runtime.settings.snapshot().appearance?.thisComputerName?.trim() || hostname(),
       relay: this.syncRelay,
       initialRelayPush: () => this.backends?.relayPush === true,
-      ...(runtime.pluginRemote ? { pluginBackends: runtime.pluginRemote } : {}),
       ...(runtime.autoSync ? { autoSync: runtime.autoSync } : {}),
       warn: (message: string) => syncLog.warn(message),
       workspace:

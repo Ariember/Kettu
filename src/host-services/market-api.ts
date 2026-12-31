@@ -82,15 +82,8 @@ import {
   readTipSum,
 } from './market-people-api'
 import { marketplaceAddress, marketplaceShareUrl } from '@shared/marketplace-links'
-import { reportEntriesOf, type PluginReportEntry } from '@shared/plugin-activity'
 import { marketPeopleCallOf, type MarketPeopleCall } from '@shared/market-people'
-import {
-  FINGERPRINT,
-  isPluginReportCategory,
-  repositoryAddress,
-  type PluginReportBody,
-  type PluginReportCategory,
-} from '@shared/plugin-recalls'
+import { isPluginReportCategory, type PluginReportCategory } from '@shared/plugin-recalls'
 import {
   isThemeBackgroundToken,
   parseColor,
@@ -103,7 +96,6 @@ import {
 } from '@shared/themes'
 import { languageTag } from '@shared/listing-locale'
 import { locale, t } from './i18n'
-import { parseListedNative } from './market-native'
 import { readBody } from './read-body'
 
 const TIMEOUT_MS = 120_000
@@ -170,7 +162,6 @@ const KINDS: readonly PublishKind[] = [
   'workflow',
   'plugin',
   'mcp-server',
-  'agent-plugin',
   'theme',
   'avatar-pack',
   'card',
@@ -868,7 +859,6 @@ function parseListing(value: unknown): MarketListing {
     ...(base.kind === 'avatar-pack' ? parseAvatarPackSummary(fields.avatarPack) : {}),
     ...(base.kind === 'card' ? parseCardSummary(fields.card) : {}),
     ...parseAdds(fields.adds),
-    ...(base.kind === 'agent-plugin' ? parseListedNative(fields.native) : {}),
     ...parseServer(fields.server),
     installs: isCount(fields.installs) ? fields.installs : 0,
     updatedAt: text(fields.updatedAt) ?? '',
@@ -1293,7 +1283,13 @@ export class MarketApi {
     const listingText = record(body.features)?.listingText
     return {
       publisher: body.publisher == null ? null : parsePublisher(body.publisher),
-      listings: body.listings.map(parseMineListing),
+      listings: body.listings.flatMap((item: unknown) => {
+        try {
+          return [parseMineListing(item)]
+        } catch {
+          return []
+        }
+      }),
       storage: {
         bytes: isCount(storage.bytes) ? storage.bytes : 0,
         limit: isCount(storage.limit) ? storage.limit : 0,
@@ -1490,30 +1486,14 @@ export class MarketApi {
     })
   }
 
-  /** A service older than the reasons and the activity reads only the message. */
+  /** A service older than the reasons reads only the message. */
   async report(
     id: string,
-    report: { message: string; category?: PluginReportCategory; activity?: PluginReportEntry[] },
+    report: { message: string; category?: PluginReportCategory },
   ): Promise<void> {
     await this.json(`/listings/${listing(id)}/reports`, { method: 'POST', json: report })
   }
 
-  /** A report of a plugin that no listing names. */
-  async reportPlugin(report: PluginReportBody): Promise<void> {
-    try {
-      await this.json('/plugin-reports', { method: 'POST', json: report })
-    } catch (error) {
-      const status = error instanceof MarketApiError ? error.failure.status : null
-      if (status !== 404 && status !== 405) throw error
-      throw new MarketApiError({
-        code: 'not_found',
-        status,
-        message: t('market.failure.noPluginReports'),
-      })
-    }
-  }
-
-  /** The recalls of malicious plugins, unless they are still the ones `etag` names. */
   /**
    * The listing a shared address names. A service without shared addresses refuses the path one way
    * or another, which reads as nothing being there; only being busy or down is a failure.
@@ -1685,24 +1665,6 @@ function isGithubSource(value: unknown): boolean {
   )
 }
 
-function isPluginReport(value: unknown): boolean {
-  const report = record(value)
-  return (
-    report !== null &&
-    (report.source === 'github' || report.source === 'local') &&
-    (report.repository === undefined ||
-      (typeof report.repository === 'string' &&
-        repositoryAddress(report.repository) === report.repository)) &&
-    typeof report.fingerprint === 'string' &&
-    FINGERPRINT.test(report.fingerprint) &&
-    isText(report.name, 200) &&
-    (report.version === null || isText(report.version, 200)) &&
-    isPluginReportCategory(report.category) &&
-    isText(report.reason, 4000) &&
-    (report.activity === undefined || reportEntriesOf(report.activity) !== null)
-  )
-}
-
 /**
  * A call as the agent host sent it, with each argument of the type its kind takes; null for any
  * other. Ids, versions and paths are checked again where they go into a URL.
@@ -1806,12 +1768,9 @@ export function marketCallOf(value: unknown): MarketCall | null {
     case 'report':
       return id() &&
         isText(call.message, 4000) &&
-        (call.category === undefined || isPluginReportCategory(call.category)) &&
-        (call.activity === undefined || reportEntriesOf(call.activity) !== null)
+        (call.category === undefined || isPluginReportCategory(call.category))
         ? (call as MarketCall)
         : null
-    case 'plugin-report':
-      return isPluginReport(call.report) ? (call as MarketCall) : null
     case 'recalls':
       return call.etag === null || isText(call.etag, 256) ? (call as MarketCall) : null
     case 'people':
@@ -1983,11 +1942,7 @@ async function perform(api: MarketApi, call: MarketCall): Promise<unknown> {
       await api.report(call.id, {
         message: call.message,
         ...(call.category ? { category: call.category } : {}),
-        ...(call.activity ? { activity: call.activity } : {}),
       })
-      return null
-    case 'plugin-report':
-      await api.reportPlugin(call.report)
       return null
     case 'people':
       return api.people(call.call)

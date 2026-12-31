@@ -27,7 +27,6 @@ export const GUIDE_TOPICS = [
   'bots',
   'genui',
   'ssh',
-  'plugins',
 ] as const
 export type GuideTopic = (typeof GUIDE_TOPICS)[number]
 
@@ -207,7 +206,7 @@ Artifacts are not for the project's own files: write those in the project as usu
 - One page: \`create_artifact\` with \`title\` and \`html\`, the whole of ${ARTIFACT_ENTRY}.
 - A page with its own styles, scripts, images or data: \`create_artifact\` with \`files\`. A page loads only the artifact's own files by path, never the project's, so add each image or other file it shows as an entry with \`source\`, its path in your working directory. Paths, limits and where scripts may load from are in ${ref('files')}.
 - Several pages side by side, such as design options or the screens of a flow: a canvas, in ${ref('canvas')}.
-- A document, a slide deck or a spreadsheet (a sheet: numbers and lists with formulas, which the user can sort, edit and take to Excel), which Oinas shows in a viewer of its own and exports to Word, PowerPoint or Excel: \`list_artifact_types\`, \`read_artifact_type\` for the type's format, then \`create_artifact_from_type\`; a plugin's template is listed with them and starts from its own files.
+- A document, a slide deck or a spreadsheet (a sheet: numbers and lists with formulas, which the user can sort, edit and take to Excel), which Oinas shows in a viewer of its own and exports to Word, PowerPoint or Excel: \`list_artifact_types\`, \`read_artifact_type\` for the type's format, then \`create_artifact_from_type\`.
 - A flow, swimlanes, a system and its parts or another picture of boxes and arrows the user will keep, comment on or change: the \`diagram\` type, made the same way from Mermaid text or JSON. Oinas places the nodes, and a change moves only what is new. A diagram of the same project can also be placed live inside a document (\`![Title](kettu://artifact/<id>)\` or \`/page/<pageId>\`) or a slide deck (read the \`diagrams\` reference of \`document\` or \`slides\`). For designed screens or free drawing use a canvas; for a small picture inside a reply, a Mermaid code block is enough.
 - A page that keeps data, reads the project's files or asks the user's agent a question: declare \`capabilities\` and use \`kettu.use\` with \`db\`, \`files\` or \`sample\`, in ${ref('runtime')}.
 
@@ -595,7 +594,7 @@ const marketplace = (flags: GuideFlags) => {
   if (flags.extensions) {
     sections.push(`# Managing Marketplace Extensions
 
-The extension tools search the Kettu Marketplace and built-in catalogs, list what is installed on this computer, install plugins, skills, and themes, and turn them on or off.
+The extension tools search the Kettu Marketplace and built-in catalogs, list what is installed on this computer, install skills and themes, and turn them on or off.
 
 ## Strict rule: only when the user explicitly asks
 
@@ -603,52 +602,38 @@ Call \`install_extension\` or \`switch_extension\` ONLY when the user explicitly
 
 ## Discovering and inspecting (read-only, never asks)
 
-- \`search_marketplace\`: Search Marketplace plugins, skills, themes, and MCP servers plus the built-in Skill repositories. Filter by \`kind\` (\`plugin\` | \`skill\` | \`theme\` | \`mcp\`), \`source\` (\`official\` | \`community\` | \`mine\`), and \`limit\` (default 10, max 30). Works offline with built-in/cached catalogs when cloud services are off.${toolOn(flags, 'mcp', 'add_mcp_server') ? ' For MCP server results, use `add_mcp_server` instead of `install_extension`.' : ''}
-- \`list_extensions\`: List installed plugins (with \`runtimeTier\`, status, missing required setting keys—never secret values—\`toolAgents\`, item counts, and \`hasHeldUpdate\`), skills (managed and built-in \`kettu-*\`), and themes (with the active theme). Check this first so you do not try to reinstall something already installed.
+- \`search_marketplace\`: Search Marketplace skills, themes, and MCP servers plus the built-in Skill repositories. Filter by \`kind\` (\`skill\` | \`theme\` | \`mcp\`), \`source\` (\`official\` | \`community\` | \`mine\`), and \`limit\` (default 10, max 30). Works offline with built-in/cached catalogs when cloud services are off.${toolOn(flags, 'mcp', 'add_mcp_server') ? ' For MCP server results, use `add_mcp_server` instead of `install_extension`.' : ''}
+- \`list_extensions\`: List installed skills (managed and built-in \`kettu-*\`) and themes (with the active theme). Check this first so you do not try to reinstall something already installed.
 
 ## Installing (\`install_extension\`, one per call)
 
-- Give \`kind\` (\`plugin\` | \`skill\` | \`theme\`) and either \`id\` (a Marketplace listing id or built-in skill catalog id) or \`source\` (a GitHub URL or host folder path, for \`plugin\` or \`skill\` only). Themes also accept \`activate\` (default \`true\`); skills accept \`agents\`.
+- Give \`kind\` (\`skill\` | \`theme\`) and either \`id\` (a Marketplace listing id or built-in skill catalog id) or \`source\` (a GitHub URL or host folder path, for \`skill\` only). Themes also accept \`activate\` (default \`true\`); skills accept \`agents\`.
 - In a Bot's session a skill goes to that Bot alone, from its next message on. Pass \`everyone: true\` only when the user asked for every session to get it.
-- **Direct with Undo** (when **Strict permissions** is off in an interactive user or owner-direct Bot main session outside read-only/plan mode): Marketplace themes, skills from a trusted source (official or verified skill repositories, official Kettu Marketplace listings, the user's own private listings) without \`allowed-tools\`, and Tier 1 content-only Marketplace plugins whose skills and commands let agents do nothing without asking.
-- **Asks in a card below Auto**: any skill with \`allowed-tools\` or from the community, any plugin containing an MCP server, a script, or a skill or command that lets agents use tools without asking, any Tier 3 native binary plugin, any external GitHub URL or local folder source, and every install when **Strict permissions** is on or in read-only/plan/delegated/background/external sessions. In Full access and Auto every install applies directly with inline Undo, and a plugin's workflows are approved at once.
-- Plugins are pre-inspected with zero side effects before confirmation; if declined or expired, the staged package is discarded. Never ask the user to paste secrets into chat: when a plugin has missing required settings, tell the user which keys are missing and point them to the plugin's page in Marketplace${toolOn(flags, 'settings', 'open_settings') ? ' (or `open_settings`)' : ''}.
+- **Direct with Undo** (when **Strict permissions** is off in an interactive user or owner-direct Bot main session outside read-only/plan mode): Marketplace themes and skills from a trusted source (official or verified skill repositories, official Kettu Marketplace listings, the user's own private listings) without \`allowed-tools\`.
+- **Asks in a card below Auto**: any skill with \`allowed-tools\` or from the community, any external GitHub URL or local folder source, and every install when **Strict permissions** is on or in read-only/plan/delegated/background/external sessions. In Full access and Auto every install applies directly with inline Undo.
 
 ## Switching and toggling (\`switch_extension\`, atomic batch 1–20)
 
-- Pass \`changes\`: for \`plugin\` or \`skill\`, set \`enabled\` and/or \`agents\` (\`"all"\` or agent ids${toolOn(flags, 'sessions', 'list_agents') ? ' from `list_agents`' : ''}); for \`theme\`, pass \`use: true\`. Already-matching changes are skipped.
+- Pass \`changes\`: for \`skill\`, set \`enabled\` and/or \`agents\` (\`"all"\` or agent ids${toolOn(flags, 'sessions', 'list_agents') ? ' from `list_agents`' : ''}); for \`theme\`, pass \`use: true\`. Already-matching changes are skipped.
 - Applies directly with inline Undo in Full access and Auto, and in interactive sessions when **Strict permissions** is off; asks in a card otherwise.
-- Enabling a plugin with \`hasHeldUpdate: true\` only enables the currently approved version and never applies the pending permission update.
 - Uninstalling extensions is not available to agents: disable an extension with \`switch_extension\` or direct the user to Marketplace to uninstall it.`)
   }
   if (flags.market) {
     sections.push(`# Publishing to the Kettu Marketplace
 
-The publishing tools (\`marketplace_*\`) publish the user's own skills, workflows, MCP servers and plugins to the Kettu Marketplace, and manage what they published. Publish, release a new version, unlist or delete only when the user asks.
+The publishing tools (\`marketplace_*\`) publish the user's own skills, workflows and MCP servers to the Kettu Marketplace, and manage what they published. Publish, release a new version, unlist or delete only when the user asks.
 
 ## What can be published
 
-A folder that holds a skill (\`SKILL.md\`), a workflow (\`workflow.yaml\`, with an optional \`README.md\`), an MCP server (\`server.json\`) or a plugin (\`plugin.json\` in the Agent Plugins format, with Oinas's own content under \`sh.kettu\`), or an MCP bundle \`.mcpb\` file. Private (\`visibility: private\`) packages go live right away for the user's own computers once basic checks, secret scans and hard-malicious rules pass; public packages (and private listings switched to public) run the public safety review and may be held for manual review. Claude Code and Codex plugins are not published as they are: \`marketplace_convert\` with the plugin's folder writes a Kettu plugin to a new folder next to it and leaves the original as it is. Skills are copied as they are, MCP servers are written in the standard form, commands become Oinas commands and agents become roles. Hooks do not come over, and the result names each one left out and why, so tell the user what was left out. Check the new folder and publish it, and the card shows the user what came over before anything uploads.
+A folder that holds a skill (\`SKILL.md\`), a workflow (\`workflow.yaml\`, with an optional \`README.md\`), or an MCP server (\`server.json\`), or an MCP bundle \`.mcpb\` file. Private (\`visibility: private\`) packages go live right away for the user's own computers once basic checks, secret scans and hard-malicious rules pass; public packages (and private listings switched to public) run the public safety review and may be held for manual review.
 
 ## Steps
 
 1. \`marketplace_check\` with the folder's path uploads nothing. It says what the folder is, what would upload (with the package file and size limits), what an install adds and runs, whether the user published it before, and every problem in the way, such as a missing field or a secret in a file. Fix the problems and check again.
-2. \`marketplace_publish\` with the same path. For a new listing, \`visibility\` is \`public\` for everyone or \`private\` for the user's own computers; the user can change it in the card. For a new version, write short \`notes\` on what changed. An MCP server or a plugin takes the version in its manifest; a skill or a workflow gets 1.0.0 first, then the next patch version unless you pass \`version\`.
+2. \`marketplace_publish\` with the same path. For a new listing, \`visibility\` is \`public\` for everyone or \`private\` for the user's own computers; the user can change it in the card. For a new version, write short \`notes\` on what changed. An MCP server takes the version in its manifest; a skill or a workflow gets 1.0.0 first, then the next patch version unless you pass \`version\`.
 3. In Full access a publish goes ahead at once and the thread records it; in Auto so does one for people with the link or the user alone, while a public one waits. Otherwise a publish waits for the user to confirm it in a card in this session, for up to 10 minutes, and nothing uploads until they press Publish. A first publish done without a card sets the suggested publisher name, which cannot be changed later. The call returns within a minute: when it says the user has not answered yet, call it again with the same path, which keeps waiting on the same card.
 4. When they choose Not now or do not answer, it is kept as a draft they can publish later: do not publish it again unless they ask.
 5. A public version can be held for review. The answer then says it is stored but not listed yet, names the matched safety rules and files, and notes that the previous version stays listed: tell the user why it waits for review, and do not publish it again. \`marketplace_mine\` shows which versions are held for review or not approved, with the matched rules and files.
-
-## Writing a Bot channel plugin
-
-A plugin with \`botChannels\` and the \`bots.bridge\` permission connects a chat service to the user's Bots. Start from https://github.com/KettuAI/Kettu/tree/main/packages/plugin-api/sample-channel and read "Bidirectional Bot Channels" in https://github.com/KettuAI/Kettu/blob/main/docs/plugins.md. In short:
-
-- The smallest channel passes messages on with \`bots.inbound\` and sends what \`botChannel.reply\` brings. It needs no roles and no key: the paired owner is answered, nobody else is unless the owner allows it, and each private chat and each group is one session.
-- \`key\` on a message gives a topic, thread or issue a session of its own, and \`keyTitle\` names it.
-- \`roles\` in the manifest suggest what people may do: \`ignore\` (no answer), \`ask\` (changes wait for the owner) or \`act\` (done without asking). Send every message with its sender's \`role\` and filter none yourself: the owner decides, and a role an update adds gets no answer until they agree.
-- Mark a bot's message with \`fromBot: true\`; Oinas drops it.
-- When \`bots.list\` answers without \`roles: true\`, Oinas is older and reads none of these: pass on only what the plugin did before, and no messages of bots.
-- The plugin never chooses the agent, the model or the effort. Only the user does, in Oinas.
-- Test it with \`loadPlugin\` of \`@kettuai/plugin-api/testing\`, also with \`olderKettu: true\`.
 
 ## Managing what the user published
 
@@ -656,41 +641,6 @@ A plugin with \`botChannels\` and the \`bots.bridge\` permission connects a chat
   }
   return sections.join('\n\n')
 }
-
-const plugins = (flags: GuideFlags) => `# Writing a Kettu plugin
-
-A plugin adds to Oinas itself: pages and panels, actions in Search, tools for agents, hooks on messages and approvals, sources for \`@\`, cards for links, channels for Bots, themes, skills, MCP servers and more. Its manifest says what it adds and which permissions it needs, and a script does the work in a sandbox. Write one when the user asks for a plugin, or for something in Oinas that Oinas does not do; not for a feature of their own project.
-
-## Read the developer guide first
-
-Oinas's plugin API is not something to write from memory. Fetch these before you write a line:
-
-- ${PLUGIN_DOCS}llms.txt lists the pages, each with what it covers. Every page is there as Markdown: its address with \`.md\` in place of the last \`/\`.
-- ${PLUGIN_DOCS}llms-full.txt is the whole guide as one text, when you need most of it.
-- In the plugin's folder, \`node_modules/@kettuai/plugin-api/index.d.ts\` has every call and event with its types and \`capabilities.json\` every permission with its calls and events, for the version of Oinas that runs here. When the website and these differ, these are right.
-
-Use only what they name. When the guide has no way to do what the user wants, say so instead of inventing a call.
-
-## Steps
-
-1. Say in a few lines what the plugin will show and do, and which permissions it needs and why. Ask only about what you cannot decide.
-2. \`create_plugin\` with a new folder writes a plugin that already works, with a test and an \`AGENTS.md\`. Change it into what was asked.
-3. \`node --test\` in the folder runs its tests against a fake Oinas.
-4. \`install_extension\` with \`kind: plugin\` and \`source\` the folder adds it to this Oinas, once. The user agrees to its permissions in a card unless the session's mode lets it through.
-5. \`check_plugin\` with each \`view\` and \`action\` returns what it answers, or why Oinas would not show it, with the log. Fix it, \`reload_plugin\`, and check again until every one does what it should. A reload that adds or changes a skill, command, role or workflow, or asks for more, needs the user's agreement: the answer says how to ask. Outside Full access the plugin's folder has to be inside the session's.
-6. Tell the user where to find it in Oinas, and that Reload on the plugin's page loads later changes.
-
-${
-  flags.market
-    ? 'Publish it only when the user asks: `marketplace_check`, then `marketplace_publish` with the folder.'
-    : 'Publishing to the Marketplace needs a Kettu account; the user signs in under Settings › Account.'
-}
-
-## What makes a good one
-
-- As few permissions as it can do with. High-risk ones are shown in red and make the Marketplace's review take longer.
-- A page or panel that is useful when it is empty, while it loads and when something failed, with short texts in the user's language and in English.
-- Nothing hidden: no minified or fetched code, and it says in its description what it sends and where. A plugin that does otherwise is refused or taken down.`
 
 const settings = () => `# Oinas's settings
 
@@ -791,9 +741,6 @@ In Full access and Auto, adding a server (\`add_mcp_server\`) and switching serv
 ## What these tools do not do
 
 They never remove a server, change its command or keys, sign in to it or touch an agent's own configuration files: the user does those on the server's page in the Marketplace. Oinas's own server, which these tools are on, is not in the library.`
-
-/** Where the plugin developer guide is, for people and, as Markdown, for agents. */
-const PLUGIN_DOCS = 'https://www.kettu.sh/docs/plugins/'
 
 /** A skill Kettu ships: its name, the topic of the guide it is, and its texts. */
 export interface SkillSpec {
@@ -900,21 +847,12 @@ export const SKILL_SPECS: readonly SkillSpec[] = [
     on: (flags) => Boolean(flags.market || flags.extensions),
     description: (flags) =>
       flags.extensions && flags.market
-        ? 'Search, list, install, toggle or publish Kettu Marketplace extensions (plugins, skills, themes, workflows, MCP) when the user asks.'
+        ? 'Search, list, install, toggle or publish Kettu Marketplace extensions (skills, themes, workflows, MCP) when the user asks.'
         : flags.extensions
-          ? 'Search, list, install or toggle Kettu Marketplace extensions (plugins, skills, themes) when the user asks.'
-          : 'Publish a skill, MCP server, plugin or workflow to the Kettu Marketplace, or ' +
+          ? 'Search, list, install or toggle Kettu Marketplace extensions (skills, themes) when the user asks.'
+          : 'Publish a skill, MCP server or workflow to the Kettu Marketplace, or ' +
             'manage what the user published.',
     body: marketplace,
-  },
-  {
-    name: 'kettu-plugins',
-    topic: 'plugins',
-    on: (flags) => Boolean(flags.extensions),
-    description: () =>
-      'Write, change or fix a Kettu plugin, which adds pages, actions, agent tools, hooks or ' +
-      'integrations to Oinas itself, when the user asks for one.',
-    body: plugins,
   },
   {
     name: 'kettu-settings',
@@ -1031,14 +969,6 @@ export const SKILL_SPECS: readonly SkillSpec[] = [
       'ROLE.md, memory, workspace and grants; work dispatched from it reports back to it). ' +
       'Forbidden in work sessions, routines, webhooks, external channels, handed-off turns, ' +
       'non-Bot sessions, and auto-started sibling opening turns; capped at 2 per user turn.\n' +
-      '- Proactive outbound messages to paired external channels (`list_bot_channel_targets`, ' +
-      '`send_bot_channel_message`): during a direct user-initiated turn in a personal Bot chat or ' +
-      'top-level user session, call `list_bot_channel_targets` to discover verified paired owner ' +
-      'DMs and allowlisted/joined group chats, then `send_bot_channel_message(channelKey, chatId, ' +
-      'body, title?, files?)` to push proactively via the channel plugin’s `botChannel.send` hook. ' +
-      'Strictly blocked from external channel chats, webhooks, routines, `handoff_to_bot` chains, ' +
-      'work sessions, derived sessions, and unverified chat IDs; subject to per-turn and ' +
-      'sliding-window rate limits, audit logging, and optional channel-chat transcript recording.\n' +
       "- Webhooks (the Bot's settings > Webhooks, made and changed only by the user): each call to a " +
       'webhook’s address starts one piece of work from the instruction the user wrote, with the ' +
       'request attached as data. The user picks whether it acts without asking or asks before each ' +
@@ -1047,12 +977,6 @@ export const SKILL_SPECS: readonly SkillSpec[] = [
       'address, else `sessionKey` in a JSON body. That session ends for the key only when it is ' +
       'archived or deleted, its agent or project no longer fits, or its worktree is gone. A call ' +
       'delivered again under the same delivery id is not worked on twice.\n' +
-      '- Files in replies to a channel (`attach_reply_files`): in a channel chat, and in work ' +
-      'that answers one, call it with `paths` before finishing to send files and images with the ' +
-      'reply. `files` of `send_bot_channel_message` does the same for a proactive message. Paths ' +
-      'must really lie in the session’s folder or a folder the Bot is granted: at most 5 files a ' +
-      'message, 10 MB each. A channel whose plugin cannot send files gets the text with a line ' +
-      'saying how many are missing.\n' +
       '- Bot-scoped Routines (`list_routines`, `create_routine`, `update_routine`): Routines ' +
       'can be bound to a Bot (`bot` id or `@handle`, or `null` to unbind; calling `create_routine` ' +
       'from a personal Bot chat without `bot` defaults to the current Bot). Bot-bound Routines ' +

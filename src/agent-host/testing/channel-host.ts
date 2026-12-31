@@ -1,11 +1,13 @@
-// A Bot channel from end to end: the whole host with the fake agent, a channel plugin installed as
-// a user installs it, whose script runs in its sandbox, and a chat service the test plays.
+// A Bot channel from end to end: the whole host with the fake agent, a direct in-process test
+// channel transport, and a scripted chat service the test drives.
 
-import { EventEmitter } from 'node:events'
-import WebSocket from 'ws'
-import type { BotChannelBindingPatch, BotView } from '@shared/bots'
-import type { HttpRequest, HttpResponse, HttpTransport } from '../plugin-runtime/network'
-import type { PluginTransports } from '../plugin-runtime/transports'
+import type { BotView } from '@shared/bots'
+import {
+  BOT_CHANNEL_EVENTS,
+  type BotChannelBindingPatch,
+  type BotChannelDefinition,
+  type BotChannelView,
+} from '../bots/channels/types'
 import {
   inProcessLauncher,
   loadFakeAgent,
@@ -15,61 +17,28 @@ import {
   type TestPort,
 } from './harness'
 
-/** What a plugin asks of the service, its body as the JSON it is when it is that. */
-export interface ServiceRequest {
-  method: string
-  url: string
-  headers: Record<string, string>
-  body: Record<string, unknown> | string | null
-}
-
-export interface ServiceAnswer {
-  status?: number
-  headers?: Record<string, string>
-  /** Text as it is, anything else as JSON. */
-  body?: unknown
-}
-
 /** A prompt as the agent got it, with the mode it was in. */
 export interface AgentPrompt {
   text: string
   mode: string
 }
 
-/** A socket a plugin opened, whose other end the test plays. */
-export class ServiceSocket extends EventEmitter {
-  readyState: number = WebSocket.CONNECTING
-  readonly sent: string[] = []
+export interface ChannelChatSender {
+  id: string
+  name: string
+  guest: boolean
+  bot: boolean
+}
 
-  constructor(readonly url: string) {
-    super()
-  }
+export interface ChannelChatTopic {
+  id: string
+  name: string
+}
 
-  send(data: string | Uint8Array, ...rest: unknown[]): void {
-    this.sent.push(typeof data === 'string' ? data : Buffer.from(data).toString('base64'))
-    const done = rest.at(-1)
-    if (typeof done === 'function') done()
-  }
-
-  open(): void {
-    this.readyState = WebSocket.OPEN
-    this.emit('open')
-  }
-
-  /** What the service says: an object as JSON text, bytes as a binary frame. */
-  say(data: object | Buffer): void {
-    if (Buffer.isBuffer(data)) this.emit('message', data, true)
-    else this.emit('message', Buffer.from(JSON.stringify(data)), false)
-  }
-
-  close(): void {
-    this.readyState = WebSocket.CLOSED
-    this.emit('close', 1000, Buffer.alloc(0))
-  }
-
-  terminate(): void {
-    this.close()
-  }
+export interface ChannelChatSent {
+  room: string
+  topic: string | null
+  text: string
 }
 
 /** The fake agent, with every prompt and mode that reaches it noted on the way. */
@@ -103,16 +72,56 @@ function watched(base: InProcessLauncher, prompts: AgentPrompt[]): InProcessLaun
   }
 }
 
+const CHANNEL_ID = 'example-chat'
+const CHANNEL_KEY = 'plugin:example-chat:example-chat'
+
+const EXAMPLE_CHANNEL: BotChannelDefinition = {
+  channelKey: CHANNEL_KEY,
+  title: 'Example Chat',
+  channel: {
+    id: CHANNEL_ID,
+    title: { en: 'Example Chat' },
+    capabilities: { direct: true, group: true },
+    connection: {
+      ownerIdentity: 'platform',
+      fields: [{ key: 'token', type: 'secret', title: 'Bot token', required: true }],
+    },
+    roles: [
+      { id: 'member', title: { en: 'Team members' }, default: 'ask' },
+      {
+        id: 'guest',
+        title: { en: 'Guests' },
+        default: 'ignore',
+        choices: ['ignore', 'ask'],
+      },
+    ],
+  },
+}
+
 export interface ChannelHost {
   host: TestHost
   window: TestPort
   channelKey: string
-  requests: ServiceRequest[]
-  sockets: ServiceSocket[]
+  sent: ChannelChatSent[]
   prompts: AgentPrompt[]
   /** The prompt that holds `text`, once the agent got it. */
   prompted(text: string): Promise<AgentPrompt>
+  channels(): Promise<BotChannelView[]>
+  answerReply(params: {
+    botId: string
+    replyId: string
+    action: 'send' | 'keep'
+    text?: string
+  }): Promise<unknown>
   addBot(handle: string, credentials: Record<string, string>): Promise<ChannelBot>
+  /** Delivers an inbound chat message to the Bot connected with `token`. */
+  say(
+    token: string,
+    from: ChannelChatSender,
+    text: string,
+    topic: ChannelChatTopic | null,
+    room?: string,
+  ): Promise<unknown>
 }
 
 export interface ChannelBot {
@@ -126,64 +135,78 @@ export interface ChannelBot {
   join(chatId: string): Promise<void>
 }
 
-export async function startChannelHost(options: {
-  /** The plugin's folder. */
-  plugin: string
-  answer(request: ServiceRequest): ServiceAnswer | Promise<ServiceAnswer>
-  dir?: string
-  onSocket?(socket: ServiceSocket): void
-}): Promise<ChannelHost> {
+export async function startChannelHost(options: { dir?: string } = {}): Promise<ChannelHost> {
   const prompts: AgentPrompt[] = []
-  const requests: ServiceRequest[] = []
-  const sockets: ServiceSocket[] = []
+  const sent: ChannelChatSent[] = []
+  const tokenToConnection = new Map<string, string>()
+  let ids = 0
+
   const base = inProcessLauncher(await loadFakeAgent(), {
     FAKE_AGENT_EXTRA_MODES: 'default,acceptEdits,bypassPermissions',
   })
   const host = await startTestHost({
-    pluginHost: true,
     fakeAs: ['claude-code'],
     launcher: watched(base, prompts),
     ...(options.dir ? { userDataPath: options.dir } : {}),
   })
-  const transport: HttpTransport = async (request: HttpRequest): Promise<HttpResponse> => {
-    const raw = request.body === null ? null : Buffer.from(request.body as string).toString()
-    let body: ServiceRequest['body'] = raw
-    try {
-      if (raw !== null) body = JSON.parse(raw) as Record<string, unknown>
-    } catch {
-      // A form or plain text stays as it is.
-    }
-    const asked = { method: request.method, url: request.url.href, headers: request.headers, body }
-    requests.push(asked)
-    const { status = 200, headers = {}, body: answer = '' } = await options.answer(asked)
-    const text = typeof answer === 'string' ? answer : JSON.stringify(answer)
-    return { status, headers, body: text }
+
+  const { channels } = host.host.bots
+  const identityFor = (
+    connectionId: string,
+    credentials?: Record<string, string>,
+  ): { id: string; label: string } => {
+    const token = credentials?.token ?? connectionId
+    return { id: `bot-${token}`, label: token }
   }
-  const { pluginNet, pluginWebSockets } = host.host as unknown as {
-    pluginNet: PluginTransports
-    pluginWebSockets: { deps: { createSocket?: (url: string) => WebSocket } }
-  }
-  pluginNet.text = transport
-  pluginNet.customText = transport
-  pluginWebSockets.deps.createSocket = (url) => {
-    const socket = new ServiceSocket(url)
-    sockets.push(socket)
-    options.onSocket?.(socket)
-    return socket as unknown as WebSocket
-  }
+
+  channels.setTransport({
+    channels: () => [EXAMPLE_CHANNEL],
+    deliver: async (_channelKey, event, payload) => {
+      const data = payload as {
+        connection?: { id: string }
+        credentials?: Record<string, string>
+        chatId?: string
+        threadId?: string | null
+        payload?: { body: string }
+      }
+      if (event === BOT_CHANNEL_EVENTS.start && data.connection) {
+        const identity = identityFor(data.connection.id, data.credentials)
+        tokenToConnection.set(identity.label, data.connection.id)
+        channels.reportStatus(CHANNEL_KEY, {
+          connection: data.connection.id,
+          state: 'connected',
+          identity,
+        })
+      } else if (event === BOT_CHANNEL_EVENTS.stop && data.connection) {
+        for (const [token, connId] of tokenToConnection.entries()) {
+          if (connId === data.connection.id) tokenToConnection.delete(token)
+        }
+      } else if (event === BOT_CHANNEL_EVENTS.reply && data.payload) {
+        sent.push({
+          room: data.chatId ?? '',
+          topic: data.threadId ?? null,
+          text: data.payload.body,
+        })
+      }
+    },
+    hook: async (_channelKey, event, payload) => {
+      if (event === BOT_CHANNEL_EVENTS.test) {
+        const { connection, credentials } = payload as {
+          connection?: { id: string }
+          credentials?: Record<string, string>
+        }
+        if (!connection) return [{ ok: false, error: 'No connection' }]
+        return [{ ok: true, identity: identityFor(connection.id, credentials) }]
+      }
+      return []
+    },
+  })
 
   // Main has read its key store, which holds nothing yet.
-  host.host.setMarketKeys({}, {}, {}, {}, undefined, {}, {})
+  host.host.setMarketKeys({}, {}, {}, undefined, {}, {})
 
   const window = host.connect()
-  const source = { kind: 'local' as const, path: options.plugin }
-  if ((await window.request('bots.channelsList', undefined)).length === 0) {
-    const plan = await window.request('plugins.inspect', { source })
-    await window.request('plugins.install', { token: plan.token })
-  }
-  const [channel] = await window.request('bots.channelsList', undefined)
-  if (!channel) throw new Error('The plugin brings no Bot channel')
-  const { channelKey } = channel
+  const channelKey = CHANNEL_KEY
 
   const until = async <T>(what: string, look: () => T | undefined | Promise<T | undefined>) => {
     const end = Date.now() + 15_000
@@ -208,21 +231,15 @@ export async function startChannelHost(options: {
             title,
             sessionId,
           })),
-      bind: (binding) => window.request('bots.channelBind', { botId: id, channelKey, binding }),
-      pairingCode: async () =>
-        (await window.request('bots.channelPairStart', { botId: id, channelKey })).code,
+      bind: (binding) => host.host.bots.bindChannel(id, channelKey, binding),
+      pairingCode: async () => (await host.host.bots.startChannelPairing(channelKey, id)).code,
       join: async (chatId) => {
         await until(`a mention in ${chatId}`, async () => {
-          const [listed] = await window.request('bots.channelsList', undefined)
+          const [listed] = await host.host.bots.listChannels()
           const connection = listed?.connections?.find((item) => item.botId === id)
           return connection?.groups?.find((group) => group.chatId === chatId)
         })
-        await window.request('bots.channelGroupAnswer', {
-          botId: id,
-          channelKey,
-          chatId,
-          join: true,
-        })
+        await host.host.bots.answerChannelGroup(id, channelKey, chatId, true)
       },
     }
   }
@@ -231,11 +248,13 @@ export async function startChannelHost(options: {
     host,
     window,
     channelKey,
-    requests,
-    sockets,
+    sent,
     prompts,
     prompted: (text) =>
       until(`the agent to get "${text}"`, () => prompts.find((item) => item.text.includes(text))),
+    channels: () => host.host.bots.listChannels(),
+    answerReply: ({ botId, replyId, action, text }) =>
+      host.host.bots.answerChannelReply(botId, replyId, action, text),
     addBot: async (handle, credentials) => {
       const { id } = await window.request('bots.create', {
         name: handle,
@@ -243,8 +262,27 @@ export async function startChannelHost(options: {
         agentId: 'claude-code',
         grants: [],
       })
-      await window.request('bots.channelConnect', { botId: id, channelKey, credentials })
+      await host.host.bots.connectChannel(id, channelKey, credentials)
       return botOf(id)
+    },
+    say: async (token, from, text, topic, room = 'team') => {
+      const connection = await until(`connection for ${token}`, () => tokenToConnection.get(token))
+      const id = `m${++ids}`
+      return channels.receiveInbound(CHANNEL_KEY, {
+        connection,
+        dedupId: id,
+        chatId: topic ? room : 'dm',
+        threadId: topic?.id,
+        messageId: id,
+        senderId: from.id,
+        senderLabel: from.name,
+        isDirect: topic === null,
+        text,
+        key: topic?.id,
+        keyTitle: topic?.name,
+        role: from.guest ? 'guest' : 'member',
+        fromBot: from.bot,
+      })
     },
   }
 }

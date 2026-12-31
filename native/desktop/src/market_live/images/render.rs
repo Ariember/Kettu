@@ -44,7 +44,7 @@ impl ResolvedTileImage {
 /// Whether a Marketplace item kind can carry a verified visual asset (avoids wasted IPC for
 /// pure-glyph kinds like skills, workflows, and built-in catalog MCPs).
 pub(crate) fn market_tile_kind_supports_image(kind: &str) -> bool {
-    matches!(kind, "agent-plugin" | "plugin" | "community")
+    kind == "community"
 }
 
 /// Drop-in replacement for `item_tile_sized(fallback, box_sz, t)`.

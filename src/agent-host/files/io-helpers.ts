@@ -1,5 +1,4 @@
-// Low-level file I/O, locking, encoding-aware reads, and atomic replacement helpers shared by
-// FilesService and plugin-runtime file operations while keeping core project I/O on the Rust kernel.
+// Encoding-aware file I/O, locking and atomic replacements for the file service.
 
 import { execFile, type ExecFileException } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'

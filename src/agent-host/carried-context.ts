@@ -466,8 +466,6 @@ function refText(ref: ContentRef, named: (name: string) => string): string {
       return `[the user's browser tab ${named(ref.name)}]`
     case 'device':
       return `[the device ${named(ref.name)}]`
-    case 'plugin':
-      return `[${named(ref.name)}, from a plugin]`
     case 'image':
       return '[an image]'
     case 'audio':
@@ -793,7 +791,7 @@ function assistantLine(
       return toolLine(entry, detail, failedDiagCap?.get(entry))
     case 'user':
       // Sent into the running turn.
-      return `[${entry.from?.plugin ? 'a plugin' : 'the user'}, during the turn]\n${sent(entry.content)}`
+      return `[the user, during the turn]\n${sent(entry.content)}`
     case 'session_message':
       return `[a message from another session]\n${sent(entry.content)}`
     case 'git':

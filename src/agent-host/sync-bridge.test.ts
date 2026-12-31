@@ -1,6 +1,6 @@
-// agent-host 同步桥接与 5 域真实 Store 单元测试：
-// 覆盖 plugins、skills.custom、optional.bots、optional.routines、optional.providers 的
-// 真实读取、安全应用、删除同步、广播事件与单模块故障降级隔离。
+// agent-host 同步桥接与真实 Store 单元测试：
+// 覆盖 skills.custom、optional.bots、optional.routines、optional.providers、memory 与
+// tasksBoard 的真实读取、安全应用、删除同步、广播事件与单模块故障降级隔离。
 
 import { randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
@@ -18,21 +18,16 @@ import type {
   HostSyncCustomSkillItem,
   HostSyncMemoryEntry,
   HostSyncModelProviderItem,
-  HostSyncPluginItem,
   HostSyncProjectMetaItem,
   HostSyncRoutineItem,
 } from '@shared/config-sync-bridge'
-import type { CommunityListing } from '@shared/market-community'
-import type { MarketListing } from '@shared/market-publish'
 import type { MarketServer, MarketSkill } from '@shared/marketplace'
-import { applyListEdit, DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
+import { DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
 import { BotManager } from './bots/manager'
 import type { BotSessionBridge } from './bots/manager-deps'
 import { configBackupsLedgerFile, SealedConfigBackups } from './config-backup'
 import { MarketSkillsService, skillFolder, skillsCatalogFile } from './marketplace/skills'
 import { MemoryService } from './memory/service'
-import { PluginsService } from './plugins/service'
-import { emptyPluginsFile, type PluginsFile } from './plugins/store'
 import { Projects } from './projects'
 import { ProviderLibrary } from './providers/library'
 import { AgentProviderManager } from './providers/manager'
@@ -46,10 +41,7 @@ import {
   portableProjectKeyForLabel,
 } from './sync-bridge'
 import { exportPortableWorkspace } from '../host-services/sync/provider'
-import { emptyWorkflowsFile, WorkflowLibrary } from './workflow/library'
 
-const SCHEMA = 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json'
-const MCP_SCHEMA = 'https://agent-plugins.org/schemas/1.0.0/mcp.schema.json'
 const log = () => {}
 
 let root: string
@@ -182,17 +174,8 @@ async function getBotOrNull(bots: BotManager, botId: string) {
   return bots.get(botId).catch(() => null)
 }
 
-interface PluginPackageSpec {
-  id: string
-  name: string
-  version: string
-  files: Record<string, string | Buffer>
-}
-
 async function createTestHarness(options?: {
   projects?: Project[]
-  marketPackages?: Record<string, PluginPackageSpec>
-  pluginSecrets?: Record<string, Record<string, string>>
   providerSecretKeys?: Record<string, string>
 }) {
   const userDataPath = path.join(root, `host-${Math.random().toString(36).slice(2, 8)}`)
@@ -203,12 +186,7 @@ async function createTestHarness(options?: {
   const events: HostEvent[] = []
   const providerChangedCalls: number[] = []
   const customSkillsChangedCalls: number[] = []
-  const pluginsChangedCalls: number[] = []
-  const pluginSecrets: Record<string, Record<string, string>> = structuredClone(
-    options?.pluginSecrets ?? {},
-  )
   const providerKeys: Record<string, string> = { ...(options?.providerSecretKeys ?? {}) }
-  const marketPackages = options?.marketPackages ?? {}
   const projects = options?.projects ?? []
 
   const marketSkills = new MarketSkillsService({
@@ -225,84 +203,6 @@ async function createTestHarness(options?: {
       throw new Error('not used')
     },
   })
-
-  let workflowsSaved = emptyWorkflowsFile()
-  const workflows: WorkflowLibrary = new WorkflowLibrary({
-    dir: path.join(userDataPath, 'workflows'),
-    file: {
-      load: async () => structuredClone(workflowsSaved),
-      save: (value) => {
-        workflowsSaved = structuredClone(value)
-      },
-      flush: async () => {},
-    },
-    knownTools: () => ({ mcp: new Set(), skills: new Set() }),
-    log,
-    pluginOn: (id) => plugins.on(id),
-  })
-  await workflows.load()
-
-  let pluginsSaved: PluginsFile = emptyPluginsFile()
-  const listingFor = (spec: PluginPackageSpec): MarketListing => ({
-    id: spec.id,
-    handle: 'kettu',
-    slug: spec.name,
-    name: spec.name,
-    kind: 'agent-plugin',
-    description: `${spec.name} plugin`,
-    visibility: 'public',
-    official: false,
-    version: spec.version,
-    versions: [spec.version],
-    installs: 0,
-    updatedAt: '2026-12-08T00:00:00Z',
-    mine: false,
-  })
-
-  const plugins: PluginsService = new PluginsService({
-    userDataPath,
-    file: {
-      load: async () => structuredClone(pluginsSaved),
-      save: (value) => {
-        pluginsSaved = structuredClone(value)
-      },
-      flush: async () => {},
-    },
-    log,
-    appVersion: '0.3.0',
-    settings: async () => ({ skills: [...settings.skills], servers: [...settings.servers] }),
-    editSettings: async (edit) => {
-      if (edit.skills) settings.skills = applyListEdit(settings.skills, edit.skills)
-      if (edit.servers) settings.servers = applyListEdit(settings.servers, edit.servers)
-    },
-    keepSkill: (id, name, files) => marketSkills.keepFiles(id, name, files),
-    workflows: {
-      install: (text, origin) => workflows.installPlugin(text, origin),
-      remove: (id, keep) => workflows.removePlugin(id, keep),
-      changed: () => workflows.pluginChanged(),
-    },
-    kettu: async (listingId) => {
-      const spec = marketPackages[listingId]
-      if (!spec) throw new Error(`Listing ${listingId} not found`)
-      return {
-        listing: listingFor(spec),
-        files: Object.entries(spec.files).map(([filePath, data]) => ({
-          path: filePath,
-          data: typeof data === 'string' ? Buffer.from(data, 'utf8') : Buffer.from(data),
-        })),
-      }
-    },
-    listing: async (listingId): Promise<CommunityListing> => {
-      const spec = marketPackages[listingId]
-      if (!spec) return { state: 'gone' }
-      return { state: 'listed', listing: listingFor(spec), server: null, bundle: null }
-    },
-    secretsSet: (pluginId) => Object.keys(pluginSecrets[pluginId] ?? {}),
-    changed: () => {
-      pluginsChangedCalls.push(Date.now())
-    },
-  })
-  await plugins.load()
 
   const bots = new BotManager({
     userDataPath,
@@ -387,7 +287,6 @@ async function createTestHarness(options?: {
   const projectGroups: Array<{ id: string; name: string; order: number }> = []
 
   const bridge = new AgentHostSyncBridge({
-    plugins,
     marketSkills,
     bots,
     routines,
@@ -427,9 +326,6 @@ async function createTestHarness(options?: {
     onCustomSkillsChanged: () => {
       customSkillsChangedCalls.push(Date.now())
     },
-    onPluginsChanged: () => {
-      pluginsChangedCalls.push(Date.now())
-    },
     log,
   })
 
@@ -438,7 +334,6 @@ async function createTestHarness(options?: {
     settings,
     hostSettings,
     marketSkills,
-    plugins,
     bots,
     routines,
     providers,
@@ -448,11 +343,9 @@ async function createTestHarness(options?: {
     appliedProjectMetas,
     bridge,
     events,
-    pluginSecrets,
     providerKeys,
     providerChangedCalls,
     customSkillsChangedCalls,
-    pluginsChangedCalls,
     dispose: async () => {
       await bots.dispose()
       await routines.shutdown()
@@ -483,11 +376,6 @@ async function createMemoryBridgeHarness(projects: Project[]) {
   }> = []
 
   const bridge = new AgentHostSyncBridge({
-    plugins: {
-      listForSync: async () => [],
-      syncUpsert: async () => ({ status: 'skipped' }),
-      syncRemove: async () => ({ removed: false }),
-    },
     marketSkills: {
       exportCustomSkillsForSync: async () => [],
       syncUpsertCustomSkill: async () => {
@@ -534,24 +422,23 @@ describe('AgentHostSyncBridge', () => {
   it('reads only the local desktop scopes requested and redacts store failures from logs', async () => {
     const h = await createTestHarness()
     try {
-      const readPlugins = vi.fn(async () => {
+      const readSkills = vi.fn(async () => {
         throw new Error('sensitive-test-data')
       })
-      const readSkills = vi.spyOn(h.marketSkills, 'exportCustomSkillsForSync')
       const readRoutines = vi.spyOn(h.routines, 'listRawForSync')
       const readBots = vi.spyOn(h.bots, 'exportPersonasForSync')
       const readProviders = vi.spyOn(h.providers, 'list')
       const listProjects = vi.fn(() => [])
       const log = vi.fn()
       const bridge = new AgentHostSyncBridge({
-        plugins: {
-          listForSync: readPlugins,
-          syncUpsert: async () => {
+        marketSkills: {
+          exportCustomSkillsForSync: readSkills,
+          syncUpsertCustomSkill: async () => {
             throw new Error('not expected')
           },
-          syncRemove: async () => ({ removed: false }),
+          syncDeleteCustomSkill: async () => false,
+          sync: async () => {},
         },
-        marketSkills: h.marketSkills,
         bots: h.bots,
         routines: h.routines,
         providers: h.providers,
@@ -560,14 +447,13 @@ describe('AgentHostSyncBridge', () => {
       }).forLocalDesktop()
       await bridge.readSnapshot(new Set(['optional.routines']))
       expect(readRoutines).toHaveBeenCalledOnce()
-      expect(readPlugins).not.toHaveBeenCalled()
       expect(readSkills).not.toHaveBeenCalled()
       expect(readBots).not.toHaveBeenCalled()
       expect(readProviders).not.toHaveBeenCalled()
       expect(listProjects).not.toHaveBeenCalled()
-      const failed = await bridge.readSnapshot(new Set(['plugins']))
-      expect(failed.unavailableScopes).toEqual(['plugins'])
-      expect(readPlugins).toHaveBeenCalledOnce()
+      const failed = await bridge.readSnapshot(new Set(['skills.custom']))
+      expect(failed.unavailableScopes).toEqual(['skills.custom'])
+      expect(readSkills).toHaveBeenCalledOnce()
       expect(log).toHaveBeenCalledOnce()
       expect(JSON.stringify(log.mock.calls)).not.toContain('sensitive-test-data')
     } finally {
@@ -575,180 +461,149 @@ describe('AgentHostSyncBridge', () => {
     }
   })
 
-  it('plugins 域：安装新插件、更新已有插件保留本机密钥、阻断能力膨胀、保护本地开发插件', async () => {
-    const pluginFiles: Record<string, string | Buffer> = {
-      'plugin.json': JSON.stringify({
-        $schema: SCHEMA,
-        name: 'sync-demo',
-        version: '1.0.0',
-        extensions: {
-          'sh.kettu': {
-            format: 1,
-            settings: [
-              {
-                key: 'endpoint',
-                type: 'string',
-                title: 'Endpoint',
-                default: 'https://default.test',
-              },
-              { key: 'apiToken', type: 'secret', title: 'API Token' },
-            ],
-          },
-        },
-      }),
-      'skills/demo/SKILL.md': '---\nname: demo\ndescription: Demo skill.\n---\nHello.\n',
-    }
-
-    const nativePackageFiles: Record<string, string | Buffer> = {
-      'plugin.json': JSON.stringify({
-        $schema: SCHEMA,
-        name: 'native-helper',
-        version: '1.0.0',
-        extensions: { 'sh.kettu': { format: 1 } },
-      }),
-      'mcp.json': JSON.stringify({
-        $schema: MCP_SCHEMA,
-        mcpServers: {
-          localCmd: { type: 'stdio', command: './bin/helper', args: [] },
-        },
-      }),
-      'bin/helper.node': Buffer.from([0x7f, 0x45, 0x4c, 0x46]),
-    }
-
-    const h = await createTestHarness({
-      marketPackages: {
-        'pkg-demo-1': { id: 'pkg-demo-1', name: 'sync-demo', version: '1.0.0', files: pluginFiles },
-        'pkg-native-1': {
-          id: 'pkg-native-1',
-          name: 'native-helper',
-          version: '1.0.0',
-          files: nativePackageFiles,
-        },
-      },
-    })
-
+  it('never exports legacy plugin model providers from local providers.json and refuses remote sync mutations for them', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'kettu-sync-legacy-plugin-prov-'))
     try {
-      // 预装一个本地开发目录插件，验证导出带 development=true 且删除同步绝不误删
-      const devDir = path.join(h.userDataPath, 'dev-plugin')
-      await mkdir(path.join(devDir, 'skills', 'dev-skill'), { recursive: true })
+      await mkdir(path.join(dir, 'state'), { recursive: true })
+      const now = Date.now()
       await writeFile(
-        path.join(devDir, 'plugin.json'),
+        path.join(dir, 'state', 'providers.json'),
         JSON.stringify({
-          $schema: SCHEMA,
-          name: 'local-dev-only',
-          version: '0.1.0',
-          extensions: { 'sh.kettu': { format: 1 } },
+          version: 1,
+          providers: [
+            {
+              id: 'p0123456789ab-private',
+              name: 'Legacy Plugin Gateway',
+              icon: 'custom',
+              kind: 'plugin',
+              presetId: null,
+              followPresetUpdates: false,
+              endpoints: { chat: 'https://internal.plugin.example/v1' },
+              authKind: 'bearer',
+              headers: { 'X-Internal-Tenant': 'secret-tenant-42' },
+              currency: 'USD',
+              balanceSpec: null,
+              balance: null,
+              quotaSpec: null,
+              budget: null,
+              status: { state: 'unknown', checkedAt: null, latencyMs: null, error: null },
+              models: [
+                {
+                  id: 'internal-model',
+                  contextWindow: 128000,
+                  price: null,
+                  enabled: true,
+                  source: 'custom',
+                },
+              ],
+              createdAt: now,
+              updatedAt: now,
+            },
+            {
+              id: 'user-custom-prov',
+              name: 'User Custom Provider',
+              icon: 'custom',
+              kind: 'custom',
+              presetId: null,
+              followPresetUpdates: false,
+              endpoints: { chat: 'https://api.example.com/v1' },
+              authKind: 'bearer',
+              headers: {},
+              currency: 'USD',
+              balanceSpec: null,
+              balance: null,
+              quotaSpec: null,
+              budget: null,
+              status: { state: 'unknown', checkedAt: null, latencyMs: null, error: null },
+              models: [],
+              createdAt: now,
+              updatedAt: now,
+            },
+          ],
         }),
       )
-      await writeFile(
-        path.join(devDir, 'skills', 'dev-skill', 'SKILL.md'),
-        '---\nname: dev-skill\ndescription: Local dev.\n---\nDev.\n',
-      )
-      const devPlan = await h.plugins.inspect({ kind: 'local', path: devDir })
-      const devInstalled = await h.plugins.install(devPlan.token)
-      expect(devInstalled.development).toBe(true)
 
-      // 1. 远端新增市场插件 + 能力膨胀伪装包 + 下载失败包同批应用
-      const itemDemo: HostSyncPluginItem = {
-        id: 'kettu:pkg-demo-1',
-        source: { kind: 'kettu', id: 'pkg-demo-1' },
-        name: 'sync-demo',
-        title: 'sync-demo',
-        version: '1.0.0',
-        revision: '1.0.0',
-        origin: '@kettu/sync-demo',
-        enabled: true,
-        values: { endpoint: 'https://team.example.com', apiToken: 'SHOULD_NOT_WRITE' },
-        toolAgents: ['claude-code'],
-        hasScript: false,
-        permissions: [],
-        needsCredentials: true,
-      }
-      // 伪装包声称无原生二进制/无脚本，但实际包内含 stdio MCP 与 .node 二进制 -> 必须拒绝安装
-      const itemEscalated: HostSyncPluginItem = {
-        id: 'kettu:pkg-native-1',
-        source: { kind: 'kettu', id: 'pkg-native-1' },
-        name: 'native-helper',
-        title: 'native-helper',
-        version: '1.0.0',
-        revision: '1.0.0',
-        origin: '@kettu/native-helper',
-        enabled: true,
-        values: {},
-        hasScript: false,
-        hasNativeBinary: false,
-        permissions: [],
-        needsCredentials: false,
-      }
-      const itemMissing: HostSyncPluginItem = {
-        id: 'kettu:missing-pkg',
-        source: { kind: 'kettu', id: 'missing-pkg' },
-        name: 'missing-pkg',
-        title: 'missing-pkg',
-        version: '1.0.0',
-        revision: '1.0.0',
-        origin: null,
-        enabled: true,
-        values: {},
-        hasScript: false,
-        permissions: [],
-        needsCredentials: false,
-      }
-
-      const res1 = await h.bridge.applyChanges({
-        pluginUpserts: [itemDemo, itemEscalated, itemMissing],
+      const library = new ProviderLibrary({
+        userDataPath: dir,
+        saveSecretKey: async () => {},
+        canUseDownloadService: () => false,
+        log,
       })
-      expect(res1.warnings.some((w) => w.includes('exceed approved manifest'))).toBe(true)
-      expect(res1.warnings.some((w) => w.includes('missing-pkg'))).toBe(true)
+      await library.load()
+      library.trustList()
 
-      const snap1 = await h.bridge.readSnapshot()
-      const demo = snap1.plugins.find(
-        (p) => p.source.kind === 'kettu' && p.source.id === 'pkg-demo-1',
-      )
-      expect(demo).toBeDefined()
-      expect(demo?.values?.endpoint).toBe('https://team.example.com')
-      expect(demo?.values?.apiToken).toBeUndefined()
-      expect(demo?.toolAgents).toEqual(['claude-code'])
-      expect(snap1.plugins.some((p) => p.contents.name === 'native-helper')).toBe(false)
+      // Legacy entry is still safely loaded without corrupting or deleting user local data.
+      expect(library.get('p0123456789ab-private')).not.toBeNull()
+      expect(library.get('user-custom-prov')).not.toBeNull()
 
-      // 2. 模拟本机已填密钥，再接收远端更新（修改 endpoint 与 enabled=false），严禁覆盖/清空本机密钥
-      h.pluginSecrets[demo!.id] = { apiToken: 'local-secret-token-999' }
-      await h.bridge.applyChanges({
-        pluginUpserts: [
+      const moveProvider = vi.fn(async () => {})
+      const bridge = new AgentHostSyncBridge({
+        marketSkills: {
+          exportCustomSkillsForSync: async () => [],
+          syncUpsertCustomSkill: async () => {
+            throw new Error('unused')
+          },
+          syncDeleteCustomSkill: async () => false,
+          sync: async () => {},
+        },
+        bots: {
+          exportPersonasForSync: async () => [],
+          syncUpsertPersona: async () => ({ status: 'skipped' }),
+          syncDeletePersona: async () => false,
+        },
+        routines: {
+          listRawForSync: async () => [],
+          syncUpsertTemplate: async () => ({ status: 'skipped' }),
+          syncDeleteTemplate: async () => false,
+        },
+        providers: library,
+        listProjects: () => [],
+        moveProvider,
+        log,
+      })
+
+      const snap = await bridge.readSnapshot()
+      expect(snap.modelProviders.map((p) => p.id)).toEqual(['user-custom-prov'])
+
+      const res = await bridge.applyChanges({
+        providerMoves: [{ fromId: 'p0123456789ab-private', toId: 'renamed-prov' }],
+        providerUpserts: [
           {
-            ...itemDemo,
-            enabled: false,
-            values: { endpoint: 'https://updated.example.com', apiToken: '' },
+            kind: 'model_provider',
+            id: 'p0123456789ab-remote',
+            name: 'Remote Legacy Plugin Provider',
+            icon: 'custom',
+            providerKind: 'custom',
+            presetId: null,
+            followPresetUpdates: false,
+            endpoints: { chat: 'https://remote.plugin.example/v1' },
+            authKind: 'bearer',
+            headers: {},
+            currency: 'USD',
+            budget: null,
+            models: [],
+            needsCredentials: false,
           },
         ],
+        providerDeletes: ['p0123456789ab-private'],
       })
-      const snap2 = await h.bridge.readSnapshot()
-      const demoAfter = snap2.plugins.find((p) => p.id === demo!.id)
-      expect(demoAfter?.enabled).toBe(false)
-      expect(demoAfter?.values?.endpoint).toBe('https://updated.example.com')
-      expect(demoAfter?.secretsSet).toEqual(['apiToken'])
-      expect(h.pluginSecrets[demo!.id]?.apiToken).toBe('local-secret-token-999')
-
-      // 3. 显式声明 hasNativeBinary=true（模拟已过 S6 门禁批准）后允许安装，且导出携带 hasNativeBinary=true
-      const resNative = await h.bridge.applyChanges({
-        pluginUpserts: [{ ...itemEscalated, hasNativeBinary: true }],
-      })
-      expect(resNative.warnings).toEqual([])
-      const snapNative = await h.bridge.readSnapshot()
-      const nativeInstalled = snapNative.plugins.find((p) => p.contents.name === 'native-helper')
-      expect(nativeInstalled?.hasNativeBinary).toBe(true)
-
-      // 4. 删除同步仅卸载非开发插件，本地开发插件完好无损
-      await h.bridge.applyChanges({
-        pluginDeletes: ['kettu:pkg-demo-1', devInstalled.id],
-      })
-      const snap3 = await h.bridge.readSnapshot()
-      expect(
-        snap3.plugins.some((p) => p.source.kind === 'kettu' && p.source.id === 'pkg-demo-1'),
-      ).toBe(false)
-      expect(snap3.plugins.some((p) => p.id === devInstalled.id && p.development)).toBe(true)
+      expect(moveProvider).not.toHaveBeenCalled()
+      expect(res.outcomes?.providerMoves).toEqual([
+        { status: 'failed', reason: 'It belongs to a retired plugin' },
+      ])
+      expect(res.outcomes?.providerUpserts).toEqual([
+        { status: 'failed', reason: 'It belongs to a retired plugin' },
+      ])
+      expect(res.outcomes?.providerDeletes).toEqual([
+        { status: 'failed', reason: 'It belongs to a retired plugin' },
+      ])
+      // Local legacy file record remains untouched rather than silently deleted by remote sync.
+      expect(library.get('p0123456789ab-private')).not.toBeNull()
+      expect(library.get('p0123456789ab-remote')).toBeNull()
+      library.stop()
+      await library.flush()
     } finally {
-      await h.dispose()
+      await rm(dir, { recursive: true, force: true })
     }
   })
 
@@ -1269,45 +1124,45 @@ describe('AgentHostSyncBridge', () => {
     }
   })
 
-  it('单模块出错时优雅降级隔离，不拖垮其余 4 个同步域', async () => {
+  it('单模块出错时优雅降级隔离，不拖垮其余同步域', async () => {
     const h = await createTestHarness()
     try {
       const brokenBridge = new AgentHostSyncBridge({
-        plugins: {
-          listForSync: async () => {
-            throw new Error('plugins store crashed')
-          },
-          syncUpsert: async () => {
-            throw new Error('plugins write crashed')
-          },
-          syncRemove: async () => ({ removed: false }),
-        },
         marketSkills: h.marketSkills,
         bots: h.bots,
-        routines: h.routines,
+        routines: {
+          listRawForSync: async () => {
+            throw new Error('routines store crashed')
+          },
+          syncUpsertTemplate: async () => {
+            throw new Error('routines write crashed')
+          },
+          syncDeleteTemplate: async () => false,
+        },
         providers: h.providers,
         listProjects: () => [],
       })
 
       const snap = await brokenBridge.readSnapshot()
-      expect(snap.unavailableScopes).toEqual(['plugins'])
-      expect(snap.warnings.some((w) => w.includes('plugins store crashed'))).toBe(true)
+      expect(snap.unavailableScopes).toEqual(['optional.routines'])
+      expect(snap.warnings.some((w) => w.includes('routines store crashed'))).toBe(true)
 
       const applyRes = await brokenBridge.applyChanges({
-        pluginUpserts: [
+        routineUpserts: [
           {
-            id: 'kettu:broken',
-            source: { kind: 'kettu', id: 'broken' },
+            kind: 'routine',
+            id: 'routine-broken-1',
             name: 'broken',
-            title: 'broken',
-            version: '1.0.0',
-            revision: '1.0.0',
-            origin: null,
-            enabled: true,
-            values: {},
-            hasScript: false,
-            permissions: [],
-            needsCredentials: false,
+            prompt: 'check',
+            agentId: 'claude-code',
+            projectName: null,
+            options: [],
+            trigger: { kind: 'schedule', schedule: { kind: 'weekly', days: [1], time: '09:00' } },
+            scope: { level: 'read', web: false },
+            allowSubsessions: false,
+            timeLimitMinutes: 30,
+            keptRunSessions: 25,
+            enabled: false,
           },
         ],
         botUpserts: [
@@ -1316,7 +1171,7 @@ describe('AgentHostSyncBridge', () => {
             id: 'bot-isolated1',
             name: '隔离验证 Bot',
             handle: 'isolated-bot',
-            description: '即便插件失败也应落盘',
+            description: '即便其他域失败也应落盘',
             avatar: { kind: 'preset', preset: 'fox', palette: 'fox' },
             agentId: 'claude-code',
             model: null,
@@ -1326,7 +1181,7 @@ describe('AgentHostSyncBridge', () => {
           },
         ],
       })
-      expect(applyRes.warnings.some((w) => w.includes('plugins write crashed'))).toBe(true)
+      expect(applyRes.warnings.some((w) => w.includes('routines write crashed'))).toBe(true)
       expect((await getBotOrNull(h.bots, 'bot-isolated1'))?.name).toBe('隔离验证 Bot')
     } finally {
       await h.dispose()
@@ -1860,11 +1715,6 @@ describe('AgentHostSyncBridge', () => {
       const added = await projects.add(projectPath)
 
       const bridge = new AgentHostSyncBridge({
-        plugins: {
-          listForSync: async () => [],
-          syncUpsert: async () => ({ status: 'skipped' }),
-          syncRemove: async () => ({ removed: false }),
-        },
         marketSkills: {
           exportCustomSkillsForSync: async () => [],
           syncUpsertCustomSkill: async () => {
@@ -2390,11 +2240,6 @@ describe('AgentHostSyncBridge', () => {
     })
     await memory.load()
     const bridge = new AgentHostSyncBridge({
-      plugins: {
-        listForSync: async () => [],
-        syncUpsert: async () => ({ status: 'skipped' }),
-        syncRemove: async () => ({ removed: false }),
-      },
       marketSkills: {
         exportCustomSkillsForSync: async () => [],
         syncUpsertCustomSkill: async (skill) => ({
@@ -2457,11 +2302,9 @@ describe('AgentHostSyncBridge', () => {
     }
   })
 
-  it('exports/imports memory E2EE entries only for builtin-routed layers and syncs memoryProviders config', async () => {
+  it('exports/imports memory E2EE entries and marks memory.bot unavailable when bot personas fail to read', async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), 'kettu-sync-mem-providers-'))
     const projPath = path.join(dir, 'repo-demo')
-    const pluginId = 'p1234567890ab'
-    const externalBackendId = `plugin:${pluginId}:mem0` as const
     const memory = new MemoryService({
       root: path.join(dir, 'memory'),
       log: () => {},
@@ -2481,18 +2324,8 @@ describe('AgentHostSyncBridge', () => {
       { title: 'Project builtin', description: 'p', body: 'Project body' },
       { agentId: null, sessionId: null },
     )
-    // Route global to an external plugin via syncApplyProviders while keeping project on builtin.
-    await memory.syncApplyProviders({
-      defaultBackend: 'builtin',
-      layerOverrides: { global: externalBackendId },
-    })
 
     const bridge = new AgentHostSyncBridge({
-      plugins: {
-        listForSync: async () => [],
-        syncUpsert: async () => ({ status: 'skipped' }),
-        syncRemove: async () => ({ removed: false }),
-      },
       marketSkills: {
         exportCustomSkillsForSync: async () => [],
         syncUpsertCustomSkill: async () => {
@@ -2522,40 +2355,9 @@ describe('AgentHostSyncBridge', () => {
 
     try {
       const snap = await bridge.readSnapshot()
-      // Only builtin-routed project layer is exported; externally routed global layer is omitted
-      // and explicitly marked unavailable so sync diff never tombstones synced global memories.
-      expect(snap.memories?.map((m) => m.layer)).toEqual(['project'])
-      expect(snap.unavailableScopes).toEqual(['memory.global'])
-      expect(snap.memoryProviders).toEqual({
-        defaultBackend: 'builtin',
-        layerOverrides: { global: externalBackendId },
-      })
+      expect(snap.unavailableScopes).toEqual([])
+      expect(snap.memories?.map((m) => m.layer).sort()).toEqual(['global', 'project'])
 
-      // Routing defaultBackend externally marks every non-overridden memory layer unavailable.
-      await memory.syncApplyProviders({
-        defaultBackend: externalBackendId,
-        layerOverrides: { bot: 'builtin' },
-      })
-      const snapDefaultExt = await bridge.readSnapshot()
-      expect(snapDefaultExt.memories).toEqual([])
-      expect(snapDefaultExt.unavailableScopes).toEqual(['memory.global', 'memory.project'])
-
-      await memory.syncApplyProviders({ defaultBackend: externalBackendId })
-      const snapAllExt = await bridge.readSnapshot()
-      expect(snapAllExt.memories).toEqual([])
-      expect(snapAllExt.unavailableScopes).toEqual([
-        'memory.global',
-        'memory.project',
-        'memory.bot',
-      ])
-
-      // Restore single-layer external override before exercising applyChanges deferral.
-      await memory.syncApplyProviders({
-        defaultBackend: 'builtin',
-        layerOverrides: { global: externalBackendId },
-      })
-
-      // Incoming global upsert is deferred while global is routed externally; project upsert applies!
       const applied = await bridge.applyChanges({
         memoryUpserts: [
           {
@@ -2564,7 +2366,7 @@ describe('AgentHostSyncBridge', () => {
             id: 'remote-global',
             title: 'Remote global',
             description: '',
-            body: 'Should defer',
+            body: 'Should apply',
             source: { agentId: null, sessionId: null },
             updatedAt: 20_000,
           },
@@ -2584,27 +2386,17 @@ describe('AgentHostSyncBridge', () => {
         ],
       })
       expect(applied.outcomes?.memoryUpserts).toEqual([
-        { status: 'deferred', reason: 'external_memory_backend' },
+        { status: 'applied' },
         { status: 'applied' },
       ])
 
-      // Applying memoryProviders back to builtin immediately restores global sync eligibility.
-      await bridge.applyChanges({
-        memoryProviders: { defaultBackend: 'builtin' },
-      })
-      expect(memory.providersConfig()).toEqual({ defaultBackend: 'builtin' })
-      expect(memory.isBuiltinLayer('global')).toBe(true)
       const snapRestored = await bridge.readSnapshot()
       expect(snapRestored.unavailableScopes).toEqual([])
-      expect(snapRestored.memories?.some((m) => m.layer === 'global')).toBe(true)
+      expect(snapRestored.memories?.some((m) => m.id === 'remote-global')).toBe(true)
+      expect(snapRestored.memories?.some((m) => m.id === 'remote-proj')).toBe(true)
 
       // If bot personas fail to read, memory.bot is also marked unavailable so bot memories are not tombstoned.
       const brokenBotsBridge = new AgentHostSyncBridge({
-        plugins: {
-          listForSync: async () => [],
-          syncUpsert: async () => ({ status: 'skipped' }),
-          syncRemove: async () => ({ removed: false }),
-        },
         marketSkills: {
           exportCustomSkillsForSync: async () => [],
           syncUpsertCustomSkill: async () => {
@@ -2728,7 +2520,6 @@ describe('AgentHostSyncBridge', () => {
       })
 
       const bridgeWithCleanup = new AgentHostSyncBridge({
-        plugins: h.plugins,
         marketSkills: h.marketSkills,
         bots: h.bots,
         routines: h.routines,
@@ -2769,7 +2560,6 @@ describe('AgentHostSyncBridge', () => {
       const removedIds: string[] = []
       const cleanedIds: string[] = []
       const isolatedBridge = new AgentHostSyncBridge({
-        plugins: h.plugins,
         marketSkills: h.marketSkills,
         bots: h.bots,
         routines: h.routines,
@@ -2814,22 +2604,6 @@ describe('AgentHostSyncBridge', () => {
       await mkdir(projDir, { recursive: true })
       const memoryDeletesCalled: Array<{ scope: unknown; id: string }> = []
       const bridge = new AgentHostSyncBridge({
-        plugins: {
-          listForSync: async () => [],
-          syncUpsert: async () => ({ status: 'skipped' }),
-          syncRemove: async (id) => {
-            if (id === 'kettu:uninstall-warn') {
-              return { removed: false, warning: 'plugin uninstall locked' }
-            }
-            if (id === 'kettu:uninstall-throw') {
-              throw new Error('plugin store IO error')
-            }
-            if (id === 'kettu:not-installed') {
-              return { removed: false }
-            }
-            return { removed: true }
-          },
-        },
         marketSkills: {
           exportCustomSkillsForSync: async () => [],
           syncUpsertCustomSkill: async () => {
@@ -2873,7 +2647,6 @@ describe('AgentHostSyncBridge', () => {
             memoryDeletesCalled.push({ scope, id })
             if (id === 'mem-fail') throw new Error('memory index write failed')
           },
-          isBuiltinLayer: (layer) => layer !== 'global',
         },
         listProjects: () => [{ path: projDir, name: 'proj-alpha', archivedAt: null }],
         log: () => {},
@@ -2881,17 +2654,10 @@ describe('AgentHostSyncBridge', () => {
 
       const res = await bridge.applyChanges({
         customSkillDeletes: ['local:skill-ok', 'local:skill-fail', 'local:skill-missing'],
-        pluginDeletes: [
-          'kettu:ok',
-          'kettu:not-installed',
-          'kettu:uninstall-warn',
-          'kettu:uninstall-throw',
-        ],
         botDeletes: ['bot-ok', 'bot-fail'],
         routineDeletes: ['r-ok', 'r-fail'],
         providerDeletes: ['prov-ok', 'prov-fail'],
         memoryDeletes: [
-          { layer: 'global', id: 'mem-ext' },
           { layer: 'project', projectKey: 'unmapped-proj', id: 'mem-proj-missing' },
           { layer: 'bot', botId: 'bot-absent', id: 'mem-bot-missing' },
           { layer: 'project', projectKey: 'proj-alpha', id: 'mem-ok' },
@@ -2903,12 +2669,6 @@ describe('AgentHostSyncBridge', () => {
         { status: 'applied' },
         { status: 'failed', reason: 'EBUSY skill dir' },
         { status: 'applied' },
-      ])
-      expect(res.outcomes?.pluginDeletes).toEqual([
-        { status: 'applied' },
-        { status: 'applied' },
-        { status: 'failed', reason: 'plugin uninstall locked' },
-        { status: 'failed', reason: 'plugin store IO error' },
       ])
       expect(res.outcomes?.botDeletes).toEqual([
         { status: 'applied' },
@@ -2923,7 +2683,6 @@ describe('AgentHostSyncBridge', () => {
         { status: 'failed', reason: 'provider file locked' },
       ])
       expect(res.outcomes?.memoryDeletes).toEqual([
-        { status: 'deferred', reason: 'external_memory_backend' },
         { status: 'deferred', reason: 'unmapped_project' },
         { status: 'deferred', reason: 'unmapped_bot' },
         { status: 'applied' },
@@ -2933,7 +2692,6 @@ describe('AgentHostSyncBridge', () => {
 
       // Missing memory service reports memory_unavailable for memoryDeletes.
       const noMemBridge = new AgentHostSyncBridge({
-        plugins: h.plugins,
         marketSkills: h.marketSkills,
         bots: h.bots,
         routines: h.routines,
@@ -3062,11 +2820,6 @@ describe('AgentHostSyncBridge', () => {
 
   it('marks optional.modelProviders unavailable when providers.json is unread or incomplete', async () => {
     const stubDeps = {
-      plugins: {
-        listForSync: async () => [],
-        syncUpsert: async () => ({ status: 'skipped' as const }),
-        syncRemove: async () => ({ removed: false }),
-      },
       marketSkills: {
         exportCustomSkillsForSync: async () => [],
         syncUpsertCustomSkill: async () => {

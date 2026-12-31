@@ -1,0 +1,566 @@
+//! Safe filesystem, atomic JSON persistence, and SQLite helpers for desktop schedules.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use serde_json::Value;
+use tempfile::NamedTempFile;
+
+pub(crate) const NEEDS_HOST: &str = "needs_host";
+pub(crate) const MAX_JSON_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const MAX_SMALL_JSON_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_SESSIONS_VERSION: i64 = 1;
+pub(crate) const MAX_THREADS_DB_VERSION: i64 = 20;
+pub(crate) const EXPECTED_THREADS_DB_VERSION: i64 = 20;
+const SQLITE_READ_BUSY_MS: u64 = 250;
+const SQLITE_WRITE_BUSY_MS: u64 = 500;
+
+pub(crate) fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
+}
+
+pub(crate) fn validate_profile_dir(profile: &Path) -> Result<bool, &'static str> {
+    if profile.as_os_str().is_empty() {
+        return Err(NEEDS_HOST);
+    }
+    if profile.to_str().is_some_and(|s| s.contains('\0')) {
+        return Err(NEEDS_HOST);
+    }
+    match fs::symlink_metadata(profile) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                return Err(NEEDS_HOST);
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(NEEDS_HOST),
+    }
+}
+
+pub(crate) fn is_safe_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && !segment.contains('/')
+        && !segment.contains('\\')
+        && !segment.contains('\0')
+}
+
+/// Resolves `parts` beneath `profile` while refusing symlinks/reparse points at every step.
+/// Returns `Ok(None)` if any component is missing.
+pub(crate) fn resolve_safe_path(
+    profile: &Path,
+    parts: &[&str],
+    expect_dir: bool,
+) -> Result<Option<PathBuf>, &'static str> {
+    if parts.is_empty() {
+        return Err(NEEDS_HOST);
+    }
+    if !validate_profile_dir(profile)? {
+        return Ok(None);
+    }
+    let mut cur = profile.to_path_buf();
+    for (idx, part) in parts.iter().enumerate() {
+        if !is_safe_segment(part) {
+            return Err(NEEDS_HOST);
+        }
+        cur.push(part);
+        let is_last = idx + 1 == parts.len();
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) {
+                    return Err(NEEDS_HOST);
+                }
+                if is_last {
+                    if expect_dir && !meta.is_dir() {
+                        return Err(NEEDS_HOST);
+                    }
+                    if !expect_dir && !meta.is_file() {
+                        return Err(NEEDS_HOST);
+                    }
+                } else if !meta.is_dir() {
+                    return Err(NEEDS_HOST);
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(NEEDS_HOST),
+        }
+    }
+    Ok(Some(cur))
+}
+
+fn open_safe_regular_file(path: &Path, lstat_meta: &fs::Metadata) -> Result<File, &'static str> {
+    if is_symlink_or_reparse(lstat_meta) || !lstat_meta.is_file() {
+        return Err(NEEDS_HOST);
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(path).map_err(|_| NEEDS_HOST)?;
+    let opened_meta = file.metadata().map_err(|_| NEEDS_HOST)?;
+    if is_symlink_or_reparse(&opened_meta) || !opened_meta.is_file() {
+        return Err(NEEDS_HOST);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened_meta.dev() != lstat_meta.dev() || opened_meta.ino() != lstat_meta.ino() {
+            return Err(NEEDS_HOST);
+        }
+    }
+    Ok(file)
+}
+
+pub(crate) fn read_safe_json(
+    profile: &Path,
+    parts: &[&str],
+    max_bytes: u64,
+) -> Result<Option<Value>, &'static str> {
+    let Some(path) = resolve_safe_path(profile, parts, false)? else {
+        return Ok(None);
+    };
+    let meta = fs::symlink_metadata(&path).map_err(|_| NEEDS_HOST)?;
+    if is_symlink_or_reparse(&meta) || !meta.is_file() || meta.len() > max_bytes {
+        return Err(NEEDS_HOST);
+    }
+    let file = open_safe_regular_file(&path, &meta)?;
+    let mut buf = Vec::with_capacity(meta.len().min(65_536) as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|_| NEEDS_HOST)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(NEEDS_HOST);
+    }
+    let parsed: Value = serde_json::from_slice(&buf).map_err(|_| NEEDS_HOST)?;
+    Ok(Some(parsed))
+}
+
+/// Atomically writes a pretty-printed JSON document (`2`-space indent + trailing `\n`)
+/// beneath `profile`, matching `JsonFile` in `src/agent-host/storage.ts`.
+///
+/// Refuses symlinks/reparse points on the profile root, every parent directory, and any
+/// existing target file. Creates missing intermediate directories only beneath an
+/// existing validated `profile` directory.
+pub(crate) fn write_json_atomic(
+    profile: &Path,
+    parts: &[&str],
+    value: &Value,
+) -> Result<(), &'static str> {
+    if parts.is_empty() {
+        return Err("request_failed");
+    }
+    if !validate_profile_dir(profile)? {
+        return Err("request_failed");
+    }
+    let mut cur = profile.to_path_buf();
+    for (idx, part) in parts.iter().enumerate() {
+        if !is_safe_segment(part) {
+            return Err("request_failed");
+        }
+        cur.push(part);
+        let is_last = idx + 1 == parts.len();
+        if is_last {
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if is_symlink_or_reparse(&meta) || !meta.is_file() {
+                        return Err(NEEDS_HOST);
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(_) => return Err("request_failed"),
+            }
+        } else {
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                        return Err(NEEDS_HOST);
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    fs::create_dir(&cur).map_err(|_| "request_failed")?;
+                }
+                Err(_) => return Err("request_failed"),
+            }
+        }
+    }
+
+    let parent = cur.parent().ok_or("request_failed")?;
+    let mut serialized = serde_json::to_string_pretty(value).map_err(|_| "request_failed")?;
+    serialized.push('\n');
+
+    let mut tmp = NamedTempFile::new_in(parent).map_err(|_| "request_failed")?;
+    tmp.write_all(serialized.as_bytes())
+        .map_err(|_| "request_failed")?;
+    tmp.as_file().sync_all().map_err(|_| "request_failed")?;
+    tmp.persist(&cur).map_err(|_| "request_failed")?;
+    Ok(())
+}
+
+pub(crate) fn canonical_profile_key(profile: &Path) -> PathBuf {
+    fs::canonicalize(profile).unwrap_or_else(|_| profile.to_path_buf())
+}
+
+// ---------------------------------------------------------------------------
+// SQLite helpers for state/threads.db
+// ---------------------------------------------------------------------------
+
+pub(crate) fn open_threads_readonly(profile: &Path) -> Result<Option<Connection>, &'static str> {
+    let Some(path) = resolve_safe_path(profile, &["state", "threads.db"], false)? else {
+        return Ok(None);
+    };
+    let conn = crate::desktop::read_database(&path)?;
+    conn.busy_timeout(Duration::from_millis(SQLITE_READ_BUSY_MS))
+        .map_err(|_| NEEDS_HOST)?;
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|_| NEEDS_HOST)?;
+    if !(0..=MAX_THREADS_DB_VERSION).contains(&version) {
+        return Err(NEEDS_HOST);
+    }
+    Ok(Some(conn))
+}
+
+/// Opens an existing `state/threads.db` read-write without ever creating or migrating it.
+/// Fails closed with `Err("needs_host")` if symlinks exist or `user_version != 20`.
+pub(crate) fn open_threads_readwrite(profile: &Path) -> Result<Option<Connection>, &'static str> {
+    let Some(path) = resolve_safe_path(profile, &["state", "threads.db"], false)? else {
+        return Ok(None);
+    };
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        match fs::symlink_metadata(&sidecar) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) || !meta.is_file() {
+                    return Err(NEEDS_HOST);
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(_) => return Err(NEEDS_HOST),
+        }
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn = Connection::open_with_flags(&path, flags).map_err(|_| NEEDS_HOST)?;
+    conn.busy_timeout(Duration::from_millis(SQLITE_WRITE_BUSY_MS))
+        .map_err(|_| NEEDS_HOST)?;
+    conn.execute_batch("PRAGMA trusted_schema = OFF;")
+        .map_err(|_| NEEDS_HOST)?;
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|_| NEEDS_HOST)?;
+    if version != EXPECTED_THREADS_DB_VERSION {
+        return Err(NEEDS_HOST);
+    }
+    Ok(Some(conn))
+}
+
+pub(crate) fn sqlite_table_exists(conn: &Connection, table: &str) -> Result<bool, &'static str> {
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+            rusqlite::params![table],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| NEEDS_HOST)?;
+    Ok(found.is_some())
+}
+
+pub(crate) fn sqlite_column_exists(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+) -> Result<bool, &'static str> {
+    let query = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&query).map_err(|_| NEEDS_HOST)?;
+    let mut rows = stmt.query([]).map_err(|_| NEEDS_HOST)?;
+    while let Some(row) = rows.next().map_err(|_| NEEDS_HOST)? {
+        let name: String = row.get(1).map_err(|_| NEEDS_HOST)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(super) fn decode_entry_json(raw: &str) -> Result<Option<Value>, &'static str> {
+    if raw.contains("\"blob\"") {
+        return Err(NEEDS_HOST);
+    }
+    serde_json::from_str(raw).map_err(|_| NEEDS_HOST)
+}
+
+// ---------------------------------------------------------------------------
+// Sessions index reader (state/sessions.json)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub(crate) struct SessionRecordInfo {
+    pub(crate) title: Option<String>,
+    pub(crate) agent_id: Option<String>,
+    pub(crate) acp_session_id: Option<String>,
+    pub(crate) archived: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SessionsIndex {
+    pub(crate) file_exists: bool,
+    pub(crate) by_id: HashMap<String, SessionRecordInfo>,
+}
+
+impl SessionsIndex {
+    pub(crate) fn load(profile: &Path) -> Result<Self, &'static str> {
+        if resolve_safe_path(profile, &["state", "sessions-unreadable.json"], false)?.is_some() {
+            return Err(NEEDS_HOST);
+        }
+        let Some(val) = read_safe_json(profile, &["state", "sessions.json"], MAX_JSON_BYTES)?
+        else {
+            return Ok(Self::default());
+        };
+        let Some(obj) = val.as_object() else {
+            return Err(NEEDS_HOST);
+        };
+        let version = obj
+            .get("version")
+            .and_then(Value::as_i64)
+            .ok_or(NEEDS_HOST)?;
+        if !(1..=MAX_SESSIONS_VERSION).contains(&version) {
+            return Err(NEEDS_HOST);
+        }
+        let sessions = obj
+            .get("sessions")
+            .and_then(Value::as_array)
+            .ok_or(NEEDS_HOST)?;
+
+        let mut parent_of: HashMap<&str, Option<&str>> = HashMap::with_capacity(sessions.len());
+        let mut directly_archived: HashSet<&str> = HashSet::new();
+        for item in sessions {
+            let Some(rec) = item.as_object() else {
+                continue;
+            };
+            let Some(id) = rec.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let parent = rec.get("parentId").and_then(Value::as_str);
+            parent_of.insert(id, parent);
+            if rec.get("archivedAt").is_some_and(|v| !v.is_null()) {
+                directly_archived.insert(id);
+            }
+        }
+
+        let is_archived = |id: &str| -> bool {
+            let mut cur = Some(id);
+            let mut hops = 0usize;
+            while let Some(sid) = cur {
+                if directly_archived.contains(sid) {
+                    return true;
+                }
+                hops += 1;
+                if hops > 128 {
+                    break;
+                }
+                cur = parent_of.get(sid).copied().flatten();
+            }
+            false
+        };
+
+        let mut by_id = HashMap::with_capacity(sessions.len());
+        for item in sessions {
+            let Some(rec) = item.as_object() else {
+                continue;
+            };
+            let Some(id) = rec.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            by_id.insert(
+                id.to_owned(),
+                SessionRecordInfo {
+                    title: rec.get("title").and_then(Value::as_str).map(str::to_owned),
+                    agent_id: rec
+                        .get("agentId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    acp_session_id: rec
+                        .get("acpSessionId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    archived: is_archived(id),
+                },
+            );
+        }
+
+        Ok(Self {
+            file_exists: true,
+            by_id,
+        })
+    }
+
+    pub(crate) fn is_active(&self, session_id: &str) -> bool {
+        self.by_id.get(session_id).is_some_and(|rec| !rec.archived)
+    }
+
+    pub(crate) fn is_archived(&self, session_id: &str) -> bool {
+        self.by_id.get(session_id).is_some_and(|rec| rec.archived)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ID generation and text sanitization helpers
+// ---------------------------------------------------------------------------
+
+pub(crate) fn new_uuid_v4() -> Result<String, &'static str> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|_| "request_failed")?;
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    Ok(format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
+    ))
+}
+
+pub(crate) fn new_routine_id() -> Result<String, &'static str> {
+    let mut b = [0u8; 6];
+    getrandom::fill(&mut b).map_err(|_| "request_failed")?;
+    Ok(format!(
+        "r-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5]
+    ))
+}
+
+pub(crate) fn json_finite_i64(val: Option<&Value>) -> Option<i64> {
+    let v = val?;
+    if let Some(i) = v.as_i64() {
+        return Some(i);
+    }
+    let f = v.as_f64()?;
+    if !f.is_finite() || f < (i64::MIN as f64) || f > (i64::MAX as f64) {
+        return None;
+    }
+    Some(f.trunc() as i64)
+}
+
+pub(crate) fn json_safe_nonneg_i64(val: Option<&Value>) -> Option<i64> {
+    const MAX_SAFE_INT: i64 = 9_007_199_254_740_991;
+    let v = val?;
+    if let Some(i) = v.as_i64() {
+        return (0..=MAX_SAFE_INT).contains(&i).then_some(i);
+    }
+    let f = v.as_f64()?;
+    if !f.is_finite() || f.fract() != 0.0 || f < 0.0 || f > (MAX_SAFE_INT as f64) {
+        return None;
+    }
+    Some(f as i64)
+}
+
+pub(crate) fn utf16_len(text: &str) -> usize {
+    if text.is_ascii() {
+        return text.len();
+    }
+    text.chars().map(char::len_utf16).sum()
+}
+
+/// Truncates `text` to at most `max_units` UTF-16 code units without splitting a surrogate pair.
+pub(crate) fn cut_text(text: &str, max_units: usize) -> String {
+    if utf16_len(text) <= max_units {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    let mut units = 0usize;
+    for ch in text.chars() {
+        let len = ch.len_utf16();
+        if units + len > max_units {
+            break;
+        }
+        out.push(ch);
+        units += len;
+    }
+    out
+}
+
+pub(crate) fn has_control_chars(text: &str) -> bool {
+    text.chars().any(char::is_control)
+}
+
+pub(crate) fn has_forbidden_reminder_multiline(text: &str) -> bool {
+    text.chars()
+        .any(|c| matches!(c, '\x00'..='\x08' | '\x0b' | '\x0c' | '\x0e'..='\x1f' | '\x7f'))
+}
+
+pub(crate) fn safe_one_line(text: &str, max_units: usize) -> Option<String> {
+    let mut out = String::with_capacity(text.len().min(max_units * 2));
+    let mut prev_space = false;
+    for ch in text.chars() {
+        if matches!(ch, '\r' | '\n' | '\t') {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else if ch.is_control() {
+            continue;
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(cut_text(trimmed, max_units))
+}
+
+pub(crate) fn is_js_whitespace(ch: char) -> bool {
+    ch == '\u{feff}' || (ch != '\u{85}' && ch.is_whitespace())
+}
+
+pub(crate) fn trim_js(text: &str) -> &str {
+    text.trim_matches(is_js_whitespace)
+}
+
+pub(crate) fn check_allowed_keys(
+    obj: &serde_json::Map<String, Value>,
+    allowed: &[&str],
+) -> Result<(), &'static str> {
+    for key in obj.keys() {
+        if !allowed.iter().any(|k| k == key) {
+            return Err("unexpected_field");
+        }
+    }
+    Ok(())
+}

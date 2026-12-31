@@ -9,13 +9,11 @@ import { execPath } from 'node:process'
 import { DatabaseSync } from 'node:sqlite'
 import { setImmediate } from 'node:timers/promises'
 import { verifySiteVisits } from './live-site-visits.test.mjs'
-import { verifyPluginUpdates } from './live-plugin-updates.test.mjs'
 import { verifyInstalledItems } from './live-installed-items.test.mjs'
 import { verifyInstalledWorkflows } from './live-installed-workflows.test.mjs'
 import { verifyComputerApps } from './live-computer-apps.test.mjs'
 
 export async function verifyLiveSettings(LiveSettings, LiveClient) {
-  await verifyPluginUpdates(LiveSettings, LiveClient)
   await verifyInstalledItems(LiveSettings, LiveClient)
   await verifyInstalledWorkflows(LiveSettings, LiveClient)
   await verifyComputerApps(LiveSettings, LiveClient)
@@ -97,9 +95,7 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
   let repository = { gh: null, starred: false, private: canary }
   let starSuccess = false
   let onStarAdd
-  let pluginCheckError = false
   let failWorkflows = false
-  let malformedDisplayTitle = false
   let managedServer = ''
   let managedSkill = ''
   let skillAvailable = true
@@ -116,32 +112,6 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
           return starSuccess
         case 'star.opened':
           return undefined
-        case 'plugins.list':
-        case 'plugins.checkUpdates':
-          return {
-            plugins: [
-              {
-                id: 'p_routine',
-                source: { kind: 'github' },
-                enabled: true,
-                updateError: pluginCheckError ? canary : null,
-                contents: { title: 'Update', titles: {}, settings: [] },
-                held: null,
-                availableUpdate: { version: '2', private: canary },
-              },
-              {
-                id: 'p_held',
-                source: { kind: 'kettu' },
-                enabled: true,
-                contents: {
-                  title: malformedDisplayTitle ? 'token=' + canary : 'Review',
-                  titles: {},
-                  settings: [],
-                },
-                held: { version: '3', private: canary },
-              },
-            ],
-          }
         case 'workflows.list':
           if (failWorkflows) throw new Error(canary)
           return []
@@ -1386,38 +1356,15 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
       const passive = { action: 'extensionStatus' }
       const check = { action: 'checkExtensionUpdates' }
       const expected = {
-        available: 1,
-        updates: [
-          {
-            key: 'plugin:p_routine',
-            id: 'p_routine',
-            kind: 'plugin',
-            title: 'Update',
-            currentVersion: null,
-            nextVersion: '2',
-            needsReview: false,
-            deferred: false,
-            batchEligible: true,
-          },
-          {
-            key: 'plugin:p_held',
-            id: 'p_held',
-            kind: 'plugin',
-            title: 'Review',
-            currentVersion: null,
-            nextVersion: '3',
-            needsReview: true,
-            deferred: false,
-            batchEligible: false,
-          },
-        ],
-        review: 1,
+        available: 0,
+        updates: [],
+        review: 0,
         deferred: 0,
-        names: 'Review, Update',
+        names: '',
         failed: false,
         inventory: { skills: [], workflows: [] },
         byKind: {
-          plugins: { attention: 1, updates: 1 },
+          plugins: { attention: 0, updates: 0 },
           skills: { attention: 0, updates: 0 },
           mcp: { attention: 0, updates: 0 },
           workflows: { attention: 0, updates: 0 },
@@ -1429,26 +1376,13 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
       assert(
         !calls
           .slice(initial)
-          .some(([m]) =>
-            [
-              'plugins.checkUpdates',
-              'market.communityInstalled',
-              'market.checkSkillUpdates',
-            ].includes(m),
-          ),
+          .some(([m]) => ['market.communityInstalled', 'market.checkSkillUpdates'].includes(m)),
       )
-      pluginCheckError = true
-      assert.deepEqual((await invoke(passive)).data, { ...expected, failed: true })
-      pluginCheckError = false
-      malformedDisplayTitle = true
       failWorkflows = true
       assert.deepEqual((await invoke(check)).data, {
         ...expected,
-        names: 'Update',
-        updates: [expected.updates[0], { ...expected.updates[1], title: 'p_held' }],
         failed: true,
       })
-      malformedDisplayTitle = false
       failWorkflows = false
       assert.equal((await invoke(passive)).data.failed, true)
       assert.deepEqual((await invoke(check)).data, expected)
@@ -2926,170 +2860,41 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     // Restore disabledAgents=['codex'] expected by subsequent coexistence checks.
     await invoke({ action: 'agentToggle', agentId: 'codex', enabled: false })
 
-    // Internal plugin marketplace persistence coexists with agent fields, reloads strictly,
-    // and never leaks commands/headers/env/URLs onto the GPUI wire.
-    const pluginId = 'p1234567890ab'
-    const pluginPkgDir = join(profile, 'marketplace', 'kettu-plugins', pluginId, 'v-1234567890ab')
-    const pluginDataDir = join(profile, 'marketplace', 'kettu-plugins', pluginId, 'data')
-    await settings.applyPluginMarketplaceEdit({
-      skillsEdit: {
-        put: [
-          {
-            id: `plugin:${pluginId}:review-helper`,
-            name: 'review-helper',
-            description: 'Plugin review skill',
-            source: 'plugin',
-            origin: 'review-pack',
-            version: '1.0.0',
-            agents: 'all',
-            on: true,
-          },
-        ],
-      },
-      mcpEdit: {
-        put: [
-          {
-            id: `plugin:${pluginId}:helper-srv`,
-            name: 'helper-srv',
-            title: 'Helper Server',
-            source: 'plugin',
-            version: '1.0.0',
-            spec: {
-              type: 'stdio',
-              command: join(pluginPkgDir, 'bin', 'helper.js'),
-              args: ['--dir', pluginDataDir],
-              env: [
-                { name: 'PLUGIN_ROOT', value: pluginPkgDir },
-                { name: 'PLUGIN_DATA', value: pluginDataDir },
-              ],
-            },
-            agents: 'all',
-            on: true,
-          },
-        ],
-      },
-    })
-    assert.equal(applied.at(-1).marketplace.skills.length, 1)
-    assert.equal(applied.at(-1).marketplace.mcp.length, 1)
-    {
-      managedServer = applied.at(-1).marketplace.mcp[0].id
-      managedSkill = applied.at(-1).marketplace.skills[0].id
-      const before = calls.length
-      const checked = (await invoke({ action: 'checkExtensionUpdates' })).data
-      assert.equal(checked.review, 2)
-      assert.equal(checked.available, 2)
-      assert.equal(checked.failed, false)
-      assert.equal(checked.names, 'Helper Server, Review, Review helper…')
-      assert.equal(checked.byKind.mcp.attention, 1)
-      assert.equal(checked.byKind.skills.updates, 1)
-      const reread = (await invoke({ action: 'extensionStatus' })).data
-      assert.equal(checked.inventory.skills[0].title, 'Review helper')
-      assert.match(checked.inventory.skills[0].key, /^skill_[0-9a-f]{32}$/)
-      assert.notEqual(checked.inventory.skills[0].key, reread.inventory.skills[0].key)
-      assert.deepEqual(reread, {
-        ...checked,
-        inventory: {
-          ...checked.inventory,
-          skills: [{ ...checked.inventory.skills[0], key: reread.inventory.skills[0].key }],
-        },
-      })
-      assert.equal(calls.slice(before).filter(([m]) => m === 'market.checkSkillUpdates').length, 1)
-      assert(!calls.slice(before).some(([m]) => m === 'market.communityInstalled'))
-      skillAvailable = false
-      assert.equal(
-        (await invoke({ action: 'checkExtensionUpdates' })).data.byKind.skills.updates,
-        0,
-      )
-      managedServer = ''
-      managedSkill = ''
-    }
-    const publicAfterPlugin = (await invoke(get)).data
-    assert.equal('marketplace' in publicAfterPlugin, false)
-    assert.equal('pluginMarketplace' in publicAfterPlugin, false)
-    assert.equal(JSON.stringify(publicAfterPlugin).includes('helper-srv'), false)
-    assert.equal(JSON.stringify(publicAfterPlugin).includes('PLUGIN_ROOT'), false)
-    assert.equal(
-      (await invoke({ action: 'patch', patch: { marketplace: { skillsEdit: { put: [] } } } }))
-        .error,
-      'unexpected_field',
-    )
-
-    // Reload preserves pluginMarketplace together with disabledAgents and startModes.
+    // Reload preserves disabledAgents and startModes; unbound instance refuses trustedSnapshot().
     const reloadedAll = new LiveSettings(profile, 'en')
     await reloadedAll.load()
     assert.deepEqual(reloadedAll.snapshot().disabledAgents, ['codex'])
     assert.equal(reloadedAll.snapshot().startModes.codex, 'read-only')
-    assert.equal(reloadedAll.snapshot().marketplace.skills.length, 1)
-    assert.equal(reloadedAll.snapshot().marketplace.mcp.length, 1)
-    // Unbound reloaded instance refuses trustedSnapshot() and applyPluginMarketplaceEdit().
     assert.throws(() => reloadedAll.trustedSnapshot(), {
       name: 'PreviewError',
       code: 'operation_restricted',
     })
-    await assert.rejects(
-      () => reloadedAll.applyPluginMarketplaceEdit({ skillsEdit: { remove: [] } }),
-      { name: 'PreviewError', code: 'operation_restricted' },
-    )
 
-    // Tampered pluginMarketplace on disk (non-plugin item / out-of-profile binary / secret header)
-    // is rejected strictly on load().
+    // Legacy settings.json containing pluginMarketplace loads cleanly without failing or deleting user data.
     const savedObj = JSON.parse(await readFile(file, 'utf8'))
-    for (const tampered of [
-      { skills: [{ id: 'owner/repo:bad', name: 'bad', source: 'catalog' }] },
-      {
-        mcp: [
-          {
-            id: `plugin:${pluginId}:bad-cmd`,
-            name: 'bad-cmd',
-            title: 'Bad',
-            source: 'plugin',
-            version: '1.0.0',
-            spec: { type: 'stdio', command: join(profile, 'escape'), args: [], env: [] },
-            agents: 'all',
-            on: true,
+    const legacyPluginProfile = await mkdtemp(join(tmpdir(), 'gpui-legacy-plugin-'))
+    try {
+      await writeFile(
+        join(legacyPluginProfile, 'settings.json'),
+        JSON.stringify({
+          ...savedObj,
+          pluginMarketplace: {
+            skills: [{ id: 'plugin:p1234567890ab:old', name: 'old', source: 'plugin' }],
+            mcp: [],
           },
-        ],
-      },
-      {
-        mcp: [
-          {
-            id: `plugin:${pluginId}:bad-hdr`,
-            name: 'bad-hdr',
-            title: 'Bad',
-            source: 'plugin',
-            version: '1.0.0',
-            spec: {
-              type: 'http',
-              transport: 'streamable-http',
-              url: 'https://mcp.example.com',
-              headers: [{ name: 'Authorization', value: `Bearer ${canary}` }],
-            },
-            agents: 'all',
-            on: true,
-          },
-        ],
-      },
-    ]) {
-      const badProfile = await mkdtemp(join(tmpdir(), 'gpui-bad-plugin-'))
-      try {
-        await writeFile(
-          join(badProfile, 'settings.json'),
-          JSON.stringify({ ...savedObj, pluginMarketplace: tampered }),
-        )
-        const badLoader = new LiveSettings(badProfile, 'en')
-        await assert.rejects(() => badLoader.load(), {
-          name: 'PreviewError',
-          code: 'host_start_failed',
-        })
-      } finally {
-        await rm(badProfile, { recursive: true, force: true })
-      }
+        }),
+      )
+      const legacyLoader = new LiveSettings(legacyPluginProfile, 'en')
+      await legacyLoader.load()
+      assert.deepEqual(legacyLoader.snapshot().marketplace.skills, [])
+      assert.deepEqual(legacyLoader.snapshot().marketplace.mcp, [])
+    } finally {
+      await rm(legacyPluginProfile, { recursive: true, force: true })
     }
 
-    // Strict manual MCP persistence via settings.mutate() coexists with pluginMarketplace,
-    // validates partitions before applying or saving, reloads cleanly, stays isolated from
-    // settings.patch / plugin entry points / wire projections, and rejects tampered or
-    // conflicting entries on disk.
+    // Strict manual MCP persistence via settings.mutate() validates partitions before applying
+    // or saving, reloads cleanly, stays isolated from settings.patch / wire projections, and
+    // rejects tampered or conflicting entries on disk.
     const manualHttpServer = {
       id: 'manual:11111111-2222-4333-8444-555555555555',
       name: 'sentry-api',
@@ -3136,11 +2941,7 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
         },
       }))
     await mutateManualMcp((mcp) => [...mcp, manualHttpServer, manualStdioServer])
-    assert.equal(applied.at(-1).marketplace.mcp.length, 3)
-    assert.equal(
-      applied.at(-1).marketplace.mcp.some((s) => s.id === `plugin:${pluginId}:helper-srv`),
-      true,
-    )
+    assert.equal(applied.at(-1).marketplace.mcp.length, 2)
     assert.equal(
       applied.at(-1).marketplace.mcp.some((s) => s.id === manualHttpServer.id),
       true,
@@ -3150,7 +2951,6 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
       true,
     )
     const diskWithManual = JSON.parse(await readFile(file, 'utf8'))
-    assert.equal(diskWithManual.pluginMarketplace.mcp.length, 1)
     assert.equal(diskWithManual.manualMcp.length, 2)
     // Wire get & settings.patch remain completely isolated from manualMcp.
     const publicAfterManual = (await invoke(get)).data
@@ -3171,15 +2971,6 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
       ).error,
       'unexpected_field',
     )
-    // Plugin entry point cannot add or remove manual servers.
-    await assert.rejects(
-      () => settings.applyPluginMarketplaceEdit({ mcpEdit: { put: [manualHttpServer] } }),
-      { name: 'PreviewError', code: 'unexpected_field' },
-    )
-    await assert.rejects(
-      () => settings.applyPluginMarketplaceEdit({ mcpEdit: { remove: [manualHttpServer.id] } }),
-      { name: 'PreviewError', code: 'unexpected_field' },
-    )
     // mutateLocked pre-persist partition guard rejects conflicts, builtin takeover, secret args,
     // malformed environment inputs, and unsupported sources before touching host or disk.
     const appliedCountBeforeReject = applied.length
@@ -3191,8 +2982,8 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
           {
             ...manualHttpServer,
             id: 'manual:99999999-2222-4333-8444-555555555555',
-            name: 'helper-srv',
-            title: 'helper-srv',
+            name: 'sentry-api',
+            title: 'sentry-api',
           },
         ]),
       { name: 'PreviewError', code: 'conflict' },
@@ -3313,14 +3104,13 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     await restoredServers.load()
     assert.deepEqual(restoredServers.snapshot().marketplace.mcp, combined)
     await mutateManualMcp(originalServers)
-    // Toggle and restart recovery preserve both pluginMarketplace and manualMcp together.
+    // Toggle and restart recovery preserve manualMcp cleanly.
     await mutateManualMcp((mcp) =>
       mcp.map((s) => (s.id === manualHttpServer.id ? { ...s, on: false } : s)),
     )
     const reloadedWithManual = new LiveSettings(profile, 'en')
     await reloadedWithManual.load()
-    assert.equal(reloadedWithManual.snapshot().marketplace.skills.length, 1)
-    assert.equal(reloadedWithManual.snapshot().marketplace.mcp.length, 3)
+    assert.equal(reloadedWithManual.snapshot().marketplace.mcp.length, 2)
     assert.equal(
       reloadedWithManual.snapshot().marketplace.mcp.find((s) => s.id === manualHttpServer.id)?.on,
       false,
@@ -3335,29 +3125,17 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
       code: 'operation_restricted',
     })
 
-    const baseDiskFor = (targetDir) => {
-      const copy = structuredClone(diskWithManual)
-      const pkgDir = join(targetDir, 'marketplace', 'kettu-plugins', pluginId, 'v-1234567890ab')
-      const dataDir = join(targetDir, 'marketplace', 'kettu-plugins', pluginId, 'data')
-      copy.pluginMarketplace.mcp[0].spec.command = join(pkgDir, 'bin', 'helper.js')
-      copy.pluginMarketplace.mcp[0].spec.args = ['--dir', dataDir]
-      copy.pluginMarketplace.mcp[0].spec.env = [
-        { name: 'PLUGIN_ROOT', value: pkgDir },
-        { name: 'PLUGIN_DATA', value: dataDir },
-      ]
-      return copy
-    }
+    const baseDiskFor = () => structuredClone(diskWithManual)
 
-    // Legacy settings.json without manualMcp still loads cleanly alongside pluginMarketplace.
+    // Legacy settings.json without manualMcp still loads cleanly.
     const legacyNoManualProfile = await mkdtemp(join(tmpdir(), 'gpui-legacy-no-manual-'))
     try {
-      const legacyCopy = baseDiskFor(legacyNoManualProfile)
+      const legacyCopy = baseDiskFor()
       delete legacyCopy.manualMcp
       await writeFile(join(legacyNoManualProfile, 'settings.json'), JSON.stringify(legacyCopy))
       const legacyLoader = new LiveSettings(legacyNoManualProfile, 'en')
       await legacyLoader.load()
-      assert.equal(legacyLoader.snapshot().marketplace.mcp.length, 1)
-      assert.equal(legacyLoader.snapshot().marketplace.mcp[0].source, 'plugin')
+      assert.equal(legacyLoader.snapshot().marketplace.mcp.length, 0)
     } finally {
       await rm(legacyNoManualProfile, { recursive: true, force: true })
     }
@@ -3365,16 +3143,15 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     // Tampered or conflicting manualMcp on disk is rejected strictly on load().
     const badManualProfile = await mkdtemp(join(tmpdir(), 'gpui-bad-manual-'))
     try {
-      const validBase = baseDiskFor(badManualProfile)
+      const validBase = baseDiskFor()
       await writeFile(join(badManualProfile, 'settings.json'), JSON.stringify(validBase))
       const baselineLoader = new LiveSettings(badManualProfile, 'en')
       await baselineLoader.load()
-      assert.equal(baselineLoader.snapshot().marketplace.mcp.length, 3)
+      assert.equal(baselineLoader.snapshot().marketplace.mcp.length, 2)
 
       for (const tamperedManual of [
         'not-an-array',
-        [{ ...manualHttpServer, source: 'plugin', id: `plugin:${pluginId}:forged` }],
-        [{ ...manualHttpServer, name: 'helper-srv', title: 'helper-srv' }],
+        [{ ...manualHttpServer, source: 'plugin', id: 'plugin:p1234567890ab:forged' }],
         [{ ...manualHttpServer, name: 'kettu', title: 'kettu' }],
         [manualHttpServer, manualHttpServer],
         [{ ...manualHttpServer, agents: ['codex'] }],
@@ -3428,14 +3205,13 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
       await rm(badManualProfile, { recursive: true, force: true })
     }
 
-    // Removing all manual servers omits manualMcp on disk while keeping pluginMarketplace intact.
+    // Removing all manual servers omits manualMcp on disk.
     await mutateManualMcp((mcp) =>
       mcp.filter((s) => s.id !== manualHttpServer.id && s.id !== manualStdioServer.id),
     )
     const diskAfterManualRemove = JSON.parse(await readFile(file, 'utf8'))
     assert.equal('manualMcp' in diskAfterManualRemove, false)
-    assert.equal(diskAfterManualRemove.pluginMarketplace.mcp.length, 1)
-    assert.equal(settings.snapshot().marketplace.mcp.length, 1)
+    assert.equal(settings.snapshot().marketplace.mcp.length, 0)
 
     // External host-confirmed settings updates emit a filtered `updated` event to GPUI
     // with monotonic revision, never leaking plugin/marketplace/agent secrets; failed
@@ -3490,22 +3266,6 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
       ...current,
       disabledAgents: ['antigravity'],
     }))
-    const pluginPromise = settings.applyPluginMarketplaceEdit({
-      skillsEdit: {
-        put: [
-          {
-            id: `plugin:${pluginId}:review-helper`,
-            name: 'review-helper',
-            description: 'Plugin review skill updated',
-            source: 'plugin',
-            origin: 'review-pack',
-            version: '1.0.1',
-            agents: 'all',
-            on: false,
-          },
-        ],
-      },
-    })
     await setImmediate()
     releaseInterleave()
     gate = undefined
@@ -3515,7 +3275,6 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
       rememberSessionPromise,
       rememberProjectPromise,
       mutatePromise,
-      pluginPromise,
     ])
     const gpuiReply = frames.find((f) => f.token === gpuiPatchToken)
     assert.equal(gpuiReply?.data?.git?.backgroundFetch, true)
@@ -3539,8 +3298,6 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
     assert.equal(snap.appearance.theme, 'dark')
     assert.equal(snap.terminal.fontSize, 14)
     assert.deepEqual(snap.disabledAgents, ['antigravity'])
-    assert.equal(snap.marketplace.skills[0].on, false)
-    assert.equal(snap.marketplace.skills[0].version, '1.0.1')
     const wireAfterReload = await reloadedInterleaved.handle(0, 1, get)
     assert.equal(wireAfterReload.lastSession, 'local-session')
     assert.equal(wireAfterReload.lastProject, knownProject)

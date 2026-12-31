@@ -5,7 +5,6 @@ use crate::{
     actions::Overlay,
     host::live::Status,
     keys::matches_binding,
-    market_live::slots::Entry as SlotEntry,
     settings::combo_to_caps,
     sidebar::{
         agent_mark_color,
@@ -33,15 +32,12 @@ use std::{
 const TOP_CLEARANCE: f32 = 40.;
 const SEPARATOR: f32 = 11.;
 const STOP_GUARD: Duration = Duration::from_millis(250);
-const INLINE_PLUGIN_FITS: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Submenu {
     Pin,
     Split,
     SplitPane,
-    ExportAs,
-    PluginMore,
 }
 
 impl Submenu {
@@ -50,8 +46,6 @@ impl Submenu {
             Self::Pin => Command::PinMenu,
             Self::Split => Command::Split,
             Self::SplitPane => Command::SplitPane,
-            Self::ExportAs => Command::ExportAs,
-            Self::PluginMore => Command::PluginMore,
         }
     }
 
@@ -60,7 +54,6 @@ impl Submenu {
             Self::Pin => 204.,
             Self::Split => 196.,
             Self::SplitPane => 216.,
-            Self::ExportAs | Self::PluginMore => 236.,
         }
     }
 
@@ -69,8 +62,6 @@ impl Submenu {
             Self::Pin => t.tr("Pin", "置顶"),
             Self::Split => t.tr("Open in split view", "在分屏中打开"),
             Self::SplitPane => t.tr("Split pane", "分屏窗格"),
-            Self::ExportAs => t.tr("Export as", "导出为"),
-            Self::PluginMore => t.tr("More from plugins", "更多插件操作"),
         }
     }
 
@@ -79,8 +70,6 @@ impl Submenu {
             Self::Pin => "pin-submenu",
             Self::Split => "split-submenu",
             Self::SplitPane => "split-pane-submenu",
-            Self::ExportAs => "export-submenu",
-            Self::PluginMore => "plugin-actions-submenu",
         }
     }
 
@@ -89,8 +78,6 @@ impl Submenu {
             Self::Pin => "pin-submenu-scroll",
             Self::Split => "split-submenu-scroll",
             Self::SplitPane => "split-pane-submenu-scroll",
-            Self::ExportAs => "export-submenu-scroll",
-            Self::PluginMore => "plugin-actions-submenu-scroll",
         }
     }
 }
@@ -131,10 +118,6 @@ enum Command {
     RefreshModels,
     CopyId,
     Export,
-    ExportAs,
-    PluginExport(usize),
-    PluginMore,
-    PluginAction(usize),
     Leave,
     Stop,
     Restore,
@@ -164,8 +147,6 @@ impl Command {
             Self::PinMenu => Some(Submenu::Pin),
             Self::Split => Some(Submenu::Split),
             Self::SplitPane => Some(Submenu::SplitPane),
-            Self::ExportAs => Some(Submenu::ExportAs),
-            Self::PluginMore => Some(Submenu::PluginMore),
             _ => None,
         }
     }
@@ -200,8 +181,6 @@ struct Item {
     command: Command,
     glyph: &'static str,
     title: SharedString,
-    trailing: Option<SharedString>,
-    description: Option<SharedString>,
     binding: Option<&'static str>,
     disabled: Option<&'static str>,
     separator: bool,
@@ -218,22 +197,10 @@ impl Item {
             command,
             glyph,
             title: title.into(),
-            trailing: None,
-            description: None,
             binding,
             disabled: None,
             separator: false,
         }
-    }
-
-    fn trailing(mut self, label: Option<SharedString>) -> Self {
-        self.trailing = label;
-        self
-    }
-
-    fn description(mut self, desc: Option<SharedString>) -> Self {
-        self.description = desc;
-        self
     }
 
     fn disabled(mut self, reason: Option<&'static str>) -> Self {
@@ -292,8 +259,6 @@ struct Placement {
     parent_session: Option<usize>,
     change_blocked: Option<&'static str>,
     can_split: [bool; 2],
-    export_formats: Vec<SlotEntry>,
-    plugin_actions: Vec<SlotEntry>,
 }
 
 struct Menu {
@@ -304,10 +269,6 @@ struct Menu {
     pin_items: Vec<Item>,
     sides: [Item; 2],
     split_pane_items: Vec<Item>,
-    export_items: Vec<Item>,
-    plugin_more_items: Vec<Item>,
-    export_formats: Vec<SlotEntry>,
-    plugin_actions: Vec<SlotEntry>,
 }
 
 fn reusable_worktree(
@@ -467,8 +428,6 @@ impl Menu {
             Submenu::Pin => &self.pin_items,
             Submenu::Split => &self.sides,
             Submenu::SplitPane => &self.split_pane_items,
-            Submenu::ExportAs => &self.export_items,
-            Submenu::PluginMore => &self.plugin_more_items,
         }
     }
 
@@ -499,8 +458,6 @@ impl Menu {
                 change_blocked: app.session_change_blocker(id),
                 can_split: [false, true]
                     .map(|below| !shown && app.can_open_session_in_split(id, below, window)),
-                export_formats: app.conversation_export_formats(),
-                plugin_actions: app.session_menu_plugin_items(id),
             },
         )
     }
@@ -734,10 +691,6 @@ impl Menu {
             pin_items: Vec::new(),
             sides: build_split_items(t, [false; 2]),
             split_pane_items: Vec::new(),
-            export_items: Vec::new(),
-            plugin_more_items: Vec::new(),
-            export_formats: Vec::new(),
-            plugin_actions: Vec::new(),
         }
     }
 
@@ -786,10 +739,6 @@ impl Menu {
                 pin_items: vec![],
                 sides: build_split_items(t, [false; 2]),
                 split_pane_items: vec![],
-                export_items: vec![],
-                plugin_more_items: vec![],
-                export_formats: vec![],
-                plugin_actions: vec![],
             };
         }
         let unavailable = Some(t.tr(
@@ -1165,86 +1114,6 @@ impl Menu {
             )
             .disabled(place.export_blocked),
         );
-        let export_items: Vec<Item> = place
-            .export_formats
-            .iter()
-            .enumerate()
-            .map(|(idx, entry)| {
-                let trailing = (!entry.plugin_name.trim().is_empty())
-                    .then(|| SharedString::from(entry.plugin_name.clone()));
-                let desc = entry
-                    .description
-                    .as_deref()
-                    .filter(|d| !d.trim().is_empty())
-                    .map(|d| SharedString::from(d.to_owned()));
-                Item::new(
-                    PluginExport(idx),
-                    crate::export::plugin_export_icon_glyph(entry.icon.as_deref()),
-                    entry.title.clone(),
-                    None,
-                )
-                .trailing(trailing)
-                .description(desc)
-                .disabled(place.export_blocked)
-            })
-            .collect();
-        if !export_items.is_empty() {
-            items.push(
-                Item::new(
-                    ExportAs,
-                    "FileExportIcon",
-                    t.tr("Export as", "导出为"),
-                    None,
-                )
-                .disabled(place.export_blocked),
-            );
-        }
-
-        let plugin_action_disabled = place
-            .disconnected
-            .then_some(t.tr("Host disconnected", "主机已断开"));
-        let mut built_plugin_items: Vec<Item> = place
-            .plugin_actions
-            .iter()
-            .enumerate()
-            .map(|(idx, entry)| {
-                let trailing = (!entry.plugin_name.trim().is_empty())
-                    .then(|| SharedString::from(entry.plugin_name.clone()));
-                let desc = entry
-                    .description
-                    .as_deref()
-                    .filter(|d| !d.trim().is_empty())
-                    .map(|d| SharedString::from(d.to_owned()));
-                Item::new(
-                    PluginAction(idx),
-                    crate::sidebar::plugins::plugin_icon_glyph(entry.icon.as_deref()),
-                    entry.title.clone(),
-                    None,
-                )
-                .trailing(trailing)
-                .description(desc)
-                .disabled(plugin_action_disabled)
-            })
-            .collect();
-        let plugin_more_items = if built_plugin_items.is_empty() {
-            Vec::new()
-        } else if built_plugin_items.len() <= INLINE_PLUGIN_FITS {
-            built_plugin_items[0].separator = true;
-            items.extend(built_plugin_items);
-            Vec::new()
-        } else {
-            items.push(
-                Item::new(
-                    PluginMore,
-                    "PuzzleIcon",
-                    t.tr("More from plugins", "更多插件操作"),
-                    None,
-                )
-                .separated()
-                .disabled(plugin_action_disabled),
-            );
-            built_plugin_items
-        };
 
         let ending = items.len();
         if in_header && !place.split {
@@ -1334,10 +1203,6 @@ impl Menu {
             pin_items: pin_submenu_items,
             sides,
             split_pane_items,
-            export_items,
-            plugin_more_items,
-            export_formats: place.export_formats,
-            plugin_actions: place.plugin_actions,
         }
     }
 }
@@ -1607,25 +1472,6 @@ impl Workbench {
                 self.dismiss(window, cx);
                 self.export_conversation(id, window, cx);
             }
-            Command::PluginExport(idx) => {
-                if let Some(entry) = menu.export_formats.get(idx).cloned() {
-                    self.dismiss(window, cx);
-                    self.export_conversation_in_plugin_format(id, entry, window, cx);
-                }
-            }
-            Command::PluginAction(idx) => {
-                if let Some(entry) = menu.plugin_actions.get(idx).cloned()
-                    && let Some(host_session_id) = self
-                        .sessions
-                        .get(id)
-                        .and_then(|s| s.live.session_key())
-                        .map(str::to_owned)
-                {
-                    self.dismiss(window, cx);
-                    let subject = crate::sidebar::plugins::session_menu_subject(&host_session_id);
-                    self.invoke_plugin_slot(entry, subject, window, cx);
-                }
-            }
             Command::Restore => {
                 self.dismiss(window, cx);
                 self.restore_live_session(id, cx);
@@ -1682,11 +1528,7 @@ impl Workbench {
             Command::MultiQuickDelete => {
                 self.request_delete_sessions(menu.multi_targets.clone(), true, window, cx);
             }
-            Command::PinMenu
-            | Command::Split
-            | Command::SplitPane
-            | Command::ExportAs
-            | Command::PluginMore => {}
+            Command::PinMenu | Command::Split | Command::SplitPane => {}
         }
     }
 
@@ -1844,8 +1686,6 @@ impl Workbench {
         let mut pin_top = 0.;
         let mut split_top = 0.;
         let mut split_pane_top = 0.;
-        let mut export_as_top = 0.;
-        let mut plugin_more_top = 0.;
         for item in &menu.items {
             if item.separator {
                 height += SEPARATOR;
@@ -1854,8 +1694,6 @@ impl Workbench {
                 Command::PinMenu => pin_top = height - MENU_PADDING,
                 Command::Split => split_top = height - MENU_PADDING,
                 Command::SplitPane => split_pane_top = height - MENU_PADDING,
-                Command::ExportAs => export_as_top = height - MENU_PADDING,
-                Command::PluginMore => plugin_more_top = height - MENU_PADDING,
                 _ => {}
             }
             height += row_h;
@@ -1978,8 +1816,6 @@ impl Workbench {
                     Submenu::Pin => pin_top,
                     Submenu::Split => split_top,
                     Submenu::SplitPane => split_pane_top,
-                    Submenu::ExportAs => export_as_top,
-                    Submenu::PluginMore => plugin_more_top,
                 };
                 let extra_h = sub_items.iter().filter(|i| i.separator).count() as f32 * SEPARATOR;
                 let y = rect.y + trigger_top + scroll.offset().y.as_f32();
@@ -2105,16 +1941,6 @@ fn menu_item(
         );
     if opens_sub.is_some() {
         button = button.child(icon("ArrowRight01Icon", 14., t.c("icon-default")));
-    } else if let Some(trailing) = item.trailing.clone() {
-        button = button.child(
-            div()
-                .flex_shrink_0()
-                .max_w(px(84.))
-                .truncate()
-                .text_size(px(t.ui - 1.5))
-                .text_color(t.c("text-tertiary"))
-                .child(trailing),
-        );
     } else if let Some(caption) = item.caption() {
         button = button.aria_keyshortcuts(caption.clone()).child(
             div()
@@ -2148,9 +1974,6 @@ fn menu_item(
             .aria_description(reason)
             .tooltip(move |window, cx| Tooltip::new(reason).build(window, cx));
     } else {
-        if let Some(desc) = item.description.clone() {
-            button = button.tooltip(move |window, cx| Tooltip::new(desc.clone()).build(window, cx));
-        }
         let state = state.clone();
         let menu = menu.clone();
         button = button.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -2430,12 +2253,12 @@ mod tests {
         );
         assert!(sub.x + sub.width < right.x);
 
-        // Tall plugin submenus clamp within the viewport so scrolling kicks in cleanly.
+        // Tall submenus clamp within the viewport so scrolling kicks in cleanly.
         let tall_sub = left.submenu(
             40.,
             640.,
             400.,
-            Submenu::ExportAs.width(),
+            Submenu::SplitPane.width(),
             20. * 32. + MENU_PADDING * 2.,
         );
         assert_eq!(tall_sub.y, TOP_CLEARANCE);
@@ -2690,135 +2513,6 @@ mod tests {
                 .items
                 .iter()
                 .any(|i| i.command == Command::MultiDelete)
-        );
-    }
-
-    #[test]
-    fn conversation_export_formats_add_export_as_submenu_beside_markdown_export() {
-        let t = sample_theme(false);
-        let session = Session::blank("/project".into(), t);
-        let fmt = SlotEntry {
-            plugin_id: "acme.pdf".to_owned(),
-            plugin_name: "PDF Tools".to_owned(),
-            slot: "export.format".to_owned(),
-            id: "pdf".to_owned(),
-            key: "acme.pdf/pdf".to_owned(),
-            title: "PDF (.pdf)".to_owned(),
-            description: Some("Export transcript as PDF".to_owned()),
-            icon: Some("file".to_owned()),
-            ..Default::default()
-        };
-        let menu = Menu::for_session(
-            &session,
-            t,
-            Placement {
-                is_live: true,
-                export_formats: vec![fmt.clone()],
-                ..Default::default()
-            },
-        );
-        assert_eq!(command(&menu, "e"), Some(Command::Export));
-        let export_ix = menu
-            .items
-            .iter()
-            .position(|i| i.command == Command::Export)
-            .unwrap();
-        assert_eq!(menu.items[export_ix + 1].command, Command::ExportAs);
-        assert_eq!(menu.export_items.len(), 1);
-        assert_eq!(menu.export_items[0].command, Command::PluginExport(0));
-        assert_eq!(menu.export_items[0].title, "PDF (.pdf)");
-        assert_eq!(menu.export_items[0].trailing.as_deref(), Some("PDF Tools"));
-        assert!(
-            menu.items[export_ix + 1]
-                .activated_by(&Keystroke::parse("right").unwrap(), Some(Command::ExportAs))
-        );
-
-        let reason = Some("Load earlier messages before exporting.");
-        let blocked = Menu::for_session(
-            &session,
-            t,
-            Placement {
-                is_live: true,
-                export_blocked: reason,
-                export_formats: vec![fmt],
-                ..Default::default()
-            },
-        );
-        assert_eq!(command(&blocked, "e"), None);
-        assert_eq!(blocked.items[export_ix].command, Command::Export);
-        assert_eq!(blocked.items[export_ix + 1].command, Command::ExportAs);
-        assert_eq!(blocked.items[export_ix].disabled, reason);
-        assert_eq!(blocked.items[export_ix + 1].disabled, reason);
-        assert_eq!(blocked.export_items[0].disabled, reason);
-        assert!(!blocked.export_items[0].activated_by(
-            &Keystroke::parse("enter").unwrap(),
-            Some(Command::PluginExport(0))
-        ));
-    }
-
-    #[test]
-    fn session_plugin_menu_items_inline_up_to_three_and_collapse_overflow() {
-        let t = sample_theme(true);
-        let session = Session::blank("/project".into(), t);
-        let mk = |n: usize| SlotEntry {
-            plugin_id: format!("acme.p{n}"),
-            plugin_name: format!("Plugin {n}"),
-            slot: "menu.item".to_owned(),
-            id: format!("act-{n}"),
-            key: format!("acme.p{n}/act-{n}"),
-            title: format!("Action {n}"),
-            icon: Some("sparkles".to_owned()),
-            ..Default::default()
-        };
-
-        let inline_menu = Menu::for_session(
-            &session,
-            t,
-            Placement {
-                is_live: true,
-                plugin_actions: vec![mk(1), mk(2), mk(3)],
-                ..Default::default()
-            },
-        );
-        assert!(inline_menu.plugin_more_items.is_empty());
-        let first_ix = inline_menu
-            .items
-            .iter()
-            .position(|i| i.command == Command::PluginAction(0))
-            .unwrap();
-        assert!(inline_menu.items[first_ix].separator);
-        assert_eq!(
-            inline_menu.items[first_ix + 2].command,
-            Command::PluginAction(2)
-        );
-        assert_eq!(inline_menu.items[first_ix + 3].command, Command::Archive);
-        assert!(inline_menu.items[first_ix + 3].separator);
-
-        let overflow_menu = Menu::for_session(
-            &session,
-            t,
-            Placement {
-                is_live: true,
-                plugin_actions: vec![mk(1), mk(2), mk(3), mk(4)],
-                ..Default::default()
-            },
-        );
-        let more_item = overflow_menu
-            .items
-            .iter()
-            .find(|i| i.command == Command::PluginMore)
-            .expect("overflow collapses into PluginMore");
-        assert!(more_item.separator);
-        assert_eq!(overflow_menu.plugin_more_items.len(), 4);
-        assert!(more_item.activated_by(
-            &Keystroke::parse("right").unwrap(),
-            Some(Command::PluginMore)
-        ));
-
-        let subject = crate::sidebar::plugins::session_menu_subject("sess_real_42");
-        assert_eq!(
-            subject,
-            serde_json::json!({ "kind": "session", "id": "sess_real_42" })
         );
     }
 }

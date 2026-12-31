@@ -1,0 +1,1633 @@
+//! Pure-Rust local desktop services for `reminders` and `routines`.
+//!
+//! Runs synchronously on the broker host thread without starting Node.js,
+//! preserving exact on-disk compatibility with `<profile>/state/reminders.json`,
+//! `<profile>/state/routines.json`, and `<profile>/state/threads.db`.
+//! Agent-executed work (running/cancelling routines, answering pending routine
+//! permission prompts, or cleaning up routine run sessions) fails closed with
+//! `Err("needs_host")` so the broker wakes the live Node host.
+
+mod reminders;
+mod routines;
+mod storage;
+pub(crate) mod time_calc;
+
+use std::path::Path;
+
+use serde_json::Value;
+
+/// Dispatches a local desktop `"reminders"` or `"routines"` service request.
+///
+/// - `sessions`: authorized `(real_session_id, handle)` pairs from the broker catalog.
+/// - `now`: current wall-clock epoch milliseconds.
+///
+/// Returns `(response_data, notifications)` where `notifications` is the list of
+/// `token = 0` event `data` payloads to emit for the same `service`.
+/// Returns `Err("needs_host")` whenever Node.js is required for agent execution,
+/// unsupported timezone identifiers, schema migrations, or corrupt-file recovery.
+pub fn service(
+    profile: &Path,
+    service: &str,
+    data: &Value,
+    sessions: &[(String, String)],
+    now: i64,
+) -> Result<(Value, Vec<Value>), &'static str> {
+    match service {
+        "reminders" => reminders::handle(profile, data, sessions, now),
+        "routines" => routines::handle(profile, data, sessions, now),
+        _ => Err(storage::NEEDS_HOST),
+    }
+}
+
+/// Evaluates pending reminders at `now`, atomically persists any due transitions
+/// (and timezone-shifted `wall` adjustments) to `<profile>/state/reminders.json`,
+/// and returns the `token = 0` `reminders` notification `data` payloads to emit.
+///
+/// Never writes to disk when nothing changed, and never returns notifications
+/// unless the disk update succeeded first.
+pub fn due(profile: &Path, now: i64) -> Result<Vec<Value>, &'static str> {
+    reminders::due(profile, now)
+}
+
+/// Read-only helper returning the earliest upcoming pending reminder deadline
+/// (clamped to `now` when overdue), or `None` when no active pending reminder exists.
+pub fn next_due(profile: &Path, now: i64) -> Result<Option<i64>, &'static str> {
+    reminders::next_due(profile, now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::background;
+    use rusqlite::Connection;
+    use serde_json::json;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use jiff::tz::TimeZone;
+    use time_calc::TzResolver;
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    // 2026-06-15T12:00:00Z (Monday)
+    const NOW: i64 = 1_781_524_800_000;
+    const MINUTE_MS: i64 = 60_000;
+
+    struct TempProfile {
+        dir: PathBuf,
+    }
+
+    impl TempProfile {
+        fn new(label: &str) -> Self {
+            let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "kettu-sched-test-{}-{}-{}",
+                std::process::id(),
+                label,
+                n
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create temp profile dir");
+            Self { dir }
+        }
+
+        fn path(&self) -> &Path {
+            &self.dir
+        }
+
+        fn write(&self, rel: &str, content: &str) {
+            let path = self.dir.join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).expect("create parent dirs");
+            }
+            fs::write(path, content).expect("write test file");
+        }
+
+        fn write_json(&self, rel: &str, val: &Value) {
+            self.write(rel, &serde_json::to_string_pretty(val).unwrap());
+        }
+
+        fn read_json(&self, rel: &str) -> Value {
+            let raw = fs::read_to_string(self.dir.join(rel)).expect("read json");
+            serde_json::from_str(&raw).expect("parse json")
+        }
+
+        fn mkdir(&self, rel: &str) -> PathBuf {
+            let path = self.dir.join(rel);
+            fs::create_dir_all(&path).expect("mkdir");
+            path
+        }
+    }
+
+    impl Drop for TempProfile {
+        fn drop(&mut self) {
+            reminders::clear_profile_memory(&self.dir);
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn utc_tz() -> TzResolver {
+        TzResolver::utc()
+    }
+
+    fn plus_two_tz() -> TzResolver {
+        TzResolver::from_zone(TimeZone::fixed(jiff::tz::offset(2)))
+    }
+
+    fn seed_sessions(p: &TempProfile) -> Vec<(String, String)> {
+        p.write_json(
+            "state/sessions.json",
+            &json!({
+                "version": 1,
+                "sessions": [
+                    { "id": "sess-1", "agentId": "codex", "acpSessionId": "acp-1", "title": "Main Session", "origin": "user" },
+                    { "id": "sess-2", "agentId": "codex", "acpSessionId": "acp-2", "title": "Second Session", "origin": "user" },
+                    { "id": "sess-archived", "agentId": "codex", "acpSessionId": "acp-3", "title": "Archived", "origin": "user", "archivedAt": NOW - 1000 },
+                    { "id": "sess-child-archived", "parentId": "sess-archived", "agentId": "codex", "acpSessionId": "acp-4", "title": "Child", "origin": "subagent" }
+                ]
+            }),
+        );
+        vec![
+            ("sess-1".into(), "h-1".into()),
+            ("sess-2".into(), "h-2".into()),
+        ]
+    }
+
+    fn create_threads_db(p: &TempProfile) -> Connection {
+        fs::create_dir_all(p.path().join("state")).unwrap();
+        let conn = Connection::open(p.path().join("state/threads.db")).unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version = 20;
+             CREATE TABLE threads (
+               session_id TEXT PRIMARY KEY,
+               agent_id TEXT NOT NULL,
+               acp_session_id TEXT NOT NULL,
+               session_json TEXT NOT NULL,
+               next_pos INTEGER NOT NULL
+             );
+             CREATE TABLE entries (
+               session_id TEXT NOT NULL,
+               pos INTEGER NOT NULL,
+               turn INTEGER,
+               entry_id TEXT,
+               kind TEXT NOT NULL,
+               json TEXT NOT NULL,
+               PRIMARY KEY (session_id, pos)
+             );
+             CREATE TABLE routine_runs (
+               routine_id TEXT NOT NULL,
+               seq INTEGER NOT NULL,
+               run_id TEXT NOT NULL,
+               session_id TEXT,
+               status TEXT NOT NULL,
+               json TEXT NOT NULL,
+               PRIMARY KEY (routine_id, seq)
+             ) STRICT, WITHOUT ROWID;
+             CREATE UNIQUE INDEX routine_runs_by_id ON routine_runs (run_id);",
+        )
+        .unwrap();
+        conn
+    }
+
+    // -----------------------------------------------------------------------
+    // Reminders tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn reminders_set_list_conflict_cancel_undo_complete_lifecycle() {
+        let p = TempProfile::new("rem-lifecycle");
+        let sessions = seed_sessions(&p);
+
+        // Empty list does not create reminders.json.
+        let (list0, ev0) = reminders::handle_with_tz(
+            p.path(),
+            &json!({ "action": "list" }),
+            &sessions,
+            NOW,
+            &utc_tz(),
+        )
+        .unwrap();
+        assert_eq!(list0["supported"], true);
+        assert_eq!(list0["reminders"], json!([]));
+        assert_eq!(list0["nextCursor"], Value::Null);
+        assert!(ev0.is_empty());
+        assert!(!p.path().join("state/reminders.json").exists());
+
+        // Set a reminder for sess-1.
+        let at1 = NOW + 30 * MINUTE_MS;
+        let (set1, ev1) = reminders::handle_with_tz(
+            p.path(),
+            &json!({
+                "action": "set",
+                "sessionId": "sess-1",
+                "at": at1,
+                "wall": "2026-06-15T12:30",
+                "note": "  Check   PR\ncomments  ",
+                "expected": null
+            }),
+            &sessions,
+            NOW,
+            &utc_tz(),
+        )
+        .unwrap();
+        assert_eq!(set1["ok"], true);
+        let rem1 = &set1["reminder"];
+        let rem1_id = rem1["id"].as_str().unwrap().to_owned();
+        assert_eq!(rem1["sessionId"], "sess-1");
+        assert_eq!(rem1["at"], at1);
+        assert_eq!(rem1["wall"], "2026-06-15T12:30");
+        assert_eq!(rem1["note"], "Check PR comments");
+        assert_eq!(rem1["status"], "pending");
+        assert_eq!(ev1.len(), 1);
+        assert_eq!(ev1[0]["event"], "changed");
+        assert_eq!(ev1[0]["reminder"]["id"], rem1_id);
+
+        // Real storage schema check.
+        let disk = p.read_json("state/reminders.json");
+        assert_eq!(disk["version"], 1);
+        assert_eq!(disk["reminders"].as_array().unwrap().len(), 1);
+
+        // Conflict: expected: null when an open reminder already exists -> reminder_changed.
+        let (conflict_res, conflict_ev) = reminders::handle_with_tz(
+            p.path(),
+            &json!({
+                "action": "set",
+                "sessionId": "sess-1",
+                "at": NOW + 60 * MINUTE_MS,
+                "expected": null
+            }),
+            &sessions,
+            NOW + 1000,
+            &utc_tz(),
+        )
+        .unwrap();
+        assert_eq!(conflict_res["ok"], false);
+        assert_eq!(conflict_res["reason"], "reminder_changed");
+        assert_eq!(conflict_res["reminder"]["id"], rem1_id);
+        assert!(conflict_ev.is_empty());
+
+        // Conflict: wrong id -> reminder_handled.
+        let (handled_res, _) = reminders::handle_with_tz(
+            p.path(),
+            &json!({
+                "action": "set",
+                "sessionId": "sess-1",
+                "at": NOW + 60 * MINUTE_MS,
+                "id": "other-id"
+            }),
+            &sessions,
+            NOW + 1000,
+            &utc_tz(),
+        )
+        .unwrap();
+        assert_eq!(handled_res["ok"], false);
+        assert_eq!(handled_res["reason"], "reminder_handled");
+
+        // Cancel with stale updatedAt -> Err("conflict"), no disk write.
+        let err = reminders::handle_with_tz(
+            p.path(),
+            &json!({
+                "action": "cancel",
+                "sessionId": "sess-1",
+                "id": rem1_id,
+                "updatedAt": 1
+            }),
+            &sessions,
+            NOW + 2000,
+            &utc_tz(),
+        );
+        assert_eq!(err, Err("conflict"));
+
+        // Cancel with matching revision succeeds and emits removedId.
+        let updated1 = rem1["updatedAt"].as_i64().unwrap();
+        let (cancel_res, cancel_ev) = reminders::handle_with_tz(
+            p.path(),
+            &json!({
+                "action": "cancel",
+                "sessionId": "sess-1",
+                "id": rem1_id,
+                "updatedAt": updated1
+            }),
+            &sessions,
+            NOW + 2000,
+            &utc_tz(),
+        )
+        .unwrap();
+        assert_eq!(cancel_res["ok"], true);
+        let cancel_updated = cancel_res["cancelled"]["updatedAt"].as_i64().unwrap();
+        assert!(cancel_updated > updated1);
+        assert_eq!(
+            cancel_ev,
+            vec![json!({"event": "changed", "removedId": rem1_id})]
+        );
+
+        // Undo within 8s restores the cancelled reminder.
+        let (undo_res, undo_ev) = reminders::handle_with_tz(
+            p.path(),
+            &json!({
+                "action": "undo",
+                "sessionId": "sess-1",
+                "id": rem1_id,
+                "updatedAt": cancel_updated
+            }),
+            &sessions,
+            NOW + 4000,
+            &utc_tz(),
+        )
+        .unwrap();
+        assert_eq!(undo_res["ok"], true);
+        assert_eq!(undo_res["reminder"]["id"], rem1_id);
+        assert_eq!(undo_res["reminder"]["status"], "pending");
+        assert_eq!(undo_ev.len(), 1);
+        assert_eq!(undo_ev[0]["reminder"]["id"], rem1_id);
+
+        // Second undo fails cleanly as reminder_handled.
+        let (undo2, _) = reminders::handle_with_tz(
+            p.path(),
+            &json!({
+                "action": "undo",
+                "sessionId": "sess-1",
+                "id": rem1_id,
+                "updatedAt": cancel_updated
+            }),
+            &sessions,
+            NOW + 4500,
+            &utc_tz(),
+        )
+        .unwrap();
+        assert_eq!(undo2["ok"], false);
+        assert_eq!(undo2["reason"], "reminder_handled");
+
+        // Fire reminder via due() at at1 -> transitions pending -> due on disk without Node.
+        let due_ev = reminders::due_with_tz(p.path(), at1, &utc_tz()).unwrap();
+        assert_eq!(due_ev.len(), 1);
+        assert_eq!(due_ev[0]["event"], "changed");
+        assert_eq!(due_ev[0]["reminder"]["status"], "due");
+        assert_eq!(due_ev[0]["reminder"]["dueAt"], at1);
+
+        // Calling due() again is a no-op (never fires twice).
+        let due_ev_again = reminders::due_with_tz(p.path(), at1 + 5000, &utc_tz()).unwrap();
+        assert!(due_ev_again.is_empty());
+
+        // Complete the due reminder.
+        let (comp_res, comp_ev) = reminders::handle_with_tz(
+            p.path(),
+            &json!({
+                "action": "complete",
+                "sessionId": "sess-1",
+                "id": rem1_id,
+                "how": "done"
+            }),
+            &sessions,
+            at1 + 10_000,
+            &utc_tz(),
+        )
+        .unwrap();
+        assert_eq!(comp_res["ok"], true);
+        assert_eq!(comp_res["reminder"]["status"], "done");
+        assert_eq!(comp_res["reminder"]["how"], "done");
+        assert_eq!(comp_ev.len(), 1);
+    }
+
+    #[test]
+    fn reminders_due_respects_timezone_wall_shift_and_archived_sessions() {
+        let p = TempProfile::new("rem-due-tz");
+        let _sessions = seed_sessions(&p);
+
+        // Wall 13:00 in UTC is NOW + 60m; in UTC+2 it is 11:00Z (NOW - 60m, already due!).
+        p.write_json(
+            "state/reminders.json",
+            &json!({
+                "version": 1,
+                "reminders": [
+                    {
+                        "id": "r-active",
+                        "sessionId": "sess-1",
+                        "at": NOW + 60 * MINUTE_MS,
+                        "wall": "2026-06-15T13:00",
+                        "setAt": NOW - 5000,
+                        "updatedAt": NOW - 5000,
+                        "status": "pending"
+                    },
+                    {
+                        "id": "r-archived",
+                        "sessionId": "sess-archived",
+                        "at": NOW - 1000,
+                        "setAt": NOW - 5000,
+                        "updatedAt": NOW - 5000,
+                        "status": "pending"
+                    },
+                    {
+                        "id": "r-child-archived",
+                        "sessionId": "sess-child-archived",
+                        "at": NOW - 1000,
+                        "setAt": NOW - 5000,
+                        "updatedAt": NOW - 5000,
+                        "status": "pending"
+                    }
+                ]
+            }),
+        );
+
+        // Under UTC at NOW, r-active is still in future; archived ones must NOT fire.
+        assert!(
+            reminders::due_with_tz(p.path(), NOW, &utc_tz())
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            reminders::next_due_with_tz(p.path(), NOW, &utc_tz()),
+            Ok(Some(NOW + 60 * MINUTE_MS))
+        );
+
+        // Under UTC+2 at NOW, 13:00 local = 11:00Z <= NOW -> r-active fires!
+        let evs = reminders::due_with_tz(p.path(), NOW, &plus_two_tz()).unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0]["reminder"]["id"], "r-active");
+        assert_eq!(evs[0]["reminder"]["status"], "due");
+        assert_eq!(evs[0]["reminder"]["at"], NOW - 60 * MINUTE_MS);
+
+        // After firing, next_due is None and background is idle.
+        assert_eq!(
+            reminders::next_due_with_tz(p.path(), NOW, &plus_two_tz()),
+            Ok(None)
+        );
+        assert_eq!(background::background(p.path(), &json!({}), NOW), Ok(None));
+    }
+
+    fn compress_last_entry(conn: &rusqlite::Connection) {
+        conn.execute("ALTER TABLE entries ADD COLUMN json_zstd BLOB", [])
+            .unwrap();
+        let raw: String = conn
+            .query_row(
+                "SELECT json FROM entries ORDER BY pos DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let bytes = zstd::stream::encode_all(raw.as_bytes(), 1).unwrap();
+        conn.execute("UPDATE entries SET json = '', json_zstd = ?1 WHERE pos = (SELECT MAX(pos) FROM entries)", [bytes]).unwrap();
+    }
+
+    #[test]
+    fn reminders_authorization_pagination_and_last_reply() {
+        let p = TempProfile::new("rem-auth-reply");
+        let sessions = seed_sessions(&p);
+
+        // Archived session cannot have a reminder set -> invalid_request.
+        assert_eq!(
+            reminders::handle_with_tz(
+                p.path(),
+                &json!({ "action": "set", "sessionId": "sess-archived", "at": NOW + 60_000 }),
+                &sessions,
+                NOW,
+                &utc_tz()
+            ),
+            Err("invalid_request")
+        );
+        // Unauthorized session -> not_found.
+        assert_eq!(
+            reminders::handle_with_tz(
+                p.path(),
+                &json!({ "action": "set", "sessionId": "sess-unknown", "at": NOW + 60_000 }),
+                &sessions,
+                NOW,
+                &utc_tz()
+            ),
+            Err("not_found")
+        );
+        // Unknown field -> unexpected_field.
+        assert_eq!(
+            reminders::handle_with_tz(
+                p.path(),
+                &json!({ "action": "list", "extra": true }),
+                &sessions,
+                NOW,
+                &utc_tz()
+            ),
+            Err("unexpected_field")
+        );
+
+        // Seed 501 reminders across authorized sessions to verify cursor pagination.
+        let mut all_sessions = Vec::new();
+        let mut session_rows = Vec::new();
+        let mut rem_rows = Vec::new();
+        for i in 0..501 {
+            let sid = format!("s-{i}");
+            all_sessions.push((sid.clone(), format!("h-{i}")));
+            session_rows.push(json!({ "id": sid, "agentId": "codex", "acpSessionId": format!("a-{i}"), "origin": "user" }));
+            rem_rows.push(json!({
+                "id": format!("r-{i}"),
+                "sessionId": sid,
+                "at": NOW + 60_000 + i,
+                "setAt": NOW - 1000,
+                "updatedAt": NOW - 1000,
+                "status": "pending"
+            }));
+        }
+        p.write_json(
+            "state/sessions.json",
+            &json!({ "version": 1, "sessions": session_rows }),
+        );
+        p.write_json(
+            "state/reminders.json",
+            &json!({ "version": 1, "reminders": rem_rows }),
+        );
+
+        let (page1, _) = reminders::handle_with_tz(
+            p.path(),
+            &json!({ "action": "list" }),
+            &all_sessions,
+            NOW,
+            &utc_tz(),
+        )
+        .unwrap();
+        assert_eq!(page1["reminders"].as_array().unwrap().len(), 500);
+        let cursor = page1["nextCursor"].as_str().unwrap().to_owned();
+
+        let (page2, _) = reminders::handle_with_tz(
+            p.path(),
+            &json!({ "action": "list", "cursor": cursor }),
+            &all_sessions,
+            NOW,
+            &utc_tz(),
+        )
+        .unwrap();
+        assert_eq!(page2["reminders"].as_array().unwrap().len(), 1);
+        assert_eq!(page2["nextCursor"], Value::Null);
+
+        // Reusing an exhausted cursor fails with invalid_request.
+        assert_eq!(
+            reminders::handle_with_tz(
+                p.path(),
+                &json!({ "action": "list", "cursor": cursor }),
+                &all_sessions,
+                NOW,
+                &utc_tz()
+            ),
+            Err("invalid_request")
+        );
+
+        // Test lastReply reading from threads.db.
+        let conn = create_threads_db(&p);
+        conn.execute(
+            "INSERT INTO threads VALUES ('s-0', 'codex', 'a-0', '{}', 4)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entries VALUES ('s-0', 0, 1, 'e0', 'user', '{\"kind\":\"user\",\"content\":[]}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entries VALUES ('s-0', 1, 1, 'e1', 'agent', '{\"kind\":\"agent\",\"markdown\":\"First part\"}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entries VALUES ('s-0', 2, 1, 'e2', 'thought', '{\"kind\":\"thought\",\"markdown\":\"thinking\"}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entries VALUES ('s-0', 3, 1, 'e3', 'agent', '{\"kind\":\"agent\",\"markdown\":\"Second\\u0007 part\"}')",
+            [],
+        )
+        .unwrap();
+        compress_last_entry(&conn);
+        drop(conn);
+
+        let (reply, _) = reminders::handle_with_tz(
+            p.path(),
+            &json!({ "action": "lastReply", "sessionId": "s-0" }),
+            &all_sessions,
+            NOW,
+            &utc_tz(),
+        )
+        .unwrap();
+        assert_eq!(reply["supported"], true);
+        assert_eq!(reply["text"], "First part\n\nSecond part");
+    }
+
+    #[test]
+    fn reminders_fail_closed_on_corrupt_storage_without_overwriting() {
+        let p = TempProfile::new("rem-corrupt");
+        let sessions = seed_sessions(&p);
+        p.write("state/reminders.json", "{not-valid-json");
+
+        assert_eq!(
+            reminders::handle_with_tz(
+                p.path(),
+                &json!({ "action": "set", "sessionId": "sess-1", "at": NOW + 60_000 }),
+                &sessions,
+                NOW,
+                &utc_tz()
+            ),
+            Err("needs_host")
+        );
+        assert_eq!(
+            reminders::due_with_tz(p.path(), NOW, &utc_tz()),
+            Err("needs_host")
+        );
+        // Corrupt file must remain untouched!
+        assert_eq!(
+            fs::read_to_string(p.path().join("state/reminders.json")).unwrap(),
+            "{not-valid-json"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Routines tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn routines_create_list_update_toggle_delete_and_background_wake() {
+        let p = TempProfile::new("rt-crud");
+        let proj = p.mkdir("workspace");
+        let proj_str = proj.to_string_lossy().to_string();
+        p.write_json(
+            "state/projects.json",
+            &json!({
+                "version": 1,
+                "projects": [{ "path": proj_str, "name": "DemoRepo", "addedAt": NOW - 1000, "lastOpenedAt": NOW - 1000 }]
+            }),
+        );
+        p.write_json(
+            "settings.json",
+            &json!({
+                "version": 1,
+                "onboarding": { "done": true, "step": "agents" },
+                "detected": ["codex"]
+            }),
+        );
+
+        // Create a routine running every 30 minutes starting at NOW.
+        let (created, created_evs) = routines::handle_with_tz(
+            p.path(),
+            &json!({
+                "action": "create",
+                "draft": {
+                    "name": "",
+                    "prompt": "Check build status\nSecond line",
+                    "agentId": "codex",
+                    "projectPath": proj_str,
+                    "schedule": { "kind": "every", "minutes": 30, "from": NOW },
+                    "scope": { "level": "read", "web": false },
+                    "timeLimitMinutes": 60,
+                    "keptRunSessions": 50,
+                    "options": [{ "id": "model", "value": "gpt-5" }]
+                }
+            }),
+            NOW,
+            &utc_tz(),
+        )
+        .unwrap();
+        assert_eq!(created["action"], "create");
+        assert_eq!(created["refreshed"], true);
+        let rid = created["routine"]["id"].as_str().unwrap().to_owned();
+        assert!(rid.starts_with("r-"));
+        assert_eq!(created["routine"]["name"], "Check build status");
+        assert_eq!(created["routine"]["projectName"], "DemoRepo");
+        assert_eq!(created["routine"]["nextRunAt"], NOW + 30 * MINUTE_MS);
+        assert_eq!(created["routine"]["enabled"], true);
+        assert_eq!(created["routine"]["state"], "on");
+        assert_eq!(created_evs.len(), 1);
+        assert_eq!(created_evs[0]["event"], "changed");
+
+        // background::background sees the persisted routine and schedules Node wake at NOW + 30m!
+        assert_eq!(
+            background::background(p.path(), &json!({ "version": 1 }), NOW),
+            Ok(Some(NOW + 30 * MINUTE_MS))
+        );
+        // Once due, background wakes Node immediately.
+        assert_eq!(
+            background::background(p.path(), &json!({ "version": 1 }), NOW + 30 * MINUTE_MS),
+            Ok(Some(NOW + 30 * MINUTE_MS))
+        );
+
+        // Inject a host-only field (`deliverTo`) on disk to verify partial update preserves it.
+        let mut disk = p.read_json("state/routines.json");
+        disk["routines"][0]["deliverTo"] =
+            json!({ "botId": "b1", "channelKey": "c1", "chatId": "ch1" });
+        p.write_json("state/routines.json", &disk);
+
+        // Partial update changes only name -> deliverTo and options stay intact.
+        let (updated, upd_evs) = routines::handle_with_tz(
+            p.path(),
+            &json!({
+                "action": "update",
+                "routineId": rid,
+                "changes": { "name": "Build Watcher" }
+            }),
+            NOW + 5000,
+            &utc_tz(),
+        )
+        .unwrap();
+        assert_eq!(updated["routine"]["name"], "Build Watcher");
+        assert_eq!(updated["routine"]["optionsCount"], 1);
+        assert_eq!(upd_evs.len(), 1);
+        let disk_after = p.read_json("state/routines.json");
+        assert_eq!(disk_after["routines"][0]["deliverTo"]["chatId"], "ch1");
+
+        // Toggle off -> background becomes idle!
+        let (toggled, _) = routines::handle_with_tz(
+            p.path(),
+            &json!({ "action": "toggle", "routineId": rid, "enabled": false }),
+            NOW + 6000,
+            &utc_tz(),
+        )
+        .unwrap();
+        assert_eq!(toggled["routine"]["enabled"], false);
+        assert_eq!(toggled["routine"]["state"], "off");
+        assert_eq!(toggled["routine"]["nextRunAt"], Value::Null);
+        assert_eq!(
+            background::background(p.path(), &json!({}), NOW + 6000),
+            Ok(None)
+        );
+
+        // runNow delegates to Node (agent execution).
+        assert_eq!(
+            routines::handle_with_tz(
+                p.path(),
+                &json!({ "action": "runNow", "routineId": rid }),
+                NOW + 7000,
+                &utc_tz()
+            ),
+            Err("needs_host")
+        );
+
+        // Delete requires confirmed: true.
+        assert_eq!(
+            routines::handle_with_tz(
+                p.path(),
+                &json!({ "action": "delete", "routineId": rid }),
+                NOW + 7000,
+                &utc_tz()
+            ),
+            Err("invalid_request")
+        );
+        let (deleted, del_evs) = routines::handle_with_tz(
+            p.path(),
+            &json!({ "action": "delete", "routineId": rid, "confirmed": true }),
+            NOW + 8000,
+            &utc_tz(),
+        )
+        .unwrap();
+        assert_eq!(deleted["action"], "delete");
+        assert_eq!(deleted["routines"], json!([]));
+        assert_eq!(
+            del_evs,
+            vec![json!({ "event": "removed", "routineId": rid })]
+        );
+    }
+
+    #[test]
+    fn routines_runs_mark_seen_read_run_session_and_delete_delegation() {
+        let p = TempProfile::new("rt-runs");
+        let _sessions = seed_sessions(&p);
+        let rid = "r-001122334455";
+        p.write_json(
+            "state/routines.json",
+            &json!({
+                "version": 1,
+                "routines": [{
+                    "id": rid,
+                    "name": "Daily Check",
+                    "prompt": "Run checks",
+                    "agentId": "codex",
+                    "projectPath": null,
+                    "options": [],
+                    "trigger": { "kind": "schedule", "schedule": { "kind": "cron", "expression": "0 9 * * 1-5", "timeZone": "UTC" } },
+                    "scope": { "level": "read", "web": false },
+                    "timeLimitMinutes": 60,
+                    "keptRunSessions": 50,
+                    "enabled": true,
+                    "createdAt": NOW - 10_000,
+                    "updatedAt": NOW - 10_000,
+                    "checkedThrough": NOW
+                }]
+            }),
+        );
+
+        let conn = create_threads_db(&p);
+        conn.execute(
+            "INSERT INTO threads VALUES ('sess-1', 'codex', 'acp-1', '{}', 2)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entries VALUES ('sess-1', 0, 1, 'u1', 'user', '{\"kind\":\"user\",\"at\":1000,\"content\":[{\"type\":\"text\",\"text\":\"Run checks\"}]}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entries VALUES ('sess-1', 1, 1, 'a1', 'agent', '{\"kind\":\"agent\",\"at\":2000,\"markdown\":\"All green!\"}')",
+            [],
+        )
+        .unwrap();
+        compress_last_entry(&conn);
+        let run1 = json!({
+            "id": "run-000000000001",
+            "routineId": rid,
+            "trigger": "schedule",
+            "scheduledFor": NOW - 5000,
+            "count": 1,
+            "status": "failed",
+            "reason": null,
+            "sessionId": "sess-1",
+            "startedAt": NOW - 4000,
+            "endedAt": NOW - 3000,
+            "workingMs": 1000,
+            "stopReason": "error",
+            "error": { "message": "secret token leak should never cross wire" },
+            "output": "## Build Failed\nDetails here",
+            "usage": null,
+            "changedFiles": ["a.rs", "b.rs"],
+            "seen": false
+        });
+        conn.execute(
+            "INSERT INTO routine_runs VALUES (?1, 1, 'run-000000000001', 'sess-1', 'failed', ?2)",
+            rusqlite::params![rid, run1.to_string()],
+        )
+        .unwrap();
+        drop(conn);
+
+        // list shows unseen counts and sanitized lastRun (no raw error message).
+        let (listed, _) =
+            routines::handle_with_tz(p.path(), &json!({ "action": "list" }), NOW, &utc_tz())
+                .unwrap();
+        let r0 = &listed["routines"][0];
+        assert_eq!(r0["unseen"]["failed"], 1);
+        assert_eq!(r0["unseen"]["ended"], 1);
+        assert_eq!(r0["runs"], 1);
+        assert_eq!(r0["sessions"], 1);
+        assert_eq!(r0["lastRun"]["hasError"], true);
+        assert_eq!(r0["lastRun"]["summary"], "Build Failed");
+        assert_eq!(r0["lastRun"]["changedFilesCount"], 2);
+        assert!(!listed.to_string().contains("secret token leak"));
+
+        // runs page enriches sessionTitle from sessions.json.
+        let (runs_res, _) = routines::handle_with_tz(
+            p.path(),
+            &json!({ "action": "runs", "routineId": rid }),
+            NOW,
+            &utc_tz(),
+        )
+        .unwrap();
+        assert_eq!(runs_res["runs"][0]["sessionTitle"], "Main Session");
+        assert_eq!(runs_res["runs"][0]["sessionArchived"], false);
+        assert_eq!(runs_res["older"], Value::Null);
+
+        // readRunSession returns transcript preview for owned run session.
+        let (snap_res, _) = routines::handle_with_tz(
+            p.path(),
+            &json!({ "action": "readRunSession", "routineId": rid, "sessionId": "sess-1" }),
+            NOW,
+            &utc_tz(),
+        )
+        .unwrap();
+        assert_eq!(snap_res["title"], "Main Session");
+        assert_eq!(snap_res["totalEntries"], 2);
+        assert_eq!(snap_res["entries"][1]["role"], "assistant");
+        assert_eq!(snap_res["entries"][1]["text"], "All green!");
+
+        // Unowned sessionId is rejected with not_found.
+        assert_eq!(
+            routines::handle_with_tz(
+                p.path(),
+                &json!({ "action": "readRunSession", "routineId": rid, "sessionId": "sess-2" }),
+                NOW,
+                &utc_tz()
+            ),
+            Err("not_found")
+        );
+
+        // markSeen updates SQLite so unseen counts drop to 0.
+        let (seen_res, seen_evs) = routines::handle_with_tz(
+            p.path(),
+            &json!({ "action": "markSeen", "routineId": rid }),
+            NOW,
+            &utc_tz(),
+        )
+        .unwrap();
+        assert_eq!(seen_res["routines"][0]["unseen"]["failed"], 0);
+        assert_eq!(seen_res["routines"][0]["unseen"]["ended"], 0);
+        assert_eq!(seen_evs.len(), 1);
+
+        // Deleting a routine that still owns an existing session delegates to Node!
+        assert_eq!(
+            routines::handle_with_tz(
+                p.path(),
+                &json!({ "action": "delete", "routineId": rid, "confirmed": true }),
+                NOW,
+                &utc_tz()
+            ),
+            Err("needs_host")
+        );
+
+        // markAllSeen deduplicates and rejects unknown routineIds atomically.
+        assert_eq!(
+            routines::handle_with_tz(
+                p.path(),
+                &json!({ "action": "markAllSeen", "routineIds": [rid, "r-ffffffffffff"] }),
+                NOW,
+                &utc_tz()
+            ),
+            Err("not_found")
+        );
+        let (all_seen, all_evs) = routines::handle_with_tz(
+            p.path(),
+            &json!({ "action": "markAllSeen", "routineIds": [rid, rid] }),
+            NOW,
+            &utc_tz(),
+        )
+        .unwrap();
+        assert_eq!(all_seen["routineIds"], json!([rid]));
+        assert_eq!(all_evs.len(), 1);
+    }
+
+    #[test]
+    fn reminders_complete_trims_done_beyond_100_and_undo_new_set_removes_item() {
+        let p = TempProfile::new("rem-trim-undo");
+        let sessions = seed_sessions(&p);
+
+        // Undo of a brand-new set removes the reminder cleanly.
+        let (set_res, _) = reminders::handle_with_tz(
+            p.path(),
+            &json!({ "action": "set", "sessionId": "sess-1", "at": NOW + 60_000 }),
+            &sessions,
+            NOW,
+            &utc_tz(),
+        )
+        .unwrap();
+        let new_id = set_res["reminder"]["id"].as_str().unwrap().to_owned();
+        let new_upd = set_res["reminder"]["updatedAt"].as_i64().unwrap();
+        let (undo_res, undo_evs) = reminders::handle_with_tz(
+            p.path(),
+            &json!({ "action": "undo", "sessionId": "sess-1", "id": new_id, "updatedAt": new_upd }),
+            &sessions,
+            NOW + 2000,
+            &utc_tz(),
+        )
+        .unwrap();
+        assert_eq!(undo_res["ok"], true);
+        assert_eq!(undo_res["reminder"], Value::Null);
+        assert_eq!(
+            undo_evs,
+            vec![json!({"event": "changed", "removedId": new_id})]
+        );
+
+        // Seed 100 done reminders plus 1 due reminder -> completing trims the oldest done.
+        let mut rows = Vec::new();
+        for i in 0..100i64 {
+            rows.push(json!({
+                "id": format!("done-{i}"),
+                "sessionId": "sess-1",
+                "at": NOW - 200_000 + i,
+                "setAt": NOW - 200_000 + i,
+                "updatedAt": NOW - 200_000 + i,
+                "status": "done",
+                "doneAt": NOW - 100_000 + i,
+                "how": "done"
+            }));
+        }
+        rows.push(json!({
+            "id": "due-now",
+            "sessionId": "sess-2",
+            "at": NOW - 1000,
+            "setAt": NOW - 2000,
+            "updatedAt": NOW - 1000,
+            "status": "due",
+            "dueAt": NOW - 1000
+        }));
+        p.write_json(
+            "state/reminders.json",
+            &json!({ "version": 1, "reminders": rows }),
+        );
+
+        let (comp, comp_evs) = reminders::handle_with_tz(
+            p.path(),
+            &json!({ "action": "complete", "sessionId": "sess-2", "id": "due-now", "how": "opened" }),
+            &sessions,
+            NOW,
+            &utc_tz(),
+        )
+        .unwrap();
+        assert_eq!(comp["ok"], true);
+        assert_eq!(comp_evs.len(), 2);
+        assert_eq!(comp_evs[0]["reminder"]["id"], "due-now");
+        assert_eq!(comp_evs[1]["removedId"], "done-0");
+        let disk = p.read_json("state/reminders.json");
+        assert_eq!(disk["reminders"].as_array().unwrap().len(), 100);
+    }
+
+    #[test]
+    fn routines_validation_rejects_bad_schedules_and_delegates_iana_tz() {
+        let p = TempProfile::new("rt-validate");
+
+        // Too-frequent cron (every minute) rejected with invalid_request.
+        assert_eq!(
+            routines::handle_with_tz(
+                p.path(),
+                &json!({
+                    "action": "create",
+                    "draft": {
+                        "name": "Fast",
+                        "prompt": "Ping",
+                        "agentId": "codex",
+                        "projectPath": null,
+                        "schedule": { "kind": "cron", "expression": "* * * * *", "timeZone": "UTC" },
+                        "scope": { "level": "read", "web": false },
+                        "timeLimitMinutes": 15,
+                        "keptRunSessions": 10,
+                        "options": []
+                    }
+                }),
+                NOW,
+                &utc_tz()
+            ),
+            Err("invalid_request")
+        );
+
+        // Past one-time schedule rejected with invalid_request.
+        assert_eq!(
+            routines::handle_with_tz(
+                p.path(),
+                &json!({
+                    "action": "create",
+                    "draft": {
+                        "name": "Past",
+                        "prompt": "Ping",
+                        "agentId": "codex",
+                        "projectPath": null,
+                        "schedule": { "kind": "once", "at": "2026-06-15T11:59", "timeZone": "UTC" },
+                        "scope": { "level": "read", "web": false },
+                        "timeLimitMinutes": 15,
+                        "keptRunSessions": 10,
+                        "options": []
+                    }
+                }),
+                NOW,
+                &utc_tz()
+            ),
+            Err("invalid_request")
+        );
+
+        // Ordinary IANA time zones (America/New_York, Asia/Shanghai) run locally without Node!
+        // NOW = 2026-06-15T12:00:00Z (Monday): 09:00 EDT = 2026-06-15T13:00:00Z.
+        let (ny_created, _) = routines::handle_with_tz(
+            p.path(),
+            &json!({
+                "action": "create",
+                "draft": {
+                    "name": "NY",
+                    "prompt": "Ping",
+                    "agentId": "codex",
+                    "projectPath": null,
+                    "schedule": { "kind": "weekly", "days": [1], "time": "09:00", "timeZone": "America/New_York" },
+                    "scope": { "level": "read", "web": false },
+                    "timeLimitMinutes": 15,
+                    "keptRunSessions": 10,
+                    "options": []
+                }
+            }),
+            NOW,
+            &utc_tz(),
+        )
+        .unwrap();
+        assert_eq!(ny_created["routine"]["nextRunAt"], NOW + 60 * MINUTE_MS);
+        assert_eq!(
+            ny_created["routine"]["schedule"]["timeZone"],
+            "America/New_York"
+        );
+        // Background pre-check agrees identically with `nextRunAt` and does NOT wake Node early!
+        assert_eq!(
+            background::background(p.path(), &json!({}), NOW),
+            Ok(Some(NOW + 60 * MINUTE_MS))
+        );
+
+        // Unsupported ECMA-402 numeric offset timeZone (`+08:00`) fails closed -> needs_host!
+        assert_eq!(
+            routines::handle_with_tz(
+                p.path(),
+                &json!({
+                    "action": "create",
+                    "draft": {
+                        "name": "Offset",
+                        "prompt": "Ping",
+                        "agentId": "codex",
+                        "projectPath": null,
+                        "schedule": { "kind": "weekly", "days": [1], "time": "09:00", "timeZone": "+08:00" },
+                        "scope": { "level": "read", "web": false },
+                        "timeLimitMinutes": 15,
+                        "keptRunSessions": 10,
+                        "options": []
+                    }
+                }),
+                NOW,
+                &utc_tz()
+            ),
+            Err("needs_host")
+        );
+
+        // Invalid timeZone strings (`local`, `Mars/Olympus`, `Etc/Unknown`, `Factory`, whitespace)
+        // are rejected with invalid_request matching JS `isTimeZone`.
+        for bad_tz in [
+            "local",
+            "Local",
+            "Mars/Olympus",
+            "Etc/Unknown",
+            "Factory",
+            " UTC",
+            "",
+        ] {
+            assert_eq!(
+                routines::handle_with_tz(
+                    p.path(),
+                    &json!({
+                        "action": "create",
+                        "draft": {
+                            "name": "BadTz",
+                            "prompt": "Ping",
+                            "agentId": "codex",
+                            "projectPath": null,
+                            "schedule": { "kind": "weekly", "days": [1], "time": "09:00", "timeZone": bad_tz },
+                            "scope": { "level": "read", "web": false },
+                            "timeLimitMinutes": 15,
+                            "keptRunSessions": 10,
+                            "options": []
+                        }
+                    }),
+                    NOW,
+                    &utc_tz()
+                ),
+                Err("invalid_request"),
+                "expected invalid_request for timeZone={bad_tz:?}"
+            );
+        }
+
+        // Retired `plugin` harness is rejected with invalid_request (matches src/shared/agents.ts).
+        assert_eq!(
+            routines::handle_with_tz(
+                p.path(),
+                &json!({
+                    "action": "create",
+                    "draft": {
+                        "name": "Plugin",
+                        "prompt": "Ping",
+                        "agentId": "plugin",
+                        "projectPath": null,
+                        "schedule": { "kind": "every", "minutes": 15, "from": NOW },
+                        "scope": { "level": "read", "web": false },
+                        "timeLimitMinutes": 15,
+                        "keptRunSessions": 10,
+                        "options": []
+                    }
+                }),
+                NOW,
+                &utc_tz()
+            ),
+            Err("invalid_request")
+        );
+
+        // Unregistered projectPath returns project_unavailable (matches live-routines.ts).
+        assert_eq!(
+            routines::handle_with_tz(
+                p.path(),
+                &json!({
+                    "action": "create",
+                    "draft": {
+                        "name": "MissingProj",
+                        "prompt": "Ping",
+                        "agentId": "codex",
+                        "projectPath": "/unregistered/folder",
+                        "schedule": { "kind": "every", "minutes": 15, "from": NOW },
+                        "scope": { "level": "read", "web": false },
+                        "timeLimitMinutes": 15,
+                        "keptRunSessions": 10,
+                        "options": []
+                    }
+                }),
+                NOW,
+                &utc_tz()
+            ),
+            Err("project_unavailable")
+        );
+
+        // fake-agent rejected with agent_unavailable.
+        assert_eq!(
+            routines::handle_with_tz(
+                p.path(),
+                &json!({
+                    "action": "create",
+                    "draft": {
+                        "name": "Fake",
+                        "prompt": "Ping",
+                        "agentId": "fake-agent",
+                        "projectPath": null,
+                        "schedule": { "kind": "every", "minutes": 15, "from": NOW },
+                        "scope": { "level": "read", "web": false },
+                        "timeLimitMinutes": 15,
+                        "keptRunSessions": 10,
+                        "options": []
+                    }
+                }),
+                NOW,
+                &utc_tz()
+            ),
+            Err("agent_unavailable")
+        );
+    }
+
+    #[test]
+    fn routines_iana_timezones_dst_transitions_and_host_local_identifier() {
+        let p = TempProfile::new("rt-iana-dst");
+        p.write_json(
+            "settings.json",
+            &json!({
+                "version": 1,
+                "onboarding": { "done": true, "step": "agents" },
+                "detected": ["codex"]
+            }),
+        );
+
+        // 1. Host local system timezone identifier is reported as real IANA name, never faked.
+        let (sh_list, _) = routines::handle_with_tz(
+            p.path(),
+            &json!({ "action": "list" }),
+            NOW,
+            &TzResolver::from_iana("Asia/Shanghai"),
+        )
+        .unwrap();
+        assert_eq!(sh_list["timeZone"], "Asia/Shanghai");
+
+        let (ny_list, _) = routines::handle_with_tz(
+            p.path(),
+            &json!({ "action": "list" }),
+            NOW,
+            &TzResolver::from_iana("America/New_York"),
+        )
+        .unwrap();
+        assert_eq!(ny_list["timeZone"], "America/New_York");
+
+        // Real host local resolver (`TzResolver::local()`) returns a valid IANA name (never fake Etc/GMT offset).
+        let (live_list, _) = routines::handle_with_tz(
+            p.path(),
+            &json!({ "action": "list" }),
+            NOW,
+            &TzResolver::local(),
+        )
+        .unwrap();
+        let host_tz = live_list["timeZone"].as_str().expect("string timeZone");
+        assert!(
+            time_calc::lookup_iana_time_zone(host_tz).is_ok(),
+            "host timeZone must be a valid IANA zone, got {host_tz}"
+        );
+
+        // Unnamed / fixed-offset / POSIX-only local timezone MUST fail closed with needs_host
+        // instead of faking `Etc/GMT-8` or `UTC`!
+        let fixed_plus8 = TzResolver::from_zone(TimeZone::fixed(jiff::tz::offset(8)));
+        assert_eq!(
+            routines::handle_with_tz(p.path(), &json!({ "action": "list" }), NOW, &fixed_plus8),
+            Err("needs_host")
+        );
+        let posix_only = TzResolver::from_zone(TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").unwrap());
+        assert_eq!(
+            routines::handle_with_tz(p.path(), &json!({ "action": "list" }), NOW, &posix_only),
+            Err("needs_host")
+        );
+
+        // 2. Asia/Shanghai once/weekly/cron schedule creation & exact UTC+8 computation.
+        // 2026-12-15T08:59:00Z = 16:59 Asia/Shanghai.
+        let dec_now = 1_797_325_140_000i64;
+        let sh_1700 = 1_797_325_200_000i64; // 2026-12-15T09:00:00Z
+        let (sh_once, _) = routines::handle_with_tz(
+            p.path(),
+            &json!({
+                "action": "create",
+                "draft": {
+                    "name": "Shanghai Once",
+                    "prompt": "Check nightly",
+                    "agentId": "codex",
+                    "projectPath": null,
+                    "schedule": { "kind": "once", "at": "2026-12-15T17:00", "timeZone": "Asia/Shanghai" },
+                    "scope": { "level": "read", "web": false },
+                    "timeLimitMinutes": 15,
+                    "keptRunSessions": 10,
+                    "options": []
+                }
+            }),
+            dec_now,
+            &utc_tz(),
+        )
+        .unwrap();
+        assert_eq!(sh_once["routine"]["nextRunAt"], sh_1700);
+        // Past in Asia/Shanghai (16:58 Shanghai = 08:58Z < 08:59Z) rejected even when host is UTC!
+        assert_eq!(
+            routines::handle_with_tz(
+                p.path(),
+                &json!({
+                    "action": "create",
+                    "draft": {
+                        "name": "Past Shanghai",
+                        "prompt": "Check",
+                        "agentId": "codex",
+                        "projectPath": null,
+                        "schedule": { "kind": "once", "at": "2026-12-15T16:58", "timeZone": "Asia/Shanghai" },
+                        "scope": { "level": "read", "web": false },
+                        "timeLimitMinutes": 15,
+                        "keptRunSessions": 10,
+                        "options": []
+                    }
+                }),
+                dec_now,
+                &utc_tz()
+            ),
+            Err("invalid_request")
+        );
+
+        // 3. America/New_York DST spring-forward (`2027-03-14 02:00 -> 03:00`) & fall-back (`2027-11-07 01:00` repeated).
+        let before_spring = 1_805_007_540_000i64; // 2027-03-14T06:59:00Z (01:59 EST)
+        let gap_end = 1_805_007_600_000i64; // 2027-03-14T07:00:00Z (03:00 EDT)
+        let hourly_ny = time_calc::ParsedSchedule::Cron {
+            expression: "0 * * * *".into(),
+            time_zone: Some("America/New_York".into()),
+        };
+        assert_eq!(
+            time_calc::validate_schedule(&hourly_ny, before_spring, &utc_tz()),
+            Ok(())
+        );
+        assert_eq!(
+            time_calc::next_run_after(&hourly_ny, before_spring, &utc_tz()),
+            Ok(Some(gap_end))
+        );
+        // Stepping after gap_end advances cleanly to 08:00Z (04:00 EDT), never repeating 07:00Z.
+        assert_eq!(
+            time_calc::next_run_after(&hourly_ny, gap_end, &utc_tz()),
+            Ok(Some(gap_end + 60 * MINUTE_MS))
+        );
+
+        // Multiple slots inside the gap collapse to gap_end without false frequency rejection.
+        let twice_in_gap = time_calc::ParsedSchedule::Cron {
+            expression: "0,30 2 * * *".into(),
+            time_zone: Some("America/New_York".into()),
+        };
+        assert_eq!(
+            time_calc::validate_schedule(&twice_in_gap, before_spring, &utc_tz()),
+            Ok(())
+        );
+        assert_eq!(
+            time_calc::next_run_after(&twice_in_gap, before_spring, &utc_tz()),
+            Ok(Some(gap_end))
+        );
+        assert_eq!(
+            time_calc::next_run_after(&twice_in_gap, gap_end, &utc_tz()),
+            Ok(Some(1_805_090_400_000)) // 2027-03-15T06:00:00Z (02:00 EDT)
+        );
+        // Cadence < 5m is still rejected even when first run falls inside a DST gap.
+        let too_fast_in_gap = time_calc::ParsedSchedule::Cron {
+            expression: "1,3 2 14 3 *".into(),
+            time_zone: Some("America/New_York".into()),
+        };
+        assert_eq!(
+            time_calc::validate_schedule(&too_fast_in_gap, before_spring, &utc_tz()),
+            Err("invalid_request")
+        );
+
+        // Fall-back overlap: 2027-11-07 01:00 EDT (05:00Z) -> repeated 01:00 EST (06:00Z) -> 02:00 EST (07:00Z).
+        let before_fall = 1_825_563_540_000i64; // 2027-11-07T04:59:00Z
+        let first_one_am = 1_825_563_600_000i64; // 2027-11-07T05:00:00Z
+        let second_one_am = 1_825_567_200_000i64; // 2027-11-07T06:00:00Z
+        let two_am_est = 1_825_570_800_000i64; // 2027-11-07T07:00:00Z
+        assert_eq!(
+            time_calc::next_run_after(&hourly_ny, before_fall, &utc_tz()),
+            Ok(Some(first_one_am))
+        );
+        // After first 01:00 EDT, second 01:00 EST is skipped -> next run is 02:00 EST (07:00Z).
+        assert_eq!(
+            time_calc::next_run_after(&hourly_ny, first_one_am, &utc_tz()),
+            Ok(Some(two_am_est))
+        );
+        assert_eq!(
+            time_calc::next_run_after(&hourly_ny, second_one_am, &utc_tz()),
+            Ok(Some(two_am_est))
+        );
+
+        // 4. Exotic real IANA DST & non-hour zones (matching src/shared/schedule.test.ts).
+        // Australia/Lord_Howe 30m jump: 2027-10-03 01:59 (+10:30) -> 02:30 (+11:00) at 2027-10-02T15:30:00Z.
+        let lord_howe = time_calc::ParsedSchedule::Cron {
+            expression: "0,30 * * * *".into(),
+            time_zone: Some("Australia/Lord_Howe".into()),
+        };
+        let lh_before = 1_822_490_940_000i64; // 2027-10-02T15:29:00Z
+        let lh_gap_end = 1_822_491_000_000i64; // 2027-10-02T15:30:00Z
+        assert_eq!(
+            time_calc::next_run_after(&lord_howe, lh_before, &utc_tz()),
+            Ok(Some(lh_gap_end))
+        );
+        assert_eq!(
+            time_calc::next_run_after(&lord_howe, lh_gap_end, &utc_tz()),
+            Ok(Some(lh_gap_end + 30 * MINUTE_MS))
+        );
+
+        // America/Godthab cross-midnight jump: 2027-03-27 22:59 (-02) -> 2027-03-28 00:00 (-01) at 01:00:00Z.
+        let godthab = time_calc::ParsedSchedule::Cron {
+            expression: "0 * * * *".into(),
+            time_zone: Some("America/Godthab".into()),
+        };
+        let g_before = 1_806_195_540_000i64; // 2027-03-28T00:59:00Z
+        let g_gap_end = 1_806_195_600_000i64; // 2027-03-28T01:00:00Z
+        assert_eq!(
+            time_calc::next_run_after(&godthab, g_before, &utc_tz()),
+            Ok(Some(g_gap_end))
+        );
+        assert_eq!(
+            time_calc::next_run_after(&godthab, g_gap_end, &utc_tz()),
+            Ok(Some(g_gap_end + 60 * MINUTE_MS))
+        );
+
+        // Antarctica/Troll 2h jump: 2027-03-28 00:59 (+00) -> 03:00 (+02) at 01:00:00Z.
+        let troll = time_calc::ParsedSchedule::Cron {
+            expression: "0 * * * *".into(),
+            time_zone: Some("Antarctica/Troll".into()),
+        };
+        assert_eq!(
+            time_calc::next_run_after(&troll, g_before, &utc_tz()),
+            Ok(Some(g_gap_end))
+        );
+        assert_eq!(
+            time_calc::next_run_after(&troll, g_gap_end, &utc_tz()),
+            Ok(Some(g_gap_end + 60 * MINUTE_MS))
+        );
+
+        // Asia/Kathmandu (+05:45) across local midnight + large cron step (> 63) matching JS.
+        let kathmandu = time_calc::ParsedSchedule::Cron {
+            expression: "*/15 * * * *".into(),
+            time_zone: Some("Asia/Kathmandu".into()),
+        };
+        let km_start = 1_798_221_600_000i64; // 2026-12-25T18:00:00Z
+        assert_eq!(
+            time_calc::next_run_after(&kathmandu, km_start, &utc_tz()),
+            Ok(Some(km_start + 15 * MINUTE_MS))
+        );
+        let big_step = time_calc::ParsedSchedule::Cron {
+            expression: "*/100 9 * * *".into(),
+            time_zone: Some("Asia/Shanghai".into()),
+        };
+        assert_eq!(
+            time_calc::validate_schedule(&big_step, dec_now, &utc_tz()),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn reminders_dst_gap_overlap_and_iana_travel_match_js_contract() {
+        let p = TempProfile::new("rem-dst-iana");
+        let sessions = seed_sessions(&p);
+        let ny = TzResolver::from_iana("America/New_York");
+        let shanghai = TzResolver::from_iana("Asia/Shanghai");
+
+        // 1. Fall-back overlap in America/New_York: 2027-11-07T01:30 occurs at 05:30Z (EDT) and 06:30Z (EST).
+        let before_fold = 1_825_563_540_000i64; // 2027-11-07T04:59:00Z
+        let first_0130 = 1_825_565_400_000i64; // 2027-11-07T05:30:00Z (EDT)
+        let second_0130 = 1_825_569_000_000i64; // 2027-11-07T06:30:00Z (EST)
+        let (set_fold, _) = reminders::handle_with_tz(
+            p.path(),
+            &json!({
+                "action": "set",
+                "sessionId": "sess-1",
+                "at": first_0130,
+                "wall": "2027-11-07T01:30",
+                "note": "\u{feff}Review\u{feff}DST\tplan"
+            }),
+            &sessions,
+            before_fold,
+            &ny,
+        )
+        .unwrap();
+        assert_eq!(set_fold["ok"], true);
+        assert_eq!(set_fold["reminder"]["at"], first_0130);
+        assert_eq!(set_fold["reminder"]["wall"], "2027-11-07T01:30");
+        assert_eq!(set_fold["reminder"]["note"], "Review DST plan");
+
+        // Fires once at first 01:30 EDT, never fires a second time at 01:30 EST!
+        let due1 = reminders::due_with_tz(p.path(), first_0130, &ny).unwrap();
+        assert_eq!(due1.len(), 1);
+        assert_eq!(due1[0]["reminder"]["status"], "due");
+        assert!(
+            reminders::due_with_tz(p.path(), second_0130, &ny)
+                .unwrap()
+                .is_empty()
+        );
+
+        // 2. Spring-forward gap in America/New_York: 2027-03-14T02:30 -> 03:30 EDT (07:30Z), matching JS `new Date`.
+        let before_gap = 1_805_007_540_000i64; // 2027-03-14T06:59:00Z
+        let gap_shifted = 1_805_009_400_000i64; // 2027-03-14T07:30:00Z (03:30 EDT)
+        let (set_gap, _) = reminders::handle_with_tz(
+            p.path(),
+            &json!({
+                "action": "set",
+                "sessionId": "sess-2",
+                "at": gap_shifted,
+                "wall": "2027-03-14T02:30"
+            }),
+            &sessions,
+            before_gap,
+            &ny,
+        )
+        .unwrap();
+        assert_eq!(set_gap["ok"], true);
+        assert_eq!(set_gap["reminder"]["at"], gap_shifted);
+        // `wall` is dropped because wallOf(07:30Z) is 03:30 != 02:30 (matches store.ts).
+        assert!(set_gap["reminder"].get("wall").is_none());
+
+        // Cross-midnight DST gap (America/Godthab 2027-03-27T23:30 -> rolls to Mar 28): rejected like JS `wallTime() === null`.
+        let godthab = TzResolver::from_iana("America/Godthab");
+        assert_eq!(
+            reminders::handle_with_tz(
+                p.path(),
+                &json!({
+                    "action": "set",
+                    "sessionId": "sess-2",
+                    "at": 1_806_197_400_000i64,
+                    "wall": "2027-03-27T23:30"
+                }),
+                &sessions,
+                1_806_190_000_000i64,
+                &godthab
+            ),
+            Err("invalid_request")
+        );
+
+        // 3. Traveling west (Asia/Shanghai -> America/New_York) shifts pending wall reminder forward
+        // without prematurely firing!
+        // Set for 2026-06-15T18:00 in Asia/Shanghai = 10:00:00Z.
+        let sh_1800 = 1_781_517_600_000i64; // 2026-06-15T10:00:00Z
+        let ny_1800 = 1_781_560_800_000i64; // 2026-06-15T22:00:00Z (18:00 EDT)
+        p.write_json(
+            "state/reminders.json",
+            &json!({
+                "version": 1,
+                "reminders": [{
+                    "id": "rem-travel",
+                    "sessionId": "sess-1",
+                    "at": sh_1800,
+                    "wall": "2026-06-15T18:00",
+                    "setAt": sh_1800 - 3_600_000,
+                    "updatedAt": sh_1800 - 3_600_000,
+                    "status": "pending"
+                }]
+            }),
+        );
+        // At 10:05Z (= 06:05 AM EDT in New York), must NOT fire; updates `at` to 22:00Z!
+        let travel_evs = reminders::due_with_tz(p.path(), sh_1800 + 5 * MINUTE_MS, &ny).unwrap();
+        assert_eq!(travel_evs.len(), 1);
+        assert_eq!(travel_evs[0]["reminder"]["status"], "pending");
+        assert_eq!(travel_evs[0]["reminder"]["at"], ny_1800);
+        assert_eq!(
+            reminders::next_due_with_tz(p.path(), sh_1800 + 5 * MINUTE_MS, &ny),
+            Ok(Some(ny_1800))
+        );
+        // Back in Asia/Shanghai at 10:05Z (= 18:05 Shanghai), fires immediately!
+        let sh_evs = reminders::due_with_tz(p.path(), sh_1800 + 5 * MINUTE_MS, &shanghai).unwrap();
+        assert_eq!(sh_evs.len(), 1);
+        assert_eq!(sh_evs[0]["reminder"]["status"], "due");
+        assert_eq!(sh_evs[0]["reminder"]["at"], sh_1800);
+    }
+
+    #[test]
+    fn service_router_dispatches_and_rejects_unknown_service() {
+        let p = TempProfile::new("router");
+        let sessions = seed_sessions(&p);
+        let (rem, _) = service(
+            p.path(),
+            "reminders",
+            &json!({ "action": "list" }),
+            &sessions,
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(rem["action"], "list");
+        let (rt, _) = service(
+            p.path(),
+            "routines",
+            &json!({ "action": "list" }),
+            &sessions,
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(rt["action"], "list");
+        assert_eq!(
+            service(
+                p.path(),
+                "other",
+                &json!({ "action": "list" }),
+                &sessions,
+                NOW
+            ),
+            Err("needs_host")
+        );
+    }
+}

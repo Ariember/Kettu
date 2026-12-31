@@ -26,11 +26,11 @@ function rawDraft(kind: string, id: string) {
 }
 
 describe('parsePublishDraftsFile', () => {
-  it('keeps publishable kinds and drops legacy plugin drafts', () => {
+  it('keeps publishable non-plugin kinds and drops plugin drafts', () => {
     const parsed = parsePublishDraftsFile({
       version: 1,
       drafts: [
-        rawDraft('agent-plugin', 'kept-plugin'),
+        rawDraft('agent-plugin', 'dropped-own-plugin'),
         rawDraft('skill', 'kept-skill'),
         rawDraft('plugin', 'legacy-harness-plugin'),
         rawDraft('unknown-kind', 'bad-kind'),
@@ -39,7 +39,7 @@ describe('parsePublishDraftsFile', () => {
     })
     expect(typeof parsed).not.toBe('string')
     if (typeof parsed === 'string') return
-    expect(parsed.drafts.map((d) => d.id)).toEqual(['kept-plugin', 'kept-skill'])
+    expect(parsed.drafts.map((d) => d.id)).toEqual(['kept-skill'])
   })
 
   it('rejects non-array drafts field', () => {

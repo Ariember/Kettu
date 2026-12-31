@@ -53,17 +53,14 @@ export function buildProjectSkillSummary(input: {
   skills: readonly MarketSkill[]
   projectPath: string
   own?: readonly ProjectOwnSkill[]
-  isPluginDisabled?: (skillId: string) => boolean
   pinnedOrder?: readonly string[]
 }): ProjectSkillSummary {
-  const { skills, projectPath, own = [], isPluginDisabled, pinnedOrder } = input
+  const { skills, projectPath, own = [], pinnedOrder } = input
   const items = skills
     .filter((skill) => !isForChosenBots(skill))
     .map((skill) => ({
       skill,
-      ...projectItemState(skill, projectPath, {
-        pluginDisabled: isPluginDisabled?.(skill.id) ?? false,
-      }),
+      ...projectItemState(skill, projectPath),
     }))
   const managed = sortedForProject(
     items,

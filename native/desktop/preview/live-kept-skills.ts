@@ -81,13 +81,16 @@ export function restoreManagedSkills(current: SettingsFile, value: unknown): Set
     const result = mergeSettings(current, validated)
     if (order !== undefined) {
       const items = new Map(result.marketplace.skills.map((s) => [s.id, s]))
+      const filteredOrder = Array.isArray(order)
+        ? order.filter((id) => typeof id !== 'string' || !id.startsWith('plugin:'))
+        : order
       if (
-        !Array.isArray(order) ||
-        order.length !== items.size ||
-        new Set(order).size !== items.size
+        !Array.isArray(filteredOrder) ||
+        filteredOrder.length !== items.size ||
+        new Set(filteredOrder).size !== items.size
       )
         throw new PreviewError('invalid_request')
-      result.marketplace.skills = order.map((id) => {
+      result.marketplace.skills = filteredOrder.map((id) => {
         const item = items.get(id)
         if (!item) throw new PreviewError('invalid_request')
         return item

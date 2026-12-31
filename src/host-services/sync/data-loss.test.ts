@@ -1,6 +1,5 @@
 // What one device deletes, uploads or recovers must never take along what the other one has.
 
-import type { PluginSyncBackendAnswer, PluginSyncBackendCall } from '@shared/plugin-sync'
 import type { SyncStorageBackend } from '@shared/config-sync'
 import type { MarketServer } from '@shared/marketplace'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
@@ -15,7 +14,6 @@ import {
   createTombstoneRecord,
   mergeCollectionItem,
 } from './merge'
-import { PluginSyncStorageBackend } from './plugin-backend'
 import type { SettingFields } from './settings-merge'
 import { FakeVault, SettingsAdapter } from './testing/fakes'
 
@@ -141,95 +139,6 @@ async function pair(backend: SyncStorageBackend) {
   return { a, b }
 }
 
-/** A storage plugin that keeps items in memory; `checks` is whether it looks at what it is told. */
-function fakePlugin({ checks }: { checks: boolean }) {
-  const vault = new FakeVault()
-  const calls: PluginSyncBackendCall[] = []
-  const hooks: { before: ((call: PluginSyncBackendCall) => Promise<void>) | null } = {
-    before: null,
-  }
-  const listItem = (itemId: string) => {
-    const { ciphertext, ...entry } = vault.store.get(itemId)!
-    return {
-      ...entry,
-      sizeBytes: entry.deleted ? 0 : ciphertext.byteLength,
-      tombstoneExpiresAt: entry.deleted ? entry.updatedAt + 1 : null,
-      deviceId: null,
-    }
-  }
-  const answer = async (call: PluginSyncBackendCall): Promise<unknown> => {
-    if (call.action === 'getStatus') {
-      const { usedBytes, quotaBytes } = await vault.status()
-      const nextRevision = vault.revision + 1
-      return { generation: vault.generation, nextRevision, itemCount: 0, usedBytes, quotaBytes }
-    }
-    if (call.action === 'listItems') {
-      const { items } = await vault.list({ since: call.payload.sinceRevision })
-      return {
-        generation: vault.generation,
-        latestRevision: vault.revision,
-        hasMore: false,
-        items: items.map(({ itemId }) => listItem(itemId)),
-      }
-    }
-    if (call.action === 'resetVault') {
-      const { vaultGeneration } = await vault.reset()
-      return { generation: vaultGeneration, nextRevision: 1, updatedAt: 1 }
-    }
-    const { domain, itemId } = call.payload
-    const stored = vault.store.get(itemId)
-    if (call.action === 'getItem') {
-      if (!stored) return null
-      const ciphertextBase64 = stored.deleted
-        ? ''
-        : Buffer.from(stored.ciphertext).toString('base64')
-      return { ...listItem(itemId), ciphertextBase64 }
-    }
-    const { expectedEtag, generation } = call.payload
-    if (checks && generation !== vault.generation) throw new Error('another generation')
-    const known = checks ? expectedEtag : stored?.etag
-    if (checks && stored && !stored.deleted && stored.etag !== expectedEtag) {
-      const { etag: currentEtag, revision: currentRevision } = stored
-      return { ok: false, conflict: true, currentEtag, currentRevision }
-    }
-    if (call.action === 'putItem') {
-      const put = await vault.put({
-        domain,
-        itemId,
-        schemaVersion: call.payload.schemaVersion,
-        vaultGeneration: generation,
-        ciphertext: new Uint8Array(Buffer.from(call.payload.ciphertextBase64, 'base64')),
-        ...(known ? { ifMatch: known } : { ifNoneMatch: '*' as const }),
-      })
-      return { ...put, sizeBytes: 1 }
-    }
-    if (!stored) return { ok: false, conflict: true, currentEtag: '', currentRevision: 0 }
-    const gone = await vault.delete({ domain, itemId, vaultGeneration: generation })
-    return { ...gone, tombstoneExpiresAt: 1 }
-  }
-  const invoke = async (call: PluginSyncBackendCall): Promise<PluginSyncBackendAnswer> => {
-    calls.push(call)
-    const { before } = hooks
-    hooks.before = null
-    await before?.(call)
-    try {
-      return { ok: true, result: await answer(call) }
-    } catch (error) {
-      return { ok: false, code: 'failed', message: String(error) }
-    }
-  }
-  const backend = new PluginSyncStorageBackend({ backendId: 'plugin:p000000000000:fake', invoke })
-  /** Acts once, just before the plugin gets the next call of this kind. */
-  const beforeNext = (action: PluginSyncBackendCall['action'], act: () => Promise<void>) => {
-    const wait = async (call: PluginSyncBackendCall): Promise<void> => {
-      if (call.action === action) await act()
-      else hooks.before = wait
-    }
-    hooks.before = wait
-  }
-  return { vault, calls, backend, beforeNext }
-}
-
 describe('a deletion in the cloud (#9830)', () => {
   const live = (content: string, baseChecksum?: string | null) =>
     createActiveRecord({
@@ -334,33 +243,6 @@ describe('a deletion in the cloud (#9830)', () => {
     await b.sync()
     expect(b.adapter.commands.get('cmd')).toBe('from b')
   })
-
-  it.each([true, false])(
-    'spares a newer upload in the storage of a plugin (which checks: %s)',
-    async (checks) => {
-      const { backend, beforeNext } = fakePlugin({ checks })
-      const { a, b } = await pair(backend)
-      a.adapter.commands.delete('cmd')
-      beforeNext('getItem', async () => {
-        b.adapter.commands.set('cmd', 'v2')
-        await b.sync()
-      })
-      await a.sync()
-      await b.sync()
-      expect(b.adapter.commands.get('cmd')).toBe('v2')
-      expect((await a.sync()).conflicts).toMatchObject([{ remoteValue: { content: 'v2' } }])
-    },
-  )
-
-  it.each([true, false])(
-    'deletes an unchanged item through a plugin (which checks: %s)',
-    async (checks) => {
-      const { a, b } = await pair(fakePlugin({ checks }).backend)
-      a.adapter.commands.delete('cmd')
-      for (const each of [a, b, a, b]) expect((await each.sync()).conflicts).toEqual([])
-      expect([a.adapter.commands.size, b.adapter.commands.size]).toEqual([0, 0])
-    },
-  )
 })
 
 describe('a deletion that 0.1.94 could not apply (#10514)', () => {
@@ -677,95 +559,5 @@ describe('a setting changed here while the cloud value still waits', () => {
     const none = await a.manager.pendingLocalChanges()
     expect(none).toEqual(expect.any(String))
     expect(none).not.toBe(added)
-  })
-})
-
-describe('the storage of a plugin (#9832)', () => {
-  it.each([
-    ['getItem', true],
-    ['getItem', false],
-    // One that does not check cannot be held back between the look before and the look after.
-    ['putItem', true],
-  ] as const)(
-    'keeps the first upload when two devices start at once (before %s, which checks: %s)',
-    async (action, checks) => {
-      const { backend, beforeNext, calls } = fakePlugin({ checks })
-      const device = setup(backend)
-      const a = await device('dev_a')
-      const b = await device('dev_b')
-      a.adapter.commands.set('cmd', 'from a')
-      b.adapter.commands.set('cmd', 'from b')
-      beforeNext(action, () => a.sync().then(() => undefined))
-      const { conflicts } = await b.sync()
-      const puts = calls.filter((call) => call.action === 'putItem')
-      expect(puts[0]!.payload).toMatchObject({ expectedEtag: null, ifNoneMatch: '*' })
-      expect(conflicts).toMatchObject([
-        { localValue: { content: 'from b' }, remoteValue: { content: 'from a' } },
-      ])
-      for (const each of [a, b]) await each.sync()
-      expect(a.adapter.commands.get('cmd')).toBe('from a')
-      expect(b.adapter.commands.get('cmd')).toBe('from b')
-    },
-  )
-
-  const about = { domain: 'settings', itemId: 'general', vaultGeneration: 1 } as const
-  const upload = (text: string) => ({
-    ...about,
-    schemaVersion: 1,
-    ciphertext: new TextEncoder().encode(text),
-    ifNoneMatch: '*' as const,
-  })
-
-  it('reports an upload that was replaced at once as a conflict', async () => {
-    const { backend, beforeNext, vault } = fakePlugin({ checks: false })
-    // The other device's upload arrives between this one's and the look after it.
-    beforeNext('putItem', async () => {
-      beforeNext('getItem', async () => {
-        const [stored] = vault.store.values()
-        const ciphertext = new TextEncoder().encode('theirs')
-        await vault.put({ ...upload('theirs'), ciphertext, ifMatch: stored!.etag })
-      })
-    })
-    expect(await backend.put(upload('mine'))).toMatchObject({ ok: false, reason: 'etag_mismatch' })
-  })
-
-  it('tells why it did not delete', async () => {
-    const { backend, vault } = fakePlugin({ checks: true })
-    const remove = { ...about, ifMatch: '"1"' }
-    expect(await backend.delete(remove)).toEqual({ ok: false, reason: 'not_found' })
-    const put = await backend.put(upload('v1'))
-    expect(put).toMatchObject({ ok: true, etag: '"1"' })
-    expect(await backend.delete({ ...remove, ifMatch: '"0"' })).toEqual({
-      ok: false,
-      reason: 'etag_mismatch',
-      currentEtag: '"1"',
-    })
-    vault.generation = 2
-    expect(await backend.delete(remove)).toEqual({
-      ok: false,
-      reason: 'vault_generation_mismatch',
-      serverGeneration: 2,
-    })
-    vault.generation = 1
-    expect(await backend.delete(remove)).toMatchObject({ ok: true })
-    expect(await backend.delete(remove)).toEqual({ ok: false, reason: 'not_found' })
-  })
-
-  it('passes on the reason a plugin gives', async () => {
-    const answer = { ok: false, conflict: true, currentEtag: '', currentRevision: 0 }
-    const { vault, backend } = fakePlugin({ checks: true })
-    await backend.put(upload('v1'))
-    const saying = (more: object) => {
-      const told = new PluginSyncStorageBackend({
-        backendId: backend.id,
-        invoke: async () => ({ ok: true, result: { ...answer, ...more } }),
-      })
-      return told.delete(about)
-    }
-    expect(await saying({ reason: 'not_found' })).toEqual({ ok: false, reason: 'not_found' })
-    expect(
-      await saying({ reason: 'vault_generation_mismatch', currentGeneration: 4 }),
-    ).toMatchObject({ reason: 'vault_generation_mismatch', serverGeneration: 4 })
-    expect(vault.store.size).toBe(1)
   })
 })

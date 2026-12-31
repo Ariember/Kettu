@@ -1368,7 +1368,6 @@ describe('tool-call loop hard abort cap (#11738)', () => {
     expect(entry.section).toBe('agents')
     expect(entry.row).toBe('tool-loop-abort-cap')
     expect(entry.access).toBe('ask')
-    expect(entry.plugins).toBe('closed')
   })
 })
 
@@ -1533,36 +1532,17 @@ describe('when idle sessions let their agent go', () => {
   })
 })
 
-describe("a plugin's items in a patch", () => {
+describe("a skill's displayName in a patch", () => {
   const skill = {
-    id: 'plugin:p0123456789ab:review',
+    id: 'kettu:abcdefgh23',
     name: 'review',
     description: 'Reviews a change.',
-    source: 'plugin',
-    origin: 'review-kit',
+    source: 'kettu' as const,
+    origin: '@kettu/review-kit',
     version: '1.0.0',
-    agents: 'all',
+    agents: 'all' as const,
     on: true,
   }
-  const server = {
-    id: 'plugin:p0123456789ab:tracker',
-    name: 'tracker',
-    title: 'tracker',
-    source: 'plugin',
-    version: null,
-    spec: { type: 'stdio', command: '/data/plugins/bin/server', args: [], env: [] },
-    agents: 'all',
-    on: true,
-  }
-
-  it('keeps a skill and a server by the plugin that brought them', () => {
-    expect(validateSettingsPatch({ marketplace: { skillsEdit: { put: [skill] } } })).toEqual({
-      marketplace: { skillsEdit: { put: [skill] } },
-    })
-    expect(validateSettingsPatch({ marketplace: { mcpEdit: { put: [server] } } })).toEqual({
-      marketplace: { mcpEdit: { put: [server] } },
-    })
-  })
 
   it('keeps the name a skill shows, and refuses one that is empty, long or has line breaks', () => {
     const shown = { ...skill, displayName: 'Review \u8bc4\u5ba1' }
@@ -1576,16 +1556,33 @@ describe("a plugin's items in a patch", () => {
     }
   })
 
-  it('refuses an id that names no plugin, and an origin that is no plugin name', () => {
-    for (const id of ['plugin:review', 'plugin:p01:review', 'plugin:p0123456789ab:../x', 'x']) {
-      expect(() => validateSettingsPatch({ marketplace: { skills: [{ ...skill, id }] } })).toThrow()
-      expect(() => validateSettingsPatch({ marketplace: { mcp: [{ ...server, id }] } })).toThrow()
-    }
+  it('refuses plugin-sourced skills and MCP servers in patches', () => {
     expect(() =>
-      validateSettingsPatch({ marketplace: { skills: [{ ...skill, origin: '/etc/passwd' }] } }),
+      validateSettingsPatch({
+        marketplace: {
+          skills: [
+            { ...skill, id: 'plugin:p0123456789ab:review', source: 'plugin', origin: 'kit' },
+          ],
+        },
+      }),
     ).toThrow()
     expect(() =>
-      validateSettingsPatch({ marketplace: { skills: [{ ...skill, source: 'kettu' }] } }),
+      validateSettingsPatch({
+        marketplace: {
+          mcp: [
+            {
+              id: 'plugin:p0123456789ab:tracker',
+              name: 'tracker',
+              title: 'tracker',
+              source: 'plugin',
+              version: null,
+              spec: { type: 'stdio', command: 'server', args: [], env: [] },
+              agents: 'all',
+              on: true,
+            },
+          ],
+        },
+      }),
     ).toThrow()
   })
 })
@@ -1671,111 +1668,6 @@ describe("a skill's projects", () => {
     ]) {
       expect(() => patch({ ...skill, projects: bad })).toThrow()
     }
-  })
-
-  it("can be chosen for a plugin's skill, whose other parts stay the plugin's", () => {
-    const own = {
-      ...skill,
-      id: 'plugin:p0123456789ab:pdf',
-      source: 'plugin' as const,
-      origin: 'kit',
-    }
-    const base = mergeSettings(
-      DEFAULT_SETTINGS,
-      { marketplace: { skills: [own] as never } },
-      { plugins: true },
-    )
-    const next = mergeSettings(base, patch({ ...own, description: 'Other.', projects }))
-    expect(next.marketplace.skills).toEqual([{ ...own, projects }])
-    expect(mergeSettings(next, patch(own)).marketplace.skills).toEqual([own])
-  })
-})
-
-describe('removing what a plugin brought', () => {
-  const skill = {
-    id: 'plugin:p0123456789ab:review',
-    name: 'review',
-    description: 'Reviews a change.',
-    source: 'plugin' as const,
-    origin: 'review-kit',
-    version: '1.0.0',
-    agents: 'all' as const,
-    on: true,
-  }
-  const other = {
-    ...skill,
-    id: 'github:owner/repo',
-    name: 'other',
-    source: 'github' as const,
-    origin: 'https://github.com/owner/repo',
-  }
-  const base = mergeSettings(
-    DEFAULT_SETTINGS,
-    {
-      marketplace: { skills: [skill, other] as never },
-    },
-    { plugins: true },
-  )
-
-  it('refuses a remove, or a list without it, from anyone but the plugin service', () => {
-    const remove = validateSettingsPatch({ marketplace: { skillsEdit: { remove: [skill.id] } } })
-    expect(() => mergeSettings(base, remove)).toThrow(/review/)
-    const whole = validateSettingsPatch({ marketplace: { skills: [other] } })
-    expect(() => mergeSettings(base, whole)).toThrow(/review/)
-  })
-
-  it('lets the plugin service remove it', () => {
-    const remove = validateSettingsPatch({ marketplace: { skillsEdit: { remove: [skill.id] } } })
-    const next = mergeSettings(base, remove, { plugins: true })
-    expect(next.marketplace.skills.map((item) => item.id)).toEqual([other.id])
-  })
-
-  it('still lets anyone turn it off and remove other skills', () => {
-    const off = validateSettingsPatch({
-      marketplace: { skillsEdit: { put: [{ ...skill, on: false }], remove: [other.id] } },
-    })
-    const next = mergeSettings(base, off)
-    expect(next.marketplace.skills).toEqual([{ ...skill, on: false }])
-  })
-
-  it('lets anyone choose its agents, in an edit and in a whole list', () => {
-    const edit = validateSettingsPatch({
-      marketplace: { skillsEdit: { put: [{ ...skill, agents: ['codex'] }] } },
-    })
-    expect(mergeSettings(base, edit).marketplace.skills[0]).toEqual({
-      ...skill,
-      agents: ['codex'],
-    })
-    const whole = validateSettingsPatch({
-      marketplace: { skills: [{ ...skill, on: false, agents: ['codex'] }, other] },
-    })
-    expect(mergeSettings(base, whole).marketplace.skills[0]).toEqual({
-      ...skill,
-      on: false,
-      agents: ['codex'],
-    })
-  })
-
-  it('takes nothing else of it from anyone but the plugin service', () => {
-    const edit = validateSettingsPatch({
-      marketplace: {
-        skillsEdit: { put: [{ ...skill, description: 'Other.', version: '9.9.9', on: false }] },
-      },
-    })
-    expect(mergeSettings(base, edit).marketplace.skills[0]).toEqual({ ...skill, on: false })
-    expect(mergeSettings(base, edit, { plugins: true }).marketplace.skills[0]).toMatchObject({
-      description: 'Other.',
-      version: '9.9.9',
-    })
-  })
-
-  it('refuses to add one, but for the plugin service', () => {
-    const added = { ...skill, id: 'plugin:p0123456789ab:audit', name: 'audit' }
-    const add = validateSettingsPatch({ marketplace: { skillsEdit: { put: [added] } } })
-    expect(() => mergeSettings(base, add)).toThrow(/audit/)
-    expect(
-      mergeSettings(base, add, { plugins: true }).marketplace.skills.map((i) => i.id),
-    ).toContain(added.id)
   })
 })
 
@@ -2192,66 +2084,71 @@ describe('the pages the sidebar lists', () => {
     expect(appearance.sidebarHidden).toEqual(['usage'])
   })
 
-  it('keeps the pages plugins add where the user put them, on load and in a change', async () => {
-    const page = 'p0123456789ab/board'
-    const order = ['usage', page, 'marketplace', 'overview', 'routines', 'artifacts']
-    await save({ version: 1, appearance: { sidebarOrder: order, sidebarHidden: [page] } })
-    const { appearance } = (await SettingsStore.load(dir)).get()
-    const all = ['usage', 'remoteDesktop', ...order.slice(1)]
-    expect(appearance.sidebarOrder).toEqual(all)
-    expect(appearance.sidebarHidden).toEqual([page])
-    const change = { appearance: { sidebarOrder: all, sidebarHidden: [page] } }
-    expect(validateSettingsPatch(change)).toEqual(change)
-  })
-
-  it('keeps which entries of plugins the user turned on, and none of a file without them', async () => {
-    const old = { version: 1, appearance: { sidebarHidden: ['usage'] } }
-    await save(old)
-    expect((await SettingsStore.load(dir)).get().appearance.pluginSlots).toEqual({})
-    const pluginSlots = { 'p0123456789ab/line': false, 'p0123456789ab/tile': true }
+  it('loads legacy settings files containing own-plugin fields safely while rejecting them in patches', async () => {
     await save({
-      ...old,
-      appearance: { pluginSlots: { ...pluginSlots, tile: true, 'p0123456789ab/a': 'yes' } },
+      version: 1,
+      appearance: {
+        sidebarHidden: ['usage'],
+        pluginSlots: { 'p0123456789ab/line': false },
+      },
+      notifications: {
+        plugins: false,
+        pluginKinds: { 'p0123456789ab/failed': { sound: 'chime', when: 'background' } },
+        sound: true,
+      },
+      marketplace: {
+        skills: [
+          {
+            id: 'plugin:p0123456789ab:review',
+            name: 'review',
+            description: 'Legacy plugin skill',
+            source: 'plugin',
+            origin: 'kit',
+            version: '1.0.0',
+            agents: 'all',
+            on: true,
+          },
+          {
+            id: 'github:owner/repo',
+            name: 'pdf',
+            description: 'Reads PDF files.',
+            source: 'github',
+            origin: 'https://github.com/owner/repo',
+            version: null,
+            agents: 'all',
+            on: true,
+          },
+        ],
+        mcp: [
+          {
+            id: 'plugin:p0123456789ab:tracker',
+            name: 'tracker',
+            title: 'tracker',
+            source: 'plugin',
+            version: null,
+            spec: { type: 'stdio', command: 'server', args: [], env: [] },
+            agents: 'all',
+            on: true,
+          },
+        ],
+      },
     })
-    expect((await SettingsStore.load(dir)).get().appearance.pluginSlots).toEqual(pluginSlots)
-    const change = { appearance: { pluginSlots } }
-    expect(validateSettingsPatch(change)).toEqual(change)
-    for (const bad of [[], null, { line: true }, { 'p0123456789ab/line': 1 }]) {
-      expect(() => validateSettingsPatch({ appearance: { pluginSlots: bad } })).toThrow()
-    }
-  })
-
-  it('keeps how the kinds of plugins’ notifications show, and drops what it does not know', async () => {
-    await save({ version: 1, notifications: { plugins: false } })
-    expect((await SettingsStore.load(dir)).get().notifications.pluginKinds).toEqual({})
-    const pluginKinds = { 'p0123456789ab/failed': { sound: 'chime', when: 'background' } }
-    const stored = { ...pluginKinds, 'p0123456789ab/a': { sound: 'gong' }, failed: {} }
-    await save({ version: 1, notifications: { pluginKinds: stored } })
-    expect((await SettingsStore.load(dir)).get().notifications.pluginKinds).toEqual(pluginKinds)
-    const change = { notifications: { pluginKinds } }
-    expect(validateSettingsPatch(change)).toEqual(change)
-    for (const bad of [[], null, stored]) {
-      expect(() => validateSettingsPatch({ notifications: { pluginKinds: bad } })).toThrow()
-    }
-  })
-
-  it('keeps a plugin’s button and tile where the user put them, also while it is gone', async () => {
-    const own = 'p0123456789ab/open'
-    const toolbarLeft = ['pin', own]
-    const trayWidgets = [{ kind: own, size: '4x1' }]
-    const toolbarRight = (await SettingsStore.load(dir)).get().appearance.toolbarRight
-    await save({ version: 1, appearance: { toolbarLeft, toolbarRight, trayWidgets } })
-    const { appearance } = (await SettingsStore.load(dir)).get()
-    expect(appearance).toMatchObject({ toolbarLeft, toolbarRight, trayWidgets })
-    const change = { appearance: { toolbarLeft, toolbarRight, trayWidgets } }
-    expect(validateSettingsPatch(change)).toEqual(change)
-    for (const bad of [
-      [...toolbarLeft, own],
-      ['pin', 'p0123456789ab/'],
-    ]) {
-      const patch = { appearance: { toolbarLeft: bad, toolbarRight } }
-      expect(() => validateSettingsPatch(patch)).toThrow()
-    }
+    const loaded = (await SettingsStore.load(dir)).get()
+    expect(loaded.appearance.sidebarHidden).toEqual(['usage'])
+    expect(loaded.notifications.sound).toBe(true)
+    expect(loaded.marketplace.skills.map((item) => item.id)).toEqual(['github:owner/repo'])
+    expect(loaded.marketplace.mcp).toEqual([])
+    expect(() =>
+      validateSettingsPatch({ appearance: { pluginSlots: { 'p0123456789ab/line': true } } }),
+    ).toThrow()
+    expect(() => validateSettingsPatch({ notifications: { plugins: false } })).toThrow()
+    expect(() =>
+      validateSettingsPatch({
+        notifications: {
+          pluginKinds: { 'p0123456789ab/failed': { sound: 'chime', when: 'background' } },
+        },
+      }),
+    ).toThrow()
   })
 
   it('drops unknown and repeated pages and puts a missing one at its default place', async () => {
@@ -2448,7 +2345,6 @@ describe('the title bar toolbar', () => {
       agents: [],
       harnesses: [],
       modes: {},
-      plugins: [],
     }
     const pinEntry = CATALOG['appearance.toolbar-pin']
     expect(present(pinEntry, { ...ctx, platform: 'darwin' }, null)).toBe(true)
@@ -5590,7 +5486,6 @@ describe('Kettu 内置 MCP 能力组与单工具裁剪配置校验与合并', ()
       agents: [],
       harnesses: [],
       modes: {},
-      plugins: [],
     }
     for (const id of [
       'agents.started-working',
@@ -6417,7 +6312,6 @@ describe('agentProxies per-agent proxy settings (#3108)', () => {
       ],
       harnesses: [],
       modes: {},
-      plugins: [],
     }
     const withCreds = mergeSettings(DEFAULT_SETTINGS, {
       agentProxies: {
@@ -6844,7 +6738,6 @@ describe('Settings › Remote Access Remote Desktop shortcut catalog & locale pa
       agents: [],
       harnesses: [],
       modes: {},
-      plugins: [],
     }
     expect(present(entry, { ...baseCtx, desktop: true, platform: 'darwin' }, null)).toBe(true)
     expect(present(entry, { ...baseCtx, desktop: true, platform: 'win32' }, null)).toBe(true)

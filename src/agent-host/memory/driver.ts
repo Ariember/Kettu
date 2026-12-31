@@ -1,18 +1,37 @@
-// Storage driver abstraction for Kettu's memory layers: `BuiltinMarkdownDriver` handles the
-// default local Markdown directory layout, while `PluginMemoryDriver` delegates to a pluggable
-// `memoryBackend` plugin via `PluginMemoryBackendDispatcher`.
+// Storage driver abstraction for Oinas's memory layers: `BuiltinMarkdownDriver` handles the
+// local Markdown directory layout.
 
 import type { MemoryDraft, MemoryEntry, MemoryLayer, MemorySource } from '@shared/memory'
-import type {
-  PluginMemoryCapabilities,
-  PluginMemorySessionContextResult,
-  PluginMemoryStatusResult,
-} from '@shared/plugin-memory'
+
+export const BUILTIN_MEMORY_BACKEND_ID = 'builtin' as const
+
+export interface MemoryCapabilities {
+  readonly write: boolean
+  readonly update: boolean
+  readonly delete: boolean
+  readonly semanticSearch: boolean
+  readonly sessionContext: boolean
+}
+
+export const BUILTIN_MEMORY_CAPABILITIES: Readonly<MemoryCapabilities> = Object.freeze({
+  write: true,
+  update: true,
+  delete: true,
+  semanticSearch: false,
+  sessionContext: true,
+})
+
+export interface MemoryStatusResult {
+  healthy: boolean
+  summary?: string
+  counts?: { global?: number; project?: number; bot?: number }
+  quota?: { used?: number; limit?: number }
+}
 
 /** Validated target scope passed to a `MemoryBackendDriver`. */
 export interface MemoryDriverScope {
   layer: MemoryLayer
-  /** Set when `layer === 'project'`; `key` is the portable cross-machine `projectKey`. */
+  /** Set when `layer === 'project'`; `key` is optional for local storage. */
   project?: { path: string; name: string; key: string }
   /** Set when `layer === 'bot'`. */
   bot?: { id: string; name: string }
@@ -33,13 +52,23 @@ export interface MemoryListPage {
   mode?: 'keyword' | 'semantic'
 }
 
-export type MemorySessionContext = PluginMemorySessionContextResult
+export type MemorySessionContext =
+  | {
+      kind: 'entries'
+      entries: Pick<MemoryEntry, 'id' | 'title' | 'description'>[]
+      total?: number
+    }
+  | {
+      kind: 'text'
+      text: string
+      total?: number
+    }
 
-/** Common storage interface implemented by `BuiltinMarkdownDriver` and `PluginMemoryDriver`. */
+/** Storage interface implemented by `BuiltinMarkdownDriver`. */
 export interface MemoryBackendDriver {
   readonly id: string
   readonly isBuiltin: boolean
-  readonly capabilities: Readonly<PluginMemoryCapabilities>
+  readonly capabilities: Readonly<MemoryCapabilities>
   list(scope: MemoryDriverScope, options?: MemoryListOptions): Promise<MemoryListPage>
   get(scope: MemoryDriverScope, id: string): Promise<MemoryEntry | null>
   create(scope: MemoryDriverScope, draft: MemoryDraft, source: MemorySource): Promise<MemoryEntry>
@@ -51,7 +80,7 @@ export interface MemoryBackendDriver {
   ): Promise<MemoryEntry>
   delete(scope: MemoryDriverScope, id: string): Promise<boolean>
   getSessionContext(scope: MemoryDriverScope, maxBytes: number): Promise<MemorySessionContext>
-  getStatus(): Promise<PluginMemoryStatusResult>
+  getStatus(): Promise<MemoryStatusResult>
 }
 
 /** Lowercases text without diacritics so keyword queries match regardless of case or accents. */

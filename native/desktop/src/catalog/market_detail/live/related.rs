@@ -181,15 +181,11 @@ pub(super) fn select_related_builtin_skills(
 }
 
 fn normalized_community_kind(kind: &str) -> &str {
-    match kind {
-        "agent-plugin" | "plugin" => "plugin",
-        other => other,
-    }
+    kind
 }
 
-/// Selects related community items of the same kind (workflows, skills, MCP servers,
-/// plugins), prioritized by same category, shared tags, same
-/// publisher handle, and installs.
+/// Selects related community items of the same kind (workflows, skills, MCP servers),
+/// prioritized by same category, shared tags, same publisher handle, and installs.
 pub(super) fn select_related_community_items(
     current: &LiveCommunityItem,
     candidates: &[LiveCommunityItem],
@@ -644,7 +640,7 @@ impl Workbench {
             "workflow" => t.tr("Related workflows", "相关工作流"),
             "skill" => t.tr("Related skills", "相关技能"),
             "mcp-server" => t.tr("Related servers", "相关服务器"),
-            _ => t.tr("Related plugins", "相关插件"),
+            _ => t.tr("Related extensions", "相关扩展"),
         }
         .to_owned();
 

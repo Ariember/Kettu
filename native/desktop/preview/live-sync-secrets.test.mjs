@@ -108,11 +108,6 @@ const ids = [
     state: JSON.stringify({ token: mock }),
   }),
   change('agent-env:codex', { kind: 'agent_env', agentId: 'codex', env: { TOKEN: mock } }),
-  change('plugin-secret:p0123456789ab', {
-    kind: 'plugin_secret',
-    pluginId: 'p0123456789ab',
-    values: { KEY: mock },
-  }),
   change('bot-webhook-secret:abcdefghijklmnop', {
     kind: 'bot_webhook_secret',
     entryId: 'abcdefghijklmnop',
@@ -249,6 +244,22 @@ try {
   ambiguous = true
   assert.equal((await apply([ids.at(-1)])).upserts[0].status, 'deferred')
   ambiguous = false
+  const legacyPluginSecret = change('plugin-secret:p0123456789ab', {
+    kind: 'plugin_secret',
+    pluginId: 'p0123456789ab',
+    values: { KEY: mock },
+  })
+  const legacyUpsert = await apply([legacyPluginSecret])
+  assert.deepEqual(
+    legacyUpsert.upserts.map((v) => v.status),
+    ['applied'],
+  )
+  assert.deepEqual(await read(), {})
+  const legacyDelete = await apply([], [{ domain, itemId: legacyPluginSecret.itemId }])
+  assert.deepEqual(
+    legacyDelete.deletes.map((v) => v.status),
+    ['applied'],
+  )
   const writes = await apply(ids)
   assert.deepEqual(
     writes.upserts.map((v) => v.status),
@@ -326,7 +337,7 @@ try {
     deletes: [],
   })
   assert.equal(moved.upserts[0].status, 'applied')
-  assert.equal((await apply([ids[8]])).upserts[0].status, 'deferred')
+  assert.equal((await apply([ids[7]])).upserts[0].status, 'deferred')
   available = false
   await assert.rejects(read(), { code: 'request_failed' })
   available = true

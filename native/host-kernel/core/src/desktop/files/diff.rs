@@ -1,0 +1,1315 @@
+//! Native read-only `files.diff` implementation for `desktop::files`.
+//!
+//! Mirrors `case 'diff'` / `buildFileDiffView` / `parseUnifiedPatch` in
+//! `native/desktop/preview/live-files.ts`, `readFileDiff` in
+//! `src/agent-host/git/details.ts`, and `FileDiffTask::preview` in
+//! `native/host-kernel/src/file_diff.rs`.
+//!
+//! Reuses `git_read` hardened read-only Git execution (`--no-optional-locks`,
+//! `GIT_OPTIONAL_LOCKS=0`, safe repo config / submodule / filter guards).
+//! Delegates nested-subdirectory repos, encoding overrides, non-UTF-8/UTF-16
+//! decoding, external filters, and ambiguous refs to `Err("needs_host")`
+//! before producing any imprecise result.
+
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::ops::Range;
+use std::path::{Component, Path};
+
+use serde_json::{Map, Value, json};
+
+use super::git_read;
+use super::roots;
+use super::{
+    BINARY_PROBE_BYTES, CanonicalRoot, check_optional_fields, has_utf16_bom, is_bidi_control,
+    is_gone_error, is_sensitive_file, is_symlink_or_reparse, path_key, redact_log_text,
+    require_safe_path, utf16_len, validate_root, within_key,
+};
+
+const NEEDS_HOST: &str = "needs_host";
+
+const DIFF_SIDE_LIMIT: u64 = 1024 * 1024;
+const LARGE_DISK_BINARY_SNIFF_BYTES: usize = 8 * 1024;
+const BLOB_FILTER_MAX_BYTES: usize = 2 * 1024 * 1024 + 64 * 1024;
+
+const DIFF_PATCH_MAX_BYTES: usize = 256 * 1024;
+const DIFF_PATCH_MAX_BUFFER: usize = DIFF_PATCH_MAX_BYTES + 4_096;
+const DIFF_PATCH_MAX_LINE_CHARS: usize = 4_000;
+
+const DIFF_CONTEXT_LINES: usize = 3;
+const MAX_DIFF_HUNKS: usize = 200;
+const MAX_DIFF_LINES: usize = 2_000;
+const MAX_DIFF_BYTES: usize = 512 * 1024;
+
+const MYERS_MAX_LINES: usize = 20_000;
+const MYERS_MAX_D: usize = 1_500;
+
+const DIFF_EXTRA_CONFIG: &[&str] = &[
+    "diff.external=",
+    "diff.mnemonicPrefix=false",
+    "diff.noprefix=false",
+];
+const DIFF_EXTRA_ENV: &[(&str, &str)] = &[("GIT_LFS_SKIP_SMUDGE", "1")];
+
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+enum RawSide {
+    Missing,
+    Binary,
+    TooLarge,
+    Bytes(Vec<u8>),
+}
+
+impl RawSide {
+    fn is_present(&self) -> bool {
+        !matches!(self, Self::Missing)
+    }
+
+    fn is_binary(&self) -> bool {
+        matches!(self, Self::Binary)
+    }
+
+    fn is_too_large(&self) -> bool {
+        matches!(self, Self::TooLarge)
+    }
+
+    fn bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Bytes(b) => Some(b.as_slice()),
+            _ => None,
+        }
+    }
+}
+
+enum TreeEntry {
+    Missing,
+    Blob { size: u64, is_symlink: bool },
+}
+
+fn is_valid_git_ref(value: &str) -> bool {
+    (4..=64).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_full_oid(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Native read-only handler for `action: "diff"`, mirroring `live-files.ts`.
+pub(super) fn handle_diff(
+    profile: Option<&Path>,
+    base: &Path,
+    workspace_root: &Path,
+    project: &str,
+    body: &Map<String, Value>,
+) -> Result<Value, &'static str> {
+    check_optional_fields(body, &["path"], &["oldPath", "ref", "root"])?;
+    let target_root =
+        roots::resolve_target_root(profile, base, workspace_root, project, body.get("root"))?;
+    let rel_path = require_safe_path(body, "path")?;
+    if is_sensitive_file(rel_path) {
+        return Err("operation_restricted");
+    }
+
+    let old_path = match body.get("oldPath") {
+        None | Some(Value::Null) => None,
+        Some(_) => {
+            let old = require_safe_path(body, "oldPath")?;
+            if is_sensitive_file(old) {
+                return Err("operation_restricted");
+            }
+            Some(old)
+        }
+    };
+
+    let git_ref = match body.get("ref") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if is_valid_git_ref(s) => Some(s.as_str()),
+        Some(_) => return Err("invalid_request"),
+    };
+
+    if roots::has_encoding_override(profile, base, &target_root, rel_path)? {
+        return Err(NEEDS_HOST);
+    }
+    if let Some(old) = old_path
+        && roots::has_encoding_override(profile, base, &target_root, old)?
+    {
+        return Err(NEEDS_HOST);
+    }
+
+    let canonical_root = validate_root(&target_root)?;
+    let Some(repo) = git_read::resolve_git_toplevel(&canonical_root)? else {
+        // Matches `git.fileDiff` throwing `notRepository` -> safe `request_failed`.
+        return Err("request_failed");
+    };
+    if repo.workspace_prefix.is_some() {
+        // Subdirectory workspace inside an outer git repo: host resolves paths against
+        // the outer repo root; delegate rather than guessing path prefix translation.
+        return Err(NEEDS_HOST);
+    }
+
+    let old_name = old_path.unwrap_or(rel_path);
+    let (old_side, new_side, commit_revs): (RawSide, RawSide, Option<(String, String)>) =
+        match git_ref {
+            None => {
+                let disk_side = read_disk_side(&canonical_root, rel_path)?;
+                let head_side = if is_unborn_head(&canonical_root.path)? {
+                    RawSide::Missing
+                } else {
+                    match probe_tree_entry(&canonical_root.path, "HEAD", old_name)? {
+                        TreeEntry::Missing => RawSide::Missing,
+                        TreeEntry::Blob { size, .. } if size > DIFF_SIDE_LIMIT => RawSide::TooLarge,
+                        TreeEntry::Blob {
+                            size,
+                            is_symlink: true,
+                        } => read_raw_blob(&canonical_root.path, "HEAD", old_name, size)?,
+                        TreeEntry::Blob {
+                            size,
+                            is_symlink: false,
+                        } => read_checkout_blob(&canonical_root.path, old_name, size)?,
+                    }
+                };
+                (head_side, disk_side, None)
+            }
+            Some(raw_ref) => {
+                let (resolved_oid, parent_oid) =
+                    resolve_commit_parents(&canonical_root.path, raw_ref)?;
+                let old_side = match parent_oid.as_deref() {
+                    None => RawSide::Missing,
+                    Some(parent) => read_commit_side(&canonical_root.path, parent, old_name)?,
+                };
+                let new_side = read_commit_side(&canonical_root.path, &resolved_oid, rel_path)?;
+                let revs = parent_oid.map(|parent| (parent, resolved_oid));
+                (old_side, new_side, revs)
+            }
+        };
+
+    // Delegate UTF-16 BOM sides so host decoding and encoding labels match exactly.
+    if old_side.bytes().is_some_and(has_utf16_bom) || new_side.bytes().is_some_and(has_utf16_bom) {
+        return Err(NEEDS_HOST);
+    }
+
+    let binary = old_side.is_binary()
+        || new_side.is_binary()
+        || old_side.bytes().is_some_and(has_nul_in_probe)
+        || new_side.bytes().is_some_and(has_nul_in_probe);
+
+    if binary {
+        return Ok(json!({
+            "kind": "binary",
+            "path": rel_path,
+            "encoding": {
+                "before": Value::Null,
+                "after": Value::Null,
+                "chosen": Value::Null,
+            },
+        }));
+    }
+
+    let old_text = match old_side.bytes() {
+        Some(bytes) => Some(std::str::from_utf8(bytes).map_err(|_| NEEDS_HOST)?),
+        None => None,
+    };
+    let new_text = match new_side.bytes() {
+        Some(bytes) => Some(std::str::from_utf8(bytes).map_err(|_| NEEDS_HOST)?),
+        None => None,
+    };
+
+    let too_large = old_side.is_too_large() || new_side.is_too_large();
+    if too_large {
+        if old_side.is_present() && new_side.is_present() {
+            return build_large_patch_view(
+                &canonical_root.path,
+                rel_path,
+                old_path,
+                git_ref,
+                commit_revs.as_ref().map(|(p, c)| (p.as_str(), c.as_str())),
+            );
+        }
+        return Ok(json!({
+            "kind": "too-large",
+            "path": rel_path,
+            "reason": "file-too-large",
+        }));
+    }
+
+    build_text_diff_view(rel_path, old_path, git_ref, old_text, new_text)
+}
+
+fn has_nul_in_probe(bytes: &[u8]) -> bool {
+    let window = &bytes[..bytes.len().min(BINARY_PROBE_BYTES)];
+    memchr::memchr(0, window).is_some()
+}
+
+// ---------------------------------------------------------------------------
+// Working-tree and Git object readers (read-only, symlink-safe)
+// ---------------------------------------------------------------------------
+
+fn verify_confined_segments(root: &Path, canonical: &Path, segments: &[&str]) -> bool {
+    let Ok(rel) = canonical.strip_prefix(root) else {
+        return false;
+    };
+    let mut comps = rel.components();
+    for seg in segments {
+        let Some(Component::Normal(os)) = comps.next() else {
+            return false;
+        };
+        let Some(name) = os.to_str() else {
+            return false;
+        };
+        let same = if cfg!(windows) {
+            name == *seg || name.to_lowercase() == seg.to_lowercase()
+        } else {
+            name == *seg
+        };
+        if !same {
+            return false;
+        }
+    }
+    comps.next().is_none()
+}
+
+fn read_symlink_target_bytes(path: &Path) -> Result<RawSide, &'static str> {
+    let target = fs::read_link(path).map_err(|_| NEEDS_HOST)?;
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        target.as_os_str().as_bytes().to_vec()
+    };
+    #[cfg(not(unix))]
+    let bytes = target.to_string_lossy().into_owned().into_bytes();
+    if bytes.len() as u64 > DIFF_SIDE_LIMIT {
+        return Ok(RawSide::TooLarge);
+    }
+    Ok(RawSide::Bytes(bytes))
+}
+
+fn classify_large_probe(probe: &[u8]) -> RawSide {
+    if memchr::memchr(0, probe).is_some() {
+        RawSide::Binary
+    } else {
+        RawSide::TooLarge
+    }
+}
+
+fn read_disk_side(root: &CanonicalRoot, rel: &str) -> Result<RawSide, &'static str> {
+    let segments: Vec<&str> = rel.split('/').collect();
+    let mut current = root.path.clone();
+
+    for (idx, seg) in segments.iter().enumerate() {
+        current.push(seg);
+        let meta = match fs::symlink_metadata(&current) {
+            Ok(meta) => meta,
+            Err(err) if is_gone_error(&err) => return Ok(RawSide::Missing),
+            Err(_) => return Err(NEEDS_HOST),
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.dev() != root.dev {
+                return Err(NEEDS_HOST);
+            }
+        }
+        if idx + 1 < segments.len() {
+            if is_symlink_or_reparse(&meta) {
+                // Reject parent symlinks escaping the workspace; delegate in-repo parent symlinks.
+                let escaped = fs::canonicalize(&current)
+                    .map(|canon| !within_key(&root.key, &path_key(&canon)))
+                    .unwrap_or(true);
+                return Err(if escaped {
+                    "operation_restricted"
+                } else {
+                    NEEDS_HOST
+                });
+            }
+            if meta.is_dir() {
+                continue;
+            }
+            return if meta.is_file() {
+                Ok(RawSide::Missing)
+            } else {
+                Err(NEEDS_HOST)
+            };
+        }
+
+        if meta.file_type().is_symlink() {
+            // Git records a symlink's target string directly without following the link.
+            return read_symlink_target_bytes(&current);
+        }
+        if is_symlink_or_reparse(&meta) {
+            return Err(NEEDS_HOST);
+        }
+        if meta.is_dir() {
+            return Ok(RawSide::Missing);
+        }
+        if !meta.is_file() {
+            return Err(NEEDS_HOST);
+        }
+        return read_regular_disk_file(root, &current, &segments, &meta);
+    }
+    Err(NEEDS_HOST)
+}
+
+fn read_regular_disk_file(
+    root: &CanonicalRoot,
+    current: &Path,
+    segments: &[&str],
+    pre: &fs::Metadata,
+) -> Result<RawSide, &'static str> {
+    let canonical = fs::canonicalize(current).map_err(|_| NEEDS_HOST)?;
+    if !verify_confined_segments(&root.path, &canonical, segments) {
+        return Err(NEEDS_HOST);
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = match opts.open(&canonical) {
+        Ok(file) => file,
+        Err(err) if is_gone_error(&err) => return Ok(RawSide::Missing),
+        Err(_) => return Err(NEEDS_HOST),
+    };
+    let post = file.metadata().map_err(|_| NEEDS_HOST)?;
+    if is_symlink_or_reparse(&post) || !post.is_file() {
+        return Err(NEEDS_HOST);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if post.dev() != pre.dev() || post.ino() != pre.ino() || post.nlink() > 1 {
+            return Err(NEEDS_HOST);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pre;
+
+    if post.len() > DIFF_SIDE_LIMIT {
+        let mut probe = Vec::with_capacity(LARGE_DISK_BINARY_SNIFF_BYTES);
+        file.take(LARGE_DISK_BINARY_SNIFF_BYTES as u64)
+            .read_to_end(&mut probe)
+            .map_err(|_| NEEDS_HOST)?;
+        return Ok(classify_large_probe(&probe));
+    }
+
+    let mut bytes = Vec::with_capacity((post.len() as usize).min(64 * 1024));
+    file.take(DIFF_SIDE_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| NEEDS_HOST)?;
+    if (bytes.len() as u64) > DIFF_SIDE_LIMIT {
+        return Ok(classify_large_probe(
+            &bytes[..bytes.len().min(LARGE_DISK_BINARY_SNIFF_BYTES)],
+        ));
+    }
+    Ok(RawSide::Bytes(bytes))
+}
+
+fn is_unborn_head(repo_root: &Path) -> Result<bool, &'static str> {
+    let out = git_read::run_git_ro_status(
+        repo_root,
+        &["rev-parse", "--verify", "--quiet", "HEAD"],
+        false,
+    )?;
+    if out.code == Some(0) && !out.truncated {
+        let trimmed = out.stdout.trim();
+        if is_full_oid(trimmed) {
+            return Ok(false);
+        }
+        return Err(NEEDS_HOST);
+    }
+    if out.code == Some(1) && out.stdout.trim().is_empty() {
+        let status = git_read::run_git_ro(
+            repo_root,
+            &[
+                "status",
+                "--porcelain=v2",
+                "--branch",
+                "-z",
+                "--untracked-files=no",
+            ],
+        )?;
+        if status
+            .split('\0')
+            .any(|rec| rec == "# branch.oid (initial)")
+        {
+            return Ok(true);
+        }
+    }
+    Err(NEEDS_HOST)
+}
+
+fn resolve_commit_parents(
+    repo_root: &Path,
+    raw_ref: &str,
+) -> Result<(String, Option<String>), &'static str> {
+    let out = git_read::run_git_ro(
+        repo_root,
+        &["rev-list", "--parents", "-n", "1", raw_ref, "--"],
+    )?;
+    let trimmed = out.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() || trimmed.contains(['\r', '\n']) {
+        return Err(NEEDS_HOST);
+    }
+    let mut parts = trimmed.split_ascii_whitespace();
+    let commit = parts.next().ok_or(NEEDS_HOST)?;
+    if !is_full_oid(commit)
+        || commit.len() < raw_ref.len()
+        || !commit[..raw_ref.len()].eq_ignore_ascii_case(raw_ref)
+    {
+        return Err(NEEDS_HOST);
+    }
+    let mut first_parent = None;
+    for parent in parts {
+        if !is_full_oid(parent) {
+            return Err(NEEDS_HOST);
+        }
+        if first_parent.is_none() {
+            first_parent = Some(parent.to_owned());
+        }
+    }
+    Ok((commit.to_owned(), first_parent))
+}
+
+fn probe_tree_entry(repo_root: &Path, rev: &str, path: &str) -> Result<TreeEntry, &'static str> {
+    let output = git_read::run_git_ro(
+        repo_root,
+        &[
+            "--literal-pathspecs",
+            "ls-tree",
+            "-z",
+            "-l",
+            rev,
+            "--",
+            path,
+        ],
+    )?;
+    parse_ls_tree_entry(&output, path)
+}
+
+fn parse_ls_tree_entry(output: &str, expected_path: &str) -> Result<TreeEntry, &'static str> {
+    if output.is_empty() {
+        return Ok(TreeEntry::Missing);
+    }
+    let record = output.strip_suffix('\0').ok_or(NEEDS_HOST)?;
+    if record.contains('\0') {
+        return Err(NEEDS_HOST);
+    }
+    let (meta, entry_path) = record.split_once('\t').ok_or(NEEDS_HOST)?;
+    if entry_path != expected_path {
+        return Err(NEEDS_HOST);
+    }
+    let mut parts = meta.split_ascii_whitespace();
+    let (Some(mode), Some(obj_type), Some(oid), Some(size_str), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return Err(NEEDS_HOST);
+    };
+    if !is_full_oid(oid) {
+        return Err(NEEDS_HOST);
+    }
+    if obj_type != "blob" {
+        return Ok(TreeEntry::Missing);
+    }
+    let is_symlink = mode == "120000";
+    let is_regular = mode.len() == 6
+        && mode.starts_with("100")
+        && mode.bytes().all(|b| matches!(b, b'0'..=b'7'));
+    if (!is_symlink && !is_regular)
+        || size_str.is_empty()
+        || !size_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(NEEDS_HOST);
+    }
+    let size = size_str.parse::<u64>().map_err(|_| NEEDS_HOST)?;
+    Ok(TreeEntry::Blob { size, is_symlink })
+}
+
+fn check_attr_safe(repo_root: &Path, path: &str) -> Result<(), &'static str> {
+    // Refuse external smudge filters and working-tree-encoding re-encoding before
+    // invoking `--filters` or working-tree `git diff`.
+    let attr_out = git_read::run_git_ro(
+        repo_root,
+        &[
+            "--literal-pathspecs",
+            "check-attr",
+            "-z",
+            "filter",
+            "working-tree-encoding",
+            "--",
+            path,
+        ],
+    )?;
+    let fields: Vec<&str> = attr_out
+        .strip_suffix('\0')
+        .ok_or(NEEDS_HOST)?
+        .split('\0')
+        .collect();
+    if fields.len() != 6
+        || fields[0] != path
+        || fields[1] != "filter"
+        || !matches!(fields[2], "unspecified" | "unset")
+        || fields[3] != path
+        || fields[4] != "working-tree-encoding"
+        || !matches!(fields[5], "unspecified" | "unset")
+    {
+        return Err(NEEDS_HOST);
+    }
+    Ok(())
+}
+
+fn read_checkout_blob(
+    repo_root: &Path,
+    old_name: &str,
+    size: u64,
+) -> Result<RawSide, &'static str> {
+    check_attr_safe(repo_root, old_name)?;
+    if size == 0 {
+        return Ok(RawSide::Bytes(Vec::new()));
+    }
+    let spec = format!("HEAD:{old_name}");
+    let out = git_read::run_git_ro_bytes_bounded(
+        repo_root,
+        &["cat-file", "--filters", &spec],
+        &[],
+        DIFF_EXTRA_ENV,
+        BLOB_FILTER_MAX_BYTES,
+        false,
+    )?;
+    if out.code != Some(0) || out.truncated {
+        return Err(NEEDS_HOST);
+    }
+    Ok(RawSide::Bytes(out.stdout))
+}
+
+fn read_raw_blob(
+    repo_root: &Path,
+    rev: &str,
+    path: &str,
+    size: u64,
+) -> Result<RawSide, &'static str> {
+    if size == 0 {
+        return Ok(RawSide::Bytes(Vec::new()));
+    }
+    let spec = format!("{rev}:{path}");
+    let out = git_read::run_git_ro_bytes_bounded(
+        repo_root,
+        &["cat-file", "blob", &spec],
+        &[],
+        &[],
+        (DIFF_SIDE_LIMIT as usize) + 1,
+        false,
+    )?;
+    if out.code != Some(0) || out.truncated {
+        return Err(NEEDS_HOST);
+    }
+    Ok(RawSide::Bytes(out.stdout))
+}
+
+fn read_commit_side(repo_root: &Path, rev: &str, path: &str) -> Result<RawSide, &'static str> {
+    match probe_tree_entry(repo_root, rev, path)? {
+        TreeEntry::Missing => Ok(RawSide::Missing),
+        TreeEntry::Blob { size, .. } if size > DIFF_SIDE_LIMIT => Ok(RawSide::TooLarge),
+        TreeEntry::Blob { size, .. } => read_raw_blob(repo_root, rev, path, size),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded >1 MiB unified patch fallback (parity with details.ts + live-files.ts)
+// ---------------------------------------------------------------------------
+
+fn is_binary_git_diff_bytes(bytes: &[u8]) -> bool {
+    if memchr::memchr(0, bytes).is_some() {
+        return true;
+    }
+    for raw in bytes.split(|&b| b == b'\n') {
+        let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+        if line.starts_with(b"@@ ") {
+            return false;
+        }
+        if line == b"GIT binary patch"
+            || (line.starts_with(b"Binary files ") && line.ends_with(b" differ"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_long_patch_line(output: &str, max_line_chars: usize) -> bool {
+    let mut in_hunk = false;
+    for raw in output.split('\n') {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if line.starts_with("diff --git ") {
+            in_hunk = false;
+        } else if let Some(rest) = line.strip_prefix("@@ ") {
+            if rest.contains(" @@") {
+                in_hunk = true;
+            }
+        } else if in_hunk
+            && matches!(line.as_bytes().first(), Some(b'+' | b'-' | b' '))
+            && utf16_len(&line[1..]) > max_line_chars
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_digits(s: &str) -> Option<(usize, &str)> {
+    let len = s.bytes().take_while(u8::is_ascii_digit).count();
+    if len == 0 {
+        return None;
+    }
+    let val = s[..len].parse::<usize>().ok()?;
+    Some((val, &s[len..]))
+}
+
+fn parse_optional_count(s: &str) -> Option<(usize, &str)> {
+    if let Some(after_comma) = s.strip_prefix(',') {
+        parse_digits(after_comma)
+    } else {
+        Some((1, s))
+    }
+}
+
+fn parse_hunk_header(line: &str) -> Option<(usize, usize, usize, usize)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let (old_start, rest) = parse_digits(rest)?;
+    let (old_lines, rest) = parse_optional_count(rest)?;
+    let rest = rest.strip_prefix(" +")?;
+    let (new_start, rest) = parse_digits(rest)?;
+    let (new_lines, rest) = parse_optional_count(rest)?;
+    if !rest.starts_with(" @@") {
+        return None;
+    }
+    Some((old_start, old_lines, new_start, new_lines))
+}
+
+fn has_single_section_and_hunk(patch: &str) -> bool {
+    let mut sections = 0usize;
+    let mut has_hunk = false;
+    for raw in patch.split('\n') {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if line.starts_with("diff --git ") {
+            sections += 1;
+        } else if !has_hunk && parse_hunk_header(line).is_some() {
+            has_hunk = true;
+        }
+    }
+    sections == 1 && has_hunk
+}
+
+fn build_large_patch_view(
+    repo_root: &Path,
+    rel_path: &str,
+    old_path: Option<&str>,
+    git_ref: Option<&str>,
+    commit_revs: Option<(&str, &str)>,
+) -> Result<Value, &'static str> {
+    let old_name = old_path.unwrap_or(rel_path);
+    let renamed = old_path.is_some_and(|old| old != rel_path);
+
+    if git_ref.is_none() {
+        check_attr_safe(repo_root, old_name)?;
+        if renamed {
+            check_attr_safe(repo_root, rel_path)?;
+        }
+    } else if commit_revs.is_none() {
+        return Ok(json!({
+            "kind": "too-large",
+            "path": rel_path,
+            "reason": "file-too-large",
+        }));
+    }
+
+    let mut args: Vec<&str> = vec![
+        "--literal-pathspecs",
+        "diff",
+        "--no-ext-diff",
+        "--no-color",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+    ];
+    if renamed {
+        args.push("-C");
+    }
+    args.push("-U3");
+    match commit_revs {
+        None => args.push("HEAD"),
+        Some((parent, commit)) => {
+            args.push(parent);
+            args.push(commit);
+        }
+    }
+    args.push("--");
+    if let Some(old) = old_path
+        && renamed
+    {
+        args.push(old);
+    }
+    args.push(rel_path);
+
+    let out = git_read::run_git_ro_bytes_bounded(
+        repo_root,
+        &args,
+        DIFF_EXTRA_CONFIG,
+        DIFF_EXTRA_ENV,
+        DIFF_PATCH_MAX_BUFFER,
+        true,
+    )?;
+
+    if out.truncated {
+        if is_binary_git_diff_bytes(&out.stdout) {
+            return Ok(json!({
+                "kind": "binary",
+                "path": rel_path,
+                "encoding": { "before": Value::Null, "after": Value::Null, "chosen": Value::Null },
+            }));
+        }
+        let lossy = String::from_utf8_lossy(&out.stdout);
+        let reason = if has_long_patch_line(&lossy, DIFF_PATCH_MAX_LINE_CHARS) {
+            "long-lines"
+        } else {
+            "diff-too-large"
+        };
+        return Ok(json!({
+            "kind": "too-large",
+            "path": rel_path,
+            "reason": reason,
+        }));
+    }
+
+    if out.code != Some(0) || out.stdout.is_empty() {
+        return Ok(json!({
+            "kind": "too-large",
+            "path": rel_path,
+            "reason": "file-too-large",
+        }));
+    }
+    if is_binary_git_diff_bytes(&out.stdout) {
+        return Ok(json!({
+            "kind": "binary",
+            "path": rel_path,
+            "encoding": { "before": Value::Null, "after": Value::Null, "chosen": Value::Null },
+        }));
+    }
+
+    let patch = std::str::from_utf8(&out.stdout).map_err(|_| NEEDS_HOST)?;
+    if out.stdout.len() > DIFF_PATCH_MAX_BYTES {
+        let reason = if has_long_patch_line(patch, DIFF_PATCH_MAX_LINE_CHARS) {
+            "long-lines"
+        } else {
+            "diff-too-large"
+        };
+        return Ok(json!({
+            "kind": "too-large",
+            "path": rel_path,
+            "reason": reason,
+        }));
+    }
+    if !has_single_section_and_hunk(patch) {
+        return Ok(json!({
+            "kind": "too-large",
+            "path": rel_path,
+            "reason": "file-too-large",
+        }));
+    }
+    if has_long_patch_line(patch, DIFF_PATCH_MAX_LINE_CHARS) {
+        return Ok(json!({
+            "kind": "too-large",
+            "path": rel_path,
+            "reason": "long-lines",
+        }));
+    }
+
+    let parsed = parse_unified_patch(patch);
+    Ok(json!({
+        "kind": "text",
+        "path": rel_path,
+        "oldPath": old_path,
+        "ref": git_ref,
+        "partial": true,
+        "additions": parsed.additions,
+        "deletions": parsed.deletions,
+        "hunks": parsed.hunks,
+        "truncated": parsed.truncated,
+        "encoding": {
+            "before": "utf-8",
+            "after": "utf-8",
+            "chosen": Value::Null,
+        },
+    }))
+}
+
+struct ParsedPatch {
+    hunks: Vec<Value>,
+    additions: usize,
+    deletions: usize,
+    truncated: bool,
+}
+
+fn sanitize_diff_line_text(raw: &str) -> String {
+    let trimmed = raw.strip_suffix('\r').unwrap_or(raw);
+    let mut cleaned = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        if matches!(ch, '\0' | '\r' | '\n') {
+            cleaned.push(' ');
+        } else if !is_bidi_control(ch) {
+            cleaned.push(ch);
+        }
+    }
+    redact_log_text(&cleaned)
+}
+
+fn parse_unified_patch(patch: &str) -> ParsedPatch {
+    let mut hunks: Vec<(usize, usize, usize, usize, Vec<Value>)> = Vec::new();
+    let mut additions = 0usize;
+    let mut deletions = 0usize;
+    let mut total_lines = 0usize;
+    let mut total_bytes = 0usize;
+    let mut truncated = false;
+    let mut old_line = 0usize;
+    let mut new_line = 0usize;
+
+    for raw_line in patch.split('\n') {
+        let header_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if let Some((os, ol, ns, nl)) = parse_hunk_header(header_line) {
+            if hunks.len() >= MAX_DIFF_HUNKS {
+                truncated = true;
+                break;
+            }
+            old_line = os;
+            new_line = ns;
+            hunks.push((os, ol, ns, nl, Vec::new()));
+            continue;
+        }
+        let Some(current) = hunks.last_mut() else {
+            continue;
+        };
+        if raw_line.starts_with('\\') {
+            continue;
+        }
+        let Some(&prefix) = raw_line.as_bytes().first() else {
+            continue;
+        };
+        if !matches!(prefix, b' ' | b'+' | b'-') {
+            continue;
+        }
+        let text = sanitize_diff_line_text(&raw_line[1..]);
+        let cost = text.len() + 24;
+        if total_lines >= MAX_DIFF_LINES || total_bytes + cost > MAX_DIFF_BYTES {
+            truncated = true;
+            break;
+        }
+        total_lines += 1;
+        total_bytes += cost;
+        match prefix {
+            b'+' => {
+                additions += 1;
+                current.4.push(json!({
+                    "kind": "add",
+                    "oldLine": Value::Null,
+                    "newLine": new_line,
+                    "text": text,
+                }));
+                new_line += 1;
+            }
+            b'-' => {
+                deletions += 1;
+                current.4.push(json!({
+                    "kind": "remove",
+                    "oldLine": old_line,
+                    "newLine": Value::Null,
+                    "text": text,
+                }));
+                old_line += 1;
+            }
+            _ => {
+                current.4.push(json!({
+                    "kind": "context",
+                    "oldLine": old_line,
+                    "newLine": new_line,
+                    "text": text,
+                }));
+                old_line += 1;
+                new_line += 1;
+            }
+        }
+    }
+
+    let wire_hunks = hunks
+        .into_iter()
+        .map(|(old_start, old_lines, new_start, new_lines, lines)| {
+            json!({
+                "oldStart": old_start,
+                "oldLines": old_lines,
+                "newStart": new_start,
+                "newLines": new_lines,
+                "lines": lines,
+            })
+        })
+        .collect();
+
+    ParsedPatch {
+        hunks: wire_hunks,
+        additions,
+        deletions,
+        truncated,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded Myers line diff matching `native/host-kernel/src/file_diff.rs`
+// and `buildFileDiffView` in `native/desktop/preview/live-files.ts`
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Op {
+    Equal,
+    Delete,
+    Insert,
+}
+
+fn common_edges<T: PartialEq>(old_lines: &[T], new_lines: &[T]) -> (usize, usize) {
+    let min_len = old_lines.len().min(new_lines.len());
+    let mut prefix = 0usize;
+    while prefix < min_len && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1;
+    }
+    let max_suffix = (old_lines.len() - prefix).min(new_lines.len() - prefix);
+    let mut suffix = 0usize;
+    while suffix < max_suffix
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    (prefix, suffix)
+}
+
+fn myers_core<T: PartialEq>(mid_old: &[T], mid_new: &[T], max_d: usize) -> Option<Vec<Op>> {
+    let (n, m) = (mid_old.len(), mid_new.len());
+    let (n_i32, m_i32) = (i32::try_from(n).ok()?, i32::try_from(m).ok()?);
+    i32::try_from(max_d).ok()?;
+    let v_len = max_d.checked_mul(2)?.checked_add(1)?;
+
+    let offset = max_d as isize;
+    let mut v = vec![0i32; v_len];
+    let mut trace = Vec::new();
+    let mut found_d = None;
+
+    for d in 0..=max_d {
+        trace.extend_from_slice(&v[max_d - d..=max_d + d]);
+        let d_i = d as isize;
+        let mut k = -d_i;
+        while k <= d_i {
+            let mut x = if d == 0 {
+                0
+            } else if k == -d_i
+                || (k != d_i && v[(offset + k - 1) as usize] < v[(offset + k + 1) as usize])
+            {
+                v[(offset + k + 1) as usize]
+            } else {
+                v[(offset + k - 1) as usize] + 1
+            };
+            let mut y = x - (k as i32);
+            while x < n_i32 && y < m_i32 && mid_old[x as usize] == mid_new[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            v[(offset + k) as usize] = x;
+            if x >= n_i32 && y >= m_i32 {
+                found_d = Some(d);
+                break;
+            }
+            k += 2;
+        }
+        if found_d.is_some() {
+            break;
+        }
+    }
+
+    let found_d = found_d?;
+    let mut mid_ops = Vec::with_capacity(n.max(m) + found_d);
+    let (mut x, mut y) = (n_i32, m_i32);
+    for d in (1..=found_d).rev() {
+        let prev = &trace[d * d..d * d + 2 * d + 1];
+        let d_i = d as isize;
+        let k = (x - y) as isize;
+        let prev_k = if k == -d_i
+            || (k != d_i && prev[(k - 1 + d_i) as usize] < prev[(k + 1 + d_i) as usize])
+        {
+            k + 1
+        } else {
+            k - 1
+        };
+        let prev_x = prev[(prev_k + d_i) as usize];
+        let prev_y = prev_x - (prev_k as i32);
+        while x > prev_x && y > prev_y {
+            mid_ops.push(Op::Equal);
+            x -= 1;
+            y -= 1;
+        }
+        if x == prev_x {
+            mid_ops.push(Op::Insert);
+            y -= 1;
+        } else {
+            mid_ops.push(Op::Delete);
+            x -= 1;
+        }
+    }
+    while x > 0 && y > 0 {
+        mid_ops.push(Op::Equal);
+        x -= 1;
+        y -= 1;
+    }
+    mid_ops.reverse();
+    Some(mid_ops)
+}
+
+fn diff_lines_bounded<'a>(
+    old_lines: &[&'a str],
+    new_lines: &[&'a str],
+    one_sided: bool,
+) -> Option<Vec<Op>> {
+    let (prefix, suffix) = common_edges(old_lines, new_lines);
+    let mid_old = &old_lines[prefix..old_lines.len() - suffix];
+    let mid_new = &new_lines[prefix..new_lines.len() - suffix];
+    let (n, m) = (mid_old.len(), mid_new.len());
+
+    if n + m > MYERS_MAX_LINES {
+        return None;
+    }
+    if n == 0 && m == 0 {
+        return Some(vec![Op::Equal; prefix]);
+    }
+    let max_d_budget = if one_sided {
+        MYERS_MAX_LINES
+    } else {
+        MYERS_MAX_D
+    };
+    let max_d = (n + m).min(max_d_budget);
+    if n.abs_diff(m) > max_d {
+        return None;
+    }
+    if n == 0 || m == 0 {
+        let change = if n == 0 { Op::Insert } else { Op::Delete };
+        let mut out = vec![Op::Equal; prefix + n + m + suffix];
+        out[prefix..prefix + n + m].fill(change);
+        return Some(out);
+    }
+
+    let mid_ops = if n + m > 32 {
+        let mut ids: HashMap<&'a str, u32> = HashMap::with_capacity((n + m).min(4096));
+        let mut next_id = 0u32;
+        let mut intern = |slice: &[&'a str]| {
+            slice
+                .iter()
+                .map(|&line| {
+                    *ids.entry(line).or_insert_with(|| {
+                        let id = next_id;
+                        next_id += 1;
+                        id
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let old_ids = intern(mid_old);
+        let new_ids = intern(mid_new);
+        myers_core(&old_ids, &new_ids, max_d)?
+    } else {
+        myers_core(mid_old, mid_new, max_d)?
+    };
+
+    let mut out = Vec::with_capacity(prefix + mid_ops.len() + suffix);
+    out.resize(prefix, Op::Equal);
+    out.extend_from_slice(&mid_ops);
+    out.resize(out.len() + suffix, Op::Equal);
+    Some(out)
+}
+
+fn build_text_diff_view(
+    rel_path: &str,
+    old_path: Option<&str>,
+    git_ref: Option<&str>,
+    old_text: Option<&str>,
+    new_text: Option<&str>,
+) -> Result<Value, &'static str> {
+    let encoding = json!({
+        "before": old_text.map(|_| "utf-8"),
+        "after": new_text.map(|_| "utf-8"),
+        "chosen": Value::Null,
+    });
+    let before = old_text.unwrap_or("");
+    let after = new_text.unwrap_or("");
+    if old_text.is_some() && new_text.is_some() && before == after {
+        return Ok(json!({
+            "kind": "same",
+            "path": rel_path,
+            "encoding": encoding,
+        }));
+    }
+
+    let old_lines: Vec<&str> = before.lines().collect();
+    let new_lines: Vec<&str> = after.lines().collect();
+    let (prefix, suffix) = common_edges(&old_lines, &new_lines);
+    let skip = prefix.saturating_sub(DIFF_CONTEXT_LINES);
+    let tail = suffix.saturating_sub(DIFF_CONTEXT_LINES);
+    let one_sided = prefix + suffix == old_lines.len().min(new_lines.len());
+
+    let Some(ops) = diff_lines_bounded(
+        &old_lines[skip..old_lines.len() - tail],
+        &new_lines[skip..new_lines.len() - tail],
+        one_sided,
+    ) else {
+        return Ok(json!({
+            "kind": "too-large",
+            "path": rel_path,
+            "reason": "diff-too-large",
+        }));
+    };
+
+    let mut additions = 0usize;
+    let mut deletions = 0usize;
+    let mut preview_truncated = false;
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for (index, op) in ops.iter().enumerate() {
+        match op {
+            Op::Equal => continue,
+            Op::Insert => additions += 1,
+            Op::Delete => deletions += 1,
+        }
+        let start = index.saturating_sub(DIFF_CONTEXT_LINES);
+        let end = (index + 1)
+            .saturating_add(DIFF_CONTEXT_LINES)
+            .min(ops.len());
+        if let Some(last) = ranges.last_mut()
+            && start <= last.end
+        {
+            last.end = end;
+        } else if ranges.len() < MAX_DIFF_HUNKS {
+            ranges.push(start..end);
+        } else {
+            preview_truncated = true;
+        }
+    }
+
+    if additions == 0 && deletions == 0 {
+        return Ok(json!({
+            "kind": "same",
+            "path": rel_path,
+            "encoding": encoding,
+        }));
+    }
+
+    let mut a = skip;
+    let mut b = skip;
+    let mut cursor = 0usize;
+    let mut remaining_lines = MAX_DIFF_LINES;
+    let mut total_bytes = 0usize;
+    let mut byte_truncated = false;
+    let mut hunks: Vec<Value> = Vec::new();
+
+    for range in ranges {
+        a += range.start - cursor;
+        b += range.start - cursor;
+        cursor = range.end;
+        let mut kept: Vec<Value> = Vec::new();
+        let mut hunk_old_start = 0usize;
+        let mut hunk_old_lines = 0usize;
+        let mut hunk_new_start = 0usize;
+        let mut hunk_new_lines = 0usize;
+
+        for &op in &ops[range] {
+            if remaining_lines == 0 {
+                preview_truncated = true;
+                break;
+            }
+            let raw_line = if op == Op::Insert {
+                new_lines[b]
+            } else {
+                old_lines[a]
+            };
+            let old_line = (op != Op::Insert).then(|| {
+                a += 1;
+                a
+            });
+            let new_line = (op != Op::Delete).then(|| {
+                b += 1;
+                b
+            });
+            remaining_lines -= 1;
+
+            let text = sanitize_diff_line_text(raw_line);
+            let cost = text.len() + 24;
+            if total_bytes + cost > MAX_DIFF_BYTES {
+                byte_truncated = true;
+                break;
+            }
+            total_bytes += cost;
+
+            if let Some(ol) = old_line {
+                if hunk_old_start == 0 {
+                    hunk_old_start = ol;
+                }
+                hunk_old_lines += 1;
+            }
+            if let Some(nl) = new_line {
+                if hunk_new_start == 0 {
+                    hunk_new_start = nl;
+                }
+                hunk_new_lines += 1;
+            }
+            let kind = match op {
+                Op::Insert => "add",
+                Op::Delete => "remove",
+                Op::Equal => "context",
+            };
+            kept.push(json!({
+                "kind": kind,
+                "oldLine": old_line,
+                "newLine": new_line,
+                "text": text,
+            }));
+        }
+
+        if kept.is_empty() {
+            break;
+        }
+        hunks.push(json!({
+            "oldStart": hunk_old_start,
+            "oldLines": hunk_old_lines,
+            "newStart": hunk_new_start,
+            "newLines": hunk_new_lines,
+            "lines": kept,
+        }));
+        if byte_truncated {
+            break;
+        }
+    }
+
+    Ok(json!({
+        "kind": "text",
+        "path": rel_path,
+        "oldPath": old_path,
+        "ref": git_ref,
+        "partial": false,
+        "additions": additions,
+        "deletions": deletions,
+        "hunks": hunks,
+        "truncated": byte_truncated || preview_truncated,
+        "encoding": encoding,
+    }))
+}

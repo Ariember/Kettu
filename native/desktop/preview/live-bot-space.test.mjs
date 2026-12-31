@@ -1069,19 +1069,6 @@ export async function verifyLiveBotSpace({ BotSpaceService }) {
   assert.equal(memList.items[1].sourceKind, 'plugin')
   assert.equal(memList.items[1].readOnly, true)
 
-  // External PluginMemoryBackendInfo projection uses `.name` (no `.title` property).
-  memoryExternalBackend = true
-  const memExtList = await service.handle(0, 1301, {
-    action: 'space.memoryList',
-    botId: 'bot_alpha',
-  })
-  assert.equal(memExtList.layer.backendId, 'plugin:p1234567890ab:mem0')
-  assert.equal(memExtList.layer.backendName, 'Mem0 Cloud')
-  assert.equal(memExtList.layer.external, true)
-  assert.equal(memExtList.layer.overridden, true)
-  assert.equal(memExtList.layer.capabilities.semanticSearch, true)
-  memoryExternalBackend = false
-
   // Older host fallback to `memory.list` when `memory.query` is unsupported.
   failMemoryQuery = true
   const memFallback = await service.handle(0, 131, {

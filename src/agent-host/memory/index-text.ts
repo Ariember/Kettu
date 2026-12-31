@@ -4,7 +4,7 @@
 // `INDEX_BYTES` output budget.
 
 import type { MemoryEntry } from '@shared/memory'
-import { BUILTIN_MEMORY_CAPABILITIES, type PluginMemoryCapabilities } from '@shared/plugin-memory'
+import { BUILTIN_MEMORY_CAPABILITIES, type MemoryCapabilities } from './driver'
 import { cut, oneLine } from './entry-file'
 import {
   FORGET_MEMORY_TOOL,
@@ -105,7 +105,7 @@ export interface LayerContextInput {
   entries?: MemoryIndexEntry[]
   text?: string
   total?: number
-  capabilities?: PluginMemoryCapabilities
+  capabilities?: MemoryCapabilities
   unavailable?: boolean
 }
 
@@ -154,7 +154,7 @@ interface NormalizedLayer {
   lines: string[]
   total: number
   rawText: string
-  capabilities: PluginMemoryCapabilities
+  capabilities: MemoryCapabilities
 }
 
 function normalizeLayer(input: MemoryIndexEntry[] | LayerContextInput): NormalizedLayer {
@@ -262,7 +262,7 @@ function renderLayerSection(
 }
 
 function hasNonDefaultCapabilities(
-  layers: { name: 'project' | 'global'; capabilities: PluginMemoryCapabilities }[],
+  layers: { name: 'project' | 'global'; capabilities: MemoryCapabilities }[],
 ): boolean {
   return layers.some(
     ({ capabilities: c }) =>
@@ -274,7 +274,7 @@ function buildPartialInstructions(
   hasProject: boolean,
   empty: boolean,
   access: MemoryToolAccess,
-  layers: { name: 'project' | 'global'; capabilities: PluginMemoryCapabilities }[],
+  layers: { name: 'project' | 'global'; capabilities: MemoryCapabilities }[],
 ): string {
   const anySemantic = access.list && layers.some(({ capabilities: c }) => c.semanticSearch)
   const canWrite = access.write && layers.some(({ capabilities: c }) => c.write)
@@ -347,7 +347,7 @@ function buildInstructions(
   hasProject: boolean,
   empty: boolean,
   access: MemoryToolAccess,
-  layers: { name: 'project' | 'global'; capabilities: PluginMemoryCapabilities }[],
+  layers: { name: 'project' | 'global'; capabilities: MemoryCapabilities }[],
 ): string {
   if (!isAnyToolEnabled(access)) return READ_ONLY
   if (!isAllToolsEnabled(access)) {
@@ -440,7 +440,7 @@ export function indexText({ project, global, tools, botMemory = false }: IndexIn
     (globalLayer.kind === 'text' && globalLayer.rawText === '')
   const empty = projectEmpty && globalEmpty && !botMemory
 
-  const activeLayers: { name: 'project' | 'global'; capabilities: PluginMemoryCapabilities }[] = []
+  const activeLayers: { name: 'project' | 'global'; capabilities: MemoryCapabilities }[] = []
   if (projectLayer) activeLayers.push({ name: 'project', capabilities: projectLayer.capabilities })
   activeLayers.push({ name: 'global', capabilities: globalLayer.capabilities })
 
@@ -449,10 +449,7 @@ export function indexText({ project, global, tools, botMemory = false }: IndexIn
   return out.join('\n')
 }
 
-function buildBotOnlyInstructions(
-  access: MemoryToolAccess,
-  caps: PluginMemoryCapabilities,
-): string {
+function buildBotOnlyInstructions(access: MemoryToolAccess, caps: MemoryCapabilities): string {
   if (!isAnyToolEnabled(access)) return READ_ONLY
   const anySemantic = access.list && caps.semanticSearch
   const canWrite = access.write && caps.write
@@ -515,7 +512,7 @@ export interface BotOnlyIndexInput {
   /** Whether the session has the memory tools (or per-tool access when partially filtered). */
   tools: boolean | MemoryToolAccess
   /** Effective capabilities of the active Bot memory layer backend. */
-  capabilities?: PluginMemoryCapabilities
+  capabilities?: MemoryCapabilities
 }
 
 /**

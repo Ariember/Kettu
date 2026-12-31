@@ -16,7 +16,6 @@ import type { McpCheck } from './mcp-discovery'
 import type { McpToolChanges } from './mcp-insight'
 import type { McpTerminalRow } from './mcp-terminal'
 import { nativePluginLocaleText, type NativePluginRecord } from './native-plugins'
-import { missingSettings, pluginState, pluginText, type InstalledKettuPlugin } from './plugins'
 import type { ThemeMarketplaceInstallResult } from './themes'
 import { workflowText, type WireWorkflowEntry } from './workflow'
 
@@ -73,7 +72,6 @@ export interface MarketplaceUpdateSummaryInput {
   toolChanges?: Readonly<Record<string, McpToolChanges>>
   terminal?: readonly McpTerminalRow[] | null
   skillUpdates?: Readonly<Record<string, SkillUpdateInfo>>
-  plugins?: readonly InstalledKettuPlugin[] | null
   nativePlugins?: readonly NativePluginRecord[]
   includeLocalNative?: boolean
   workflows?: readonly WireWorkflowEntry[]
@@ -105,10 +103,6 @@ export interface MarketplaceUpdateSummary {
   mcpDrift: number
   mcpUpdates: number
   skillsUpdates: number
-  pluginsHeld: number
-  pluginsAvailableUpdates: number
-  pluginsNeedsSetup: number
-  pluginsError: number
   nativePluginsUpdates: number
   nativePluginsError: number
   workflowsAttention: number
@@ -157,7 +151,6 @@ export function deriveMarketplaceUpdateSummary(
   const toolChanges = input.toolChanges ?? {}
   const terminal = input.terminal ?? []
   const skillUpdates = input.skillUpdates ?? {}
-  const plugins = input.plugins ?? []
   const nativePlugins = input.includeLocalNative ? (input.nativePlugins ?? []) : []
   const workflows = input.workflows ?? []
   const installedThemes = input.includeLocalThemes ? (input.installedThemes ?? []) : []
@@ -212,30 +205,6 @@ export function deriveMarketplaceUpdateSummary(
     if (hasSkillUpdate || communityVer) {
       skillsUpdates++
       updateNames.push(skillTitle(skill))
-    }
-  }
-
-  let pluginsHeld = 0
-  let pluginsAvailableUpdates = 0
-  let pluginsNeedsSetup = 0
-  let pluginsError = 0
-  for (const plugin of plugins) {
-    const title = pluginText(plugin.contents.titles, plugin.contents.title, locale)
-    const state = pluginState(plugin)
-    if (plugin.enabled && missingSettings(plugin).length > 0) {
-      pluginsNeedsSetup++
-      attentionNames.push(title)
-    }
-    if (state === 'error' || state === 'recalled') {
-      pluginsError++
-      attentionNames.push(title)
-    }
-    if (plugin.held !== null) {
-      pluginsHeld++
-      attentionNames.push(title)
-    } else if (plugin.availableUpdate) {
-      pluginsAvailableUpdates++
-      updateNames.push(title)
     }
   }
 
@@ -299,8 +268,8 @@ export function deriveMarketplaceUpdateSummary(
 
   const byKind: Record<MarketplaceUpdateKind, MarketplaceKindCounts> = {
     plugins: {
-      attention: pluginsNeedsSetup + pluginsError + pluginsHeld + nativePluginsError,
-      updates: pluginsAvailableUpdates + nativePluginsUpdates,
+      attention: nativePluginsError,
+      updates: nativePluginsUpdates,
     },
     skills: {
       attention: 0,
@@ -334,7 +303,7 @@ export function deriveMarketplaceUpdateSummary(
     byKind.workflows.updates +
     byKind.themes.updates
 
-  const readyUpdateCount = updateCount + pluginsHeld
+  const readyUpdateCount = updateCount
 
   return {
     attentionCount,
@@ -350,10 +319,6 @@ export function deriveMarketplaceUpdateSummary(
     mcpDrift,
     mcpUpdates,
     skillsUpdates,
-    pluginsHeld,
-    pluginsAvailableUpdates,
-    pluginsNeedsSetup,
-    pluginsError,
     nativePluginsUpdates,
     nativePluginsError,
     workflowsAttention,

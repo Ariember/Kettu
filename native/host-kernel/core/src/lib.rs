@@ -11,6 +11,8 @@ pub mod screen;
 pub mod search;
 pub mod send_ledger;
 pub mod send_recovery;
+#[cfg(feature = "remote")]
+pub mod transport;
 pub mod turn_dispatch;
 pub mod turn_lifecycle;
 

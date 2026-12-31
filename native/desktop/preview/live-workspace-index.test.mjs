@@ -210,33 +210,6 @@ export async function verifyLiveWorkspaceIndex(LiveWorkspaceIndex) {
               requests: [],
               channels: [],
             }
-          case 'plugins.list':
-            return {
-              plugins: [
-                {
-                  id: 'plug_linear_sync',
-                  enabled: true,
-                  development: false,
-                  installedAt: 1000,
-                  updatedAt: 6500,
-                  revision: '1.2.0',
-                  origin: '@acme/linear-sync',
-                  held: null,
-                  updateError: null,
-                  previous: null,
-                  kept: { skills: [], servers: [], workflows: [] },
-                  contents: {
-                    name: 'linear-sync',
-                    title: 'Linear Sync',
-                    description: 'Sync Linear issues into Kettu',
-                    titles: { 'zh-CN': 'Linear 同步' },
-                    descriptions: { 'zh-CN': '将 Linear 议题同步到 Kettu' },
-                    settings: [],
-                    tags: ['issues', 'linear'],
-                  },
-                },
-              ],
-            }
           case 'projects.list':
             return [
               {
@@ -419,15 +392,6 @@ export async function verifyLiveWorkspaceIndex(LiveWorkspaceIndex) {
     assert.equal(botsPage.items[0].target, 'bots')
 
     locale = 'zh-CN'
-    const pluginsPage = await index.handle({
-      action: 'workspacePage',
-      hostId: HOST_A,
-      kind: 'plugins',
-    })
-    assert.equal(pluginsPage.items[0].id, 'plug_linear_sync')
-    assert.equal(pluginsPage.items[0].title, 'Linear 同步')
-    assert.equal(pluginsPage.items[0].status, 'ready')
-    assert.equal(pluginsPage.items[0].target, 'plugins')
 
     // Verify projects, workflows, and conversations kinds + single-kind filtered queries.
     const projectsPage = await index.handle({
@@ -689,11 +653,10 @@ export async function verifyLiveWorkspaceIndex(LiveWorkspaceIndex) {
     index.close()
   }
 
-  // 4. Remote archived session filtering (`includeArchived: true`) & remote plugin `search.source`.
+  // 4. Remote archived session filtering (`includeArchived: true`).
   {
-    const HOST_C = 'host-archive-plugin'
+    const HOST_C = 'host-archive-search'
     const calls = []
-    let pluginsVersion = 1
     const port = {
       async request(method, params) {
         calls.push([method, params])
@@ -754,75 +717,6 @@ export async function verifyLiveWorkspaceIndex(LiveWorkspaceIndex) {
                   : []),
               ],
             }
-          case 'plugins.list':
-            return {
-              plugins: [
-                {
-                  id: 'p0123456789ab',
-                  enabled: true,
-                  contents: {
-                    name: 'acme.tracker',
-                    title: pluginsVersion === 1 ? 'Tracker' : 'Tracker v2',
-                    slots: [
-                      { slot: 'search.source', id: 'issues', title: { en: 'Issues' } },
-                      { slot: 'search.source', id: 'broken', title: { en: 'Broken' } },
-                    ],
-                  },
-                },
-                {
-                  id: 'p0000000000cd',
-                  enabled: true,
-                  contents: {
-                    name: 'needs.setup',
-                    title: 'Unconfigured',
-                    settings: [{ key: 'apiKey', title: 'API Key', required: true, type: 'secret' }],
-                    slots: [{ slot: 'search.source', id: 'skip', title: { en: 'Skip' } }],
-                  },
-                  values: {},
-                  secretsSet: [],
-                },
-                {
-                  id: 'p0000000000ef',
-                  enabled: false,
-                  contents: {
-                    name: 'off.plugin',
-                    title: 'Disabled',
-                    slots: [{ slot: 'search.source', id: 'off', title: { en: 'Off' } }],
-                  },
-                },
-              ],
-            }
-          case 'plugins.slotSearch':
-            if (params.entryId === 'issues') {
-              return {
-                ok: true,
-                rows: [
-                  {
-                    id: 'ISS-42',
-                    title: 'Fix deploy pipeline',
-                    subtitle: 'Open · P1',
-                    open: { view: 'issue-detail', params: { issueId: 'ISS-42' } },
-                  },
-                  {
-                    id: 'ISS-99',
-                    title: 'Deploy docs',
-                    url: 'https://example.com/deploy',
-                  },
-                  {
-                    id: 'ISS-XSS',
-                    title: 'Bad link',
-                    url: 'javascript:alert(1)',
-                  },
-                ],
-              }
-            }
-            if (params.entryId === 'broken') {
-              return {
-                ok: false,
-                error: { code: 'timeout', detail: 'tracker timed out' },
-              }
-            }
-            return assert.fail(`Unexpected slotSearch source: ${JSON.stringify(params)}`)
           case 'tasks.list':
           case 'artifacts.list':
           case 'projects.list':
@@ -899,41 +793,13 @@ export async function verifyLiveWorkspaceIndex(LiveWorkspaceIndex) {
       ],
     )
 
-    // Aggregate search merges archived sessions, archived conversations, and ready plugin search.source rows.
+    // Aggregate search merges archived sessions and archived conversations.
     const agg = await index.handle({
       action: 'workspacePage',
       hostId: HOST_C,
       kind: 'search',
       query: 'deploy',
       includeArchived: true,
-    })
-    const pluginItems = agg.items.filter((i) => i.target === 'plugin_result')
-    assert.equal(pluginItems.length, 4)
-    assert.deepEqual(pluginItems[0], {
-      id: 'p0123456789ab/issues/0:ISS-42',
-      title: 'Fix deploy pipeline',
-      description: 'Open · P1',
-      project: 'Tracker',
-      status: 'Issues',
-      target: 'plugin_result',
-      pluginId: 'p0123456789ab',
-      entryId: 'issues',
-      rowId: 'ISS-42',
-      view: 'issue-detail',
-      params: { issueId: 'ISS-42' },
-    })
-    assert.equal(pluginItems[1].url, 'https://example.com/deploy')
-    assert.equal(pluginItems[2].url, undefined)
-    assert.deepEqual(pluginItems[3], {
-      id: 'p0123456789ab/broken/error',
-      title: 'Tracker search failed',
-      description: 'tracker timed out',
-      project: 'Tracker',
-      status: 'Broken',
-      target: 'plugin_result',
-      pluginId: 'p0123456789ab',
-      entryId: 'broken',
-      openHome: true,
     })
     assert.equal(
       agg.items.some((i) => i.id === 'sess-arch-1' && i.archived === true),
@@ -942,25 +808,6 @@ export async function verifyLiveWorkspaceIndex(LiveWorkspaceIndex) {
     assert.equal(
       agg.items.some((i) => i.id === 'sess-arch-conv-2' && i.archived === true),
       true,
-    )
-    // Unconfigured & disabled plugins were never queried via plugins.slotSearch.
-    assert.equal(
-      calls.some(([m, p]) => m === 'plugins.slotSearch' && p.pluginId !== 'p0123456789ab'),
-      false,
-    )
-
-    // plugins.changed clears cached plugin search sources so refreshed metadata is picked up.
-    pluginsVersion = 2
-    index.onHostEvent(HOST_C, { type: 'plugins.changed' })
-    const agg2 = await index.handle({
-      action: 'workspacePage',
-      hostId: HOST_C,
-      kind: 'search',
-      query: 'deploy',
-    })
-    assert.equal(
-      agg2.items.find((i) => i.target === 'plugin_result' && i.rowId === 'ISS-42')?.project,
-      'Tracker v2',
     )
     index.close()
   }

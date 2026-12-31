@@ -197,8 +197,6 @@ import {
   type McpValue,
 } from '@shared/marketplace'
 import { MAX_TOOLS_OFF } from '@shared/mcp-insight'
-import { PLUGIN_NAME, pluginItem } from '@shared/plugins'
-import { withProjects } from '@shared/project-scope'
 import { addressKey, isPort, MAX_OWN_ADDRESSES, parseDirectAddress } from '@shared/remote/address'
 import { checkListen, readListen } from '@shared/remote/listen'
 import type { DirectAddress } from '@shared/remote/protocol'
@@ -210,8 +208,6 @@ import {
   DEFAULT_BOT_GLOBAL_SETTINGS,
 } from '@shared/bots'
 import { isOwnRelayId, isRelayRoutingMode, MAX_REGIONS, relayOrigin } from '@shared/remote/relay'
-import { readPluginNoticeChoices } from '@shared/plugin-notice-choices'
-import { isPluginSlotChoices, readPluginSlotChoices } from '@shared/plugin-slot-key'
 import { isTrayWidgetList, readTrayWidgets } from '@shared/tray-widgets'
 import {
   isRegionId,
@@ -655,19 +651,11 @@ const PAGES_LIST = SIDEBAR_PAGES.map((page) => JSON.stringify(page)).join(', ')
 
 /** Pages of the sidebar, each at most once. */
 const isSidebarPages: Check = (value, path) =>
-  isSidebarPageList(value)
-    ? null
-    : `"${path}" must list pages of ${PAGES_LIST} or of plugins, each at most once`
+  isSidebarPageList(value) ? null : `"${path}" must list pages of ${PAGES_LIST}, each at most once`
 
-/** The sidebar's order: every page of Kettu's once, and plugins' anywhere between them. */
+/** The sidebar's order: every page of Kettu's once. */
 const isOrder: Check = (value, path) =>
   isSidebarOrder(value) ? null : `"${path}" must list each of ${PAGES_LIST} once`
-
-/** By entry of a plugin, whether the user has it shown. */
-const isPluginSlots: Check = (value, path) =>
-  isPluginSlotChoices(value)
-    ? null
-    : `"${path}" must say true or false for entries of plugins, by name`
 
 /** Menu bar panel widgets: valid { kind, size } items, each kind at most once. */
 const isTrayWidgets: Check = (value, path) =>
@@ -681,12 +669,12 @@ const TOOLBAR_HIDEABLE_LIST = TOOLBAR_HIDEABLE_ITEMS.map((item) => JSON.stringif
 const isToolbarItems: Check = (value, path) =>
   isToolbarItemList(value)
     ? null
-    : `"${path}" must list items of ${TOOLBAR_LIST} or of plugins, each at most once`
+    : `"${path}" must list items of ${TOOLBAR_LIST}, each at most once`
 
 const isToolbarHidden: Check = (value, path) =>
   isToolbarHiddenList(value)
     ? null
-    : `"${path}" must list items of ${TOOLBAR_HIDEABLE_LIST} or of plugins, each at most once`
+    : `"${path}" must list items of ${TOOLBAR_HIDEABLE_LIST}, each at most once`
 
 const TOOLBAR_APPEARANCE_KEYS = new Set(['toolbarLeft', 'toolbarRight', 'toolbarHidden'])
 
@@ -788,10 +776,8 @@ const LENIENT_FIELDS: Partial<Record<FieldSection, Record<string, (value: unknow
     sidebarStyle: readSidebarStyle,
     sidebarOrder: readSidebarOrder,
     sidebarHidden: readSidebarPages,
-    pluginSlots: readPluginSlotChoices,
     trayWidgets: readTrayWidgets,
   },
-  notifications: { pluginKinds: readPluginNoticeChoices },
   usage: {
     indicators: readUsageIndicators,
     disabledLogAgents: readDisabledLogAgents,
@@ -802,7 +788,7 @@ const LENIENT_FIELDS: Partial<Record<FieldSection, Record<string, (value: unknow
   },
 }
 
-const LENIENT_RECORD_KEYS = new Set(['modelLine', 'pluginSlots', 'pluginKinds', 'customLogPaths'])
+const LENIENT_RECORD_KEYS = new Set(['modelLine', 'customLogPaths'])
 const LENIENT_STRING_KEYS = new Set(['sidebarStyle'])
 const APPEARANCE_NORMALIZERS: Record<string, (value: unknown) => unknown> = {
   codeSize: migrateCodeSize,
@@ -1073,7 +1059,6 @@ const SECTION_FIELDS = {
     thisComputerName: oneOf(...THIS_COMPUTER_NAMES),
     sidebarOrder: isOrder,
     sidebarHidden: isSidebarPages,
-    pluginSlots: isPluginSlots,
     toolbarLeft: isToolbarItems,
     toolbarRight: isToolbarItems,
     toolbarHidden: isToolbarHidden,
@@ -1603,25 +1588,18 @@ function parseMarketServer(raw: unknown, path: string, strict: boolean): MarketS
   const extra = extraKey(raw, allowed, path, strict)
   if (extra) return extra
   const { id, name, title, source, version, agents, on } = raw
-  const sourceProblem = oneOf('registry', 'manual', 'kettu', 'plugin')(source, `${path}.source`)
+  const sourceProblem = oneOf('registry', 'manual', 'kettu')(source, `${path}.source`)
   if (sourceProblem) return sourceProblem
   if (typeof id !== 'string' || id.length > MAX_MARKET_ID) {
     return `"${path}.id" must be at most ${MAX_MARKET_ID} characters`
   }
-  if (source === 'plugin') {
-    if (pluginItem(id) === null) {
-      return `"${path}.id" must be plugin:, a plugin's id and a server's name`
-    }
-  } else {
-    const idPattern =
-      source === 'manual' ? MANUAL_ID : source === 'kettu' ? KETTU_ID : REGISTRY_NAME
-    if (!idPattern.test(id)) {
-      return source === 'manual'
-        ? `"${path}.id" must be manual: and a UUID`
-        : source === 'kettu'
-          ? `"${path}.id" must be kettu: and a listing id`
-          : `"${path}.id" must be a registry name of at most ${MAX_MARKET_ID} characters`
-    }
+  const idPattern = source === 'manual' ? MANUAL_ID : source === 'kettu' ? KETTU_ID : REGISTRY_NAME
+  if (!idPattern.test(id)) {
+    return source === 'manual'
+      ? `"${path}.id" must be manual: and a UUID`
+      : source === 'kettu'
+        ? `"${path}.id" must be kettu: and a listing id`
+        : `"${path}.id" must be a registry name of at most ${MAX_MARKET_ID} characters`
   }
   if (typeof name !== 'string' || !MARKET_NAME.test(name) || name === 'kettu') {
     return `"${path}.name" must be lowercase letters, digits, - and _, and not "kettu"`
@@ -1749,7 +1727,6 @@ const SKILL_IDS = {
   github: `${GITHUB_SKILL_PREFIX} and owner/repo, with a folder in it or not`,
   local: 'local: and a UUID',
   kettu: 'kettu: and a listing id',
-  plugin: "plugin:, a plugin's id and a skill's name",
 } as const
 
 /** A folder's name in a skill's id: no `.` or `..`, which would leave the repository. */
@@ -1757,11 +1734,10 @@ function isIdSegment(part: string): boolean {
   return part.length > 0 && part !== '.' && part !== '..' && !part.includes('\\')
 }
 
-function isSkillId(id: string, source: MarketSkill['source']): boolean {
+function isSkillId(id: string, source: keyof typeof SKILL_IDS): boolean {
   if (id.length > MAX_SKILL_ID || hasControl(id)) return false
   if (source === 'local') return LOCAL_SKILL_ID.test(id)
   if (source === 'kettu') return KETTU_ID.test(id)
-  if (source === 'plugin') return pluginItem(id) !== null
   if (source === 'catalog') return catalogSkillId(id) !== null
   if (!id.startsWith(GITHUB_SKILL_PREFIX)) return false
   const [owner = '', repo = '', ...folder] = id.slice(GITHUB_SKILL_PREFIX.length).split('/')
@@ -1798,15 +1774,9 @@ function parseMarketSkill(raw: unknown, path: string, strict: boolean): MarketSk
   const extra = extraKey(raw, allowed, path, strict)
   if (extra) return extra
   const { id, name, displayName, description, source, origin, version, on, copy } = raw
-  const sourceProblem = oneOf(
-    'catalog',
-    'github',
-    'local',
-    'kettu',
-    'plugin',
-  )(source, `${path}.source`)
+  const sourceProblem = oneOf('catalog', 'github', 'local', 'kettu')(source, `${path}.source`)
   if (sourceProblem) return sourceProblem
-  const from = source as MarketSkill['source']
+  const from = source as keyof typeof SKILL_IDS
   if (typeof id !== 'string' || !isSkillId(id, from))
     return `"${path}.id" must be ${SKILL_IDS[from]}`
   if (typeof name !== 'string' || !SKILL_NAME.test(name)) {
@@ -1833,10 +1803,6 @@ function parseMarketSkill(raw: unknown, path: string, strict: boolean): MarketSk
   } else if (from === 'kettu') {
     if (typeof origin !== 'string' || !KETTU_ORIGIN.test(origin)) {
       return `"${path}.origin" must be @<publisher>/<slug>`
-    }
-  } else if (from === 'plugin') {
-    if (typeof origin !== 'string' || !PLUGIN_NAME.test(origin)) {
-      return `"${path}.origin" must be a plugin's name`
     }
   } else if (!isHttpsUrl(origin)) {
     return `"${path}.origin" must be an https URL of at most ${MAX_URL_LENGTH} characters`
@@ -2697,23 +2663,6 @@ export function effectiveDirect(
 type MarketItem = Pick<MarketServer | MarketSkill, 'id' | 'name' | 'on' | 'agents' | 'projects'>
 
 /**
- * The list a patch leaves, unless it is the plugin service's own: an item a plugin brought stays,
- * none is added, and only its switch, agents and projects take what the patch says.
- */
-function settledPluginItems<T extends MarketItem>(list: readonly T[], next: readonly T[]): T[] {
-  const dropped = list.find(
-    (item) => pluginItem(item.id) !== null && !next.some((other) => other.id === item.id),
-  )
-  if (dropped) throw new SettingsError(t('settings.pluginItem', { name: dropped.name }))
-  return next.map((item) => {
-    if (pluginItem(item.id) === null) return item
-    const before = list.find((other) => other.id === item.id)
-    if (!before) throw new SettingsError(t('settings.pluginItemAdded', { name: item.name }))
-    return withProjects({ ...before, on: item.on, agents: item.agents }, item.projects ?? null)
-  })
-}
-
-/**
  * The skills a patch leaves, each kept one with the copy it had: a client may send an entry it read
  * before a sync, or leave out a field it does not know.
  */
@@ -2730,18 +2679,15 @@ function settledCopies(list: readonly MarketSkill[], next: readonly MarketSkill[
 }
 
 /**
- * A kept list with an edit applied; throws when it would then repeat a name or run past `max`,
- * or, unless it is the plugin service's own, drop or add an item a plugin brought.
+ * A kept list with an edit applied; throws when it would then repeat a name or run past `max`.
  */
 function editedList<T extends MarketItem>(
   list: readonly T[],
   edit: ListEdit<T>,
   max: number,
   kind: 'server' | 'skill',
-  own: boolean,
 ): T[] {
-  const edited = applyListEdit(list, edit)
-  const next = own ? edited : settledPluginItems(list, edited)
+  const next = applyListEdit(list, edit)
   if (next.length > max) {
     throw new SettingsError(
       kind === 'server'
@@ -2766,17 +2712,14 @@ function editedList<T extends MarketItem>(
 /**
  * Applies a validated patch. Sections merge key by key; `proxy` is replaced whole. Run in the
  * background and direct connections stay on while remote access is. Throws a `SettingsError`
- * when an edit of the servers or skills would leave two with one name, or drop or add an item a
- * plugin brought, which only the plugin service's own patch (`plugins`) may do; any other patch
- * changes such an item's switch, agents and projects alone. Only the skill service's own patch
- * (`copies`) changes which copy a kept skill's files are in.
+ * when an edit of the servers or skills would leave two with one name. Only the skill service's
+ * own patch (`copies`) changes which copy a kept skill's files are in.
  */
 export function mergeSettings(
   current: SettingsFile,
   patch: SettingsPatch,
-  options: { plugins?: boolean; copies?: boolean } = {},
+  options: { copies?: boolean } = {},
 ): SettingsFile {
-  const own = options.plugins === true
   const next: SettingsFile = { ...current }
   const cloned = new Set<keyof SettingsFile>()
   const edit = <K extends keyof SettingsFile>(section: K): SettingsFile[K] => {
@@ -2901,13 +2844,11 @@ export function mergeSettings(
   }
   if (patch.marketplace?.mcp) {
     const marketplace = edit('marketplace')
-    const whole = structuredClone(patch.marketplace.mcp)
-    marketplace.mcp = own ? whole : settledPluginItems(marketplace.mcp, whole)
+    marketplace.mcp = structuredClone(patch.marketplace.mcp)
   }
   if (patch.marketplace?.skills) {
     const marketplace = edit('marketplace')
-    const whole = structuredClone(patch.marketplace.skills)
-    marketplace.skills = own ? whole : settledPluginItems(marketplace.skills, whole)
+    marketplace.skills = structuredClone(patch.marketplace.skills)
   }
   if (patch.marketplace?.mcpEdit) {
     const marketplace = edit('marketplace')
@@ -2916,7 +2857,6 @@ export function mergeSettings(
       structuredClone(patch.marketplace.mcpEdit),
       MAX_MARKET_SERVERS,
       'server',
-      own,
     )
   }
   if (patch.marketplace?.skillsEdit) {
@@ -2926,7 +2866,6 @@ export function mergeSettings(
       structuredClone(patch.marketplace.skillsEdit),
       MAX_MARKET_SKILLS,
       'skill',
-      own,
     )
   }
   if (options.copies !== true && (patch.marketplace?.skills || patch.marketplace?.skillsEdit)) {

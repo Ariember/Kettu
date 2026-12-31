@@ -1,18 +1,16 @@
 //! GPUI rendering for the 4-column customizable tray widget panel, including
-//! built-in widgets, plugin `tray.widget` tiles, edit controls, and Add drawer.
+//! built-in widgets, edit controls, and Add drawer.
 use super::model::{
     BuiltinKind, PresetId, WidgetItem, WidgetKind, WidgetSize, matching_preset, pack_rows,
 };
 use crate::{
     Page, Workbench,
-    host::notifications::slot_item::{first_slot_item, resolve_icon},
     hosts_live::incoming::HostState,
-    market_live::slots::{Entry, SlotItemTarget},
     settings::{ColorMode, SectionId, SidebarPage},
     ui::{Theme, col, icon, row},
 };
 use gpui::{Context, Div, FontWeight, Hsla, MouseButton, Role, Window, div, prelude::*, px};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 const QUICK_PAGES: [(SidebarPage, Page, &str); 4] = [
     (SidebarPage::Usage, Page::Usage, "PieChartIcon"),
@@ -21,11 +19,10 @@ const QUICK_PAGES: [(SidebarPage, Page, &str); 4] = [
     (SidebarPage::Marketplace, Page::Marketplace, "Store01Icon"),
 ];
 
-struct CellContext<'a> {
+struct CellContext {
     total: usize,
     editing: bool,
     usage_week: bool,
-    plugin_by_key: &'a HashMap<&'a str, &'a Entry>,
 }
 
 struct SwitchTileSpec {
@@ -58,16 +55,6 @@ impl Workbench {
         let usage_week = state.usage_week;
         let items = state.resolved_widgets(&self.settings.tray_widgets);
 
-        let plugin_entries: Vec<&Entry> = self
-            .plugin_slots("tray.widget")
-            .filter(|entry| entry.shown)
-            .collect();
-        let plugin_by_key: HashMap<&str, &Entry> = plugin_entries
-            .iter()
-            .copied()
-            .map(|entry| (entry.key.as_str(), entry))
-            .collect();
-
         let panel_w = (width - 24.).clamp(280., 356.);
         let max_h = (height - 48.).max(260.);
         let rows = pack_rows(&items);
@@ -76,7 +63,6 @@ impl Workbench {
             total: items.len(),
             editing,
             usage_week,
-            plugin_by_key: &plugin_by_key,
         };
         let mut grid = col().w_full().gap(px(8.));
         if items.is_empty() {
@@ -111,11 +97,7 @@ impl Workbench {
         let avail_count = BuiltinKind::ALL
             .iter()
             .filter(|k| !placed_keys.contains(k.as_wire()))
-            .count()
-            + plugin_entries
-                .iter()
-                .filter(|entry| !placed_keys.contains(entry.key.as_str()))
-                .count();
+            .count();
 
         let mut panel = col()
             .id("tray-widget-panel")
@@ -140,12 +122,7 @@ impl Workbench {
             .child(grid);
 
         if editing && drawer_open {
-            body = body.child(self.render_add_widget_drawer(
-                &items,
-                &placed_keys,
-                &plugin_entries,
-                cx,
-            ));
+            body = body.child(self.render_add_widget_drawer(&items, &placed_keys, cx));
         }
 
         panel =
@@ -188,7 +165,7 @@ impl Workbench {
         &self,
         item: &WidgetItem,
         index: usize,
-        ctx: &CellContext<'_>,
+        ctx: &CellContext,
         cx: &mut Context<Self>,
     ) -> Div {
         let t = self.theme;
@@ -227,13 +204,6 @@ impl Workbench {
             WidgetKind::Builtin(BuiltinKind::Routines) => {
                 self.render_routines_tile(item.size, editing, cx)
             }
-            WidgetKind::Plugin(key) => self.render_plugin_tile(
-                key,
-                ctx.plugin_by_key.get(key.as_str()).copied(),
-                item.size,
-                editing,
-                cx,
-            ),
         };
 
         let mut cell = div()
@@ -1532,164 +1502,10 @@ impl Workbench {
         )
     }
 
-    fn render_plugin_tile(
-        &self,
-        key: &str,
-        entry: Option<&Entry>,
-        size: WidgetSize,
-        editing: bool,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let t = self.theme;
-        let raw_items = entry.map(|e| self.plugin_slot_items(e)).unwrap_or_default();
-        let item = first_slot_item(&raw_items);
-        let title = item
-            .as_ref()
-            .map(|i| i.text.clone())
-            .or_else(|| entry.map(|e| e.title.clone()))
-            .unwrap_or_else(|| t.tr("Plugin", "插件").to_owned());
-        let note = match (entry, item.as_ref()) {
-            (None, _) => t.tr("Off or removed", "已关闭或移除").to_owned(),
-            (Some(e), Some(i)) => i.detail.clone().unwrap_or_else(|| e.plugin_name.clone()),
-            (Some(e), None) => e.plugin_name.clone(),
-        };
-        let value = item.as_ref().and_then(|i| i.display_value());
-        let tone_color = item.as_ref().and_then(|i| i.tone).map(|tone| tone.color(t));
-        let progress = item.as_ref().and_then(|i| i.progress);
-        let icon_name = if entry.is_none() {
-            "Alert02Icon"
-        } else {
-            resolve_icon(item.as_ref(), entry.and_then(|e| e.icon.as_deref()))
-        };
-        let icon_color = tone_color.unwrap_or_else(|| {
-            if entry.is_none() {
-                t.c("text-tertiary")
-            } else {
-                t.c("text-primary")
-            }
-        });
-        let target = match item.as_ref() {
-            Some(it) => SlotItemTarget::Item(it.to_lead()),
-            None => SlotItemTarget::Empty,
-        };
-        let owned_entry = entry.cloned();
-        let tile_id = format!("tray-plugin-{key}");
-
-        let body = if size == WidgetSize::S4x1 {
-            row()
-                .w_full()
-                .h(px(42.))
-                .px(px(11.))
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    row()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(8.))
-                        .child(icon(icon_name, 15., icon_color))
-                        .child(
-                            div()
-                                .truncate()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.c("text-primary"))
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(t.ui - 2.))
-                                .text_color(t.c("text-secondary"))
-                                .child(note),
-                        ),
-                )
-                .when_some(value, |el, val| {
-                    el.child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(t.ui - 1.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(tone_color.unwrap_or_else(|| t.c("text-primary")))
-                            .child(val),
-                    )
-                })
-        } else {
-            row()
-                .w_full()
-                .h(px(54.))
-                .px(px(10.))
-                .gap(px(8.))
-                .child(icon(icon_name, 16., icon_color))
-                .child(
-                    col()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(1.))
-                        .child(
-                            div()
-                                .truncate()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.c("text-primary"))
-                                .child(title),
-                        )
-                        .child(
-                            row()
-                                .gap(px(5.))
-                                .when_some(value, |el, val| {
-                                    el.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_size(px(t.ui - 2.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(
-                                                tone_color.unwrap_or_else(|| t.c("text-primary")),
-                                            )
-                                            .child(val),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(t.ui - 2.))
-                                        .text_color(t.c("text-secondary"))
-                                        .child(note),
-                                ),
-                        ),
-                )
-        };
-
-        let mut surface = self
-            .tile_surface(t, tone_color, editing || owned_entry.is_none())
-            .id(gpui::SharedString::from(tile_id))
-            .role(Role::Button)
-            .child(body);
-
-        if let Some(pct) = progress {
-            surface = surface.child(
-                div().w_full().h(px(2.)).bg(t.c("bg-surface")).child(
-                    div()
-                        .h_full()
-                        .w(gpui::relative((pct / 100.).clamp(0., 1.)))
-                        .bg(tone_color.unwrap_or_else(|| t.c("control-on"))),
-                ),
-            );
-        }
-
-        if !editing && let Some(target_entry) = owned_entry {
-            surface = surface.on_click(cx.listener(move |this, _, window, cx| {
-                this.close_tray_panel(cx);
-                this.invoke_plugin_slot_item(target_entry.clone(), target.clone(), window, cx);
-            }));
-        }
-
-        div().w_full().child(surface)
-    }
-
     fn render_add_widget_drawer(
         &self,
         items: &[WidgetItem],
         placed_keys: &HashSet<&str>,
-        plugin_entries: &[&Entry],
         cx: &mut Context<Self>,
     ) -> Div {
         let t = self.theme;
@@ -1740,23 +1556,6 @@ impl Workbench {
                 kind.name(t.zh).to_owned(),
                 kind.description(t.zh).to_owned(),
                 sizes,
-            ));
-        }
-        for entry in plugin_entries {
-            if placed_keys.contains(entry.key.as_str()) {
-                continue;
-            }
-            let sub = if t.zh {
-                format!("来自 {}", entry.plugin_name)
-            } else {
-                format!("From {}", entry.plugin_name)
-            };
-            candidates.push((
-                WidgetKind::Plugin(entry.key.clone()),
-                resolve_icon(None, entry.icon.as_deref()),
-                entry.title.clone(),
-                sub,
-                "2×1·4×1".to_owned(),
             ));
         }
 

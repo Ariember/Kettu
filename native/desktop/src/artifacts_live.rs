@@ -1535,7 +1535,6 @@ pub(crate) struct State {
     pub(crate) images: images::ImageCache,
     pub(crate) deck: deck::DeckState,
     pub(crate) frame: frame::ArtifactFrameState,
-    pub(crate) plugin_menu_open: bool,
     pub(crate) opened_from_session_idx: Option<usize>,
     pub(crate) mark_seen_on_restore: bool,
 
@@ -2971,7 +2970,6 @@ impl Workbench {
         self.live_artifacts.saved_notice = None;
         self.live_artifacts.focused_doc_block = None;
         self.live_artifacts.focused_thread_id = None;
-        self.live_artifacts.plugin_menu_open = false;
         self.live_artifacts.invalidate_export();
         self.live_artifacts.invalidate_stop_sync();
         self.live_artifacts.slides_presenting = false;
@@ -3727,9 +3725,6 @@ impl Workbench {
     ) {
         if self.live_artifacts.thumbnails.matches_token(token) {
             self.handle_live_artifact_thumbnail_response(id, token, result, cx);
-            return;
-        }
-        if self.receive_artifact_plugin_export_source(id, token, &result, cx) {
             return;
         }
         if self.live_artifacts.matches_export_token(token) {

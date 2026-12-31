@@ -24,10 +24,8 @@ import {
   type InitializeResponse,
   type McpServer as AcpMcpServer,
   type PromptResponse,
-  type RequestPermissionResponse,
   type SessionUpdate,
   type Stream,
-  type ToolCallUpdate,
 } from '@agentclientprotocol/sdk/unstable'
 import type { PlanLimit } from '@shared/agent-host'
 import type { ContextBreakdown, ContextEstimates } from '@shared/context'
@@ -114,7 +112,6 @@ import {
   isEntryOccupied,
   isStopReason,
   mergeConfig,
-  previewContext,
   type MapperContext,
   type MapperEffect,
   type MapperOutput,
@@ -396,14 +393,7 @@ import {
   sessionMeta,
   type Removal,
 } from './hidden-sessions'
-import {
-  askedCall,
-  mcpNaming,
-  ownCall,
-  peekAskedCall,
-  streamedWrite,
-  type McpNaming,
-} from './kettu-calls'
+import { askedCall, mcpNaming, ownCall, streamedWrite, type McpNaming } from './kettu-calls'
 import { createKimiGoalTracker, tryDeliverKimiGoalUpdate, type KimiGoalTracker } from './kimi-goal'
 import { OmpBackgroundWait } from './omp-background-wait'
 import { ownTitles } from './own-titles'
@@ -1311,7 +1301,7 @@ export class AcpConnection implements AgentConnection {
           const access = this.agyAccess.get(rootId)
           const cwd = this.agyOpened.get(rootId)?.cwd ?? null
           // 用户已切到完全访问（含回合运行中挂起或后台重启切换中）时，自动放行工具权限请求，
-          // 避免本轮或子代理结束前仍反复弹窗（仍遵守下方 PLUG-7 插件预检）。
+          // 避免本轮或子代理结束前仍反复弹窗。
           const fullAccess =
             access?.full === true ||
             access?.pending === FULL_ACCESS ||
@@ -1405,22 +1395,12 @@ export class AcpConnection implements AgentConnection {
             }
           }
           if (agyDecision.action === 'allow' && allowOnceId !== null) {
-            // 遵守 PLUG-7：即便命中自动放行，也必须先经过已安装插件的权限预检（插件可拒绝、不能批准）。
-            const shaped = fromAgy(asked, this.agyKnownMcpServers(ctx.params.sessionId))
-            const denied = await this.checkAutoAllowPlugin(
-              target,
-              shaped,
-              ctx.params.toolCall.toolCallId,
-              mapPermissionOptions(ctx.params.options),
-              ctx.signal,
-            )
-            if (denied) return denied
             return { outcome: { outcome: 'selected', optionId: allowOnceId } }
           }
         }
 
         // Grok 完全访问模式兜底：主路径已通过 `_x.ai/yolo_mode_changed` 在服务端关闭确认弹窗；
-        // 若旧版 Grok CLI 忽略扩展通知或出现切换竞态仍发来权限请求，遵守 PLUG-7 插件预检后自动放行。
+        // 若旧版 Grok CLI 忽略扩展通知或出现切换竞态仍发来权限请求，自动放行。
         if (this.grok && allowOnceId !== null) {
           const access = this.grokAccess.get(ctx.params.sessionId)
           const grokFullAccess =
@@ -1428,14 +1408,6 @@ export class AcpConnection implements AgentConnection {
             !access.nativeMode &&
             (access.mode === GROK_FULL_ACCESS_MODE || access.switchingTo === GROK_FULL_ACCESS_MODE)
           if (grokFullAccess) {
-            const denied = await this.checkAutoAllowPlugin(
-              target,
-              ctx.params.toolCall,
-              ctx.params.toolCall.toolCallId,
-              mapPermissionOptions(ctx.params.options),
-              ctx.signal,
-            )
-            if (denied) return denied
             return { outcome: { outcome: 'selected', optionId: allowOnceId } }
           }
         }
@@ -1454,15 +1426,6 @@ export class AcpConnection implements AgentConnection {
               homeDir: this.hooks.home,
             })
             if (ompDecision.action === 'allow' && allowOnceId !== null) {
-              // Respect PLUG-7: even auto-allowed calls run installed permission plugin preflight.
-              const denied = await this.checkAutoAllowPlugin(
-                target,
-                ctx.params.toolCall,
-                ctx.params.toolCall.toolCallId,
-                ompPermissionOptions(ctx.params.options, ompDecision),
-                ctx.signal,
-              )
-              if (denied) return denied
               return { outcome: { outcome: 'selected', optionId: allowOnceId } }
             }
           }
@@ -2319,28 +2282,6 @@ export class AcpConnection implements AgentConnection {
   private withPlatform(ctx: MapperContext): MapperContext {
     if (ctx.platform !== undefined || this.hooks.platform === undefined) return ctx
     return { ...ctx, platform: this.hooks.platform }
-  }
-
-  private async checkAutoAllowPlugin(
-    target: SessionTarget,
-    rawToolCall: ToolCallUpdate,
-    toolCallId: string,
-    options: PermissionOption[],
-    signal: AbortSignal,
-  ): Promise<RequestPermissionResponse | null> {
-    if (!target.hasPermissionPlugins?.() || !target.checkPermissionPlugin) return null
-    const context = this.withPlatform(target.context())
-    const toolCall = peekAskedCall(rawToolCall, this.naming, context)
-    const { entryId, output } = mapPermissionToolCall(toolCall, previewContext(context))
-    const denied = await target.checkPermissionPlugin(
-      { toolCallId, toolEntryId: entryId, output, options },
-      signal,
-    )
-    if (denied === null) return null
-    const picked = optionAnswer(denied)
-    return picked === 'cancelled'
-      ? { outcome: { outcome: 'cancelled' } }
-      : { outcome: { outcome: 'selected', optionId: picked.optionId } }
   }
 
   private agySuggestionOf(sessionId: string): AgySuggestionState {

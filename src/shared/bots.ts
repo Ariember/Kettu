@@ -1,5 +1,5 @@
 // Shared domain contracts for Kettu Bots: coordinator definitions, origami/monogram/image
-// avatars, cross-computer targets, plugin-provided external channels, Routines,
+// avatars, cross-computer targets, Routines,
 // 6-step dispatch ledger, confirmation cards and starter templates.
 
 import { harnessOf, isAgentId, isFullAccessMode, type AgentId } from './agents'
@@ -8,11 +8,9 @@ import {
   BOT_OWNER_ROLE,
   parseChatRoleChoices,
   parseRoleChoices,
-  type BotRolePatch,
   type BotRoleSettings,
   type BotAskedIn,
   type BotTurnAccess,
-  type PluginBotChannelRole,
 } from './bot-channel-roles'
 import type { BotPendingResume, BotRepeatable } from './bot-resume'
 import type { BotDelivery, BotDeliveryGoesOn } from './bot-delivery'
@@ -54,17 +52,6 @@ import {
   type WorkflowPermissionMode,
 } from './permission-modes'
 import type { Platform } from './platform'
-import {
-  isBotChannelReplyLength,
-  isBotChannelReplySend,
-  parseBotChannelKey,
-  type BotChannelMode,
-  type BotChannelOwnerIdentity,
-  type BotChannelReplyLength,
-  type BotChannelReplySend,
-  type PluginBotChannelCapabilities,
-} from './plugin-bot-channels'
-import type { PluginSetting, PluginTexts } from './plugins'
 import {
   askingModeForScope,
   isTimeLimit,
@@ -163,9 +150,21 @@ export type BotAvatar =
 /** Bot status ordered by visual priority: needs_you > running > paused > idle. */
 export type BotStatus = 'needs_you' | 'running' | 'paused' | 'idle'
 
-/** Live connection state of a plugin-provided Bot channel. */
-export type BotChannelConnectionState =
-  'off' | 'connecting' | 'connected' | 'reconnecting' | 'error'
+/** How a group chat's reply goes back: kept for the owner to send, sent at once, or kept in Kettu. */
+export const BOT_CHANNEL_REPLY_SENDS = ['review_first', 'auto', 'kettu_only'] as const
+export type BotChannelReplySend = (typeof BOT_CHANNEL_REPLY_SENDS)[number]
+
+export function isBotChannelReplySend(value: unknown): value is BotChannelReplySend {
+  return (BOT_CHANNEL_REPLY_SENDS as readonly unknown[]).includes(value)
+}
+
+/** How much of a reply goes back: a short summary or the whole of it. */
+export const BOT_CHANNEL_REPLY_LENGTHS = ['summary', 'full'] as const
+export type BotChannelReplyLength = (typeof BOT_CHANNEL_REPLY_LENGTHS)[number]
+
+export function isBotChannelReplyLength(value: unknown): value is BotChannelReplyLength {
+  return (BOT_CHANNEL_REPLY_LENGTHS as readonly unknown[]).includes(value)
+}
 
 /** A project an entry's group chats change through work sessions. */
 export interface BotChannelProject {
@@ -174,18 +173,14 @@ export interface BotChannelProject {
   name: string
 }
 
-/** Per-Bot lightweight binding to an installed plugin Bot channel (`plugin:<pluginId>:<channelId>`). */
+/** Persisted per-Bot channel binding metadata (read-only historical compatibility). */
 export interface BotChannelBinding extends BotRoleSettings {
   enabled: boolean
-  /**
-   * How an answer to someone whose changes wait for the owner goes back; the channel's default when
-   * absent. The owner, and whoever may act without asking, is answered at once, unless answers are
-   * kept in Kettu.
-   */
+  /** How an answer to someone whose changes wait for the owner goes back. */
   replyMode?: BotChannelReplySend
   /** How much of a reply goes back; a summary for groups when absent. */
   replyLength?: BotChannelReplyLength
-  /** Optional routing scopes matched by the channel (e.g. `owner/repo` on GitHub). */
+  /** Optional routing scopes matched by the channel. */
   scope?: string[]
   /** The owner's own level here, as clients from before roles set it: `access.owner` when that is set. */
   maxLevel?: BotGrantLevel
@@ -195,160 +190,8 @@ export interface BotChannelBinding extends BotRoleSettings {
   project?: BotChannelProject
 }
 
-/** A change to an entry: the fields given replace the kept ones; null clears its agent or project. */
-export type BotChannelBindingPatch = Omit<
-  Partial<BotChannelBinding>,
-  'start' | 'project' | keyof BotRoleSettings
-> &
-  BotRolePatch & {
-    start?: BotChatStart | null
-    project?: BotChannelProject | null
-  }
-
-/** Per-Bot channel bindings keyed by `plugin:<pluginId>:<channelId>` (zero plaintext secrets). */
+/** Persisted per-Bot channel bindings keyed by channel key (zero plaintext secrets). */
 export type BotChannelsConfig = Record<string, BotChannelBinding>
-
-/** Host-level configuration of a shared-app channel (GitHub), persisted once across all Bots. */
-export interface BotChannelConfig {
-  enabled: boolean
-  /** Default Bot receiving messages that omit an explicit `@handle` or `/handle`. */
-  defaultBotId: string | null
-  /** Authorized owner sender IDs paired via 6-digit `/pair <code>` (shared across all Bots). */
-  ownerIds: string[]
-  /** Whether group/topic mentions are accepted (always isolated from main chat). */
-  allowGroupMention: boolean
-  /** Optional allowlist of group/room chat IDs; empty allows any group where an owner mentions a Bot. */
-  allowedChatIds: string[]
-}
-
-export const DEFAULT_BOT_CHANNEL_CONFIG: Readonly<BotChannelConfig> = {
-  enabled: false,
-  defaultBotId: null,
-  ownerIds: [],
-  allowGroupMention: false,
-  allowedChatIds: [],
-}
-
-/** Active 6-digit owner pairing code generated for a channel on the Home Host. */
-export interface BotPairingCode {
-  code: string
-  expiresAt: number
-}
-
-/** An account paired as a Bot channel's owner: only its messages count as the user's own. */
-export interface BotChannelOwner {
-  /** The platform's sender id, which never changes. */
-  id: string
-  /** Shown only; never used to decide who may ask. */
-  label: string
-  pairedAt: number
-}
-
-/** Whether a group the Bot's own bot was mentioned in takes work: joined, declined, or asking the owner. */
-export type BotChannelGroupState = 'joined' | 'declined' | 'asking'
-
-/** A group a Bot's own bot was mentioned in, as clients see it. */
-export interface BotChannelGroupView {
-  /** The platform's chat id. */
-  chatId: string
-  /** The group's name, or its id until the plugin names it. */
-  title: string
-  state: BotChannelGroupState
-  /** When it was joined, declined or asked about. */
-  at: number
-  /** The owner's latest mention there. */
-  lastAt: number | null
-  /** The mention waiting for the owner's answer, while asking. */
-  ask: { senderLabel: string; text: string; at: number } | null
-}
-
-/** Who a Bot's own bot or app is on its platform, from the plugin's test. */
-export interface BotChannelIdentity {
-  /** The platform's id for it: a Telegram bot's numeric id, a Feishu App ID. */
-  id: string
-  /** What people see, such as `@dev_kettu_bot` or the app's name. */
-  label: string
-}
-
-/** One Bot's own connection to a chat channel, as clients see it. */
-export interface BotChannelConnectionView {
-  id: string
-  botId: string
-  identity: BotChannelIdentity | null
-  /** The credentials that are not secrets (an App ID, an address), for display. */
-  fields: Record<string, string>
-  /** Keys of the credentials that are set; never their values. */
-  set: string[]
-  /** Whether it should run: the channel is on for its Bot and its credentials are set. */
-  active: boolean
-  state: BotChannelConnectionState
-  detail: string | null
-  /** The platform reported that this bot's messages are also taken somewhere else. */
-  conflict: boolean
-  connectedAt: number | null
-  /** Accounts that count as the user here; for a `platform` identity, shared by the channel. */
-  owners: BotChannelOwner[]
-  pairingCode: BotPairingCode | null
-  /** Groups it was mentioned in; absent from hosts that predate group admission. */
-  groups?: BotChannelGroupView[]
-  /** Roles the running plugin reported for it, in place of the channel's. */
-  roles?: PluginBotChannelRole[]
-}
-
-/** What a chat channel asks of each Bot's own bot or app. */
-export interface BotChannelConnectionSpec {
-  noun?: PluginTexts
-  help?: PluginTexts
-  fields: PluginSetting[]
-  ownerIdentity: BotChannelOwnerIdentity
-}
-
-/** Live snapshot of an installed Bot channel plugin broadcast to desktop and mobile clients. */
-export interface BotChannelView {
-  /** Global channel key: `plugin:<pluginId>:<channelId>`. */
-  channelKey: string
-  pluginId: string
-  pluginName: string
-  pluginTitle: string
-  pluginIcon: string | null
-  channelId: string
-  title: PluginTexts
-  description?: PluginTexts
-  /** Short badge text shown on Bot headers and dispatch cards (e.g. TG, FS, GH). */
-  shortLabel: string
-  capabilities: PluginBotChannelCapabilities
-  /** Template illustrating how to address a Bot on this channel, e.g. `@{{handle}} ...`. */
-  howToAsk: string
-  /** Required plugin settings not yet configured in the plugin's settings page. */
-  missingRequiredSettings: string[]
-  config: BotChannelConfig
-  state: BotChannelConnectionState
-  detail: string | null
-  connectedAt: number | null
-  pairingCode: BotPairingCode | null
-  /** Absent from hosts that predate per-Bot connections, which ran every channel shared. */
-  mode?: BotChannelMode
-  connection?: BotChannelConnectionSpec | null
-  /** Each Bot's own connection on a `connections` channel. */
-  connections?: BotChannelConnectionView[]
-  /** Who can be on the channel, the owner first; absent from hosts that predate roles. */
-  roles?: PluginBotChannelRole[]
-  /** Whether answers to those whose changes wait are shown to the owner first, unless they choose. */
-  replyReview?: boolean
-}
-
-/** How a channel runs; a host that predates per-Bot connections ran every channel shared. */
-export function channelModeOf(channel: Pick<BotChannelView, 'mode'>): BotChannelMode {
-  return channel.mode ?? 'shared'
-}
-
-/** A Bot's own connection on a channel, if it has one. */
-export function botChannelConnection(
-  channel: Pick<BotChannelView, 'connections'>,
-  botId: string,
-): BotChannelConnectionView | null {
-  return channel.connections?.find((item) => item.botId === botId) ?? null
-}
 
 /** Target authorization mode controlling which computers and projects a Bot may dispatch to. */
 export const BOT_TARGET_MODES = ['local', 'selected', 'all'] as const
@@ -2688,7 +2531,6 @@ export interface BotList {
   requests: BotRequest[]
   /** Where the older requests of each Bot that has some go on; absent from older hosts. */
   olderRequests?: Record<string, BotPageCursor>
-  channels: BotChannelView[]
 }
 
 /** A file or folder in a Bot's own folder (workspace/). */
@@ -4952,12 +4794,14 @@ export function parseBotChannelProject(raw: unknown): BotChannelProject | null {
   return { hostId: o.hostId, path: o.path, name }
 }
 
-/** Normalizes per-Bot plugin channel bindings (`Record<channelKey, BotChannelBinding>`). */
+const STORED_CHANNEL_KEY_RE = /^plugin:[^:\s]{1,128}:[a-z][a-z0-9-]{0,39}$/
+
+/** Normalizes persisted per-Bot channel bindings (`Record<channelKey, BotChannelBinding>`). */
 export function normalizeBotChannels(raw: unknown): BotChannelsConfig {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return {}
   const result: BotChannelsConfig = {}
   for (const [key, entry] of Object.entries(raw as Record<string, unknown>)) {
-    if (!parseBotChannelKey(key)) continue
+    if (!STORED_CHANNEL_KEY_RE.test(key)) continue
     if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue
     const o = entry as Record<string, unknown>
     const binding: BotChannelBinding = { enabled: o.enabled === true }
@@ -4988,24 +4832,6 @@ export function normalizeBotChannels(raw: unknown): BotChannelsConfig {
     result[key] = binding
   }
   return result
-}
-
-/** Normalizes host-level shared config for a plugin Bot channel. */
-export function normalizeBotChannelConfig(raw: unknown): BotChannelConfig {
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
-    return { ...DEFAULT_BOT_CHANNEL_CONFIG, ownerIds: [], allowedChatIds: [] }
-  }
-  const o = raw as Record<string, unknown>
-  return {
-    enabled: o.enabled === true,
-    defaultBotId:
-      typeof o.defaultBotId === 'string' && o.defaultBotId.trim().length > 0
-        ? o.defaultBotId.trim().slice(0, 128)
-        : null,
-    ownerIds: cleanStringList(o.ownerIds, 100),
-    allowGroupMention: o.allowGroupMention === true,
-    allowedChatIds: cleanStringList(o.allowedChatIds, 200),
-  }
 }
 
 /** Converts a user-provided Bot display name into a valid default @handle. */

@@ -184,8 +184,12 @@ impl Workbench {
             {
                 self.refresh_live_agents_overview(cx);
             }
-            self.load_live_providers(cx);
-            self.ensure_live_roles_loaded(cx);
+            // Dynamic results can use a cached snapshot while the sidecar
+            // sleeps. Opening the corresponding section requests fresh data.
+            if !self.native_host() {
+                self.load_live_providers(cx);
+                self.ensure_live_roles_loaded(cx);
+            }
         }
         if let Some(snapshot) = &self.live_providers.snapshot {
             for item in &snapshot.providers {
@@ -315,7 +319,9 @@ impl Workbench {
         results: &mut SearchResults,
         cx: &mut Context<Self>,
     ) {
-        self.ensure_permission_search_items(cx);
+        if !self.native_host() {
+            self.ensure_permission_search_items(cx);
+        }
         for (key, rows) in [
             ("computer-use.allowed-apps", self.allowed_app_search()),
             (
@@ -341,8 +347,9 @@ impl Workbench {
     ) {
         if self.live.is_none() {
             self.prepare_hosting_preview();
-        } else if results.per_section[SectionId::Remote.index()] > 0
-            || results.per_section[SectionId::Hosts.index()] > 0
+        } else if !self.native_host()
+            && (results.per_section[SectionId::Remote.index()] > 0
+                || results.per_section[SectionId::Hosts.index()] > 0)
         {
             self.load_live_hosting(cx);
             if results.per_section[SectionId::Remote.index()] > 0 {

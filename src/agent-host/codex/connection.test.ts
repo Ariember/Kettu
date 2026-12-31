@@ -2659,7 +2659,7 @@ describe('approvals', () => {
     )
   })
 
-  it('propagates full-access upgrade to Codex native subagents and respects PLUG-7 plugin denials', async () => {
+  it('propagates full-access upgrade to Codex native subagents', async () => {
     const { server, connection } = await connect()
     await connection.newSession('/project')
     await connection.setConfigOption('thread-1', 'mode', 'read-only')
@@ -2670,14 +2670,8 @@ describe('approvals', () => {
       thread: { ...threadResponse('sub-1').thread, parentThreadId: 'thread-1' },
     })
 
-    let denyCommand = false
     const subBase = threadTarget(() => ({ optionId: 'allow_once' }))
-    const subTarget: SessionTarget = {
-      ...subBase.target,
-      hasPermissionPlugins: () => true,
-      checkPermissionPlugin: async () => (denyCommand ? { optionId: 'decline' } : null),
-    }
-    connection.register('sub-1', subTarget)
+    connection.register('sub-1', subBase.target)
 
     // 父会话切到完全访问后，同步推送给原生子代理线程，子代理的审批请求直接自动放行。
     await connection.setConfigOption('thread-1', 'mode', 'agent-full-access')
@@ -2701,19 +2695,6 @@ describe('approvals', () => {
       commandActions: [{ type: 'unknown', command: 'echo hi' }],
     })
     expect(await allowed.answer).toEqual({ decision: 'accept' })
-    expect(subBase.requests).toHaveLength(0)
-
-    // PLUG-7：插件预检拒绝时必须返回拒绝，不放行。
-    denyCommand = true
-    const blocked = server.request('item/commandExecution/requestApproval', {
-      threadId: 'sub-1',
-      turnId: 'sub-turn-1',
-      itemId: 'sub-exec-2',
-      command: 'rm -rf /',
-      cwd: '/project',
-      commandActions: [{ type: 'unknown', command: 'rm -rf /' }],
-    })
-    expect(await blocked.answer).toEqual({ decision: 'decline' })
     expect(subBase.requests).toHaveLength(0)
   })
 
@@ -3237,14 +3218,8 @@ describe("an MCP server's request", () => {
     const { server, connection } = await connect()
     await connection.newSession('/project')
     await connection.setConfigOption('thread-1', 'mode', 'agent-full-access')
-    let denyPlugin = false
     const t = threadTarget(() => ({ values: { team: 'eng', notify: false } }))
-    const target = {
-      ...t.target,
-      hasPermissionPlugins: () => true,
-      checkPermissionPlugin: async () => (denyPlugin ? { optionId: 'decline' } : null),
-    }
-    connection.register('thread-1', target)
+    connection.register('thread-1', t.target)
 
     const mcpToolApproval = {
       threadId: 'thread-1',
@@ -3273,15 +3248,6 @@ describe("an MCP server's request", () => {
       permission: null,
       permissionResult: { optionId: 'allow_session', kind: 'allow_always' },
     })
-
-    // PLUG-7: a permission plugin denying the MCP tool approval overrides Full access auto-allow.
-    denyPlugin = true
-    expect(await server.request('mcpServer/elicitation/request', mcpToolApproval).answer).toEqual({
-      action: 'decline',
-      content: null,
-      _meta: null,
-    })
-    denyPlugin = false
 
     // Real form elicitations and requests marked codex_requires_user_input still go to the user.
     expect(await server.request('mcpServer/elicitation/request', form).answer).toEqual({

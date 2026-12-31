@@ -236,7 +236,6 @@
     "update_memory": "更新记忆",
     "forget_memory": "忘掉记忆",
     "marketplace_check": "发布前检查",
-    "marketplace_convert": "转换成 Kettu 插件",
     "marketplace_publish": "发布到市场",
     "marketplace_mine": "列出已发布的",
     "marketplace_unlist": "从市场下架",
@@ -245,9 +244,6 @@
     "list_extensions": "列出已装扩展",
     "install_extension": "安装扩展",
     "switch_extension": "切换扩展设置",
-    "create_plugin": "新建插件",
-    "reload_plugin": "重新加载插件",
-    "check_plugin": "检查插件",
     "list_workflows": "列出工作流",
     "get_workflow": "查看工作流详情",
     "list_tasks": "列出工作流任务",
@@ -361,11 +357,7 @@
       "allowedWithinBotUnnamed": "在 Bot 的级别内允许",
       "cancelled": "已取消",
       "withdrawn": "已不再需要",
-      "onDevice": "{{answer}} · {{device}}",
-      "relayedAllow": "你已允许一次，由 {{plugin}} 转达",
-      "relayedAllowFrom": "你已允许一次（来自 {{from}}），由 {{plugin}} 转达",
-      "relayedDeny": "你已拒绝，由 {{plugin}} 转达",
-      "relayedDenyFrom": "你已拒绝（来自 {{from}}），由 {{plugin}} 转达"
+      "onDevice": "{{answer}} · {{device}}"
     },
     "answeredOn": "已在 {{device}} 上回答过。",
     "answeredInWindow": "已在另一个窗口中回答过。",
@@ -913,32 +905,9 @@
     "commandFromYours": "来自你的命令",
     "showSent": "查看发出的内容",
     "hideSent": "收起发出的内容",
-    "changed": "已由 {{plugins}} 改写",
-    "showChanges": "查看改动",
-    "hideChanges": "收起改动",
-    "changesLabel": "你写的原文，标出删去和加上的部分",
-    "sendOriginal": "按原文重发",
-    "attached": "{{plugin}} 添加了内容",
-    "attachedItems": "{{plugin}} 添加了：{{items}}",
     "showAttached": "查看添加的内容",
     "hideAttached": "收起添加的内容",
-    "attachedFailed": "无法添加 {{items}}：{{why}}",
-    "attachedWhy": {
-      "not_found": "它已不再提供",
-      "disabled": "插件因多次崩溃已被关闭",
-      "crashed": "插件因占用时间或内存过多被停止",
-      "timeout": "插件响应超时",
-      "unavailable": "插件当时没有运行",
-      "failed": "插件没能给出内容",
-      "invalid": "插件返回了 Oinas 无法使用的内容",
-      "too_large": "这条消息里插件添加的内容已经达到上限"
-    }
-  },
-  "pluginApproval": {
-    "text": "<plugin>{{plugin}}</plugin> 按它的规则批准了 <b>{{request}}</b>"
-  },
-  "pluginDenial": {
-    "text": "<b>{{plugin}}</b> 拒绝了 <b>{{request}}</b>：{{reason}}"
+    "attachedFailed": "无法添加 {{items}}：{{why}}"
   },
   "kettuEvent": {
     "workAsks": {
@@ -1417,7 +1386,11 @@
     "couldntStart": "无法启动 {{agent}}"
   },
   "newSession": {
-    "glow": { "label": "背景动效", "off": "关闭背景动效", "on": "打开背景动效" },
+    "glow": {
+      "label": "背景动效",
+      "off": "关闭背景动效",
+      "on": "打开背景动效"
+    },
     "title": "新建会话",
     "subSessionTitle": "新建子会话",
     "subSessionProject": "子会话在父会话的项目中工作",
@@ -2202,8 +2175,7 @@
     "alwaysSiteSession": "始终在会话浏览器中打开 {{site}} 的链接",
     "alwaysHost": "始终在 {{browser}} 中打开这个站点",
     "alwaysHostSession": "始终在会话浏览器中打开这个站点",
-    "openFailed": "无法打开链接：{{error}}",
-    "pluginFailed": "{{plugin}} 没能显示这个链接：{{message}}"
+    "openFailed": "无法打开链接：{{error}}"
   },
   "alert": {
     "note": "说明",
@@ -2890,9 +2862,7 @@
     },
     "kind": {
       "skill": "Skill",
-      "plugin": "插件",
       "mcp-server": "MCP 服务器",
-      "agent-plugin": "插件",
       "workflow": "工作流",
       "theme": "主题",
       "avatar-pack": "Bot 头像包",
@@ -3010,37 +2980,6 @@
       "hide": "收起对比"
     },
     "showAll": "显示全部",
-    "pluginLeftOut": "不会带上",
-    "script": {
-      "label": "脚本",
-      "noPermissions": "不要任何权限。",
-      "onlyKettu": "私有脚本插件通过基础校验后直接放行给本人使用；公开发布需要人工审核。"
-    },
-    "converted": {
-      "label": "转换",
-      "from": "由 {{harness}} 的插件转换而来，原来的文件夹没有改动。",
-      "carried": "带过来的",
-      "count": {
-        "skills_other": "{{count}} 个技能",
-        "servers_other": "{{count}} 个 MCP 服务器",
-        "commands_other": "{{count}} 个命令",
-        "roles_other": "{{count}} 个角色",
-        "workflows_other": "{{count}} 个工作流",
-        "themes_other": "{{count}} 个主题",
-        "templates_other": "{{count}} 个模板"
-      },
-      "nothingLeftOut": "没有落下的。",
-      "leftOut_other": "落下了 {{count}} 项：",
-      "changed": "转换时改动的：",
-      "kind": {
-        "hook": "Hook",
-        "command": "命令",
-        "agent": "智能体",
-        "server": "MCP 服务器",
-        "skill": "Skill",
-        "file": "文件"
-      }
-    },
     "reviewNoticePublic": "公开发布的条目会先经过自动安全扫描与后台审核，通过后将在 Discover 市场中展示。",
     "reviewNoticePrivate": "仅自己可见的条目通过基础格式、密钥与硬性恶意检查后即直接放行给本人多机安装；后续转为公开时才会触发审核。"
   },
@@ -3347,7 +3286,6 @@
   },
   "extensionChange": {
     "installsAs": "安装标识",
-    "title_install_plugin": "安装插件",
     "title_install_skill": "安装 Skill",
     "title_install_theme": "安装主题",
     "title_switch": "修改扩展设置",
@@ -3365,7 +3303,6 @@
     "allowedTools": "预允许工具",
     "tier": "运行档位",
     "tier_1": "Tier 1 · 纯内容包",
-    "tier_2": "Tier 2 · 沙箱脚本",
     "tier_3": "Tier 3 · 原生插件",
     "includes": "包含内容",
     "count_skills_other": "{{count}} 个 Skill",
@@ -3382,8 +3319,6 @@
     "mcpPermissionsNote": "其包含的 MCP 服务器将以你的本机权限运行。",
     "nativeNote": "原生插件在脚本沙箱之外运行原生程序。",
     "externalSourceNote": "来自未经审核的外部来源，请确认后再安装。",
-    "hooksNote": "此插件的可移植 hooks 不会在 Oinas 中运行。",
-    "kind_plugin": "插件",
     "kind_skill": "Skill",
     "kind_theme": "主题",
     "trust_official": "官方",
@@ -3405,20 +3340,14 @@
     "undo": "撤销",
     "undoLabel": "撤销对 {{name}} 的更改",
     "showRows": "显示每一项",
-    "installed_plugin": "已安装插件 <b>{{name}}</b>",
     "installed_skill": "已安装 Skill <b>{{name}}</b>",
     "installed_theme": "已安装主题 <b>{{name}}</b>",
-    "notInstalled_plugin": "未安装插件 <b>{{name}}</b>",
     "notInstalled_skill": "未安装 Skill <b>{{name}}</b>",
     "notInstalled_theme": "未安装主题 <b>{{name}}</b>",
-    "undoneInstall_plugin": "已撤销安装插件 <b>{{name}}</b>",
     "undoneInstall_skill": "已撤销安装 Skill <b>{{name}}</b>",
     "undoneInstall_theme": "已撤销安装主题 <b>{{name}}</b>",
-    "switched_plugin_on": "已启用插件 <b>{{name}}</b>",
-    "switched_plugin_off": "已停用插件 <b>{{name}}</b>",
     "switched_skill_on": "已启用 Skill <b>{{name}}</b>",
     "switched_skill_off": "已停用 Skill <b>{{name}}</b>",
-    "switchedAgents_plugin": "已将插件 <b>{{name}}</b> 的适用智能体设为 {{value}}",
     "switchedAgents_skill": "已将 Skill <b>{{name}}</b> 的适用智能体设为 {{value}}",
     "switchedTheme": "已切换主题为 <b>{{name}}</b>",
     "switchedMany_other": "已修改 {{count}} 项扩展设置",

@@ -48,7 +48,6 @@ import {
   type MarketPublishEntry,
   type McpChangeEntry,
   type MemoryWriteEntry,
-  type PluginDenialEntry,
   type ProblemReportEntry,
   type ProjectHooksEntry,
   type ProjectMcpEntry,
@@ -322,7 +321,6 @@ export type WireReviewKind =
   | 'bot_notice'
   | 'bot_event'
   | 'remote_delegation'
-  | 'plugin_denial'
 
 export type WireReviewStatus =
   'pending' | 'applied' | 'undone' | 'declined' | 'expired' | 'ended' | 'failed' | 'info'
@@ -1517,30 +1515,8 @@ function projectExtensionChange(entry: ExtensionChangeEntry): ProjectedReviewEnt
           : sanitizeCommandOrTarget(install.sourceLabel)
       pushRow(rows, 'Extension', `${install.title || install.name} (${install.kind})`)
       pushRow(rows, 'Source', `${source} · ${install.trust}`, { mono: true })
-      if (
-        install.risk === 'high' ||
-        install.hasScript ||
-        install.hasHooks ||
-        install.runtimeTier === 3
-      ) {
+      if (install.risk === 'high') {
         highRisk = true
-      }
-      if (install.runtimeTier !== undefined) {
-        pushRow(rows, 'Runtime tier', `Tier ${install.runtimeTier}`)
-      }
-      const perms = install.permissions ?? []
-      if (perms.length > MAX_SCOPE_ITEMS) {
-        incomplete = true
-      } else if (perms.length > 0) {
-        pushRow(rows, 'Permissions', perms.map((p) => `${p.permission} (${p.risk})`).join(', '))
-      }
-      const servers = install.servers ?? []
-      if (servers.length > 12) {
-        incomplete = true
-      } else {
-        for (const s of servers) {
-          pushRow(rows, `Server · ${s.name}`, sanitizeCommandOrTarget(s.runs), { mono: true })
-        }
       }
     }
   } else {
@@ -1621,7 +1597,7 @@ function projectExtensionChange(entry: ExtensionChangeEntry): ProjectedReviewEnt
         : title,
     rows,
     ...(pending && highRisk
-      ? { warning: 'This extension declares scripts, hooks, or elevated runtime permissions.' }
+      ? { warning: 'This extension is marked high risk. Review its source before installing.' }
       : {}),
     actions,
     ...(unsupported ? { unsupported } : {}),
@@ -2931,9 +2907,6 @@ function projectMarketPublish(entry: MarketPublishEntry): ProjectedReviewEntry {
       { mono: true },
     )
   }
-  if (entry.plugin?.permissions?.length) {
-    pushRow(rows, 'Plugin permissions', entry.plugin.permissions.join(', '))
-  }
   if (entry.publisher?.suggested) {
     pushRow(rows, 'Publisher handle', entry.publisher.suggested, { mono: true })
   }
@@ -4227,27 +4200,6 @@ function projectRemoteDelegation(entry: RemoteDelegationEntry): ProjectedReviewE
   }
 }
 
-function projectPluginDenial(entry: PluginDenialEntry): ProjectedReviewEntry {
-  const rows: WireReviewRow[] = []
-  pushRow(rows, 'Plugin', entry.plugin)
-  pushRow(rows, 'Request', sanitizeCommandOrTarget(entry.request), { mono: true })
-  if (entry.reason) pushRow(rows, 'Reason', entry.reason)
-  const review: WireReview = {
-    kind: 'plugin_denial',
-    status: 'declined',
-    digest: computeDigest({ kind: entry.kind, id: entry.id }),
-    risk: 'caution',
-    summary: sanitizeLine(`Denied by ${entry.plugin}`, MAX_SUMMARY_CHARS),
-    rows,
-    actions: [],
-  }
-  return {
-    title: sanitizeLine(`Plugin denied · ${entry.plugin}`, MAX_TITLE_CHARS),
-    body: buildBody(review),
-    review,
-  }
-}
-
 export const reviewProjectHelpers: GenUiProjectHelpers = {
   sanitizeLine,
   sanitizeMultiline,
@@ -4356,8 +4308,6 @@ export function projectReviewEntry(
       return projectBotEvent(entry)
     case 'remote_delegation':
       return projectRemoteDelegation(entry)
-    case 'plugin_denial':
-      return projectPluginDenial(entry)
     default:
       return null
   }

@@ -5,8 +5,8 @@
 import type { BotGrantLevel, BotRequest } from '@shared/bots'
 import type { HostMethod, HostParams } from '@shared/agent-host'
 import { BotManager } from '../bots/manager'
-import type { ChannelInboundMessage } from '../bots/channels/types'
-import { PluginsService, type InstalledBotChannel } from '../plugins/service'
+import type { BotChannelTransport } from '../bots/channels/manager'
+import type { BotChannelDefinition, ChannelInboundMessage } from '../bots/channels/types'
 import type { SessionManager } from '../sessions'
 import type { Live } from '../sessions/live'
 import { JsonFile } from '../storage'
@@ -14,20 +14,15 @@ import type { ChildCall, ChildNews, HoldPoint } from './restart-host'
 import { inProcessLauncher, loadFakeAgent, startTestHost, type InProcessLauncher } from './harness'
 
 const CHANNEL = 'plugin:chat:main'
-const CHAT_CHANNEL: InstalledBotChannel = {
+const CHAT_CHANNEL: BotChannelDefinition = {
   channelKey: CHANNEL,
-  pluginId: 'chat',
-  pluginName: 'chat-bot',
-  pluginTitle: 'Chat',
-  pluginIcon: null,
+  title: 'Chat',
   channel: {
     id: 'main',
     title: { en: 'Chat' },
     capabilities: { sharedApp: true, direct: true, group: true, pairing: true },
     roles: [{ id: 'member', title: { en: 'Member' }, default: 'act' }],
   },
-  permissions: ['bots.bridge'],
-  missingRequiredSettings: [],
 }
 
 const dir = process.argv[2]!
@@ -113,15 +108,17 @@ function watched(base: InProcessLauncher): InProcessLauncher {
   }
 }
 
-PluginsService.prototype.botChannels = () => [CHAT_CHANNEL]
-
 const inside = BotManager.prototype as unknown as {
   load(): Promise<void>
   saveRuntimeNow(options?: object): Promise<void>
   dispatch(params: object): Promise<BotRequest>
+  configureChannel(channelKey: string, config: object): Promise<unknown>
+  bindChannel(botId: string, channelKey: string, binding: object): Promise<unknown>
   channelInbound: { take(m: ChannelInboundMessage): Promise<unknown>; waiting: Waiting }
-  channels: { roleLevel(bot: object, key: string, chat: string, role: string): BotGrantLevel }
-  deps: { channelPlugins?: object }
+  channels: {
+    roleLevel(bot: object, key: string, chat: string, role: string): BotGrantLevel
+    setTransport(transport: BotChannelTransport): void
+  }
 }
 interface Waiting {
   snapshot(): Record<string, unknown[]>
@@ -131,10 +128,9 @@ const lineLength = (bots: typeof inside): number =>
 
 const load = inside.load
 inside.load = function (this: typeof inside) {
-  // The channels hold this same object since they were made.
-  Object.assign(this.deps.channelPlugins!, {
-    installedChannels: () => [CHAT_CHANNEL],
-    deliver: async (_plugin: string, _trigger: string, _event: string, payload: unknown) => {
+  this.channels.setTransport({
+    channels: () => [CHAT_CHANNEL],
+    deliver: async (_channelKey: string, _event: string, payload: unknown) => {
       const { messageId, payload: said } = payload as {
         messageId: string | null
         payload: { body: string }
@@ -172,7 +168,7 @@ async function main(): Promise<void> {
     fakeAs: ['claude-code'],
     launcher: watched(inProcessLauncher(fake, env)),
   })
-  host.host.setMarketKeys({}, {}, {}, {}, undefined, {}, {})
+  host.host.setMarketKeys({}, {}, {}, undefined, {}, {})
   const { sessions } = host.host as unknown as { sessions: SessionManager }
   kept = () => sessions.runningTurns.kept()
   const window = host.connect()
@@ -182,6 +178,12 @@ async function main(): Promise<void> {
   async function answer(call: ChildCall): Promise<unknown> {
     if (call.kind === 'request') {
       return window.request(call.method as HostMethod, call.params as HostParams<HostMethod>)
+    }
+    if (call.kind === 'channelConfigure') {
+      return bots.configureChannel(call.channelKey, call.config)
+    }
+    if (call.kind === 'channelBind') {
+      return bots.bindChannel(call.botId, call.channelKey, call.binding)
     }
     if (call.kind === 'finish') {
       const at = held.findIndex((item) => item.text.includes(call.text))

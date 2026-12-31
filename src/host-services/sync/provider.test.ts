@@ -7,7 +7,6 @@ import {
   isValidSyncItemId,
 } from '@shared/config-sync'
 import type { MarketServer } from '@shared/marketplace'
-import type { InstalledKettuPlugin } from '@shared/plugins'
 import type { ModelProvider } from '@shared/providers'
 import type { Routine } from '@shared/routines'
 import type { ManagedSshServer } from '@shared/ssh-vault'
@@ -18,77 +17,18 @@ import {
 import {
   applyPortableSettings,
   assertNoSensitiveLeak,
+  assertSafeSecretsVaultItem,
   exportPortableWorkspace,
   extractPortableSettings,
   prepareBotPersonaForApply,
   prepareRoutineForApply,
   sanitizeBotPersona,
   sanitizeOwnRelay,
-  sanitizePluginItem,
   sanitizeSshBookmark,
   sanitizeSshCredential,
   scanForSensitiveLeaks,
   type LocalSyncInput,
 } from './provider'
-
-function makeSamplePlugin(overrides: Partial<InstalledKettuPlugin> = {}): InstalledKettuPlugin {
-  return {
-    id: 'p0123456789ab',
-    source: { kind: 'kettu', id: 'publisher/demo-plugin' },
-    development: false,
-    enabled: true,
-    installedAt: 1000,
-    updatedAt: 2000,
-    revision: '1.2.0',
-    origin: '@publisher/demo-plugin',
-    contents: {
-      name: 'demo-plugin',
-      title: 'Demo Plugin',
-      description: 'Test plugin',
-      version: '1.2.0',
-      author: 'Tester',
-      homepage: null,
-      repository: null,
-      license: 'MIT',
-      titles: {},
-      descriptions: {},
-      kettu: null,
-      icon: null,
-      skills: [],
-      servers: [],
-      commands: [],
-      roles: [],
-      workflows: [],
-      themes: [],
-      templates: [],
-      script: { entry: 'index.js', api: 1 },
-      permissions: ['sessions.summary'],
-      events: [],
-      settings: [
-        { key: 'endpoint', title: 'Endpoint', type: 'url' },
-        { key: 'webhookSecret', title: 'Secret', type: 'secret', required: true },
-      ],
-      tools: [],
-      views: [],
-      mentions: [],
-      links: [],
-      hooks: false,
-      warnings: [],
-    },
-    kept: { skills: [], servers: [], workflows: [] },
-    previous: null,
-    held: null,
-    updateError: null,
-    values: {
-      endpoint: 'https://example.com/hook',
-      webhookSecret: 'super-secret-value',
-      api_token: 'ghp_1234567890abcdefghij123456',
-    },
-    secretsSet: ['webhookSecret'],
-    toolAgents: ['claude-code', 'claude-code~local-work'],
-    ...overrides,
-  }
-}
 
 describe('sync provider whitelist & sanitization', () => {
   it('whitelists portable settings and strips machine paths, proxy, remote, onboarding, and added agents', () => {
@@ -420,14 +360,7 @@ describe('sync provider whitelist & sanitization', () => {
     expect(json).not.toContain('eyJhbGci')
   })
 
-  it('rejects symlinks, path traversal, binary files, oversized skills, invalid themes, and local dev plugins', () => {
-    const localPlugin = makeSamplePlugin({
-      id: 'pffffffffffff',
-      source: { kind: 'local', path: '/Users/alice/dev/my-plugin' },
-      development: true,
-    })
-    const marketPlugin = makeSamplePlugin()
-
+  it('rejects symlinks, path traversal, binary files, oversized skills, and invalid themes', () => {
     const exported = exportPortableWorkspace({
       themes: [
         { id: 'nord', catalogVersion: '1.0.0' },
@@ -495,7 +428,6 @@ describe('sync provider whitelist & sanitization', () => {
           },
         ],
       },
-      plugins: [localPlugin, marketPlugin],
     })
 
     expect(Object.keys(exported.themes).sort()).toEqual(['my-custom', 'nord'])
@@ -508,15 +440,6 @@ describe('sync provider whitelist & sanitization', () => {
     expect(exported.skills['custom:traversal-skill']).toBeUndefined()
     expect(exported.skills['custom:binary-skill']).toBeUndefined()
     expect(exported.skills['custom:huge-skill']).toBeUndefined()
-
-    // 仅导出市场插件，且剥离所有密钥设置项；排除 local 开发插件
-    expect(Object.keys(exported.plugins)).toEqual(['kettu:publisher/demo-plugin'])
-    const p = exported.plugins['kettu:publisher/demo-plugin']!
-    expect(p.values).toEqual({ endpoint: 'https://example.com/hook' })
-    expect(p.needsCredentials).toBe(true)
-    expect(p.toolAgents).toEqual(['claude-code'])
-    expect(JSON.stringify(p)).not.toContain('super-secret-value')
-    expect(JSON.stringify(p)).not.toContain('ghp_')
   })
 
   it('keeps optional domains opt-in (modelProviders default off), forces routines paused on remote apply, and never leaks secrets or memory', () => {
@@ -850,12 +773,7 @@ describe('sync provider whitelist & sanitization', () => {
 
   it('全 13 域导出的含冒号/斜杠/GitHub URL/Unicode/超长逻辑 itemId 经 encodeSyncItemId 后全部严格合法且载荷保留原始业务 ID', () => {
     const githubSkillId = 'github:GaryLee271/agent-skills/skills/project-orchestration'
-    const longGithubPluginUrl = `https://github.com/KettuAI/${'super-long-plugin-repository-name-'.repeat(4)}demo`
-    const githubPlugin = makeSamplePlugin({
-      id: 'paaaaaaaaaaaa',
-      source: { kind: 'github', url: longGithubPluginUrl },
-      origin: longGithubPluginUrl,
-    })
+    const longGithubSkillId = `github:KettuAI/${'super-long-skill-repository-name-'.repeat(4)}demo`
 
     const exported = exportPortableWorkspace(
       {
@@ -871,6 +789,16 @@ describe('sync provider whitelist & sanitization', () => {
               source: 'github',
               origin:
                 'https://github.com/GaryLee271/agent-skills/tree/main/skills/project-orchestration',
+              version: '1.0.0',
+              agents: 'all',
+              on: true,
+            },
+            {
+              id: longGithubSkillId,
+              name: 'long-skill',
+              description: 'Long GitHub skill id',
+              source: 'github',
+              origin: `https://github.com/KettuAI/${'super-long-skill-repository-name-'.repeat(4)}demo`,
               version: '1.0.0',
               agents: 'all',
               on: true,
@@ -909,7 +837,6 @@ describe('sync provider whitelist & sanitization', () => {
         },
         workflows: [{ id: 'release..check 2', name: 'release', content: 'steps: []\n' }],
         commandsRoles: [{ id: '部署 指南', kind: 'command', name: 'deploy', content: '# Deploy' }],
-        plugins: [makeSamplePlugin(), githubPlugin],
         memories: [
           {
             kind: 'memory',
@@ -924,9 +851,6 @@ describe('sync provider whitelist & sanitization', () => {
           },
         ],
         secretsVault: {
-          pluginSecrets: {
-            [`github:${longGithubPluginUrl}`]: { token: 'secret-val' },
-          },
           ownRelayKey: 'relay-key-123',
         },
         hostsNetwork: {
@@ -970,16 +894,13 @@ describe('sync provider whitelist & sanitization', () => {
     const ghSkillPayload = exported.skills[ghSkillKey]
     expect(ghSkillPayload?.kind === 'ref' ? ghSkillPayload.id : null).toBe(githubSkillId)
 
-    // 超 128 字符 GitHub URL 插件走哈希截断，同时载荷保留完整 URL 与业务 id
-    const longPluginKey = `github:${longGithubPluginUrl}`
-    const longPluginWire = encodeSyncItemId(longPluginKey)
-    expect(isValidSyncItemId(longPluginWire)).toBe(true)
-    expect(longPluginWire.length).toBeLessThanOrEqual(128)
-    expect(exported.plugins[longPluginKey]?.id).toBe(longPluginKey)
-    expect(exported.plugins[longPluginKey]?.source).toEqual({
-      kind: 'github',
-      url: longGithubPluginUrl,
-    })
+    // 超 128 字符 GitHub Skill ID 走哈希截断，同时载荷保留完整业务 id
+    const longSkillKey = `ref:${longGithubSkillId}`
+    const longSkillWire = encodeSyncItemId(longSkillKey)
+    expect(isValidSyncItemId(longSkillWire)).toBe(true)
+    expect(longSkillWire.length).toBeLessThanOrEqual(128)
+    const longSkillPayload = exported.skills[longSkillKey]
+    expect(longSkillPayload?.kind === 'ref' ? longSkillPayload.id : null).toBe(longGithubSkillId)
 
     // 已有纯安全短键原样透传
     expect(encodeSyncItemId('_builtin-disabled')).toBe('_builtin-disabled')
@@ -1080,7 +1001,6 @@ describe('sync provider whitelist & sanitization', () => {
     const exported = exportPortableWorkspace({
       themes: [
         { id: 'nord', catalogVersion: '1.2.3' },
-        { id: 'plugin-theme', pluginId: 'some-plugin', catalogVersion: '1.0.0' },
         {
           id: 'studio-glass',
           packageFiles: [
@@ -1177,19 +1097,86 @@ describe('sync provider whitelist & sanitization', () => {
     expect(exported['tasks-board'][`project:${keyB}`]?.name).toBe('Customer B')
   })
 
-  it('exports memory.providers routing config under the settings domain without triggering memory leak checks', () => {
-    const pluginBackend = 'plugin:p0123456789ab:mem0' as const
-    const exported = exportPortableWorkspace({
-      settings: {},
-      memoryProviders: {
-        defaultBackend: 'builtin',
-        layerOverrides: { global: pluginBackend, project: null },
+  it('excludes legacy own-plugin settings, providers, provider keys, and secrets from sync export', () => {
+    const legacyPluginProviderId = 'p0123456789ab-openai'
+    const exported = exportPortableWorkspace(
+      {
+        settings: {
+          general: { language: 'en' },
+          memory: {
+            providers: {
+              defaultBackend: 'plugin:p0123456789ab:mem0',
+              layerOverrides: { global: 'plugin:p0123456789ab:mem0' },
+            },
+          },
+        } as unknown as LocalSyncInput['settings'],
+        optional: {
+          modelProviders: [
+            {
+              id: legacyPluginProviderId,
+              name: 'Legacy Plugin Provider',
+              icon: 'plugin',
+              kind: 'custom',
+              presetId: null,
+              followPresetUpdates: false,
+              isLocal: false,
+              endpoints: { chat: 'https://legacy-plugin.example.com/v1' },
+              authKind: 'bearer',
+              headers: {},
+              key: { set: false, last4: null },
+              currency: null,
+              balanceSpec: null,
+              balance: null,
+              budget: null,
+              status: { state: 'unknown', checkedAt: null, latencyMs: null, error: null },
+              models: [],
+              createdAt: 1,
+              updatedAt: 1,
+            },
+            {
+              id: 'native-provider',
+              name: 'Native Provider',
+              icon: 'openai',
+              kind: 'custom',
+              presetId: null,
+              followPresetUpdates: false,
+              isLocal: false,
+              endpoints: { chat: 'https://api.example.com/v1' },
+              authKind: 'bearer',
+              headers: {},
+              key: { set: false, last4: null },
+              currency: null,
+              balanceSpec: null,
+              balance: null,
+              budget: null,
+              status: { state: 'unknown', checkedAt: null, latencyMs: null, error: null },
+              models: [],
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          ],
+        },
+        secretsVault: {
+          providerKeys: {
+            [legacyPluginProviderId]: 'sk-legacy-plugin-key-1234567890',
+            'native-provider': 'sk-native-provider-key-1234567890',
+          },
+        },
       },
-    })
-    expect(exported.settings['memory.providers']).toEqual({
-      defaultBackend: 'builtin',
-      layerOverrides: { global: pluginBackend },
-    })
+      { optionalDomains: { modelProviders: true } },
+    )
+
+    expect(exported.settings['memory.providers']).toBeUndefined()
+    expect(exported.settings['general.language']).toBe('en')
+    expect(Object.keys(exported.optional)).toEqual(['model-provider:native-provider'])
+    expect(Object.keys(exported.secrets)).toEqual(['provider-key:native-provider'])
+    expect(() =>
+      assertSafeSecretsVaultItem({
+        kind: 'plugin_secret',
+        pluginId: 'p0123456789ab',
+        values: { token: 'secret' },
+      }),
+    ).toThrow(/unsupported vault kind/)
   })
 
   it('exports portable SSH managed credentials, preserves bookmark signIn/credentialId, and excludes local key_file/ssh_agent paths', () => {
@@ -1408,117 +1395,12 @@ describe('sync provider whitelist & sanitization', () => {
     expect((relayPrefs as Record<string, unknown>).ownRelayUrl).toBeUndefined()
   })
 
-  it('sets hasNativeBinary in sanitizePluginItem() when contents.native is true without stdio MCP (#7611)', () => {
-    const base = makeSamplePlugin()
-    const nativeOnly = makeSamplePlugin({
-      contents: {
-        ...base.contents,
-        native: true,
-        script: null,
-        permissions: [],
-        servers: [],
-      },
-    })
-    const sanitizedNative = sanitizePluginItem(nativeOnly)
-    expect(sanitizedNative).not.toBeNull()
-    expect(sanitizedNative?.hasScript).toBe(false)
-    expect(sanitizedNative?.hasNativeBinary).toBe(true)
-
-    const plain = makeSamplePlugin({
-      contents: {
-        ...base.contents,
-        script: null,
-        permissions: [],
-        servers: [],
-      },
-    })
-    const sanitizedPlain = sanitizePluginItem(plain)
-    expect(sanitizedPlain).not.toBeNull()
-    expect(sanitizedPlain?.hasNativeBinary).toBeUndefined()
-  })
-
-  it('allows non-sensitive plugin setting keys while stripping true secrets and keeping host-local guards (#7542)', () => {
-    const plugin = makeSamplePlugin({
-      values: {
-        endpoint: 'https://example.com/hook',
-        binaryPath: '/opt/my-plugin/bin/cli',
-        shellPath: '/bin/zsh',
-        configDir: '.my-plugin',
-        memory: true,
-        sessions: '10',
-        threads: '4',
-        accessToken: 'plain-access-token',
-        oauthToken: 'plain-oauth-token',
-        refreshToken: 'plain-refresh-token',
-        sshKey: 'plain-ssh-key',
-        secrets: 'plain-secrets-str',
-        secretValues: 'plain-secret-values',
-        apiKey: 'plain-api-key',
-        inlineBearer: 'Bearer secret_bearer_token_12345',
-      },
-      channelKinds: {
-        sessions: ['permission', 'error'],
-        threads: ['turnEnded'],
-        'auth-alerts': ['error'],
-      },
-    })
-
-    const exported = exportPortableWorkspace({
-      settings: { appearance: { theme: 'dark' } },
-      plugins: [plugin],
-    })
-
-    const clean = exported.plugins['kettu:publisher/demo-plugin']
-    expect(clean).toBeDefined()
-    expect(clean?.values).toEqual({
-      endpoint: 'https://example.com/hook',
-      binaryPath: '/opt/my-plugin/bin/cli',
-      shellPath: '/bin/zsh',
-      configDir: '.my-plugin',
-      memory: true,
-      sessions: '10',
-      threads: '4',
-    })
-    expect(clean?.channelKinds).toEqual({
-      sessions: ['permission', 'error'],
-      threads: ['turnEnded'],
-      'auth-alerts': ['error'],
-    })
-    expect(clean?.needsCredentials).toBe(true)
-
-    const dumped = JSON.stringify(clean)
-    expect(dumped).not.toContain('plain-access-token')
-    expect(dumped).not.toContain('plain-oauth-token')
-    expect(dumped).not.toContain('plain-refresh-token')
-    expect(dumped).not.toContain('plain-ssh-key')
-    expect(dumped).not.toContain('plain-secrets-str')
-    expect(dumped).not.toContain('plain-secret-values')
-    expect(dumped).not.toContain('plain-api-key')
-    expect(dumped).not.toContain('secret_bearer_token')
-
-    // Defense-in-depth scanner accepts legitimate plugin setting values, rejects secret keys,
-    // rejects non-primitive redline objects inside plugin values, and still rejects host-local
-    // keys everywhere outside plugin values.
-    expect(() => assertNoSensitiveLeak(clean, 'plugins/demo', { domain: 'plugins' })).not.toThrow()
-    expect(() =>
-      assertNoSensitiveLeak(
-        { ...clean, values: { ...clean?.values, accessToken: 'leaked-token' } },
-        'plugins/demo',
-        { domain: 'plugins' },
-      ),
-    ).toThrow()
-    expect(() =>
-      assertNoSensitiveLeak(
-        { ...clean, values: { ...clean?.values, memory: [{ id: 'm1', content: 'private' }] } },
-        'plugins/demo',
-        { domain: 'plugins' },
-      ),
-    ).toThrow()
-    expect(() => assertNoSensitiveLeak(clean, 'settings/spoofed', { domain: 'settings' })).toThrow()
+  it('rejects host-local and secret fields in assertNoSensitiveLeak (#7542)', () => {
     expect(() => assertNoSensitiveLeak({ binaryPath: '/usr/local/bin/claude' })).toThrow()
     expect(() => assertNoSensitiveLeak({ shellPath: '/bin/zsh' })).toThrow()
     expect(() => assertNoSensitiveLeak({ configDir: '/Users/alice/.claude' })).toThrow()
     expect(() => assertNoSensitiveLeak({ memory: ['item'] })).toThrow()
+    expect(() => assertNoSensitiveLeak({ accessToken: 'leaked-token' })).toThrow()
   })
 
   it('allows inline PEM mentions in prose and skips only offending free-text items with warnings (#7542)', () => {
@@ -1704,8 +1586,7 @@ describe('sync provider whitelist & sanitization', () => {
             } as unknown as { privateKey: string },
           },
         },
-        themes: [{ id: 'plugin-theme', pluginId: 'p1', catalogVersion: '1.0.0' }],
-        plugins: [makeSamplePlugin()],
+        themes: [{ id: 'nord', catalogVersion: '1.0.0' }],
       },
       { enabledDomains: ['settings'] },
     )
@@ -1714,7 +1595,6 @@ describe('sync provider whitelist & sanitization', () => {
     expect(exported.settings['appearance.theme']).toBe('dark')
     expect(exported.memory).toEqual({})
     expect(exported.secrets).toEqual({})
-    expect(exported.plugins).toEqual({})
     expect(exported.themes).toEqual({})
     expect(exported['client-prefs']).toEqual({})
     expect(exported.warnings).toEqual([])

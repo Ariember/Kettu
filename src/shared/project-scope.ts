@@ -15,7 +15,7 @@ export interface ProjectScoped {
  * - `only-this`: active and scoped solely to this project
  * - `only-selected`: active and scoped to a specific project list that includes this project
  * - `disabled-project`: enabled globally, but excluded or not selected for this project
- * - `disabled-global`: disabled globally or by its parent plugin
+ * - `disabled-global`: disabled globally
  */
 export type ProjectItemScope =
   'global' | 'only-this' | 'only-selected' | 'disabled-project' | 'disabled-global'
@@ -26,18 +26,11 @@ export interface ProjectItemState {
   scope: ProjectItemScope
   /** Whether the project's switch can be used without turning the item on for everyone. */
   canToggle: boolean
-  /** True when the item comes from a plugin that is currently turned off. */
-  pluginDisabled: boolean
 }
 
-export function projectItemState(
-  item: ProjectScoped,
-  projectPath: string,
-  options?: { pluginDisabled?: boolean },
-): ProjectItemState {
-  const pluginDisabled = options?.pluginDisabled === true
-  if (!item.on || pluginDisabled) {
-    return { active: false, scope: 'disabled-global', canToggle: false, pluginDisabled }
+export function projectItemState(item: ProjectScoped, projectPath: string): ProjectItemState {
+  if (!item.on) {
+    return { active: false, scope: 'disabled-global', canToggle: false }
   }
   const active = servedInProject(item.projects, projectPath)
   const only = item.projects?.mode === 'only' ? new Set(item.projects.paths).size : 0
@@ -48,7 +41,7 @@ export function projectItemState(
       : only === 1
         ? 'only-this'
         : 'only-selected'
-  return { active, scope, canToggle: true, pluginDisabled }
+  return { active, scope, canToggle: true }
 }
 
 /** The item going to the projects of `projects`, null for every project. */

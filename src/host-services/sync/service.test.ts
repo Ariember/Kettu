@@ -1474,18 +1474,16 @@ describe('ConfigSyncService', () => {
       getAccessToken: async () => 'tok-pro',
       keyStore: new InMemorySyncKeyStore(),
       adapter: adapterB,
-      listPluginBackends: () => [
-        {
-          id: 'plugin-alt',
-          name: 'Alternate Backend',
-          kind: 'plugin',
-          requiresPro: false,
-        },
-      ],
+      getOwnRelaySyncConfig: () => ({
+        url: 'https://relay.example.test',
+        pin: null,
+        supportsSync: true,
+        getAccessKey: async () => 'secret',
+      }),
       createBackend: (backendId) => {
         createdBackends += 1
         events.push(`create-backend:${backendId}:${createdBackends}`)
-        return backendId === 'plugin-alt' ? backendAlternate : gatingPrimaryBackend
+        return backendId === 'own-relay' ? backendAlternate : gatingPrimaryBackend
       },
     })
 
@@ -1509,7 +1507,7 @@ describe('ConfigSyncService', () => {
 
       // Replace the active manager via setBackend() while old manager is mid-sync.
       const dispose = vi.spyOn(ConfigSyncManager.prototype, 'dispose')
-      const replacePromise = serviceB.setBackend('plugin-alt')
+      const replacePromise = serviceB.setBackend('own-relay')
       // The backend is saved to disk first, which a busy computer takes its time for.
       await vi.waitFor(() => expect(dispose).toHaveBeenCalled(), { timeout: 5_000 })
       dispose.mockRestore()
@@ -1523,7 +1521,7 @@ describe('ConfigSyncService', () => {
       // apply stale remote data after disposal.
       expect(events[0]).toBe('old-sync:list-enter')
       expect(events[1]).toBe('old-sync:list-exit')
-      expect(events[2]).toMatch(/^create-backend:plugin-alt:/)
+      expect(events[2]).toMatch(/^create-backend:own-relay:/)
       expect(adapterB.commandsRoles.has('late-cmd')).toBe(false)
     } finally {
       serviceA.stop()
@@ -2427,7 +2425,7 @@ describe('ConfigSyncService', () => {
     }
   })
 
-  it('completes local unauthenticated key handoff via real SyncRelayService for own-relay and plugin backends while keeping signed-in account isolation', async () => {
+  it('completes local unauthenticated key handoff via real SyncRelayService for own-relay backends while keeping signed-in account isolation', async () => {
     async function createPairedRelayBridge(options: {
       hostAccount: string | null
       clientAccount: string | null
@@ -2710,87 +2708,7 @@ describe('ConfigSyncService', () => {
       }
     }
 
-    // 2) Local unauthenticated mode with third-party plugin backend succeeds end-to-end.
-    {
-      const vault = new FakeCloudVaultBackend()
-      const dirA = await makeTempDir()
-      const dirB = await makeTempDir()
-      const adapterA = new MemoryLocalAdapter()
-      const adapterB = new MemoryLocalAdapter()
-      adapterA.commandsRoles.set('local-plugin-cmd', {
-        id: 'local-plugin-cmd',
-        kind: 'command',
-        name: 'local-plugin-cmd',
-        content: 'Synced over plugin backend in local mode',
-      })
-      const pluginBackendId = 'plugin:s3-sync:vault'
-      const pluginOption = {
-        id: pluginBackendId,
-        name: 'S3 Vault',
-        kind: 'plugin' as const,
-        pluginId: 's3-sync',
-        requiresPro: false,
-      }
-      const bridge = await createPairedRelayBridge({
-        hostAccount: null,
-        clientAccount: null,
-        hostDeviceId: 'dev-local-plugin-a',
-        clientDeviceId: 'dev-local-plugin-b',
-      })
-      const serviceA = new ConfigSyncService({
-        userDataPath: dirA,
-        getDeviceId: () => 'dev-local-plugin-a',
-        getDeviceName: () => 'Local Plugin Source',
-        getAccountStatus: signedOut,
-        isCloudEnabled: () => false,
-        getAccessToken: async () => null,
-        keyStore: new InMemorySyncKeyStore(),
-        adapter: adapterA,
-        listPluginBackends: () => [pluginOption],
-        createBackend: () => vault,
-        answerRemoteKeyHandoffConfirm: bridge.answerConfirm,
-      })
-      const serviceB = new ConfigSyncService({
-        userDataPath: dirB,
-        getDeviceId: () => 'dev-local-plugin-b',
-        getDeviceName: () => 'Local Plugin Target',
-        getAccountStatus: signedOut,
-        isCloudEnabled: () => false,
-        getAccessToken: async () => null,
-        keyStore: new InMemorySyncKeyStore(),
-        adapter: adapterB,
-        listPluginBackends: () => [pluginOption],
-        createBackend: () => vault,
-        listOnlinePeers: () => [
-          { hostId: bridge.knownHost.id, name: 'SourceHost', platform: process.platform },
-        ],
-        requestRemoteKeyHandoff: bridge.requestRemoteKeyHandoff,
-      })
-      bridge.attachSourceService(serviceA)
-      try {
-        await serviceA.start()
-        await serviceB.start()
-        await serviceA.setBackend(pluginBackendId)
-        await serviceB.setBackend(pluginBackendId)
-        const { state: enabledA } = await serviceA.enableFresh()
-
-        const donePromise = waitForHandoffStatus(serviceB, 'completed')
-        await serviceB.requestKeyHandoff(bridge.knownHost.id)
-        const completedB = await donePromise
-        expect(completedB.keyInitialized).toBe(true)
-        expect(completedB.keyFingerprint).toBe(enabledA.keyFingerprint)
-        expect(completedB.enabled).toBe(true)
-        expect(adapterB.commandsRoles.get('local-plugin-cmd')?.content).toBe(
-          'Synced over plugin backend in local mode',
-        )
-      } finally {
-        serviceA.stop()
-        serviceB.stop()
-        await bridge.close()
-      }
-    }
-
-    // 3) Signed-in source host must reject an unauthenticated local device's handoff request.
+    // 2) Signed-in source host must reject an unauthenticated local device's handoff request.
     {
       const vault = new FakeCloudVaultBackend()
       const dirA = await makeTempDir()

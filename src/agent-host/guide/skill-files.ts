@@ -13,7 +13,7 @@ export function kettuSkillRoot(root: string, flags: GuideFlags): string {
   return path.join(root, skillSetName(kettuSkills(flags)))
 }
 
-/** The folder of each of those skills, by name, as a plugin links it. */
+/** The folder of each of those skills, by name. */
 export function kettuSkillDirs(root: string, flags: GuideFlags): Map<string, string> {
   const set = kettuSkillRoot(root, flags)
   return new Map(kettuSkills(flags).map((skill) => [skill.name, path.join(set, skill.name)]))

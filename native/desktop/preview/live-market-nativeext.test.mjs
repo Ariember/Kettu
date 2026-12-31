@@ -301,30 +301,6 @@ export async function verifyMarketNativeExtensions(deps) {
     const rpcCalls = []
     const removedSet = new Set(REMOVED_PLUGIN_METHODS)
 
-    let ownPluginsResponse = {
-      plugins: [
-        {
-          id: 'linear-helper@anthropic-official',
-          harness: 'claude-code',
-          agentId: 'claude-code',
-          version: '1.4.2',
-          scope: 'project',
-          enabled: true,
-          projectPath: `${CANARY_SECRET_PATH}/my-repo`,
-        },
-        {
-          id: 'codex-lint@local-tools',
-          harness: 'codex',
-          agentId: 'codex',
-          version: '0.3.0',
-          scope: 'user',
-          enabled: false,
-          projectPath: null,
-        },
-      ],
-      errors: [{ agentId: 'codex', message: 'Codex local marketplace took too long' }],
-    }
-
     const ctx = {
       profile,
       locale: () => 'en',
@@ -341,22 +317,14 @@ export async function verifyMarketNativeExtensions(deps) {
             `Must never call removed host method: ${method}`,
           )
           rpcCalls.push([method, params])
-          if (method === 'market.ownPlugins') {
-            return structuredClone(ownPluginsResponse)
-          }
-          if (method === 'agents.list') {
-            return [
-              { id: 'claude-code', name: 'Claude Code' },
-              { id: 'codex', name: 'Codex CLI' },
-            ]
-          }
           throw new Error(`Unexpected RPC: ${method}`)
         },
       },
     }
 
-    // 2. Remote / unbound mode (`native === undefined`): ownPlugins still lists read-only,
-    // while Tier 3 local operations fail closed with `operation_restricted`.
+    // 2. Remote / unbound mode (`native === undefined`): returns empty nativePlugins with zero
+    // host RPCs (never calls `market.ownPlugins`), while Tier 3 local operations fail closed with
+    // `operation_restricted`.
     {
       const remoteExt = new MarketNativeExtensions(ctx, undefined, undefined)
       const ov = await remoteExt.handle(0, 1, { action: 'nativeext.overview' })
@@ -364,18 +332,19 @@ export async function verifyMarketNativeExtensions(deps) {
       assert.equal(ov.action, 'nativeext.overview')
       assert.equal(ov.localAvailable, false)
       assert.deepEqual(ov.nativePlugins, [])
-      assert.equal(ov.ownPlugins.length, 2)
-      assert.equal(ov.ownPlugins[0].name, 'linear-helper')
-      assert.equal(ov.ownPlugins[0].marketplace, 'anthropic-official')
-      assert.equal(ov.ownPlugins[0].agentName, 'Claude Code')
-      assert.equal(ov.ownPlugins[0].projectLabel, 'my-repo')
-      assert.equal(ov.ownPlugins[1].agentName, 'Codex CLI')
-      assert.equal(ov.ownPluginErrors.length, 1)
+      assert.equal('ownPlugins' in ov, false)
+      assert.equal('ownPluginErrors' in ov, false)
+      assert.equal('ownPluginsError' in ov, false)
+      assert.equal(rpcCalls.length, 0, 'nativeext.overview must never call AgentHost RPCs')
 
-      rpcCalls.length = 0
-      const refreshed = await remoteExt.handle(0, 2, { action: 'nativeext.refreshOwn' })
-      assert.deepEqual(rpcCalls[0], ['market.ownPlugins', { refresh: true }])
-      assert.equal(refreshed.ownPlugins.length, 2)
+      await assert.rejects(() => remoteExt.handle(0, 2, { action: 'nativeext.refreshOwn' }), {
+        code: 'invalid_request',
+      })
+      await assert.rejects(
+        () => remoteExt.handle(0, 201, { action: 'nativeext.overview', refreshOwn: true }),
+        { code: 'unexpected_field' },
+      )
+      assert.equal(rpcCalls.length, 0)
 
       await assert.rejects(
         () =>
@@ -569,13 +538,32 @@ export async function verifyMarketNativeExtensions(deps) {
     assert.equal(rdDetail.remoteDesktopPermissions.screenRecording, false)
     assert.equal(rdDetail.remoteDesktopPermissions.accessibility, true)
 
-    const permGranted = await ext.handle(0, 23, {
-      action: 'nativeext.requestPermission',
-      pluginId: REMOTE_DESKTOP_PLUGIN_ID,
-      permission: 'screenRecording',
-    })
+    const grant = () =>
+      ext.handle(0, 23, {
+        action: 'nativeext.requestPermission',
+        pluginId: REMOTE_DESKTOP_PLUGIN_ID,
+        permission: 'screenRecording',
+      })
+    // A permission request cannot launch a disabled helper.
+    await assert.rejects(grant, { code: 'request_failed' })
+    assert.equal(mockBridge.bridge.runState.state, 'off')
+    assert.equal(mockBridge.bridge.state.permissions.screenRecording, false)
+    const detach = native.attach(new deps.DataLaneRouter())
+    const before = await native.status()
+    const probe = mockBridge.bridge.probe
+    let permGranted
+    // Ask for the permission while the explicit start is checking requirements.
+    mockBridge.bridge.probe = async () => {
+      mockBridge.bridge.probe = probe
+      permGranted = await grant()
+      return probe()
+    }
+    const started = await native.start(before.revision)
+    assert.equal(started.state, 'ready')
     assert.equal(permGranted.remoteDesktopPermissions.screenRecording, true)
     assert.equal(permGranted.remoteDesktopPermissions.permissionsReady, true)
+    assert.equal((await native.stop()).enabled, false)
+    detach()
 
     // 3e. Toggle enabled & restart Remote Desktop.
     const enabledRd = await ext.handle(0, 24, {
@@ -889,6 +877,7 @@ if (import.meta.main) {
             `export { LiveNative } from ${toImportPath(path.join(previewDir, 'live-native.ts'))}`,
             `export { channelManifestSigningBytes, exportRawEd25519PublicKey, signReleaseManifest } from ${toImportPath(path.join(repoRoot, 'src/host-services/native-plugins/manifest.ts'))}`,
             `export { PROTOCOL_BRIDGE_VERSION } from ${toImportPath(path.join(repoRoot, 'src/host-services/native-plugins/protocol-bridge.ts'))}`,
+            `export { DataLaneRouter } from ${toImportPath(path.join(repoRoot, 'src/remote-host/data-lane.ts'))}`,
             `export { REMOVED_PLUGIN_METHODS } from '@shared/agent-host'`,
             `export { REMOTE_DESKTOP_PLUGIN_ID, PROTOCOL_BRIDGE_PLUGIN_ID, DYNAMIC_ISLAND_PLUGIN_ID } from '@shared/native-plugins'`,
             `export { protocolBridgeFile } from '@shared/protocol-bridge'`,

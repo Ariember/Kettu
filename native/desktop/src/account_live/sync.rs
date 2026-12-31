@@ -1272,7 +1272,7 @@ impl Workbench {
            "collections":{"themes":true,"mcp":true,"commandsRoles":true,"workflows":true,"botPersonas":true,"botPersonasBackupOnly":true}},
         "usedBytes":14680064,"quotaBytes":104857600,"statistics":{"objects":22,"domains":6},
         "backupCount":1,"backups":[{"createdAt":1767225600000_i64,"sizeBytes":4096}],
-        "workspace":{"supported":["themes","skills","mcp","workflows","commandsRoles","plugins","memory",
+        "workspace":{"supported":["themes","skills","mcp","workflows","commandsRoles","memory",
            "secrets","hostsNetwork","tasksBoard","botPersonas","routines","sshBookmarks","modelProviders"],
           "approvals":[{"collection":"workflows","reference":"1b7c3d02","risks":[]},{"collection":"mcp","reference":"296f0e12","risks":[]}],
           "conflicts":[{"collection":"commandsRoles","reference":"a19cc432","risks":[],

@@ -19,7 +19,7 @@ import { FIGMA_LOCAL_MCP_URL, FIGMA_MCP_ID, type MarketServer } from '@shared/ma
 import type { Platform } from '@shared/platform'
 import { ArtifactService, type ArtifactServiceDeps } from '../artifacts/service'
 import { createPublicFetch } from '../marketplace/mcp-fetch'
-import { publicLookup } from '../plugin-runtime/network'
+import { publicLookup } from '../host/public-address'
 import { Answers, specDigest } from './answers'
 import {
   LEGACY_VERSION,

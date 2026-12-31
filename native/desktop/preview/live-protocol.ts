@@ -16,12 +16,7 @@ import { isAbsolutePath } from '../../../src/agent-host/paths'
 import type { LiveAgent } from './live-agents'
 import { expandComputerMentions } from './live-host-mentions'
 import type { SideRequest } from './side'
-import {
-  parseAttachments,
-  parsePluginMentions,
-  parseTerminalRefs,
-  type LiveMessage,
-} from './live-attachments'
+import { parseAttachments, parseTerminalRefs, type LiveMessage } from './live-attachments'
 import { sanitizeSessionPullRequests, type WireSessionPullRequest } from './live-git-pr'
 import {
   parseAdapterObject,
@@ -635,19 +630,12 @@ function parseCreateWorktree(value: unknown, hostPlatform: Platform = platform):
 function liveMessage(id: number, data: Record<string, unknown>): LiveMessage {
   const attachments =
     data.attachments === undefined ? undefined : parseAttachments(data.attachments)
-  const pluginMentions =
-    data.pluginMentions === undefined ? undefined : parsePluginMentions(data.pluginMentions)
   const terminalRefs =
     data.terminalRefs === undefined ? undefined : parseTerminalRefs(data.terminalRefs)
-  if (
-    data.hostMentions === undefined &&
-    (attachments || pluginMentions || terminalRefs) &&
-    data.text === ''
-  ) {
+  if (data.hostMentions === undefined && (attachments || terminalRefs) && data.text === '') {
     return {
       text: '',
       ...(attachments && { attachments }),
-      ...(pluginMentions && { pluginMentions }),
       ...(terminalRefs && { terminalRefs }),
     }
   }
@@ -662,7 +650,6 @@ function liveMessage(id: number, data: Record<string, unknown>): LiveMessage {
   return {
     text: prompt.request.text,
     ...(attachments && { attachments }),
-    ...(pluginMentions && { pluginMentions }),
     ...(terminalRefs && { terminalRefs }),
   }
 }
@@ -750,7 +737,6 @@ export function parseLiveRequest(line: string, hostPlatform: Platform = platform
         'worktree',
         'text',
         'attachments',
-        'pluginMentions',
         'terminalRefs',
         'hostMentions',
       )
@@ -773,7 +759,7 @@ export function parseLiveRequest(line: string, hostPlatform: Platform = platform
     case 'prompt':
       if (data.unarchive !== undefined && data.unarchive !== true)
         throw new PreviewError('invalid_request')
-      fields('unarchive', 'text', 'attachments', 'pluginMentions', 'terminalRefs', 'hostMentions')
+      fields('unarchive', 'text', 'attachments', 'terminalRefs', 'hostMentions')
       return {
         v,
         op,
@@ -789,7 +775,6 @@ export function parseLiveRequest(line: string, hostPlatform: Platform = platform
         'now',
         'token',
         'attachments',
-        'pluginMentions',
         'terminalRefs',
         'hostMentions',
       )

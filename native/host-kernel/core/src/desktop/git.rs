@@ -10,6 +10,7 @@ mod pr;
 mod preferences;
 mod references;
 mod repositories;
+pub(super) use repositories::project_repositories;
 mod selected;
 mod stash;
 mod status;
@@ -19,6 +20,11 @@ mod sync;
 mod tests;
 mod view;
 mod workspace;
+pub(super) fn valid_branch_template(value: &str) -> bool {
+    preferences::valid_template(value)
+}
+
+pub(super) const DEFAULT_TEMPLATE: &str = workspace::DEFAULT_BRANCH_TEMPLATE;
 
 use command::run;
 use failure::Failure;

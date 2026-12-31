@@ -244,8 +244,6 @@ pub(crate) struct InstalledServerInfo {
     #[serde(default)]
     pub(crate) terminal: bool,
     #[serde(default)]
-    pub(crate) from_plugin: bool,
-    #[serde(default)]
     pub(crate) can_edit_endpoint: bool,
     #[serde(default)]
     pub(crate) can_uninstall: bool,

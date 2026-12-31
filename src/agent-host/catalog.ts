@@ -201,8 +201,6 @@ export interface AgentDefinition {
   id: HarnessId
   name: string
   registryId: string
-  /** The plugin that added it, for one that is not Kettu's own. */
-  plugin?: NonNullable<AgentStatus['plugin']>
   /** The account elsewhere an external Bot stands for; no list of agents shows one. */
   external?: {
     connect(context: HostedContext): AgentConnection

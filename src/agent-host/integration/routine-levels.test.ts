@@ -7,17 +7,15 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Bot } from '@shared/bots'
 import { EXTERNAL_MCP_CONN_PREFIX, EXTERNAL_MCP_STARTER } from '@shared/external-mcp'
-import { pluginCallerId } from '@shared/plugin-caller'
 import type { Routine } from '@shared/routines'
 import { isHeldBack, routineHoldOf } from '@shared/routine-hold'
 import {
   sanitizeRoutineTemplate,
   type PortableRoutineItem,
 } from '../../host-services/sync/provider'
-import type { ChannelInboundMessage } from '../bots/channels/types'
+import type { BotChannelDefinition, ChannelInboundMessage } from '../bots/channels/types'
 import type { InboundAnswer } from '../bots/channel-inbound'
 import { signWebhookBody } from '../bots/webhooks'
-import type { InstalledBotChannel } from '../plugins/service'
 import type { RoutinesManager } from '../routines/manager'
 import type { RoutineClock } from '../routines/scheduler'
 import { FakeAppServer, turn } from '../testing/fake-app-server'
@@ -27,12 +25,9 @@ vi.setConfig({ testTimeout: 60_000 })
 
 const HOUR = 3_600_000
 const CHANNEL = 'plugin:chat:main'
-const CHAT_CHANNEL: InstalledBotChannel = {
+const CHAT_CHANNEL: BotChannelDefinition = {
   channelKey: CHANNEL,
-  pluginId: 'chat',
-  pluginName: 'chat-bot',
-  pluginTitle: 'Chat',
-  pluginIcon: null,
+  title: 'Chat',
   channel: {
     id: 'main',
     title: { en: 'Chat' },
@@ -42,8 +37,6 @@ const CHAT_CHANNEL: InstalledBotChannel = {
       { id: 'lead', title: { en: 'Lead' }, default: 'act' },
     ],
   },
-  permissions: ['bots.bridge'],
-  missingRequiredSettings: [],
 }
 
 const hosts: TestHost[] = []
@@ -94,12 +87,6 @@ type Tool = (
 ) => Promise<ToolAnswer>
 interface Inside {
   sessions: { findByAcp(agentId: string, acpSessionId: string): object | undefined }
-  plugins: { botChannels(): InstalledBotChannel[] }
-  pluginHost: {
-    activate(pluginId: string, trigger: string): Promise<void>
-    deliverEvent(pluginId: string, event: string, payload: unknown): Promise<void>
-    hook(pluginId: string, event: string, payload: unknown): Promise<unknown[]>
-  }
   routineTools: { call: Tool }
   artifactService: { sessionTools: { call: Tool } }
 }
@@ -124,12 +111,13 @@ async function startHost(userDataPath?: string, skew = 0) {
   })
   hosts.push(host)
   const inside = host.host as unknown as Inside
-  vi.spyOn(inside.plugins, 'botChannels').mockReturnValue([CHAT_CHANNEL])
-  vi.spyOn(inside.pluginHost, 'activate').mockResolvedValue(undefined)
-  vi.spyOn(inside.pluginHost, 'deliverEvent').mockResolvedValue(undefined)
-  vi.spyOn(inside.pluginHost, 'hook').mockResolvedValue([])
   const secrets = new Map<string, string>()
   const { bots, sessions } = host.host
+  bots.channels.setTransport({
+    channels: () => [CHAT_CHANNEL],
+    deliver: async () => {},
+    hook: async () => [],
+  })
   const insideBots = bots as unknown as InsideBots
   insideBots.deps.webhooks = {
     secret: (id: string) => secrets.get(id) ?? 'whsec_test',
@@ -671,11 +659,7 @@ describe('a Routine of the owner', () => {
 describe('what a caller without a session makes', () => {
   it('is marked as not the own of the owner, and a session that is gone may make nothing', async () => {
     const { sessions } = (await startHost()).host.host
-    for (const caller of [
-      pluginCallerId('night-shift', 0),
-      EXTERNAL_MCP_STARTER,
-      `${EXTERNAL_MCP_CONN_PREFIX}1`,
-    ]) {
+    for (const caller of [EXTERNAL_MCP_STARTER, `${EXTERNAL_MCP_CONN_PREFIX}1`]) {
       expect(sessions.routineHold(caller), caller).toEqual({ outside: false, level: 'full' })
     }
     expect(() => sessions.routineHold('gone')).toThrow('no longer exists')

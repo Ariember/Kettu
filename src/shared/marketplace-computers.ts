@@ -3,7 +3,6 @@
 // Installed lines computers up side by side, and what "Set up like" copies.
 
 import type { Platform } from './platform'
-import type { PluginSource } from './plugins'
 
 /** What the picker knows about one computer. */
 export interface ComputerFacts {
@@ -138,7 +137,7 @@ export type ThingState = 'ok' | 'off' | 'update' | AttentionState
 /**
  * The states that need the person, as opposed to a routine update or a switch turned off. A
  * review is an update, or a change of tools, that waits for the person to look at it. `recalled` is
- * a plugin Kettu turned off because it is malicious.
+ * a native component Kettu turned off because it is malicious.
  */
 export type AttentionState = 'recalled' | 'failed' | 'sign-in' | 'setup' | 'review'
 
@@ -211,7 +210,7 @@ export function shapeRailRow(
 }
 
 /** The kinds the side-by-side table groups by, in the order it shows them. */
-export const MATRIX_KINDS = ['mcp', 'skills', 'workflows', 'plugins'] as const
+export const MATRIX_KINDS = ['mcp', 'skills', 'workflows', 'native'] as const
 export type MatrixKind = (typeof MATRIX_KINDS)[number]
 
 /** One installed thing on one computer. */
@@ -478,12 +477,9 @@ export function defaultSetUpPicks(missing: readonly ComputerThing[]): string[] {
  * The key a thing has on every computer that holds it, so the table lines the copies up: its
  * kind and the id its listing or registry entry carries, which does not change between computers.
  */
-export function thingKey(kind: MatrixKind | 'native', id: string): string {
+export function thingKey(kind: MatrixKind, id: string): string {
   return `${kind}:${id}`
 }
-
-/** Whether a plugin install keeps the caller on its current page instead of opening the plugin page. */
-export type PluginInstallStay = boolean | (() => boolean)
 
 /** One interactive install waiting in `useThingInstaller`'s queue. */
 export interface ThingAskEntry<T> {
@@ -491,7 +487,7 @@ export interface ThingAskEntry<T> {
   value: T
 }
 
-/** FIFO queue state for interactive installs (plugins and OAuth/key MCPs) in `useThingInstaller`. */
+/** FIFO queue state for interactive installs (OAuth/key MCP servers) in `useThingInstaller`. */
 export interface ThingAskQueueState<T> {
   entries: readonly ThingAskEntry<T>[]
   /** Number of active multi-item install batches (such as "Set up like") still enqueueing items. */
@@ -530,378 +526,6 @@ export function enqueueThingAsk<T>(
 export function finishThingAsk<T>(state: ThingAskQueueState<T>, id: number): ThingAskQueueState<T> {
   const entries = state.entries.filter((entry) => entry.id !== id)
   return entries.length === state.entries.length ? state : { ...state, entries }
-}
-
-/**
- * Whether installing the active queued plugin (`activeId`) must stay on the current page so the
- * queue stays mounted. Returns true while any other queued ask waits or a multi-item batch is still
- * enqueueing targets, and false once the queue has no remaining items.
- */
-export function shouldStayAfterPluginAsk<T>(
-  state: ThingAskQueueState<T>,
-  activeId: number,
-): boolean {
-  if (state.pendingBatches > 0) return true
-  return state.entries.some((entry) => entry.id !== activeId)
-}
-
-/**
- * Whether a single-host plugin install should navigate to the plugin's page after finishing.
- * Non-queued installs land by default; queued installs pass a live `stay` guard that returns true
- * until the queue finishes.
- */
-export function shouldLandAfterPluginInstall(stay?: PluginInstallStay): boolean {
-  const keepCurrentPage = typeof stay === 'function' ? stay() : Boolean(stay)
-  return !keepCurrentPage
-}
-
-/** Serializable metadata attached to a plugin install consent sheet. */
-export interface PluginInstallMeta {
-  /** The listing's publisher, for a plugin from the Kettu Marketplace. */
-  publisher?: string
-  official?: boolean
-}
-
-/**
- * Serializable parameters for retrying a failed plugin install on one computer without retaining
- * a closure over an originating component's local hook state.
- */
-export interface PluginInstallRetryParams {
-  kind: 'plugin'
-  source: PluginSource
-  targetHostId: string | null
-  /** Optional additional computers to retry sequentially in the same grouped retry. */
-  otherHostIds?: readonly (string | null)[]
-  meta: PluginInstallMeta
-  /** Serializable boolean snapshot of whether to keep the current page open after installing. */
-  stay?: boolean
-}
-
-/** A single-computer retry target expanded from a `PluginInstallRetryParams`. */
-export interface PluginInstallRetryTarget {
-  source: PluginSource
-  hostId: string | null
-  meta: PluginInstallMeta
-  /** Requested `stay` preference once no more retries remain in the queue. */
-  stay?: boolean
-}
-
-function pluginSourceKey(source: PluginSource): string {
-  return source.kind === 'local'
-    ? `local:${source.path}`
-    : source.kind === 'github'
-      ? `github:${source.url}`
-      : `kettu:${source.id}`
-}
-
-/** Stable deduplication key for one plugin install retry on one computer. */
-export function pluginRetryTargetKey(hostId: string | null, source: PluginSource): string {
-  return `${hostId ?? ''}|${pluginSourceKey(source)}`
-}
-
-/**
- * Expands a single or grouped `PluginInstallRetryParams` into an ordered, deduplicated list of
- * per-computer targets (`targetHostId` followed by any unique `otherHostIds`).
- */
-export function expandPluginInstallRetryTargets(
-  retry: PluginInstallRetryParams,
-): PluginInstallRetryTarget[] {
-  const seen = new Set<string | null>()
-  const targets: PluginInstallRetryTarget[] = []
-  for (const hostId of [retry.targetHostId, ...(retry.otherHostIds ?? [])]) {
-    if (seen.has(hostId)) continue
-    seen.add(hostId)
-    targets.push({
-      source: retry.source,
-      hostId,
-      meta: { ...retry.meta },
-      ...(retry.stay !== undefined ? { stay: retry.stay } : {}),
-    })
-  }
-  return targets
-}
-
-export interface PluginRetryStartOptions {
-  /** Live `stay` predicate: stays on the current page while more retries remain queued. */
-  stay: () => boolean
-  /** Signals that the opened consent dialog closed so the next queued computer can start. */
-  onClose: () => void
-}
-
-export interface PluginRetryQueue {
-  /**
-   * Enqueues every unique computer in `retry` (`targetHostId` + `otherHostIds`) and processes them
-   * sequentially, one consent card at a time. Resolves `true` once a consent card opens (or when
-   * new hosts are appended to an already-active retry queue), and `false` if no host could open or
-   * all hosts were already active/queued or the queue is disposed.
-   */
-  enqueue: (retry: PluginInstallRetryParams) => Promise<boolean>
-  /** Cancels pending retries on unmount so no further inspections start after teardown. */
-  dispose: () => void
-}
-
-/**
- * Coordinates single and grouped multi-computer plugin retries sequentially against one consent
- * dialog host. Deduplicates repeated `(hostId, source)` entries within a grouped retry and against
- * active/pending retries, advances past hosts whose inspection fails, and keeps the caller on its
- * current page until the final queued host finishes.
- */
-export function createPluginRetryQueue(
-  startTarget: (
-    target: PluginInstallRetryTarget,
-    options: PluginRetryStartOptions,
-  ) => Promise<boolean> | boolean,
-): PluginRetryQueue {
-  interface QueuedRetry {
-    id: number
-    key: string
-    target: PluginInstallRetryTarget
-  }
-
-  let disposed = false
-  let nextId = 0
-  let active: QueuedRetry | null = null
-  const pending: QueuedRetry[] = []
-
-  const hasKey = (key: string): boolean =>
-    active?.key === key || pending.some((entry) => entry.key === key)
-
-  const drainNext = async (): Promise<boolean> => {
-    while (!disposed && active === null && pending.length > 0) {
-      const entry = pending.shift()!
-      active = entry
-      let closed = false
-      let opened: boolean
-
-      const finish = (): void => {
-        if (closed) return
-        closed = true
-        if (active?.id !== entry.id) return
-        active = null
-        if (!disposed) void drainNext()
-      }
-
-      const stay = (): boolean => Boolean(entry.target.stay) || pending.length > 0
-
-      try {
-        opened = Boolean(await startTarget(entry.target, { stay, onClose: finish }))
-      } catch {
-        opened = false
-      }
-
-      if (disposed) {
-        if (active?.id === entry.id) active = null
-        return false
-      }
-
-      if (opened) {
-        return true
-      }
-
-      if (active?.id === entry.id) active = null
-    }
-    return false
-  }
-
-  return {
-    async enqueue(retry) {
-      if (disposed) return false
-      const targets = expandPluginInstallRetryTargets(retry)
-      let added = 0
-      for (const target of targets) {
-        const key = pluginRetryTargetKey(target.hostId, target.source)
-        if (hasKey(key)) continue
-        pending.push({ id: ++nextId, key, target })
-        added += 1
-      }
-      if (added === 0) return false
-      if (active !== null) return true
-      return drainNext()
-    },
-    dispose() {
-      disposed = true
-      active = null
-      pending.length = 0
-    },
-  }
-}
-
-/** Combines one or more serializable retries for the same plugin into a single consent request. */
-export function combinePluginInstallRetries(
-  retries: readonly PluginInstallRetryParams[],
-): PluginInstallRetryParams | null {
-  const [first, ...rest] = retries
-  if (!first) return null
-  const seen = new Set<string | null>([first.targetHostId])
-  const otherHostIds: (string | null)[] = []
-  for (const hostId of first.otherHostIds ?? []) {
-    if (!seen.has(hostId)) {
-      seen.add(hostId)
-      otherHostIds.push(hostId)
-    }
-  }
-  for (const next of rest) {
-    for (const hostId of [next.targetHostId, ...(next.otherHostIds ?? [])]) {
-      if (!seen.has(hostId)) {
-        seen.add(hostId)
-        otherHostIds.push(hostId)
-      }
-    }
-  }
-  return {
-    kind: 'plugin',
-    source: first.source,
-    targetHostId: first.targetHostId,
-    ...(otherHostIds.length > 0 ? { otherHostIds } : {}),
-    meta: { ...first.meta },
-    ...(first.stay !== undefined ? { stay: first.stay } : {}),
-  }
-}
-
-/** Builds a plain serializable retry payload for a failed plugin install. */
-export function buildPluginInstallRetry(input: {
-  source: PluginSource
-  targetHostId: string | null
-  meta?: PluginInstallMeta
-  stay?: PluginInstallStay
-}): PluginInstallRetryParams {
-  const stay = typeof input.stay === 'function' ? Boolean(input.stay()) : input.stay
-  return {
-    kind: 'plugin',
-    source: input.source,
-    targetHostId: input.targetHostId,
-    meta: {
-      ...(input.meta?.publisher !== undefined ? { publisher: input.meta.publisher } : {}),
-      ...(input.meta?.official !== undefined ? { official: input.meta.official } : {}),
-    },
-    ...(stay !== undefined ? { stay } : {}),
-  }
-}
-
-export type PluginRetryHandler = (retry: PluginInstallRetryParams) => Promise<boolean> | boolean
-
-export interface PluginRetryRegistry {
-  /** Registers a mounted plugin-install dialog host; returns an unregister callback for unmount. */
-  register: (handler: PluginRetryHandler) => () => void
-  /** Whether any mounted host can currently present a plugin consent dialog. */
-  hasHost: () => boolean
-  /**
-   * Routes a serializable plugin install retry to the most recently mounted host. Returns false
-   * immediately without inspecting if no host is currently mounted.
-   */
-  dispatch: (retry: PluginInstallRetryParams) => Promise<boolean>
-}
-
-/** Coordinates cross-page plugin install retries against whichever dialog host is mounted. */
-export function createPluginRetryRegistry(): PluginRetryRegistry {
-  const hosts: { id: number; handler: PluginRetryHandler }[] = []
-  let nextId = 0
-
-  return {
-    register(handler) {
-      const id = ++nextId
-      hosts.push({ id, handler })
-      return () => {
-        const index = hosts.findIndex((entry) => entry.id === id)
-        if (index !== -1) hosts.splice(index, 1)
-      }
-    },
-    hasHost() {
-      return hosts.length > 0
-    },
-    async dispatch(retry) {
-      const active = hosts[hosts.length - 1]
-      if (!active) return false
-      return Boolean(await active.handler(retry))
-    },
-  }
-}
-
-export interface PluginInspectController<Plan extends { token: string }> {
-  /** Whether the owning UI host is currently mounted and can present a consent dialog. */
-  isMounted: () => boolean
-  /** Marks a read key as in flight; returns false when the same host/source read is already running. */
-  beginRead: (readKey: string) => boolean
-  /** Releases the in-flight read key and busy state after inspect finishes or fails. */
-  endRead: (readKey: string) => void
-  /** Runs `plugins.inspect` for the target host and source. */
-  inspect: () => Promise<Plan>
-  /**
-   * Hands the inspected plan to the mounted UI host. Returns false if no UI can adopt ownership
-   * of `plan.token`, causing the token to be discarded immediately.
-   */
-  adopt: (plan: Plan) => boolean
-  /** Discards an inspected `plan.token` that could not be adopted by any mounted UI. */
-  discard: (token: string) => void
-  /** Reports an inspection error (for example via a toast). */
-  onError: (error: unknown) => void
-}
-
-/**
- * Inspects a plugin package only while a mounted UI host can adopt the staged `plan.token`.
- * If the host unmounts before or during inspection, or declines adoption, the staged token is
- * discarded immediately so it never leaks on the target host.
- */
-export async function executePluginInspect<Plan extends { token: string }>(
-  readKey: string,
-  controller: PluginInspectController<Plan>,
-): Promise<boolean> {
-  if (!controller.isMounted()) return false
-  if (!controller.beginRead(readKey)) return false
-  try {
-    const plan = await controller.inspect()
-    if (!controller.isMounted() || !controller.adopt(plan)) {
-      controller.discard(plan.token)
-      return false
-    }
-    return true
-  } catch (error) {
-    controller.onError(error)
-    return false
-  } finally {
-    controller.endRead(readKey)
-  }
-}
-
-export interface MultiHostPluginBatchResult {
-  hostId: string | null
-  ok: boolean
-}
-
-export interface MultiHostPluginBatchOutcome {
-  /** True when every picked target failed so the consent modal stays open with the error. */
-  allFailed: boolean
-  /**
-   * True when the initial inspected host's staged `plan.token` should be discarded now.
-   * Stays false when all targets failed (keeping the token valid if the user re-checks the
-   * initial host and retries) or when the initial host itself installed successfully.
-   */
-  shouldDiscardInitialPlan: boolean
-  /** True when at least one target succeeded and the consent modal should close. */
-  shouldClose: boolean
-}
-
-/**
- * Decides whether a multi-host plugin install batch keeps the consent modal open and whether the
- * initial inspected host's staged `plan.token` should be discarded.
- */
-export function resolveMultiHostPluginBatchOutcome(
-  initialHostId: string | null,
-  results: readonly MultiHostPluginBatchResult[],
-): MultiHostPluginBatchOutcome {
-  if (results.every((result) => !result.ok)) {
-    return {
-      allFailed: true,
-      shouldDiscardInitialPlan: false,
-      shouldClose: false,
-    }
-  }
-  const initialSucceeded = results.some((result) => result.hostId === initialHostId && result.ok)
-  return {
-    allFailed: false,
-    shouldDiscardInitialPlan: !initialSucceeded,
-    shouldClose: true,
-  }
 }
 
 /** Explicit computer choice made inside the Marketplace rail picker. */
@@ -1251,9 +875,8 @@ export function buildItemPresenceCounts(
 }
 
 /**
- * Finds non-Marketplace items (manually added servers, local skills, local plugins, custom
- * workflows) matching `query` on other computers that are not present on `chosenId` or in the
- * Marketplace results.
+ * Finds non-Marketplace items (manually added servers, local skills, custom workflows) matching
+ * `query` on other computers that are not present on `chosenId` or in the Marketplace results.
  */
 export function findOtherComputerOnlyMatches(input: {
   query: string

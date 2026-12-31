@@ -32,7 +32,6 @@ impl RailMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RailNavTarget {
     Discover,
-    Plugins,
     Skills,
     Mcp,
     Workflows,
@@ -64,7 +63,6 @@ impl RailNavTarget {
     pub(super) fn for_kind(kind: MarketKindFilter) -> Self {
         match kind {
             MarketKindFilter::All => Self::Discover,
-            MarketKindFilter::Plugins => Self::Plugins,
             MarketKindFilter::Skills => Self::Skills,
             MarketKindFilter::Mcp => Self::Mcp,
             MarketKindFilter::Workflows => Self::Workflows,
@@ -74,7 +72,6 @@ impl RailNavTarget {
     pub(crate) fn label(self, t: Theme) -> &'static str {
         match self {
             Self::Discover => t.tr("Discover", "发现"),
-            Self::Plugins => t.tr("Plugins", "插件"),
             Self::Skills => t.tr("Skills", "技能"),
             Self::Mcp => t.tr("MCP servers", "MCP 服务器"),
             Self::Workflows => t.tr("Workflows", "工作流"),
@@ -88,7 +85,6 @@ impl RailNavTarget {
     pub(crate) fn icon_name(self) -> &'static str {
         match self {
             Self::Discover => "DiscoverCircleIcon",
-            Self::Plugins => "PuzzleIcon",
             Self::Skills => "SparklesIcon",
             Self::Mcp => "PlugSocketIcon",
             Self::Workflows => "WorkflowSquare03Icon",
@@ -114,7 +110,6 @@ impl RailNavTarget {
     fn test_id(self) -> &'static str {
         match self {
             Self::Discover => "market-discover",
-            Self::Plugins => "market-plugins",
             Self::Skills => "market-skills",
             Self::Mcp => "market-mcp",
             Self::Workflows => "market-workflows",
@@ -503,9 +498,7 @@ impl Workbench {
         let counts = self.market_nav_counts();
         let (space, kind) = self.market_section();
         let title = crate::sidebar::page_label(crate::Page::Marketplace, t);
-        let locked = self.market_add_wizard_open()
-            || self.live_market.install.modal_mode.is_some()
-            || self.market_publish_has_overlay();
+        let locked = self.market_add_wizard_open() || self.market_publish_has_overlay();
         let mut items = row()
             .relative()
             .h_full()

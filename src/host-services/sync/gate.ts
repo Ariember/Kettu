@@ -1,23 +1,18 @@
 // Local approval gate for synced executable assets:
-// All synced local stdio MCP servers, plugins with scripts/native binaries/permissions, and
-// workflows enter pending approval before activation; any change to execution, environment,
-// enablement, scope, or permission checksums automatically re-triggers local approval.
+// All synced local stdio MCP servers and workflows enter pending approval before activation; any
+// change to execution, environment, enablement, scope, or permission checksums automatically
+// re-triggers local approval.
 
 import type { McpRun, McpValue } from '@shared/marketplace'
-import type { PluginSettingValue } from '@shared/plugins'
 import {
+  isConfigSyncDomain,
   type ConfigSyncDomain,
   type PendingExecutableApproval,
   type PendingExecutableKind,
 } from '@shared/config-sync'
 import { readJsonFile, UnreadFileError, writeFileAtomic } from '../json-file'
 import { computeSyncChecksum } from './merge'
-import type {
-  PortableMcpItem,
-  PortablePluginItem,
-  PortableProjectScope,
-  PortableWorkflowItem,
-} from './provider'
+import type { PortableMcpItem, PortableProjectScope, PortableWorkflowItem } from './provider'
 
 const GATE_FILE_VERSION = 1
 const GATE_FILE_MODE = 0o600
@@ -137,25 +132,6 @@ function normalizeStdioEnv(env: readonly McpValue[] | undefined): unknown[] {
     })
 }
 
-function normalizePluginValues(
-  values: Readonly<Record<string, PluginSettingValue>> | undefined,
-): Array<[string, string]> {
-  if (!values || typeof values !== 'object') return []
-  return Object.entries(values)
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([key, value]) => [key, computeSyncChecksum(value)])
-}
-
-function normalizeChannelKinds(
-  channelKinds: Readonly<Record<string, readonly string[]>> | undefined,
-): Array<[string, string[]]> | null {
-  if (!channelKinds || typeof channelKinds !== 'object') return null
-  const entries = Object.entries(channelKinds)
-    .map(([key, kinds]): [string, string[]] => [key, normalizeStringSet(kinds)])
-    .sort(([a], [b]) => a.localeCompare(b))
-  return entries.length > 0 ? entries : null
-}
-
 function computeFieldChecksums(fields: Record<string, unknown>): Record<string, string> {
   const out: Record<string, string> = {}
   for (const [name, value] of Object.entries(fields)) {
@@ -195,8 +171,7 @@ export function executableCandidateChecksum(candidate: ExecutableCandidate): str
 
 /**
  * Classifies an incoming synced asset as requiring local executable approval, or returns null for
- * non-executable assets (appearance, themes, plain prompts/roles, remote HTTP MCP servers, and
- * declarative plugins without code or permissions).
+ * non-executable assets (appearance, themes, plain prompts/roles, and remote HTTP MCP servers).
  */
 export function inspectExecutableCandidate(
   domain: ConfigSyncDomain,
@@ -258,60 +233,6 @@ export function inspectExecutableCandidate(
     return null
   }
 
-  if (domain === 'plugins') {
-    const plugin = item as Partial<PortablePluginItem>
-    const permissions = Array.isArray(plugin.permissions) ? [...plugin.permissions] : []
-    const requiresGate =
-      Boolean(plugin.hasScript) || Boolean(plugin.hasNativeBinary) || permissions.length > 0
-    if (!requiresGate) return null
-    const sourceLabel =
-      plugin.source?.kind === 'kettu'
-        ? `marketplace:${plugin.source.id}`
-        : plugin.source?.kind === 'github'
-          ? plugin.source.url
-          : 'unknown'
-    const sortedPermissions = [...permissions].sort()
-    const enabled = Boolean(plugin.enabled)
-    const values = normalizePluginValues(plugin.values)
-    const toolAgents = normalizeAgentScope(plugin.toolAgents)
-    const channelKinds = normalizeChannelKinds(plugin.channelKinds)
-
-    return {
-      kind: 'plugin_code',
-      domain,
-      itemId,
-      sourceDevice,
-      summary: `Plugin "${plugin.title || plugin.name || itemId}" (${sourceLabel})`,
-      permissions,
-      payload: {
-        source: plugin.source ?? null,
-        version: plugin.version ?? null,
-        revision: plugin.revision ?? null,
-        hasScript: Boolean(plugin.hasScript),
-        hasNativeBinary: Boolean(plugin.hasNativeBinary),
-        permissions: sortedPermissions,
-        enabled,
-        values,
-        toolAgents,
-        channelKinds,
-      },
-      fieldChecksums: computeFieldChecksums({
-        source: {
-          source: plugin.source ?? null,
-          version: plugin.version ?? null,
-          revision: plugin.revision ?? null,
-          hasScript: Boolean(plugin.hasScript),
-          hasNativeBinary: Boolean(plugin.hasNativeBinary),
-        },
-        permissions: sortedPermissions,
-        enabled,
-        values,
-        toolAgents,
-        channelKinds,
-      }),
-    }
-  }
-
   if (domain === 'workflows') {
     const wf = item as Partial<PortableWorkflowItem>
     const id = wf.id ?? itemId
@@ -369,7 +290,13 @@ export class ExecutableApprovalGate {
     const parsed = read.value as Partial<ApprovalStoreFile> | null
     if (!parsed || parsed.version !== GATE_FILE_VERSION || !Array.isArray(parsed.entries)) return
     for (const entry of parsed.entries) {
-      if (entry && typeof entry.id === 'string' && typeof entry.checksum === 'string') {
+      if (
+        entry &&
+        typeof entry.id === 'string' &&
+        typeof entry.checksum === 'string' &&
+        isConfigSyncDomain(entry.domain) &&
+        (entry.kind === 'mcp_stdio' || entry.kind === 'workflow')
+      ) {
         this.entries.set(entry.id, structuredClone(entry))
       }
     }

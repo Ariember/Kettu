@@ -111,7 +111,7 @@ import {
   pullRemoteFileToPath,
   pushLocalFileToRemote,
 } from './file-transfer'
-import { PluginForwardsManager } from './plugin-forwards'
+import { ClientForwardsManager } from './client-tunnels'
 import { HostStore, uniqueAddresses } from './hosts'
 import { HostInboxService } from './inbox'
 import { LoopbackListener } from './loopback'
@@ -135,7 +135,6 @@ import {
   type PluginPermissionChecker,
   type PluginStreamBus,
 } from './plugin-stream-bus'
-import { PluginRemoteBridge } from './plugin-remote'
 import { attachRemoteDesktopViewerPort } from './rd-viewer-bridge'
 import { jsonOf, openRelaySocket, readRelayInfo, relayRequest } from './relay-net'
 import { RemoteRegions } from './relay-regions'
@@ -249,10 +248,8 @@ export interface StartedRemoteHost {
   readonly fileTransfer: HostFileTransferService
   /** 在线配置同步热推与 Noise 通道密钥交接服务（core:sync）。 */
   readonly syncRelay: SyncRelayService
-  /** 主机与客户端统一的插件流总线（Tier 2 消息通道与 Tier 3 原生二进制套接字桥接）。 */
+  /** 主机与客户端统一的插件流总线（Tier 3 原生二进制套接字桥接）。 */
   readonly pluginStreamBus: PluginStreamBus
-  /** 插件远程数据原语协调桥（权限表、插件隧道与 Tier 2 入站消息路由）。 */
-  readonly pluginRemote: PluginRemoteBridge
   /** 作为客户端按需向目标已配对主机打开独立数据面逻辑流。 */
   openDataStream(
     hostId: string,
@@ -651,13 +648,12 @@ export function startRemoteHost(
     return deps.isBlockedForwardPort?.(port) === true
   }
 
-  const BUILTIN_TUNNEL_OWNER = 'kettu.builtin'
+  const BUILTIN_TUNNEL_OWNER = 'oinas.builtin'
   const activeTransfers = new Map<string, AbortController>()
-  let pluginRemote: PluginRemoteBridge | null = null
-  const clientForwards = new PluginForwardsManager({
+  const clientForwards = new ClientForwardsManager({
     openDataStream,
     isBlockedLocalPort: isBlockedForwardPort,
-    pluginNameOf: () => 'Oinas',
+    ownerNameOf: () => 'Oinas',
     viaOfHost: (hostId) => {
       const entry = client?.list().find((host) => host.id === hostId)
       return entry?.connection.state === 'online' && 'address' in entry.connection
@@ -672,11 +668,7 @@ export function startRemoteHost(
   const emitUserForwardsChanged = (): void => {
     send({
       type: 'remote-host:user-forwards-changed',
-      tunnels: [
-        ...userForwards.listActive(),
-        ...clientForwards.listActiveAsUserForwards(),
-        ...(pluginRemote?.listActiveTunnels() ?? []),
-      ],
+      tunnels: [...userForwards.listActive(), ...clientForwards.listActiveAsUserForwards()],
     })
   }
 
@@ -741,43 +733,7 @@ export function startRemoteHost(
     })
   })
 
-  // 构建插件远程数据原语协调桥，为 PluginStreamBus 提供实时权限检查并托管插件隧道与 Tier 2 入站消息
-  const remoteBridge = new PluginRemoteBridge({
-    openDataStream,
-    ...(deps.pluginPermissions ? { externalPermissions: deps.pluginPermissions } : {}),
-    getOwnHostIdentity: () =>
-      live ? { hostId: live.hostId, keyPair: live.server.options.staticKey } : null,
-    getOwnDeviceId: () => clientDeviceId,
-    listKnownHosts: () => client?.list() ?? [],
-    getInboxSnapshot: () => ({
-      resolvedDir: inbox.getResolvedDir(),
-      config: deps.inboxConfig?.() ?? inboxConfig,
-      recent: inbox.listRecent(),
-    }),
-    isBlockedLocalPort: isBlockedForwardPort,
-    viaOfHost: (hostId) => {
-      const entry = client?.list().find((host) => host.id === hostId)
-      return entry?.connection.state === 'online' && 'address' in entry.connection
-        ? 'direct'
-        : 'relay'
-    },
-    onForwardsChanged: () => {
-      emitUserForwardsChanged()
-    },
-    onRemoteMessage: (msg) => {
-      send({
-        type: 'remote-host:plugin-remote-message',
-        pluginId: msg.pluginId,
-        fromHostId: msg.fromHostId,
-        channel: msg.channel,
-        payload: msg.payload,
-      })
-    },
-    log,
-  })
-  pluginRemote = remoteBridge
-
-  // 将核心数据面服务与插件流总线挂载至持久化 DataLaneRouter，跨 serve 重启保持有效
+  // 将核心数据面服务与原生插件流总线挂载至持久化 DataLaneRouter，跨 serve 重启保持有效
   userForwards.register(dataLaneRouter)
   inbox.register(dataLaneRouter)
   fileTransfer.register(dataLaneRouter)
@@ -787,15 +743,12 @@ export function startRemoteHost(
   }
   const pluginStreamBus = attachPluginStreamBus(dataLaneRouter, {
     openDataStream,
-    permissions: remoteBridge.permissions,
-    listPairedHosts: () =>
-      (client?.list() ?? []).filter(
-        (host) =>
-          !(host.connection.state === 'stopped' && host.connection.reason === 'other_account'),
-      ),
+    permissions: deps.pluginPermissions ?? {
+      isEnabled: () => false,
+      hasPermission: () => false,
+    },
     log,
   })
-  remoteBridge.attachBus(pluginStreamBus)
 
   /** 向父进程请求为未登录 daemon 代签发独立凭证，超时后按失败返回。 */
   function delegateDaemon(
@@ -1577,9 +1530,7 @@ export function startRemoteHost(
       openMainPort: deps.openMainPort,
       dispatchToMain: (hostId, message, toMain) => windowEvents.dispatch(hostId, message, toMain),
       hostPortClosed: (hostId) => windowEvents.hostClosed(hostId),
-      hasActiveHostTunnels: (hostId) =>
-        clientForwards.hasActiveForHost(hostId) ||
-        (pluginRemote?.hasActiveTunnelsForHost(hostId) ?? false),
+      hasActiveHostTunnels: (hostId) => clientForwards.hasActiveForHost(hostId),
       relayPreference,
       ...(relayUrl
         ? {
@@ -2133,7 +2084,6 @@ export function startRemoteHost(
       case 'remote-host:user-forwards-drop': {
         userForwards.dropActive('Closed by host owner')
         clientForwards.closeAll('Closed by host owner')
-        remoteBridge.closeAllTunnels('Closed by host owner')
         break
       }
       case 'remote-host:client-tunnel-open': {
@@ -2413,54 +2363,6 @@ export function startRemoteHost(
           .catch(() => {
             send({ type: 'remote-host:ports-list', requestId, ports: [] })
           })
-        break
-      }
-      case 'remote-host:plugin-permissions': {
-        if (
-          typeof message.permissions === 'object' &&
-          message.permissions !== null &&
-          !Array.isArray(message.permissions)
-        ) {
-          remoteBridge.updatePermissions(
-            message.permissions,
-            typeof message.titles === 'object' &&
-              message.titles !== null &&
-              !Array.isArray(message.titles)
-              ? message.titles
-              : undefined,
-          )
-        }
-        break
-      }
-      case 'remote-host:plugin-tunnels-close': {
-        if (typeof message.pluginId === 'string' && message.pluginId.length > 0) {
-          remoteBridge.closePluginTunnels(message.pluginId, 'Plugin disabled or uninstalled')
-          remoteBridge.abortPluginInboxTransfers(message.pluginId, 'Plugin disabled or uninstalled')
-        }
-        break
-      }
-      case 'remote-host:plugin-remote-call': {
-        const { requestId, pluginId, call } = message
-        if (!Number.isSafeInteger(requestId)) break
-        if (typeof pluginId !== 'string' || typeof call !== 'object' || call === null) {
-          send({
-            type: 'remote-host:plugin-remote-result',
-            requestId,
-            answer: { ok: false, code: 'invalid_params', message: 'Invalid plugin remote call' },
-          })
-          break
-        }
-        const started = withRunning(async () => {
-          const answer = await remoteBridge.handleCall(pluginId, call)
-          send({ type: 'remote-host:plugin-remote-result', requestId, answer })
-        })
-        if (!started) {
-          send({
-            type: 'remote-host:plugin-remote-result',
-            requestId,
-            answer: { ok: false, code: 'unavailable', message: 'Remote host is not running' },
-          })
-        }
         break
       }
       case 'remote-host:inbox': {
@@ -2911,7 +2813,6 @@ export function startRemoteHost(
       case 'remote-host:shutdown': {
         const reason = message.reason === 'remote_off' ? 'remote_off' : 'stopping'
         if (!running) {
-          remoteBridge.dispose()
           void pluginStreamBus.dispose().finally(() => {
             send({ type: 'remote-host:stopped' })
             process.exit(0)
@@ -2923,7 +2824,6 @@ export function startRemoteHost(
           clientForwards.closeAll('Remote host stopped')
           for (const controller of activeTransfers.values()) controller.abort()
           activeTransfers.clear()
-          remoteBridge.dispose()
           const kept = regions?.stop()
           const stopped = serving.then((current) => stopServing(current, reason))
           serving = stopped
@@ -2963,7 +2863,6 @@ export function startRemoteHost(
     fileTransfer,
     syncRelay,
     pluginStreamBus,
-    pluginRemote: remoteBridge,
     openDataStream,
   }
 }

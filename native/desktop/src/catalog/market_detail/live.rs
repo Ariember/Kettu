@@ -1,7 +1,6 @@
 //! Live Marketplace detail views for GPUI `--live` mode.
-//! Renders real host details for Built-in Kettu MCP, installed plugins (with live
-//! enable/disable toggle), installed MCP servers, built-in skills, catalog items
-//! and community listings without exposing secrets, env vars, local paths or raw URLs.
+//! Renders real host details for Built-in Kettu MCP, installed MCP servers, built-in skills,
+//! catalog items and community listings without exposing secrets, env vars, local paths or raw URLs.
 mod related;
 
 use std::collections::BTreeMap;
@@ -12,19 +11,18 @@ use gpui::{AnyElement, Div, FontWeight, SharedString, WindowControlArea, div, px
 use crate::Workbench;
 use crate::catalog::data::TileBrand;
 use crate::catalog::market::live::{
-    community_kind_label, mcp_run_state_pill, mcp_title, plugin_state_pill, tile_for_brand,
-    transport_label,
+    community_kind_label, mcp_run_state_pill, mcp_title, tile_for_brand, transport_label,
 };
 use crate::catalog::widgets::{
     BtnSize, BtnVariant, PillTone, button_base, card_surface, item_tile, status_pill, text_medium,
-    toggle_switch, verified_badge,
+    verified_badge,
 };
 use crate::host::live as host_live;
 use crate::market_live::{
     LiveBuiltinMcp, LiveCatalogServer, LiveCatalogSkill, LiveCommunityItem, LiveDetailPayload,
-    LiveDetailTarget, LiveInstalledPlugin, LiveMcpDetail, LiveMcpInstance, LiveMcpOAuthState,
-    LiveMcpServerStatus, LiveMcpSessionState, LiveMcpToolDiff, LivePluginInstallPreview,
-    LiveToolAgents, RemoteSourceState, market_error_label, mcp_oauth_error_label, now_unix_ms,
+    LiveDetailTarget, LiveMcpDetail, LiveMcpInstance, LiveMcpOAuthState, LiveMcpServerStatus,
+    LiveMcpSessionState, LiveMcpToolDiff, RemoteSourceState, market_error_label,
+    mcp_oauth_error_label, now_unix_ms,
 };
 use crate::ui::{SCROLLBAR_WIDTH, Theme, col, icon, row, scrollbar};
 
@@ -102,12 +100,6 @@ impl Workbench {
         let label = match target {
             LiveDetailTarget::BuiltinKettu => Some("Oinas"),
             LiveDetailTarget::RemoteDesktop => Some(self.theme.tr("Remote Desktop", "远程桌面")),
-            LiveDetailTarget::InstalledPlugin(id) => match detail {
-                Some(LiveDetailPayload::Plugin { plugin, .. }) => Some(plugin.title.as_str()),
-                _ => overview
-                    .and_then(|ov| ov.plugins.installed.iter().find(|p| p.id == *id))
-                    .map(|p| p.title.as_str()),
-            },
             LiveDetailTarget::CatalogMcp(id) | LiveDetailTarget::InstalledMcp(id) => {
                 let installed = match detail {
                     Some(LiveDetailPayload::Mcp(mcp)) => Some(&mcp.status),
@@ -189,7 +181,6 @@ impl Workbench {
         let rd_init_back = rd_initialized.clone();
 
         let computer_item = match &target {
-            LiveDetailTarget::InstalledPlugin(id) => Some(("plugin", id.clone(), None)),
             LiveDetailTarget::CatalogMcp(id) | LiveDetailTarget::InstalledMcp(id) => {
                 Some(("mcp", id.clone(), None))
             }
@@ -210,7 +201,6 @@ impl Workbench {
                         return None;
                     };
                     let kind = match item.kind.as_str() {
-                        "agent-plugin" | "plugin" => "plugin",
                         "skill" => "skill",
                         "mcp-server" => "mcp",
                         "workflow" => "workflow",
@@ -229,9 +219,8 @@ impl Workbench {
                     "live-mkt-detail-back",
                     layout,
                     self.market_detail_title(&target),
-                    move |this, window, cx| {
+                    move |this, _window, cx| {
                         rd_init_back.read(cx).set(false);
-                        this.close_market_controls(window, cx);
                         this.close_live_market_detail(cx);
                     },
                     cx,
@@ -283,7 +272,7 @@ impl Workbench {
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if matches!(target_refresh, LiveDetailTarget::RemoteDesktop) {
-                            this.refresh_market_nativeext(false, cx);
+                            this.refresh_market_nativeext(cx);
                         } else {
                             this.request_live_market_detail(target_refresh.clone(), cx);
                         }
@@ -324,19 +313,12 @@ impl Workbench {
                 .into_any_element();
         }
 
-        if matches!(target, LiveDetailTarget::InstalledPlugin(_)) {
-            self.set_market_controls_scroll(scroll.clone());
-        }
-
         let content = match &target {
             LiveDetailTarget::RemoteDesktop => col(),
             LiveDetailTarget::BuiltinKettu => self
                 .render_live_market_builtin_kettu_body(two_cols, cx)
                 .child(self.render_external_mcp_section(window, cx))
                 .children(self.render_command_line_section(window, cx)),
-            LiveDetailTarget::InstalledPlugin(plugin_id) => {
-                self.render_live_market_plugin_detail_body(plugin_id, two_cols, window, cx)
-            }
             LiveDetailTarget::InstalledMcp(server_id) => {
                 self.render_live_market_installed_mcp_body(server_id, two_cols, cx)
             }
@@ -611,11 +593,7 @@ impl Workbench {
                 ),
             );
         } else {
-            if builtin
-                .tools
-                .iter()
-                .any(|tool| !tool.locked && tool.group != "plugins")
-            {
+            if builtin.tools.iter().any(|tool| !tool.locked) {
                 main_col = main_col.child(self.builtin_presets(cx));
             }
             let focus = self.live_settings.system.installed.group.as_deref();
@@ -781,612 +759,6 @@ impl Workbench {
             .w_full()
             .gap(px(16.))
             .child(hero)
-            .child(facts)
-            .child(two_col_layout(two_cols, main_col, side_col))
-    }
-
-    fn render_live_market_plugin_detail_body(
-        &mut self,
-        plugin_id: &str,
-        two_cols: bool,
-        window: &mut gpui::Window,
-        cx: &mut gpui::Context<Self>,
-    ) -> Div {
-        let t = self.theme;
-        let target = LiveDetailTarget::InstalledPlugin(plugin_id.to_owned());
-
-        let detail_payload = self
-            .live_market
-            .detail_data
-            .as_ref()
-            .filter(|d| d.kind == "plugin" && d.id == plugin_id)
-            .and_then(|d| match &d.detail {
-                Some(LiveDetailPayload::Plugin {
-                    plugin,
-                    skill_names,
-                    server_names,
-                    command_names,
-                    role_names,
-                    workflow_names,
-                    theme_names,
-                    template_names,
-                    tool_names,
-                    settings,
-                    warnings_count,
-                }) => Some((
-                    plugin.clone(),
-                    skill_names.clone(),
-                    server_names.clone(),
-                    command_names.clone(),
-                    role_names.clone(),
-                    workflow_names.clone(),
-                    theme_names.clone(),
-                    template_names.clone(),
-                    tool_names.clone(),
-                    settings.clone(),
-                    *warnings_count,
-                )),
-                _ => None,
-            });
-
-        let overview_plugin: Option<LiveInstalledPlugin> = self
-            .live_market
-            .overview
-            .as_ref()
-            .and_then(|ov| ov.plugins.installed.iter().find(|p| p.id == plugin_id))
-            .cloned();
-
-        let Some(plugin) = detail_payload
-            .as_ref()
-            .map(|(p, ..)| p.clone())
-            .or(overview_plugin)
-        else {
-            return self
-                .render_live_market_detail_status(target, cx)
-                .unwrap_or_else(|| missing_detail_card(t));
-        };
-
-        let enabled = plugin.enabled;
-        let toggling = self.live_market.is_plugin_toggling(&plugin.id);
-        let controls_mutating = self.live_market.controls.is_mutating();
-        let uninstalling = self.live_market.is_uninstall_pending(&plugin.id);
-        let reviewing = self.live_settings.system.plugin_updates.blocks(&plugin.id);
-        let uninstall_open = self
-            .live_market
-            .uninstall_confirm
-            .as_ref()
-            .is_some_and(|(id, ver)| id == &plugin.id && ver == &plugin.version);
-        let pid_toggle = plugin.id.clone();
-        let pid_uninstall = plugin.id.clone();
-        let pver_uninstall = plugin.version.clone();
-        let (st_lbl, st_tone) = plugin_state_pill(&plugin.state, t);
-
-        let hero = row()
-            .w_full()
-            .items_start()
-            .justify_between()
-            .flex_wrap()
-            .gap(px(16.))
-            .child(
-                row()
-                    .flex_1()
-                    .min_w(px(240.))
-                    .items_start()
-                    .gap(px(16.))
-                    .child(self.market_tile(
-                        Some(&plugin.id),
-                        "plugin",
-                        tile_for_brand(None, &plugin.name, "plugin"),
-                        true,
-                        cx,
-                    ))
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(4.))
-                            .child(
-                                row()
-                                    .flex_wrap()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .text_size(px(22.))
-                                            .line_height(px(28.))
-                                            .font_weight(text_medium(&plugin.title))
-                                            .text_color(t.c("shell-strong"))
-                                            .child(plugin.title.clone()),
-                                    )
-                                    .child(status_pill(t, st_lbl, st_tone))
-                                    .when(plugin.development, |el| {
-                                        el.child(status_pill(
-                                            t,
-                                            t.tr("Local dev", "本地开发"),
-                                            PillTone::Info,
-                                        ))
-                                    }),
-                            )
-                            .child(
-                                row()
-                                    .flex_wrap()
-                                    .gap(px(6.))
-                                    .text_size(px(13.))
-                                    .text_color(t.c("shell-muted"))
-                                    .child(
-                                        plugin
-                                            .author
-                                            .clone()
-                                            .or(plugin.origin.clone())
-                                            .unwrap_or_else(|| plugin.name.clone()),
-                                    )
-                                    .child("·")
-                                    .child(t.tr("Plugin", "插件")),
-                            )
-                            .when(!plugin.description.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .mt(px(4.))
-                                        .text_size(px(13.5))
-                                        .line_height(px(21.))
-                                        .text_color(t.c("shell-text"))
-                                        .child(plugin.description.clone()),
-                                )
-                            }),
-                    ),
-            )
-            .child(
-                row()
-                    .flex_wrap()
-                    .gap(px(10.))
-                    .when(toggling, |el| {
-                        el.child(
-                            div()
-                                .text_size(px(12.5))
-                                .text_color(t.c("shell-muted"))
-                                .child(t.tr("Updating…", "更新中…")),
-                        )
-                    })
-                    .child(
-                        toggle_switch("live-detail-plugin-sw", enabled, t)
-                            .when(
-                                toggling || uninstalling || reviewing || controls_mutating,
-                                |el| el.opacity(0.5),
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if !reviewing
-                                    && !this.live_market.is_uninstall_pending(&pid_toggle)
-                                    && !this.live_market.controls.is_mutating()
-                                {
-                                    this.request_controls_toggle_plugin_enabled(
-                                        pid_toggle.clone(),
-                                        !enabled,
-                                        window,
-                                        cx,
-                                    );
-                                }
-                            })),
-                    )
-                    .child(
-                        button_base(
-                            "live-detail-plugin-uninstall-open",
-                            if uninstalling {
-                                t.tr("Uninstalling…", "卸载中…")
-                            } else {
-                                t.tr("Uninstall…", "卸载…")
-                            },
-                            None,
-                            BtnVariant::Secondary,
-                            BtnSize::Sm,
-                            t,
-                        )
-                        .when(toggling || uninstalling || reviewing, |el| el.opacity(0.5))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if !reviewing && !this.live_market.is_plugin_toggling(&pid_uninstall) {
-                                this.open_live_plugin_uninstall_confirm(
-                                    pid_uninstall.clone(),
-                                    pver_uninstall.clone(),
-                                    cx,
-                                );
-                            }
-                        })),
-                    ),
-            );
-
-        let runtime_label = if plugin.native {
-            t.tr("Native", "原生扩展")
-        } else if plugin.has_script {
-            t.tr("Sandbox script", "沙箱脚本")
-        } else {
-            t.tr("Declarative", "声明式")
-        };
-        let source_label = match plugin.source_kind.as_str() {
-            "kettu" => t.tr("Kettu Marketplace", "Kettu 市场"),
-            "github" => "GitHub",
-            _ => t.tr("Local folder", "本地目录"),
-        };
-        let agents_label = match &plugin.tool_agents {
-            LiveToolAgents::All(_) => t.tr("All agents", "所有智能体").to_owned(),
-            LiveToolAgents::List(list) if list.is_empty() => {
-                t.tr("No agents", "无智能体").to_owned()
-            }
-            LiveToolAgents::List(list) => list.join(", "),
-        };
-
-        let facts = row()
-            .w_full()
-            .flex_wrap()
-            .gap_y(px(10.))
-            .py(px(12.))
-            .border_t_1()
-            .border_b_1()
-            .border_color(t.c("border-subtle"))
-            .child(fact_cell(
-                t.tr("Runtime", "运行模式"),
-                runtime_label.to_owned(),
-                true,
-                t,
-            ))
-            .child(fact_cell(
-                t.tr("Source", "来源"),
-                source_label.to_owned(),
-                false,
-                t,
-            ))
-            .child(fact_cell(
-                t.tr("Version", "版本"),
-                plugin
-                    .version
-                    .as_ref()
-                    .map_or_else(|| "—".to_owned(), |v| format!("v{v}")),
-                false,
-                t,
-            ))
-            .child(fact_cell(
-                t.tr("Tool scope", "工具范围"),
-                agents_label,
-                false,
-                t,
-            ));
-
-        let mut main_col = col().gap(px(16.));
-        if let Some(banner) = self.render_live_market_detail_status(target, cx) {
-            main_col = main_col.child(banner);
-        }
-        if uninstall_open {
-            main_col = main_col.child(self.render_live_market_plugin_uninstall_card(
-                &plugin,
-                uninstalling,
-                cx,
-            ));
-        }
-        if !uninstall_open && !uninstalling {
-            let page_owner = plugin.id.clone();
-            let report_id = plugin.id.clone();
-            let report_name = plugin.title.clone();
-            main_col = main_col
-                .child(
-                    row()
-                        .w_full()
-                        .flex_wrap()
-                        .gap(px(8.))
-                        .when(plugin.has_script, |el| {
-                            el.child(
-                                button_base(
-                                    "market-plugin-views",
-                                    t.tr("Open plugin", "打开插件"),
-                                    Some("ArrowRight01Icon"),
-                                    BtnVariant::Primary,
-                                    BtnSize::Sm,
-                                    t,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        this.open_market_views(page_owner.clone(), window, cx)
-                                    },
-                                )),
-                            )
-                        })
-                        .child(
-                            button_base(
-                                "market-plugin-report",
-                                t.tr("Report", "举报"),
-                                None,
-                                BtnVariant::Secondary,
-                                BtnSize::Sm,
-                                t,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    this.open_market_report_plugin_dialog(
-                                        report_id.clone(),
-                                        report_name.clone(),
-                                        window,
-                                        cx,
-                                    )
-                                },
-                            )),
-                        ),
-                )
-                .child(self.render_market_controls(window, cx));
-        }
-        if !plugin.channels.is_empty() {
-            main_col = main_col.child(self.plugin_channel_controls(
-                &plugin,
-                toggling || uninstalling || uninstall_open || reviewing,
-                cx,
-            ));
-        }
-        if let Some(st) = &plugin.status {
-            main_col = main_col.child(
-                card_surface(t)
-                    .p(px(14.))
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(t.c("shell-faint"))
-                            .child(t.tr("Runtime status", "运行状态")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(t.c("shell-ink"))
-                            .child(st.clone()),
-                    ),
-            );
-        }
-
-        // Permissions section
-        main_col = main_col.child(
-            col()
-                .gap(px(8.))
-                .child(section_title(t.tr("Permissions", "声明权限"), t))
-                .child(if plugin.permissions.is_empty() {
-                    card_surface(t).p(px(14.)).child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(t.c("shell-muted"))
-                            .child(t.tr(
-                                "This plugin declares no extra host or network permissions.",
-                                "此插件未声明额外的宿主或网络权限。",
-                            )),
-                    )
-                } else {
-                    card_surface(t).overflow_hidden().children(
-                        plugin.permissions.iter().enumerate().map(|(idx, perm)| {
-                            let (risk_lbl, risk_tone) = match perm.risk.as_str() {
-                                "high" => (t.tr("High risk", "高风险"), PillTone::Bad),
-                                "caution" => (t.tr("Caution", "需注意"), PillTone::Warn),
-                                _ => (t.tr("Normal", "常规"), PillTone::Neutral),
-                            };
-                            row()
-                                .w_full()
-                                .px(px(14.))
-                                .py(px(10.))
-                                .justify_between()
-                                .gap(px(8.))
-                                .when(idx > 0, |el| {
-                                    el.border_t_1().border_color(t.c("border-subtle"))
-                                })
-                                .child(
-                                    row()
-                                        .min_w_0()
-                                        .gap(px(8.))
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .font_family("JetBrains Mono")
-                                                .text_size(px(12.5))
-                                                .text_color(t.c("shell-ink"))
-                                                .child(perm.permission.clone()),
-                                        )
-                                        .when(perm.is_network, |el| {
-                                            el.child(status_pill(
-                                                t,
-                                                t.tr("Network", "网络"),
-                                                PillTone::Info,
-                                            ))
-                                        }),
-                                )
-                                .child(status_pill(t, risk_lbl, risk_tone))
-                        }),
-                    )
-                }),
-        );
-
-        if let Some((
-            _,
-            skill_names,
-            server_names,
-            command_names,
-            role_names,
-            workflow_names,
-            theme_names,
-            template_names,
-            tool_names,
-            settings,
-            warnings_count,
-        )) = detail_payload
-        {
-            let missing = settings
-                .iter()
-                .filter(|setting| setting.required && !setting.is_set)
-                .collect::<Vec<_>>();
-            if !missing.is_empty() && !uninstall_open && !uninstalling {
-                main_col = main_col.child(
-                    col()
-                        .gap(px(6.))
-                        .child(section_title(
-                            t.tr("Required settings", "待配置的必填项"),
-                            t,
-                        ))
-                        .children(missing.into_iter().map(|setting| {
-                            col()
-                                .gap(px(3.))
-                                .child(
-                                    row()
-                                        .flex_wrap()
-                                        .gap(px(6.))
-                                        .child(
-                                            div()
-                                                .text_size(px(13.))
-                                                .text_color(t.c("shell-text"))
-                                                .child(setting.title.clone()),
-                                        )
-                                        .child(status_pill(
-                                            t,
-                                            setting.setting_type.clone(),
-                                            PillTone::Neutral,
-                                        )),
-                                )
-                                .when(!setting.description.is_empty(), |d| {
-                                    d.child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .text_color(t.c("shell-muted"))
-                                            .child(setting.description.clone()),
-                                    )
-                                })
-                        })),
-                );
-            }
-            let component_groups: [(&'static str, Vec<String>); 8] = [
-                (t.tr("Skills", "技能"), skill_names),
-                (t.tr("MCP servers", "MCP 服务器"), server_names),
-                (t.tr("Tools", "工具"), tool_names),
-                (t.tr("Commands", "命令"), command_names),
-                (t.tr("Roles", "角色"), role_names),
-                (t.tr("Workflows", "工作流"), workflow_names),
-                (t.tr("Themes", "主题"), theme_names),
-                (t.tr("Templates", "模板"), template_names),
-            ];
-            let non_empty: Vec<_> = component_groups
-                .into_iter()
-                .filter(|(_, items)| !items.is_empty())
-                .collect();
-            if !non_empty.is_empty() {
-                main_col = main_col.child(
-                    col()
-                        .gap(px(8.))
-                        .child(section_title(t.tr("Included items", "包含内容"), t))
-                        .child(
-                            card_surface(t).overflow_hidden().children(
-                                non_empty
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(idx, (lbl, items))| {
-                                        col()
-                                            .w_full()
-                                            .px(px(14.))
-                                            .py(px(10.))
-                                            .gap(px(6.))
-                                            .when(idx > 0, |el| {
-                                                el.border_t_1().border_color(t.c("border-subtle"))
-                                            })
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(text_medium(lbl))
-                                                    .text_color(t.c("shell-muted"))
-                                                    .child(lbl),
-                                            )
-                                            .child(
-                                                row().flex_wrap().gap(px(6.)).children(
-                                                    items.into_iter().map(|n| {
-                                                        status_pill(t, n, PillTone::Neutral)
-                                                    }),
-                                                ),
-                                            )
-                                    }),
-                            ),
-                        ),
-                );
-            }
-            if warnings_count > 0 {
-                main_col = main_col.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(t.c("shell-muted"))
-                        .child(if t.zh {
-                            format!("清单解析时忽略了 {warnings_count} 条不兼容告警。")
-                        } else {
-                            format!("{warnings_count} manifest warning(s) recorded on host.")
-                        }),
-                );
-            }
-        }
-
-        let side_col = col().gap(px(12.)).child(
-            card_surface(t)
-                .p(px(14.))
-                .gap(px(8.))
-                .child(section_title(t.tr("Summary", "摘要"), t))
-                .child(summary_kv(
-                    t.tr("Script", "脚本状态"),
-                    plugin
-                        .script_state
-                        .clone()
-                        .unwrap_or_else(|| t.tr("None", "无").to_owned()),
-                    t,
-                ))
-                .child(summary_kv(
-                    t.tr("License", "许可证"),
-                    plugin.license.clone().unwrap_or_else(|| "—".to_owned()),
-                    t,
-                ))
-                .child(summary_kv(
-                    t.tr("Secrets stored", "已存密钥数"),
-                    plugin.secrets_set_count.to_string(),
-                    t,
-                ))
-                .child(summary_kv(
-                    t.tr("Missing required", "缺少必填项"),
-                    plugin.missing_settings_count.to_string(),
-                    t,
-                ))
-                .child(summary_kv(
-                    t.tr("Components", "组件总数"),
-                    (plugin.skills_count
-                        + plugin.servers_count
-                        + plugin.workflows_count
-                        + plugin.commands_count
-                        + plugin.roles_count
-                        + plugin.themes_count
-                        + plugin.templates_count
-                        + plugin.tools_count)
-                        .to_string(),
-                    t,
-                ))
-                .when(!plugin.active_memory_layers.is_empty(), |el| {
-                    el.child(summary_kv(
-                        t.tr("Memory layers", "记忆层"),
-                        plugin.active_memory_layers.join(", "),
-                        t,
-                    ))
-                })
-                .when(plugin.has_update_error, |el| {
-                    el.child(status_pill(
-                        t,
-                        t.tr("Update check failed", "检查更新失败"),
-                        PillTone::Warn,
-                    ))
-                })
-                .when(plugin.has_previous, |el| {
-                    el.child(status_pill(
-                        t,
-                        t.tr("Rollback available", "支持回滚版本"),
-                        PillTone::Info,
-                    ))
-                }),
-        );
-
-        let top_recall_confirm = self.render_controls_top_recall_confirm(&plugin.id, cx);
-
-        col()
-            .w_full()
-            .gap(px(16.))
-            .child(hero)
-            .when_some(top_recall_confirm, |el, card| el.child(card))
             .child(facts)
             .child(two_col_layout(two_cols, main_col, side_col))
     }
@@ -3673,18 +3045,6 @@ impl Workbench {
             .as_ref()
             .and_then(|ov| self.market_listing_installed_id(&item, ov))
             .map(str::to_owned);
-        let can_preview_install = detail_payload
-            .as_ref()
-            .is_some_and(|(_, _, _, _, _, _, can, ..)| *can);
-        let inspecting = self.live_market.is_inspect_loading(listing_id);
-        let installing = self.live_market.is_install_pending(listing_id);
-        let active_preview = self
-            .live_market
-            .install_preview
-            .as_ref()
-            .filter(|p| p.listing_id == listing_id)
-            .cloned();
-        let listing_for_inspect = listing_id.to_owned();
 
         let hero_actions = if let Some(installed_id) = installed_id {
             let installed_kind = item.kind.clone();
@@ -3714,40 +3074,10 @@ impl Workbench {
                                 this.open_live_workflows(window, cx);
                                 this.select_live_workflow(installed_id.clone(), cx);
                             }
-                            _ => this.open_live_market_detail(
-                                LiveDetailTarget::InstalledPlugin(installed_id.clone()),
-                                cx,
-                            ),
+                            _ => {}
                         }
                     })),
                 )
-        } else if can_preview_install {
-            let lbl = if inspecting {
-                t.tr("Inspecting…", "预检中…")
-            } else if active_preview.is_some() {
-                t.tr("Re-inspect", "重新预检")
-            } else {
-                t.tr("Review & Install", "预检并安装")
-            };
-            let variant = if active_preview.is_some() {
-                BtnVariant::Secondary
-            } else {
-                BtnVariant::Primary
-            };
-            row().flex_none().gap(px(8.)).child(
-                button_base(
-                    "live-mkt-community-inspect",
-                    lbl,
-                    Some("Shield01Icon"),
-                    variant,
-                    BtnSize::Sm,
-                    t,
-                )
-                .when(inspecting || installing, |el| el.opacity(0.5))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.request_live_plugin_inspect(listing_for_inspect.clone(), cx);
-                })),
-            )
         } else if item.kind == "skill" {
             let listing = item.id.clone();
             let details = item.id.clone();
@@ -3933,64 +3263,6 @@ impl Workbench {
         if let Some(banner) = self.render_live_market_detail_status(target, cx) {
             main_col = main_col.child(banner);
         }
-        if inspecting {
-            main_col = main_col.child(
-                row()
-                    .w_full()
-                    .gap(px(8.))
-                    .px(px(14.))
-                    .py(px(12.))
-                    .rounded(px(10.))
-                    .bg(t.c("bg-subtle"))
-                    .child(icon("RefreshIcon", 14., t.c("shell-muted")))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(t.c("shell-muted"))
-                            .child(t.tr(
-                                "Inspecting plugin package contents and permissions on host…",
-                                "正在宿主机预检插件包内容、权限与运行方式…",
-                            )),
-                    ),
-            );
-        } else if let Some(code) = &self.live_market.install_preview_error {
-            let retry_listing = listing_id.to_owned();
-            main_col = main_col.child(
-                row()
-                    .w_full()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap(px(10.))
-                    .px(px(14.))
-                    .py(px(12.))
-                    .rounded(px(10.))
-                    .bg(t.c("settings-warn-bg"))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(12.5))
-                            .text_color(t.c("settings-warn-ink"))
-                            .child(market_error_label(code, t)),
-                    )
-                    .child(
-                        button_base(
-                            "live-mkt-preview-retry",
-                            t.tr("Retry inspect", "重试预检"),
-                            Some("RefreshIcon"),
-                            BtnVariant::Secondary,
-                            BtnSize::Sm,
-                            t,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.request_live_plugin_inspect(retry_listing.clone(), cx);
-                        })),
-                    ),
-            );
-        } else if let Some(preview) = active_preview.as_ref() {
-            main_col = main_col.child(
-                self.render_live_market_plugin_install_preview_card(preview, installing, cx),
-            );
-        }
 
         if let Some((_, _, about, adds, has_server, has_bundle, _, screenshot_count)) =
             detail_payload
@@ -4127,9 +3399,6 @@ impl Workbench {
                     ),
             );
         }
-        if can_preview_install {
-            side_col = side_col.child(controlled_plugin_preview_notice(t));
-        }
         let report_id = item.id.clone();
         let report_name = item.name.clone();
         side_col = side_col.child(
@@ -4155,364 +3424,6 @@ impl Workbench {
             .child(facts)
             .child(two_col_layout(two_cols, main_col, side_col))
             .when_some(related_items, |el, section| el.child(section))
-    }
-
-    fn render_live_market_plugin_install_preview_card(
-        &self,
-        preview: &LivePluginInstallPreview,
-        installing: bool,
-        cx: &mut gpui::Context<Self>,
-    ) -> Div {
-        let t = self.theme;
-        let heading = if preview.replaces {
-            if t.zh {
-                format!("替换安装：{}", preview.title)
-            } else {
-                format!("Replace {}", preview.title)
-            }
-        } else if t.zh {
-            format!("安装：{}", preview.title)
-        } else {
-            format!("Install {}", preview.title)
-        };
-
-        let meta_line = crate::market_live::install::preview_meta_line(preview, t);
-        let can_confirm = preview.installable && preview.handle.is_some();
-        let listing_retry = preview.listing_id.clone();
-
-        let mut card = card_surface(t)
-            .p(px(16.))
-            .gap(px(12.))
-            .when(!preview.installable || preview.recall.is_some(), |el| {
-                el.border_color(t.c("tone-red-edge"))
-            })
-            .child(
-                row()
-                    .w_full()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap(px(8.))
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(3.))
-                            .child(
-                                row()
-                                    .flex_wrap()
-                                    .gap(px(6.))
-                                    .child(icon("Shield01Icon", 15., t.c("shell-ink")))
-                                    .child(
-                                        div()
-                                            .text_size(px(14.5))
-                                            .font_weight(text_medium(&heading))
-                                            .text_color(t.c("shell-strong"))
-                                            .child(heading),
-                                    )
-                                    .when(preview.official, |el| el.child(verified_badge(t))),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(t.c("shell-muted"))
-                                    .child(meta_line),
-                            ),
-                    )
-                    .child(if can_confirm {
-                        status_pill(
-                            t,
-                            if preview.recall.is_some() {
-                                t.tr("Recalled", "已召回")
-                            } else {
-                                t.tr("Ready to install", "待确认安装")
-                            },
-                            if preview.recall.is_some() {
-                                PillTone::Bad
-                            } else {
-                                PillTone::Info
-                            },
-                        )
-                    } else {
-                        status_pill(t, t.tr("Blocked", "已阻止"), PillTone::Bad)
-                    }),
-            )
-            .child(crate::market_live::install::render_plugin_preview_sections(
-                preview, t,
-            ));
-
-        if let Some(code) = &self.live_market.install_error {
-            card = card.child(
-                row()
-                    .w_full()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap(px(8.))
-                    .px(px(12.))
-                    .py(px(10.))
-                    .rounded(px(8.))
-                    .bg(t.c("tone-red-fill"))
-                    .border_1()
-                    .border_color(t.c("tone-red-edge"))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(12.5))
-                            .text_color(t.c("tone-red"))
-                            .child(market_error_label(code, t)),
-                    )
-                    .when(!listing_retry.is_empty(), |r| {
-                        r.child(
-                            button_base(
-                                "live-mkt-install-reinspect",
-                                t.tr("Re-inspect", "重新预检"),
-                                Some("RefreshIcon"),
-                                BtnVariant::Secondary,
-                                BtnSize::Sm,
-                                t,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.request_live_plugin_inspect(listing_retry.clone(), cx);
-                                },
-                            )),
-                        )
-                    }),
-            );
-        }
-
-        let confirm_variant = if preview.recall.is_some() {
-            BtnVariant::Danger
-        } else {
-            BtnVariant::Primary
-        };
-        let confirm_label =
-            crate::market_live::install::preview_confirm_button_label(preview, installing, t);
-
-        card = card.child(
-            row()
-                .w_full()
-                .justify_end()
-                .flex_wrap()
-                .gap(px(8.))
-                .pt(px(6.))
-                .border_t_1()
-                .border_color(t.c("border-subtle"))
-                .child(
-                    button_base(
-                        "live-mkt-preview-cancel",
-                        if can_confirm {
-                            t.tr("Cancel", "取消")
-                        } else {
-                            t.tr("Dismiss", "关闭预览")
-                        },
-                        None,
-                        BtnVariant::Ghost,
-                        BtnSize::Sm,
-                        t,
-                    )
-                    .when(installing, |el| el.opacity(0.5))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if !this.live_market.has_install_pending() {
-                            this.discard_live_plugin_preview(cx);
-                        }
-                    })),
-                )
-                .when(can_confirm, |el| {
-                    el.child(
-                        button_base(
-                            "live-mkt-preview-confirm",
-                            confirm_label.clone(),
-                            Some("Tick02Icon"),
-                            confirm_variant,
-                            BtnSize::Sm,
-                            t,
-                        )
-                        .when(installing, |el| el.opacity(0.5))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.confirm_live_plugin_install(cx);
-                        })),
-                    )
-                }),
-        );
-
-        card
-    }
-
-    fn render_live_market_plugin_uninstall_card(
-        &self,
-        plugin: &LiveInstalledPlugin,
-        uninstalling: bool,
-        cx: &mut gpui::Context<Self>,
-    ) -> Div {
-        let t = self.theme;
-        let version_label = plugin.version.as_ref().map_or_else(
-            || t.tr("unversioned", "无版本号").to_owned(),
-            |v| format!("v{v}"),
-        );
-
-        let mut removed_parts: Vec<String> = Vec::new();
-        let counts = [
-            (plugin.skills_count, t.tr("skill(s)", "项技能")),
-            (plugin.servers_count, t.tr("MCP server(s)", "个 MCP 服务")),
-            (plugin.workflows_count, t.tr("workflow(s)", "个工作流")),
-            (plugin.commands_count, t.tr("command(s)", "条命令")),
-            (plugin.roles_count, t.tr("role(s)", "个角色")),
-            (plugin.themes_count, t.tr("theme(s)", "套主题")),
-            (plugin.templates_count, t.tr("template(s)", "个模板")),
-            (plugin.tools_count, t.tr("tool(s)", "个工具")),
-            (
-                plugin.secrets_set_count,
-                t.tr("stored secret(s)", "项已存密钥"),
-            ),
-        ];
-        for (count, label) in counts {
-            if count > 0 {
-                removed_parts.push(format!("{count} {label}"));
-            }
-        }
-        let impact_line = if removed_parts.is_empty() {
-            t.tr(
-                "Removes the plugin files and host registration from this machine. You can undo briefly right after uninstalling to restore settings and secrets.",
-                "将从此设备移除该插件文件及宿主机注册记录；卸载后可在短暂窗口内一键撤销并恢复设置与密钥。",
-            )
-            .to_owned()
-        } else if t.zh {
-            format!(
-                "将同时移除此插件附带的：{}，以及插件目录与宿主机注册记录。卸载后可在短暂窗口内一键撤销恢复。",
-                removed_parts.join("、")
-            )
-        } else {
-            format!(
-                "Will remove bundled items ({}) along with the plugin folder and host record. You can undo briefly right after uninstalling.",
-                removed_parts.join(", ")
-            )
-        };
-
-        let mut card = card_surface(t)
-            .p(px(16.))
-            .gap(px(10.))
-            .border_color(t.c("tone-red-edge"))
-            .child(
-                row()
-                    .w_full()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap(px(8.))
-                    .child(
-                        row()
-                            .gap(px(6.))
-                            .child(icon("Shield01Icon", 15., t.c("tone-red")))
-                            .child(
-                                div()
-                                    .text_size(px(14.5))
-                                    .font_weight(text_medium(
-                                        t.tr("Confirm uninstall", "确认卸载插件"),
-                                    ))
-                                    .text_color(t.c("shell-strong"))
-                                    .child(t.tr("Confirm uninstall", "确认卸载插件")),
-                            ),
-                    )
-                    .child(status_pill(
-                        t,
-                        format!("{} · {version_label}", plugin.title),
-                        PillTone::Bad,
-                    )),
-            )
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .line_height(px(18.5))
-                    .text_color(t.c("shell-text"))
-                    .child(impact_line),
-            );
-
-        if !plugin.active_memory_layers.is_empty() {
-            let layers = plugin.active_memory_layers.join(", ");
-            let mem_warn = if t.zh {
-                format!(
-                    "注意：此插件当前正为以下记忆层提供存储：{layers}。卸载后这些记忆层将恢复为 Oinas 内置存储。"
-                )
-            } else {
-                format!(
-                    "Warning: this plugin currently backs active memory layers ({layers}). Uninstalling reverts those layers to Oinas's built-in memory store."
-                )
-            };
-            card = card.child(
-                div()
-                    .w_full()
-                    .px(px(12.))
-                    .py(px(10.))
-                    .rounded(px(8.))
-                    .bg(t.c("tone-amber-fill"))
-                    .border_1()
-                    .border_color(t.c("tone-amber-edge"))
-                    .text_size(px(12.5))
-                    .line_height(px(18.5))
-                    .text_color(t.c("tone-amber"))
-                    .child(mem_warn),
-            );
-        }
-
-        if let Some(code) = &self.live_market.uninstall_error {
-            card = card.child(
-                div()
-                    .w_full()
-                    .px(px(12.))
-                    .py(px(10.))
-                    .rounded(px(8.))
-                    .bg(t.c("tone-red-fill"))
-                    .border_1()
-                    .border_color(t.c("tone-red-edge"))
-                    .text_size(px(12.5))
-                    .text_color(t.c("tone-red"))
-                    .child(market_error_label(code, t)),
-            );
-        }
-
-        card.child(
-            row()
-                .w_full()
-                .justify_end()
-                .flex_wrap()
-                .gap(px(8.))
-                .pt(px(6.))
-                .border_t_1()
-                .border_color(t.c("border-subtle"))
-                .child(
-                    button_base(
-                        "live-mkt-uninstall-cancel",
-                        t.tr("Cancel", "取消"),
-                        None,
-                        BtnVariant::Ghost,
-                        BtnSize::Sm,
-                        t,
-                    )
-                    .when(uninstalling, |el| el.opacity(0.5))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if !this.live_market.has_uninstall_pending() {
-                            this.cancel_live_plugin_uninstall(cx);
-                        }
-                    })),
-                )
-                .child(
-                    button_base(
-                        "live-mkt-uninstall-confirm",
-                        if uninstalling {
-                            t.tr("Uninstalling…", "卸载中…")
-                        } else {
-                            t.tr("Uninstall plugin", "确认卸载")
-                        },
-                        None,
-                        BtnVariant::Danger,
-                        BtnSize::Sm,
-                        t,
-                    )
-                    .when(uninstalling, |el| el.opacity(0.5))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.confirm_live_plugin_uninstall(cx);
-                    })),
-                ),
-        )
     }
 }
 
@@ -4739,36 +3650,6 @@ fn render_live_mcp_instances_card(
                     )
             })),
     )
-}
-
-fn controlled_plugin_preview_notice(t: Theme) -> Div {
-    card_surface(t)
-        .p(px(14.))
-        .gap(px(6.))
-        .child(
-            row()
-                .gap(px(6.))
-                .child(icon("Shield01Icon", 14., t.c("shell-muted")))
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .font_weight(text_medium(
-                            t.tr("Inspect before install", "安装前完整预检"),
-                        ))
-                        .text_color(t.c("shell-ink"))
-                        .child(t.tr("Inspect before install", "安装前完整预检")),
-                ),
-        )
-        .child(
-            div()
-                .text_size(px(12.5))
-                .line_height(px(18.5))
-                .text_color(t.c("shell-muted"))
-                .child(t.tr(
-                    "Nothing is installed or executed until you confirm. Inspection reveals every bundled item, MCP server, script permission, native program, required dependency, and any security recall notice.",
-                    "在你确认前不会安装或运行任何代码。预检会完整列出所有附带组件、MCP 服务、脚本权限、原生程序、所需依赖以及安全召回告警，只需确认一次即可完成安装。",
-                )),
-        )
 }
 
 fn two_col_layout(two_cols: bool, main_col: Div, side_col: Div) -> Div {

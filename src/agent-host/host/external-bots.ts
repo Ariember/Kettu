@@ -45,8 +45,8 @@ export class HostExternalBots {
       arch: process.arch,
       agents: {
         addExternalAgent: (agentId, def) => agents().addExternalAgent(agentId, def),
-        removePluginAgent: async (agentId) => {
-          await agents().removePluginAgent(agentId)
+        removeExternalAgent: async (agentId) => {
+          await agents().removeExternalAgent(agentId)
           await deps.removed(agentId)
         },
         ensureReady: (agentId) => agents().ensureReady(agentId),

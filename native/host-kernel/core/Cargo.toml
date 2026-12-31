@@ -9,7 +9,8 @@ description = "Shared pure-Rust services for Kettu host and desktop crates"
 
 [features]
 tokio-process = ["dep:tokio"]
-desktop = ["dep:notify", "dep:base64", "dep:encoding_rs", "dep:flate2", "dep:getrandom", "dep:rusqlite", "dep:regex", "dep:sha2", "dep:tempfile", "dep:time"]
+remote = ["dep:base64", "dep:flate2", "dep:sha2"]
+desktop = ["remote", "dep:notify", "dep:encoding_rs", "dep:getrandom", "dep:jiff", "dep:rusqlite", "dep:regex", "dep:tempfile", "dep:time", "dep:unicode-normalization", "dep:zstd"]
 
 [dependencies]
 base64 = { version = "0.22", optional = true }
@@ -17,16 +18,20 @@ encoding_rs = { version = "0.8", optional = true }
 flate2 = { version = "1", optional = true }
 getrandom = { version = "0.3", optional = true }
 rusqlite = { version = "0.43", features = ["bundled", "functions"], optional = true }
+jiff = { version = "0.2.46", optional = true }
 memchr = "2"
 notify = { version = "9", optional = true }
 regex = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+unicode-normalization = { version = "0.1.25", optional = true }
 unicode-segmentation = "1"
 unicode-width = "0.2"
 sha2 = { version = "0.10", optional = true }
 tempfile = { version = "3", optional = true }
 time = { version = "0.3.55", features = ["local-offset"], optional = true }
+
+zstd = { version = "0.13", default-features = false, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 tokio = { version = "1", features = ["process"], optional = true }

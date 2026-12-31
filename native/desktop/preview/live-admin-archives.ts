@@ -1,6 +1,6 @@
 // Settings owns a separate, host-scoped cursor. Sidebar pages and their row
 // handles remain unchanged while this list is filtered, grouped or restored.
-import { randomInt, randomUUID } from 'node:crypto'
+import { createHash, randomInt, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import {
   hasActiveBackgroundWork,
@@ -8,11 +8,8 @@ import {
   type SessionSummary,
 } from '@shared/agent-host'
 import { harnessOf, isAgentId, type AgentId } from '@shared/agents'
-import { readJsonFile, writeFileAtomic } from '../../../src/host-services/json-file'
-import { checkStore } from './live-account'
 import { redactLogText } from '@shared/log/process-log'
 import { longEnough, queryWords } from '@shared/search-fold'
-import { sameProjectPath } from './live-projects'
 import type { ThreadEntry } from '@shared/thread'
 import type { TaskSummary } from '@shared/workflow'
 import type { ServiceContext } from './live-services'
@@ -66,6 +63,153 @@ const QUERY_UNITS = 200
 const REVIEW_MS = 60_000
 // Inactive search grants expire even if the overlay closed without a follow-up request.
 const SEARCH_GRANT_MS = 5 * 60_000
+const MAX_SEARCH_ARCHIVES_ITEMS = 150
+const MAX_SEARCH_ARCHIVES_BYTES = 1024 * 1024
+const MAX_SEARCH_PROJECT_BYTES = 4096
+const MAX_SEARCH_KEY = 0xffff_ffff_ffff
+const SHA256_HEX = /^[0-9a-f]{64}$/
+
+export interface SearchArchiveGrantResume {
+  key: number
+  id: string
+  signature: string
+  ancestor?: string
+  agent: AgentId
+  project: string
+}
+
+export interface SearchArchiveHistoryResume {
+  key: number
+  older: number
+}
+
+export interface SearchArchivesResume {
+  revision: number
+  ttlMs: number
+  items: SearchArchiveGrantResume[]
+  history?: SearchArchiveHistoryResume
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
+function parseSearchArchives(value: unknown): SearchArchivesResume {
+  if (!isPlainObject(value)) throw new Error('Invalid search archives')
+  for (const key of Object.keys(value)) {
+    if (key !== 'revision' && key !== 'ttlMs' && key !== 'items' && key !== 'history') {
+      throw new Error('Invalid search archives')
+    }
+  }
+  const { revision, ttlMs, items: rawItems } = value
+  if (!validCount(revision) || revision < 1) throw new Error('Invalid search archives')
+  if (!validCount(ttlMs) || ttlMs > SEARCH_GRANT_MS) throw new Error('Invalid search archives')
+  if (
+    !Array.isArray(rawItems) ||
+    rawItems.length < 1 ||
+    rawItems.length > MAX_SEARCH_ARCHIVES_ITEMS
+  ) {
+    throw new Error('Invalid search archives')
+  }
+  const seenKeys = new Set<number>()
+  const items: SearchArchiveGrantResume[] = []
+  let approxBytes = 64
+  for (const raw of rawItems) {
+    if (!isPlainObject(raw)) throw new Error('Invalid search archives')
+    for (const field of Object.keys(raw)) {
+      if (
+        field !== 'key' &&
+        field !== 'id' &&
+        field !== 'signature' &&
+        field !== 'ancestor' &&
+        field !== 'agent' &&
+        field !== 'project'
+      ) {
+        throw new Error('Invalid search archives')
+      }
+    }
+    const { key, id, signature: sig, agent, project } = raw
+    if (!validCount(key) || key < 1 || key > MAX_SEARCH_KEY || seenKeys.has(key)) {
+      throw new Error('Invalid search archives')
+    }
+    if (typeof id !== 'string' || parseEntryId(id) !== id) {
+      throw new Error('Invalid search archives')
+    }
+    if (typeof sig !== 'string' || !SHA256_HEX.test(sig)) {
+      throw new Error('Invalid search archives')
+    }
+    let ancestor: string | undefined
+    if (Object.hasOwn(raw, 'ancestor')) {
+      if (
+        typeof raw.ancestor !== 'string' ||
+        !SHA256_HEX.test(raw.ancestor) ||
+        raw.ancestor === sig
+      ) {
+        throw new Error('Invalid search archives')
+      }
+      ancestor = raw.ancestor
+    }
+    if (typeof agent !== 'string' || !isAgentId(agent) || harnessOf(agent) === 'fake-agent') {
+      throw new Error('Invalid search archives')
+    }
+    if (
+      typeof project !== 'string' ||
+      /[\p{Cc}\ud800-\udfff]/u.test(project) ||
+      Buffer.byteLength(project, 'utf8') > MAX_SEARCH_PROJECT_BYTES
+    ) {
+      throw new Error('Invalid search archives')
+    }
+    approxBytes +=
+      128 + id.length + sig.length + (ancestor?.length ?? 0) + agent.length + project.length
+    if (approxBytes > MAX_SEARCH_ARCHIVES_BYTES) throw new Error('Invalid search archives')
+    seenKeys.add(key)
+    items.push({
+      key,
+      id,
+      signature: sig,
+      ...(ancestor !== undefined ? { ancestor } : {}),
+      agent,
+      project,
+    })
+  }
+  let history: SearchArchiveHistoryResume | undefined
+  if (Object.hasOwn(value, 'history')) {
+    const rawHistory = value.history
+    if (!isPlainObject(rawHistory)) throw new Error('Invalid search archives')
+    for (const field of Object.keys(rawHistory)) {
+      if (field !== 'key' && field !== 'older') throw new Error('Invalid search archives')
+    }
+    if (
+      !validCount(rawHistory.key) ||
+      !seenKeys.has(rawHistory.key) ||
+      !validCount(rawHistory.older)
+    ) {
+      throw new Error('Invalid search archives')
+    }
+    history = { key: rawHistory.key, older: rawHistory.older }
+  }
+  if (ttlMs === 0) {
+    if (!history || items.length !== 1 || items[0]!.key !== history.key) {
+      throw new Error('Invalid search archives')
+    }
+  }
+  const normalized: SearchArchivesResume = {
+    revision,
+    ttlMs,
+    items,
+    ...(history !== undefined ? { history } : {}),
+  }
+  if (Buffer.byteLength(JSON.stringify(normalized), 'utf8') > MAX_SEARCH_ARCHIVES_BYTES) {
+    throw new Error('Invalid search archives')
+  }
+  return normalized
+}
+
+export function validateSearchArchives(value: unknown): void {
+  parseSearchArchives(value)
+}
 
 function validCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
@@ -100,20 +244,24 @@ function projectLabel(path: string | null) {
   return cleanLabel(path.split(/[\\/]/).filter(Boolean).at(-1))
 }
 function signature(s: SessionSummary) {
-  return JSON.stringify([
-    s.id,
-    s.origin,
-    s.parentId,
-    s.agentId,
-    s.projectPath,
-    s.projectOwner,
-    s.scratch,
-    s.archivedAt,
-    s.updatedAt,
-    s.title,
-    s.bot?.botId,
-    s.bot?.requestId,
-  ])
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        s.id,
+        s.origin,
+        s.parentId,
+        s.agentId,
+        s.projectPath,
+        s.projectOwner,
+        s.scratch,
+        s.archivedAt,
+        s.updatedAt,
+        s.title,
+        s.bot?.botId,
+        s.bot?.requestId,
+      ]),
+    )
+    .digest('hex')
 }
 
 function archiveRoot(
@@ -191,9 +339,77 @@ export class ArchivedLibrary {
     this.projectRows.clear()
     this.searchRows.clear()
     this.archivedTasks.clear()
+    this.searchExpires = 0
     this.history = undefined
     this.review = undefined
     this.removal = undefined
+  }
+
+  hasActiveState(): boolean {
+    if (this.closed) return false
+    if (
+      this.applying ||
+      this.reviewing ||
+      this.rows.size > 0 ||
+      this.projectRows.size > 0 ||
+      this.archivedTasks.size > 0
+    ) {
+      return true
+    }
+    const now = Date.now()
+    if (this.review !== undefined && now < this.review.expires) return true
+    if (this.removal !== undefined && now < this.removal.expires) return true
+    if (this.searchRows.size > 0 && now < this.searchExpires) return true
+    if (this.history !== undefined) {
+      if (!this.searchRows.has(this.history.key)) return true
+      if (this.history.rows.length > 0 || this.history.older !== null) return true
+    }
+    return false
+  }
+
+  // Restores read-only archive search grants exported by the local Rust search
+  // service so an already-shown overlay or opened transcript can continue
+  // read(older: false/true) on the same (key, revision) after sidecar wake.
+  // Never populates rows, projectRows, review, removal or archivedTasks.
+  restoreSearchArchives(value: unknown): void {
+    const parsed = parseSearchArchives(value)
+    if (this.closed) throw new PreviewError('session_closed')
+    if (this.applying) throw new PreviewError('session_busy')
+    if (
+      (this.rows.size > 0 || this.projectRows.size > 0) &&
+      this.revision !== 0 &&
+      this.revision !== parsed.revision
+    ) {
+      throw new PreviewError('conflict')
+    }
+    let maxKey = this.nextKey
+    for (const item of parsed.items) {
+      if (this.rows.has(item.key) || this.projectRows.has(item.key)) {
+        throw new PreviewError('conflict')
+      }
+      if (item.key > maxKey) maxKey = item.key
+    }
+    const hadSearchHistory = this.history !== undefined && this.searchRows.has(this.history.key)
+    this.searchRows.clear()
+    for (const item of parsed.items) {
+      this.searchRows.set(item.key, {
+        id: item.id,
+        signature: item.signature,
+        ...(item.ancestor !== undefined ? { ancestor: item.ancestor } : {}),
+        agent: item.agent,
+        project: item.project,
+        subSessions: 0,
+        deletable: false,
+      })
+    }
+    this.revision = parsed.revision
+    this.nextKey = maxKey
+    this.searchExpires = parsed.ttlMs > 0 ? Date.now() + parsed.ttlMs : 0
+    if (parsed.history !== undefined) {
+      this.history = { key: parsed.history.key, older: parsed.history.older, rows: [] }
+    } else if (hadSearchHistory) {
+      this.history = undefined
+    }
   }
 
   private current(generation: number) {
@@ -221,6 +437,10 @@ export class ArchivedLibrary {
 
   private async loadGroup(): Promise<Group> {
     if (this.group) return this.group
+    const [{ checkStore }, { readJsonFile }] = await Promise.all([
+      import('./live-account'),
+      import('../../../src/host-services/json-file'),
+    ])
     await checkStore(this.groupFile)
     const saved = await readJsonFile(this.groupFile)
     if (saved.kind === 'missing') return 'date'
@@ -324,6 +544,7 @@ export class ArchivedLibrary {
       throw new PreviewError('conflict')
     const generation = ++this.generation
     this.searchRows.clear()
+    this.searchExpires = 0
     this.history = undefined
     this.review = undefined
     this.removal = undefined
@@ -478,6 +699,7 @@ export class ArchivedLibrary {
     )
       throw new PreviewError('invalid_request')
     this.searchRows.clear()
+    this.searchExpires = 0
     this.history = undefined
     this.review = undefined
     this.removal = undefined
@@ -581,7 +803,9 @@ export class ArchivedLibrary {
       (!older || this.history?.key !== key) &&
       Date.now() >= this.searchExpires
     ) {
+      if (this.history && this.searchRows.has(this.history.key)) this.history = undefined
       this.searchRows.clear()
+      this.searchExpires = 0
       throw new PreviewError('conflict')
     }
     const target = this.rows.get(key) ?? this.projectRows.get(key) ?? this.searchRows.get(key)
@@ -642,7 +866,8 @@ export class ArchivedLibrary {
     const directory = this.ctx.projectDirectory
     const saved = directory?.forUnarchive(handle)
     if (!saved || !directory || directory.remote) throw new PreviewError('operation_restricted')
-    const [sessions, projects] = await Promise.all([
+    const [{ sameProjectPath }, sessions, projects] = await Promise.all([
+      import('./live-projects'),
       this.ctx.port.request('sessions.list', {}),
       this.ctx.port.request('projects.list', undefined),
     ])
@@ -843,9 +1068,11 @@ export class ArchivedLibrary {
     if (request.request === 'cancel') {
       exact(request, 'revision')
       this.searchRows.clear()
+      this.searchExpires = 0
       return { action: 'archives', request: 'cancel', revision: this.revision }
     }
     this.searchRows.clear()
+    this.searchExpires = 0
     if (request.request === 'project') return this.project(request, generation)
     this.applying = true
     try {
@@ -889,7 +1116,10 @@ export class ArchivedLibrary {
           throw new PreviewError('conflict')
         await this.ctx.port.request('projects.remove', { path: confirmed.path })
         this.current(generation)
-        const remaining = await this.ctx.port.request('projects.list', undefined)
+        const [{ sameProjectPath }, remaining] = await Promise.all([
+          import('./live-projects'),
+          this.ctx.port.request('projects.list', undefined),
+        ])
         this.current(generation)
         if (
           !Array.isArray(remaining) ||
@@ -908,6 +1138,11 @@ export class ArchivedLibrary {
         exact(request, 'revision', 'group')
         if (request.group !== 'date' && request.group !== 'project')
           throw new PreviewError('invalid_request')
+        const [{ checkStore }, { writeFileAtomic }] = await Promise.all([
+          import('./live-account'),
+          import('../../../src/host-services/json-file'),
+        ])
+        this.current(generation)
         await checkStore(this.groupFile)
         this.current(generation)
         await writeFileAtomic(this.groupFile, JSON.stringify(request.group), 0o600)

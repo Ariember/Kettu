@@ -7,12 +7,9 @@
 // value never leaves the host.
 
 import type { CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js'
-import { isAgentId, type AgentId } from '@shared/agents'
 import { CONTROL_WAIT_MS } from '@shared/control'
 import type { SettingFacts, SettingsSnapshot } from '@shared/host-control'
-import type { ModeRank } from '@shared/permission-modes'
 import type { Platform } from '@shared/platform'
-import { TOOL_CLOSED } from '@shared/plugin-tools'
 import { lockedNow } from '@shared/proxy-text'
 import type { SettingsFile, SettingsPatch } from '@shared/settings'
 import type { GateAction, GateDecision } from '../permission-gates'
@@ -22,7 +19,6 @@ import {
   changeable,
   coerce,
   keywordKeys,
-  literalWords,
   mergePatches,
   optionsOf,
   optionWords,
@@ -40,17 +36,9 @@ import {
   type SettingScalar,
   type CatalogSection,
 } from '@shared/settings-catalog'
-import {
-  closedSetting,
-  NO_WIDER_THAN_AUTO,
-  pluginAccess,
-  startModeRank,
-} from '@shared/settings-plugins'
 import type { SettingChangeItem, SettingsChangeOutcome } from '@shared/thread'
 import { matchesWords } from '@shared/word-match'
 import type { Caller } from '../artifacts/tools'
-import { callingPlugin } from '../session-tools/plugin-caller'
-import { widerThanAllowed } from '../sessions/plugin-steering'
 
 export const FIND_SETTINGS = 'find_settings'
 export const OPEN_SETTINGS = 'open_settings'
@@ -184,8 +172,6 @@ export interface LocalFacts {
   agents: CatalogContext['agents']
   harnesses: CatalogContext['harnesses']
   modes: CatalogContext['modes']
-  plugins: CatalogContext['plugins']
-  memoryBackends?: CatalogContext['memoryBackends']
   facts: SettingFacts
 }
 
@@ -195,15 +181,6 @@ export interface SettingsToolsDeps {
   read(): Promise<SettingsSnapshot>
   /** Applies a patch with the Settings page's checks; throws the owner's reason when refused. */
   apply(patch: SettingsPatch): Promise<SettingsSnapshot>
-  /** Sets a setting a plugin declares, kept in the plugin's own record; throws why it cannot. */
-  setPluginSetting(pluginId: string, key: string, value: SettingScalar): Promise<void>
-  /**
-   * How far the user lets a plugin's sessions with the agent go. It follows the start mode a plugin
-   * may change, so without this check a plugin could let itself go further.
-   */
-  pluginCeiling?(pluginId: string, agentId: AgentId): Promise<ModeRank>
-  /** Updates a MemoryService routing setting (`memory.defaultBackend` / `memory.layerOverrides.*`). */
-  setMemorySetting?(id: SettingId, value: SettingScalar): Promise<void>
   local(): Promise<LocalFacts>
   /**
    * Whether the session may apply non-sensitive settings directly without a card: an owner-direct
@@ -275,7 +252,6 @@ function sectionTitle(section: CatalogSection): string {
  * section, and by its own name too when it is a page of its own there.
  */
 function sectionWords(section: CatalogSection, words: Words): string {
-  if (section === 'marketplace') return words(sectionTitle(section))
   const place = settingsPlace(section, null)
   const shown = words(sectionTitle(place.section))
   return place.item === section ? `${shown} › ${words(sectionTitle(section))}` : shown
@@ -302,11 +278,6 @@ function fields(input: unknown, allowed: readonly string[]): Record<string, unkn
   const unknown = Object.keys(o).find((key) => !allowed.includes(key))
   if (unknown !== undefined) throw new Refusal(`Unknown argument ${unknown}.`)
   return o
-}
-
-/** A plugin asks nobody, so the rows that keep the user safe are closed to it. */
-function isPlugin(caller: Caller): boolean {
-  return caller.external?.transport === 'plugin'
 }
 
 /** Keys in a fixed order, so two equal objects read the same. */
@@ -347,7 +318,7 @@ export class SettingsTools {
     try {
       switch (name) {
         case FIND_SETTINGS:
-          return await this.find(caller, input)
+          return await this.find(input)
         case OPEN_SETTINGS:
           return await this.openRow(caller, input)
         case CHANGE_SETTINGS:
@@ -368,57 +339,26 @@ export class SettingsTools {
     const ctx = this.context(snapshot, local)
     const facts = { ...snapshot.facts, ...local.facts }
     const changes: { row: Row; to: SettingScalar }[] = []
-    const plugins: { row: Row; to: SettingScalar }[] = []
-    const memoryItems: { row: Row; to: SettingScalar }[] = []
     for (const item of items) {
       const row = this.rowOf(item.id, ctx)
-      if (
-        !row ||
-        !(row.entry.patch || row.entry.store === 'plugin' || row.entry.store === 'memory')
-      ) {
+      if (!row?.entry.patch) {
         throw new Refusal(`${item.name} can no longer be undone here.`)
       }
       const now = this.valueOf(row, snapshot, facts) ?? null
       if (!sameValue(now, item.to.value)) {
         throw new StaleUndo(`${item.place} › ${item.name} changed again since.`)
       }
-      if (row.entry.store === 'plugin') plugins.push({ row, to: item.from.value })
-      else if (row.entry.store === 'memory') memoryItems.push({ row, to: item.from.value })
-      else changes.push({ row, to: item.from.value })
+      changes.push({ row, to: item.from.value })
     }
-    await this.applyAll(filePatches(changes, snapshot.file), plugins, memoryItems)
+    await this.applyItems(changes, snapshot)
   }
 
-  /** Applies what the rows are to hold, to the settings file, plugin records, and memory routing. */
-  private applyItems(
+  private async applyItems(
     items: { row: Row; to: SettingScalar }[],
     snapshot: SettingsSnapshot,
   ): Promise<void> {
-    const plugins = items.filter(({ row }) => row.entry.store === 'plugin')
-    const memoryItems = items.filter(({ row }) => row.entry.store === 'memory')
-    const changes = items.filter(
-      ({ row }) => row.entry.store !== 'plugin' && row.entry.store !== 'memory',
-    )
-    return this.applyAll(filePatches(changes, snapshot.file), plugins, memoryItems)
-  }
-
-  /** Applies the file's patches, plugin settings, and memory backend routing settings. */
-  private async applyAll(
-    patches: SettingsPatch[],
-    plugins: { row: Row; to: SettingScalar }[],
-    memoryItems: { row: Row; to: SettingScalar }[] = [],
-  ): Promise<void> {
+    const patches = filePatches(items, snapshot.file)
     if (patches.length > 0) await this.deps.apply(mergePatches(patches))
-    for (const { row, to } of plugins) {
-      const at = row.item!.indexOf(':')
-      await this.deps.setPluginSetting(row.item!.slice(0, at), row.item!.slice(at + 1), to)
-    }
-    for (const { row, to } of memoryItems) {
-      if (!this.deps.setMemorySetting) {
-        throw new Refusal('Memory backend routing cannot be changed on this host.')
-      }
-      await this.deps.setMemorySetting(row.id, to)
-    }
   }
 
   /** The catalog's context on this host, from the owner's snapshot and what the host knows. */
@@ -430,8 +370,6 @@ export class SettingsTools {
       agents: local.agents,
       harnesses: local.harnesses,
       modes: local.modes,
-      plugins: local.plugins,
-      ...(local.memoryBackends ? { memoryBackends: local.memoryBackends } : {}),
     }
   }
 
@@ -443,14 +381,7 @@ export class SettingsTools {
     return { id: parsed.id, item: parsed.item, entry }
   }
 
-  /** How far the plugin that calls may let the agent go; the least when nothing says so. */
-  private async ceilingOf(caller: Caller, agentId: string | null): Promise<ModeRank> {
-    const pluginId = callingPlugin(caller)
-    if (pluginId === null || !isAgentId(agentId)) return 1
-    return (await this.deps.pluginCeiling?.(pluginId, agentId)) ?? 1
-  }
-
-  private async find(caller: Caller, input: unknown): Promise<CallToolResult> {
+  private async find(input: unknown): Promise<CallToolResult> {
     const o = fields(input, ['query'])
     const query = o.query === undefined || o.query === null ? '' : o.query
     if (typeof query !== 'string' || query.length > QUERY_CHARS) {
@@ -471,8 +402,7 @@ export class SettingsTools {
       )
     }
     const full = words !== '' && rows.length <= MAX_FOUND
-    const plugin = isPlugin(caller)
-    const listed = rows.map((row) => this.describe(row, ctx, snapshot, facts, full, plugin))
+    const listed = rows.map((row) => this.describe(row, ctx, snapshot, facts, full))
     const lines: string[] = []
     let section: string | null = null
     for (const row of listed) {
@@ -510,10 +440,6 @@ export class SettingsTools {
 
   private itemName(row: Row, ctx: CatalogContext): string | null {
     if (row.item === null) return null
-    if (row.entry.item === 'plugin') {
-      const id = row.item.slice(0, row.item.indexOf(':'))
-      return ctx.plugins.find((plugin) => plugin.id === id)?.title ?? id
-    }
     return (
       (row.entry.item === 'agent'
         ? ctx.agents.find((agent) => agent.id === row.item)?.name
@@ -521,17 +447,11 @@ export class SettingsTools {
     )
   }
 
-  /** A row's name: the plugin's own words for its settings, else the catalog's. */
   private nameOf(row: Row, ctx: CatalogContext, words: Words): string {
-    return (
-      literalWords(row.entry, ctx, row.item)?.name ??
-      words(platformKey(row.entry.name, ctx.platform))
-    )
+    return words(platformKey(row.entry.name, ctx.platform))
   }
 
   private descriptionOf(row: Row, ctx: CatalogContext, words: Words): string | undefined {
-    const literal = literalWords(row.entry, ctx, row.item)
-    if (literal) return literal.description
     const { entry } = row
     return entry.description
       ? words(platformKey(entry.description, ctx.platform), entry.params?.(ctx.platform))
@@ -610,21 +530,8 @@ export class SettingsTools {
   private access(
     row: Row,
     file: SettingsSnapshot['file'],
-    plugin: boolean,
   ): { may: 'yes' | 'asks' | 'no'; how: string } {
     const { entry } = row
-    const closed = plugin ? closedSetting(entry) : null
-    if (closed) {
-      return {
-        may: 'no',
-        how: `closed to plugins: ${TOOL_CLOSED[closed]}; only the user changes it, on the page`,
-      }
-    }
-    if (plugin && changeable(entry) && !lockedNow(row.id, file, row.item)) {
-      const limit = pluginAccess(entry)
-      const only = typeof limit === 'object' ? `, to ${limit.only}` : ''
-      return { may: 'yes', how: `a plugin may change it${only}; it applies at once` }
-    }
     if (changeable(entry) && !lockedNow(row.id, file, row.item)) {
       if (entry.access === 'raise') {
         return {
@@ -676,7 +583,6 @@ export class SettingsTools {
     snapshot: SettingsSnapshot,
     facts: SettingFacts,
     full: boolean,
-    plugin: boolean,
   ) {
     const { entry } = row
     const id = toolId(row.id, row.item)
@@ -687,18 +593,15 @@ export class SettingsTools {
     const place = this.place(row, ctx, t)
     const value = this.valueOf(row, snapshot, facts)
     const text = this.valueText(row, value, ctx, t)
-    const access = this.access(row, snapshot.file, plugin)
-    const limit = plugin ? pluginAccess(entry) : 'open'
+    const access = this.access(row, snapshot.file)
     const takes =
       access.may === 'no'
         ? undefined
         : entry.kind === 'choice'
-          ? optionsOf(entry, ctx, row.item)
-              .filter((o) => typeof limit !== 'object' || limit.allows(o.value, ctx, row.item))
-              .map((o) => ({
-                value: o.value,
-                label: this.label(o.label, ctx, t),
-              }))
+          ? optionsOf(entry, ctx, row.item).map((o) => ({
+              value: o.value,
+              label: this.label(o.label, ctx, t),
+            }))
           : entry.kind === 'switch'
             ? [
                 { value: true, label: t('agentSettings.on') },
@@ -773,8 +676,7 @@ export class SettingsTools {
       row: target.row,
       desktop: row.entry.part === 'desktop',
     })
-    // A plugin's settings are on its page in the Marketplace, not in Settings.
-    const where = row.entry.section === 'marketplace' ? place : `Settings › ${place}`
+    const where = `Settings › ${place}`
     const text = opened
       ? `Opened ${where} in the window that shows this session.`
       : `No Oinas desktop window shows this session now, so nothing opened. Tell the user it is in ${where}.`
@@ -813,7 +715,6 @@ export class SettingsTools {
     const local = await this.deps.local()
     const ctx = this.context(snapshot, local)
     const facts = { ...snapshot.facts, ...local.facts }
-    const plugin = isPlugin(caller)
     const seen = new Set<string>()
     const items: { row: Row; to: SettingScalar; from: SettingScalar; item: SettingChangeItem }[] =
       []
@@ -835,7 +736,7 @@ export class SettingsTools {
       seen.add(id)
       const place = this.place(row, ctx, this.deps.words)
       const name = this.nameOf(row, ctx, this.deps.words)
-      const access = this.access(row, snapshot.file, plugin)
+      const access = this.access(row, snapshot.file)
       if (access.may === 'no') {
         problems.push(`${id} (${place} › ${name}): ${access.how}.`)
         continue
@@ -844,24 +745,6 @@ export class SettingsTools {
       if ('error' in coerced) {
         problems.push(`${id} (${place} › ${name}) ${coerced.error}.`)
         continue
-      }
-      const limit = plugin ? pluginAccess(row.entry) : 'open'
-      if (typeof limit === 'object' && !limit.allows(coerced.value, ctx, row.item)) {
-        problems.push(
-          `${id} (${place} › ${name}): a plugin may set only ${limit.only}, since ` +
-            `${TOOL_CLOSED.trust}; ${JSON.stringify(coerced.value)} is not known to be one.`,
-        )
-        continue
-      }
-      if (limit === NO_WIDER_THAN_AUTO) {
-        const ceiling = await this.ceilingOf(caller, row.item)
-        const rank = startModeRank(coerced.value, ctx, row.item)
-        if (rank === null || rank > ceiling) {
-          problems.push(
-            `${id} (${place} › ${name}): ${widerThanAllowed(ceiling, String(coerced.value))}`,
-          )
-          continue
-        }
       }
       const from = this.valueOf(row, snapshot, facts) ?? null
       if (sameValue(from, coerced.value)) {

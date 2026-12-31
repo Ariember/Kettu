@@ -6,47 +6,29 @@
 //! retention, hidden Windows console creation, and bounded exit draining so
 //! closing, aborting, or a lingering `ControlPersist` FD never leaks tasks.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::io;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
+use kettu_host_core::transport::ssh::{
+    STDERR_CHUNK_BYTES, STDOUT_CHUNK_BYTES, TailBuffer, build_std_ssh_command, clamp_exit_drain_ms,
+    clamp_stderr_limit, format_spawn_error, validate_ssh_forward_args,
+};
 use napi::bindgen_prelude::{Buffer, Env, Error, PromiseRaw, Result};
 use napi_derive::napi;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
-const MAX_ARGS: usize = 1024;
-const STDOUT_CHUNK_BYTES: usize = 16 * 1024;
-const STDERR_CHUNK_BYTES: usize = 8 * 1024;
-const MIN_STDERR_BYTES: usize = 4 * 1024;
-const DEFAULT_STDERR_BYTES: usize = 256 * 1024;
-const MAX_STDERR_BYTES: usize = 1024 * 1024;
-const DEFAULT_EXIT_DRAIN_MS: u32 = 1_000;
-const MAX_EXIT_DRAIN_MS: u32 = 30_000;
-
 pub(crate) fn ssh_client(
     command: &str,
     args: &[String],
     env: Option<&BTreeMap<String, String>>,
 ) -> std::result::Result<Command, &'static str> {
-    validate_command(command)?;
-    validate_args(args)?;
-    let mut client = Command::new(command);
-    client
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    if let Some(env) = env {
-        validate_env(env)?;
-        client.env_clear().envs(env);
-    }
-    #[cfg(windows)]
-    client.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    let mut client = Command::from(build_std_ssh_command(command, args, env)?);
+    client.kill_on_drop(true);
     Ok(client)
 }
 
@@ -68,14 +50,8 @@ pub async fn spawn_ssh(
 ) -> Result<NativeSshProcess> {
     let mut cmd = ssh_client(&command, &args, env.as_ref()).map_err(Error::from_reason)?;
     validate_ssh_forward_args(&args, &purpose).map_err(Error::from_reason)?;
-    let max_stderr = max_stderr_bytes
-        .map_or(DEFAULT_STDERR_BYTES, |limit| limit as usize)
-        .clamp(MIN_STDERR_BYTES, MAX_STDERR_BYTES);
-    let exit_drain = Duration::from_millis(u64::from(
-        exit_drain_ms
-            .unwrap_or(DEFAULT_EXIT_DRAIN_MS)
-            .min(MAX_EXIT_DRAIN_MS),
-    ));
+    let max_stderr = clamp_stderr_limit(max_stderr_bytes);
+    let exit_drain = Duration::from_millis(clamp_exit_drain_ms(exit_drain_ms));
 
     let mut child = cmd
         .stdin(Stdio::piped())
@@ -317,195 +293,10 @@ async fn wait_true(rx: &mut watch::Receiver<bool>) {
     let _ = rx.wait_for(|value| *value).await;
 }
 
-struct TailBuffer {
-    bytes: VecDeque<u8>,
-    limit: usize,
-}
-
-impl TailBuffer {
-    fn new(limit: usize) -> Self {
-        Self {
-            bytes: VecDeque::with_capacity(limit.min(64 * 1024)),
-            limit,
-        }
-    }
-
-    fn push(&mut self, data: &[u8]) {
-        if self.limit == 0 || data.is_empty() {
-            return;
-        }
-        if data.len() >= self.limit {
-            self.bytes.clear();
-            self.bytes.extend(&data[data.len() - self.limit..]);
-            return;
-        }
-        let overflow = self
-            .bytes
-            .len()
-            .saturating_add(data.len())
-            .saturating_sub(self.limit);
-        if overflow > 0 {
-            self.bytes.drain(..overflow);
-        }
-        self.bytes.extend(data);
-    }
-
-    fn to_utf8_string(&self) -> String {
-        let mut raw = Vec::with_capacity(self.bytes.len());
-        let (front, back) = self.bytes.as_slices();
-        raw.extend_from_slice(front);
-        raw.extend_from_slice(back);
-        let mut start = 0usize;
-        while start < raw.len() && start < 3 && (raw[start] & 0b1100_0000) == 0b1000_0000 {
-            start += 1;
-        }
-        String::from_utf8_lossy(&raw[start..]).into_owned()
-    }
-}
-
-fn validate_command(command: &str) -> std::result::Result<(), &'static str> {
-    if command.is_empty() || command.contains(['\0', '\r', '\n']) {
-        return Err("EINVAL: Invalid SSH executable");
-    }
-    Ok(())
-}
-
-fn validate_args(args: &[String]) -> std::result::Result<(), &'static str> {
-    if args.len() > MAX_ARGS {
-        return Err("EINVAL: Too many SSH arguments");
-    }
-    for arg in args {
-        if arg.contains('\0') {
-            return Err("EINVAL: SSH argument contains a NUL byte");
-        }
-    }
-    Ok(())
-}
-
-fn validate_env(env: &BTreeMap<String, String>) -> std::result::Result<(), &'static str> {
-    for (name, value) in env {
-        if name.is_empty() || name.contains(['\0', '=']) || value.contains('\0') {
-            return Err("EINVAL: Invalid SSH environment entry");
-        }
-    }
-    Ok(())
-}
-
-fn is_loopback_forward_target(target: &str, managed: bool) -> bool {
-    let port_str = if let Some(rest) = target.strip_prefix("127.0.0.1:") {
-        rest
-    } else if let Some(rest) = target.strip_prefix("[::1]:") {
-        rest
-    } else if managed && let Some(rest) = target.strip_prefix("localhost:") {
-        rest
-    } else {
-        return false;
-    };
-    if port_str.is_empty() || port_str.starts_with('0') {
-        return false;
-    }
-    if !port_str.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
-    }
-    port_str.parse::<u16>().is_ok_and(|port| port >= 1)
-}
-
-fn ssh_option_takes_value(flag: &str) -> bool {
-    matches!(
-        flag,
-        "-B" | "-b"
-            | "-c"
-            | "-D"
-            | "-E"
-            | "-e"
-            | "-F"
-            | "-I"
-            | "-i"
-            | "-J"
-            | "-L"
-            | "-l"
-            | "-m"
-            | "-O"
-            | "-o"
-            | "-P"
-            | "-p"
-            | "-Q"
-            | "-R"
-            | "-S"
-            | "-w"
-    )
-}
-
-fn validate_ssh_forward_args(
-    args: &[String],
-    purpose: &str,
-) -> std::result::Result<(), &'static str> {
-    let managed = purpose == "managed";
-    if !matches!(purpose, "daemon" | "managed" | "command") {
-        return Err("EINVAL: Invalid SSH operation");
-    }
-    let mut forward_count = 0usize;
-    let mut index = 0usize;
-    while index < args.len() {
-        let arg = args[index].as_str();
-        if arg == "--" {
-            break;
-        }
-        if arg == "-W" {
-            let Some(target) = args.get(index + 1) else {
-                return Err("EINVAL: SSH tunnel -W option requires a destination");
-            };
-            if !is_loopback_forward_target(target, managed) {
-                return Err("EINVAL: SSH tunnel destination must be daemon loopback");
-            }
-            forward_count += 1;
-            index += 2;
-            continue;
-        }
-        if let Some(target) = arg.strip_prefix("-W") {
-            if !is_loopback_forward_target(target, managed) {
-                return Err("EINVAL: SSH tunnel destination must be daemon loopback");
-            }
-            forward_count += 1;
-            index += 1;
-            continue;
-        }
-        if ssh_option_takes_value(arg) {
-            index += 2;
-            continue;
-        }
-        index += 1;
-    }
-
-    if purpose != "command" {
-        if forward_count == 0 {
-            return Err("EINVAL: SSH tunnel requires a loopback -W destination");
-        }
-        if forward_count > 1 {
-            return Err("EINVAL: SSH tunnel accepts only one -W destination");
-        }
-    }
-    Ok(())
-}
-
-fn format_spawn_error(error: &io::Error) -> String {
-    // Never include command arguments, paths, or environment values in errors.
-    match error.kind() {
-        io::ErrorKind::NotFound => "ENOENT: SSH executable not found".to_string(),
-        io::ErrorKind::PermissionDenied => {
-            "EACCES: Permission denied starting SSH executable".to_string()
-        }
-        io::ErrorKind::InvalidInput => "EINVAL: Invalid SSH process parameters".to_string(),
-        kind => match error.raw_os_error() {
-            Some(os_code) => format!("EIO: Failed to start SSH process ({kind:?}, os {os_code})"),
-            None => format!("EIO: Failed to start SSH process ({kind:?})"),
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kettu_host_core::transport::ssh::{is_loopback_forward_target, validate_env};
 
     fn vec_strings(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| (*item).to_string()).collect()

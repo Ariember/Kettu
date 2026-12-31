@@ -58,9 +58,8 @@ export interface ProjectMcpSummary {
 export function classifyManagedServerForProject(
   server: MarketServer,
   projectPath: string,
-  options?: { pluginDisabled?: boolean },
 ): ProjectManagedMcpItem {
-  return { server, ...projectItemState(server, projectPath, options) }
+  return { server, ...projectItemState(server, projectPath) }
 }
 
 /** Turns a server on or off for one project; one that is off for everyone is returned as it is. */
@@ -95,15 +94,10 @@ export function buildProjectMcpSummary(input: {
   servers: readonly MarketServer[]
   projectPath: string
   declared: readonly ProjectDeclaredMcpServer[]
-  isPluginDisabled?: (serverId: string) => boolean
   pinnedManagedOrder?: readonly string[]
 }): ProjectMcpSummary {
-  const { servers, projectPath, isPluginDisabled, pinnedManagedOrder } = input
-  const classified = servers.map((server) =>
-    classifyManagedServerForProject(server, projectPath, {
-      pluginDisabled: isPluginDisabled?.(server.id) ?? false,
-    }),
-  )
+  const { servers, projectPath, pinnedManagedOrder } = input
+  const classified = servers.map((server) => classifyManagedServerForProject(server, projectPath))
 
   const managed = sortedForProject(
     classified,

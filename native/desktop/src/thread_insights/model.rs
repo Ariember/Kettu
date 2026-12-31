@@ -1,5 +1,5 @@
-//! Wire types, per-session state models, formatting helpers, and CJK-aware
-//! word diff for the live `insights` desktop service channel.
+//! Wire types, per-session state models, and formatting helpers for the live
+//! `insights` desktop service channel.
 #![allow(dead_code)]
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -42,22 +42,6 @@ pub(crate) enum EntryKind {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct PluginAuthor {
-    pub(crate) plugin_id: String,
-    pub(crate) plugin: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct RewrittenInfo {
-    #[serde(default)]
-    pub(crate) by: Vec<PluginAuthor>,
-    pub(crate) original: String,
-    pub(crate) sent_text: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub(crate) struct InsightEntry {
     pub(crate) entry_id: String,
     pub(crate) anchor: String,
@@ -80,8 +64,6 @@ pub(crate) struct InsightEntry {
     pub(crate) duration_ms: Option<u64>,
     #[serde(default)]
     pub(crate) at: Option<u64>,
-    #[serde(default)]
-    pub(crate) rewritten: Option<RewrittenInfo>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -152,8 +134,6 @@ pub(crate) struct FullEntry {
     pub(crate) duration_ms: Option<u64>,
     #[serde(default)]
     pub(crate) at: Option<u64>,
-    #[serde(default)]
-    pub(crate) rewritten: Option<RewrittenInfo>,
     #[serde(default)]
     pub(crate) content_items: Vec<FullContentItem>,
     #[serde(default)]
@@ -804,9 +784,6 @@ pub(crate) struct SessionInsights {
     pub(crate) thought_snapshot_seeded: bool,
     pub(crate) thread_thoughts_seeded: bool,
     pub(crate) auto_sync_inflight: bool,
-    pub(crate) expanded_rewritten: BTreeSet<String>,
-    pub(crate) sending_original: BTreeSet<String>,
-    pub(crate) sent_original: BTreeSet<String>,
     pub(crate) overview: OverviewState,
     pub(crate) outputs: OutputsState,
     pub(crate) estimates: ContextEstimatesState,
@@ -930,147 +907,6 @@ pub(super) struct WireContextEstimatesReply {
     pub(super) action: String,
     pub(super) handle: String,
     pub(super) estimates: Option<ContextEstimates>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct WireSendOriginalReply {
-    pub(super) action: String,
-    pub(super) handle: String,
-    pub(super) entry_id: String,
-    pub(super) sent: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DiffOp {
-    Equal,
-    Removed,
-    Added,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DiffPart {
-    pub(crate) op: DiffOp,
-    pub(crate) text: String,
-}
-
-fn is_cjk(ch: char) -> bool {
-    matches!(
-        ch as u32,
-        0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF
-    )
-}
-
-fn split_pieces(input: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut start: Option<usize> = None;
-    let mut mode: u8 = 0; // 1 = whitespace, 2 = word
-    for (idx, ch) in input.char_indices() {
-        let ch_mode = if ch.is_whitespace() {
-            1
-        } else if is_cjk(ch) {
-            3
-        } else {
-            2
-        };
-        if ch_mode == 3 {
-            if let Some(s) = start.take() {
-                out.push(&input[s..idx]);
-            }
-            out.push(&input[idx..idx + ch.len_utf8()]);
-            mode = 0;
-        } else if start.is_none() {
-            start = Some(idx);
-            mode = ch_mode;
-        } else if mode != ch_mode {
-            if let Some(s) = start {
-                out.push(&input[s..idx]);
-            }
-            start = Some(idx);
-            mode = ch_mode;
-        }
-    }
-    if let Some(s) = start {
-        out.push(&input[s..]);
-    }
-    out
-}
-
-/// Computes a bounded word/CJK diff matching upstream `RewrittenNote`'s inline changes view.
-pub(crate) fn word_diff(original: &str, sent: &str) -> Vec<DiffPart> {
-    if original == sent {
-        return vec![DiffPart {
-            op: DiffOp::Equal,
-            text: original.to_owned(),
-        }];
-    }
-    let a = split_pieces(original);
-    let b = split_pieces(sent);
-    // Keep DP table bounded on huge rewritten prompts so UI render never stalls.
-    if a.len().saturating_mul(b.len()) > 60_000 {
-        let mut parts = Vec::new();
-        if !original.is_empty() {
-            parts.push(DiffPart {
-                op: DiffOp::Removed,
-                text: original.to_owned(),
-            });
-        }
-        if !sent.is_empty() {
-            parts.push(DiffPart {
-                op: DiffOp::Added,
-                text: sent.to_owned(),
-            });
-        }
-        return parts;
-    }
-    let n = a.len();
-    let m = b.len();
-    let mut dp = vec![vec![0u32; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            dp[i][j] = if a[i] == b[j] {
-                dp[i + 1][j + 1] + 1
-            } else {
-                dp[i + 1][j].max(dp[i][j + 1])
-            };
-        }
-    }
-    let mut parts: Vec<DiffPart> = Vec::new();
-    let mut push_part = |op: DiffOp, slice: &str| {
-        if let Some(last) = parts.last_mut()
-            && last.op == op
-        {
-            last.text.push_str(slice);
-            return;
-        }
-        parts.push(DiffPart {
-            op,
-            text: slice.to_owned(),
-        });
-    };
-    let (mut i, mut j) = (0, 0);
-    while i < n && j < m {
-        if a[i] == b[j] {
-            push_part(DiffOp::Equal, a[i]);
-            i += 1;
-            j += 1;
-        } else if dp[i + 1][j] >= dp[i][j + 1] {
-            push_part(DiffOp::Removed, a[i]);
-            i += 1;
-        } else {
-            push_part(DiffOp::Added, b[j]);
-            j += 1;
-        }
-    }
-    while i < n {
-        push_part(DiffOp::Removed, a[i]);
-        i += 1;
-    }
-    while j < m {
-        push_part(DiffOp::Added, b[j]);
-        j += 1;
-    }
-    parts
 }
 
 pub(crate) fn format_duration(ms: u64, zh: bool) -> String {

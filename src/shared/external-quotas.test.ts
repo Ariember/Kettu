@@ -27,14 +27,14 @@ function makeLimit(overrides: Partial<PlanLimit> = {}): PlanLimit {
 }
 
 function makeCard(overrides: Partial<ExternalQuotaCard> = {}): ExternalQuotaCard {
-  const sourceKey = overrides.sourceKey ?? 'plugin:p1:gw'
+  const sourceKey = overrides.sourceKey ?? 'provider:gw-1'
   const id = overrides.id ?? 'card-1'
   return {
     key: `ext:${sourceKey}:${id}`,
     id,
     sourceKey,
-    sourceKind: 'plugin',
-    sourceTitle: 'Gateway Plugin',
+    sourceKind: 'provider',
+    sourceTitle: 'Gateway Provider',
     title: 'Claude Pro',
     brand: 'claude',
     tier: 'Pro',
@@ -52,11 +52,11 @@ function makeCard(overrides: Partial<ExternalQuotaCard> = {}): ExternalQuotaCard
 
 function makeSource(overrides: Partial<ExternalQuotaSourceRef> = {}): ExternalQuotaSourceRef {
   return {
-    sourceKey: 'plugin:p1:gw',
-    kind: 'plugin',
-    id: 'gw',
-    pluginId: 'p1',
-    title: 'Gateway Plugin',
+    sourceKey: 'provider:gw-1',
+    kind: 'provider',
+    id: 'gw-1',
+    providerId: 'gw-1',
+    title: 'Gateway Provider',
     state: 'ready',
     readAt: 1_770_000_000_000,
     error: null,
@@ -99,8 +99,8 @@ describe('canonicalQuotaBrand and quotaAccountIdentityHash', () => {
 describe('parseExternalQuotaResponse', () => {
   it('rejects non-object payloads, wrong schema version, and missing cards array', () => {
     const opts = {
-      sourceKey: 'plugin:p1:gw',
-      sourceKind: 'plugin' as const,
+      sourceKey: 'provider:gw-1',
+      sourceKind: 'provider' as const,
       sourceTitle: 'Gateway',
       now: 1_770_000_000_000,
     }
@@ -210,11 +210,11 @@ describe('reconcileExternalQuotas', () => {
       readAt: 1_770_000_100_000,
     })
     const input = {
-      externalSources: [{ hostId: null, source: makeSource({ sourceKey: 'plugin:p1:gw' }) }],
+      externalSources: [{ hostId: null, source: makeSource({ sourceKey: 'provider:gw-1' }) }],
       externalCards: [
         {
           hostId: null,
-          card: makeCard({ sourceKey: 'plugin:p1:gw', accountIdentityHash: hash }),
+          card: makeCard({ sourceKey: 'provider:gw-1', accountIdentityHash: hash }),
         },
       ],
     }
@@ -227,7 +227,7 @@ describe('reconcileExternalQuotas', () => {
 
   it('merges N external sources into one native card, picking newest reading and hiding empty source groups', () => {
     const nativeLimit = makeLimit({ usedPercent: 30, observedAt: 1_770_000_100_000 })
-    const pluginNewer = makeLimit({ usedPercent: 48, observedAt: 1_770_000_200_000 })
+    const providerNewer = makeLimit({ usedPercent: 48, observedAt: 1_770_000_200_000 })
     const httpOlder = makeLimit({ usedPercent: 25, observedAt: 1_770_000_050_000 })
 
     const res = reconcileExternalQuotas({
@@ -243,7 +243,7 @@ describe('reconcileExternalQuotas', () => {
         },
       ],
       externalSources: [
-        { hostId: null, source: makeSource({ sourceKey: 'plugin:p1:gw', title: 'Plugin A' }) },
+        { hostId: null, source: makeSource({ sourceKey: 'provider:gw-a', title: 'Provider A' }) },
         {
           hostId: null,
           source: makeSource({
@@ -258,11 +258,11 @@ describe('reconcileExternalQuotas', () => {
         {
           hostId: null,
           card: makeCard({
-            sourceKey: 'plugin:p1:gw',
-            sourceKind: 'plugin',
-            sourceTitle: 'Plugin A',
+            sourceKey: 'provider:gw-a',
+            sourceKind: 'provider',
+            sourceTitle: 'Provider A',
             accountIdentityHash: hash,
-            limits: [pluginNewer],
+            limits: [providerNewer],
             observedAt: 1_770_000_200_000,
             route: { providerId: 'gw', active: true },
           }),
@@ -288,7 +288,7 @@ describe('reconcileExternalQuotas', () => {
     expect(overlay?.readAt).toBe(1_770_000_200_000)
     expect(overlay?.mergedExternalCount).toBe(2)
     expect(overlay?.provenance).toHaveLength(3)
-    expect(overlay?.provenance.find((p) => p.winner)?.title).toBe('Plugin A')
+    expect(overlay?.provenance.find((p) => p.winner)?.title).toBe('Provider A')
     expect(overlay?.inheritedRoutes).toHaveLength(2)
 
     expect(res.totalMergedCount).toBe(2)
@@ -296,7 +296,7 @@ describe('reconcileExternalQuotas', () => {
     expect(res.groups.every((g) => g.hiddenBecauseAllMerged)).toBe(true)
   })
 
-  it('breaks equal-timestamp ties using native > provider > plugin priority', () => {
+  it('breaks equal-timestamp ties using native > provider priority', () => {
     const ts = 1_770_000_100_000
     const res = reconcileExternalQuotas({
       nativeCards: [
@@ -331,7 +331,7 @@ describe('reconcileExternalQuotas', () => {
     const res = reconcileExternalQuotas({
       nativeCards: [],
       externalSources: [
-        { hostId: null, source: makeSource({ sourceKey: 'plugin:a:src', title: 'Plugin A' }) },
+        { hostId: null, source: makeSource({ sourceKey: 'provider:a', title: 'Provider A' }) },
         {
           hostId: null,
           source: makeSource({ sourceKey: 'provider:b', kind: 'provider', title: 'Provider B' }),
@@ -341,9 +341,9 @@ describe('reconcileExternalQuotas', () => {
         {
           hostId: null,
           card: makeCard({
-            sourceKey: 'plugin:a:src',
-            sourceKind: 'plugin',
-            sourceTitle: 'Plugin A',
+            sourceKey: 'provider:a',
+            sourceKind: 'provider',
+            sourceTitle: 'Provider A',
             accountIdentityHash: hash,
             limits: [makeLimit({ usedPercent: 20, observedAt: 1_770_000_100_000 })],
             observedAt: 1_770_000_100_000,
@@ -364,7 +364,7 @@ describe('reconcileExternalQuotas', () => {
     })
 
     expect(res.totalMergedCount).toBe(1)
-    const groupA = res.groups.find((g) => g.source.sourceKey === 'plugin:a:src')
+    const groupA = res.groups.find((g) => g.source.sourceKey === 'provider:a')
     const groupB = res.groups.find((g) => g.source.sourceKey === 'provider:b')
     expect(groupA?.cards).toHaveLength(0)
     expect(groupA?.hiddenBecauseAllMerged).toBe(true)
@@ -408,12 +408,12 @@ describe('selectDenoisedExternalCards', () => {
   it('selects only pooled or route.active cards per source when present, else keeps all', () => {
     const s1Active = makeCard({
       id: 'active',
-      sourceKey: 'plugin:p1:gw',
+      sourceKey: 'provider:p1',
       route: { providerId: 'gw', active: true },
     })
     const s1Standby = makeCard({
       id: 'standby',
-      sourceKey: 'plugin:p1:gw',
+      sourceKey: 'provider:p1',
       route: { providerId: 'gw', active: false },
     })
     const s2Pool = makeCard({
@@ -425,8 +425,8 @@ describe('selectDenoisedExternalCards', () => {
       id: 'member',
       sourceKey: 'provider:p2',
     })
-    const s3OnlyA = makeCard({ id: 'a', sourceKey: 'plugin:p3:plain' })
-    const s3OnlyB = makeCard({ id: 'b', sourceKey: 'plugin:p3:plain' })
+    const s3OnlyA = makeCard({ id: 'a', sourceKey: 'provider:p3' })
+    const s3OnlyB = makeCard({ id: 'b', sourceKey: 'provider:p3' })
 
     const selected = selectDenoisedExternalCards([
       s1Active,
@@ -437,10 +437,10 @@ describe('selectDenoisedExternalCards', () => {
       s3OnlyB,
     ])
     expect(selected.map((c) => `${c.sourceKey}:${c.id}`)).toEqual([
-      'plugin:p1:gw:active',
+      'provider:p1:active',
       'provider:p2:pool',
-      'plugin:p3:plain:a',
-      'plugin:p3:plain:b',
+      'provider:p3:a',
+      'provider:p3:b',
     ])
   })
 })

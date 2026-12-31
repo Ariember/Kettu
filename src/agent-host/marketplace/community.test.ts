@@ -13,7 +13,7 @@ import type {
   VersionFile,
 } from '@shared/market-publish'
 import { setLocale } from '../i18n'
-import { checkPreviewImage } from '../plugins/icon'
+import { checkPreviewImage } from '../image-validation'
 import {
   MarketCommunityService,
   checkFileList,
@@ -369,37 +369,37 @@ describe('MarketCommunityService', () => {
     expect(await page([pkg({})], { 'echo.mcpb': 'zip' })).toMatchObject({ from: 'upload' })
   })
 
-  it('gives a plugin’s row and page its icon, and no other kind’s', async () => {
+  it('leaves out agent-plugin listings from directory, featured, and listing reads', async () => {
     const icon: MarketIcon = {
       url: '/api/v1/marketplace/listings/plugaaaa23/versions/1.0.0/icon',
       sha256: 'a'.repeat(64),
       type: 'image/png',
     }
     const plugin = listing({ id: 'plugaaaa23', slug: 'linear', kind: 'agent-plugin', icon })
-    const bare = listing({ id: 'plugbbbb23', slug: 'ntfy', kind: 'agent-plugin' })
     const skill = listing({ icon })
-    const mine = mineListing({ kind: 'agent-plugin', icon })
-    const asked: (MarketIcon | null | undefined)[] = []
+    const minePlugin = mineListing({ id: 'plugmine23', kind: 'agent-plugin', icon })
+    const mineSkill = mineListing({ id: 'skilmine23', kind: 'skill' })
     const community = service(
-      fake({ directory: [plugin, bare, skill], mine: [mine], listings: { plugaaaa23: plugin } }),
-      {
-        icon: async (ref) => {
-          asked.push(ref)
-          return ref ? 'data:image/png;base64,AAAA' : null
-        },
-      },
+      fake({
+        directory: [plugin, skill],
+        featured: [plugin, skill],
+        mine: [minePlugin, mineSkill],
+        listings: { plugaaaa23: plugin },
+      }),
     )
     const directory = await community.directory({})
-    expect(directory.items.map((item) => item.icon)).toEqual([
-      'data:image/png;base64,AAAA',
-      null,
-      undefined,
-    ])
-    expect(directory.yours.map((item) => item.icon)).toEqual(['data:image/png;base64,AAAA'])
-    expect(await community.listing('plugaaaa23')).toMatchObject({
-      icon: 'data:image/png;base64,AAAA',
+    expect(directory.items.map((item) => item.id)).toEqual([skill.id])
+    expect(directory.yours.map((item) => item.id)).toEqual([mineSkill.id])
+    // @ts-expect-error An older client can still request a retired kind.
+    expect(await community.directory({ kind: 'agent-plugin' })).toEqual({
+      signedIn: true,
+      items: [],
+      next: null,
+      yours: [],
+      error: null,
     })
-    expect(asked.filter(Boolean)).toHaveLength(3)
+    expect((await community.featured()).map((item) => item.id)).toEqual([skill.id])
+    expect(await community.listing('plugaaaa23')).toEqual({ state: 'gone' })
   })
 
   it('features only what was picked and is public, and nothing when the read fails', async () => {
@@ -467,7 +467,7 @@ describe('MarketCommunityService', () => {
     const community = service(f)
     await community.directory({ kind: 'skill' })
     await community.directory({ kind: 'skill', cursor: 'c2' })
-    await community.directory({ kind: 'agent-plugin', cursor: 'c2' })
+    await community.directory({ kind: 'theme', cursor: 'c2' })
     const pages = () => f.calls.filter((call) => call.kind === 'directory').length
     await community.directory({ kind: 'skill', cursor: 'c2' })
     expect(pages()).toBe(3)
@@ -475,7 +475,7 @@ describe('MarketCommunityService', () => {
     expect(pages()).toBe(4)
     await community.directory({ kind: 'skill', cursor: 'c2' })
     expect(pages()).toBe(5)
-    await community.directory({ kind: 'agent-plugin', cursor: 'c2' })
+    await community.directory({ kind: 'theme', cursor: 'c2' })
     expect(pages()).toBe(5)
   })
 
@@ -515,7 +515,7 @@ describe('MarketCommunityService', () => {
     expect(f.calls).toEqual([{ kind: 'directory' }])
   })
 
-  it('downloads and verifies public skills, plugins, workflows, and mcp bundles while signed out without sending install stats', async () => {
+  it('downloads and verifies public skills, workflows, and mcp bundles while signed out without sending install stats', async () => {
     const workflowYaml = `format: 1
 name: Public Flow
 description: Runs without sign-in.
@@ -530,7 +530,6 @@ steps:
     const f = fake({
       listings: {
         pubskill23: listing({ id: 'pubskill23', kind: 'skill', visibility: 'public' }),
-        pubplugi23: listing({ id: 'pubplugi23', kind: 'agent-plugin', visibility: 'public' }),
         pubworkf23: listing({
           id: 'pubworkf23',
           kind: 'workflow',
@@ -547,10 +546,6 @@ steps:
 
     const skill = await skills(community).add({ kind: 'kettu', id: 'pubskill23' })
     expect(skill.id).toBe('kettu:pubskill23')
-
-    const plugin = await community.download('pubplugi23', 'agent-plugin')
-    expect(plugin.listing.id).toBe('pubplugi23')
-    expect(plugin.files).toHaveLength(2)
 
     const bundle = await community.download('pubmcpbb23', 'mcp-server')
     expect(bundle.listing.id).toBe('pubmcpbb23')
@@ -1453,7 +1448,7 @@ steps:
         error: null,
       })
       expect(await service.publicWorkflows()).toEqual({ status: 'signed_out', items: [] })
-      expect(await service.installed()).toEqual({ plugins: [], standings: {} })
+      expect(await service.installed()).toEqual({ standings: {} })
       await expect(service.listing(sample.id)).rejects.toThrow()
       expect(call).not.toHaveBeenCalled()
 
@@ -1471,7 +1466,7 @@ steps:
       service.clearCache()
       call.mockClear()
       expect((await service.directory({})).items).toEqual([])
-      expect(await service.installed()).toEqual({ plugins: [], standings: {} })
+      expect(await service.installed()).toEqual({ standings: {} })
       expect(call).not.toHaveBeenCalled()
     })
 
@@ -1589,12 +1584,6 @@ describe('a listing opened from a link', () => {
       expect(answer.current).toBe('0.1.99')
       return answer.kettu
     }
-    const plugin = (kettu: string) =>
-      needs('agent-plugin', 'plugin.json', { extensions: { 'sh.kettu': { kettu } } })
-    expect(await plugin('>=0.2.0')).toBe('0.2.0')
-    expect(await plugin('^0.1.90')).toBeNull()
-    expect(await plugin('<0.1.50')).toBeNull()
-    expect(await plugin('nonsense')).toBeNull()
     expect(await needs('theme', 'theme.json', { minKettuVersion: '0.3.0' })).toBe('0.3.0')
     expect(await needs('theme', 'theme.json', {})).toBeNull()
   })
@@ -1727,7 +1716,7 @@ steps:
       account: () => ACCOUNT,
       kept: () => [],
       call: (async (call: MarketCall) => {
-        if (call.kind === 'listing') return listing({ kind: 'agent-plugin' })
+        if (call.kind === 'listing') return listing({ kind: 'theme' })
         if (call.kind === 'version') return { files: manifest }
         if (call.kind === 'file') {
           active += 1
@@ -1746,7 +1735,7 @@ steps:
       installWorkflow: () => Promise.reject(new Error('not used')),
     })
 
-    const result = await community.download('abcdefgh23', 'agent-plugin')
+    const result = await community.download('abcdefgh23', 'theme')
     expect(result.files).toHaveLength(32)
     expect(peak).toBe(16)
   })
@@ -1771,7 +1760,7 @@ steps:
       account: () => ACCOUNT,
       kept: () => [],
       call: (async (call: MarketCall) => {
-        if (call.kind === 'listing') return listing({ kind: 'agent-plugin' })
+        if (call.kind === 'listing') return listing({ kind: 'theme' })
         if (call.kind === 'version') return { files: manifest }
         if (call.kind === 'file') {
           started += 1
@@ -1787,7 +1776,7 @@ steps:
       installWorkflow: () => Promise.reject(new Error('not used')),
     })
 
-    await expect(community.download('abcdefgh23', 'agent-plugin')).rejects.toThrow(
+    await expect(community.download('abcdefgh23', 'theme')).rejects.toThrow(
       /components\/part-2\.html/,
     )
     const startedAtReject = started
@@ -1798,7 +1787,7 @@ steps:
     expect(started).toBe(startedAtReject)
   })
 
-  it('reports throttled plugin download progress and stops reporting on failure (#12175)', async () => {
+  it('reports throttled download progress and stops reporting on failure (#12175)', async () => {
     const fileContents = Object.fromEntries(
       Array.from({ length: 20 }, (_, index) => [`components/item-${index}.css`, `.x${index}{}`]),
     )
@@ -1808,7 +1797,7 @@ steps:
       sha256: sha(text),
     }))
     let clock = 1_000
-    const events: { type: 'market.pluginProgress'; id: string; done: number; total: number }[] = []
+    const events: { done: number; total: number }[] = []
     const community = new MarketCommunityService({
       userDataPath: path.join(root, 'progress'),
       log: () => {},
@@ -1816,7 +1805,7 @@ steps:
       kept: () => [],
       now: () => clock,
       call: (async (call: MarketCall) => {
-        if (call.kind === 'listing') return listing({ kind: 'agent-plugin' })
+        if (call.kind === 'listing') return listing({ kind: 'theme' })
         if (call.kind === 'version') return { files: manifest }
         if (call.kind === 'file') {
           clock += 25
@@ -1828,20 +1817,12 @@ steps:
       installWorkflow: () => Promise.reject(new Error('not used')),
     })
 
-    const result = await community.downloadPlugin('abcdefgh23', (event) => events.push(event))
+    const result = await community.download('abcdefgh23', 'theme', (done, total) =>
+      events.push({ done, total }),
+    )
     expect(result.files).toHaveLength(20)
-    expect(events[0]).toEqual({
-      type: 'market.pluginProgress',
-      id: 'abcdefgh23',
-      done: 0,
-      total: 20,
-    })
-    expect(events.at(-1)).toEqual({
-      type: 'market.pluginProgress',
-      id: 'abcdefgh23',
-      done: 20,
-      total: 20,
-    })
+    expect(events[0]).toEqual({ done: 0, total: 20 })
+    expect(events.at(-1)).toEqual({ done: 20, total: 20 })
     expect(events.length).toBeGreaterThan(2)
     for (let i = 1; i < events.length; i++) {
       expect(events[i]!.done).toBeGreaterThanOrEqual(events[i - 1]!.done)

@@ -2,10 +2,9 @@ import { gateFor, type AccessTier } from '../permission-gates'
 import { describe, expect, it, vi } from 'vitest'
 import type { AgentStatus } from '@shared/agent-host'
 import type { HostThemeSummary } from '@shared/host-control'
-import type { CommunityDirectory, CommunityItem, CommunityListing } from '@shared/market-community'
+import type { CommunityDirectory, CommunityListing } from '@shared/market-community'
 import type { MarketListing } from '@shared/market-publish'
 import type { BuiltinSkillInfo, CatalogSkill, MarketSkill } from '@shared/marketplace'
-import type { InstalledKettuPlugin, PluginContents, PluginPlan } from '@shared/plugins'
 import type {
   ExtensionChangeOutcome,
   ExtensionInstallPreview,
@@ -22,53 +21,17 @@ import {
   type ExtensionAsk,
   type ExtensionToolsDeps,
 } from './extension-tools'
-import type { AgentCall } from '../workflow/agent-approval'
 
 const CALLER = { sessionId: 'sess-1', project: '/repo' }
-
-function makeContents(overrides: Partial<PluginContents> = {}): PluginContents {
-  return {
-    name: 'demo-plugin',
-    title: 'Demo Plugin',
-    description: 'A demo plugin',
-    version: '1.0.0',
-    author: 'Kettu Labs',
-    homepage: null,
-    repository: null,
-    license: 'MIT',
-    titles: {},
-    descriptions: {},
-    kettu: null,
-    icon: null,
-    skills: [],
-    servers: [],
-    commands: [],
-    roles: [],
-    workflows: [],
-    themes: [],
-    templates: [],
-    script: null,
-    permissions: [],
-    events: [],
-    settings: [],
-    tools: [],
-    views: [],
-    mentions: [],
-    links: [],
-    hooks: false,
-    warnings: [],
-    ...overrides,
-  }
-}
 
 function makeListing(overrides: Partial<MarketListing> = {}): MarketListing {
   return {
     id: 'abcdefgh23',
     handle: 'kettu-labs',
-    slug: 'demo-plugin',
-    name: 'Demo Plugin',
-    kind: 'agent-plugin',
-    description: 'Official demo plugin',
+    slug: 'demo-skill',
+    name: 'Demo Skill',
+    kind: 'skill',
+    description: 'Official demo skill',
     visibility: 'public',
     official: true,
     mine: false,
@@ -76,26 +39,6 @@ function makeListing(overrides: Partial<MarketListing> = {}): MarketListing {
     versions: ['1.0.0'],
     installs: 42,
     updatedAt: '2026-12-14T00:00:00Z',
-    ...overrides,
-  }
-}
-
-function makeInstalledPlugin(overrides: Partial<InstalledKettuPlugin> = {}): InstalledKettuPlugin {
-  return {
-    id: 'p111111111111',
-    source: { kind: 'kettu', id: 'abcdefgh23' },
-    development: false,
-    enabled: true,
-    installedAt: 1_000,
-    updatedAt: 1_000,
-    revision: '1.0.0',
-    origin: '@kettu-labs/demo-plugin',
-    contents: makeContents(),
-    kept: { skills: [], servers: [], workflows: [] },
-    previous: null,
-    held: null,
-    updateError: null,
-    toolAgents: 'all',
     ...overrides,
   }
 }
@@ -116,7 +59,6 @@ function createHarness(
     directAccess?: boolean
     tier?: AccessTier
     isBotWork?: boolean
-    plugins?: InstalledKettuPlugin[]
     skills?: MarketSkill[]
     builtinSkills?: BuiltinSkillInfo[]
     disabledBuiltin?: string[]
@@ -125,14 +67,11 @@ function createHarness(
     listings?: Record<string, CommunityListing>
     directory?: CommunityDirectory
     skillCatalog?: CatalogSkill[]
-    inspectPlan?: (source: PluginPlan['source']) => PluginPlan
     previewLocalSkill?: ExtensionToolsDeps['previewLocalSkill']
     decision?: ExtensionAnswer['decision']
     agents?: AgentStatus[]
   } = {},
 ) {
-  const workflowCalls: { call: AgentCall; workflowIds: readonly string[] }[] = []
-  let plugins = [...(options.plugins ?? [])]
   let skills = [...(options.skills ?? [])]
   let disabledBuiltin = [...(options.disabledBuiltin ?? [])]
   let themes: HostThemeSummary[] = [
@@ -153,9 +92,6 @@ function createHarness(
       install?: ExtensionInstallPreview
     }
   }[] = []
-  const discarded: string[] = []
-  let nextPluginSeq = 1
-  const plans = new Map<string, PluginPlan>()
 
   const deps: ExtensionToolsDeps = {
     searchCommunity: async () =>
@@ -173,61 +109,6 @@ function createHarness(
     }),
     searchMcpCatalog: async () => ({ items: [], error: null }),
     mcpServers: () => [],
-    listPlugins: async () => plugins.map((p) => ({ ...p })),
-    inspectPlugin: async (source) => {
-      const plan = options.inspectPlan
-        ? options.inspectPlan(source)
-        : {
-            token: `tok-${nextPluginSeq++}`,
-            source,
-            contents: makeContents(),
-            replaces: null,
-            blocked: null,
-            skipped: [],
-          }
-      plans.set(plan.token, plan)
-      return plan
-    },
-    installPlugin: async (token) => {
-      const plan = plans.get(token)
-      if (!plan) throw new Error('Plan expired or discarded')
-      plans.delete(token)
-      const installed = makeInstalledPlugin({
-        id: `p${String(nextPluginSeq++).padStart(12, '0')}`,
-        source: plan.source,
-        contents: plan.contents,
-        kept: { skills: [], servers: [], workflows: plan.contents.workflows.map((w) => w.name) },
-        installedAt: 2_000,
-        updatedAt: 2_000,
-      })
-      plugins.push(installed)
-      return installed
-    },
-    startPlugin: async () => 'started',
-    pluginLogs: () => [],
-    pluginView: async () => ({ ok: false, error: { code: 'not_found' } }),
-    pluginAction: async () => ({ ok: false, error: { code: 'not_found' } }),
-    discardPlugin: (token) => {
-      discarded.push(token)
-      plans.delete(token)
-    },
-    uninstallPlugin: async (id) => {
-      plugins = plugins.filter((p) => p.id !== id)
-    },
-    setPluginEnabled: async (id, enabled) => {
-      const target = plugins.find((p) => p.id === id)
-      if (!target) throw new Error('Plugin not found')
-      target.enabled = enabled
-      target.updatedAt += 10
-      return { ...target }
-    },
-    setPluginToolAgents: async (id, agents) => {
-      const target = plugins.find((p) => p.id === id)
-      if (!target) throw new Error('Plugin not found')
-      target.toolAgents = agents === 'all' ? 'all' : [...agents]
-      target.updatedAt += 10
-      return { ...target }
-    },
     listSkills: () => skills.map((s) => ({ ...s })),
     builtinSkills: () => options.builtinSkills ?? [],
     disabledBuiltinSkills: () => [...disabledBuiltin],
@@ -349,22 +230,7 @@ function createHarness(
     directAccess: () => options.directAccess ?? true,
     gate: (_sessionId, action) => gateFor(options.tier ?? 'ask', action),
     fullAccess: () => options.tier === 'full',
-    pluginChanges: async () => [],
     isBotWork: () => options.isBotWork ?? false,
-    approvePluginWorkflows: async (call, workflowIds) => {
-      workflowCalls.push({ call, workflowIds })
-      return call.direct
-        ? {
-            approved: workflowIds.map((id) => ({
-              id,
-              name: id,
-              version: '1.0.0',
-              hash: 'a'.repeat(64),
-            })),
-            held: [],
-          }
-        : { approved: [], held: [] }
-    },
     recorded: (_sid, ask, outcome, restore) => {
       recorded.push({ ask, outcome, restore })
       return `rec-${recorded.length}`
@@ -388,11 +254,8 @@ function createHarness(
 
   return {
     tools: new ExtensionTools(deps),
-    workflowCalls,
     recorded,
     asked,
-    discarded,
-    getPlugins: () => plugins,
     getSkills: () => skills,
     getDisabledBuiltin: () => disabledBuiltin,
     getThemes: () => ({ chosen: chosenTheme, themes }),
@@ -424,9 +287,7 @@ describe('ExtensionTools: search_marketplace & list_extensions', () => {
   })
 
   it('merges community, built-in skill catalog, and MCP results with offline fallback', async () => {
-    const pluginListingId = 'abcdefgh23'
     const h = createHarness({
-      plugins: [makeInstalledPlugin()],
       directory: {
         signedIn: false,
         items: [],
@@ -465,14 +326,13 @@ describe('ExtensionTools: search_marketplace & list_extensions', () => {
     })
     expect(sc.notes[0]).toContain('Cloud services are off')
 
-    // Also verify installed flag + riskSummary for community plugins & MCP hint
+    // Also verify agent-plugin items are omitted and MCP hint is kept
     const h2 = createHarness({
-      plugins: [makeInstalledPlugin()],
       directory: {
         signedIn: true,
         items: [
           {
-            id: pluginListingId,
+            id: 'abcdefgh23',
             handle: 'kettu-labs',
             slug: 'demo-plugin',
             name: 'Demo Plugin',
@@ -506,96 +366,13 @@ describe('ExtensionTools: search_marketplace & list_extensions', () => {
     })
     const res2 = await h2.tools.call(CALLER, SEARCH_MARKETPLACE, {})
     const sc2 = res2.structuredContent as { items: Array<Record<string, unknown>> }
-    const plug = sc2.items.find((i) => i.id === pluginListingId)
-    expect(plug).toMatchObject({
-      installed: true,
-      riskSummary: 'sandbox-script',
-      trust: 'official',
-    })
+    expect(sc2.items.find((i) => i.id === 'abcdefgh23')).toBeUndefined()
     const mcp = sc2.items.find((i) => i.kind === 'mcp')
     expect(mcp?.note).toContain('add_mcp_server')
   })
 
-  it('tells what a Marketplace plugin says it runs, and never guesses content only', async () => {
-    const said: [string, Partial<CommunityItem>, string][] = [
-      ['script in adds', { adds: [{ label: 'script', items: [] }] }, 'sandbox-script'],
-      ['tier 2', { runtimeTier: 2 }, 'sandbox-script'],
-      [
-        'script beside servers',
-        { adds: ['servers', 'script'].map((label) => ({ label, items: ['x'] })) },
-        'sandbox-script',
-      ],
-      [
-        'script despite tier 1',
-        { runtimeTier: 1, adds: [{ label: 'script', items: ['network'] }] },
-        'sandbox-script',
-      ],
-      [
-        'native in adds',
-        { adds: ['script', 'native'].map((label) => ({ label, items: ['darwin arm64'] })) },
-        'native-tier3',
-      ],
-      ['tier 3', { runtimeTier: 3 }, 'native-tier3'],
-      ['servers', { adds: [{ label: 'servers', items: ['notes'] }] }, 'includes-mcp'],
-      ['tier 1', { runtimeTier: 1 }, 'content-only'],
-      ['nothing', {}, 'unknown'],
-      ['skills alone', { adds: [{ label: 'skills', items: ['pdf'] }] }, 'unknown'],
-    ]
+  it('lists installed skills and themes and filters legacy plugin-owned skills', async () => {
     const h = createHarness({
-      directory: {
-        signedIn: false,
-        items: said.map(([name, says], index) => ({
-          id: `abcdefgh2${index}`,
-          handle: 'made-up',
-          slug: `plugin-${index}`,
-          name,
-          kind: 'agent-plugin',
-          description: 'Made up',
-          visibility: 'public',
-          official: false,
-          version: '1.0.0',
-          installs: 1,
-          updatedAt: '2026-12-14T00:00:00Z',
-          ...says,
-        })),
-        next: null,
-        yours: [],
-        error: null,
-      },
-    })
-    const res = await h.tools.call(CALLER, SEARCH_MARKETPLACE, { kind: 'plugin', limit: 30 })
-    const { items } = res.structuredContent as {
-      items: { title: string; riskSummary: string; note?: string }[]
-    }
-    expect(Object.fromEntries(items.map((item) => [item.title, item.riskSummary]))).toEqual(
-      Object.fromEntries(said.map(([name, , risk]) => [name, risk])),
-    )
-    const text = (res.content[0] as { text: string }).text
-    expect(text).toMatch(/nothing by .*\(plugin, community, unknown, not installed\)/)
-    expect(text.match(/install card shows what it may do/g)).toHaveLength(2)
-  })
-
-  it('lists installed plugins, skills, and themes without exposing secret values', async () => {
-    const plugin = makeInstalledPlugin({
-      contents: makeContents({
-        script: { entry: 'dist/index.js', api: 1 },
-        settings: [
-          { key: 'apiToken', type: 'secret', title: 'API Token', required: true },
-          { key: 'endpoint', type: 'url', title: 'Endpoint', required: true },
-        ],
-      }),
-      values: { endpoint: 'https://api.example.com' },
-      secretsSet: [],
-      held: {
-        version: '2.0.0',
-        revision: '2.0.0',
-        script: false,
-        permissions: ['sessions.content'],
-        foundAt: 1_500,
-      },
-    })
-    const h = createHarness({
-      plugins: [plugin],
       skills: [
         {
           id: 'anthropics/skills:pdf',
@@ -605,6 +382,16 @@ describe('ExtensionTools: search_marketplace & list_extensions', () => {
           origin: 'https://github.com/anthropics/skills',
           version: 'abc',
           agents: ['claude-code'],
+          on: true,
+        },
+        {
+          id: 'plugin:old:legacy-skill',
+          name: 'legacy-skill',
+          description: 'Legacy plugin skill',
+          source: 'plugin',
+          origin: 'old',
+          version: '1.0.0',
+          agents: 'all',
           on: true,
         },
       ],
@@ -622,25 +409,15 @@ describe('ExtensionTools: search_marketplace & list_extensions', () => {
     const res = await h.tools.call(CALLER, LIST_EXTENSIONS, {})
     expect(res.isError).toBeUndefined()
     const sc = res.structuredContent as {
-      plugins: Array<Record<string, unknown>>
       skills: Array<Record<string, unknown>>
       themes: Array<Record<string, unknown>>
     }
-    expect(sc.plugins[0]).toMatchObject({
-      id: plugin.id,
-      runtimeTier: 2,
-      status: 'needsSetup',
-      needsSetup: ['apiToken'],
-      hasHeldUpdate: true,
-    })
-    expect(JSON.stringify(res)).not.toContain('secret-value')
-    expect(sc.skills).toHaveLength(2)
+    expect(sc.skills.map((s) => s.id)).toEqual(['anthropics/skills:pdf', 'kettu-marketplace'])
     expect(sc.themes).toHaveLength(1)
   })
 })
 
 describe('ExtensionTools: install_extension security matrix', () => {
-  const PLUGIN_ID = 'abcdefgh23'
   const SKILL_ID = 'bcdefghj24'
   const THEME_ID = 'cdefghjk25'
 
@@ -805,367 +582,16 @@ describe('ExtensionTools: install_extension security matrix', () => {
     expect(h.recorded).toHaveLength(0)
   })
 
-  it('adds no skill for a plugin that the user would be asked about', async () => {
-    const h = createHarness({
-      tier: 'full',
-      listings: {
-        [SKILL_ID]: {
-          state: 'listed',
-          listing: makeListing({ id: SKILL_ID, kind: 'skill', official: false }),
-          server: null,
-          bundle: null,
-          icon: null,
-        },
-      },
-    })
-    const plugin = { ...CALLER, sessionId: 'plugin-caller:1:p0123456789ab' }
-    for (const from of [
-      { source: 'https://github.com/acme/skills/tree/main/my-skill' },
-      { source: '/tmp/my-local-skill' },
-      { id: SKILL_ID },
-    ]) {
-      const input = { kind: 'skill', ...from }
-      const refused = await h.tools.call(plugin, INSTALL_EXTENSION, input)
-      expect(refused.isError, JSON.stringify(from)).toBe(true)
-      expect(JSON.stringify(refused.content)).toContain('Only they add it')
-    }
-    expect(h.recorded).toHaveLength(0)
-    expect(h.asked).toHaveLength(0)
-  })
-
-  it('takes a plugin for no other kind, which would get around its card', async () => {
-    const h = createHarness({
-      tier: 'full',
-      listings: {
-        [PLUGIN_ID]: {
-          state: 'listed',
-          listing: makeListing({ id: PLUGIN_ID }),
-          server: null,
-          bundle: null,
-          icon: null,
-        },
-      },
-    })
-    const plugin = { ...CALLER, sessionId: 'plugin-caller:1:p0123456789ab' }
-    for (const caller of [CALLER, plugin]) {
-      for (const kind of ['skill', 'theme']) {
-        const refused = await h.tools.call(caller, INSTALL_EXTENSION, { kind, id: PLUGIN_ID })
-        expect(refused.isError, kind).toBe(true)
-        expect(JSON.stringify(refused.content)).toContain(`not a ${kind}`)
-      }
-    }
-    expect(h.recorded).toHaveLength(0)
-  })
-
-  it('installs Tier 1 content-only Marketplace plugin directly + Undo', async () => {
-    const h = createHarness({
-      directAccess: true,
-      listings: {
-        [PLUGIN_ID]: {
-          state: 'listed',
-          listing: makeListing({ id: PLUGIN_ID, official: false }),
-          server: null,
-          bundle: null,
-          icon: null,
-        },
-      },
-      inspectPlan: (source) => ({
-        token: 'tok-tier1',
-        source,
-        contents: makeContents({
-          commands: [{ name: 'hello', description: 'hi', path: 'sh.kettu/commands/hello.md' }],
-        }),
-        replaces: null,
-        blocked: null,
-        skipped: [],
-      }),
-    })
-
-    const res = await h.tools.call(CALLER, INSTALL_EXTENSION, { kind: 'plugin', id: PLUGIN_ID })
-    expect(res.isError).toBeUndefined()
-    expect(h.asked).toHaveLength(0)
-    expect(h.recorded).toHaveLength(1)
-    expect(h.getPlugins()).toHaveLength(1)
-
-    await h.tools.undo(h.recorded[0]!.restore)
-    expect(h.getPlugins()).toHaveLength(0)
-  })
-
-  it.each(['full', 'auto'] as const)(
-    'approves the workflows a plugin brings in %s and not in Ask',
-    async (tier) => {
-      const withWorkflow = (given: AccessTier) =>
-        createHarness({
-          directAccess: true,
-          tier: given,
-          listings: {
-            [PLUGIN_ID]: {
-              state: 'listed',
-              listing: makeListing({ id: PLUGIN_ID, official: false }),
-              server: null,
-              bundle: null,
-              icon: null,
-            },
-          },
-          inspectPlan: (source) => ({
-            token: 'tok-wf',
-            source,
-            contents: makeContents({
-              workflows: [
-                {
-                  name: 'release',
-                  description: 'Release',
-                  path: 'sh.kettu/workflows/release.yaml',
-                },
-              ],
-            }),
-            replaces: null,
-            blocked: null,
-            skipped: [],
-          }),
-        })
-
-      const full = withWorkflow(tier)
-      const approved = await full.tools.call(CALLER, INSTALL_EXTENSION, {
-        kind: 'plugin',
-        id: PLUGIN_ID,
-      })
-      expect(full.workflowCalls).toEqual([
-        { call: { sessionId: CALLER.sessionId, direct: true }, workflowIds: ['release'] },
-      ])
-      expect(JSON.stringify(approved.content)).toContain('Approved its workflows')
-
-      const gated = withWorkflow('ask')
-      const waiting = await gated.tools.call(CALLER, INSTALL_EXTENSION, {
-        kind: 'plugin',
-        id: PLUGIN_ID,
-      })
-      expect(gated.workflowCalls).toEqual([
-        { call: { sessionId: CALLER.sessionId, direct: false }, workflowIds: ['release'] },
-      ])
-      expect(JSON.stringify(waiting.content)).toContain('wait for the user to approve them')
-    },
-  )
-
-  it('ALWAYS asks for Tier 1 plugin containing MCP server and discards plan on decline', async () => {
-    const h = createHarness({
-      directAccess: true,
-      decision: 'decline',
-      listings: {
-        [PLUGIN_ID]: {
-          state: 'listed',
-          listing: makeListing({ id: PLUGIN_ID, official: true }),
-          server: null,
-          bundle: null,
-          icon: null,
-        },
-      },
-      inspectPlan: (source) => ({
-        token: 'tok-mcp',
-        source,
-        contents: makeContents({
-          servers: [{ name: 'srv', type: 'stdio', runs: 'npx demo-mcp' }],
-        }),
-        replaces: null,
-        blocked: null,
-        skipped: [],
-      }),
-    })
-
-    const res = await h.tools.call(CALLER, INSTALL_EXTENSION, { kind: 'plugin', id: PLUGIN_ID })
-    expect(res.isError).toBeUndefined()
-    expect(h.asked).toHaveLength(1)
-    expect(h.recorded).toHaveLength(0)
-    expect(h.getPlugins()).toHaveLength(0)
-    expect(h.discarded).toContain('tok-mcp')
-  })
-
-  it('ALWAYS asks for an official Tier 2 sandbox script plugin, even with only normal permissions', async () => {
-    const h = createHarness({
-      directAccess: true,
-      decision: 'decline',
-      listings: {
-        [PLUGIN_ID]: {
-          state: 'listed',
-          listing: makeListing({ id: PLUGIN_ID, official: true }),
-          server: null,
-          bundle: null,
-          icon: null,
-        },
-      },
-      inspectPlan: (source) => ({
-        token: 'tok-t2-normal',
-        source,
-        contents: makeContents({
-          script: { entry: 'dist/index.js', api: 1 },
-          permissions: ['sessions.summary', 'tools', 'network:api.linear.app'],
-        }),
-        replaces: null,
-        blocked: null,
-        skipped: [],
-      }),
-    })
-
-    const res = await h.tools.call(CALLER, INSTALL_EXTENSION, { kind: 'plugin', id: PLUGIN_ID })
-    expect(res.isError).toBeUndefined()
-    expect(h.asked).toHaveLength(1)
-    expect(h.recorded).toHaveLength(0)
-    expect(h.getPlugins()).toHaveLength(0)
-    expect(h.discarded).toContain('tok-t2-normal')
-  })
-
-  it('ALWAYS asks for Official Tier 2 plugin with caution/high permission OR community Tier 2 script', async () => {
-    // Official + high permission
-    const hHigh = createHarness({
-      directAccess: true,
-      decision: 'decline',
-      listings: {
-        [PLUGIN_ID]: {
-          state: 'listed',
-          listing: makeListing({ id: PLUGIN_ID, official: true }),
-          server: null,
-          bundle: null,
-          icon: null,
-        },
-      },
-      inspectPlan: (source) => ({
-        token: 'tok-t2-high',
-        source,
-        contents: makeContents({
-          script: { entry: 'dist/index.js', api: 1 },
-          permissions: ['sessions.summary', 'sessions.content'],
-        }),
-        replaces: null,
-        blocked: null,
-        skipped: [],
-      }),
-    })
-    await hHigh.tools.call(CALLER, INSTALL_EXTENSION, { kind: 'plugin', id: PLUGIN_ID })
-    expect(hHigh.asked).toHaveLength(1)
-    expect(hHigh.discarded).toContain('tok-t2-high')
-
-    // Official + caution permission
-    const hCaution = createHarness({
-      directAccess: true,
-      decision: 'decline',
-      listings: {
-        [PLUGIN_ID]: {
-          state: 'listed',
-          listing: makeListing({ id: PLUGIN_ID, official: true }),
-          server: null,
-          bundle: null,
-          icon: null,
-        },
-      },
-      inspectPlan: (source) => ({
-        token: 'tok-t2-caution',
-        source,
-        contents: makeContents({
-          script: { entry: 'dist/index.js', api: 1 },
-          permissions: ['prompt.attach'],
-        }),
-        replaces: null,
-        blocked: null,
-        skipped: [],
-      }),
-    })
-    await hCaution.tools.call(CALLER, INSTALL_EXTENSION, { kind: 'plugin', id: PLUGIN_ID })
-    expect(hCaution.asked).toHaveLength(1)
-    expect(hCaution.discarded).toContain('tok-t2-caution')
-
-    // Community + normal-only permissions -> STILL asks!
-    const hComm = createHarness({
-      directAccess: true,
-      decision: 'decline',
-      listings: {
-        [PLUGIN_ID]: {
-          state: 'listed',
-          listing: makeListing({ id: PLUGIN_ID, official: false }),
-          server: null,
-          bundle: null,
-          icon: null,
-        },
-      },
-      inspectPlan: (source) => ({
-        token: 'tok-t2-community',
-        source,
-        contents: makeContents({
-          script: { entry: 'dist/index.js', api: 1 },
-          permissions: ['sessions.summary'],
-        }),
-        replaces: null,
-        blocked: null,
-        skipped: [],
-      }),
-    })
-    await hComm.tools.call(CALLER, INSTALL_EXTENSION, { kind: 'plugin', id: PLUGIN_ID })
-    expect(hComm.asked).toHaveLength(1)
-    expect(hComm.discarded).toContain('tok-t2-community')
-  })
-
-  it('ALWAYS asks for Tier 3 native plugin and external plugin sources', async () => {
-    const hNative = createHarness({
-      directAccess: true,
-      decision: 'decline',
-      listings: {
-        [PLUGIN_ID]: {
-          state: 'listed',
-          listing: makeListing({ id: PLUGIN_ID, official: true }),
-          server: null,
-          bundle: null,
-          icon: null,
-        },
-      },
-      inspectPlan: (source) => ({
-        token: 'tok-t3',
-        source,
-        contents: makeContents({ native: true }),
-        replaces: null,
-        blocked: null,
-        skipped: [],
-      }),
-    })
-    await hNative.tools.call(CALLER, INSTALL_EXTENSION, { kind: 'plugin', id: PLUGIN_ID })
-    expect(hNative.asked).toHaveLength(1)
-    expect(hNative.discarded).toContain('tok-t3')
-
-    const hExt = createHarness({
-      directAccess: true,
-      decision: 'decline',
-      inspectPlan: (source) => ({
-        token: 'tok-gh',
-        source,
-        contents: makeContents(),
-        replaces: null,
-        blocked: null,
-        skipped: [],
-      }),
-    })
-    await hExt.tools.call(CALLER, INSTALL_EXTENSION, {
-      kind: 'plugin',
-      source: 'https://github.com/acme/demo-plugin',
-    })
-    expect(hExt.asked).toHaveLength(1)
-    expect(hExt.discarded).toContain('tok-gh')
-  })
-
   it('refuses malformed percent-encoded GitHub URLs without throwing URIError', async () => {
-    const inspectPlan = vi.fn()
     const previewLocalSkill = vi.fn()
-    const h = createHarness({
-      inspectPlan,
-      previewLocalSkill,
-    })
+    const h = createHarness({ previewLocalSkill })
 
-    for (const kind of ['plugin', 'skill'] as const) {
-      const res = await h.tools.call(CALLER, INSTALL_EXTENSION, {
-        kind,
-        source: 'https://github.com/owner/repo/tree/main/%zz',
-      })
-      expect(res.isError).toBe(true)
-      expect(res.content[0]?.type === 'text' ? res.content[0].text : '').not.toMatch(/URIError/i)
-    }
-    expect(inspectPlan).not.toHaveBeenCalled()
+    const res = await h.tools.call(CALLER, INSTALL_EXTENSION, {
+      kind: 'skill',
+      source: 'https://github.com/owner/repo/tree/main/%zz',
+    })
+    expect(res.isError).toBe(true)
+    expect(res.content[0]?.type === 'text' ? res.content[0].text : '').not.toMatch(/URIError/i)
     expect(previewLocalSkill).not.toHaveBeenCalled()
   })
 
@@ -1245,75 +671,12 @@ describe('ExtensionTools: install_extension security matrix', () => {
     expect(r2.isError).toBe(true)
     expect(h.asked).toHaveLength(0)
   })
-
-  it('refuses idempotently when already installed and discards staged plugin plan', async () => {
-    const h = createHarness({
-      directAccess: true,
-      listings: {
-        [PLUGIN_ID]: {
-          state: 'listed',
-          listing: makeListing({ id: PLUGIN_ID, official: true }),
-          server: null,
-          bundle: null,
-          icon: null,
-        },
-      },
-      inspectPlan: (source) => ({
-        token: 'tok-dup',
-        source,
-        contents: makeContents(),
-        replaces: 'p111111111111',
-        blocked: null,
-        skipped: [],
-      }),
-    })
-
-    const res = await h.tools.call(CALLER, INSTALL_EXTENSION, { kind: 'plugin', id: PLUGIN_ID })
-    expect(res.isError).toBe(true)
-    expect(h.discarded).toContain('tok-dup')
-    expect(h.asked).toHaveLength(0)
-    expect(h.recorded).toHaveLength(0)
-  })
-
-  it('asks before it loads a folder again, with nothing to undo', async () => {
-    const h = createHarness({
-      directAccess: true,
-      decision: 'confirm',
-      inspectPlan: (source) => ({
-        token: 'tok-again',
-        source,
-        contents: makeContents(),
-        replaces: 'p111111111111',
-        blocked: null,
-        skipped: [],
-      }),
-    })
-    const res = await h.tools.call(CALLER, INSTALL_EXTENSION, {
-      kind: 'plugin',
-      source: '/plugins/demo',
-    })
-    expect(res.isError).toBeFalsy()
-    expect(h.asked).toHaveLength(1)
-    expect(h.asked[0]?.settled?.restore ?? []).toEqual([])
-  })
 })
 
 describe('ExtensionTools: switch_extension & Undo staleness', () => {
-  it('applies atomic batch switches directly + Undo, skips no-ops, and respects held updates', async () => {
-    const heldPlugin = makeInstalledPlugin({
-      id: 'p111111111111',
-      enabled: false,
-      held: {
-        version: '2.0.0',
-        revision: '2.0.0',
-        script: true,
-        permissions: ['sessions.content'],
-        foundAt: 1_000,
-      },
-    })
+  it('applies atomic batch switches directly + Undo and skips no-ops', async () => {
     const h = createHarness({
       directAccess: true,
-      plugins: [heldPlugin],
       skills: [
         {
           id: 'anthropics/skills:pdf',
@@ -1335,16 +698,13 @@ describe('ExtensionTools: switch_extension & Undo staleness', () => {
 
     const res = await h.tools.call(CALLER, SWITCH_EXTENSION, {
       changes: [
-        { kind: 'plugin', id: 'p111111111111', enabled: true, agents: ['claude-code'] },
-        { kind: 'skill', id: 'pdf', enabled: false },
+        { kind: 'skill', id: 'pdf', enabled: false, agents: ['claude-code'] },
         { kind: 'theme', id: 'nord', use: true },
       ],
     })
     expect(res.isError).toBeUndefined()
     expect(h.recorded).toHaveLength(1)
-    expect((res.content[0] as { text: string }).text).toContain('held permission update')
-    expect(h.getPlugins()[0]).toMatchObject({ enabled: true, toolAgents: ['claude-code'] })
-    expect(h.getSkills()[0]!.on).toBe(false)
+    expect(h.getSkills()[0]).toMatchObject({ on: false, agents: ['claude-code'] })
     expect(h.getThemes().chosen).toBe('nord')
 
     // Repeating same state is a clean no-op
@@ -1357,8 +717,7 @@ describe('ExtensionTools: switch_extension & Undo staleness', () => {
 
     // Undo reverts all changes cleanly
     await h.tools.undo(h.recorded[0]!.restore)
-    expect(h.getPlugins()[0]).toMatchObject({ enabled: false, toolAgents: 'all' })
-    expect(h.getSkills()[0]!.on).toBe(true)
+    expect(h.getSkills()[0]).toMatchObject({ on: true, agents: 'all' })
     expect(h.getThemes().chosen).toBe('kettu')
   })
 
@@ -1411,18 +770,27 @@ describe('ExtensionTools: switch_extension & Undo staleness', () => {
     const waitingAsk = new Promise<void>((resolve) => {
       askedReady = resolve
     })
-    const p1 = makeInstalledPlugin({
-      id: 'p111111111111',
-      enabled: true,
-      contents: makeContents({ name: 'alpha', title: 'Alpha' }),
-    })
-    const p2 = makeInstalledPlugin({
-      id: 'p222222222222',
-      source: { kind: 'kettu', id: 'bcdefghj24' },
-      enabled: true,
-      contents: makeContents({ name: 'beta', title: 'Beta' }),
-    })
-    const h = createHarness({ directAccess: false, plugins: [p1, p2] })
+    const s1: MarketSkill = {
+      id: 'local:alpha',
+      name: 'alpha',
+      description: 'Alpha',
+      source: 'local',
+      origin: '/alpha',
+      version: null,
+      agents: 'all',
+      on: true,
+    }
+    const s2: MarketSkill = {
+      id: 'local:beta',
+      name: 'beta',
+      description: 'Beta',
+      source: 'local',
+      origin: '/beta',
+      version: null,
+      agents: 'all',
+      on: true,
+    }
+    const h = createHarness({ directAccess: false, skills: [s1, s2] })
     const deps = (h.tools as unknown as { deps: ExtensionToolsDeps }).deps
     deps.ask = (_sid, ask) => {
       h.asked.push({ ask })
@@ -1437,38 +805,37 @@ describe('ExtensionTools: switch_extension & Undo staleness', () => {
 
     const pending = h.tools.call(CALLER, SWITCH_EXTENSION, {
       changes: [
-        { kind: 'plugin', id: p1.id, enabled: false },
-        { kind: 'plugin', id: p2.id, enabled: false },
+        { kind: 'skill', id: s1.id, enabled: false },
+        { kind: 'skill', id: s2.id, enabled: false },
       ],
     })
     await waitingAsk
-    await deps.uninstallPlugin(p2.id)
+    await deps.removeSkills([s2.id])
     resolveAnswer({ decision: 'confirm' })
 
     const res = await pending
     expect(res.isError).toBe(true)
     expect((res.content[0] as { text: string }).text).toContain('Nothing was done:')
-    expect(h.getPlugins().find((p) => p.id === p1.id)?.enabled).toBe(true)
+    expect(h.getSkills().find((s) => s.id === s1.id)?.on).toBe(true)
     expect(h.asked[0]!.settled?.outcome.kind).toBe('failed')
     expect(h.asked[0]!.settled?.restore).toBeUndefined()
     expect(h.recorded).toHaveLength(0)
   })
 
   it('rolls back earlier batch changes cleanly when a later switch fails mid-batch', async () => {
-    const p1 = makeInstalledPlugin({
-      id: 'p111111111111',
-      enabled: true,
-      contents: makeContents({ name: 'alpha', title: 'Alpha' }),
-    })
-    const p2 = makeInstalledPlugin({
-      id: 'p222222222222',
-      source: { kind: 'kettu', id: 'bcdefghj24' },
-      enabled: true,
-      contents: makeContents({ name: 'beta', title: 'Beta' }),
-    })
+    const s1: MarketSkill = {
+      id: 'local:alpha',
+      name: 'alpha',
+      description: 'Alpha',
+      source: 'local',
+      origin: '/alpha',
+      version: null,
+      agents: 'all',
+      on: true,
+    }
     const h = createHarness({
       directAccess: true,
-      plugins: [p1, p2],
+      skills: [s1],
       themes: [
         { id: 'kettu', name: 'Kettu', active: true, source: 'builtin' },
         { id: 'nord', name: 'Nord', active: false, source: 'file' },
@@ -1476,69 +843,77 @@ describe('ExtensionTools: switch_extension & Undo staleness', () => {
       chosenTheme: 'kettu',
     })
     const deps = (h.tools as unknown as { deps: ExtensionToolsDeps }).deps
-    const realSetEnabled = deps.setPluginEnabled
     const calls: string[] = []
-    deps.setPluginEnabled = async (id, enabled) => {
-      calls.push(`${id}:${enabled}`)
-      if (id === p2.id && !enabled) {
-        await deps.uninstallPlugin(id)
-        throw new Error('plugins.notFound')
-      }
-      return realSetEnabled(id, enabled)
+    const realSetActiveTheme = deps.setActiveTheme
+    deps.setActiveTheme = async (id) => {
+      calls.push(`theme:${id}`)
+      return realSetActiveTheme(id)
+    }
+    deps.putSkills = async () => {
+      calls.push('skills:fail')
+      throw new Error('skills.writeFailed')
     }
 
     const res = await h.tools.call(CALLER, SWITCH_EXTENSION, {
       changes: [
-        { kind: 'plugin', id: p1.id, enabled: false },
         { kind: 'theme', id: 'nord', use: true },
-        { kind: 'plugin', id: p2.id, enabled: false },
+        { kind: 'skill', id: s1.id, enabled: false },
       ],
     })
     expect(res.isError).toBe(true)
-    expect((res.content[0] as { text: string }).text).toBe('Nothing was done: plugins.notFound')
-    expect(h.getPlugins().find((p) => p.id === p1.id)?.enabled).toBe(true)
+    expect((res.content[0] as { text: string }).text).toBe('Nothing was done: skills.writeFailed')
     expect(h.getThemes().chosen).toBe('kettu')
-    expect(calls).toEqual([`${p1.id}:false`, `${p2.id}:false`, `${p1.id}:true`])
+    expect(calls).toEqual(['theme:nord', 'skills:fail', 'theme:kettu'])
     expect(h.recorded).toHaveLength(0)
   })
 
   it('reports partial state instead of Nothing was done when mid-batch rollback also fails', async () => {
     for (const directAccess of [true, false]) {
-      const p1 = makeInstalledPlugin({
-        id: 'p111111111111',
-        enabled: true,
-        contents: makeContents({ name: 'alpha', title: 'Alpha' }),
+      const s1: MarketSkill = {
+        id: 'local:alpha',
+        name: 'alpha',
+        description: 'Alpha',
+        source: 'local',
+        origin: '/alpha',
+        version: null,
+        agents: 'all',
+        on: true,
+      }
+      const h = createHarness({
+        directAccess,
+        decision: 'confirm',
+        skills: [s1],
+        themes: [
+          { id: 'kettu', name: 'Kettu', active: true, source: 'builtin' },
+          { id: 'nord', name: 'Nord', active: false, source: 'file' },
+        ],
+        chosenTheme: 'kettu',
       })
-      const p2 = makeInstalledPlugin({
-        id: 'p222222222222',
-        source: { kind: 'kettu', id: 'bcdefghj24' },
-        enabled: true,
-        contents: makeContents({ name: 'beta', title: 'Beta' }),
-      })
-      const h = createHarness({ directAccess, decision: 'confirm', plugins: [p1, p2] })
       const deps = (h.tools as unknown as { deps: ExtensionToolsDeps }).deps
-      const realSetEnabled = deps.setPluginEnabled
-      deps.setPluginEnabled = async (id, enabled) => {
-        if (id === p2.id && !enabled) throw new Error('plugins.notFound')
-        if (id === p1.id && enabled) throw new Error('rollback EIO')
-        return realSetEnabled(id, enabled)
+      const realSetActiveTheme = deps.setActiveTheme
+      deps.setActiveTheme = async (id) => {
+        if (id === 'kettu') throw new Error('rollback EIO')
+        return realSetActiveTheme(id)
+      }
+      deps.putSkills = async () => {
+        throw new Error('skills.writeFailed')
       }
 
       const res = await h.tools.call(CALLER, SWITCH_EXTENSION, {
         changes: [
-          { kind: 'plugin', id: p1.id, enabled: false },
-          { kind: 'plugin', id: p2.id, enabled: false },
+          { kind: 'theme', id: 'nord', use: true },
+          { kind: 'skill', id: s1.id, enabled: false },
         ],
       })
       const text = (res.content[0] as { text: string }).text
       expect(res.isError).toBe(true)
       expect(text).not.toContain('Nothing was done')
       expect(text).toContain('Partially applied')
-      expect(text).toContain('plugins.notFound')
+      expect(text).toContain('skills.writeFailed')
       expect(text).toContain('rollback EIO')
-      expect(h.getPlugins().find((p) => p.id === p1.id)?.enabled).toBe(false)
+      expect(h.getThemes().chosen).toBe('nord')
 
-      const expectedRestore = [{ kind: 'plugin_enabled', pluginId: p1.id, from: true, to: false }]
+      const expectedRestore = [{ kind: 'theme_active', from: 'kettu', to: 'nord' }]
       if (directAccess) {
         expect(h.recorded).toHaveLength(1)
         expect(h.recorded[0]!.outcome).toEqual({ kind: 'failed', message: text })
@@ -1807,26 +1182,28 @@ describe('ExtensionTools: switch_extension & Undo staleness', () => {
       ])
     }
 
-    // Batch with plugin + skill preserves a skill edit that lands while the plugin switch awaits.
+    // Batch with theme + skill preserves a skill edit that lands while the theme switch awaits.
     {
-      const p1 = makeInstalledPlugin({ id: 'p111111111111', enabled: true })
       const h = createHarness({
         directAccess: true,
         agents: allAgents,
-        plugins: [p1],
+        themes: [
+          { id: 'kettu', name: 'Kettu', active: true, source: 'builtin' },
+          { id: 'nord', name: 'Nord', active: false, source: 'file' },
+        ],
+        chosenTheme: 'kettu',
         skills: [{ ...baseSkill, agents: ['codex'] }],
       })
       const deps = (h.tools as unknown as { deps: ExtensionToolsDeps }).deps
-      const realSetEnabled = deps.setPluginEnabled
-      deps.setPluginEnabled = async (id, enabled) => {
-        const result = await realSetEnabled(id, enabled)
+      const realSetActiveTheme = deps.setActiveTheme
+      deps.setActiveTheme = async (id) => {
+        await realSetActiveTheme(id)
         await deps.putSkills([{ ...h.getSkills()[0]!, agents: ['pi'], description: 'mid-batch' }])
-        return result
       }
 
       const res = await h.tools.call(CALLER, SWITCH_EXTENSION, {
         changes: [
-          { kind: 'plugin', id: p1.id, enabled: false },
+          { kind: 'theme', id: 'nord', use: true },
           { kind: 'skill', id: baseSkill.id, enabled: false },
         ],
       })

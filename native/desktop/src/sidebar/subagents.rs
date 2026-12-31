@@ -277,7 +277,6 @@ impl Workbench {
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
                 this.sidebar.close_popups();
-                this.clear_active_plugin_sidebar_page();
                 this.show_in_parent(index, window, cx);
             }))
             .on_mouse_down(

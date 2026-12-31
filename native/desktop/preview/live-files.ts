@@ -71,15 +71,20 @@ import {
   extractPdfPreview,
   inspectVideoMetadata,
 } from './live-files-media'
+import {
+  VIEWER_PART_BYTES,
+  VIEWER_PLAYER_LIMIT,
+  VIEWER_SENSITIVE_FILE_RE,
+  VIEWER_TTL_MS,
+  parseViewerResume,
+  type ViewerResume,
+} from './live-viewer-resume'
 
 export const IMAGE_PREVIEW_LIMIT = 4 * 1024 * 1024
 export const MAX_IMAGE_DIMENSION = 8_192
 export const MAX_IMAGE_PIXELS = 16_777_216
 const MEDIA_HEAD_BYTES = 64 * 1024
-// One reply must fit the 1 MiB web surface message after base64 encoding.
-const VIEWER_PART_BYTES = 512 * 1024
-// Only one in-memory player can be open in a Files workspace.
-const PLAYER_LIMIT = 128 * 1024 * 1024
+const PLAYER_LIMIT = VIEWER_PLAYER_LIMIT
 const SEARCH_QUERY_MAX_CHARS = 256
 const SEARCH_QUERY_MAX_BYTES = 512
 const SEARCH_RESPONSE_MAX_BYTES = 256 * 1024
@@ -276,8 +281,7 @@ function listing(list: FileList) {
   }
 }
 
-export const sensitiveFile =
-  /(?:^|\/)(?:\.env(?:\..*)?|\.npmrc|\.netrc|\.pypirc|\.git-credentials|\.ssh\/.*|\.aws\/credentials|id_(?:rsa|dsa|ecdsa|ed25519)|credentials\.json|[^/]+\.(?:pem|key|p12|pfx))$/i
+export const sensitiveFile = VIEWER_SENSITIVE_FILE_RE
 
 function editorRequest(body: Record<string, unknown>, required: string[]): boolean {
   optionalFields(body, required, ['root', 'editor'])
@@ -1427,28 +1431,151 @@ export interface FilesServiceOptions {
   grantUploadPath?: UploadPathGranter
   editors?: LiveEditors
   onUnwatchError?: (code: SafeErrorCode) => void
+  now?: () => number
 }
 
 function defaultReportUnwatchError(code: SafeErrorCode): void {
   stderr.write(`Files unwatch failed (${code}).\n`)
 }
 
-export class FilesService {
-  private viewer?: {
-    id: number
-    project: string
-    root: string
-    path: string
-    stream: string
-    mimeType: string
-    bytes: Buffer
-    offset: number
-    expiry: ReturnType<typeof setTimeout>
-  }
+type ActiveViewerState = {
+  kind: 'active'
+  id: number
+  session: string | null
+  project: string
+  root: string
+  path: string
+  stream: string
+  mimeType: string
+  bytes: Buffer
+  offset: number
+  expiresAt: number
+  expiry: ReturnType<typeof setTimeout>
+}
 
-  private clearViewer(): void {
+type ResumedViewerState = {
+  kind: 'resumed'
+  resume: ViewerResume
+  expiresAt: number
+  expiry: ReturnType<typeof setTimeout>
+}
+
+export class FilesService {
+  private viewer?: ActiveViewerState | ResumedViewerState
+  private viewerGeneration = 0
+
+  clearViewer(): void {
+    this.viewerGeneration += 1
     clearTimeout(this.viewer?.expiry)
     this.viewer = undefined
+  }
+
+  detachRow(id: number): void {
+    if (!this.viewer) return
+    const ownerId = this.viewer.kind === 'active' ? this.viewer.id : this.viewer.resume.id
+    if (ownerId === id) this.clearViewer()
+  }
+
+  clearViewerForSession(sessionId: string): void {
+    if (!this.viewer) return
+    const ownerSession =
+      this.viewer.kind === 'active' ? this.viewer.session : this.viewer.resume.session
+    if (ownerSession === sessionId) this.clearViewer()
+  }
+
+  private expireViewerIfNeeded(): void {
+    if (this.viewer && this.now() >= this.viewer.expiresAt) {
+      this.clearViewer()
+    }
+  }
+
+  hasActiveViewer(): boolean {
+    this.pruneViewer()
+    return this.viewer !== undefined
+  }
+
+  pruneViewer(): void {
+    if (!this.viewer) return
+    if (this.closed || this.now() >= this.viewer.expiresAt) {
+      this.clearViewer()
+      return
+    }
+    const ownerId = this.viewer.kind === 'active' ? this.viewer.id : this.viewer.resume.id
+    const ownerSession =
+      this.viewer.kind === 'active' ? this.viewer.session : this.viewer.resume.session
+    const ownerProject =
+      this.viewer.kind === 'active' ? this.viewer.project : this.viewer.resume.project
+    const currentSession = this.currentRowSession(ownerId)
+    if (
+      currentSession === undefined ||
+      currentSession !== ownerSession ||
+      !this.rowMatchesWorkspace(ownerId, ownerProject)
+    ) {
+      this.clearViewer()
+    }
+  }
+
+  restoreViewer(raw: ViewerResume): void {
+    const parsed = parseViewerResume(raw)
+    this.clearViewer()
+    if (this.closed || this.remoteWorkspace) return
+    const now = this.now()
+    const remaining = Math.min(parsed.expiresAt - now, VIEWER_TTL_MS)
+    if (remaining <= 0) return
+    const currentSession = this.currentRowSession(parsed.id)
+    if (currentSession === undefined || currentSession !== parsed.session) return
+    if (!this.rowMatchesWorkspace(parsed.id, parsed.project)) return
+    const expiresAt = now + remaining
+    const expiry = setTimeout(() => this.clearViewer(), remaining)
+    expiry.unref()
+    this.viewer = {
+      kind: 'resumed',
+      resume: { ...parsed, expiresAt },
+      expiresAt,
+      expiry,
+    }
+  }
+
+  private currentRowSession(id: number): string | null | undefined {
+    if (this.closed) return undefined
+    if (typeof this.ctx.boundSession === 'function') {
+      return this.ctx.boundSession(id)
+    }
+    if (typeof this.ctx.session !== 'function') return null
+    try {
+      const key = this.ctx.session(id)
+      return typeof key === 'string' && key.length > 0 ? key : undefined
+    } catch (error) {
+      if (error instanceof PreviewError && error.code === 'session_not_started') {
+        return null
+      }
+      return undefined
+    }
+  }
+
+  private async readAuthorizedViewerBytes(root: string, path: string) {
+    const file = await this.ctx.port.request('files.read', {
+      projectPath: root,
+      path,
+      asText: false,
+    })
+    if (file.path !== path || file.kind !== 'media') throw new PreviewError('operation_restricted')
+    const { grant } = file
+    if (
+      !grant ||
+      !isMediaType(grant.mimeType) ||
+      !(
+        (grant.kind === 'document' && grant.mimeType === 'application/pdf') ||
+        (grant.kind === 'audio' && grant.mimeType.startsWith('audio/')) ||
+        (grant.kind === 'video' && grant.mimeType.startsWith('video/'))
+      )
+    )
+      throw new PreviewError('operation_restricted')
+    const size = validSize(grant.size)
+    const limit = grant.kind === 'document' ? PDF_PREVIEW_LIMIT : PLAYER_LIMIT
+    if (grant.tooLarge || size > limit) throw new PreviewError('text_too_long')
+    if (size === 0) throw new PreviewError('request_failed')
+    return { grant, size }
   }
 
   private async viewerPart(id: number, project: string, body: Record<string, unknown>) {
@@ -1456,39 +1583,31 @@ export class FilesService {
     const path = relative(body.path)
     const root = await this.resolveTargetRoot(id, project, body.root)
     if (sensitiveFile.test(path)) throw new PreviewError('operation_restricted')
+    this.expireViewerIfNeeded()
+
     if (body.offset === 0 && body.stream === null) {
       this.clearViewer()
-      const file = await this.ctx.port.request('files.read', {
-        projectPath: root,
-        path,
-        asText: false,
-      })
-      if (file.path !== path || file.kind !== 'media')
-        throw new PreviewError('operation_restricted')
-      const { grant } = file
-      if (
-        !grant ||
-        !isMediaType(grant.mimeType) ||
-        !(
-          (grant.kind === 'document' && grant.mimeType === 'application/pdf') ||
-          (grant.kind === 'audio' && grant.mimeType.startsWith('audio/')) ||
-          (grant.kind === 'video' && grant.mimeType.startsWith('video/'))
-        )
-      )
-        throw new PreviewError('operation_restricted')
-      const size = validSize(grant.size)
-      const limit = grant.kind === 'document' ? PDF_PREVIEW_LIMIT : PLAYER_LIMIT
-      if (grant.tooLarge || size > limit) throw new PreviewError('text_too_long')
-      if (size === 0) throw new PreviewError('request_failed')
+      const session = this.currentRowSession(id)
+      if (session === undefined) throw new PreviewError('operation_restricted')
+      const startGen = this.viewerGeneration
+      const { grant, size } = await this.readAuthorizedViewerBytes(root, path)
       const loaded = await this.loadPreviewBytes(root, path, size, grant)
       if (loaded.kind !== 'bytes' || !matchesGrantFingerprint(loaded.bytes, grant, loaded.mtimeMs))
         throw new PreviewError('conflict')
-      if (this.closed || !this.rowMatchesWorkspace(id, project))
+      if (
+        this.closed ||
+        this.viewerGeneration !== startGen ||
+        !this.rowMatchesWorkspace(id, project) ||
+        this.currentRowSession(id) !== session
+      )
         throw new PreviewError('session_closed')
-      const expiry = setTimeout(() => this.clearViewer(), 30_000)
+      const expiresAt = this.now() + VIEWER_TTL_MS
+      const expiry = setTimeout(() => this.clearViewer(), VIEWER_TTL_MS)
       expiry.unref()
       this.viewer = {
+        kind: 'active',
         id,
+        session,
         project,
         root,
         path,
@@ -1496,14 +1615,134 @@ export class FilesService {
         bytes: loaded.bytes,
         mimeType: grant.mimeType,
         offset: 0,
+        expiresAt,
         expiry,
       }
     }
+
+    if (this.viewer?.kind === 'resumed') {
+      const pending = this.viewer
+      const { resume } = pending
+      if (this.closed) throw new PreviewError('session_closed')
+      if (this.remoteWorkspace || this.now() >= pending.expiresAt) {
+        this.clearViewer()
+        throw new PreviewError('operation_restricted')
+      }
+      if (resume.id !== id) throw new PreviewError('operation_restricted')
+      const currentSession = this.currentRowSession(id)
+      if (currentSession === undefined || currentSession !== resume.session) {
+        this.clearViewer()
+        throw new PreviewError('operation_restricted')
+      }
+      let resumedProject: string
+      try {
+        resumedProject = this.ctx.workspace(id, resume.project)
+      } catch {
+        this.clearViewer()
+        throw new PreviewError('operation_restricted')
+      }
+      if (
+        resumedProject !== project ||
+        !sameWorkspaceRoot(resumedProject, project) ||
+        resume.path !== path ||
+        body.offset !== resume.offset ||
+        body.stream !== resume.stream
+      ) {
+        throw new PreviewError('operation_restricted')
+      }
+      if (
+        sameWorkspaceRoot(resume.root, resume.project) ||
+        sameWorkspaceRoot(resume.root, resumedProject)
+      ) {
+        if (root !== resumedProject || !sameWorkspaceRoot(root, resumedProject)) {
+          throw new PreviewError('operation_restricted')
+        }
+      } else {
+        if (!sameWorkspaceRoot(resume.root, root)) {
+          throw new PreviewError('operation_restricted')
+        }
+        const resumedRoot = await this.resolveTargetRoot(id, resumedProject, resume.root)
+        if (resumedRoot !== root) throw new PreviewError('operation_restricted')
+      }
+      if (this.closed) throw new PreviewError('session_closed')
+      if (this.viewer !== pending || this.now() >= pending.expiresAt) {
+        if (this.viewer === pending) this.clearViewer()
+        throw new PreviewError('operation_restricted')
+      }
+      if (this.currentRowSession(id) !== resume.session || !this.rowMatchesWorkspace(id, project)) {
+        this.clearViewer()
+        throw new PreviewError('operation_restricted')
+      }
+
+      // Consume the handoff token before any host or disk read so it cannot be replayed.
+      this.clearViewer()
+      const materializingGen = this.viewerGeneration
+      const { grant, size } = await this.readAuthorizedViewerBytes(root, path)
+      if (grant.mimeType !== resume.mimeType || size !== resume.size) {
+        throw new PreviewError('conflict')
+      }
+      const loaded = await this.loadPreviewBytes(root, path, size, grant)
+      if (
+        loaded.kind !== 'bytes' ||
+        loaded.bytes.length !== resume.size ||
+        !matchesGrantFingerprint(loaded.bytes, grant, loaded.mtimeMs)
+      ) {
+        throw new PreviewError('conflict')
+      }
+      const actualSha256 = createHash('sha256').update(loaded.bytes).digest('hex')
+      if (actualSha256 !== resume.sha256) {
+        throw new PreviewError('conflict')
+      }
+      if (
+        this.closed ||
+        this.viewerGeneration !== materializingGen ||
+        !this.rowMatchesWorkspace(id, project) ||
+        this.currentRowSession(id) !== resume.session
+      ) {
+        throw new PreviewError('session_closed')
+      }
+
+      const bytes = loaded.bytes
+      const offset = resume.offset
+      const end = Math.min(offset + VIEWER_PART_BYTES, bytes.length)
+      const data = bytes.toString('base64', offset, end)
+      if (end < bytes.length) {
+        const expiresAt = this.now() + VIEWER_TTL_MS
+        const expiry = setTimeout(() => this.clearViewer(), VIEWER_TTL_MS)
+        expiry.unref()
+        this.viewer = {
+          kind: 'active',
+          id,
+          session: resume.session,
+          project,
+          root,
+          path,
+          stream: resume.stream,
+          mimeType: resume.mimeType,
+          bytes,
+          offset: end,
+          expiresAt,
+          expiry,
+        }
+      }
+      return {
+        stream: resume.stream,
+        offset,
+        size: bytes.length,
+        mimeType: resume.mimeType,
+        data,
+        end,
+      }
+    }
+
     const current = this.viewer
+    const currentSession = this.currentRowSession(id)
     if (
       !current ||
       this.closed ||
       current.id !== id ||
+      currentSession === undefined ||
+      current.session !== currentSession ||
       current.project !== project ||
       current.root !== root ||
       current.path !== path ||
@@ -1511,6 +1750,15 @@ export class FilesService {
       (current.offset === 0 ? body.stream !== null : body.stream !== current.stream) ||
       !this.rowMatchesWorkspace(id, project)
     ) {
+      if (
+        current &&
+        current.id === id &&
+        (currentSession === undefined ||
+          current.session !== currentSession ||
+          !this.rowMatchesWorkspace(id, current.project))
+      ) {
+        this.clearViewer()
+      }
       throw new PreviewError('operation_restricted')
     }
     const { stream, offset, mimeType, bytes } = current
@@ -1518,7 +1766,10 @@ export class FilesService {
     const data = bytes.toString('base64', offset, end)
     current.offset = end
     if (end === bytes.length) this.clearViewer()
-    else current.expiry.refresh()
+    else {
+      current.expiresAt = this.now() + VIEWER_TTL_MS
+      current.expiry.refresh()
+    }
     return { stream, offset, size: bytes.length, mimeType, data, end }
   }
 
@@ -1532,12 +1783,14 @@ export class FilesService {
   private readonly readHeadTail: PreviewHeadTailReader
   private readonly allowLocalFileActions: boolean
   private readonly remoteMode: boolean
+  private readonly remoteWorkspace: boolean
   private readonly revealPath: RevealLocalPath
   private readonly openPath: OpenLocalPath
   private readonly readUploadFile: UploadFileReader
   private readonly grantUploadPath?: UploadPathGranter
   private readonly editors?: LiveEditors
   private readonly reportUnwatchError: (code: SafeErrorCode) => void
+  private readonly now: () => number
   private closed = false
 
   constructor(
@@ -1547,6 +1800,7 @@ export class FilesService {
     this.allowLocalFileActions = options.allowLocalFileActions === true && options.remote !== true
     this.remoteMode =
       options.remote === true || (options.readBytes !== undefined && !this.allowLocalFileActions)
+    this.remoteWorkspace = options.remote === true || ctx.remoteWorkspace === true
     this.readBytes =
       options.readBytes ??
       (this.remoteMode ? async () => ({ kind: 'unavailable' as const }) : readProjectPreviewBytes)
@@ -1559,11 +1813,12 @@ export class FilesService {
     this.grantUploadPath = this.allowLocalFileActions ? options.grantUploadPath : undefined
     this.editors = this.allowLocalFileActions ? options.editors : undefined
     this.reportUnwatchError = options.onUnwatchError ?? defaultReportUnwatchError
+    this.now = options.now ?? Date.now
   }
 
   private rowMatchesWorkspace(id: number, projectPath: string): boolean {
     try {
-      return this.ctx.workspace(id, projectPath) === projectPath
+      return sameWorkspaceRoot(this.ctx.workspace(id, projectPath), projectPath)
     } catch {
       return false
     }
@@ -3477,7 +3732,17 @@ export class FilesService {
 
   receive(event: HostEvent): void {
     if (this.closed) return
+    if (event.type === 'projects.changed') {
+      this.pruneViewer()
+      return
+    }
     if (event.type === 'session.removed' || event.type === 'session.summary') {
+      if (event.type === 'session.removed') {
+        this.clearViewerForSession(event.sessionId)
+      } else if (event.summary.archivedAt != null) {
+        this.clearViewerForSession(event.summary.id)
+      }
+      this.pruneViewer()
       for (const [id, prompt] of [...this.confirmations.entries()]) {
         if (!this.rowMatchesWorkspace(id, prompt.projectPath)) {
           this.confirmations.delete(id)

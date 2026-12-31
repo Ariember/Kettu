@@ -10,7 +10,6 @@ import { ThreadStoreError, type ThreadStore } from '../threads/store'
 import { versionInHand, type ArtifactSession, type ArtifactWritingPlace } from '@shared/artifacts'
 import { ArtifactStore } from './store'
 import { ArtifactWriters } from './writers'
-import type { PluginTemplate } from './plugin-templates'
 import { ArtifactTools, TOOLS, type Caller } from './tools'
 import { ArtifactTypes } from './types/registry'
 import { contentCapability } from './types/capability'
@@ -1486,29 +1485,24 @@ describe('where an agent is writing, as the viewers see it', () => {
 })
 
 describe('blank optional arguments on artifact tools', () => {
-  it('treats empty and whitespace-only template and reference arguments as omitted', async () => {
+  it('treats empty and whitespace-only reference arguments as omitted', async () => {
     for (const blank of ['', '   ']) {
       const readDoc = await call('read_artifact_type', {
         type: 'document',
-        template: blank,
         reference: blank,
       })
       expect(readDoc.error).toBeNull()
       expect(readDoc.value.type).toBe('document')
-      expect(readDoc.value.template).toBeUndefined()
 
       const readSlides = await call('read_artifact_type', {
         type: 'slides',
-        template: blank,
         reference: blank,
       })
       expect(readSlides.error).toBeNull()
       expect(readSlides.value.type).toBe('slides')
-      expect(readSlides.value.template).toBeUndefined()
 
       const createdDoc = await call('create_artifact_from_type', {
         type: 'document',
-        template: blank,
         title: `Doc ${blank.length}`,
         files: [{ path: 'document.md', content: '# Doc\n' }],
       })
@@ -1517,7 +1511,6 @@ describe('blank optional arguments on artifact tools', () => {
 
       const createdSlides = await call('create_artifact_from_type', {
         type: 'slides',
-        template: blank,
         title: `Deck ${blank.length}`,
         files: [
           {
@@ -1530,85 +1523,6 @@ describe('blank optional arguments on artifact tools', () => {
       expect(createdSlides.value.type).toBe('slides')
     }
   })
-
-  it('supports plugin templates when type is blank and still falls back when template is blank', async () => {
-    const starter = Buffer.from('# Weekly\n')
-    const weekly: PluginTemplate = {
-      id: 'acme:weekly',
-      pluginId: 'p000000000001',
-      plugin: 'Acme',
-      title: 'Weekly report',
-      summary: 'A weekly status report',
-      type: 'document',
-      guidance: 'Summarize this week.',
-      files: [{ path: 'document.md', size: starter.length }],
-      folder: null,
-    }
-    const withTemplates = new ArtifactTools({
-      store,
-      sessionTitle: () => 'Session',
-      runningTurn: () => null,
-      templates: {
-        list: async () => [weekly],
-        starters: async () => [{ path: 'document.md', data: starter }],
-      },
-    })
-    const invoke = async (name: string, input: unknown) => {
-      const result = await withTemplates.call(caller, name, input)
-      return {
-        error: result.isError
-          ? (result.structuredContent as { code: string; message: string })
-          : null,
-        value: result.structuredContent as Record<string, unknown>,
-      }
-    }
-
-    const baseDoc = await invoke('read_artifact_type', { type: 'document', template: '' })
-    expect(baseDoc.error).toBeNull()
-    expect(baseDoc.value.type).toBe('document')
-    expect(baseDoc.value.template).toBeUndefined()
-
-    const byTemplateOnly = await invoke('read_artifact_type', { type: '', template: 'acme:weekly' })
-    expect(byTemplateOnly.error).toBeNull()
-    expect(byTemplateOnly.value).toMatchObject({ type: 'document', template: 'acme:weekly' })
-
-    const byBlankType = await invoke('create_artifact_from_type', {
-      type: '   ',
-      template: 'acme:weekly',
-      title: 'Week 1',
-    })
-    expect(byBlankType.error).toBeNull()
-    expect(byBlankType.value.type).toBe('document')
-
-    const bothBlank = await invoke('read_artifact_type', { type: '', template: '' })
-    expect(bothBlank.error?.code).toBe('invalid')
-    expect(bothBlank.error?.message).toContain('type must be one of')
-
-    const mismatch = await invoke('read_artifact_type', { type: 'slides', template: 'acme:weekly' })
-    expect(mismatch.error?.code).toBe('invalid')
-    expect(mismatch.error?.message).toContain('makes a document')
-  })
-
-  it.each(['missing-tpl', 123, {}, true])(
-    'rejects invalid template value %j on read_artifact_type and create_artifact_from_type',
-    async (badTemplate) => {
-      const readRes = await call('read_artifact_type', {
-        type: 'document',
-        template: badTemplate,
-      })
-      expect(readRes.error?.code).toBe('invalid')
-      expect(readRes.error?.message).toContain('There is no template')
-
-      const createRes = await call('create_artifact_from_type', {
-        type: 'document',
-        template: badTemplate,
-        title: 'Bad Template',
-        files: [{ path: 'document.md', content: '# Hi\n' }],
-      })
-      expect(createRes.error?.code).toBe('invalid')
-      expect(createRes.error?.message).toContain('There is no template')
-    },
-  )
 
   it.each(['missing-ref', 123])(
     'still rejects invalid reference value %j on read_artifact_type',
@@ -1815,7 +1729,7 @@ describe('blank optional arguments on artifact tools', () => {
     expect(editItems?.properties?.path?.minLength).toBeUndefined()
   })
 
-  it('imports typed documents from source with blank content/template and handles empty optional arrays', async () => {
+  it('imports typed documents from source with blank content and handles empty optional arrays', async () => {
     const png = Buffer.from(
       'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
       'base64',
@@ -1823,9 +1737,13 @@ describe('blank optional arguments on artifact tools', () => {
     writeFileSync(path.join(work, 'spec.md'), '# Spec\n\n![Flow](images/flow.png)\n')
     writeFileSync(path.join(work, 'flow.png'), png)
 
+    const removed = await call('create_artifact_from_type', {
+      type: 'document',
+      template: 'example',
+    })
+    expect(removed.error).toMatchObject({ code: 'invalid', message: 'Unknown argument template.' })
     const imported = await call('create_artifact_from_type', {
       type: 'document',
-      template: '',
       title: 'Workflow Spec',
       note: '',
       files: [
@@ -1884,44 +1802,13 @@ describe('blank optional arguments on artifact tools', () => {
     expect(renamed.error).toBeNull()
     expect((await call('read_artifact', { id: docId })).value.title).toBe('Workflow Spec Final')
 
-    // Empty files array without a template is still rejected; with a template it uses starters.
-    const emptyFilesNoTemplate = await call('create_artifact_from_type', {
+    // Empty files array is still rejected on create_artifact_from_type.
+    const emptyFiles = await call('create_artifact_from_type', {
       type: 'document',
-      template: '',
       title: 'Missing files',
       files: [],
     })
-    expect(emptyFilesNoTemplate.error?.code).toBe('invalid')
-
-    const starter = Buffer.from('# Weekly\n')
-    const weekly: PluginTemplate = {
-      id: 'acme:weekly',
-      pluginId: 'p000000000001',
-      plugin: 'Acme',
-      title: 'Weekly report',
-      summary: 'A weekly status report',
-      type: 'document',
-      guidance: 'Summarize this week.',
-      files: [{ path: 'document.md', size: starter.length }],
-      folder: null,
-    }
-    const withTemplates = new ArtifactTools({
-      store,
-      sessionTitle: () => 'Session',
-      runningTurn: () => null,
-      templates: {
-        list: async () => [weekly],
-        starters: async () => [{ path: 'document.md', data: starter }],
-      },
-    })
-    const fromTemplateEmptyFiles = await withTemplates.call(caller, 'create_artifact_from_type', {
-      type: 'document',
-      template: 'acme:weekly',
-      title: 'Week 2',
-      files: [],
-      note: '',
-    })
-    expect(fromTemplateEmptyFiles.isError).toBeUndefined()
+    expect(emptyFiles.error?.code).toBe('invalid')
 
     // Strict-schema empty defaults on create_artifact and explicit conflict rejections.
     const htmlWithEmptyFiles = await call('create_artifact', {

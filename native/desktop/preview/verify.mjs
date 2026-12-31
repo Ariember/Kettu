@@ -31,6 +31,8 @@ import { verifyLiveTerminal } from './live-terminal.test.mjs'
 import { verifyLiveUsage } from './live-usage.test.mjs'
 import { verifyStreamAppendProtocol } from './protocol.test.mjs'
 import { verifyReplicaStreamAppend } from './replica.test.mjs'
+import { verifyReviewEntries } from './review-entries.test.mjs'
+import { withHostModules } from './host-import.mjs'
 import { verifySettingsSuites } from './verify-settings.mjs'
 
 const previewDir = fileURLToPath(new URL('.', import.meta.url))
@@ -2783,6 +2785,9 @@ try {
   const protocol = await import(pathToFileURL(path.join(outBundleDir, 'protocol.cjs')).href)
   const replica = await import(pathToFileURL(path.join(outBundleDir, 'replica.cjs')).href)
   verifyStreamAppendProtocol({ ...protocol.default, ...protocol })
+  await withHostModules(async (load) => {
+    verifyReviewEntries((await load('review-entries.ts')).projectReviewEntry)
+  })
   await verifyReplicaStreamAppend({ ...replica.default, ...replica })
   await verifySettingsSuites()
   await verifyWorkingDiffProtocol()

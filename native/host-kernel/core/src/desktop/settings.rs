@@ -1,11 +1,33 @@
-//! Read-only GPUI desktop settings loader and projector.
+//! GPUI desktop settings loader, projector, and local service handler.
 //!
-//! Reads `<profile>/settings.json` on a non-UI thread without mutating disk,
-//! validates untrusted values against the shared settings schema, and projects
-//! only the explicit allowlisted `settings.get` payload expected by GPUI's
-//! `settings_live::Snapshot`. Unsupported shapes, migrations, or corrupt files
-//! return `Err("needs_host")` so the caller delegates to the Node host.
+//! - [`load_settings`]: reads `<profile>/settings.json` on a non-UI thread
+//!   without mutating disk, validates untrusted values against the shared
+//!   settings schema, and projects only the explicit allowlisted `settings.get`
+//!   payload expected by GPUI's `settings_live::Snapshot`.
+//! - [`service`]: handles common local settings read/write actions with strict
+//!   schema validation, atomic persistence, untouched-field preservation, and
+//!   fail-closed `Err("needs_host")` delegation for credentials or host-side
+//!   effects.
 
+mod diagnostics;
+mod git_tools;
+mod patch;
+mod persist;
+mod service;
+mod site_visits;
+mod system_name;
+mod themes;
+mod workspaces;
+
+#[cfg(test)]
+mod service_tests;
+
+pub use service::service;
+
+use crate::desktop::agents::catalog::{
+    HARNESS_ORDER as HARNESS_IDS, RETIRED_HARNESSES as RETIRED_HARNESS_IDS, harness_of,
+    is_agent_id, is_harness_id, is_retired_harness,
+};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
@@ -47,79 +69,6 @@ const AGY_AUTO_COMPACT_DEFAULT_PERCENT: i64 = 85;
 const INBOX_MIN_FREE_BYTES_MAX: i64 = 1024 * 1024 * 1024 * 1024;
 const ZOOM_EPSILON: f64 = 1e-6;
 const DEFAULT_TRAY_ICON_COLOR: &str = "#FA5615";
-
-const HARNESS_IDS: &[&str] = &[
-    "claude-code",
-    "codex",
-    "opencode",
-    "pi",
-    "auggie",
-    "codebuddy",
-    "deepagents",
-    "dimcode",
-    "dirac",
-    "glm",
-    "nova",
-    "qoder",
-    "qoder-cn",
-    "sigit",
-    "agoragentic",
-    "autohand",
-    "antigravity",
-    "gemini",
-    "copilot",
-    "qwen",
-    "grok",
-    "cline",
-    "droid",
-    "bob",
-    "minimax",
-    "cursor",
-    "kimi",
-    "amp",
-    "goose",
-    "kilo",
-    "omp",
-    "hermes",
-    "muse",
-    "codewhale",
-    "deepseek",
-    "harn",
-    "kimchi",
-    "devin",
-    "cortex-code",
-    "corust-agent",
-    "crow-cli",
-    "junie",
-    "mistral-vibe",
-    "poolside",
-    "stakpak",
-    "vtcode",
-    "fast-agent",
-    "minion",
-    "zcode",
-    "kiro",
-    "trae",
-    "deveco",
-    "doubao",
-    "gitlab-duo",
-    "plugin",
-    "external",
-    "fake-agent",
-];
-
-const MULTI_AGENT_HARNESSES: &[&str] = &[
-    "claude-code",
-    "codex",
-    "deepseek",
-    "codebuddy",
-    "antigravity",
-    "zcode",
-    "kiro",
-    "trae",
-];
-
-const RETIRED_HARNESS_IDS: &[&str] = &["agoragentic", "harn"];
 
 const SIDEBAR_PAGES: &[&str] = &[
     "overview",
@@ -252,38 +201,6 @@ const DESKTOP_SECTIONS: &[&str] = &[
     "onboarding",
 ];
 
-const EXTRA_TOP_LEVEL_KEYS: &[&str] = &[
-    "version",
-    "promptSuggestionsDefaultOn",
-    "developerPaths",
-    "networkProxy",
-    "browserProxy",
-    "agentNetworks",
-    "desktopPreferences",
-    "hosting",
-    "agentBinaries",
-    "detected",
-    "lastSession",
-    "defaultAgentCustomized",
-    "disabledAgents",
-    "hostWorkspaces",
-    "agentOrder",
-    "atLimit",
-    "startModes",
-    "agentOverrides",
-    "addedAgents",
-    "pluginMarketplace",
-    "managedSkills",
-    "manualMcp",
-    "marketServers",
-    "serverOrder",
-    "hostFilter",
-    "lastProject",
-    "lastSplit",
-    "boardView",
-    "terminalDock",
-];
-
 /// Load and project GPUI desktop settings from `<profile>/settings.json`
 /// without performing any filesystem writes.
 ///
@@ -346,15 +263,9 @@ pub fn load_settings(
         return Err(NEEDS_HOST);
     }
 
-    // Reject unknown top-level keys just like LiveSettings.load().
-    for key in raw_obj.keys() {
-        if !EXTRA_TOP_LEVEL_KEYS.contains(&key.as_str())
-            && !DESKTOP_SECTIONS.contains(&key.as_str())
-        {
-            return Err(NEEDS_HOST);
-        }
-    }
-
+    // Unknown or legacy top-level keys (such as retired plugin or memory-backend
+    // metadata and private host fields) are ignored during projection and kept
+    // untouched in `raw` so user data is never dropped or leaked.
     let prompt_suggestions_default_on = match raw_obj.get("promptSuggestionsDefaultOn") {
         None => false,
         Some(Value::Bool(true)) => true,
@@ -438,9 +349,6 @@ pub fn load_settings(
     }
     if let Some(val) = raw_obj.get("addedAgents") {
         validate_added_agents(val)?;
-    }
-    if let Some(val) = raw_obj.get("pluginMarketplace") {
-        validate_plugin_marketplace(val)?;
     }
     if let Some(val) = raw_obj.get("managedSkills") {
         validate_managed_skills(val)?;
@@ -706,88 +614,9 @@ fn json_i64_opt(value: Option<&Value>) -> Option<i64> {
     value.and_then(json_i64)
 }
 
-fn is_harness_id(s: &str) -> bool {
-    HARNESS_IDS.contains(&s)
-}
-
-fn is_retired_harness(id: &str) -> bool {
-    RETIRED_HARNESS_IDS.contains(&harness_of(id))
-}
-
-fn harness_of(id: &str) -> &str {
-    match id.find('~') {
-        Some(idx) => &id[..idx],
-        None => id,
-    }
-}
-
-fn is_lower_hex(s: &str) -> bool {
-    s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn is_slug(s: &str, max_len: usize) -> bool {
-    let bytes = s.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= max_len
-        && matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9')
-        && bytes[1..]
-            .iter()
-            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
-}
-
-fn is_plugin_agent_id(s: &str) -> bool {
-    let Some(rest) = s.strip_prefix("plugin~p") else {
-        return false;
-    };
-    let Some((hex, name)) = rest.split_once('-') else {
-        return false;
-    };
-    hex.len() == 12 && is_lower_hex(hex) && is_slug(name, 24)
-}
-
-fn is_external_agent_id(s: &str) -> bool {
-    let Some(rest) = s.strip_prefix("external~") else {
-        return false;
-    };
-    let Some((provider, hex)) = rest.split_once('-') else {
-        return false;
-    };
-    matches!(provider, "muse" | "cue" | "dots") && hex.len() == 12 && is_lower_hex(hex)
-}
-
-fn is_agent_id(s: &str) -> bool {
-    if is_harness_id(s) {
-        return true;
-    }
-    if is_plugin_agent_id(s) || is_external_agent_id(s) {
-        return true;
-    }
-    let Some((harness, slug)) = s.split_once('~') else {
-        return false;
-    };
-    MULTI_AGENT_HARNESSES.contains(&harness) && is_slug(slug, 40)
-}
-
 fn can_run_workflow_steps(agent_id: &str) -> bool {
     let harness = harness_of(agent_id);
     harness != "external" && is_harness_id(harness)
-}
-
-fn is_plugin_slot_key(s: &str) -> bool {
-    let Some((plugin_id, entry_id)) = s.split_once('/') else {
-        return false;
-    };
-    let pbytes = plugin_id.as_bytes();
-    if pbytes.len() != 13 || pbytes[0] != b'p' || !is_lower_hex(&plugin_id[1..]) {
-        return false;
-    }
-    let ebytes = entry_id.as_bytes();
-    !ebytes.is_empty()
-        && ebytes.len() <= 40
-        && ebytes[0].is_ascii_lowercase()
-        && ebytes[1..]
-            .iter()
-            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
 }
 
 fn is_theme_id(s: &str) -> bool {
@@ -1339,24 +1168,6 @@ fn validate_added_agents(raw: &Value) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn validate_plugin_marketplace(raw: &Value) -> Result<(), &'static str> {
-    let obj = raw.as_object().ok_or(NEEDS_HOST)?;
-    if obj.is_empty() || obj.keys().any(|k| k != "skills" && k != "mcp") {
-        return Err(NEEDS_HOST);
-    }
-    if let Some(v) = obj.get("skills")
-        && !v.is_array()
-    {
-        return Err(NEEDS_HOST);
-    }
-    if let Some(v) = obj.get("mcp")
-        && !v.is_array()
-    {
-        return Err(NEEDS_HOST);
-    }
-    Ok(())
-}
-
 fn validate_managed_skills(raw: &Value) -> Result<(), &'static str> {
     let obj = raw.as_object().ok_or(NEEDS_HOST)?;
     if obj
@@ -1365,10 +1176,19 @@ fn validate_managed_skills(raw: &Value) -> Result<(), &'static str> {
     {
         return Err(NEEDS_HOST);
     }
-    if !obj.get("skills").is_some_and(Value::is_array)
-        || !obj
-            .get("disabledBuiltinSkills")
-            .is_some_and(Value::is_array)
+    let skills = obj
+        .get("skills")
+        .and_then(Value::as_array)
+        .ok_or(NEEDS_HOST)?;
+    if !skills.iter().all(|item| {
+        item.as_object()
+            .is_some_and(|o| o.get("source").and_then(Value::as_str) != Some("plugin"))
+    }) {
+        return Err(NEEDS_HOST);
+    }
+    if !obj
+        .get("disabledBuiltinSkills")
+        .is_some_and(Value::is_array)
     {
         return Err(NEEDS_HOST);
     }
@@ -1380,7 +1200,12 @@ fn validate_managed_skills(raw: &Value) -> Result<(), &'static str> {
 
 fn validate_manual_mcp(raw: &Value) -> Result<(), &'static str> {
     let arr = raw.as_array().ok_or(NEEDS_HOST)?;
-    if arr.len() > MAX_MARKET_SERVERS || !arr.iter().all(Value::is_object) {
+    if arr.len() > MAX_MARKET_SERVERS
+        || !arr.iter().all(|item| {
+            item.as_object()
+                .is_some_and(|o| o.get("source").and_then(Value::as_str) != Some("plugin"))
+        })
+    {
         return Err(NEEDS_HOST);
     }
     Ok(())
@@ -1394,7 +1219,12 @@ fn validate_market_servers(raw: &Value) -> Result<(), &'static str> {
         return Err(NEEDS_HOST);
     }
     let arr = raw.as_array().ok_or(NEEDS_HOST)?;
-    if arr.len() > MAX_MARKET_SERVERS || !arr.iter().all(Value::is_object) {
+    if arr.len() > MAX_MARKET_SERVERS
+        || !arr.iter().all(|item| {
+            item.as_object()
+                .is_some_and(|o| o.get("source").and_then(Value::as_str) != Some("plugin"))
+        })
+    {
         return Err(NEEDS_HOST);
     }
     Ok(())
@@ -2009,7 +1839,7 @@ fn normalize_zoom(val: &Value) -> Result<Value, &'static str> {
 }
 
 fn is_sidebar_page(s: &str) -> bool {
-    SIDEBAR_PAGES.contains(&s) || is_plugin_slot_key(s)
+    SIDEBAR_PAGES.contains(&s)
 }
 
 fn read_sidebar_pages(val: &Value) -> Result<Vec<String>, &'static str> {
@@ -2048,7 +1878,7 @@ fn read_sidebar_order(val: &Value) -> Result<Vec<String>, &'static str> {
 }
 
 fn is_toolbar_item(s: &str) -> bool {
-    TOOLBAR_ITEMS.contains(&s) || is_plugin_slot_key(s)
+    TOOLBAR_ITEMS.contains(&s)
 }
 
 fn is_toolbar_hideable_item(s: &str) -> bool {
@@ -2173,7 +2003,6 @@ fn tray_widget_sizes(kind: &str) -> Option<(&'static [&'static str], &'static st
         "usage" => Some((&["4x2", "2x2", "4x1"], "4x2")),
         "limits" => Some((&["4x2", "4x2-bars", "4x1"], "4x2")),
         "routines" => Some((&["4x1", "2x1"], "4x1")),
-        other if is_plugin_slot_key(other) => Some((&["2x1", "4x1"], "2x1")),
         _ => None,
     }
 }
@@ -2243,19 +2072,6 @@ fn read_model_line(val: &Value) -> Result<Value, &'static str> {
         "hidden": hidden,
         "source": source,
     }))
-}
-
-fn read_plugin_slot_choices(val: &Value) -> Result<Value, &'static str> {
-    let obj = val.as_object().ok_or(NEEDS_HOST)?;
-    let mut out = Map::new();
-    for (key, shown) in obj {
-        if is_plugin_slot_key(key)
-            && let Some(b) = shown.as_bool()
-        {
-            out.insert(key.clone(), Value::Bool(b));
-        }
-    }
-    Ok(Value::Object(out))
 }
 
 fn check_theme_mix(val: &Value) -> Result<Value, &'static str> {
@@ -2371,7 +2187,6 @@ fn apply_appearance(
             "conversationWidth" => check_str_one_of(val, &["standard", "wide"])?,
             "zoom" => normalize_zoom(val)?,
             "sidebarArrangement" => check_str_one_of(val, &["byHost", "flat"])?,
-            "pluginSlots" => read_plugin_slot_choices(val)?,
             "sidebarStyle" => {
                 let s = val.as_str().ok_or(NEEDS_HOST)?;
                 Value::String(
@@ -2493,32 +2308,6 @@ fn apply_thread(
     Ok(changed)
 }
 
-fn read_plugin_notice_choices(val: &Value) -> Result<Value, &'static str> {
-    let obj = val.as_object().ok_or(NEEDS_HOST)?;
-    let mut out = Map::new();
-    for (key, choice_val) in obj {
-        if !is_plugin_slot_key(key) {
-            continue;
-        }
-        let Some(cobj) = choice_val.as_object() else {
-            continue;
-        };
-        let mut clean = Map::new();
-        if let Some(sound) = cobj.get("sound").and_then(Value::as_str)
-            && NOTIFICATION_SOUND_PRESETS.contains(&sound)
-        {
-            clean.insert("sound".into(), Value::String(sound.to_owned()));
-        }
-        if cobj.get("when").and_then(Value::as_str) == Some("background") {
-            clean.insert("when".into(), Value::String("background".into()));
-        }
-        if !clean.is_empty() {
-            out.insert(key.clone(), Value::Object(clean));
-        }
-    }
-    Ok(Value::Object(out))
-}
-
 fn check_notification_sounds(val: &Value) -> Result<Value, &'static str> {
     let obj = val.as_object().ok_or(NEEDS_HOST)?;
     let mut merged = Map::new();
@@ -2550,10 +2339,7 @@ fn apply_notifications(
     for (key, val) in raw {
         let next = match key.as_str() {
             "permission" | "turnEnded" | "error" | "routines" | "subSessions" | "botWork"
-            | "plugins" | "island" | "updates" | "planLimits" | "sound" | "badge" => {
-                check_bool(val)?
-            }
-            "pluginKinds" => read_plugin_notice_choices(val)?,
+            | "island" | "updates" | "planLimits" | "sound" | "badge" => check_bool(val)?,
             "islandStyle" => check_str_one_of(val, &["auto", "notch", "pill"])?,
             "soundTiming" => check_str_one_of(val, &["background", "always"])?,
             "toastDuration" => check_str_one_of(val, &["6s", "15s", "30s", "manual"])?,
@@ -3707,10 +3493,15 @@ mod tests {
             "not json",
             "{}",
             r#"{"version":2}"#,
-            r#"{"version":1,"unknownTopKey":{}}"#,
             r#"{"version":1,"promptSuggestionsDefaultOn":false}"#,
             r#"{"version":1,"general":{"language":"fr"}}"#,
+            r#"{"version":1,"general":{"defaultAgent":"plugin"}}"#,
+            r#"{"version":1,"general":{"defaultAgent":"plugin~p0123456789ab-bot"}}"#,
             r#"{"version":1,"atLimit":{"codex":{"mode":"swap","to":[{"agent":"codex"}]}}}"#,
+            r#"{"version":1,"atLimit":{"plugin~p0123456789ab-bot":{"mode":"wait","to":[]}}}"#,
+            r#"{"version":1,"managedSkills":{"skills":[{"id":"plugin:p0123456789ab:s","source":"plugin"}],"disabledBuiltinSkills":[]}}"#,
+            r#"{"version":1,"manualMcp":[{"id":"plugin:p0123456789ab:m","source":"plugin"}]}"#,
+            r#"{"version":1,"marketServers":[{"id":"plugin:p0123456789ab:m","source":"plugin"}]}"#,
             r#"{"version":1,"shortcuts":{"toggleWindow":"Mod+C"}}"#,
             r#"{"version":1,"hostFilter":"ws:"}"#,
             r#"{"version":1,"lastSession":""}"#,
@@ -3718,7 +3509,150 @@ mod tests {
         for (idx, body) in cases.iter().enumerate() {
             let dir = TempProfile::new(&format!("bad-{idx}"));
             dir.write(SETTINGS_FILE_NAME, body);
-            assert_eq!(load_settings(dir.path(), false, None), Err(NEEDS_HOST));
+            assert_eq!(
+                load_settings(dir.path(), false, None),
+                Err(NEEDS_HOST),
+                "expected needs_host for case {idx}: {body}"
+            );
         }
+    }
+
+    #[test]
+    fn defaults_and_legacy_plugin_or_private_fields_strip_traces_without_losing_data() {
+        let defaults = Value::Object(public_defaults_object());
+        assert!(defaults["appearance"].get("pluginSlots").is_none());
+        assert!(defaults["notifications"].get("plugins").is_none());
+        assert!(defaults["notifications"].get("pluginKinds").is_none());
+        assert!(defaults.get("pluginMarketplace").is_none());
+        assert!(defaults.get("plugins").is_none());
+        assert!(defaults.get("memory").is_none());
+        assert_eq!(defaults["workflow"]["enabled"], json!(true));
+        assert_eq!(defaults["cli"]["agents"]["enabled"], json!(false));
+        assert_eq!(defaults["appearance"]["themeComponents"], json!({}));
+        assert_eq!(defaults["cloud"]["marketplaceCatalog"], json!(false));
+        assert_eq!(defaults["remoteDesktop"]["defaultQuality"], json!("auto"));
+
+        let dir = TempProfile::new("legacy-plugin-and-private");
+        let private_secret = "private-unknown-canary-777";
+        let plugin_slot = "p0123456789ab/custom-slot";
+        let disk = json!({
+            "version": 1,
+            "promptSuggestionsDefaultOn": true,
+            "onboarding": { "done": true, "step": "agents" },
+            "pluginMarketplace": {
+                "skills": [{ "id": "plugin:p0123456789ab:old", "name": "old", "source": "plugin" }],
+                "mcp": [{ "id": "plugin:p0123456789ab:srv", "name": "srv", "source": "plugin" }]
+            },
+            "plugins": { "installed": ["p0123456789ab"], "secret": private_secret },
+            "pluginData": { "p0123456789ab": { "token": private_secret } },
+            "memory": {
+                "providers": {
+                    "defaultBackend": "plugin:p0123456789ab:mem",
+                    "layerOverrides": { "global": "plugin:p0123456789ab:mem" }
+                }
+            },
+            "memoryProviders": { "defaultBackend": "plugin:p0123456789ab:mem" },
+            "memoryRouting": { "global": "plugin:p0123456789ab:mem" },
+            "unknownPrivateHostBlob": { "secret": private_secret, "nested": [1, 2, 3] },
+            "managedSkills": {
+                "skills": [{ "id": "kettu:demo-skill", "name": "demo-skill", "source": "kettu" }],
+                "disabledBuiltinSkills": ["kettu-browser"]
+            },
+            "manualMcp": [
+                { "id": "manual:11111111-2222-4333-8444-555555555555", "name": "local-mcp", "source": "manual" }
+            ],
+            "marketServers": [
+                { "id": "kettu:demo-mcp", "name": "demo-mcp", "source": "kettu" }
+            ],
+            "serverOrder": ["plugin:p0123456789ab:srv", "kettu:demo-mcp"],
+            "desktopPreferences": {
+                "builtin": {
+                    "off": ["codex"],
+                    "disabledGroups": ["browser"],
+                    "disabledTools": ["open_url"],
+                    "external": { "enabled": false }
+                }
+            },
+            "appearance": {
+                "theme": "dark",
+                "themeComponents": { "sidebar.row": "kettu" },
+                "pluginSlots": { "p0123456789ab/custom-slot": true },
+                "sidebarOrder": ["overview", plugin_slot, "artifacts"],
+                "sidebarHidden": [plugin_slot, "usage"],
+                "toolbarLeft": ["pin", plugin_slot],
+                "toolbarRight": ["search", "activity"],
+                "toolbarHidden": [plugin_slot, "settings"],
+                "trayWidgets": [
+                    { "kind": plugin_slot, "size": "2x1" },
+                    { "kind": "remote", "size": "2x1" }
+                ]
+            },
+            "notifications": {
+                "permission": false,
+                "plugins": false,
+                "pluginKinds": {
+                    "p0123456789ab/deploy": { "sound": "chime", "when": "background" }
+                }
+            },
+            "workflow": {
+                "enabled": false,
+                "maxWorkingSteps": 4,
+                "defaultStepAgent": { "mode": "pinned", "agentId": "codex", "model": "gpt-5" },
+                "customModels": { "codex": ["my-proxy-model"] },
+                "customModelTiers": { "codex:my-proxy-model": "strong" }
+            },
+            "cli": {
+                "agents": { "enabled": true }
+            }
+        });
+        dir.write(SETTINGS_FILE_NAME, &disk.to_string());
+
+        let (raw, projected) = load_settings(dir.path(), false, None).expect("load legacy file");
+        // Raw keeps every existing user/legacy/private field untouched.
+        assert_eq!(raw, disk);
+
+        // Projected result contains zero traces of custom script plugins, memory backends, or private fields.
+        let wire = projected.to_string();
+        assert!(!wire.contains("pluginSlots"));
+        assert!(!wire.contains("pluginKinds"));
+        assert!(!wire.contains("pluginMarketplace"));
+        assert!(!wire.contains("pluginData"));
+        assert!(!wire.contains("p0123456789ab"));
+        assert!(!wire.contains("memoryProviders"));
+        assert!(!wire.contains("memoryRouting"));
+        assert!(!wire.contains("unknownPrivateHostBlob"));
+        assert!(!wire.contains(private_secret));
+        assert!(projected["notifications"].get("plugins").is_none());
+        assert!(projected.get("plugins").is_none());
+        assert!(projected.get("memory").is_none());
+
+        // Legacy plugin slot keys are stripped from projected sidebar/toolbar/tray lists.
+        assert_eq!(
+            projected["appearance"]["sidebarOrder"],
+            json!([
+                "overview",
+                "artifacts",
+                "routines",
+                "marketplace",
+                "usage",
+                "remoteDesktop"
+            ])
+        );
+        assert_eq!(projected["appearance"]["sidebarHidden"], json!(["usage"]));
+        assert_eq!(projected["appearance"]["toolbarLeft"], json!(["pin"]));
+        assert_eq!(
+            projected["appearance"]["trayWidgets"],
+            json!([{ "kind": "remote", "size": "2x1" }])
+        );
+
+        // Non-plugin settings remain intact.
+        assert_eq!(
+            projected["appearance"]["themeComponents"],
+            json!({ "sidebar.row": "kettu" })
+        );
+        assert_eq!(projected["notifications"]["permission"], json!(false));
+        assert_eq!(projected["workflow"]["enabled"], json!(false));
+        assert_eq!(projected["workflow"]["maxWorkingSteps"], json!(4));
+        assert_eq!(projected["cli"]["agents"]["enabled"], json!(true));
     }
 }

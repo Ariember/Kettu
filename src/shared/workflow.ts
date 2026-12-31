@@ -309,7 +309,7 @@ export interface WorkflowProblem {
 // The library.
 
 /** How a workflow came into the user's library. */
-export const WORKFLOW_SOURCES = ['github', 'file', 'agent', 'user', 'community', 'plugin'] as const
+export const WORKFLOW_SOURCES = ['github', 'file', 'agent', 'user', 'community'] as const
 
 export type WorkflowSource = (typeof WORKFLOW_SOURCES)[number]
 
@@ -327,8 +327,6 @@ export type WorkflowOrigin =
       slug: string
       official: boolean
     }
-  // A plugin's workflow, by its name in the package; removed with the plugin.
-  | { kind: 'plugin'; pluginId: string; name: string; plugin: string }
 
 /**
  * Whether a workflow may start tasks: only while its content is the one the user approved.

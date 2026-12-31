@@ -90,11 +90,9 @@ function verifyInstalledLayout({ executable, noticesDir, runtime }) {
     'session-router.cjs',
     'agy-worker.cjs',
     'cline-host.cjs',
-    'plugin-host.cjs',
     'agents-cli.cjs',
     'kettu-mcp-bridge' + suffix,
     ...(process.platform === 'win32' ? [] : ['kettu-web-surface']),
-    'quickjs.wasm',
     'device-worker.cjs',
   ]) {
     const stat = statSync(join(runtime, file))

@@ -97,13 +97,8 @@ export async function liveBundleFingerprint(base = root, target = process.env.CA
     'src',
     'tools/build',
     'patches',
-    'packages/plugin-api/template',
   ]
-  await Promise.all([
-    ...directories.map((dir) => collectFiles(join(base, dir), files)),
-    // Plugin authoring embeds the API's top-level files alongside its starter template.
-    collectFiles(join(base, 'packages/plugin-api'), files, false),
-  ])
+  await Promise.all(directories.map((dir) => collectFiles(join(base, dir), files)))
   const metadata = await fileMetadata(files.sort())
   metadata.forEach(({ mtimeMs, ctimeMs, size }, i) => {
     hash.update(JSON.stringify([files[i], mtimeMs, ctimeMs, size]))

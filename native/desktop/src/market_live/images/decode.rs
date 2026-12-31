@@ -1,7 +1,7 @@
 //! Background-thread decoding, validation, scaling, and dark/light contrast adaptation
 //! for Marketplace images (`crate::market_live::images`).
 //!
-//! Mirrors upstream `src/agent-host/plugins/icon.ts` and
+//! Mirrors upstream `src/agent-host/image-validation.ts` and
 //! `SiteIconImage` (`poorOnTheme` CIE lightness check + `invert(1) hue-rotate(180deg)`).
 
 use std::io::Cursor;

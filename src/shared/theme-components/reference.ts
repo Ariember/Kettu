@@ -101,7 +101,7 @@ export function componentSection(id: string, spec: ComponentSpec, starter: strin
     if (layout.hideable) rows.push(['`show`', '`false` leaves it out'])
     if (layout.items || layout.open) {
       const items = (layout.items ?? []).map((item) => `\`${item}\``).join(', ')
-      const more = layout.open ? `${items && ', '}and what plugins and the user add` : ''
+      const more = layout.open ? `${items && ', '}and what the user adds` : ''
       rows.push(['`order`, `hide`, `hover`', `${items}${more}`])
     }
     said.push(table(['Layout', 'Values'], rows))

@@ -2,7 +2,7 @@
 // Uses only temporary profiles under os.tmpdir(); never touches a real user profile.
 import assert from 'node:assert/strict'
 import console from 'node:console'
-import { link, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
@@ -136,7 +136,7 @@ export async function verifyLiveDesktopCalls({
       return mock.wait(callId).then((answer) => ({ callId, answer }))
     }
 
-    // 2. Before settings.bind(), both reads and writes (ordinary and plugins) are refused.
+    // 2. Before settings.bind(), both reads and writes are refused.
     const unboundRead = await invokeSettings({ kind: 'read' })
     assert.deepEqual(unboundRead.answer, { error: 'settings_unavailable' })
 
@@ -145,12 +145,6 @@ export async function verifyLiveDesktopCalls({
       patch: { appearance: { theme: 'dark' } },
     })
     assert.deepEqual(unboundWrite.answer, { error: 'settings_unavailable' })
-    const unboundPluginWrite = await invokeSettings({
-      kind: 'change',
-      plugins: true,
-      patch: { marketplace: { skillsEdit: { remove: [], put: [] } } },
-    })
-    assert.deepEqual(unboundPluginWrite.answer, { error: 'settings_unavailable' })
     await assert.rejects(() => stat(file), { code: 'ENOENT' })
 
     // 3. Bind LiveSettings and verify reads, clone isolation, and approved changes persist atomically.
@@ -205,14 +199,10 @@ export async function verifyLiveDesktopCalls({
         if ('error' in answer) throw new Error(answer.error)
         return answer.result
       },
-      setPluginSetting: async () => {
-        throw new Error('plugin settings unavailable')
-      },
       local: async () => ({
         agents: [{ id: 'codex', name: 'Codex' }],
         harnesses: [{ id: 'codex', name: 'Codex' }],
         modes: {},
-        plugins: [],
         facts: {},
       }),
       directAccess: () => false,
@@ -301,7 +291,7 @@ export async function verifyLiveDesktopCalls({
         uiSize: 15,
         codeLigatures: true,
       },
-      notifications: { island: false, plugins: false },
+      notifications: { island: false },
       thread: { autoTranslateThoughts: true },
       idleSessions: { compact: true },
       remote: { name: 'Desk', direct: { web: true } },
@@ -343,11 +333,11 @@ export async function verifyLiveDesktopCalls({
       [null, 'invalid_settings_call'],
       [
         { kind: 'change', plugins: true, patch: { appearance: { theme: 'dark' } } },
-        'settings_plugins_forbidden',
+        'invalid_settings_call',
       ],
       [
         { kind: 'change', plugins: false, patch: { appearance: { theme: 'dark' } } },
-        'settings_plugins_forbidden',
+        'invalid_settings_call',
       ],
       [
         { kind: 'change', patch: { appearance: { theme: 'dark' } }, extra: 1 },
@@ -414,64 +404,8 @@ export async function verifyLiveDesktopCalls({
     assert.equal(applied.length, appliedBefore)
     assert.equal(await readFile(file, 'utf8'), diskBefore)
 
-    // 5b. Narrow trusted PluginsService marketplace.skillsEdit / mcpEdit flow:
-    // install, readback, toggle off/on, ordinary patch preservation, rollback on failure,
-    // GPUI projection isolation, uninstall, and strict boundary rejections.
-    const pluginId = 'p1234567890ab'
-    const pluginRoot = path.join(profile, 'marketplace', 'kettu-plugins', pluginId)
-    const pluginPkgDir = path.join(pluginRoot, 'v-abcdef123456')
-    const pluginDataDir = path.join(pluginRoot, 'data')
-    const pluginSkill = {
-      id: `plugin:${pluginId}:lint-check`,
-      name: 'lint-check',
-      description: 'Run lint checklist',
-      source: 'plugin',
-      origin: 'demo-pack',
-      version: '1.0.0',
-      agents: 'all',
-      on: true,
-    }
-    const pluginHttpServer = {
-      id: `plugin:${pluginId}:docs-http`,
-      name: 'docs-http',
-      title: 'Docs HTTP',
-      source: 'plugin',
-      version: '1.0.0',
-      spec: {
-        type: 'http',
-        transport: 'streamable-http',
-        url: 'https://mcp.example.com/docs',
-        headers: [
-          { name: 'X-Plugin-Client', value: 'demo-pack' },
-          { name: 'Authorization', input: true, secret: true, required: true, prefix: 'Bearer ' },
-        ],
-      },
-      agents: ['codex'],
-      on: true,
-    }
-    const pluginStdioServer = {
-      id: `plugin:${pluginId}:local-tool`,
-      name: 'local-tool',
-      title: 'Local Tool',
-      source: 'plugin',
-      version: '1.0.0',
-      spec: {
-        type: 'stdio',
-        command: path.join(pluginPkgDir, 'bin', 'server.js'),
-        args: ['--data', pluginDataDir],
-        env: [
-          { name: 'NODE_ENV', value: 'production' },
-          { name: 'PLUGIN_ROOT', value: pluginPkgDir },
-          { name: 'PLUGIN_DATA', value: pluginDataDir },
-          { name: 'API_TOKEN', input: true, secret: true, required: false },
-        ],
-      },
-      agents: 'all',
-      on: true,
-    }
-
-    // Empty no-op plugin edit (e.g. plugin with no skills/servers) is accepted cleanly.
-    const noopPluginEdit = await invokeSettings({
+    // 5b. Plugin-scoped settings edits are forbidden; GPUI wire cannot patch marketplace directly.
+    const pluginEditRejected = await invokeSettings({
       kind: 'change',
       plugins: true,
       patch: {
@@ -481,44 +415,12 @@ export async function verifyLiveDesktopCalls({
         },
       },
     })
-    assert.deepEqual(noopPluginEdit.answer.result.file.marketplace.skills, [])
-    assert.deepEqual(noopPluginEdit.answer.result.file.marketplace.mcp, [])
-
-    // Install plugin skills + servers via plugins:true editSettings call.
-    const pluginInstalled = await invokeSettings({
-      kind: 'change',
-      plugins: true,
-      patch: {
-        marketplace: {
-          skillsEdit: { remove: [], put: [pluginSkill] },
-          mcpEdit: { remove: [], put: [pluginHttpServer, pluginStdioServer] },
-        },
-      },
-    })
-    assert.equal(pluginInstalled.answer.result.file.marketplace.skills.length, 1)
-    assert.equal(pluginInstalled.answer.result.file.marketplace.skills[0].id, pluginSkill.id)
-    assert.equal(pluginInstalled.answer.result.file.marketplace.mcp.length, 2)
-    assert.equal(applied.at(-1).marketplace.skills.length, 1)
-    assert.equal(applied.at(-1).marketplace.mcp.length, 2)
-
-    // GPUI public settings projection must NEVER expose marketplace/commands/headers/env/URLs.
-    const gpuiWire = await settings.handle(0, 1, { action: 'get' })
-    const gpuiWireJson = JSON.stringify(gpuiWire)
-    assert.equal('marketplace' in gpuiWire, false)
-    assert.equal('pluginMarketplace' in gpuiWire, false)
-    assert.equal(gpuiWireJson.includes('docs-http'), false)
-    assert.equal(gpuiWireJson.includes('local-tool'), false)
-    assert.equal(gpuiWireJson.includes('mcp.example.com'), false)
-    assert.equal(gpuiWireJson.includes('X-Plugin-Client'), false)
-    assert.equal(gpuiWireJson.includes('PLUGIN_ROOT'), false)
-    assert.equal(gpuiWireJson.includes(pluginPkgDir), false)
-
-    // GPUI wire cannot patch marketplace or pluginMarketplace directly.
+    assert.deepEqual(pluginEditRejected.answer, { error: 'invalid_settings_call' })
     await assert.rejects(
       () =>
         settings.handle(0, 1, {
           action: 'patch',
-          patch: { marketplace: { skillsEdit: { remove: [pluginSkill.id] } } },
+          patch: { marketplace: { skillsEdit: { remove: ['local:x'] } } },
         }),
       { name: 'PreviewError', code: 'unexpected_field' },
     )
@@ -531,488 +433,39 @@ export async function verifyLiveDesktopCalls({
       { name: 'PreviewError', code: 'unexpected_field' },
     )
 
-    // PluginsService toggle off & on flow: read -> flip `on` -> editSettings(plugins:true).
-    const beforeDisable = await invokeSettings({ kind: 'read' })
-    const disabled = await invokeSettings({
-      kind: 'change',
-      plugins: true,
-      patch: {
-        marketplace: {
-          skillsEdit: {
-            put: beforeDisable.answer.result.file.marketplace.skills.map((s) => ({
-              ...s,
-              on: false,
-            })),
-          },
-          mcpEdit: {
-            put: beforeDisable.answer.result.file.marketplace.mcp.map((m) => ({
-              ...m,
-              on: false,
-            })),
-          },
-        },
-      },
-    })
-    assert.equal(disabled.answer.result.file.marketplace.skills[0].on, false)
-    assert.equal(disabled.answer.result.file.marketplace.mcp[0].on, false)
-
-    // Subsequent ordinary preference patch must preserve persisted pluginMarketplace items.
-    const ordinaryAfterPlugin = await invokeSettings({
-      kind: 'change',
-      patch: { appearance: { theme: 'dark' } },
-    })
-    assert.equal(ordinaryAfterPlugin.answer.result.file.appearance.theme, 'dark')
-    assert.equal(ordinaryAfterPlugin.answer.result.file.marketplace.skills.length, 1)
-    assert.equal(ordinaryAfterPlugin.answer.result.file.marketplace.mcp.length, 2)
-
-    // Reload from disk into a fresh LiveSettings and verify strict load preserves everything.
-    const reloadedPlugin = new LiveSettings(profile, 'en')
-    await reloadedPlugin.load()
-    assert.equal(reloadedPlugin.snapshot().appearance.theme, 'dark')
-    assert.equal(reloadedPlugin.snapshot().marketplace.skills.length, 1)
-    assert.equal(reloadedPlugin.snapshot().marketplace.skills[0].on, false)
-    assert.equal(reloadedPlugin.snapshot().marketplace.mcp.length, 2)
-    assert.equal(reloadedPlugin.snapshot().marketplace.mcp[0].on, false)
-
-    // Failed apply or failed atomic write during plugins:true edit rolls back and never fakes success.
-    const diskBeforePluginFail = await readFile(file, 'utf8')
-    failNextApply = true
-    const failedApplyPlugin = await invokeSettings({
-      kind: 'change',
-      plugins: true,
-      patch: {
-        marketplace: {
-          skillsEdit: { put: [{ ...pluginSkill, on: true }] },
-        },
-      },
-    })
-    assert.deepEqual(failedApplyPlugin.answer, { error: 'settings_update_failed' })
-    assert.equal(settings.snapshot().marketplace.skills[0].on, false)
-    assert.equal(await readFile(file, 'utf8'), diskBeforePluginFail)
-
-    const guardFile = path.join(profile, 'guard-target')
-    await writeFile(guardFile, 'keep-me')
-    await link(guardFile, `${file}.tmp`)
-    const failedDiskPlugin = await invokeSettings({
-      kind: 'change',
-      plugins: true,
-      patch: {
-        marketplace: {
-          skillsEdit: { put: [{ ...pluginSkill, on: true }] },
-        },
-      },
-    })
-    assert.deepEqual(failedDiskPlugin.answer, { error: 'settings_update_failed' })
-    assert.equal(settings.snapshot().marketplace.skills[0].on, false)
-    assert.equal(applied.at(-1).marketplace.skills[0].on, false)
-    assert.equal(await readFile(guardFile, 'utf8'), 'keep-me')
-    await rm(`${file}.tmp`)
-    await rm(guardFile)
-
-    // Reject privileged escalation, non-plugin items, extra fields, out-of-profile paths,
-    // plaintext credentials, and schema conflicts on plugins:true calls.
-    const pluginDiskBeforeRejects = await readFile(file, 'utf8')
-    const pluginAppliedBeforeRejects = applied.length
-    const pluginRejectedCases = [
-      // Extra fields / bad plugins flag / mixing ordinary settings
-      [
-        {
-          kind: 'change',
-          plugins: true,
-          patch: { marketplace: { skillsEdit: { put: [] } } },
-          extra: true,
-        },
-        'invalid_settings_call',
-      ],
-      [
-        {
-          kind: 'change',
-          plugins: 1,
-          patch: { marketplace: { skillsEdit: { put: [] } } },
-        },
-        'settings_plugins_forbidden',
-      ],
-      [
-        {
-          kind: 'change',
-          plugins: true,
-          patch: {
-            marketplace: { skillsEdit: { put: [] } },
-            general: { language: 'zh-CN' },
-          },
-        },
-        'settings_plugins_forbidden',
-      ],
-      // Whole-list replace or disabledBuiltinSkills forbidden even with plugins:true
-      [
-        { kind: 'change', plugins: true, patch: { marketplace: { skills: [] } } },
-        'settings_change_unsupported',
-      ],
-      [
-        { kind: 'change', plugins: true, patch: { marketplace: { mcp: [] } } },
-        'settings_change_unsupported',
-      ],
-      [
-        {
-          kind: 'change',
-          plugins: true,
-          patch: { marketplace: { disabledBuiltinSkills: ['foo'] } },
-        },
-        'settings_change_unsupported',
-      ],
-      [{ kind: 'change', plugins: true, patch: { marketplace: {} } }, 'invalid_settings_patch'],
-      [
-        { kind: 'change', plugins: true, patch: { marketplace: { skillsEdit: {} } } },
-        'invalid_settings_patch',
-      ],
-      // Non-plugin put/remove rejected
-      [
-        {
-          kind: 'change',
-          plugins: true,
-          patch: {
-            marketplace: {
-              skillsEdit: {
-                put: [
-                  {
-                    ...pluginSkill,
-                    id: 'local:00000000-0000-4000-8000-000000000000',
-                    source: 'local',
-                    origin: profile,
-                  },
-                ],
-              },
-            },
-          },
-        },
-        'settings_change_unsupported',
-      ],
-      [
-        {
-          kind: 'change',
-          plugins: true,
-          patch: {
-            marketplace: {
-              skillsEdit: { remove: ['owner/repo:some-user-skill'] },
-            },
-          },
-        },
-        'settings_change_unsupported',
-      ],
-      [
-        {
-          kind: 'change',
-          plugins: true,
-          patch: {
-            marketplace: {
-              mcpEdit: { remove: ['io.github.example/user-server'] },
-            },
-          },
-        },
-        'settings_change_unsupported',
-      ],
-      // fake-agent or disallowed server fields (`importedFrom`, `projects`, `oauth`)
-      [
-        {
-          kind: 'change',
-          plugins: true,
-          patch: {
-            marketplace: {
-              skillsEdit: { put: [{ ...pluginSkill, agents: ['fake-agent'] }] },
-            },
-          },
-        },
-        'settings_change_unsupported',
-      ],
-      [
-        {
-          kind: 'change',
-          plugins: true,
-          patch: {
-            marketplace: {
-              mcpEdit: {
-                put: [{ ...pluginHttpServer, importedFrom: [{ path: path.join(profile, 'x') }] }],
-              },
-            },
-          },
-        },
-        'settings_change_unsupported',
-      ],
-      [
-        {
-          kind: 'change',
-          plugins: true,
-          patch: {
-            marketplace: {
-              mcpEdit: {
-                put: [{ ...pluginHttpServer, projects: { mode: 'only', paths: [profile] } }],
-              },
-            },
-          },
-        },
-        'settings_change_unsupported',
-      ],
-      [
-        {
-          kind: 'change',
-          plugins: true,
-          patch: {
-            marketplace: {
-              mcpEdit: {
-                put: [
-                  {
-                    ...pluginHttpServer,
-                    spec: { ...pluginHttpServer.spec, oauth: { flow: 'browser' } },
-                  },
-                ],
-              },
-            },
-          },
-        },
-        'settings_change_unsupported',
-      ],
-      // Credentials in HTTP URL / headers / secret default / env
-      [
-        {
-          kind: 'change',
-          plugins: true,
-          patch: {
-            marketplace: {
-              mcpEdit: {
-                put: [
-                  {
-                    ...pluginHttpServer,
-                    spec: {
-                      ...pluginHttpServer.spec,
-                      url: `https://user:${CANARY}@mcp.example.com/docs`,
-                    },
-                  },
-                ],
-              },
-            },
-          },
-        },
-        'settings_change_unsupported',
-      ],
-      [
-        {
-          kind: 'change',
-          plugins: true,
-          patch: {
-            marketplace: {
-              mcpEdit: {
-                put: [
-                  {
-                    ...pluginHttpServer,
-                    spec: { ...pluginHttpServer.spec, url: 'http://mcp.example.com/insecure' },
-                  },
-                ],
-              },
-            },
-          },
-        },
-        'settings_change_unsupported',
-      ],
-      [
-        {
-          kind: 'change',
-          plugins: true,
-          patch: {
-            marketplace: {
-              mcpEdit: {
-                put: [
-                  {
-                    ...pluginHttpServer,
-                    spec: {
-                      ...pluginHttpServer.spec,
-                      headers: [{ name: 'Authorization', value: `Bearer ${CANARY}` }],
-                    },
-                  },
-                ],
-              },
-            },
-          },
-        },
-        'settings_change_unsupported',
-      ],
-      [
-        {
-          kind: 'change',
-          plugins: true,
-          patch: {
-            marketplace: {
-              mcpEdit: {
-                put: [
-                  {
-                    ...pluginHttpServer,
-                    spec: {
-                      ...pluginHttpServer.spec,
-                      headers: [
-                        {
-                          name: 'Authorization',
-                          input: true,
-                          secret: true,
-                          required: true,
-                          default: CANARY,
-                        },
-                      ],
-                    },
-                  },
-                ],
-              },
-            },
-          },
-        },
-        'settings_change_unsupported',
-      ],
-      [
-        {
-          kind: 'change',
-          plugins: true,
-          patch: {
-            marketplace: {
-              mcpEdit: {
-                put: [
-                  {
-                    ...pluginStdioServer,
-                    spec: {
-                      ...pluginStdioServer.spec,
-                      env: [{ name: 'OPENAI_API_KEY', value: CANARY }],
-                    },
-                  },
-                ],
-              },
-            },
-          },
-        },
-        'settings_change_unsupported',
-      ],
-      // Stdio command or PLUGIN_ROOT/PLUGIN_DATA escaping the plugin folder
-      [
-        {
-          kind: 'change',
-          plugins: true,
-          patch: {
-            marketplace: {
-              mcpEdit: {
-                put: [
-                  {
-                    ...pluginStdioServer,
-                    spec: {
-                      ...pluginStdioServer.spec,
-                      command: path.join(profile, 'outside-bin'),
-                    },
-                  },
-                ],
-              },
-            },
-          },
-        },
-        'settings_change_unsupported',
-      ],
-      [
-        {
-          kind: 'change',
-          plugins: true,
-          patch: {
-            marketplace: {
-              mcpEdit: {
-                put: [
-                  {
-                    ...pluginStdioServer,
-                    spec: {
-                      ...pluginStdioServer.spec,
-                      command: path.join(pluginPkgDir, '..', '..', 'escape'),
-                    },
-                  },
-                ],
-              },
-            },
-          },
-        },
-        'settings_change_unsupported',
-      ],
-      [
-        {
-          kind: 'change',
-          plugins: true,
-          patch: {
-            marketplace: {
-              mcpEdit: {
-                put: [
-                  {
-                    ...pluginStdioServer,
-                    spec: {
-                      ...pluginStdioServer.spec,
-                      env: [{ name: 'PLUGIN_ROOT', value: profile }],
-                    },
-                  },
-                ],
-              },
-            },
-          },
-        },
-        'settings_change_unsupported',
-      ],
-      // Duplicate skill name rejected by real mergeSettings rule (no raw error leaked)
-      [
-        {
-          kind: 'change',
-          plugins: true,
-          patch: {
-            marketplace: {
-              skillsEdit: {
-                put: [{ ...pluginSkill, id: `plugin:p9999999999cd:lint-check` }],
-              },
-            },
-          },
-        },
-        'invalid_settings_patch',
-      ],
-    ]
-    for (const [badCall, expectedError] of pluginRejectedCases) {
-      const { answer } = await invokeSettings(badCall)
-      assert.deepEqual(
-        answer,
-        { error: expectedError },
-        `Expected ${expectedError} for ${JSON.stringify(badCall)}`,
-      )
-    }
-    assert.equal(applied.length, pluginAppliedBeforeRejects)
-    assert.equal(await readFile(file, 'utf8'), pluginDiskBeforeRejects)
-
-    // Uninstall plugin removes all items cleanly and persists empty lists across reload.
-    const uninstalled = await invokeSettings({
-      kind: 'change',
-      plugins: true,
-      patch: {
-        marketplace: {
-          skillsEdit: { remove: [pluginSkill.id] },
-          mcpEdit: { remove: [pluginHttpServer.id, pluginStdioServer.id] },
-        },
-      },
-    })
-    assert.deepEqual(uninstalled.answer.result.file.marketplace.skills, [])
-    assert.deepEqual(uninstalled.answer.result.file.marketplace.mcp, [])
-    assert.equal((await readFile(file, 'utf8')).includes('pluginMarketplace'), false)
-    const afterUninstall = new LiveSettings(profile, 'en')
-    await afterUninstall.load()
-    assert.deepEqual(afterUninstall.snapshot().marketplace.skills, [])
-    assert.deepEqual(afterUninstall.snapshot().marketplace.mcp, [])
-
     // Trusted host edits and local skill resyncs survive restart without entering the UI snapshot.
     const hostMarket = (marketplace, options = {}) =>
       invokeSettings({ kind: 'change', ...options, patch: { marketplace } })
     const local = {
-      ...pluginSkill,
       id: 'local:01234567-1234-1234-1234-123456789012',
+      name: 'lint-check',
+      description: 'Run lint checklist',
       source: 'local',
       origin: path.join(profile, 'alpha'),
       version: null,
+      agents: 'all',
+      on: true,
     }
     const installedSkill = await hostMarket({ skillsEdit: { put: [local] } }, { copies: true })
     assert.deepEqual(installedSkill.answer.result.file.marketplace.skills, [local])
-    const registry = { ...pluginHttpServer, id: 'io.github.example/srv', source: 'registry' }
+    const registry = {
+      id: 'io.github.example/srv',
+      name: 'docs-http',
+      title: 'Docs HTTP',
+      source: 'registry',
+      version: '1.0.0',
+      spec: {
+        type: 'http',
+        transport: 'streamable-http',
+        url: 'https://mcp.example.com/docs',
+        headers: [
+          { name: 'X-Client', value: 'demo-pack' },
+          { name: 'Authorization', input: true, secret: true, required: true, prefix: 'Bearer ' },
+        ],
+      },
+      agents: ['codex'],
+      on: true,
+    }
     const community = {
       ...registry,
       id: 'kettu:abcdef2345',
@@ -1248,7 +701,7 @@ export async function verifyLiveDesktopCalls({
 
   // 8. Concurrent GPUI writes + AgentHost settings-call writes/reads serialize on
   // the single LiveSettings queue, emit filtered external updates only on host-initiated
-  // ordinary changes, and never lose edits or swallow errors.
+  // changes, and never lose edits or swallow errors.
   {
     const syncProfile = await mkdtemp(path.join(tmpdir(), 'gpui-sync-interleave-'))
     try {
@@ -1277,7 +730,7 @@ export async function verifyLiveDesktopCalls({
         releaseGate = resolve
       })
 
-      // Kick off GPUI patch, host settings-call change, host read, remember, and plugin edit concurrently.
+      // Kick off GPUI patch, host settings-call change, host read, remember, and skill edit concurrently.
       const gpuiPatch = settings.handle(0, 1, {
         action: 'patch',
         patch: { git: { backgroundFetch: true }, general: { restoreLastSession: true } },
@@ -1291,24 +744,23 @@ export async function verifyLiveDesktopCalls({
         },
       })
       const rememberPromise = settings.remember('session-sync-1')
-      const pluginId = 'p1234567890ab'
       calls.handle(mock.host, {
         type: 'host:settings-call',
         callId: 702,
         call: {
           kind: 'change',
-          plugins: true,
+          copies: true,
           patch: {
             marketplace: {
               skillsEdit: {
                 put: [
                   {
-                    id: `plugin:${pluginId}:sync-skill`,
+                    id: 'local:01234567-1234-1234-1234-123456789012',
                     name: 'sync-skill',
                     description: 'Sync check',
-                    source: 'plugin',
-                    origin: 'sync-pack',
-                    version: '1.0.0',
+                    source: 'local',
+                    origin: path.join(syncProfile, 'sync-skill'),
+                    version: null,
                     agents: 'all',
                     on: true,
                   },
@@ -1327,7 +779,7 @@ export async function verifyLiveDesktopCalls({
       releaseGate()
       applyGate = undefined
 
-      const [gpuiRes, hostChangeRes, hostPluginRes, hostReadRes] = await Promise.all([
+      const [gpuiRes, hostChangeRes, hostSkillRes, hostReadRes] = await Promise.all([
         gpuiPatch,
         mock.wait(701),
         mock.wait(702),
@@ -1339,14 +791,18 @@ export async function verifyLiveDesktopCalls({
       assert.equal(hostChangeRes.result.file.git.backgroundFetch, true)
       assert.equal(hostChangeRes.result.file.appearance.theme, 'dark')
       assert.equal(hostChangeRes.result.file.terminal.fontSize, 14)
-      assert.equal(hostPluginRes.result.file.marketplace.skills.length, 1)
+      assert.equal(hostSkillRes.result.file.marketplace.skills.length, 1)
       assert.equal(hostReadRes.result.file.git.backgroundFetch, true)
       assert.equal(hostReadRes.result.file.appearance.theme, 'dark')
       assert.equal(hostReadRes.result.file.terminal.fontSize, 14)
       assert.equal(hostReadRes.result.file.marketplace.skills.length, 1)
 
-      // Exactly one external update emitted (for callId 701 only; NOT for GPUI patch or plugin edit).
-      assert.equal(externalUpdates.length, 1)
+      // Host settings and skills each invalidate their own view. Neither exposes the raw list.
+      assert.equal(externalUpdates.length, 2)
+      assert.equal(externalUpdates[0].marketplaceChanged, undefined)
+      assert.equal(externalUpdates[1].marketplaceChanged, true)
+      assert.equal('marketplace' in externalUpdates[1].settings, false)
+      assert(externalUpdates[1].revision > externalUpdates[0].revision)
       assert.equal(externalUpdates[0].settings.appearance.theme, 'dark')
       assert.equal(externalUpdates[0].settings.terminal.fontSize, 14)
       assert.equal(externalUpdates[0].settings.git.backgroundFetch, true)
@@ -1362,7 +818,7 @@ export async function verifyLiveDesktopCalls({
       })
       const failedHostChange = await mock.wait(704)
       assert.deepEqual(failedHostChange, { error: 'settings_update_failed' })
-      assert.equal(externalUpdates.length, 1)
+      assert.equal(externalUpdates.length, 2)
 
       calls.handle(mock.host, {
         type: 'host:settings-call',
@@ -1371,8 +827,8 @@ export async function verifyLiveDesktopCalls({
       })
       const recoveredHostChange = await mock.wait(705)
       assert.equal(recoveredHostChange.result.file.usage.fromComputer, true)
-      assert.equal(externalUpdates.length, 2)
-      assert(externalUpdates[1].revision > externalUpdates[0].revision)
+      assert.equal(externalUpdates.length, 3)
+      assert(externalUpdates[2].revision > externalUpdates[1].revision)
 
       // Disk reload keeps every committed field intact.
       const reloaded = new LiveSettings(syncProfile, 'en')
@@ -1398,7 +854,6 @@ export async function verifyLiveDesktopCalls({
       const calls = {
         device: [],
         terminal: [],
-        pluginRemote: [],
         decisionRender: [],
         trash: [],
         revealPath: [],
@@ -1492,9 +947,6 @@ export async function verifyLiveDesktopCalls({
           terminalResult(callId, answer) {
             calls.terminal.push([callId, answer])
           },
-          pluginRemoteResult(callId, answer) {
-            calls.pluginRemote.push([callId, answer])
-          },
           decisionRenderResult(callId, pngBase64) {
             calls.decisionRender.push([callId, pngBase64])
           },
@@ -1540,12 +992,6 @@ export async function verifyLiveDesktopCalls({
       { type: 'host:device-call', callId: baseId + 1, call: { kind: 'list', sessionId: 's1' } },
       { type: 'host:terminal-call', callId: baseId + 2, call: { kind: 'list', sessionId: 's1' } },
       {
-        type: 'host:plugin-remote-call',
-        callId: baseId + 3,
-        pluginId: 'demo',
-        call: { kind: 'hosts.list' },
-      },
-      {
         type: 'host:decision-render',
         callId: baseId + 4,
         target: { kind: 'html', html: '<p>x</p>', width: 320, height: 200 },
@@ -1584,11 +1030,6 @@ export async function verifyLiveDesktopCalls({
       assert.equal(rec.terminal.length, 1)
       assert.equal(rec.terminal[0][0], baseId + 2)
       assert.equal(rec.terminal[0][1].error.code, 'unavailable')
-
-      assert.equal(rec.pluginRemote.length, 1)
-      assert.equal(rec.pluginRemote[0][0], baseId + 3)
-      assert.equal(rec.pluginRemote[0][1].ok, false)
-      assert.equal(rec.pluginRemote[0][1].code, 'unavailable')
 
       assert.deepEqual(rec.decisionRender, [[baseId + 4, null]])
       assert.deepEqual(rec.fileAccessProbe, [[baseId + 7, 'unknown']])
@@ -1669,7 +1110,6 @@ export async function verifyLiveDesktopCalls({
       { type: 'host:bot-remote-call', callId: 862, call: {} },
       { type: 'host:protocol-bridge', callId: 863 },
       { type: 'host:mcp-backup-key', callId: 864 },
-      { type: 'host:plugin-secret', callId: 865, pluginId: 'p', key: 'k', value: null },
       { type: 'host:provider-key', callId: 866, providerId: 'openai', value: null },
     ]) {
       answerUnboundDesktopCall(unboundMock.host, other)

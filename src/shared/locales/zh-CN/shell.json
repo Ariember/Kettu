@@ -183,7 +183,6 @@
       "task": "需求",
       "marketplace": "市场",
       "marketplaceItem": "市场 › {{item}}",
-      "pluginPage": "插件页面",
       "settings": "设置 › {{section}}",
       "settingsItem": "设置 › {{section}} › {{item}}",
       "botSettings": "{{name}} › 设置 › {{page}}"
@@ -241,7 +240,6 @@
       "requests": "请求",
       "computer": "电脑",
       "artifact": "产物",
-      "plugins": "插件",
       "artifacts": "产物",
       "open": "已打开",
       "live": "正在用",

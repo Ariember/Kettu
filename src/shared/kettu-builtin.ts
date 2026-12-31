@@ -1,7 +1,7 @@
 // Kettu 内置 MCP 能力组与内置 Skill 的统一元数据、预设及两级开关状态归并纯函数。
 // 由主进程校验、agent-host 工具裁剪与渲染层管理页共享，确保各端规则一致。
 
-/** 支持用户按组开关的 Kettu 内置 MCP 能力组（不含由插件页独立管理的 `plugins`）。 */
+/** 支持用户按组开关的 Kettu 内置 MCP 能力组。 */
 export const KETTU_BUILTIN_GROUPS = [
   'artifacts',
   'genui',
@@ -50,16 +50,9 @@ export const BUILTIN_GROUP_SKILL: Readonly<Partial<Record<KettuBuiltinGroup, str
 }
 
 /** 内置 `kettu-*` Skill 名称到所属内置 MCP 能力组的反向映射。 */
-export const BUILTIN_SKILL_GROUP: Readonly<Record<string, KettuBuiltinGroup>> = {
-  ...Object.fromEntries(
-    Object.entries(BUILTIN_GROUP_SKILL).map(([group, skill]) => [
-      skill,
-      group as KettuBuiltinGroup,
-    ]),
-  ),
-  // The Marketplace's tools have a second guide of their own, for writing plugins.
-  'kettu-plugins': 'marketplace',
-}
+export const BUILTIN_SKILL_GROUP: Readonly<Record<string, KettuBuiltinGroup>> = Object.fromEntries(
+  Object.entries(BUILTIN_GROUP_SKILL).map(([group, skill]) => [skill, group as KettuBuiltinGroup]),
+)
 
 /** 快捷预设键名：全部开启 / 精简编码 / 极简上下文。 */
 export type BuiltinMcpPresetId = 'full' | 'coding' | 'minimal'
@@ -117,10 +110,10 @@ export interface BuiltinMcpFilterPatch {
 /** 判断指定内置工具在主机全局裁剪策略下是否处于禁用状态。 */
 export function isBuiltinToolDisabled(
   filter: BuiltinMcpFilter | undefined,
-  group: KettuBuiltinGroup | 'plugins' | undefined,
+  group: KettuBuiltinGroup | undefined,
   toolName: string,
 ): boolean {
-  if (!filter || !group || group === 'plugins') return false
+  if (!filter || !group) return false
   if (filter.disabledGroups?.includes(group)) return true
   if (filter.disabledTools?.includes(toolName)) return true
   return false

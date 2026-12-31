@@ -1,8 +1,5 @@
 // Title bar toolbar layout: movable button ids, defaults, validation and lenient normalization
-// shared across main, preload and renderer. A button of a plugin is only in a list once the user put
-// it there, and keeps its place while the plugin is off or gone.
-
-import { isPluginSlotKey, type PluginSlotKey } from './plugin-slot-key'
+// shared across main, preload and renderer.
 
 /** Movable buttons that can sit in the toolbar's left or right group, in catalog order. */
 export const TOOLBAR_ITEMS = [
@@ -17,11 +14,11 @@ export const TOOLBAR_ITEMS = [
 ] as const
 
 export type KettuToolbarItem = (typeof TOOLBAR_ITEMS)[number]
-export type ToolbarItem = KettuToolbarItem | PluginSlotKey
+export type ToolbarItem = KettuToolbarItem
 
 /** Toolbar entries that can be hidden: Back and Forward (`history`) plus every movable button. */
 export const TOOLBAR_HIDEABLE_ITEMS = ['history', ...TOOLBAR_ITEMS] as const
-export type ToolbarHideableItem = (typeof TOOLBAR_HIDEABLE_ITEMS)[number] | PluginSlotKey
+export type ToolbarHideableItem = (typeof TOOLBAR_HIDEABLE_ITEMS)[number]
 
 export type ToolbarSide = 'left' | 'right'
 
@@ -59,11 +56,11 @@ export function isKettuToolbarItem(value: unknown): value is KettuToolbarItem {
 }
 
 export function isToolbarItem(value: unknown): value is ToolbarItem {
-  return isKettuToolbarItem(value) || isPluginSlotKey(value)
+  return isKettuToolbarItem(value)
 }
 
 export function isToolbarHideableItem(value: unknown): value is ToolbarHideableItem {
-  return (typeof value === 'string' && TOOLBAR_HIDEABLE_SET.has(value)) || isPluginSlotKey(value)
+  return typeof value === 'string' && TOOLBAR_HIDEABLE_SET.has(value)
 }
 
 /** Strict check for a list of distinct movable toolbar item ids. */

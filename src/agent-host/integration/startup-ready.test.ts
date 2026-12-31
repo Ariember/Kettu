@@ -436,7 +436,6 @@ describe('AgentHost startup non-blocking ready', () => {
     expect(progressSteps).toContain('stores')
     expect(progressSteps).toContain('bots')
     expect(progressSteps).toContain('tasks')
-    expect(progressSteps).toContain('plugin-recalls')
     expect(progressSteps.every((step) => /^[a-z0-9._-]+$/i.test(step))).toBe(true)
 
     const summaryLine = logs.find((line) => line.startsWith('Startup ready in '))
@@ -450,60 +449,6 @@ describe('AgentHost startup non-blocking ready', () => {
       expect(line).not.toContain(dir)
       expect(line).not.toContain(process.execPath)
     }
-  })
-
-  it('keeps plugin scripts unregistered until plugin-recalls settles when bounded out', async () => {
-    let releaseRecalls!: () => void
-    const recallsGate = new Promise<void>((resolve) => {
-      releaseRecalls = resolve
-    })
-    let scriptsSyncedBeforeRecalls = false
-    let recallsSettled = false
-    let scriptsSynced = false
-
-    const startPromise = AgentHost.start({
-      userDataPath: dir,
-      homeDir: dir,
-      appVersion: '0.1.109',
-      platform: process.platform,
-      nodeRuntime: { command: process.execPath, env: {} },
-      fakeAgentPath: null,
-      settings: hostSettings(DEFAULT_SETTINGS, 'en'),
-      baseEnv: { PATH: '', HOME: dir, USERPROFILE: dir },
-      startup: {
-        timings: { stepMs: 200, quickStepMs: 120 },
-      },
-      onCreated: (created) => {
-        const internal = created as unknown as {
-          pluginRecalls: { read: () => Promise<void> }
-          pluginScripts: { sync: (scripts: unknown[]) => Promise<void> }
-        }
-        const origRead = internal.pluginRecalls.read.bind(internal.pluginRecalls)
-        internal.pluginRecalls.read = async () => {
-          await recallsGate
-          recallsSettled = true
-          return origRead()
-        }
-        const origSync = internal.pluginScripts.sync.bind(internal.pluginScripts)
-        internal.pluginScripts.sync = async (scripts) => {
-          if (!recallsSettled) scriptsSyncedBeforeRecalls = true
-          scriptsSynced = true
-          return origSync(scripts)
-        }
-      },
-      send: () => {},
-    })
-
-    const outcome = await raceTimeout(startPromise, 2_000)
-    expect(outcome).not.toBe('timeout')
-    hosts.push(outcome as AgentHost)
-
-    expect(scriptsSyncedBeforeRecalls).toBe(false)
-    expect(scriptsSynced).toBe(false)
-
-    releaseRecalls()
-    await vi.waitFor(() => expect(scriptsSynced).toBe(true), { timeout: 2_000 })
-    expect(scriptsSyncedBeforeRecalls).toBe(false)
   })
 
   it('waits for slow reminders.store.load before host:ready so setting a new reminder keeps existing ones', async () => {

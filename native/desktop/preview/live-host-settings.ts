@@ -766,8 +766,6 @@ export async function readHostSettings(
       items.push(memoryField('memory.enabled', memory.enabled))
       if (memory.botEnabled !== undefined)
         items.push(memoryField('memory.botEnabled', memory.botEnabled))
-      const backend = text(memory.providers?.defaultBackend, 80)
-      if (backend) items.push({ key: 'memory.defaultBackend', value: backend })
       break
     }
     case 'storage': {

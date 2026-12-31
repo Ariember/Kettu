@@ -51,7 +51,6 @@ export const rows = [
   ['appearance.sidebar-marketplace', 'appearance-sidebar-marketplace'],
   ['appearance.sidebar-usage', 'appearance-sidebar-usage'],
   ['appearance.sidebar-remoteDesktop', 'appearance-sidebar-remoteDesktop'],
-  ['appearance.sidebar-plugin-pages', 'appearance-sidebar-plugin-pages', null],
   ['appearance.toolbar-toggle', 'appearance-toolbar-toggle'],
   ['appearance.toolbar-history', 'appearance-toolbar-history'],
   ['appearance.toolbar-pin', 'appearance-toolbar-pin'],
@@ -62,7 +61,6 @@ export const rows = [
   ['appearance.toolbar-all-history', 'appearance-toolbar-all-history'],
   ['appearance.toolbar-terminal', 'appearance-toolbar-terminal'],
   ['appearance.toolbar-settings', 'appearance-toolbar-settings'],
-  ['appearance.toolbar-plugin-buttons', 'appearance-toolbar-plugin-buttons', null],
 
   ['general.send-key', 'conv-send-key'],
   ['general.running-send', 'conv-running-behavior'],
@@ -104,8 +102,6 @@ export const rows = [
   ['notifications.updates', 'notify-updates'],
   ['notifications.plan-limits', 'notify-plan-limits'],
   ['notifications.sound', 'notify-sound'],
-  ['notifications.plugins', 'notify-plugins'],
-  ['notifications.plugin-kinds', 'notify-plugins'],
   ['notifications.sound-timing', 'notify-sound'],
   ['notifications.toast-duration', 'notify-toast-duration'],
   ['notifications.sound.approval', 'notify-sound-row-approval'],
@@ -115,7 +111,6 @@ export const rows = [
   ['notifications.sound.error', 'notify-sound-row-error'],
   ['notifications.island', 'notify-island'],
   ['notifications.badge', 'notify-dock-badge'],
-  ['notifications.plugin-channels', 'notify-plugin-channels', null],
   ['general.prompt-cache-drop-notice', 'conv-cache-drop'],
   ['conversation.prompt-cache-expiry-notice', 'conv-cache-notice'],
 
@@ -152,7 +147,6 @@ export const rows = [
   ['sync.domain-mcp', 'domain-mcp', null],
   ['sync.domain-workflows', 'domain-workflows', null],
   ['sync.domain-commands-roles', 'domain-commands-roles', null],
-  ['sync.domain-plugins', 'domain-plugins', null],
   ['sync.domain-memory', 'domain-memory', null],
   ['sync.domain-secrets', 'domain-secrets', null],
   ['sync.domain-hosts-network', 'domain-hosts-network', null],
@@ -203,7 +197,6 @@ export const rows = [
   ['agents.user-commands', 'agents-user-commands'],
 
   ['agents.user-roles', 'roles-custom'],
-  ['roles.plugins', 'roles-plugins'],
 
   ['harnesses.installed', 'harnesses-installed'],
   ['harnesses.environment', 'harnesses-environment'],
@@ -213,10 +206,6 @@ export const rows = [
 
   ['memory.enabled', 'memory-enabled'],
   ['memory.botEnabled', 'memory-bot'],
-  ['memory.defaultBackend', 'memory-provider'],
-  ['memory.layerOverrides.global', 'memory-provider-global'],
-  ['memory.layerOverrides.project', 'memory-provider-project'],
-  ['memory.layerOverrides.bot', 'memory-provider-bot'],
   ['memory.entries', 'memory-search'],
 
   ['agents.workflow-enabled', 'workflows-skills'],

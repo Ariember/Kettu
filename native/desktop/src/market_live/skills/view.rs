@@ -1159,38 +1159,14 @@ impl Workbench {
                         .min_w_0()
                         .gap(px(2.))
                         .child(
-                            row()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .text_size(px(13.5))
-                                        .font_weight(text_medium(&item.title))
-                                        .text_color(t.c("shell-ink"))
-                                        .truncate()
-                                        .child(item.title.clone()),
-                                )
-                                .when(item.plugin_id.is_some(), |r| {
-                                    let label = item
-                                        .plugin_name
-                                        .as_deref()
-                                        .filter(|s| !s.is_empty())
-                                        .map(|name| {
-                                            if t.zh {
-                                                format!("插件 · {name}")
-                                            } else {
-                                                format!("Plugin · {name}")
-                                            }
-                                        })
-                                        .unwrap_or_else(|| t.tr("Plugin", "插件").to_owned());
-                                    r.child(status_pill(t, label, PillTone::Neutral))
-                                })
-                                .when(item.plugin_off, |r| {
-                                    r.child(status_pill(
-                                        t,
-                                        t.tr("Plugin off", "所属插件已停用"),
-                                        PillTone::Warn,
-                                    ))
-                                }),
+                            row().gap(px(6.)).child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(text_medium(&item.title))
+                                    .text_color(t.c("shell-ink"))
+                                    .truncate()
+                                    .child(item.title.clone()),
+                            ),
                         )
                         .child(
                             row()
@@ -1222,7 +1198,6 @@ impl Workbench {
         }
 
         // Status + Inline action + Toggle switch
-        let plugin_off = item.plugin_off;
         let mut right = row()
             .max_w_full()
             .flex_wrap()
@@ -1275,10 +1250,10 @@ impl Workbench {
                     is_on,
                     t,
                 )
-                .when(busy || plugin_off, |sw| sw.opacity(0.45))
+                .when(busy, |sw| sw.opacity(0.45))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    if !plugin_off && !busy {
+                    if !busy {
                         this.request_skills_set_enabled(skill_id_toggle.clone(), !is_on, cx);
                     }
                 })),
@@ -1990,12 +1965,11 @@ impl Workbench {
 
             if can_edit {
                 let t_id = sid.clone();
-                let plugin_off = installed.plugin_off;
                 hero_actions = hero_actions.child(
                     toggle_switch("skill-detail-enabled", on, t)
-                        .when(busy || plugin_off, |sw| sw.opacity(0.45))
+                        .when(busy, |sw| sw.opacity(0.45))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if !plugin_off && !busy {
+                            if !busy {
                                 this.request_skills_set_enabled(t_id.clone(), !on, cx);
                             }
                         })),
@@ -2090,44 +2064,11 @@ impl Workbench {
                                     .when(detail.official || detail.trust == "verified", |r| {
                                         r.child(verified_badge(t))
                                     })
-                                    .child(status_pill(t, t.tr("Skill", "技能"), PillTone::Neutral))
-                                    .when_some(
-                                        detail.installed.as_ref().and_then(|s| {
-                                            if s.plugin_id.is_some() {
-                                                Some((s.plugin_name.clone(), s.plugin_off))
-                                            } else {
-                                                None
-                                            }
-                                        }),
-                                        |r, (pname, poff)| {
-                                            let label = pname
-                                                .as_deref()
-                                                .filter(|s| !s.is_empty())
-                                                .map(|name| {
-                                                    if t.zh {
-                                                        format!("来自插件 · {name}")
-                                                    } else {
-                                                        format!("From plugin · {name}")
-                                                    }
-                                                })
-                                                .unwrap_or_else(|| {
-                                                    t.tr("From plugin", "来自插件").to_owned()
-                                                });
-                                            r.child(status_pill(t, label, PillTone::Neutral)).when(
-                                                poff,
-                                                |r2| {
-                                                    r2.child(status_pill(
-                                                        t,
-                                                        t.tr(
-                                                            "Plugin off · enable plugin to use",
-                                                            "所属插件已停用 · 开启插件后可用",
-                                                        ),
-                                                        PillTone::Warn,
-                                                    ))
-                                                },
-                                            )
-                                        },
-                                    ),
+                                    .child(status_pill(
+                                        t,
+                                        t.tr("Skill", "技能"),
+                                        PillTone::Neutral,
+                                    )),
                             )
                             .child(
                                 div()

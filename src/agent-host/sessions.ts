@@ -39,7 +39,6 @@ import {
   type RemoteToolSwitchAgentResult,
   type ReportPendingWork,
 } from '@shared/host-dispatch'
-import type { PermissionRelay } from '@shared/plugin-channels'
 import { effectiveEffortOf, modelHasNoLevels } from '@shared/effort'
 import {
   applyRememberedEffortStart,
@@ -214,9 +213,7 @@ import {
   type UpdateResumeSession,
 } from '@shared/update-resume'
 import type { BackgroundWork, BusyCounts, BusySession } from '@shared/host-control'
-import { isPluginStarter, type PluginHookEvent } from '@shared/plugins'
 import { isExternalStarter } from '@shared/external-mcp'
-import { pluginOfCaller, pluginOfStarter } from '@shared/plugin-caller'
 import {
   BOT_MAX_AUTHORIZED_ROOTS,
   BOT_SPACE_ADD_MAX_BYTES,
@@ -860,7 +857,6 @@ import {
   type StartedModeHold,
   botPreparedKey,
   type OriginTarget,
-  type FinishedTool,
   type KettuQueuedMeta,
   type PrepareParams,
   preparedKey,
@@ -900,7 +896,6 @@ import {
   FOLLOW_MS,
   FOLLOW_UNFOCUSED_MS,
   PI_PERMISSION_MODES_CHANGED_REASON,
-  TOOL_PLUGINS_CHANGED_REASON,
   RESTART_CHECK_MS,
   ACCOUNT_CHANGED_REASON,
   PER_SESSION_IDLE_HARNESSES,
@@ -1086,20 +1081,9 @@ import {
 import { isPastRequest } from './sessions/past-requests'
 import { patchFlushPolicy } from './sessions/patch-flush'
 import { endThinking, thinkingChange, thinks } from './sessions/thinking-estimate'
-import {
-  asWritten,
-  PluginMessages,
-  type HeldMessage,
-  type Offered,
-  type SentMessage,
-} from './sessions/plugin-messages'
-import { EmptyRetry } from './sessions/empty-retry'
-import { PluginRequests } from './sessions/plugin-requests'
-import { requestFacts } from './plugin-runtime/hooks'
-import { PluginRouting } from './sessions/plugin-routing'
+import { asWritten, EmptyRetry } from './sessions/empty-retry'
 import { PlanNotes, unfinishedPlan } from './sessions/plan-notes'
 import { ToolReminders } from './sessions/tool-reminders'
-import { PluginSteering } from './sessions/plugin-steering'
 import { FollowedBrowser } from './sessions/followed-browser'
 import type { StartFromToolParams } from './sessions/start-from-tool'
 import {
@@ -1152,7 +1136,7 @@ import { SideQuestions } from './sessions/side-questions'
 import { SideSessions } from './sessions/side-sessions'
 import { BotLevels } from './sessions/bot-levels'
 import { droppedNotice, planBotTurn, type BotTurnPlan } from './sessions/bot-turn-plan'
-import { holdWithoutSession, pluginHold, routineHoldOfTurn } from './sessions/routine-holds'
+import { holdWithoutSession, routineHoldOfTurn } from './sessions/routine-holds'
 import {
   assertHeldToRead,
   assertReadHold,
@@ -1189,12 +1173,6 @@ import { SessionWorktrees } from './sessions/session-worktrees'
 import { RequestCards, type BotToolLine } from './sessions/request-cards'
 import { GenUiCards } from './sessions/genui-cards'
 import { ThreadPages } from './sessions/thread-pages'
-import {
-  addTurnTools,
-  notePeakContext,
-  PluginSessions,
-  turnUsageOf,
-} from './sessions/plugin-sessions'
 import { ArchivedList } from './sessions/archived-list'
 import { noteMissingUpstream } from './sessions/missing-upstream'
 import { CommandLists } from './sessions/command-lists'
@@ -1617,8 +1595,6 @@ export class SessionManager {
   /** Each window's Bot blank-chat prepared sessions, by port (isolated from New session). */
   private readonly botPreparedSlots = new Map<string, BotPreparedSlot>()
   private emptyRemoval: Promise<void> | null = null
-  /** Each session's pull requests as plugins were last told of them, by url: state and checks. */
-  private readonly pullRequestsTold = new Map<string, Map<string, string>>()
   /** Most recent refreshed model catalog per scope (agent-wide for Codex, per-folder otherwise). */
   private readonly modelsRefreshed = new Map<string, { readAt: number; config: ConfigOption[] }>()
   /** In-flight `readConfig` lookups by catalog scope so sibling sessions coalesce onto one RPC. */
@@ -1687,13 +1663,7 @@ export class SessionManager {
       this.maybeResumeInterSessionDelivery(live)
     },
   })
-  /** What plugins do with sessions. */
-  readonly steering: PluginSteering
   readonly followedBrowser: FollowedBrowser
-  private readonly pluginRequests: PluginRequests
-  readonly pluginRouting: PluginRouting
-  private toolPlugins = false
-  readonly pluginMessages: PluginMessages
   readonly emptyRetry: EmptyRetry
   private readonly botLevels: BotLevels
   private readonly imports: SessionImports
@@ -1709,8 +1679,6 @@ export class SessionManager {
   private readonly genUiCards: GenUiCards
   private readonly threadPages: ThreadPages
   private readonly storedRecovery: StoredRecoveryHost
-  /** The sessions plugins may know of, and what they are told as those change. */
-  readonly pluginSessions: PluginSessions
   private readonly archivedList: ArchivedList
   private readonly commandLists: CommandLists
   readonly kimiGoals: KimiGoalController
@@ -1859,7 +1827,6 @@ export class SessionManager {
       records: this.records,
       live: this.live,
       nonLimitFailedTurns: this.nonLimitFailedTurns,
-      pluginRouting: () => this.pluginRouting,
       isStopped: () => this.stopped,
       now: () => this.now(),
       isArchived: (record) => this.isArchived(record),
@@ -2047,16 +2014,6 @@ export class SessionManager {
       persist: (live) => this.persist(live),
       titleOf: (live) => this.titleOf(live),
       stopWaiting: (live) => this.stopWaiting(live),
-    })
-    this.pluginSessions = new PluginSessions({
-      deps: this.deps,
-      records: this.records,
-      live: this.live,
-      summary: (sessionId) => this.summary(sessionId),
-      isArchived: (record) => this.isArchived(record),
-      botWorkVisibilityOf: (record) => this.botWorkVisibilityOf(record),
-      findMessages: (sessionId, query) => this.threadPages.find(sessionId, query, true),
-      historyEntries: (sessionId) => this.historyEntries(sessionId),
     })
     this.threadPages = new ThreadPages({
       folderQuestions: this.folderQuestions,
@@ -2455,57 +2412,6 @@ export class SessionManager {
       cameThroughChannel: (id) => this.cameThroughChannel(id),
       deps: this.deps,
     })
-    this.steering = new PluginSteering({
-      deps: this.deps,
-      hold: (id) => this.pluginHold(id),
-      live: this.live,
-      records: this.records,
-      summary: (sessionId) => this.summary(sessionId),
-      rememberedModelOptions: (agentId) => this.rememberedModelOptions(agentId),
-      allowsAgentFullAccess: (agentId) => this.allowsAgentFullAccess(agentId),
-      starterRank: (sessionId) => this.starterRank(sessionId),
-      create: (params) => this.create(params),
-      sendFromTool: (...args) => this.sendFromTool(...args),
-      stopFromTool: (sessionId) => this.stopFromTool(sessionId),
-      switchAgentFromTool: (sessionId, params) => this.switchAgentFromTool(sessionId, params),
-      fork: (sessionId, entryId) => this.fork(sessionId, entryId),
-      delete: (sessionId) => this.delete(sessionId),
-      saveRecord: (sessionId) => this.saveRecord(sessionId),
-      resumeInterrupted: (sessionId) => this.resumeInterrupted(sessionId),
-      resumeQueue: (sessionId) => this.resumeQueue(sessionId),
-      unqueue: (sessionId, itemId) => this.unqueue(sessionId, itemId),
-      returnToComposer: (live, content) => this.returnToComposer(live, content, null),
-      syncPendingInterSessionView: (live) => this.syncPendingInterSessionView(live),
-      persist: (live) => this.persist(live),
-      touch: (sessionId) => this.touch(sessionId),
-    })
-    this.pluginRequests = new PluginRequests({
-      deps: this.deps,
-      live: this.live,
-      records: this.records,
-      summary: (sessionId) => this.summary(sessionId),
-      applyOutput: (live, output) => this.applyOutput(live, output),
-      emit: (live, patches) => this.emit(live, patches),
-      nextId: (live) => this.nextId(live),
-      touch: (sessionId) => this.touch(sessionId),
-      isHeld: (live) => this.outsideTurns.isHeld(live),
-      ask: (live, request, signal) => this.requestPermission(live, request, signal),
-    })
-    this.pluginRouting = new PluginRouting({
-      deps: this.deps,
-      running: (agentId) => this.activeTurnCount(agentId),
-    })
-    this.pluginMessages = new PluginMessages({
-      deps: this.deps,
-      summary: (sessionId) => this.summary(sessionId),
-      revive: (sessionId) => this.revive(sessionId),
-      expanded: async (live, content) => {
-        const { agentId } = live.record
-        const own = live.thread.session.commands
-        return (await this.commandContent(agentId, live.record, own, content)).content
-      },
-      queue: (sessionId, content, portId) => this.queue(sessionId, content, portId),
-    })
     this.emptyRetry = new EmptyRetry({
       sends: this.sends,
       revive: (sessionId) => this.revive(sessionId),
@@ -2780,7 +2686,7 @@ export class SessionManager {
   title(sessionId: string): string | null | undefined {
     const live = this.live.get(sessionId)
     const record = live?.record ?? this.records.get(sessionId)
-    if (!record) return this.pluginName(sessionId) ?? undefined
+    if (!record) return undefined
     return (
       record.customTitle ??
       this.effectiveRecordTitle(record, live ? live.thread.session.title : record.title)
@@ -4259,7 +4165,6 @@ export class SessionManager {
     if (!prev || !sameSummaryValue(prev, summary)) {
       if (live) this.flushPatches(live)
       this.lastSummaries.set(sessionId, snapshotSummaryForDiff(summary))
-      this.pluginSessions.changed(prev, summary)
       this.updateBusy(sessionId)
       if (live?.prepared) {
         this.deps.events.summary(summary, [live.prepared.portId])
@@ -4506,7 +4411,6 @@ export class SessionManager {
         if (nextReq === null || nextReq === undefined) {
           patch = { ...patch, changes: { ...patch.changes, turnCache: null } }
         } else {
-          if (live.turn) notePeakContext(live.turn, nextReq)
           const nextTurnCache = patchTurnCache(
             live.thread.session.turnCache,
             nextReq,
@@ -4674,7 +4578,6 @@ export class SessionManager {
         }
       }
     }
-    this.pluginSessions.patched(live, normalized)
     live.queue.push(normalized)
     return true
   }
@@ -5824,7 +5727,7 @@ export class SessionManager {
   }
 
   /**
-   * An agent wants to install or switch a Marketplace extension (plugin, skill, or theme): adds a
+   * An agent wants to install or switch a Marketplace extension (skill or theme): adds a
    * confirmation card to the thread that waits for the user and settles on answer, expiry, or turn end.
    */
   extensionAsked(
@@ -9054,7 +8957,7 @@ export class SessionManager {
     const live = this.live.get(sessionId)
     const toolEntryId = live?.permissions.get(requestId)?.toolEntryId ?? null
     const remoteBotMcpPersisted = live?.record.bot?.homeHostId != null
-    await this.respond(sessionId, requestId, answer, device, undefined, {
+    await this.respond(sessionId, requestId, answer, device, {
       remoteBotMcpPersisted,
     })
     const entry = toolEntryId ? this.live.get(sessionId)?.thread.byId[toolEntryId] : undefined
@@ -9225,7 +9128,7 @@ export class SessionManager {
    */
   turnLevel(sessionId: string): BotGrantLevel | 'own' | null {
     const live = this.live.get(sessionId)
-    if (!live) return this.pluginHold(sessionId)?.level ?? null
+    if (!live) return null
     return (
       this.outsideTurns.levelOf(live) ??
       (live.record.turnLevel === 'own' ? live.record.turnLevel : null)
@@ -9249,7 +9152,7 @@ export class SessionManager {
       record = parent
     }
     if (record) return turnOriginOf(record)
-    return this.pluginHold(sessionId)?.outside ? 'outside' : 'unattended'
+    return 'unattended'
   }
 
   /** Whether a message's sender was itself acting on someone else's text. */
@@ -9267,7 +9170,7 @@ export class SessionManager {
     const record = sender?.record ?? this.records.get(marked.sessionId)
     const level =
       (sender && this.outsideTurns.levelOf(sender)) ??
-      (marked.outside && record ? levelLeft(record) : this.pluginHold(marked.sessionId)?.level)
+      (marked.outside && record ? levelLeft(record) : undefined)
     if (!level) return marked
     const { bot } = marked
     return {
@@ -9308,7 +9211,7 @@ export class SessionManager {
 
   /** What a Routine keeps of the session's turn; null for one that is the owner's own. */
   routineHold(sessionId: string): RoutineHold | null {
-    const without = holdWithoutSession(sessionId, (id) => this.askerHold(id))
+    const without = holdWithoutSession(sessionId)
     if (without) return without
     return routineHoldOfTurn({
       came: this.cameThroughChannel(sessionId),
@@ -9317,16 +9220,6 @@ export class SessionManager {
       record: this.recordOf(sessionId),
       rank: () => this.starterRank(sessionId),
     })
-  }
-
-  /** What holds a plugin back while it works for a session, by its id as a caller or a starter. */
-  private pluginHold(id: string): RoutineHold | null {
-    return pluginHold(id, (sessionId) => this.askerHold(sessionId))
-  }
-
-  /** How far a session that called a plugin's tool may go now; null for one that is gone. */
-  private askerHold(sessionId: string): RoutineHold | null {
-    return this.has(sessionId) ? this.routineHold(sessionId) : null
   }
 
   /** Marks a record made from `sourceId`, or let go by its Bot, when that came through a channel. */
@@ -9454,13 +9347,7 @@ export class SessionManager {
   sessionTitle(sessionId: string): string | null {
     const record = this.records.get(sessionId)
     const title = record && this.effectiveRecordTitle(record)?.trim()
-    return title || this.pluginName(sessionId)
-  }
-
-  /** The title of the plugin that acts where a session usually does; null for anything else. */
-  private pluginName(id: string): string | null {
-    const pluginId = pluginOfCaller(id) ?? pluginOfStarter(id)
-    return pluginId === null ? null : (this.deps.plugins?.title(pluginId) ?? 'A plugin')
+    return title || null
   }
 
   /** Counts local work sessions currently owned by the given Bot. */
@@ -9683,7 +9570,6 @@ export class SessionManager {
    * 允许本机窗口、已配对远程设备及跨会话/跨主机调度发起的回合，仅拦截无活跃回合或外部不可信渠道触发的隔离会话。
    */
   computerRefusal(sessionId: string): string | null {
-    if (pluginOfCaller(sessionId) !== null) return null
     const live = this.live.get(sessionId)
     if (!live?.turn) return 'Computer use works only during a turn the user sent.'
     if (this.isExternalBotSession(sessionId)) {
@@ -11276,15 +11162,9 @@ export class SessionManager {
       }),
       apply: (output) => this.replays.applied(() => this.applyOutput(live, output)),
       requestPermission: (request, signal) => this.requestPermission(live, request, signal),
-      hasPermissionPlugins: () => this.pluginRequests.listening(live),
-      checkPermissionPlugin: (request, signal) => this.pluginRequests.check(live, request, signal),
-      hasToolPlugins: () => this.sides.looksOnly(live) || this.pluginRequests.watching(live),
-      beforeTool: async (request, signal) => {
-        const aside = this.sides.looksOnly(live) ? this.sides.beforeTool(live, request) : null
-        if (aside && 'stop' in aside) return aside
-        if (!this.pluginRequests.watching(live)) return aside
-        return (await this.pluginRequests.beforeTool(live, request, signal)) ?? aside
-      },
+      hasToolFence: () => this.sides.looksOnly(live),
+      beforeTool: async (request) =>
+        this.sides.looksOnly(live) ? this.sides.beforeTool(live, request) : null,
       send: (text, options) => this.sendForUser(live, text, options),
       requeue: (items) => this.requeue(live, items),
       startMode: () => startModeIn(this.deps.settings(), record.agentId) ?? null,
@@ -11836,7 +11716,7 @@ export class SessionManager {
       modeOptionId(record.agentId) ?? ''
     ]
     const agentMode =
-      hold.byPlugin || (hold.scope === 'same-scope' && hold.starter === null)
+      hold.scope === 'same-scope' && hold.starter === null
         ? harness === 'pi' && !piPermissionModesEnabled(this.deps.settings())
           ? (configured ?? hold.wanted ?? 'full-access')
           : (configured ??
@@ -11844,7 +11724,7 @@ export class SessionManager {
             defaultMode(harness))
         : (configured ?? defaultMode(harness))
     const ceiling = hold.ceiling ?? heldCeiling(hold, harness, agentMode)
-    const inherits = hold.scope === 'same-scope' && hold.starter !== null && !hold.byPlugin
+    const inherits = hold.scope === 'same-scope' && hold.starter !== null
     const fallback = inherits ? inheritedMode(harness, ceiling, { allowFullAccess }) : agentMode
     const effective = startedMode(harness, hold.wanted ?? fallback, ceiling, { allowFullAccess })
     return workflowPermissionForRank(modeRank(harness, effective) ?? 1)
@@ -11867,7 +11747,7 @@ export class SessionManager {
       return null
     }
     const starterId = record.startedBy
-    if (isPluginStarter(starterId) || isExternalStarter(starterId)) return null
+    if (isExternalStarter(starterId)) return null
     const starterRecord = this.live.get(starterId)?.record ?? this.records.get(starterId)
     if (!starterRecord) return null
     const modeId = modeOptionId(record.agentId) ?? PI_CONFIG.mode
@@ -13151,28 +13031,9 @@ export class SessionManager {
     this.persist(live)
     if (added) {
       if (!live.replaying) this.writeIndexNow()
-      this.pluginSessions.added(live)
-      this.tellPlugins(live, 'session.started')
     }
     this.syncRunningSnapshot()
     this.scheduleCheckpoint(live)
-  }
-
-  /**
-   * Tells the plugins of an event in a session the user works in, which no routine, workflow step
-   * or subagent is. `content` reaches only a plugin that may read the conversation.
-   */
-  private tellPlugins(
-    live: Live,
-    event: PluginHookEvent,
-    payload?: Record<string, unknown>,
-    content?: Record<string, unknown>,
-    extra?: Readonly<Record<string, Record<string, unknown>>>,
-  ): void {
-    const plugins = this.deps.plugins
-    if (!plugins?.wants(event) || live.replaying) return
-    if (live.record.origin !== 'user' || live.record.side) return
-    plugins.emit(event, this.summary(live.id), payload, content, extra)
   }
 
   /** For a session new to the index, which a host that dies within the debounce would lose. */
@@ -13312,7 +13173,6 @@ export class SessionManager {
             return changes === patch.changes ? [patch] : [{ ...patch, changes }]
           })
         : output.patches
-    const finished = this.deps.plugins ? this.finishedTools(live, patches) : []
     const usageBefore = live.thread.session.usage
     const hadUsagePatch =
       !live.replaying &&
@@ -13403,14 +13263,6 @@ export class SessionManager {
       if (model?.type === 'select' && model.choices && model.choices.length > 0) {
         this.deps.options?.opened(live.record.agentId, live.thread.session.config)
       }
-    }
-    for (const tool of finished) {
-      this.tellPlugins(
-        live,
-        'session.toolFinished',
-        { kind: tool.toolKind, status: tool.status },
-        { title: tool.title },
-      )
     }
     if (modelChanged) {
       live.contextOverflowCompactTried = false
@@ -13527,33 +13379,6 @@ export class SessionManager {
     }
     // A replay ends with a summary of its own.
     if (summaryRelevant && !live.replaying) this.touch(live.id)
-  }
-
-  /** The tool calls these patches finish, as the thread stands before they are applied. */
-  private finishedTools(live: Live, patches: readonly Patch[]): FinishedTool[] {
-    const done = (tool: ToolEntry): boolean =>
-      tool.status === 'completed' || tool.status === 'failed'
-    // The entries these patches add or change, as the later ones in the batch find them.
-    const current = new Map<string, ToolEntry>()
-    const find = (id: string): ToolEntry | undefined => {
-      const known = live.thread.byId[id]
-      return current.get(id) ?? (known?.kind === 'tool' ? known : undefined)
-    }
-    const out: FinishedTool[] = []
-    for (const patch of patches) {
-      if (patch.op === 'entry.add' && patch.entry.kind === 'tool') {
-        const before = find(patch.entry.id)
-        current.set(patch.entry.id, patch.entry)
-        if (done(patch.entry) && !(before && done(before))) out.push(patch.entry as FinishedTool)
-      } else if (patch.op === 'entry.update') {
-        const before = find(patch.id)
-        if (!before) continue
-        const next = { ...before, ...patch.changes } as ToolEntry
-        current.set(patch.id, next)
-        if (done(next) && !done(before)) out.push(next as FinishedTool)
-      }
-    }
-    return out
   }
 
   private applyEffect(live: Live, effect: MapperEffect): void {
@@ -14795,8 +14620,6 @@ export class SessionManager {
       startedOutside?: boolean
       /** The client's id of this start: a retry with it gets the same session. */
       requestId?: string
-      /** The user took the agent that was set rather than picking one, so a plugin may route it. */
-      routable?: true
     },
     portId?: string,
   ): Promise<SessionSummary> {
@@ -14845,11 +14668,7 @@ export class SessionManager {
       // Another computer's session that keeps no link to its starter counts as one that does.
       ((params.from?.hostId !== undefined && !params.bot) ||
         (starterId !== undefined && this.cameThroughChannel(starterId)))
-    const preSendSwitch =
-      this.atLimit.resolveCreatePreSendSwitch(params) ??
-      (params.routable && this.pluginRouting.due(params.preparedId ?? '')
-        ? await this.atLimit.routeCreate(params)
-        : null)
+    const preSendSwitch = this.atLimit.resolveCreatePreSendSwitch(params)
     if (preSendSwitch) {
       params = {
         ...params,
@@ -15282,7 +15101,6 @@ export class SessionManager {
       if (
         params.startedBy !== undefined &&
         live.startedMode.scope === 'same-scope' &&
-        !live.startedMode.byPlugin &&
         !isRanked(harnessOf(params.agentId)) &&
         live.startedMode.starter !== null
       ) {
@@ -15345,7 +15163,7 @@ export class SessionManager {
       // then any explicit Settings > Agents start mode, then parent-inherited mode for child
       // sub-sessions, then the referenced prepared session's effective options when it could not
       // be adopted, under what the caller picked explicitly. Scoped sessions never inherit Full
-      // access or override their asking mode from global defaults, and tool-/plugin-started
+      // access or override their asking mode from global defaults, and tool-started
       // sessions carry only their explicit options so stale remembered model_config values (such
       // as a removed Codex speed tier) never leak in and block auto-start.
       if (params.scope || params.bot) {
@@ -17538,7 +17356,7 @@ export class SessionManager {
     prompt: UserContent[] | undefined
     device?: FromDevice
     language?: string
-    /** The prompt is the user's own message, not another session's or a plugin's. */
+    /** The prompt is the user's own message, not another session's. */
     user: boolean
     options: Record<string, string | boolean>
   }): Promise<SessionSummary | null> {
@@ -18898,7 +18716,7 @@ export class SessionManager {
    * - Workflow step sessions (`task`), routines with `allowSubsessions` + explicit `permissionMode`,
    *   and owner-initiated `bot_work` sessions with an explicit `permissionPolicy` inherit up to
    *   their policy ceiling (never exceeding their live effective mode).
-   * - Everything else (plugins, external Bot threads, scope-gated routines, and derived user
+   * - Everything else (external Bot threads, scope-gated routines, and derived user
    *   sessions outside a direct human user turn) stays `cross-scope`.
    */
   private resolveStarterGrant(starterRecord: SessionRecord | undefined): {
@@ -18968,7 +18786,7 @@ export class SessionManager {
   }
 
   /**
-   * Resolves the server-authoritative permission hold for an agent-, plugin-, or workflow-started
+   * Resolves the server-authoritative permission hold for an agent- or workflow-started
    * session from the real parent session record, host identity, and canonical target project path.
    * Never trusts caller-supplied parent rank or scope claims.
    */
@@ -18986,17 +18804,9 @@ export class SessionManager {
   ): StartedModeHold {
     const starterId = params.startedBy ?? params.modeStarterId
     const starterRecord =
-      starterId !== undefined && !isPluginStarter(starterId) && !isExternalStarter(starterId)
+      starterId !== undefined && !isExternalStarter(starterId)
         ? (this.live.get(starterId)?.record ?? this.records.get(starterId))
         : undefined
-    if (
-      starterId !== undefined &&
-      isPluginStarter(starterId) &&
-      params.startedMode.toAuto !== true
-    ) {
-      const { starter, wanted } = params.startedMode
-      return { starter, wanted, scope: 'same-scope', ceiling: null, byPlugin: true }
-    }
     const parentHostId = params.parentHostId ?? (starterRecord ? this.hostId : null)
     const targetHostId = params.targetHostId ?? this.hostId
     const parentMatches =
@@ -19098,14 +18908,14 @@ export class SessionManager {
       startModeIn(this.deps.settings(), agentId) ??
       (typeof own === 'string' ? own : defaultMode(harness))
     const agentMode =
-      hold.byPlugin || (hold.scope === 'same-scope' && hold.starter === null)
+      hold.scope === 'same-scope' && hold.starter === null
         ? (startModeIn(this.deps.settings(), agentId) ??
           (typeof rememberedRaw === 'string' ? rememberedRaw : null) ??
           (typeof own === 'string' ? own : defaultMode(harness)))
         : configuredOrDefault
     const allowFullAccess = this.allowsAgentFullAccess(agentId)
     hold.ceiling = heldCeiling(hold, harness, agentMode)
-    const inherits = hold.scope === 'same-scope' && hold.starter !== null && !hold.byPlugin
+    const inherits = hold.scope === 'same-scope' && hold.starter !== null
     const fallback = inherits
       ? inheritedMode(harness, hold.ceiling, { allowFullAccess })
       : agentMode
@@ -20475,18 +20285,6 @@ export class SessionManager {
     })
   }
 
-  /** Sends a message plugins changed again, as the user wrote it. */
-  async sendOriginal(sessionId: string, entryId: string, portId?: string): Promise<void> {
-    this.assertUserWritable(sessionId)
-    await this.pluginMessages.sendOriginal(sessionId, entryId, portId)
-  }
-
-  /** A Pi session shows its tools to plugins only when one looked at them as its process started. */
-  toolPluginsChanged(watched: boolean): void {
-    if (watched && !this.toolPlugins) this.recyclePi(TOOL_PLUGINS_CHANGED_REASON)
-    this.toolPlugins = watched
-  }
-
   private recyclePi(reason: string, first?: (live: Live) => void): void {
     for (const live of [...this.live.values()]) {
       if (harnessOf(live.record.agentId) !== 'pi') continue
@@ -21177,7 +20975,7 @@ export class SessionManager {
   /**
    * Whether a session takes full access from `values` (or inherits/resolves Full access from a
    * same-scope parent session or task permission policy), so its agent can open it in full access
-   * at once without an extra restart; routines, scoped Bot sessions, plugins, and cross-scope
+   * at once without an extra restart; routines, scoped Bot sessions and cross-scope
    * starts never do.
    */
   private startsInFullAccess(
@@ -21250,17 +21048,6 @@ export class SessionManager {
     const allowFullAccess = this.allowsAgentFullAccess(agentId)
     if (live.startedMode) {
       const hold = live.startedMode
-      if (hold.byPlugin) {
-        const remembered =
-          optionId !== null ? this.deps.options?.rememberedOf(agentId)?.[optionId] : undefined
-        const own =
-          startModeIn(this.deps.settings(), agentId) ??
-          (typeof remembered === 'string' ? remembered : null) ??
-          (await this.deps.agents.defaultMode?.(agentId, cwd)) ??
-          defaultMode('codex')
-        const ceiling = hold.ceiling ?? heldCeiling(hold, 'codex', own)
-        return startedMode('codex', hold.wanted ?? own, ceiling, { allowFullAccess })
-      }
       if (hold.scope === 'same-scope' && hold.starter !== null) {
         const ceiling = hold.ceiling ?? hold.starter
         const desired = hold.wanted ?? inheritedMode('codex', ceiling, { allowFullAccess })
@@ -27348,7 +27135,7 @@ export class SessionManager {
       delete record.noForkRewind
       delete record.cancelledLimit
       delete record.manualContinue
-      // A manual, tool, or plugin switch makes the chosen agent the session's new home.
+      // A manual or tool switch makes the chosen agent the session's new home.
       if (!atLimit && from !== agentId) delete record.home
       this.nonLimitFailedTurns.delete(live.id)
       this.atLimit.clearTimer(live.id)
@@ -27955,11 +27742,11 @@ export class SessionManager {
 
   /**
    * The session's turns as the history tool reads them, numbered over the whole thread;
-   * `forFile` writes them for an exported file, and `tools` adds each turn's tool calls.
+   * `forFile` writes them for an exported file.
    */
-  async historyTurns(sessionId: string, forFile = false, tools = false): Promise<RenderedTurn[]> {
+  async historyTurns(sessionId: string, forFile = false): Promise<RenderedTurn[]> {
     const { record, entries } = await this.historyEntries(sessionId)
-    const turns = threadTurns(
+    return threadTurns(
       entries,
       this.firstAgentOf(record),
       (id) => this.deps.agents.name(id),
@@ -27967,8 +27754,6 @@ export class SessionManager {
       undefined,
       forFile,
     )
-    if (tools) addTurnTools(turns, entries)
-    return turns
   }
 
   /** Every entry of the session, read without reviving it where the thread store has them. */
@@ -27998,15 +27783,14 @@ export class SessionManager {
     sessionId: string,
     before: number | undefined,
     limit: number,
-    tools = false,
   ): Promise<HistoryPage> {
     const live = this.live.get(sessionId)
     if (!live || this.leftOut(live) > 0) {
       if (live) await this.flushed(live)
-      const page = await this.storedHistoryPage(this.recordOf(sessionId), before, limit, tools)
+      const page = await this.storedHistoryPage(this.recordOf(sessionId), before, limit)
       if (page) return page
     }
-    const all = await this.historyTurns(sessionId, false, tools)
+    const all = await this.historyTurns(sessionId, false)
     return { turns: historyPage(all, before, limit), total: all.length }
   }
 
@@ -28015,7 +27799,6 @@ export class SessionManager {
     record: SessionRecord,
     before: number | undefined,
     limit: number,
-    tools: boolean,
   ): Promise<HistoryPage | null> {
     const store = this.deps.threads
     if (!store || !hasReadableStoredThread(record)) return null
@@ -28048,7 +27831,6 @@ export class SessionManager {
     const agentId = stored.agentId ?? this.firstAgentOf(record)
     const offset = stored.first - 1
     const turns = threadTurns(entries, agentId, (id) => this.deps.agents.name(id))
-    if (tools) addTurnTools(turns, entries)
     for (const turn of turns) turn.number += offset
     return { turns, total: stored.total }
   }
@@ -29328,17 +29110,7 @@ export class SessionManager {
     const run = (async (): Promise<SteerOutcome> => {
       try {
         const fromWaiting = live.thread.session.waitingBackground === true
-        const offered = this.pluginMessages.offers(live, item)
-          ? await this.pluginMessages.offer(live, item)
-          : null
-        if (!stillQueued()) return 'cancelled'
-        if (offered && 'held' in offered) {
-          this.removeQueuedItem(live, itemId, true)
-          this.returnToComposer(live, item.content, null)
-          this.noteHeld(live, offered.held)
-          return 'cancelled'
-        }
-        const resolved = await this.resolveAttachments(live, offered?.content ?? item.content)
+        const resolved = await this.resolveAttachments(live, item.content)
         if (!stillQueued()) return 'cancelled'
         const isUserMessage = !item.approval && !item.kettu && !item.from
         const mentionHandles = opensWithSlash(resolved.wire)
@@ -29390,8 +29162,6 @@ export class SessionManager {
         if (botMentionGuidance) {
           steerWire = [{ type: 'text', text: `${botMentionGuidance}\n\n` }, ...steerWire]
         }
-        const added = this.pluginMessages.fitting(steerWire, offered?.attached ?? [])
-        if (added) steerWire = [...steerWire, ...added.blocks]
         steerWire = this.withChannelBlocks(steerWire, item.channel)
         const requeueContent = steerRequeueContent(resolved.shown)
         const wantQuickReply =
@@ -29461,8 +29231,6 @@ export class SessionManager {
           ...(item.kettu ? { kettu: item.kettu } : {}),
           ...(item.channel ? { channel: item.channel } : {}),
           ...(item.commentBatch ? { commentBatch: item.commentBatch } : {}),
-          ...(offered?.rewritten ? { rewritten: offered.rewritten } : {}),
-          ...(added ? { attached: added.attached } : {}),
         }
         this.emit(live, [{ op: 'entry.add', entry: steered }])
         if (quickReplyState.ref) {
@@ -29495,9 +29263,7 @@ export class SessionManager {
           live.turn.entryId = steered.id
           this.recordTurnReportEntry(live, live.turn, steered.id)
           live.turn.content = resolved.shown
-          live.turn.written = offered?.rewritten
-            ? asWritten(resolved.written, offered.rewritten)
-            : resolved.written
+          live.turn.written = resolved.written
           resetWaitSegment(live.turn, now)
           live.userTurn = !item.approval && !item.kettu && !item.from
           live.channelTurn = item.channel !== undefined
@@ -29705,7 +29471,6 @@ export class SessionManager {
         queueLen: queue.length,
         queuePaused,
         waitsForWorktree: this.waitsForWorktree(live),
-        pluginRoutingWaiting: this.pluginRouting.waiting(live.id),
       })
       if (step.action === 'mark_restart_send_next') {
         live.restart!.sendNext = true
@@ -29713,10 +29478,8 @@ export class SessionManager {
       }
       if (step.action !== 'need_routing') return
 
-      // Short-circuit routesNext when a pre-send limit switch already applies.
       const preSendSwitch = this.atLimit.evaluatePreSendSwitchForLive(live) !== null
-      const routesNext = preSendSwitch ? false : this.atLimit.routesNext(live)
-      step = dispatch.submitRouting(preSendSwitch, routesNext)
+      step = dispatch.submitRouting(preSendSwitch)
       if (step.action === 'run_pre_send_switch') {
         void this.atLimit.runPreSendSwitchAndDrainQueue(live, step.chosen)
         return
@@ -29837,7 +29600,6 @@ export class SessionManager {
       recoverGoneWorktree,
       retryNoticeId,
     )
-    this.pluginRouting.turnStarted(live.id)
     this.noticeMcp(live, null)
     this.decisions.resolveInboxOnContinuation(live.id, {
       excludeTurnId: turn.turnId,
@@ -31357,17 +31119,12 @@ export class SessionManager {
     } else if (cancelledEarly) {
       return
     }
-    const forPlugins = this.offeredEntry(live, turn)
-    const offered = forPlugins ? await this.offerToPlugins(live, turn, forPlugins) : null
-    if (offered === false || (forPlugins && cancelledBeforePrompt())) return
     let attempt = 0
     let prePromptEvicted = false
     let agyPoisonRetries = 0
     let concurrencyRetries = 0
     let promptPrepared = false
     let attachmentsCommitted = false
-    let pluginAttachmentsLoaded = false
-    let cachedPluginAttachments: PromptBlock[] = []
     const turnOpening = turn.entryId ? live.thread.byId[turn.entryId] : undefined
     const allowRecoverGoneWorktree =
       turn.recoverGoneWorktree === true ||
@@ -31514,9 +31271,7 @@ export class SessionManager {
         if (!promptPrepared) {
           promptPrepared = true
           // A message given back goes to a composer, which sends an image with its bytes.
-          turn.written = offered?.rewritten
-            ? asWritten(resolved.written, offered.rewritten)
-            : resolved.written
+          turn.written = resolved.written
           if (resolved.ids.length > 0) {
             const entry = turn.entryId ? live.thread.byId[turn.entryId] : undefined
             if (entry?.kind === 'user') {
@@ -31593,21 +31348,7 @@ export class SessionManager {
             wire = [{ type: 'text', text: `${botMentionGuidance}\n\n` }, ...wire]
           }
         }
-        if (!pluginAttachmentsLoaded) {
-          pluginAttachmentsLoaded = true
-          const added =
-            opening?.kind === 'user'
-              ? await this.pluginMessages.attachments(live, opening, resolved.wire, offered)
-              : null
-          if (added && opening && !turn.ended) {
-            cachedPluginAttachments = added.blocks
-            this.emit(live, [
-              { op: 'entry.update', id: opening.id, changes: { attached: added.attached } },
-            ])
-          }
-        }
         if (cancelledBeforePrompt()) return
-        if (cachedPluginAttachments.length > 0) wire = [...wire, ...cachedPluginAttachments]
         wire = this.toolReminders.with(live, wire, slash, ahead ?? '')
         // Someone else's message the owner replied to in a chat channel goes as data after theirs.
         if (opening?.kind === 'user') {
@@ -32006,77 +31747,10 @@ export class SessionManager {
     }
   }
 
-  /** The turn's message, when plugins that may change it are shown it first. */
-  private offeredEntry(live: Live, turn: Turn): SentMessage | null {
-    const entry = turn.entryId ? live.thread.byId[turn.entryId] : undefined
-    return entry?.kind === 'user' &&
-      turn.interSession === false &&
-      turn.autoCompact === undefined &&
-      !turn.byAgent &&
-      this.pluginMessages.offers(live, entry)
-      ? entry
-      : null
-  }
-
-  /**
-   * Shows the turn's message to the plugins that may change it, before anything of it goes. The
-   * thread and the agent get the text they made of it, and a turn that fails gives the user back
-   * what they wrote. False once a plugin held the message, which ended the turn.
-   */
-  private async offerToPlugins(
-    live: Live,
-    turn: Turn,
-    entry: SentMessage,
-  ): Promise<Offered | null | false> {
-    const offered = await this.pluginMessages.offer(live, entry)
-    if (!offered || turn.ended || live.turn !== turn) return null
-    if ('held' in offered) {
-      this.holdTurn(live, turn, offered.held)
-      return false
-    }
-    if (offered.rewritten) {
-      const changes = { content: offered.content, rewritten: offered.rewritten }
-      turn.content = offered.content
-      this.emit(live, [{ op: 'entry.update', id: entry.id, changes }])
-      this.keepOrigin(live, { ...entry, ...changes })
-    }
-    return offered
-  }
-
-  /** Ends a turn a plugin held before its message went: the message leaves the thread for the composer. */
-  private holdTurn(live: Live, turn: Turn, held: HeldMessage['held']): void {
-    const { entryId } = turn
-    this.giveBack(live, turn)
-    this.endTurn(live, turn, 'cancelled', null)
-    if (live.turn === null && entryId !== null && entryId in live.thread.byId) {
-      this.cutThread(live, entryId)
-      delete live.record.lastTurn
-    }
-    this.noteHeld(live, held)
-  }
-
   private cutThread(live: Live, entryId: string): void {
     const cutPos = live.positions.get(entryId)
     this.emit(live, [{ op: 'thread.truncate', id: entryId }])
     if (cutPos !== undefined) markRewriteFrom(live, cutPos)
-  }
-
-  private noteHeld(live: Live, held: HeldMessage['held']): void {
-    this.emit(live, [
-      {
-        op: 'entry.add',
-        entry: {
-          kind: 'notice',
-          id: this.nextId(live),
-          severity: 'warning',
-          title: t('notice.pluginHeld', { plugin: held.plugin }),
-          description: held.reason,
-          after: agentEntryBefore(live.thread),
-        },
-      },
-    ])
-    this.persist(live)
-    this.touch(live.id)
   }
 
   /**
@@ -33174,18 +32848,6 @@ export class SessionManager {
     compactionError = false,
   ): string | null {
     const first = advanceTurn(turn, 'finish') === 'finish'
-    // After the caller sets the session's status, which the plugins read with the summary.
-    if (first && this.deps.plugins?.wants('session.turnEnded')) {
-      const durationMs = Math.max(0, this.now() - turn.startedAt)
-      const spent = turnUsageOf(live, turn, usage, this.deps.agents)
-      queueMicrotask(() => {
-        // A turn that ended in an error has no stop reason.
-        const payload = { outcome: stopReason ?? 'error', durationMs }
-        this.tellPlugins(live, 'session.turnEnded', payload, undefined, {
-          'usage.read': { usage: spent },
-        })
-      })
-    }
     for (const ended of turn.ends.splice(0)) ended()
     if (turn.fallback) clearTimeout(turn.fallback)
     turn.fallback = null
@@ -35058,8 +34720,7 @@ export class SessionManager {
           throw this.rewindAbortedError(sessionId, live)
         }
       }
-      // One plugins changed is edited as the user wrote it.
-      const typed = entry.rewritten ? asWritten(entry.content, entry.rewritten) : entry.content
+      const typed = asWritten(entry)
       const content = await this.composerCopy(live, typed)
       if (!this.isLiveCurrent(sessionId, live) || this.isArchived(live.record)) {
         const copiedIds = attachmentIds(content)
@@ -37140,12 +36801,7 @@ export class SessionManager {
     if (live.closing || live.turn?.cancelRequested) return Promise.resolve('cancelled')
     const aside = this.sides.looksOnly(live) ? this.sides.answer(live, request) : null
     if (aside) return Promise.resolve(aside)
-    if (request.pluginChecked || !this.pluginRequests.listening(live)) {
-      return this.askPermission(live, request, signal)
-    }
-    return this.pluginRequests
-      .check(live, request, signal)
-      .then((denied) => denied ?? this.askPermission(live, request, signal))
+    return this.askPermission(live, request, signal)
   }
 
   /**
@@ -37268,7 +36924,6 @@ export class SessionManager {
       !request.elicitation &&
       !request.questions &&
       !request.nonBlocking &&
-      !request.askedByPlugin &&
       !(gateEntry?.kind === 'tool' && gateEntry.question !== undefined)
     // Full access auto-approves every plain tool permission request across all harnesses without
     // blocking on risk/destructive heuristics (questions, plans, and MCP elicitations still wait).
@@ -37439,7 +37094,6 @@ export class SessionManager {
     const hasPolicyGate =
       !blockedByStepPaths &&
       !held &&
-      !request.askedByPlugin &&
       live.routineScope === null &&
       !this.autoFixSessions.has(live.id) &&
       (live.record.origin === 'task' ||
@@ -37614,9 +37268,7 @@ export class SessionManager {
       this.touch(live.id)
       return Promise.resolve(deny ? { optionId: deny.id } : 'cancelled')
     }
-    // Nothing answered it so far, so it is the user's, unless a plugin they let approve did.
-    const approvedByPlugin = this.pluginRequests.approval(live, request)
-    if (approvedByPlugin) return Promise.resolve(approvedByPlugin)
+    // Nothing answered it so far, so it is the user's.
     const requestId = `${this.requestPrefix}${++this.requestCounter}`
     const { elicitation } = request
     const plan = request.plan === undefined ? null : planRevision(live.thread, request.toolEntryId)
@@ -37846,7 +37498,7 @@ export class SessionManager {
             ...(diff.diffAdded !== undefined ? { diffAdded: diff.diffAdded } : {}),
             ...(diff.diffRemoved !== undefined ? { diffRemoved: diff.diffRemoved } : {}),
           },
-          requestFacts(tool),
+          undefined,
           parts ? { parts } : undefined,
         )
       }
@@ -38125,7 +37777,6 @@ export class SessionManager {
     answer:
       { optionId: string; note?: string } | { answers: QuestionAnswer[] } | { values: FormValues },
     device?: FromDevice,
-    relayed?: PermissionRelay,
     options?: { remoteBotMcpPersisted?: boolean },
   ): void | Promise<void> {
     this.recordOf(sessionId)
@@ -38194,7 +37845,6 @@ export class SessionManager {
         ...(named ? { name: option.name } : {}),
         ...(note ? { note } : {}),
         ...(device ? { device } : {}),
-        ...(relayed ? { relayed: { plugin: relayed.plugin, from: relayed.from } } : {}),
       }
       if (optionId === KETTU_ALLOW_SESSION_OPTION_ID && pending.sessionAllow) {
         sessionAllow = pending.sessionAllow
@@ -38481,29 +38131,6 @@ export class SessionManager {
       this.persist(live)
       this.touch(live.id)
     }
-  }
-
-  /**
-   * Answers a request on the user's behalf from a plugin's channel, by the path of their click but
-   * only with allow once or deny of a plain permission request: never a question, a plan, a form
-   * or anything that lasts.
-   */
-  relayPermission(
-    sessionId: string,
-    requestId: string,
-    optionId: string,
-    relay: PermissionRelay,
-  ): void {
-    this.recordOf(sessionId)
-    const pending = this.live.get(sessionId)?.permissions.get(requestId)
-    if (pending) {
-      const option = pending.options.find((o) => o.id === optionId)
-      const plain = !pending.questions && !pending.plan && !pending.elicitation
-      if (!plain || (option?.kind !== 'allow_once' && option?.kind !== 'reject_once')) {
-        throw new HostError('restricted', t('session.waiting.permission.notRelayable'))
-      }
-    }
-    this.respond(sessionId, requestId, { optionId }, undefined, relay)
   }
 
   /**
@@ -39883,7 +39510,6 @@ export class SessionManager {
   rename(sessionId: string, title: string | null): void {
     const record = this.recordOf(sessionId)
     const hadCustomTitle = record.customTitle !== undefined
-    this.pluginSessions.keep(sessionId, this.lastSummaries.has(sessionId))
     const previousTaskTitle = record.origin === 'task' ? record.title : null
     this.titles.bumpTitleMutation(sessionId)
     const value = title?.trim().replace(/\s+/g, ' ') || null
@@ -40065,7 +39691,6 @@ export class SessionManager {
       else delete record.leftSubSessions
       delete record.pinnedAt
       delete record.pinScope
-      this.pluginSessions.keep(record.id, this.lastSummaries.has(record.id))
       record.archivedAt = this.now()
       if (options?.autoArchive) {
         record.autoArchived = {
@@ -40600,7 +40225,7 @@ export class SessionManager {
 
   /** Effective handoff caller permission level for verified top-level native/unranked user sessions. */
   nativeCallerLevel(sessionId: string): BotGrantLevel | null {
-    if (!sessionId || isPluginStarter(sessionId) || isExternalStarter(sessionId)) return null
+    if (!sessionId || isExternalStarter(sessionId)) return null
     const live = this.live.get(sessionId)
     const record = live?.record ?? this.records.get(sessionId) ?? null
     if (!record) return null
@@ -40836,11 +40461,9 @@ export class SessionManager {
 
   /**
    * The calling session's permission rank on the shared 1..4 scale for Routine direct-apply
-   * checks, or null when unranked/unknown (callers fail closed to rank 1). Plugins are governed
-   * by their own controls and return `FULL_ACCESS_RANK`, matching `accessTier`.
+   * checks, or null when unranked/unknown (callers fail closed to rank 1).
    */
   sessionPermissionRank(sessionId: string): ModeRank | null {
-    if (pluginOfCaller(sessionId) !== null) return FULL_ACCESS_RANK
     if (!this.live.has(sessionId) && !this.records.has(sessionId)) return null
     const record = this.recordOf(sessionId)
     const { rank, planning } = this.modeRankOf(sessionId)
@@ -40867,11 +40490,9 @@ export class SessionManager {
    * Antigravity/Pi/omp/Grok auto) while Strict permissions is off and no channel or external Bot
    * work drives the turn; `ask` for everything else, unknown ids and plan mode included.
    * Unranked harnesses only tell Full access from the rest. In Full access a turn that someone
-   * else's text set off gets no more than `auto`, or `ask` with Strict permissions on. A plugin's
-   * call is let through: the user agreed to the permission it needed when they installed the plugin.
+   * else's text set off gets no more than `auto`, or `ask` with Strict permissions on.
    */
   accessTier(sessionId: string): AccessTier {
-    if (pluginOfCaller(sessionId) !== null) return 'full'
     if (!this.live.has(sessionId) && !this.records.has(sessionId)) return 'ask'
     const { rank, planning } = this.modeRankOf(sessionId)
     if (planning) return 'ask'
@@ -40906,11 +40527,10 @@ export class SessionManager {
   } {
     const record = this.records.get(sessionId) ?? this.live.get(sessionId)?.record
     if (!record) {
-      const plugin = pluginOfCaller(sessionId) !== null
       return {
-        mode: plugin ? 'full_access' : 'unknown',
+        mode: 'unknown',
         tier: this.accessTier(sessionId),
-        unattended: !plugin,
+        unattended: true,
         outside: false,
         agentName: this.agentName(sessionId) || 'Agent',
       }
@@ -40938,7 +40558,6 @@ export class SessionManager {
    * persisted task permission policy when no live ranked mode is active.
    */
   surfaceAccessOf(sessionId: string): { fullAccess: boolean; planning: boolean } {
-    if (pluginOfCaller(sessionId) !== null) return { fullAccess: true, planning: false }
     const { rank, planning } = this.modeRankOf(sessionId)
     if (planning) return { fullAccess: false, planning: true }
     return { fullAccess: rank === FULL_ACCESS_RANK, planning: false }
@@ -41081,7 +40700,7 @@ export class SessionManager {
   /** A session's agent's display name, for the notice an archive leaves. */
   agentName(sessionId: string): string {
     const record = this.live.get(sessionId)?.record ?? this.records.get(sessionId)
-    return record ? this.deps.agents.name(record.agentId) : (this.pluginName(sessionId) ?? '')
+    return record ? this.deps.agents.name(record.agentId) : ''
   }
 
   /** The session's agent now, null for a session Kettu does not hold. */
@@ -41643,7 +41262,7 @@ export class SessionManager {
    * projects or hosts, Full access is never carried over automatically.
    */
   async startFromTool(callerId: string, params: StartFromToolParams): Promise<string> {
-    if (isExternalStarter(callerId) || isPluginStarter(callerId)) {
+    if (isExternalStarter(callerId)) {
       if (params.detach === true) {
         throw invalidParams('detach: true is not allowed for external MCP callers')
       }
@@ -41663,21 +41282,17 @@ export class SessionManager {
         resolvedTarget = resolved.projectPath
         if (resolved.kind === 'existing_worktree') existingWorktree = resolved.worktree
       }
-      const plugin = pluginOfStarter(callerId)
-      const starter: ReturnType<PluginSteering['started']> =
-        plugin !== null
-          ? this.steering.started(plugin, params.agentId, params.mode ?? null)
-          : {
-              startedBy: callerId,
-              startedMode: { starter: null, wanted: params.mode ?? null },
-              from: {
-                sessionId: callerId,
-                title: params.externalTitle ?? 'External MCP',
-                report: false,
-              },
-            }
+      const starter: { startedBy: string; startedMode: StartedModeAsk; from: FromSession } = {
+        startedBy: callerId,
+        startedMode: { starter: null, wanted: params.mode ?? null },
+        from: {
+          sessionId: callerId,
+          title: params.externalTitle ?? 'External MCP',
+          report: false,
+        },
+      }
       const options = {
-        ...(plugin === null ? this.startModeOf(params.agentId) : {}),
+        ...this.startModeOf(params.agentId),
         ...this.rememberedModelOptions(params.agentId),
         ...params.options,
       }
@@ -42784,10 +42399,6 @@ export class SessionManager {
     label: "a session's" | "a Bot's",
     priorReason?: string,
   ): Promise<ToolDelivery> {
-    // Stopping the turn would take the question from the user, which no plugin may answer.
-    if (item.from?.plugin && this.blockingWaitingCount(live) > 0) {
-      return { delivered: 'queued', reason: "it waits for the user's answer" }
-    }
     if (!live.turn || live.turn.ended) {
       if (canSend(live.thread.session.status) && this.drainInterSessionSync(live)) {
         const stillPending = live.pendingInterSession.some((pending) => pending.id === item.id)
@@ -44688,7 +44299,6 @@ export class SessionManager {
       const stored = projects.find(owner.path)
       if (stored?.archivedAt !== undefined) projects.unarchive(stored)
     }
-    this.pluginSessions.keep(record.id, this.lastSummaries.has(record.id))
     delete record.archivedAt
     delete record.autoArchived
     record.unarchivedAt = this.now()
@@ -45352,7 +44962,6 @@ export class SessionManager {
         this.idleReports.flush(item.id, 'cancelled', null, { writeNow: true })
         await this.decisions.withdrawSessionDecisions(item.id)
         this.atLimit.clearSession(item.id)
-        this.pluginRouting.turnStarted(item.id)
         this.nonLimitFailedTurns.delete(item.id)
       }
       await this.closeAll(all, false)
@@ -45495,7 +45104,6 @@ export class SessionManager {
     this.serializedRecords.delete(sessionId)
     this.dirtySerializedIds.delete(sessionId)
     this.lastSummaries.delete(sessionId)
-    this.pluginSessions.removed(sessionId)
     this.missing.delete(sessionId)
     this.watchers.delete(sessionId)
     this.workViews.forget(sessionId)
@@ -45505,7 +45113,6 @@ export class SessionManager {
     this.releasedQueues.forget(sessionId)
     this.idleCompacts.disarm(sessionId)
     this.configQueues.delete(sessionId)
-    this.pullRequestsTold.delete(sessionId)
     this.regeneratingTitles.delete(sessionId)
     this.titleMutationSeq.delete(sessionId)
     const pendingTitleSync = this.upstreamTitleSyncs.get(sessionId)
@@ -45677,7 +45284,6 @@ export class SessionManager {
     for (const record of orderedRemoved) {
       await this.decisions.withdrawSessionDecisions(record.id)
       this.atLimit.clearSession(record.id)
-      this.pluginRouting.turnStarted(record.id)
       this.nonLimitFailedTurns.delete(record.id)
     }
     if (orderedRemoved.length > 0) {
@@ -45886,55 +45492,6 @@ export class SessionManager {
       live.record.pullRequests = [...known, ...added].slice(-MAX_SESSION_PULL_REQUESTS)
       this.persist(live)
       this.touch(live.id)
-      this.tellPullRequests(live.id, added)
-    }
-  }
-
-  /**
-   * Tells the plugins of a pull request of the session that was opened in it, or whose state or
-   * checks changed since they were last told. One read for the first time is only noted: it is
-   * not a change.
-   */
-  private tellPullRequests(sessionId: string, opened: readonly string[] = []): void {
-    const live = this.live.get(sessionId)
-    const record = live?.record ?? this.records.get(sessionId)
-    if (
-      !record ||
-      record.origin !== 'user' ||
-      !this.deps.plugins?.wants('session.pullRequestChanged')
-    ) {
-      return
-    }
-    const told = this.pullRequestsTold.get(sessionId) ?? new Map<string, string>()
-    this.pullRequestsTold.set(sessionId, told)
-    const summary = this.summary(sessionId)
-    const git = this.deps.git()
-    for (const pr of summary.prs ?? []) {
-      const now = `${pr.state ?? ''} ${pr.failing}`
-      const before = told.get(pr.url)
-      told.set(pr.url, now)
-      if (before === now || (before === undefined && !opened.includes(pr.url))) continue
-      const [state = '', failing = 'false'] = before?.split(' ') ?? []
-      const cached = git?.cachedPullRequest?.(pr.url)
-      const failedRuns = cached?.checks.runs
-        .filter((run) => run.outcome === 'failed')
-        .map((run) => run.name)
-      this.deps.plugins.emit('session.pullRequestChanged', summary, {
-        pullRequest: {
-          url: pr.url,
-          owner: pr.owner,
-          repo: pr.repo,
-          number: pr.number,
-          state: pr.state,
-          failing: pr.failing,
-          ...(cached?.headOid ? { headSha: cached.headOid } : {}),
-          ...(failedRuns && failedRuns.length > 0 ? { failedRuns } : {}),
-        },
-        previous:
-          before === undefined
-            ? null
-            : { state: state === '' ? null : state, failing: failing === 'true' },
-      })
     }
   }
 
@@ -45942,7 +45499,6 @@ export class SessionManager {
   pullRequestsChanged(projectPath: string): void {
     for (const id of this.sessionIndexes.listedSessionsInProject(projectPath)) {
       this.touch(id)
-      this.tellPullRequests(id)
     }
   }
 
@@ -45955,7 +45511,6 @@ export class SessionManager {
     )
     for (const id of matched) {
       this.touch(id)
-      this.tellPullRequests(id)
     }
   }
 

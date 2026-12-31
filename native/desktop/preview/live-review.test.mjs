@@ -472,9 +472,9 @@ export async function verifyLiveReview(
     id: 'entry-ext-1',
     action: 'install',
     install: {
-      kind: 'plugin',
+      kind: 'skill',
       installedId: null,
-      listingId: 'list-1',
+      listingId: null,
       name: 'lint-helper',
       title: 'Lint Helper',
       publisher: 'kettu-labs',
@@ -482,9 +482,8 @@ export async function verifyLiveReview(
       sourceKind: 'local',
       sourceLabel: ABS_PATH,
       risk: 'caution',
-      runtimeTier: 2,
-      hasScript: true,
-      permissions: [{ permission: 'fs.read', risk: 'normal' }],
+      agents: ['codex'],
+      allowedTools: ['Read'],
     },
     items: [],
     restore: null,
@@ -4769,23 +4768,13 @@ export async function verifyLiveReview(
 }
 
 if (import.meta.main) {
-  const { runnerImport } = await import('vite')
-  const opts = {
-    resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
-    logLevel: 'silent',
-  }
-  const [{ module: reviewMod }, { module: entriesMod }, { module: rpcMod }, { module: diagMod }] =
-    await Promise.all([
-      runnerImport(path.join(import.meta.dirname, 'live-review.ts'), opts),
-      runnerImport(path.join(import.meta.dirname, 'review-entries.ts'), opts),
-      runnerImport(path.resolve(import.meta.dirname, '../../../src/shared/port-rpc.ts'), opts),
-      runnerImport(path.join(import.meta.dirname, 'live-diagnostics.ts'), opts),
-    ])
-  await verifyLiveReview(
-    reviewMod.ReviewService,
-    entriesMod.projectReviewEntry,
-    rpcMod.PortRequestError,
-    diagMod.LiveDiagnostics,
-  )
+  const { withHostModules } = await import('./host-import.mjs')
+  await withHostModules(async (load) => {
+    const { ReviewService } = await load('live-review.ts')
+    const { projectReviewEntry } = await load('review-entries.ts')
+    const { PortRequestError } = await load('../../../src/shared/port-rpc.ts')
+    const { LiveDiagnostics } = await load('live-diagnostics.ts')
+    await verifyLiveReview(ReviewService, projectReviewEntry, PortRequestError, LiveDiagnostics)
+  })
   console.log('Live review checks passed.')
 }

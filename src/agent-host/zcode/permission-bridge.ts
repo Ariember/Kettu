@@ -4,8 +4,8 @@
 // `PreToolUse` hook runs before static permission enforcement and can upgrade `ask` decisions to
 // `allow` (or `deny` them). This module runs a per-session loopback HTTP endpoint protected by a
 // random Bearer token and forwards approval-requiring tool calls into Kettu's `SessionTarget`
-// permission pipeline (supporting single-use allow, session always-allow, Bot MCP grants and
-// plugin permission prechecks) without ever forcing `yolo` mode.
+// permission pipeline (supporting single-use allow, session always-allow, and Bot MCP grants)
+// without ever forcing `yolo` mode.
 
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
@@ -237,34 +237,15 @@ export async function evaluateZCodePreToolUse(
     }
   }
 
-  const runPluginPrecheck = async (): Promise<ZCodePreToolUseOutput | null> => {
-    if (!target.hasPermissionPlugins?.() || !target.checkPermissionPlugin) return null
-    const request = buildRequest(false)
-    if (!request) return null
-    const denied = await target.checkPermissionPlugin(request, signal)
-    if (signal.aborted) return denyOutput('Turn cancelled')
-    if (denied !== null) {
-      const picked = optionAnswer(denied)
-      const reason =
-        picked !== 'cancelled' && picked.note ? picked.note : 'Permission denied by plugin'
-      return denyOutput(reason)
-    }
-    return null
-  }
-
   // Kettu `autoAllow` MCP tools (e.g. `read_kettu_guide`, `list_targets`, `get_session`) are
   // allowed without prompting across build, edit, and plan modes.
   if (!blockedByStepPaths && ctx.autoAllowedTools.has(input.toolName)) {
-    const pluginDenied = await runPluginPrecheck()
-    if (pluginDenied) return pluginDenied
     return allowOutput('Allowed by Oinas session policy')
   }
 
   // Respect ZCode's native yolo / guarded modes (guarded keeps its own single-use safety guard),
   // unless the tool call mutates files outside an active workflow `allowed_paths` allowlist.
   if (!blockedByStepPaths && (mode === 'yolo' || mode === 'guarded')) {
-    const pluginDenied = await runPluginPrecheck()
-    if (pluginDenied) return pluginDenied
     return {}
   }
 
@@ -282,8 +263,6 @@ export async function evaluateZCodePreToolUse(
     (mode === 'build' || mode === 'edit') &&
     isNativeAutoAllowed(input, mode)
   ) {
-    const pluginDenied = await runPluginPrecheck()
-    if (pluginDenied) return pluginDenied
     return {}
   }
 
@@ -291,8 +270,6 @@ export async function evaluateZCodePreToolUse(
   // Never auto-allow or offer "Always allow" for mutations blocked by workflow `allowed_paths`.
   const canAlwaysAllow = mode !== 'plan' && risk !== 'destructive' && !blockedByStepPaths
   if (canAlwaysAllow && ctx.alwaysAllowedTools.has(input.toolName)) {
-    const pluginDenied = await runPluginPrecheck()
-    if (pluginDenied) return pluginDenied
     return allowOutput('Allowed for this session')
   }
 

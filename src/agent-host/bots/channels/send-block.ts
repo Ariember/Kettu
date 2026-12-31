@@ -3,27 +3,21 @@
 
 import type { BotChat } from '@shared/bots'
 import type { RoutineChatBlock } from '@shared/routine-delivery'
-import type { InstalledBotChannel } from '../../plugins/service'
-import type { ChannelPairedTarget } from './types'
+import type { BotChannelDefinition, ChannelPairedTarget } from './types'
 
 export interface SendBlock {
   /** Why no message of the Bot's own can go there; absent when one can. */
   cannotSend?: RoutineChatBlock
-  /** The channel's plugin, when a newer version of it can send there. */
-  updatePluginId?: string
 }
 
 /** What stands in the way for a chat of `item`, or in the way without a `threadId`. */
 export function sendBlock(
-  item: InstalledBotChannel | undefined,
+  item: BotChannelDefinition | undefined,
   { isDirect, threadId }: Pick<ChannelPairedTarget, 'isDirect' | 'threadId'>,
 ): SendBlock {
   if (!item) return {}
   if (item.channel.capabilities?.proactiveSend !== true) {
-    return {
-      cannotSend: 'reply_only',
-      ...(item.updateSends ? { updatePluginId: item.pluginId } : {}),
-    }
+    return { cannotSend: 'reply_only' }
   }
   // A repository takes a message only on one of its issues.
   if (item.channel.capabilities.scopes && !isDirect && !threadId) {
@@ -37,7 +31,7 @@ export function sendBlock(
  * own, or a repository's issue, there is none: any of them would be a guess.
  */
 export function ownThread(
-  item: InstalledBotChannel,
+  item: BotChannelDefinition,
   chatId: string,
   chats: readonly BotChat[],
 ): string | null {
@@ -51,16 +45,10 @@ export function ownThread(
 
 /** The fields that tell a Bot whether it can send to a target. */
 export function sendFields(target: ChannelPairedTarget): string[] {
-  const { proactiveSend, cannotSend, updatePluginId } = target
+  const { proactiveSend, cannotSend } = target
   return [
     ...(proactiveSend !== null ? [`proactiveSend=${proactiveSend}`] : []),
-    ...(cannotSend === 'reply_only'
-      ? [
-          `cannotSend=this channel can only answer messages${
-            updatePluginId ? '; an update of its plugin can send' : ''
-          }`,
-        ]
-      : []),
+    ...(cannotSend === 'reply_only' ? ['cannotSend=this channel can only answer messages'] : []),
     ...(cannotSend === 'needs_thread' ? ['cannotSend=needs the threadId of an issue'] : []),
   ]
 }

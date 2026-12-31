@@ -109,9 +109,7 @@ export function syncStatusReport(state: ConfigSyncState): string {
   } else if (!isConfiguredSyncBackendAvailable(state)) {
     lines.push('')
     lines.push('Next steps:')
-    lines.push(
-      '  kettu sync backend <id>        Switch to an available sync storage backend or re-enable the plugin',
-    )
+    lines.push('  kettu sync backend <id>        Switch to an available sync storage backend')
   }
 
   return `${lines.join('\n')}\n`

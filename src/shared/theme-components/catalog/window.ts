@@ -100,10 +100,10 @@ export const WINDOW_COMPONENTS = {
   },
   'panel.launcher': {
     about:
-      "One row of the side panel's list of what it can show: the kinds of tab, the session's artifacts and the panes of plugins. The keys that pick a row stay as they are.",
+      "One row of the side panel's list of what it can show: the kinds of tab and the session's artifacts. The keys that pick a row stay as they are.",
     fields: {
-      id: text('Its kind, such as `terminal`, or the id of the artifact or the pane'),
-      group: text('`kind`, `artifact` or `plugin`'),
+      id: text('Its kind, such as `terminal`, or the id of the artifact'),
+      group: text('`kind` or `artifact`'),
       label: text('Its name'),
       key: optional(text('The key that picks it')),
       off: optional(text('Why it cannot be picked now')),
@@ -157,7 +157,7 @@ export const WINDOW_COMPONENTS = {
       'One row of the search over everything. A press or Enter opens it, and the arrow keys move from row to row. The field, the scopes and the names of the groups are drawn by Kettu.',
     fields: {
       kind: text(
-        '`session`, `conversation` found by what was said, `bot`, `task`, `workflow`, `project`, `artifact`, `routine`, `section` of Settings, `action`, `pluginAction`, or `more` for the row that shows all',
+        '`session`, `conversation` found by what was said, `bot`, `task`, `workflow`, `project`, `artifact`, `routine`, `section` of Settings, `action`, or `more` for the row that shows all',
       ),
       title: text('Its name'),
       about: optional(text('More about it, such as its project')),

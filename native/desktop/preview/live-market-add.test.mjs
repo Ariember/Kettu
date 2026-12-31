@@ -402,16 +402,12 @@ export async function verifyLiveMarketAdd({ MarketAdd, managedSkillsForDisk, DEF
   try {
     const svc = new MarketAdd(ctx, settings, mcpInstaller)
 
-    // GitHub discovery excludes appearance packages and disables invalid plugins.
+    // GitHub discovery excludes appearance packages and agent-plugin packages.
     const gh = await svc.handle(0, 1, { action: 'add.inspectGithub', url: 'acme/everything' })
     assert.equal(gh.action, 'add.inspectGithub')
-    assert.equal(gh.items.length, 5)
+    assert.equal(gh.items.length, 3)
     const kinds = gh.items.map((i) => i.kind)
-    assert.deepEqual(kinds, ['agent-plugin', 'skill', 'workflow', 'mcp-server', 'agent-plugin'])
-    const broken = gh.items[4]
-    assert.equal(broken.valid, false)
-    assert.equal(broken.handle, null)
-    assert.equal(broken.problem, 'Missing manifest.json')
+    assert.deepEqual(kinds, ['skill', 'workflow', 'mcp-server'])
 
     const ghWorkflow = gh.items.find((i) => i.kind === 'workflow')
     const addedGhWf = await svc.handle(0, 2, {
@@ -425,21 +421,21 @@ export async function verifyLiveMarketAdd({ MarketAdd, managedSkillsForDisk, DEF
       action: 'add.inspectGithub',
       url: 'github.com/acme/everything',
     })
-    assert.equal(ghNoScheme.items.length, 5)
+    assert.equal(ghNoScheme.items.length, 3)
     const ghReleaseTag = await svc.handle(0, 203, {
       action: 'add.inspectGithub',
       url: 'https://github.com/acme/everything/releases/tag/v1.2.3',
     })
-    assert.equal(ghReleaseTag.items.length, 5)
+    assert.equal(ghReleaseTag.items.length, 3)
     const ghBlob = await svc.handle(0, 204, {
       action: 'add.inspectGithub',
       url: 'https://github.com/acme/everything/blob/main/workflows/triage.yaml',
     })
-    assert.equal(ghBlob.items.length, 5)
+    assert.equal(ghBlob.items.length, 3)
 
     // Local discovery accepts avatar folders. Themes keep their own installer.
     const local = await svc.handle(0, 3, { action: 'add.inspectLocal', path: localRoot })
-    assert.equal(local.items.length, 6)
+    assert.equal(local.items.length, 5)
     const mcpb = local.items.find((i) => i.kind === 'mcp-server' && i.isMcpb)
     assert.equal(mcpb.isMcpb, true)
     const localSrv = local.items.find((i) => i.kind === 'mcp-server' && !i.isMcpb)

@@ -10,10 +10,6 @@ use super::{ComposerMenu, SLASH_COMMANDS, SlashSpec, Workbench, active_slash_que
 use crate::{
     bots_live::{LiveBotAvatar, avatar::render_bot_avatar},
     commands_live::{CommandKind, LiveCommand},
-    market_live::contributions::model::{
-        ContributionError, ContributionMentionItem, contribution_error_label,
-        contribution_icon_name,
-    },
     ui::{col, icon, row, scrollbar},
 };
 use live::Feedback;
@@ -105,17 +101,6 @@ enum Choice {
         folder: bool,
         accessed: bool,
     },
-    PluginMention {
-        plugin_id: String,
-        plugin_title: String,
-        plugin_icon: Option<String>,
-        source_id: String,
-        source_title: String,
-        default_icon: Option<String>,
-        item: ContributionMentionItem,
-        group_first: bool,
-        group_truncated: bool,
-    },
 }
 
 #[derive(Default)]
@@ -150,7 +135,6 @@ impl Choice {
             Self::BrowseComputers { .. } => "browse-computers",
             Self::Bot { handle, .. } => handle,
             Self::File { path, .. } => path,
-            Self::PluginMention { item, .. } => &item.title,
         }
     }
 
@@ -171,12 +155,6 @@ impl Choice {
                     path.to_string()
                 }
             }
-            Self::PluginMention {
-                plugin_id,
-                source_id,
-                item,
-                ..
-            } => format!("plugin:{plugin_id}:{source_id}:{}", item.id),
         }
     }
 }
@@ -348,7 +326,6 @@ impl Workbench {
         ) {
             self.composer.open_menu = None;
             self.composer.clear_mention_browse();
-            self.live_market.contributions.clear_mention_search_quiet();
         }
     }
 
@@ -394,7 +371,6 @@ impl Workbench {
         self.composer.clear_mention_browse();
         self.composer.computer_browse = Some((self.active, start));
         self.composer.highlight.reset();
-        self.sync_market_contributions_mention_query(None, cx);
         cx.notify();
         true
     }
@@ -507,7 +483,6 @@ impl Workbench {
         }
         if self.live.is_some() {
             self.prepare_mention_list("", Some(folder), false, window, cx);
-            self.sync_market_contributions_mention_query(None, cx);
         }
         self.composer.highlight.reset();
         self.composer.focus(window, cx);
@@ -567,11 +542,6 @@ impl Workbench {
         }
         if self.live.is_some() {
             self.prepare_mention_list("", next_folder.as_deref(), false, window, cx);
-            if next_folder.is_none() {
-                self.sync_market_contributions_mention_query(Some(""), cx);
-            } else {
-                self.sync_market_contributions_mention_query(None, cx);
-            }
         }
         self.apply_mention_restore_or_reset(cx);
         self.composer.focus(window, cx);
@@ -641,7 +611,6 @@ impl Workbench {
             }
             self.composer.open_menu = Some(ComposerMenu::Slash);
             self.composer.clear_mention_browse();
-            self.live_market.contributions.clear_mention_search_quiet();
             if self.live.is_some() {
                 self.prepare_live_commands(false, window, cx);
             }
@@ -668,9 +637,6 @@ impl Workbench {
                 self.prepare_mention_list(span.query, browse.as_deref(), false, window, cx);
                 if browse.is_none() {
                     self.ensure_live_bots_for_mentions(cx);
-                    self.sync_market_contributions_mention_query(Some(span.query), cx);
-                } else {
-                    self.sync_market_contributions_mention_query(None, cx);
                 }
             }
             self.apply_mention_restore_or_reset(cx);
@@ -739,21 +705,6 @@ impl Workbench {
                             }
                             prefixed.append(&mut choices.rows);
                             choices.rows = prefixed;
-                        }
-                        for group in self.market_contributions_mention_groups() {
-                            for (i, item) in group.items.into_iter().enumerate() {
-                                choices.rows.push(Choice::PluginMention {
-                                    plugin_id: group.plugin_id.clone(),
-                                    plugin_title: group.plugin_title.clone(),
-                                    plugin_icon: group.plugin_icon.clone(),
-                                    source_id: group.source_id.clone(),
-                                    source_title: group.source_title.clone(),
-                                    default_icon: group.default_icon.clone(),
-                                    item,
-                                    group_first: i == 0,
-                                    group_truncated: group.truncated,
-                                });
-                            }
                         }
                     }
                     return choices;
@@ -878,29 +829,6 @@ impl Workbench {
                 self.composer.focus(window, cx);
                 cx.notify();
             }
-            Choice::PluginMention {
-                plugin_id,
-                source_id,
-                item,
-                ..
-            } => {
-                let Some((updated, caret)) = self.apply_market_contributions_mention_at(
-                    plugin_id.clone(),
-                    source_id.clone(),
-                    item.clone(),
-                    &text,
-                    selection,
-                    cx,
-                ) else {
-                    return true;
-                };
-                self.composer
-                    .set_value_with_selection(updated, caret..caret, window, cx);
-                self.composer.open_menu = None;
-                self.composer.clear_mention_browse();
-                self.composer.focus(window, cx);
-                cx.notify();
-            }
         }
         true
     }
@@ -968,25 +896,6 @@ impl Workbench {
                 .iter()
                 .any(|choice| matches!(choice, Choice::Bot { .. }));
         let show_bot_direct_hint = has_bot_rows && self.supports_bot_direct_handoff(self.active);
-        let plugin_notes: Vec<(String, bool, Option<ContributionError>)> =
-            if !slash && !browsing_computers && self.live.is_some() && browse_folder.is_none() {
-                self.market_contributions_mention_groups()
-                    .into_iter()
-                    .filter(|g| g.items.is_empty() && (g.searching || g.error.is_some()))
-                    .map(|g| {
-                        let heading = if g.source_title.is_empty() {
-                            g.plugin_title
-                        } else if g.plugin_title.is_empty() || g.plugin_title == g.source_title {
-                            g.source_title
-                        } else {
-                            format!("{} · {}", g.plugin_title, g.source_title)
-                        };
-                        (heading, g.searching, g.error)
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
         let revision = self.composer.highlight.revision;
         let active = self.active;
         let crumb = browse_folder
@@ -1096,10 +1005,7 @@ impl Workbench {
                 });
             panel = panel.child(status);
         }
-        if choices.rows.is_empty()
-            && plugin_notes.is_empty()
-            && choices.feedback.is_none_or(Feedback::partial)
-        {
+        if choices.rows.is_empty() && choices.feedback.is_none_or(Feedback::partial) {
             panel = panel.child(
                 div()
                     .px(px(8.))
@@ -1178,27 +1084,10 @@ impl Workbench {
                     } else {
                         false
                     };
-                let group_header: Option<(String, Option<String>, bool)> = match &choice {
+                let group_header: Option<String> = match &choice {
                     Choice::Computer {
                         group_first: true, ..
-                    } => Some((t.tr("Computers", "电脑").to_owned(), None, false)),
-                    Choice::PluginMention {
-                        plugin_title,
-                        plugin_icon,
-                        source_title,
-                        group_first: true,
-                        group_truncated,
-                        ..
-                    } => {
-                        let label = if source_title.is_empty() {
-                            plugin_title.clone()
-                        } else if plugin_title.is_empty() || plugin_title == source_title {
-                            source_title.clone()
-                        } else {
-                            format!("{plugin_title} · {source_title}")
-                        };
-                        Some((label, plugin_icon.clone(), *group_truncated))
-                    }
+                    } => Some(t.tr("Computers", "电脑").to_owned()),
                     _ => None,
                 };
                 let line = match choice {
@@ -1539,68 +1428,6 @@ impl Workbench {
                                     }),
                             )
                     }
-                    Choice::PluginMention {
-                        default_icon, item, ..
-                    } => {
-                        let glyph = contribution_icon_name(
-                            item.icon.as_deref().or(default_icon.as_deref()),
-                            "Tag01Icon",
-                        );
-                        let end_text = item
-                            .end
-                            .clone()
-                            .unwrap_or_else(|| format!("@{}", item.word));
-                        let sub = item.subtitle.clone().unwrap_or_default();
-                        line.py(px(5.))
-                            .aria_description(if sub.is_empty() {
-                                end_text.clone()
-                            } else {
-                                sub.clone()
-                            })
-                            .child(
-                                row()
-                                    .gap(px(7.))
-                                    .min_w_0()
-                                    .flex_1()
-                                    .child(icon(glyph, 14., t.c("text-secondary")))
-                                    .child(
-                                        col()
-                                            .min_w_0()
-                                            .flex_1()
-                                            .gap(px(1.))
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(t.c("text-primary"))
-                                                    .truncate()
-                                                    .child(item.title),
-                                            )
-                                            .when(!sub.is_empty(), |c| {
-                                                c.child(
-                                                    div()
-                                                        .text_size(px(11.))
-                                                        .text_color(t.c("text-tertiary"))
-                                                        .truncate()
-                                                        .child(sub),
-                                                )
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .max_w(px(108.))
-                                    .flex_shrink_0()
-                                    .truncate()
-                                    .px(px(6.))
-                                    .py(px(1.))
-                                    .rounded(px(5.))
-                                    .bg(t.c("bg-subtle"))
-                                    .text_size(px(10.5))
-                                    .text_color(t.c("text-tertiary"))
-                                    .child(end_text),
-                            )
-                    }
                 };
                 if is_bot_group_first {
                     list = list.child(
@@ -1662,10 +1489,7 @@ impl Workbench {
                             )
                             .child(line),
                     );
-                } else if let Some((label, plugin_icon, group_truncated)) = group_header {
-                    let decoded_icon = plugin_icon
-                        .as_deref()
-                        .and_then(|url| self.cached_contribution_image(url, 28, 28, true));
+                } else if let Some(label) = group_header {
                     list = list.child(
                         col()
                             .w_full()
@@ -1685,42 +1509,13 @@ impl Workbench {
                                         t.c("border-subtle")
                                     })
                                     .child(
-                                        row()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap(px(5.))
-                                            .when_some(decoded_icon, |r, im| {
-                                                r.child(
-                                                    div()
-                                                        .size(px(14.))
-                                                        .rounded(px(3.))
-                                                        .overflow_hidden()
-                                                        .flex_shrink_0()
-                                                        .child(
-                                                            gpui::img(im)
-                                                                .size_full()
-                                                                .object_fit(gpui::ObjectFit::Cover),
-                                                        ),
-                                                )
-                                            })
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(t.c("text-tertiary"))
-                                                    .truncate()
-                                                    .child(label),
-                                            ),
-                                    )
-                                    .when(group_truncated, |r| {
-                                        r.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .text_size(px(10.5))
-                                                .text_color(t.c("text-tertiary"))
-                                                .child(t.tr("Type to filter", "继续输入筛选")),
-                                        )
-                                    }),
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.c("text-tertiary"))
+                                            .truncate()
+                                            .child(label),
+                                    ),
                             )
                             .child(line),
                     );
@@ -1733,51 +1528,6 @@ impl Workbench {
                 &highlight.scroll,
                 t,
             )));
-        }
-        for (group_heading, searching, err) in plugin_notes {
-            let note_text = if searching {
-                t.tr("Searching…", "搜索中…").to_owned()
-            } else if let Some(err) = err {
-                if matches!(err.code.as_str(), "failed" | "invalid")
-                    && let Some(detail) = err.detail
-                {
-                    detail
-                } else {
-                    contribution_error_label(&err.code, t).to_owned()
-                }
-            } else {
-                continue;
-            };
-            panel = panel.child(
-                row()
-                    .w_full()
-                    .px(px(8.))
-                    .py(px(4.))
-                    .gap(px(6.))
-                    .border_t_1()
-                    .border_color(t.c("border-subtle"))
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.c("text-tertiary"))
-                            .truncate()
-                            .child(group_heading),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(11.))
-                            .text_color(if searching {
-                                t.c("text-tertiary")
-                            } else {
-                                t.c("danger")
-                            })
-                            .child(note_text),
-                    ),
-            );
         }
         self.render_popup_surface(
             kind,

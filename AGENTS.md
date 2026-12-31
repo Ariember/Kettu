@@ -48,8 +48,6 @@ The native desktop crate pins its Rust toolchain and GPUI versions in `native/de
 
 The Node.js services use Vite 8, strict TypeScript 6, Vitest and pnpm 10. The desktop asset compiler uses Hugeicons and the fonts from `@fontsource-variable`. Keep artwork and license notices together in `native/desktop/assets`.
 
-Plugins' scripts run in the plugin host on QuickJS compiled to WebAssembly (`quickjs-emscripten-core` with `@jitl/quickjs-wasmfile-release-sync`), one instance per plugin. A script reaches only the host functions listed in `src/plugin-host/host-functions.ts` and `src/agent-host/plugin-runtime/functions.ts`; nothing else of the host is passed in, and every value crosses as JSON.
-
 Computer use runs Cua Driver's `cua-driver` program (MIT) as a child of the agent host, in its direct MCP mode with its usage reports and update checks off. It is no npm dependency: `tools/install/cua-driver.mjs` fetches the pinned release for the target into `resources/cua-driver/`, checked by SHA-256, and the app ships it in its resources.
 
 Claude Code's `@anthropic-ai/claude-agent-sdk` is never a dependency: Oinas installs it into its data folder on first use and loads it at runtime, because the SDK's license grants no right to redistribute it. Codex's `@openai/codex` is not one either: Oinas runs the user's own `codex`. The repository holds only its own types for the parts of the SDK it uses, and lint rejects a value import of the package.
@@ -65,7 +63,8 @@ Cline's `@cline/sdk` is no dependency either: the `cline` package Oinas installs
 | `src/host-services`                  | Account, settings, SSH, synchronization and other reusable host services |
 | `src/agent-host`                     | Agents, sessions, projects and Git                                       |
 | `src/terminal-host`                  | Local shells through the Rust PTY                                        |
-| `src/plugin-host`                    | Plugins in isolated QuickJS engines                                      |
+| `native/host-kernel`                 | Rust services shared by the local broker and Node.js workers             |
+| `native/bridge`                      | Protocol conversion for configured model providers                       |
 | `src/device-host`, `src/remote-host` | Device and remote connections                                            |
 | `src/daemon`                         | The headless CLI and host coordinator                                    |
 | `src/shared`                         | Shared models, protocols and translations                                |
@@ -76,7 +75,7 @@ Cline's `@cline/sdk` is no dependency either: the `cline` package Oinas installs
 
 - Keep UI requests narrow and typed. Validate untrusted arguments, project paths, permissions and responses at the service boundary. Use scoped channels for each session.
 - Keep the host process responsible for credentials and persistent state. Keep credentials out of client messages. Review any new permission explicitly.
-- Run the live service under Node.js. Bundle its workers with the native package and test them without a development checkout.
+- Keep locally supported operations in the Rust broker. Start the Node.js agent service on demand. Bundle its workers with the native package and test them without a development checkout.
 
 ## Commands
 

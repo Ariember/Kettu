@@ -56,7 +56,6 @@ async function computer(
   })
   const none = async () => []
   const deps = {
-    plugins: { listForSync: none },
     marketSkills: { exportCustomSkillsForSync: none, sync: async () => {} },
     bots: { exportPersonasForSync: none },
     routines: { listRawForSync: none },

@@ -75,7 +75,7 @@ function build(request: PendingRequest, wholeText = false) {
     tasks: new Map(),
     botNames: new Map(),
   }
-  const { view, requests } = buildView([host], NOW, null, 'used', [], wholeText)
+  const { view, requests } = buildView([host], NOW, null, 'used', wholeText)
   const card = view.requests[0]!
   return { card, sent: requests.get(card.key)!, line: view.rows[0]!.line }
 }

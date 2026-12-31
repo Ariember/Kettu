@@ -256,16 +256,16 @@ describe('side chats', () => {
     const { signal } = new AbortController()
     const before = (over: Partial<PermissionRequest>) => target.beforeTool!(request(over), signal)
 
-    expect(target.hasToolPlugins!()).toBe(true)
+    expect(target.hasToolFence!()).toBe(true)
     expect(await before({ toolName: 'Read' })).toBeNull()
     expect(await before({ toolName: 'Write' })).toMatchObject({ stop: expect.any(String) })
     expect(await before({ toolName: 'SomethingNew' })).toMatchObject({ stop: expect.any(String) })
     expect(await before({ toolName: 'Agent', isolated: true })).toHaveProperty('stop')
     // The session itself is not held to anything.
-    expect(h.targets.get('acp-main')!.hasToolPlugins!()).toBe(false)
+    expect(h.targets.get('acp-main')!.hasToolFence!()).toBe(false)
 
     await h.sessions.sides.setAccess(side.id, 'follow')
-    expect(target.hasToolPlugins!()).toBe(false)
+    expect(target.hasToolFence!()).toBe(false)
     const next = await h.ask(side.id, 'Change it')
     expect(next.text).toContain('The user changed what this side chat may do')
   })

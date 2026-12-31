@@ -4,7 +4,6 @@ import { harnessOf, isExternalAgent, type AgentId } from '@shared/agents'
 import type { AgentStatus, LastTurn, LastTurnLimit, PlanLimit } from '@shared/agent-host'
 import {
   AT_LIMIT_FALLBACK_WAIT_MS,
-  atLimitStandInChoices,
   chooseAtLimitTakeover,
   chooseAtLimitWait,
   isQuotaLimitLastTurn,
@@ -21,7 +20,6 @@ import {
   resolveSourceModelIdentity,
   type PreSendAccountSwitchDecision,
   type PreSendAccountSwitchReason,
-  type SelectedLimitBackupAccount,
 } from '@shared/limit-account-fallback'
 import { isWorktreeUnreadable } from '@shared/git'
 import { isNonLimitTurnError, resetTimeText } from '@shared/plan-limits'
@@ -42,7 +40,6 @@ import { mergeStartValues } from '../agent-options'
 import { agentEntryBefore } from '../artifacts/entries'
 import { HostError } from '../errors'
 import { t } from '../i18n'
-import type { PluginRoute } from '../plugin-runtime/hooks'
 import { sanitizeModelRetryError } from '../session-updates'
 import type { CancelledLimitWindow, SessionRecord } from '../storage'
 import { canSend } from './agent-tasks'
@@ -56,7 +53,6 @@ import {
 } from './constants'
 import type { Live, Turn } from './live'
 import { lastTurnLimit, limitWindowOf, sameLimitWindow } from './limit-windows'
-import type { RoutedAccount } from './plugin-routing'
 import { CONTINUE_PROMPT, RETRY_CONTINUE_PROMPT, retryContinueFrom } from './resume'
 import { agentAddedNothing } from './thread-activity'
 import {
@@ -66,7 +62,6 @@ import {
   modelLabelOf,
   modeValueOf,
   preSendSwitchOptions,
-  routableAccounts,
   spacedName,
   toSelectedBackup,
   type AtLimitHost,
@@ -296,42 +291,6 @@ export class AtLimitController {
     return { target: result.target, skipped: result.skipped, home }
   }
 
-  /** All currently usable stand-ins in chain order (used by plugin routing and pre-send rescue). */
-  standInAccounts(
-    record: SessionRecord,
-    config: readonly ConfigOption[] | undefined,
-    heldOutside: boolean,
-  ): SelectedLimitBackupAccount[] {
-    if (!this.mayAutoSwitchRecord(record, heldOutside)) return []
-    const home = this.homeOf(record, config)
-    const rule = this.ruleFor(home.agentId)
-    if (rule.mode !== 'swap') return []
-
-    const tried = this.limitRelayChain.get(record.id)
-    if (tried && tried.size >= MAX_LIMIT_AUTO_SWITCHES) return []
-    const excludeAgentIds = new Set<AgentId>(tried ?? [])
-    excludeAgentIds.add(record.agentId)
-
-    const checkTaskPool = this.taskPoolCheck(record)
-    const homeConfig =
-      home.agentId === record.agentId ? config : this.host.deps.options?.get(home.agentId)?.config
-    const choices = atLimitStandInChoices({
-      home,
-      currentAgentId: record.agentId,
-      rule,
-      homeConfig,
-      currentConfig: config,
-      candidates: this.candidates(checkTaskPool),
-      now: this.host.now(),
-      excludeAgentIds,
-      allowFullAccess: (id) => this.host.allowsAgentFullAccess(id),
-    })
-    const filtered = checkTaskPool
-      ? choices.filter((c) => !c.modelValue || checkTaskPool(c.agentId, c.modelValue))
-      : choices
-    return filtered.map(toSelectedBackup)
-  }
-
   /** Stand-ins for `sessions.create` before a prompt runs, following the agent's own rule & order. */
   createStandIns(params: {
     agentId: AgentId
@@ -344,7 +303,6 @@ export class AtLimitController {
     sourceConfig: ConfigOption[]
     model: ConfigOption | undefined
     takeover: () => { target: AtLimitTakeoverChoice | null; skipped: AtLimitSkippedStep[] }
-    accounts: () => SelectedLimitBackupAccount[]
   } | null {
     if (this.host.isStopped()) return null
     if (!params.prompt || params.prompt.length === 0) return null
@@ -409,11 +367,6 @@ export class AtLimitController {
           ...common,
           candidates: this.candidates(),
         }),
-      accounts: () =>
-        atLimitStandInChoices({
-          ...common,
-          candidates: this.candidates(),
-        }).map(toSelectedBackup),
     }
   }
 
@@ -450,33 +403,6 @@ export class AtLimitController {
         limit: decision.limit ? lastTurnLimit(currentStatus, decision.limit) : null,
         preSend: true,
       },
-    }
-  }
-
-  /** Plugin routing on `sessions.create`, offering stand-ins in rule order. */
-  async routeCreate(params: {
-    agentId: AgentId
-    options?: Record<string, string | boolean>
-    provider?: SessionProviderView | null
-    prompt?: UserContent[]
-    bot?: BotSessionRef
-  }): Promise<CreateSwitch | null> {
-    const found = this.createStandIns(params)
-    if (!found) return null
-    const { agentId } = params
-    const model = typeof found.model?.value === 'string' ? found.model.value : null
-    const current = { agentId, model }
-    const routed = await this.host
-      .pluginRouting()
-      .choose(null, current, routableAccounts(current, found.accounts()))
-    if (!routed || !this.host.deps.agents.has(routed.backup.agentId)) return null
-    const fromName = this.host.deps.agents.name(agentId)
-    return {
-      fromAgentId: agentId,
-      fromName,
-      home: found.home,
-      backup: routed.backup,
-      why: routed.route,
     }
   }
 
@@ -585,53 +511,9 @@ export class AtLimitController {
     return rule.mode === 'swap' && rule.to.length > 0
   }
 
-  routesNext(live: Live): boolean {
-    return (
-      live.record.origin === 'user' &&
-      this.host.pluginRouting().due(live.id) &&
-      this.mayPreSendSwitch(live)
-    )
-  }
-
-  private async routeLive(live: Live): Promise<RoutedAccount | null> {
-    const { record } = live
-    const { config, heldOutside } = live.thread.session
-    if (record.origin !== 'user' || !this.host.deps.agents.has(record.agentId)) return null
-    const known = config.length > 0 ? config : this.host.deps.options?.get(record.agentId)?.config
-    const model = this.host.modelOptionOf(known ?? [], record.model)
-    const current = {
-      agentId: record.agentId,
-      model: typeof model?.value === 'string' ? model.value : null,
-    }
-    const accounts = this.standInAccounts(record, known, heldOutside === true)
-    return this.host
-      .pluginRouting()
-      .choose(this.host.summary(live.id), current, routableAccounts(current, accounts))
-  }
-
-  emitRouteNotice(live: Live, to: SelectedLimitBackupAccount, route: PluginRoute): void {
-    this.host.emit(live, [
-      {
-        op: 'entry.add',
-        entry: {
-          kind: 'notice',
-          id: this.host.nextId(live),
-          severity: 'info',
-          title: t('notice.pluginRouted', { plugin: route.plugin, to: to.name }),
-          description: route.reason,
-          after: agentEntryBefore(live.thread),
-        },
-      },
-    ])
-  }
-
   /** Emits the single takeover entry for a pre-send switch during `sessions.create`. */
   recordCreatePreSendSwitch(live: Live, preSendSwitch: CreateSwitch): void {
     const { fromAgentId, fromName, home, backup, takeover, skipped, why } = preSendSwitch
-    if ('pluginId' in why) {
-      this.emitRouteNotice(live, backup, why)
-      return
-    }
     if (backup.agentId !== home.agentId) {
       live.record.home = { ...home }
     }
@@ -723,18 +605,15 @@ export class AtLimitController {
     const sessionId = live.id
     if (!this.mayPreSendSwitch(live)) return null
     const evaluated = this.evaluatePreSendSwitchForLive(live)
-    const routed = this.host.pluginRouting().due(sessionId) ? await this.routeLive(live) : null
-    const backup = routed?.backup ?? (evaluated ? toSelectedBackup(evaluated.target) : null)
-    if (!backup || (routed && !this.mayPreSendSwitch(live))) return null
+    if (!evaluated) return null
+    const backup = toSelectedBackup(evaluated.target)
 
     const fromAgentId = live.record.agentId
     const fromName = this.host.deps.agents.name(fromAgentId)
-    const home = evaluated?.home ?? this.homeOf(live.record, live.thread.session.config)
+    const { home } = evaluated
 
     this.autoSwitchingLimit.add(sessionId)
-    if (!routed) {
-      this.recordRelayAttempt(sessionId, fromAgentId, backup.agentId)
-    }
+    this.recordRelayAttempt(sessionId, fromAgentId, backup.agentId)
     const activeHandoff = this.host.beginHandoff(live)
     let handedOver = false
     try {
@@ -757,21 +636,16 @@ export class AtLimitController {
           throw new HostError('busy', 'pre-send auto-switch interrupted during rewind')
         }
       }
-      let atLimitDetails: AtLimitTakeoverDetails | undefined
-      if (routed) {
-        this.emitRouteNotice(live, backup, routed.route)
-      } else if (evaluated) {
-        atLimitDetails = this.buildTakeoverDetails(
-          live,
-          fromAgentId,
-          fromName,
-          evaluated.target,
-          evaluated.skipped,
-          evaluated.decision.reason,
-          true,
-        )
-        this.updateHomeForRelay(live.record, home, evaluated.target.agentId)
-      }
+      const atLimitDetails = this.buildTakeoverDetails(
+        live,
+        fromAgentId,
+        fromName,
+        evaluated.target,
+        evaluated.skipped,
+        evaluated.decision.reason,
+        true,
+      )
+      this.updateHomeForRelay(live.record, home, evaluated.target.agentId)
       await this.host.handOver(
         live,
         backup.agentId,
@@ -780,7 +654,7 @@ export class AtLimitController {
         null,
         activeHandoff,
         undefined,
-        evaluated?.target.maxRank ?? backup.maxRank,
+        evaluated.target.maxRank ?? backup.maxRank,
         atLimitDetails,
       )
       if (!this.host.isHandoffOwned(live, activeHandoff.token, activeHandoff.generation)) {
@@ -792,15 +666,13 @@ export class AtLimitController {
       delete live.record.manualContinue
       this.host.nonLimitFailedTurns.delete(sessionId)
       handedOver = true
-      if (!routed && evaluated) {
-        this.notifyTookOver(live, fromName, backup.agentId, backup.name, evaluated.decision.reason)
-      }
+      this.notifyTookOver(live, fromName, backup.agentId, backup.name, evaluated.decision.reason)
       return { switched: true, fromAgentId, toAgentId: backup.agentId }
     } catch (error) {
       const detail = sanitizeModelRetryError((error as Error)?.message ?? String(error))
       this.host.deps.diagnostics.log(
         'warn',
-        `Pre-send auto-switch for session ${sessionId} (${fromAgentId} -> ${backup.agentId}, ${routed ? routed.route.pluginId : evaluated?.decision.reason}) failed: ${detail || 'unknown error'}`,
+        `Pre-send auto-switch for session ${sessionId} (${fromAgentId} -> ${backup.agentId}, ${evaluated.decision.reason}) failed: ${detail || 'unknown error'}`,
       )
       if (!handedOver && this.host.isLiveCurrent(sessionId, live) && !live.turn && !live.closing) {
         this.host.emit(live, [
@@ -844,9 +716,8 @@ export class AtLimitController {
 
   async runPreSendSwitchAndDrainQueue(live: Live, chosen: boolean): Promise<void> {
     try {
-      const routing = this.routesNext(live)
       const switched = await this.tryPreSendAutoSwitch(live)
-      if ((switched || routing) && this.host.isLiveCurrent(live.id, live)) {
+      if (switched && this.host.isLiveCurrent(live.id, live)) {
         this.host.drainQueue(live, chosen)
       }
     } catch {

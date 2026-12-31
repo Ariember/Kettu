@@ -190,7 +190,6 @@
       "task": "Task",
       "marketplace": "Marketplace",
       "marketplaceItem": "Marketplace › {{item}}",
-      "pluginPage": "Plugin page",
       "settings": "Settings › {{section}}",
       "settingsItem": "Settings › {{section}} › {{item}}",
       "botSettings": "{{name}} › Settings › {{page}}"
@@ -248,7 +247,6 @@
       "requests": "Requests",
       "computer": "Computer",
       "artifact": "Artifact",
-      "plugins": "Plugins",
       "artifacts": "Artifacts",
       "open": "Opened",
       "live": "In use",

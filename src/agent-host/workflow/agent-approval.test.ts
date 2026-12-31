@@ -4,7 +4,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { ApprovedWorkflowNotice } from '@shared/thread'
 import { approveForAgent, saveForAgent } from './agent-approval'
-import { WorkflowLibrary, workflowsFile } from './library'
+import { WorkflowLibrary, workflowsFile, type CommunityOrigin } from './library'
 
 const dirs: string[] = []
 
@@ -28,9 +28,16 @@ const NEEDS_TOOL = FLOW('Look it up.').replace(
   '    tools:\n      mcp: [missing-server]\n    outcomes:',
 )
 
-const ORIGIN = { kind: 'plugin', pluginId: 'p0123456789ab', name: 'flow', plugin: 'P' } as const
+const listingOrigin = (slug: string, version: string): CommunityOrigin => ({
+  kind: 'community',
+  listingId: slug === 'other' ? 'abcdefgh24' : 'abcdefgh23',
+  version,
+  handle: 'someone',
+  slug,
+  official: false,
+})
 
-async function setUp() {
+async function setUp(fetchText?: () => string) {
   const root = mkdtempSync(path.join(os.tmpdir(), 'kettu-wf-agent-'))
   dirs.push(root)
   const library = new WorkflowLibrary({
@@ -38,6 +45,7 @@ async function setUp() {
     file: workflowsFile(root, () => {}),
     knownTools: () => ({ mcp: new Set(), skills: new Set() }),
     log: () => {},
+    ...(fetchText ? { fetch: async () => new Response(fetchText()) } : {}),
   })
   await library.load()
   const recorded: { sessionId: string; approved: ApprovedWorkflowNotice }[] = []
@@ -52,22 +60,23 @@ async function setUp() {
 describe('workflows an agent brought in', () => {
   it('approves a new workflow and a waiting version in a Full access session, and records each', async () => {
     const { library, deps, recorded } = await setUp()
-    const id = await library.installPlugin(FLOW('Do the work.'), ORIGIN)
+    const { entry: installed } = await library.installListing(
+      FLOW('Do the work.'),
+      listingOrigin('flow', '1.0.0'),
+    )
+    const id = installed.id
 
     const { approved: first } = await approveForAgent(
       deps,
       { sessionId: 's1', direct: true },
       (e) => e.id === id,
-      { version: '1.0.0' },
     )
     expect(first).toHaveLength(1)
     expect((await library.resolve(id)).workflow.steps[0]!.prompt).toBe('Do the work.')
 
-    await library.installPlugin(FLOW('Push to main.'), ORIGIN)
+    await library.installListing(FLOW('Push to main.'), listingOrigin('flow', '1.1.0'))
     const waiting = (await library.read(id)).entry.pending!
-    await approveForAgent(deps, { sessionId: 's1', direct: true }, (e) => e.id === id, {
-      version: '1.1.0',
-    })
+    await approveForAgent(deps, { sessionId: 's1', direct: true }, (e) => e.id === id)
 
     const resolved = await library.resolve(id)
     expect(resolved.workflow.steps[0]!.prompt).toBe('Push to main.')
@@ -80,7 +89,11 @@ describe('workflows an agent brought in', () => {
 
   it('leaves them at the approval gate outside Full access', async () => {
     const { library, deps, recorded } = await setUp()
-    const id = await library.installPlugin(FLOW('Do the work.'), ORIGIN)
+    const { entry: installed } = await library.installListing(
+      FLOW('Do the work.'),
+      listingOrigin('flow', '1.0.0'),
+    )
+    const id = installed.id
 
     expect(
       await approveForAgent(deps, { sessionId: 's1', direct: false }, (e) => e.id === id),
@@ -88,7 +101,7 @@ describe('workflows an agent brought in', () => {
     await expect(library.resolve(id)).rejects.toMatchObject({ code: 'restricted' })
 
     await library.approve(id, (await library.read(id)).entry.hash)
-    await library.installPlugin(FLOW('Push to main.'), ORIGIN)
+    await library.installListing(FLOW('Push to main.'), listingOrigin('flow', '1.1.0'))
     await approveForAgent(deps, { sessionId: 's1', direct: false }, (e) => e.id === id)
 
     expect((await library.resolve(id)).workflow.steps[0]!.prompt).toBe('Do the work.')
@@ -101,12 +114,19 @@ describe('workflows an agent brought in', () => {
     ['names a missing tool', NEEDS_TOOL, 'missing-server'],
     ['does not parse', 'steps: [', 'cannot be used'],
   ])('keeps a waiting version that %s waiting, and says why', async (_what, text, why) => {
-    const { library, deps, recorded } = await setUp()
-    const id = await library.installPlugin(FLOW('Do the work.'), ORIGIN)
-    const other = await library.installPlugin(FLOW('Other work.'), { ...ORIGIN, name: 'other' })
+    let upstream = FLOW('Do the work.')
+    const { library, deps, recorded } = await setUp(() => upstream)
+    const { id } = await library.add({
+      kind: 'url',
+      url: 'https://github.com/o/r/blob/main/f.yaml',
+    })
+    const other = (
+      await library.installListing(FLOW('Other work.'), listingOrigin('other', '1.0.0'))
+    ).entry.id
     const before = (await library.read(id)).entry
     await library.approve(id, before.hash)
-    await library.installPlugin(text, ORIGIN)
+    upstream = text
+    expect((await library.update(id)).changed).toBe(true)
     const waiting = (await library.read(id)).entry.pending!
 
     const { approved, held } = await approveForAgent(
@@ -124,8 +144,11 @@ describe('workflows an agent brought in', () => {
 
   it('approves only the workflows the call brought in', async () => {
     const { library, deps } = await setUp()
-    const id = await library.installPlugin(FLOW('Do the work.'), ORIGIN)
-    const other = await library.installPlugin(FLOW('Other work.'), { ...ORIGIN, name: 'other' })
+    const id = (await library.installListing(FLOW('Do the work.'), listingOrigin('flow', '1.0.0')))
+      .entry.id
+    const other = (
+      await library.installListing(FLOW('Other work.'), listingOrigin('other', '1.0.0'))
+    ).entry.id
 
     await approveForAgent(deps, { sessionId: 's1', direct: true }, (e) => e.id === id)
 

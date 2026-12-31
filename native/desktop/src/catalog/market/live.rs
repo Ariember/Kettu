@@ -7,7 +7,7 @@ mod updates;
 use std::collections::HashSet;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Div, MouseButton, SharedString, Stateful, WindowControlArea, div, px};
+use gpui::{AnyElement, Div, SharedString, Stateful, WindowControlArea, div, px};
 
 use super::cards::{
     CARD_GAP, MarketEntryView, card_columns, card_grid, card_height, render_entry_card,
@@ -24,7 +24,6 @@ use crate::Workbench;
 use crate::catalog::data::TileBrand;
 use crate::catalog::widgets::{
     BtnSize, BtnVariant, PillTone, button_base, card_surface, item_tile, status_pill, text_medium,
-    toggle_switch,
 };
 use crate::catalog::{
     InstalledFilter, MarketKindFilter, MarketSort, MarketSpace, McpCategory, SkillScenario,
@@ -32,8 +31,7 @@ use crate::catalog::{
 use crate::host::live as host_live;
 use crate::market_live::{
     LiveBuiltinSkill, LiveCatalogServer, LiveCatalogSkill, LiveCommunityItem, LiveDetailTarget,
-    LiveInstalledPlugin, LiveMcpServerStatus, MarketOverview, RemoteSource, RemoteSourceState,
-    market_error_label,
+    LiveMcpServerStatus, MarketOverview, RemoteSource, RemoteSourceState, market_error_label,
 };
 use crate::ui::{SCROLLBAR_WIDTH, Theme, col, icon, row, scrollbar};
 
@@ -71,7 +69,6 @@ pub(crate) fn tile_for_brand(brand: Option<&str>, id: &str, kind: &str) -> TileB
         match kind {
             "skill" | "builtin-skill" => TileBrand::ReviewViolet,
             "workflow" => TileBrand::WorkflowTeal,
-            "plugin" | "agent-plugin" => TileBrand::DesignTeal,
             _ => TileBrand::Kettu,
         }
     }
@@ -83,16 +80,6 @@ pub(crate) fn transport_label(transport: &str, t: Theme) -> &'static str {
         "sse" => t.tr("Remote SSE", "远程 SSE"),
         "node-stdio" => t.tr("Local Node.js", "本机 Node.js"),
         _ => t.tr("Local stdio", "本机命令行"),
-    }
-}
-
-pub(crate) fn plugin_state_pill(state: &str, t: Theme) -> (&'static str, PillTone) {
-    match state {
-        "ready" => (t.tr("Ready", "就绪"), PillTone::Ok),
-        "recalled" => (t.tr("Recalled", "已召回"), PillTone::Bad),
-        "needsSetup" => (t.tr("Needs setup", "需要配置"), PillTone::Warn),
-        "error" => (t.tr("Error", "异常"), PillTone::Bad),
-        _ => (t.tr("Off", "已关闭"), PillTone::Neutral),
     }
 }
 
@@ -127,7 +114,6 @@ pub(crate) fn mcp_run_state_pill(
 
 pub(crate) fn community_kind_label(kind: &str, t: Theme) -> &'static str {
     match kind {
-        "agent-plugin" | "plugin" => t.tr("Plugin", "插件"),
         "skill" => t.tr("Skill", "技能"),
         "mcp-server" => t.tr("MCP server", "MCP 服务器"),
         "workflow" => t.tr("Workflow", "工作流"),
@@ -138,7 +124,6 @@ pub(crate) fn community_kind_label(kind: &str, t: Theme) -> &'static str {
 pub(crate) fn community_matches_filter(kind: &str, filter: MarketKindFilter) -> bool {
     match filter {
         MarketKindFilter::All => matches!(kind, "mcp-server" | "workflow" | "skill"),
-        MarketKindFilter::Plugins => kind == "agent-plugin" || kind == "plugin",
         MarketKindFilter::Skills => kind == "skill",
         MarketKindFilter::Mcp => kind == "mcp-server",
         MarketKindFilter::Workflows => kind == "workflow",
@@ -179,7 +164,7 @@ impl LiveEntryItem {
         } else if self.image_kind.as_deref() == Some("workflow") {
             MarketKindFilter::Workflows
         } else {
-            MarketKindFilter::Plugins
+            MarketKindFilter::All
         }
     }
 }
@@ -219,7 +204,6 @@ fn home_shelves(mut entries: Vec<LiveEntryItem>, t: Theme) -> Vec<Shelf> {
 }
 
 pub(super) struct LiveInstalledCounts {
-    pub(super) plugins: usize,
     pub(super) mcp: usize,
     pub(super) skills: usize,
     pub(super) workflows: usize,
@@ -271,7 +255,6 @@ impl Workbench {
     ) -> LiveInstalledCounts {
         let Some(ov) = overview else {
             return LiveInstalledCounts {
-                plugins: 0,
                 mcp: 0,
                 skills: 0,
                 workflows: 0,
@@ -282,29 +265,12 @@ impl Workbench {
             };
         };
         let remote = self.is_remote_workspace();
-        let native_installed = if remote {
-            0
-        } else {
-            self.market_nativeext_installed_count()
-        };
-        let plugins = ov.plugins.installed.len() + native_installed;
         let mcp = ov.mcp.servers.len();
         let skills = self.installed_skill_count();
-        let plugin_workflows: usize = ov.plugins.installed.iter().map(|p| p.workflows_count).sum();
-        let workflows = self.installed_workflow_count().unwrap_or(plugin_workflows);
+        let workflows = self.installed_workflow_count().unwrap_or(0);
         let total = mcp + skills + workflows;
 
         let mut needs_count = 0;
-        let mut plugin_updates = 0;
-        for p in &ov.plugins.installed {
-            if matches!(p.state.as_str(), "needsSetup" | "error" | "recalled") || p.has_held_update
-            {
-                needs_count += 1;
-            }
-            if p.has_update || p.has_held_update {
-                plugin_updates += 1;
-            }
-        }
         for s in &ov.mcp.servers {
             if matches!(s.run_state.as_str(), "needs-sign-in" | "error")
                 || s.pending_tool_changes > 0
@@ -313,7 +279,7 @@ impl Workbench {
                 needs_count += 1;
             }
         }
-        let ext_updates = if remote {
+        let updates_count = if remote {
             0
         } else {
             let summary_ready = self.live_settings.system.extensions.ready_updates_count();
@@ -329,11 +295,9 @@ impl Workbench {
             };
             summary_ready + native_ready
         };
-        let updates_count = plugin_updates.max(ext_updates);
         let agent_import_count = ov.skills.own.len();
 
         LiveInstalledCounts {
-            plugins,
             mcp,
             skills,
             workflows,
@@ -350,114 +314,11 @@ impl Workbench {
         cx: &mut gpui::Context<Self>,
     ) -> Vec<(InboxItemView, CxAction)> {
         let t = self.theme;
+        let _ = cx;
         let mut items: Vec<(InboxItemView, CxAction)> = Vec::new();
         let Some(ov) = overview else {
             return items;
         };
-
-        for p in &ov.plugins.installed {
-            let pid = p.id.clone();
-            let tile = tile_for_brand(None, &p.name, "plugin");
-            let image = self.resolve_market_tile_image(&p.id, "plugin", cx);
-            if p.state == "recalled" {
-                let open_id = pid.clone();
-                items.push((
-                    InboxItemView {
-                        id: SharedString::from(format!("live-ib-plug-recall-{}", p.id)),
-                        tile,
-                        image: image.clone(),
-                        title: SharedString::from(p.title.clone()),
-                        marker: SharedString::from(t.tr("Recalled", "已召回")),
-                        note: SharedString::from(t.tr(
-                            "Stopped by a security recall. Review advisory or uninstall.",
-                            "因安全召回已自动停用，请查看通告或卸载。",
-                        )),
-                        action_label: SharedString::from(t.tr("Review", "查看")),
-                    },
-                    Box::new(move |this, cx| {
-                        this.live_market.inbox_drawer_open = false;
-                        this.open_live_market_detail(
-                            LiveDetailTarget::InstalledPlugin(open_id.clone()),
-                            cx,
-                        );
-                    }),
-                ));
-            } else if p.state == "needsSetup" {
-                let open_id = pid.clone();
-                items.push((
-                    InboxItemView {
-                        id: SharedString::from(format!("live-ib-plug-setup-{}", p.id)),
-                        tile,
-                        image: image.clone(),
-                        title: SharedString::from(p.title.clone()),
-                        marker: SharedString::from(t.tr("Needs setup", "需要配置")),
-                        note: SharedString::from(if t.zh {
-                            format!("还有 {} 项必填设置未完成", p.missing_settings_count.max(1))
-                        } else {
-                            format!(
-                                "{} required setting(s) missing",
-                                p.missing_settings_count.max(1)
-                            )
-                        }),
-                        action_label: SharedString::from(t.tr("Set up", "去配置")),
-                    },
-                    Box::new(move |this, cx| {
-                        this.live_market.inbox_drawer_open = false;
-                        this.open_live_market_detail(
-                            LiveDetailTarget::InstalledPlugin(open_id.clone()),
-                            cx,
-                        );
-                    }),
-                ));
-            } else if p.state == "error" {
-                let open_id = pid.clone();
-                items.push((
-                    InboxItemView {
-                        id: SharedString::from(format!("live-ib-plug-err-{}", p.id)),
-                        tile,
-                        image: image.clone(),
-                        title: SharedString::from(p.title.clone()),
-                        marker: SharedString::from(t.tr("Stopped", "异常停止")),
-                        note: SharedString::from(p.status.clone().unwrap_or_else(|| {
-                            t.tr("Plugin exited unexpectedly.", "插件运行异常。")
-                                .to_owned()
-                        })),
-                        action_label: SharedString::from(t.tr("Review", "查看")),
-                    },
-                    Box::new(move |this, cx| {
-                        this.live_market.inbox_drawer_open = false;
-                        this.open_live_market_detail(
-                            LiveDetailTarget::InstalledPlugin(open_id.clone()),
-                            cx,
-                        );
-                    }),
-                ));
-            }
-            if p.has_held_update {
-                let open_id = pid;
-                items.push((
-                    InboxItemView {
-                        id: SharedString::from(format!("live-ib-plug-held-{}", p.id)),
-                        tile,
-                        image,
-                        title: SharedString::from(p.title.clone()),
-                        marker: SharedString::from(t.tr("Update needs review", "更新需审核")),
-                        note: SharedString::from(t.tr(
-                            "New version requests additional permissions.",
-                            "新版本请求了额外权限，需要确认后更新。",
-                        )),
-                        action_label: SharedString::from(t.tr("Review", "审核")),
-                    },
-                    Box::new(move |this, cx| {
-                        this.live_market.inbox_drawer_open = false;
-                        this.open_live_market_detail(
-                            LiveDetailTarget::InstalledPlugin(open_id.clone()),
-                            cx,
-                        );
-                    }),
-                ));
-            }
-        }
 
         for s in &ov.mcp.servers {
             let sid = s.server_id.clone();
@@ -571,10 +432,6 @@ impl Workbench {
                 self.live_market.space = Some(MarketSpace::Discover);
                 self.live_market.discover_kind = Some(MarketKindFilter::All);
             }
-            RailNavTarget::Plugins => {
-                self.live_market.space = Some(MarketSpace::Discover);
-                self.live_market.discover_kind = Some(MarketKindFilter::Plugins);
-            }
             RailNavTarget::Skills => {
                 self.live_market.space = Some(MarketSpace::Discover);
                 self.live_market.discover_kind = Some(MarketKindFilter::Skills);
@@ -667,7 +524,6 @@ impl Workbench {
             && !searching
             && self.live_market.active_detail.is_none()
             && self.live_market.extension_panel.is_none()
-            && !self.is_market_views_open()
             && !self.is_market_servers_open();
         let right_pane: AnyElement =
             if let Some(page) = self.render_extension_page(searching, layout, window, cx) {
@@ -759,23 +615,11 @@ impl Workbench {
             ));
         }
 
-        if let Some(banner) = self.render_live_plugin_undo_banner(cx) {
-            shell = shell.child(
-                div()
-                    .absolute()
-                    .bottom(px(20.))
-                    .left(px(24.))
-                    .right(px(24.))
-                    .max_w(px(680.))
-                    .mx_auto()
-                    .child(banner),
-            );
-        }
         if !publishing && self.market_publish_has_overlay() {
             shell = shell.children(self.render_market_publish_overlay(window, cx));
         }
         shell
-            .children(self.render_live_plugin_install_modal(window, cx))
+            .children(self.render_market_add_wizard(window, cx))
             .into_any_element()
     }
 
@@ -1146,10 +990,6 @@ impl Workbench {
                 self.start_market_skill_catalog_install(id, window, cx);
             }
             LiveDetailTarget::Community(id) => match community_kind.as_deref() {
-                Some("plugin" | "agent-plugin") => {
-                    self.open_live_market_detail(LiveDetailTarget::Community(id.clone()), cx);
-                    self.request_live_plugin_inspect(id, cx);
-                }
                 Some("skill") => {
                     self.show_market_skills(window, cx);
                     self.start_market_skill_community_install(id, window, cx);
@@ -1262,10 +1102,7 @@ impl Workbench {
             installs: item.installs,
             link: item.mcp_category.is_some(),
             installed: item.installed,
-            busy: item
-                .image_id
-                .as_deref()
-                .is_some_and(|id| self.live_market.is_install_pending(id)),
+            busy: false,
         };
         let open_target = item.target.clone();
         let act_target = item.target.clone();
@@ -1367,7 +1204,6 @@ impl Workbench {
     ) -> Div {
         let t = self.theme;
         let kind_filter = self.live_market.current_discover_kind();
-        let two_cols = card_columns(col_w, t) > 1;
         if let Some(handle) = &self.live_market.directory.publisher {
             return self.render_market_publisher(overview, handle, col_w, cx);
         }
@@ -1546,21 +1382,6 @@ impl Workbench {
         };
         entries.extend(all_community);
 
-        let mut has_native = false;
-        if kind_filter == MarketKindFilter::Plugins
-            && self.live_market.directory.tier.is_none_or(|tier| tier == 3)
-            && self.live_market.directory.category.is_none()
-            && let Some((count, native)) = self.native_market_matches("", false, !two_cols, cx)
-        {
-            has_native = true;
-            container = container
-                .child(section_header_row(
-                    t.tr("Native desktop plugins", "客户端原生插件"),
-                    count,
-                    t,
-                ))
-                .child(native);
-        }
         if !overview.cloud_enabled && !self.is_remote_workspace() {
             container = container.child(
                 market_button(
@@ -1576,9 +1397,6 @@ impl Workbench {
                     this.flash_setting("live-marketplace-catalog", cx);
                 })),
             );
-        }
-        if kind_filter == MarketKindFilter::Plugins && overview.cloud_enabled {
-            container = container.child(self.render_directory_filters(cx));
         }
         container = container.child(
             self.market_kind_filters(
@@ -1612,9 +1430,6 @@ impl Workbench {
         }
 
         if entries.is_empty() {
-            if has_native && !overview.cloud_enabled {
-                return container;
-            }
             let loading_this = match kind_filter {
                 MarketKindFilter::Mcp => overview.remote.catalog == RemoteSourceState::Loading,
                 MarketKindFilter::Skills => overview.remote.skills == RemoteSourceState::Loading,
@@ -1623,7 +1438,7 @@ impl Workbench {
                 && self.directory_status(overview) == RemoteSourceState::Loading);
             return if loading_this {
                 container.child(render_live_loading_cards(card_columns(col_w, t), t))
-            } else if has_native || self.live_market.directory.error.is_some() {
+            } else if self.live_market.directory.error.is_some() {
                 container
             } else {
                 container.child(self.render_live_market_discover_empty(overview, kind_filter, cx))
@@ -1715,12 +1530,12 @@ impl Workbench {
         }
 
         let show = |filter| kind_filter == MarketKindFilter::All || kind_filter == filter;
-        let native = if kind_filter == MarketKindFilter::Plugins {
+        let native = if kind_filter == MarketKindFilter::All {
             self.native_market_matches(&needle, true, !two_cols, cx)
         } else {
             None
         };
-        let new_native = if kind_filter == MarketKindFilter::Plugins {
+        let new_native = if kind_filter == MarketKindFilter::All {
             self.native_market_matches(&needle, false, !two_cols, cx)
         } else {
             None
@@ -1736,25 +1551,13 @@ impl Workbench {
         } else {
             0
         };
-        let installed_plugin_hits: Vec<&LiveInstalledPlugin> = overview
-            .plugins
-            .installed
-            .iter()
-            .filter(|_| kind_filter == MarketKindFilter::Plugins)
-            .filter(|p| {
-                contains_ci(&p.title, &needle)
-                    || contains_ci(&p.name, &needle)
-                    || contains_ci(&p.description, &needle)
-            })
-            .collect();
         let installed_mcp_hits: Vec<&LiveMcpServerStatus> = overview
             .mcp
             .servers
             .iter()
             .filter(|s| show(MarketKindFilter::Mcp) && installed_mcp_matches(s, overview, &needle))
             .collect();
-        let installed_hits_total = installed_plugin_hits.len()
-            + installed_mcp_hits.len()
+        let installed_hits_total = installed_mcp_hits.len()
             + skill_hits
             + workflow_hits
             + native.as_ref().map_or(0, |hit| hit.0);
@@ -1941,10 +1744,6 @@ impl Workbench {
         if installed_hits_total > 0 {
             let mut inst_card = card_surface(t).overflow_hidden();
             let mut row_idx = 0;
-            for p in &installed_plugin_hits {
-                inst_card = inst_card.child(self.render_live_market_plugin_row(p, row_idx > 0, cx));
-                row_idx += 1;
-            }
             for s in &installed_mcp_hits {
                 inst_card =
                     inst_card.child(self.render_live_market_mcp_row(overview, s, row_idx > 0, cx));
@@ -2051,17 +1850,12 @@ impl Workbench {
     ) -> Div {
         let t = self.theme;
         let title = match filter {
-            MarketKindFilter::Plugins => t.tr("No community plugins loaded", "暂无社区插件"),
             MarketKindFilter::Skills => t.tr("No catalog skills loaded", "暂无目录技能"),
             MarketKindFilter::Mcp => t.tr("No MCP servers loaded", "暂无 MCP 目录条目"),
             MarketKindFilter::Workflows => t.tr("No community workflows loaded", "暂无社区工作流"),
             MarketKindFilter::All => t.tr("No catalog items loaded yet", "暂未加载到目录内容"),
         };
-        let detail = if !overview.cloud_enabled
-            && matches!(
-                filter,
-                MarketKindFilter::Plugins | MarketKindFilter::Workflows
-            ) {
+        let detail = if !overview.cloud_enabled && filter == MarketKindFilter::Workflows {
             t.tr(
                 "Kettu cloud is turned off. You can still manage installed skills, workflows and MCP servers.",
                 "Kettu 云服务当前已关闭。仍可在「已安装」中管理技能、工作流与 MCP 服务器。",
@@ -2131,183 +1925,6 @@ impl Workbench {
                             cx.notify();
                         })),
                     ),
-            )
-    }
-
-    pub(super) fn render_live_market_plugin_row(
-        &self,
-        plugin: &LiveInstalledPlugin,
-        has_top_border: bool,
-        cx: &mut gpui::Context<Self>,
-    ) -> Stateful<Div> {
-        let t = self.theme;
-        let plugin_id_open = plugin.id.clone();
-        let plugin_id_toggle = plugin.id.clone();
-        let toggling = self.live_market.is_plugin_toggling(&plugin.id);
-        let reviewing = self.live_settings.system.plugin_updates.blocks(&plugin.id);
-        let enabled = plugin.enabled;
-        let (st_lbl, st_tone) = plugin_state_pill(&plugin.state, t);
-
-        let mut meta_parts: Vec<String> = Vec::new();
-        if plugin.skills_count > 0 {
-            meta_parts.push(if t.zh {
-                format!("{} 技能", plugin.skills_count)
-            } else {
-                format!("{} skills", plugin.skills_count)
-            });
-        }
-        if plugin.servers_count > 0 {
-            meta_parts.push(format!("{} MCP", plugin.servers_count));
-        }
-        if plugin.tools_count > 0 {
-            meta_parts.push(if t.zh {
-                format!("{} 工具", plugin.tools_count)
-            } else {
-                format!("{} tools", plugin.tools_count)
-            });
-        }
-        let subtitle = if let Some(st) = &plugin.status {
-            st.clone()
-        } else if !plugin.description.is_empty() {
-            plugin.description.clone()
-        } else if !meta_parts.is_empty() {
-            meta_parts.join(" · ")
-        } else {
-            plugin.name.clone()
-        };
-
-        row()
-            .id(SharedString::from(format!("live-plug-row-{}", plugin.id)))
-            .role(gpui::Role::Button)
-            .aria_label(plugin.title.clone())
-            .w_full()
-            .min_h(px(60.))
-            .px(px(12.))
-            .py(px(8.))
-            .gap(px(12.))
-            .rounded(px(10.))
-            .cursor_pointer()
-            .focusable()
-            .tab_stop(true)
-            .focus_visible(move |s| s.bg(t.c("bg-hover")))
-            .when(has_top_border, |el| {
-                el.border_t_1().border_color(t.c("border-subtle"))
-            })
-            .hover(|s| s.bg(t.c("bg-hover")))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.open_live_market_detail(
-                    LiveDetailTarget::InstalledPlugin(plugin_id_open.clone()),
-                    cx,
-                );
-            }))
-            .child(
-                div()
-                    .when(!enabled, |el| el.opacity(0.55))
-                    .child(self.market_tile_sized(
-                        Some(&plugin.id),
-                        "plugin",
-                        tile_for_brand(None, &plugin.name, "plugin"),
-                        40.,
-                        cx,
-                    )),
-            )
-            .child(
-                col()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(2.))
-                    .when(!enabled, |el| el.opacity(0.65))
-                    .child(
-                        row()
-                            .flex_wrap()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(13.5))
-                                    .font_weight(text_medium(&plugin.title))
-                                    .text_color(t.c("shell-ink"))
-                                    .child(plugin.title.clone()),
-                            )
-                            .child(status_pill(t, st_lbl, st_tone))
-                            .when_some(plugin.version.as_ref(), |el, ver| {
-                                el.child(status_pill(t, format!("v{ver}"), PillTone::Neutral))
-                            })
-                            .when(plugin.has_held_update, |el| {
-                                el.child(status_pill(
-                                    t,
-                                    t.tr("Review update", "待确认更新"),
-                                    PillTone::Warn,
-                                ))
-                            })
-                            .when(!plugin.has_held_update && plugin.has_update, |el| {
-                                el.child(status_pill(
-                                    t,
-                                    t.tr("Update available", "有可用更新"),
-                                    PillTone::Info,
-                                ))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(12.))
-                            .text_color(t.c("shell-muted"))
-                            .child(subtitle),
-                    ),
-            )
-            .child(
-                row()
-                    .flex_none()
-                    .gap(px(10.))
-                    .when(toggling, |el| {
-                        el.child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(t.c("shell-muted"))
-                                .child(t.tr("Updating…", "更新中…")),
-                        )
-                    })
-                    .children(self.plugin_update_actions(plugin, false, cx))
-                    .child(if plugin.state == "recalled" && !enabled {
-                        let recall_id = plugin_id_toggle.clone();
-                        button_base(
-                            SharedString::from(format!("live-plug-recall-{}", plugin.id)),
-                            t.tr("Review recall", "查看召回"),
-                            Some("Alert02Icon"),
-                            BtnVariant::Secondary,
-                            BtnSize::Xs,
-                            t,
-                        )
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.open_live_market_detail(
-                                LiveDetailTarget::InstalledPlugin(recall_id.clone()),
-                                cx,
-                            );
-                        }))
-                        .into_any_element()
-                    } else {
-                        toggle_switch(
-                            SharedString::from(format!("live-plug-sw-{}", plugin.id)),
-                            enabled,
-                            t,
-                        )
-                        .when(toggling || reviewing, |el| el.opacity(0.5))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            if !reviewing {
-                                this.toggle_live_plugin_enabled(
-                                    plugin_id_toggle.clone(),
-                                    !enabled,
-                                    cx,
-                                );
-                            }
-                        }))
-                        .into_any_element()
-                    })
-                    .child(icon("ArrowRight01Icon", 15., t.c("shell-faint"))),
             )
     }
 

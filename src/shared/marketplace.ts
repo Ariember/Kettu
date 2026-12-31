@@ -88,8 +88,8 @@ export interface MarketServer {
   id: string // the registry's name, such as io.github.github/github-mcp-server, or manual:<uuid>
   name: string // what agents call it: lowercase letters, digits, - and _, unique among Kettu's
   title: string
-  // kettu: the Kettu Marketplace, by id kettu:<listing>; plugin: a plugin's, by id
-  // plugin:<plugin>:<name>, removed with it
+  // kettu: the Kettu Marketplace, by id kettu:<listing>; plugin: legacy stored record kept for
+  // safe read/filtering of existing settings files
   source: 'registry' | 'manual' | 'kettu' | 'plugin'
   version: string | null // the registry's or the listing's version; null when added by hand
   spec: McpSpec
@@ -289,7 +289,7 @@ function uniqueName(base: string, kept: readonly MarketServer[]): string {
 /** A skill Kettu keeps, stored in the host settings' `marketplace.skills`; its files live on the host. */
 export interface MarketSkill {
   // <owner>/<repo>:<name> from the catalog, github:<owner>/<repo>/<path>, local:<uuid>,
-  // kettu:<listing>, or plugin:<plugin>:<name> for a plugin's, removed with it
+  // or kettu:<listing> (legacy `plugin` entries may appear in existing settings files)
   id: string
   // What its folder and the agents call it: its SKILL.md's name when that is a valid one
   name: string
@@ -297,7 +297,7 @@ export interface MarketSkill {
   displayName?: string
   description: string
   source: 'catalog' | 'github' | 'local' | 'kettu' | 'plugin'
-  // The repository URL, the folder it was copied from, @<publisher>/<slug>, or the plugin's name
+  // The repository URL, the folder it was copied from, or @<publisher>/<slug>
   origin: string
   version: string | null // the commit or the listing's version it was copied at; null for a folder
   agents: 'all' | AgentId[]
@@ -705,8 +705,7 @@ export interface MarketCommandItem {
   name: string
   description: string
   inputHint?: string
-  origin: 'user' | 'plugin'
-  pluginId?: string
+  origin: 'user'
   file: string
 }
 
@@ -716,8 +715,7 @@ export interface MarketRoleItem {
   title: string
   description: string
   suggests?: string
-  origin: 'user' | 'plugin'
-  pluginId?: string
+  origin: 'user'
   file: string
 }
 
@@ -736,26 +734,6 @@ export interface MarketSkills {
   stale?: boolean // as MarketCatalog's
   repositories?: SkillRepository[] // in the catalog's order; absent from older hosts
   builtIn?: BuiltinSkill[] // Kettu's own, for the features that are on; absent from older hosts
-}
-
-/** The harnesses with plugins of their own, which Kettu only lists. */
-export type PluginHarness = 'claude-code' | 'codex'
-export type PluginScope = 'user' | 'project' | 'local'
-
-/** A plugin in one agent's own configuration. */
-export interface AgentOwnPlugin {
-  id: string // <name>@<marketplace>, as the harness names it
-  harness: PluginHarness
-  agentId: AgentId
-  version: string | null
-  scope: PluginScope
-  enabled: boolean
-  projectPath: string | null // for a project or local scope
-}
-
-export interface AgentOwnPlugins {
-  plugins: AgentOwnPlugin[]
-  errors: { agentId: AgentId; message: string }[]
 }
 
 // Words a lowercase name holds that read wrong with only their first letter capitalized.

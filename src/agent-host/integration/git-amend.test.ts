@@ -7,7 +7,6 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { isDirectRemoteMethod, isOtherHostMethod } from '@shared/host-sessions'
-import { HOST_METHODS_OPEN } from '@shared/plugin-exposure'
 import { forbiddenToDevices } from '@shared/remote/allow-list'
 import type { PortDevice } from '@shared/remote/device'
 import { createGitService } from '../git'
@@ -127,8 +126,6 @@ describe('git.amendCommit', () => {
     gitSync(remote, 'init', '--bare')
     gitSync(project, 'remote', 'add', 'origin', remote)
 
-    expect(HOST_METHODS_OPEN['git.write']).toContain('git.amendCommit')
-    expect(HOST_METHODS_OPEN['git.read']).not.toContain('git.amendCommit')
     expect(isOtherHostMethod('git.amendCommit')).toBe(true)
     expect(isDirectRemoteMethod('git.amendCommit')).toBe(true)
     expect(forbiddenToDevices('git.amendCommit', { projectPath: project })).toBe(false)

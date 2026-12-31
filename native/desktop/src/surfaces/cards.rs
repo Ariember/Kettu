@@ -105,20 +105,14 @@ pub(super) struct Launcher {
 }
 
 impl Launcher {
-    pub(super) fn new(
-        items: &[Item],
-        plugin_count: usize,
-        width: f32,
-        height: f32,
-        scale: f32,
-    ) -> Self {
+    pub(super) fn new(items: &[Item], width: f32, height: f32, scale: f32) -> Self {
         let available = (width - 40.).max(1.);
         let wide = available >= 560.;
         let grid = Grid::new(if wide { 3 } else { 2 }, items);
         let width = available.min(if wide { 640. } else { 440. } * scale);
         let card_width = (width - GAP * (grid.columns - 1) as f32) / grid.columns as f32;
         let lines = grid.cards.div_ceil(grid.columns);
-        let rows = items.len() - grid.cards + plugin_count;
+        let rows = items.len() - grid.cards;
         let used = lines as f32 * (132. * scale)
             + lines.saturating_sub(1) as f32 * GAP
             + if rows > 0 {
@@ -898,7 +892,7 @@ mod tests {
         }
         .items();
         arrange_launcher(&mut items);
-        let panel = |w, h| Launcher::new(&items, 0, w, h, 1.);
+        let panel = |w, h| Launcher::new(&items, w, h, 1.);
         let normal = panel(478., 766.);
         assert_eq!((normal.card_width, normal.top), (214., 120.));
         assert_eq!(panel(358., 503.).top, 24.);
@@ -906,7 +900,8 @@ mod tests {
         assert_eq!(panel(599., 766.).grid.columns, 2);
         assert_eq!(panel(600., 766.).grid.columns, 3);
         assert_eq!(panel(900., 766.).width, 640.);
-        assert_eq!(Launcher::new(&items, 12, 478., 766., 1.).top, 24.);
+        let crowded = items.repeat(3);
+        assert_eq!(Launcher::new(&crowded, 478., 766., 1.).top, 24.);
     }
     #[test]
     fn preview_limits_paths_to_the_workspace_and_preserves_both_change_colors() {

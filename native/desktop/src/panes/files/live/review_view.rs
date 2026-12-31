@@ -58,7 +58,6 @@ pub(super) fn open_review_composer(
     let ws = this.live_files.projects.entry(index).or_default();
     ws.hover.dismiss();
     ws.stage_menu_open = false;
-    ws.preview_menu_open = false;
     ws.reviews.editing_id = None;
     let draft = ws.reviews.open_composer(ReviewComposer {
         tab_id,

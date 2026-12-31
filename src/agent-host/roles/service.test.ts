@@ -2,7 +2,6 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promis
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import type { PluginResource } from '@shared/plugins'
 import {
   ROLE_DESCRIPTION_CHARS,
   ROLE_SUGGESTION_CHARS,
@@ -19,15 +18,11 @@ import { RolesService } from './service'
 
 describe('RolesService CRUD & validation', () => {
   let root = ''
-  let pluginDir = ''
-  let pluginResources: PluginResource[] = []
   let keptSkills: { id: string; name: string; on: boolean }[] = []
   let keptMcp: { id: string; name: string; on: boolean }[] = []
 
   beforeEach(async () => {
     root = await mkdtemp(path.join(os.tmpdir(), 'kettu-roles-test-'))
-    pluginDir = path.join(root, 'plugins')
-    pluginResources = []
     keptSkills = []
     keptMcp = []
   })
@@ -40,7 +35,6 @@ describe('RolesService CRUD & validation', () => {
     return new RolesService({
       ...(changed ? { changed } : {}),
       userDataPath: root,
-      plugins: async () => pluginResources,
       kept: () => ({ skills: keptSkills, mcp: keptMcp }),
       log: () => {},
     })
@@ -167,40 +161,15 @@ describe('RolesService CRUD & validation', () => {
     ).rejects.toMatchObject({ code: 'not_found' })
   })
 
-  it('lists plugin roles as read-only and refuses to delete plugin roles', async () => {
-    await rm(pluginDir, { recursive: true, force: true })
-    await mkdir(pluginDir, { recursive: true })
-    const pluginRoleFile = path.join(pluginDir, 'auditor.md')
-    await writeFile(
-      pluginRoleFile,
-      '---\nname: Security Auditor\ndescription: Audits code\nskills: [sec-scan]\n---\nCheck OWASP issues.\n',
-      'utf8',
-    )
-    pluginResources = [
-      {
-        pluginId: 'plug-1',
-        pluginName: 'security-kit',
-        plugin: 'Security Kit',
-        name: 'auditor',
-        description: 'Audits code',
-        path: 'roles/auditor.md',
-        file: pluginRoleFile,
-      },
-    ]
-
+  it('checks required skills when resolving a user role', async () => {
     const service = makeService()
-    const editable = await service.listEditable()
-    expect(editable).toHaveLength(1)
-    expect(editable[0]).toMatchObject({
-      ref: 'auditor',
+    await service.save({
       slug: 'auditor',
       title: 'Security Auditor',
-      origin: { kind: 'plugin', id: 'plug-1', name: 'security-kit', title: 'Security Kit' },
+      description: 'Audits code',
+      needs: { skills: ['sec-scan'], mcp: [] },
+      body: 'Check OWASP issues.',
     })
-
-    // Deleting a plugin role must be rejected with restricted error and keep the plugin file intact.
-    await expect(service.delete('auditor')).rejects.toMatchObject({ code: 'restricted' })
-    expect(await readFile(pluginRoleFile, 'utf8')).toContain('Check OWASP issues.')
 
     // Unmet dependency blocks resolve(); enabling it lets resolve() succeed.
     await expect(service.resolve('auditor')).rejects.toMatchObject({ code: 'invalid_params' })
@@ -451,39 +420,6 @@ describe('RolesService CRUD & validation', () => {
       expect(await readFile(file, 'utf8')).toBe(original)
       // Needs that are not installed do not stop the copy; starting it names them as before.
       await expect(service.resolve('reviewer')).rejects.toThrow('gone-skill')
-    })
-
-    it("copies a plugin's role into one of the user's own that outlives the plugin", async () => {
-      const service = makeService()
-      await mkdir(pluginDir, { recursive: true })
-      const file = path.join(pluginDir, 'auditor.md')
-      await writeFile(file, '---\nname: Auditor\nskills: [audit]\n---\nAudit it.\n')
-      pluginResources = [
-        {
-          plugin: 'Security Kit',
-          pluginId: 'kit-1',
-          pluginName: 'security-kit',
-          name: 'auditor',
-          description: '',
-          path: 'roles/auditor.md',
-          file,
-        },
-      ]
-
-      await service.save(roleSaveParams(await draftOf(service, 'auditor'), null))
-      // The plugin's role is still what its plain name starts.
-      expect(await service.get('auditor')).toMatchObject({ origin: { kind: 'plugin' } })
-
-      pluginResources = []
-      expect(await service.listEditable()).toMatchObject([
-        {
-          slug: 'auditor-copy',
-          title: 'Auditor (Copy)',
-          needs: { skills: ['audit'], mcp: [] },
-          body: 'Audit it.',
-          origin: { kind: 'user' },
-        },
-      ])
     })
 
     it('numbers a copy whose name or file is taken and keeps it within the limits', async () => {

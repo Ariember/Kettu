@@ -1,7 +1,6 @@
 mod live;
 mod logs;
 mod model;
-mod plugin_status;
 mod project;
 mod rows;
 mod sections;
@@ -89,8 +88,6 @@ impl Workbench {
         }
         let session = &self.sessions[active];
         self.board.demo = self.board_demo_artifacts();
-        let plugin_status = plugin_status::collect_board_plugin_status(self);
-        self.board.sync_plugin_status(plugin_status);
         self.board.set_floating(floating.is_some());
         self.board.prepare_rows(session.progress);
         if self.board.logs.is_some() {
@@ -280,7 +277,6 @@ impl Workbench {
             Row::Git => self.board_git(cx),
             Row::BgTask(index) => self.board_bg_task(index, window, cx),
             Row::Item(index) => self.board_item(index, window, cx),
-            Row::PluginStatus(index) => self.board_plugin_status_row(index, cx),
             Row::Demo(index) => self.board_demo_row(index, cx),
             Row::Drawer(id) => self.board_drawer(id, cx),
             Row::Plan => self.board_plan(cx),
@@ -290,10 +286,7 @@ impl Workbench {
             .w_full()
             .min_w_0()
             .when(
-                matches!(
-                    row,
-                    Row::Git | Row::BgTask(_) | Row::Item(_) | Row::PluginStatus(_) | Row::Demo(_)
-                ),
+                matches!(row, Row::Git | Row::BgTask(_) | Row::Item(_) | Row::Demo(_)),
                 |d| d.px(px(6.)).pb(px(1.)),
             )
             .when(layer.is_none() && ix + 1 == self.board.rows.len(), |d| {

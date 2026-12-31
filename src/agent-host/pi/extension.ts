@@ -58,7 +58,7 @@ export const PROJECT_TRUST_VARIABLE = 'KETTU_PROJECT_TRUST'
 export const SKILL_ROOTS_FILE_VARIABLE = 'KETTU_SKILL_ROOTS_FILE'
 /** Internal confirm dialog title reserved for Kettu's tool permission gate. */
 export const PERMISSION_TITLE = '__kettu_permission__'
-/** Set for a session whose every tool call goes past Kettu's plugins before it runs. */
+/** Set for a session whose every tool call goes past Kettu's tool fence (e.g. a read-only side chat) before it runs. */
 export const TOOL_CHECK_VARIABLE = 'KETTU_TOOL_CHECK'
 /** Internal input dialog title a tool about to run is shown under; a value is why it must not. */
 export const TOOL_CHECK_TITLE = '__kettu_tool_check__'

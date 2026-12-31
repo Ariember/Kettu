@@ -275,14 +275,19 @@ impl Workbench {
     pub(crate) fn ensure_star_prompt(&mut self, cx: &mut Context<Self>) {
         self.live_settings.system.star.prompt_queued.set(false);
         let state = &self.live_settings.system.star;
-        if !state.prompt_loaded && state.pending.is_none() && self.star_service_ready() {
+        if !self.native_host()
+            && !state.prompt_loaded
+            && state.pending.is_none()
+            && self.star_service_ready()
+        {
             self.send_star(Action::Prompt, cx);
         }
     }
 
     fn queue_star_prompt_load(&self, cx: &mut Context<Self>) {
         let state = &self.live_settings.system.star;
-        if !state.prompt_loaded
+        if !self.native_host()
+            && !state.prompt_loaded
             && state.pending.is_none()
             && self.star_service_ready()
             && !state.prompt_queued.replace(true)
@@ -471,7 +476,8 @@ impl Workbench {
 
     pub(crate) fn star_button(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
         let state = &self.live_settings.system.star;
-        if state.snapshot.is_none()
+        if !self.native_host()
+            && state.snapshot.is_none()
             && state.pending.is_none()
             && !state.failed
             && self.star_active()

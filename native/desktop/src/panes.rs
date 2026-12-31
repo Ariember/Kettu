@@ -113,12 +113,7 @@ impl Panes {
 }
 
 fn pane_project_key(session: &crate::session::Session, pane: Pane, live: bool) -> &str {
-    if live
-        && matches!(
-            pane,
-            Pane::Files | Pane::Git | Pane::Diff | Pane::Terminal | Pane::Plugin
-        )
-    {
+    if live && matches!(pane, Pane::Files | Pane::Git | Pane::Diff | Pane::Terminal) {
         session.workspace_folder().unwrap_or("")
     } else {
         session.project.trim()
@@ -359,7 +354,6 @@ impl Workbench {
             ),
             Pane::Deck => self.render_deck(width, height, cx).into_any_element(),
             Pane::SideChat | Pane::Swarm => self.render_channel(pane, width, height, window, cx),
-            Pane::Plugin => self.render_plugin_side_pane(width, height, window, cx),
         }
     }
 }

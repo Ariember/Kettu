@@ -481,8 +481,6 @@
       "removed": "已卸载主题 {{name}}",
       "loadFailed": "主题“{{id}}”无法加载",
       "loadFailedDescription": "已改用 Kettu 主题：{{reason}}。",
-      "pluginLoadFailed": "来自 {{plugin}} 的插件主题“{{id}}”无法加载",
-      "pluginLoadFailedDescription": "已跳过该主题：{{reason}}。",
       "useBuiltIn": "使用 Kettu",
       "restoreDefaultTitle": "已启用自定义主题",
       "restoreDefaultDescription": "可随时切换回 Kettu 内置主题。",
@@ -813,7 +811,6 @@
       "headingActivity": "活动栏里的页面",
       "descriptionClassic": "列在侧边栏顶部，拖动调整先后。隐藏后仍能从搜索打开。",
       "descriptionActivity": "显示为活动栏的图标，拖动调整先后。隐藏后仍能从搜索打开。新建会话固定在最上面。",
-      "plugins": "插件的页面",
       "overview": "总览",
       "artifacts": "产物",
       "routines": "定时任务",
@@ -840,7 +837,6 @@
       "keywords": "工具栏 顶栏 标题栏 按钮 图标 自定义 顺序 左右 显示 隐藏 更多 toolbar title bar",
       "move": "移动{{name}}",
       "restore": "恢复默认",
-      "plugins": "插件的按钮",
       "items": {
         "toggle": "侧边栏",
         "history": "后退与前进",
@@ -1059,26 +1055,6 @@
       "description": "某个额度用到 90%、用完，或者用完后重置了。",
       "keywords": "额度 限额 套餐 用量 limit"
     },
-    "plugins": {
-      "name": "插件",
-      "description": "插件发出的通知，标题里会写明是哪个插件。",
-      "keywords": "插件 扩展 通知 提醒 plugin"
-    },
-    "pluginKinds": {
-      "name": "插件的各类通知",
-      "description": "每个插件会通知你哪些事。可以关掉某一类，或选择它的提示音和显示时机。",
-      "keywords": "插件 扩展 通知 类别 提示音 静音 后台 plugin",
-      "badge": "插件",
-      "how": "“{{kind}}”怎么显示",
-      "when": {
-        "always": "始终",
-        "alwaysHint": "Oinas 窗口位于前台时也显示。",
-        "background": "仅后台",
-        "backgroundHint": "仅在没有 Oinas 窗口位于前台时显示。"
-      },
-      "sound": "提示音",
-      "sameSound": "与“回合完成”相同"
-    },
     "toastDuration": {
       "name": "应用内提示停留时间",
       "description": "前台窗口内会话提示的停留时长，不影响操作反馈提示。",
@@ -1146,7 +1122,7 @@
         "running": "运行中 · 正在替代系统通知",
         "starting": "正在启动 · 就绪前继续使用系统通知",
         "off": "已关闭 · 当前使用系统通知",
-        "notInstalled": "未安装 · 可前往 Marketplace › 发现 › 插件 按需安装",
+        "notInstalled": "未安装 · 可前往市场按需安装",
         "failed": "已停止 · 已自动恢复系统通知"
       },
       "failed": {
@@ -1156,20 +1132,11 @@
         "untrusted": "灵动岛二进制签名校验未通过，已拒绝运行。系统通知照旧。"
       }
     },
-    "alsoSent": {
-      "description": "插件提供的通知渠道，在对应插件页单独配置，独立于上方开关。",
-      "keywords": "插件 渠道 webhook 群聊 机器人",
-      "none": "还没选要发的通知",
-      "open": "打开 {{plugin}}，它发到 {{channel}}",
-      "mismatchBadge": "包含系统已关闭项",
-      "mismatchNote": "仍会发送系统通知已关闭的：{{kinds}}。"
-    },
     "footer": "仅在 Oinas 不在前台时发系统通知；在前台时于窗口内提示。",
     "groups": {
       "preview": "预览",
       "when": "提醒我",
       "how": "提醒方式",
-      "alsoSent": "也发到",
       "inSession": "会话里的提醒"
     },
     "test": "发送测试通知",
@@ -1878,9 +1845,9 @@
     },
     "commandsAndRoles": {
       "commandsName": "自定义命令",
-      "commandsDescription": "本机命令文件夹里的斜杠命令；插件命令在对应插件页查看。",
+      "commandsDescription": "本机命令文件夹里的斜杠命令。",
       "rolesName": "自定义角色",
-      "rolesDescription": "本机角色文件夹里的自定义角色；插件角色在对应插件页查看。",
+      "rolesDescription": "本机角色文件夹里的自定义角色。",
       "keywords": "命令 角色 斜杠 提示词 markdown 文件夹 自定义 commands roles",
       "commandsCount_other": "{{count}} 条命令",
       "rolesCount_other": "{{count}} 个角色",
@@ -2851,11 +2818,7 @@
         "description": "添加未出现在内置列表中的自定义或中转模型 ID。",
         "addButton": "添加模型 ID…"
       }
-    },
-    "fromPlugin": "来自 {{plugin}}",
-    "plugin": "插件",
-    "pluginNote": "这个智能体由它添加，也随它一起移除。",
-    "openPlugin": "打开插件"
+    }
   },
   "about": {
     "version": {
@@ -2945,8 +2908,8 @@
     },
     "autoUpdateSafeExtensions": {
       "name": "自动更新安全扩展",
-      "description": "在后台自动更新技能与权限未变化的插件，并保留回退版本。桌面插件、新增权限的更新和工作流的新版本始终由你确认。",
-      "keywords": "市场 插件 技能 扩展 自动更新 后台 marketplace plugins extensions"
+      "description": "在后台自动更新技能与权限未变化的扩展，并保留回退版本。本机桌面功能、新增权限的更新和工作流的新版本始终由你确认。",
+      "keywords": "市场 技能 扩展 自动更新 后台 marketplace extensions"
     },
     "github": {
       "name": "GitHub",
@@ -5153,16 +5116,12 @@
       "keywords": "bot 记忆 独立 开关 bot memory independent"
     },
     "providers": {
-      "keywords": "记忆 后端 存储 路由 插件 内置 memory backend provider routing",
+      "keywords": "记忆 后端 存储 路由 内置 memory backend provider routing",
       "rowName": "记忆提供方",
-      "noPluginsDesc": "当前使用 Oinas 内置（Markdown 文件）。安装插件可接入外部记忆服务。",
-      "browsePlugins": "浏览记忆插件",
       "builtin": "内置（本地 Markdown）",
       "builtinOption": "Oinas 内置（Markdown）",
       "inherit": "跟随默认后端",
       "followDefault": "跟随默认（{{name}}）",
-      "configurePlugin": "配置插件",
-      "morePlugins": "更多插件",
       "supportsLayers": "支持 {{layers}}",
       "routedPartialToast": "{{name}} 仅支持{{layers}}，已自动设为按层覆盖；其余层继续使用 {{defaultName}}。",
       "syncBoundaryNote": "由 {{provider}} 托管。该记忆层不参与 Kettu 端到端加密云同步。",
@@ -5219,7 +5178,6 @@
       "missingBody": "安装该插件即可恢复访问这一层记忆，或将其切回 Oinas 内置存储。你的本地 Markdown 文件保持完好。",
       "errorTitle": "{{provider}} 暂时不可用",
       "errorBody": "请检查该插件的运行状态与配置，或将这一层切回 Oinas 内置存储。你的本地 Markdown 文件保持完好。",
-      "openPluginSettings": "前往插件设置",
       "switchToBuiltin": "切回 Oinas 内置",
       "switchedBuiltinToast": "已将{{layer}}切回 Oinas 内置"
     },
@@ -6006,8 +5964,7 @@
         "confirmAction": "移除"
       },
       "offEverywhere": "已关闭，不在任何菜单里",
-      "rename": "改名",
-      "pluginNote": "密钥和地址在插件里设置。在某个智能体里打开后，那个智能体才会用它。"
+      "rename": "改名"
     },
     "agents": {
       "title": "用在",
@@ -6258,7 +6215,7 @@
     }
   },
   "sync": {
-    "keywords": "云同步 端到端 加密 e2ee 恢复码 主密钥 门禁 冲突 快照 回滚 配置 主题 skills mcp workflows 命令 角色 插件 bot routines ssh API sync recovery vault",
+    "keywords": "云同步 端到端 加密 e2ee 恢复码 主密钥 门禁 冲突 快照 回滚 配置 主题 skills mcp workflows 命令 角色 bot routines ssh API sync recovery vault",
     "age": {
       "justNow": "刚刚",
       "minutesAgo": "{{count}} 分钟前",
@@ -6293,7 +6250,6 @@
       "gateTitle": "收到 {{count}} 项待确认的可执行配置",
       "badgeTodo": "待处理",
       "partMcp": "{{count}} 个本地 MCP 命令",
-      "partPlugin": "{{count}} 个原生插件",
       "partWorkflow": "{{count}} 个新/变更 Workflow",
       "fromSource": "来自 {{source}}",
       "reviewGate": "查看并确认",
@@ -6337,17 +6293,13 @@
         "name": "斜杠命令与智能体角色",
         "description": "自建斜杠命令 Markdown 与角色 Markdown，并发修改保留双副本。"
       },
-      "plugins": {
-        "name": "已安装插件清单",
-        "description": "Marketplace / GitHub 插件清单与非密钥设置；不含本地开发目录插件。"
-      },
       "memory": {
         "name": "全局、项目与 Bot 记忆",
         "description": "端到端加密同步全局、项目（按仓库/目录名匹配）与 Bot 记忆。"
       },
       "secrets": {
         "name": "E2EE 凭据库",
-        "description": "端到端加密同步模型 Key、MCP、插件、环境变量、Bot、SSH 与中继凭据（不含设备私钥）。"
+        "description": "端到端加密同步模型 Key、MCP、环境变量、Bot、SSH 与中继凭据（不含设备私钥）。"
       },
       "hostsNetwork": {
         "name": "主机、SSH 与中继偏好",
@@ -6405,7 +6357,7 @@
       "autoTrustHandoffName": "已配对设备自动信任并接收主密钥",
       "autoTrustHandoffDesc": "已配对的自有设备请求同步主密钥时自动放行，无需再核对 6 位码。",
       "executableGateName": "新机可执行配置启用人工审批门禁",
-      "executableGateDesc": "来自其他设备的本地 MCP、插件脚本与工作流需经确认后再激活。",
+      "executableGateDesc": "来自其他设备的本地 MCP 与工作流需经确认后再激活。",
       "snapshotsName": "同步前本地快照",
       "snapshotsCatalogDesc": "每次应用远端变更前自动保留本地回滚备份。",
       "snapshotsDesc": "同步要覆盖或删除本机内容前先留一份本地备份：手动同步和自动同步各保留最近 {{max}} 份。",
@@ -6413,12 +6365,11 @@
     },
     "backend": {
       "group": "存储后端与在线热推",
-      "description": "可选官方免费加密云库、自建中继或第三方存储插件。",
+      "description": "可选官方免费加密云库或自建中继。",
       "storageName": "离线密文存储后端",
       "storageDesc": "官方零知识加密 R2 存储，所有账号均可免费使用。",
       "ownRelayStorageDesc": "将加密数据存到你的自建 kettu-relay，无需官方账号。",
       "manageRelay": "中继设置",
-      "pluginStorageDesc": "使用已选第三方存储后端插件保存端到端加密密文，不依赖官方云端存储。",
       "officialOption": "Kettu Cloud（官方）",
       "ownRelayOption": "自建 Relay",
       "ownRelayMissingKey": "缺少访问密钥，请在中继设置中填写",
@@ -6431,8 +6382,6 @@
       "ownRelayStatefulNote": "配置同步是有状态的加密存储库，将固定绑定在你选定的自建中继上，不会随中继故障切换自动漂移。",
       "syncSupportedBadge": "支持同步",
       "syncUnsupportedBadge": "暂不支持同步",
-      "pluginUnavailableBadge": "插件不可用",
-      "pluginUnavailableDesc": "当前配置的存储后端插件已禁用或卸载。请更换其他存储后端，或重新启用该插件。",
       "selectBackendPlaceholder": "选择存储后端"
     },
     "danger": {
@@ -6447,7 +6396,7 @@
     "onboarding": {
       "heroGroup": "开启云同步",
       "title": "开启端到端加密工作环境同步",
-      "description": "偏好、主题、记忆、凭据、MCP、工作流、角色与插件清单在各设备间端到端加密同步。",
+      "description": "偏好、主题、记忆、凭据、MCP、工作流与角色在各设备间端到端加密同步。",
       "startFresh": "开启全新云同步",
       "masterKeyExistsToast": "本机已存在同步主密钥，已刷新状态并切回管理页。",
       "handoffFromPeer": "从在线电脑转交密钥",
@@ -6455,13 +6404,13 @@
       "syncedTitle": "会端到端加密同步",
       "syncedItem1": "偏好设置、主题、Skills、斜杠命令与智能体角色",
       "syncedItem2": "全局、项目与 Bot 记忆，以及项目元数据与看板顺序",
-      "syncedItem3": "E2EE 凭据库（模型 Key、MCP/插件/Bot/SSH 凭据）",
-      "syncedItem4": "MCP 定义、Workflows、插件清单、SSH 书签与模板",
+      "syncedItem3": "E2EE 凭据库（模型 Key、MCP/Bot/SSH 凭据）",
+      "syncedItem4": "MCP 定义、Workflows、SSH 书签与模板",
       "localOnlyTitle": "永远留在本机，绝不上云",
       "localOnlyItem1": "主机 Ed25519/X25519 身份私钥与设备配对私钥",
       "localOnlyItem2": "Kettu 账号 OAuth 会话令牌与本地备份密钥",
       "localOnlyItem3": "本地绝对项目路径、窗口坐标与本机直连端口",
-      "localOnlyItem4": "全部完整对话副本、搜索索引与本地开发插件",
+      "localOnlyItem4": "全部完整对话副本与搜索索引",
       "howKeyGroup": "新设备如何拿密钥",
       "way1Title": "方式一：在线已配对设备免抄写转交（推荐）",
       "way1Desc": "两台电脑在线时，已配对设备自动加密接收主密钥（可设为核对 6 位码）。",
@@ -6473,20 +6422,15 @@
     "free": {
       "heroGroup": "登录或选择存储后端",
       "signedOutTitle": "登录免费启用 Kettu Cloud 云同步，或选用自建存储后端",
-      "signedOutDesc": "配置同步需要存储后端：登录免费用 Kettu Cloud，或在本地模式选配自建中继、存储插件（Git / WebDAV / S3）。",
+      "signedOutDesc": "配置同步需要存储后端：登录免费用 Kettu Cloud，或在本地模式选配自建中继。",
       "signInAction": "登录 Kettu 账号",
       "useOwnRelay": "使用自建 Relay 同步",
       "upgradePro": "管理存储空间",
-      "browsePlugins": "浏览第三方同步后端插件",
       "availableGroup": "无需登录也能用",
-      "pluginBackendName": "自选存储后端插件（Git / WebDAV / S3）",
-      "pluginBackendDesc": "用同一套端到端加密将配置存到私有 Git、WebDAV 或 S3。",
-      "pluginBackendInstalledDesc_other": "已检测到 {{count}} 个存储后端插件，选择一个即可继续初始化端到端加密同步。",
-      "selectPluginBackend": "选择插件后端",
       "openMarketplace": "去 Marketplace 查看",
       "useOwnRelayNamed": "使用 {{relay}} 同步",
       "proTitle": "端到端加密云同步现已向所有账号免费开放",
-      "proDesc": "登录即可启用 Kettu Cloud 零知识加密云库（Free 1 GB / Pro 20 GB），也可直接使用下方的自建 Relay 或第三方存储后端插件。"
+      "proDesc": "登录即可启用 Kettu Cloud 零知识加密云库（Free 1 GB / Pro 20 GB），也可直接使用下方的自建 Relay。"
     },
     "dialogs": {
       "cancel": "取消",
@@ -6495,13 +6439,11 @@
         "description": "这 {{count}} 项涉及在本机运行外部命令、原生程序或自动化流程，Oinas 不会自动激活它们。勾选信任的条目后才会在这台电脑启用。",
         "empty": "当前没有待本机确认的可执行配置。",
         "kindMcp": "本地 MCP 命令",
-        "kindPlugin": "插件",
         "kindWorkflow": "新 / 变更 Workflow",
         "source": "来自 {{device}}",
         "sourceWithAge": "来自 {{device}} · {{age}}",
         "permissionsLabel": "所需高危权限：",
         "noteMcp": "脱敏结构同步：不含数据库密码或环境变量密钥，确认后需在本机补充凭据才会启动。",
-        "notePlugin": "将按本机平台下载并校验签名二进制，不含任何插件密钥。",
         "noteWorkflow": "若后续 Workflow 定义内容校验和发生变化，将再次请求你的本机确认。",
         "rejectSelected": "拒绝所选",
         "later": "暂不处理",
@@ -6557,7 +6499,6 @@
           "workflow": "Workflow 冲突",
           "command": "斜杠命令冲突",
           "role": "角色冲突",
-          "plugin": "插件冲突",
           "memory": "记忆冲突",
           "secret": "凭据冲突",
           "project": "项目冲突",
@@ -6986,17 +6927,12 @@
   "roles": {
     "keywords": "角色 role roles 身份 提示词 模板 自定义",
     "groups": {
-      "custom": "自定义角色",
-      "plugins": "来自插件的角色"
+      "custom": "自定义角色"
     },
     "custom": {
       "description": "保存在本机 marketplace/roles/*.md，支持云同步。",
       "empty": "还没有自定义角色。你可以点击右上角新建，或从下方常用模板快速开始。",
       "templates": "常用模板："
-    },
-    "plugins": {
-      "description": "已安装插件提供的只读角色，可复制为自定义后编辑。",
-      "empty": "当前没有来自已安装插件的角色。"
     },
     "followCurrent": "跟随当前会话模型",
     "needsSkills": "Skills：{{items}}",

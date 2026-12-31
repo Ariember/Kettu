@@ -973,13 +973,10 @@ impl Workbench {
             }
         };
 
-        let draft_key = self.active_contributions_draft_key();
-        let plugin_mentions = self.peek_market_contributions_draft_mentions(&draft_key, raw);
         let rollback = Submission::for_bot_handoff_rollback(
             raw.to_owned(),
             self.composer.drafts.current.attachments.clone(),
             self.composer.drafts.current.quotes.items().to_vec(),
-            plugin_mentions,
         );
 
         let Some(token) = self.send_service("bots", index, payload, cx) else {
@@ -1010,7 +1007,6 @@ impl Workbench {
         self.composer.drafts.current.dismissed_suggestion = None;
         self.composer.drafts.current.attachments.clear();
         self.composer.drafts.current.quotes.clear();
-        self.clear_market_contributions_draft_mentions(&draft_key);
         self.composer.open_menu = None;
         self.composer.drafts.current.launch_mode = LaunchMode::Chat;
         cx.notify();

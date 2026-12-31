@@ -1,6 +1,6 @@
 // On-demand, validated image store for the native GPUI Marketplace.
 // Holds only host-verified data URLs already received from `market.community`,
-// `market.communityListing`, and `plugins.list` (never fetches external URLs,
+// `market.communityListing` (never fetches external URLs,
 // never embeds base64 payloads inside list/overview frames, and never logs image
 // payloads or private fields).
 import { createHash } from 'node:crypto'
@@ -10,7 +10,6 @@ import {
   MARKET_PREVIEW_LIMITS,
   type MarketIconType,
 } from '@shared/market-publish'
-import type { InstalledKettuPlugin } from '@shared/plugins'
 import type { Service } from './live-services'
 import { PreviewError } from './protocol'
 
@@ -290,7 +289,7 @@ export class MarketImages implements Required<Service> {
   }
 
   /**
-   * Records host-verified image data URLs for a marketplace item (community item, installed plugin,
+   * Records host-verified image data URLs for a marketplace item (community item
    * or community listing). Fields omitted (`undefined`) preserve existing cached slots; explicit
    * `null` clears that slot. Invalid or external URLs are silently ignored without logging.
    */
@@ -365,14 +364,6 @@ export class MarketImages implements Required<Service> {
     const input: MarketImageInput = {}
     if (item.icon !== undefined) input.icon = item.icon
     return this.record(item.id, input)
-  }
-
-  /** Convenience wrapper for `InstalledKettuPlugin` records returned by `plugins.list`. */
-  recordInstalledPlugin(
-    plugin: Pick<InstalledKettuPlugin, 'id' | 'contents'> | null | undefined,
-  ): MarketImageSummary | null {
-    if (!plugin?.contents) return null
-    return this.record(plugin.id, { icon: plugin.contents.icon ?? null })
   }
 
   /** Convenience wrapper for `CommunityListing` detail responses returned by `market.communityListing`. */

@@ -31,10 +31,8 @@ import {
   type NativePluginId,
   type NativePluginRecord,
 } from '@shared/native-plugins'
-import { pluginText, type InstalledKettuPlugin } from '@shared/plugins'
 import { marketplaceCatalogEnabled, type SettingsFile } from '@shared/settings'
 import { workflowText } from '@shared/workflow'
-import { pluginUpdateReview } from '../../../src/agent-host/plugins/update-review'
 import { mergeSettings, validateSettingsPatch } from '../../../src/host-services/settings-schema'
 import { InstalledItems } from './live-installed-items'
 import type { ServiceContext } from './live-services'
@@ -46,7 +44,7 @@ const MAX_DISPLAY_NAME_CHARS = 120
 const SAFE_VERSION_RE = /^[a-z0-9][a-z0-9_.+-]*$/i
 const HEX_REVISION_RE = /^[a-f0-9]{40,64}$/i
 
-export type WireExtensionUpdateKind = 'plugin' | 'native' | 'skill' | 'mcp' | 'workflow'
+export type WireExtensionUpdateKind = 'native' | 'skill' | 'mcp' | 'workflow'
 
 export interface WireExtensionUpdateItem {
   key: string
@@ -156,18 +154,7 @@ function serverPatch(current: SettingsFile, item: MarketServer) {
   )
 }
 
-function isRoutinePluginUpdatable(plugin: InstalledKettuPlugin): boolean {
-  return (
-    plugin.held === null &&
-    Boolean(plugin.availableUpdate) &&
-    !plugin.development &&
-    !plugin.contents.native &&
-    (plugin.source.kind === 'kettu' || plugin.source.kind === 'github')
-  )
-}
-
 interface BatchSnapshot {
-  plugins: InstalledKettuPlugin[]
   nativePlugins: NativePluginRecord[]
   skills: { item: MarketSkill; next: string; title: string }[]
   servers: { item: MarketServer; listingId: string; next: string; title: string }[]
@@ -197,7 +184,6 @@ export class ExtensionUpdates {
     const seen = new Set<string>()
     const standings = input.standings ?? undefined
     const batch: BatchSnapshot = {
-      plugins: [],
       nativePlugins: [],
       skills: [],
       servers: [],
@@ -231,33 +217,7 @@ export class ExtensionUpdates {
       }
     }
 
-    // 2. Tier 2 Kettu plugins
-    for (const plugin of input.plugins ?? []) {
-      if (plugin.held === null && !plugin.availableUpdate) continue
-      const title = sanitizeLabel(
-        pluginText(plugin.contents.titles, plugin.contents.title, locale),
-        plugin.id,
-      )
-      const held = plugin.held !== null
-      const nextTarget = plugin.held ?? plugin.availableUpdate
-      const routine = isRoutinePluginUpdatable(plugin)
-      push({
-        key: `plugin:${plugin.id}`,
-        kind: 'plugin',
-        id: plugin.id,
-        title,
-        currentVersion: safeVersion(plugin.contents.version ?? plugin.revision),
-        nextVersion: safeVersion(nextTarget?.version ?? nextTarget?.revision),
-        needsReview: held || !routine,
-        deferred: false,
-        batchEligible: routine,
-      })
-      if (routine) {
-        batch.plugins.push(plugin)
-      }
-    }
-
-    // 3. Skills (catalog, GitHub, and Kettu Marketplace)
+    // 2. Skills (catalog, GitHub, and Kettu Marketplace)
     for (const skill of input.keptSkills ?? []) {
       const listingId = skill.source === 'kettu' ? listingIdOf(skill.id) : null
       const hint = input.skillUpdates?.[skill.id]
@@ -350,13 +310,8 @@ export class ExtensionUpdates {
       }
     }
 
-    const [plugins, nativePlugins, workflows, checks, connections, changes, terminal, skills] =
+    const [nativePlugins, workflows, checks, connections, changes, terminal, skills] =
       await Promise.all([
-        read(() =>
-          check
-            ? port.request('plugins.checkUpdates', {})
-            : port.request('plugins.list', undefined),
-        ),
         this.native
           ? read(() =>
               check ? this.native!.checkNativePluginUpdates() : this.native!.listNativePlugins(),
@@ -408,7 +363,6 @@ export class ExtensionUpdates {
       skillUpdates[skill.id] = hint
     }
     if (check) this.failedCheck = failed
-    if (plugins?.plugins.some((plugin) => plugin.updateError)) failed = true
     if (nativePlugins?.some((plugin) => Boolean(plugin.updateError))) failed = true
 
     const locale = this.ctx.locale()
@@ -421,7 +375,6 @@ export class ExtensionUpdates {
       toolChanges: Object.fromEntries((changes ?? []).map((change) => [change.serverId, change])),
       terminal,
       skillUpdates,
-      plugins: plugins?.plugins,
       nativePlugins,
       includeLocalNative: Boolean(this.native),
       workflows,
@@ -479,47 +432,7 @@ export class ExtensionUpdates {
           })
         }
 
-        // 2. Tier 2 Kettu plugins (routine updates only; held or permission-expanding updates need review).
-        for (const plugin of batch.plugins) {
-          const title = sanitizeLabel(
-            pluginText(plugin.contents.titles, plugin.contents.title, locale),
-            plugin.id,
-          )
-          tasks.push({
-            name: title,
-            run: async (): Promise<BatchUpdateOutcome> => {
-              const { plugins } = await this.ctx.port.request('plugins.list', undefined)
-              const current = plugins.find((p) => p.id === plugin.id)
-              if (!current) return 'skipped'
-              if (current.held !== null) return 'needs-review'
-              if (!isRoutinePluginUpdatable(current)) return 'skipped'
-              if (
-                current.source.kind === 'kettu' &&
-                !(this.ctx.marketplaceCatalog?.() ?? this.ctx.cloud())
-              )
-                return 'skipped'
-              try {
-                await this.ctx.port.request('plugins.applyUpdate', {
-                  pluginId: current.id,
-                  expectedUpdate: pluginUpdateReview(current),
-                })
-                return 'updated'
-              } catch (error) {
-                if (
-                  error &&
-                  typeof error === 'object' &&
-                  'code' in error &&
-                  (error as { code?: unknown }).code === 'conflict'
-                ) {
-                  return 'needs-review'
-                }
-                throw error
-              }
-            },
-          })
-        }
-
-        // 3. Skills (catalog, GitHub, Kettu Marketplace).
+        // 2. Skills (catalog, GitHub, Kettu Marketplace).
         for (const entry of batch.skills) {
           const source = skillUpdateSource(entry.item)
           if (!source) continue

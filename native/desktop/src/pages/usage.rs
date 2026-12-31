@@ -1,7 +1,6 @@
 mod demo;
 mod export;
 mod live;
-mod plugin_cards;
 mod tiles;
 
 use gpui::{AnyElement, Div, FontWeight, div, prelude::*, px};
@@ -34,7 +33,6 @@ pub(crate) struct UsageState {
     preview: Option<Box<demo::Preview>>,
     limit_view: LimitView,
     breakdown_dim: BreakdownDim,
-    pub(super) plugin_cards: super::overview::plugin_cards::PluginCardsState,
 }
 
 impl UsageState {

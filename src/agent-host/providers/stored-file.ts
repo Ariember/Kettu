@@ -320,7 +320,7 @@ export function sanitizeStoredProvider(
   }
   const local = isLocalEndpoints(endpoints)
   const kind: ProviderKind =
-    raw.kind === 'preset' || raw.kind === 'custom' || raw.kind === 'local' || raw.kind === 'plugin'
+    raw.kind === 'preset' || raw.kind === 'custom' || raw.kind === 'local'
       ? raw.kind
       : local
         ? 'local'

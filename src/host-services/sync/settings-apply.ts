@@ -1,7 +1,6 @@
 // Lenient normalization and per-field validation for incoming synced settings so older or newer
 // versions' values never abort an entire sync batch or write partial files before checking.
 
-import { normalizeMemoryProvidersConfig } from '@shared/plugin-memory'
 import { normalizeToolbarSettings, type SettingsFile, type SettingsPatch } from '@shared/settings'
 import type { SettingsStore } from '../settings'
 import {
@@ -72,7 +71,7 @@ export interface PreparedPortableSettings {
   patch: Record<string, unknown>
   /** Normalized portable values keyed by incoming setting key, for pre-apply backup checks. */
   normalizedValues: Record<string, unknown>
-  /** Per-key apply outcomes for known portable keys (excluding `memory.providers`). */
+  /** Per-key apply outcomes for known portable keys. */
   outcomes: SyncApplySettingOutcome[]
   /** Maps each validated `(section.field | section)` patch path back to its source portable keys. */
   sourceKeysByPath: Map<string, string[]>
@@ -150,12 +149,6 @@ export function preparePortableSettingsPatch(
 
   for (const key of Object.keys(portable)) {
     if (!PORTABLE_SETTINGS_KEY_SET.has(key) || portable[key] === undefined) continue
-    if (key === 'memory.providers') {
-      if (isRecord(portable[key])) {
-        normalizedValues[key] = normalizeMemoryProvidersConfig(portable[key])
-      }
-      continue
-    }
     const targetPath = splitSetting(key)?.parent ?? key
     if (
       targetPath.startsWith('appearance.') &&

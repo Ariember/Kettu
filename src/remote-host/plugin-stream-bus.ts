@@ -1,17 +1,15 @@
-// 插件流总线（Plugin Stream Bus）主机侧与客户端侧统一桥接引擎：
-// - 与 DataLaneRouter（registerPluginWildcard）和 openDataStream 无缝集成；
-// - 强制执行插件命名空间隔离（插件 P 只能访问 `{ kind: 'plugin', pluginId: P, channel }`）
-//   与权限校验（`remote.stream`、`remote.hosts`），配对主机列表严格脱敏；
-// - 提供 Tier 2 轻量消息通道（单条 JSON/UTF-8 消息硬上限 256 KiB）；
-// - 提供 Tier 3 本地二进制套接字桥接（POSIX 0600 Unix Domain Socket / Windows Named Pipe，
-//   建连首包 32 字节一次性会话令牌常量时间校验，大块数据零 JSON/base64 直通 MuxStream，
-//   支持每流独立信用背压、双向半关闭、取消与进程退出自动清理套接字文件）。
+// Native component Stream Bus bridging engine (host & client):
+// - Integrates with DataLaneRouter (`registerPluginWildcard`) and `openDataStream`;
+// - Enforces per-component namespace isolation (`{ kind: 'plugin', pluginId: P, channel }`)
+//   and `remote.stream` permission checks;
+// - Bridges local binary sockets (POSIX 0600 Unix Domain Socket / Windows Named Pipe,
+//   constant-time 32-byte one-time session token handshake, zero JSON/base64 bulk data
+//   over MuxStream, per-stream credit backpressure, half-close, cancel, and socket cleanup).
 
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { chmod, mkdir, rm } from 'node:fs/promises'
 import net, { type Server, type Socket } from 'node:net'
 import path from 'node:path'
-import type { Platform } from '@shared/platform'
 import {
   decodeAckPayload,
   decodeCreditPayload,
@@ -22,15 +20,11 @@ import {
   encodeCreditPayload,
   encodeErrorPayload,
   encodeOpenPayload,
-  encodeTier2Message,
   MAX_BUS_FRAME_PAYLOAD_BYTES,
   PLUGIN_STREAM_TOKEN_BYTES,
   PluginStreamFrameDecoder,
   PluginStreamFrameType,
-  Tier2MessageDecoder,
-  type PairedHostSummary,
   type PluginStreamFrame,
-  type Tier2MessageChannel,
 } from '@shared/plugin-stream-bus'
 import { PortRequestError, type PortError } from '@shared/port-rpc'
 import {
@@ -41,7 +35,6 @@ import {
   MAX_LANE_STREAMS,
   type LaneTarget,
 } from '@shared/remote/data-lane'
-import type { PairedDevice } from '@shared/remote/device'
 import type { MuxStream } from '@shared/remote/stream-mux'
 import type { LogFn } from '../agent-host/storage'
 import {
@@ -56,58 +49,26 @@ const MAX_AUTH_FAILURES = 5
 const EMPTY_BYTES = new Uint8Array(0)
 const WINDOWS_PIPE_PREFIX = '\\\\.\\pipe\\kettu-np-'
 
-/** 权限与插件运行态检查器（由桌面主进程 / agent-host / daemon 注入）。 */
+/** Permission and runtime state checker for native stream-bus components. */
 export interface PluginPermissionChecker {
-  /** 判断插件是否已安装并处于启用状态。 */
+  /** Returns true when the native component is installed and enabled. */
   isEnabled(pluginId: string): boolean
-  /** 判断插件是否已获授权持有某项权限（如 `'remote.hosts'`、`'remote.stream'`）。 */
+  /** Returns true when the native component holds the requested permission (e.g. `'remote.stream'`). */
   hasPermission(pluginId: string, permission: string): boolean
 }
 
-/** `listPairedHosts` 的最小输入结构：直接兼容 `HostStatus` 与原始主机记录，输出时会严格白名单投影。 */
-export interface PairedHostRecord {
-  id: string
-  name: string
-  displayName?: string
-  platform: Platform
-  online?: boolean
-  removed?: boolean
-  connection?: { state: string }
-}
-
-/** `listPairedHosts` 的宽松输入结构：兼容携带额外敏感字段的原始对象与测试数据。 */
-export interface PairedHostInput extends PairedHostRecord {
-  [extra: string]: unknown
-}
-
-/** 出向打开插件流时的可选参数。 */
+/** Optional parameters when opening an outbound native component stream. */
 export interface OpenPluginStreamOptions extends OpenDataStreamOptions {
-  /** 随流透传的轻量元数据对象（序列化不超过 16 KiB）。 */
+  /** Lightweight metadata forwarded on stream open (serialized <= 16 KiB). */
   meta?: Record<string, unknown>
   /**
-   * 可选显式目标插件 ID：若调用方传入了与自身 `callerPluginId` 不同的值，
-   * 总线将立即以 `forbidden` 拒绝，防止跨插件命名空间越权。
+   * Optional explicit target component ID: rejected with `forbidden` if it differs from
+   * `callerPluginId` to prevent cross-namespace access.
    */
   targetPluginId?: string
 }
 
-/** 入站 Tier 2 轻量消息通道请求上下文。 */
-export interface IncomingTier2ChannelRequest {
-  readonly streamId: number
-  readonly device: PairedDevice
-  readonly via: 'direct' | 'relay'
-  readonly pluginId: string
-  readonly channel: string
-  readonly meta?: Record<string, unknown>
-  /** 接受入站流并立即返回包装好的 Tier 2 轻量消息通道（单条消息上限 256 KiB）。 */
-  accept(options?: { initWindow?: number }): Tier2MessageChannel
-  /** 拒绝入站流并向对端回复规范 `PortError`。 */
-  reject(error?: PortError): void
-}
-
-export type Tier2MessageHandler = (request: IncomingTier2ChannelRequest) => void | Promise<void>
-
-/** Tier 3 原生插件绑定到本地数据套接字后返回的租约句柄（完全兼容 `NativePluginDataSocketLease`）。 */
+/** Lease handle returned after binding a local binary data socket for a native component. */
 export interface NativePluginSocketBinding extends NativePluginDataSocketLease {
   readonly pluginId: string
   /** 当前是否已有通过 32 字节令牌认证的原生插件本地连接。 */
@@ -133,11 +94,9 @@ export interface PluginStreamBusDeps {
     meta?: Record<string, unknown>,
     options?: OpenDataStreamOptions,
   ) => Promise<MuxStream>
-  /** 插件启停状态与权限校验器。 */
+  /** Permission and enabled-state checker for native stream-bus components. */
   permissions: PluginPermissionChecker
-  /** 可选已配对主机数据源，供 `listPairedHosts` 在校验 `remote.hosts` 后输出脱敏摘要。 */
-  listPairedHosts?: () => readonly PairedHostRecord[]
-  /** Tier 3 本地 Unix Socket 存放目录（POSIX 路径过长时自动回退系统临时目录）。 */
+  /** Local Unix socket directory (falls back to OS temp dir if POSIX path exceeds limit). */
   socketDir?: string
   platform?: NodeJS.Platform
   log?: LogFn
@@ -160,198 +119,6 @@ function toPortError(error: unknown, fallbackMessage: string): PortError {
   return {
     code: 'internal',
     message: error instanceof Error && error.message ? error.message : fallbackMessage,
-  }
-}
-
-function tier2RouteKey(pluginId: string, channel: string): string {
-  return `${pluginId}\0${channel}`
-}
-
-/** Maximum unread Tier 2 messages queued while no `onMessage` listener is attached. */
-export const TIER2_MAX_PENDING_MESSAGES = 256
-
-/** Maximum unread Tier 2 wire bytes queued while no `onMessage` listener is attached (1 MiB). */
-export const TIER2_MAX_PENDING_BYTES = 1024 * 1024
-
-interface PendingTier2Message {
-  message: unknown
-  bytes: number
-  consumeBytes: number
-}
-
-/** 将底层 `MuxStream` 包装为强制执行 `<= 256 KiB` 上限的 Tier 2 轻量消息通道。 */
-function wrapTier2Channel(
-  pluginId: string,
-  channel: string,
-  stream: MuxStream,
-): Tier2MessageChannel {
-  const decoder = new Tier2MessageDecoder()
-  const pendingMessages: PendingTier2Message[] = []
-  let pendingBytes = 0
-  let unconsumedPartialBytes = 0
-  let flushing = false
-  const messageListeners = new Set<(message: unknown) => void>()
-  const endListeners = new Set<() => void>()
-  const closeListeners = new Set<(error?: PortError) => void>()
-  let remoteEnded = false
-  let closed = false
-  let closeError: PortError | undefined
-
-  const clearPending = (): void => {
-    pendingMessages.length = 0
-    pendingBytes = 0
-    unconsumedPartialBytes = 0
-  }
-
-  const checkPendingLimits = (): boolean => {
-    if (closed || messageListeners.size > 0) return false
-    if (pendingMessages.length > TIER2_MAX_PENDING_MESSAGES) {
-      clearPending()
-      void stream.cancel({
-        code: 'busy',
-        message: `Tier 2 pending message limit exceeded (${TIER2_MAX_PENDING_MESSAGES} messages)`,
-      })
-      return true
-    }
-    if (pendingBytes + decoder.bufferedBytes > TIER2_MAX_PENDING_BYTES) {
-      clearPending()
-      void stream.cancel({
-        code: 'busy',
-        message: `Tier 2 pending buffer limit exceeded (${TIER2_MAX_PENDING_BYTES} bytes)`,
-      })
-      return true
-    }
-    return false
-  }
-
-  const flushPending = (): void => {
-    if (flushing || closed) return
-    flushing = true
-    try {
-      while (!closed && messageListeners.size > 0 && pendingMessages.length > 0) {
-        const next = pendingMessages.shift()!
-        pendingBytes = Math.max(0, pendingBytes - next.bytes)
-        for (const listener of [...messageListeners]) {
-          if (closed) break
-          if (!messageListeners.has(listener)) continue
-          listener(next.message)
-        }
-        if (!closed && next.consumeBytes > 0) stream.consume(next.consumeBytes)
-      }
-      if (!closed && messageListeners.size > 0 && unconsumedPartialBytes > 0) {
-        const partial = unconsumedPartialBytes
-        unconsumedPartialBytes = 0
-        stream.consume(partial)
-      }
-    } finally {
-      flushing = false
-    }
-    checkPendingLimits()
-  }
-
-  stream.onData((chunk) => {
-    if (closed) return
-    const decoded = decoder.push(chunk)
-    if (!decoded.ok) {
-      clearPending()
-      void stream.cancel({ code: 'invalid_params', message: decoded.message })
-      return
-    }
-
-    const totalUnconsumed = unconsumedPartialBytes + chunk.byteLength
-    const remainingBuffered = decoder.bufferedBytes
-    const unconsumedCompleted = Math.max(0, totalUnconsumed - remainingBuffered)
-    unconsumedPartialBytes = Math.min(totalUnconsumed, remainingBuffered)
-
-    let totalDecodedBytes = 0
-    for (const len of decoded.byteLengths) totalDecodedBytes += len
-    let alreadyConsumed = Math.max(0, totalDecodedBytes - unconsumedCompleted)
-
-    for (let i = 0; i < decoded.messages.length; i++) {
-      if (closed) return
-      const bytes = decoded.byteLengths[i]!
-      const skip = Math.min(bytes, alreadyConsumed)
-      alreadyConsumed -= skip
-      pendingMessages.push({
-        message: decoded.messages[i],
-        bytes,
-        consumeBytes: bytes - skip,
-      })
-      pendingBytes += bytes
-      if (checkPendingLimits()) return
-    }
-
-    if (checkPendingLimits()) return
-    if (messageListeners.size > 0) flushPending()
-  })
-
-  stream.onEnd(() => {
-    if (decoder.hasTrailingBytes()) {
-      clearPending()
-      void stream.cancel({
-        code: 'invalid_params',
-        message: 'Tier 2 stream ended with truncated message frame',
-      })
-      return
-    }
-    remoteEnded = true
-    for (const listener of [...endListeners]) listener()
-    endListeners.clear()
-  })
-
-  stream.onClose((error) => {
-    closed = true
-    closeError = error
-    clearPending()
-    for (const listener of [...closeListeners]) listener(error)
-    closeListeners.clear()
-    messageListeners.clear()
-    endListeners.clear()
-  })
-
-  return {
-    streamId: stream.id,
-    pluginId,
-    channel,
-    meta: stream.meta,
-    get closed() {
-      return closed || stream.closed
-    },
-    done: stream.done,
-    async send(message: unknown): Promise<void> {
-      const encoded = encodeTier2Message(message)
-      await stream.write(encoded)
-    },
-    onMessage(listener: (message: unknown) => void): () => void {
-      if (closed || stream.closed) return () => {}
-      messageListeners.add(listener)
-      flushPending()
-      return () => {
-        messageListeners.delete(listener)
-      }
-    },
-    onEnd(listener: () => void): () => void {
-      if (remoteEnded) {
-        listener()
-        return () => {}
-      }
-      endListeners.add(listener)
-      return () => {
-        endListeners.delete(listener)
-      }
-    },
-    onClose(listener: (error?: PortError) => void): () => void {
-      if (closed || stream.closed) {
-        listener(closeError)
-        return () => {}
-      }
-      closeListeners.add(listener)
-      return () => {
-        closeListeners.delete(listener)
-      }
-    },
-    end: () => stream.end(),
-    cancel: (error?: PortError) => stream.cancel(error),
   }
 }
 
@@ -957,17 +724,14 @@ interface NativeSocketEndpoint {
 }
 
 /**
- * 插件流总线（PluginStreamBus）：
- * 统一调度 Tier 2 轻量消息通道与 Tier 3 原生二进制套接字，在 Data Lane 上实施严格的
- * 插件命名空间隔离、权限校验与主机摘要脱敏。
+ * Native component Stream Bus (`PluginStreamBus`):
+ * Bridges local binary sockets over Data Lane with namespace isolation and permission checks.
  */
 export class PluginStreamBus {
   private readonly log: LogFn
   private readonly platform: NodeJS.Platform
   private readonly authTimeoutMs: number
   private readonly openTimeoutMs: number
-  private readonly tier2Handlers = new Map<string, Tier2MessageHandler>()
-  private readonly tier2Wildcards = new Map<string, Tier2MessageHandler>()
   private readonly nativeEndpoints = new Map<string, NativeSocketEndpoint>()
   private routerUnsub: (() => void) | null = null
   private disposed = false
@@ -982,7 +746,7 @@ export class PluginStreamBus {
     }
   }
 
-  /** 将当前总线作为全局插件通配处理器挂载到 `DataLaneRouter`（返回注销函数）。 */
+  /** Attaches this bus as the wildcard handler on `DataLaneRouter` and returns an unsubscribe fn. */
   attachRouter(router: DataLaneRouter): () => void {
     this.routerUnsub?.()
     const unsub = router.registerPluginWildcard((request) =>
@@ -996,30 +760,8 @@ export class PluginStreamBus {
   }
 
   /**
-   * 列出当前配对主机的最小脱敏摘要（仅 `{ id, name, platform, online }`）。
-   * 严格要求调用插件已启用并持有 `'remote.hosts'` 权限，绝不泄露地址、密钥或令牌。
-   */
-  listPairedHosts(callerPluginId: string): PairedHostSummary[] {
-    this.assertAuthorized(callerPluginId, 'remote.hosts')
-    const raw = this.deps.listPairedHosts?.() ?? []
-    const out: PairedHostSummary[] = []
-    for (const host of raw) {
-      if (host.removed === true) continue
-      const online =
-        typeof host.online === 'boolean' ? host.online : host.connection?.state === 'online'
-      out.push({
-        id: host.id,
-        name: host.displayName ?? host.name,
-        platform: host.platform,
-        online,
-      })
-    }
-    return out
-  }
-
-  /**
-   * 代表插件 `callerPluginId` 向已配对主机 `hostId` 打开一条命名空间严格隔离的加密逻辑流。
-   * 仅允许打开 `{ kind: 'plugin', pluginId: callerPluginId, channel }`，且强制校验 `'remote.stream'`。
+   * Opens an encrypted Data Lane stream scoped to `{ kind: 'plugin', pluginId: callerPluginId, channel }`
+   * after checking enabled state and `'remote.stream'` permission.
    */
   async openStream(
     callerPluginId: string,
@@ -1059,56 +801,9 @@ export class PluginStreamBus {
     })
   }
 
-  /** 打开一条 Tier 2 轻量消息通道（强制每条 JSON/UTF-8 消息 `<= 256 KiB`）。 */
-  async openMessageChannel(
-    callerPluginId: string,
-    hostId: string,
-    channel: string,
-    options: OpenPluginStreamOptions = {},
-  ): Promise<Tier2MessageChannel> {
-    const stream = await this.openStream(callerPluginId, hostId, channel, options)
-    return wrapTier2Channel(callerPluginId, channel, stream)
-  }
-
   /**
-   * 为指定插件注册 Tier 2 入站消息通道处理器；
-   * 传入 `channel: '*'` 可监听该插件命名空间下任意未被精确注册的通道。返回注销函数。
-   */
-  registerMessageHandler(
-    pluginId: string,
-    channel: string,
-    handler: Tier2MessageHandler,
-  ): () => void {
-    if (!isValidPluginId(pluginId)) {
-      throw new PortRequestError({
-        code: 'invalid_params',
-        message: `Invalid pluginId: ${pluginId}`,
-      })
-    }
-    if (channel === '*') {
-      this.tier2Wildcards.set(pluginId, handler)
-      return () => {
-        if (this.tier2Wildcards.get(pluginId) === handler) {
-          this.tier2Wildcards.delete(pluginId)
-        }
-      }
-    }
-    if (!isValidChannelName(channel)) {
-      throw new PortRequestError({ code: 'invalid_params', message: `Invalid channel: ${channel}` })
-    }
-    const key = tier2RouteKey(pluginId, channel)
-    this.tier2Handlers.set(key, handler)
-    return () => {
-      if (this.tier2Handlers.get(key) === handler) {
-        this.tier2Handlers.delete(key)
-      }
-    }
-  }
-
-  /**
-   * 为 Tier 3 原生插件创建 `0600` 本地 Unix Domain Socket（Windows 为 Named Pipe）并绑定一次性 32 字节令牌。
-   * 返回的 `NativePluginSocketBinding` 可直接作为 `NativePluginDataSocketLease` 使用，
-   * 在插件退出/停止时自动关闭监听并删除磁盘 socket 文件。
+   * Creates a `0600` local Unix Domain Socket (or Windows Named Pipe) with a one-time 32-byte
+   * session token for a native component and returns a `NativePluginSocketBinding` lease.
    */
   async bindNativePluginSocket(
     pluginId: string,
@@ -1243,8 +938,9 @@ export class PluginStreamBus {
   }
 
   /**
-   * 处理 `DataLaneRouter` 派发下来的入站 `{ kind: 'plugin', pluginId, channel }` 流请求：
-   * 严格验证目标插件已启用并持有 `'remote.stream'`，随后路由至对应插件自己的 Tier 2 或 Tier 3 监听器。
+   * Handles an inbound `{ kind: 'plugin', pluginId, channel }` Data Lane request:
+   * validates enabled state and `'remote.stream'` permission, then dispatches to the
+   * component's authenticated local native socket session.
    */
   async handleIncomingLaneRequest(request: IncomingLaneRequest): Promise<void> {
     if (this.disposed) {
@@ -1272,45 +968,6 @@ export class PluginStreamBus {
       return
     }
 
-    const tier2 =
-      this.tier2Handlers.get(tier2RouteKey(pluginId, channel)) ??
-      this.tier2Wildcards.get(pluginId) ??
-      null
-    if (tier2) {
-      let settled = false
-      const tier2Req: IncomingTier2ChannelRequest = {
-        streamId: request.streamId,
-        device: request.device,
-        via: request.via,
-        pluginId,
-        channel,
-        ...(request.meta !== undefined ? { meta: request.meta } : {}),
-        accept: (opts) => {
-          settled = true
-          const stream = request.accept(opts)
-          return wrapTier2Channel(pluginId, channel, stream)
-        },
-        reject: (error) => {
-          settled = true
-          request.reject(error)
-        },
-      }
-      try {
-        await tier2(tier2Req)
-        if (!settled) {
-          request.reject({
-            code: 'unavailable',
-            message: `Tier 2 handler for ${pluginId}:${channel} did not settle stream`,
-          })
-        }
-      } catch (error) {
-        if (!settled) {
-          request.reject(toPortError(error, `Tier 2 handler failed for ${pluginId}:${channel}`))
-        }
-      }
-      return
-    }
-
     const endpoint = this.nativeEndpoints.get(pluginId)
     if (endpoint?.session && !endpoint.session.isClosed) {
       await endpoint.session.dispatchIncoming(request)
@@ -1323,14 +980,12 @@ export class PluginStreamBus {
     })
   }
 
-  /** 卸载路由器监听、关闭所有 Tier 3 本地套接字并清理全部磁盘 socket 文件。 */
+  /** Detaches router hooks, closes all local native sockets, and removes socket files on disk. */
   async dispose(): Promise<void> {
     if (this.disposed) return
     this.disposed = true
     this.routerUnsub?.()
     this.routerUnsub = null
-    this.tier2Handlers.clear()
-    this.tier2Wildcards.clear()
     const endpoints = [...this.nativeEndpoints.values()]
     this.nativeEndpoints.clear()
     await Promise.all(endpoints.map((endpoint) => endpoint.dispose()))

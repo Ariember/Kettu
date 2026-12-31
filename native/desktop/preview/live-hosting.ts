@@ -315,14 +315,6 @@ export interface HostingNativeBridge {
   attach(router: RemoteServer['dataLaneRouter']): () => void
 }
 
-export interface HostingPluginRemoteBridge {
-  attach(
-    router: RemoteServer['dataLaneRouter'],
-    context?: import('./live-plugin-remote').PluginRemoteHostingContext,
-  ): () => void
-  closeAllTunnels?(reason?: string): number
-}
-
 /** Optional runtime native bridge (`native`) and dependency overrides for isolated unit tests. */
 export interface HostingServiceOptions extends HostingRelayOptions {
   webRoot?: string
@@ -335,7 +327,6 @@ export interface HostingServiceOptions extends HostingRelayOptions {
   storage?: AdminStorage | null
   onOwnRelaysChanged?: () => void
   syncRelay?: Pick<import('./live-sync-relay').LiveSyncRelay, 'attach'>
-  pluginRemote?: HostingPluginRemoteBridge | undefined
   probeListeningPorts?: import('../../../src/remote-host/user-forwards').ProbeListeningPortsFn
   shortCodes?: () => Pick<AccountService, 'issuePairingCode' | 'revokePairingCode'>
   settings?: HostingSettings
@@ -391,7 +382,6 @@ interface ActiveHosting {
   admin: HostingAdminBridge | null
   readonly remotePairCodes: Map<number, (pairing: PairingState) => void>
   detachSync?: () => void
-  detachPluginRemote: (() => void) | null
   readonly relays: HostingRelays
   readonly discovery: DiscoveryRequests
   readonly pairing: PairingCodes
@@ -1456,23 +1446,11 @@ export class HostingService {
     this.attachNativeSync(active, directPort)
   }
 
-  private detachPluginRemoteSync(active: ActiveHosting): void {
-    const detach = active.detachPluginRemote
-    active.detachPluginRemote = null
-    if (!detach) return
-    try {
-      detach()
-    } catch {
-      this.logWriter('warn', 'hosting', 'hosting_server_warn')
-    }
-  }
-
   private async teardownActive(
     current: ActiveHosting,
     reason: 'remote_off' | 'stopping',
   ): Promise<void> {
     this.unbindNativeSync(current)
-    this.detachPluginRemoteSync(current)
     this.discovery = undefined
     current.detachNotifications?.()
     current.detachNotifications = null
@@ -2426,7 +2404,6 @@ export class HostingService {
         : null,
       admin: null,
       remotePairCodes: new Map(),
-      detachPluginRemote: null,
       server,
       relays,
       discovery,
@@ -2468,20 +2445,6 @@ export class HostingService {
           (deviceId) => !this.closed && this.active === active && !!devices.get(deviceId),
         )
       }
-      if (this.options.pluginRemote) {
-        active.detachPluginRemote = this.options.pluginRemote.attach(server.dataLaneRouter, {
-          ownHostIdentity: () =>
-            !this.closed && this.active === active
-              ? { hostId: active.hostId, keyPair: staticKey }
-              : null,
-          inboxSnapshot: () =>
-            !this.closed && this.active === active && active.data
-              ? active.data.inboxSnapshot()
-              : null,
-          isDeviceActive: (deviceId) =>
-            !this.closed && this.active === active && !!devices.get(deviceId),
-        })
-      }
       await listener.apply({ ...this.remote.direct, port })
       if (this.options.settings && this.remote.direct.port !== port) {
         await this.saveEdit({ field: 'port', value: port })
@@ -2512,7 +2475,6 @@ export class HostingService {
     this.lastAddedDeviceId = null
     if (this.active) {
       this.unbindNativeSync(this.active)
-      this.detachPluginRemoteSync(this.active)
       this.suppressEmit = true
       try {
         await this.teardownActive(this.active, 'remote_off')
@@ -2924,7 +2886,6 @@ export class HostingService {
             else {
               if (request.revision !== this.revision) throw new PreviewError('conflict')
               data.disconnectAll()
-              this.options.pluginRemote?.closeAllTunnels?.('User disconnected all forwards')
             }
             return this.commitSnapshot(this.buildBody(), true)!
           }
@@ -3010,7 +2971,6 @@ export class HostingService {
     this.lastAddedDeviceId = null
     if (this.active) {
       this.unbindNativeSync(this.active)
-      this.detachPluginRemoteSync(this.active)
       this.active.pairing.stop()
       this.active.listener.stop()
     }

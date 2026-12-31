@@ -1,7 +1,7 @@
 // agent-host 侧配置 E2EE 云同步桥接协调器：
-// 统一聚合与下发 5 个由 agent-host 托管的同步域（plugins、skills.custom、optional.bots、
-// optional.routines、optional.providers），保证内存态、磁盘落盘与渲染层广播实时一致，
-// 且任一子模块异常时优雅降级，绝不拖垮其他已就绪域。
+// 统一聚合与下发由 agent-host 托管的同步域（skills.custom、optional.bots、
+// optional.routines、optional.providers、memory、tasksBoard），保证内存态、磁盘落盘与渲染层
+// 广播实时一致，且任一子模块异常时优雅降级，绝不拖垮其他已就绪域。
 
 import { append } from '@shared/append'
 import type { Project, ProjectGroup } from '@shared/agent-host'
@@ -23,7 +23,6 @@ import {
   type SyncUnavailableScope,
 } from '@shared/config-sync-bridge'
 import type { MemoryLayer, MemoryScope } from '@shared/memory'
-import { pluginProvider } from '@shared/plugin-additions'
 import type { ProjectIcon } from '@shared/project-icon'
 import type { ProjectScript } from '@shared/project-scripts'
 import type { BotManager } from './bots/manager'
@@ -36,14 +35,12 @@ import {
   readGitOriginRepoId,
   type PortableProjectIdentity,
 } from './portable-project-key'
-import type { PluginsService } from './plugins/service'
-import type { ProviderLibrary } from './providers/library'
+import { isLegacyPluginProviderId, type ProviderLibrary } from './providers/library'
 import type { RoutinesManager } from './routines/manager'
 import { SnapshotParts } from './config-sync/snapshot-parts'
 import type { WorkflowLibrary } from './workflow/library'
 
 export interface AgentHostSyncBridgeDeps {
-  plugins: Pick<PluginsService, 'listForSync' | 'syncUpsert' | 'syncRemove'>
   marketSkills: Pick<
     MarketSkillsService,
     'exportCustomSkillsForSync' | 'syncUpsertCustomSkill' | 'syncDeleteCustomSkill' | 'sync'
@@ -53,13 +50,11 @@ export interface AgentHostSyncBridgeDeps {
   routines: Pick<RoutinesManager, 'listRawForSync' | 'syncUpsertTemplate' | 'syncDeleteTemplate'>
   providers: Pick<ProviderLibrary, 'list' | 'syncUpsertStructure' | 'syncRemoveStructure'> &
     Partial<Pick<ProviderLibrary, 'isUnread' | 'listComplete'>>
-  /** 可选：工作流库（提供插件工作流过滤列表，并在同步写入/删除工作流后刷新广播）。 */
-  workflows?: Pick<WorkflowLibrary, 'pluginWorkflowIds' | 'syncRefresh'>
-  /** Optional memory service: builtin layers sync under `memory`; routing config syncs under `settings`. */
+  /** 可选：工作流库（在同步写入/删除工作流后刷新广播）。 */
+  workflows?: Pick<WorkflowLibrary, 'syncRefresh'>
+  /** Optional memory service synced under the `memory` domain. */
   memory?: Pick<MemoryService, 'list' | 'syncUpsert' | 'syncDelete'> &
-    Partial<
-      Pick<MemoryService, 'isBuiltinLayer' | 'providersConfig' | 'syncApplyProviders' | 'deletions'>
-    >
+    Partial<Pick<MemoryService, 'deletions'>>
   /** 返回当前本机已打开/登记的项目列表，用于 Routine、Memory 与项目元数据按项目名自动关联。 */
   listProjects: () => readonly Pick<
     Project,
@@ -86,8 +81,6 @@ export interface AgentHostSyncBridgeDeps {
   onProviderRemoved?: (providerId: string) => Promise<void> | void
   /** 自建 Skill 变更后触发终端软链同步、事件广播与会话技能库刷新。 */
   onCustomSkillsChanged?: () => Promise<void> | void
-  /** 插件变更后等待脚本宿主就绪，确保界面状态实时一致。 */
-  onPluginsChanged?: () => Promise<void> | void
   /** How long one part of a snapshot may take; tests make it short. */
   partBudgetMs?: number
   log?: (level: 'info' | 'warn' | 'error', message: string) => void
@@ -129,7 +122,7 @@ function errorMessage(error: unknown): string {
 }
 
 /**
- * agent-host 侧同步桥接实现：封装 5 个真实 Store 的受控读写、容错降级与刷新触发。
+ * agent-host 侧同步桥接实现：封装宿主托管 Store 的受控读写、容错降级与刷新触发。
  */
 export class AgentHostSyncBridge {
   /** The parts whose last read ran out of time and still goes on. */
@@ -168,22 +161,15 @@ export class AgentHostSyncBridge {
         : parts.read('optional.botPersonas', 'Bot personas', () =>
             this.deps.bots.exportPersonasForSync(),
           )
-    // Only builtin-routed memory layers are exported; externally routed ones are marked unavailable
-    // so switching backends never tombstones synced builtin memories on other devices.
     const readMemory = <T>(
       layer: MemoryLayer,
       read: (signal: AbortSignal) => Promise<T>,
     ): Promise<T | null> => {
       if (!memory) return Promise.resolve(null)
-      if (memory.isBuiltinLayer?.(layer) === false) {
-        parts.skip(`memory.${layer}`)
-        return Promise.resolve(null)
-      }
       return parts.read(`memory.${layer}`, `${layer} memories`, read)
     }
 
     const [
-      plugins,
       customSkills,
       botPersonas,
       routines,
@@ -193,9 +179,6 @@ export class AgentHostSyncBridge {
       botMemories,
       projectMetas,
     ] = await Promise.all([
-      !enabled('plugins')
-        ? null
-        : parts.read('plugins', 'plugins', () => this.deps.plugins.listForSync()),
       !enabled('skills.custom')
         ? null
         : parts.read('skills.custom', 'custom skills', () =>
@@ -205,7 +188,8 @@ export class AgentHostSyncBridge {
       !enabled('optional.routines')
         ? null
         : parts.read('optional.routines', 'routines', () => this.deps.routines.listRawForSync()),
-      // What a plugin added comes and goes with it, on the computer it is installed on.
+      // Legacy plugin-owned providers that may still exist in local providers.json must never be
+      // exported into cloud sync so their local endpoints/headers stay off synced vaults.
       !enabled('optional.modelProviders')
         ? null
         : this.deps.providers.isUnread || this.deps.providers.listComplete === false
@@ -214,7 +198,11 @@ export class AgentHostSyncBridge {
               return Promise.resolve(null)
             })()
           : parts.read('optional.modelProviders', 'model providers', async () =>
-              this.deps.providers.list().filter(({ id }) => pluginProvider(id) === null),
+              this.deps.providers
+                .list()
+                .filter(
+                  ({ id, kind }) => !isLegacyPluginProviderId(id) && (kind as string) !== 'plugin',
+                ),
             ),
       readMemory('global', () => this.readMemories({ layer: 'global' }, { layer: 'global' })),
       readMemory('project', async (signal) => {
@@ -265,14 +253,9 @@ export class AgentHostSyncBridge {
     const memoryParts = [globalMemories, projectMemories, botMemories].filter(
       (part) => part !== null,
     )
-    const memoryProviders = scopes ? undefined : memory?.providersConfig?.()
-    const pluginWorkflowIds = enabled('workflows')
-      ? this.deps.workflows?.pluginWorkflowIds()
-      : undefined
 
     parts.report()
     return {
-      plugins: plugins ?? [],
       customSkills: customSkills ?? [],
       botPersonas: enabled('optional.botPersonas') ? (botPersonas ?? []) : [],
       routines: routines ?? [],
@@ -280,9 +263,7 @@ export class AgentHostSyncBridge {
       memories: memoryParts.flatMap((part) => part.memories),
       deletedMemories: memoryParts.flatMap((part) => part.deleted),
       ...(projectMemories ? { memoryProjects: projectMemories.projects } : {}),
-      ...(memoryProviders ? { memoryProviders } : {}),
       projectMetas: projectMetas ?? [],
-      ...(pluginWorkflowIds && pluginWorkflowIds.length > 0 ? { pluginWorkflowIds } : {}),
       unavailableScopes: parts.unavailable,
       warnings: parts.warnings,
     }
@@ -365,12 +346,14 @@ export class AgentHostSyncBridge {
     const warnings: string[] = []
     const outcomes: HostSyncApplyOutcomes = {}
     let customSkillsTouched = false
-    let pluginsTouched = false
 
     if (request.providerMoves && request.providerMoves.length > 0) {
       const moveOutcomes: HostSyncApplyItemOutcome[] = []
       for (const { fromId, toId } of request.providerMoves) {
         try {
+          if (isLegacyPluginProviderId(fromId) || isLegacyPluginProviderId(toId)) {
+            throw new Error('It belongs to a retired plugin')
+          }
           if (!this.deps.moveProvider) throw new Error('unsupported')
           await this.deps.moveProvider(fromId, toId)
           moveOutcomes.push({ status: 'applied' })
@@ -431,63 +414,7 @@ export class AgentHostSyncBridge {
       }
     }
 
-    // 2. 插件更新、安装与卸载
-    if (request.pluginUpserts && request.pluginUpserts.length > 0) {
-      const pluginOutcomes: HostSyncApplyItemOutcome[] = []
-      for (const plugin of request.pluginUpserts) {
-        try {
-          const res = await this.deps.plugins.syncUpsert(plugin)
-          if (res.warning) warnings.push(res.warning)
-          if (res.status !== 'skipped') {
-            pluginsTouched = true
-            pluginOutcomes.push({ status: 'applied' })
-          } else {
-            pluginOutcomes.push({ status: 'failed', reason: res.warning ?? 'skipped' })
-          }
-        } catch (error) {
-          const msg = `Failed to apply synced plugin "${plugin.id}": ${errorMessage(error)}`
-          warnings.push(msg)
-          this.deps.log?.('warn', msg)
-          pluginOutcomes.push({ status: 'failed', reason: errorMessage(error) })
-        }
-      }
-      outcomes.pluginUpserts = pluginOutcomes
-    }
-
-    if (request.pluginDeletes && request.pluginDeletes.length > 0) {
-      const pluginDeleteOutcomes: HostSyncApplyItemOutcome[] = []
-      for (const stableId of request.pluginDeletes) {
-        try {
-          const res = await this.deps.plugins.syncRemove(stableId)
-          if (res.warning) warnings.push(res.warning)
-          if (res.removed) {
-            pluginsTouched = true
-            pluginDeleteOutcomes.push({ status: 'applied' })
-          } else if (res.warning) {
-            pluginDeleteOutcomes.push({ status: 'failed', reason: res.warning })
-          } else {
-            pluginDeleteOutcomes.push({ status: 'applied' })
-          }
-        } catch (error) {
-          const reason = errorMessage(error)
-          const msg = `Failed to remove synced plugin "${stableId}": ${reason}`
-          warnings.push(msg)
-          this.deps.log?.('warn', msg)
-          pluginDeleteOutcomes.push({ status: 'failed', reason })
-        }
-      }
-      outcomes.pluginDeletes = pluginDeleteOutcomes
-    }
-
-    if (pluginsTouched) {
-      await Promise.resolve(this.deps.onPluginsChanged?.()).catch((error: unknown) => {
-        const msg = `Failed to settle plugin scripts after sync: ${errorMessage(error)}`
-        warnings.push(msg)
-        this.deps.log?.('warn', msg)
-      })
-    }
-
-    // 3. Bot 人设模板更新、新建与删除
+    // 2. Bot 人设模板更新、新建与删除
     if (request.botUpserts && request.botUpserts.length > 0) {
       const botOutcomes: HostSyncApplyItemOutcome[] = []
       for (const persona of request.botUpserts) {
@@ -575,12 +502,17 @@ export class AgentHostSyncBridge {
       outcomes.routineDeletes = routineDeleteOutcomes
     }
 
-    // 5. 模型服务商无 Key 结构更新、新建与删除
+    // 4. 模型服务商无 Key 结构更新、新建与删除
     if (request.providerUpserts && request.providerUpserts.length > 0) {
       const providerOutcomes: HostSyncApplyItemOutcome[] = []
       for (const provider of request.providerUpserts) {
         try {
-          if (pluginProvider(provider.id)) throw new Error('It belongs to a plugin')
+          if (
+            isLegacyPluginProviderId(provider.id) ||
+            (provider.providerKind as string) === 'plugin'
+          ) {
+            throw new Error('It belongs to a retired plugin')
+          }
           const res = await this.deps.providers.syncUpsertStructure(provider)
           if (res.warning) warnings.push(res.warning)
           if (res.status === 'skipped') {
@@ -602,7 +534,9 @@ export class AgentHostSyncBridge {
       const providerDeleteOutcomes: HostSyncApplyItemOutcome[] = []
       for (const providerId of request.providerDeletes) {
         try {
-          if (pluginProvider(providerId)) throw new Error('It belongs to a plugin')
+          if (isLegacyPluginProviderId(providerId)) {
+            throw new Error('It belongs to a retired plugin')
+          }
           await this.deps.providers.syncRemoveStructure(providerId)
         } catch (error) {
           const reason = errorMessage(error)
@@ -626,20 +560,7 @@ export class AgentHostSyncBridge {
       outcomes.providerDeletes = providerDeleteOutcomes
     }
 
-    // 6. Sync memory backend routing config (`settings` domain), then apply builtin memory upserts/deletes.
-    if (request.memoryProviders && this.deps.memory?.syncApplyProviders) {
-      try {
-        await this.deps.memory.syncApplyProviders(request.memoryProviders)
-      } catch (error) {
-        const msg = `Failed to apply synced memory provider routing: ${errorMessage(error)}`
-        warnings.push(msg)
-        this.deps.log?.('warn', msg)
-      }
-    }
-
-    const isBuiltinMemoryLayer = (layer: MemoryLayer): boolean =>
-      this.deps.memory?.isBuiltinLayer ? this.deps.memory.isBuiltinLayer(layer) : true
-
+    // 5. Apply synced memory upserts and deletes.
     const botExistsCache = new Map<string, boolean>()
     const hasLocalBotForMemory = async (botId: string): Promise<boolean> => {
       if (!this.deps.bots.hasSyncableBot) return true
@@ -664,13 +585,6 @@ export class AgentHostSyncBridge {
               memoryOutcomes.push({
                 status: 'deferred',
                 reason: entry.layer === 'project' ? 'unmapped_project' : 'unmapped_scope',
-              })
-              continue
-            }
-            if (!isBuiltinMemoryLayer(scope.layer)) {
-              memoryOutcomes.push({
-                status: 'deferred',
-                reason: 'external_memory_backend',
               })
               continue
             }
@@ -714,13 +628,6 @@ export class AgentHostSyncBridge {
               memoryDeleteOutcomes.push({
                 status: 'deferred',
                 reason: del.layer === 'project' ? 'unmapped_project' : 'unmapped_scope',
-              })
-              continue
-            }
-            if (!isBuiltinMemoryLayer(scope.layer)) {
-              memoryDeleteOutcomes.push({
-                status: 'deferred',
-                reason: 'external_memory_backend',
               })
               continue
             }

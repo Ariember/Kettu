@@ -1,10 +1,11 @@
-//! A byte-only viewer. The document cannot select files, inspect paths,
-//! navigate away or send commands to a plugin.
-use super::{Document, MediaKind, parse_root_file_tab_id};
-use crate::{
-    Workbench,
-    market_live::views::frame_window::{self, FrameWindowEvent, WindowGuard},
+//! A byte-only file preview viewer. The document cannot select files, inspect paths,
+//! navigate away or invoke host actions.
+use super::{
+    Document, MediaKind,
+    frame_window::{self, PreviewWindowEvent, WindowGuard},
+    parse_root_file_tab_id,
 };
+use crate::Workbench;
 use gpui::{Context, Task};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -218,7 +219,7 @@ impl Workbench {
             }
             while let Ok(event) = rx.recv().await {
                 match event {
-                    FrameWindowEvent::Live => {
+                    PreviewWindowEvent::Live => {
                         if this
                             .update(cx, |this, cx| this.request_viewer_part(generation, cx))
                             .is_err()
@@ -226,11 +227,14 @@ impl Workbench {
                             return;
                         }
                     }
-                    event => {
-                        let failed = !matches!(event, FrameWindowEvent::Closed);
-                        let _ = this.update(cx, |this, cx| {
-                            this.close_file_viewer(generation, failed, cx)
-                        });
+                    PreviewWindowEvent::Closed => {
+                        let _ = this
+                            .update(cx, |this, cx| this.close_file_viewer(generation, false, cx));
+                        return;
+                    }
+                    PreviewWindowEvent::Error(_) => {
+                        let _ = this
+                            .update(cx, |this, cx| this.close_file_viewer(generation, true, cx));
                         return;
                     }
                 }
@@ -341,7 +345,7 @@ mod tests {
     use super::*;
 
     #[cfg(windows)]
-    fn recv(rx: &async_channel::Receiver<FrameWindowEvent>) -> FrameWindowEvent {
+    fn recv(rx: &async_channel::Receiver<PreviewWindowEvent>) -> PreviewWindowEvent {
         use std::time::{Duration, Instant};
         let deadline = Instant::now() + Duration::from_secs(25);
         loop {
@@ -366,15 +370,15 @@ mod tests {
             player.muted = true
             player.addEventListener('timeupdate', () => { advanced ||= player.currentTime > 0 })
             player.addEventListener('ended', () => {
-                send(advanced && player.controls && player.duration === 1 ? 'closed' : 'reload')
+                send(advanced && player.controls && player.duration === 1 ? 'closed' : 'error')
             })
-            player.addEventListener('error', () => send('reload'))
+            player.addEventListener('error', () => send('error'))
             player.addEventListener('loadedmetadata', () => send('live'), { once: true })
-            document.addEventListener('click', () => player.play().catch(() => send('reload')), { once: true })
+            document.addEventListener('click', () => player.play().catch(() => send('error')), { once: true })
             player.src = url"#,
         );
         let (guard, rx) = frame_window::open("test".into(), html, token, true).unwrap();
-        assert_eq!(recv(&rx), FrameWindowEvent::Live);
+        assert_eq!(recv(&rx), PreviewWindowEvent::Live);
         // One second of mono silence at 8 kHz, 8-bit unsigned PCM.
         let mut wav = b"RIFF\x64\x1f\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0data\x40\x1f\0\0".to_vec();
         wav.resize(44 + 8000, 128);
@@ -383,9 +387,9 @@ mod tests {
             "data":crate::base64::encode_base64(&wav)
         })));
         // WebView2 requires user activation to play audio, even when muted.
-        assert_eq!(recv(&rx), FrameWindowEvent::Live);
+        assert_eq!(recv(&rx), PreviewWindowEvent::Live);
         guard.click_for_test();
-        assert_eq!(recv(&rx), FrameWindowEvent::Closed);
+        assert_eq!(recv(&rx), PreviewWindowEvent::Closed);
     }
 
     #[cfg(windows)]
@@ -399,12 +403,12 @@ mod tests {
             new MutationObserver(() => {
                 const canvas = document.querySelector('canvas')
                 if (canvas && canvas.width && canvas.height) send('closed')
-                else if (statusLine.textContent.includes('Unable')) send('reload')
+                else if (statusLine.textContent.includes('Unable')) send('error')
             }).observe(main, {childList:true,subtree:true})
             startViewer()</script>"#,
         );
         let (guard, rx) = frame_window::open("test".into(), html, token, false).unwrap();
-        assert_eq!(recv(&rx), FrameWindowEvent::Live);
+        assert_eq!(recv(&rx), PreviewWindowEvent::Live);
         let mut pdf = String::from("%PDF-1.4\n");
         let mut xref = String::from("xref\n0 4\n0000000000 65535 f \n");
         for (index, object) in [
@@ -423,7 +427,19 @@ mod tests {
             pdf.len()
         ));
         assert!(guard.tell(&json!({"mime":"application/pdf","size":pdf.len(),"offset":0,"end":pdf.len(),"data":crate::base64::encode_base64(pdf.as_bytes())})));
-        assert_eq!(recv(&rx), FrameWindowEvent::Closed);
+        assert_eq!(recv(&rx), PreviewWindowEvent::Closed);
+    }
+
+    #[test]
+    fn document_embeds_csp_and_parameters_without_pdf_bundle_for_media() {
+        let token = "c".repeat(64);
+        let html = document(Kind::Audio, true, true, &token);
+        assert!(html.contains("<html lang=\"zh-CN\">"));
+        assert!(html.contains("color-scheme: dark"));
+        assert!(html.contains(&format!("const token = '{token}'")));
+        assert!(html.contains("default-src 'none'"));
+        assert!(html.ends_with("<script type=\"module\">startViewer()</script></body></html>"));
+        assert!(!html.contains("<script type=\"text/plain\">"));
     }
 
     #[test]

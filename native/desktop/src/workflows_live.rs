@@ -8,7 +8,7 @@ use gpui::{
     AppContext as _, ClipboardItem, Context, Entity, PathPromptOptions, Subscription, Window,
 };
 use gpui_component::input::{InputEvent, InputState, TextareaState};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 
 use crate::host::live::Availability;
@@ -413,6 +413,28 @@ pub(super) struct CommunityWorkflowView {
     pub(super) taken_down: bool,
 }
 
+fn deserialize_workflow_source<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    match value.as_str() {
+        "user" | "community" | "github" | "file" | "agent" | "official" => Ok(value),
+        _ => Err(serde::de::Error::custom("unsupported workflow source")),
+    }
+}
+
+fn deserialize_workflow_origin_kind<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    match value.as_deref() {
+        None | Some("github" | "file" | "agent" | "community") => Ok(value),
+        _ => Err(serde::de::Error::custom("unsupported workflow origin")),
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WireWorkflowItem {
@@ -423,8 +445,9 @@ pub(crate) struct WireWorkflowItem {
     pub(crate) description: String,
     pub(crate) when: Option<String>,
     pub(super) format: Option<i64>,
+    #[serde(deserialize_with = "deserialize_workflow_source")]
     pub(super) source: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_workflow_origin_kind")]
     pub(super) origin_kind: Option<String>,
     #[serde(default)]
     pub(super) community_listing_id: Option<String>,
@@ -440,7 +463,6 @@ pub(crate) struct WireWorkflowItem {
     pub(crate) read_only: bool,
     #[serde(default)]
     pub(super) removable: bool,
-    pub(super) plugin_name: Option<String>,
     #[serde(default)]
     pub(super) hash: Option<String>,
     pub(super) approval: String,
@@ -2944,7 +2966,6 @@ pub(super) fn approval_label(approval: &str, t: Theme) -> &'static str {
 pub(super) fn source_label(source: &str, t: Theme) -> &'static str {
     match source {
         "user" => t.tr("Local", "本地"),
-        "plugin" => t.tr("Plugin", "插件"),
         "community" => t.tr("Marketplace", "市场"),
         "github" => "GitHub",
         "file" => t.tr("Imported", "导入"),
@@ -5526,7 +5547,6 @@ mod tests {
                     "source": "user",
                     "readOnly": false,
                     "removable": true,
-                    "pluginName": null,
                     "approval": "approved",
                     "enabled": true,
                     "usable": true,
@@ -5706,7 +5726,6 @@ mod tests {
                     "source": "user",
                     "readOnly": false,
                     "removable": true,
-                    "pluginName": null,
                     "approval": "pending",
                     "enabled": true,
                     "usable": false,
@@ -6757,7 +6776,6 @@ mod tests {
                         "source": "user",
                         "readOnly": false,
                         "removable": true,
-                        "pluginName": null,
                         "hash": "a".repeat(64),
                         "approval": "approved",
                         "enabled": true,
@@ -6799,7 +6817,6 @@ mod tests {
                         "source": "github",
                         "readOnly": false,
                         "removable": true,
-                        "pluginName": null,
                         "hash": "b".repeat(64),
                         "approval": "pending",
                         "enabled": true,
@@ -6873,7 +6890,6 @@ mod tests {
                         "source": "user",
                         "readOnly": false,
                         "removable": true,
-                        "pluginName": null,
                         "hash": same_hash,
                         "approval": "pending",
                         "enabled": true,
@@ -6914,7 +6930,6 @@ mod tests {
                         "source": "user",
                         "readOnly": false,
                         "removable": true,
-                        "pluginName": null,
                         "hash": new_hash,
                         "approval": "pending",
                         "enabled": true,
@@ -6936,5 +6951,50 @@ mod tests {
             Some("stale")
         );
         assert_eq!(fx_diff.open_read_for.as_deref(), Some("ship-feature"));
+    }
+
+    #[test]
+    fn wire_workflow_item_rejects_legacy_plugin_sources_and_accepts_valid_origins() {
+        let base = |source: &str, origin_kind: Option<&str>| {
+            json!({
+                "id": "wf-check",
+                "name": "Workflow Check",
+                "shortName": null,
+                "description": "",
+                "when": null,
+                "format": 2,
+                "source": source,
+                "originKind": origin_kind,
+                "readOnly": source == "official",
+                "removable": source != "official",
+                "approval": "approved",
+                "enabled": true,
+                "usable": true,
+                "stepCount": 0,
+                "sendBackLimit": null,
+                "maxRounds": null,
+                "maxDurationMinutes": null,
+                "problems": [],
+                "steps": []
+            })
+        };
+
+        for (source, origin) in [
+            ("user", None),
+            ("community", Some("community")),
+            ("github", Some("github")),
+            ("file", Some("file")),
+            ("agent", Some("agent")),
+            ("official", None),
+        ] {
+            let item: WireWorkflowItem = serde_json::from_value(base(source, origin))
+                .expect("valid workflow source/origin should deserialize");
+            assert_eq!(item.source, source);
+            assert_eq!(item.origin_kind.as_deref(), origin);
+        }
+
+        // Legacy plugin source or forged plugin origin must be rejected on deserialization.
+        assert!(serde_json::from_value::<WireWorkflowItem>(base("plugin", None)).is_err());
+        assert!(serde_json::from_value::<WireWorkflowItem>(base("user", Some("plugin"))).is_err());
     }
 }

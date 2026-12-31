@@ -69,7 +69,6 @@ type Scope = SyncUnavailableScope | 'workflows'
 const scopes: Partial<Record<Collection, Scope>> = {
   skills: 'skills.custom',
   workflows: 'workflows',
-  plugins: 'plugins',
   memory: 'memory',
   tasksBoard: 'tasksBoard',
   botPersonas: 'optional.botPersonas',
@@ -126,7 +125,6 @@ function matchesRecord(domain: ConfigSyncDomain, key: string, value: unknown): b
       return kind === 'tweak'
         ? typeof themeId === 'string' && key === 'tweak:' + themeId
         : (kind === 'catalog' || kind === 'custom') && named && key === id
-    case 'plugins':
     case 'workflows':
       return named && key === id
     case 'commands-roles':
@@ -254,11 +252,8 @@ export function createWorkspaceSync(
       assertNoSensitiveLeak(remoteValue, 'workspace collection')
       const workflow = domain === 'workflows'
       if (workflow && !runtime.configSync) unavailable()
-      const library = workflow
-        ? await runtime.configSync?.readSnapshot(new Set(['workflows']))
-        : undefined
       check()
-      await keepBothDocuments(runtime.profile, conflict, library?.pluginWorkflowIds ?? [], check)
+      await keepBothDocuments(runtime.profile, conflict, [], check)
       check()
       if (workflow) {
         const result = await runtime.configSync!.applyChanges({ refreshWorkflows: true })
@@ -333,10 +328,8 @@ export function createWorkspaceSync(
           }
         }
         check()
-        if (choices.workflows)
-          input.workflows = await readWorkflows(runtime.profile, host?.pluginWorkflowIds ?? [])
+        if (choices.workflows) input.workflows = await readWorkflows(runtime.profile, [])
         if (choices.commandsRoles) input.commandsRoles = await readCommands(runtime.profile)
-        if (choices.plugins) input.plugins = host?.plugins
         if (choices.memory) {
           input.memories = host?.memories
           if (host?.deletedMemories) input.deletedMemories = host.deletedMemories
@@ -400,15 +393,8 @@ export function createWorkspaceSync(
         const files = changed.some((v) => v.domain === 'workflows' || v.domain === 'commands-roles')
         let verifyDocuments: (() => Promise<void>) | undefined
         if (files) {
-          const workflows = changed.some((v) => v.domain === 'workflows')
-            ? await runtime.configSync?.readSnapshot(new Set(['workflows']))
-            : undefined
           check()
-          verifyDocuments = await checkDocuments(
-            runtime.profile,
-            local,
-            workflows?.pluginWorkflowIds ?? [],
-          )
+          verifyDocuments = await checkDocuments(runtime.profile, local, [])
         }
         const reviewed = await settings.readTrustedSnapshot()
         const apply = async (themes?: ThemeStore) => {

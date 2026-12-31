@@ -2,9 +2,16 @@
 // in the current synced session. Never called on render; never exposes media or raw HTML.
 import { parse as parseDomain } from 'tldts'
 import type { SettingsFile } from '@shared/settings'
-import type { PluginLinkCard, WebLinkPreviewResult } from '@shared/plugin-refs'
 import type { ServiceContext } from './live-services'
 import { PreviewError } from './protocol'
+
+interface LinkCardShape {
+  title?: unknown
+  body?: unknown
+  label?: unknown
+  end?: unknown
+  footer?: { text?: unknown }
+}
 
 const MAX_URL_CHARS = 2048
 const MAX_TITLE_CHARS = 160
@@ -289,14 +296,11 @@ function sanitizePlainText(raw: unknown, max: number): string | undefined {
  * Projects a host `links.preview` result into strictly whitelisted plain-text fields.
  * Discards all images, icons, media, badges, fields, templates, and raw HTML.
  */
-export function projectPlainTextPreview(
-  result: WebLinkPreviewResult | unknown,
-  fallbackHost: string,
-): LinkPreviewReply {
+export function projectPlainTextPreview(result: unknown, fallbackHost: string): LinkPreviewReply {
   if (!result || typeof result !== 'object' || (result as { ok?: unknown }).ok !== true) {
     return { status: 'unavailable' }
   }
-  const card = (result as { card?: PluginLinkCard }).card
+  const card = (result as { card?: LinkCardShape }).card
   if (!card || typeof card !== 'object') {
     return { status: 'unavailable' }
   }

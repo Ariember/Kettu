@@ -10,10 +10,6 @@ import process from 'node:process'
 import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
 import JSZip from 'jszip'
-import { writePluginProbe } from './plugin-probe.mjs'
-
-const telegram = 'lbqgphgn6n'
-const github = '2vvizkluv2'
 
 const args = process.argv.slice(2)
 if (args.length && (args.length !== 2 || args[0] !== '--package' || !args[1])) {
@@ -67,56 +63,10 @@ async function start(profile) {
       }
     }
   }
-  async function addProject(pluginId, allow) {
-    const service = 'market'
-    const run = {
-      v: 1,
-      id: 0,
-      op: 'service',
-      service,
-      token: ++token,
-      data: { action: 'controls.runAction', pluginId, actionId: 'register' },
-    }
-    desktop.stdin.write(JSON.stringify(run) + '\n')
-    let requestId
-    let ack = false
-    let outcome
-    while (!ack || !outcome) {
-      const frame = await read()
-      if (frame.op !== 'service' || frame.service !== service) continue
-      if (frame.data?.event === 'views.projectAddAsked') {
-        const ask = frame.data.ask
-        assert.equal(ask.pluginId, pluginId)
-        assert.equal(ask.name, 'Plugin workspace')
-        assert.equal(requestId, undefined)
-        requestId = ask.requestId
-        const reply = {
-          ...run,
-          token: ++token,
-          data: { action: 'views.answerProjectAdd', requestId, allow },
-        }
-        desktop.stdin.write(JSON.stringify(reply) + '\n')
-      } else if (frame.token === run.token) {
-        assert.equal(frame.error, undefined)
-        assert.ok(requestId, 'Missing project request')
-        assert.equal(frame.data.ok, true)
-        outcome = frame.data.message
-        assert.equal(outcome, allow ? 'added' : 'declined')
-      } else if (requestId && frame.token === token) {
-        assert.equal(frame.error, undefined)
-        assert.equal(frame.data.ok, true)
-        assert.equal(frame.data.requestId, requestId)
-        assert.equal(frame.data.allow, allow)
-        ack = true
-      }
-    }
-    assert.deepEqual((await call(service, { action: 'views.pendingProjectAdds' })).asks, [])
-  }
   try {
     assert.equal((await read()).op, 'catalog')
     return {
       close,
-      addProject,
       call,
       market: (action, args = {}) => call('market', { action, ...args }),
       bots: (action, args = {}) => call('bots', { action, ...args }),
@@ -133,40 +83,13 @@ async function start(profile) {
   }
 }
 
-async function install(market, target) {
-  const plan = await market('inspectPlugin', target)
-  assert.ok(plan.installable, 'Plugin inspection failed')
-  if (target.listingId) assert.ok(plan.official)
-  const { plugin } = await market('installPlugin', {
-    handle: plan.handle,
-    confirm: true,
-    listingId: target.listingId,
-    version: plan.version,
-  })
-  assert.equal(plugin.enabled, true)
-  const pluginId = plugin.id
-  const controls = await market('controls.get', { pluginId })
-  assert.equal(controls.version, plan.version)
-  assert.equal(controls.enabled, true)
-  if (target.listingId) {
-    assert.equal(controls.sourceKind, 'kettu')
-    assert.equal((await market('controls.checkUpdates', { pluginId })).outcome, 'up-to-date')
-  }
-  return { pluginId, version: plan.version }
-}
-
 async function exerciseCatalog(market) {
   const overview = await market('overview')
-  assert.equal(overview.plugins.installed.length, 0)
-  const page = await market('communityPage', {
-    kind: 'agent-plugin',
-    sort: 'official',
-    refresh: true,
-  })
-  assert.equal(page.signedIn, false)
-  assert.equal(page.hasError, false)
-  assert.ok(page.items.some((item) => item.id === telegram))
-  const popular = await market('communityPage', { sort: 'popular' })
+  assert.equal('plugins' in overview, false)
+  assert.equal('ownPlugins' in overview.remote, false)
+  assert.ok(Array.isArray(overview.skills.builtin))
+  const popular = await market('communityPage', { sort: 'popular', refresh: true })
+  assert.equal(popular.signedIn, false)
   assert.equal(popular.hasError, false)
   assert.ok(popular.items.length > 0)
   if (popular.hasMore) {
@@ -175,16 +98,10 @@ async function exerciseCatalog(market) {
     assert.equal(older.hasError, false)
     assert.ok(older.items.some((item) => !popular.items.some((first) => item.id === first.id)))
   }
-  for (const [listingId, query] of [
-    [telegram, 'telegram'],
-    [github, 'github'],
-  ]) {
-    const results = await market('search', { query })
-    assert.ok(results.community.some((item) => item.id === listingId))
-    const { detail } = await market('detail', { kind: 'community', id: listingId })
-    assert.equal(detail.state, 'listed')
-    assert.equal(detail.item.id, listingId)
-  }
+  const first = popular.items[0]
+  const { detail } = await market('detail', { kind: 'community', id: first.id })
+  assert.equal(detail.state, 'listed')
+  assert.equal(detail.item.id, first.id)
 }
 
 async function exerciseBot(bots) {
@@ -202,8 +119,6 @@ async function exerciseBot(bots) {
     expectedRoleHash: bot.roleHash,
   })
   assert.equal(updated.roleMarkdown, roleMarkdown)
-  const { channels } = await bots('channelSettings', { botId, operation: 'list' })
-  assert.ok(channels.some((item) => item.title === 'Telegram'))
   const { chatId } = await bots('newChat', { botId })
   const { bot: edited } = await bots('renameChat', { botId, chatId, title: 'Roundtrip' })
   assert.equal(edited.chats.find((chat) => chat.id === chatId)?.title, 'Roundtrip')
@@ -214,54 +129,6 @@ async function exerciseBot(bots) {
     assert.ok(!chats.some((chat) => chat.id === chatId))
   }
   return botId
-}
-
-async function exerciseEntries(market, pluginId, restored) {
-  const all = async () =>
-    (await market('slots.list', { refresh: true })).entries.filter((e) => e.pluginId === pluginId)
-  const entries = await all()
-  assert.equal(entries.length, 6)
-  const entry = (id) => entries.find((e) => e.id === id)
-  assert.equal(entry('page').shown, !restored)
-  assert.equal(entry('shortcut').shown, restored)
-  assert.equal(entry('draft').shown, true)
-  const set = async (id, shown) => {
-    const key = entry(id).key
-    const saved = await market('slots.show', { key, shown })
-    assert.equal(saved.entries.find((e) => e.key === key).shown, shown)
-  }
-  await set('page', restored)
-  await set('shortcut', !restored)
-  await set('counter', false)
-  await set('counter', true)
-  const data = await market('views.data', { pluginId, viewId: 'activity' })
-  assert.equal(data.ok, true)
-  assert.equal(data.view.rows[0].title, 'Probe is running')
-  const msg = await market('views.slotRun', {
-    pluginId,
-    entryId: 'shortcut',
-    subject: { kind: 'window' },
-  })
-  assert.equal(msg.notice, 'shortcut')
-  const draft = await market('views.slotRun', {
-    pluginId,
-    entryId: 'draft',
-    subject: { kind: 'draft', text: 'chat\nhello 🦊' },
-  })
-  assert.equal(draft.replace, 'CHAT\nHELLO 🦊')
-  const counters = await market('views.slotItems', { pluginId, entryId: 'counter', fresh: true })
-  assert.equal(counters.items[0].text, 'Worker ready')
-  const search = await market('views.slotSearch', { pluginId, entryId: 'find', query: 'probe' })
-  assert.equal(search.rows[0].title, 'probe result')
-  const output = await market('views.slotExport', {
-    pluginId,
-    entryId: 'upper',
-    of: 'conversation',
-    title: 'Chat',
-    text: 'hello\nworld',
-  })
-  assert.equal(output.name, 'probe.txt')
-  assert.equal(output.content[0].text, 'HELLO\nWORLD')
 }
 
 async function exerciseAdd(app, profile) {
@@ -632,42 +499,12 @@ async function exercise(profile) {
     const themeId = await exerciseTheme(app)
     const serverId = await exerciseMcp(app.market, profile)
     await exerciseCatalog(app.market)
-    const first = await install(app.market, { listingId: github })
-    const second = await install(app.market, { listingId: telegram })
-    assert.equal((await app.market('controls.get', { pluginId: second.pluginId })).state, 'ready')
     const botId = await exerciseBot(app.bots)
     const memory = await exerciseMemory(app.bots, botId)
-    const project = join(profile, 'requested-project')
-    await mkdir(project)
-    const folder = await writePluginProbe(profile, project)
-    const {
-      items: [localPlugin],
-    } = await app.market('add.inspectLocal', { path: folder })
-    assert.equal(localPlugin.kind, 'agent-plugin')
-    assert.ok(localPlugin.valid && localPlugin.localPath)
-    const probe = await install(app.market, {
-      source: { kind: 'local', path: localPlugin.localPath },
-    })
-    const { pluginId } = probe
-    const run = async () => {
-      const result = await app.market('controls.runAction', { pluginId, actionId: 'probe' })
-      assert.equal(result.ok, true)
-      assert.equal(result.message, 'PROBE')
-    }
-    await run()
-    await exerciseEntries(app.market, pluginId, false)
-    await app.addProject(pluginId, false)
-    await app.addProject(pluginId, true)
-    await app.market('setPluginEnabled', { pluginId, enabled: false })
-    await assert.rejects(run(), /operation_restricted/)
-    await app.market('setPluginEnabled', { pluginId, enabled: true })
-    await run()
     await app.close()
     app = undefined
     app = await start(profile)
     await checkWorkspaceRestart(app, workspace)
-    await run()
-    await exerciseEntries(app.market, pluginId, true)
     await removeSkill(app.market, skillId)
     await removeMcp(app.market, serverId)
     await exerciseTheme(app, themeId)
@@ -678,17 +515,6 @@ async function exercise(profile) {
     await removeMemory(app.bots, botId, memory)
     await app.bots('delete', { botId, keepSessions: false })
     assert.equal((await app.bots('list')).bots.length, 0)
-    const removed = await app.market('uninstallPlugin', {
-      ...second,
-      confirm: true,
-      undoable: true,
-    })
-    assert.equal(removed.undoable, true)
-    const restored = await app.market('restorePlugin', { pluginId: second.pluginId })
-    assert.equal(restored.plugin.enabled, true)
-    for (const item of [probe, first, second])
-      await app.market('uninstallPlugin', { ...item, confirm: true })
-    assert.equal((await app.market('overview')).plugins.installed.length, 0)
   } finally {
     await app?.close()
   }
@@ -697,7 +523,7 @@ const profile = await mkdtemp(join(tmpdir(), 'gpui-market-online-'))
 try {
   await exercise(profile)
   console.log(
-    'Catalog, updates, Add, workflow, plugin worker, ZIP skills, MCP, themes, Bot channels and memory, project decisions, workspaces and restart checks passed.',
+    'Catalog, updates, Add, workflow, ZIP skills, MCP, themes, Bots and memory, workspaces and restart checks passed.',
   )
 } finally {
   await rm(profile, { recursive: true, force: true, maxRetries: 5 })

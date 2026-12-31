@@ -15,7 +15,6 @@ import {
 import {
   checkThemeText,
   checkThemeZipBytes,
-  readPluginThemes,
   readThemeFolder,
   readThemeSources,
   readThemeTweaksFolder,
@@ -55,20 +54,17 @@ async function createStoreEnv(root: string, initialChosen = BUILTIN_THEME_ID) {
   const dir = join(root, 'themes')
   const tweaksDir = join(root, 'theme-tweaks')
   const sourcesFile = join(root, 'theme-sources.json')
-  const pluginFile = join(root, 'plugin-themes.json')
   let chosen = initialChosen
   let changedCalls = 0
   const store = new ThemeStore(
     await readThemeFolder(dir),
     await readThemeSources(sourcesFile),
-    await readPluginThemes(pluginFile),
     chosen,
     {
       dir,
       tweaksDir,
       initialTweaks: await readThemeTweaksFolder(tweaksDir),
       sourcesFile,
-      pluginFile,
       select: (id) => {
         chosen = id
         store.choose(id)
@@ -82,7 +78,6 @@ async function createStoreEnv(root: string, initialChosen = BUILTIN_THEME_ID) {
     dir,
     tweaksDir,
     sourcesFile,
-    pluginFile,
     store,
     getChosen: () => chosen,
     getChangedCalls: () => changedCalls,

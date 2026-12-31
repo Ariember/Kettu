@@ -13,7 +13,7 @@ In [upstream Kettu v0.1.13](https://github.com/KettuAI/Kettu/releases/tag/v0.1.1
 - Diffs, Git status and pull requests, GitHub references in replies, the Files pane in tabs, a terminal for each session, and a built-in browser that agents can drive
 - Artifacts: pages, documents, slides and canvases with their versions, comments the agent reads, exports to Word and PowerPoint, and pages published to kettu.page, private, behind an access code or public
 - Mobile devices beside the session, for you and the agent, and computer use once you turn it on
-- Routines, usage and cost with each account's plan limits, the Marketplace for plugins, skills, MCP servers and workflows, and one command palette for everything
+- Routines, usage and cost with each account's plan limits, the Marketplace for skills, MCP servers and workflows, and one command palette for everything
 - Your sessions everywhere: any browser at app.kettu.sh through the Kettu relay, your own network without an account, another computer's Kettu, and development machines added over SSH, all end-to-end encrypted
 - The iPhone and iPad app, in [public beta on TestFlight](https://testflight.apple.com/join/zsbFyAPQ)
 - Light and dark modes, themes, English and Simplified Chinese, and problem reports sent from the app
@@ -54,18 +54,17 @@ The host includes session reminders, project folder changes, bot groups, workflo
 
 - [x] Show thinking estimates and measured generation speed while a turn runs. Keep estimates out of billed usage.
 - [x] Preview diagram pages in both themes, support page-scoped comments/jumps and export the selected page to SVG or Mermaid.
-- [x] Complete the native controls for reminders, moving projects, bot groups, interactive workflow questions, side-by-side Diff preview with change stepping, Windows system UI font default (`Segoe UI`, with `Inter` selectable), Git shortcut customization, and synced Windows settings (`close-window`, `effort-translated`, `plugin-kinds`, `toolbar-pin`, `notifications.subSessions`, `remoteDesktop.shareClipboard`).
+- [x] Complete the native controls for reminders, moving projects, bot groups, interactive workflow questions, side-by-side Diff preview with change stepping, Windows system UI font default (`Segoe UI`, with `Inter` selectable), Git shortcut customization, and synced Windows settings (`close-window`, `effort-translated`, `toolbar-pin`, `notifications.subSessions`, `remoteDesktop.shareClipboard`).
 
 **Desktop integration**
 
-- [x] [Plugin system](native/desktop/preview/live-plugin-system.ts). Windows uses its native worker for global shortcuts and notification actions.
 - [x] [Files](native/desktop/src/files_live/viewer.rs). Project tabs can play and seek through supported audio and video up to 128 MiB. PDF.js renders individual pages, including scans, for PDFs up to 25 MB. The existing waveform, metadata and text previews remain available.
-- [ ] HTML surfaces. Windows embeds offline WebView2 interactive cards, custom plugin pages and file viewers in the conversation or panel. Verify keyboard focus, scrolling, resizing and overlays in live sessions.
+- [ ] HTML surfaces. Windows embeds offline WebView2 interactive cards and file viewers in the conversation or panel. Verify keyboard focus, scrolling, resizing and overlays in live sessions.
 - [ ] Visual details. Bot chat tabs scroll horizontally and the Marketplace uses narrower list pages. Compare fonts, motion and focus in the Marketplace, Bot conversations, settings and the workbench in both languages, themes and window sizes on Windows.
 
 **Implemented paths that still need manual live confirmation**
 
-- [ ] Marketplace. Earlier isolated runs exercised public downloads, installation, execution, disabling, removal and restart. Confirm final installed-state and management links for skills, MCP servers and workflows, remote catalog settings, plugin upgrades and signed-in publishing. Marketplace themes and Bot avatar packs are out of scope.
+- [ ] Marketplace. Confirm final installed-state and management links for skills, MCP servers and workflows, remote catalog settings and signed-in publishing. Marketplace themes and Bot avatar packs are out of scope.
 - [ ] Bots. Local channel setup, memory, projects and restart were exercised earlier. Confirm project-by-project grants and read-level selection, cross-host same-name `@` targets, attachment transfer, failed-transfer cleanup, reconnects and real channel delivery.
 - [ ] Other services. Confirm cloud login and sync, SSH and relay workspaces, device streaming and control, desktop sharing, sleep and resume, artifact export, Git sub-repositories, MCP, workflows and routines against live endpoints on the final build.
 - [x] Automated Windows build & test status. Windows CI checks pass across Rust (`native/host-kernel`, `native/desktop` `fmt`/`clippy`/`test`/`build`), TypeScript (`lint`, `format:check`, `typecheck`, `test:unit`, `test:integration`, `build:services`) and the GPUI desktop preview verification suites (`preview/verify.mjs` plus reminders, folder changes, bot groups, workflow questions and diagrams). Visual matrix and NSIS installer packaging checks remain for release verification.

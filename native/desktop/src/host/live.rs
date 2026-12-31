@@ -218,9 +218,23 @@ pub(super) struct Failure {
     entry: Option<String>,
 }
 
+impl Failure {
+    pub(super) fn add_project(id: usize, error: &str) -> Self {
+        Self {
+            id,
+            action: "addproject".into(),
+            error: error.into(),
+            token: None,
+            epoch: None,
+            entry: None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Live {
     pub(crate) startup: Option<gpui::Task<()>>,
+    deferred_empty_cleanup: bool,
     pub(super) visibility: Option<gpui::Task<()>>,
     #[cfg(feature = "visual-tests")]
     pub(super) isolated_profile: Option<std::path::PathBuf>,
@@ -1000,9 +1014,13 @@ impl Workbench {
                     // A new sidecar has validated the directory. Keep the existing UI
                     // selection, epochs and drafts, and resume deferred subscriptions.
                     host.native = false;
+                    let cleanup = std::mem::take(&mut live.deferred_empty_cleanup);
                     live.update_project_catalog(projects)?;
                     self.update_session_catalog(sessions, window, cx)?;
                     self.sync_live_sessions(cx);
+                    if cleanup {
+                        self.remove_empty_sessions(cx);
+                    }
                     self.load_live_account(cx);
                     self.load_live_hosting(cx);
                     self.ensure_session_browser_overview(cx);
@@ -1012,6 +1030,9 @@ impl Workbench {
                     if self.onboarding.is_some() {
                         self.ensure_onboarding_migration_detect(cx);
                     }
+                    // The cold snapshot cannot see quotas held by live agents.
+                    self.live_usage.limits_loaded = false;
+                    self.live_usage.external_dirty = true;
                     self.ensure_live_plan_limits_loaded(cx);
                     self.refresh_live_agents_overview(cx);
                     self.ensure_draft_options(cx);
@@ -1019,10 +1040,13 @@ impl Workbench {
                 }
                 live.update_project_catalog(projects)?;
                 host.ready = true;
+                live.deferred_empty_cleanup = host.native;
                 let selected = live.startup_project.clone();
                 self.update_session_catalog(sessions, window, cx)?;
                 self.sync_live_sessions(cx);
-                self.remove_empty_sessions(cx);
+                if !self.native_host() {
+                    self.remove_empty_sessions(cx);
+                }
                 if let Some((id, path)) = selected
                     && !self.send_host_for(id, Request::AddProject { path }, cx)
                 {

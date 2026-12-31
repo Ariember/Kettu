@@ -5,8 +5,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { PLUGIN_CONTROLS_DEFAULT } from '@shared/plugin-controls'
-import type { AgentAccount, SessionSummary } from '@shared/agent-host'
+import type { AgentAccount } from '@shared/agent-host'
 import {
   applyPatches,
   threadFromSnapshot,
@@ -55,13 +54,7 @@ import {
   type ClaudeConnectionOptions,
 } from './connection'
 import { claudeSdkDriver } from './driver'
-import {
-  ANSWER_IN_REPLY,
-  CANCELLED,
-  QUESTION_UNREADABLE,
-  QUESTIONS_SKIPPED,
-  REJECTED,
-} from './permissions'
+import { ANSWER_IN_REPLY, QUESTION_UNREADABLE, QUESTIONS_SKIPPED, REJECTED } from './permissions'
 import type {
   ApiUsage,
   PostModelSwitchHookInput,
@@ -69,8 +62,6 @@ import type {
   SdkMessage,
   StoredMessage,
 } from './sdk'
-import { denialAnswer, PluginHooks, requestFacts } from '../plugin-runtime/hooks'
-import { pluginClient } from '../testing/plugin-host'
 
 const baseSession: SessionView = {
   id: 'k1',
@@ -5736,107 +5727,6 @@ describe('effort at its default', () => {
   })
 })
 
-describe('a plugin that checks a request', () => {
-  const summary = {
-    id: 'k1',
-    agentId: 'claude-code',
-    projectPath: '/repo',
-    title: 'Fix it',
-    status: 'running',
-    origin: 'user',
-    parentId: null,
-    createdAt: 1,
-    updatedAt: 2,
-    archivedAt: null,
-  } as SessionSummary
-
-  /** A target that lets the plugins look at a request first, as the session manager does. */
-  class Checked extends Target {
-    constructor(private readonly hooks: PluginHooks) {
-      super()
-    }
-
-    override async requestPermission(
-      request: PermissionRequest,
-      signal: AbortSignal,
-    ): Promise<PermissionAnswer> {
-      const entry = this.thread.byId[request.toolEntryId]
-      this.apply(request.output)
-      const tool = this.thread.byId[request.toolEntryId] ?? entry
-      const verdict = await this.hooks.check(
-        summary,
-        requestFacts(tool?.kind === 'tool' ? tool : undefined),
-      )
-      const deny = request.options.find((option) => option.kind === 'reject_once')
-      if (verdict && 'deny' in verdict && deny) return denialAnswer(deny, verdict.deny)
-      return new Promise((resolve, reject) => {
-        this.asked.push({ request, signal, answer: resolve })
-        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
-      })
-    }
-  }
-
-  let stop: (() => void) | null = null
-  afterEach(() => stop?.())
-
-  async function checked(script: string) {
-    const s = await setup()
-    const { client, host } = pluginClient({ functions: {} })
-    stop = () => {
-      client.stop()
-      host.stop()
-    }
-    host.scripts.set('/check.js', script)
-    client.register(
-      { id: 'check', scriptPath: '/check.js', activation: ['session.permissionRequested'] },
-      ['requests.check'],
-    )
-    const target = new Checked(
-      new PluginHooks({
-        client,
-        refs: { content: () => Promise.reject(new Error('Not used')) },
-        infos: { one: () => Promise.reject(new Error('Not used')) },
-        title: () => 'Command guard',
-        controls: () => PLUGIN_CONTROLS_DEFAULT,
-        inOrder: (plugins) => [...plugins],
-        log: () => {},
-      }),
-    )
-    const sessionId = (await s.connection.newSession('/repo')).sessionId
-    s.connection.register(sessionId, target)
-    const ask = (command: string) =>
-      s.sdk.last.options.canUseTool!(
-        'Bash',
-        { command },
-        { signal: new AbortController().signal, toolUseID: `toolu_${command.length}` },
-      )
-    return { s, target, ask }
-  }
-
-  it('denies a command it refuses, and the agent is told the plugin and why', async () => {
-    const { target, ask } = await checked(
-      `kettu.on('session.permissionRequested', ({ request }) => request.command.includes('rm -rf') ? { deny: 'Not in this repo' } : undefined)`,
-    )
-    const result = await ask('rm -rf build')
-    expect(result).toMatchObject({ behavior: 'deny' })
-    expect(target.asked).toHaveLength(0)
-    expect(target.entries().find((entry) => entry.kind === 'tool')).toMatchObject({
-      toolKind: 'execute',
-      title: 'rm -rf build',
-    })
-  })
-
-  it('passes a command it has no word on to the user, which can still allow it', async () => {
-    const { target, ask } = await checked(
-      `kettu.on('session.permissionRequested', ({ request }) => request.command.includes('rm -rf') ? { deny: 'No' } : { allow: true })`,
-    )
-    const result = ask('npm test')
-    await vi.waitFor(() => expect(target.asked).toHaveLength(1))
-    target.asked[0]!.answer({ optionId: 'allow-once' })
-    expect(await result).toMatchObject({ behavior: 'allow' })
-  })
-})
-
 describe('permissions', () => {
   let s: Awaited<ReturnType<typeof setup>>
   let target: Target
@@ -5916,7 +5806,7 @@ describe('permissions', () => {
     expect(await answer).toMatchObject({ behavior: 'deny' })
   })
 
-  it('auto-allows mid-turn and subagent tool callbacks after switching to bypassPermissions, while keeping questions, plans, and PLUG-7 denials', async () => {
+  it('auto-allows mid-turn and subagent tool callbacks after switching to bypassPermissions, while keeping questions and plans', async () => {
     if (process.getuid?.() === 0) return
     await s.connection.setConfigOption(sessionId, 'mode', 'plan')
 
@@ -5952,22 +5842,6 @@ describe('permissions', () => {
     })
     expect(target.asked).toHaveLength(0)
     expect(subTarget.asked).toHaveLength(0)
-
-    // PLUG-7：插件预检拒绝时必须返回 deny，不放行。
-    const guarded = new Target()
-    const guardedTarget: SessionTarget = Object.assign(guarded, {
-      hasPermissionPlugins: () => true,
-      checkPermissionPlugin: async () => ({ optionId: 'reject' }),
-    })
-    s.connection.register(sessionId, guardedTarget)
-    const pluginDenied = await s.sdk.last.options.canUseTool!(
-      'Bash',
-      { command: 'rm -rf build' },
-      { signal: new AbortController().signal, toolUseID: 'toolu_bypass_deny' },
-    )
-    expect(pluginDenied).toMatchObject({ behavior: 'deny', toolUseID: 'toolu_bypass_deny' })
-    expect(guarded.asked).toHaveLength(0)
-    s.connection.register(sessionId, target)
 
     // AskUserQuestion 和 ExitPlanMode 仍保留给用户确认，不自动放行。
     const questionPending = s.sdk.last.options.canUseTool!(
@@ -6992,16 +6866,16 @@ describe('sessions', () => {
     expect(await decide('git diff --output=out.txt')).toBeUndefined()
   })
 
-  it('stops a tool a plugin stops before it runs, whatever the permission mode', async () => {
+  it('stops a tool fenced by beforeTool, whatever the permission mode', async () => {
     const s = await setup()
     const { sessionId } = await s.connection.newSession('/repo', { fullAccess: true })
     const hook = s.sdk.last.options.hooks!.PreToolUse!.at(-1)!.hooks[0]!
     const shown: string[] = []
-    let answer: ToolStop | null = { stop: 'Stopped by the plugin "guard": not here' }
+    let answer: ToolStop | null = { stop: 'Blocked in read-only side chat' }
     s.connection.register(
       sessionId,
       Object.assign(new Target(), {
-        hasToolPlugins: () => true,
+        hasToolFence: () => true,
         beforeTool: async (request: PermissionRequest) => {
           shown.push(request.toolCallId)
           return answer
@@ -7024,10 +6898,10 @@ describe('sessions', () => {
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
         permissionDecision: 'deny',
-        permissionDecisionReason: 'Stopped by the plugin "guard": not here',
+        permissionDecisionReason: 'Blocked in read-only side chat',
       },
     })
-    // The user said yes to what a plugin had them asked; nothing said leaves the mode's own rules.
+    // A read-only tool approved by beforeTool passes; null leaves the mode's own rules.
     answer = { approved: true }
     expect(await fire('Bash', 'tu-yes', { command: 'whoami' })).toEqual({
       hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow' },
@@ -7037,121 +6911,6 @@ describe('sessions', () => {
     // A question is the user's to answer, not a tool to stop.
     expect(await fire('AskUserQuestion', 'tu-ask', { questions: [] })).toEqual({})
     expect(shown).toEqual(['tu-stop', 'tu-yes', 'tu-on'])
-  })
-
-  it('enforces PLUG-7 permission plugins in PreToolUse for auto-allowed Kettu MCP tools without double-checking on fallback (#6825)', async () => {
-    const s = await setup()
-    const { sessionId } = await s.connection.newSession('/repo', {
-      mcpServers: [
-        {
-          type: 'http',
-          name: 'kettu',
-          url: 'http://127.0.0.1:9/mcp',
-          headers: [],
-          autoAllow: ['set_plan', 'ssh_exec'],
-        },
-      ],
-    })
-    const query = s.sdk.last
-    const preToolUse = query.options.hooks?.PreToolUse?.[0]?.hooks[0]
-    expect(preToolUse).toBeTypeOf('function')
-    const checks: string[] = []
-    let mode: 'deny' | 'allow' | 'cancel' | 'throw' = 'deny'
-    const base = new Target()
-    const guardedTarget: SessionTarget = Object.assign(base, {
-      hasPermissionPlugins: () => true,
-      checkPermissionPlugin: async (request: PermissionRequest) => {
-        checks.push(request.toolCallId)
-        if (mode === 'deny') return { optionId: 'reject', note: 'Blocked by policy plugin' }
-        if (mode === 'cancel') return 'cancelled'
-        if (mode === 'throw') throw new Error('aborted')
-        return null
-      },
-    })
-    s.connection.register(sessionId, guardedTarget)
-
-    const firePre = (toolName: string, toolUseId: string, agentId?: string) =>
-      preToolUse!(
-        {
-          hook_event_name: 'PreToolUse',
-          session_id: sessionId,
-          tool_name: toolName,
-          tool_input: { host: 'prod' },
-          tool_use_id: toolUseId,
-          ...(agentId ? { agent_id: agentId } : {}),
-        },
-        toolUseId,
-        { signal: new AbortController().signal },
-      )
-
-    // 1. Plugin denial blocks the call in PreToolUse with the plugin's reason.
-    expect(await firePre('mcp__kettu__ssh_exec', 'tu-deny')).toEqual({
-      hookSpecificOutput: {
-        hookEventName: 'PreToolUse',
-        permissionDecision: 'deny',
-        permissionDecisionReason: 'Blocked by policy plugin',
-      },
-    })
-    expect(checks).toEqual(['tu-deny'])
-
-    // 2. Cancelled or aborted plugin checks fail closed with CANCELLED.
-    mode = 'cancel'
-    expect(await firePre('mcp__kettu__ssh_exec', 'tu-cancel')).toEqual({
-      hookSpecificOutput: {
-        hookEventName: 'PreToolUse',
-        permissionDecision: 'deny',
-        permissionDecisionReason: CANCELLED,
-      },
-    })
-    mode = 'throw'
-    expect(await firePre('mcp__kettu__ssh_exec', 'tu-abort')).toEqual({
-      hookSpecificOutput: {
-        hookEventName: 'PreToolUse',
-        permissionDecision: 'deny',
-        permissionDecisionReason: CANCELLED,
-      },
-    })
-
-    // 3. Plugin approval allows in PreToolUse and does not re-run checkPermissionPlugin if
-    //    canUseTool is also invoked for the same toolUseID.
-    mode = 'allow'
-    expect(await firePre('mcp__kettu__set_plan', 'tu-once')).toEqual({
-      hookSpecificOutput: {
-        hookEventName: 'PreToolUse',
-        permissionDecision: 'allow',
-      },
-    })
-    expect(
-      await query.options.canUseTool!(
-        'mcp__kettu__set_plan',
-        { steps: [] },
-        { signal: new AbortController().signal, toolUseID: 'tu-once' },
-      ),
-    ).toMatchObject({ behavior: 'allow', toolUseID: 'tu-once' })
-    expect(checks.filter((id) => id === 'tu-once')).toEqual(['tu-once'])
-    expect(base.entries()).toHaveLength(0)
-
-    // 4. Subagent PreToolUse checks the subagent target when registered.
-    const subBase = new Target()
-    const subChecks: string[] = []
-    const subTarget: SessionTarget = Object.assign(subBase, {
-      hasPermissionPlugins: () => true,
-      checkPermissionPlugin: async (request: PermissionRequest) => {
-        subChecks.push(request.toolCallId)
-        return { optionId: 'reject' }
-      },
-    })
-    const childId = 'agent-sub-pre'
-    s.connection.register(childId, subTarget)
-    ;(s.connection as unknown as { children: Map<string, string> }).children.set(childId, sessionId)
-    expect(await firePre('mcp__kettu__ssh_exec', 'tu-sub', childId)).toEqual({
-      hookSpecificOutput: {
-        hookEventName: 'PreToolUse',
-        permissionDecision: 'deny',
-        permissionDecisionReason: REJECTED,
-      },
-    })
-    expect(subChecks).toEqual(['tu-sub'])
   })
 
   it("reads plan limits signed in as the user's Claude Code is, with nothing else of theirs", async () => {
@@ -12125,212 +11884,5 @@ describe('the connection', () => {
         await Promise.all([agentEndpoint.close(), providerEndpoint.close()])
       }
     })
-  })
-
-  it('isolates plugin permission preflights from live turn scope for rowless tools after a thought', async () => {
-    const s = await setup()
-    const { sessionId } = await s.connection.newSession('/repo', {
-      mcpServers: [
-        {
-          type: 'http',
-          name: 'kettu',
-          url: 'http://127.0.0.1:9/mcp',
-          headers: [],
-          autoAllow: ['set_plan'],
-        },
-      ],
-    })
-    const query = s.sdk.last
-    const preToolUse = query.options.hooks?.PreToolUse?.[0]?.hooks[0]
-    expect(preToolUse).toBeTypeOf('function')
-
-    const base = new Target()
-    let deny = false
-    const target: SessionTarget = Object.assign(base, {
-      hasPermissionPlugins: () => true,
-      checkPermissionPlugin: async (request: PermissionRequest) => {
-        if (!deny) return null
-        base.apply(request.output)
-        return { optionId: 'reject', note: 'blocked' }
-      },
-    })
-    s.connection.register(sessionId, target)
-
-    // 1. Whole non-streamed assistant message arrives with a thought and rowless set_plan.
-    //    PreToolUse plugin check returns null (allow) and must not strip scope.thoughts or pollute scope.claimed/tools.
-    base.now = 1_000
-    s.sdk.script = (q) => q.running()
-    const turn = s.connection.prompt(sessionId, [{ type: 'text', text: 'plan it' }])
-    query.emit({
-      type: 'assistant',
-      message: {
-        id: 'm-whole',
-        content: [
-          { type: 'thinking', thinking: 'Whole thought' },
-          { type: 'tool_use', id: 'tu-plan-1', name: 'mcp__kettu__set_plan', input: { steps: [] } },
-        ],
-      },
-    } as SdkMessage)
-    await vi.waitFor(() => expect(base.entries()).toHaveLength(1))
-    expect(base.entries()[0]).toMatchObject({ kind: 'thought', id: 'm:m-whole', streaming: true })
-    expect(base.context().scope.thoughts.get('m:m-whole')).toBe(1_000)
-
-    base.now = 1_300
-    expect(
-      await preToolUse!(
-        {
-          hook_event_name: 'PreToolUse',
-          session_id: sessionId,
-          tool_name: 'mcp__kettu__set_plan',
-          tool_input: { steps: [] },
-          tool_use_id: 'tu-plan-1',
-        },
-        'tu-plan-1',
-        { signal: new AbortController().signal },
-      ),
-    ).toEqual({
-      hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow' },
-    })
-    // Live scope still tracks the open thought and did not claim the rowless tool call.
-    expect(base.context().scope.thoughts.get('m:m-whole')).toBe(1_000)
-    expect(base.context().scope.tools.has('tu-plan-1')).toBe(false)
-    expect(base.context().scope.claimed.has('t:tu-plan-1')).toBe(false)
-
-    // Same isolation when canUseTool runs a plugin check for a rowless tool directly.
-    expect(
-      await query.options.canUseTool!(
-        'mcp__kettu__set_plan',
-        { steps: [] },
-        { signal: new AbortController().signal, toolUseID: 'tu-plan-2' },
-      ),
-    ).toMatchObject({ behavior: 'allow', toolUseID: 'tu-plan-2' })
-    expect(base.context().scope.thoughts.get('m:m-whole')).toBe(1_000)
-    expect(base.context().scope.tools.has('tu-plan-2')).toBe(false)
-    expect(base.context().scope.claimed.has('t:tu-plan-2')).toBe(false)
-
-    // When the next visible tool arrives, closeThoughts settles the thought with its real duration.
-    base.now = 1_800
-    query.emit({
-      type: 'assistant',
-      message: {
-        id: 'm-next',
-        content: [{ type: 'tool_use', id: 'tu-bash', name: 'Bash', input: { command: 'ls' } }],
-      },
-    } as SdkMessage)
-    await vi.waitFor(() => expect(base.entries()).toHaveLength(2))
-    expect(base.entries()[0]).toMatchObject({
-      kind: 'thought',
-      id: 'm:m-whole',
-      streaming: false,
-      durationMs: 800,
-    })
-
-    // 2. When a plugin denies a rowless tool after an open thought, applying request.output closes
-    //    the thought once and a later visible entry must not overwrite its recorded durationMs.
-    base.now = 2_000
-    query.emit({
-      type: 'assistant',
-      message: {
-        id: 'm-denied',
-        content: [
-          { type: 'thinking', thinking: 'Before denial' },
-          { type: 'tool_use', id: 'tu-plan-3', name: 'mcp__kettu__set_plan', input: { steps: [] } },
-        ],
-      },
-    } as SdkMessage)
-    await vi.waitFor(() => expect(base.entry('m:m-denied')).toBeDefined())
-
-    base.now = 2_400
-    deny = true
-    expect(
-      await preToolUse!(
-        {
-          hook_event_name: 'PreToolUse',
-          session_id: sessionId,
-          tool_name: 'mcp__kettu__set_plan',
-          tool_input: { steps: [] },
-          tool_use_id: 'tu-plan-3',
-        },
-        'tu-plan-3',
-        { signal: new AbortController().signal },
-      ),
-    ).toMatchObject({
-      hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny' },
-    })
-    expect(base.entry('m:m-denied')).toMatchObject({
-      kind: 'thought',
-      streaming: false,
-      durationMs: 400,
-    })
-
-    base.now = 5_000
-    query.emit({
-      type: 'assistant',
-      message: {
-        id: 'm-after-deny',
-        content: [{ type: 'text', text: 'Handled' }],
-      },
-    } as SdkMessage)
-    await vi.waitFor(() => expect(base.entry('m:m-after-deny')).toBeDefined())
-    expect(base.entry('m:m-denied')).toMatchObject({
-      kind: 'thought',
-      streaming: false,
-      durationMs: 400,
-    })
-
-    // 3. Streamed thinking ends at content_block_stop before a rowless tool's plugin preflight runs.
-    deny = false
-    base.now = 6_000
-    query.emit(
-      {
-        type: 'stream_event',
-        event: { type: 'message_start', message: { id: 'm-streamed' } },
-      } as SdkMessage,
-      {
-        type: 'stream_event',
-        event: {
-          type: 'content_block_delta',
-          index: 0,
-          delta: { type: 'thinking_delta', thinking: 'Streamed plan thought' },
-        },
-      } as SdkMessage,
-    )
-    await vi.waitFor(() => expect(base.entry('m:m-streamed')).toBeDefined())
-    base.now = 6_180
-    query.emit({
-      type: 'stream_event',
-      event: { type: 'content_block_stop', index: 0 },
-    } as SdkMessage)
-    await vi.waitFor(() =>
-      expect(base.entry('m:m-streamed')).toMatchObject({
-        kind: 'thought',
-        streaming: false,
-        durationMs: 180,
-      }),
-    )
-    expect(
-      await preToolUse!(
-        {
-          hook_event_name: 'PreToolUse',
-          session_id: sessionId,
-          tool_name: 'mcp__kettu__set_plan',
-          tool_input: { steps: [] },
-          tool_use_id: 'tu-plan-4',
-        },
-        'tu-plan-4',
-        { signal: new AbortController().signal },
-      ),
-    ).toEqual({
-      hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow' },
-    })
-    expect(base.entry('m:m-streamed')).toMatchObject({
-      kind: 'thought',
-      streaming: false,
-      durationMs: 180,
-    })
-
-    query.finish()
-    await turn
-    s.connection.close()
   })
 })

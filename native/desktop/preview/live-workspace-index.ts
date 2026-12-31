@@ -31,10 +31,6 @@ import {
 } from '@shared/global-search'
 import { redactLogText } from '@shared/log/process-log'
 import { markdownFirstLine } from '@shared/markdown-line'
-import { PLUGIN_SEARCH_LIMITS, type PluginSlotSearchResult } from '@shared/plugin-slot-content'
-import { PLUGIN_SLOT_ENTRY_ID } from '@shared/plugin-slots'
-import { PLUGIN_VIEW_ID, type PluginViewErrorCode } from '@shared/plugin-views'
-import { pluginState, type InstalledKettuPlugin } from '@shared/plugins'
 import { PortRequestError } from '@shared/port-rpc'
 import { forbiddenToDevices } from '@shared/remote/allow-list'
 import type { RoutineView } from '@shared/routines'
@@ -52,13 +48,6 @@ const MAX_ITEM_ID_CHARS = 1024
 const MAX_TEXT_CHARS = 2_000
 const MAX_INDEX_ITEMS = 5_000
 const MAX_ARCHIVED_SESSIONS = 100
-const MAX_PLUGIN_SLOTS_PER_PLUGIN = 32
-const MAX_PLUGIN_SEARCH_ROWS = 20
-const MAX_PLUGIN_ROW_ID_CHARS = 160
-const MAX_PLUGIN_TITLE_CHARS = 200
-const MAX_PLUGIN_SUBTITLE_CHARS = 300
-const MAX_PLUGIN_URL_CHARS = 2_000
-const MAX_PLUGIN_PARAM_KEYS = 32
 
 const REMOTE_HOST_ONLY_METHODS: ReadonlySet<string> = new Set<HostMethod>([
   'media.authorize',
@@ -67,9 +56,9 @@ const REMOTE_HOST_ONLY_METHODS: ReadonlySet<string> = new Set<HostMethod>([
 ])
 
 export type WorkspaceResourceKind =
-  'sessions' | 'tasks' | 'routines' | 'artifacts' | 'bots' | 'plugins' | 'projects' | 'workflows'
+  'sessions' | 'tasks' | 'routines' | 'artifacts' | 'bots' | 'projects' | 'workflows'
 
-export type WorkspaceItemTarget = WorkspaceResourceKind | 'plugin_result'
+export type WorkspaceItemTarget = WorkspaceResourceKind
 
 export type WorkspacePageKind = WorkspaceResourceKind | 'conversations' | 'search'
 
@@ -83,13 +72,6 @@ export interface WorkspacePageItem {
   archived?: boolean
   updatedAt?: number
   target?: WorkspaceItemTarget
-  pluginId?: string
-  entryId?: string
-  rowId?: string
-  view?: string
-  params?: Record<string, string>
-  url?: string
-  openHome?: boolean
 }
 
 export interface WorkspacePageResponse {
@@ -124,13 +106,6 @@ interface ParsedWorkspacePageRequest {
   includeArchived: boolean
 }
 
-interface RemotePluginSearchSource {
-  pluginId: string
-  pluginTitle: string
-  entryId: string
-  entryTitle: string
-}
-
 interface IndexedEntry extends SearchableEntry {
   item: WorkspacePageItem
 }
@@ -139,7 +114,6 @@ interface HostCache {
   generation: number
   kinds: Map<WorkspaceResourceKind, IndexedEntry[]>
   inFlight: Map<WorkspaceResourceKind, Promise<IndexedEntry[]>>
-  searchSources?: RemotePluginSearchSource[]
 }
 
 const WORKSPACE_PAGE_KEYS = new Set([
@@ -157,7 +131,6 @@ const RESOURCE_KINDS: readonly WorkspaceResourceKind[] = [
   'routines',
   'artifacts',
   'bots',
-  'plugins',
   'projects',
   'workflows',
 ]
@@ -192,10 +165,8 @@ const TARGET_SEARCH_KIND: Readonly<Record<WorkspaceItemTarget, GlobalSearchKind>
   routines: 'routine',
   artifacts: 'artifact',
   bots: 'bot',
-  plugins: 'pluginAction',
   projects: 'project',
   workflows: 'workflow',
-  plugin_result: 'pluginAction',
 }
 
 const TARGET_ORDER: Readonly<Record<WorkspaceItemTarget, number>> = {
@@ -206,8 +177,6 @@ const TARGET_ORDER: Readonly<Record<WorkspaceItemTarget, number>> = {
   artifacts: 4,
   routines: 5,
   projects: 6,
-  plugins: 7,
-  plugin_result: 8,
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -400,28 +369,6 @@ function pickWorkflowLocale(
 
 function isFakeAgentId(value: unknown): boolean {
   return typeof value === 'string' && (value === 'fake' || value.startsWith('fake~'))
-}
-
-function pickLocalizedText(
-  map: Record<string, string> | undefined,
-  locale: string,
-): string | undefined {
-  if (!isRecord(map)) return undefined
-  const exact = map[locale]
-  if (typeof exact === 'string' && exact.trim()) return cleanDisplayText(exact)
-  const base = locale.split('-')[0]
-  if (base) {
-    for (const [key, value] of Object.entries(map)) {
-      if (
-        (key === base || key.toLowerCase().startsWith(`${base.toLowerCase()}-`)) &&
-        typeof value === 'string' &&
-        value.trim()
-      ) {
-        return cleanDisplayText(value)
-      }
-    }
-  }
-  return undefined
 }
 
 function projectSessionEntry(raw: unknown, allowArchived = false): IndexedEntry | null {
@@ -699,71 +646,6 @@ function projectBotEntry(raw: unknown): IndexedEntry | null {
   }
 }
 
-function projectPluginEntry(raw: unknown, locale: string): IndexedEntry | null {
-  if (!isRecord(raw)) return null
-  const plugin = raw as unknown as InstalledKettuPlugin
-  const id = cleanHostItemId(plugin.id)
-  if (!id) return null
-  const contents = isRecord(plugin.contents) ? plugin.contents : null
-  const title =
-    (contents ? pickLocalizedText(contents.titles, locale) : undefined) ??
-    (contents ? cleanDisplayText(contents.title) : undefined) ??
-    (contents ? cleanDisplayText(contents.name) : undefined) ??
-    id
-  const description =
-    (contents ? pickLocalizedText(contents.descriptions, locale) : undefined) ??
-    (contents ? cleanDisplayText(contents.description) : undefined) ??
-    cleanDisplayText(plugin.status) ??
-    cleanDisplayText(plugin.origin)
-  let status: string | undefined
-  if (contents) {
-    try {
-      status = pluginState(plugin)
-    } catch {
-      status = plugin.enabled ? 'ready' : 'off'
-    }
-  } else {
-    status = plugin.enabled ? 'ready' : 'off'
-  }
-  const unread =
-    status === 'needsSetup' ||
-    status === 'error' ||
-    status === 'recalled' ||
-    (plugin.held !== null && plugin.held !== undefined)
-  const updatedAt = cleanTimestamp(plugin.updatedAt) ?? cleanTimestamp(plugin.installedAt)
-  const tags =
-    contents && Array.isArray(contents.tags)
-      ? contents.tags.filter((t) => typeof t === 'string')
-      : []
-  const item: WorkspacePageItem = {
-    id,
-    title,
-    ...(description ? { description } : {}),
-    ...(status ? { status } : {}),
-    ...(unread ? { unread: true } : {}),
-    ...(updatedAt !== undefined ? { updatedAt } : {}),
-    target: 'plugins',
-  }
-  return {
-    kind: TARGET_SEARCH_KIND.plugins,
-    title,
-    primary: haystackOf(title, contents ? cleanDisplayText(contents.name) : undefined),
-    exactTerms: [
-      foldText(title),
-      ...(contents && typeof contents.name === 'string' ? [foldText(contents.name)] : []),
-    ].filter(Boolean),
-    haystack: haystackOf(
-      title,
-      contents ? cleanDisplayText(contents.name) : undefined,
-      description,
-      cleanDisplayText(plugin.origin),
-      ...tags,
-    ),
-    at: updatedAt ?? 0,
-    item,
-  }
-}
-
 function projectProjectEntry(raw: unknown): IndexedEntry | null {
   if (!isRecord(raw)) return null
   const project = raw as unknown as Project
@@ -836,178 +718,6 @@ function projectWorkflowEntry(raw: unknown, locale: string): IndexedEntry | null
     at: updatedAt ?? 0,
     item,
   }
-}
-
-function sanitizePluginUrl(raw: unknown): string | undefined {
-  if (typeof raw !== 'string') return undefined
-  const trimmed = raw.trim()
-  if (!trimmed || trimmed.length > MAX_PLUGIN_URL_CHARS || hasControlOrSurrogate(trimmed)) {
-    return undefined
-  }
-  const lower = trimmed.toLowerCase()
-  return lower.startsWith('https://') || lower.startsWith('http://') ? trimmed : undefined
-}
-
-function sanitizePluginParams(raw: unknown): Record<string, string> | undefined {
-  if (!isRecord(raw)) return undefined
-  const out: Record<string, string> = {}
-  let count = 0
-  for (const [k, v] of Object.entries(raw)) {
-    if (count >= MAX_PLUGIN_PARAM_KEYS) break
-    if (!k || k.length > 64 || hasControlOrSurrogate(k) || typeof v !== 'string') continue
-    const cleanVal = cleanDisplayText(v)
-    if (cleanVal === undefined && v !== '') continue
-    out[k] = cleanVal ?? ''
-    count += 1
-  }
-  return count > 0 ? out : undefined
-}
-
-function extractPluginSearchSources(
-  rawList: readonly unknown[],
-  locale: string,
-): RemotePluginSearchSource[] {
-  const sources: RemotePluginSearchSource[] = []
-  const seen = new Set<string>()
-  for (const raw of rawList.slice(0, MAX_INDEX_ITEMS)) {
-    if (!isRecord(raw)) continue
-    const plugin = raw as unknown as InstalledKettuPlugin
-    const pluginId = cleanHostItemId(plugin.id)
-    if (!pluginId || !plugin.enabled) continue
-    const contents = isRecord(plugin.contents) ? plugin.contents : null
-    if (!contents || !Array.isArray(contents.slots) || contents.slots.length === 0) continue
-    const normalizedForState: InstalledKettuPlugin = {
-      ...plugin,
-      contents: {
-        ...plugin.contents,
-        settings: Array.isArray(contents.settings) ? contents.settings : [],
-      },
-    }
-    try {
-      if (pluginState(normalizedForState) !== 'ready') continue
-    } catch {
-      continue
-    }
-    const pluginTitle =
-      pickLocalizedText(contents.titles, locale) ??
-      cleanDisplayText(contents.title) ??
-      cleanDisplayText(contents.name) ??
-      pluginId
-    for (const rawDecl of contents.slots.slice(0, MAX_PLUGIN_SLOTS_PER_PLUGIN)) {
-      if (!isRecord(rawDecl) || rawDecl.slot !== 'search.source') continue
-      if (typeof rawDecl.id !== 'string' || !PLUGIN_SLOT_ENTRY_ID.test(rawDecl.id)) continue
-      const key = `${pluginId}/${rawDecl.id}`
-      if (seen.has(key)) continue
-      seen.add(key)
-      const entryTitle =
-        pickLocalizedText(rawDecl.title as Record<string, string> | undefined, locale) ??
-        cleanDisplayText(rawDecl.id) ??
-        rawDecl.id
-      sources.push({
-        pluginId,
-        pluginTitle,
-        entryId: rawDecl.id,
-        entryTitle,
-      })
-    }
-  }
-  return sources
-}
-
-function toPluginViewErrorCode(code: SafeErrorCode): PluginViewErrorCode {
-  switch (code) {
-    case 'not_found':
-      return 'not_found'
-    case 'startup_timeout':
-      return 'timeout'
-    case 'operation_restricted':
-    case 'agent_unavailable':
-    case 'project_unavailable':
-      return 'unavailable'
-    case 'invalid_request':
-      return 'invalid'
-    default:
-      return 'request_failed'
-  }
-}
-
-function projectPluginSearchRows(
-  source: RemotePluginSearchSource,
-  result: PluginSlotSearchResult,
-  locale: string,
-): IndexedEntry[] {
-  const isZh = locale.toLowerCase().startsWith('zh')
-  if (!result.ok) {
-    const detail = cleanDisplayText(result.error?.detail) ?? cleanDisplayText(result.error?.code)
-    const title = isZh ? `${source.pluginTitle} 搜索失败` : `${source.pluginTitle} search failed`
-    const item: WorkspacePageItem = {
-      id: `${source.pluginId}/${source.entryId}/error`,
-      title,
-      ...(detail ? { description: detail } : {}),
-      project: source.pluginTitle,
-      status: source.entryTitle,
-      target: 'plugin_result',
-      pluginId: source.pluginId,
-      entryId: source.entryId,
-      openHome: true,
-    }
-    return [
-      {
-        kind: 'pluginAction',
-        title,
-        haystack: '',
-        at: 0,
-        item,
-      },
-    ]
-  }
-  const rows = Array.isArray(result.rows) ? result.rows.slice(0, MAX_PLUGIN_SEARCH_ROWS) : []
-  const out: IndexedEntry[] = []
-  for (let i = 0; i < rows.length; i++) {
-    const raw = rows[i]
-    if (!isRecord(raw)) continue
-    const rawRowId = typeof raw.id === 'string' ? cleanDisplayText(raw.id) : undefined
-    const rawTitle = cleanDisplayText(raw.title)
-    if (!rawRowId || rawRowId.length > MAX_PLUGIN_ROW_ID_CHARS || !rawTitle) continue
-    const title =
-      rawTitle.length <= MAX_PLUGIN_TITLE_CHARS
-        ? rawTitle
-        : rawTitle.slice(0, MAX_PLUGIN_TITLE_CHARS)
-    const rawSub = cleanDisplayText(raw.subtitle)
-    const description =
-      rawSub && rawSub.length > MAX_PLUGIN_SUBTITLE_CHARS
-        ? rawSub.slice(0, MAX_PLUGIN_SUBTITLE_CHARS)
-        : rawSub
-    const openRec = isRecord(raw.open) ? raw.open : null
-    const view =
-      openRec && typeof openRec.view === 'string' && PLUGIN_VIEW_ID.test(openRec.view.trim())
-        ? openRec.view.trim()
-        : undefined
-    const params = view ? sanitizePluginParams(openRec?.params) : undefined
-    const url = sanitizePluginUrl(raw.url)
-    const item: WorkspacePageItem = {
-      id: `${source.pluginId}/${source.entryId}/${i}:${rawRowId}`,
-      title,
-      ...(description ? { description } : {}),
-      project: source.pluginTitle,
-      status: source.entryTitle,
-      target: 'plugin_result',
-      pluginId: source.pluginId,
-      entryId: source.entryId,
-      rowId: rawRowId,
-      ...(view ? { view } : {}),
-      ...(params ? { params } : {}),
-      ...(url ? { url } : {}),
-    }
-    out.push({
-      kind: 'pluginAction',
-      title,
-      haystack: '',
-      at: 0,
-      item,
-    })
-  }
-  return out
 }
 
 function projectConversationHitEntry(
@@ -1110,10 +820,7 @@ function mapHostEventKind(event: HostEvent): WorkspaceResourceKind | 'all' | nul
     case 'bot.removed':
     case 'bot.request':
     case 'bot.requestsRemoved':
-    case 'bot.channelsChanged':
       return 'bots'
-    case 'plugins.changed':
-      return 'plugins'
     case 'workflows.changed':
       return 'workflows'
     case 'projects.changed':
@@ -1196,7 +903,6 @@ export class LiveWorkspaceIndex {
       if (cache) {
         cache.kinds.clear()
         cache.inFlight.clear()
-        cache.searchSources = undefined
       }
       this.options.onChanged(hostId)
       return
@@ -1204,9 +910,6 @@ export class LiveWorkspaceIndex {
     if (cache) {
       cache.kinds.delete(affected)
       cache.inFlight.delete(affected)
-      if (affected === 'plugins') {
-        cache.searchSources = undefined
-      }
     }
     this.options.onChanged(hostId, affected)
   }
@@ -1325,7 +1028,7 @@ export class LiveWorkspaceIndex {
     const pending = cache.inFlight.get(kind)
     if (pending) return pending
 
-    const run = this.fetchKind(port, kind, cache)
+    const run = this.fetchKind(port, kind)
       .then((entries) => {
         this.assertStillCurrent(hostId, generation)
         if (this.caches.get(hostId) === cache && cache.inFlight.get(kind) === run) {
@@ -1414,49 +1117,6 @@ export class LiveWorkspaceIndex {
     return sortSearchEntries(filterSearchEntries(combined, words), query, words)
   }
 
-  private async fetchPluginSearchResults(
-    hostId: string,
-    generation: number,
-    port: HostRequester,
-    sources: readonly RemotePluginSearchSource[],
-    query: string,
-  ): Promise<IndexedEntry[]> {
-    const asked = query.trim().slice(0, PLUGIN_SEARCH_LIMITS.query)
-    if (!asked || sources.length === 0) return []
-    const locale = this.options.locale()
-    const settled = await Promise.allSettled(
-      sources.map(async (source) => {
-        const result = await this.requestWithTimeout(port, 'plugins.slotSearch', {
-          pluginId: source.pluginId,
-          entryId: source.entryId,
-          query: asked,
-        })
-        return { source, result }
-      }),
-    )
-    this.assertStillCurrent(hostId, generation)
-    const out: IndexedEntry[] = []
-    for (let i = 0; i < settled.length; i++) {
-      const item = settled[i]!
-      const source = sources[i]!
-      if (item.status === 'fulfilled') {
-        out.push(...projectPluginSearchRows(source, item.value.result, locale))
-        continue
-      }
-      const code = mapWorkspaceErrorCode(item.reason)
-      if (isHostUnavailableError(code)) throw new PreviewError(code)
-      if (code === 'unsupported_op') continue
-      out.push(
-        ...projectPluginSearchRows(
-          source,
-          { ok: false, error: { code: toPluginViewErrorCode(code) } },
-          locale,
-        ),
-      )
-    }
-    return out
-  }
-
   private async loadConversations(
     hostId: string,
     generation: number,
@@ -1521,18 +1181,8 @@ export class LiveWorkspaceIndex {
     const archivedPromise = includeArchived
       ? this.fetchArchivedSessions(port, query)
       : Promise.resolve([] as IndexedEntry[])
-    const cache = this.cacheFor(hostId, generation)
-    const pluginSources = cache.searchSources ?? []
-    const pluginPromise =
-      query.trim().length > 0 && pluginSources.length > 0
-        ? this.fetchPluginSearchResults(hostId, generation, port, pluginSources, query)
-        : Promise.resolve([] as IndexedEntry[])
 
-    const [convHits, archivedSessions, pluginResults] = await Promise.all([
-      convPromise,
-      archivedPromise,
-      pluginPromise,
-    ])
+    const [convHits, archivedSessions] = await Promise.all([convPromise, archivedPromise])
     this.assertStillCurrent(hostId, generation)
 
     let succeeded = 0
@@ -1570,7 +1220,7 @@ export class LiveWorkspaceIndex {
     if (firstFatalError) {
       throw new PreviewError(firstFatalError)
     }
-    if (succeeded === 0 && convHits === null && pluginResults.length === 0) {
+    if (succeeded === 0 && convHits === null) {
       throw new PreviewError(firstError ?? 'request_failed')
     }
 
@@ -1579,7 +1229,7 @@ export class LiveWorkspaceIndex {
     }
 
     const matchedMeta = sortSearchEntries(filterSearchEntries(allMetadata, words), query, words)
-    if ((!convHits || convHits.length === 0) && pluginResults.length === 0) {
+    if (!convHits || convHits.length === 0) {
       return matchedMeta
     }
 
@@ -1615,13 +1265,12 @@ export class LiveWorkspaceIndex {
     }
 
     extraConversations.sort((a, b) => b.at - a.at || a.item.id.localeCompare(b.item.id))
-    return [...mergedMeta, ...extraConversations, ...pluginResults]
+    return [...mergedMeta, ...extraConversations]
   }
 
   private async fetchKind(
     port: HostRequester,
     kind: WorkspaceResourceKind,
-    cache?: HostCache,
   ): Promise<IndexedEntry[]> {
     switch (kind) {
       case 'sessions': {
@@ -1687,23 +1336,6 @@ export class LiveWorkspaceIndex {
         const seen = new Set<string>()
         for (const item of list.slice(0, MAX_INDEX_ITEMS)) {
           const entry = projectBotEntry(item)
-          if (!entry || seen.has(entry.item.id)) continue
-          seen.add(entry.item.id)
-          entries.push(entry)
-        }
-        return sortByRecency(entries)
-      }
-      case 'plugins': {
-        const raw = await this.requestWithTimeout(port, 'plugins.list', undefined)
-        const list = isRecord(raw) && Array.isArray(raw.plugins) ? raw.plugins : []
-        const locale = this.options.locale()
-        if (cache) {
-          cache.searchSources = extractPluginSearchSources(list, locale)
-        }
-        const entries: IndexedEntry[] = []
-        const seen = new Set<string>()
-        for (const item of list.slice(0, MAX_INDEX_ITEMS)) {
-          const entry = projectPluginEntry(item, locale)
           if (!entry || seen.has(entry.item.id)) continue
           seen.add(entry.item.id)
           entries.push(entry)

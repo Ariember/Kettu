@@ -15,7 +15,7 @@ export type AccessTier = 'ask' | 'auto' | 'full'
 export type GateAction =
   /** Any Kettu setting, including the rows that always ask in Ask mode. */
   | 'settings.change'
-  /** Installing or switching an extension (plugin, skill, theme, workflow, avatar pack). */
+  /** Installing or switching an extension (skill, theme, workflow, avatar pack). */
   | 'extension.install'
   /** Adding an MCP server to the library. */
   | 'mcp.add'

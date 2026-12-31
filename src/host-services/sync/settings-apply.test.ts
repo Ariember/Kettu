@@ -417,7 +417,6 @@ describe('cloud sync lenient settings normalization, fault isolation, and recove
           'usage',
         ]),
         'appearance.sidebarHidden': rec(['usage', 'future-page', 'usage']),
-        'appearance.pluginSlots': rec({ 'p0123456789ab/panel': true, 'invalid-key': true }),
         'appearance.trayWidgets': rec([
           { kind: 'usage', size: 'future-size' },
           { kind: 'future-widget', size: '2x1' },
@@ -426,18 +425,6 @@ describe('cloud sync lenient settings normalization, fault isolation, and recove
         'appearance.codeSize': rec(-1),
         'appearance.textSize': rec('large'),
         'appearance.appIcon': rec('default'),
-      },
-    })
-    await seedCloudSettingsGroup({
-      vault,
-      keyStore: keyStoreA,
-      groupId: 'notifications',
-      fields: {
-        'notifications.pluginKinds': rec({
-          'p0123456789ab/alert': { sound: 'glass', when: 'background' },
-          'p0123456789ab/future': { sound: 'future-sound' },
-          'bad-key': { sound: 'pop' },
-        }),
       },
     })
     await seedCloudSettingsGroup({
@@ -471,14 +458,10 @@ describe('cloud sync lenient settings normalization, fault isolation, and recove
       'remoteDesktop',
     ])
     expect(cur.appearance.sidebarHidden).toEqual(['usage'])
-    expect(cur.appearance.pluginSlots).toEqual({ 'p0123456789ab/panel': true })
     expect(cur.appearance.trayWidgets).toEqual([{ kind: 'usage', size: '4x2' }])
     expect(cur.appearance.codeSize).toBe(11)
     expect(cur.appearance.textSize).toBe(16)
     expect(cur.appearance.appIcon).toBe('kettu')
-    expect(cur.notifications.pluginKinds).toEqual({
-      'p0123456789ab/alert': { sound: 'glass', when: 'background' },
-    })
     expect(cur.usage.indicators).toEqual(['context', 'reset'])
 
     // Follow-up sync must not push normalized values back to the cloud.

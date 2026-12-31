@@ -125,7 +125,6 @@ fn provider_kind_label(t: Theme, kind: ProviderKind) -> &'static str {
         ProviderKind::Preset => t.tr("Preset", "预设"),
         ProviderKind::Custom => t.tr("Custom", "自定义"),
         ProviderKind::Local => t.tr("Local", "本机"),
-        ProviderKind::Plugin => t.tr("Plugin", "插件"),
     }
 }
 
@@ -1602,11 +1601,7 @@ fn render_provider_detail(
             auth_kind_label(t, provider.auth_kind),
         ));
     if provider.is_read_only() {
-        meta_pills = meta_pills.child(status_pill(
-            t,
-            PillTone::Accent,
-            t.tr("Managed by plugin", "插件托管"),
-        ));
+        meta_pills = meta_pills.child(status_pill(t, PillTone::Accent, t.tr("Read only", "只读")));
     }
     if let Some(ms) = provider.latency_ms {
         meta_pills = meta_pills.child(status_pill(t, PillTone::Neutral, &format!("{ms} ms")));

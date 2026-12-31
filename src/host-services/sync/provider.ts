@@ -18,7 +18,6 @@ import {
   isPortableAgent,
   normalizePortableProjectLabel,
   normalizePortableRepoId,
-  type HostSyncInstalledPlugin,
   type HostSyncMemoryEntry,
   type HostSyncDeletedMemory,
   type HostSyncMemoryProject,
@@ -39,13 +38,6 @@ import { syncedKeptRuns } from '@shared/kept-runs'
 import { HANDLE, LISTING_ID, VERSION } from '@shared/market-publish'
 import type { MarketServer, MarketSkill, McpRun, McpSpec, McpValue } from '@shared/marketplace'
 import type { McpProjects } from '@shared/mcp-insight'
-import {
-  declaredSettings,
-  type InstalledKettuPlugin,
-  type PluginSettingValue,
-} from '@shared/plugins'
-import { settingTravels } from '@shared/plugin-settings'
-import { normalizeMemoryProvidersConfig, type MemoryProvidersConfig } from '@shared/plugin-memory'
 import {
   PROVIDER_PROTOCOLS,
   type ModelPrice,
@@ -191,7 +183,6 @@ export const PORTABLE_SETTINGS_KEYS = [
   'appearance.thisComputerName',
   'appearance.sidebarOrder',
   'appearance.sidebarHidden',
-  'appearance.pluginSlots',
   'appearance.trayWidgets',
   'appearance.fonts',
   'thread.outlineSummaries',
@@ -218,8 +209,6 @@ export const PORTABLE_SETTINGS_KEYS = [
   'notifications.botWork',
   'notifications.updates',
   'notifications.planLimits',
-  'notifications.plugins',
-  'notifications.pluginKinds',
   'notifications.sound',
   'notifications.soundTiming',
   'notifications.sounds',
@@ -262,7 +251,6 @@ export const PORTABLE_SETTINGS_KEYS = [
   // other synced computers away from stable.
   'updates.autoUpdateSafeExtensions',
   'updates.checkAgents',
-  'memory.providers',
 ] as const
 
 export type PortableSettingKey = (typeof PORTABLE_SETTINGS_KEYS)[number]
@@ -405,8 +393,6 @@ export interface PortableThemePackageFile {
 export interface LocalThemeInput {
   id: string
   catalogVersion?: string | null
-  /** 随插件附带的主题不单独同步。 */
-  pluginId?: string | null
   /** 自定义主题的原始 JSON 文本或对象。 */
   rawJson?: string
   theme?: Theme
@@ -536,24 +522,6 @@ export interface PortableCommandRoleItem {
   kind: 'command' | 'role'
   name: string
   content: string
-}
-
-export interface PortablePluginItem {
-  id: string
-  source: { kind: 'kettu'; id: string } | { kind: 'github'; url: string }
-  name: string
-  title: string
-  version: string | null
-  revision: string | null
-  origin: string | null
-  enabled: boolean
-  values: Record<string, PluginSettingValue>
-  toolAgents?: 'all' | HarnessId[]
-  channelKinds?: Record<string, string[]>
-  hasScript: boolean
-  hasNativeBinary?: boolean
-  permissions: string[]
-  needsCredentials: boolean
 }
 
 export interface LocalBotOwnerIdentity {
@@ -737,7 +705,6 @@ export type PortableSecretItem =
   | { kind: 'mcp_values'; serverId: string; values: Record<string, string> }
   | { kind: 'mcp_oauth'; serverId: string; state: string }
   | { kind: 'agent_env'; agentId: string; env: Record<string, string> }
-  | { kind: 'plugin_secret'; pluginId: string; values: Record<string, string> }
   | { kind: 'bot_webhook_secret'; entryId: string; secret: string }
   | { kind: 'bot_channel_secret'; connectionId: string; values: Record<string, string> }
   | { kind: 'ssh_secret'; credentialId: string; secret: SshCredentialSecret }
@@ -787,7 +754,6 @@ export interface LocalSecretsVaultInput {
   mcpValues?: Record<string, Record<string, string>>
   mcpOauth?: Record<string, string>
   agentEnv?: Record<string, Record<string, string>>
-  pluginSecrets?: Record<string, Record<string, string>>
   botWebhookSecrets?: Record<string, string>
   botChannelSecrets?: Record<string, Record<string, string>>
   sshSecrets?: Record<string, SshCredentialSecret>
@@ -848,7 +814,6 @@ export interface LocalSyncInput {
   }
   workflows?: LocalWorkflowInput[]
   commandsRoles?: LocalCommandRoleInput[]
-  plugins?: ReadonlyArray<InstalledKettuPlugin | HostSyncInstalledPlugin>
   optional?: {
     botPersonas?: LocalBotPersonaInput[]
     botOwner?: LocalBotOwnerIdentity
@@ -863,8 +828,6 @@ export interface LocalSyncInput {
   deletedMemories?: HostSyncDeletedMemory[]
   /** The open projects, by which a memory from another computer finds its own. */
   memoryProjects?: HostSyncMemoryProject[]
-  /** Memory backend routing config (`defaultBackend` + `layerOverrides`), exported under `settings`. */
-  memoryProviders?: MemoryProvidersConfig
   /** 结构化 E2EE 凭据库输入，仅导出至独立 HKDF 子密钥加密的 `secrets` 域。 */
   secretsVault?: LocalSecretsVaultInput
   /** 结构化主机/SSH/中继偏好输入，导出至 `hosts-network` 域。 */
@@ -921,7 +884,6 @@ export interface ExportedSyncItems {
   mcp: Record<string, PortableMcpItem>
   workflows: Record<string, PortableWorkflowItem>
   'commands-roles': Record<string, PortableCommandRoleItem>
-  plugins: Record<string, PortablePluginItem>
   optional: Record<string, PortableOptionalItem>
   memory: Record<string, PortableMemoryItem>
   secrets: Record<string, PortableSecretItem>
@@ -939,6 +901,29 @@ export interface ExportedSyncItems {
   skippedSensitiveItems?: SkippedSensitiveSyncItem[]
   /** The memories that are gone because they were deleted. */
   deletedMemories?: HostSyncDeletedMemory[]
+}
+
+const LEGACY_PLUGIN_PROVIDER_ID_RE = /^(p[0-9a-f]{12})-([a-z0-9][a-z0-9_-]{0,47})$/
+
+/** Whether a provider id matches the retired own-plugin provider id format (`p<12hex>-<name>`). */
+export function isLegacyPluginProviderId(providerId: string): boolean {
+  return LEGACY_PLUGIN_PROVIDER_ID_RE.test(providerId)
+}
+
+/** Whether a synced collection item belongs to retired own-plugin data in an older vault. */
+export function isRetiredPluginSyncItem(domain: ConfigSyncDomain, itemId: string): boolean {
+  const logical = decodeSyncItemId(itemId) ?? itemId
+  if (domain === 'secrets') {
+    if (logical.startsWith('plugin-secret:')) return true
+    if (logical.startsWith('provider-key:')) {
+      return isLegacyPluginProviderId(logical.slice('provider-key:'.length))
+    }
+    return false
+  }
+  if (domain === 'optional' && logical.startsWith('model-provider:')) {
+    return isLegacyPluginProviderId(logical.slice('model-provider:'.length))
+  }
+  return false
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -1084,12 +1069,6 @@ export function extractPortableSettings(
         out[key] =
           key === 'atLimit' ? portableAtLimit(raw) : cloneJson(agentItems(raw, agentOf, true))
       }
-      continue
-    }
-
-    if (key === 'memory.providers') {
-      if (!isRecord(raw)) continue
-      out[key] = normalizeMemoryProvidersConfig(raw)
       continue
     }
 
@@ -1273,7 +1252,7 @@ export function sanitizeMcpServer(
   server: MarketServer,
   normalizer: ProjectPathNormalizer = defaultProjectNormalizer,
 ): Extract<PortableMcpItem, { kind: 'server' }> | null {
-  if (server.source === 'plugin') return null
+  if ((server.source as string) === 'plugin') return null
   let needsCredentials = false
   let sanitizedSpec: McpSpec
 
@@ -1311,7 +1290,7 @@ export function sanitizeMcpServer(
     id: server.id,
     name: server.name,
     title: server.title,
-    source: server.source,
+    source: server.source as Exclude<MarketServer['source'], 'plugin'>,
     version: server.version,
     spec: sanitizedSpec,
     agents: filterPortableAgents(server.agents),
@@ -1350,7 +1329,6 @@ function sanitizeMarketplaceSource(
 export function sanitizeThemeItem(
   input: LocalThemeInput,
 ): Exclude<PortableThemeItem, { kind: 'tweak' }> | null {
-  if (input.pluginId) return null
   if (!THEME_ID.test(input.id) || input.id === BUILTIN_THEME_ID) return null
   if (input.catalogVersion && !input.rawJson && !input.theme && !input.packageFiles?.length) {
     const version = themeField('version', input.catalogVersion)
@@ -1632,76 +1610,6 @@ export function sanitizeCustomSkill(
   }
 }
 
-/** 导出便携插件条目：彻底排除本机开发目录插件与所有密钥设置项。 */
-export function sanitizePluginItem(
-  plugin: InstalledKettuPlugin | HostSyncInstalledPlugin,
-): PortablePluginItem | null {
-  if (plugin.development || plugin.source.kind === 'local') return null
-
-  let source: PortablePluginItem['source']
-  if (plugin.source.kind === 'kettu') {
-    source = { kind: 'kettu', id: plugin.source.id }
-  } else {
-    const { url } = sanitizeUrlSecrets(plugin.source.url)
-    source = { kind: 'github', url }
-  }
-
-  const declared = plugin.contents ? declaredSettings(plugin.contents) : []
-  const secretSettingKeys = new Set<string>(
-    declared.filter((setting) => setting.type === 'secret').map((setting) => setting.key),
-  )
-  // A path, an agent or a shortcut is this computer's own.
-  const localKeys = new Set(
-    declared.filter((setting) => !settingTravels(setting.type)).map((setting) => setting.key),
-  )
-
-  const cleanValues: Record<string, PluginSettingValue> = {}
-  let strippedSecretSetting = false
-  for (const [key, val] of Object.entries(plugin.values ?? {})) {
-    if (secretSettingKeys.has(key) || isSensitiveFieldName(key)) {
-      strippedSecretSetting = true
-      continue
-    }
-    if (localKeys.has(key) || val === null) continue
-    const texts = Array.isArray(val) ? val : typeof val === 'string' ? [val] : []
-    if (texts.some((text) => looksLikeSecretValue(text))) {
-      strippedSecretSetting = true
-      continue
-    }
-    cleanValues[key] = val
-  }
-
-  const needsCredentials =
-    strippedSecretSetting || secretSettingKeys.size > 0 || (plugin.secretsSet?.length ?? 0) > 0
-
-  const hasNativeBinary =
-    ('hasNativeBinary' in plugin && plugin.hasNativeBinary === true) ||
-    plugin.contents?.native === true ||
-    (plugin.contents?.servers ?? []).some((server) => server.type === 'stdio')
-
-  const stableId = source.kind === 'kettu' ? `kettu:${source.id}` : `github:${source.url}`
-
-  return {
-    id: stableId,
-    source,
-    name: plugin.contents.name,
-    title: plugin.contents.title,
-    version: plugin.contents.version,
-    revision: plugin.revision,
-    origin: plugin.origin,
-    enabled: Boolean(plugin.enabled),
-    values: cleanValues,
-    ...(plugin.toolAgents !== undefined
-      ? { toolAgents: filterPortableAgents(plugin.toolAgents) }
-      : {}),
-    ...(plugin.channelKinds ? { channelKinds: cloneJson(plugin.channelKinds) } : {}),
-    hasScript: plugin.contents.script !== null,
-    ...(hasNativeBinary ? { hasNativeBinary: true } : {}),
-    permissions: [...(plugin.contents.permissions ?? [])],
-    needsCredentials,
-  }
-}
-
 /** Exports a Bot persona for E2EE sync, stripping credentials, webhooks, grants and sessions. */
 export function sanitizeBotPersona(
   input: LocalBotPersonaInput,
@@ -1979,78 +1887,11 @@ export function sanitizeModelProviderStructure(provider: ModelProvider): Portabl
   }
 }
 
-export interface SensitiveLeakScanOptions {
-  domain?: ConfigSyncDomain
-}
-
-function isPortablePluginRecord(node: Record<string, unknown>): boolean {
-  if (typeof node.id !== 'string' || typeof node.name !== 'string') return false
-  if (typeof node.enabled !== 'boolean' || typeof node.hasScript !== 'boolean') return false
-  if (typeof node.needsCredentials !== 'boolean') return false
-  if (!Array.isArray(node.permissions) || !isRecord(node.values)) return false
-  if (!isRecord(node.source)) return false
-  return node.source.kind === 'kettu' || node.source.kind === 'github'
-}
-
 /**
  * 深度扫描任意待同步载荷中是否意外残留红线字段名或密钥/私钥明文，返回所有命中路径。
  */
-export function scanForSensitiveLeaks(
-  payload: unknown,
-  basePath = '$',
-  options?: SensitiveLeakScanOptions,
-): string[] {
+export function scanForSensitiveLeaks(payload: unknown, basePath = '$'): string[] {
   const findings: string[] = []
-  const allowPluginMaps = options?.domain === undefined || options.domain === 'plugins'
-
-  const visitPluginValues = (node: Record<string, unknown>, path: string): void => {
-    for (const [key, val] of Object.entries(node)) {
-      const childPath = `${path}.${key}`
-      const lower = key.toLowerCase()
-      if (FORBIDDEN_SECRET_KEYS.has(lower) || isSensitiveFieldName(key)) {
-        findings.push(`${childPath}: forbidden key`)
-        continue
-      }
-      if (typeof val === 'string') {
-        if (looksLikeSecretValue(val)) {
-          findings.push(`${childPath}: value matches secret pattern`)
-        }
-        continue
-      }
-      if (typeof val === 'boolean') {
-        continue
-      }
-      if (FORBIDDEN_LEAK_KEYS.has(lower)) {
-        findings.push(`${childPath}: forbidden key`)
-        continue
-      }
-      visit(val, childPath)
-    }
-  }
-
-  const visitPluginChannelKinds = (node: Record<string, unknown>, path: string): void => {
-    for (const [key, val] of Object.entries(node)) {
-      const childPath = `${path}.${key}`
-      const lower = key.toLowerCase()
-      if (FORBIDDEN_SECRET_KEYS.has(lower)) {
-        findings.push(`${childPath}: forbidden key`)
-        continue
-      }
-      if (Array.isArray(val) && val.every((entry) => typeof entry === 'string')) {
-        val.forEach((entry, index) => {
-          if (looksLikeSecretValue(entry)) {
-            findings.push(`${childPath}[${index}]: value matches secret pattern`)
-          }
-        })
-        continue
-      }
-      if (FORBIDDEN_LEAK_KEYS.has(lower)) {
-        findings.push(`${childPath}: forbidden key`)
-        continue
-      }
-      visit(val, childPath)
-    }
-  }
 
   const visit = (node: unknown, path: string): void => {
     if (typeof node === 'string') {
@@ -2064,18 +1905,9 @@ export function scanForSensitiveLeaks(
       return
     }
     if (!isRecord(node)) return
-    const isPluginItem = allowPluginMaps && isPortablePluginRecord(node)
     for (const [key, val] of Object.entries(node)) {
       const childPath = `${path}.${key}`
       const lower = key.toLowerCase()
-      if (isPluginItem && key === 'values' && isRecord(val)) {
-        visitPluginValues(val, childPath)
-        continue
-      }
-      if (isPluginItem && key === 'channelKinds' && isRecord(val)) {
-        visitPluginChannelKinds(val, childPath)
-        continue
-      }
       if (FORBIDDEN_LEAK_KEYS.has(lower)) {
         findings.push(`${childPath}: forbidden key`)
         continue
@@ -2092,7 +1924,6 @@ const ALLOWED_SECRET_VAULT_KINDS = new Set([
   'mcp_values',
   'mcp_oauth',
   'agent_env',
-  'plugin_secret',
   'bot_webhook_secret',
   'bot_channel_secret',
   'ssh_secret',
@@ -2139,12 +1970,8 @@ export function assertSafeSecretsVaultItem(payload: unknown, context = 'secrets 
 }
 
 /** 断言待加密载荷零敏感泄漏；若检出红线内容立即阻断序列化。 */
-export function assertNoSensitiveLeak(
-  payload: unknown,
-  context = 'sync payload',
-  options?: SensitiveLeakScanOptions,
-): void {
-  const leaks = scanForSensitiveLeaks(payload, '$', options)
+export function assertNoSensitiveLeak(payload: unknown, context = 'sync payload'): void {
+  const leaks = scanForSensitiveLeaks(payload, '$')
   if (leaks.length > 0) {
     throw new Error(`Refusing to serialize ${context}: ${leaks.join('; ')}`)
   }
@@ -2176,7 +2003,7 @@ export function exportPortableWorkspace(
     item: T,
     label: string,
   ): T | null => {
-    const leaks = scanForSensitiveLeaks(item, '$', { domain })
+    const leaks = scanForSensitiveLeaks(item, '$')
     if (leaks.length > 0) {
       skippedSensitiveItems.push({ domain, itemId })
       warnings.push(`Skipped ${label} (${itemId}) from sync because it contains sensitive content`)
@@ -2196,7 +2023,7 @@ export function exportPortableWorkspace(
       enabledDomains.has('settings') ||
       (enabledDomains.has('client-prefs') && CLIENT_PREFS_KEY_SET.has(key))
     if (!needed) continue
-    if (scanForSensitiveLeaks(val, '$', { domain: 'settings' }).length > 0) {
+    if (scanForSensitiveLeaks(val, '$').length > 0) {
       delete portableSettings[key]
       if (CLIENT_PREFS_KEY_SET.has(key)) skippedClientPrefSetting = true
       warnings.push(`Skipped setting (${key}) from sync because it contains sensitive content`)
@@ -2205,16 +2032,6 @@ export function exportPortableWorkspace(
   const settings: Record<string, unknown> = enabledDomains.has('settings')
     ? { ...portableSettings }
     : {}
-  if (enabledDomains.has('settings') && input.memoryProviders) {
-    const normalized = normalizeMemoryProvidersConfig(input.memoryProviders)
-    if (scanForSensitiveLeaks(normalized, '$', { domain: 'settings' }).length > 0) {
-      warnings.push(
-        'Skipped setting (memory.providers) from sync because it contains sensitive content',
-      )
-    } else {
-      settings['memory.providers'] = normalized
-    }
-  }
 
   // 2. themes 域
   const themes: Record<string, PortableThemeItem> = {}
@@ -2222,7 +2039,7 @@ export function exportPortableWorkspace(
     for (const theme of input.themes ?? []) {
       const clean = sanitizeThemeItem(theme)
       if (!clean) {
-        warnings.push(`Skipped invalid or plugin-owned theme: ${theme.id}`)
+        warnings.push(`Skipped invalid theme: ${theme.id}`)
         continue
       }
       const checked = acceptExportedItem('themes', clean.id, clean, 'theme')
@@ -2261,7 +2078,7 @@ export function exportPortableWorkspace(
       if (checked) skills['_builtin-disabled'] = checked
     }
     for (const ref of input.skills?.refs ?? []) {
-      if (ref.source === 'plugin' || ref.source === 'local') {
+      if ((ref.source as string) === 'plugin' || ref.source === 'local') {
         warnings.push(`Skipped non-portable skill ref (${ref.source}): ${ref.id}`)
         continue
       }
@@ -2273,7 +2090,7 @@ export function exportPortableWorkspace(
         id: ref.id,
         name: ref.name,
         description: ref.description,
-        source: ref.source,
+        source: ref.source as 'catalog' | 'github' | 'kettu',
         origin: cleanOrigin,
         version: ref.version,
         agents: filterPortableAgents(ref.agents),
@@ -2374,21 +2191,7 @@ export function exportPortableWorkspace(
     }
   }
 
-  // 7. plugins 域
-  const plugins: Record<string, PortablePluginItem> = {}
-  if (enabledDomains.has('plugins')) {
-    for (const plugin of input.plugins ?? []) {
-      const clean = sanitizePluginItem(plugin)
-      if (!clean) {
-        warnings.push(`Skipped local/dev plugin: ${plugin.id}`)
-        continue
-      }
-      const checked = acceptExportedItem('plugins', clean.id, clean, 'plugin')
-      if (checked) plugins[clean.id] = checked
-    }
-  }
-
-  // 8. optional 域（仅当对应可选开关显式开启时导出）
+  // 7. optional 域（仅当对应可选开关显式开启时导出）
   const optional: Record<string, PortableOptionalItem> = {}
   if (enabledDomains.has('optional')) {
     if (optionalFlags.botPersonas) {
@@ -2438,6 +2241,9 @@ export function exportPortableWorkspace(
     }
     if (optionalFlags.modelProviders) {
       for (const provider of input.optional?.modelProviders ?? []) {
+        if (isLegacyPluginProviderId(provider.id) || (provider.kind as string) === 'plugin') {
+          continue
+        }
         const clean = sanitizeModelProviderStructure(provider)
         const itemId = `model-provider:${clean.id}`
         const checked = acceptExportedItem('optional', itemId, clean, 'model provider')
@@ -2526,7 +2332,7 @@ export function exportPortableWorkspace(
   if (enabledDomains.has('secrets') && input.secretsVault) {
     const vault = input.secretsVault
     for (const [providerId, apiKey] of Object.entries(vault.providerKeys ?? {})) {
-      if (providerId && apiKey) {
+      if (providerId && apiKey && !isLegacyPluginProviderId(providerId)) {
         secrets[`provider-key:${providerId}`] = portableProviderKey(vault, providerId, apiKey)
       }
     }
@@ -2547,15 +2353,6 @@ export function exportPortableWorkspace(
     for (const [agentId, env] of Object.entries(vault.agentEnv ?? {})) {
       if (isPortableAgent(agentId) && Object.keys(env).length > 0) {
         secrets[`${AGENT_ENV_PREFIX}${agentId}`] = { kind: 'agent_env', agentId, env: { ...env } }
-      }
-    }
-    for (const [pluginId, values] of Object.entries(vault.pluginSecrets ?? {})) {
-      if (pluginId && Object.keys(values).length > 0) {
-        secrets[`plugin-secret:${pluginId}`] = {
-          kind: 'plugin_secret',
-          pluginId,
-          values: { ...values },
-        }
       }
     }
     for (const [entryId, secret] of Object.entries(vault.botWebhookSecrets ?? {})) {
@@ -2737,7 +2534,6 @@ export function exportPortableWorkspace(
     mcp,
     workflows,
     'commands-roles': commandsRoles,
-    plugins,
     optional,
     memory,
     secrets,
@@ -2753,9 +2549,7 @@ export function exportPortableWorkspace(
   }
 
   // Second line of defense: assert zero sensitive leaks only across enabled domains.
-  const nonSecretDomains: ReadonlyArray<
-    Exclude<ConfigSyncDomain, 'secrets' | 'memory' | 'plugins'>
-  > = [
+  const nonSecretDomains: ReadonlyArray<Exclude<ConfigSyncDomain, 'secrets' | 'memory'>> = [
     'settings',
     'themes',
     'skills',
@@ -2769,14 +2563,11 @@ export function exportPortableWorkspace(
   ]
   for (const domain of nonSecretDomains) {
     if (enabledDomains.has(domain)) {
-      assertNoSensitiveLeak(bundle[domain], `exported sync bundle (${domain})`, { domain })
+      assertNoSensitiveLeak(bundle[domain], `exported sync bundle (${domain})`)
     }
   }
-  if (enabledDomains.has('plugins')) {
-    assertNoSensitiveLeak(bundle.plugins, 'exported sync bundle (plugins)', { domain: 'plugins' })
-  }
   if (enabledDomains.has('memory')) {
-    assertNoSensitiveLeak(bundle.memory, 'exported memory items', { domain: 'memory' })
+    assertNoSensitiveLeak(bundle.memory, 'exported memory items')
   }
   if (enabledDomains.has('secrets')) {
     for (const [itemId, item] of Object.entries(bundle.secrets)) {

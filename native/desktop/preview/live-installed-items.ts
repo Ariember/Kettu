@@ -14,7 +14,6 @@ import {
   communityUpdateVersion,
   type MarketplaceUpdateSummaryInput,
 } from '@shared/marketplace-updates'
-import { pluginItem } from '@shared/plugins'
 import { marketplaceCatalogEnabled, type SettingsFile } from '@shared/settings'
 import { mergeSettings, validateSettingsPatch } from '../../../src/host-services/settings-schema'
 import { applyBuiltinEdit } from './live-builtin-edits'
@@ -91,27 +90,29 @@ export class InstalledItems {
   inventory(input: MarketplaceUpdateSummaryInput) {
     const targets = new Map<string, Target>()
     const standings = input.standings
-    const skills = (input.keptSkills ?? []).map((item) => {
-      const listing = item.source === 'kettu' ? listingIdOf(item.id) : null
-      const hint = input.skillUpdates?.[item.id]
-      const next =
-        (listing ? communityUpdateVersion(standings?.[listing], item.version) : null) ??
-        (hint?.hasUpdate && !hint.error ? hint.latest : null)
-      const key = 'skill_' + randomBytes(16).toString('hex')
-      const offered =
-        next && version(next) && next !== item.version && skillSource(item) ? next : undefined
-      targets.set(key, { item, next: offered, expires: performance.now() + 5 * 60_000 })
-      return {
-        id: item.id,
-        key,
-        title: displayTitle(item.name),
-        source: item.source,
-        on: item.on,
-        version: version(item.version),
-        update: version(offered),
-        plugin: pluginItem(item.id)?.pluginId ?? null,
-      }
-    })
+    const skills = (input.keptSkills ?? [])
+      .filter((item) => item.source !== 'plugin')
+      .map((item) => {
+        const listing = item.source === 'kettu' ? listingIdOf(item.id) : null
+        const hint = input.skillUpdates?.[item.id]
+        const next =
+          (listing ? communityUpdateVersion(standings?.[listing], item.version) : null) ??
+          (hint?.hasUpdate && !hint.error ? hint.latest : null)
+        const key = 'skill_' + randomBytes(16).toString('hex')
+        const offered =
+          next && version(next) && next !== item.version && skillSource(item) ? next : undefined
+        targets.set(key, { item, next: offered, expires: performance.now() + 5 * 60_000 })
+        return {
+          id: item.id,
+          key,
+          title: displayTitle(item.name),
+          source: item.source,
+          on: item.on,
+          version: version(item.version),
+          update: version(offered),
+          plugin: null,
+        }
+      })
     this.rows = targets
     const workflows = this.workflows.inventory(input)
     return { skills, workflows }

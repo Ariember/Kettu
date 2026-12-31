@@ -1,13 +1,16 @@
-// What a Bot channel's plugin is given to send: the text, and the files with it where the plugin
+// What a Bot channel is given to send: the text, and the files with it where the channel
 // declares that it sends files. Files that do not go are counted in a line under the text, so the
 // chat knows something is missing.
 
-import type { PluginHookReply } from '@shared/plugin-host'
-import { botChannelTrigger, PLUGIN_BOT_CHANNEL_EVENTS } from '@shared/plugin-bot-channels'
 import { t } from '../../i18n'
-import type { OutboundFile, OutboundFileRef } from '../../plugin-runtime/outbound-files'
-import type { InstalledBotChannel } from '../../plugins/service'
-import type { BotChannelPluginTransport } from './manager'
+import type { OutboundFile, OutboundFileRef } from '../../host/outbound-files'
+import type { BotChannelTransport } from './manager'
+import {
+  BOT_CHANNEL_EVENTS,
+  type BotChannelDefinition,
+  type BotChannelEvent,
+  type ChannelHookReply,
+} from './types'
 
 /** The files to go with a message: those read for it, and how many more cannot go. */
 export interface ChannelMessageFiles {
@@ -22,51 +25,56 @@ interface OutgoingEvent {
 type WithFiles<E extends OutgoingEvent> = E & { payload: { files?: OutboundFileRef[] } }
 
 export class ChannelOutbox {
-  constructor(private readonly plugins: BotChannelPluginTransport) {}
+  private readonly getTransport: () => BotChannelTransport
 
-  /** Whether the channel's plugin sends the files of a message. */
-  takesFiles(item: InstalledBotChannel): boolean {
-    return item.channel.capabilities?.outboundFiles === true && this.plugins.lendFiles !== undefined
+  constructor(transport: BotChannelTransport | (() => BotChannelTransport)) {
+    this.getTransport = typeof transport === 'function' ? transport : () => transport
+  }
+
+  private get transport(): BotChannelTransport {
+    return this.getTransport()
+  }
+
+  /** Whether the channel sends the files of a message. */
+  takesFiles(item: BotChannelDefinition): boolean {
+    return (
+      item.channel.capabilities?.outboundFiles === true && this.transport.lendFiles !== undefined
+    )
   }
 
   /**
-   * Hands a reply to the plugin. One with files waits until the plugin has sent it, since the files
-   * are lent only that long, and fails with what the plugin's listener threw.
+   * Hands a reply to the channel. One with files waits until the channel has sent it, since the
+   * files are lent only that long, and fails with what the channel handler threw.
    */
   async reply<E extends OutgoingEvent>(
-    item: InstalledBotChannel,
+    item: BotChannelDefinition,
     event: E,
     files?: ChannelMessageFiles,
   ): Promise<void> {
     const { sent, ready } = this.prepare(item, event, files)
     if (ready.length === 0) {
-      await this.plugins.deliver(
-        item.pluginId,
-        botChannelTrigger(item.channel.id),
-        PLUGIN_BOT_CHANNEL_EVENTS.reply,
-        sent,
-      )
+      await this.transport.deliver(item.channelKey, BOT_CHANNEL_EVENTS.reply, sent)
       return
     }
-    const reply = await this.lend(item, PLUGIN_BOT_CHANNEL_EVENTS.reply, sent, ready)
+    const reply = await this.lend(item, BOT_CHANNEL_EVENTS.reply, sent, ready)
     if (reply.errors[0] !== undefined) throw new Error(reply.errors[0])
   }
 
-  /** Asks the plugin to send a message of its own accord, with what its listeners answered. */
+  /** Asks the channel to send a message of its own accord, with what its handlers answered. */
   async send<E extends OutgoingEvent>(
-    item: InstalledBotChannel,
+    item: BotChannelDefinition,
     event: E,
     files?: ChannelMessageFiles,
-  ): Promise<PluginHookReply> {
+  ): Promise<ChannelHookReply> {
     const { sent, ready } = this.prepare(item, event, files)
     return ready.length === 0
-      ? this.ask(item, PLUGIN_BOT_CHANNEL_EVENTS.send, sent)
-      : this.lend(item, PLUGIN_BOT_CHANNEL_EVENTS.send, sent, ready)
+      ? this.ask(item, BOT_CHANNEL_EVENTS.send, sent)
+      : this.lend(item, BOT_CHANNEL_EVENTS.send, sent, ready)
   }
 
   /** The event as it goes, and the files that go with it. */
   private prepare<E extends OutgoingEvent>(
-    item: InstalledBotChannel,
+    item: BotChannelDefinition,
     event: E,
     files: ChannelMessageFiles | undefined,
   ): { sent: E; ready: readonly OutboundFile[] } {
@@ -80,36 +88,27 @@ export class ChannelOutbox {
   }
 
   private lend<E extends OutgoingEvent>(
-    item: InstalledBotChannel,
-    name: string,
+    item: BotChannelDefinition,
+    name: BotChannelEvent,
     event: E,
     files: readonly OutboundFile[],
-  ): Promise<PluginHookReply> {
-    return this.plugins.lendFiles!(item.pluginId, files, (refs) => {
+  ): Promise<ChannelHookReply> {
+    return this.transport.lendFiles!(item.channelKey, files, (refs) => {
       const sent: WithFiles<E> = { ...event, payload: { ...event.payload, files: refs } }
-      return this.ask(item, name, sent, true)
+      return this.ask(item, name, sent)
     })
   }
 
   private async ask(
-    item: InstalledBotChannel,
-    name: string,
+    item: BotChannelDefinition,
+    name: BotChannelEvent,
     payload: unknown,
-    withFiles = false,
-  ): Promise<PluginHookReply> {
-    const trigger = botChannelTrigger(item.channel.id)
-    if (this.plugins.hookReply) {
-      // Uploads take longer than a message, so the plugin has as long as for an action.
-      return this.plugins.hookReply(
-        item.pluginId,
-        trigger,
-        name,
-        payload,
-        withFiles ? 'action' : 'call',
-      )
+  ): Promise<ChannelHookReply> {
+    if (this.transport.hookReply) {
+      return this.transport.hookReply(item.channelKey, name, payload)
     }
     return {
-      answers: await this.plugins.hook(item.pluginId, trigger, name, payload),
+      answers: await this.transport.hook(item.channelKey, name, payload),
       errors: [],
     }
   }

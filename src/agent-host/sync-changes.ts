@@ -8,7 +8,6 @@ const GATHER_MS = 1_000
 /** What of the event is synced; null when the event itself says that something changed. */
 function syncedPart(event: HostEvent): { key: string; value: unknown } | null | undefined {
   switch (event.type) {
-    case 'plugins.changed':
     case 'providers.changed':
     case 'memory.changed':
     case 'workflows.changed':

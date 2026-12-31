@@ -327,7 +327,6 @@ function userContentSnippet(content: readonly UserContent[]): string {
       case 'terminal':
       case 'page':
       case 'device':
-      case 'plugin':
         if (ref.name.trim()) refs.push(`[${ref.name.trim()}]`)
         break
       case 'audio':

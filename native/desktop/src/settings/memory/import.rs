@@ -7,10 +7,6 @@ fn numbered(t: Theme, key: &str, count: usize) -> String {
         .replace("{{count}}", &count.to_string())
 }
 
-fn writable(layer: &MemoryLayerStatus) -> bool {
-    layer.is_ready() && layer.capabilities.write
-}
-
 impl Workbench {
     pub(super) fn memory_import_notice(&self, ov: &MemoryOverview, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
@@ -136,9 +132,9 @@ impl Workbench {
             return self.memory_delete_overlay(width, cx);
         }
         let catalog = &memory.catalog;
-        let Some(ov) = &memory.overview else {
+        if memory.overview.is_none() {
             return div();
-        };
+        }
         let busy = memory.mutation_busy();
         let mut contents = col()
             .id("memory-import-scroll")
@@ -154,11 +150,7 @@ impl Workbench {
             if scan.count() == 0 {
                 contents = contents.child(t.setting("memory.import.nothing"));
             } else {
-                let global = writable(&ov.layers.global);
-                let project = writable(&ov.layers.project);
-                let selected = catalog.global_keys.len();
-                allowed =
-                    !busy && (selected == 0 || global) && (scan.count() == selected || project);
+                allowed = !busy;
                 contents = contents.child(
                     div()
                         .font_weight(FontWeight::MEDIUM)
@@ -187,139 +179,11 @@ impl Workbench {
                     );
                 }
                 contents = contents.child(groups);
-                let target_note = |status: &MemoryLayerStatus, name: &str| -> Option<String> {
-                    if !status.is_ready() {
-                        let reason = t.setting(match status.state {
-                            MemoryLayerState::NeedsSetup => "memory.providers.states.needsSetup",
-                            MemoryLayerState::Disabled => "memory.providers.states.disabled",
-                            MemoryLayerState::Missing => "memory.providers.states.missing",
-                            _ => "memory.providers.states.error",
-                        });
-                        Some(
-                            t.setting("memory.import.targetUnavailable")
-                                .replace("{{provider}}", name)
-                                .replace("{{state}}", reason),
-                        )
-                    } else if !writable(status) {
-                        Some(
-                            t.setting("memory.import.targetReadOnly")
-                                .replace("{{provider}}", name),
-                        )
-                    } else {
-                        None
-                    }
-                };
                 let choices = scan
                     .groups
                     .iter()
                     .flat_map(|group| group.items.iter())
                     .collect::<Vec<_>>();
-                let project_provider = ov.routing.label(&ov.layers.project.backend_id, t);
-                let global_provider = ov.routing.label(&ov.layers.global.backend_id, t);
-                let project_note = target_note(&ov.layers.project, &project_provider);
-                let global_note = target_note(&ov.layers.global, &global_provider);
-                let dot_color = |status: &MemoryLayerStatus| match status.state {
-                    MemoryLayerState::Ready => t.c("success"),
-                    MemoryLayerState::Disabled => t.c("shell-muted"),
-                    MemoryLayerState::NeedsSetup => t.c("settings-warn-ink"),
-                    _ => t.c("danger"),
-                };
-                contents = contents.child(
-                    div()
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(t.setting("memory.import.targetProviders")),
-                );
-                let mut targets = card(t, false).mt_0().child(
-                    row()
-                        .px(px(12.))
-                        .py(px(9.))
-                        .gap(px(8.))
-                        .justify_between()
-                        .child(
-                            row()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(8.))
-                                .child(icon("Folder01Icon", 14., t.c("shell-muted")))
-                                .child(
-                                    col()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap(px(2.))
-                                        .child(t.setting("memory.providers.perLayer.projectName"))
-                                        .when_some(project_note, |el, note| {
-                                            el.child(
-                                                div()
-                                                    .text_size(px(t.ui - 1.))
-                                                    .text_color(t.c("shell-muted"))
-                                                    .child(note),
-                                            )
-                                        }),
-                                ),
-                        )
-                        .child(
-                            row()
-                                .gap(px(5.))
-                                .text_size(px(t.ui - 1.))
-                                .text_color(t.c("shell-muted"))
-                                .child(
-                                    div()
-                                        .size(px(6.))
-                                        .rounded_full()
-                                        .bg(dot_color(&ov.layers.project)),
-                                )
-                                .child(project_provider),
-                        ),
-                );
-                if !choices.is_empty() {
-                    targets = targets.child(
-                        row()
-                            .px(px(12.))
-                            .py(px(9.))
-                            .gap(px(8.))
-                            .justify_between()
-                            .border_t(px(0.5))
-                            .border_color(t.c("border-subtle"))
-                            .child(
-                                row()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(px(8.))
-                                    .child(icon("UserIcon", 14., t.c("shell-muted")))
-                                    .child(
-                                        col()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap(px(2.))
-                                            .child(
-                                                t.setting("memory.providers.perLayer.globalName"),
-                                            )
-                                            .when_some(global_note.clone(), |el, note| {
-                                                el.child(
-                                                    div()
-                                                        .text_size(px(t.ui - 1.))
-                                                        .text_color(t.c("shell-muted"))
-                                                        .child(note),
-                                                )
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                row()
-                                    .gap(px(5.))
-                                    .text_size(px(t.ui - 1.))
-                                    .text_color(t.c("shell-muted"))
-                                    .child(
-                                        div()
-                                            .size(px(6.))
-                                            .rounded_full()
-                                            .bg(dot_color(&ov.layers.global)),
-                                    )
-                                    .child(global_provider),
-                            ),
-                    );
-                }
-                contents = contents.child(targets);
                 if !choices.is_empty() {
                     contents = contents.child(
                         col()
@@ -333,9 +197,7 @@ impl Workbench {
                                 div()
                                     .text_size(px(t.ui - 1.))
                                     .text_color(t.c("shell-muted"))
-                                    .child(global_note.unwrap_or_else(|| {
-                                        t.setting("memory.import.aboutYouHint").to_owned()
-                                    })),
+                                    .child(t.setting("memory.import.aboutYouHint")),
                             ),
                     );
                     let mut choices_card = card(t, false).mt_0();
@@ -351,7 +213,7 @@ impl Workbench {
                                 .py(px(10.))
                                 .px(px(12.))
                                 .gap(px(10.))
-                                .when(global && !busy, |el| {
+                                .when(!busy, |el| {
                                     el.cursor_pointer()
                                         .focusable()
                                         .tab_stop(true)
@@ -364,7 +226,7 @@ impl Workbench {
                                             cx.notify();
                                         }))
                                 })
-                                .when(!global || busy, |el| el.opacity(0.55))
+                                .when(busy, |el| el.opacity(0.55))
                                 .child(
                                     row()
                                         .size(px(16.))

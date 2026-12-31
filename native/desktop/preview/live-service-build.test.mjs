@@ -42,13 +42,10 @@ test('live bundle reuse tracks build inputs, target and the selected web root', 
     'native/bridge/version.json',
     'tools/daemon/install.sh',
     'tools/daemon/uninstall.sh',
-    'packages/plugin-api/checks.mjs',
-    'packages/plugin-api/template/test/plugin.test.mjs',
   ]
   const ignored = [
     'node_modules/.cache/tool/result',
     'src/shared/node_modules/.bin/tool',
-    'packages/plugin-api/sample/index.js',
     'unrelated/nested/source.ts',
   ]
   for (const file of [

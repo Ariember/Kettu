@@ -1,7 +1,7 @@
 // Errors of an agent process as the host reports them.
 
 import type { LimitsErrorAction } from '@shared/agent-host'
-import { pluginAgent, type AgentId } from '@shared/agents'
+import type { AgentId } from '@shared/agents'
 import { classifyTurnError } from '@shared/plan-limits'
 import { antigravityLimitsErrorAction } from '../antigravity-usage'
 import { DELEGATED_SIGN_IN } from '../acp/sign-in'
@@ -67,7 +67,7 @@ export function agentError(error: unknown): HostError {
 }
 
 /** Why an agent that is not there any more cannot run. */
-export function agentGone(agentId: AgentId): HostError {
-  const text = pluginAgent(agentId) ? t('agent.pluginGone') : t('agent.removed')
-  return new HostError('agent_unavailable', text)
+export function agentGone(agentId?: AgentId): HostError {
+  void agentId
+  return new HostError('agent_unavailable', t('agent.removed'))
 }

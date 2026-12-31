@@ -10,7 +10,7 @@ import {
   stripCrossOriginHeaders,
   withProxyFetchGuard,
 } from './proxy-fetch'
-import { publicLookup } from './plugin-runtime/network'
+import { publicLookup } from './host/https-transport'
 
 const servers: Server[] = []
 

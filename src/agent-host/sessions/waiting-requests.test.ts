@@ -17,7 +17,7 @@ import { SessionManager } from '../sessions'
 import { returnedFile, sessionsFile } from '../storage'
 import { inThreadWorker } from '../testing/thread-worker'
 import { ThreadStore } from '../threads/store'
-import type { SessionEvents, SessionManagerDeps } from './deps'
+import type { SessionEvents } from './deps'
 
 let dir = ''
 const stops: (() => Promise<void>)[] = []
@@ -32,7 +32,7 @@ afterEach(async () => {
 })
 
 /** The app on the test's data folder, with one agent whose turns end when the test says so. */
-async function launch(plugins?: SessionManagerDeps['plugins'], agentId: AgentId = 'codex') {
+async function launch(agentId: AgentId = 'codex') {
   const targets = new Map<string, SessionTarget>()
   let acpIds = 0
   let endTurn: ((failure?: Error) => void) | null = null
@@ -119,7 +119,6 @@ async function launch(plugins?: SessionManagerDeps['plugins'], agentId: AgentId 
         startModes: {},
         startedSessions: { working: null, reports: null, unarchived: null },
       }) as never,
-    ...(plugins ? { plugins } : {}),
   })
   await sessions.load()
   let stopped = false
@@ -222,30 +221,6 @@ describe('what waits for the user', () => {
     expect(await waiting(id)).toEqual([0, []])
     expect(sessions.summary(id).status).not.toBe('awaiting_permission')
     expect(badges.at(-1)).toBe(0)
-  })
-
-  it('asks nothing for a turn that was stopped while plugins looked at its request', async () => {
-    const looks: ((verdict: null) => void)[] = []
-    const { sessions, running, ask, waiting } = await launch({
-      wants: (event: string) => event === 'session.permissionRequested',
-      check: () => new Promise<null>((resolve) => void looks.push(resolve)),
-    } as unknown as SessionManagerDeps['plugins'])
-    const { id, target } = await running()
-    const stopped = ask(target, 'one')
-    await expect.poll(() => looks.length).toBe(1)
-    await sessions.cancel(id)
-    await expect.poll(() => sessions.summary(id).status).toBe('ready')
-    looks[0]!(null)
-    expect(await stopped.answer).toBe('cancelled')
-    expect(await waiting(id)).toEqual([0, []])
-
-    // One nobody stopped still comes to the user.
-    void sessions.prompt(id, [{ type: 'text', text: 'Again' }])
-    await expect.poll(() => sessions.summary(id).status).toBe('running')
-    ask(target, 'two')
-    await expect.poll(() => looks.length).toBe(2)
-    looks[1]!(null)
-    await expect.poll(() => waiting(id)).toEqual([1, ['tool-two']])
   })
 
   it('leaves nothing behind when the agent exits', async () => {
@@ -385,7 +360,7 @@ describe('what waits for the user', () => {
   it.each<AgentId>(['claude-code', 'codex', 'opencode', 'gemini', 'pi', 'cline'])(
     'takes what the history of an import from %s left open as over, and nothing newer',
     async (agentId) => {
-      const before = await launch(undefined, agentId)
+      const before = await launch(agentId)
       const { id, target } = await before.running()
       before.ask(target, 'one')
       before.endTurn()
@@ -395,7 +370,7 @@ describe('what waits for the user', () => {
       index.sessions[0].imported = true
       await writeFile(file, JSON.stringify(index))
 
-      const { sessions, targets, ask, waiting, endTurn } = await launch(undefined, agentId)
+      const { sessions, targets, ask, waiting, endTurn } = await launch(agentId)
       void sessions.prompt(id, [{ type: 'text', text: 'Go on' }])
       await expect.poll(() => targets.has('acp-1')).toBe(true)
       const agent = targets.get('acp-1')!

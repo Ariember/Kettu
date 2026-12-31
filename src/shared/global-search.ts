@@ -15,7 +15,6 @@ export type GlobalSearchKind =
   | 'project'
   | 'section'
   | 'action'
-  | 'pluginAction'
 
 /** Collapses multi-line whitespace into a compact single-line snippet for search rows and indexing. */
 export function normalizeSearchSnippet(text: string | null | undefined): string {

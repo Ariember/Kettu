@@ -71,7 +71,6 @@ pub(crate) enum ProviderKind {
     Preset,
     Custom,
     Local,
-    Plugin,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -249,7 +248,7 @@ pub(crate) struct ProviderItem {
 
 impl ProviderItem {
     pub(crate) fn is_read_only(&self) -> bool {
-        self.read_only || self.kind == ProviderKind::Plugin
+        self.read_only
     }
 }
 
@@ -3413,13 +3412,15 @@ mod tests {
         let mut raw = sample_snapshot_json(1);
         raw["providers"][0]["hasCustomHeaders"] = json!(true);
         raw["providers"][0]["hasBalanceSpec"] = json!(true);
+        assert!(serde_json::from_value::<ProviderKind>(json!("plugin")).is_err());
+
         raw["providers"].as_array_mut().unwrap().push(json!({
-            "id": "plugin-ro",
-            "name": "Plugin Managed",
-            "kind": "plugin",
+            "id": "managed-ro",
+            "name": "Managed Provider",
+            "kind": "preset",
             "readOnly": true,
             "isLocal": false,
-            "hostLabel": "plugin.example",
+            "hostLabel": "managed.example",
             "protocols": ["chat"],
             "authKind": "bearer",
             "keyConfigured": true,
@@ -3428,7 +3429,7 @@ mod tests {
             "totalModelCount": 1,
             "models": [
                 {
-                    "id": "plugin-m1",
+                    "id": "managed-m1",
                     "enabled": true,
                     "source": "preset"
                 }
@@ -3499,30 +3500,30 @@ mod tests {
             json!(true)
         );
 
-        // Plugin-owned provider refuses key/removal/connection edits while allowing model & policy edits.
+        // Read-only managed provider refuses key/removal/connection edits while allowing model & policy edits.
         assert!(
             !Mutation::SetKey {
-                provider_id: "plugin-ro".to_owned(),
+                provider_id: "managed-ro".to_owned(),
             }
             .still_valid_for(&snapshot)
         );
         assert!(
             !Mutation::RemoveProvider {
-                provider_id: "plugin-ro".to_owned(),
+                provider_id: "managed-ro".to_owned(),
             }
             .still_valid_for(&snapshot)
         );
         assert!(
             Mutation::ToggleModel {
-                provider_id: "plugin-ro".to_owned(),
-                model_id: "plugin-m1".to_owned(),
+                provider_id: "managed-ro".to_owned(),
+                model_id: "managed-m1".to_owned(),
                 enabled: false,
             }
             .still_valid_for(&snapshot)
         );
         assert!(
             Mutation::SetNewModels {
-                provider_id: "plugin-ro".to_owned(),
+                provider_id: "managed-ro".to_owned(),
                 policy: NewModelsPolicy::None,
             }
             .still_valid_for(&snapshot)

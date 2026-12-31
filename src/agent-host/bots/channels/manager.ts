@@ -1,58 +1,33 @@
-// Plugin-driven external channels for Kettu Bots. Every platform (Telegram, Feishu/Lark, GitHub,
-// self-hosted bridges) is supplied by an installed plugin declaring `botChannels` with the
-// `bots.bridge` permission. A chat channel gives each Bot its own bot or app: one connection per Bot
-// and channel, its credentials in the home computer's key store, its own pairing codes and owners,
-// and a message is for the Bot whose connection received it. A shared app (GitHub) keeps one
-// connection for every Bot and routes by `@handle`, scope or default Bot. The manager also owns 24h
-// deduplication, plugin start/stop, outbound replies and alerts.
+// External channels for Kettu Bots. A chat channel gives each Bot its own bot or app: one
+// connection per Bot and channel, its credentials in the home computer's key store, its own
+// pairing codes and owners, and a message is for the Bot whose connection received it. A shared
+// app keeps one connection for every Bot and routes by `@handle`, scope or default Bot. The
+// manager also owns 24h deduplication, channel start/stop, outbound replies and alerts.
 
 import { randomBytes, randomInt } from 'node:crypto'
 import { mkdir, readFile } from 'node:fs/promises'
 import path from 'node:path'
 import {
-  DEFAULT_BOT_CHANNEL_CONFIG,
   isBotPrivate,
-  normalizeBotChannelConfig,
   type Bot,
   type BotChat,
-  type BotChannelConfig,
-  type BotChannelConnectionState,
-  type BotChannelConnectionView,
-  type BotChannelGroupState,
-  type BotChannelGroupView,
-  type BotChannelIdentity,
-  type BotChannelOwner,
-  type BotChannelView,
   type BotGrantLevel,
-  type BotPairingCode,
   type BotRequest,
 } from '@shared/bots'
-import type { PluginDeadline, PluginHookReply } from '@shared/plugin-host'
-import {
-  botChannelKey,
-  botChannelMode,
-  botChannelTrigger,
-  customUrlOrigin,
-  PLUGIN_BOT_CHANNEL_EVENTS,
-  type BotChannelReplyMode,
-  type PluginBotChannelConnectionDecl,
-} from '@shared/plugin-bot-channels'
 import {
   BOT_OTHER_ROLE,
   BOT_OWNER_ROLE,
   botChannelRoles,
   type BotRoleAccess,
   type BotRoleChoices,
-  type PluginBotChannelRole,
+  type BotChannelRole,
 } from '@shared/bot-channel-roles'
-import { pluginText, settingTitle, type PluginSetting } from '@shared/plugins'
 import { BOT_VIEW_CHANNEL_GROUPS, type BotPageCursor } from '@shared/bot-paging'
 import { cutText } from '@shared/whole-text'
 import { ownThread, sendBlock } from './send-block'
 import { t } from '../../i18n'
 import { replyQuoteId } from '../channel-chats'
-import type { OutboundFiles } from '../../plugin-runtime/outbound-files'
-import type { InstalledBotChannel } from '../../plugins/service'
+import type { OutboundFiles } from '../../host/outbound-files'
 import { writeFileAtomic, type LogFn } from '../../storage'
 import {
   accessOfRole,
@@ -89,8 +64,30 @@ import {
   type ChannelLists,
 } from './places'
 import {
+  BOT_CHANNEL_EVENTS,
+  botChannelMode,
+  channelFieldTitle,
+  channelText,
+  DEFAULT_BOT_CHANNEL_CONFIG,
+  normalizeBotChannelConfig,
   parseChannelCommand,
   parseExternalHandleMention,
+  type BotChannelConfig,
+  type BotChannelConnectionDecl,
+  type BotChannelConnectionState,
+  type BotChannelConnectionView,
+  type BotChannelDefinition,
+  type BotChannelEvent,
+  type BotChannelField,
+  type BotChannelGroupState,
+  type BotChannelGroupView,
+  type BotChannelIdentity,
+  type BotChannelOwner,
+  type BotChannelReplyMode,
+  type BotChannelView,
+  type BotPairingCode,
+  type ChannelHookReply,
+  type ChannelInboundInput,
   type ChannelInboundMessage,
   type ChannelOutboundAuditEntry,
   type ChannelOutboundPayload,
@@ -99,6 +96,7 @@ import {
   type ChannelReplyTarget,
   type ChannelSendErrorCode,
   type ChannelSendResult,
+  type ChannelStatusUpdate,
 } from './types'
 
 export const PAIRING_TTL_MS = 5 * 60_000
@@ -167,8 +165,8 @@ export interface StoredConnection {
   owners: BotChannelOwner[]
   /** Groups it was mentioned in, by the platform's chat id. */
   groups: Record<string, StoredGroup>
-  /** Roles the running plugin reported for it, in place of the channel's. */
-  roles?: PluginBotChannelRole[]
+  /** Roles the running connection reported for it, in place of the channel's. */
+  roles?: BotChannelRole[]
   createdAt: number
   updatedAt: number
 }
@@ -214,16 +212,8 @@ export interface BotChannelCredentials {
   set(connectionId: string, values: Readonly<Record<string, string>> | null): Promise<void>
 }
 
-/** What an older plugin version kept in its own settings, before each Bot had its own bot. */
-export interface LegacyChannelSettings {
-  /** The values for these fields, or null while the key store has not been read. */
-  read(pluginId: string, fields: readonly PluginSetting[]): Record<string, string> | null
-  /** Clears the secrets among them once they moved to a Bot. */
-  clear(pluginId: string, fields: readonly PluginSetting[]): Promise<void>
-}
-
 export type BotChannelErrorCode =
-  'not_installed' | 'needs_update' | 'invalid' | 'duplicate' | 'test_failed' | 'unavailable'
+  'not_installed' | 'invalid' | 'duplicate' | 'test_failed' | 'unavailable'
 
 export class BotChannelError extends Error {
   constructor(
@@ -234,25 +224,23 @@ export class BotChannelError extends Error {
   }
 }
 
-export interface BotChannelPluginTransport {
-  /** Lists all enabled plugin-declared Bot channels. */
-  installedChannels(): InstalledBotChannel[]
-  /** Activates a plugin (if needed) and delivers a fire-and-forget event. */
-  deliver(pluginId: string, trigger: string, event: string, payload: unknown): Promise<void>
-  /** Activates a plugin (if needed) and invokes a hook returning listener answers. */
-  hook(pluginId: string, trigger: string, event: string, payload: unknown): Promise<unknown[]>
+export interface BotChannelTransport {
+  /** Lists all registered Bot channels. */
+  channels(): BotChannelDefinition[]
+  /** Delivers a fire-and-forget channel lifecycle or reply event. */
+  deliver(channelKey: string, event: BotChannelEvent, payload: unknown): Promise<void>
+  /** Invokes a channel hook returning handler answers. */
+  hook(channelKey: string, event: BotChannelEvent, payload: unknown): Promise<unknown[]>
   /**
-   * Activates a plugin (if needed) and invokes a hook returning both listener answers and captured
-   * listener error messages (used by `botChannel.send` to separate unsupported plugins from errors).
+   * Invokes a channel hook returning both handler answers and captured error messages
+   * (used by `botChannel.send` to separate unsupported channels from delivery errors).
    */
   hookReply?(
-    pluginId: string,
-    trigger: string,
-    event: string,
+    channelKey: string,
+    event: BotChannelEvent,
     payload: unknown,
-    deadline?: PluginDeadline,
-  ): Promise<PluginHookReply>
-  /** Lends a plugin the files of a message while it sends it; without it, no channel takes files. */
+  ): Promise<ChannelHookReply>
+  /** Lends a channel the files of a message while it sends it; without it, no channel takes files. */
   lendFiles?: OutboundFiles['lend']
 }
 
@@ -261,16 +249,10 @@ export interface BotChannelManagerDeps {
   locale: () => string
   bots: () => readonly Bot[]
   botById: (botId: string) => Bot | undefined
-  plugins: BotChannelPluginTransport
+  transport: BotChannelTransport
   credentials: BotChannelCredentials
   /** Where groups and private chats are saved one by one; the file has them all when absent. */
   lists?: ChannelLists
-  legacy?: LegacyChannelSettings
-  /**
-   * Turns a channel on for a Bot, for the Bot a shared credential moved to. It must not resync the
-   * channels, since it is called while they sync.
-   */
-  enableChannel?: (botId: string, channelKey: string) => Promise<void>
   /** Handles a paired owner's message: into the chat its conversation holds, or a shared app's thread. */
   onAuthorizedMessage: (
     message: ChannelInboundMessage,
@@ -290,7 +272,7 @@ export interface BotChannelManagerDeps {
 interface TestResult {
   ok: boolean
   identity: BotChannelIdentity | null
-  roles?: PluginBotChannelRole[]
+  roles?: BotChannelRole[]
   label?: string
   error?: string
   conflict?: boolean
@@ -323,18 +305,35 @@ function formatReplyContext(
   return parts.join(' ')
 }
 
-function defaultShortLabel(decl: InstalledBotChannel): string {
+function defaultShortLabel(decl: BotChannelDefinition): string {
   if (decl.channel.shortLabel) return decl.channel.shortLabel
   const clean = decl.channel.id.replace(/[^a-z0-9]/gi, '').toUpperCase()
   return clean.slice(0, 4) || 'CH'
 }
 
-function defaultHowToAsk(decl: InstalledBotChannel): string {
+function defaultHowToAsk(decl: BotChannelDefinition): string {
   return decl.channel.howToAsk ?? '@{{handle}} ...'
 }
 
-function defaultReplyMode(decl: InstalledBotChannel): BotChannelReplyMode {
+function defaultReplyMode(decl: BotChannelDefinition): BotChannelReplyMode {
   return decl.channel.capabilities?.replyModes?.[0] ?? 'summary'
+}
+
+function isValidChannelUrl(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (!trimmed) return false
+  const parsed = URL.parse(trimmed)
+  if (!parsed) return false
+  if (parsed.username !== '' || parsed.password !== '') return false
+  if (
+    parsed.protocol !== 'https:' &&
+    parsed.protocol !== 'http:' &&
+    parsed.protocol !== 'wss:' &&
+    parsed.protocol !== 'ws:'
+  ) {
+    return false
+  }
+  return Boolean(parsed.hostname)
 }
 
 /** Whether a Bot is on a shared app, where the default Bot needs no binding. */
@@ -486,7 +485,7 @@ function hasControlChars(value: string): boolean {
   return /[\r\n\0]/.test(value)
 }
 
-function parsePluginMessageId(value: unknown): string | null {
+function parseMessageId(value: unknown): string | null {
   if (typeof value === 'string') return shortString(value, 200)
   if (typeof value === 'number' && Number.isSafeInteger(value)) return String(value)
   return null
@@ -537,7 +536,7 @@ export function newConnectionId(): string {
 
 /** The values of a connection's declared fields that are set, without anything else. */
 function declaredValues(
-  fields: readonly PluginSetting[],
+  fields: readonly BotChannelField[],
   values: Readonly<Record<string, string>> | null,
 ): Record<string, string> {
   const out: Record<string, string> = {}
@@ -562,11 +561,6 @@ export class BotChannelManager {
   private readonly runningConnections = new Set<string>()
   /** Pairing codes by a connection's id or a shared channel's key. */
   private readonly pairingCodes = new Map<string, PairingState>()
-  /** Credentials being tested before they are kept, by the connection id the plugin is told. */
-  private readonly drafts = new Map<
-    string,
-    { pluginId: string; channelKey: string; botId: string; values: Record<string, string> }
-  >()
   private readonly dedup = new Map<string, number>()
   /** 正在异步路由或执行命令中的入站去重键，用于在未落盘前拦截同一消息的并发重推。 */
   private readonly inFlightDedup = new Set<string>()
@@ -596,9 +590,14 @@ export class BotChannelManager {
 
   constructor(private readonly deps: BotChannelManagerDeps) {
     this.now = deps.now ?? (() => Date.now())
-    this.outbox = new ChannelOutbox(deps.plugins)
+    this.outbox = new ChannelOutbox(() => this.deps.transport)
     this.metaFile = path.join(deps.userDataPath, 'state', 'bots-channels.json')
     this.places = new ChannelPlaces(deps.lists ?? NO_CHANNEL_LISTS, parseGroup, parseDmPeer)
+  }
+
+  /** Replaces the channel transport (used by test fixtures). */
+  setTransport(transport: BotChannelTransport): void {
+    this.deps.transport = transport
   }
 
   /** Whether any Bot channels are running, connecting, processing inbound work, or persisting. */
@@ -609,7 +608,6 @@ export class BotChannelManager {
         this.runningConnections.size > 0 ||
         this.activeConnects.size > 0 ||
         this.inFlightDedup.size > 0 ||
-        this.drafts.size > 0 ||
         this.persistLoop !== null)
     )
   }
@@ -693,9 +691,7 @@ export class BotChannelManager {
     this.disposed = true
     this.activeConnects.clear()
     await this.syncChain.catch(() => {})
-    const installed = new Map(
-      this.deps.plugins.installedChannels().map((item) => [item.channelKey, item]),
-    )
+    const installed = new Map(this.deps.transport.channels().map((item) => [item.channelKey, item]))
     for (const key of [...this.runningKeys]) {
       this.runningKeys.delete(key)
       const item = installed.get(key)
@@ -711,28 +707,9 @@ export class BotChannelManager {
     if (this.loaded && this.connections.size > 0) await this.writeStateFile(true)
   }
 
-  /** Lists all installed Bot channel plugins together with their connections and live status. */
+  /** Lists all registered Bot channels together with their connections and live status. */
   listChannels(): BotChannelView[] {
-    return this.deps.plugins.installedChannels().map((item) => this.buildView(item))
-  }
-
-  /** The origins a plugin's connections and credentials under test name in their address fields. */
-  connectionOrigins(pluginId: string): string[] {
-    const origins = new Set<string>()
-    const add = (channelKey: string, values: Readonly<Record<string, string>> | null) => {
-      const item = this.findInstalled(channelKey)
-      if (!item || item.pluginId !== pluginId) return
-      for (const field of item.channel.connection?.fields ?? []) {
-        if (field.type !== 'url') continue
-        const origin = customUrlOrigin(values?.[field.key] ?? '')
-        if (origin) origins.add(origin)
-      }
-    }
-    for (const conn of this.connections.values()) {
-      add(conn.channelKey, this.deps.credentials.get(conn.id))
-    }
-    for (const draft of this.drafts.values()) add(draft.channelKey, draft.values)
-    return [...origins]
+    return this.deps.transport.channels().map((item) => this.buildView(item))
   }
 
   /** Updates a shared app's host-level config, then reconciles runtime. */
@@ -775,8 +752,6 @@ export class BotChannelManager {
       const conn = botId ? this.connectionOf(botId, channelKey) : null
       if (!conn) throw new BotChannelError('invalid', t('bot.channel.connectFirst'))
       key = conn.id
-    } else if (mode === 'legacy') {
-      throw new BotChannelError('needs_update', t('bot.channel.needsUpdate'))
     }
     const pair: PairingState = {
       code: String(randomInt(100_000, 1_000_000)),
@@ -789,8 +764,8 @@ export class BotChannelManager {
   }
 
   /**
-   * Asks the plugin to check a channel: a Bot's own connection with its kept credentials when
-   * `botId` is given, else a shared app's settings.
+   * Asks the channel to check a connection with its kept credentials when `botId` is given,
+   * else a shared app's connection.
    */
   async testChannel(
     channelKey: string,
@@ -798,14 +773,17 @@ export class BotChannelManager {
   ): Promise<{ ok: boolean; label?: string; error?: string; conflict?: boolean }> {
     const installed = this.findInstalled(channelKey)
     if (!installed) {
-      return { ok: false, error: 'Channel plugin is not installed or enabled.' }
+      return { ok: false, error: 'Bot channel is not available.' }
     }
     const mode = botChannelMode(installed.channel)
-    if (mode === 'legacy') return { ok: false, error: t('bot.channel.needsUpdate') }
     if (mode === 'connections') {
       const conn = botId ? this.connectionOf(botId, channelKey) : null
       if (!conn) return { ok: false, error: t('bot.channel.connectFirst') }
-      const result = await this.runTest(installed, conn.id, conn.botId, false)
+      const values = declaredValues(
+        installed.channel.connection!.fields,
+        this.deps.credentials.get(conn.id),
+      )
+      const result = await this.runTest(installed, conn.id, conn.botId, values, false)
       if (result.ok && result.identity) {
         const current = this.connections.get(conn.id)
         if (current && (current.identity?.label !== result.identity.label || result.roles)) {
@@ -827,13 +805,7 @@ export class BotChannelManager {
         ...(result.conflict ? { conflict: true } : {}),
       }
     }
-    if (installed.missingRequiredSettings.length > 0) {
-      return {
-        ok: false,
-        error: `Missing required plugin settings: ${installed.missingRequiredSettings.join(', ')}`,
-      }
-    }
-    const result = await this.runTest(installed, null, null, false)
+    const result = await this.runTest(installed, null, null, null, false)
     // If a channel previously stalled in an error state (e.g. before the user enabled a proxy)
     // and a manual test now succeeds, restart the channel so polling/WS and `/pair` resume.
     if (result.ok) {
@@ -863,7 +835,6 @@ export class BotChannelManager {
     const installed = this.findInstalled(channelKey)
     if (!installed) throw new BotChannelError('not_installed', t('bot.channel.notInstalled'))
     const mode = botChannelMode(installed.channel)
-    if (mode === 'legacy') throw new BotChannelError('needs_update', t('bot.channel.needsUpdate'))
     const spec = installed.channel.connection
     if (mode !== 'connections' || !spec) {
       throw new BotChannelError('invalid', t('bot.channel.sharedApp'))
@@ -886,8 +857,8 @@ export class BotChannelManager {
     const isStillCurrent = (): boolean => this.activeConnects.get(pairKey)?.token === token
 
     const validateActiveState = (): {
-      installed: InstalledBotChannel
-      spec: PluginBotChannelConnectionDecl
+      installed: BotChannelDefinition
+      spec: BotChannelConnectionDecl
       latest: StoredConnection | null
     } => {
       if (this.disposed) {
@@ -910,9 +881,6 @@ export class BotChannelManager {
         throw new BotChannelError('not_installed', t('bot.channel.notInstalled'))
       }
       const currentMode = botChannelMode(currentInstalled.channel)
-      if (currentMode === 'legacy') {
-        throw new BotChannelError('needs_update', t('bot.channel.needsUpdate'))
-      }
       const currentSpec = currentInstalled.channel.connection
       if (currentMode !== 'connections' || !currentSpec) {
         throw new BotChannelError('invalid', t('bot.channel.sharedApp'))
@@ -967,15 +935,7 @@ export class BotChannelManager {
     }
 
     try {
-      // The plugin reads the credentials under test by a draft id, so a running connection is untouched.
-      const draftId = newConnectionId()
-      this.drafts.set(draftId, { pluginId: installed.pluginId, channelKey, botId, values })
-      let result: TestResult
-      try {
-        result = await this.runTest(installed, draftId, botId, true)
-      } finally {
-        this.drafts.delete(draftId)
-      }
+      const result = await this.runTest(installed, id, botId, values, true)
       if (!result.ok) {
         throw new BotChannelError('test_failed', result.error ?? t('bot.channel.testFailed'))
       }
@@ -1002,8 +962,8 @@ export class BotChannelManager {
 
       // Re-read the latest connection and lifecycle state after credentials.set() settles.
       let state: {
-        installed: InstalledBotChannel
-        spec: PluginBotChannelConnectionDecl
+        installed: BotChannelDefinition
+        spec: BotChannelConnectionDecl
         latest: StoredConnection | null
       }
       try {
@@ -1138,9 +1098,7 @@ export class BotChannelManager {
   /** Restarts every channel that should be running (e.g. after proxy settings change). */
   async restartRunningChannels(): Promise<void> {
     if (this.disposed) return
-    const installed = new Map(
-      this.deps.plugins.installedChannels().map((item) => [item.channelKey, item]),
-    )
+    const installed = new Map(this.deps.transport.channels().map((item) => [item.channelKey, item]))
     for (const key of [...this.runningKeys]) {
       const item = installed.get(key)
       this.runningKeys.delete(key)
@@ -1155,7 +1113,7 @@ export class BotChannelManager {
     await this.syncAll()
   }
 
-  /** Reconciles running channels and connections against plugins, configs and Bots, one at a time. */
+  /** Reconciles running channels and connections against definitions, configs and Bots, one at a time. */
   syncAll(): Promise<void> {
     const run = this.syncChain.then(() => this.syncOnce())
     this.syncChain = run.catch((error: unknown) => {
@@ -1166,7 +1124,7 @@ export class BotChannelManager {
 
   private async syncOnce(): Promise<void> {
     if (this.disposed) return
-    const installedList = this.deps.plugins.installedChannels()
+    const installedList = this.deps.transport.channels()
     const installedMap = new Map(installedList.map((item) => [item.channelKey, item]))
     const bots = this.deps.bots()
 
@@ -1179,7 +1137,6 @@ export class BotChannelManager {
 
     for (const item of installedList) {
       const mode = botChannelMode(item.channel)
-      if (mode === 'connections') await this.migrateSharedCredential(item)
       const key = item.channelKey
       const cfg = this.configOf(key)
       if (cfg.defaultBotId && !bots.some((b) => b.id === cfg.defaultBotId)) {
@@ -1188,19 +1145,15 @@ export class BotChannelManager {
       const shouldRun =
         mode === 'shared' &&
         cfg.enabled &&
-        item.missingRequiredSettings.length === 0 &&
         bots.some((b) => botAllowsSharedChannel(b, key, cfg.defaultBotId))
 
       if (shouldRun && !this.runningKeys.has(key)) {
         this.runningKeys.add(key)
         this.runtimeStates.set(key, this.runtime('connecting'))
         try {
-          await this.deps.plugins.deliver(
-            item.pluginId,
-            botChannelTrigger(item.channel.id),
-            PLUGIN_BOT_CHANNEL_EVENTS.start,
-            { channel: item.channel.id },
-          )
+          await this.deps.transport.deliver(item.channelKey, BOT_CHANNEL_EVENTS.start, {
+            channel: item.channel.id,
+          })
         } catch (error) {
           this.runningKeys.delete(key)
           this.runtimeStates.set(key, this.runtime('error', (error as Error).message))
@@ -1235,94 +1188,6 @@ export class BotChannelManager {
     }
 
     this.emitChanged()
-  }
-
-  /**
-   * Hands the credential an older plugin version shared between every Bot to one Bot, once: the
-   * channel's default Bot, else the only Bot with the channel on. Paired owners carry over: every
-   * owner of a `platform` channel, and to that Bot's connection for a `connection` channel.
-   */
-  private async migrateSharedCredential(item: InstalledBotChannel): Promise<void> {
-    const key = item.channelKey
-    const spec = item.channel.connection
-    if (!spec || this.migrated.has(key)) return
-    if (!this.deps.credentials.loaded()) return
-    const legacyValues = this.deps.legacy ? this.deps.legacy.read(item.pluginId, spec.fields) : {}
-    if (legacyValues === null) return
-    const cfg = this.configs.get(key)
-    const bots = this.deps.bots()
-    const target =
-      (cfg?.defaultBotId ? bots.find((bot) => bot.id === cfg.defaultBotId) : undefined) ??
-      (() => {
-        const on = bots.filter((bot) => bot.channels?.[key]?.enabled === true)
-        return on.length === 1 ? on[0] : undefined
-      })()
-    const values = declaredValues(spec.fields, legacyValues)
-    const complete =
-      Object.keys(values).length > 0 &&
-      spec.fields.every((field) => !field.required || values[field.key])
-    const at = this.now()
-    const legacyOwners: BotChannelOwner[] = (cfg?.ownerIds ?? []).map((id) => ({
-      id,
-      label: id,
-      pairedAt: at,
-    }))
-    let movedTo: string | null = null
-    if (target && complete && !this.connectionOf(target.id, key)) {
-      const id = newConnectionId()
-      try {
-        await this.deps.credentials.set(id, values)
-      } catch (error) {
-        this.deps.log(
-          'warn',
-          `Could not move the ${key} credential to a Bot: ${(error as Error).message}`,
-        )
-        return
-      }
-      if (this.disposed || this.connectionOf(target.id, key) || !this.deps.botById(target.id)) {
-        await this.deps.credentials.set(id, null).catch(() => {})
-        return
-      }
-      this.activeConnects.delete(this.pairKey(target.id, key))
-      this.connections.set(id, {
-        id,
-        botId: target.id,
-        channelKey: key,
-        identity: null,
-        owners: spec.ownerIdentity === 'connection' ? legacyOwners : [],
-        groups: parseGroups(undefined, cfg?.allowedChatIds ?? [], at),
-        createdAt: at,
-        updatedAt: at,
-      })
-      const dm = this.ownerDmChats.get(key)
-      if (dm) this.ownerDmChats.set(id, dm)
-      if (target.channels?.[key]?.enabled !== true) {
-        await this.deps.enableChannel?.(target.id, key)
-      }
-      await this.deps.legacy?.clear(item.pluginId, spec.fields).catch((error: unknown) => {
-        this.deps.log(
-          'warn',
-          `Could not clear the shared ${key} credential: ${(error as Error).message}`,
-        )
-      })
-      movedTo = target.id
-    }
-    if (spec.ownerIdentity === 'platform' && legacyOwners.length > 0) {
-      let owners = this.platformOwners.get(key) ?? []
-      for (const owner of legacyOwners) {
-        if (!owners.some((item) => item.id === owner.id)) owners = [...owners, owner]
-      }
-      this.platformOwners.set(key, owners)
-    }
-    this.ownerDmChats.delete(key)
-    this.migrated.set(key, { at, botId: movedTo })
-    this.deps.log(
-      'info',
-      movedTo
-        ? `Moved the shared ${key} credential to Bot ${movedTo}`
-        : `No Bot took the shared ${key} credential`,
-    )
-    await this.persist()
   }
 
   /** Stops and forgets a deleted Bot's connections, credentials and default-Bot references. */
@@ -1373,13 +1238,13 @@ export class BotChannelManager {
     this.deps.log('warn', `Outbound channel reply failed (${context}): ${clean}`)
   }
 
-  /** Whether a channel's plugin sends the files of a message. */
+  /** Whether a channel sends the files of a message. */
   takesFiles(channelKey: string): boolean {
     const installed = this.findInstalled(channelKey)
     return installed !== undefined && this.outbox.takesFiles(installed)
   }
 
-  /** Delivers an outbound reply, with its files, back to the originating channel plugin. */
+  /** Delivers an outbound reply, with its files, back to the originating channel. */
   async sendReply(
     target: ChannelReplyTarget,
     payload: ChannelReplyPayload,
@@ -1390,19 +1255,11 @@ export class BotChannelManager {
       this.recordReplyFailure(
         target.channelKey,
         formatReplyContext(target, payload, null),
-        'channel plugin is not installed or enabled',
+        'channel is not available',
       )
       return false
     }
     const mode = botChannelMode(installed.channel)
-    if (mode === 'legacy') {
-      this.recordReplyFailure(
-        target.channelKey,
-        formatReplyContext(target, payload, null),
-        'legacy channel plugin requires update',
-      )
-      return false
-    }
     let connection: string | null = null
     let runtimeKey = target.channelKey
     if (mode === 'connections') {
@@ -1419,7 +1276,7 @@ export class BotChannelManager {
       runtimeKey = conn.id
     }
     const bot = this.deps.botById(target.botId)
-    // Kettu already cut the text to length; the plugin is told which, as plugins have been.
+    // Kettu already cut the text to length; the channel is told which.
     const replyMode =
       target.replyMode ??
       bot?.channels?.[target.channelKey]?.replyLength ??
@@ -1486,14 +1343,14 @@ export class BotChannelManager {
     const bot = this.deps.botById(botId)
     if (!bot || bot.paused) return false
     let attempted = 0
-    for (const item of this.deps.plugins.installedChannels()) {
+    for (const item of this.deps.transport.channels()) {
       const mode = botChannelMode(item.channel)
       let dm: { channelKey: string; chatId: string } | undefined
       if (mode === 'connections') {
         const conn = this.connectionOf(botId, item.channelKey)
         if (!conn || !this.runningConnections.has(conn.id)) continue
         dm = this.ownerDmOf(item, conn)
-      } else if (mode === 'shared') {
+      } else {
         const cfg = this.configOf(item.channelKey)
         if (!cfg.enabled || !botAllowsSharedChannel(bot, item.channelKey, cfg.defaultBotId))
           continue
@@ -1527,11 +1384,10 @@ export class BotChannelManager {
     const openChannelChats = knownChats.filter(
       (chat) => chat.kind === 'channel' && !chat.archived && chat.channel !== undefined,
     )
-    for (const item of this.deps.plugins.installedChannels()) {
+    for (const item of this.deps.transport.channels()) {
       const mode = botChannelMode(item.channel)
-      if (mode === 'legacy') continue
       const channelKey = item.channelKey
-      const channelTitle = pluginText(item.channel.title, item.pluginTitle, this.deps.locale())
+      const channelTitle = channelText(item.channel.title, item.title, this.deps.locale())
       const channelShortLabel = defaultShortLabel(item)
       const caps = item.channel.capabilities ?? {}
       const usesPairing = caps.pairing !== false
@@ -1771,7 +1627,7 @@ export class BotChannelManager {
     }
 
     if (!rawChannelKey || rawChannelKey.length > 300 || hasControlChars(rawChannelKey)) {
-      return auditAndFail('invalid', 'channelKey must be a valid plugin channel key.')
+      return auditAndFail('invalid', 'channelKey must be a valid channel key.')
     }
     if (!rawChatId || rawChatId.length > 200 || hasControlChars(rawChatId)) {
       return auditAndFail('invalid', 'chatId must be a non-empty target chat identifier.')
@@ -1831,10 +1687,6 @@ export class BotChannelManager {
         `Bot channel "${rawChannelKey}" is not installed or enabled.`,
       )
     }
-    const mode = botChannelMode(installed.channel)
-    if (mode === 'legacy') {
-      return auditAndFail('needs_update', t('bot.channel.needsUpdate'))
-    }
 
     const resolved = this.verifyProactiveTarget(
       bot,
@@ -1882,23 +1734,24 @@ export class BotChannelManager {
       payload: cleanPayload,
     }
 
-    let reply: PluginHookReply
+    let reply: ChannelHookReply
     try {
       reply = await this.outbox.send(installed, eventPayload, params.files)
     } catch (error) {
       const msg = errorMessage(error).slice(0, MAX_REPLY_ERROR_CHARS)
       this.lastReplyErrors.set(runtimeKey, msg)
-      return auditAndFail('plugin_error', msg, { target, threadId: target.threadId })
+      return auditAndFail('channel_error', msg, { target, threadId: target.threadId })
     }
 
     const answer = reply.answers.find(isRecord)
     if (!answer) {
       if (reply.errors.length > 0) {
-        const msg = reply.errors[0]!.trim().slice(0, MAX_REPLY_ERROR_CHARS) || 'Plugin hook failed.'
+        const msg =
+          reply.errors[0]!.trim().slice(0, MAX_REPLY_ERROR_CHARS) || 'Channel send failed.'
         this.lastReplyErrors.set(runtimeKey, msg)
-        return auditAndFail('plugin_error', msg, { target, threadId: target.threadId })
+        return auditAndFail('channel_error', msg, { target, threadId: target.threadId })
       }
-      // Existing channel plugins that do not register a `botChannel.send` listener return no record.
+      // Channels that do not implement `botChannel.send` return no record.
       rate.release()
       return auditAndFail(
         'unsupported',
@@ -1908,7 +1761,7 @@ export class BotChannelManager {
     }
 
     if (answer.ok === true) {
-      const messageId = parsePluginMessageId(answer.messageId)
+      const messageId = parseMessageId(answer.messageId)
       this.lastReplyErrors.delete(runtimeKey)
       const auditId = this.recordOutboundAudit({
         botId: bot.id,
@@ -1927,11 +1780,11 @@ export class BotChannelManager {
     }
 
     if (answer.ok === false) {
-      const pluginCode = shortString(answer.code, 64)
+      const channelCode = shortString(answer.code, 64)
       const msg =
         shortString(answer.error, MAX_REPLY_ERROR_CHARS) ??
         `Channel "${target.channelTitle}" failed to deliver the message.`
-      if (pluginCode === 'unsupported') {
+      if (channelCode === 'unsupported') {
         rate.release()
         return auditAndFail('unsupported', msg, {
           target,
@@ -1943,9 +1796,9 @@ export class BotChannelManager {
       return auditAndFail('delivery_failed', msg, { target, threadId: target.threadId })
     }
 
-    const msg = 'Channel plugin returned an invalid botChannel.send result (missing boolean ok).'
+    const msg = 'Channel returned an invalid botChannel.send result (missing boolean ok).'
     this.lastReplyErrors.set(runtimeKey, msg)
-    return auditAndFail('plugin_error', msg, { target, threadId: target.threadId })
+    return auditAndFail('channel_error', msg, { target, threadId: target.threadId })
   }
 
   /**
@@ -1954,7 +1807,7 @@ export class BotChannelManager {
    */
   private verifyProactiveTarget(
     bot: Bot,
-    installed: InstalledBotChannel,
+    installed: BotChannelDefinition,
     chatId: string,
     requestedThreadId: string | null,
     knownChats: readonly BotChat[],
@@ -1965,11 +1818,7 @@ export class BotChannelManager {
     const mode = botChannelMode(installed.channel)
     const caps = installed.channel.capabilities ?? {}
     const usesPairing = caps.pairing !== false
-    const channelTitle = pluginText(
-      installed.channel.title,
-      installed.pluginTitle,
-      this.deps.locale(),
-    )
+    const channelTitle = channelText(installed.channel.title, installed.title, this.deps.locale())
     const channelShortLabel = defaultShortLabel(installed)
     const proactiveSend = typeof caps.proactiveSend === 'boolean' ? caps.proactiveSend : null
     const openChannelChats = knownChats.filter(
@@ -2316,80 +2165,32 @@ export class BotChannelManager {
   }
 
   // ---------------------------------------------------------------------------
-  // Plugin API bridge handlers (`bots.list`, `bots.channelStatus`, `bots.inbound`, `bots.credentials`)
+  // Channel transport status and inbound delivery
   // ---------------------------------------------------------------------------
 
-  handlePluginList(
-    pluginId: string,
-    rawOptions: unknown,
-  ): {
-    bots: {
-      id: string
-      handle: string
-      name: string
-      paused: boolean
-      isDefault: boolean
-      replyMode: BotChannelReplyMode | null
-      scope: string[]
-    }[]
-    defaultBotId: string | null
-    /** This Kettu reads a message's `key`, `role` and `fromBot`. */
-    roles: true
-  } {
-    const channelId = this.requireChannelId(pluginId, rawOptions)
-    const key = botChannelKey(pluginId, channelId)
-    const installed = this.findInstalled(key)!
-    const cfg = this.configOf(key)
-    const summary = (b: Bot) => {
-      const binding = b.channels?.[key]
-      return {
-        id: b.id,
-        handle: b.handle,
-        name: b.name,
-        paused: b.paused,
-        isDefault: cfg.defaultBotId === b.id,
-        replyMode: binding?.replyMode ?? null,
-        scope: binding?.scope ?? [],
-      }
+  reportStatus(channelKey: string, status: ChannelStatusUpdate): void {
+    const installed = this.findInstalled(channelKey)
+    if (!installed) {
+      throw new Error(`Bot channel "${channelKey}" is not available`)
     }
-    if (botChannelMode(installed.channel) === 'connections') {
-      const only = isRecord(rawOptions) ? shortString(rawOptions.connection, 100) : null
-      const bots = [...this.connections.values()]
-        .filter((conn) => conn.channelKey === key && (!only || conn.id === only))
-        .flatMap((conn) => {
-          const bot = this.deps.botById(conn.botId)
-          return bot ? [summary(bot)] : []
-        })
-      return { bots, defaultBotId: null, roles: true }
-    }
-    const bots = this.deps
-      .bots()
-      .filter((b) => botAllowsSharedChannel(b, key, cfg.defaultBotId))
-      .map(summary)
-    return { bots, defaultBotId: cfg.defaultBotId, roles: true }
-  }
-
-  handlePluginStatus(pluginId: string, rawOptions: unknown): null {
-    const channelId = this.requireChannelId(pluginId, rawOptions)
-    const o = rawOptions as Record<string, unknown>
-    const state = o.state as BotChannelConnectionState
+    const { state } = status
     if (!VALID_STATES.has(state)) {
       throw new Error('state must be off, connecting, connected, reconnecting or error')
     }
     const detail =
-      o.detail === undefined || o.detail === null
+      status.detail === undefined || status.detail === null
         ? null
-        : typeof o.detail === 'string'
-          ? o.detail.slice(0, 260)
+        : typeof status.detail === 'string'
+          ? status.detail.slice(0, 260)
           : null
-    const key = botChannelKey(pluginId, channelId)
-    let runtimeKey = key
-    if (o.connection !== undefined) {
-      const conn = typeof o.connection === 'string' ? this.connections.get(o.connection) : undefined
+    let runtimeKey = channelKey
+    if (status.connection !== undefined) {
+      const conn =
+        typeof status.connection === 'string' ? this.connections.get(status.connection) : undefined
       // A connection stopped or removed a moment ago may still report; that is not an error.
-      if (!conn || conn.channelKey !== key || !this.runningConnections.has(conn.id)) return null
+      if (!conn || conn.channelKey !== channelKey || !this.runningConnections.has(conn.id)) return
       runtimeKey = conn.id
-      const identity = parseIdentity(o.identity)
+      const identity = parseIdentity(status.identity)
       if (
         identity &&
         (conn.identity?.id !== identity.id || conn.identity.label !== identity.label)
@@ -2397,7 +2198,7 @@ export class BotChannelManager {
         this.connections.set(conn.id, { ...conn, identity, updatedAt: this.now() })
         void this.persist()
       }
-      const roles = reportedRoles(o.roles)
+      const roles = reportedRoles(status.roles)
       const latest = this.connections.get(conn.id)
       if (roles && latest && JSON.stringify(roles) !== JSON.stringify(latest.roles)) {
         this.connections.set(conn.id, { ...latest, roles, updatedAt: this.now() })
@@ -2410,50 +2211,21 @@ export class BotChannelManager {
       detail,
       connectedAt:
         state === 'connected' ? (prev?.connectedAt ?? this.now()) : (prev?.connectedAt ?? null),
-      conflict: state === 'connected' ? false : o.conflict === true,
+      conflict: state === 'connected' ? false : status.conflict === true,
     })
     this.emitChanged()
-    return null
   }
 
-  /** A connection's credentials, for the plugin whose channel it is on; credentials under test too. */
-  handlePluginCredentials(pluginId: string, rawOptions: unknown): Record<string, string> {
-    const channelId = this.requireChannelId(pluginId, rawOptions)
-    const key = botChannelKey(pluginId, channelId)
-    const installed = this.findInstalled(key)!
-    const fields = installed.channel.connection?.fields ?? []
-    const id = isRecord(rawOptions) ? rawOptions.connection : undefined
-    if (typeof id !== 'string') throw new Error('options.connection must be a connection id')
-    const draft = this.drafts.get(id)
-    if (draft) {
-      if (draft.channelKey !== key) throw new Error('Unknown connection')
-      return declaredValues(fields, draft.values)
-    }
-    const conn = this.connections.get(id)
-    if (!conn || conn.channelKey !== key) throw new Error('Unknown connection')
-    return declaredValues(fields, this.deps.credentials.get(conn.id))
-  }
-
-  async handlePluginInbound(
-    pluginId: string,
-    rawMessage: unknown,
-  ): Promise<{
-    accepted: boolean
-    action: 'routed' | 'paired' | 'command' | 'ignored' | 'deduped'
-    botId?: string
-    reason?: string
-  }> {
+  async receiveInbound(
+    channelKey: string,
+    rawMessage: ChannelInboundInput | Record<string, unknown>,
+  ): Promise<InboundResult> {
     if (!isRecord(rawMessage)) throw new Error('Inbound message must be an object')
-    const channelId = this.requireChannelId(pluginId, rawMessage)
-    const key = botChannelKey(pluginId, channelId)
-    const installed = this.findInstalled(key)
+    const installed = this.findInstalled(channelKey)
     if (!installed) {
       return { accepted: false, action: 'ignored', reason: 'Channel is not active' }
     }
     const mode = botChannelMode(installed.channel)
-    if (mode === 'legacy') {
-      return { accepted: false, action: 'ignored', reason: 'The plugin must be updated' }
-    }
 
     const dedupId = this.requireString(rawMessage, 'dedupId', 200)
     const chatId = this.requireString(rawMessage, 'chatId', 200)
@@ -2473,7 +2245,7 @@ export class BotChannelManager {
     const { files, dropped: droppedFiles } = parseInboundFiles(rawMessage.files)
     // Two Bots in one group would answer each other without end.
     const own = [...this.connections.values()].some(
-      (conn) => conn.channelKey === key && conn.identity?.id === senderId,
+      (conn) => conn.channelKey === channelKey && conn.identity?.id === senderId,
     )
     if (rawMessage.fromBot === true || own) {
       return { accepted: false, action: 'ignored', reason: 'Bots are not answered' }
@@ -2549,7 +2321,7 @@ export class BotChannelManager {
   }
 
   private async inboundOnConnection(
-    installed: InstalledBotChannel,
+    installed: BotChannelDefinition,
     rawConnection: unknown,
     m: InboundFields,
   ): Promise<InboundResult> {
@@ -2693,7 +2465,7 @@ export class BotChannelManager {
     channelKey: string,
     botId: string | null,
     role: string,
-    roles: readonly PluginBotChannelRole[],
+    roles: readonly BotChannelRole[],
   ): void {
     this.deps.log(
       'warn',
@@ -2703,7 +2475,7 @@ export class BotChannelManager {
 
   /** Who sent `m` to `bot`, and what the owner lets them do there. */
   private senderOf(
-    installed: InstalledBotChannel,
+    installed: BotChannelDefinition,
     bot: Bot,
     conn: StoredConnection | null,
     m: Pick<InboundFields, 'chatId' | 'senderId' | 'role'>,
@@ -2742,7 +2514,7 @@ export class BotChannelManager {
 
   /** A command, else the message for the Bot. */
   private async deliver(
-    installed: InstalledBotChannel,
+    installed: BotChannelDefinition,
     bot: Bot,
     connectionId: string | null,
     cmd: ReturnType<typeof parseChannelCommand>,
@@ -2933,7 +2705,7 @@ export class BotChannelManager {
   }
 
   private async inboundOnSharedApp(
-    installed: InstalledBotChannel,
+    installed: BotChannelDefinition,
     rawHandle: unknown,
     m: InboundFields,
   ): Promise<InboundResult> {
@@ -3210,7 +2982,7 @@ export class BotChannelManager {
   }
 
   private async route(
-    installed: InstalledBotChannel,
+    installed: BotChannelDefinition,
     bot: Bot,
     connectionId: string | null,
     m: InboundFields,
@@ -3221,7 +2993,7 @@ export class BotChannelManager {
       botId: bot.id,
       channelKey: installed.channelKey,
       connectionId,
-      channelTitle: pluginText(installed.channel.title, installed.pluginTitle, this.deps.locale()),
+      channelTitle: channelText(installed.channel.title, installed.title, this.deps.locale()),
       channelShortLabel: defaultShortLabel(installed),
       capabilities: installed.channel.capabilities ?? {},
       dedupId: m.dedupId,
@@ -3291,8 +3063,8 @@ export class BotChannelManager {
   // Internal helpers
   // ---------------------------------------------------------------------------
 
-  private findInstalled(channelKey: string): InstalledBotChannel | undefined {
-    return this.deps.plugins.installedChannels().find((item) => item.channelKey === channelKey)
+  private findInstalled(channelKey: string): BotChannelDefinition | undefined {
+    return this.deps.transport.channels().find((item) => item.channelKey === channelKey)
   }
 
   private connectionOf(botId: string, channelKey: string): StoredConnection | null {
@@ -3322,7 +3094,7 @@ export class BotChannelManager {
 
   private isConnectionOwner(
     conn: StoredConnection,
-    spec: PluginBotChannelConnectionDecl,
+    spec: BotChannelConnectionDecl,
     senderId: string,
   ): boolean {
     if (conn.owners.some((owner) => owner.id === senderId)) return true
@@ -3348,14 +3120,18 @@ export class BotChannelManager {
   }
 
   /** Whether a private chat is known to be with someone who is not a paired owner any more. */
-  private isUnpairedDm(item: InstalledBotChannel, conn: StoredConnection, chatId: string): boolean {
+  private isUnpairedDm(
+    item: BotChannelDefinition,
+    conn: StoredConnection,
+    chatId: string,
+  ): boolean {
     if (item.channel.capabilities?.pairing === false) return false
     const peer = this.ownerDmChats.get(conn.id)?.peers?.find((entry) => entry.chatId === chatId)
     return peer !== undefined && !this.isConnectionOwner(conn, item.channel.connection!, peer.id)
   }
 
   /** The latest private chat with someone who is still a paired owner. */
-  private ownerDmOf(item: InstalledBotChannel, conn: StoredConnection): OwnerDmChat | undefined {
+  private ownerDmOf(item: BotChannelDefinition, conn: StoredConnection): OwnerDmChat | undefined {
     const dm = this.ownerDmChats.get(conn.id)
     if (!dm || !this.isUnpairedDm(item, conn, dm.chatId)) return dm
     const peer = dm.peers?.findLast((entry) => !this.isUnpairedDm(item, conn, entry.chatId))
@@ -3381,10 +3157,7 @@ export class BotChannelManager {
     return { chatTitle: only ?? chat?.channel?.chatTitle ?? null }
   }
 
-  private ownersOf(
-    conn: StoredConnection,
-    spec: PluginBotChannelConnectionDecl,
-  ): BotChannelOwner[] {
+  private ownersOf(conn: StoredConnection, spec: BotChannelConnectionDecl): BotChannelOwner[] {
     if (spec.ownerIdentity !== 'platform') return conn.owners
     let owners = conn.owners
     for (const owner of this.platformOwners.get(conn.channelKey) ?? []) {
@@ -3393,14 +3166,14 @@ export class BotChannelManager {
     return owners
   }
 
-  private credentialsComplete(conn: StoredConnection, item: InstalledBotChannel): boolean {
+  private credentialsComplete(conn: StoredConnection, item: BotChannelDefinition): boolean {
     const fields = item.channel.connection?.fields ?? []
     const values = this.deps.credentials.get(conn.id)
     if (!values) return false
     return fields.every((field) => !field.required || (values[field.key] ?? '') !== '')
   }
 
-  private connectionShouldRun(conn: StoredConnection, item: InstalledBotChannel): boolean {
+  private connectionShouldRun(conn: StoredConnection, item: BotChannelDefinition): boolean {
     const bot = this.deps.botById(conn.botId)
     // A paused Bot's connection keeps running so a message there hears that it is paused, and a
     // private Bot's so its owners' private chats still reach it.
@@ -3419,34 +3192,34 @@ export class BotChannelManager {
     }
   }
 
-  private async startConnection(item: InstalledBotChannel, conn: StoredConnection): Promise<void> {
+  private async startConnection(item: BotChannelDefinition, conn: StoredConnection): Promise<void> {
     this.runningConnections.add(conn.id)
     this.runtimeStates.set(conn.id, this.runtime('connecting'))
+    const fields = item.channel.connection?.fields ?? []
+    const credentials = declaredValues(fields, this.deps.credentials.get(conn.id))
     try {
-      await this.deps.plugins.deliver(
-        item.pluginId,
-        botChannelTrigger(item.channel.id),
-        PLUGIN_BOT_CHANNEL_EVENTS.start,
-        { channel: item.channel.id, connection: this.connectionRef(conn) },
-      )
+      await this.deps.transport.deliver(item.channelKey, BOT_CHANNEL_EVENTS.start, {
+        channel: item.channel.id,
+        connection: this.connectionRef(conn),
+        credentials,
+      })
     } catch (error) {
       this.runningConnections.delete(conn.id)
       this.runtimeStates.set(conn.id, this.runtime('error', (error as Error).message))
     }
   }
 
-  private async stopConnection(item: InstalledBotChannel, id: string): Promise<void> {
+  private async stopConnection(item: BotChannelDefinition, id: string): Promise<void> {
     this.runningConnections.delete(id)
     this.runtimeStates.set(id, this.runtime('off'))
     await this.deliverStop(item, id)
   }
 
-  private async deliverStop(item: InstalledBotChannel, connection: string | null): Promise<void> {
-    await this.deps.plugins
+  private async deliverStop(item: BotChannelDefinition, connection: string | null): Promise<void> {
+    await this.deps.transport
       .deliver(
-        item.pluginId,
-        botChannelTrigger(item.channel.id),
-        PLUGIN_BOT_CHANNEL_EVENTS.stop,
+        item.channelKey,
+        BOT_CHANNEL_EVENTS.stop,
         connection ? { channel: item.channel.id, connection } : { channel: item.channel.id },
       )
       .catch(() => {})
@@ -3474,9 +3247,10 @@ export class BotChannelManager {
   }
 
   private async runTest(
-    item: InstalledBotChannel,
+    item: BotChannelDefinition,
     connectionId: string | null,
     botId: string | null,
+    credentials: Readonly<Record<string, string>> | null,
     draft: boolean,
   ): Promise<TestResult> {
     const payload =
@@ -3484,14 +3258,14 @@ export class BotChannelManager {
         ? {
             channel: item.channel.id,
             connection: this.connectionRef({ id: connectionId, botId }),
+            credentials: credentials ?? {},
             draft,
           }
         : { channel: item.channel.id }
     try {
-      const answers = await this.deps.plugins.hook(
-        item.pluginId,
-        botChannelTrigger(item.channel.id),
-        PLUGIN_BOT_CHANNEL_EVENTS.test,
+      const answers = await this.deps.transport.hook(
+        item.channelKey,
+        BOT_CHANNEL_EVENTS.test,
         payload,
       )
       const first = answers.find(isRecord)
@@ -3515,13 +3289,13 @@ export class BotChannelManager {
 
   /** The credentials to keep: each declared field from the input, else what is kept, checked. */
   private checkValues(
-    spec: PluginBotChannelConnectionDecl,
+    spec: BotChannelConnectionDecl,
     raw: Readonly<Record<string, unknown>>,
     kept: Readonly<Record<string, string>> | null,
   ): Record<string, string> {
     const out: Record<string, string> = {}
     for (const field of spec.fields) {
-      const name = settingTitle(field, this.deps.locale())
+      const name = channelFieldTitle(field, this.deps.locale())
       const given = raw[field.key]
       let value: string | undefined
       if (given === undefined || given === null || given === '') {
@@ -3543,7 +3317,7 @@ export class BotChannelManager {
       if (value.length > MAX_CREDENTIAL_CHARS || /[\r\n\0]/.test(value)) {
         throw new BotChannelError('invalid', t('bot.channel.badField', { field: name }))
       }
-      if (field.type === 'url' && !customUrlOrigin(value)) {
+      if (field.type === 'url' && !isValidChannelUrl(value)) {
         throw new BotChannelError('invalid', t('bot.channel.badField', { field: name }))
       }
       if (field.type === 'select' && !(field.options ?? []).some((o) => o.value === value)) {
@@ -3602,7 +3376,7 @@ export class BotChannelManager {
 
   private connectionView(
     conn: StoredConnection,
-    item: InstalledBotChannel,
+    item: BotChannelDefinition,
   ): BotChannelConnectionView {
     const spec = item.channel.connection!
     const values = this.deps.credentials.get(conn.id)
@@ -3634,7 +3408,7 @@ export class BotChannelManager {
   }
 
   /** Who can be on a channel: as a Bot's own connection reported, else as its plugin declares. */
-  rolesOf(channelKey: string, botId?: string | null): PluginBotChannelRole[] {
+  rolesOf(channelKey: string, botId?: string | null): BotChannelRole[] {
     const item = this.findInstalled(channelKey)
     if (!item) return []
     const conn = botId ? this.connectionOf(botId, channelKey) : null
@@ -3673,23 +3447,19 @@ export class BotChannelManager {
     return { groups: page.groups.map(groupView), before: page.before }
   }
 
-  private buildView(item: InstalledBotChannel): BotChannelView {
+  private buildView(item: BotChannelDefinition): BotChannelView {
     const rt = this.runtimeStates.get(item.channelKey)
     const mode = botChannelMode(item.channel)
     const spec = item.channel.connection
     return {
       channelKey: item.channelKey,
-      pluginId: item.pluginId,
-      pluginName: item.pluginName,
-      pluginTitle: item.pluginTitle,
-      pluginIcon: item.pluginIcon,
       channelId: item.channel.id,
+      channelTitle: channelText(item.channel.title, item.title, this.deps.locale()),
       title: item.channel.title,
       description: item.channel.description,
       shortLabel: defaultShortLabel(item),
       capabilities: item.channel.capabilities ?? {},
       howToAsk: defaultHowToAsk(item),
-      missingRequiredSettings: item.missingRequiredSettings,
       config: this.configOf(item.channelKey),
       state: rt?.state ?? 'off',
       detail: rt?.detail ?? null,
@@ -3713,18 +3483,6 @@ export class BotChannelManager {
       roles: botChannelRoles(item.channel),
       replyReview: item.channel.replyReview !== false,
     }
-  }
-
-  private requireChannelId(pluginId: string, raw: unknown): string {
-    if (!isRecord(raw) || typeof raw.channel !== 'string' || !raw.channel.trim()) {
-      throw new Error('options.channel must be a declared botChannel id')
-    }
-    const channelId = raw.channel.trim()
-    const key = botChannelKey(pluginId, channelId)
-    if (!this.findInstalled(key)) {
-      throw new Error(`Plugin does not declare an active botChannel "${channelId}"`)
-    }
-    return channelId
   }
 
   private requireString(o: Record<string, unknown>, field: string, max: number): string {

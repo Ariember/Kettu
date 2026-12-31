@@ -122,17 +122,13 @@ describe("a shared app's message", { timeout: 60_000 }, () => {
 
   /** A Bot at work on its first message, with the second in line. */
   async function busyBot(h: RunningHost): Promise<string> {
-    await h.request('bots.channelConfigure', { channelKey: CHAT, config: { enabled: true } })
+    await h.channelConfigure(CHAT, { enabled: true })
     const { id } = await h.request('bots.create', {
       name: 'Ops',
       handle: 'ops',
       agentId: 'claude-code',
     })
-    await h.request('bots.channelBind', {
-      botId: id,
-      channelKey: CHAT,
-      binding: { enabled: true, access: { member: 'act' } },
-    })
+    await h.channelBind(id, CHAT, { enabled: true, access: { member: 'act' } })
     await h.say(id, 'm1', 'question one')
     await h.prompted('question one')
     await h.say(id, 'm2', 'question two')

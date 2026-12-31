@@ -1983,16 +1983,6 @@ pub(crate) fn work_group_of(status: &str) -> WorkGroup {
     }
 }
 
-pub(crate) fn channel_state_label(state: &str, t: Theme) -> &'static str {
-    match state {
-        "connected" => t.tr("Connected", "已连接"),
-        "connecting" => t.tr("Connecting", "连接中"),
-        "reconnecting" => t.tr("Reconnecting", "重连中"),
-        "error" => t.tr("Error", "异常"),
-        _ => t.tr("Off", "未开启"),
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct EditBaseline {
     pub(crate) name: String,

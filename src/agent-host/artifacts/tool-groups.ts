@@ -1,5 +1,5 @@
-// The group each of Kettu's tools belongs to: what the built-in server's page lists it under, what
-// the user turns off with one switch, and what `@shared/plugin-tools` gives a plugin permission by.
+// The group each of Oinas's tools belongs to: what the built-in server's page lists it under and
+// what the user turns off with one switch.
 
 import type { Tool } from '@modelcontextprotocol/sdk/types.js'
 import type { McpToolGroup } from '@shared/agent-host'

@@ -169,8 +169,7 @@
     "view": "查看",
     "left": "剩 {{percent}}%",
     "usedUp": "用完了",
-    "resets": "{{time}} 重置",
-    "pluginFailed": "没有响应"
+    "resets": "{{time}} 重置"
   },
   "pop": {
     "replied": "已回复",

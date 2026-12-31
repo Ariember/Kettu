@@ -99,8 +99,6 @@ interface TurnCacheCheck {
   compacted: boolean
   /** Number of model requests observed during this turn. */
   requestCount: number
-  /** The most input tokens one of its requests had, cached ones included; absent until one says. */
-  peakContextTokens?: number
 }
 
 /** 回合取消链路的关键阶段单调时间戳（毫秒），用于定位停止卡顿阶段（#4721 / #4722）。 */
@@ -413,25 +411,18 @@ export interface PendingRequest {
 export interface StartedModeAsk {
   starter: ModeRank | null
   wanted: string | null
-  /** A plugin whose sessions stop at Auto, and at the agent's own mode: held as any other start. */
-  toAuto?: true
 }
 
 /**
- * The mode of a session another session's agent, plugin, or workflow started: the starter's
- * server-verified rank (null for an unranked harness), the mode it asked for, the server-verified
- * host/project scope relationship, and the resolved ceiling once the agent's own mode is known.
+ * The mode of a session another session's agent or workflow started: the starter's server-verified
+ * rank (null for an unranked harness), the mode it asked for, the server-verified host/project
+ * scope relationship, and the resolved ceiling once the agent's own mode is known.
  */
 export interface StartedModeHold {
   starter: ModeRank | null
   wanted: string | null
   scope: StartedScope
   ceiling: ModeRank | null
-  /**
-   * A plugin starts it: it begins in the mode the user's own new session of the agent would, and
-   * goes no further than `starter`, or than that mode when the user set none for the plugin.
-   */
-  byPlugin?: true
 }
 
 export interface PendingRestart {
@@ -976,8 +967,6 @@ export interface HeldUnqueuedPrompt {
   restoring?: Promise<{ restored: boolean }>
   discarded?: boolean
 }
-
-export type FinishedTool = ToolEntry & { status: 'completed' | 'failed' }
 
 /** What an import settles before it waits its turn: where the session comes from and who runs it. */
 export interface ResolvedImport {

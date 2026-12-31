@@ -828,7 +828,7 @@ describe('host-admin-remote', () => {
           { error: { code: 'invalid_params' } },
         )
       }
-      // The agent host, which this computer's agents, Bots and plugins call, knows no such method.
+      // The agent host, which this computer's agents and Bots call, knows no such method.
       expect(HOST_METHODS.filter((method) => /disconnectDevice/i.test(method))).toEqual([])
     })
 

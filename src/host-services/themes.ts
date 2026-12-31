@@ -1,6 +1,6 @@
 // The themes folder in the data folder: every format 1 file and format 2 package checked in full
 // before anything is written, installing from a file, zip, folder or the Marketplace, replacing and
-// removing them, per-theme sources, plugin themes, and sync reads/writes.
+// removing them, per-theme sources, and sync reads/writes.
 
 import { createHash, randomUUID } from 'node:crypto'
 import { constants as fsConstants, type BigIntStats } from 'node:fs'
@@ -18,8 +18,6 @@ import {
   type MarketVersionFiles,
   type VersionFile,
 } from '@shared/market-publish'
-import { PLUGIN_THEMES_VERSION, pluginOfTheme, type PluginThemeEntry } from '@shared/plugin-themes'
-import { PLUGIN_ID } from '@shared/plugins'
 import type { HostThemes } from '@shared/remote/host-admin'
 import {
   collectThemeCssSvgFilterRefs,
@@ -72,7 +70,6 @@ import {
   gradientFallbackColor,
   parseColor,
   parseStandaloneThemeFile,
-  plainText,
   serializeThemeManifest,
   THEME_ASSET_MAX_BYTES,
   THEME_ID,
@@ -82,7 +79,6 @@ import {
   themeField,
   themeSlug,
   toHex,
-  type FailedPluginTheme,
   type InstalledTheme,
   type Rgba,
   type Theme,
@@ -117,7 +113,6 @@ import { measureThemePackageBudget, ThemeBudgetCache } from './theme-budget'
 import { createLogger, describeError } from './log'
 import { isUnread } from './unread-files'
 import { noteUnreadThemeSources } from './theme-sources-unread'
-import { readContents, type ThemeContents } from './theme-contents'
 
 const log = createLogger('themes')
 
@@ -604,7 +599,7 @@ export interface ThemeRefreshOptions {
   force?: boolean
   /**
    * When a refresh is already in flight, queue one follow-up scan instead of joining the earlier
-   * scan (used when an external signal such as `plugin-themes.json` just changed).
+   * scan.
    */
   rescan?: boolean
 }
@@ -614,8 +609,6 @@ export interface ThemeRefreshStats {
   filesOpened: number
   userThemesRead: number
   userThemesCached: number
-  pluginThemesRead: number
-  pluginThemesCached: number
   tweaksRead: number
   tweaksCached: number
 }
@@ -627,24 +620,6 @@ interface CachedThemeEntry {
   packageRoot?: string
   /** Read its files again even when the fingerprint is the same; its edits still go on. */
   reread?: boolean
-}
-
-interface CachedPluginThemeEntry {
-  file: string
-  pluginId: string
-  plugin: string
-  fingerprint: string
-  installed: InstalledTheme
-  packageRoot?: string
-}
-
-interface PluginThemesCache {
-  indexFingerprint: string | null
-  entries: ReadonlyMap<string, CachedPluginThemeEntry>
-  hasFailures: boolean
-  contents?: ReadonlyMap<string, ThemeContents> | undefined
-  /** Read the index and every file again even when the fingerprints are the same. */
-  reread: boolean
 }
 
 interface CachedTweakEntry {
@@ -668,16 +643,6 @@ async function statFileFingerprint(filePath: string): Promise<string | null> {
     return fileStatSignature(info)
   } catch {
     return null
-  }
-}
-
-async function statIndexFingerprint(filePath: string): Promise<string | null> {
-  try {
-    const info = await lstat(filePath, { bigint: true })
-    if (info.isSymbolicLink() || !info.isFile()) return null
-    return fileStatSignature(info)
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'enoent' : null
   }
 }
 
@@ -1038,16 +1003,8 @@ export interface ThemeFolder {
   layouts?: Map<string, 'file' | 'package'>
   /** Validated on-disk package root directory for each folder-based theme id. */
   packageRoots?: Map<string, string>
-  /** Plugin themes that failed validation, with plugin metadata for visible display. */
-  failedPlugins?: FailedPluginTheme[]
   /** Metadata fingerprints for validated entries, used to skip unchanged re-reads. */
   fingerprints?: Map<string, string>
-  /** Metadata fingerprint of `plugin-themes.json` (or `'enoent'` when absent). */
-  indexFingerprint?: string | null
-  /** Validated plugin index entries keyed by theme id, used to avoid re-reading an unchanged index. */
-  pluginEntries?: Map<string, PluginThemeEntry>
-  /** What plugins' themes held when last read, kept for those that are off, gone or broken now. */
-  contents?: Map<string, ThemeContents>
   /** Set when `readdir(dir)` failed with a non-ENOENT error so callers never wipe known themes. */
   dirReadError?: boolean
 }
@@ -1198,7 +1155,7 @@ export async function readThemeFolder(
 
 const snapshot = (tweaks: ThemeTweaksFolder, ...folders: ThemeFolder[]) =>
   JSON.stringify([
-    folders.map((folder) => [folder.installed, [...folder.failed], folder.failedPlugins ?? []]),
+    folders.map((folder) => [folder.installed, [...folder.failed]]),
     [...tweaks.entries()]
       .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
       .map(([id, entry]) => [
@@ -1506,169 +1463,6 @@ export function isFullPath(value: string, platform: NodeJS.Platform = process.pl
   return /^[A-Za-z]:[\\/]/.test(value) || /^[\\/]{2}[^\\/]/.test(value)
 }
 
-/** The entries of the plugin themes index that are well formed, each id once. */
-function pluginThemeEntries(
-  value: unknown,
-  platform: NodeJS.Platform = process.platform,
-): PluginThemeEntry[] {
-  if (!isRecord(value) || value['version'] !== PLUGIN_THEMES_VERSION) return []
-  const list = value['themes']
-  if (!Array.isArray(list)) return []
-  const seen = new Set<string>()
-  return list.flatMap((raw: unknown): PluginThemeEntry[] => {
-    if (!isRecord(raw)) return []
-    const { id, pluginId, file } = raw
-    const plugin = plainText(raw['plugin'], 100)
-    if (
-      typeof id !== 'string' ||
-      typeof pluginId !== 'string' ||
-      typeof file !== 'string' ||
-      plugin === null ||
-      !PLUGIN_ID.test(pluginId) ||
-      // The id a plugin's theme has, which no theme installed from a file can have.
-      !id.startsWith(`${pluginId}--`) ||
-      !THEME_ID.test(id) ||
-      !isFullPath(file, platform) ||
-      seen.has(id)
-    ) {
-      return []
-    }
-    seen.add(id)
-    return [{ id, pluginId, plugin, file }]
-  })
-}
-
-/**
- * Reads the themes the plugins that are on bring, from the index the agent host keeps. Folder
- * themes (`.../theme.json`) and single-file themes go through the exact same checks as user
- * installs, and broken ones are kept in `failedPlugins` so UI surfaces them instead of only logging.
- */
-export async function readPluginThemes(
-  indexFile: string,
-  platform: NodeJS.Platform = process.platform,
-  cache?: PluginThemesCache,
-  stats?: { read: number; cached: number; counters?: ThemeReadCounters },
-): Promise<ThemeFolder> {
-  const failedPlugins: FailedPluginTheme[] = []
-  const packageRoots = new Map<string, string>()
-  const fingerprints = new Map<string, string>()
-  const pluginEntries = new Map<string, PluginThemeEntry>()
-  const contents = new Map(cache?.contents)
-  const indexFp = await statIndexFingerprint(indexFile)
-  const folder: ThemeFolder = {
-    installed: [],
-    failed: new Map(),
-    packageRoots,
-    failedPlugins,
-    fingerprints,
-    indexFingerprint: indexFp,
-    pluginEntries,
-    contents,
-  }
-  if (indexFp === 'enoent') return folder
-
-  let entries: PluginThemeEntry[]
-  if (
-    cache &&
-    !cache.reread &&
-    indexFp !== null &&
-    cache.indexFingerprint !== null &&
-    indexFp === cache.indexFingerprint &&
-    !cache.hasFailures
-  ) {
-    entries = [...cache.entries.entries()].map(([id, cached]) => ({
-      id,
-      pluginId: cached.pluginId,
-      plugin: cached.plugin,
-      file: cached.file,
-    }))
-  } else {
-    if (stats?.counters) stats.counters.filesOpened += 1
-    const read = await readJsonFile(indexFile)
-    if (read.kind === 'unreadable') log.warn(`plugin-themes.json is unreadable: ${read.reason}`)
-    if (read.kind !== 'ok') {
-      folder.indexFingerprint = read.kind === 'missing' ? 'enoent' : null
-      return folder
-    }
-    entries = pluginThemeEntries(read.value, platform)
-  }
-
-  const isPackageEntry = (file: string): boolean =>
-    basename(file) === 'theme.json' && basename(dirname(file)) !== 'themes'
-  const summaries = await mapWithConcurrency(
-    entries,
-    THEME_SCAN_PARALLEL,
-    async (
-      entry,
-    ): Promise<
-      | { ok: true; installed: InstalledTheme; fingerprint?: string }
-      | { ok: false; failure: ThemeLoadFailure }
-    > => {
-      const isPkg = isPackageEntry(entry.file)
-      const cached = cache?.entries.get(entry.id)
-      if (
-        cached &&
-        !cache?.reread &&
-        cached.file === entry.file &&
-        cached.pluginId === entry.pluginId &&
-        cached.plugin === entry.plugin
-      ) {
-        const fp = isPkg
-          ? await statPackageFingerprint(dirname(entry.file))
-          : await statFileFingerprint(entry.file)
-        if (fp !== null && fp === cached.fingerprint) {
-          if (stats) stats.cached += 1
-          return { ok: true, installed: cached.installed, fingerprint: fp }
-        }
-      }
-      if (stats) stats.read += 1
-      const detailed = isPkg
-        ? await readThemePackageFolderDetailed(dirname(entry.file), stats?.counters)
-        : await readSingleJsonThemeDetailed(entry.file, stats?.counters)
-      const plugin = { id: entry.pluginId, title: entry.plugin }
-      if (detailed.result.ok) {
-        const held = readContents(detailed.result.payload, contents.get(entry.id))
-        contents.set(entry.id, held)
-        return {
-          ok: true,
-          installed: {
-            ...toInstalled(entry.id, detailed.result),
-            plugin,
-            ...(held.edits > 0 ? { edits: held.edits } : {}),
-          },
-          ...(detailed.fingerprint ? { fingerprint: detailed.fingerprint } : {}),
-        }
-      }
-      const failure: ThemeLoadFailure =
-        detailed.result.error.code === 'unreadable'
-          ? { code: 'unreadable' }
-          : { code: 'invalid', error: detailed.result.error }
-      return { ok: false, failure }
-    },
-  )
-  entries.forEach((entry, i) => {
-    const summary = summaries[i]!
-    const plugin = { id: entry.pluginId, title: entry.plugin }
-    if (summary.ok) {
-      if (isPackageEntry(entry.file)) packageRoots.set(entry.id, dirname(entry.file))
-      if (summary.fingerprint) fingerprints.set(entry.id, summary.fingerprint)
-      pluginEntries.set(entry.id, entry)
-      folder.installed.push(summary.installed)
-      return
-    }
-    folder.failed.set(entry.id, summary.failure)
-    failedPlugins.push({ id: entry.id, plugin, failure: summary.failure })
-    log.warn(`Skipped the plugin theme ${entry.id}: ${describeFailure(summary.failure)}`)
-  })
-  folder.installed.sort(
-    (a, b) => a.theme.name.localeCompare(b.theme.name) || a.id.localeCompare(b.id),
-  )
-  failedPlugins.sort(
-    (a, b) => a.plugin.title.localeCompare(b.plugin.title) || a.id.localeCompare(b.id),
-  )
-  return folder
-}
-
 /** Where installed themes came from: Marketplace origins, GitHub origins, plus legacy catalog records. */
 export interface ThemeSources {
   catalog: Map<string, string>
@@ -1831,8 +1625,6 @@ export interface ThemeStoreDeps {
   initialTweaks?: ThemeTweaksFolder
   /** `theme-sources.json` in the data folder, beside `themes/`. */
   sourcesFile: string
-  /** `plugin-themes.json` in the data folder, the index of the themes plugins bring. */
-  pluginFile: string
   /** Kettu Marketplace API bridge for downloading and installing theme listings. */
   market?: ThemeMarketClient
   /** Makes `id` the setting; the change comes back through `choose`. */
@@ -1897,8 +1689,6 @@ export class ThemeStore {
   constructor(
     private folder: ThemeFolder,
     private sources: ThemeSources,
-    // The themes plugins bring, which only the plugins add or remove.
-    private plugin: ThemeFolder,
     private chosen: string,
     private readonly deps: ThemeStoreDeps,
   ) {
@@ -1925,11 +1715,11 @@ export class ThemeStore {
   }
 
   state(): ThemesState {
-    const { chosen, folder, plugin, sources, safeModeState } = this
+    const { chosen, folder, sources, safeModeState } = this
     const failure: ThemeLoadFailure | null =
       chosen === BUILTIN_THEME_ID || this.shown(chosen)
         ? null
-        : (folder.failed.get(chosen) ?? plugin.failed.get(chosen) ?? { code: 'missing' })
+        : (folder.failed.get(chosen) ?? { code: 'missing' })
     const files = folder.installed.map((theme) => {
       const catalog = sources.catalog.get(theme.id)
       const marketplace = sources.marketplace.get(theme.id)
@@ -1942,10 +1732,9 @@ export class ThemeStore {
         ...(github !== undefined ? { github } : {}),
       }
     })
-    const installed = [...files, ...plugin.installed].sort(
+    const installed = [...files].sort(
       (a, b) => a.theme.name.localeCompare(b.theme.name) || a.id.localeCompare(b.id),
     )
-    const failedPlugins = plugin.failedPlugins ? [...plugin.failedPlugins] : []
     const failedMarketplace = failure ? sources.marketplace.get(chosen) : undefined
     const tweaks = this.tweakRecords()
     return {
@@ -1956,7 +1745,6 @@ export class ThemeStore {
         failure,
         ...(failedMarketplace ? { marketplace: failedMarketplace } : {}),
       },
-      ...(failedPlugins.length > 0 ? { failedPlugins } : {}),
       ...(safeModeState ? { safeMode: safeModeState } : {}),
       ...(tweaks ? { tweaks } : {}),
     }
@@ -1979,15 +1767,14 @@ export class ThemeStore {
     return this.safeModeState
   }
 
-  /** Valid installed theme ids (user + plugin). */
+  /** Valid installed theme ids. */
   installedIds(): Set<string> {
     const ids = new Set<string>()
     for (const item of this.folder.installed) ids.add(item.id)
-    for (const item of this.plugin.installed) ids.add(item.id)
     return ids
   }
 
-  /** Looks up a validated installed theme (user or plugin) by id. */
+  /** Looks up a validated installed theme by id. */
   themeById(id: string): InstalledTheme | null {
     return this.shown(id) ?? null
   }
@@ -2011,7 +1798,7 @@ export class ThemeStore {
   packageRootOf(id: string): string | null {
     if (!THEME_ID.test(id) || id === BUILTIN_THEME_ID) return null
     if (!this.shown(id)) return null
-    return this.folder.packageRoots?.get(id) ?? this.plugin.packageRoots?.get(id) ?? null
+    return this.folder.packageRoots?.get(id) ?? null
   }
 
   private async resolvePackageAssetPathUnlocked(
@@ -2192,21 +1979,19 @@ export class ThemeStore {
 
   /** What a device lists: every theme the host holds, whichever one this host shows. */
   hostThemes(): HostThemes {
-    const failed = [...this.folder.failed, ...this.plugin.failed].map(([id, failure]) => {
+    const failed = [...this.folder.failed].map(([id, failure]) => {
       const marketplace = this.sources.marketplace.get(id)
       return { id, failure, ...(marketplace ? { marketplace } : {}) }
     })
-    const failedPlugins = this.plugin.failedPlugins ? [...this.plugin.failedPlugins] : []
     const tweaks = this.tweakRecords()
     return {
       installed: this.state().installed,
       failed,
-      ...(failedPlugins.length > 0 ? { failedPlugins } : {}),
       ...(tweaks ? { tweaks } : {}),
     }
   }
 
-  /** Ids of user theme files in `themes/` that failed to read or parse (excludes plugin themes). */
+  /** Ids of user theme files in `themes/` that failed to read or parse. */
   failedThemeIds(): string[] {
     return [...this.folder.failed.keys()]
   }
@@ -2237,19 +2022,11 @@ export class ThemeStore {
     this.publish()
   }
 
-  private baseFingerprintOf(
-    id: string,
-    folder: ThemeFolder = this.folder,
-    plugin: ThemeFolder = this.plugin,
-  ): string | null {
+  private baseFingerprintOf(id: string, folder: ThemeFolder = this.folder): string | null {
     if (id === BUILTIN_THEME_ID) return 'builtin'
     const userFp = folder.fingerprints?.get(id)
     if (userFp) return userFp
-    const pluginFp = plugin.fingerprints?.get(id)
-    if (pluginFp) return pluginFp
-    const exists =
-      folder.installed.some((item) => item.id === id) ||
-      plugin.installed.some((item) => item.id === id)
+    const exists = folder.installed.some((item) => item.id === id)
     return exists ? null : 'missing'
   }
 
@@ -2297,30 +2074,6 @@ export class ThemeStore {
       })
     }
     return cache
-  }
-
-  private pluginThemesCache(reread: boolean): PluginThemesCache | undefined {
-    const { fingerprints, indexFingerprint, pluginEntries, packageRoots, contents } = this.plugin
-    if (indexFingerprint === undefined) return undefined
-    const entries = new Map<string, CachedPluginThemeEntry>()
-    if (fingerprints && pluginEntries) {
-      for (const installed of this.plugin.installed) {
-        const fp = fingerprints.get(installed.id)
-        const meta = pluginEntries.get(installed.id)
-        if (!fp || !meta) continue
-        const packageRoot = packageRoots?.get(installed.id)
-        entries.set(installed.id, {
-          file: meta.file,
-          pluginId: meta.pluginId,
-          plugin: meta.plugin,
-          fingerprint: fp,
-          installed,
-          ...(packageRoot ? { packageRoot } : {}),
-        })
-      }
-    }
-    const hasFailures = this.plugin.failed.size > 0 || (this.plugin.failedPlugins?.length ?? 0) > 0
-    return { indexFingerprint, entries, hasFailures, contents, reread }
   }
 
   private themeTweaksCache(): Map<string, CachedTweakEntry> {
@@ -2402,32 +2155,27 @@ export class ThemeStore {
         await this.waitForMutations()
       }
       const startVersion = this.mutationVersion
-      const before = snapshot(this.tweaks, this.folder, this.plugin)
+      const before = snapshot(this.tweaks, this.folder)
       const chosenId = this.chosen
       const chosenWasValid = chosenId !== BUILTIN_THEME_ID && Boolean(this.shown(chosenId))
       await this.deps.onRefreshScan?.({ phase: 'start', forced: force })
       const counters: ThemeReadCounters = { filesOpened: 0 }
       const userStats = { read: 0, cached: 0, counters }
-      const pluginStats = { read: 0, cached: 0, counters }
       const tweakStats = { read: 0, cached: 0, counters }
       const folderCache = this.themeFolderCache({
         all: force,
         reread: confirmedTransientLoss ? chosenId : undefined,
       })
-      const pluginCache = this.pluginThemesCache(force || confirmedTransientLoss)
-      const [scannedFolder, plugin] = await Promise.all([
-        readThemeFolder(this.deps.dir, folderCache, userStats, { ...this.folder, reread: force }),
-        readPluginThemes(this.deps.pluginFile, process.platform, pluginCache, pluginStats),
-      ])
+      const scannedFolder = await readThemeFolder(this.deps.dir, folderCache, userStats, {
+        ...this.folder,
+        reread: force,
+      })
       const folder = scannedFolder.dirReadError ? this.folder : scannedFolder
       const baseLookup = (id: string): InstalledTheme | null =>
-        folder.installed.find((item) => item.id === id) ??
-        plugin.installed.find((item) => item.id === id) ??
-        null
-      const baseRootLookup = (id: string): string | null =>
-        folder.packageRoots?.get(id) ?? plugin.packageRoots?.get(id) ?? null
+        folder.installed.find((item) => item.id === id) ?? null
+      const baseRootLookup = (id: string): string | null => folder.packageRoots?.get(id) ?? null
       const baseFingerprintLookup = (id: string): string | null =>
-        this.baseFingerprintOf(id, folder, plugin)
+        this.baseFingerprintOf(id, folder)
       const tweakCache = force ? undefined : this.themeTweaksCache()
       const tweaks = await readThemeTweaksFolder(
         this.tweaksDir,
@@ -2442,8 +2190,6 @@ export class ThemeStore {
         filesOpened: counters.filesOpened,
         userThemesRead: userStats.read,
         userThemesCached: userStats.cached,
-        pluginThemesRead: pluginStats.read,
-        pluginThemesCached: pluginStats.cached,
         tweaksRead: tweakStats.read,
         tweaksCached: tweakStats.cached,
       }
@@ -2457,13 +2203,9 @@ export class ThemeStore {
         continue
       }
       const chosenNowPresent =
-        chosenId === BUILTIN_THEME_ID ||
-        folder.installed.some((item) => item.id === chosenId) ||
-        plugin.installed.some((item) => item.id === chosenId)
+        chosenId === BUILTIN_THEME_ID || folder.installed.some((item) => item.id === chosenId)
       const chosenTransientFailure =
-        chosenWasValid &&
-        !chosenNowPresent &&
-        (folder.failed.get(chosenId) ?? plugin.failed.get(chosenId))?.code !== 'invalid'
+        chosenWasValid && !chosenNowPresent && folder.failed.get(chosenId)?.code !== 'invalid'
       if (chosenTransientFailure && !confirmedTransientLoss) {
         // A previously valid active theme suddenly vanished or failed to open (such as during an
         // external or cross-process folder swap); re-verify once before falling back to built-in.
@@ -2475,10 +2217,9 @@ export class ThemeStore {
         continue
       }
       this.folder = folder
-      this.plugin = plugin
       this.tweaks = tweaks
       this.syncTweakBaseFingerprints(tweaks, baseFingerprintLookup)
-      if (snapshot(this.tweaks, this.folder, this.plugin) !== before) this.publish()
+      if (snapshot(this.tweaks, this.folder) !== before) this.publish()
       return this.state()
     }
     return this.state()
@@ -3351,7 +3092,7 @@ export class ThemeStore {
   }
 
   /**
-   * Reads installed non-plugin themes for config sync, keeping Marketplace metadata and format 2
+   * Reads installed themes for config sync, keeping Marketplace metadata and format 2
    * package files intact.
    */
   async syncInputs(): Promise<SyncThemeExport[]> {
@@ -3359,7 +3100,6 @@ export class ThemeStore {
     const out: SyncThemeExport[] = []
     const entries = [...this.folder.installed]
     for (const entry of entries) {
-      if (entry.plugin) continue
       const marketplace = this.sources.marketplace.get(entry.id)
       const layout = this.folder.layouts?.get(entry.id)
       if (layout === 'package' && (entry.hasCss || (entry.assets && entry.assets.length > 0))) {
@@ -3397,11 +3137,7 @@ export class ThemeStore {
    * `theme-sources.json` tracking without changing the active theme choice.
    */
   async applySyncedTheme(item: SyncThemeApplyItem): Promise<{ applied: boolean; reason?: string }> {
-    if (
-      !THEME_ID.test(item.id) ||
-      item.id === BUILTIN_THEME_ID ||
-      pluginOfTheme(item.id) !== null
-    ) {
+    if (!THEME_ID.test(item.id) || item.id === BUILTIN_THEME_ID) {
       return { applied: false, reason: 'invalid-id' }
     }
     if (item.kind === 'catalog') {
@@ -3457,7 +3193,7 @@ export class ThemeStore {
    * falling back to the built-in Kettu theme when the removed theme was chosen.
    */
   async removeSyncedTheme(id: string): Promise<void> {
-    if (!THEME_ID.test(id) || id === BUILTIN_THEME_ID || pluginOfTheme(id) !== null) return
+    if (!THEME_ID.test(id) || id === BUILTIN_THEME_ID) return
     if (
       !this.find(id) &&
       !this.folder.failed.has(id) &&
@@ -3478,14 +3214,14 @@ export class ThemeStore {
     return checked.theme.name
   }
 
-  /** An installed theme from a file or the catalog; the ones plugins bring are not these. */
+  /** An installed theme from a file, Marketplace, or GitHub. */
   private find(id: string): InstalledTheme | undefined {
     return this.folder.installed.find((theme) => theme.id === id)
   }
 
-  /** A theme that can show: an installed one, or one a plugin brings. */
+  /** A theme that can show. */
   private shown(id: string): InstalledTheme | undefined {
-    return this.find(id) ?? this.plugin.installed.find((theme) => theme.id === id)
+    return this.find(id)
   }
 
   /** The file or package folder of a theme the store holds, for an id from a window or device. */

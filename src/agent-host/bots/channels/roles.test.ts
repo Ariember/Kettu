@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import type { PluginBotChannelRole } from '@shared/bot-channel-roles'
+import type { BotChannelRole } from '@shared/bot-channel-roles'
 import { channelSender } from './roles'
 
-const OWNER = { id: 'owner', title: { en: 'Owner' }, default: 'act' } as PluginBotChannelRole
-const MEMBER = { id: 'member', title: { en: 'Member' }, default: 'ask' } as PluginBotChannelRole
+const OWNER = { id: 'owner', title: { en: 'Owner' }, default: 'act' } as BotChannelRole
+const MEMBER = { id: 'member', title: { en: 'Member' }, default: 'ask' } as BotChannelRole
 
 const sender = (over: Partial<Parameters<typeof channelSender>[0]>) =>
   channelSender({

@@ -28,6 +28,22 @@ export type NativePluginId = KnownNativePluginId | (string & {})
 /** Valid native plugin ID: lowercase alphanumeric segments separated by dots or hyphens. */
 export const NATIVE_PLUGIN_ID_RE = /^[a-z0-9][a-z0-9.-]{1,126}[a-z0-9]$/
 
+/** Permissions a Tier 3 native component manifest may declare. */
+export const NATIVE_PLUGIN_PERMISSIONS = [
+  'remote.hosts',
+  'remote.stream',
+  'desktop.control',
+] as const
+
+export type NativePluginPermission = (typeof NATIVE_PLUGIN_PERMISSIONS)[number]
+
+/** Returns true when `value` is a recognized permission for a Tier 3 native component. */
+export function isNativePluginPermission(value: unknown): value is NativePluginPermission {
+  return (
+    typeof value === 'string' && (NATIVE_PLUGIN_PERMISSIONS as readonly string[]).includes(value)
+  )
+}
+
 /** Target operating system supported by a native plugin. */
 export type NativePluginPlatform = 'darwin' | 'win32' | 'linux'
 

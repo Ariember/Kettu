@@ -311,18 +311,17 @@ export const PAGES_COMPONENTS = {
       ask: 'Always empty: asking the agent is the last tool at its foot',
       share: 'Share, with its dialog',
       export: 'Export, with its menu',
-      plugins: 'The buttons plugins add here',
       more: 'Everything else, in a menu',
     },
   },
   'market.card': {
     about:
-      'Something to add, in the Marketplace: a plugin, a skill, an MCP server, a workflow, a theme, an avatar pack or a card for replies. A press on it opens its page, where it has one.',
+      'Something to add, in the Marketplace: a skill, an MCP server, a workflow, a theme, an avatar pack or a card for replies. A press on it opens its page, where it has one.',
     fields: {
       place: text(
         '`card`; Kettu before 0.1.109 also has `row` in lists and `featured` over a page',
       ),
-      kind: text('`plugin`, `skill`, `mcp`, `workflow`, `theme`, `avatarPack` or `card`'),
+      kind: text('`skill`, `mcp`, `workflow`, `theme`, `avatarPack` or `card`'),
       kindName: optional(
         text('The same in the language of the interface, in a mixed list, or what is new about it'),
       ),
@@ -456,10 +455,10 @@ export const PAGES_COMPONENTS = {
   },
   'plugins.item': {
     about:
-      'Something installed: a row of the Installed lists, and the top of its own page. Plugins, skills, MCP servers and workflows share it. A press on a row opens its page.',
+      'Something installed: a row of the Installed lists, and the top of its own page. Skills, MCP servers, workflows, themes, avatar packs and reply cards share it. A press on a row opens its page.',
     fields: {
       place: text('`list` or `page`'),
-      kind: text('`plugin`, `skill`, `mcp`, `workflow`, `theme`, `avatarPack` or `card`'),
+      kind: text('`skill`, `mcp`, `workflow`, `theme`, `avatarPack` or `card`'),
       kindName: text('The same in the language of the interface'),
       name: text('Its name'),
       publisher: optional(text('Who publishes it')),
@@ -529,7 +528,6 @@ export const PAGES_COMPONENTS = {
       address: 'The address, to read and to type in, with its certificate and sign-in',
       engine: 'Which browser is used, with its menu',
       size: 'The size of the page, with its menu',
-      plugins: 'The buttons plugins add here',
     },
   },
 } as const satisfies Record<string, ComponentSpec>

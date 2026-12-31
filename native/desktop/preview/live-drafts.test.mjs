@@ -808,26 +808,13 @@ export async function verifyLiveDrafts({
 }
 
 if (import.meta.main) {
-  const { runnerImport } = await import('./host-import.mjs')
-  const dir = await mkdtemp(path.join(tmpdir(), 'kettu-live-drafts-entry-'))
-  try {
-    const entry = path.join(dir, 'entry.ts')
-    await writeFile(
-      entry,
-      `export { DraftsService, DRAFTS_FILE_NAME, MAX_ITEM_BYTES, MAX_STASH_ITEMS } from ${JSON.stringify(path.join(import.meta.dirname, 'live-drafts.ts'))}\n` +
-        `export { LiveServices } from ${JSON.stringify(path.join(import.meta.dirname, 'live-services.ts'))}\n` +
-        `export { LiveSettings } from ${JSON.stringify(path.join(import.meta.dirname, 'live-settings.ts'))}\n` +
-        `export { PreviewError } from ${JSON.stringify(path.join(import.meta.dirname, 'protocol.ts'))}\n`,
-    )
-    const { module } = await runnerImport(entry, {
-      configFile: false,
-      envDir: false,
-      resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
-      logLevel: 'silent',
-    })
-    await verifyLiveDrafts(module)
-    console.log('Live drafts checks passed.')
-  } finally {
-    await rm(dir, { recursive: true, force: true })
-  }
+  const { withHostModules } = await import('./host-import.mjs')
+  await withHostModules(async (load) => {
+    const drafts = await load('live-drafts.ts')
+    const { LiveServices } = await load('live-services.ts')
+    const { LiveSettings } = await load('live-settings.ts')
+    const { PreviewError } = await load('protocol.ts')
+    await verifyLiveDrafts({ ...drafts, LiveServices, LiveSettings, PreviewError })
+  })
+  console.log('Live drafts checks passed.')
 }

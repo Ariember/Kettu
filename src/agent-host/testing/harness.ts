@@ -44,7 +44,6 @@ import type { RoutineClock } from '../routines/scheduler'
 import type { LogReader } from '../usage/model'
 import { isolateEnv } from './env'
 import type { FakeAppServer } from './fake-app-server'
-import type { TestPluginHost } from './plugin-host'
 import { tempFolder } from './temp'
 import { inThreadWorker } from './thread-worker'
 import { inUsageWorker } from './usage-worker'
@@ -328,8 +327,6 @@ export interface TestHostOptions {
   installedVersions?: Partial<Record<AgentId, string>>
   /** The thread worker, the service in the test's own thread unless given. */
   threadWorker?: HostOptions['threadWorker']
-  /** Runs the plugin host in the test's own process, for the host to load plugins' scripts in. */
-  pluginHost?: boolean
   /** Optional mock OS system proxy resolver for proxy-fallback integration tests. */
   resolveSystemProxy?: HostOptions['resolveSystemProxy']
   /** Optional mock fetch, release URL & pinned helper for external migration integration tests. */
@@ -358,8 +355,6 @@ export interface TestHost {
   host: AgentHost
   launcher: InProcessLauncher | AgentLauncher
   sent: HostToMain[]
-  /** What the plugins' scripts logged, when the plugin host runs. */
-  pluginLogs: string[]
   dir: string
   project: string
   /** A window's port, or a paired device's when `device` names it. */
@@ -380,14 +375,7 @@ export async function startTestHost(options: TestHostOptions = {}): Promise<Test
   const base = options.launcher ?? inProcessLauncher(module, options.agentEnv)
   const launcher = options.fakeAppServer ? appServerLauncher(base, options.fakeAppServer) : base
   const sent: HostToMain[] = []
-  let plugins: TestPluginHost | null = null
-  if (options.pluginHost) {
-    // Load the QuickJS-backed test plugin host only for tests that exercise plugins.
-    const { TestPluginHost: PluginHost } = await import('./plugin-host')
-    plugins = new PluginHost((port) => started?.connectPluginHost(port))
-  }
   let started: AgentHost | null = null
-  const pluginSecrets: Record<string, Record<string, string>> = {}
   const channelSecrets: Record<string, Record<string, string>> = {}
   const initialSettings: HostSettings = options.settings ?? {
     // A test that runs the clock ahead would come to a timed check, which asks the real registry.
@@ -458,18 +446,6 @@ export async function startTestHost(options: TestHostOptions = {}): Promise<Test
     send: (message) => {
       sent.push(structuredClone(message))
       options.onSent?.(message)
-      if (message.type === 'host:plugin-host') plugins?.want(message.run)
-      // The key store main keeps the secrets of plugins in, as it answers the host.
-      if (message.type === 'host:plugin-secret') {
-        const { callId, pluginId, key, value } = message
-        if (key === null) delete pluginSecrets[pluginId]
-        else if (value === null) delete pluginSecrets[pluginId]?.[key]
-        else (pluginSecrets[pluginId] ??= {})[key] = value
-        queueMicrotask(() => {
-          started?.setMarketKeys({}, {}, {}, structuredClone(pluginSecrets))
-          started?.pluginSecretResult(callId, null)
-        })
-      }
       if (message.type === 'host:bot-channel-secret') {
         const { callId, connectionId, values } = message
         if (values) channelSecrets[connectionId] = values
@@ -657,7 +633,6 @@ export async function startTestHost(options: TestHostOptions = {}): Promise<Test
     host,
     launcher,
     sent,
-    pluginLogs: plugins?.logs ?? [],
     dir,
     project: await realpath(project),
     connect: (device) => {
@@ -669,7 +644,6 @@ export async function startTestHost(options: TestHostOptions = {}): Promise<Test
       if (stopped) return
       stopped = true
       await host.shutdown()
-      plugins?.stop()
       if (!options.userDataPath) {
         await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
       }

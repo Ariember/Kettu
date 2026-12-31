@@ -147,16 +147,8 @@ const canary = 'secret-canary-token-987654'
   assert.equal(notifications.notifyUpdate('0.2.1', 'ready'), true)
   assert.deepEqual(events.shift(), { event: 'update', stage: 'ready' })
 
-  // 4. Plugin notifications: sanitized display name, bounded to 48 chars, rejects empty.
-  assert.equal(notifications.notifyPlugin(''), false)
-  assert.equal(notifications.notifyPlugin('  \u0007\n\t  '), false)
-  assert.equal(notifications.notifyPlugin('  Slack\u202e\nNotifier  '), true)
-  assert.deepEqual(events.shift(), { event: 'plugin', plugin: 'Slack Notifier' })
-  assert.equal(notifications.notifyPlugin('A'.repeat(80)), true)
-  assert.deepEqual(events.shift(), { event: 'plugin', plugin: 'A'.repeat(48) })
-
   unsub()
-  assert.equal(notifications.notifyPlugin('IgnoredAfterUnsub'), true)
+  assert.equal(notifications.notifyUpdate('0.2.2', 'ready'), true)
   assert.equal(events.length, 0)
 }
 

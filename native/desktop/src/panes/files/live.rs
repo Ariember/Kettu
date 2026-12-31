@@ -100,7 +100,6 @@ impl Workbench {
         ws.cancel_delete();
         ws.confirm = None;
         ws.close_stage_menu();
-        ws.preview_menu_open = false;
         ws.operations.direct_delete = None;
         ui.tree_edit = None;
         if ui.selected_path.as_deref() != Some(path.as_str()) {

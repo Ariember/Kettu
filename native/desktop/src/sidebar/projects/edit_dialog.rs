@@ -1969,17 +1969,10 @@ impl Workbench {
         let server_id_toggle = item.id.clone();
         let project_path_toggle = dialog.path.clone();
         let next_enabled = !item.active;
-        let disabled_hint = if item.plugin_disabled {
-            t.tr(
-                "Enable the parent plugin to use this server.",
-                "请先启用所属插件以使用此服务。",
-            )
-        } else {
-            t.tr(
-                "Turn on this server globally in Marketplace first.",
-                "请先在市场中全局启用此服务。",
-            )
-        };
+        let disabled_hint = t.tr(
+            "Turn on this server globally in Marketplace first.",
+            "请先在市场中全局启用此服务。",
+        );
 
         let mut sw = toggle_switch(("ep-mcp-sw", row_ix), item.active, t);
         if !can_click {

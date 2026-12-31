@@ -1003,68 +1003,6 @@ fn open_project_menu(h: &mut Harness) {
 }
 
 #[test]
-fn expanded_project_menu_scrolls_to_the_last_action_in_a_short_window() {
-    use crate::host::{Host, Request};
-    use serde_json::json;
-
-    let mut h = sidebar(false, true, 860., 600.);
-    let (host, commands) = Host::fixture();
-    h.update(|app, window, cx| {
-        app.demo = false;
-        app.host = Some(host);
-        app.live = Some(Default::default());
-        app.fixture_update(
-            json!({"op":"catalog","projects":[
-                {"path":"example","name":"Example","missing":false,"handle":"a"}
-            ],"sessions":[]}),
-            window,
-            cx,
-        );
-        app.ensure_workbench_slots(cx);
-    });
-    h.draw();
-    let (id, token) = std::iter::from_fn(|| commands.try_recv().ok())
-        .find_map(|line| match line.request {
-            Request::Service {
-                service: "market",
-                token,
-                data,
-            } if data["action"] == "slots.list" => Some((line.id, token)),
-            _ => None,
-        })
-        .expect("plugin slots requested");
-    let entries: Vec<_> = (0..24)
-        .map(|i| {
-            json!({
-                "pluginId":"tools","pluginName":"Tools","slot":"menu.item",
-                "id":i.to_string(),"key":format!("tools:{i}"),"title":format!("Action {i}"),
-                "when":{"in":["project"]},"shown":true,"offered":false
-            })
-        })
-        .collect();
-    h.update(|app, window, cx| {
-        app.receive_market(id, token, Ok(json!({"entries":entries})), window, cx);
-    });
-    h.draw();
-    open_project_menu(&mut h);
-    let row_height = bounds("proj-menu-new").unwrap().size.height;
-    projects_click(&mut h, "proj-menu-plugins-more");
-    let menu = bounds("popup-project-menu").unwrap();
-    assert_eq!((menu.top(), menu.bottom()), (px(8.), px(592.)));
-    assert_eq!(bounds("proj-menu-new").unwrap().size.height, row_height);
-    h.window.simulate_mouse_move(menu.center());
-    h.window
-        .simulate_scroll(menu.center(), point(px(0.), px(-1500.)));
-    h.draw();
-    let last = bounds("proj-menu-remove").unwrap();
-    assert!(last.top() >= menu.top() && last.bottom() <= menu.bottom());
-    assert_eq!(last.size.height, row_height);
-    projects_click(&mut h, "proj-menu-remove");
-    assert!(bounds("popup-project-menu").is_err());
-    h.read(|app, _| assert!(app.live_worktrees.visible));
-}
-
-#[test]
 fn drawer_escape_closes_the_confirmation_then_project_menu_then_drawer() {
     let mut h = sidebar(false, false, 680., 640.);
     open_project_menu(&mut h);

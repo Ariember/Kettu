@@ -74,11 +74,11 @@ describe('ProviderReferences', () => {
   })
 
   it('drops what is bound to a provider that is gone, only when the list was read', async () => {
-    const plugin = 'p0123456789ab-main'
-    const bound = { 'claude-code': ['gone', 'glm', plugin] }
+    const legacyPlugin = 'p0123456789ab-main'
+    const bound = { 'claude-code': ['gone', 'glm', legacyPlugin] }
     const read = setup({ providers: ['glm'], bound })
     await read.references.start()
-    expect(read.state.bound['claude-code']).toEqual(['glm', plugin])
+    expect(read.state.bound['claude-code']).toEqual(['glm'])
 
     const unread = setup({ providers: [], bound, listComplete: false })
     await unread.references.start()

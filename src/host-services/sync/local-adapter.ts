@@ -1,7 +1,7 @@
 // 本机工作区同步数据读写适配器：
 // - 主进程侧：读写便携设置（SettingsStore）、自定义主题（ThemeStore）、脱敏 MCP/Skill 索引、
 //   斜杠命令、智能体角色、Workflow 定义与 SSH 书签元数据（SshVault）；
-// - agent-host 桥接侧：读写已安装非开发插件、自建纯文本 Skill 目录、Bot 人设模板、
+// - agent-host 桥接侧：读写自建纯文本 Skill 目录、Bot 人设模板、
 //   Routines 定时任务模板与无 Key 模型服务商结构，保证内存态与 UI 实时刷新；
 // - 全程严格遵守白名单边界，绝不泄露或覆盖任何本机密钥、渠道凭据、主机归属或 Routine 暂停态。
 
@@ -27,7 +27,6 @@ import {
   type HostSyncCustomSkillItem,
   type HostSyncMemoryEntry,
   type HostSyncModelProviderItem,
-  type HostSyncPluginItem,
   type HostSyncProjectMetaItem,
   type HostSyncRoutineItem,
   type SyncUnavailableScope,
@@ -35,7 +34,6 @@ import {
 import type { HostRelayRoute } from '@shared/remote/hosts'
 import { isRelayRoutingMode } from '@shared/remote/relay'
 import { encodeProviderModelChoice, moveProviderRefs } from '@shared/agent-providers'
-import { normalizeMemoryProvidersConfig } from '@shared/plugin-memory'
 import type { MarketServer, MarketSkill } from '@shared/marketplace'
 import type { OwnRelayConfig, SettingsPatch } from '@shared/settings'
 import { THEME_ID } from '@shared/themes'
@@ -68,6 +66,7 @@ import {
 import {
   exportPortableWorkspace,
   isAddedAgentEnv,
+  isLegacyPluginProviderId,
   THEME_TWEAK_SYNC_PREFIX,
   type ExportedSyncItems,
   type LocalBotOwnerIdentity,
@@ -86,7 +85,6 @@ import {
   type PortableMemoryItem,
   type PortableOptionalItem,
   type PortableOwnRelayItem,
-  type PortablePluginItem,
   type PortableSecretItem,
   type PortableSkillItem,
   type PortableSshBookmarkItem,
@@ -119,7 +117,6 @@ const SAFE_NAME_RE = /^[a-zA-Z0-9_-][a-zA-Z0-9._-]*$/
 
 /** 由 agent-host 托管的全部同步子域，未就绪时统一标记为暂不可用。 */
 const ALL_HOST_SYNC_SCOPES: readonly SyncUnavailableScope[] = [
-  'plugins',
   'skills.custom',
   'optional.botPersonas',
   'optional.routines',
@@ -146,7 +143,7 @@ export interface DesktopLocalSyncAdapterDeps {
   }
   themes?: ThemeStore
   sshVault?: SshVault
-  /** 可选：本机市场/模型服务商/MCP/Bot/插件凭据存储（用于 `secrets` E2EE 凭据库域）。 */
+  /** 可选：本机市场/模型服务商/MCP/Bot 凭据存储（用于 `secrets` E2EE 凭据库域）。 */
   marketKeys?: Pick<MarketKeys, 'contentsForHost' | 'isReadOnly' | 'applySyncSecrets'>
   /** 可选：本机 SSH 凭据密钥库（用于 `secrets` E2EE 凭据库域）。 */
   sshSecrets?: Pick<SshSecretsStore, 'pushPayload' | 'isReadOnly' | 'set' | 'delete'>
@@ -312,47 +309,15 @@ export async function readMarkdownDir(
   return { items, failedItemIds, unavailable: false, warnings }
 }
 
-/** 从 `state/workflows.json` 解析插件自带的只读工作流 ID 集合，防止裸扫目录时误导出。 */
-async function readPluginWorkflowIdsFromState(
-  stateFile: string,
-  extraIds?: readonly string[],
-): Promise<Set<string>> {
-  const pluginIds = new Set<string>()
-  for (const id of extraIds ?? []) {
-    if (!id) continue
-    pluginIds.add(id)
-    pluginIds.add(id.toLowerCase())
-  }
-  try {
-    const raw = await readFile(stateFile, 'utf8')
-    const parsed: unknown = JSON.parse(raw)
-    if (isRecord(parsed) && isRecord(parsed.entries)) {
-      for (const [id, entry] of Object.entries(parsed.entries)) {
-        if (!isRecord(entry)) continue
-        const isPlugin =
-          entry.source === 'plugin' || (isRecord(entry.origin) && entry.origin.kind === 'plugin')
-        if (isPlugin) {
-          pluginIds.add(id)
-          pluginIds.add(id.toLowerCase())
-        }
-      }
-    }
-  } catch {
-    // 状态文件缺失或损坏时回退为 extraIds，不阻断用户工作流同步
-  }
-  return pluginIds
-}
-
 function workflowExtRank(name: string): number {
   if (name.endsWith('.yaml')) return 0
   if (name.endsWith('.yml')) return 1
   return 2
 }
 
-/** Reads user-authored workflow files (YAML/Markdown), excluding plugin workflows and surfacing non-ENOENT read errors. */
+/** Reads user-authored workflow files (YAML/Markdown), surfacing non-ENOENT read errors. */
 export async function readWorkflowsDir(
   dir: string,
-  pluginWorkflowIds: ReadonlySet<string>,
   fsOps?: SyncDirFsOps,
 ): Promise<SyncDirReadResult<LocalWorkflowInput>> {
   const listDir = fsOps?.readdir ?? readdir
@@ -385,7 +350,6 @@ export async function readWorkflowsDir(
   for (const name of candidates) {
     const stem = name.replace(/\.(?:ya?ml|md)$/, '')
     const lowerStem = stem.toLowerCase()
-    if (pluginWorkflowIds.has(stem) || pluginWorkflowIds.has(lowerStem)) continue
     if (seenStems.has(lowerStem)) continue
     try {
       const content = await readText(join(dir, name), 'utf8')
@@ -402,31 +366,6 @@ export async function readWorkflowsDir(
   return { items, failedItemIds, unavailable: false, warnings }
 }
 
-/** 将 `PortablePluginItem` 映射为发往 `agent-host` 的结构化同步项。 */
-function toHostPluginItem(item: PortablePluginItem): HostSyncPluginItem {
-  return {
-    id: item.id,
-    source: structuredClone(item.source),
-    name: item.name,
-    title: item.title,
-    version: item.version,
-    revision: item.revision,
-    origin: item.origin,
-    enabled: Boolean(item.enabled),
-    values: structuredClone(item.values),
-    ...(item.toolAgents !== undefined
-      ? { toolAgents: item.toolAgents === 'all' ? 'all' : [...item.toolAgents] }
-      : {}),
-    ...(item.channelKinds !== undefined
-      ? { channelKinds: structuredClone(item.channelKinds) }
-      : {}),
-    hasScript: Boolean(item.hasScript),
-    ...(item.hasNativeBinary ? { hasNativeBinary: true } : {}),
-    permissions: [...item.permissions],
-    needsCredentials: Boolean(item.needsCredentials),
-  }
-}
-
 /** The files whose contents sync takes from the stores that hold them, which cannot tell. */
 const SYNCED_FILES = new Set([
   'settings.json',
@@ -439,7 +378,6 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
   private readonly commandsDir: string
   private readonly rolesDir: string
   private readonly workflowsDir: string
-  private readonly workflowsStateFile: string
   private botSyncContext: DesktopBotSyncContext | null = null
   private loggedFailedThemes = ''
 
@@ -447,7 +385,6 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
     this.commandsDir = join(deps.userDataPath, USER_COMMANDS_DIR)
     this.rolesDir = join(deps.userDataPath, USER_ROLES_DIR)
     this.workflowsDir = join(deps.userDataPath, 'workflows')
-    this.workflowsStateFile = join(deps.userDataPath, 'state', 'workflows.json')
   }
 
   /** Supplies host identity and backup-only policy from ConfigSyncService when not wired directly. */
@@ -555,21 +492,13 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
           })
         : Promise.resolve(null),
     ])
-    const pluginWorkflowIds = await readPluginWorkflowIdsFromState(
-      this.workflowsStateFile,
-      hostSnapshot?.pluginWorkflowIds,
-    )
-    const workflowsResult = await readWorkflowsDir(
-      this.workflowsDir,
-      pluginWorkflowIds,
-      this.deps.syncDirFs,
-    )
+    const workflowsResult = await readWorkflowsDir(this.workflowsDir, this.deps.syncDirFs)
 
     const sshSnapshot = this.deps.sshVault ? this.deps.sshVault.snapshot() : null
     const sshBookmarks = sshSnapshot ? sshSnapshot.servers : []
     const sshCredentials = sshSnapshot ? sshSnapshot.credentials : []
     const skillRefs = file.marketplace.skills.filter(
-      (skill) => skill.source !== 'local' && skill.source !== 'plugin',
+      (skill) => skill.source !== 'local' && (skill.source as string) !== 'plugin',
     )
 
     const unavailableScopes: SyncUnavailableScope[] =
@@ -601,7 +530,7 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
     if (hostSnapshot === null) {
       if (this.deps.agentHost) {
         this.deps.log?.warn(
-          'agent-host sync snapshot unavailable; skipping plugins, custom skills, Bots, Routines, model providers, memory and project metadata in this cycle',
+          'agent-host sync snapshot unavailable; skipping custom skills, Bots, Routines, model providers, memory and project metadata in this cycle',
         )
       }
     } else {
@@ -630,7 +559,6 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
           vault.mcpValues = push.values
           vault.mcpOauth = push.oauth
           vault.agentEnv = push.agentEnv
-          vault.pluginSecrets = push.pluginSecrets
           if (push.botWebhookSecrets) vault.botWebhookSecrets = push.botWebhookSecrets
           if (push.botChannelSecrets) vault.botChannelSecrets = push.botChannelSecrets
         }
@@ -725,7 +653,6 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
       },
       workflows: workflowsResult.items,
       commandsRoles: [...commandsResult.items, ...rolesResult.items],
-      ...(hostSnapshot ? { plugins: hostSnapshot.plugins } : {}),
       optional: {
         sshBookmarks,
         sshCredentials,
@@ -741,7 +668,6 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
       ...(hostSnapshot?.memories ? { memories: hostSnapshot.memories } : {}),
       ...(hostSnapshot?.deletedMemories ? { deletedMemories: hostSnapshot.deletedMemories } : {}),
       ...(hostSnapshot?.memoryProjects ? { memoryProjects: hostSnapshot.memoryProjects } : {}),
-      ...(hostSnapshot?.memoryProviders ? { memoryProviders: hostSnapshot.memoryProviders } : {}),
       ...(secretsVault ? { secretsVault } : {}),
       hostsNetwork,
       ...(hostSnapshot?.projectMetas ? { tasksBoard: hostSnapshot.projectMetas } : {}),
@@ -762,11 +688,7 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
       const roles = await stems(this.rolesDir, /\.md$/i)
       return [...commands.map((id) => `command:${id}`), ...roles.map((id) => `role:${id}`)]
     }
-    const host = await this.deps.agentHost?.readSnapshot().catch(() => null)
-    return [
-      ...(await stems(this.workflowsDir, /\.(?:ya?ml|md)$/i)),
-      ...(await readPluginWorkflowIdsFromState(this.workflowsStateFile, host?.pluginWorkflowIds)),
-    ]
+    return await stems(this.workflowsDir, /\.(?:ya?ml|md)$/i)
   }
 
   previewSettingsApply(settings: Record<string, unknown>): Record<string, unknown> {
@@ -829,21 +751,11 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
       relayRoute?: HostRelayRoute
     }> = []
     const hostAliasDeletes: Array<{ itemId: string; hostId: string }> = []
-    const hasWorkflowBatchOps =
-      batch.upserts.some((u) => u.domain === 'workflows') ||
-      batch.deletes.some((d) => d.domain === 'workflows')
-    const pluginWorkflowIds = hasWorkflowBatchOps
-      ? await readPluginWorkflowIdsFromState(this.workflowsStateFile)
-      : new Set<string>()
 
     const customSkillUpserts: HostSyncCustomSkillItem[] = []
     const customSkillUpsertIds: string[] = []
     const customSkillDeletes: string[] = []
     const customSkillDeleteIds: string[] = []
-    const pluginUpserts: HostSyncPluginItem[] = []
-    const pluginUpsertIds: string[] = []
-    const pluginDeletes: string[] = []
-    const pluginDeleteIds: string[] = []
     const botPersonaUpserts: HostSyncBotPersonaItem[] = []
     const botPersonaUpsertIds: string[] = []
     const relocatedBotUpsertIndices = new Set<number>()
@@ -912,7 +824,6 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
       mcpValues: Record<string, Record<string, string> | null>
       mcpOauth: Record<string, string | null>
       agentEnv: Record<string, Record<string, string> | null>
-      pluginSecrets: Record<string, Record<string, string> | null>
       botWebhookSecrets: Record<string, string | null>
       botChannelSecrets: Record<string, Record<string, string> | null>
     } = {
@@ -921,7 +832,6 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
       mcpValues: {},
       mcpOauth: {},
       agentEnv: {},
-      pluginSecrets: {},
       botWebhookSecrets: {},
       botChannelSecrets: {},
     }
@@ -993,18 +903,6 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
         const wf = upsert.value as PortableWorkflowItem
         const rawStem = wf.id || wf.name
         const stem = sanitizeSyncFileStem(rawStem)
-        if (pluginWorkflowIds.has(stem) || pluginWorkflowIds.has(stem.toLowerCase())) {
-          this.deps.log?.warn(
-            `Skipped synced workflow "${stem}" because it is owned by an installed plugin`,
-          )
-          upsertOutcomes.push({
-            domain: 'workflows',
-            itemId: upsert.itemId,
-            status: 'deferred',
-            reason: 'owned_by_plugin',
-          })
-          continue
-        }
         workflowUpserts.push({ itemId: upsert.itemId, item: wf, stem, rawStem })
         continue
       }
@@ -1047,22 +945,6 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
             })),
           })
           customSkillUpsertIds.push(upsert.itemId)
-        }
-        continue
-      }
-
-      if (upsert.domain === 'plugins') {
-        const pluginItem = upsert.value as PortablePluginItem
-        if (pluginItem && pluginItem.source) {
-          pluginUpserts.push(toHostPluginItem(pluginItem))
-          pluginUpsertIds.push(upsert.itemId)
-        } else {
-          upsertOutcomes.push({
-            domain: 'plugins',
-            itemId: upsert.itemId,
-            status: 'failed',
-            reason: 'invalid_payload',
-          })
         }
         continue
       }
@@ -1135,6 +1017,9 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
           routineUpserts.push({ ...structuredClone(opt), enabled: false })
           routineUpsertIds.push(upsert.itemId)
         } else if (opt.kind === 'model_provider') {
+          if (isLegacyPluginProviderId(opt.id) || (opt.providerKind as string) === 'plugin') {
+            continue
+          }
           modelProviderUpserts.push({ ...structuredClone(opt), replaces: upsert.replaces === true })
           modelProviderUpsertIds.push(upsert.itemId)
         }
@@ -1169,6 +1054,7 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
           continue
         }
         if (sec.kind === 'provider_key') {
+          if (isLegacyPluginProviderId(sec.providerId)) continue
           marketSecretsPatch.providerKeys[sec.providerId] = sec.apiKey
           if (Array.isArray(sec.addresses)) {
             marketSecretsPatch.providerKeyAddresses[sec.providerId] = sec.addresses
@@ -1186,10 +1072,6 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
         } else if (sec.kind === 'agent_env') {
           if (!isPortableAgent(sec.agentId)) continue
           marketSecretsPatch.agentEnv[sec.agentId] = { ...sec.env }
-          marketSecretsUpsertIds.push(upsert.itemId)
-          hasMarketSecretsChange = true
-        } else if (sec.kind === 'plugin_secret') {
-          marketSecretsPatch.pluginSecrets[sec.pluginId] = { ...sec.values }
           marketSecretsUpsertIds.push(upsert.itemId)
           hasMarketSecretsChange = true
         } else if (sec.kind === 'bot_webhook_secret') {
@@ -1235,6 +1117,9 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
         } else if (sec.kind === 'cloudflare_token') {
           nextCloudflareToken = sec.apiToken
           cloudflareTokenUpsertIds.push(upsert.itemId)
+        } else if ((sec as { kind?: unknown }).kind === 'plugin_secret') {
+          // Legacy own-plugin secrets from older vaults are retired; ignore safely.
+          continue
         } else {
           upsertOutcomes.push({
             domain: 'secrets',
@@ -1375,14 +1260,14 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
         })
       } else if (del.domain === 'workflows') {
         const stem = sanitizeSyncFileStem(itemId)
-        if (pluginWorkflowIds.has(stem) || pluginWorkflowIds.has(stem.toLowerCase())) continue
         workflowFileDeletes.push({ itemId: del.itemId, stem, rawStem: itemId })
       } else if (del.domain === 'mcp') {
         if (itemId === '_kettu-builtin' || itemId === 'kettu-builtin') continue
         const serverId = itemId.startsWith('server:') ? itemId.slice('server:'.length) : itemId
         const list = ensureMcpServers()
-        // 绝不误删随插件自动注册的 MCP 服务器
-        const filtered = list.filter((s) => !(s.id === serverId && s.source !== 'plugin'))
+        const filtered = list.filter(
+          (s) => !(s.id === serverId && (s.source as string) !== 'plugin'),
+        )
         if (filtered.length !== list.length) {
           nextMcpServers = filtered
           mcpServersMutated = true
@@ -1405,18 +1290,14 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
         } else {
           const refId = itemId.startsWith('ref:') ? itemId.slice('ref:'.length) : itemId
           const list = ensureSkillRefs()
-          // 绝不误删插件自带或本地托管自建 Skill
           const filtered = list.filter(
-            (s) => !(s.id === refId && s.source !== 'plugin' && s.source !== 'local'),
+            (s) => !(s.id === refId && (s.source as string) !== 'plugin' && s.source !== 'local'),
           )
           if (filtered.length !== list.length) {
             nextSkillRefs = filtered
             skillRefsMutated = true
           }
         }
-      } else if (del.domain === 'plugins') {
-        pluginDeletes.push(itemId)
-        pluginDeleteIds.push(del.itemId)
       } else if (del.domain === 'optional') {
         if (itemId.startsWith('bot-persona:')) {
           const botId = itemId.slice('bot-persona:'.length)
@@ -1443,7 +1324,9 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
           routineDeletes.push(itemId.slice('routine:'.length))
           routineDeleteIds.push(del.itemId)
         } else if (itemId.startsWith('model-provider:')) {
-          modelProviderDeletes.push(itemId.slice('model-provider:'.length))
+          const providerId = itemId.slice('model-provider:'.length)
+          if (isLegacyPluginProviderId(providerId)) continue
+          modelProviderDeletes.push(providerId)
           modelProviderDeleteIds.push(del.itemId)
         } else if (itemId.startsWith('ssh-bookmark:')) {
           sshBookmarkDeletes.push({
@@ -1487,7 +1370,9 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
         }
       } else if (del.domain === 'secrets') {
         if (itemId.startsWith('provider-key:')) {
-          marketSecretsPatch.providerKeys[itemId.slice('provider-key:'.length)] = null
+          const providerId = itemId.slice('provider-key:'.length)
+          if (isLegacyPluginProviderId(providerId)) continue
+          marketSecretsPatch.providerKeys[providerId] = null
           marketSecretsDeleteIds.push(del.itemId)
           hasMarketSecretsChange = true
         } else if (itemId.startsWith('mcp-values:')) {
@@ -1501,10 +1386,6 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
         } else if (itemId.startsWith('agent-env:')) {
           if (isAddedAgentEnv(itemId)) continue
           marketSecretsPatch.agentEnv[itemId.slice('agent-env:'.length)] = null
-          marketSecretsDeleteIds.push(del.itemId)
-          hasMarketSecretsChange = true
-        } else if (itemId.startsWith('plugin-secret:')) {
-          marketSecretsPatch.pluginSecrets[itemId.slice('plugin-secret:'.length)] = null
           marketSecretsDeleteIds.push(del.itemId)
           hasMarketSecretsChange = true
         } else if (itemId.startsWith('bot-webhook-secret:')) {
@@ -1616,8 +1497,7 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
     if (customSkillRes.mutated) skillRefsMutated = true
     const customSkillsTouched = customSkillRes.touched
 
-    // 阶段 2：先提交主进程配置（settings / mcp / skills / themes / sshVault），
-    // 避免与阶段 3 中 PluginsService.editSettings 修改 marketplace 发生覆写竞态。
+    // 阶段 2：提交主进程配置（settings / mcp / skills / themes / sshVault）。
     if (nextKettuMcp) settingsPatch.mcp = nextKettuMcp
     if (mcpServersMutated || skillRefsMutated || nextDisabledBuiltinSkills) {
       settingsPatch.marketplace = {
@@ -2586,20 +2466,15 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
       }
     }
 
-    // 阶段 3：将 plugins、bots、routines、modelProviders、memory、tasksBoard、customSkillDeletes、workflows 刷新下发给 agent-host 落盘并广播刷新。
+    // 阶段 3：将 bots、routines、modelProviders、memory、tasksBoard、customSkillDeletes、workflows 刷新下发给 agent-host 落盘并广播刷新。
     const shouldSyncSkills =
       customSkillsTouched ||
       customSkillDeletes.length > 0 ||
       nextSkillRefs !== null ||
       nextDisabledBuiltinSkills !== null
 
-    const syncedMemoryProviders = isRecord(batch.settings['memory.providers'])
-      ? normalizeMemoryProvidersConfig(batch.settings['memory.providers'])
-      : undefined
     const stage2Request: HostSyncApplyRequest = {
       ...(customSkillDeletes.length > 0 ? { customSkillDeletes } : {}),
-      ...(pluginUpserts.length > 0 ? { pluginUpserts } : {}),
-      ...(pluginDeletes.length > 0 ? { pluginDeletes } : {}),
       ...(botPersonaUpserts.length > 0 ? { botUpserts: botPersonaUpserts } : {}),
       ...(botPersonaDeletes.length > 0 ? { botDeletes: botPersonaDeletes } : {}),
       ...(routineUpserts.length > 0 ? { routineUpserts } : {}),
@@ -2608,7 +2483,6 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
       ...(modelProviderDeletes.length > 0 ? { providerDeletes: modelProviderDeletes } : {}),
       ...(memoryUpserts.length > 0 ? { memoryUpserts } : {}),
       ...(memoryDeletes.length > 0 ? { memoryDeletes } : {}),
-      ...(syncedMemoryProviders ? { memoryProviders: syncedMemoryProviders } : {}),
       ...(projectMetaUpserts.length > 0 ? { projectMetaUpserts } : {}),
       ...(shouldSyncSkills ? { syncSkills: true } : {}),
       ...(workflowsTouched ? { refreshWorkflows: true } : {}),
@@ -2617,9 +2491,6 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
 
     if (Object.keys(stage2Request).length > 0) {
       const recordStage2Failure = (reason: string): void => {
-        for (const itemId of pluginUpsertIds) {
-          upsertOutcomes.push({ domain: 'plugins', itemId, status: 'failed', reason })
-        }
         for (const itemId of botPersonaUpsertIds) {
           upsertOutcomes.push({ domain: 'optional', itemId, status: 'failed', reason })
         }
@@ -2637,9 +2508,6 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
         }
         for (const itemId of customSkillDeleteIds) {
           deleteOutcomes.push({ domain: 'skills', itemId, status: 'failed', reason })
-        }
-        for (const itemId of pluginDeleteIds) {
-          deleteOutcomes.push({ domain: 'plugins', itemId, status: 'failed', reason })
         }
         for (const itemId of botPersonaDeleteIds) {
           deleteOutcomes.push({ domain: 'optional', itemId, status: 'failed', reason })
@@ -2690,7 +2558,6 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
               })
             }
           }
-          mapOutcomes('plugins', pluginUpsertIds, stage2.outcomes?.pluginUpserts)
           for (let i = 0; i < botPersonaUpsertIds.length; i++) {
             const outcome = stage2.outcomes?.botUpserts?.[i]
             if (relocatedBotUpsertIndices.has(i) && (outcome?.status ?? 'applied') === 'applied') {
@@ -2731,7 +2598,6 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
             }
           }
           mapDeleteOutcomes('skills', customSkillDeleteIds, stage2.outcomes?.customSkillDeletes)
-          mapDeleteOutcomes('plugins', pluginDeleteIds, stage2.outcomes?.pluginDeletes)
           mapDeleteOutcomes('optional', botPersonaDeleteIds, stage2.outcomes?.botDeletes)
           mapDeleteOutcomes('optional', routineDeleteIds, stage2.outcomes?.routineDeletes)
           mapDeleteOutcomes('optional', modelProviderDeleteIds, stage2.outcomes?.providerDeletes)
@@ -2750,7 +2616,7 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
   /**
    * 完整回滚到指定快照状态（覆盖 7 核心域 + 4 可选扩展域）：
    * - 按快照记录的域范围与可选扩展开关计算差集删除同步后新增的条目，同时还原快照内已有条目；
-   * - 严禁删除未启用同步的可选扩展域数据、本地开发插件与插件自带资产；
+   * - 严禁删除未启用同步的可选扩展域数据；
    * - 复用 `applyRemoteChanges` 遵守全部安全红线（不覆盖本机密钥/敏感头/渠道绑定、Routine 不误开启）。
    */
   async restoreBackupState(

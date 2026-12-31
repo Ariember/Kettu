@@ -16,7 +16,7 @@ import {
   type MarketServer,
 } from '@shared/marketplace'
 import { hostFetch } from '../network'
-import { isPublicHost } from '../plugin-runtime/network'
+import { isPublicHost } from '../host/public-address'
 import { JsonFile, type LogFn } from '../storage'
 import { LocalizedError, logText } from '../localized-error'
 import { catalogServer, REGISTRY_URL, type Listing } from './registry'

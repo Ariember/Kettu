@@ -39,7 +39,6 @@ pub(super) struct Profile {
     pub(super) project: f32,
     pub(super) branch: Option<f32>,
     pub(super) counts: f32,
-    pub(super) plugins: f32,
     pub(super) meters: MeterWidths,
 }
 
@@ -64,9 +63,6 @@ impl Profile {
         let host_mark = 14. + 2. * HOST_PADDING;
         let folded_project = 2. + 26.; // gap and icon-only button
         let mut room = width + 1. - 2. * super::SIDE_PADDING - host_mark - folded_project;
-        if self.plugins > 0. {
-            room -= GROUP_GAP + self.plugins;
-        }
         if has_quota || has_context {
             room -= GROUP_GAP + 12.; // gap and meter padding
         }

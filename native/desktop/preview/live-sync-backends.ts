@@ -1,5 +1,5 @@
-// The desktop chooses a vault by a reviewed row number. Endpoints, plugin
-// dispatch, access keys and the persisted selection stay in the local process.
+// The desktop chooses a vault by a reviewed row number. Endpoints, access keys
+// and the persisted selection stay in the local process.
 import { createHash } from 'node:crypto'
 import { isAbsolute, join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
@@ -10,7 +10,6 @@ import {
   type SyncStorageBackend,
   type SyncBackendUnavailableReason,
 } from '@shared/config-sync'
-import { parsePluginSyncBackendId, type PluginSyncBackendInfo } from '@shared/plugin-sync'
 import { ownRelayProblem, isAccessKey } from '@shared/remote/own-relay'
 import { isOwnRelayId, SYNC_FEATURE } from '@shared/remote/relay'
 import { orderedEnabledOwnRelays, type OwnRelayConfig, type SettingsFile } from '@shared/settings'
@@ -20,7 +19,6 @@ import {
   KettuCloudSyncBackend,
   SyncBackendError,
 } from '../../../src/host-services/sync/cloud-backend'
-import { PluginSyncStorageBackend } from '../../../src/host-services/sync/plugin-backend'
 import { OwnRelayCapabilities } from '../../../src/host-services/webhook-route'
 import { createPinnedRelayFetch } from '../../../src/remote-host/relay-net'
 import type { DesktopRuntime } from './live-services'
@@ -35,15 +33,10 @@ interface Location {
   destination: string
 }
 interface Choice extends Location {
-  kind: 'official' | 'relay' | 'plugin'
+  kind: 'official' | 'relay'
   name: string
   hint?: string
   reason?: SyncBackendUnavailableReason
-}
-
-export interface PluginSyncBackendSource {
-  pluginSyncBackends(): PluginSyncBackendInfo[]
-  subscribeSyncBackends(listener: (backends: PluginSyncBackendInfo[]) => void): () => void
 }
 
 interface Sources {
@@ -51,15 +44,10 @@ interface Sources {
   cipher: IdentityCipher
   owner(): Owner | undefined
   remote(): SettingsFile['remote']
-  plugins: NonNullable<DesktopRuntime['syncPlugins']>
   keys: NonNullable<DesktopRuntime['syncRelaySecrets']>
   checkStore(file: string): Promise<void>
   features?: Pick<OwnRelayCapabilities, 'ensure'>
   relayFetch?: typeof createPinnedRelayFetch
-  /** Optional live `host:plugin-state` backend source (e.g. `LivePluginRemote`). */
-  pluginState?: PluginSyncBackendSource
-  /** Notified whenever enabled plugin sync backends change. */
-  onPluginBackendsChanged?: (details: { currentUnavailable: boolean }) => void
 }
 
 const invalid = () => new PreviewError('invalid_request')
@@ -87,8 +75,9 @@ function parseSelection(raw: unknown): Location {
   const { id, destination } = raw
   const relay = parseOwnRelaySyncBackendId(id)
   if (relay && isOwnRelayId(relay) && /^[0-9a-f]{64}$/.test(destination)) return { id, destination }
-  if (destination === '' && (id === official || parsePluginSyncBackendId(id)))
-    return { id, destination }
+  if (destination === '' && id === official) return { id, destination }
+  // Legacy plugin sync selections fall back safely to the official backend without touching disk.
+  if (destination === '' && id.startsWith('plugin:')) return cloud
   throw denied()
 }
 
@@ -137,14 +126,8 @@ export class LocalSyncBackends {
   private review?: { owner: Owner; revision: number; choices: Choice[] }
   private readonly features: Pick<OwnRelayCapabilities, 'ensure'>
   private selecting = false
-  private hasPluginStateEvent = false
-  private unsubPluginState?: () => void
   constructor(private readonly sources: Sources) {
     this.features = sources.features ?? new OwnRelayCapabilities()
-    this.unsubPluginState = sources.pluginState?.subscribeSyncBackends(() => {
-      this.hasPluginStateEvent = true
-      this.onPluginBackendsChanged()
-    })
   }
   get relayPush() {
     return this.current?.relayPush ?? true
@@ -153,26 +136,7 @@ export class LocalSyncBackends {
     return !this.current || this.current.location.id === official
   }
 
-  /** Invalidates any cached backend menu review and reports whether a selected plugin backend vanished. */
-  onPluginBackendsChanged(): boolean {
-    this.review = undefined
-    this.revision++
-    const currentId = this.current?.location.id
-    const currentUnavailable =
-      currentId !== undefined &&
-      parsePluginSyncBackendId(currentId) !== null &&
-      !this.plugins().some((entry) => entry.id === currentId)
-    try {
-      this.sources.onPluginBackendsChanged?.({ currentUnavailable })
-    } catch {
-      // Isolate observer errors from plugin state updates.
-    }
-    return currentUnavailable
-  }
-
   close() {
-    this.unsubPluginState?.()
-    this.unsubPluginState = undefined
     this.clear()
   }
 
@@ -241,36 +205,6 @@ export class LocalSyncBackends {
     )
   }
 
-  private plugins(): Choice[] {
-    const choices: Choice[] = []
-    const rawList =
-      this.sources.pluginState &&
-      (this.hasPluginStateEvent || this.sources.pluginState.pluginSyncBackends().length > 0)
-        ? this.sources.pluginState.pluginSyncBackends()
-        : this.sources.plugins.list()
-    for (const backend of rawList) {
-      const parsed = parsePluginSyncBackendId(backend.id)
-      if (
-        !parsed ||
-        parsed.pluginId !== backend.pluginId ||
-        parsed.backendId !== backend.backendId ||
-        !backend.name.trim() ||
-        backend.name.length > 80 ||
-        /[\0\r\n]/.test(backend.name) ||
-        choices.some((c) => c.id === backend.id)
-      )
-        continue
-      choices.push({
-        kind: 'plugin',
-        id: backend.id,
-        destination: '',
-        name: backend.name,
-        ...(backend.description ? { hint: backend.description.slice(0, 300) } : {}),
-      })
-    }
-    return choices
-  }
-
   private async choices(assertActive: () => void): Promise<Choice[]> {
     const entries = this.relays()
     const keys = entries.length ? await this.sources.keys(assertActive) : {}
@@ -295,7 +229,7 @@ export class LocalSyncBackends {
     )
     assertActive()
     if (!isDeepStrictEqual(entries, this.relays())) throw stale()
-    return [cloud, ...relays, ...this.plugins()]
+    return [cloud, ...relays]
   }
 
   async menu(
@@ -368,15 +302,10 @@ export class LocalSyncBackends {
     return this.relays().find((r) => same(relayLocation(r), location))
   }
   private installed(location: Location) {
-    return (
-      location.id === official ||
-      !!this.relay(location) ||
-      this.plugins().some((p) => same(p, location))
-    )
+    return location.id === official || !!this.relay(location)
   }
 
-  // No account bearer token is accepted here. The plugin dispatcher only
-  // accepts encrypted storage messages, and each relay uses its own pinned origin.
+  // No account bearer token is accepted here. Each relay uses its own pinned origin.
   create(deviceId: string, scope: string, signal: AbortSignal): SyncStorageBackend {
     const current = this.current
     if (!current || current.location.id === official) throw denied()
@@ -394,62 +323,47 @@ export class LocalSyncBackends {
         throw denied()
     }
     check()
-    let raw: SyncStorageBackend
-    if (parsePluginSyncBackendId(id)) {
-      raw = new PluginSyncStorageBackend({
-        backendId: id,
-        deviceId,
-        invoke: async (call) => {
-          check()
-          if (call.backendId !== id) throw denied()
-          const answer = await this.sources.plugins.invoke(call)
-          check()
-          return answer
-        },
-      })
-    } else {
-      const entry = this.relay(location)
-      if (!entry) throw denied()
-      const transport = (this.sources.relayFetch ?? createPinnedRelayFetch)(entry.pin)
-      raw = new KettuCloudSyncBackend({
-        id,
-        deviceId,
-        syncBaseUrl: entry.url + '/v1/sync',
-        getAccessToken: async () => {
-          check()
-          const features = await this.features.ensure(entry.url, entry.pin)
-          check()
-          if (!features?.includes(SYNC_FEATURE)) throw denied()
-          const keys = await this.sources.keys(check)
-          check()
-          const key = keys[entry.id]
-          if (!isAccessKey(key)) throw denied()
-          return key
-        },
-        fetch: async (input, init) => {
-          check()
-          if (typeof input !== 'string') throw denied()
-          const url = new URL(input)
-          if (
-            url.origin !== entry.url ||
-            url.username ||
-            url.password ||
-            url.hash ||
-            !url.pathname.startsWith('/v1/sync/')
-          )
-            throw denied()
-          const response = await transport(input, {
-            ...init,
-            credentials: 'omit',
-            redirect: 'error',
-            referrerPolicy: 'no-referrer',
-            signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal,
-          })
-          check()
-          return response
-        },
-      })
-    }
+    const entry = this.relay(location)
+    if (!entry) throw denied()
+    const transport = (this.sources.relayFetch ?? createPinnedRelayFetch)(entry.pin)
+    const raw: SyncStorageBackend = new KettuCloudSyncBackend({
+      id,
+      deviceId,
+      syncBaseUrl: entry.url + '/v1/sync',
+      getAccessToken: async () => {
+        check()
+        const features = await this.features.ensure(entry.url, entry.pin)
+        check()
+        if (!features?.includes(SYNC_FEATURE)) throw denied()
+        const keys = await this.sources.keys(check)
+        check()
+        const key = keys[entry.id]
+        if (!isAccessKey(key)) throw denied()
+        return key
+      },
+      fetch: async (input, init) => {
+        check()
+        if (typeof input !== 'string') throw denied()
+        const url = new URL(input)
+        if (
+          url.origin !== entry.url ||
+          url.username ||
+          url.password ||
+          url.hash ||
+          !url.pathname.startsWith('/v1/sync/')
+        )
+          throw denied()
+        const response = await transport(input, {
+          ...init,
+          credentials: 'omit',
+          redirect: 'error',
+          referrerPolicy: 'no-referrer',
+          signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal,
+        })
+        check()
+        return response
+      },
+    })
     const guard = async <T>(op: () => Promise<T>): Promise<T> => {
       check()
       try {

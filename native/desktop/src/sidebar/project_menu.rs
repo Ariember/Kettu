@@ -481,21 +481,13 @@ impl Workbench {
         };
         let groups = project_menu_groups(ctx);
         let active_branch = menu.submenu.map(|(b, _)| b);
-        let plugin_items = self.render_project_plugin_menu_items(&project_key, cx);
         let is_pinned = self.project_is_pinned(&project_key);
         let pin_target = live_ref.and_then(|live| live.project_pin_target(&project_key));
         let folder_changing = self.sidebar.projects.folder_change.is_in_progress();
 
         main = main.child(menu_what_row(display_name, where_label, t));
 
-        let last_group_ix = groups.len().saturating_sub(1);
-        let mut plugin_slot = (!plugin_items.is_empty()).then_some(plugin_items);
         for (group_ix, group) in groups.iter().enumerate() {
-            if group_ix == last_group_ix
-                && let Some(items) = plugin_slot.take()
-            {
-                main = main.children(items);
-            }
             if group_ix > 0 {
                 main = main.child(menu_inset_divider(t));
             }

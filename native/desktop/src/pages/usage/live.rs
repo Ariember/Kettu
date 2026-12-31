@@ -66,9 +66,6 @@ impl Workbench {
         cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
         self.ensure_live_usage_loaded(cx);
-        if self.live_usage.view == LiveUsageView::Usage {
-            self.sync_usage_plugin_cards(cx);
-        }
 
         let t = self.theme;
         let container_width = width - SCROLLBAR_WIDTH;
@@ -258,7 +255,6 @@ impl Workbench {
                 } else {
                     self.render_live_first_run(status.from_computer, cx)
                 };
-                let plugin_cards = self.render_usage_plugin_cards(inner, cx);
                 content = content
                     .when_some(self.live_usage.error.as_deref(), |el, code| {
                         el.child(self.render_live_notice_card(
@@ -268,8 +264,7 @@ impl Workbench {
                             cx,
                         ))
                     })
-                    .child(empty_body)
-                    .when_some(plugin_cards, |el, cards| el.child(cards));
+                    .child(empty_body);
             }
             let menu = self.render_usage_picker(Some(snapshot), cx);
             return page
@@ -383,7 +378,6 @@ impl Workbench {
                 .child(div().w(px(side_w)).flex_none().child(tod_card))
         };
 
-        let plugin_cards = self.render_usage_plugin_cards(inner, cx);
         let footnote = if demo {
             card_meta(
                 t.tr(
@@ -426,7 +420,6 @@ impl Workbench {
             .child(figures_grid)
             .child(charts_row)
             .child(activity_row)
-            .when_some(plugin_cards, |el, cards| el.child(cards))
             .child(footnote);
 
         let menu = self.render_usage_picker(Some(snapshot), cx);
@@ -1898,7 +1891,6 @@ impl Workbench {
     ) -> Div {
         let t = self.theme;
         let source = &group.source;
-        let is_plugin = source.kind == "plugin";
         let collapsed = self
             .live_usage
             .collapsed_external_sources
@@ -1915,11 +1907,7 @@ impl Workbench {
         let provider_id_manage = source.provider_id.clone();
         let provider_id_setup = source.provider_id.clone();
 
-        let kind_label = if is_plugin {
-            t.tr("Plugin", "插件")
-        } else {
-            t.tr("Provider", "模型 API")
-        };
+        let kind_label = t.tr("Provider", "模型 API");
         let merged_note: Option<SharedString> = (group.merged_count > 0).then(|| {
             if t.zh {
                 format!("已合并 {} 个重复", group.merged_count).into()
@@ -1972,15 +1960,7 @@ impl Workbench {
                         13.0,
                         t.c("text-tertiary"),
                     ))
-                    .child(icon(
-                        if is_plugin {
-                            "PlugSocketIcon"
-                        } else {
-                            "DatabaseIcon"
-                        },
-                        14.0,
-                        t.c("text-secondary"),
-                    ))
+                    .child(icon("DatabaseIcon", 14.0, t.c("text-secondary")))
                     .child(
                         div()
                             .text_size(px(13.0))
@@ -3496,7 +3476,6 @@ fn render_provenance_badge(
     for entry in provenance {
         let kind_label = match entry.kind.as_str() {
             "native" => t.tr("Subscription", "订阅"),
-            "plugin" => t.tr("Plugin", "插件"),
             _ => t.tr("Provider", "模型 API"),
         };
         let suffix = if entry.winner {

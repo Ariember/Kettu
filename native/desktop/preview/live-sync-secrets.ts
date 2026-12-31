@@ -25,7 +25,6 @@ const fields = {
   'mcp-values': ['mcp_values', 'serverId', 'values', 'mcpValues'],
   'mcp-oauth': ['mcp_oauth', 'serverId', 'state', 'mcpOauth'],
   'agent-env': ['agent_env', 'agentId', 'env', 'agentEnv'],
-  'plugin-secret': ['plugin_secret', 'pluginId', 'values', 'pluginSecrets'],
   'bot-webhook-secret': ['bot_webhook_secret', 'entryId', 'secret', 'botWebhookSecrets'],
   'bot-channel-secret': ['bot_channel_secret', 'connectionId', 'values', 'botChannelSecrets'],
 } as const
@@ -114,6 +113,9 @@ function operation(itemId: string, upsert: boolean, value: unknown): Op {
     if (secret.password ? secret.privateKey || secret.passphrase : !secret.privateKey) invalid()
     return { store: 'ssh', id, secret: { ...secret } }
   }
+  if (prefix === 'plugin-secret') {
+    return { store: 'skip' }
+  }
   if (!Object.hasOwn(fields, prefix)) invalid()
   const [kind, idField, valueField, field] = fields[prefix as keyof typeof fields]
   if (prefix === 'provider-key' && record && Object.hasOwn(record, 'addresses')) {
@@ -193,7 +195,6 @@ export function createSecretSyncAdapter(
         mcpValues,
         mcpOauth,
         agentEnv,
-        pluginSecrets,
         botWebhookSecrets,
         botChannelSecrets,
       } = await runtime.syncMarketSecrets!(assertAlive)
@@ -203,7 +204,6 @@ export function createSecretSyncAdapter(
         mcpValues,
         mcpOauth,
         agentEnv,
-        pluginSecrets,
         botWebhookSecrets,
         botChannelSecrets,
       })

@@ -13,7 +13,7 @@ import { endedEmpty } from '@shared/empty-reply'
 import { splitLeadingThinking } from '@shared/leading-thinking'
 import { BOT_OWNER_ROLE, type BotAskedIn, type BotTurnAccess } from '@shared/bot-channel-roles'
 import type { BotChannelBinding } from '@shared/bots'
-import type { BotChannelReplyLength, BotChannelReplySend } from '@shared/plugin-bot-channels'
+import type { BotChannelReplyLength, BotChannelReplySend } from '@shared/bots'
 import { latestTurnReply } from '../carried-context'
 
 /**

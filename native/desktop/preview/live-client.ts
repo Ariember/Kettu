@@ -184,7 +184,6 @@ export class LiveClient {
     private readonly remote = false,
     private readonly remoteTerminal?: RemoteTerminalPort,
     private readonly remoteAdmin?: RemoteMarketAdminAdapter,
-    slotAppearance?: import('./live-market-slots').SlotAppearanceStore,
     avatarSource?: { targetHostId: string; localPort: import('./live-bot-avatar').BotAvatarPort },
   ) {
     this.projects = new ProjectDirectory(this.hostPlatform, this.remote)
@@ -294,6 +293,13 @@ export class LiveClient {
         },
         workspace: (id, path) => this.workspaceForRow(id, path),
         terminalWorkspace: (id, path) => this.workspaceForRow(id, path, this.boundSession(id)),
+        boundSession: (id) => {
+          if (this.closing) return undefined
+          const active = this.boundSession(id)
+          if (active !== undefined) return active
+          if (this.bindings.has(id) || this.sessions.rowKey(id) !== undefined) return undefined
+          return null
+        },
         session: (id) => {
           const key = this.bindings.get(id)
           if (!key || !this.sessions.has(key)) throw new PreviewError('session_not_started')
@@ -354,7 +360,6 @@ export class LiveClient {
       this.remote,
       this.remote ? this.remoteTerminal : undefined,
       this.remote ? this.remoteAdmin : undefined,
-      slotAppearance,
     )
     const computer = !this.remote ? runtime?.computer : undefined
     const marketCalls = !this.remote ? runtime?.marketCalls : undefined
@@ -473,6 +478,9 @@ export class LiveClient {
     }
     return {
       git: this.services.sleepGit(),
+      worktrees: this.services.sleepWorktrees(),
+      sshRevision: this.services.sleepSshRevision(),
+      archives: this.sessions.archiveState(this.projects.archivedHandles()),
       projects: this.projects.desktopHandles(),
       sessions: this.sessions.desktopHandles(),
       visible: this.visible,
@@ -487,7 +495,12 @@ export class LiveClient {
     }
     // A first prompt must see its original binding and a freshly validated model.
     await Promise.all([...this.pending.values(), ...this.checkTasks])
-    await this.services.restoreDesktop(resume.git)
+    await this.services.restoreDesktop(resume)
+    if (resume.nativeThemeIcons && !this.remote && this.settingsRef) {
+      // The native built-in manifest has generation 1. Initialize the theme
+      // store before replaying the first edit or asset request.
+      await this.settingsRef.themes.handle({ action: 'themeState', icons: resume.nativeThemeIcons })
+    }
   }
 
   async start(resume?: Resume): Promise<void> {
@@ -505,15 +518,19 @@ export class LiveClient {
     this.emit({
       v: 1,
       op: 'catalog',
-      projects: this.projects.catalog(projects, new Map(resume?.projects)),
+      projects: this.projects.catalog(
+        projects,
+        new Map(resume?.projects),
+        resume?.archives?.archivedProjects,
+      ),
       sessions: this.sessions.catalog(visible, new Map(resume?.sessions)),
     })
+    this.sessions.resumeArchives(resume?.archives)
     this.catalogSent = true
     if (!this.remote && this.settingsRef) {
       this.syncAgentOrder(this.settingsRef.snapshot().agentOrder)
     }
     this.emitAgents()
-    this.services.announceNoticeSupport()
     this.services.resumeSync()
     this.services.resumeHosting()
   }
@@ -694,11 +711,14 @@ export class LiveClient {
         return
       }
       if (summary && this.sessions.receiveSummary(summary)) {
+        this.services.pruneViewer()
         if (summary.origin === 'subagent') this.subagents.refresh(key)
         return
       }
       this.subagents.forget(key)
-      if (this.sessions.remove(key))
+      this.services.clearViewerForSession(key)
+      if (this.sessions.remove(key)) {
+        this.services.pruneViewer()
         this.emit({
           v: 1,
           op: 'service',
@@ -707,6 +727,7 @@ export class LiveClient {
           token: 0,
           data: { event: 'removed', key },
         })
+      } else this.services.pruneViewer()
     }
   }
 
@@ -817,6 +838,7 @@ export class LiveClient {
       this.releaseDraft(preview)
       this.preview = { req, draft }
     } else {
+      this.services.detachViewer(id)
       this.activeDraftChecks.set(id, req)
       if (req.accept === undefined) this.releaseDraft(this.drafts.get(id))
       if (preview?.req.id === id) this.releaseDraft(preview)
@@ -883,7 +905,10 @@ export class LiveClient {
   }
 
   private async open(id: number, epoch: number, session: string): Promise<void> {
+    if (!this.sessions.canReadThread(session))
+      await this.sessions.resolveArchive(session, this.port)
     if (!this.sessions.canReadThread(session)) throw new PreviewError('not_found')
+    this.services.detachViewer(id)
     this.sends.stopWatching(id)
     this.sessions.bind(id, session)
     // Task and routine parents arrive via openLinked, after their children were listed.
@@ -1052,6 +1077,7 @@ export class LiveClient {
             claimedPreparedId,
           )
           const summary = this.sessions.track(session)
+          this.services.detachViewer(id)
           if (this.preview?.req.id === id) this.releaseDraft(this.preview)
           this.activeDraftChecks.delete(id)
           this.releaseDraft(this.drafts.get(id))
@@ -1102,6 +1128,7 @@ export class LiveClient {
         return this.port.request('sessions.retry', { sessionId: this.bindings.get(id)! })
       case 'detach':
         if (this.epochs.get(id) === req.epoch) {
+          this.services.detachViewer(id)
           this.sends.stopWatching(id)
           this.requestPages.delete(id)
           this.epochs.delete(id)

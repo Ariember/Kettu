@@ -29,15 +29,14 @@ impl Storage {
         if let Some(index) = data.get("index") {
             assert_eq!(data["revision"], self.revision);
             self.selected = index.as_u64().unwrap() as usize;
-            assert!(matches!(self.selected, 0 | 1 | 3));
+            assert!(matches!(self.selected, 0 | 1));
         }
         self.revision += 1;
         json!({"action":"syncBackends","revision":self.revision,"selected":self.selected,
             "relayPush":true,"items":[
                 {"kind":"official","name":""},
                 {"kind":"relay","name":"Studio","hint":"https://relay.example.org"},
-                {"kind":"relay","name":"Not ready","reason":"missing_access_key"},
-                {"kind":"plugin","name":"Archive"}
+                {"kind":"relay","name":"Not ready","reason":"missing_access_key"}
             ]
         })
     }
@@ -155,8 +154,6 @@ pub(super) async fn exercise(
     check(view, cx, "relay with no key cannot be picked", |app, _| {
         app.sync_storage_capture_state() == Some((1, true, true))
     })?;
-    hit("sync-storage-option-3", cx).await?;
-    choose(dir, "sync-storage-plugin", view, cx, 3).await?;
     hit("sync-storage-option-0", cx).await?;
     wait_for(
         "clear private storage status on return to cloud",

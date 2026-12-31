@@ -90,24 +90,6 @@ export const TOOL_OUTPUT_APPEND_FEATURE = 'tool-output-append'
 export const STRUCTURED_DIFF_FEATURE = 'structured-diff'
 
 /**
- * The hello's feature of a client that draws the pages plugins put together from blocks (the view
- * kind `page`). One without it gets such a view as a plain `detail`, which every client draws.
- */
-export const PLUGIN_PAGES_FEATURE = 'plugin-pages'
-
-/**
- * The hello's feature of a client that draws a plugin's own page in a closed frame (the view kind
- * `custom`). One without it gets the view the plugin names for it instead.
- */
-export const PLUGIN_FRAMES_FEATURE = 'plugin-frames'
-
-/**
- * The hello's feature of a client that takes agents plugins added, whose ids start with `plugin~`.
- * One without it is told of none, and takes their sessions for those of an agent that was removed.
- */
-export const PLUGIN_AGENTS_FEATURE = 'plugin-agents'
-
-/**
  * The welcome's feature of a host that reads its load: `host.load.watch` and `host.load.unwatch`.
  * An older host has neither.
  */
@@ -704,8 +686,5 @@ export function portDeviceFromHello(
     ...(has(TOOL_DIGESTS_FEATURE) ? { toolDigests: true as const } : {}),
     ...(has(TOOL_OUTPUT_APPEND_FEATURE) ? { toolOutputAppend: true as const } : {}),
     ...(has(STRUCTURED_DIFF_FEATURE) ? { structuredDiff: true as const } : {}),
-    ...(has(PLUGIN_PAGES_FEATURE) ? { pluginPages: true as const } : {}),
-    ...(has(PLUGIN_FRAMES_FEATURE) ? { pluginFrames: true as const } : {}),
-    ...(has(PLUGIN_AGENTS_FEATURE) ? { pluginAgents: true as const } : {}),
   }
 }

@@ -1,6 +1,7 @@
 //! Project-scoped live Files state. Nothing in this module accesses the filesystem.
 mod conflict;
 mod diff;
+mod frame_window;
 mod history;
 mod hover;
 mod markdown_find;
@@ -8,8 +9,21 @@ mod media;
 mod media_audio;
 mod mentions;
 mod multi_root;
+
+pub(crate) fn strip_host_prefix(path: &str) -> &str {
+    let Some((host, inner)) = path
+        .strip_prefix("kettu-host:")
+        .and_then(|rest| rest.split_once(':'))
+    else {
+        return path;
+    };
+    if host.len() == 32 && host.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
+        inner
+    } else {
+        path
+    }
+}
 mod operations;
-mod plugin_slot;
 mod preview;
 mod review;
 mod search;
@@ -61,12 +75,6 @@ pub(crate) use operations::{
     TreeEditResolution, UnsavedAnswer, UnsavedCloseQueue, find_duplicate_batch_move_target,
     find_self_contained_batch_target, outermost_paths, parse_link_target, parse_outside_stat,
     remap_moved_path, resolve_moved_pairs, resolve_tree_edit_target, should_restore_cut_clipboard,
-};
-pub(crate) use plugin_slot::{
-    KETTU_NATIVE_PREVIEW, PLUGIN_CODE_CHARS, PluginSlotUiState, SlotFacts, document_byte_size,
-    file_exceeds_plugin_bytes, file_preview_revision, file_preview_subject,
-    match_file_preview_entries, preview_extension_key, resolve_file_preview_choice, slot_shows,
-    strip_host_prefix,
 };
 #[allow(unused_imports)]
 pub(crate) use preview::{
@@ -151,7 +159,6 @@ pub(crate) enum FilesContextMenu {
 pub(crate) struct State {
     pub projects: HashMap<usize, Workspace>,
     pub viewer: Option<viewer::Viewer>,
-    pub plugin_slots: PluginSlotUiState,
     pub editors: ExternalEditorsState,
 }
 
@@ -180,7 +187,6 @@ impl State {
             workspace.conflicts.clear();
             workspace.image_viewports.clear();
             workspace.close_stage_menu();
-            workspace.preview_menu_open = false;
             workspace.context_menu = None;
             workspace.external_notice_open = false;
             workspace.closing_after_save.clear();
@@ -282,7 +288,6 @@ pub(crate) struct Workspace {
     pub encoding_anchor: gpui::Bounds<Pixels>,
     pub encoding_menu_open: bool,
     pub editors_menu_open: bool,
-    pub preview_menu_open: bool,
     pub context_menu: Option<FilesContextMenu>,
     pub rail_scope: RailScope,
     pub closing_after_save: BTreeSet<String>,

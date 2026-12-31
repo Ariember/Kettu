@@ -15,7 +15,7 @@ import {
   type BotView,
 } from '@shared/bots'
 import type { Platform } from '@shared/platform'
-import type { BotChannelReplyLength, BotChannelReplySend } from '@shared/plugin-bot-channels'
+import type { BotChannelReplyLength, BotChannelReplySend } from '@shared/bots'
 import type { BotChannelReplyEntry, StopReason } from '@shared/thread'
 import { cutText } from '@shared/whole-text'
 import { HostError, notFound } from '../errors'
@@ -768,7 +768,7 @@ export class ChannelReplies {
 
   private titleOf(channelKey: string): string {
     const channel = this.host.channels.listChannels().find((item) => item.channelKey === channelKey)
-    return channel?.pluginTitle ?? channelKey
+    return channel?.channelTitle ?? channelKey
   }
 
   /** Why the last reply on a channel did not go, in the user's words. */

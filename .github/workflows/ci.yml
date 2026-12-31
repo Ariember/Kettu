@@ -36,7 +36,7 @@ jobs:
       draft: ${{ steps.state.outputs.draft }}
       code: ${{ steps.changes.outputs.code }}
       lint: ${{ steps.changes.outputs.lint }}
-      go: ${{ steps.changes.outputs.go }}
+      bridge: ${{ steps.changes.outputs.bridge }}
       gpui: ${{ steps.changes.outputs.gpui }}
     steps:
       - name: Check draft state
@@ -62,16 +62,16 @@ jobs:
         id: changes
         run: |
           if [ "$GITHUB_EVENT_NAME" = push ]; then
-            printf '%s\n' code=true lint=true go=true gpui=true >> "$GITHUB_OUTPUT"
+            printf '%s\n' code=true lint=true bridge=true gpui=true >> "$GITHUB_OUTPUT"
             exit 0
           fi
           changed=$(git diff --name-only HEAD^1 HEAD)
-          if grep -qE '(^native/bridge/|\.go$|(^|/)go\.(mod|sum)$)' <<< "$changed"; then
-            echo "go=true" >> "$GITHUB_OUTPUT"
+          if grep -qE '^native/bridge/' <<< "$changed"; then
+            echo "bridge=true" >> "$GITHUB_OUTPUT"
           else
-            echo "go=false" >> "$GITHUB_OUTPUT"
+            echo "bridge=false" >> "$GITHUB_OUTPUT"
           fi
-          if grep -qE '^(native/desktop/.*\.(rs|toml|lock|rc)|build/icon\.ico|native/desktop/(assets/.*|assets\.mjs|src/files_live/viewer\.html|web-surface/.*))$' <<< "$changed"; then
+          if grep -qE '^(native/(desktop|host-kernel)/.*\.(rs|toml|lock|rc)|build/icon\.ico|native/desktop/(assets/.*|assets\.mjs|src/files_live/viewer\.html|web-surface/.*))$' <<< "$changed"; then
             echo "gpui=true" >> "$GITHUB_OUTPUT"
           else
             echo "gpui=false" >> "$GITHUB_OUTPUT"
@@ -104,9 +104,9 @@ jobs:
       - uses: actions/cache@v6
         with:
           path: .tsbuildinfo
-          key: tsbuildinfo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'tsconfig*.json', 'src/shared/tsconfig.json', 'packages/plugin-api/tsconfig.json') }}-${{ github.sha }}
+          key: tsbuildinfo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'tsconfig*.json', 'src/shared/tsconfig.json') }}-${{ github.sha }}
           restore-keys: |
-            tsbuildinfo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'tsconfig*.json', 'src/shared/tsconfig.json', 'packages/plugin-api/tsconfig.json') }}-
+            tsbuildinfo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'tsconfig*.json', 'src/shared/tsconfig.json') }}-
       # Run the independent TypeScript projects concurrently across the runner's CPU cores,
       # buffering logs per project so errors stay readable.
       - name: Run typechecks in parallel
@@ -130,7 +130,7 @@ jobs:
 
           pids=()
           run_check node env NODE_OPTIONS=--max-old-space-size=8192 pnpm exec tsc --noEmit -p tsconfig.node.json --composite false --incremental --tsBuildInfoFile .tsbuildinfo/node.tsbuildinfo
-          run_check other bash -c 'pnpm typecheck:artifact && pnpm typecheck:tools && pnpm typecheck:shared && pnpm typecheck:plugin-api && pnpm typecheck:gpui'
+          run_check other bash -c 'pnpm typecheck:artifact && pnpm typecheck:tools && pnpm typecheck:shared && pnpm typecheck:gpui'
 
           failed=0
           for entry in "${pids[@]}"; do
@@ -241,17 +241,13 @@ jobs:
   bridge:
     name: Protocol bridge
     needs: prepare
-    if: ${{ !cancelled() && needs.prepare.outputs.draft == 'false' && needs.prepare.outputs.go == 'true' }}
+    if: ${{ !cancelled() && needs.prepare.outputs.draft == 'false' && needs.prepare.outputs.bridge == 'true' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: native/bridge/go.mod
-          cache-dependency-path: native/bridge/go.sum
       - name: Test protocol bridge
         working-directory: native/bridge
-        run: go test -race ./...
+        run: cargo test --locked
 
   # The name is the check the ruleset on main requires. A skipped job still reports a check, which
   # counts as passing, so a draft's skipped run must not be named CI, or a pull request marked ready

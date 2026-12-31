@@ -39,15 +39,8 @@ import {
   mergeListingLocales,
   parseListingManifest,
   type ListingFacts,
+  type ListingManifest,
 } from '@shared/listing-manifest'
-import type { ConvertFrom } from '@shared/plugin-convert'
-import { isFolderProgram, programName } from '@shared/plugin-native'
-import {
-  PLUGIN_NAMESPACE,
-  type PluginContents,
-  type PluginLocaleEntry,
-  type PluginLocales,
-} from '@shared/plugins'
 import type { ThemeComponentNote } from '@shared/theme-components/files'
 import { validateThemePackage } from '@shared/theme-package'
 import {
@@ -68,9 +61,6 @@ import {
   type NativeZipEntry,
   type NativeZipReaderHandle,
 } from '../native-zip'
-import { HARNESS_MANIFESTS } from '../plugins/convert'
-import { checkIcon, ICON_FILES } from '../plugins/icon'
-import { MANIFEST_FILE, readPackage, type PackageFile } from '../plugins/package'
 import { parseWorkflow, problemText } from '../workflow/format'
 import { workflowParallelMinKettuVersion } from '@shared/workflow'
 import { frontmatter } from './frontmatter'
@@ -88,6 +78,9 @@ export interface CheckedFile {
   data: Buffer
   text: boolean
 }
+
+export type FolderLocales = NonNullable<ListingManifest['locales']>
+type FolderLocaleEntry = FolderLocales[string]
 
 export interface FolderCheck {
   /** The folder, or the MCP bundle, as it was found. */
@@ -108,8 +101,6 @@ export interface FolderCheck {
   server: Record<string, unknown> | null
   adds: PublishAdds[]
   runs: string[]
-  /** For a Kettu plugin: what its package holds, as the plugin reader reads it. */
-  plugin: PluginContents | null
   /** For a Kettu theme: rich pre-flight summary for Publish Wizard Step 2. */
   theme: PublishThemeCheckSummary | null
   /** Optional Marketplace category extracted from the package manifest. */
@@ -120,34 +111,17 @@ export interface FolderCheck {
    * The name and one line by language, from the manifest's `locales` and `.kettu/listing.json`,
    * which wins; null when neither gives any.
    */
-  locales: PluginLocales | null
+  locales: FolderLocales | null
   /** The BCP 47 tag of the language the name and one line are written in. */
   language: string | null
   /** What else the listing's text is made of, as the folder gives it; null before its kind reads. */
   listing: ListingFacts | null
-  /** Whether the package declares a Tier 3 native plugin (`sh.kettu.native` or `native.json`). */
-  native: boolean
-  /**
-   * For a Kettu plugin: whether the Marketplace would show its icon, and why not. It never keeps a
-   * version from publishing; one without an icon shows the puzzle glyph.
-   */
-  icon: IconNote | null
-  /** The harness whose plugin this folder is, which converts into a Kettu plugin. */
-  convertible: ConvertFrom | null
   /** Subpackages discovered when the chosen root folder is a multi-package collection. */
   candidates: PublishCandidate[]
   /** What would upload. */
   files: CheckedFile[]
   bytes: number
   problems: MarketProblem[]
-}
-
-/** A plugin's icon as the check found it: its size, or why the Marketplace would not show it. */
-export interface IconNote {
-  result: 'passed' | 'skipped'
-  /** The icon file, null when the package has none. */
-  path: string | null
-  note: string
 }
 
 const MANIFEST_BYTES = 1024 * 1024
@@ -157,7 +131,6 @@ const TEXT_SNIFF = 8000
 const SECRETS_PER_FILE = 5
 const BUNDLE = '.mcpb'
 
-const HARNESS_NAMES: Record<ConvertFrom, string> = { 'claude-code': 'Claude Code', codex: 'Codex' }
 const SKILL_FILE = 'SKILL.md'
 const SERVER_FILE = 'server.json'
 export const WORKFLOW_FILE = 'workflow.yaml'
@@ -459,9 +432,9 @@ function readWorkflow(check: FolderCheck, file: CheckedFile): void {
   check.name = workflow.name
   if (workflow.description.trim()) Object.assign(check, describe(workflow.description))
   else check.problems.push(missing(WORKFLOW_FILE, 'description'))
-  const locales: PluginLocales = {}
+  const locales: FolderLocales = {}
   for (const [lang, entry] of Object.entries(workflow.locales)) {
-    const localized: PluginLocaleEntry = {}
+    const localized: FolderLocaleEntry = {}
     const name = entry.name?.trim()
     const description = entry.description?.trim()
     if (name) localized.name = name
@@ -630,122 +603,6 @@ async function readBundle(check: FolderCheck, file: CheckedFile): Promise<void> 
   }
 }
 
-/** The names an `mcp.json` declares, whether or not each reads. */
-function declaredServers(file: CheckedFile | undefined): string[] {
-  if (!file) return []
-  try {
-    const raw = record(JSON.parse(file.data.toString('utf8').replace(/^\uFEFF/, '')))
-    const servers = record(raw?.mcpServers)
-    return servers ? Object.keys(servers) : []
-  } catch {
-    return []
-  }
-}
-
-const PLUGIN_GROUPS = [
-  ['skills', 'skills'],
-  ['servers', 'servers'],
-  ['commands', 'commands'],
-  ['roles', 'roles'],
-  ['workflows', 'workflows'],
-  ['themes', 'themes'],
-  ['templates', 'templates'],
-] as const
-
-/** What an install adds, as the service lists it: the items by kind, then a script's permissions. */
-function pluginAdds(contents: PluginContents): PublishAdds[] {
-  const adds: PublishAdds[] = PLUGIN_GROUPS.map(([label, key]) => ({
-    label,
-    items: contents[key].map((item) => item.name),
-  })).filter((group) => group.items.length > 0)
-  if (contents.programs) {
-    const items = contents.programs.programs.map(({ platform, arch }) => `${platform} ${arch}`)
-    adds.push({ label: 'native', items })
-  }
-  if (contents.script) adds.push({ label: 'script', items: contents.permissions })
-  return adds
-}
-
-/** The first icon file the package has, checked by the rules the Marketplace stores icons by. */
-export function iconNote(files: readonly Pick<CheckedFile, 'path' | 'data'>[]): IconNote {
-  for (const [file, type] of ICON_FILES) {
-    const found = files.find((item) => item.path === file)
-    if (!found) continue
-    const checked = checkIcon(found.data, type)
-    return checked.ok
-      ? { result: 'passed', path: file, note: `${checked.width} x ${checked.height} px` }
-      : { result: 'skipped', path: file, note: `${file} ${checked.reason}` }
-  }
-  return {
-    result: 'skipped',
-    path: null,
-    note: `The package has none of ${ICON_FILES.map(([file]) => file).join(', ')}`,
-  }
-}
-
-/** A Kettu plugin: its package read by the plugin reader, so it publishes as it installs. */
-function readPlugin(check: FolderCheck, appVersion: string): void {
-  const manifest = check.files.find((file) => file.path === MANIFEST_FILE)
-  // Past the limits the walk stopped before reaching it; that problem is said already.
-  if (!manifest) return
-  const files: PackageFile[] = check.files.map((file) => ({
-    path: file.path,
-    data: file.data,
-    mode: 0o644,
-  }))
-  let contents: PluginContents
-  try {
-    contents = readPackage(files, appVersion).contents
-  } catch (error) {
-    const reason = (error as Error).message
-    check.problems.push(problem(MANIFEST_FILE, 'marketPublish.check.pluginRead', { reason }))
-    return
-  }
-  check.plugin = contents
-  check.category = contents.category ?? null
-  check.tags = contents.tags ?? []
-  check.locales =
-    contents.locales && Object.keys(contents.locales).length > 0 ? contents.locales : null
-  check.native = contents.native === true
-  const nativeFile = check.files.find(
-    (file) => file.path === 'native.json' || file.path === `${PLUGIN_NAMESPACE}/native.json`,
-  )
-  if (nativeFile) json(nativeFile, check.problems)
-  check.slug = toHandle(contents.name)
-  // The listing's one name is the plugin's own title in English, else its display name or name.
-  check.name = contents.titles.en ?? contents.title
-  if (contents.description) Object.assign(check, describe(contents.description))
-  else check.problems.push(missing(MANIFEST_FILE, 'description'))
-  if (!contents.version) check.problems.push(missing(MANIFEST_FILE, 'version'))
-  else if (!VERSION.test(contents.version)) {
-    check.problems.push(
-      problem(MANIFEST_FILE, 'marketPublish.check.badVersion', { version: contents.version }),
-    )
-  } else check.version = contents.version
-  if (contents.programs?.programs.some(isFolderProgram)) {
-    check.problems.push(problem(MANIFEST_FILE, 'marketPublish.check.nativePath'))
-  }
-  const skills = new Set(contents.skills.map((skill) => skill.path))
-  for (const file of check.files) {
-    const folder = /^(skills\/[^/]+)\/SKILL\.md$/.exec(file.path)?.[1]
-    if (folder && !skills.has(folder)) {
-      check.problems.push(problem(file.path, 'marketPublish.check.pluginSkill', { folder }))
-    }
-  }
-  const servers = new Set(contents.servers.map((server) => server.name))
-  for (const name of declaredServers(check.files.find((file) => file.path === 'mcp.json'))) {
-    if (!servers.has(name)) {
-      check.problems.push(problem('mcp.json', 'marketPublish.check.pluginServer', { name }))
-    }
-  }
-  check.adds = pluginAdds(contents)
-  check.runs = [
-    ...contents.servers.map((server) => server.runs),
-    ...new Set((contents.programs?.programs ?? []).map(programName)),
-  ]
-  check.icon = iconNote(check.files)
-}
-
 const NOTE_KEYS = {
   'each-attribute': 'marketPublish.check.themeEach',
   'css-url': 'marketPublish.check.themeFilter',
@@ -897,16 +754,12 @@ export async function checkFolder(target: string, appVersion: string): Promise<F
     server: null,
     adds: [],
     runs: [],
-    plugin: null,
     theme: null,
     category: null,
     tags: [],
     locales: null,
     language: null,
     listing: null,
-    native: false,
-    icon: null,
-    convertible: null,
     candidates: [],
     files: [],
     bytes: 0,
@@ -962,33 +815,11 @@ export async function checkFolder(target: string, appVersion: string): Promise<F
     return check
   }
   const at = (file: string) => path.join(target, ...file.split('/'))
-  const [kettuPlugin, skill, server, workflow, theme, avatarPack, card] = await Promise.all(
-    [
-      MANIFEST_FILE,
-      SKILL_FILE,
-      SERVER_FILE,
-      WORKFLOW_FILE,
-      THEME_FILE,
-      AVATAR_PACK_MANIFEST,
-      CARD_MANIFEST,
-    ].map((file) => exists(at(file))),
+  const [skill, server, workflow, theme, avatarPack, card] = await Promise.all(
+    [SKILL_FILE, SERVER_FILE, WORKFLOW_FILE, THEME_FILE, AVATAR_PACK_MANIFEST, CARD_MANIFEST].map(
+      (file) => exists(at(file)),
+    ),
   )
-  if (kettuPlugin) {
-    check.files = await walk(target, check.problems)
-    check.bytes = check.files.reduce((sum, file) => sum + file.size, 0)
-    check.kind = 'agent-plugin'
-    check.manifest = MANIFEST_FILE
-    readPlugin(check, appVersion)
-    return finish(check)
-  }
-  for (const { from, file } of HARNESS_MANIFESTS) {
-    if (!(await exists(at(file)))) continue
-    check.convertible = from
-    check.problems.push(
-      problem(undefined, 'marketPublish.check.harnessPlugin', { harness: HARNESS_NAMES[from] }),
-    )
-    return check
-  }
   if (skill) {
     check.files = await walk(target, check.problems)
     check.bytes = check.files.reduce((sum, file) => sum + file.size, 0)

@@ -1170,6 +1170,10 @@ export async function verifyLiveBots(BotsService) {
       assert.ok(!serialized.includes(CHANNEL_KEY), 'Emitted event leaked channelKey')
       assert.ok(!serialized.includes(WEBHOOK_URL), 'Emitted event leaked webhook URL')
       assert.ok(!serialized.includes('-100999999'), 'Emitted event leaked external chatId')
+      assert.ok(!serialized.includes('owner-secret-123'), 'Emitted event leaked ownerIds')
+      assert.ok(!serialized.includes('123456'), 'Emitted event leaked pairing code')
+      assert.ok(!serialized.includes('654321'), 'Emitted event leaked connection pairing code')
+      assert.ok(!serialized.includes('@secret_bot'), 'Emitted event leaked channel identity')
       emitted.push({ id, data })
     },
   }
@@ -1340,16 +1344,20 @@ export async function verifyLiveBots(BotsService) {
   assert.equal(listRes.bots[0].sshGrants[0].held, true)
   assert.equal(listRes.bots[0].otherGrantCount, 0)
   assert.equal(listRes.bots[0].chats.length, 3, 'Channel chat is projected without external chatId')
-  assert.equal(listRes.bots[0].chats.find((c) => c.id === 'chat_chan_1')?.kind, 'channel')
+  const channelChat = listRes.bots[0].chats.find((c) => c.id === 'chat_chan_1')
+  assert.equal(channelChat?.kind, 'channel')
+  assert.equal(channelChat?.channelTitle, 'Secret Telegram Group')
   assert.equal(listRes.bots[0].channelChatCount, 1)
   assert.equal(listRes.bots[0].notify.done, false)
   assert.equal(listRes.bots[0].collab.acceptHandoffs, true)
   assert.equal(listRes.bots[0].showWorkInProjects, true)
   assert.equal(listRes.bots[0].syncMode, 'single_host')
   assert.equal(listRes.bots[0].limits.inactivityLimitMinutes, 15)
-  assert.deepEqual(listRes.bots[0].channels, [
-    { shortLabel: 'TG', title: 'Telegram', state: 'connected', enabled: true, conflict: false },
-  ])
+  assert.deepEqual(
+    listRes.bots[0].channels,
+    [],
+    'Legacy host plugin channel status must not re-appear as connected channels',
+  )
   assert.equal(listRes.requests.length, 1)
   assert.equal(listRes.requests[0].sourceKind, 'channel')
   assert.equal(listRes.requests[0].errorKind, 'auth')
@@ -2045,7 +2053,7 @@ export async function verifyLiveBots(BotsService) {
   })
   assert.equal(dismissRes.dismissed, 1)
 
-  // Verify 30-day idle eligibility + isChannelDefault suppression.
+  // Verify 30-day idle eligibility (legacy host plugin channel metadata must not affect it).
   const oldCreated = Date.now() - 40 * 86_400_000
   botStore.set(
     'bot_idle_test',
@@ -2387,9 +2395,10 @@ export async function verifyLiveBots(BotsService) {
   )
   roleConflictError = false
 
-  // 10. Push events emit sanitized updates, project channelStates safely, and stop after close().
+  // 10. Push events emit sanitized updates, ignore removed bot.channelsChanged without leaks or events, and stop after close().
   emitted.length = 0
   service.receive({ type: 'bot.changed', bot: makeBotView({ name: 'Pushed Name' }) })
+  const countBeforeRemovedChannelEvent = emitted.length
   service.receive({
     type: 'bot.channelsChanged',
     channels: [
@@ -2436,6 +2445,17 @@ export async function verifyLiveBots(BotsService) {
       },
     ],
   })
+  assert.equal(
+    emitted.length,
+    countBeforeRemovedChannelEvent,
+    'Legacy bot.channelsChanged push must emit no event',
+  )
+  // Verify legacy plugin channel push did not cache metadata or revive channels on subsequent updates.
+  const afterChannelPush = await service.handle(0, 20001, { action: 'get', botId: 'bot_alpha' })
+  assert.deepEqual(afterChannelPush.bot.channels, [])
+  assert.ok(!JSON.stringify(afterChannelPush).includes(CHANNEL_KEY))
+  assert.ok(!JSON.stringify(afterChannelPush).includes('654321'))
+  assert.ok(!JSON.stringify(afterChannelPush).includes('@secret_bot'))
   service.receive({ type: 'bot.request', request: makeRequest({ status: 'running' }) })
   service.receive({
     type: 'session.summary',
@@ -2449,24 +2469,9 @@ export async function verifyLiveBots(BotsService) {
   service.receive({ type: 'bot.removed', botId: 'bot_alpha' })
   assert.deepEqual(
     emitted.map((e) => e.data.event),
-    [
-      'botChanged',
-      'channelStates',
-      'requestChanged',
-      'chatUpdated',
-      'requestsRemoved',
-      'botRemoved',
-    ],
+    ['botChanged', 'requestChanged', 'chatUpdated', 'requestsRemoved', 'botRemoved'],
   )
-  assert.deepEqual(emitted[1].data.byBot.bot_alpha, [
-    {
-      shortLabel: 'TG',
-      title: 'Telegram',
-      state: 'reconnecting',
-      enabled: true,
-      conflict: true,
-    },
-  ])
+  assert.deepEqual(emitted[0].data.bot.channels, [])
 
   // 10b. Proposal creation forwards validated createdBy provenance and settles via bots.answerChange.
   calls.length = 0
@@ -2620,7 +2625,8 @@ export async function verifyLiveBots(BotsService) {
   })
   assert.equal(fullModeRes.action, 'sendChat')
 
-  // Outside channel chat on grantHold rejects modes exceeding 'read' ceiling.
+  // Outside channel chat on grantHold rejects modes exceeding 'read' ceiling,
+  // and historical channel grantHold projects generic 'Channel' label without leaking channelKey.
   const heldBot = botStore.get('bot_alpha')
   botStore.set('bot_alpha', {
     ...heldBot,
@@ -2645,7 +2651,17 @@ export async function verifyLiveBots(BotsService) {
       },
     ],
   })
-  await service.handle(0, 10103, { action: 'list' })
+  const heldList = await service.handle(0, 10103, { action: 'list' })
+  const heldProjected = heldList.bots.find((b) => b.id === 'bot_alpha')
+  assert.deepEqual(heldProjected?.channels, [])
+  assert.equal(heldProjected?.grantHolds[0]?.kind, 'channel')
+  assert.equal(heldProjected?.grantHolds[0]?.label, 'Channel')
+  assert.ok(!JSON.stringify(heldList).includes('tg:grp-held'))
+  assert.equal(heldProjected?.chats.find((c) => c.id === 'chat_held_group')?.ceiling, 'read')
+  assert.equal(
+    heldProjected?.chats.find((c) => c.id === 'chat_held_group')?.channelTitle,
+    undefined,
+  )
   await assert.rejects(
     () =>
       service.handle(0, 1010, {
@@ -2881,433 +2897,426 @@ export async function verifyLiveBots(BotsService) {
 }
 
 if (import.meta.main) {
-  const { runnerImport } = await import('vite')
-  const { module } = await runnerImport(path.join(import.meta.dirname, 'live-bots.ts'), {
-    resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
-    logLevel: 'silent',
-  })
-  await verifyLiveBots(module.BotsService)
+  const { withHostModules } = await import('./host-import.mjs')
+  await withHostModules(async (load) => {
+    const module = await load('live-bots.ts')
+    await verifyLiveBots(module.BotsService)
 
-  // Verify rich transcript projection (error detail, tool diffs & live permission, bot cards).
-  const [scope] = module.projectTranscriptEntries([
-    {
-      id: 'scope',
-      kind: 'bot_target_access',
-      botId: 'bot_alpha',
-      botName: 'Alpha',
-      hostName: 'Desktop',
-      platform: 'win32',
-      level: 'full',
-      reason: 'Choose projects',
-      requestedProjectPath: null,
-      availableProjects: [{ name: 'App', path: 'C:/work/App' }],
-      existingProjects: ['c:/work/app'],
-      outcome: null,
-    },
-  ])
-  assert.deepEqual(scope.grantAsk.availableProjects, [
-    { name: 'App', path: 'C:/work/App', existing: true },
-  ])
-  assert.equal(scope.grantAsk.needsScopeSelection, true)
-  const projected = module.projectTranscriptEntries([
-    {
-      kind: 'notice',
-      id: 'err_1',
-      severity: 'error',
-      cause: 'out_of_credit',
-      title: 'Quota exhausted',
-      description: 'Daily token quota reached for codex.',
-    },
-    {
-      kind: 'tool',
-      id: 'tool_1',
-      title: 'Edit src/app.ts',
-      toolKind: 'edit',
-      status: 'in_progress',
-      description: 'Update handler',
-      locations: [{ path: 'src/app.ts', line: 12 }],
-      content: [
-        { type: 'markdown', markdown: 'Applied 1 hunk' },
-        {
-          type: 'diff',
-          path: 'src/app.ts',
-          oldText: 'old()',
-          newText: 'new()',
-          hunks: [{ oldStart: 12, newStart: 12, oldText: 'old()', newText: 'new()' }],
+    // Verify rich transcript projection (error detail, tool diffs & live permission, bot cards).
+    const [scope] = module.projectTranscriptEntries([
+      {
+        id: 'scope',
+        kind: 'bot_target_access',
+        botId: 'bot_alpha',
+        botName: 'Alpha',
+        hostName: 'Desktop',
+        platform: 'win32',
+        level: 'full',
+        reason: 'Choose projects',
+        requestedProjectPath: null,
+        availableProjects: [{ name: 'App', path: 'C:/work/App' }],
+        existingProjects: ['c:/work/app'],
+        outcome: null,
+      },
+    ])
+    assert.deepEqual(scope.grantAsk.availableProjects, [
+      { name: 'App', path: 'C:/work/App', existing: true },
+    ])
+    assert.equal(scope.grantAsk.needsScopeSelection, true)
+    const projected = module.projectTranscriptEntries([
+      {
+        kind: 'notice',
+        id: 'err_1',
+        severity: 'error',
+        cause: 'out_of_credit',
+        title: 'Quota exhausted',
+        description: 'Daily token quota reached for codex.',
+      },
+      {
+        kind: 'tool',
+        id: 'tool_1',
+        title: 'Edit src/app.ts',
+        toolKind: 'edit',
+        status: 'in_progress',
+        description: 'Update handler',
+        locations: [{ path: 'src/app.ts', line: 12 }],
+        content: [
+          { type: 'markdown', markdown: 'Applied 1 hunk' },
+          {
+            type: 'diff',
+            path: 'src/app.ts',
+            oldText: 'old()',
+            newText: 'new()',
+            hunks: [{ oldStart: 12, newStart: 12, oldText: 'old()', newText: 'new()' }],
+          },
+        ],
+        permission: {
+          requestId: 'perm_1',
+          risk: 'risky',
+          reason: 'Edits source file',
+          options: [
+            { id: 'allow_once', name: 'Allow once', kind: 'allow_once', preferred: true },
+            { id: 'reject_once', name: 'Deny', kind: 'reject_once' },
+          ],
         },
-      ],
-      permission: {
-        requestId: 'perm_1',
-        risk: 'risky',
-        reason: 'Edits source file',
-        options: [
-          { id: 'allow_once', name: 'Allow once', kind: 'allow_once', preferred: true },
-          { id: 'reject_once', name: 'Deny', kind: 'reject_once' },
-        ],
+        permissionResult: null,
       },
-      permissionResult: null,
-    },
-    {
-      kind: 'bot_delivery',
-      id: 'deliv_1',
-      botId: 'bot_alpha',
-      requestId: 'req_1',
-      title: 'Fix login redirect',
-      projectName: 'web',
+      {
+        kind: 'bot_delivery',
+        id: 'deliv_1',
+        botId: 'bot_alpha',
+        requestId: 'req_1',
+        title: 'Fix login redirect',
+        projectName: 'web',
+        projectPath: '/repo/web',
+        targetHostId: null,
+        branch: 'bot/fix-login',
+        sessionId: 'sess_w1',
+        delivery: {
+          summary: 'Fixed OAuth redirect check',
+          checks: [{ name: 'vitest', ok: true, count: 14 }],
+          checksMs: 1200,
+          rule: null,
+          steps: [],
+          base: 'main',
+          added: 18,
+          removed: 4,
+          files: 2,
+          reportedAt: 1_700_000_000_000,
+        },
+        after: null,
+      },
+      {
+        kind: 'bot_target_access',
+        id: 'ask_1',
+        botId: 'bot_alpha',
+        botName: 'Alpha',
+        hostId: null,
+        hostName: 'This computer',
+        requestedProjectName: 'payments',
+        requestedProjectPath: '/repo/payments',
+        level: 'write',
+        reason: 'Need to update webhook test',
+        expiresAt: 1_900_000_000_000,
+        outcome: null,
+        after: null,
+      },
+      {
+        kind: 'bot_target_access',
+        id: 'ask_handoff_1',
+        botId: 'bot_alpha',
+        botName: 'Alpha',
+        botHandle: 'alpha',
+        hostId: null,
+        hostName: 'This computer',
+        platform: 'darwin',
+        online: true,
+        alreadyAuthorizedHost: true,
+        requestedProjectPath: null,
+        requestedProjectName: null,
+        availableProjects: [],
+        existingProjects: [],
+        level: 'read',
+        reason: 'Hand off release check',
+        handoff: {
+          botId: 'bot_rel',
+          name: 'Release Bot',
+          handle: 'release',
+          text: 'Verify changelog',
+        },
+        expiresAt: 1_900_000_000_000,
+        outcome: null,
+        after: null,
+      },
+      {
+        kind: 'bot_work_request',
+        id: 'wr_1',
+        workSessionId: 'sess_w1',
+        workSessionTitle: 'Fix login redirect',
+        workAgentId: 'codex',
+        workHostId: null,
+        workHostName: null,
+        toolTitle: 'Run deploy script',
+        toolKind: 'execute',
+        locations: [{ path: 'scripts/deploy.sh', line: 5 }],
+        permission: {
+          requestId: 'perm_work_1',
+          risk: 'risky',
+          reason: 'Executes shell command',
+          options: [
+            { id: 'allow_once', name: 'Allow once', kind: 'allow_once', preferred: true },
+            { id: 'reject_once', name: 'Deny', kind: 'reject_once' },
+          ],
+        },
+        permissionResult: null,
+        reason: 'Needs shell approval',
+        after: null,
+      },
+      {
+        kind: 'bot_change',
+        id: 'chg_1',
+        action: 'create',
+        botId: null,
+        bot: {
+          name: 'QA Helper',
+          handle: 'qa-helper',
+          description: 'Runs smoke checks',
+        },
+        before: null,
+        sessions: null,
+        expiresAt: 1_900_000_000_000,
+        outcome: null,
+        after: null,
+      },
+    ])
+    assert.equal(projected[0].kind, 'error')
+    assert.equal(projected[0].title, 'Quota exhausted')
+    assert.equal(projected[0].detail, 'Daily token quota reached for codex.')
+    assert.equal(projected[0].cause, 'out_of_credit')
+    assert.equal(projected[1].kind, 'tool')
+    assert.equal(projected[1].diffs?.length, 1)
+    assert.equal(projected[1].diffs?.[0].path, 'src/app.ts')
+    assert.equal(projected[1].permission?.requestId, 'perm_1')
+    assert.equal(projected[1].permission?.options.length, 2)
+    assert.equal(projected[2].kind, 'bot_delivery')
+    assert.equal(projected[2].delivery?.added, 18)
+    assert.equal(projected[2].delivery?.checks?.[0]?.name, 'vitest')
+    assert.equal(projected[3].kind, 'bot_target_access')
+    assert.equal(projected[3].grantAsk?.targetName, 'payments')
+    assert.equal(projected[3].grantAsk?.outcome, null)
+    assert.equal(projected[4].kind, 'bot_target_access')
+    assert.equal(projected[4].grantAsk?.askKind, 'handoff')
+    assert.equal(projected[4].grantAsk?.handoffHandle, 'release')
+    assert.equal(projected[5].kind, 'bot_work_request')
+    assert.equal(projected[5].status, 'awaiting_permission')
+    assert.equal(projected[5].permission?.requestId, 'perm_work_1')
+    assert.equal(projected[5].permission?.options?.[0]?.id, 'allow_once')
+    assert.equal(projected[6].kind, 'bot_change')
+    assert.equal(projected[6].botChange?.op, 'create')
+    assert.equal(projected[6].botChange?.summary, 'Runs smoke checks')
+
+    // Verify liveSummary projects botId, botName, and botVisibility for bot_work sessions.
+    const protoMod = await load('live-protocol.ts')
+    const workWire = protoMod.liveSummary({
+      id: 'sess_work_1',
+      agentId: 'codex',
       projectPath: '/repo/web',
-      targetHostId: null,
-      branch: 'bot/fix-login',
-      sessionId: 'sess_w1',
-      delivery: {
-        summary: 'Fixed OAuth redirect check',
-        checks: [{ name: 'vitest', ok: true, count: 14 }],
-        checksMs: 1200,
-        rule: null,
-        steps: [],
-        base: 'main',
-        added: 18,
-        removed: 4,
-        files: 2,
-        reportedAt: 1_700_000_000_000,
-      },
-      after: null,
-    },
-    {
-      kind: 'bot_target_access',
-      id: 'ask_1',
-      botId: 'bot_alpha',
-      botName: 'Alpha',
-      hostId: null,
-      hostName: 'This computer',
-      requestedProjectName: 'payments',
-      requestedProjectPath: '/repo/payments',
-      level: 'write',
-      reason: 'Need to update webhook test',
-      expiresAt: 1_900_000_000_000,
-      outcome: null,
-      after: null,
-    },
-    {
-      kind: 'bot_target_access',
-      id: 'ask_handoff_1',
-      botId: 'bot_alpha',
-      botName: 'Alpha',
-      botHandle: 'alpha',
-      hostId: null,
-      hostName: 'This computer',
-      platform: 'darwin',
-      online: true,
-      alreadyAuthorizedHost: true,
-      requestedProjectPath: null,
-      requestedProjectName: null,
-      availableProjects: [],
-      existingProjects: [],
-      level: 'read',
-      reason: 'Hand off release check',
-      handoff: {
-        botId: 'bot_rel',
-        name: 'Release Bot',
-        handle: 'release',
-        text: 'Verify changelog',
-      },
-      expiresAt: 1_900_000_000_000,
-      outcome: null,
-      after: null,
-    },
-    {
-      kind: 'bot_work_request',
-      id: 'wr_1',
-      workSessionId: 'sess_w1',
-      workSessionTitle: 'Fix login redirect',
-      workAgentId: 'codex',
-      workHostId: null,
-      workHostName: null,
-      toolTitle: 'Run deploy script',
-      toolKind: 'execute',
-      locations: [{ path: 'scripts/deploy.sh', line: 5 }],
-      permission: {
-        requestId: 'perm_work_1',
-        risk: 'risky',
-        reason: 'Executes shell command',
-        options: [
-          { id: 'allow_once', name: 'Allow once', kind: 'allow_once', preferred: true },
-          { id: 'reject_once', name: 'Deny', kind: 'reject_once' },
-        ],
-      },
-      permissionResult: null,
-      reason: 'Needs shell approval',
-      after: null,
-    },
-    {
-      kind: 'bot_change',
-      id: 'chg_1',
-      action: 'create',
-      botId: null,
+      title: 'Fix auth redirect',
+      status: 'running',
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_100_000,
+      permissionCount: 0,
+      pinnedAt: null,
+      archivedAt: null,
+      origin: 'bot_work',
+      parentId: null,
       bot: {
-        name: 'QA Helper',
-        handle: 'qa-helper',
-        description: 'Runs smoke checks',
+        botId: 'bot_alpha',
+        role: 'work',
+        botName: 'Alpha Bot',
+        visibility: 'project',
       },
-      before: null,
-      sessions: null,
-      expiresAt: 1_900_000_000_000,
-      outcome: null,
-      after: null,
-    },
-  ])
-  assert.equal(projected[0].kind, 'error')
-  assert.equal(projected[0].title, 'Quota exhausted')
-  assert.equal(projected[0].detail, 'Daily token quota reached for codex.')
-  assert.equal(projected[0].cause, 'out_of_credit')
-  assert.equal(projected[1].kind, 'tool')
-  assert.equal(projected[1].diffs?.length, 1)
-  assert.equal(projected[1].diffs?.[0].path, 'src/app.ts')
-  assert.equal(projected[1].permission?.requestId, 'perm_1')
-  assert.equal(projected[1].permission?.options.length, 2)
-  assert.equal(projected[2].kind, 'bot_delivery')
-  assert.equal(projected[2].delivery?.added, 18)
-  assert.equal(projected[2].delivery?.checks?.[0]?.name, 'vitest')
-  assert.equal(projected[3].kind, 'bot_target_access')
-  assert.equal(projected[3].grantAsk?.targetName, 'payments')
-  assert.equal(projected[3].grantAsk?.outcome, null)
-  assert.equal(projected[4].kind, 'bot_target_access')
-  assert.equal(projected[4].grantAsk?.askKind, 'handoff')
-  assert.equal(projected[4].grantAsk?.handoffHandle, 'release')
-  assert.equal(projected[5].kind, 'bot_work_request')
-  assert.equal(projected[5].status, 'awaiting_permission')
-  assert.equal(projected[5].permission?.requestId, 'perm_work_1')
-  assert.equal(projected[5].permission?.options?.[0]?.id, 'allow_once')
-  assert.equal(projected[6].kind, 'bot_change')
-  assert.equal(projected[6].botChange?.op, 'create')
-  assert.equal(projected[6].botChange?.summary, 'Runs smoke checks')
+    })
+    assert.equal(workWire.origin, 'bot_work')
+    assert.equal(workWire.botId, 'bot_alpha')
+    assert.equal(workWire.botName, 'Alpha Bot')
+    assert.equal(workWire.botVisibility, 'project')
 
-  // Verify liveSummary projects botId, botName, and botVisibility for bot_work sessions.
-  const { module: protoMod } = await runnerImport(
-    path.join(import.meta.dirname, 'live-protocol.ts'),
-    {
-      resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
-      logLevel: 'silent',
-    },
-  )
-  const workWire = protoMod.liveSummary({
-    id: 'sess_work_1',
-    agentId: 'codex',
-    projectPath: '/repo/web',
-    title: 'Fix auth redirect',
-    status: 'running',
-    createdAt: 1_700_000_000_000,
-    updatedAt: 1_700_000_100_000,
-    permissionCount: 0,
-    pinnedAt: null,
-    archivedAt: null,
-    origin: 'bot_work',
-    parentId: null,
-    bot: {
-      botId: 'bot_alpha',
-      role: 'work',
-      botName: 'Alpha Bot',
+    const privateWire = protoMod.liveSummary({
+      id: 'sess_work_2',
+      agentId: 'codex',
+      projectPath: '/repo/web',
+      title: 'Private work',
+      status: 'ready',
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_100_000,
+      permissionCount: 0,
+      pinnedAt: null,
+      archivedAt: null,
+      origin: 'bot_work',
+      parentId: null,
+      bot: {
+        botId: 'bot_alpha',
+        role: 'work',
+        visibility: 'bot_private',
+      },
+    })
+    assert.equal(privateWire.botVisibility, 'bot_private')
+
+    // Verify setBotWorkVisibility RPC forwarding & strict validation.
+    const visCalls = []
+    const visSvc = new module.BotsService({
+      port: {
+        async request(method, params) {
+          visCalls.push([method, params])
+          if (method === 'sessions.setBotWorkVisibility') return undefined
+          if (method === 'bots.copyAsMySession') return { session: { id: 'sess_copied_no_bot' } }
+          throw new Error(`unexpected ${method}`)
+        },
+      },
+      emit() {},
+      resolveProject: (p) => String(p),
+    })
+    const visRes = await visSvc.handle(0, 2001, {
+      action: 'setBotWorkVisibility',
+      sessionId: 'sess_work_1',
       visibility: 'project',
-    },
-  })
-  assert.equal(workWire.origin, 'bot_work')
-  assert.equal(workWire.botId, 'bot_alpha')
-  assert.equal(workWire.botName, 'Alpha Bot')
-  assert.equal(workWire.botVisibility, 'project')
+    })
+    assert.deepEqual(visRes, {
+      action: 'setBotWorkVisibility',
+      sessionId: 'sess_work_1',
+      visibility: 'project',
+    })
+    assert.deepEqual(visCalls[0], [
+      'sessions.setBotWorkVisibility',
+      { sessionId: 'sess_work_1', visibility: 'project' },
+    ])
+    await assert.rejects(
+      () =>
+        visSvc.handle(0, 2002, {
+          action: 'setBotWorkVisibility',
+          sessionId: 'sess_work_1',
+          visibility: 'public',
+        }),
+      { name: 'PreviewError', code: 'invalid_request' },
+    )
+    // copyAsMySession works even when owning botId is omitted (deleted Bot work session).
+    const copiedNoBot = await visSvc.handle(0, 2003, {
+      action: 'copyAsMySession',
+      sessionId: 'sess_work_2',
+    })
+    assert.equal(copiedNoBot.sessionId, 'sess_copied_no_bot')
 
-  const privateWire = protoMod.liveSummary({
-    id: 'sess_work_2',
-    agentId: 'codex',
-    projectPath: '/repo/web',
-    title: 'Private work',
-    status: 'ready',
-    createdAt: 1_700_000_000_000,
-    updatedAt: 1_700_000_100_000,
-    permissionCount: 0,
-    pinnedAt: null,
-    archivedAt: null,
-    origin: 'bot_work',
-    parentId: null,
-    bot: {
-      botId: 'bot_alpha',
-      role: 'work',
-      visibility: 'bot_private',
-    },
-  })
-  assert.equal(privateWire.botVisibility, 'bot_private')
-
-  // Verify setBotWorkVisibility RPC forwarding & strict validation.
-  const visCalls = []
-  const visSvc = new module.BotsService({
-    port: {
-      async request(method, params) {
-        visCalls.push([method, params])
-        if (method === 'sessions.setBotWorkVisibility') return undefined
-        if (method === 'bots.copyAsMySession') return { session: { id: 'sess_copied_no_bot' } }
-        throw new Error(`unexpected ${method}`)
-      },
-    },
-    emit() {},
-    resolveProject: (p) => String(p),
-  })
-  const visRes = await visSvc.handle(0, 2001, {
-    action: 'setBotWorkVisibility',
-    sessionId: 'sess_work_1',
-    visibility: 'project',
-  })
-  assert.deepEqual(visRes, {
-    action: 'setBotWorkVisibility',
-    sessionId: 'sess_work_1',
-    visibility: 'project',
-  })
-  assert.deepEqual(visCalls[0], [
-    'sessions.setBotWorkVisibility',
-    { sessionId: 'sess_work_1', visibility: 'project' },
-  ])
-  await assert.rejects(
-    () =>
-      visSvc.handle(0, 2002, {
-        action: 'setBotWorkVisibility',
-        sessionId: 'sess_work_1',
-        visibility: 'public',
-      }),
-    { name: 'PreviewError', code: 'invalid_request' },
-  )
-  // copyAsMySession works even when owning botId is omitted (deleted Bot work session).
-  const copiedNoBot = await visSvc.handle(0, 2003, {
-    action: 'copyAsMySession',
-    sessionId: 'sess_work_2',
-  })
-  assert.equal(copiedNoBot.sessionId, 'sess_copied_no_bot')
-
-  // Verify external Bot account RPC forwarding, validation, and push sanitization.
-  const extCalls = []
-  const extEmitted = []
-  const extSvc = new module.BotsService({
-    port: {
-      async request(method, params) {
-        extCalls.push([method, params])
-        if (method === 'bots.externalOptions') {
-          if (params.provider === 'muse') {
-            return { muse: { available: true, installed: false, version: '0.4.2' } }
+    // Verify external Bot account RPC forwarding, validation, and push sanitization.
+    const extCalls = []
+    const extEmitted = []
+    const extSvc = new module.BotsService({
+      port: {
+        async request(method, params) {
+          extCalls.push([method, params])
+          if (method === 'bots.externalOptions') {
+            if (params.provider === 'muse') {
+              return { muse: { available: true, installed: false, version: '0.4.2' } }
+            }
+            return { dots: { codex: 'signed_in', email: 'dev@example.com' } }
           }
-          return { dots: { codex: 'signed_in', email: 'dev@example.com' } }
-        }
-        if (method === 'bots.externalConnect') {
-          return { connectId: 'conn_ext_1' }
-        }
-        if (method === 'bots.externalConnectCancel') return undefined
-        if (method === 'bots.externalRetry') return undefined
-        throw new Error(`unexpected ${method}`)
+          if (method === 'bots.externalConnect') {
+            return { connectId: 'conn_ext_1' }
+          }
+          if (method === 'bots.externalConnectCancel') return undefined
+          if (method === 'bots.externalRetry') return undefined
+          throw new Error(`unexpected ${method}`)
+        },
       },
-    },
-    emit(token, payload) {
-      extEmitted.push([token, payload])
-    },
-    resolveProject: (p) => String(p),
-  })
-  const museOpts = await extSvc.handle(0, 3001, {
-    action: 'externalOptions',
-    provider: 'muse',
-  })
-  assert.deepEqual(museOpts, {
-    action: 'externalOptions',
-    provider: 'muse',
-    options: { muse: { available: true, installed: false, version: '0.4.2' } },
-  })
-  const dotsOpts = await extSvc.handle(0, 3002, {
-    action: 'externalOptions',
-    provider: 'dots',
-  })
-  assert.deepEqual(dotsOpts, {
-    action: 'externalOptions',
-    provider: 'dots',
-    options: { dots: { codex: 'signed_in', email: 'dev@example.com' } },
-  })
-  const connRes = await extSvc.handle(0, 3003, {
-    action: 'externalConnect',
-    provider: 'cue',
-    name: 'cue 2',
-    color: 'teal',
-    apiKey: 'sk-test-key',
-  })
-  assert.deepEqual(connRes, {
-    action: 'externalConnect',
-    provider: 'cue',
-    connectId: 'conn_ext_1',
-  })
-  assert.deepEqual(extCalls[2], [
-    'bots.externalConnect',
-    { provider: 'cue', name: 'cue 2', color: 'teal', apiKey: 'sk-test-key' },
-  ])
-  await assert.rejects(
-    () =>
-      extSvc.handle(0, 3004, {
-        action: 'externalConnect',
-        provider: 'unknown',
+      emit(token, payload) {
+        extEmitted.push([token, payload])
+      },
+      resolveProject: (p) => String(p),
+    })
+    const museOpts = await extSvc.handle(0, 3001, {
+      action: 'externalOptions',
+      provider: 'muse',
+    })
+    assert.deepEqual(museOpts, {
+      action: 'externalOptions',
+      provider: 'muse',
+      options: { muse: { available: true, installed: false, version: '0.4.2' } },
+    })
+    const dotsOpts = await extSvc.handle(0, 3002, {
+      action: 'externalOptions',
+      provider: 'dots',
+    })
+    assert.deepEqual(dotsOpts, {
+      action: 'externalOptions',
+      provider: 'dots',
+      options: { dots: { codex: 'signed_in', email: 'dev@example.com' } },
+    })
+    const connRes = await extSvc.handle(0, 3003, {
+      action: 'externalConnect',
+      provider: 'cue',
+      name: 'cue 2',
+      color: 'teal',
+      apiKey: 'sk-test-key',
+    })
+    assert.deepEqual(connRes, {
+      action: 'externalConnect',
+      provider: 'cue',
+      connectId: 'conn_ext_1',
+    })
+    assert.deepEqual(extCalls[2], [
+      'bots.externalConnect',
+      { provider: 'cue', name: 'cue 2', color: 'teal', apiKey: 'sk-test-key' },
+    ])
+    await assert.rejects(
+      () =>
+        extSvc.handle(0, 3004, {
+          action: 'externalConnect',
+          provider: 'unknown',
+        }),
+      { name: 'PreviewError', code: 'invalid_request' },
+    )
+    await assert.rejects(
+      () =>
+        extSvc.handle(0, 3005, {
+          action: 'externalConnect',
+          provider: 'muse',
+          color: 'neon',
+        }),
+      { name: 'PreviewError', code: 'invalid_request' },
+    )
+    assert.deepEqual(
+      await extSvc.handle(0, 3006, {
+        action: 'externalConnectCancel',
+        connectId: 'conn_ext_1',
       }),
-    { name: 'PreviewError', code: 'invalid_request' },
-  )
-  await assert.rejects(
-    () =>
-      extSvc.handle(0, 3005, {
-        action: 'externalConnect',
-        provider: 'muse',
-        color: 'neon',
+      { action: 'externalConnectCancel', connectId: 'conn_ext_1' },
+    )
+    assert.deepEqual(
+      await extSvc.handle(0, 3007, {
+        action: 'externalRetry',
+        botId: 'bot_ext_1',
       }),
-    { name: 'PreviewError', code: 'invalid_request' },
-  )
-  assert.deepEqual(
-    await extSvc.handle(0, 3006, {
-      action: 'externalConnectCancel',
-      connectId: 'conn_ext_1',
-    }),
-    { action: 'externalConnectCancel', connectId: 'conn_ext_1' },
-  )
-  assert.deepEqual(
-    await extSvc.handle(0, 3007, {
-      action: 'externalRetry',
-      botId: 'bot_ext_1',
-    }),
-    { action: 'externalRetry', botId: 'bot_ext_1' },
-  )
-  extSvc.receive({
-    type: 'bot.externalConnect',
-    state: {
-      connectId: 'conn_ext_1',
-      phase: 'waiting',
-      url: 'https://auth.example.com/login',
-    },
-  })
-  extSvc.receive({
-    type: 'bot.externalConnect',
-    state: {
-      connectId: 'conn_ext_1',
-      phase: 'waiting',
-      url: 'javascript:alert(1)',
-    },
-  })
-  assert.deepEqual(extEmitted[0], [
-    0,
-    {
-      event: 'externalConnect',
+      { action: 'externalRetry', botId: 'bot_ext_1' },
+    )
+    extSvc.receive({
+      type: 'bot.externalConnect',
       state: {
         connectId: 'conn_ext_1',
         phase: 'waiting',
         url: 'https://auth.example.com/login',
       },
-    },
-  ])
-  assert.deepEqual(extEmitted[1], [
-    0,
-    {
-      event: 'externalConnect',
+    })
+    extSvc.receive({
+      type: 'bot.externalConnect',
       state: {
         connectId: 'conn_ext_1',
         phase: 'waiting',
-        url: null,
+        url: 'javascript:alert(1)',
       },
-    },
-  ])
+    })
+    assert.deepEqual(extEmitted[0], [
+      0,
+      {
+        event: 'externalConnect',
+        state: {
+          connectId: 'conn_ext_1',
+          phase: 'waiting',
+          url: 'https://auth.example.com/login',
+        },
+      },
+    ])
+    assert.deepEqual(extEmitted[1], [
+      0,
+      {
+        event: 'externalConnect',
+        state: {
+          connectId: 'conn_ext_1',
+          phase: 'waiting',
+          url: null,
+        },
+      },
+    ])
+  })
 
   console.log('Live bots checks passed.')
 }

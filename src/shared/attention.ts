@@ -10,10 +10,11 @@ import type { SettingsFile } from './settings'
 import { cutText } from './whole-text'
 
 /** Boolean notification toggle keys on `SettingsFile['notifications']`. */
-export type NotificationToggleKey = Exclude<
-  keyof SettingsFile['notifications'],
-  'soundTiming' | 'sounds' | 'toastDuration' | 'islandStyle' | 'islandDisplay' | 'pluginKinds'
->
+export type NotificationToggleKey = {
+  [K in keyof SettingsFile['notifications']]: SettingsFile['notifications'][K] extends boolean
+    ? K
+    : never
+}[keyof SettingsFile['notifications']]
 
 /** The Settings > Notifications switch for each kind. */
 export const ATTENTION_SETTING = {

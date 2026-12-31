@@ -51,7 +51,8 @@ impl ComposerWorktreeChoice {
                 if !trimmed_base.is_empty() {
                     obj.insert("base".into(), json!(trimmed_base));
                 }
-                if let Some(branch_name) = branch.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                if let Some(branch_name) =
+                    branch.as_deref().map(str::trim).filter(|s| !s.is_empty())
                 {
                     obj.insert("branch".into(), json!(branch_name));
                 }
@@ -631,7 +632,6 @@ mod tests {
             "source": "user",
             "readOnly": false,
             "removable": true,
-            "pluginName": null,
             "approval": "approved",
             "enabled": true,
             "usable": true,
@@ -797,13 +797,8 @@ mod tests {
             agent_id: "codex".into(),
             model: "gpt-5.4".into(),
         }];
-        let pre = compute_auto_pool_preflight(
-            Some(&restricted_one),
-            &agents,
-            |_| &[],
-            &wf,
-            &draft_pins,
-        );
+        let pre =
+            compute_auto_pool_preflight(Some(&restricted_one), &agents, |_| &[], &wf, &draft_pins);
         assert_eq!(pre.usable_count, 1);
         assert_eq!(pre.pin_conflicts, vec!["Build".to_string()]);
         assert!(pre.review_conflict);
@@ -819,13 +814,8 @@ mod tests {
                 model: "o3".into(),
             },
         ];
-        let pre2 = compute_auto_pool_preflight(
-            Some(&restricted_two),
-            &agents,
-            |_| &[],
-            &wf,
-            &draft_pins,
-        );
+        let pre2 =
+            compute_auto_pool_preflight(Some(&restricted_two), &agents, |_| &[], &wf, &draft_pins);
         assert_eq!(pre2.usable_count, 2);
         assert!(pre2.pin_conflicts.is_empty());
         assert!(!pre2.review_conflict);
@@ -846,8 +836,12 @@ mod tests {
     fn composer_start_payload_includes_options_worktree_overrides_and_from() {
         let wf = sample_workflow();
         let mut draft = ComposerWorkflowDraft::default();
-        draft.step_roles.insert("review".into(), Some("code-reviewer".into()));
-        draft.step_roles.insert("stale-step".into(), Some("ignored".into()));
+        draft
+            .step_roles
+            .insert("review".into(), Some("code-reviewer".into()));
+        draft
+            .step_roles
+            .insert("stale-step".into(), Some("ignored".into()));
         draft.step_pins.insert(
             "build".into(),
             WireStepPin {
@@ -891,12 +885,18 @@ mod tests {
         assert_eq!(payload["stepModel"]["pool"][0]["model"], "o3");
         assert_eq!(payload["stepOverrides"]["build"]["model"], "o3");
         assert_eq!(payload["stepOverrides"]["build"]["host"], "mac-studio");
-        assert_eq!(payload["stepOverrides"]["build"]["permissionMode"], "accept-edits");
+        assert_eq!(
+            payload["stepOverrides"]["build"]["permissionMode"],
+            "accept-edits"
+        );
         assert_eq!(payload["stepRoles"]["review"], "code-reviewer");
         assert!(payload["stepRoles"].get("stale-step").is_none());
         assert_eq!(payload["maxRounds"], 12);
         assert_eq!(payload["maxDurationMinutes"], 30);
-        assert_eq!(payload["worktree"], json!({ "base": "main", "branch": "feat/wf" }));
+        assert_eq!(
+            payload["worktree"],
+            json!({ "base": "main", "branch": "feat/wf" })
+        );
         assert_eq!(payload["from"], json!({ "sessionId": "sess-42" }));
         assert_eq!(payload["rolesChecked"], true);
 

@@ -148,8 +148,8 @@ describe('fresh onboarding network isolation in agent-host', () => {
     const { store } = await startFreshDesktopHost()
     expect(store.get().onboarding).toEqual({ done: false, step: 'welcome' })
 
-    // Advance well past all startup delays (plugin recalls at 0 s, provider manifest and harness
-    // manifest / ACP registry at 60 s, plugin update checks at 60 s).
+    // Advance well past all startup delays (provider manifest and harness manifest / ACP registry
+    // at 60 s).
     await vi.advanceTimersByTimeAsync(5 * 60_000)
     await flushMicrotasks()
 
@@ -175,7 +175,7 @@ describe('fresh onboarding network isolation in agent-host', () => {
     ).toBe(true)
   })
 
-  it('catches up Kettu recalls, harnesses, and providers manifests immediately after selecting Account mode', async () => {
+  it('catches up harnesses and providers manifests immediately after selecting Account mode', async () => {
     const { store, buildSettings, host: started } = await startFreshDesktopHost()
     await vi.advanceTimersByTimeAsync(2 * 60_000)
     expect(recorded).toEqual([])
@@ -185,7 +185,6 @@ describe('fresh onboarding network isolation in agent-host', () => {
     await flushMicrotasks()
 
     const urls = recorded.map((req) => req.url)
-    expect(urls).toContain('https://www.kettu.sh/api/v1/marketplace/plugin-recalls')
     expect(urls).toContain('https://download.kettu.sh/harnesses.json')
     expect(urls).toContain('https://download.kettu.sh/providers.json')
   })

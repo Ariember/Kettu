@@ -456,7 +456,6 @@ pub(crate) struct PlanCard {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ExternalQuotaSource {
     pub(crate) source_key: String,
-    pub(crate) kind: String,
     #[serde(default)]
     pub(crate) provider_id: Option<String>,
     pub(crate) title: String,
@@ -2935,7 +2934,7 @@ mod tests {
                     "quotaSort": "custom",
                     "cardOrder": ["codex", "claude-code"],
                     "ringSources": ["provider:relay-1"],
-                    "collapsedSources": ["plugin:quota-ext:main"]
+                    "collapsedSources": ["provider:quota-ext"]
                 }
             }))
         ));
@@ -2948,7 +2947,7 @@ mod tests {
         assert!(
             state
                 .collapsed_external_sources
-                .contains("plugin:quota-ext:main")
+                .contains("provider:quota-ext")
         );
 
         // Custom range serializes from/to in UsageQuery payload.

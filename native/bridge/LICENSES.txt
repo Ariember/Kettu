@@ -1,3 +1,7 @@
+Oinas protocol bridge
+
+Attribution for the original CLIProxyAPI-based translator
+
 github.com/router-for-me/CLIProxyAPI/v8
 
 MIT License

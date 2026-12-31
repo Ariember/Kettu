@@ -2,8 +2,7 @@
 //!
 //! Parses `self.settings.tray_widgets` into typed widgets with a cache so
 //! frame renders never re-parse JSON, and routes every widget action through
-//! real `Workbench` services (including `plugin_slots("tray.widget")`,
-//! `plugin_slot_items`, and `invoke_plugin_slot`).
+//! real `Workbench` services.
 pub(crate) mod model;
 mod view;
 

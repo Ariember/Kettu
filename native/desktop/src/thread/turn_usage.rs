@@ -708,7 +708,6 @@ pub(super) fn render_footer_tail(
                     if same {
                         this.thread.turn_usage_popover = None;
                     } else {
-                        this.thread.plugin_menu = None;
                         this.thread.turn_usage_popover = Some(TurnUsagePopover {
                             session_ix,
                             msg_ix,

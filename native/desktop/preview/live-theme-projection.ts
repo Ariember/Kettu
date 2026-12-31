@@ -436,18 +436,15 @@ export async function projectNativeThemes(
       license: item?.theme.license,
       version: item?.theme.version,
       description: item?.theme.description,
-      plugin: item?.plugin?.title,
       repo: item?.github?.repo,
       badges: item && value ? themePartsOf(value, item.hasCss).slice(0, 4) : [],
-      source: item?.plugin
-        ? 'plugin'
-        : item?.marketplace
-          ? 'marketplace'
-          : item?.github
-            ? 'github'
-            : item
-              ? 'file'
-              : 'builtin',
+      source: item?.marketplace
+        ? 'marketplace'
+        : item?.github
+          ? 'github'
+          : item
+            ? 'file'
+            : 'builtin',
       parts: value ? THEME_MIX_PARTS.filter((key) => themeHasMixPart(value, key)) : [],
       icons: !!(
         value &&
@@ -504,7 +501,7 @@ export async function projectNativeThemes(
         ? [{ id: BUILTIN_THEME_ID, name: 'Kettu', source: 'builtin' }]
         : [entry(), ...state.installed.map(entry)],
     codeChoices: preview ? [] : codeChoices,
-    failedCount: store.failedThemeIds().length + (state.failedPlugins?.length ?? 0),
+    failedCount: store.failedThemeIds().length,
     fonts,
     sounds: soundIds,
     light,

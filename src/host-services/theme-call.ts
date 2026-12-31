@@ -61,27 +61,18 @@ export async function answerThemeCall(call: unknown, owner: ThemeOwner): Promise
         },
         ...state.installed.map((item): HostThemeSummary => {
           let diskPath: string | undefined
-          if (!item.plugin) {
-            try {
-              diskPath = owner.themes.fileOf(item.id)
-            } catch {
-              diskPath = undefined
-            }
+          try {
+            diskPath = owner.themes.fileOf(item.id)
+          } catch {
+            diskPath = undefined
           }
           const swatch = swatchOf(item.theme)
           return {
             id: item.id,
             name: item.theme.name,
             active: chosen === item.id,
-            source: item.plugin
-              ? 'plugin'
-              : item.marketplace
-                ? 'marketplace'
-                : item.github
-                  ? 'github'
-                  : 'file',
+            source: item.marketplace ? 'marketplace' : item.github ? 'github' : 'file',
             ...(item.marketplace?.listingId ? { listingId: item.marketplace.listingId } : {}),
-            ...(item.plugin?.id ? { pluginId: item.plugin.id } : {}),
             ...(item.marketplace?.handle ? { handle: item.marketplace.handle } : {}),
             ...(item.marketplace?.official ? { official: true } : {}),
             ...(item.github ? { github: item.github } : {}),

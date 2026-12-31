@@ -177,9 +177,8 @@ describe('the Marketplace key store', () => {
         values: { [github.id]: { Authorization: TOKEN } },
         oauth: {},
         agentEnv: {},
-        pluginSecrets: {},
       },
-      { values: {}, oauth: {}, agentEnv: {}, pluginSecrets: {} },
+      { values: {}, oauth: {}, agentEnv: {} },
     ])
     expect(keys.state()).toEqual({})
   })
@@ -230,7 +229,6 @@ describe('the Marketplace key store', () => {
       values: { [notes.id]: { NOTES_TOKEN: 'n0tes' } },
       oauth: {},
       agentEnv: {},
-      pluginSecrets: {},
     })
     expect((await load()).values()).toEqual({ [notes.id]: { NOTES_TOKEN: 'n0tes' } })
   })
@@ -301,7 +299,7 @@ describe('the Marketplace key store', () => {
 })
 
 describe('OAuth sign-ins in the key store', () => {
-  const empty: MarketKeysPush = { values: {}, oauth: {}, agentEnv: {}, pluginSecrets: {} }
+  const empty: MarketKeysPush = { values: {}, oauth: {}, agentEnv: {} }
 
   it('keeps a sign-in encrypted beside the keys and reads it back', async () => {
     const keys = await load()
@@ -311,7 +309,6 @@ describe('OAuth sign-ins in the key store', () => {
       values: { [github.id]: { Authorization: TOKEN } },
       oauth: { [linear.id]: SIGN_IN },
       agentEnv: {},
-      pluginSecrets: {},
     }
     expect(pushed.at(-1)).toEqual(pushedLast)
     expect(await fileText()).not.toContain('SECRET')
@@ -386,7 +383,6 @@ describe('OAuth sign-ins in the key store', () => {
       values: { [github.id]: { Authorization: TOKEN } },
       oauth: { [linear.id]: SIGN_IN },
       agentEnv: {},
-      pluginSecrets: {},
     })
   })
 
@@ -453,7 +449,7 @@ describe('OAuth sign-ins in the key store', () => {
     )
     const keys = await load()
     await keys.flush()
-    expect(keys.contentsForHost()).toEqual({ values, oauth: {}, agentEnv: {}, pluginSecrets: {} })
+    expect(keys.contentsForHost()).toEqual({ values, oauth: {}, agentEnv: {} })
     const stored = JSON.parse(await fileText()) as Record<string, unknown>
     expect(stored.version).toBe(3)
     expect((await load()).values()).toEqual(values)
@@ -625,74 +621,25 @@ describe('applySyncSecrets store limit parity', () => {
   })
 })
 
-describe('the secrets of plugins in the key store', () => {
-  const PLUGIN = 'p0123456789ab'
-  const OTHER = 'pba9876543210'
-  const SECRET = 'sk-plugin-SECRET-value'
-
-  it('keeps a secret encrypted by plugin and key, and gives it to the agent host alone', async () => {
+describe('legacy pluginSecrets tolerance in the key store', () => {
+  it('loads an existing v3 file containing legacy pluginSecrets without failing or losing other keys', async () => {
+    const legacy = {
+      values: { [github.id]: { Authorization: TOKEN } },
+      oauth: {},
+      agentEnv: {},
+      pluginSecrets: { p0123456789ab: { token: 'legacy-secret' } },
+    }
+    const sealed = flip(Buffer.from(JSON.stringify(legacy), 'utf8')).toString('base64')
+    await writeFile(
+      marketKeysFile(dir),
+      JSON.stringify({ version: 3, encrypted: true, contents: sealed }),
+    )
     const keys = await load()
-    await keys.setPluginSecret(PLUGIN, 'token', SECRET)
-    await keys.setPluginSecret(OTHER, 'token', 'other-SECRET')
-    const held = { [PLUGIN]: { token: SECRET }, [OTHER]: { token: 'other-SECRET' } }
-    expect(pushed.at(-1)).toMatchObject({ pluginSecrets: held })
-    expect(await fileText()).not.toContain('SECRET')
-    expect((await load()).contentsForHost().pluginSecrets).toEqual(held)
-    // A client is told nothing of it: neither the inputs of servers nor anything else.
-    expect(keys.state()).toEqual({})
-    expect(JSON.stringify(keys.agentEnvState())).not.toContain('SECRET')
-  })
-
-  it('clears one secret, or with no key every secret of the plugin, and writes no file when none is left', async () => {
-    const keys = await load()
-    await keys.setPluginSecret(PLUGIN, 'one', 'a')
-    await keys.setPluginSecret(PLUGIN, 'two', 'b')
-    await keys.setPluginSecret(PLUGIN, 'one', null)
-    expect(pushed.at(-1)?.pluginSecrets).toEqual({ [PLUGIN]: { two: 'b' } })
-    await keys.setPluginSecret(PLUGIN, null, null)
-    expect(pushed.at(-1)?.pluginSecrets).toEqual({})
-    await expect(stat(marketKeysFile(dir))).rejects.toThrow()
-  })
-
-  it('keeps them through the pruning of servers, which only drops what a server no longer has', async () => {
-    const keys = await load()
-    await keys.setPluginSecret(PLUGIN, 'token', SECRET)
-    servers = []
-    keys.prune()
-    await keys.flush()
-    expect((await load()).contentsForHost().pluginSecrets).toEqual({ [PLUGIN]: { token: SECRET } })
-  })
-
-  it.each([
-    ['an id that is no plugin', 'not-a-plugin', 'token', SECRET],
-    ['a plugin that is no string', 7, 'token', SECRET],
-    ['an empty key', PLUGIN, '', SECRET],
-    ['a key that is no string', PLUGIN, 3, SECRET],
-    ['a value that is no string', PLUGIN, 'token', 5],
-    ['an empty value', PLUGIN, 'token', ''],
-    ['a value past 8 KB', PLUGIN, 'token', 'x'.repeat(8193)],
-    ['a value with a NUL', PLUGIN, 'token', 'a\0b'],
-  ])('refuses %s and keeps nothing', async (_, id, key, value) => {
-    const keys = await load()
-    await expect(keys.setPluginSecret(id, key, value)).rejects.toMatchObject({
-      code: 'invalid_params',
+    expect(keys.contentsForHost()).toEqual({
+      values: { [github.id]: { Authorization: TOKEN } },
+      oauth: {},
+      agentEnv: {},
     })
-    expect(keys.contentsForHost().pluginSecrets).toEqual({})
-    await expect(stat(marketKeysFile(dir))).rejects.toThrow()
-  })
-
-  it('refuses to keep one where the system cannot encrypt it', async () => {
-    const keys = await load({ cipher: cipher(false) })
-    await expect(keys.setPluginSecret(PLUGIN, 'token', SECRET)).rejects.toMatchObject({
-      code: 'unavailable',
-    })
-    expect(keys.contentsForHost().pluginSecrets).toEqual({})
-  })
-
-  it('reads a file from before plugins had secrets as holding none', async () => {
-    const keys = await load()
-    await keys.set({ serverId: github.id, values: { Authorization: TOKEN } })
-    expect((await load()).contentsForHost().pluginSecrets).toEqual({})
   })
 })
 

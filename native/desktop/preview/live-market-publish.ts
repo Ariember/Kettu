@@ -29,8 +29,11 @@ import {
   LISTING_SCREENSHOTS,
   LOCALE_CODE,
   MARKET_ICON_TYPES,
+  MARKET_REPORT_CATEGORIES,
+  MARKET_REPORT_REASON_CHARS,
   PIN_PATH,
   VERSION,
+  isMarketReportCategory,
   isSpentDraft,
   lineProblem,
   marketAccountIdentity,
@@ -50,6 +53,7 @@ import {
   type MarketProblem,
   type MarketPublished,
   type MarketPublisher,
+  type MarketReportCategory,
   type MarketVersionFiles,
   type MineListing,
   type MineVersion,
@@ -68,7 +72,6 @@ import {
   type VersionStatus,
 } from '@shared/market-publish'
 import {
-  adoptConvertedPublishFlow,
   adoptPublishFlowPlan,
   closePublishFlowRecord,
   classifySheetPlan,
@@ -82,16 +85,6 @@ import {
   type PublishFlowRecord,
 } from '@shared/market-publish-flow'
 import { skillTitle } from '@shared/marketplace'
-import { reportActivity, reportEntriesOf, type PluginReportEntry } from '@shared/plugin-activity'
-import type { ConvertFrom, PluginConversion, PluginConverted } from '@shared/plugin-convert'
-import {
-  PLUGIN_REPORT_CATEGORIES,
-  PLUGIN_REPORT_REASON_CHARS,
-  isPluginReportCategory,
-  repositoryAddress,
-  type PluginReportCategory,
-} from '@shared/plugin-recalls'
-import { PLUGIN_ID, pluginText, type InstalledKettuPlugin, type PluginTexts } from '@shared/plugins'
 import { PortRequestError } from '@shared/port-rpc'
 import { THEME_PACKAGE_MAX_BYTES } from '@shared/themes'
 import type { MarketPublishAsk, MarketPublishChange } from '@shared/thread'
@@ -103,15 +96,15 @@ import { PreviewError, toSafeErrorCode } from './protocol'
 
 function supportedPlan(plan: PublishPlan): PublishPlan {
   const candidates = plan.candidates?.filter((candidate) => isDesktopMarketKind(candidate.kind))
-  if (plan.ask && plan.ask.item.kind !== 'plugin' && !isDesktopMarketKind(plan.ask.item.kind)) {
+  if (plan.ask && !isDesktopMarketKind(plan.ask.item.kind)) {
     return { stagedPath: plan.stagedPath, ask: null, problems: [] }
   }
   return { ...plan, candidates }
 }
 
-export const PUBLISH_REPORT_CATEGORIES = PLUGIN_REPORT_CATEGORIES
-export type PublishReportCategory = PluginReportCategory
-export const PUBLISH_REPORT_REASON_CHARS = PLUGIN_REPORT_REASON_CHARS
+export const PUBLISH_REPORT_CATEGORIES = MARKET_REPORT_CATEGORIES
+export type PublishReportCategory = MarketReportCategory
+export const PUBLISH_REPORT_REASON_CHARS = MARKET_REPORT_REASON_CHARS
 
 const FLOW_HANDLE_RE = /^pubflow_[0-9a-f]{32}$/
 const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/
@@ -187,7 +180,6 @@ const CHECK_ZIP_KEYS = new Set(['action', 'fileName', 'dataBase64'])
 const RELEASE_LOCAL_KEYS = new Set(['action', 'flowId', 'path'])
 const PICK_CANDIDATE_KEYS = new Set(['action', 'flowId', 'subpath'])
 const RECHECK_KEYS = new Set(['action', 'flowId'])
-const CONVERT_KEYS = new Set(['action', 'flowId', 'listingId'])
 const WRITE_LISTING_KEYS = new Set([
   'action',
   'flowId',
@@ -235,15 +227,6 @@ const UNPIN_FIELD_KEYS = new Set(['action', 'listingId', 'path'])
 const GITHUB_ACCESS_KEYS = new Set(['action', 'repository'])
 const CLAIM_LISTING_KEYS = new Set(['action', 'listingId', 'confirmed'])
 const REPORT_KEYS = new Set(['action', 'listingId', 'category', 'message'])
-const PLUGIN_REPORT_INFO_KEYS = new Set(['action', 'pluginId'])
-const REPORT_PLUGIN_KEYS = new Set([
-  'action',
-  'pluginId',
-  'category',
-  'reason',
-  'attachActivity',
-  'activity',
-])
 
 export interface WirePublishAccount {
   displayName: string
@@ -319,18 +302,6 @@ export interface WireListingScreenshot {
   url: string
   sha256: string
   type: MarketIconType
-}
-
-export interface WirePluginReportInfo {
-  pluginId: string
-  name: string
-  version: string | null
-  sourceKind: 'kettu' | 'github' | 'local'
-  listingId: string | null
-  repository: string | null
-  fingerprint: string | null
-  hasRecall: boolean
-  activity: PluginReportEntry[]
 }
 
 export interface WireMineListing {
@@ -420,13 +391,6 @@ export interface WirePublishCandidate {
   subpath: string
 }
 
-export interface WirePluginConversion {
-  from: ConvertFrom
-  carried: { label: string; items: string[] }[]
-  leftOut: { kind: string; name: string; message: string }[]
-  notes: { name: string; message: string }[]
-}
-
 export interface WirePublishDiffChange {
   path: string
   kind: 'added' | 'modified' | 'removed'
@@ -465,11 +429,6 @@ export interface WirePublishAsk {
   bytes: number
   changes: WirePublishDiffChange[] | null
   suggestedHandle: string | null
-  pluginScriptEntry: string | null
-  pluginScriptApi: number | null
-  pluginPermissions: string[]
-  pluginNotes: string[]
-  converted: WirePluginConversion | null
 }
 
 export interface WireSavedDraftEdits {
@@ -491,7 +450,6 @@ export interface WirePublishFlow {
   published: boolean
   ask: WirePublishAsk | null
   problems: WirePublishProblem[]
-  convertible: ConvertFrom | null
   candidates: WirePublishCandidate[]
   savedEdits: WireSavedDraftEdits | null
 }
@@ -548,7 +506,6 @@ type ParsedRequest =
   | { action: 'publish.releaseLocal'; flowId?: string; path?: string }
   | { action: 'publish.pickCandidate'; flowId: string; subpath: string }
   | { action: 'publish.recheck'; flowId: string }
-  | { action: 'publish.convert'; flowId?: string; listingId?: string }
   | {
       action: 'publish.writeListing'
       flowId: string
@@ -602,17 +559,8 @@ type ParsedRequest =
   | {
       action: 'publish.report'
       listingId: string
-      category: PluginReportCategory
+      category: MarketReportCategory
       message: string
-    }
-  | { action: 'publish.pluginReportInfo'; pluginId: string }
-  | {
-      action: 'publish.reportPlugin'
-      pluginId: string
-      category: PluginReportCategory
-      reason: string
-      attachActivity: boolean
-      activity?: PluginReportEntry[]
     }
 
 interface OwnedFlow {
@@ -981,7 +929,7 @@ export function isPublishFlowId(value: unknown): value is string {
 }
 
 export function isPublishReportCategory(value: unknown): value is PublishReportCategory {
-  return isPluginReportCategory(value)
+  return isMarketReportCategory(value)
 }
 
 export function isPublishAction(data: unknown): boolean {
@@ -1102,7 +1050,7 @@ function projectListing(listing: MineListing, originPath: string | null): WireMi
     name: sanitizeLine(listing.name, LISTING_NAME_CHARS),
     kind: listing.kind,
     harness: listing.harness ?? null,
-    installable: listing.kind !== 'plugin' && listing.installable !== false,
+    installable: isDesktopMarketKind(listing.kind) && listing.installable !== false,
     description: sanitizeLine(listing.description, LISTING_DESCRIPTION_CHARS),
     about: listing.about ? sanitizeMultiline(listing.about, LISTING_ABOUT_CHARS) : null,
     language:
@@ -1173,25 +1121,6 @@ function projectDraft(draft: PublishDraft): WirePublishDraft {
     createdAt: Number.isFinite(draft.createdAt) ? draft.createdAt : 0,
     error: draft.error ? sanitizeLine(draft.error, MAX_TEXT_SNIPPET_CHARS) : null,
     problems: Array.isArray(draft.problems) ? draft.problems.slice(0, 32).map(projectProblem) : [],
-  }
-}
-
-function projectConversion(conversion: PluginConversion): WirePluginConversion {
-  return {
-    from: conversion.from,
-    carried: (conversion.carried ?? []).slice(0, 16).map((group) => ({
-      label: sanitizeLine(group.label, 48),
-      items: (group.items ?? []).slice(0, 40).map((item) => sanitizeLine(item, 120)),
-    })),
-    leftOut: (conversion.leftOut ?? []).slice(0, 40).map((item) => ({
-      kind: sanitizeLine(item.kind, 32),
-      name: sanitizeLine(item.name, 160),
-      message: sanitizeLine(item.text ?? item.message, MAX_TEXT_SNIPPET_CHARS),
-    })),
-    notes: (conversion.notes ?? []).slice(0, 40).map((note) => ({
-      name: sanitizeLine(note.name, 160),
-      message: sanitizeLine(note.text ?? note.message, MAX_TEXT_SNIPPET_CHARS),
-    })),
   }
 }
 
@@ -1291,15 +1220,6 @@ function projectAsk(ask: MarketPublishAsk, plan: PublishPlan): WirePublishAsk {
       ? ask.changes.slice(0, MAX_DIFF_CHANGES).map(projectDiffChange)
       : null,
     suggestedHandle: ask.publisher ? sanitizeLine(ask.publisher.suggested, 64) : null,
-    pluginScriptEntry: ask.plugin?.script ? sanitizeLine(ask.plugin.script.entry, 160) : null,
-    pluginScriptApi: ask.plugin?.script ? ask.plugin.script.api : null,
-    pluginPermissions: (ask.plugin?.permissions ?? [])
-      .slice(0, 40)
-      .map((p) => sanitizeLine(p, 120)),
-    pluginNotes: (ask.plugin?.notes ?? [])
-      .slice(0, 20)
-      .map((n) => sanitizeLine(n, MAX_TEXT_SNIPPET_CHARS)),
-    converted: ask.converted ? projectConversion(ask.converted) : null,
   }
 }
 
@@ -1358,7 +1278,6 @@ function projectFlow(
     published: record.published,
     ask: plan?.ask ? projectAsk(plan.ask, plan) : null,
     problems: (plan?.problems ?? []).slice(0, 40).map(projectProblem),
-    convertible: plan?.convertible ?? null,
     candidates: (plan?.candidates ?? []).slice(0, 60).map(projectCandidate),
     savedEdits: projectSavedEdits(savedEdits),
   }
@@ -1962,20 +1881,6 @@ export class MarketPublish {
         if (!isPublishFlowId(data.flowId)) throw new PreviewError('invalid_request')
         return { action: 'publish.recheck', flowId: data.flowId }
       }
-      case 'publish.convert': {
-        assertAllowedKeys(data, CONVERT_KEYS)
-        const hasFlow = data.flowId !== undefined
-        const hasListing = data.listingId !== undefined
-        if (hasFlow === hasListing) throw new PreviewError('invalid_request')
-        if (hasFlow) {
-          if (!isPublishFlowId(data.flowId)) throw new PreviewError('invalid_request')
-          return { action: 'publish.convert', flowId: data.flowId }
-        }
-        if (typeof data.listingId !== 'string' || !LISTING_ID.test(data.listingId)) {
-          throw new PreviewError('invalid_request')
-        }
-        return { action: 'publish.convert', listingId: data.listingId }
-      }
       case 'publish.writeListing': {
         assertAllowedKeys(data, WRITE_LISTING_KEYS)
         if (!isPublishFlowId(data.flowId)) throw new PreviewError('invalid_request')
@@ -2324,7 +2229,7 @@ export class MarketPublish {
         if (
           typeof data.listingId !== 'string' ||
           !LISTING_ID.test(data.listingId) ||
-          !isPluginReportCategory(data.category) ||
+          !isMarketReportCategory(data.category) ||
           typeof data.message !== 'string' ||
           hasForbiddenControlChars(data.message, true)
         ) {
@@ -2332,7 +2237,7 @@ export class MarketPublish {
         }
         const trimmed = data.message.trim()
         if (!trimmed) throw new PreviewError('empty_text')
-        if (trimmed.length > PLUGIN_REPORT_REASON_CHARS) {
+        if (trimmed.length > MARKET_REPORT_REASON_CHARS) {
           throw new PreviewError('text_too_long')
         }
         return {
@@ -2340,48 +2245,6 @@ export class MarketPublish {
           listingId: data.listingId,
           category: data.category,
           message: trimmed,
-        }
-      }
-      case 'publish.pluginReportInfo': {
-        assertAllowedKeys(data, PLUGIN_REPORT_INFO_KEYS)
-        if (typeof data.pluginId !== 'string' || !PLUGIN_ID.test(data.pluginId)) {
-          throw new PreviewError('invalid_request')
-        }
-        return { action: 'publish.pluginReportInfo', pluginId: data.pluginId }
-      }
-      case 'publish.reportPlugin': {
-        assertAllowedKeys(data, REPORT_PLUGIN_KEYS)
-        if (
-          typeof data.pluginId !== 'string' ||
-          !PLUGIN_ID.test(data.pluginId) ||
-          !isPluginReportCategory(data.category) ||
-          typeof data.reason !== 'string' ||
-          hasForbiddenControlChars(data.reason, true)
-        ) {
-          throw new PreviewError('invalid_request')
-        }
-        const reason = data.reason.trim()
-        if (!reason) throw new PreviewError('empty_text')
-        if (reason.length > PLUGIN_REPORT_REASON_CHARS) {
-          throw new PreviewError('text_too_long')
-        }
-        if (data.attachActivity !== undefined && typeof data.attachActivity !== 'boolean') {
-          throw new PreviewError('invalid_request')
-        }
-        const attachActivity = data.attachActivity === true
-        let activity: PluginReportEntry[] | undefined
-        if (data.activity !== undefined) {
-          const parsed = reportEntriesOf(data.activity)
-          if (parsed === null) throw new PreviewError('invalid_request')
-          activity = parsed
-        }
-        return {
-          action: 'publish.reportPlugin',
-          pluginId: data.pluginId,
-          category: data.category,
-          reason,
-          attachActivity,
-          ...(activity !== undefined ? { activity } : {}),
         }
       }
       default:
@@ -2394,9 +2257,7 @@ export class MarketPublish {
     origins: Record<string, { path: string }>,
   ): Promise<WireLocalPublishable[]> {
     this.localPaths.clear()
-    const locale = this.ctx.locale()
-    const [pluginsRes, workflowsRes] = await Promise.allSettled([
-      this.ctx.port.request('plugins.list', undefined),
+    const [workflowsRes] = await Promise.allSettled([
       this.ctx.port.request('workflows.list', undefined),
     ])
 
@@ -2434,33 +2295,6 @@ export class MarketPublish {
       })
     }
 
-    if (pluginsRes.status === 'fulfilled' && Array.isArray(pluginsRes.value?.plugins)) {
-      for (const plugin of pluginsRes.value.plugins as InstalledKettuPlugin[]) {
-        if (plugin?.source?.kind !== 'local' || typeof plugin.source.path !== 'string') continue
-        const contents = plugin.contents as {
-          name: string
-          title?: string | PluginTexts
-          titles?: PluginTexts
-        }
-        const rawTitle = contents.title
-        const title =
-          typeof rawTitle === 'string'
-            ? contents.titles
-              ? pluginText(contents.titles, rawTitle, locale)
-              : rawTitle
-            : rawTitle && typeof rawTitle === 'object'
-              ? pluginText(rawTitle, contents.name, locale)
-              : contents.name
-        addCandidate(
-          `plugin:${sanitizeLine(plugin.id, 120)}`,
-          'agent-plugin',
-          title || contents.name,
-          contents.name,
-          plugin.source.path,
-        )
-      }
-    }
-
     const skills = this.settings?.snapshot?.()?.marketplace?.skills ?? []
     for (const skill of skills) {
       if (skill.source !== 'local' || !skill.origin) continue
@@ -2476,11 +2310,7 @@ export class MarketPublish {
     if (workflowsRes.status === 'fulfilled' && Array.isArray(workflowsRes.value)) {
       for (const entry of workflowsRes.value as WireWorkflowEntry[]) {
         if (!entry?.file) continue
-        if (
-          entry.origin?.kind === 'community' ||
-          entry.origin?.kind === 'plugin' ||
-          entry.origin?.kind === 'github'
-        ) {
+        if (entry.origin?.kind === 'community' || entry.origin?.kind === 'github') {
           continue
         }
         const folder = parentFolderOf(entry.file)
@@ -2552,8 +2382,8 @@ export class MarketPublish {
     this.lastAccount = account
 
     const published: MarketPublished = await this.ctx.port.request('market.published', undefined)
-    const rawListings = (published.mine?.listings ?? []).filter(
-      (listing) => listing.kind === 'plugin' || isDesktopMarketKind(listing.kind),
+    const rawListings = (published.mine?.listings ?? []).filter((listing) =>
+      isDesktopMarketKind(listing.kind),
     )
     const origins = published.origins ?? {}
     this.originPaths.clear()
@@ -2688,10 +2518,7 @@ export class MarketPublish {
       throw new PreviewError('request_failed')
     }
 
-    const keep =
-      Boolean(plan.ask) ||
-      Boolean(plan.convertible) ||
-      Boolean(plan.candidates && plan.candidates.length > 0)
+    const keep = Boolean(plan.ask) || Boolean(plan.candidates && plan.candidates.length > 0)
     if (!keep) {
       await this.discardStagingQuiet(plan.stagedPath)
       if (releaseLocalPath) await this.releaseLocalQuiet(releaseLocalPath)
@@ -2996,91 +2823,6 @@ export class MarketPublish {
     }
   }
 
-  private async handleConvert(
-    rowId: number,
-    req: { flowId?: string; listingId?: string },
-  ): Promise<unknown> {
-    this.requireCloud()
-    if (req.flowId) {
-      const owned = this.getOwnedFlow(rowId, req.flowId)
-      if (owned.record.published) throw new PreviewError('conflict')
-      const converted: PluginConverted = await this.ctx.port.request('market.convertFolder', {
-        path: owned.record.folder,
-      })
-      const adopted = adoptConvertedPublishFlow(
-        this.flowMap(),
-        req.flowId,
-        converted.path,
-        shortenPathLabel(converted.path),
-        converted.staged === true,
-      )
-      this.syncFlowMap(adopted.flows, rowId)
-      await this.discardStagingQuiet(adopted.discardFolder)
-
-      const updatedOwned = this.getOwnedFlow(rowId, req.flowId)
-      const plan = supportedPlan(
-        await this.ctx.port.request('market.checkFolder', {
-          path: updatedOwned.record.folder,
-        }),
-      )
-      const withPlan = adoptPublishFlowPlan(this.flowMap(), req.flowId, plan)
-      this.syncFlowMap(withPlan.flows, rowId)
-      await this.discardStagingQuiet(withPlan.discardFolder)
-
-      const finalFlow = this.getOwnedFlow(rowId, req.flowId)
-      return {
-        action: 'publish.convert',
-        flow: projectFlow(finalFlow.record),
-        conversion: projectConversion(converted.conversion),
-      }
-    }
-
-    if (req.listingId) {
-      await this.evictOldestFlowIfNeeded()
-      const converted: PluginConverted = await this.ctx.port.request('market.convertListing', {
-        id: req.listingId,
-      })
-      if (this.closing) {
-        if (converted.staged === true) await this.discardStagingQuiet(converted.path)
-        throw new PreviewError('request_failed')
-      }
-      let plan: PublishPlan
-      try {
-        plan = supportedPlan(
-          await this.ctx.port.request('market.checkFolder', {
-            path: converted.path,
-          }),
-        )
-      } catch (error) {
-        if (converted.staged === true) await this.discardStagingQuiet(converted.path)
-        throw error
-      }
-      if (this.closing) {
-        await this.discardStagingQuiet(
-          plan.stagedPath ?? (converted.staged ? converted.path : null),
-        )
-        throw new PreviewError('request_failed')
-      }
-      const flowId = nextFlowId()
-      const staged = converted.staged === true || Boolean(plan.stagedPath)
-      const created = createPublishFlow(this.flowMap(), flowId, {
-        folder: plan.stagedPath ?? converted.path,
-        staged,
-        stagingRoot: staged ? (plan.stagedPath ?? converted.path) : null,
-        label: converted.name || shortenPathLabel(converted.path),
-        plan,
-      })
-      this.syncFlowMap(created.flows, rowId)
-      return {
-        action: 'publish.convert',
-        flow: projectFlow(created.flow),
-        conversion: projectConversion(converted.conversion),
-      }
-    }
-
-    throw new PreviewError('invalid_request')
-  }
-
   private async handleSaveDraftEdits(
     rowId: number,
     req: Extract<ParsedRequest, { action: 'publish.saveDraftEdits' }>,
@@ -3091,7 +2833,7 @@ export class MarketPublish {
       return { action: 'publish.saveDraftEdits', saved: false }
     }
     const ask = owned.record.plan?.ask
-    if (!ask || ask.item.kind === 'plugin') {
+    if (!ask || !isDesktopMarketKind(ask.item.kind)) {
       return { action: 'publish.saveDraftEdits', saved: false }
     }
     const name = req.name?.trim() || ask.item.name
@@ -3291,138 +3033,6 @@ export class MarketPublish {
       action: 'publish.getScreenshot',
       sha256: req.sha256,
       dataUrl,
-    }
-  }
-
-  private pluginDisplayName(plugin: InstalledKettuPlugin): string {
-    const locale = this.ctx.locale()
-    const contents = plugin.contents as {
-      name: string
-      title?: string | PluginTexts
-      titles?: PluginTexts
-    }
-    const rawTitle = contents.title
-    const title =
-      typeof rawTitle === 'string'
-        ? contents.titles
-          ? pluginText(contents.titles, rawTitle, locale)
-          : rawTitle
-        : rawTitle && typeof rawTitle === 'object'
-          ? pluginText(rawTitle, contents.name, locale)
-          : contents.name
-    return sanitizeLine(title || contents.name, LISTING_NAME_CHARS)
-  }
-
-  private async handlePluginReportInfo(pluginId: string): Promise<unknown> {
-    const [pluginsRes, activityRes] = await Promise.allSettled([
-      this.ctx.port.request('plugins.list', undefined),
-      this.ctx.port.request('plugins.activity', { pluginId }),
-    ])
-    const plugins =
-      pluginsRes.status === 'fulfilled' && Array.isArray(pluginsRes.value?.plugins)
-        ? (pluginsRes.value.plugins as InstalledKettuPlugin[])
-        : []
-    const plugin = plugins.find((item) => item?.id === pluginId) ?? null
-    if (!plugin) {
-      return {
-        action: 'publish.pluginReportInfo',
-        found: false,
-        info: null,
-      }
-    }
-    const entries =
-      activityRes.status === 'fulfilled' && Array.isArray(activityRes.value?.entries)
-        ? activityRes.value.entries
-        : []
-    const redactedActivity = reportActivity(entries)
-    const sourceKind =
-      plugin.source.kind === 'kettu' || plugin.source.kind === 'github'
-        ? plugin.source.kind
-        : 'local'
-    const repository = plugin.source.kind === 'github' ? repositoryAddress(plugin.source.url) : null
-    const info: WirePluginReportInfo = {
-      pluginId: plugin.id,
-      name: this.pluginDisplayName(plugin),
-      version: plugin.contents.version
-        ? sanitizeLine(plugin.contents.version, MAX_VERSION_CHARS)
-        : null,
-      sourceKind,
-      listingId:
-        plugin.source.kind === 'kettu' && LISTING_ID.test(plugin.source.id)
-          ? plugin.source.id
-          : null,
-      repository: repository ? sanitizeLine(repository, MAX_URL_CHARS) : null,
-      fingerprint:
-        typeof plugin.fingerprint === 'string' && SHA256_HEX_RE.test(plugin.fingerprint)
-          ? plugin.fingerprint
-          : null,
-      hasRecall: plugin.recall !== undefined,
-      activity: redactedActivity,
-    }
-    return {
-      action: 'publish.pluginReportInfo',
-      found: true,
-      info,
-    }
-  }
-
-  private async handleReportPlugin(
-    req: Extract<ParsedRequest, { action: 'publish.reportPlugin' }>,
-  ): Promise<unknown> {
-    this.requireCloud()
-    const listRes = await this.ctx.port.request('plugins.list', undefined)
-    const plugin =
-      (listRes?.plugins as InstalledKettuPlugin[] | undefined)?.find(
-        (item) => item?.id === req.pluginId,
-      ) ?? null
-    if (!plugin) throw new PreviewError('not_found')
-
-    let attachedActivity: PluginReportEntry[] = []
-    if (req.attachActivity) {
-      if (req.activity !== undefined) {
-        attachedActivity = req.activity
-      } else {
-        const actRes = await this.ctx.port
-          .request('plugins.activity', { pluginId: req.pluginId })
-          .catch(() => null)
-        attachedActivity = reportActivity(actRes?.entries ?? [])
-      }
-    }
-
-    try {
-      // Match upstream actions.ts::reportPlugin fallback for hosts without plugin recalls.
-      if (plugin.recall === undefined && plugin.source.kind === 'kettu') {
-        await this.ctx.port.request('market.reportCommunity', {
-          id: plugin.source.id,
-          message: req.reason,
-          category: req.category,
-        })
-      } else {
-        await this.ctx.port.request('plugins.report', {
-          pluginId: plugin.id,
-          category: req.category,
-          reason: req.reason,
-          ...(attachedActivity.length > 0 ? { activity: attachedActivity } : {}),
-        })
-      }
-      return {
-        action: 'publish.reportPlugin',
-        ok: true,
-        pluginId: req.pluginId,
-        submitted: true,
-        attachedCount: attachedActivity.length,
-      }
-    } catch (error) {
-      const domain = extractDomainFailure(error)
-      if (domain) {
-        return {
-          action: 'publish.reportPlugin',
-          ok: false,
-          errorCode: domain.code,
-          message: domain.message,
-        }
-      }
-      throw error
     }
   }
 
@@ -3712,8 +3322,6 @@ export class MarketPublish {
           return await this.handlePickCandidate(id, req.flowId, req.subpath)
         case 'publish.recheck':
           return await this.handleRecheck(id, req.flowId)
-        case 'publish.convert':
-          return await this.handleConvert(id, req)
         case 'publish.writeListing':
           return await this.handleWriteListing(id, req)
         case 'publish.writeListingText':
@@ -3813,10 +3421,6 @@ export class MarketPublish {
             throw error
           }
         }
-        case 'publish.pluginReportInfo':
-          return await this.handlePluginReportInfo(req.pluginId)
-        case 'publish.reportPlugin':
-          return await this.handleReportPlugin(req)
       }
     } catch (error) {
       if (error instanceof PreviewError) throw error

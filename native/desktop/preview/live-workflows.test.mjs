@@ -168,27 +168,14 @@ export async function verifyLiveWorkflows(
     approvedAt: null,
     origin: { kind: 'agent', sessionId: `sess-${SECRET}`, agentId: 'codex' },
   })
-  const pluginEntry = makeEntry({
-    id: 'plugin-flow',
-    source: 'plugin',
-    name: 'Plugin Flow',
-    origin: {
-      kind: 'plugin',
-      pluginId: 'acme-plugin',
-      name: 'plugin-flow',
-      plugin: 'Acme Plugin',
-    },
-  })
   store.set(approvedEntry.id, structuredClone(approvedEntry))
   store.set(pendingEntry.id, structuredClone(pendingEntry))
   store.set(agentOriginEntry.id, structuredClone(agentOriginEntry))
-  store.set(pluginEntry.id, structuredClone(pluginEntry))
 
   const texts = new Map([
     [approvedEntry.id, VALID_YAML],
     [pendingEntry.id, VALID_YAML],
     [agentOriginEntry.id, VALID_YAML],
-    [pluginEntry.id, VALID_YAML],
   ])
 
   const rawAgents = [
@@ -539,7 +526,6 @@ export async function verifyLiveWorkflows(
           }
           case 'market.communityInstalled':
             return {
-              plugins: [],
               standings: {
                 'listing-release-1': {
                   state: 'listed',
@@ -620,7 +606,7 @@ export async function verifyLiveWorkflows(
   // projects safely without leaking secrets, marks user-authored removable only.
   const listed = await service.handle(0, 1, { action: 'list' })
   assert.equal(listed.action, 'list')
-  assert.equal(listed.workflows.length, 4)
+  assert.equal(listed.workflows.length, 3)
   assert.equal('agents' in listed, false, 'list must not wait on or bundle agents')
   assert.equal('projects' in listed, false, 'list must not wait on or bundle projects')
   assert.equal(
@@ -630,7 +616,7 @@ export async function verifyLiveWorkflows(
   )
   assert.equal(listed.workflows.find((w) => w.id === 'feature-flow').removable, true)
   assert.equal(listed.workflows.find((w) => w.id === 'agent-flow').removable, true)
-  assert.equal(listed.workflows.find((w) => w.id === 'plugin-flow').removable, false)
+  assert.equal('pluginName' in listed.workflows[0], false)
   assert.ok(listed.defaultYaml.includes('format: 2'))
   const listedJson = JSON.stringify(listed)
   assert.ok(!listedJson.includes(SECRET), 'list leaked secret')
@@ -652,6 +638,83 @@ export async function verifyLiveWorkflows(
     code: 'request_failed',
   })
   malformedList = false
+
+  // Legacy external plugin workflows fail closed on both list and read; legacy built-in
+  // read-only workflows remain protected from edits and removal.
+  for (const [id, entry] of [
+    [
+      'legacy-plugin-flow',
+      makeEntry({
+        id: 'legacy-plugin-flow',
+        source: 'plugin',
+        origin: { kind: 'plugin', pluginName: 'legacy-pack' },
+      }),
+    ],
+    [
+      'legacy-plugin-origin',
+      makeEntry({
+        id: 'legacy-plugin-origin',
+        source: 'user',
+        origin: { kind: 'plugin', pluginName: 'legacy-pack' },
+      }),
+    ],
+  ]) {
+    store.set(id, entry)
+    texts.set(id, VALID_YAML)
+    try {
+      await assert.rejects(() => service.handle(0, 301, { action: 'list' }), {
+        name: 'PreviewError',
+        code: 'request_failed',
+      })
+      await assert.rejects(() => service.handle(0, 302, { action: 'read', workflowId: id }), {
+        name: 'PreviewError',
+        code: 'request_failed',
+      })
+    } finally {
+      store.delete(id)
+      texts.delete(id)
+    }
+  }
+
+  store.set(
+    'builtin-official-flow',
+    makeEntry({
+      id: 'builtin-official-flow',
+      source: 'official',
+      approval: 'official',
+      origin: null,
+    }),
+  )
+  texts.set('builtin-official-flow', VALID_YAML)
+  try {
+    const withOfficial = await service.handle(0, 303, { action: 'list' })
+    const officialItem = withOfficial.workflows.find((w) => w.id === 'builtin-official-flow')
+    assert.ok(officialItem)
+    assert.equal(officialItem.readOnly, true)
+    assert.equal(officialItem.removable, false)
+    assert.equal('pluginName' in officialItem, false)
+    await assert.rejects(
+      () =>
+        service.handle(0, 304, {
+          action: 'save',
+          workflowId: 'builtin-official-flow',
+          text: VALID_YAML,
+        }),
+      { name: 'PreviewError', code: 'operation_restricted' },
+    )
+    await assert.rejects(
+      () =>
+        service.handle(0, 305, {
+          action: 'remove',
+          workflowId: 'builtin-official-flow',
+          confirmed: true,
+        }),
+      { name: 'PreviewError', code: 'operation_restricted' },
+    )
+  } finally {
+    store.delete('builtin-official-flow')
+    texts.delete('builtin-official-flow')
+  }
 
   // 2. read: returns full reviewable YAML, verified SHA-256 hash, and structured summary.
   const readRes = await service.handle(0, 4, { action: 'read', workflowId: 'feature-flow' })
@@ -693,7 +756,7 @@ export async function verifyLiveWorkflows(
   assert.ok(badStruct.problems.length > 0)
   assert.equal(calls.length, callsBeforeValidate, 'validate must not call host')
 
-  // 4. save: supports upstream approve flag, keeps draft on invalid YAML, blocks plugin edit.
+  // 4. save: supports upstream approve flag, keeps draft on invalid YAML, blocks read-only edit.
   const callsBeforeBadSave = calls.length
   const badSave = await service.handle(0, 10, {
     action: 'save',
@@ -703,11 +766,6 @@ export async function verifyLiveWorkflows(
   assert.equal(badSave.saved, false)
   assert.ok(badSave.problems.length > 0)
   assert.equal(calls.length, callsBeforeBadSave, 'invalid YAML save must not overwrite host file')
-
-  await assert.rejects(
-    () => service.handle(0, 11, { action: 'save', workflowId: 'plugin-flow', text: VALID_YAML }),
-    { name: 'PreviewError', code: 'operation_restricted' },
-  )
 
   const created = await service.handle(0, 12, { action: 'save', text: VALID_YAML })
   assert.equal(created.saved, true)
@@ -1012,7 +1070,7 @@ export async function verifyLiveWorkflows(
   blockAgents = true
   blockProjects = true
   const callsBeforeDup = calls.length
-  const dupRes = await service.handle(0, 40, { action: 'duplicate', workflowId: 'plugin-flow' })
+  const dupRes = await service.handle(0, 40, { action: 'duplicate', workflowId: 'feature-flow' })
   assert.equal(dupRes.action, 'duplicate')
   assert.equal(dupRes.workflow.source, 'user')
   assert.equal(dupRes.workflow.removable, true)
@@ -1020,8 +1078,7 @@ export async function verifyLiveWorkflows(
   assert.equal(dupRes.workflow.usable, true)
   assert.ok(dupRes.text.includes('（副本）'))
 
-  // 9. remove: rejects explicit confirmed: false, allows omitting confirmed (for undo toast),
-  // allows non-plugin workflows, and blocks plugin workflows.
+  // 9. remove: rejects explicit confirmed: false, allows omitting confirmed (for undo toast).
   await assert.rejects(
     () =>
       service.handle(0, 41, {
@@ -1030,10 +1087,6 @@ export async function verifyLiveWorkflows(
         confirmed: false,
       }),
     { name: 'PreviewError', code: 'invalid_request' },
-  )
-  await assert.rejects(
-    () => service.handle(0, 42, { action: 'remove', workflowId: 'plugin-flow', confirmed: true }),
-    { name: 'PreviewError', code: 'operation_restricted' },
   )
   const removedAgent = await service.handle(0, 43, {
     action: 'remove',

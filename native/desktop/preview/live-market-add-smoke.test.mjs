@@ -355,22 +355,17 @@ export async function verifyUnifiedWizardSmoke({
     const marketSkills = new MarketSkills(ctx, settings)
 
     // -------------------------------------------------------------------------
-    // GPUI filters plugins before selection. The host still inspects the entire mixed folder.
+    // GPUI filters unsupported kinds before selection. The host still inspects the mixed folder.
     // -------------------------------------------------------------------------
     const localInspected = await marketAdd.handle(0, 1, {
       action: 'add.inspectLocal',
       path: dropDir,
     })
     assert.deepEqual(localInspected.items.map((item) => item.kind).sort(), [
-      'agent-plugin',
       'avatar-pack',
       'skill',
       'workflow',
     ])
-    const brokenLocal = localInspected.items.find((i) => !i.valid)
-    assert.ok(brokenLocal, 'invalid plugin is surfaced with valid=false')
-    assert.equal(brokenLocal.handle, null)
-    assert.ok(brokenLocal.problem)
 
     const dropAgain = await marketAdd.handle(0, 6, {
       action: 'add.inspectLocal',
@@ -404,18 +399,15 @@ export async function verifyUnifiedWizardSmoke({
     assert.ok(wfDisk.includes('Check PR Smoke'), 'workflow YAML persisted to workflows/ on disk')
 
     // -------------------------------------------------------------------------
-    // 2. Multi-package GitHub repository (2 plugins + skill + theme + workflow + invalid)
+    // 2. Multi-package GitHub repository (skill + theme + workflow; themes and agent-plugins excluded)
     // -------------------------------------------------------------------------
     const ghInspected = await marketAdd.handle(0, 10, {
       action: 'add.inspectGithub',
       url: 'github.com/acme/multi',
     })
-    assert.equal(ghInspected.items.length, 5)
+    assert.equal(ghInspected.items.length, 2)
     assert.ok(!ghInspected.items.some((item) => item.kind === 'theme'))
-    const ghPlugins = ghInspected.items.filter((i) => i.kind === 'agent-plugin' && i.valid)
-    assert.equal(ghPlugins.length, 2, 'both valid plugins discovered in multi-package repo')
-    const ghBroken = ghInspected.items.find((i) => !i.valid)
-    assert.ok(ghBroken && ghBroken.handle === null)
+    assert.ok(!ghInspected.items.some((item) => item.kind === 'agent-plugin'))
 
     // Install GitHub skill AND re-install (update) it to verify zero deadlock with saveSkill!
     const ghSkillItem = ghInspected.items.find((i) => i.kind === 'skill')

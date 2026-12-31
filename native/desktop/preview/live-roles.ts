@@ -10,10 +10,11 @@ import type {
   RoleSuggests,
   SaveKettuRoleParams,
 } from '@shared/agent-host'
-import { PLUGIN_ITEM_NAME } from '@shared/plugins'
 import type { ServiceContext } from './live-services'
 import { revealLocalPath } from './live-file-actions'
 import { PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
+
+const ROLE_ITEM_NAME = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,62}[A-Za-z0-9])?$/
 
 const ROLE_FILE_BYTES = 32 * 1024
 const ROLE_SLUG_MAX_CHARS = 64
@@ -41,10 +42,7 @@ const SUGGESTS_KEYS = new Set(['agent', 'model', 'effort'])
 const NEEDS_KEYS = new Set(['skills', 'mcp'])
 
 export interface WireRoleOrigin {
-  kind: 'user' | 'plugin'
-  pluginId?: string
-  pluginName?: string
-  pluginTitle?: string
+  kind: 'user'
 }
 
 export interface WireRole {
@@ -138,7 +136,7 @@ function parseSlug(value: unknown): string {
   if (
     trimmed.length === 0 ||
     trimmed.length > ROLE_SLUG_MAX_CHARS ||
-    !PLUGIN_ITEM_NAME.test(trimmed) ||
+    !ROLE_ITEM_NAME.test(trimmed) ||
     trimmed.includes('..')
   ) {
     throw new PreviewError('invalid_request')
@@ -319,21 +317,6 @@ function projectOrigin(raw: unknown): WireRoleOrigin {
   if (raw.kind === 'user') {
     return { kind: 'user' }
   }
-  if (raw.kind === 'plugin') {
-    if (
-      typeof raw.id !== 'string' ||
-      typeof raw.name !== 'string' ||
-      typeof raw.title !== 'string'
-    ) {
-      throw new PreviewError('request_failed')
-    }
-    return {
-      kind: 'plugin',
-      pluginId: normalizeSingleLine(raw.id).slice(0, 128),
-      pluginName: normalizeSingleLine(raw.name).slice(0, 128),
-      pluginTitle: normalizeSingleLine(raw.title).slice(0, 128),
-    }
-  }
   throw new PreviewError('request_failed')
 }
 
@@ -351,7 +334,7 @@ function projectRole(raw: unknown): WireRole {
   if (
     slug.length === 0 ||
     slug.length > ROLE_SLUG_MAX_CHARS ||
-    !PLUGIN_ITEM_NAME.test(slug) ||
+    !ROLE_ITEM_NAME.test(slug) ||
     slug.includes('..')
   ) {
     throw new PreviewError('request_failed')
@@ -403,7 +386,7 @@ export class RolesService {
     private readonly reveal = revealLocalPath,
   ) {}
 
-  // Resolve inside the local profile, never from a renderer path or a plugin's file name.
+  // Resolve inside the local profile, never from a renderer path or an external file name.
   // The folder may not exist until the first role has been saved.
   private async show(slug: string | undefined): Promise<void> {
     const profile = this.ctx.profile
@@ -475,7 +458,6 @@ export class RolesService {
       case 'save': {
         const current = await this.fetchList()
         const userRoles = current.filter((r) => r.origin.kind === 'user')
-        const pluginRoles = current.filter((r) => r.origin.kind === 'plugin')
 
         let inheritedNeeds: RoleNeeds | undefined
         let previousSlugForHost: string | undefined
@@ -488,9 +470,6 @@ export class RolesService {
           const targetPrev = req.previousSlug!
           const existing = userRoles.find((r) => r.slug === targetPrev)
           if (!existing) {
-            if (pluginRoles.some((r) => r.slug === targetPrev)) {
-              throw new PreviewError('operation_restricted')
-            }
             throw new PreviewError('not_found')
           }
           if (req.slug !== targetPrev && userRoles.some((r) => r.slug === req.slug)) {
@@ -555,9 +534,6 @@ export class RolesService {
         const current = await this.fetchList()
         const existing = current.find((r) => r.origin.kind === 'user' && r.slug === req.slug)
         if (!existing) {
-          if (current.some((r) => r.origin.kind === 'plugin' && r.slug === req.slug)) {
-            throw new PreviewError('operation_restricted')
-          }
           throw new PreviewError('not_found')
         }
 

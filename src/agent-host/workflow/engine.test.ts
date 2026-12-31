@@ -7508,35 +7508,6 @@ steps:
     h.engine.close()
   })
 
-  it('#6013: plugin-contributed workflow tasks persist workflowSource=plugin and survive reload', async () => {
-    const h = await harness({
-      known: { mcp: ['docs'], skills: ['review-kit'] },
-    })
-    const pluginWorkflowId = await h.library.installPlugin(TOOLS, {
-      kind: 'plugin',
-      pluginId: 'plug-demo',
-      name: 'research',
-      plugin: 'Demo Plugin',
-    })
-    const entry = (await h.library.list()).find((item) => item.id === pluginWorkflowId)
-    expect(entry?.source).toBe('plugin')
-    await h.library.approve(pluginWorkflowId, entry!.hash)
-
-    const task = await h.start(pluginWorkflowId)
-    const persisted = h.store.get(task.id)
-    expect(persisted?.workflowSource).toBe('plugin')
-    expect(taskRecordOf(structuredClone(persisted))?.workflowSource).toBe('plugin')
-
-    const reloaded = await harness({
-      stored: persisted ? [taskRecordOf(structuredClone(persisted))!] : [],
-      known: { mcp: ['docs'], skills: ['review-kit'] },
-    })
-    expect(reloaded.engine.list().map((item) => item.id)).toEqual([task.id])
-    expect(reloaded.store.get(task.id)?.workflowSource).toBe('plugin')
-    reloaded.engine.close()
-    h.engine.close()
-  })
-
   it('#6014: relocates branch worktree file deliverables to the retained main worktree before cleanup', async () => {
     const gitFixture = makeGitRepoFixture('kettu-wf-deliverable-')
     const h = await harness({
@@ -12411,7 +12382,7 @@ steps:
   - id: ship
     name: Ship
     prompt: Ship it.
-    role: release:shipper
+    role: user:shipper
     host: mac-mini
     outcomes:
       - name: Done
@@ -12426,10 +12397,7 @@ describe('looking for missing roles before a start (#8623)', () => {
     suggests: {},
     origin: { kind: 'user' },
   })
-  const shipper: KettuRole = {
-    ...userRole('shipper'),
-    origin: { kind: 'plugin', id: 'p1', name: 'release', title: 'Release' },
-  }
+  const shipper: KettuRole = userRole('shipper')
 
   /** `remote` is what the paired computer answers when asked for its roles. */
   async function rolesHarness(
@@ -12521,14 +12489,14 @@ describe('looking for missing roles before a start (#8623)', () => {
       undefined,
       'reviewer',
       undefined,
-      'release:shipper',
+      'user:shipper',
     ])
     const kept = await h.library.resolve(workflowId)
     expect(kept.workflow.steps.map((step) => step.role)).toEqual([
       undefined,
       'Codex',
       'Codex',
-      'release:shipper',
+      'user:shipper',
     ])
   })
 
@@ -12573,7 +12541,7 @@ describe('looking for missing roles before a start (#8623)', () => {
       const { h, worktrees, params } = await rolesHarness([], { ok: true, data: [] })
       const start = h.engine.start(params, { sessionId })
       await expect(start).rejects.toThrow(
-        /Codex \(Plan and Check\).*release:shipper \(Ship on mac-mini\)/,
+        /Codex \(Plan and Check\).*user:shipper \(Ship on mac-mini\)/,
       )
       await h.settle()
       expect(h.created).toEqual([])

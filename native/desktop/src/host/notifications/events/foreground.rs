@@ -5,9 +5,8 @@ use super::*;
 use crate::{
     actions::DetailStatus,
     shell::toasts::{Card, Source},
-    ui::row,
 };
-use gpui::{Div, prelude::*, px};
+use gpui::prelude::*;
 use std::{
     sync::atomic::AtomicU64,
     time::{Duration, Instant},
@@ -336,23 +335,6 @@ impl Workbench {
             app.open_foreground_notice(serial, &target, kind, is_reminder, window, cx);
         }));
         Some(card)
-    }
-
-    pub(crate) fn render_island_plugins(&self, width: f32, cx: &mut Context<Self>) -> Option<Div> {
-        let lines = self.collect_island_plugin_lines();
-        if lines.is_empty() {
-            return None;
-        }
-        let card_width = (width - 48.).clamp(160., 360.);
-        Some(
-            row()
-                .absolute()
-                .left_0()
-                .right_0()
-                .bottom(px(32.))
-                .justify_center()
-                .child(self.render_island_plugin_lines(lines, card_width, cx)),
-        )
     }
 }
 

@@ -58,8 +58,8 @@ export const MAX_BOT_TOOLS = 200
 const MAX_ID = 512
 const MAX_NAME = 200
 
-const SKILL_SOURCES: readonly string[] = ['catalog', 'github', 'local', 'kettu', 'plugin']
-const SERVER_SOURCES: readonly string[] = ['registry', 'manual', 'kettu', 'plugin']
+const SKILL_SOURCES: readonly string[] = ['catalog', 'github', 'local', 'kettu']
+const SERVER_SOURCES: readonly string[] = ['registry', 'manual', 'kettu']
 
 const isText = (value: unknown, max: number): value is string =>
   typeof value === 'string' && value.length > 0 && value.length <= max
@@ -293,8 +293,7 @@ export function botToolTitle(item: Pick<BotToolItem, 'name' | 'title'>): string 
 
 /**
  * What leaves the computer as a Bot lets go of `items`: those only chosen Bots carry that no other
- * Bot lists. One made by hand or by the Bot stays, as its files may be nowhere else, and so does a
- * plugin's, which goes with its plugin.
+ * Bot lists. One made by hand or by the Bot stays, as its files may be nowhere else.
  */
 export function uninstalledWith(
   items: readonly BotToolItem[],
@@ -304,7 +303,6 @@ export function uninstalledWith(
   files = false,
 ): BotToolItem[] {
   return items.filter((item) => {
-    if (item.source === 'plugin') return false
     if (!files && (item.via === 'self' || item.source === 'local')) return false
     const list: readonly (MarketServer | MarketSkill)[] =
       item.kind === 'skill' ? library.skills : library.mcp

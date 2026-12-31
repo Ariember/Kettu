@@ -10,13 +10,11 @@ use crate::catalog::widgets::{
     BtnSize, BtnVariant, PillTone, button_base, card_surface, item_tile, item_tile_sized,
     kettu_input, status_pill, text_medium, toggle_switch, verified_badge,
 };
-use crate::host::live as host_live;
 use crate::market_live::ExtensionPanel;
 use crate::ui::{Theme, col, icon, row, scrollbar, test_target};
 
 use super::{
-    BusyAction, NativeExtOverview, OwnHarnessFilter, WireAgentOwnPluginDetail,
-    WireNativeExtSettings, WireNativePlugin, nativeext_error_label,
+    BusyAction, NativeExtOverview, WireNativeExtSettings, WireNativePlugin, nativeext_error_label,
 };
 
 fn tile_for_native_plugin(plugin: &WireNativePlugin) -> TileBrand {
@@ -310,13 +308,11 @@ impl Workbench {
         let t = self.theme;
         let filter_input = self.ensure_nativeext_filter_input(window, cx);
         let query = filter_input.read(cx).value().trim().to_lowercase();
-        let harness_filter = self.live_market.nativeext.harness_filter;
         let overview = self.live_market.nativeext.overview.clone();
         let overview_loading = self.live_market.nativeext.overview_loading;
         let overview_error = self.live_market.nativeext.overview_error.clone();
         let action_error = self.live_market.nativeext.action_error.clone();
         let checking_all = self.live_market.nativeext.checking_all_updates;
-        let own_refreshing = self.live_market.nativeext.own_refreshing;
         let local_available = overview.as_ref().is_some_and(|o| o.local_available);
 
         let header = row()
@@ -334,20 +330,17 @@ impl Workbench {
                     .child(
                         div()
                             .text_size(px(20.))
-                            .font_weight(text_medium(t.tr(
-                                "Native & agent plugins",
-                                "原生扩展与智能体插件",
-                            )))
+                            .font_weight(text_medium(t.tr("Native extensions", "原生扩展")))
                             .text_color(t.c("shell-ink"))
-                            .child(t.tr("Native & agent plugins", "原生扩展与智能体插件")),
+                            .child(t.tr("Native extensions", "原生扩展")),
                     )
                     .child(
                         div()
                             .text_size(px(13.))
                             .text_color(t.c("shell-muted"))
                             .child(t.tr(
-                                "Signed Tier 3 native helpers on this computer, plus plugins already configured in Claude Code and Codex.",
-                                "管理本机已签名的 Tier 3 原生扩展，并查看 Claude Code 与 Codex 已有插件。",
+                                "Signed Tier 3 native helpers on this computer.",
+                                "管理本机已签名的 Tier 3 原生扩展。",
                             )),
                     ),
             )
@@ -370,7 +363,9 @@ impl Workbench {
                                 BtnSize::Sm,
                                 t,
                             )
-                            .when(checking_all, |b| b.opacity(0.55).cursor_default().tab_stop(false))
+                            .when(checking_all, |b| {
+                                b.opacity(0.55).cursor_default().tab_stop(false)
+                            })
                             .when(!checking_all, |btn| {
                                 btn.on_click(cx.listener(|this, _, _, cx| {
                                     this.request_nativeext_check_updates(None, cx);
@@ -388,47 +383,29 @@ impl Workbench {
                             BtnSize::Sm,
                             t,
                         )
-                        .when(overview_loading, |b| b.opacity(0.55).cursor_default().tab_stop(false))
+                        .when(overview_loading, |b| {
+                            b.opacity(0.55).cursor_default().tab_stop(false)
+                        })
                         .when(!overview_loading, |btn| {
                             btn.on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_market_nativeext(true, cx);
+                                this.refresh_market_nativeext(cx);
                             }))
                         }),
                     ),
             );
 
-        let filter_bar = row()
-            .w_full()
-            .flex_wrap()
-            .items_center()
-            .gap(px(8.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(if narrow { 180. } else { 260. }))
-                    .child(kettu_input(
-                        &filter_input,
-                        Some("Search01Icon"),
-                        true,
-                        32.,
-                        t,
-                    )),
-            )
-            .child(crate::settings::controls::segmented_small(
-                t,
-                "nativeext-harness",
-                harness_filter,
-                &[
-                    (OwnHarnessFilter::All, t.tr("All", "全部")),
-                    (OwnHarnessFilter::ClaudeCode, "Claude Code"),
-                    (OwnHarnessFilter::Codex, "Codex"),
-                ],
-                cx,
-                |this, value, _, cx| {
-                    this.live_market.nativeext.harness_filter = value;
-                    cx.notify();
-                },
-            ));
+        let filter_bar = row().w_full().flex_wrap().items_center().gap(px(8.)).child(
+            div()
+                .flex_1()
+                .min_w(px(if narrow { 180. } else { 260. }))
+                .child(kettu_input(
+                    &filter_input,
+                    Some("Search01Icon"),
+                    true,
+                    32.,
+                    t,
+                )),
+        );
 
         let mut content = col().w_full().gap(px(18.)).child(header).child(filter_bar);
 
@@ -482,7 +459,7 @@ impl Workbench {
                                 t,
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.request_nativeext_overview(false, cx);
+                                this.request_nativeext_overview(cx);
                                 cx.notify();
                             })),
                         ),
@@ -497,10 +474,7 @@ impl Workbench {
                         .text_size(px(13.))
                         .text_color(t.c("shell-muted"))
                         .child(if overview_loading {
-                            t.tr(
-                                "Loading native extensions and agent plugins…",
-                                "正在加载原生扩展与智能体插件…",
-                            )
+                            t.tr("Loading native extensions…", "正在加载原生扩展…")
                         } else {
                             t.tr(
                                 "Connect to the local host to view native extensions.",
@@ -511,17 +485,7 @@ impl Workbench {
             );
         };
 
-        content = content
-            .child(self.render_tier3_section(&ov, &query, narrow, cx))
-            .child(self.render_own_plugins_section(
-                &ov,
-                &query,
-                harness_filter,
-                own_refreshing,
-                cx,
-            ));
-
-        content
+        content.child(self.render_tier3_section(&ov, &query, narrow, cx))
     }
 
     pub(crate) fn native_market_matches(
@@ -878,155 +842,6 @@ impl Workbench {
             .child(action_end)
     }
 
-    fn render_own_plugins_section(
-        &self,
-        ov: &NativeExtOverview,
-        query: &str,
-        harness_filter: OwnHarnessFilter,
-        refreshing: bool,
-        cx: &mut gpui::Context<Self>,
-    ) -> Div {
-        let t = self.theme;
-        let filtered: Vec<&WireAgentOwnPluginDetail> = ov
-            .own_plugins
-            .iter()
-            .filter(|p| match harness_filter {
-                OwnHarnessFilter::All => true,
-                OwnHarnessFilter::ClaudeCode => p.harness == "claude-code",
-                OwnHarnessFilter::Codex => p.harness == "codex",
-            })
-            .filter(|p| {
-                matches_query(&p.id, query)
-                    || matches_query(&p.name, query)
-                    || p.marketplace
-                        .as_deref()
-                        .is_some_and(|m| matches_query(m, query))
-                    || matches_query(&p.agent_name, query)
-                    || p.project_label
-                        .as_deref()
-                        .is_some_and(|l| matches_query(l, query))
-            })
-            .collect();
-
-        let header = row()
-            .w_full()
-            .flex_wrap()
-            .justify_between()
-            .items_center()
-            .gap(px(8.))
-            .child(section_heading(
-                t.tr("Agent plugins (read-only)", "智能体已有插件（只读）"),
-                Some(filtered.len()),
-                t,
-            ))
-            .child(
-                button_base(
-                    "nativeext-refresh-own",
-                    if refreshing {
-                        t.tr("Refreshing…", "刷新中…")
-                    } else {
-                        t.tr("Refresh list", "刷新列表")
-                    },
-                    Some("RefreshIcon"),
-                    BtnVariant::Ghost,
-                    BtnSize::Xs,
-                    t,
-                )
-                .when(!refreshing, |btn| {
-                    btn.on_click(cx.listener(|this, _, _, cx| {
-                        this.request_nativeext_refresh_own(cx);
-                        cx.notify();
-                    }))
-                }),
-            );
-
-        let mut sec = col().w_full().gap(px(10.)).child(header).child(
-            div()
-                .text_size(px(12.5))
-                .text_color(t.c("shell-muted"))
-                .child(t.tr(
-                    "Listed directly from Claude Code and Codex. Oinas no longer modifies harness-owned plugins; manage them in Claude Code or Codex.",
-                    "直接读取自 Claude Code 与 Codex 的已有插件。Oinas 仅列出而不修改智能体自带插件，请在对应智能体中管理。",
-                )),
-        );
-
-        if let Some(err) = ov.own_plugins_error.as_deref() {
-            sec = sec.child(
-                card_surface(t).p(px(12.)).child(
-                    row()
-                        .gap(px(8.))
-                        .child(icon("AlertCircleIcon", 14., t.c("tone-red")))
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .text_color(t.c("tone-red"))
-                                .child(nativeext_error_label(err, t)),
-                        ),
-                ),
-            );
-        }
-
-        for err in &ov.own_plugin_errors {
-            let msg = if t.zh {
-                format!("无法读取 {} 的插件：{}", err.agent_name, err.message)
-            } else {
-                format!(
-                    "Couldn't read {}'s plugins: {}",
-                    err.agent_name, err.message
-                )
-            };
-            sec = sec.child(
-                row()
-                    .w_full()
-                    .p(px(10.))
-                    .gap(px(8.))
-                    .rounded(px(9.))
-                    .bg(t.c("tone-amber-fill"))
-                    .border_1()
-                    .border_color(t.c("tone-amber-edge"))
-                    .child(icon("Alert02Icon", 14., t.c("tone-amber")))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(12.))
-                            .text_color(t.c("tone-amber"))
-                            .child(msg),
-                    ),
-            );
-        }
-
-        if filtered.is_empty() {
-            return sec.child(
-                card_surface(t).p(px(16.)).child(
-                    div()
-                        .text_size(px(12.5))
-                        .text_color(t.c("shell-muted"))
-                        .child(
-                            if query.is_empty() && harness_filter == OwnHarnessFilter::All {
-                                t.tr(
-                                    "No Claude Code or Codex plugins were detected on this host.",
-                                    "当前宿主机未检测到 Claude Code 或 Codex 已安装的自带插件。",
-                                )
-                            } else {
-                                t.tr(
-                                    "No agent plugins match the current filter.",
-                                    "当前筛选条件下没有匹配的智能体插件。",
-                                )
-                            },
-                        ),
-                ),
-            );
-        }
-
-        let list = card_surface(t).overflow_hidden().children(
-            filtered
-                .into_iter()
-                .enumerate()
-                .map(|(idx, p)| render_own_plugin_detail_row(p, idx > 0, t)),
-        );
-        sec.child(list)
-    }
-
     fn render_nativeext_plugin_home(
         &self,
         plugin_id: &str,
@@ -1043,7 +858,7 @@ impl Workbench {
                 row()
                     .id("nativeext-home-back")
                     .role(gpui::Role::Button)
-                    .aria_label(t.tr("Native & agent plugins", "原生扩展与智能体插件"))
+                    .aria_label(t.tr("Native extensions", "原生扩展"))
                     .h(px(28.))
                     .px(px(8.))
                     .ml(px(-6.))
@@ -1061,7 +876,7 @@ impl Workbench {
                     .focusable()
                     .tab_stop(true)
                     .focus_visible(move |s| s.bg(t.c("bg-selected")))
-                    .child(t.tr("Native & agent plugins", "原生扩展与智能体插件")),
+                    .child(t.tr("Native extensions", "原生扩展")),
             );
 
         let back_bar = self.live_market.nativeext.from_overview.then_some(back_bar);
@@ -2533,91 +2348,4 @@ fn settings_row(
                 ),
         )
         .child(control)
-}
-
-fn render_own_plugin_detail_row(
-    plugin: &WireAgentOwnPluginDetail,
-    has_top_border: bool,
-    t: Theme,
-) -> Div {
-    let mark = host_live::mark(&plugin.agent_id);
-    let harness_label = if plugin.harness == "codex" {
-        "Codex"
-    } else {
-        "Claude Code"
-    };
-    let scope_label = match plugin.scope.as_str() {
-        "project" => t.tr("Project", "项目级"),
-        "local" => t.tr("Local", "本地级"),
-        _ => t.tr("User", "用户级"),
-    };
-    let mut meta_parts = vec![
-        if plugin.agent_name.is_empty() {
-            harness_label.to_owned()
-        } else {
-            plugin.agent_name.clone()
-        },
-        scope_label.to_owned(),
-    ];
-    if let Some(proj) = plugin.project_label.as_deref() {
-        meta_parts.push(proj.to_owned());
-    }
-
-    row()
-        .w_full()
-        .min_h(px(54.))
-        .px(px(14.))
-        .py(px(10.))
-        .gap(px(12.))
-        .items_center()
-        .when(has_top_border, |el| {
-            el.border_t_1().border_color(t.c("border-subtle"))
-        })
-        .child(icon(mark, 16., t.c("shell-ink")))
-        .child(
-            col()
-                .flex_1()
-                .min_w_0()
-                .gap(px(3.))
-                .child(
-                    row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(13.))
-                                .font_weight(text_medium(&plugin.name))
-                                .text_color(t.c("shell-ink"))
-                                .child(plugin.name.clone()),
-                        )
-                        .when_some(plugin.marketplace.as_ref(), |el, market| {
-                            el.child(status_pill(t, format!("@{market}"), PillTone::Neutral))
-                        })
-                        .child(status_pill(
-                            t,
-                            if plugin.enabled {
-                                t.tr("On", "开启")
-                            } else {
-                                t.tr("Off", "关闭")
-                            },
-                            if plugin.enabled {
-                                PillTone::Ok
-                            } else {
-                                PillTone::Neutral
-                            },
-                        ))
-                        .when_some(plugin.version.as_ref(), |el, v| {
-                            el.child(status_pill(t, format!("v{v}"), PillTone::Neutral))
-                        }),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(12.))
-                        .text_color(t.c("shell-muted"))
-                        .child(meta_parts.join(" · ")),
-                ),
-        )
 }

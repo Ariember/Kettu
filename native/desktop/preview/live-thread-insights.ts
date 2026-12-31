@@ -1,7 +1,7 @@
 // Session-scoped thread insights service for GPUI `--live` mode (service channel: `insights`).
 // Covers upstream `sessions.pageWindow`, `sessions.entry`, `sessions.modelRequestsOverview`,
 // `sessions.outputs`, `sessions.outline` / `sessions.outlineTitles`, `sessions.translateThought`,
-// `sessions.usages`, `sessions.contextEstimates`, and `sessions.sendOriginal` with strict row/handle
+// `sessions.usages`, and `sessions.contextEstimates` with strict row/handle
 // binding, secret redaction, bounded wire payloads, and live invalidation events.
 import {
   THOUGHT_TRANSLATE_MAX_CHARS,
@@ -21,7 +21,6 @@ import type {
   RequestsSource,
 } from '@shared/model-requests'
 import { PortRequestError } from '@shared/port-rpc'
-import { splitPrompt } from '@shared/prompt-blocks'
 import {
   hasToolDigest,
   isToolContentDigest,
@@ -35,7 +34,6 @@ import {
   type ThreadEntry,
   type UserContent,
 } from '@shared/thread'
-import { isPluginRewritten, type PluginRewritten } from '@shared/thread-plugins'
 import type { ServiceContext } from './live-services'
 import {
   messageAnchor,
@@ -80,7 +78,6 @@ const MAX_ENTRY_TEXT_CHARS = 24_000
 const MAX_RAW_INPUT_CHARS = 8_000
 const MAX_DIFF_SIDE_CHARS = 8_000
 const MAX_TRANSLATION_CHARS = 32_000
-const MAX_REWRITTEN_CHARS = 12_000
 const MAX_URL_CHARS = 512
 
 const VALID_SOURCES = new Set<RequestsSource>([
@@ -105,17 +102,6 @@ const HOST_ERROR_CODES: Readonly<Record<string, SafeErrorCode>> = {
   conflict: 'conflict',
 }
 
-export interface WirePluginAuthor {
-  pluginId: string
-  plugin: string
-}
-
-export interface WireRewritten {
-  by: WirePluginAuthor[]
-  original: string
-  sentText: string
-}
-
 export type WireInsightEntryKind =
   'user' | 'agent' | 'thought' | 'tool' | 'plan' | 'notice' | 'other'
 
@@ -132,7 +118,6 @@ export interface WireInsightEntry {
   streaming?: boolean
   durationMs?: number
   at?: number
-  rewritten?: WireRewritten
 }
 
 export interface WirePageWindowResult {
@@ -171,7 +156,6 @@ export interface WireFullEntry {
   translatable: boolean
   durationMs?: number
   at?: number
-  rewritten?: WireRewritten
   contentItems: WireFullContentItem[]
   locations: { path: string; line?: number }[]
   truncated: boolean
@@ -343,14 +327,6 @@ export interface WireContextEstimatesResult {
   estimates: WireContextEstimates | null
 }
 
-export interface WireSendOriginalResult {
-  action: 'sendOriginal'
-  handle: string
-  entryId: string
-  anchor: string
-  sent: boolean
-}
-
 export type WireInsightsResult =
   | WirePageWindowResult
   | WireEntryResult
@@ -361,7 +337,6 @@ export type WireInsightsResult =
   | WireTranslateThoughtResult
   | WireUsagesResult
   | WireContextEstimatesResult
-  | WireSendOriginalResult
 
 type InsightsRequest =
   | {
@@ -395,12 +370,6 @@ type InsightsRequest =
     }
   | { action: 'usages'; handles?: string[] }
   | { action: 'contextEstimates'; handle?: string }
-  | {
-      action: 'sendOriginal'
-      handle?: string
-      entryId?: string
-      anchor?: string
-    }
 
 interface ResolvedSession {
   id: string
@@ -690,21 +659,6 @@ function parseRequest(data: unknown): InsightsRequest {
       }
       return { action: 'usages', handles }
     }
-    case 'sendOriginal': {
-      assertAllowedKeys(data, ['handle', 'entryId', 'anchor'])
-      const handle = parseOptionalHandle(data.handle)
-      const entryId = parseOptionalEntryId(data.entryId)
-      const anchor = parseOptionalAnchor(data.anchor)
-      if (entryId === undefined && anchor === undefined) {
-        throw new PreviewError('invalid_entry')
-      }
-      return {
-        action: 'sendOriginal',
-        ...(handle !== undefined ? { handle } : {}),
-        ...(entryId !== undefined ? { entryId } : {}),
-        ...(anchor !== undefined ? { anchor } : {}),
-      }
-    }
     default:
       throw new PreviewError('invalid_request')
   }
@@ -721,25 +675,6 @@ function userContentPlainText(content: readonly UserContent[] | undefined): stri
   return parts.join('\n\n')
 }
 
-function projectRewritten(
-  rewritten: PluginRewritten | undefined,
-  content: readonly UserContent[] | undefined,
-): WireRewritten | undefined {
-  if (!isPluginRewritten(rewritten)) return undefined
-  const by: WirePluginAuthor[] = rewritten.by.slice(0, 8).map((item) => ({
-    pluginId: safeLine(item.pluginId, 128),
-    plugin: safeLine(item.plugin, 128) || safeLine(item.pluginId, 128),
-  }))
-  const joined = userContentPlainText(content)
-  const sent = splitPrompt(joined)
-  const sentRaw = `${sent.command}${sent.text}`
-  return {
-    by,
-    original: safeBlock(rewritten.original, MAX_REWRITTEN_CHARS).text,
-    sentText: safeBlock(sentRaw, MAX_REWRITTEN_CHARS).text,
-  }
-}
-
 function projectWindowEntry(
   raw: ThreadEntry | DigestedThreadEntry,
   sessionId: string,
@@ -754,7 +689,6 @@ function projectWindowEntry(
     case 'user': {
       const content = Array.isArray(raw.content) ? raw.content : []
       const text = safeBlock(userContentPlainText(content), MAX_BODY_CHARS).text
-      const rewritten = projectRewritten(raw.rewritten, content)
       return {
         entryId,
         anchor,
@@ -763,7 +697,6 @@ function projectWindowEntry(
         hasDigest: false,
         translatable: false,
         ...(at !== undefined ? { at } : {}),
-        ...(rewritten ? { rewritten } : {}),
       }
     }
     case 'agent': {
@@ -1025,7 +958,6 @@ function projectFullEntry(
     translatable: base.translatable,
     ...(base.durationMs !== undefined ? { durationMs: base.durationMs } : {}),
     ...(base.at !== undefined ? { at: base.at } : {}),
-    ...(base.rewritten ? { rewritten: base.rewritten } : {}),
     contentItems,
     locations,
     truncated,
@@ -1931,26 +1863,6 @@ export class ThreadInsightsService {
     }
   }
 
-  private async handleSendOriginal(
-    rowId: number,
-    req: Extract<InsightsRequest, { action: 'sendOriginal' }>,
-  ): Promise<WireSendOriginalResult> {
-    const target = this.resolveTarget(rowId, req.handle, false)
-    const { entryId, anchor } = await this.resolveEntryId(target.id, req.entryId, req.anchor)
-    await this.ctx.port.request('sessions.sendOriginal', {
-      sessionId: target.id,
-      entryId,
-    })
-    this.verifyStillValid(rowId, req.handle, target.id, false)
-    return {
-      action: 'sendOriginal',
-      handle: target.handle,
-      entryId,
-      anchor,
-      sent: true,
-    }
-  }
-
   async handle(id: number, token: number, data: unknown): Promise<WireInsightsResult> {
     if (this.closed) throw new PreviewError('request_failed')
     const rowId = parseRowId(id)
@@ -1976,8 +1888,6 @@ export class ThreadInsightsService {
           return await this.handleUsages(rowId, req)
         case 'contextEstimates':
           return await this.handleContextEstimates(rowId, req)
-        case 'sendOriginal':
-          return await this.handleSendOriginal(rowId, req)
       }
     } catch (error) {
       throw mapHostError(error)

@@ -1,9 +1,11 @@
-// Isolated unit tests for `native/desktop/preview/live-remote-tunnels.ts`.
-// Uses only in-memory doubles (fake MuxStream, fake loopback server, fake RemoteHub):
-// never binds real network sockets or connects to any external host.
+// Isolated unit and loopback Data Lane tests for `native/desktop/preview/live-remote-tunnels.ts`.
+// Exercises in-memory doubles plus an ephemeral local 127.0.0.1 loopback echo chain over
+// real ClientForwardsManager + StreamMux + DataLaneRouter + UserForwardsService without any external network.
 import assert from 'node:assert/strict'
+import { Buffer } from 'node:buffer'
 import console from 'node:console'
 import { EventEmitter } from 'node:events'
+import net from 'node:net'
 import path from 'node:path'
 import process from 'node:process'
 import { runnerImport as viteRunnerImport } from 'vite'
@@ -42,6 +44,24 @@ const {
   module: { PortRequestError },
 } = await runnerImport(
   path.resolve(import.meta.dirname, '../../../src/shared/port-rpc.ts'),
+  options,
+)
+const {
+  module: { StreamMux },
+} = await runnerImport(
+  path.resolve(import.meta.dirname, '../../../src/shared/remote/stream-mux.ts'),
+  options,
+)
+const {
+  module: { DataLaneRouter },
+} = await runnerImport(
+  path.resolve(import.meta.dirname, '../../../src/remote-host/data-lane.ts'),
+  options,
+)
+const {
+  module: { UserForwardsService },
+} = await runnerImport(
+  path.resolve(import.meta.dirname, '../../../src/remote-host/user-forwards.ts'),
   options,
 )
 
@@ -512,7 +532,50 @@ try {
   for (const fn of subscribers) fn({ type: 'closed', hostId: HOST_A })
   assert.equal(service.listClientTunnels(HOST_A).length, 0)
 
-  // 8. End-to-end LiveServices + live-protocol wiring for the desktop-local `tunnels` service.
+  // 8. Per-host isolation: listClientTunnels() aggregates across hosts and resync only drops its host.
+  stateByHost[HOST_B].settings.remote.allowUserForwards = true
+  try {
+    const openedA = await service.handle(
+      { action: 'hostTunnels', hostId: HOST_A, generation: 3, op: 'openTunnel', target: '5173' },
+      shown,
+    )
+    const openedB = await service.handle(
+      { action: 'hostTunnels', hostId: HOST_B, generation: 2, op: 'openTunnel', target: '3000' },
+      shown,
+    )
+    assert.equal(service.listClientTunnels().length, 2)
+    assert.equal(service.listClientTunnels(HOST_A).length, 1)
+    assert.equal(service.listClientTunnels(HOST_B).length, 1)
+    assert.equal(openedA.opened.hostId, HOST_A)
+    assert.equal(openedB.opened.hostId, HOST_B)
+
+    for (const fn of subscribers) fn({ type: 'resync', hostId: HOST_A })
+    assert.equal(service.listClientTunnels(HOST_A).length, 0)
+    assert.equal(service.listClientTunnels(HOST_B).length, 1)
+    assert.equal(service.listClientTunnels().length, 1)
+
+    await service.handle(
+      {
+        action: 'hostTunnels',
+        hostId: HOST_B,
+        generation: 2,
+        op: 'closeTunnel',
+        tunnelId: openedB.opened.id,
+      },
+      shown,
+    )
+    assert.equal(service.listClientTunnels().length, 0)
+  } finally {
+    stateByHost[HOST_B].settings.remote.allowUserForwards = false
+  }
+
+  // 9. In-flight openTunnel cancellation on connection reset (resync/closed) & generation fencing.
+  await verifyInFlightResetAndGenerationIsolation()
+
+  // 10. Real Data Lane `core:forward` + `core:ports` call chain over StreamMux + UserForwardsService.
+  await verifyRealCoreForwardLoopbackChain()
+
+  // 11. End-to-end LiveServices + live-protocol wiring for the desktop-local `tunnels` service.
   await withHostModules(verifyTunnelRouting, {
     define: kernelOverride ? { __KETTU_KERNEL_FILE__: JSON.stringify(kernelOverride) } : undefined,
     plugins: [
@@ -530,6 +593,366 @@ try {
   console.log('Live remote tunnels & loopback port discovery tests passed.')
 } finally {
   service.close()
+}
+
+function createDeferred() {
+  let resolve
+  let reject
+  const promise = new Promise((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+async function verifyInFlightResetAndGenerationIsolation() {
+  let generation = 3
+  let deferredProbe = null
+  let capturedSignal = null
+  let deferredBindReady = null
+  let deferredBindRelease = null
+  const resetListeners = new Set()
+  const localServers = []
+
+  const settings = structuredClone(DEFAULT_SETTINGS)
+  settings.remote.allowUserForwards = true
+  settings.remote.allowLanForwards = false
+
+  const resetHub = {
+    settingsGeneration(hostId) {
+      return hostId === HOST_A ? generation : null
+    },
+    viaOfHost() {
+      return 'direct'
+    },
+    dataControlPort(hostId) {
+      assert.equal(hostId, HOST_A)
+      const genAtPort = generation
+      return {
+        generation: genAtPort,
+        async info() {
+          return { name: HOST_A, version: '1.0.0', platform: 'linux', remoteDataControl: true }
+        },
+        async settingsGet() {
+          return hostSettingsPart(settings)
+        },
+        async settingsUpdate() {
+          return hostSettingsPart(settings)
+        },
+        async forwardsStatus() {
+          return { enabled: true, activeTunnels: [] }
+        },
+        async disconnectAllForwards() {
+          return { enabled: true, activeTunnels: [] }
+        },
+        async listHostPorts() {
+          return []
+        },
+        async inboxStatus() {
+          throw new Error('not used')
+        },
+      }
+    },
+    async openDataStream() {
+      throw new Error('must use openDataStreamForGeneration')
+    },
+    async openDataStreamForGeneration(hostId, gen, _target, _meta, opts) {
+      assert.equal(hostId, HOST_A)
+      capturedSignal = opts?.signal ?? null
+      if (deferredProbe) return deferredProbe.promise
+      if (gen !== generation) {
+        throw new PortRequestError({ code: 'unavailable', message: 'stale generation' })
+      }
+      return createMockMuxStream()
+    },
+    subscribe(listener) {
+      resetListeners.add(listener)
+      return () => resetListeners.delete(listener)
+    },
+  }
+
+  let bindCalls = 0
+  const resetService = new LiveRemoteTunnelsService(resetHub, {
+    listenLoopback: async (requestedPort) => {
+      bindCalls += 1
+      const bound = await mockListenLoopback(requestedPort)
+      localServers.push(bound.server)
+      if (deferredBindReady && deferredBindRelease) {
+        deferredBindReady.resolve()
+        await deferredBindRelease.promise
+      }
+      return bound
+    },
+  })
+
+  try {
+    // 9a. resync during preflight aborts AbortSignal, rejects with session_closed, and never binds.
+    deferredProbe = createDeferred()
+    const inFlightPreflight = resetService.handle(
+      { action: 'hostTunnels', hostId: HOST_A, generation: 3, op: 'openTunnel', target: '5173' },
+      shown,
+    )
+    await new Promise((r) => setImmediate(r))
+    assert.ok(capturedSignal, 'preflight must receive an AbortSignal')
+    assert.equal(capturedSignal.aborted, false)
+
+    generation = 4
+    for (const fn of resetListeners) fn({ type: 'resync', hostId: HOST_A })
+    assert.equal(capturedSignal.aborted, true)
+
+    let probeCancelled = false
+    const lateProbe = createMockMuxStream()
+    const origCancel = lateProbe.cancel.bind(lateProbe)
+    lateProbe.cancel = async () => {
+      probeCancelled = true
+      return origCancel()
+    }
+    deferredProbe.resolve(lateProbe)
+    deferredProbe = null
+
+    await assert.rejects(inFlightPreflight, { code: 'session_closed' })
+    assert.equal(probeCancelled, true)
+    assert.equal(bindCalls, 0)
+    assert.deepEqual(resetService.listClientTunnels(HOST_A), [])
+
+    // 9b. closed during listenLoopback immediately closes the newly bound listener without leaking.
+    deferredBindReady = createDeferred()
+    deferredBindRelease = createDeferred()
+    const inFlightBind = resetService.handle(
+      { action: 'hostTunnels', hostId: HOST_A, generation: 4, op: 'openTunnel', target: '5173' },
+      shown,
+    )
+    await deferredBindReady.promise
+    assert.equal(localServers.length, 1)
+    assert.equal(localServers[0].isClosed(), false)
+
+    generation = null
+    for (const fn of resetListeners) fn({ type: 'closed', hostId: HOST_A })
+    deferredBindRelease.resolve()
+    deferredBindReady = null
+    deferredBindRelease = null
+
+    await assert.rejects(inFlightBind, { code: 'agent_unavailable' })
+    assert.equal(localServers[0].isClosed(), true)
+    assert.deepEqual(resetService.listClientTunnels(HOST_A), [])
+
+    // 9c. Generation bump without hub event tears down stale generation tunnels before opening new ones.
+    generation = 5
+    const gen5Open = await resetService.handle(
+      { action: 'hostTunnels', hostId: HOST_A, generation: 5, op: 'openTunnel', target: '3000' },
+      shown,
+    )
+    const gen5Server = localServers.at(-1)
+    assert.equal(gen5Server.isClosed(), false)
+
+    generation = 6
+    const gen6Open = await resetService.handle(
+      { action: 'hostTunnels', hostId: HOST_A, generation: 6, op: 'openTunnel', target: '3001' },
+      shown,
+    )
+    assert.equal(gen5Server.isClosed(), true)
+    assert.equal(resetService.listClientTunnels(HOST_A).length, 1)
+    assert.equal(resetService.listClientTunnels(HOST_A)[0].id, gen6Open.opened.id)
+    assert.notEqual(gen6Open.opened.id, gen5Open.opened.id)
+  } finally {
+    resetService.close()
+  }
+
+  assert.ok(localServers.every((s) => s.isClosed()))
+  await assert.rejects(
+    resetService.handle(
+      { action: 'hostTunnels', hostId: HOST_A, generation: 6, op: 'status' },
+      shown,
+    ),
+    { code: 'session_closed' },
+  )
+}
+
+async function verifyRealCoreForwardLoopbackChain() {
+  const echoSockets = new Set()
+  const echoServer = net.createServer((socket) => {
+    echoSockets.add(socket)
+    socket.on('error', () => {})
+    socket.on('close', () => echoSockets.delete(socket))
+    socket.on('data', (chunk) => socket.write(chunk))
+    socket.on('end', () => socket.end())
+  })
+  await new Promise((resolve, reject) => {
+    echoServer.once('error', reject)
+    echoServer.listen({ host: '127.0.0.1', port: 0, exclusive: true }, () => resolve())
+  })
+  const echoPort = echoServer.address().port
+
+  const router = new DataLaneRouter()
+  const userForwards = new UserForwardsService({
+    allowUserForwards: () => true,
+    allowLanForwards: () => false,
+    probeListeningPorts: async () => [
+      { host: '127.0.0.1', port: echoPort, process: 'echo-srv --secret=DO_NOT_LEAK' },
+    ],
+  })
+  const unregister = userForwards.register(router)
+
+  let clientMux
+  let hostMux
+  clientMux = new StreamMux({
+    role: 'initiator',
+    transport: {
+      async sendJson(message) {
+        queueMicrotask(() => hostMux.handleJson(structuredClone(message)))
+      },
+      async sendBytes(stream, data) {
+        const copy = data.slice()
+        queueMicrotask(() => hostMux.handleBytes(stream, copy))
+      },
+    },
+  })
+  hostMux = new StreamMux({
+    role: 'responder',
+    transport: {
+      async sendJson(message) {
+        queueMicrotask(() => clientMux.handleJson(structuredClone(message)))
+      },
+      async sendBytes(stream, data) {
+        const copy = data.slice()
+        queueMicrotask(() => clientMux.handleBytes(stream, copy))
+      },
+    },
+    onIncoming(request) {
+      return router.dispatch({
+        streamId: request.streamId,
+        device: {
+          id: 'desktop-gpui',
+          name: 'Oinas Desktop',
+          kind: 'desktop',
+          platform: process.platform,
+          publicKey: '',
+          pairedAt: 0,
+        },
+        via: 'direct',
+        target: request.target,
+        initWindow: request.initWindow,
+        meta: request.meta,
+        accept: (opts) => request.accept(opts),
+        reject: (err) => request.reject(err),
+      })
+    },
+  })
+
+  const chainSettings = structuredClone(DEFAULT_SETTINGS)
+  chainSettings.remote.allowUserForwards = true
+  chainSettings.remote.allowLanForwards = false
+
+  const realHub = {
+    settingsGeneration(hostId) {
+      return hostId === HOST_A ? 1 : null
+    },
+    viaOfHost() {
+      return 'direct'
+    },
+    dataControlPort() {
+      return {
+        generation: 1,
+        async info() {
+          return { name: HOST_A, version: '1.0.0', platform: 'linux', remoteDataControl: true }
+        },
+        async settingsGet() {
+          return hostSettingsPart(chainSettings)
+        },
+        async settingsUpdate() {
+          return hostSettingsPart(chainSettings)
+        },
+        async forwardsStatus() {
+          return { enabled: true, activeTunnels: userForwards.listActive() }
+        },
+        async disconnectAllForwards() {
+          userForwards.dropActive()
+          return { enabled: true, activeTunnels: [] }
+        },
+        async listHostPorts() {
+          throw new PortRequestError({ code: 'unknown_method', message: 'force core:ports' })
+        },
+        async inboxStatus() {
+          throw new Error('not used')
+        },
+      }
+    },
+    openDataStream(_hostId, target, meta, opts) {
+      return clientMux.openStream(target, { meta, signal: opts?.signal })
+    },
+    openDataStreamForGeneration(hostId, generation, target, meta, opts) {
+      if (hostId !== HOST_A || generation !== 1) {
+        return Promise.reject(
+          new PortRequestError({ code: 'unavailable', message: 'stale generation' }),
+        )
+      }
+      return clientMux.openStream(target, { meta, signal: opts?.signal })
+    },
+    subscribe() {
+      return () => {}
+    },
+  }
+
+  // Uses ClientForwardsManager's real default loopback TCP listener (no mock listenLoopback).
+  const realService = new LiveRemoteTunnelsService(realHub)
+  try {
+    const status = await realService.handle(
+      { action: 'hostTunnels', hostId: HOST_A, generation: 1, op: 'status' },
+      shown,
+    )
+    assert.deepEqual(status.ports, [{ host: '127.0.0.1', port: echoPort, process: 'echo-srv' }])
+    assert.equal(JSON.stringify(status).includes('DO_NOT_LEAK'), false)
+
+    const { opened } = await realService.handle(
+      {
+        action: 'hostTunnels',
+        hostId: HOST_A,
+        generation: 1,
+        op: 'openTunnel',
+        remotePort: echoPort,
+      },
+      shown,
+    )
+    assert.equal(opened.localHost, '127.0.0.1')
+    assert.ok(opened.localPort > 0)
+    assert.equal(opened.remotePort, echoPort)
+
+    // Round-trip real TCP bytes through local loopback -> ClientForwardsManager -> StreamMux -> UserForwardsService -> echoServer.
+    const payload = 'hello-oinas-core-forward-roundtrip'
+    const echoed = await new Promise((resolve, reject) => {
+      const chunks = []
+      const client = net.connect({ host: '127.0.0.1', port: opened.localPort })
+      client.on('connect', () => {
+        client.end(payload)
+      })
+      client.on('data', (chunk) => chunks.push(chunk))
+      client.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+      client.on('error', reject)
+    })
+    assert.equal(echoed, payload)
+
+    // Closing the tunnel closes the real local loopback listener.
+    const closed = await realService.handle(
+      {
+        action: 'hostTunnels',
+        hostId: HOST_A,
+        generation: 1,
+        op: 'closeTunnel',
+        tunnelId: opened.id,
+      },
+      shown,
+    )
+    assert.equal(closed.closedId, opened.id)
+    assert.equal(closed.snapshot.clientTunnels.length, 0)
+  } finally {
+    realService.close()
+    clientMux.close()
+    hostMux.close()
+    userForwards.closeAll('test cleanup')
+    unregister()
+    for (const socket of [...echoSockets]) socket.destroy()
+    await new Promise((resolve) => echoServer.close(() => resolve()))
+  }
 }
 
 async function verifyTunnelRouting(load) {

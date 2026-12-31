@@ -20,7 +20,6 @@ import { extractGithubThemeFiles } from '../../../src/agent-host/marketplace/ins
 import { answerThemeCall } from '../../../src/host-services/theme-call'
 import {
   getThemeAppVersion,
-  readPluginThemes,
   readThemeFile,
   readThemeFolder,
   readThemeSources,
@@ -236,39 +235,27 @@ export class LiveThemes {
       const dir = join(this.profile, 'themes')
       const tweaksDir = join(this.profile, 'theme-tweaks')
       const sourcesFile = join(this.profile, 'theme-sources.json')
-      const pluginFile = join(this.profile, 'plugin-themes.json')
-      const [folder, plugin, sources] = await Promise.all([
+      const [folder, sources] = await Promise.all([
         readThemeFolder(dir),
-        readPluginThemes(pluginFile),
         readThemeSources(sourcesFile),
       ])
       const initialTweaks = await readThemeTweaksFolder(
         tweaksDir,
-        (id) =>
-          folder.installed.find((item) => item.id === id) ??
-          plugin.installed.find((item) => item.id === id) ??
-          null,
+        (id) => folder.installed.find((item) => item.id === id) ?? null,
       )
-      this.store = new ThemeStore(
-        folder,
-        sources,
-        plugin,
-        this.settings.snapshot().appearance.colorTheme,
-        {
-          dir,
-          sourcesFile,
-          pluginFile,
-          tweaksDir,
-          initialTweaks,
-          select: (id) => {
-            this.select = id
-          },
-          changed: () => {
-            this.assets = undefined
-            this.changes++
-          },
+      this.store = new ThemeStore(folder, sources, this.settings.snapshot().appearance.colorTheme, {
+        dir,
+        sourcesFile,
+        tweaksDir,
+        initialTweaks,
+        select: (id) => {
+          this.select = id
         },
-      )
+        changed: () => {
+          this.assets = undefined
+          this.changes++
+        },
+      })
     } else if (refresh) {
       await this.store.refresh()
     }
@@ -331,13 +318,7 @@ export class LiveThemes {
           id: item.id,
           name: item.theme.name,
           active: chosen === item.id,
-          source: item.plugin
-            ? 'plugin'
-            : item.marketplace
-              ? 'marketplace'
-              : item.github
-                ? 'github'
-                : 'file',
+          source: item.marketplace ? 'marketplace' : item.github ? 'github' : 'file',
         })),
       ]
       return { result: { kind: 'list', chosen, themes } }
@@ -712,11 +693,7 @@ export class LiveThemes {
       case 'themeReveal': {
         fields('id', 'confirmed')
         const id = installedId(store, data.id)
-        if (
-          data.confirmed !== true ||
-          id === BUILTIN_THEME_ID ||
-          store.state().installed.some((item) => item.id === id && item.plugin)
-        ) {
+        if (data.confirmed !== true || id === BUILTIN_THEME_ID) {
           throw new PreviewError('operation_restricted')
         }
         // Resolve solely against the local store. Highlight the entry in its
@@ -816,7 +793,7 @@ export class LiveThemes {
       case 'themeRemove': {
         fields('id', 'confirmed')
         const id = installedId(store, data.id)
-        if (data.confirmed !== true || id === BUILTIN_THEME_ID || store.themeById(id)?.plugin)
+        if (data.confirmed !== true || id === BUILTIN_THEME_ID)
           throw new PreviewError('operation_restricted')
         await store.remove(id)
         break

@@ -94,9 +94,9 @@ export class RoutineResults {
     const bot = this.host.bots.get(botId)
     const chats: Required<RoutineChats> = { targets: [], blocked: [] }
     for (const target of bot ? this.targetsOf(bot) : []) {
-      const { cannotSend: why, updatePluginId } = target
+      const { cannotSend: why } = target
       const to = deliveryTo(target)
-      if (why) chats.blocked.push({ ...to, why, ...(updatePluginId ? { updatePluginId } : {}) })
+      if (why) chats.blocked.push({ ...to, why })
       else chats.targets.push(to)
     }
     return chats

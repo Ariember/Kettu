@@ -556,8 +556,6 @@ impl Workbench {
 
     /// Cleanup hook for main-thread navigation when leaving `Page::Marketplace`.
     pub(crate) fn leave_live_market(&mut self, cx: &mut Context<Self>) {
-        self.dismiss_plugin_review(cx);
-        self.discard_live_plugin_preview_quiet(cx);
         self.discard_live_manual_mcp_quiet(cx);
         cx.notify();
     }

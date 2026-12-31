@@ -125,8 +125,8 @@ describe('synced settings and released versions (#9593)', () => {
   it('adds nothing to a released setting that released versions refuse', () => {
     const takes: Record<string, string> = {}
     for (const key of PORTABLE_SETTINGS_KEYS) {
-      // Read leniently by every version, not through the settings validator.
-      if (key === 'memory.providers' || Object.hasOwn(SPLIT_SETTINGS, key)) continue
+      // Split parts are read leniently by every version, not through the settings validator.
+      if (Object.hasOwn(SPLIT_SETTINGS, key)) continue
       const fields = key.includes('.') ? [] : settingFields(key)
       for (const name of fields) {
         const path = `${key}.${name}`

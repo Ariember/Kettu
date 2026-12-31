@@ -5,7 +5,6 @@ mod extensions;
 pub(crate) mod fleet;
 mod installed;
 pub(crate) mod network;
-mod plugin_updates;
 mod release_notes;
 mod star;
 use crate::Workbench;
@@ -25,7 +24,6 @@ pub(crate) struct State {
     system_failed: bool,
     pub(crate) extensions: extensions::State,
     pub(crate) installed: installed::State,
-    pub(crate) plugin_updates: plugin_updates::State,
 }
 
 impl Workbench {
@@ -65,9 +63,6 @@ impl Workbench {
             return true;
         }
         if self.receive_installed_edit(token, result, cx) {
-            return true;
-        }
-        if self.receive_plugin_change(token, result, cx) {
             return true;
         }
         if self.receive_extension_summary(token, result, cx) {

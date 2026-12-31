@@ -57,7 +57,6 @@ import {
 import { asksBeforeGetting, skillTrust, type GetTrust } from '@shared/marketplace-get'
 import { collectExternalSkills, homeShort } from '@shared/marketplace-import'
 import { communityUpdateVersion } from '@shared/marketplace-updates'
-import { pluginItem, pluginText } from '@shared/plugins'
 import { PortRequestError } from '@shared/port-rpc'
 import {
   applyListEdit,
@@ -222,9 +221,6 @@ export interface WireInstalledSkill {
   rawVersion: string | null
   agents: 'all' | string[]
   on: boolean
-  pluginId: string | null
-  pluginName: string | null
-  pluginOff: boolean
   canRemove: boolean
   canUpdate: boolean
   canReload: boolean
@@ -1018,7 +1014,6 @@ export class MarketSkills {
   private cachedUpdates: Record<string, SkillUpdateInfo> = {}
   private cachedRecentUpdates: SkillRecentUpdate[] = []
   private cachedLocalSources: Record<string, WireLocalSkillSource> = {}
-  private readonly cachedPlugins = new Map<string, { enabled: boolean; name: string }>()
   private readonly lastEmitAt = new Map<string, number>()
 
   constructor(
@@ -1087,11 +1082,13 @@ export class MarketSkills {
   }
 
   private async readKeptSkills(file: SettingsFile | null): Promise<readonly MarketSkill[]> {
-    if (file) return file.marketplace.skills
+    const supported = (skill: MarketSkill) =>
+      skill.source !== 'plugin' && !skill.id.startsWith('plugin:')
+    if (file) return file.marketplace.skills.filter(supported)
     if (this.remoteAdmin) {
       try {
         const remote = await this.remoteAdmin.getSettings()
-        return remote.marketplace?.skills ?? []
+        return remote.marketplace?.skills?.filter(supported) ?? []
       } catch {
         return []
       }
@@ -1126,10 +1123,6 @@ export class MarketSkills {
     if (this.closing) return
     if (event.type === 'market.skillTerminalChanged') {
       this.emitCoalesced('skillsTerminalChanged')
-    } else if (event.type === 'plugins.changed') {
-      this.cachedPlugins.clear()
-      this.invalidateDetailCache()
-      this.emitCoalesced('skillsPluginsChanged')
     }
   }
 
@@ -1144,7 +1137,6 @@ export class MarketSkills {
     this.cachedUpdates = {}
     this.cachedRecentUpdates = []
     this.cachedLocalSources = {}
-    this.cachedPlugins.clear()
     this.lastEmitAt.clear()
     await this.writeChain
   }
@@ -1220,45 +1212,6 @@ export class MarketSkills {
     }
   }
 
-  private async refreshPluginStates(kept: readonly MarketSkill[]): Promise<void> {
-    const hasPluginSkill = kept.some(
-      (skill) => skill.source === 'plugin' || pluginItem(skill.id) !== null,
-    )
-    if (!hasPluginSkill) {
-      this.cachedPlugins.clear()
-      return
-    }
-    try {
-      const res = await this.ctx.port.request('plugins.list', undefined)
-      const locale = this.ctx.locale()
-      this.cachedPlugins.clear()
-      for (const plugin of res?.plugins ?? []) {
-        if (!plugin || typeof plugin.id !== 'string') continue
-        const label =
-          sanitizeText(
-            pluginText(
-              plugin.contents.titles,
-              plugin.contents.title || plugin.contents.name,
-              locale,
-            ),
-            MAX_DISPLAY_CHARS,
-          ) || plugin.id
-        this.cachedPlugins.set(plugin.id, {
-          enabled: plugin.enabled !== false,
-          name: label,
-        })
-      }
-    } catch {
-      // Hosts without plugin listing keep cached plugin state or fallback origin labels.
-    }
-  }
-
-  private isSkillPluginOff(skill: MarketSkill): boolean {
-    const pItem = pluginItem(skill.id)
-    if (!pItem) return false
-    return this.cachedPlugins.get(pItem.pluginId)?.enabled === false
-  }
-
   private async readSettingsFile(): Promise<SettingsFile | null> {
     if (!this.settings) return null
     try {
@@ -1318,14 +1271,6 @@ export class MarketSkills {
     const cat = skill.source === 'catalog' ? this.cachedCatalog.get(skill.id) : undefined
     const listingId = skill.source === 'kettu' ? listingIdOf(skill.id) : null
     const comm = listingId ? this.cachedCommunity.get(listingId) : undefined
-    const pItem = pluginItem(skill.id)
-    const pluginInfo = pItem ? this.cachedPlugins.get(pItem.pluginId) : undefined
-    const pluginName = pItem
-      ? (pluginInfo?.name ?? (sanitizeText(skill.origin, MAX_DISPLAY_CHARS) || null))
-      : skill.source === 'plugin'
-        ? sanitizeText(skill.origin, MAX_DISPLAY_CHARS) || null
-        : null
-    const pluginOff = pluginInfo?.enabled === false
 
     let publisher: string
     let verified = false
@@ -1350,7 +1295,7 @@ export class MarketSkills {
       const owner = match?.[1] ?? ''
       publisher = formatCatalogPublisher(owner) || owner || 'GitHub'
     } else if (skill.source === 'plugin') {
-      publisher = pluginName || sanitizeText(skill.origin, MAX_DISPLAY_CHARS) || 'Plugin'
+      publisher = sanitizeText(skill.origin, MAX_DISPLAY_CHARS) || 'Plugin'
     } else {
       publisher = 'You'
     }
@@ -1405,7 +1350,7 @@ export class MarketSkills {
         }
       : null
 
-    const fromPlugin = skill.source === 'plugin' || pItem !== null
+    const fromPlugin = skill.source === 'plugin' || skill.id.startsWith('plugin:')
     return {
       id: skill.id,
       name: skill.name,
@@ -1423,9 +1368,6 @@ export class MarketSkills {
           ? 'all'
           : skill.agents.filter((id): id is AgentId => isRealAgent(id)),
       on: skill.on === true,
-      pluginId: pItem?.pluginId ?? null,
-      pluginName,
-      pluginOff,
       canRemove: !fromPlugin,
       canUpdate: !fromPlugin && skill.source !== 'local',
       canReload: !fromPlugin,
@@ -1574,7 +1516,6 @@ export class MarketSkills {
             .catch(() => ({ ok: false, value: null }))
         : Promise.resolve({ ok: true, value: { sources: {} } }),
       this.loadAgentOptions(file),
-      this.refreshPluginStates(kept),
     ])
 
     if (skillsRes.ok && skillsRes.value) {
@@ -1610,7 +1551,10 @@ export class MarketSkills {
     const external = this.stageExternalSkills(skillsRes.value?.own, kept)
     const terminal = this.projectTerminalRows(terminalRes.value ?? undefined)
     const recentUpdates: WireSkillRecentUpdate[] = (usageRes.value?.recentUpdates ?? [])
-      .filter((entry) => isWithinRecentUpdateWindow(entry.updatedAt, now))
+      .filter(
+        (entry) =>
+          !entry.id.startsWith('plugin:') && isWithinRecentUpdateWindow(entry.updatedAt, now),
+      )
       .map((entry) => ({
         id: entry.id,
         name: entry.name,
@@ -1823,9 +1767,6 @@ export class MarketSkills {
         .catch(() => null)
       const projected = projectLocalSource(localRes?.sources?.[matchedKept.id])
       if (projected) this.cachedLocalSources[matchedKept.id] = projected
-    }
-    if (matchedKept && (matchedKept.source === 'plugin' || pluginItem(matchedKept.id) !== null)) {
-      await this.refreshPluginStates([matchedKept])
     }
 
     const files = settled(filesRes).value
@@ -2574,19 +2515,11 @@ export class MarketSkills {
 
   private async handleSetEnabled(skillId: string, enabled: boolean): Promise<unknown> {
     const settings = this.requireSettings()
-    const snapshot = await this.readSettingsFile()
-    const existingPre = snapshot?.marketplace.skills.find((s) => s.id === skillId)
-    if (existingPre && (existingPre.source === 'plugin' || pluginItem(existingPre.id) !== null)) {
-      await this.refreshPluginStates([existingPre])
-      if (this.isSkillPluginOff(existingPre)) {
-        throw new PreviewError('operation_restricted')
-      }
-    }
     let updatedSkill!: MarketSkill
     await settings.mutate((current) => {
       const existing = current.marketplace.skills.find((s) => s.id === skillId)
       if (!existing) throw new PreviewError('not_found')
-      if (this.isSkillPluginOff(existing)) {
+      if (existing.source === 'plugin' || existing.id.startsWith('plugin:')) {
         throw new PreviewError('operation_restricted')
       }
       updatedSkill = { ...existing, on: enabled }
@@ -2608,15 +2541,16 @@ export class MarketSkills {
       throw new PreviewError('invalid_request')
     }
     const idSet = new Set(skillIds)
-    const snapshot = await this.readSettingsFile()
-    const targets = (snapshot?.marketplace.skills ?? []).filter((s) => idSet.has(s.id))
-    if (targets.some((s) => s.source === 'plugin' || pluginItem(s.id) !== null)) {
-      await this.refreshPluginStates(targets)
-    }
     let changedCount = 0
     await settings.mutate((current) => {
       const changed = current.marketplace.skills
-        .filter((s) => idSet.has(s.id) && s.on !== enabled && !this.isSkillPluginOff(s))
+        .filter(
+          (s) =>
+            idSet.has(s.id) &&
+            s.on !== enabled &&
+            s.source !== 'plugin' &&
+            !s.id.startsWith('plugin:'),
+        )
         .map((s) => ({ ...s, on: enabled }))
       changedCount = changed.length
       if (changed.length === 0) return current
@@ -2745,7 +2679,7 @@ export class MarketSkills {
     const beforeKept = await this.readKeptSkills(beforeFile)
     const prior = beforeKept.find((s) => s.id === skillId)
     if (!prior) throw new PreviewError('not_found')
-    if (prior.source === 'plugin' || prior.source === 'local' || pluginItem(prior.id) !== null) {
+    if (prior.source === 'plugin' || prior.source === 'local' || prior.id.startsWith('plugin:')) {
       throw new PreviewError('operation_restricted')
     }
     const source = skillSourceFor(prior)
@@ -2797,7 +2731,7 @@ export class MarketSkills {
     const file = await this.readSettingsFile()
     const existing = file?.marketplace.skills.find((s) => s.id === skillId)
     if (!existing) throw new PreviewError('not_found')
-    if (existing.source === 'plugin' || pluginItem(existing.id) !== null) {
+    if (existing.source === 'plugin' || existing.id.startsWith('plugin:')) {
       throw new PreviewError('operation_restricted')
     }
 
@@ -2856,7 +2790,7 @@ export class MarketSkills {
     await settings.mutate((current) => {
       const found = current.marketplace.skills.find((s) => s.id === skillId)
       if (!found) throw new PreviewError('not_found')
-      if (found.source === 'plugin' || pluginItem(found.id) !== null) {
+      if (found.source === 'plugin' || found.id.startsWith('plugin:')) {
         throw new PreviewError('operation_restricted')
       }
       removed = structuredClone(found)

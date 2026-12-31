@@ -451,7 +451,6 @@ impl Workbench {
     ) {
         self.close_sidebar_popups(cx);
         self.hide_archives();
-        self.clear_active_plugin_sidebar_page();
         match destination {
             Destination::Session(index) => self.open_session(*index, window, cx),
             Destination::Task(id) => self.open_live_tasks(Some(id.clone()), window, cx),

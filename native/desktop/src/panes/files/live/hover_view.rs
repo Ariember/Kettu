@@ -15,7 +15,6 @@ fn hover_suppressed(this: &Workbench, index: usize) -> bool {
         ws.confirm.is_some()
             || ws.operations.direct_delete.is_some()
             || ws.stage_menu_open
-            || ws.preview_menu_open
             || ws.reviews.composer.is_some()
     })
 }

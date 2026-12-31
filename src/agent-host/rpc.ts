@@ -28,7 +28,6 @@ import { findPlaces, isBinary } from '@shared/remote/places'
 import type { DigestedThreadEntry, ThreadEntry } from '@shared/thread'
 import { HostError, isHostError } from './errors'
 import { t } from './i18n'
-import { eventWithoutPluginAgents, resultWithoutPluginAgents } from './plugin-runtime/older-clients'
 
 export interface RequestContext {
   portId: string
@@ -459,13 +458,12 @@ export class PortHub {
     const cache: OutboundEventCache = {}
     for (const portId of portIds) {
       if (!this.takesEvent(portId, event)) continue
-      const adapted = adaptOutboundEvent(
+      const sent = adaptOutboundEvent(
         event,
         this.readsImageRefs(portId),
         this.readsStructuredDiffs(portId),
         cache,
       )
-      const sent = this.takesPluginAgents(portId) ? adapted : eventWithoutPluginAgents(adapted)
       if (!sent) continue
       const pacer = this.pacers.get(portId)
       if (pacer) pacer.enqueue(sent)
@@ -494,12 +492,6 @@ export class PortHub {
   private readsStructuredDiffs(portId: string): boolean {
     const device = this.devices.get(portId)
     return !device || device.structuredDiff === true
-  }
-
-  /** A window's port, or a device's that negotiated `PLUGIN_AGENTS_FEATURE`. */
-  private takesPluginAgents(portId: string): boolean {
-    const device = this.devices.get(portId)
-    return !device || device.pluginAgents === true
   }
 
   /**
@@ -587,9 +579,6 @@ export class PortHub {
         }
         if (!this.readsImageRefs(portId)) {
           next = withoutImageRefs(next)
-        }
-        if (!this.takesPluginAgents(portId) && typeof method === 'string') {
-          next = resultWithoutPluginAgents(method, next)
         }
         if (next !== response.result) sent = { ...response, result: next }
       }

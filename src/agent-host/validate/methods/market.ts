@@ -11,11 +11,9 @@ import {
   languageTag,
   URL_CHARS,
   PATH_CHARS,
-  flag,
 } from '../fields'
 import { marketPeopleCallOf } from '@shared/market-people'
 import { marketplaceAddress } from '@shared/marketplace-links'
-import { PLUGIN_FRAME_LIMITS } from '@shared/plugin-frame/policy'
 import {
   marketRead,
   mcpChoices,
@@ -34,29 +32,6 @@ import {
   listingChange,
   listingTextWrite,
   sourceDraft,
-  pluginSource,
-  pluginInstall,
-  pluginToken,
-  installedPlugin,
-  pluginSettingKey,
-  pluginSettingValue,
-  pluginChannelKinds,
-  pluginListenLan,
-  pluginToolAgents,
-  pluginControls,
-  pluginViewData,
-  frameId,
-  pluginFrameOpen,
-  pluginFrameSay,
-  pluginViewAction,
-  pluginActionRun,
-  pluginSlotExport,
-  pluginSlotItems,
-  pluginSlotRun,
-  pluginSlotSearch,
-  pluginsPlaced,
-  refId,
-  asker,
 } from '../marketplace'
 import { invalidParams } from '../../errors'
 import { terminalTarget } from '../sessions'
@@ -73,6 +48,7 @@ import {
   HANDLE,
   type PublishVisibility,
   isPublishableKind,
+  PUBLISHABLE_KINDS,
   LISTING_NAME_CHARS,
   LISTING_DESCRIPTION_CHARS,
   parseDraftEdits,
@@ -88,7 +64,6 @@ import {
 import { THOUGHT_TRANSLATE_MAX_CHARS } from '@shared/agent-host'
 import { t } from '../../i18n'
 import { bundleToken } from '../../marketplace/bundles'
-import { acceptedRecall, reportActivityOf, reportCategory, reportText } from '../plugin-safety'
 import { sentBytes } from '@shared/attachments'
 import { THEME_PACKAGE_MAX_BYTES } from '@shared/themes'
 import { CARD_LIMITS, isCardRef } from '@shared/market-cards'
@@ -97,12 +72,9 @@ import {
   isValidAvatarPackAvatarId,
   isAvatarPackImageMime,
 } from '@shared/avatar-packs'
-import { PLUGIN_SECRET_BYTES } from '@shared/plugins'
-import { PLUGIN_REF_LIMITS } from '@shared/plugin-refs'
 import type { ValidatorsOf } from './types'
 import type { Platform } from '@shared/platform'
 import { reviewedWorkflowHash, workflowId } from '../workflows'
-import type { HostParams } from '@shared/agent-host'
 
 /** As many skills as the settings keep. */
 const MAX_SKILL_ITEMS = 500
@@ -113,15 +85,28 @@ const MARKET_QUERY_MAX = 100
 const BUNDLE_VALUES = 64
 const BUNDLE_KEY = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/
 const BUNDLE_VALUE_CHARS = 16_384
+const REPORT_REASON_CHARS = 2_000
+const REPORT_CATEGORIES = [
+  'steals_data',
+  'malicious',
+  'not_as_described',
+  'broken',
+  'infringing',
+  'other',
+] as const
+type ReportCategory = (typeof REPORT_CATEGORIES)[number]
 
-function reviewedPlugin(params: unknown): HostParams<'plugins.applyUpdate'> {
-  const { pluginId } = installedPlugin(params)
-  const { expectedUpdate } = fields(params)
-  if (expectedUpdate === undefined) return { pluginId }
-  if (typeof expectedUpdate !== 'string' || !/^[0-9a-f]{64}$/.test(expectedUpdate)) {
-    throw invalidParams('expectedUpdate must identify the reviewed plugin version')
+function reportMessage(o: Record<string, unknown>): string {
+  const text = string(o, 'message', REPORT_REASON_CHARS).trim()
+  if (text === '') throw invalidParams('message must say what the problem is')
+  return text
+}
+
+function reportCategory(o: Record<string, unknown>): ReportCategory {
+  if (!REPORT_CATEGORIES.includes(o.category as ReportCategory)) {
+    throw invalidParams('category must be a report category')
   }
-  return { pluginId, expectedUpdate }
+  return o.category as ReportCategory
 }
 
 /** The changed tools a review window showed, each with the digest the host gave it. */
@@ -142,10 +127,10 @@ function shownTools(value: unknown): McpShownTool[] {
   })
 }
 
-/** Checks the parameters of the `mcp.*`, `market.*`, `avatarPacks.*`, `plugins.*`, `star.*` methods. */
+/** Checks the parameters of the `mcp.*`, `market.*`, `avatarPacks.*`, `cards.*`, `star.*` methods. */
 export function marketValidators(
   platform: Platform,
-): ValidatorsOf<'mcp' | 'market' | 'avatarPacks' | 'cards' | 'plugins' | 'star'> {
+): ValidatorsOf<'mcp' | 'market' | 'avatarPacks' | 'cards' | 'star'> {
   return {
     'mcp.status': none,
     'mcp.retry': none,
@@ -265,13 +250,6 @@ export function marketValidators(
       const instance = string(o, 'instance', 32)
       if (!/^i\d+$/.test(instance)) throw invalidParams('instance is not an instance id')
       return { serverId: libraryServerId(o), instance }
-    },
-    'market.ownPlugins': (params) => {
-      const refresh = optionalFlag(
-        params === undefined || params === null ? {} : fields(params),
-        'refresh',
-      )
-      return refresh === undefined ? {} : { refresh }
     },
     'market.skills': marketRead,
     'market.skillRepository': (params) => {
@@ -491,7 +469,7 @@ export function marketValidators(
       if (q !== undefined && /\p{Cc}/u.test(q)) throw invalidParams('q must be on one line')
       const kind = o.kind
       if (kind !== undefined && !isPublishableKind(kind)) {
-        throw invalidParams('kind must be skill, workflow, mcp-server, agent-plugin or theme')
+        throw invalidParams(`kind must be one of ${PUBLISHABLE_KINDS.join(', ')}`)
       }
       const cursor = optionalString(o, 'cursor', 256)
       if (cursor !== undefined && !DIRECTORY_CURSOR.test(cursor)) {
@@ -591,9 +569,8 @@ export function marketValidators(
       const o = fields(params)
       return {
         id: listingId(o),
-        message: reportText(o, 'message'),
+        message: reportMessage(o),
         ...(o.category === undefined ? {} : { category: reportCategory(o) }),
-        ...reportActivityOf(o),
       }
     },
     'market.bundlePrepare': (params) => ({ id: listingId(fields(params)) }),
@@ -771,8 +748,6 @@ export function marketValidators(
     'market.discardPublishStaging': (params) => ({
       path: absolutePath(fields(params), 'path', platform),
     }),
-    'market.convertFolder': (params) => ({ path: absolutePath(fields(params), 'path', platform) }),
-    'market.convertListing': (params) => ({ id: listingId(fields(params)) }),
     'market.writeListing': (params) => {
       const o = fields(params)
       const path = absolutePath(o, 'path', platform)
@@ -906,120 +881,6 @@ export function marketValidators(
         throw invalidParams('asset.sha256 must be a 64-character hex digest')
       }
       return { asset: { url, sha256, type } }
-    },
-    'plugins.list': none,
-    'plugins.inspect': (params) => ({ source: pluginSource(fields(params).source, platform) }),
-    'plugins.install': (params) => ({ ...pluginInstall(params), ...acceptedRecall(params) }),
-    'plugins.discard': pluginToken,
-    'plugins.uninstall': (params) => {
-      const { pluginId } = installedPlugin(params)
-      const { undoable } = fields(params)
-      if (undoable !== undefined && typeof undoable !== 'boolean') {
-        throw invalidParams('undoable must be a boolean')
-      }
-      return undoable === undefined ? { pluginId } : { pluginId, undoable }
-    },
-    'plugins.restore': installedPlugin,
-    'plugins.setEnabled': (params) => ({
-      ...installedPlugin(params),
-      enabled: flag(fields(params), 'enabled'),
-      ...acceptedRecall(params),
-    }),
-    'plugins.setSetting': (params) => {
-      const o = fields(params)
-      const value = pluginSettingValue(o.value)
-      return { ...installedPlugin(params), key: pluginSettingKey(o), value }
-    },
-    'plugins.setSecret': (params) => {
-      const o = fields(params)
-      const value = o.value ?? null
-      if (value !== null && typeof value !== 'string') {
-        throw invalidParams('value must be a text, or null to clear the secret')
-      }
-      if (value !== null && Buffer.byteLength(value) > PLUGIN_SECRET_BYTES) {
-        throw invalidParams(t('validate.tooLong', { key: 'value', max: PLUGIN_SECRET_BYTES }))
-      }
-      if (value === '') throw invalidParams(t('validate.empty', { key: 'value' }))
-      return { ...installedPlugin(params), key: pluginSettingKey(o), value }
-    },
-    'plugins.setChannelKinds': pluginChannelKinds,
-    'plugins.setToolAgents': pluginToolAgents,
-    'plugins.setControls': pluginControls,
-    'plugins.setListenLan': pluginListenLan,
-    'plugins.reload': installedPlugin,
-    'plugins.checkUpdates': (params) =>
-      params === undefined || params === null || fields(params).pluginId === undefined
-        ? {}
-        : installedPlugin(params),
-    'plugins.applyUpdate': reviewedPlugin,
-    'plugins.declineUpdate': reviewedPlugin,
-    'plugins.restoreUpdate': installedPlugin,
-    'plugins.rollBack': reviewedPlugin,
-    'plugins.startProgram': installedPlugin,
-    'plugins.viewData': (params) => pluginViewData(params, platform),
-    'plugins.viewAction': (params) => pluginViewAction(params, platform),
-    'plugins.frameOpen': (params) => pluginFrameOpen(params, platform),
-    'plugins.frameSay': pluginFrameSay,
-    'plugins.frameLog': (params) => {
-      const o = fields(params)
-      return { frame: frameId(o), text: string(o, 'text', PLUGIN_FRAME_LIMITS.logChars) }
-    },
-    'plugins.frameClose': (params) => ({ frame: frameId(fields(params)) }),
-    'plugins.actionRun': (params) => pluginActionRun(params, platform),
-    'plugins.slotRun': (params) => pluginSlotRun(params, platform),
-    'plugins.slotItems': pluginSlotItems,
-    'plugins.placed': pluginsPlaced,
-    'plugins.slotSearch': pluginSlotSearch,
-    'plugins.slotExport': pluginSlotExport,
-    'plugins.badges': none,
-    'plugins.refs': none,
-    'plugins.mentionSearch': (params) => {
-      const o = fields(params)
-      const query = o.query
-      if (typeof query !== 'string' || query.length > PLUGIN_REF_LIMITS.query) {
-        throw invalidParams(`query must be text of at most ${PLUGIN_REF_LIMITS.query} characters`)
-      }
-      return {
-        ...installedPlugin(params),
-        source: refId(o, 'source'),
-        query,
-        ...asker(params),
-      }
-    },
-    'plugins.linkCard': (params) => {
-      const o = fields(params)
-      return {
-        ...installedPlugin(params),
-        link: refId(o, 'link'),
-        url: string(o, 'url', URL_CHARS),
-        ...asker(params),
-      }
-    },
-    'plugins.resources': (params) => {
-      const { kind } = fields(params)
-      if (kind !== 'commands' && kind !== 'roles' && kind !== 'themes' && kind !== 'templates') {
-        throw invalidParams('kind must be commands, roles, themes or templates')
-      }
-      return { kind }
-    },
-    'plugins.templates': none,
-    'plugins.logs': installedPlugin,
-    'plugins.clearLogs': installedPlugin,
-    'plugins.activity': installedPlugin,
-    'plugins.clearActivity': installedPlugin,
-    'plugins.report': (params) => {
-      const o = fields(params)
-      return {
-        ...installedPlugin(params),
-        category: reportCategory(o),
-        reason: reportText(o, 'reason'),
-        ...reportActivityOf(o),
-      }
-    },
-    'plugins.pendingProjectAdds': none,
-    'plugins.answerProjectAdd': (params) => {
-      const o = fields(params)
-      return { requestId: string(o, 'requestId', ID_CHARS), allow: flag(o, 'allow') }
     },
     'star.state': none,
     'star.add': none,

@@ -42,17 +42,6 @@ pub(super) enum RemoteGate {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RemotePluginSearchTarget {
-    pub(crate) plugin_id: String,
-    pub(crate) entry_id: String,
-    pub(crate) row_id: String,
-    pub(crate) open_home: bool,
-    pub(crate) view: Option<String>,
-    pub(crate) params: std::collections::BTreeMap<String, String>,
-    pub(crate) url: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RemoteTarget {
     Workspace {
         kind: String,
@@ -61,7 +50,6 @@ pub(crate) enum RemoteTarget {
     WorkspaceArchivedSession {
         session_id: String,
     },
-    PluginSearchResult(RemotePluginSearchTarget),
     DeepLinkProject {
         path: Option<String>,
         id: Option<String>,
@@ -255,10 +243,6 @@ enum WorkspaceTargetEntry {
         navigate: bool,
         id: Option<String>,
     },
-    Plugins {
-        navigate: bool,
-        id: Option<String>,
-    },
     Workflows {
         open_subpage: bool,
         id: Option<String>,
@@ -275,69 +259,6 @@ enum DeferredTargetOutcome {
     Open,
     Wait,
     Unavailable,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum PluginSearchTargetPlan {
-    OpenHome(String),
-    OpenView {
-        plugin_id: String,
-        view_id: String,
-        params: std::collections::BTreeMap<String, String>,
-    },
-    OpenUrl(String),
-    InvokeSlot,
-    WaitForSlots,
-    Unavailable,
-}
-
-fn plan_plugin_search_target(
-    target: &RemotePluginSearchTarget,
-    slot_found: bool,
-    slots_loaded: bool,
-    slots_failed: bool,
-) -> PluginSearchTargetPlan {
-    let plugin_id = target.plugin_id.trim();
-    if target.open_home {
-        return if plugin_id.is_empty() {
-            PluginSearchTargetPlan::Unavailable
-        } else {
-            PluginSearchTargetPlan::OpenHome(plugin_id.to_owned())
-        };
-    }
-    if let Some(view_id) = target
-        .view
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-    {
-        return if plugin_id.is_empty() {
-            PluginSearchTargetPlan::Unavailable
-        } else {
-            PluginSearchTargetPlan::OpenView {
-                plugin_id: plugin_id.to_owned(),
-                view_id: view_id.to_owned(),
-                params: target.params.clone(),
-            }
-        };
-    }
-    if let Some(url) = target
-        .url
-        .as_deref()
-        .map(str::trim)
-        .filter(|u| !u.is_empty())
-    {
-        return PluginSearchTargetPlan::OpenUrl(url.to_owned());
-    }
-    if plugin_id.is_empty() || target.entry_id.trim().is_empty() || target.row_id.trim().is_empty()
-    {
-        return PluginSearchTargetPlan::Unavailable;
-    }
-    match resolve_deferred_target(slot_found, !slots_loaded && !slots_failed) {
-        DeferredTargetOutcome::Open => PluginSearchTargetPlan::InvokeSlot,
-        DeferredTargetOutcome::Wait => PluginSearchTargetPlan::WaitForSlots,
-        DeferredTargetOutcome::Unavailable => PluginSearchTargetPlan::Unavailable,
-    }
 }
 
 fn plan_workspace_target_entry(
@@ -365,10 +286,6 @@ fn plan_workspace_target_entry(
         },
         "bots" => WorkspaceTargetEntry::Bots {
             navigate: current_page != Page::Bots,
-            id: target_id,
-        },
-        "plugins" => WorkspaceTargetEntry::Plugins {
-            navigate: current_page != Page::Marketplace || workflows_visible,
             id: target_id,
         },
         "workflows" => WorkspaceTargetEntry::Workflows {
@@ -753,25 +670,6 @@ impl Workbench {
         );
     }
 
-    pub(crate) fn open_remote_plugin_search_result(
-        &mut self,
-        host_id: String,
-        target: RemotePluginSearchTarget,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some((id_host, name)) = self.resolve_online_remote_host(&host_id, cx) else {
-            return;
-        };
-        self.open_remote_at(
-            id_host,
-            name,
-            Some(RemoteTarget::PluginSearchResult(target)),
-            window,
-            cx,
-        );
-    }
-
     pub(crate) fn open_remote_session_deep_link(
         &mut self,
         host_id: String,
@@ -912,57 +810,6 @@ impl Workbench {
                 );
                 return;
             }
-            RemoteTarget::PluginSearchResult(plugin_target) => {
-                let matched_entry = self
-                    .plugin_slots("search.source")
-                    .find(|entry| {
-                        entry.plugin_id == plugin_target.plugin_id
-                            && entry.id == plugin_target.entry_id
-                    })
-                    .cloned();
-                match plan_plugin_search_target(
-                    &plugin_target,
-                    matched_entry.is_some(),
-                    self.live_market.slots.is_loaded(),
-                    self.live_market.slots.is_failed(),
-                ) {
-                    PluginSearchTargetPlan::OpenHome(plugin_id) => {
-                        self.navigate(Page::Marketplace, window, cx);
-                        self.open_market_views(plugin_id, window, cx);
-                    }
-                    PluginSearchTargetPlan::OpenView {
-                        plugin_id,
-                        view_id,
-                        params,
-                    } => {
-                        self.navigate(Page::Marketplace, window, cx);
-                        self.open_market_view(plugin_id, view_id, params, window, cx);
-                    }
-                    PluginSearchTargetPlan::OpenUrl(url) => {
-                        self.request_link(&url, window, cx);
-                    }
-                    PluginSearchTargetPlan::InvokeSlot => {
-                        if let Some(entry) = matched_entry {
-                            self.invoke_plugin_slot(
-                                entry,
-                                json!({ "kind": "result", "id": plugin_target.row_id }),
-                                window,
-                                cx,
-                            );
-                        }
-                    }
-                    PluginSearchTargetPlan::WaitForSlots => {
-                        self.ensure_workbench_slots(cx);
-                        self.rearm_workspace_target(RemoteTarget::PluginSearchResult(
-                            plugin_target,
-                        ));
-                    }
-                    PluginSearchTargetPlan::Unavailable => {
-                        self.notice_workspace_item_unavailable(cx);
-                    }
-                }
-                return;
-            }
             RemoteTarget::Workspace { kind, id } => (kind, id),
         };
         match plan_workspace_target_entry(&kind, &id, self.page, self.live_workflows.visible) {
@@ -1035,17 +882,6 @@ impl Workbench {
                             self.notice_workspace_item_unavailable(cx);
                         }
                     }
-                }
-            }
-            WorkspaceTargetEntry::Plugins { navigate, id } => {
-                if navigate {
-                    self.navigate(Page::Marketplace, window, cx);
-                }
-                if let Some(plugin_id) = id {
-                    self.open_live_market_detail(
-                        crate::market_live::LiveDetailTarget::InstalledPlugin(plugin_id),
-                        cx,
-                    );
                 }
             }
             WorkspaceTargetEntry::Workflows { open_subpage, id } => {
@@ -2318,7 +2154,6 @@ mod tests {
         OpenArtifact(String),
         SelectBot(String),
         EnsureBots,
-        OpenPlugin(String),
         OpenWorkflowsPage,
         EnsureWorkflows,
         SelectWorkflow(String),
@@ -2456,16 +2291,6 @@ mod tests {
                                 self.events.push(SimEvent::Unavailable);
                             }
                         }
-                    }
-                }
-                WorkspaceTargetEntry::Plugins { navigate, id } => {
-                    if navigate {
-                        self.page = Page::Marketplace;
-                        self.workflows_visible = false;
-                        self.events.push(SimEvent::Navigate(Page::Marketplace));
-                    }
-                    if let Some(plugin_id) = id {
-                        self.events.push(SimEvent::OpenPlugin(plugin_id));
                     }
                 }
                 WorkspaceTargetEntry::Workflows { open_subpage, id } => {
@@ -2611,24 +2436,9 @@ mod tests {
     }
 
     #[test]
-    fn remote_plugins_and_workflows_switch_marketplace_subpages_correctly() {
+    fn remote_workflows_open_marketplace_subpage_correctly() {
         let mut sim = RemoteTargetSim::new();
         sim.page = crate::Page::Marketplace;
-        sim.workflows_visible = true;
-        sim.target = Some(("plugins".into(), "kettu-git".into()));
-        sim.tick();
-        assert_eq!(sim.page, crate::Page::Marketplace);
-        assert!(!sim.workflows_visible);
-        assert_eq!(
-            sim.events,
-            vec![
-                SimEvent::Navigate(crate::Page::Marketplace),
-                SimEvent::OpenPlugin("kettu-git".into()),
-            ]
-        );
-
-        // Switching back from Marketplace root to a workflow opens the Workflows subpage.
-        sim.events.clear();
         sim.workflows_loaded = true;
         sim.workflows = vec!["wf-ci".into()];
         sim.target = Some(("workflows".into(), "wf-ci".into()));
@@ -2832,82 +2642,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_plugin_search_target_plans_home_view_url_and_deferred_slot_invocation() {
-        let mut params = std::collections::BTreeMap::new();
-        params.insert("issueId".into(), "ISS-42".into());
-
-        let open_home = RemotePluginSearchTarget {
-            plugin_id: "p0123456789ab".into(),
-            entry_id: "broken".into(),
-            row_id: String::new(),
-            open_home: true,
-            view: None,
-            params: Default::default(),
-            url: None,
-        };
-        assert_eq!(
-            plan_plugin_search_target(&open_home, false, false, false),
-            PluginSearchTargetPlan::OpenHome("p0123456789ab".into())
-        );
-
-        let open_view = RemotePluginSearchTarget {
-            plugin_id: "p0123456789ab".into(),
-            entry_id: "issues".into(),
-            row_id: "ISS-42".into(),
-            open_home: false,
-            view: Some("issue-detail".into()),
-            params: params.clone(),
-            url: Some("https://example.com/fallback".into()),
-        };
-        assert_eq!(
-            plan_plugin_search_target(&open_view, false, false, false),
-            PluginSearchTargetPlan::OpenView {
-                plugin_id: "p0123456789ab".into(),
-                view_id: "issue-detail".into(),
-                params,
-            }
-        );
-
-        let open_url = RemotePluginSearchTarget {
-            plugin_id: "p0123456789ab".into(),
-            entry_id: "docs".into(),
-            row_id: "DOC-1".into(),
-            open_home: false,
-            view: None,
-            params: Default::default(),
-            url: Some("https://example.com/doc".into()),
-        };
-        assert_eq!(
-            plan_plugin_search_target(&open_url, false, false, false),
-            PluginSearchTargetPlan::OpenUrl("https://example.com/doc".into())
-        );
-
-        let slot_run = RemotePluginSearchTarget {
-            plugin_id: "p0123456789ab".into(),
-            entry_id: "issues".into(),
-            row_id: "ISS-99".into(),
-            open_home: false,
-            view: None,
-            params: Default::default(),
-            url: None,
-        };
-        assert_eq!(
-            plan_plugin_search_target(&slot_run, false, false, false),
-            PluginSearchTargetPlan::WaitForSlots
-        );
-        assert_eq!(
-            plan_plugin_search_target(&slot_run, true, true, false),
-            PluginSearchTargetPlan::InvokeSlot
-        );
-        assert_eq!(
-            plan_plugin_search_target(&slot_run, false, true, false),
-            PluginSearchTargetPlan::Unavailable
-        );
-        assert_eq!(
-            plan_plugin_search_target(&slot_run, false, false, true),
-            PluginSearchTargetPlan::Unavailable
-        );
-
+    fn archived_workspace_sessions_keep_their_identity() {
         assert_eq!(
             RemoteTarget::WorkspaceArchivedSession {
                 session_id: "sess-arch-1".into(),

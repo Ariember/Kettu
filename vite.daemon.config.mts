@@ -6,12 +6,8 @@ import { defineConfig, type Plugin } from 'vite'
 import { buildHostKernel } from './native/host-kernel/build.mjs'
 import { csstreeInlineData } from './tools/build/csstree-inline-data'
 import { pageRuntime } from './tools/build/page-runtime'
-import { pluginEngine } from './tools/build/plugin-engine'
 import { ssh2PureJs } from './tools/build/ssh2-pure-js'
-import {
-  protocolBridgeNotice,
-  standaloneThirdPartyNotices,
-} from './tools/build/third-party-notices'
+import { standaloneThirdPartyNotices } from './tools/build/third-party-notices'
 
 const root = fileURLToPath(new URL('.', import.meta.url))
 const source = (file: string): string => fileURLToPath(new URL(file, import.meta.url))
@@ -45,8 +41,7 @@ export default defineConfig({
     },
     ssh2PureJs(),
     csstreeInlineData(),
-    pluginEngine(),
-    standaloneThirdPartyNotices(root, ['node-datachannel'], [protocolBridgeNotice(root)]),
+    standaloneThirdPartyNotices(root, ['node-datachannel']),
     pageRuntime(source('src/shared/artifact-runtime/runtime.ts')),
   ],
   build: {
@@ -60,7 +55,6 @@ export default defineConfig({
         'agent-host': source('src/agent-host/node-main.ts'),
         'terminal-host': source('src/terminal-host/node-main.ts'),
         'device-host': source('src/device-host/node-main.ts'),
-        'plugin-host': source('src/plugin-host/node-main.ts'),
         'remote-host': source('src/remote-host/node-main.ts'),
         'thread-worker': source('src/agent-host/threads/worker.ts'),
         'usage-worker': source('src/agent-host/usage/worker.ts'),

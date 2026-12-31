@@ -148,7 +148,6 @@ The row under the composer: place, branch, speed, cache, limits and context. On 
 | `place` | Computer and project, with their menus |
 | `branch` | Branch or worktree, with its menu |
 | `agent` | Mark of the agent |
-| `plugins` | What plugins say about the session; left out, it does not show |
 | `mode` | Chat or workflow, on the New session page. Without a place of its own it follows the branch |
 
 | Layout | Values |
@@ -554,10 +553,6 @@ The row under a reply: when it came, how long it took, what it cost, Copy and Fo
 | `fork` | Forks the session from here |
 | `cost` | Opens the tokens and the cost by model |
 
-| Part | What Kettu draws |
-| --- | --- |
-| `plugins` | The buttons plugins add to a reply; left out, they do not show |
-
 To start from:
 
 ```html
@@ -565,7 +560,6 @@ To start from:
 <div class="row" data-shown="{shown}">
   <button k-action="copy"><k-icon name="{copied ? 'Tick02' : 'Copy01'}" size="15" /></button>
   <button k-if="canFork" k-action="fork"><k-icon name="GitFork" size="15" /></button>
-  <k-part name="plugins" />
   <span class="meta">
     <span class="at" k-if="at">{at | ago}</span>
     <span k-if="took">· {took}</span>
@@ -1510,12 +1504,12 @@ To start from:
 
 ### `panel.launcher`
 
-One row of the side panel's list of what it can show: the kinds of tab, the session's artifacts and the panes of plugins. The keys that pick a row stay as they are.
+One row of the side panel's list of what it can show: the kinds of tab and the session's artifacts. The keys that pick a row stay as they are.
 
 | Field | Type | What it is |
 | --- | --- | --- |
-| `id` | text | Its kind, such as `terminal`, or the id of the artifact or the pane |
-| `group` | text | `kind`, `artifact` or `plugin` |
+| `id` | text | Its kind, such as `terminal`, or the id of the artifact |
+| `group` | text | `kind` or `artifact` |
 | `label` | text | Its name |
 | `key` | text | The key that picks it (may be missing) |
 | `off` | text | Why it cannot be picked now (may be missing) |
@@ -1528,7 +1522,7 @@ One row of the side panel's list of what it can show: the kinds of tab, the sess
 
 | Layout | Values |
 | --- | --- |
-| `order`, `hide`, `hover` | `terminal`, `browser`, `devices`, `files`, `git`, `board`, `swarm`, `artifacts`, `requests`, `computer`, and what plugins and the user add |
+| `order`, `hide`, `hover` | `terminal`, `browser`, `devices`, `files`, `git`, `board`, `swarm`, `artifacts`, `requests`, `computer`, and what the user adds |
 
 To start from:
 
@@ -1596,7 +1590,7 @@ One row of the search over everything. A press or Enter opens it, and the arrow 
 
 | Field | Type | What it is |
 | --- | --- | --- |
-| `kind` | text | `session`, `conversation` found by what was said, `bot`, `task`, `workflow`, `project`, `artifact`, `routine`, `section` of Settings, `action`, `pluginAction`, or `more` for the row that shows all |
+| `kind` | text | `session`, `conversation` found by what was said, `bot`, `task`, `workflow`, `project`, `artifact`, `routine`, `section` of Settings, `action`, or `more` for the row that shows all |
 | `title` | text | Its name |
 | `about` | text | More about it, such as its project (may be missing) |
 | `snippet` | text | The passage what was typed was found in (may be missing) |
@@ -2331,7 +2325,6 @@ The bar over an open artifact, in the main area and in the side panel.
 | `ask` | Always empty: asking the agent is the last tool at its foot |
 | `share` | Share, with its dialog |
 | `export` | Export, with its menu |
-| `plugins` | The buttons plugins add here |
 | `more` | Everything else, in a menu |
 
 To start from:
@@ -2397,7 +2390,6 @@ To start from:
     </k-each>
     <k-part name="share" />
     <k-part name="export" />
-    <k-part name="plugins" />
     <k-part name="ask" />
     <k-part name="more" />
     <k-each of="buttons" as="button">
@@ -2416,12 +2408,12 @@ To start from:
 
 ### `market.card`
 
-Something to add, in the Marketplace: a plugin, a skill, an MCP server, a workflow, a theme, an avatar pack or a card for replies. A press on it opens its page, where it has one.
+Something to add, in the Marketplace: a skill, an MCP server, a workflow, a theme, an avatar pack or a card for replies. A press on it opens its page, where it has one.
 
 | Field | Type | What it is |
 | --- | --- | --- |
 | `place` | text | `card`; Kettu before 0.1.109 also has `row` in lists and `featured` over a page |
-| `kind` | text | `plugin`, `skill`, `mcp`, `workflow`, `theme`, `avatarPack` or `card` |
+| `kind` | text | `skill`, `mcp`, `workflow`, `theme`, `avatarPack` or `card` |
 | `kindName` | text | The same in the language of the interface, in a mixed list, or what is new about it (may be missing) |
 | `name` | text | Its name |
 | `publisher` | text | Who publishes it (may be missing) |
@@ -2711,12 +2703,12 @@ To start from:
 
 ### `plugins.item`
 
-Something installed: a row of the Installed lists, and the top of its own page. Plugins, skills, MCP servers and workflows share it. A press on a row opens its page.
+Something installed: a row of the Installed lists, and the top of its own page. Skills, MCP servers, workflows, themes, avatar packs and reply cards share it. A press on a row opens its page.
 
 | Field | Type | What it is |
 | --- | --- | --- |
 | `place` | text | `list` or `page` |
-| `kind` | text | `plugin`, `skill`, `mcp`, `workflow`, `theme`, `avatarPack` or `card` |
+| `kind` | text | `skill`, `mcp`, `workflow`, `theme`, `avatarPack` or `card` |
 | `kindName` | text | The same in the language of the interface |
 | `name` | text | Its name |
 | `publisher` | text | Who publishes it (may be missing) |
@@ -2816,7 +2808,6 @@ The bar over a page in Kettu’s own browser, in the side panel. A new tab and a
 | `address` | The address, to read and to type in, with its certificate and sign-in |
 | `engine` | Which browser is used, with its menu |
 | `size` | The size of the page, with its menu |
-| `plugins` | The buttons plugins add here |
 
 To start from:
 
@@ -2875,7 +2866,6 @@ To start from:
   <k-icon name="CodeSquare" size="15" />
   <i k-if="errors > 0"></i>
 </button>
-<k-part name="plugins" />
 <button
   k-action="open"
   title="{labels.open}"
@@ -2895,23 +2885,21 @@ A widget of the menu bar panel, in each of its sizes (from 0.1.99). Kettu arrang
 
 | Field | Type | What it is |
 | --- | --- | --- |
-| `kind` | text | `new-session`, `open-kettu`, `pages`, `remote`, `island`, `sound`, `prevent-sleep`, `theme`, `usage`, `limits`, `routines` or `plugin` |
-| `size` | text | Columns by rows: `1x1`, `2x1` and `4x1` are one row, 50 pixels high, or 40 for a `4x1` of `new-session`, `routines` or a plugin; `2x2` is 108 high; `4x2` and `4x2-bars` are as high as what they show |
-| `state` | text | `on`, `off`, `busy`, `warning` or `failed` for a switch; `ready`, `busy`, `empty` or `failed` for `usage`, `limits` and a plugin; `ready`, `busy`, `waiting` or `failed` for `routines`; `ready` for the rest |
-| `title` | text | Its name, or the line a plugin gives |
+| `kind` | text | `new-session`, `open-kettu`, `pages`, `remote`, `island`, `sound`, `prevent-sleep`, `theme`, `usage`, `limits` or `routines` |
+| `size` | text | Columns by rows: `1x1`, `2x1` and `4x1` are one row, 50 pixels high, or 40 for a `4x1` of `new-session` or `routines`; `2x2` is 108 high; `4x2` and `4x2-bars` are as high as what they show |
+| `state` | text | `on`, `off`, `busy`, `warning` or `failed` for a switch; `ready`, `busy`, `empty` or `failed` for `usage` and `limits`; `ready`, `busy`, `waiting` or `failed` for `routines`; `ready` for the rest |
+| `title` | text | Its name |
 | `short` | text | Its name or its state in a word or two, for the smallest size |
 | `note` | text | How it stands, in words (may be missing) |
 | `next` | text | When the next routine runs (may be missing) |
 | `shortcut` | text | Its keys, such as `⌘N` (may be missing) |
 | `settings` | text | What the button to its settings is called; only a switch has one (may be missing) |
-| `value` | text | Its figure, such as the cost of the range or the value of a plugin (may be missing) |
+| `value` | text | Its figure, such as the cost of the range (may be missing) |
 | `unit` | text | What the figure of `usage` counts, in words (may be missing) |
 | `detail` | text | What stands with the figure, such as the tokens (may be missing) |
 | `saved` | text | What came from the prompt cache, or what that saved (may be missing) |
 | `age` | text | How old what it shows is, once it is old (may be missing) |
 | `refreshing` | flag | Whether newer figures are being read |
-| `progress` | number | How far something of a plugin is, 0 to 100 (may be missing) |
-| `tone` | text | Tone a plugin gives: `info`, `success`, `warning` or `danger` (may be missing) |
 | `message` | text | What to say in place of the figures, when it is empty or failed (may be missing) |
 | `hint` | text | A line under that (may be missing) |
 | `button` | text | The words of the button under it: `retry` when reading failed, else `open` (may be missing) |
@@ -2956,7 +2944,7 @@ To start from:
   class="tile {size == '4x2-bars' ? 'card' : size == '4x2' ? 'card' : ''}"
   data-kind="{kind}"
   data-size="{size}"
-  data-state="{kind == 'usage' || kind == 'plugin' ? '' : state}"
+  data-state="{kind == 'usage' ? '' : state}"
 >
   <k-each of="pages" as="page">
     <button class="page" k-action="{page.id}">
@@ -2979,7 +2967,7 @@ To start from:
       <span class="note">
         <span class="keys" k-if="shortcut">{shortcut}</span>
         <i class="dot"></i>
-        <span class="value" k-if="value" data-tone="{tone}">{value}</span>
+        <span class="value" k-if="value">{value}</span>
         <span class="said" k-if="note">{note}</span>
         <span class="cut" k-if="next && state != 'busy'">· {next}</span>
       </span>
@@ -2997,16 +2985,13 @@ To start from:
     </button>
   </div>
 
-  <div
-    class="line"
-    k-if="size == '4x1' && (kind == 'new-session' || kind == 'routines' || kind == 'plugin')"
-  >
+  <div class="line" k-if="size == '4x1' && (kind == 'new-session' || kind == 'routines')">
     <k-part class="icon" name="icon" size="15" />
     <b>{title}</b>
-    <span class="cut" k-if="detail || (kind == 'plugin' && note)">{detail ? detail : note}</span>
+    <span class="cut" k-if="detail">{detail}</span>
     <k-space />
     <span class="keys" k-if="shortcut">{shortcut}</span>
-    <span class="value" k-if="value" data-tone="{tone}">{value}</span>
+    <span class="value" k-if="value">{value}</span>
     <span class="pill" k-if="kind == 'routines'">{note}</span>
   </div>
 
@@ -3138,10 +3123,6 @@ To start from:
     </div>
     <button k-action="{state == 'failed' ? 'retry' : 'open'}">{button}</button>
   </div>
-
-  <span class="progress" k-if="progress >= 0" data-tone="{tone}">
-    <i style="width: {progress}%"></i>
-  </span>
 </div>
 ```
 

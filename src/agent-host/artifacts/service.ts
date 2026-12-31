@@ -86,8 +86,11 @@ import {
   type ExtensionTools,
 } from '../marketplace/extension-tools'
 import { REPORT_DELIVERY } from '../bots/delivery'
+import { ATTACH_REPLY_FILES } from '../bots/reply-file-tools'
 import {
   BOT_TOOLS,
+  LIST_BOT_CHANNEL_TARGETS,
+  SEND_BOT_CHANNEL_MESSAGE,
   botToolsForRole,
   isBotToolAllowedForRole,
   isBotToolName,
@@ -158,8 +161,6 @@ import {
   SkillTools,
   type SkillToolsDeps,
 } from '../marketplace/skill-tools'
-import { isPluginToolName } from '@shared/plugins'
-import type { PluginTools } from '../plugin-runtime/tools'
 import { refusedAside } from './aside'
 import { ExternalHttpListener } from './external-http'
 import { artifactWrite, type ArtifactWrite } from './entries'
@@ -299,8 +300,6 @@ export interface ArtifactServiceDeps extends ArtifactToolsDeps {
   fileAccess?: FileAccessTools
   /** Managed SSH Servers tool group; exposed only while enabled with at least one server. */
   ssh?: SshTools
-  /** The tools the plugins that are on give agents; without it the service lists none. */
-  plugins?: PluginTools
   /** The skills behind the skill tools, which only an agent that loads no skill folders gets. */
   skills?: SkillToolsDeps
   /** The Marketplace's servers, each under a path of its own; without it none. */
@@ -515,8 +514,6 @@ export class ArtifactService {
   private externalConfigureChain: Promise<void> = Promise.resolve()
   /** 将当前 HTTP 请求的客户端断连 AbortSignal 关联至对应的 MCP 工具分派。 */
   private readonly requestAbortStorage = new AsyncLocalStorage<AbortSignal>()
-  /** The project and folder of a plugin's running call, which each of its calls names anew. */
-  private readonly callContexts = new AsyncLocalStorage<Caller>()
   private readonly tools: ArtifactTools
   private readonly sessionTools: SessionTools
   private readonly cliAgents: CliAgentsService
@@ -654,50 +651,9 @@ export class ArtifactService {
     return this.sdk
   }
 
-  /** Where a caller without a session works: what its running call names, or its connection does. */
+  /** Where an external caller without a session works. */
   private contextOf(callerId: string): { project: string; folder?: string } | undefined {
-    const call = this.callContexts.getStore()
-    return call?.sessionId === callerId ? call : this.externalContexts.get(callerId)
-  }
-
-  /** Kettu's own tools as a plugin may see them: what this host has now and the user left on. */
-  toolsForPlugins(): Tool[] {
-    const { genui, cards, decision, inbox } = this.deps
-    const tools = [
-      ...this.hostTools(),
-      ...(genui ? GENUI_TOOLS : []),
-      ...(cards?.on() ? CARD_TOOLS : []),
-      ...(decision ? DECISION_TOOLS : []),
-      ...(inbox ? INBOX_TOOLS : []),
-    ]
-    return tools.filter(
-      (tool) =>
-        !this.isToolDisabledForSession(tool.name, null) &&
-        (this.computerOn || !isComputerToolName(tool.name)),
-    )
-  }
-
-  /** Runs one of Kettu's tools for a plugin, whose rules `plugin-runtime/kettu-tools.ts` checks. */
-  async callForPlugin(
-    caller: Caller,
-    name: string,
-    input: unknown,
-    signal: AbortSignal,
-  ): Promise<CallToolResult> {
-    const sdk = await this.loadedSdk()
-    if (!caller.external) {
-      return this.callTool(sdk, null, caller, name, input, this.guideFlags, signal)
-    }
-    this.externalContexts.set(caller.sessionId, { project: '', folder: '' })
-    return this.callContexts.run(caller, () =>
-      this.callTool(sdk, null, caller, name, input, this.guideFlags, signal),
-    )
-  }
-
-  /** Closes what a plugin opened through its calls, as when an external connection ends. */
-  releasePlugin(callerId: string): void {
-    this.externalContexts.set(callerId, { project: '', folder: '' })
-    this.cleanupExternalConnection(callerId)
+    return this.externalContexts.get(callerId)
   }
 
   /** Whether an external MCP client connection is currently open in this host process. */
@@ -860,6 +816,13 @@ export class ArtifactService {
   }
 
   /** The tools this host has for a caller without a session, before anything is left out. */
+  private botToolAvailable(name: string): boolean {
+    if (name === LIST_BOT_CHANNEL_TARGETS || name === SEND_BOT_CHANNEL_MESSAGE) {
+      return this.deps.bots?.supportsChannelPush === true
+    }
+    return this.deps.bots !== undefined
+  }
+
   private hostTools(): Tool[] {
     const flags = this.guideFlags
     const hasGuideTopics = guideTopics(flags).length > 0
@@ -875,7 +838,9 @@ export class ArtifactService {
       ...(this.deps.settings ? SETTINGS_TOOLS : []),
       ...(this.deps.routines ? ROUTINE_TOOLS : []),
       ...(this.deps.mcp ? MCP_TOOLS : []),
-      ...(this.deps.bots ? BOT_TOOLS : []),
+      ...BOT_TOOLS.filter(
+        (tool) => tool.name !== ATTACH_REPLY_FILES && this.botToolAvailable(tool.name),
+      ),
       ...(this.deps.ssh?.listed() ?? []),
     ]
     return this.terminalTools?.listed(raw) ?? raw
@@ -1065,7 +1030,6 @@ export class ArtifactService {
   /** 判断指定内置工具对某会话是否被主机全局裁剪配置禁用（协议基础工具与受保护会话工具永不禁用）。 */
   private isToolDisabledForSession(name: string, sessionId: string | null): boolean {
     if (INFRA_TOOLS.has(name)) return false
-    if (this.deps.plugins?.has(name)) return false
     if (this.isRuntimeProtected(name, sessionId)) return false
     const filter = this.deps.builtinFilter?.()
     if (!filter) return false
@@ -1081,9 +1045,9 @@ export class ArtifactService {
       const disabledTools = new Set(filter.disabledTools)
       const byGroup = new Map<KettuBuiltinGroup, string[]>()
       for (const tool of this.availableTools(undefined, undefined, false)) {
-        if (INFRA_TOOLS.has(tool.name) || this.deps.plugins?.has(tool.name)) continue
+        if (INFRA_TOOLS.has(tool.name)) continue
         const group = TOOL_GROUPS.get(tool.name)
-        if (!group || group === 'plugins') continue
+        if (!group) continue
         const list = byGroup.get(group) ?? []
         list.push(tool.name)
         byGroup.set(group, list)
@@ -1165,13 +1129,11 @@ export class ArtifactService {
   }
 
   /**
-   * Whether none of `tools` is a built-in one the user can turn off: the tools always listed, the
-   * plugins' and the user's own MCP servers do not count.
+   * Whether none of `tools` is a built-in one the user can turn off: the tools always listed and
+   * the user's own MCP servers do not count.
    */
   private noBuiltins(tools: readonly Tool[]): boolean {
-    return tools.every(
-      (tool) => INFRA_TOOLS.has(tool.name) || this.deps.plugins?.has(tool.name) === true,
-    )
+    return tools.every((tool) => INFRA_TOOLS.has(tool.name))
   }
 
   /** Whether the session's agent has the tool now. */
@@ -1186,8 +1148,8 @@ export class ArtifactService {
     const key = this.sessions.get(sessionId)
     const grant = key === undefined ? undefined : this.grants.get(key)
     if (!grant) return null
-    const groups = this.allTools(grant, sessionId).map(({ name }) =>
-      this.deps.plugins?.has(name) ? 'plugins' : (TOOL_GROUPS.get(name) ?? 'sessions'),
+    const groups = this.allTools(grant, sessionId).map(
+      ({ name }) => TOOL_GROUPS.get(name) ?? 'sessions',
     )
     return [...new Set(groups)].sort()
   }
@@ -1455,7 +1417,9 @@ export class ArtifactService {
       grant && !grant.plan
         ? filteredBase.filter((tool) => !isPlanToolName(tool.name))
         : filteredBase
-    const botTools = this.deps.bots ? botToolsForRole(role) : []
+    const botTools = this.deps.bots
+      ? botToolsForRole(role).filter((tool) => this.botToolAvailable(tool.name))
+      : []
     const workflowTools =
       folderSessions !== null
         ? (this.workflowTools?.listedForSessions(folderSessions) ?? [])
@@ -1499,7 +1463,6 @@ export class ArtifactService {
       ...(this.deps.inbox ? INBOX_TOOLS : []),
       ...(this.deps.fileAccess ? FILE_ACCESS_TOOLS : []),
       ...(this.deps.ssh?.listed() ?? []),
-      ...(this.deps.plugins?.listed(sessionId) ?? []),
     ]
   }
 
@@ -1539,9 +1502,8 @@ export class ArtifactService {
   toolSummaries(): McpToolSummary[] {
     return this.availableTools().map((tool) => {
       const locked = INFRA_TOOLS.has(tool.name)
-      const isPlugin = this.deps.plugins?.has(tool.name) === true
-      const group: McpToolGroup = isPlugin ? 'plugins' : (TOOL_GROUPS.get(tool.name) ?? 'sessions')
-      const off = !locked && !isPlugin && this.isToolDisabledForSession(tool.name, null)
+      const group: McpToolGroup = TOOL_GROUPS.get(tool.name) ?? 'sessions'
+      const off = !locked && this.isToolDisabledForSession(tool.name, null)
       const readOnly = tool.annotations?.readOnlyHint === true
       return {
         name: tool.name,
@@ -2802,13 +2764,6 @@ export class ArtifactService {
         await this.callTool(sdk, grant, caller, tool.name, call.arguments, flags, signal),
       )
       if (!result.isError) return result
-      // A plugin's tool that took its arguments and then failed has nothing in them to correct.
-      if (
-        isPluginToolName(tool.name) &&
-        !this.deps.plugins?.argumentsWrong(tool.name, call.arguments)
-      ) {
-        return result
-      }
       return withArguments(result, tool)
     } catch (error) {
       const text = (error as Error).message
@@ -3089,7 +3044,7 @@ export class ArtifactService {
     const bots = this.deps.bots
     if (bots && isBotToolName(name)) {
       const role = this.sessionRoleOf(caller.sessionId)
-      if (!isBotToolAllowedForRole(name, role)) {
+      if (!this.botToolAvailable(name) || !isBotToolAllowedForRole(name, role)) {
         const isNoWorktreeDelivery = name === REPORT_DELIVERY && role.origin === 'bot_work'
         const noWorktreeMessage =
           'This work does not change code in a worktree of its own, so it has nothing to deliver.'
@@ -3162,10 +3117,6 @@ export class ArtifactService {
         this.deps.log('error', `${name} failed: ${(error as Error).message}`)
         throw new McpError(ErrorCode.InternalError, `${name} failed: ${(error as Error).message}`)
       }
-    }
-    // A plugin that was turned off since the agent listed its tools answers that it is off.
-    if (this.deps.plugins && isPluginToolName(name)) {
-      return this.deps.plugins.call(name, input, caller.sessionId)
     }
     if (isBrowserToolName(name)) {
       try {

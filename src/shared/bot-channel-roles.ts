@@ -1,10 +1,10 @@
-// Who may do what on a Bot channel. A channel plugin lists the roles people have on its platform and
-// suggests what each may do; the owner decides. Everything a message may do follows from the role its
+// Who may do what on a Bot channel. Everything a message may do follows from the role its
 // sender has: no answer, the agent's asking mode, or Full access.
 
-import type { PluginTexts } from './plugins'
+/** Localized text map keyed by language tag (e.g. `en`, `zh-CN`). */
+export type BotChannelTexts = Record<string, string>
 
-/** The longest `key` a channel plugin may give a message. */
+/** The longest `key` a channel may give a message. */
 export const BOT_CHANNEL_KEY_CHARS = 200
 
 /** What a role may do: get no answer, ask the owner before each change, or act without asking. */
@@ -36,19 +36,19 @@ export function isBotTurnAccess(value: unknown): value is BotTurnAccess {
 
 /** The Bot's owner, on every channel. */
 export const BOT_OWNER_ROLE = 'owner'
-/** Everyone else, on a channel whose plugin lists no roles. */
+/** Everyone else, on a channel that lists no roles. */
 export const BOT_OTHER_ROLE = 'other'
 
 export const BOT_ROLE_ID = /^[a-z][a-z0-9-]{0,39}$/
 export const BOT_ROLE_LIMITS = { roles: 24, title: 40, description: 200 } as const
 
 /** A role people have on a channel's platform. */
-export interface PluginBotChannelRole {
+export interface BotChannelRole {
   id: string
   /** Absent for `owner`, and for `other` on a channel that lists no roles: clients name those. */
-  title?: PluginTexts
-  description?: PluginTexts
-  /** What the plugin suggests; the owner's choice wins. */
+  title?: BotChannelTexts
+  description?: BotChannelTexts
+  /** Suggested access level; the owner's choice wins. */
   default: BotRoleAccess
   /** What the owner may choose; anything when absent. */
   choices?: BotRoleAccess[]
@@ -58,14 +58,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function texts(raw: unknown, max: number): PluginTexts | null | undefined {
+function texts(raw: unknown, max: number): BotChannelTexts | null | undefined {
   if (raw === undefined) return undefined
   if (typeof raw === 'string') {
     const text = raw.trim()
     return text && text.length <= max ? { en: text } : null
   }
   if (!isRecord(raw)) return null
-  const out: PluginTexts = {}
+  const out: BotChannelTexts = {}
   for (const [locale, value] of Object.entries(raw).slice(0, 40)) {
     if (typeof value !== 'string' || value.length > max || locale.length > 35) return null
     if (value.trim()) out[locale] = value.trim()
@@ -73,12 +73,12 @@ function texts(raw: unknown, max: number): PluginTexts | null | undefined {
   return Object.keys(out).length > 0 ? out : null
 }
 
-/** Roles from a manifest or a running plugin; a problem names the field it is in. */
+/** Parses channel role declarations; a problem names the field it is in. */
 export function parseBotChannelRoles(
   raw: unknown,
-): { ok: true; roles: PluginBotChannelRole[] } | { ok: false; field: string } {
+): { ok: true; roles: BotChannelRole[] } | { ok: false; field: string } {
   if (!Array.isArray(raw) || raw.length > BOT_ROLE_LIMITS.roles) return { ok: false, field: '' }
-  const roles: PluginBotChannelRole[] = []
+  const roles: BotChannelRole[] = []
   for (const [index, item] of raw.entries()) {
     const at = `[${index}]`
     if (!isRecord(item)) return { ok: false, field: at }
@@ -120,18 +120,17 @@ export function parseBotChannelRoles(
 /** What of a channel's declaration its roles depend on. */
 export interface BotChannelRoleSource {
   capabilities?: { pairing?: boolean }
-  roles?: PluginBotChannelRole[]
+  roles?: BotChannelRole[]
 }
 
 /**
- * The roles in effect: those a running connection reported, else the manifest's. The owner is always
- * one. A channel that lists none knows its owner by pairing and everyone else as `other`; one without
- * pairing either takes whatever its plugin passes on as the owner's, as it always did.
+ * The roles in effect: those a running connection reported, else the declared ones. The owner is
+ * always one.
  */
 export function botChannelRoles(
   channel: BotChannelRoleSource,
-  reported?: readonly PluginBotChannelRole[] | null,
-): PluginBotChannelRole[] {
+  reported?: readonly BotChannelRole[] | null,
+): BotChannelRole[] {
   const listed = reported && reported.length > 0 ? reported : (channel.roles ?? [])
   const owner = listed.find((role) => role.id === BOT_OWNER_ROLE)
   const others = listed.filter((role) => role.id !== BOT_OWNER_ROLE)
@@ -179,7 +178,7 @@ function withinChoices(
  * everyone (`tookEveryone`): they are still answered, but change nothing without asking.
  */
 export function botRoleAccess(params: {
-  roles: readonly PluginBotChannelRole[]
+  roles: readonly BotChannelRole[]
   role: string
   settings: BotRoleSettings | undefined
   chatId?: string | null
@@ -203,11 +202,11 @@ export function botRoleAccess(params: {
   return withinChoices(access, declared.choices)
 }
 
-/** The roles the owner has not agreed to yet, as after a plugin update that added one. */
+/** The roles the owner has not agreed to yet. */
 export function botRolesToAgree(
-  roles: readonly PluginBotChannelRole[],
+  roles: readonly BotChannelRole[],
   settings: BotRoleSettings | undefined,
-): PluginBotChannelRole[] {
+): BotChannelRole[] {
   return roles.filter(
     (role) =>
       role.id !== BOT_OWNER_ROLE &&
@@ -216,8 +215,8 @@ export function botRolesToAgree(
   )
 }
 
-/** Every role at what the plugin suggests, as a new connection starts. */
-export function suggestedRoleAccess(roles: readonly PluginBotChannelRole[]): BotRoleChoices {
+/** Every role at its suggested default, as a new connection starts. */
+export function suggestedRoleAccess(roles: readonly BotChannelRole[]): BotRoleChoices {
   return Object.fromEntries(roles.map((role) => [role.id, role.default]))
 }
 

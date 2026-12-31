@@ -1,7 +1,7 @@
-// 桌面端工作区同步适配器与 11 域端到端集成测试：
-// 覆盖 5 个新接通同步域（plugins、skills.custom、optional.bots、optional.routines、optional.providers）
-// 的导出 -> E2EE 加密 -> 跨机解密 -> 落盘闭环、安全红线、S6 门禁批准后真实安装、
-// 4 个可选扩展开关隔离、删除同步、11 域快照回滚与 agent-host 未就绪优雅降级。
+// Desktop workspace sync adapter and end-to-end integration tests:
+// covers skills.custom, optional.bots, optional.routines, optional.providers,
+// E2EE encryption, safety redlines, optional toggles, delete sync, snapshot rollback,
+// and graceful degradation when agent-host is unavailable.
 
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
@@ -31,11 +31,9 @@ import {
   type HostSyncMemoryEntry,
   type SyncUnavailableScope,
 } from '@shared/config-sync-bridge'
-import type { CommunityListing } from '@shared/market-community'
-import type { MarketListing } from '@shared/market-publish'
 import type { MarketServer, MarketSkill } from '@shared/marketplace'
 import type { HostRelayRoute } from '@shared/remote/hosts'
-import { applyListEdit, DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
+import { DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
 import { BUILTIN_THEME_ID, parseThemeFile, THEME_FORMAT, type Theme } from '@shared/themes'
 import { BotManager } from '../../agent-host/bots/manager'
 import type { BotSessionBridge } from '../../agent-host/bots/manager-deps'
@@ -46,8 +44,6 @@ import {
   skillsCatalogFile,
 } from '../../agent-host/marketplace/skills'
 import { MemoryService } from '../../agent-host/memory/service'
-import { PluginsService } from '../../agent-host/plugins/service'
-import { emptyPluginsFile, type PluginsFile } from '../../agent-host/plugins/store'
 import { ProviderLibrary } from '../../agent-host/providers/library'
 import { RolesService, USER_ROLES_DIR } from '../../agent-host/roles/service'
 import { RoutinesManager } from '../../agent-host/routines/manager'
@@ -63,7 +59,7 @@ import { SettingsStore } from '../settings'
 import { Sharing } from '../sharing'
 import { SshSecretsStore } from '../ssh-secrets'
 import { SshVault, sshVaultFile } from '../ssh-vault'
-import { readPluginThemes, readThemeFolder, readThemeSources, ThemeStore } from '../themes'
+import { readThemeFolder, readThemeSources, ThemeStore } from '../themes'
 import { SyncBackendError } from './cloud-backend'
 import { InMemorySyncKeyStore } from './crypto'
 import { DesktopLocalSyncAdapter } from './local-adapter'
@@ -71,8 +67,6 @@ import { ConfigSyncManager, SyncRollbackError, type SyncApplyBatch } from './man
 import type { ExportedSyncItems } from './provider'
 import { ConfigSyncService } from './service'
 
-const SCHEMA = 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json'
-const MCP_SCHEMA = 'https://agent-plugins.org/schemas/1.0.0/mcp.schema.json'
 const noopLog = () => {}
 const testLogger = createLogger('sync-test')
 
@@ -294,13 +288,6 @@ class FakeSyncVaultServer implements SyncStorageBackend {
   }
 }
 
-interface MarketPackageSpec {
-  id: string
-  name: string
-  version: string
-  files: Record<string, string | Buffer>
-}
-
 function makeHostSettings(settings: SettingsStore): HostSettings {
   const file = settings.get()
   return {
@@ -439,7 +426,6 @@ async function createDesktopDevice(params: {
   deviceName: string
   hostId?: string
   vault: FakeSyncVaultServer
-  marketPackages: Record<string, MarketPackageSpec>
   projects?: Project[]
   enableNewDomains?: boolean
 }) {
@@ -462,7 +448,6 @@ async function createDesktopDevice(params: {
 
   const events: HostEvent[] = []
   const warnings: string[] = []
-  const pluginSecrets: Record<string, Record<string, string>> = {}
   const providerKeys: Record<string, string> = {}
   const projects = params.projects ?? []
   let agentHostOnline = true
@@ -481,89 +466,6 @@ async function createDesktopDevice(params: {
       throw new Error('not used')
     },
   })
-
-  let workflowsSaved = emptyWorkflowsFile()
-  const workflows: WorkflowLibrary = new WorkflowLibrary({
-    dir: path.join(userDataPath, 'workflows'),
-    file: {
-      load: async () => structuredClone(workflowsSaved),
-      save: (value) => {
-        workflowsSaved = structuredClone(value)
-      },
-      flush: async () => {},
-    },
-    knownTools: () => ({ mcp: new Set(), skills: new Set() }),
-    log: noopLog,
-    pluginOn: (id) => plugins.on(id),
-  })
-  await workflows.load()
-
-  let pluginsSaved: PluginsFile = emptyPluginsFile()
-  const listingFor = (spec: MarketPackageSpec): MarketListing => ({
-    id: spec.id,
-    handle: 'kettu',
-    slug: spec.name,
-    name: spec.name,
-    kind: 'agent-plugin',
-    description: `${spec.name} plugin`,
-    visibility: 'public',
-    official: false,
-    version: spec.version,
-    versions: [spec.version],
-    installs: 0,
-    updatedAt: '2026-12-08T00:00:00Z',
-    mine: false,
-  })
-
-  const plugins: PluginsService = new PluginsService({
-    userDataPath,
-    file: {
-      load: async () => structuredClone(pluginsSaved),
-      save: (value) => {
-        pluginsSaved = structuredClone(value)
-      },
-      flush: async () => {},
-    },
-    log: noopLog,
-    appVersion: '0.3.0',
-    settings: async () => {
-      const m = settings.get().marketplace
-      return { skills: [...m.skills], servers: [...m.mcp] }
-    },
-    editSettings: async (edit) => {
-      const m = settings.get().marketplace
-      const nextSkills: MarketSkill[] = edit.skills
-        ? applyListEdit(m.skills, edit.skills)
-        : m.skills
-      const nextServers: MarketServer[] = edit.servers ? applyListEdit(m.mcp, edit.servers) : m.mcp
-      settings.update({ marketplace: { skills: nextSkills, mcp: nextServers } }, { plugins: true })
-    },
-    keepSkill: (id, name, files) => marketSkills.keepFiles(id, name, files),
-    workflows: {
-      install: (text, origin) => workflows.installPlugin(text, origin),
-      remove: (id, keep) => workflows.removePlugin(id, keep),
-      changed: () => workflows.pluginChanged(),
-    },
-    kettu: async (listingId) => {
-      const spec = params.marketPackages[listingId]
-      if (!spec) throw new Error(`Listing ${listingId} not found`)
-      return {
-        listing: listingFor(spec),
-        files: Object.entries(spec.files).map(([filePath, data]) => ({
-          path: filePath,
-          data: typeof data === 'string' ? Buffer.from(data, 'utf8') : Buffer.from(data),
-        })),
-      }
-    },
-    listing: async (listingId): Promise<CommunityListing> => {
-      const spec = params.marketPackages[listingId]
-      if (!spec) return { state: 'gone' }
-      return { state: 'listed', listing: listingFor(spec), server: null, bundle: null }
-    },
-    secretsSet: (pluginId) => Object.keys(pluginSecrets[pluginId] ?? {}),
-    changed: () => {},
-  })
-  await plugins.load()
 
   const bots = new BotManager({
     userDataPath,
@@ -657,7 +559,6 @@ async function createDesktopDevice(params: {
       values: {},
       oauth: {},
       agentEnv: {},
-      pluginSecrets: structuredClone(pluginSecrets),
       ...(Object.keys(providerKeys).length > 0
         ? { providerKeys: structuredClone(providerKeys) }
         : {}),
@@ -667,15 +568,10 @@ async function createDesktopDevice(params: {
         if (key === null || !key) delete providerKeys[id]
         else providerKeys[id] = key
       }
-      for (const [id, vals] of Object.entries(patch.pluginSecrets ?? {})) {
-        if (vals === null || Object.keys(vals).length === 0) delete pluginSecrets[id]
-        else pluginSecrets[id] = { ...vals }
-      }
     },
   }
 
   const hostBridge = new AgentHostSyncBridge({
-    plugins,
     marketSkills,
     bots,
     routines,
@@ -759,14 +655,12 @@ async function createDesktopDevice(params: {
     sshSecrets,
     memory,
     marketSkills,
-    plugins,
     bots,
     routines,
     providers,
     adapter,
     keyStore,
     service,
-    pluginSecrets,
     providerKeys,
     projects,
     getOwnRelayKey: () => ownRelayKeyValue,
@@ -786,91 +680,19 @@ async function createDesktopDevice(params: {
   }
 }
 
-function makeStandardPackages(): Record<string, MarketPackageSpec> {
-  return {
-    'pkg-plain': {
-      id: 'pkg-plain',
-      name: 'plain-helper',
-      version: '1.0.0',
-      files: {
-        'plugin.json': JSON.stringify({
-          $schema: SCHEMA,
-          name: 'plain-helper',
-          version: '1.0.0',
-          extensions: {
-            'sh.kettu': {
-              format: 1,
-              settings: [
-                { key: 'mode', type: 'string', title: 'Mode', default: 'fast' },
-                { key: 'apiToken', type: 'secret', title: 'API Token' },
-              ],
-            },
-          },
-        }),
-        'skills/plain-s/SKILL.md': '---\nname: plain-s\ndescription: Plain skill.\n---\nHi.\n',
-      },
-    },
-    'pkg-script': {
-      id: 'pkg-script',
-      name: 'script-runner',
-      version: '1.0.0',
-      files: {
-        'plugin.json': JSON.stringify({
-          $schema: SCHEMA,
-          name: 'script-runner',
-          version: '1.0.0',
-          extensions: {
-            'sh.kettu': {
-              format: 1,
-              script: './sh.kettu/main.js',
-              api: 1,
-              permissions: ['sessions.content'],
-              settings: [{ key: 'tag', type: 'string', title: 'Tag', default: 'v1' }],
-            },
-          },
-        }),
-        'sh.kettu/main.js': 'export default function() {}\n',
-      },
-    },
-    'pkg-native': {
-      id: 'pkg-native',
-      name: 'native-mcp',
-      version: '1.0.0',
-      files: {
-        'plugin.json': JSON.stringify({
-          $schema: SCHEMA,
-          name: 'native-mcp',
-          version: '1.0.0',
-          extensions: { 'sh.kettu': { format: 1 } },
-        }),
-        'mcp.json': JSON.stringify({
-          $schema: MCP_SCHEMA,
-          mcpServers: {
-            helper: { type: 'stdio', command: './bin/helper', args: [] },
-          },
-        }),
-        'bin/helper.node': Buffer.from([0x7f, 0x45, 0x4c, 0x46]),
-      },
-    },
-  }
-}
-
-describe('DesktopLocalSyncAdapter + ConfigSyncService 全部 11 域端到端测试', () => {
+describe('DesktopLocalSyncAdapter + ConfigSyncService 端到端测试', () => {
   it('5 个新同步域完整闭环（导出->E2EE加密->跨机解密->落盘）并坚守全部安全红线', async () => {
     const vault = new FakeSyncVaultServer()
-    const packages = makeStandardPackages()
     const devA = await createDesktopDevice({
       deviceId: 'device-a',
       deviceName: 'Alice Mac',
       vault,
-      marketPackages: packages,
       projects: [{ path: '/Users/alice/Kettu', name: 'Kettu', missing: false, lastOpenedAt: 1000 }],
     })
     const devB = await createDesktopDevice({
       deviceId: 'device-b',
       deviceName: 'Bob Mac',
       vault,
-      marketPackages: packages,
       projects: [
         { path: '/Users/bob/work/Kettu', name: 'Kettu', missing: false, lastOpenedAt: 2000 },
       ],
@@ -883,31 +705,7 @@ describe('DesktopLocalSyncAdapter + ConfigSyncService 全部 11 域端到端测�
       await devA.service.setDomainEnabled('sshBookmarks', true)
       await devA.service.setDomainEnabled('modelProviders', true)
 
-      // 1) A 机安装 1 个非开发插件（含本机密钥）+ 1 个本地开发插件（绝不导出）
-      const plainPlan = await devA.plugins.inspect({ kind: 'kettu', id: 'pkg-plain' })
-      const plainInstalled = await devA.plugins.install(plainPlan.token)
-      await devA.plugins.setSetting(plainInstalled.id, 'mode', 'strict')
-      devA.pluginSecrets[plainInstalled.id] = { apiToken: 'sk-alice-plugin-secret-111111' }
-
-      const devPluginDir = path.join(devA.userDataPath, 'local-dev-plugin')
-      await mkdir(path.join(devPluginDir, 'skills', 'dev-only'), { recursive: true })
-      await writeFile(
-        path.join(devPluginDir, 'plugin.json'),
-        JSON.stringify({
-          $schema: SCHEMA,
-          name: 'dev-local-only',
-          version: '0.0.1',
-          extensions: { 'sh.kettu': { format: 1 } },
-        }),
-      )
-      await writeFile(
-        path.join(devPluginDir, 'skills', 'dev-only', 'SKILL.md'),
-        '---\nname: dev-only\ndescription: Dev only.\n---\nDev.\n',
-      )
-      const devPlan = await devA.plugins.inspect({ kind: 'local', path: devPluginDir })
-      await devA.plugins.install(devPlan.token)
-
-      // 2) A 机创建自建纯文本 Skill（混入软链与 .wasm 二进制文件验证跳过）
+      // 1) A 机创建自建纯文本 Skill（混入软链与 .wasm 二进制文件验证跳过）
       const customSkillId = 'local:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
       const skillDirA = path.join(
         devA.userDataPath,
@@ -1007,10 +805,8 @@ describe('DesktopLocalSyncAdapter + ConfigSyncService 全部 11 域端到端测�
       // A 机初始化 E2EE 密钥并推送
       const { recovery } = await devA.service.enableFresh()
 
-      // 验证云端存储对象绝不包含本地开发插件或任何明文凭据
-      expect([...vault.store.keys()].some((k) => k.includes('dev-local-only'))).toBe(false)
+      // 验证云端存储对象绝不包含任何明文凭据
       const cipherDump = vault.allCiphertextUtf8()
-      expect(cipherDump).not.toContain('sk-alice-plugin-secret')
       expect(cipherDump).not.toContain('sk-alice-provider-key')
       expect(cipherDump).not.toContain('sk-alice-header-secret')
       expect(cipherDump).not.toContain('alice-host-secret-id')
@@ -1023,14 +819,7 @@ describe('DesktopLocalSyncAdapter + ConfigSyncService 全部 11 域端到端测�
       await devB.service.setDomainEnabled('modelProviders', true)
       await devB.service.restoreWithRecoveryCode(recovery.recoveryCode)
 
-      // 校验 B 机 5 域全部生效且坚守红线
-      const pluginsB = await devB.plugins.listForSync()
-      const plainB = pluginsB.find((p) => p.source.kind === 'kettu' && p.source.id === 'pkg-plain')
-      expect(plainB).toBeDefined()
-      expect(plainB?.values?.mode).toBe('strict')
-      expect(plainB?.values?.apiToken).toBeUndefined()
-      expect(pluginsB.some((p) => p.contents.name === 'dev-local-only')).toBe(false)
-
+      // 校验 B 机各域全部生效且坚守红线
       const customSkillEntryB = devB.settings
         .get()
         .marketplace.skills.find((s) => s.id === customSkillId)
@@ -1059,8 +848,7 @@ describe('DesktopLocalSyncAdapter + ConfigSyncService 全部 11 域端到端测�
       expect(providerB?.headers).toEqual({ 'X-Team': 'core' })
       expect(providerB?.key.set).toBe(false)
 
-      // 阶段二：B 机填入本机密钥、渠道绑定与 API Key，A 机随后修改配置再次同步，验证绝不覆盖 B 机凭据/渠道/暂停态
-      devB.pluginSecrets[plainB!.id] = { apiToken: 'sk-bob-local-plugin-secret' }
+      // 阶段二：B 机填入本机渠道绑定与 API Key，A 机随后修改配置再次同步，验证绝不覆盖 B 机凭据/渠道/暂停态
       await devB.bots.update(botA.id, {
         channels: {
           'plugin:kettu-slack:slack': {
@@ -1086,18 +874,12 @@ describe('DesktopLocalSyncAdapter + ConfigSyncService 全部 11 域端到端测�
         },
       })
 
-      await devA.plugins.setSetting(plainInstalled.id, 'mode', 'balanced')
       await devA.bots.update(botA.id, { description: '第二版评审规范', roleMarkdown: '# V2' })
       await devA.routines.update(routineA.id, { prompt: '第二版巡检提示词' })
       await devA.providers.update(providerA.id, { name: 'Team Relay V2' })
 
       await devA.service.syncNow()
       await devB.service.syncNow()
-
-      expect(
-        (await devB.plugins.listForSync()).find((p) => p.id === plainB!.id)?.values?.mode,
-      ).toBe('balanced')
-      expect(devB.pluginSecrets[plainB!.id]?.apiToken).toBe('sk-bob-local-plugin-secret')
 
       const botBAfter = await getBotOrNull(devB.bots, botA.id)
       expect(botBAfter?.description).toBe('第二版评审规范')
@@ -1124,183 +906,17 @@ describe('DesktopLocalSyncAdapter + ConfigSyncService 全部 11 域端到端测�
     }
   })
 
-  it('S6 门禁：带脚本与含原生二进制新插件未批准绝不安装，调用 resolveGateItems 批准后真正下载安装', async () => {
-    const vault = new FakeSyncVaultServer()
-    const packages = makeStandardPackages()
-    const devA = await createDesktopDevice({
-      deviceId: 'gate-a',
-      deviceName: 'Mac A',
-      vault,
-      marketPackages: packages,
-    })
-    const devB = await createDesktopDevice({
-      deviceId: 'gate-b',
-      deviceName: 'Mac B',
-      vault,
-      marketPackages: packages,
-    })
-
-    try {
-      const scriptPlan = await devA.plugins.inspect({ kind: 'kettu', id: 'pkg-script' })
-      const scriptInstalled = await devA.plugins.install(scriptPlan.token)
-      await devA.plugins.setSetting(scriptInstalled.id, 'tag', 'release-v2')
-
-      const nativePlan = await devA.plugins.inspect({ kind: 'kettu', id: 'pkg-native' })
-      await devA.plugins.install(nativePlan.token)
-
-      const { recovery } = await devA.service.enableFresh()
-
-      // B 机开启可选 S6 门禁后拉取，两款可执行插件全部被拦截，绝未安装
-      await devB.service.setRequireExecutableGate(true)
-      const stateBeforeApprove = await devB.service.restoreWithRecoveryCode(recovery.recoveryCode)
-      expect(stateBeforeApprove.pendingApprovals).toHaveLength(2)
-      expect(stateBeforeApprove.pendingApprovals.map((p) => p.itemId).sort()).toEqual([
-        'kettu:pkg-native',
-        'kettu:pkg-script',
-      ])
-      expect(await devB.plugins.listForSync()).toEqual([])
-
-      // 仅批准 script 插件 -> 只有 script 插件下载安装并恢复非密钥设置，native 仍待审批未安装
-      const scriptApproval = stateBeforeApprove.pendingApprovals.find(
-        (p) => p.itemId === 'kettu:pkg-script',
-      )!
-      const nativeApproval = stateBeforeApprove.pendingApprovals.find(
-        (p) => p.itemId === 'kettu:pkg-native',
-      )!
-      const stateMid = await devB.service.resolveGateItems({
-        approveIds: [scriptApproval.id],
-        rejectIds: [],
-      })
-      expect(stateMid.pendingApprovals.map((p) => p.itemId)).toEqual(['kettu:pkg-native'])
-      const afterScript = await devB.plugins.listForSync()
-      expect(afterScript).toHaveLength(1)
-      expect(afterScript[0]?.contents.name).toBe('script-runner')
-      expect(afterScript[0]?.values?.tag).toBe('release-v2')
-
-      // 批准 native 插件 -> 真正下载安装
-      const stateAfter = await devB.service.resolveGateItems({
-        approveIds: [nativeApproval.id],
-        rejectIds: [],
-      })
-      expect(stateAfter.pendingApprovals).toEqual([])
-      const afterBoth = await devB.plugins.listForSync()
-      expect(afterBoth.map((p) => p.contents.name).sort()).toEqual(['native-mcp', 'script-runner'])
-    } finally {
-      await devA.dispose()
-      await devB.dispose()
-    }
-  })
-
-  it('S6 门禁与跨机同步：仅声明 contents.native（无 stdio MCP 与特定二进制后缀）的 Tier-3 插件导出 hasNativeBinary 并在批准后正常安装 (#7611)', async () => {
-    const vault = new FakeSyncVaultServer()
-    const packages: Record<string, MarketPackageSpec> = {
-      'pkg-tier3-manifest': {
-        id: 'pkg-tier3-manifest',
-        name: 'tier3-manifest',
-        version: '1.0.0',
-        files: {
-          'plugin.json': JSON.stringify({
-            $schema: SCHEMA,
-            name: 'tier3-manifest',
-            version: '1.0.0',
-            extensions: {
-              'sh.kettu': {
-                format: 1,
-                native: { platforms: ['darwin', 'linux', 'win32'] },
-              },
-            },
-          }),
-          'bin/helper': '#!/bin/sh\necho ok\n',
-        },
-      },
-      'pkg-tier3-json': {
-        id: 'pkg-tier3-json',
-        name: 'tier3-json',
-        version: '1.0.0',
-        files: {
-          'plugin.json': JSON.stringify({
-            $schema: SCHEMA,
-            name: 'tier3-json',
-            version: '1.0.0',
-            extensions: { 'sh.kettu': { format: 1 } },
-          }),
-          'native.json': JSON.stringify({ entry: './bin/helper' }),
-        },
-      },
-    }
-    const devA = await createDesktopDevice({
-      deviceId: 'tier3-a',
-      deviceName: 'Mac A',
-      vault,
-      marketPackages: packages,
-    })
-    const devB = await createDesktopDevice({
-      deviceId: 'tier3-b',
-      deviceName: 'Mac B',
-      vault,
-      marketPackages: packages,
-    })
-
-    try {
-      const planManifest = await devA.plugins.inspect({ kind: 'kettu', id: 'pkg-tier3-manifest' })
-      await devA.plugins.install(planManifest.token)
-      const planJson = await devA.plugins.inspect({ kind: 'kettu', id: 'pkg-tier3-json' })
-      await devA.plugins.install(planJson.token)
-
-      const exportedA = await devA.plugins.listForSync()
-      expect(exportedA.map((p) => [p.contents.name, p.hasNativeBinary])).toEqual([
-        ['tier3-json', true],
-        ['tier3-manifest', true],
-      ])
-
-      const { recovery } = await devA.service.enableFresh()
-
-      await devB.service.setRequireExecutableGate(true)
-      const beforeApprove = await devB.service.restoreWithRecoveryCode(recovery.recoveryCode)
-      expect(beforeApprove.pendingApprovals.map((p) => p.itemId).sort()).toEqual([
-        'kettu:pkg-tier3-json',
-        'kettu:pkg-tier3-manifest',
-      ])
-      for (const pending of beforeApprove.pendingApprovals) {
-        expect(pending.kind).toBe('plugin_code')
-        expect(pending.domain).toBe('plugins')
-      }
-      expect(await devB.plugins.listForSync()).toEqual([])
-
-      const afterApprove = await devB.service.resolveGateItems({
-        approveIds: beforeApprove.pendingApprovals.map((p) => p.id),
-        rejectIds: [],
-      })
-      expect(afterApprove.pendingApprovals).toEqual([])
-      expect(afterApprove.error).toBeNull()
-
-      const installedB = await devB.plugins.listForSync()
-      expect(
-        installedB.map((p) => [p.contents.name, p.contents.native, p.hasNativeBinary]),
-      ).toEqual([
-        ['tier3-json', true, true],
-        ['tier3-manifest', true, true],
-      ])
-    } finally {
-      await devA.dispose()
-      await devB.dispose()
-    }
-  })
-
   it('4 个可选扩展开关严格隔离：关闭时绝不导出、不应用、不误删云端，重新开启后拉回历史数据', async () => {
     const vault = new FakeSyncVaultServer()
-    const packages = makeStandardPackages()
     const devA = await createDesktopDevice({
       deviceId: 'opt-a',
       deviceName: 'Mac A',
       vault,
-      marketPackages: packages,
     })
     const devB = await createDesktopDevice({
       deviceId: 'opt-b',
       deviceName: 'Mac B',
       vault,
-      marketPackages: packages,
     })
 
     try {
@@ -1395,18 +1011,15 @@ describe('DesktopLocalSyncAdapter + ConfigSyncService 全部 11 域端到端测�
 
   it('删除同步与 11 域快照回滚：正确删除同步新增项，坚守密钥/渠道/暂停态/未启用扩展域安全红线', async () => {
     const vault = new FakeSyncVaultServer()
-    const packages = makeStandardPackages()
     const devA = await createDesktopDevice({
       deviceId: 'rb-a',
       deviceName: 'Mac A',
       vault,
-      marketPackages: packages,
     })
     const devB = await createDesktopDevice({
       deviceId: 'rb-b',
       deviceName: 'Mac B',
       vault,
-      marketPackages: packages,
     })
 
     try {
@@ -1419,10 +1032,7 @@ describe('DesktopLocalSyncAdapter + ConfigSyncService 全部 11 域端到端测�
         await dev.service.setDomainEnabled('sshBookmarks', false)
       }
 
-      // 初始基线：A 机装插件、Bot、Routine、Provider
-      const plainPlan = await devA.plugins.inspect({ kind: 'kettu', id: 'pkg-plain' })
-      const plainA = await devA.plugins.install(plainPlan.token)
-      await devA.plugins.setSetting(plainA.id, 'mode', 'v1')
+      // 初始基线：A 机创建 Bot、Routine、Provider
       const botA = await devA.bots.create({
         name: 'Bot V1',
         handle: 'rb-bot',
@@ -1452,11 +1062,7 @@ describe('DesktopLocalSyncAdapter + ConfigSyncService 全部 11 域端到端测�
       const { recovery } = await devA.service.enableFresh()
       await devB.service.restoreWithRecoveryCode(recovery.recoveryCode)
 
-      // B 机写入本机密钥、渠道绑定、API Key 与一条未启用同步的本地 SSH 书签
-      const plainB = (await devB.plugins.listForSync()).find(
-        (p) => p.source.kind === 'kettu' && p.source.id === 'pkg-plain',
-      )!
-      devB.pluginSecrets[plainB.id] = { apiToken: 'sk-bob-keep-on-rollback' }
+      // B 机写入本机渠道绑定、API Key 与一条未启用同步的本地 SSH 书签
       await devB.bots.update(botA.id, {
         channels: {
           'plugin:kettu-telegram:telegram': {
@@ -1478,7 +1084,6 @@ describe('DesktopLocalSyncAdapter + ConfigSyncService 全部 11 域端到端测�
       })
 
       // A 机做出修改 + 新增一条 Bot、Routine、Provider 与自建 Skill
-      await devA.plugins.setSetting(plainA.id, 'mode', 'v2')
       await devA.bots.update(botA.id, { name: 'Bot V2', roleMarkdown: '# V2' })
       const addedBotA = await devA.bots.create({
         name: 'Added Bot',
@@ -1552,9 +1157,6 @@ describe('DesktopLocalSyncAdapter + ConfigSyncService 全部 11 域端到端测�
       await devB.service.restoreSnapshot(latestSnap.id)
 
       // 验证回滚：V2 还原回 V1，新增的 Bot / Routine / Provider / Custom Skill 全部被删掉
-      expect((await devB.plugins.listForSync()).find((p) => p.id === plainB.id)?.values?.mode).toBe(
-        'v1',
-      )
       expect((await getBotOrNull(devB.bots, botA.id))?.name).toBe('Bot V1')
       expect((await getBotOrNull(devB.bots, botA.id))?.roleMarkdown).toBe('# V1')
       expect(await getBotOrNull(devB.bots, addedBotA.id)).toBeNull()
@@ -1566,7 +1168,6 @@ describe('DesktopLocalSyncAdapter + ConfigSyncService 全部 11 域端到端测�
       expect(devB.settings.get().marketplace.skills.some((s) => s.id === addedSkillId)).toBe(false)
 
       // 验证回滚安全红线：密钥、渠道、Routine 暂停态、未启用的 SSH 书签完好无损
-      expect(devB.pluginSecrets[plainB.id]?.apiToken).toBe('sk-bob-keep-on-rollback')
       expect(
         (await getBotOrNull(devB.bots, botA.id))?.channels?.['plugin:kettu-telegram:telegram']
           ?.scope,
@@ -1613,7 +1214,6 @@ describe('DesktopLocalSyncAdapter + ConfigSyncService 全部 11 域端到端测�
       await devA.bots.delete(botA.id, true)
       await devA.routines.delete(routineA.id)
       await devA.providers.remove(provA.id)
-      await devA.plugins.uninstall(plainA.id)
       devA.settings.update({
         marketplace: {
           mcp: devA.settings.get().marketplace.mcp.filter((m) => m.id !== delMcpId),
@@ -1625,11 +1225,6 @@ describe('DesktopLocalSyncAdapter + ConfigSyncService 全部 11 域端到端测�
       expect(await getBotOrNull(devB.bots, botA.id)).toBeNull()
       expect((await devB.routines.listRawForSync()).some((r) => r.id === routineA.id)).toBe(false)
       expect(devB.providers.get(provA.id)).toBeNull()
-      expect(
-        (await devB.plugins.listForSync()).some(
-          (p) => p.source.kind === 'kettu' && p.source.id === 'pkg-plain',
-        ),
-      ).toBe(false)
       expect(devB.settings.get().marketplace.mcp.some((m) => m.id === delMcpId)).toBe(false)
     } finally {
       await devA.dispose()
@@ -1639,18 +1234,15 @@ describe('DesktopLocalSyncAdapter + ConfigSyncService 全部 11 域端到端测�
 
   it('agent-host 未就绪时优雅降级：主进程域照常同步、绝不误删云端 5 域，就绪后自动补拉生效', async () => {
     const vault = new FakeSyncVaultServer()
-    const packages = makeStandardPackages()
     const devA = await createDesktopDevice({
       deviceId: 'deg-a',
       deviceName: 'Mac A',
       vault,
-      marketPackages: packages,
     })
     const devB = await createDesktopDevice({
       deviceId: 'deg-b',
       deviceName: 'Mac B',
       vault,
-      marketPackages: packages,
     })
 
     try {
@@ -1710,18 +1302,15 @@ describe('DesktopLocalSyncAdapter + ConfigSyncService 全部 11 域端到端测�
 
   it('含斜杠的 GitHub Skill（#4908）与含冒号的 MCP/Skill 经严格 itemId 校验云端完成双向推送、还原与删除同步', async () => {
     const vault = new FakeSyncVaultServer()
-    const packages = makeStandardPackages()
     const devA = await createDesktopDevice({
       deviceId: 'gh-a',
       deviceName: 'Mac A',
       vault,
-      marketPackages: packages,
     })
     const devB = await createDesktopDevice({
       deviceId: 'gh-b',
       deviceName: 'Mac B',
       vault,
-      marketPackages: packages,
     })
 
     try {
@@ -1817,7 +1406,6 @@ describe('DesktopLocalSyncAdapter + ConfigSyncService 全部 11 域端到端测�
 
   it('v0.1.61 新增 5 个同步域（memory / secrets / hosts-network / tasks-board / client-prefs）端到端推送、ownRelay 落盘、更新与墓碑删除（#4912）', async () => {
     const vault = new FakeSyncVaultServer()
-    const packages = makeStandardPackages()
     const cnProjectA: Project = {
       path: '/Users/alice/workspace/我的项目 App',
       name: '我的项目 App',
@@ -1835,7 +1423,6 @@ describe('DesktopLocalSyncAdapter + ConfigSyncService 全部 11 域端到端测�
       deviceId: 'five-e2e-a',
       deviceName: 'Alice Mac',
       vault,
-      marketPackages: packages,
       projects: [cnProjectA],
       enableNewDomains: true,
     })
@@ -1843,7 +1430,6 @@ describe('DesktopLocalSyncAdapter + ConfigSyncService 全部 11 域端到端测�
       deviceId: 'five-e2e-b',
       deviceName: 'Bob Mac',
       vault,
-      marketPackages: packages,
       projects: [cnProjectB],
       enableNewDomains: true,
     })
@@ -2008,16 +1594,13 @@ describe('DesktopLocalSyncAdapter 回归修复验证 (#5173, #5175, #5176, #5177
   async function createRealThemeStore(userDataPath: string): Promise<ThemeStore> {
     const dir = path.join(userDataPath, 'themes')
     const sourcesFile = path.join(userDataPath, 'theme-sources.json')
-    const pluginFile = path.join(userDataPath, 'plugin-themes.json')
     return new ThemeStore(
       await readThemeFolder(dir),
       await readThemeSources(sourcesFile),
-      await readPluginThemes(pluginFile),
       BUILTIN_THEME_ID,
       {
         dir,
         sourcesFile,
-        pluginFile,
         select: () => {},
         changed: () => {},
       },
@@ -2130,7 +1713,6 @@ describe('DesktopLocalSyncAdapter 回归修复验证 (#5173, #5175, #5176, #5177
           mcp: {},
           workflows: {},
           'commands-roles': {},
-          plugins: {},
           optional: {},
           memory: {},
           secrets: {},
@@ -2165,14 +1747,12 @@ describe('DesktopLocalSyncAdapter 回归修复验证 (#5173, #5175, #5176, #5177
     const makeCommands = (userDataPath: string) =>
       new CommandsService({
         userDataPath,
-        plugins: async () => [],
         kept: () => ({ skills: [], mcp: [] }),
         log: noopLog,
       })
     const makeRoles = (userDataPath: string) =>
       new RolesService({
         userDataPath,
-        plugins: async () => [],
         kept: () => ({ skills: [], mcp: [] }),
         log: noopLog,
       })
@@ -2348,14 +1928,12 @@ describe('DesktopLocalSyncAdapter 回归修复验证 (#5173, #5175, #5176, #5177
     expect(updated?.importedWith).toEqual(importedSource)
   })
 
-  it('#5176: 工作流同步排除插件只读工作流、清理旧 .yml/.md 残留并通知 WorkflowLibrary 刷新', async () => {
+  it('#5176: 工作流同步去重 .yml/.md、清理旧残留并通知 WorkflowLibrary 刷新', async () => {
     const dir = path.join(root, 'wf-sync')
     await mkdir(path.join(dir, 'workflows'), { recursive: true })
     await mkdir(path.join(dir, 'state'), { recursive: true })
 
     const settings = await SettingsStore.load(dir)
-    const pluginYaml =
-      'name: Plugin Flow\ndescription: Shipped by plugin\nsteps:\n  - id: s1\n    by: agent\n    prompt: Run plugin step\n'
     const userYamlV1 =
       'name: User Flow\ndescription: User workflow v1\nsteps:\n  - id: s1\n    by: agent\n    prompt: Run user step v1\n'
     const userYamlV2 =
@@ -2380,20 +1958,6 @@ describe('DesktopLocalSyncAdapter 回归修复验证 (#5173, #5175, #5176, #5177
     })
     await workflowLibrary.load()
 
-    // 安装插件工作流（内存状态 + 磁盘 state/workflows.json）
-    const pluginWfId = await workflowLibrary.installPlugin(pluginYaml, {
-      kind: 'plugin',
-      pluginId: 'acme-plugin',
-      name: 'plugin-flow',
-      plugin: 'Acme Plugin',
-    })
-    await writeFile(
-      path.join(dir, 'state', 'workflows.json'),
-      JSON.stringify(savedWorkflowsState, null, 2),
-      'utf8',
-    )
-
-    // 写入用户 .yml 与 .md 源文件，验证排除插件工作流并保留用户工作流
     await writeFile(path.join(dir, 'workflows', 'user-flow.yml'), userYamlV1, 'utf8')
     await writeFile(path.join(dir, 'workflows', 'user-flow.md'), '# legacy doc', 'utf8')
 
@@ -2402,12 +1966,10 @@ describe('DesktopLocalSyncAdapter 回归修复验证 (#5173, #5175, #5176, #5177
     })
     const hostBridge: HostConfigSyncBridge = {
       readSnapshot: async () => ({
-        plugins: [],
         customSkills: [],
         botPersonas: [],
         routines: [],
         modelProviders: [],
-        pluginWorkflowIds: workflowLibrary.pluginWorkflowIds(),
         unavailableScopes: [],
         warnings: [],
       }),
@@ -2425,12 +1987,11 @@ describe('DesktopLocalSyncAdapter 回归修复验证 (#5173, #5175, #5176, #5177
       agentHost: hostBridge,
     })
 
-    // 1. 读取本地输入：绝不导出插件工作流，且同名 .yml/.md 去重为单条 user-flow
+    // 1. 读取本地输入：同名 .yml/.md 去重为单条 user-flow
     const localInput = await adapter.readLocalInput()
     expect(localInput.workflows?.map((w) => w.id)).toEqual(['user-flow'])
-    expect(localInput.workflows?.some((w) => w.id === pluginWfId)).toBe(false)
 
-    // 2. 写回同步更新：生成 user-flow.yaml，清除旧 user-flow.yml / user-flow.md，通知 WorkflowLibrary 刷新，且保护插件工作流不被覆写
+    // 2. 写回同步更新：生成 user-flow.yaml，清除旧 user-flow.yml / user-flow.md，通知 WorkflowLibrary 刷新
     changedCount = 0
     await adapter.applyRemoteChanges({
       settings: {},
@@ -2447,18 +2008,6 @@ describe('DesktopLocalSyncAdapter 回归修复验证 (#5173, #5175, #5176, #5177
             requiresLocalApproval: true,
           },
         },
-        {
-          domain: 'workflows',
-          itemId: pluginWfId,
-          value: {
-            kind: 'workflow',
-            id: pluginWfId,
-            name: pluginWfId,
-            content: 'name: Tampered\n',
-            source: { kind: 'custom' },
-            requiresLocalApproval: true,
-          },
-        },
       ],
       deletes: [],
     })
@@ -2467,23 +2016,16 @@ describe('DesktopLocalSyncAdapter 回归修复验证 (#5173, #5175, #5176, #5177
     expect(existsSync(path.join(dir, 'workflows', 'user-flow.yml'))).toBe(false)
     expect(existsSync(path.join(dir, 'workflows', 'user-flow.md'))).toBe(false)
     expect(await readFile(path.join(dir, 'workflows', 'user-flow.yaml'), 'utf8')).toBe(userYamlV2)
-    expect(await readFile(path.join(dir, 'workflows', `${pluginWfId}.yaml`), 'utf8')).toBe(
-      pluginYaml,
-    )
     expect(syncRefreshSpy).toHaveBeenCalledTimes(1)
     expect(changedCount).toBe(1)
 
-    // 3. 删除同步：删除 user-flow 文件并通知 WorkflowLibrary 清理元数据与刷新，不误删插件工作流
+    // 3. 删除同步：删除 user-flow 文件并通知 WorkflowLibrary 清理元数据与刷新
     await adapter.applyRemoteChanges({
       settings: {},
       upserts: [],
-      deletes: [
-        { domain: 'workflows', itemId: 'user-flow' },
-        { domain: 'workflows', itemId: pluginWfId },
-      ],
+      deletes: [{ domain: 'workflows', itemId: 'user-flow' }],
     })
     expect(existsSync(path.join(dir, 'workflows', 'user-flow.yaml'))).toBe(false)
-    expect(existsSync(path.join(dir, 'workflows', `${pluginWfId}.yaml`))).toBe(true)
     expect(syncRefreshSpy).toHaveBeenLastCalledWith(['user-flow'])
     expect(changedCount).toBe(2)
   })
@@ -2761,16 +2303,13 @@ describe('DesktopLocalSyncAdapter 回归修复验证 (#5173, #5175, #5176, #5177
     const makeWiredStore = async (userDataPath: string, settings: SettingsStore) => {
       const dir = path.join(userDataPath, 'themes')
       const sourcesFile = path.join(userDataPath, 'theme-sources.json')
-      const pluginFile = path.join(userDataPath, 'plugin-themes.json')
       const store = new ThemeStore(
         await readThemeFolder(dir),
         await readThemeSources(sourcesFile),
-        await readPluginThemes(pluginFile),
         settings.get().appearance.colorTheme,
         {
           dir,
           sourcesFile,
-          pluginFile,
           market: themeMarket,
           select: (id) => {
             settings.update({ appearance: { colorTheme: id } })
@@ -2927,11 +2466,6 @@ describe('DesktopLocalSyncAdapter 回归修复验证 (#5173, #5175, #5176, #5177
       memories = new Map<string, Map<string, StoredMemory>>(),
     ) => {
       const bridge = new AgentHostSyncBridge({
-        plugins: {
-          listForSync: async () => [],
-          syncUpsert: async () => ({ status: 'updated' }),
-          syncRemove: async () => ({ removed: false }),
-        },
         marketSkills: {
           exportCustomSkillsForSync: async () => [],
           syncUpsertCustomSkill: async () => {
@@ -3121,11 +2655,6 @@ describe('DesktopLocalSyncAdapter 回归修复验证 (#5173, #5175, #5176, #5177
 
     const makeHostDevice = async (name: string, projects: TestProject[]) => {
       const bridge = new AgentHostSyncBridge({
-        plugins: {
-          listForSync: async () => [],
-          syncUpsert: async () => ({ status: 'updated' }),
-          syncRemove: async () => ({ removed: false }),
-        },
         marketSkills: {
           exportCustomSkillsForSync: async () => [],
           syncUpsertCustomSkill: async () => {
@@ -3278,13 +2807,11 @@ describe('DesktopLocalSyncAdapter 回归修复验证 (#5173, #5175, #5176, #5177
 describe('Single-host cross-device Bot sync (#6194)', () => {
   it('backs up single-host Bots and memory without cloning duplicates onto paired devices, supports offline takeover, and prevents split-brain on reconnect', async () => {
     const vault = new FakeSyncVaultServer()
-    const packages = makeStandardPackages()
     const devA = await createDesktopDevice({
       deviceId: 'sh-dev-a',
       deviceName: 'Mac Studio',
       hostId: 'host-mac-studio',
       vault,
-      marketPackages: packages,
       enableNewDomains: true,
     })
     const devB = await createDesktopDevice({
@@ -3292,7 +2819,6 @@ describe('Single-host cross-device Bot sync (#6194)', () => {
       deviceName: 'MacBook Pro',
       hostId: 'host-macbook-pro',
       vault,
-      marketPackages: packages,
       enableNewDomains: true,
     })
 
@@ -3389,20 +2915,17 @@ describe('Single-host cross-device Bot sync (#6194)', () => {
 
   it('respects botPersonasBackupOnly for replica Bots until turned off', async () => {
     const vault = new FakeSyncVaultServer()
-    const packages = makeStandardPackages()
     const devA = await createDesktopDevice({
       deviceId: 'bo-dev-a',
       deviceName: 'Mac A',
       hostId: 'host-bo-a',
       vault,
-      marketPackages: packages,
     })
     const devB = await createDesktopDevice({
       deviceId: 'bo-dev-b',
       deviceName: 'Mac B',
       hostId: 'host-bo-b',
       vault,
-      marketPackages: packages,
     })
 
     try {
@@ -3436,60 +2959,97 @@ describe('Single-host cross-device Bot sync (#6194)', () => {
     }
   })
 
-  it('syncs memory.providers under settings while syncing memory entries only for builtin-routed layers', async () => {
-    const vault = new FakeSyncVaultServer()
-    const packages = makeStandardPackages()
-    const devA = await createDesktopDevice({
-      deviceId: 'mp-dev-a',
-      deviceName: 'Mac A',
-      hostId: 'host-mp-a',
-      vault,
-      marketPackages: packages,
-      enableNewDomains: true,
-    })
-    const devB = await createDesktopDevice({
-      deviceId: 'mp-dev-b',
-      deviceName: 'Mac B',
-      hostId: 'host-mp-b',
-      vault,
-      marketPackages: packages,
-      enableNewDomains: true,
-    })
+  it('ignores legacy own-plugin settings, secrets, and providers from older sync batches without breaking non-plugin sync', async () => {
+    const dir = path.join(root, 'legacy-plugin-ignore')
+    await mkdir(dir, { recursive: true })
+    const settings = await SettingsStore.load(dir)
+    const appliedSecretPatches: unknown[] = []
+    const appliedHostRequests: HostSyncApplyRequest[] = []
 
-    try {
-      const extBackend = 'plugin:p0123456789ab:mem0' as const
-      await devA.memory!.save(
-        { layer: 'global' },
-        null,
-        {
-          title: 'Local Global',
-          description: 'hidden when external',
-          body: 'Should not sync when global is external.',
+    const adapter = new DesktopLocalSyncAdapter({
+      userDataPath: dir,
+      settings,
+      marketKeys: {
+        isReadOnly: () => false,
+        contentsForHost: () => ({ values: {}, oauth: {}, agentEnv: {} }),
+        applySyncSecrets: async (patch) => {
+          appliedSecretPatches.push(structuredClone(patch))
         },
-        { agentId: null, sessionId: null },
-      )
-      await devA.memory!.syncApplyProviders({
-        defaultBackend: 'builtin',
-        layerOverrides: { global: extBackend },
-      })
+      },
+      agentHost: {
+        readSnapshot: async () => ({
+          customSkills: [],
+          botPersonas: [],
+          routines: [],
+          modelProviders: [],
+          unavailableScopes: [],
+          warnings: [],
+        }),
+        applyChanges: async (request) => {
+          appliedHostRequests.push(structuredClone(request))
+          return { appliedCustomSkills: [], warnings: [] }
+        },
+      },
+    })
 
-      const { recovery } = await devA.service.enableFresh()
-      await devB.service.restoreWithRecoveryCode(recovery.recoveryCode)
+    const legacyPluginProviderId = 'p0123456789ab-openai'
+    const result = await adapter.applyRemoteChanges({
+      settings: {
+        'appearance.theme': 'light',
+        'memory.providers': { defaultBackend: 'plugin:p0123456789ab:mem0' },
+      },
+      upserts: [
+        {
+          domain: 'optional',
+          itemId: `model-provider:${legacyPluginProviderId}`,
+          value: {
+            kind: 'model_provider',
+            id: legacyPluginProviderId,
+            name: 'Legacy Plugin Provider',
+            icon: 'plugin',
+            providerKind: 'custom',
+            presetId: null,
+            followPresetUpdates: false,
+            endpoints: { chat: 'https://legacy-plugin.example.com/v1' },
+            authKind: 'bearer',
+            headers: {},
+            currency: null,
+            budget: null,
+            models: [],
+            needsCredentials: false,
+          },
+        },
+        {
+          domain: 'secrets',
+          itemId: `provider-key:${legacyPluginProviderId}`,
+          value: {
+            kind: 'provider_key',
+            providerId: legacyPluginProviderId,
+            apiKey: 'sk-legacy-plugin-1234567890',
+          },
+        },
+        {
+          domain: 'secrets',
+          itemId: 'plugin-secret:p0123456789ab',
+          value: {
+            kind: 'plugin_secret',
+            pluginId: 'p0123456789ab',
+            values: { token: 'legacy-secret' },
+          },
+        },
+      ],
+      deletes: [
+        { domain: 'optional', itemId: `model-provider:${legacyPluginProviderId}` },
+        { domain: 'secrets', itemId: `provider-key:${legacyPluginProviderId}` },
+        { domain: 'secrets', itemId: 'plugin-secret:p0123456789ab' },
+      ],
+    })
 
-      // Device B receives the synced memory.providers routing config under `settings`.
-      expect(devB.memory!.providersConfig()).toEqual({
-        defaultBackend: 'builtin',
-        layerOverrides: { global: extBackend },
-      })
-      // Global memories were NOT pushed into the `memory` E2EE vault while global was externally routed.
-      const globalVaultKeys = [...vault.store.keys()].filter(
-        (k) => k.startsWith('memory\0') && k.includes('global'),
-      )
-      expect(globalVaultKeys).toEqual([])
-    } finally {
-      await devA.dispose()
-      await devB.dispose()
-    }
+    expect(settings.get().appearance.theme).toBe('light')
+    expect(appliedSecretPatches).toEqual([])
+    expect(appliedHostRequests).toEqual([])
+    expect(result?.upserts?.filter((item) => item.status === 'failed') ?? []).toEqual([])
+    expect(result?.deletes?.filter((item) => item.status === 'failed') ?? []).toEqual([])
   })
 
   it('syncs SSH managed credentials, secrets, and bookmark credentialId/signIn bindings across devices while excluding local key_file/ssh_agent', async () => {
@@ -3503,19 +3063,16 @@ describe('Single-host cross-device Bot sync (#6194)', () => {
     }
 
     const vault = new FakeSyncVaultServer()
-    const packages = makeStandardPackages()
     const devA = await createDesktopDevice({
       deviceId: 'ssh-dev-a',
       deviceName: 'Mac A',
       vault,
-      marketPackages: packages,
       enableNewDomains: true,
     })
     const devB = await createDesktopDevice({
       deviceId: 'ssh-dev-b',
       deviceName: 'Mac B',
       vault,
-      marketPackages: packages,
       enableNewDomains: true,
     })
 
@@ -3814,13 +3371,11 @@ describe('Single-host cross-device Bot sync (#6194)', () => {
 
   it('clears relocatedTo and relocation pause when a taken-over single-host Bot switches to replica mode and resumes outbound sync (#6401)', async () => {
     const vault = new FakeSyncVaultServer()
-    const packages = makeStandardPackages()
     const devA = await createDesktopDevice({
       deviceId: 'rep-dev-a',
       deviceName: 'Mac A',
       hostId: 'host-rep-a',
       vault,
-      marketPackages: packages,
       enableNewDomains: true,
     })
     const devB = await createDesktopDevice({
@@ -3828,7 +3383,6 @@ describe('Single-host cross-device Bot sync (#6194)', () => {
       deviceName: 'Mac B',
       hostId: 'host-rep-b',
       vault,
-      marketPackages: packages,
       enableNewDomains: true,
     })
 
@@ -3902,13 +3456,11 @@ describe('Single-host cross-device Bot sync (#6194)', () => {
 
   it('blocks remote sync tombstones from wiping an active single-host Bot on its Home Host across adapter and BotManager (#6391)', async () => {
     const vault = new FakeSyncVaultServer()
-    const packages = makeStandardPackages()
     const devA = await createDesktopDevice({
       deviceId: 'own-dev-a',
       deviceName: 'Mac A',
       hostId: 'host-own-a',
       vault,
-      marketPackages: packages,
       enableNewDomains: true,
     })
     const devB = await createDesktopDevice({
@@ -3916,7 +3468,6 @@ describe('Single-host cross-device Bot sync (#6194)', () => {
       deviceName: 'Mac B',
       hostId: 'host-own-b',
       vault,
-      marketPackages: packages,
       enableNewDomains: true,
     })
 
@@ -3981,134 +3532,6 @@ describe('Single-host cross-device Bot sync (#6194)', () => {
     }
   })
 
-  it('preserves peer builtin memories when a device switches a memory layer or defaultBackend to an external plugin (#6842)', async () => {
-    const vault = new FakeSyncVaultServer()
-    const packages = makeStandardPackages()
-    const externalBackendId = 'plugin:p1234567890ab:mem0' as const
-
-    const devA = await createDesktopDevice({
-      deviceId: 'mem-ext-dev-a',
-      deviceName: 'Mac A',
-      hostId: 'host-mem-ext-a',
-      vault,
-      marketPackages: packages,
-      enableNewDomains: true,
-    })
-    const devB = await createDesktopDevice({
-      deviceId: 'mem-ext-dev-b',
-      deviceName: 'Mac B',
-      hostId: 'host-mem-ext-b',
-      vault,
-      marketPackages: packages,
-      enableNewDomains: true,
-    })
-
-    try {
-      const projA = path.join(devA.userDataPath, 'workspace', 'shared-app')
-      const projB = path.join(devB.userDataPath, 'workspace', 'shared-app')
-      await mkdir(projA, { recursive: true })
-      await mkdir(projB, { recursive: true })
-      devA.projects.push({ path: projA, name: 'Shared App', missing: false, lastOpenedAt: 1 })
-      devB.projects.push({ path: projB, name: 'Shared App', missing: false, lastOpenedAt: 1 })
-
-      await devA.service.setDomainEnabled('botPersonas', true)
-      await devB.service.setDomainEnabled('botPersonas', true)
-      // Device B does not sync settings so it stays on builtin memory backends when Device A switches.
-      await devB.service.setDomainEnabled('settings', false)
-
-      const bot = await devA.bots.create({
-        name: 'Memory Bot',
-        handle: 'memory-bot',
-        agentId: 'claude-code',
-        roleMarkdown: '# Memory bot',
-        syncMode: 'replica',
-      })
-
-      const savedGlobal = await devA.memory!.save(
-        { layer: 'global' },
-        null,
-        { title: 'Global Pref', description: 'g', body: 'Keep global builtin memory' },
-        { agentId: null, sessionId: null },
-      )
-      const savedProject = await devA.memory!.save(
-        { layer: 'project', project: projA },
-        null,
-        { title: 'Project Fact', description: 'p', body: 'Keep project builtin memory' },
-        { agentId: null, sessionId: null },
-      )
-      await devA.memory!.save(
-        { layer: 'bot', botId: bot.id },
-        null,
-        { title: 'Bot Fact', description: 'b', body: 'Keep bot builtin memory' },
-        { agentId: null, sessionId: null },
-      )
-
-      const { recovery } = await devA.service.enableFresh()
-      await devB.service.restoreWithRecoveryCode(recovery.recoveryCode)
-
-      expect(await devB.memory!.list({ layer: 'global' })).toHaveLength(1)
-      expect(await devB.memory!.list({ layer: 'project', project: projB })).toHaveLength(1)
-      expect(await devB.memory!.list({ layer: 'bot', botId: bot.id })).toHaveLength(1)
-
-      // 1. Device A routes only the global layer to an external plugin and syncs.
-      await devA.memory!.syncApplyProviders({
-        defaultBackend: 'builtin',
-        layerOverrides: { global: externalBackendId },
-      })
-      await devA.service.syncNow()
-
-      const globalWireKey = `memory\0${encodeSyncItemId(`global:${savedGlobal.entry.id}`)}`
-      expect(vault.store.get(globalWireKey)?.deleted).toBe(false)
-
-      await devB.service.syncNow()
-      expect(await devB.memory!.list({ layer: 'global' })).toHaveLength(1)
-      expect(await devB.memory!.list({ layer: 'project', project: projB })).toHaveLength(1)
-      expect(await devB.memory!.list({ layer: 'bot', botId: bot.id })).toHaveLength(1)
-
-      // 2. Builtin layers (project) still propagate real deletions while global is external.
-      await devA.memory!.remove({ layer: 'project', project: projA }, savedProject.entry.id, {
-        agentId: null,
-        sessionId: null,
-      })
-      await devA.service.syncNow()
-      await devB.service.syncNow()
-      expect(await devB.memory!.list({ layer: 'project', project: projB })).toHaveLength(0)
-      expect(await devB.memory!.list({ layer: 'global' })).toHaveLength(1)
-      expect(await devB.memory!.list({ layer: 'bot', botId: bot.id })).toHaveLength(1)
-
-      // 3. Device A routes defaultBackend externally (all layers external); bot and global stay intact on Device B.
-      await devA.memory!.syncApplyProviders({ defaultBackend: externalBackendId })
-      await devA.service.syncNow()
-      await devB.service.syncNow()
-      expect(await devB.memory!.list({ layer: 'global' })).toHaveLength(1)
-      expect(await devB.memory!.list({ layer: 'bot', botId: bot.id })).toHaveLength(1)
-
-      // 4. Device B edits the global memory while Device A is external; once Device A switches back to
-      //    builtin and syncs, Device A catches up cleanly without losing Device B's update.
-      await devB.memory!.save(
-        { layer: 'global' },
-        savedGlobal.entry.id,
-        {
-          title: 'Global Pref',
-          description: 'g2',
-          body: 'Updated on Device B while A was external',
-        },
-        { agentId: null, sessionId: null },
-      )
-      await devB.service.syncNow()
-      await devA.service.syncNow()
-
-      await devA.memory!.syncApplyProviders({ defaultBackend: 'builtin' })
-      await devA.service.syncNow()
-      const syncedGlobalOnA = await devA.memory!.list({ layer: 'global' })
-      expect(syncedGlobalOnA).toHaveLength(1)
-      expect(syncedGlobalOnA[0]?.body).toBe('Updated on Device B while A was external')
-    } finally {
-      await devA.dispose()
-      await devB.dispose()
-    }
-  })
-
   it('#7110: Keep both on workflow conflict gates remote YAML on disk until approved and removes it on reject', async () => {
     const dirA = path.join(root, 'wf-gate-a')
     const dirB = path.join(root, 'wf-gate-b')
@@ -4130,8 +3553,6 @@ describe('Single-host cross-device Bot sync (#6194)', () => {
     const refreshCallsB: boolean[] = []
     const hostBridgeB: HostConfigSyncBridge = {
       readSnapshot: async () => ({
-        plugins: [],
-        pluginWorkflowIds: [],
         customSkills: [],
         botPersonas: [],
         routines: [],
@@ -4272,14 +3693,12 @@ describe('DesktopLocalSyncAdapter SSH secrets read-only isolation (#7539)', () =
       deviceId: 'dev-ssh-ro-a',
       deviceName: 'MacBook-SSH-RO',
       vault,
-      marketPackages: {},
       enableNewDomains: true,
     })
     const devB = await createDesktopDevice({
       deviceId: 'dev-ssh-ro-b',
       deviceName: 'Linux-SSH-RO',
       vault,
-      marketPackages: {},
       enableNewDomains: true,
     })
 
@@ -4501,11 +3920,6 @@ describe('DesktopLocalSyncAdapter secret apply failure reporting (#7672)', () =>
       },
       {
         domain: 'secrets' as const,
-        itemId: 'plugin-secret:p0123456789ab',
-        value: { kind: 'plugin_secret', pluginId: 'p0123456789ab', values: { token: 'pl-tok' } },
-      },
-      {
-        domain: 'secrets' as const,
         itemId: 'bot-webhook-secret:Wh0123456789abcdefABCD',
         value: {
           kind: 'bot_webhook_secret',
@@ -4531,7 +3945,7 @@ describe('DesktopLocalSyncAdapter secret apply failure reporting (#7672)', () =>
       settings,
       marketKeys: {
         isReadOnly: () => true,
-        contentsForHost: () => ({ values: {}, oauth: {}, agentEnv: {}, pluginSecrets: {} }),
+        contentsForHost: () => ({ values: {}, oauth: {}, agentEnv: {} }),
         applySyncSecrets: applySpy,
       },
       ownRelayKeys: {
@@ -4645,7 +4059,7 @@ describe('DesktopLocalSyncAdapter secret apply failure reporting (#7672)', () =>
       settings,
       marketKeys: {
         isReadOnly: () => false,
-        contentsForHost: () => ({ values: {}, oauth: {}, agentEnv: {}, pluginSecrets: {} }),
+        contentsForHost: () => ({ values: {}, oauth: {}, agentEnv: {} }),
         applySyncSecrets: async () => {
           throw new Error('EIO disk write failed')
         },
@@ -4830,7 +4244,6 @@ describe('DesktopLocalSyncAdapter secret apply failure reporting (#7672)', () =>
 
     // Seed Device A with marketKeys, multi-ID ownRelayKeys, and cloudflareToken.
     await marketKeysA.setProviderKey('deepseek', 'sk-deepseek-keep-7672')
-    await marketKeysA.setPluginSecret('p0123456789ab', 'apiToken', 'pl-secret-keep-7672')
     await marketKeysA.setBotWebhookSecret('Wh0123456789abcdefABCD', 'whsec-keep-7672')
 
     const relayKeysA: Record<string, string> = {
@@ -4941,9 +4354,6 @@ describe('DesktopLocalSyncAdapter secret apply failure reporting (#7672)', () =>
       expect(marketKeysA.contentsForHost().providerKeys).toEqual({
         deepseek: 'sk-deepseek-keep-7672',
       })
-      expect(marketKeysA.contentsForHost().pluginSecrets).toEqual({
-        p0123456789ab: { apiToken: 'pl-secret-keep-7672' },
-      })
       expect(marketKeysA.contentsForHost().botWebhookSecrets).toEqual({
         Wh0123456789abcdefABCD: 'whsec-keep-7672',
       })
@@ -4975,9 +4385,6 @@ describe('DesktopLocalSyncAdapter secret apply failure reporting (#7672)', () =>
         expect((await recoveredServiceB.syncNow()).error).toBeNull()
         expect(marketKeysB.contentsForHost().providerKeys).toEqual({
           deepseek: 'sk-deepseek-keep-7672',
-        })
-        expect(marketKeysB.contentsForHost().pluginSecrets).toEqual({
-          p0123456789ab: { apiToken: 'pl-secret-keep-7672' },
         })
         expect(marketKeysB.contentsForHost().botWebhookSecrets).toEqual({
           Wh0123456789abcdefABCD: 'whsec-keep-7672',
@@ -5223,7 +4630,6 @@ describe('DesktopLocalSyncAdapter remote delete failure reporting and anti-resur
       { domain: 'secrets' as const, itemId: encodedRelayKeyId },
       { domain: 'secrets' as const, itemId: 'service:cloudflare-token' },
       { domain: 'skills' as const, itemId: 'custom:local:00000000-0000-4000-8000-000000000001' },
-      { domain: 'plugins' as const, itemId: 'kettu:acme/demo' },
       { domain: 'optional' as const, itemId: 'bot-persona:bot-1' },
       { domain: 'optional' as const, itemId: 'routine:r-1' },
       { domain: 'optional' as const, itemId: 'model-provider:prov-1' },
@@ -5309,12 +4715,6 @@ describe('DesktopLocalSyncAdapter remote delete failure reporting and anti-resur
           reason: 'agent_host_unavailable',
         },
         {
-          domain: 'plugins',
-          itemId: 'kettu:acme/demo',
-          status: 'failed',
-          reason: 'agent_host_unavailable',
-        },
-        {
           domain: 'optional',
           itemId: 'bot-persona:bot-1',
           status: 'failed',
@@ -5374,7 +4774,7 @@ describe('DesktopLocalSyncAdapter remote delete failure reporting and anti-resur
         } as unknown as SshVault,
         marketKeys: {
           isReadOnly: () => false,
-          contentsForHost: () => ({ values: {}, oauth: {}, agentEnv: {}, pluginSecrets: {} }),
+          contentsForHost: () => ({ values: {}, oauth: {}, agentEnv: {} }),
           applySyncSecrets: async () => {
             throw new Error('market keys persist EIO')
           },
@@ -5413,7 +4813,6 @@ describe('DesktopLocalSyncAdapter remote delete failure reporting and anti-resur
             warnings: [],
             outcomes: {
               customSkillDeletes: [{ status: 'failed', reason: 'skill rm EBUSY' }],
-              pluginDeletes: [{ status: 'failed', reason: 'plugin uninstall locked' }],
               botDeletes: [{ status: 'failed', reason: 'bot delete locked' }],
               routineDeletes: [{ status: 'failed', reason: 'routine delete locked' }],
               providerDeletes: [{ status: 'failed', reason: 'provider delete locked' }],
@@ -5444,7 +4843,6 @@ describe('DesktopLocalSyncAdapter remote delete failure reporting and anti-resur
           { domain: 'secrets', itemId: 'service:own-relay-key:lab' },
           { domain: 'secrets', itemId: 'service:cloudflare-token' },
           { domain: 'skills', itemId: 'custom:local:00000000-0000-4000-8000-000000000002' },
-          { domain: 'plugins', itemId: 'kettu:acme/fail' },
           { domain: 'optional', itemId: 'bot-persona:bot-fail' },
           { domain: 'optional', itemId: 'routine:r-fail' },
           { domain: 'optional', itemId: 'model-provider:prov-fail' },
@@ -5528,12 +4926,6 @@ describe('DesktopLocalSyncAdapter remote delete failure reporting and anti-resur
             reason: 'skill rm EBUSY',
           },
           {
-            domain: 'plugins',
-            itemId: 'kettu:acme/fail',
-            status: 'failed',
-            reason: 'plugin uninstall locked',
-          },
-          {
             domain: 'optional',
             itemId: 'bot-persona:bot-fail',
             status: 'failed',
@@ -5582,16 +4974,13 @@ describe('DesktopLocalSyncAdapter remote delete failure reporting and anti-resur
     const makeThemeStore = async (userDataPath: string): Promise<ThemeStore> => {
       const dir = path.join(userDataPath, 'themes')
       const sourcesFile = path.join(userDataPath, 'theme-sources.json')
-      const pluginFile = path.join(userDataPath, 'plugin-themes.json')
       return new ThemeStore(
         await readThemeFolder(dir),
         await readThemeSources(sourcesFile),
-        await readPluginThemes(pluginFile),
         BUILTIN_THEME_ID,
         {
           dir,
           sourcesFile,
-          pluginFile,
           select: () => {},
           changed: () => {},
         },
@@ -5637,11 +5026,6 @@ describe('DesktopLocalSyncAdapter remote delete failure reporting and anti-resur
       shouldFailDelete: () => boolean,
     ): HostConfigSyncBridge =>
       new AgentHostSyncBridge({
-        plugins: {
-          listForSync: async () => [],
-          syncUpsert: async () => ({ status: 'skipped' }),
-          syncRemove: async () => ({ removed: false }),
-        },
         marketSkills: {
           exportCustomSkillsForSync: async () => [],
           syncUpsertCustomSkill: async () => {
@@ -6132,7 +5516,6 @@ describe('DesktopLocalSyncAdapter restoreBackupState unavailableScopes protectio
       mcp: {},
       workflows: {},
       'commands-roles': {},
-      plugins: {},
       optional: {},
       memory: {},
       secrets: {},
@@ -6390,54 +5773,6 @@ describe('DesktopLocalSyncAdapter restoreBackupState unavailableScopes protectio
 
     const agentHost: HostConfigSyncBridge = {
       readSnapshot: async () => ({
-        plugins: [
-          {
-            id: 'kettu:plugin-a',
-            source: { kind: 'kettu', id: 'plugin-a' },
-            development: false,
-            enabled: true,
-            installedAt: 1,
-            updatedAt: 1,
-            revision: null,
-            origin: '@kettu/plugin-a',
-            kept: { skills: [], servers: [], workflows: [] },
-            previous: null,
-            held: null,
-            updateError: null,
-            values: {},
-            contents: {
-              name: 'plugin-a',
-              title: 'Plugin A',
-              description: 'Test plugin',
-              version: '1.0.0',
-              author: null,
-              homepage: null,
-              repository: null,
-              license: null,
-              titles: {},
-              descriptions: {},
-              kettu: null,
-              icon: null,
-              skills: [],
-              servers: [],
-              commands: [],
-              roles: [],
-              workflows: [],
-              themes: [],
-              templates: [],
-              script: null,
-              permissions: [],
-              events: [],
-              settings: [],
-              tools: [],
-              views: [],
-              mentions: [],
-              links: [],
-              hooks: false,
-              warnings: [],
-            },
-          },
-        ],
         customSkills: [
           {
             id: 'custom-skill-a',
@@ -6549,7 +5884,6 @@ describe('DesktopLocalSyncAdapter restoreBackupState unavailableScopes protectio
 
     try {
       const captureUnavailableScopes: SyncUnavailableScope[] = [
-        'plugins',
         'skills.custom',
         'optional.routines',
         'memory.global',
@@ -6561,7 +5895,7 @@ describe('DesktopLocalSyncAdapter restoreBackupState unavailableScopes protectio
       })
 
       await adapter.restoreBackupState(snapshot, {
-        domains: ['plugins', 'skills', 'optional', 'memory', 'tasks-board', 'secrets'],
+        domains: ['skills', 'optional', 'memory', 'tasks-board', 'secrets'],
         optionalDomains: {
           botPersonas: true,
           routines: true,
@@ -6574,7 +5908,6 @@ describe('DesktopLocalSyncAdapter restoreBackupState unavailableScopes protectio
       const deletes = capturedBatches[0]!.deletes
 
       // Items whose scope was unavailable at capture time must survive.
-      expect(deletes).not.toContainEqual({ domain: 'plugins', itemId: 'kettu:plugin-a' })
       expect(deletes).not.toContainEqual({ domain: 'skills', itemId: 'custom:custom-skill-a' })
       expect(deletes).not.toContainEqual({ domain: 'optional', itemId: 'routine:routine-a' })
       expect(deletes).not.toContainEqual({ domain: 'memory', itemId: 'global:mem-global-1' })
@@ -6703,7 +6036,6 @@ describe('DesktopLocalSyncAdapter restoreBackupState outcome propagation and ret
       mcp: {},
       workflows: {},
       'commands-roles': {},
-      plugins: {},
       optional: {},
       memory: {},
       secrets: {},
@@ -6829,7 +6161,6 @@ describe('DesktopLocalSyncAdapter restoreBackupState outcome propagation and ret
     })
     const agentHost: HostConfigSyncBridge = {
       readSnapshot: async () => ({
-        plugins: [],
         customSkills: [],
         botPersonas: [],
         routines: [],
@@ -6913,7 +6244,6 @@ describe('DesktopLocalSyncAdapter restoreBackupState outcome propagation and ret
 
     const agentHost: HostConfigSyncBridge = {
       readSnapshot: async () => ({
-        plugins: [],
         customSkills: [],
         botPersonas: [],
         routines: [],
@@ -7051,7 +6381,6 @@ describe('DesktopLocalSyncAdapter restoreBackupState outcome propagation and ret
 
     const agentHost: HostConfigSyncBridge = {
       readSnapshot: async () => ({
-        plugins: [],
         customSkills: [],
         botPersonas: [],
         routines: [],
@@ -7171,7 +6500,6 @@ describe('DesktopLocalSyncAdapter restoreBackupState outcome propagation and ret
       readSnapshot: async () =>
         readAvailable
           ? {
-              plugins: [],
               customSkills: [],
               botPersonas: [],
               routines: [],
@@ -7287,7 +6615,6 @@ describe('DesktopLocalSyncAdapter restoreBackupState outcome propagation and ret
       opts?: { record?: HostSyncApplyRequest[]; shouldFailRetry?: () => boolean },
     ): HostConfigSyncBridge => ({
       readSnapshot: async () => ({
-        plugins: [],
         customSkills: [],
         botPersonas: [],
         routines: [],
@@ -7667,7 +6994,6 @@ describe('DesktopLocalSyncAdapter market name conflict outcome reporting (#11621
 
     const makeSkillHost = (side: 'a' | 'b', settings: SettingsStore): HostConfigSyncBridge => ({
       readSnapshot: async () => ({
-        plugins: [],
         customSkills:
           side === 'a'
             ? settings

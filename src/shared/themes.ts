@@ -1034,12 +1034,10 @@ export interface InstalledTheme {
   ignored: string[]
   /** Legacy catalog version for themes installed before Marketplace themes. */
   catalog?: string
-  /** Marketplace listing this theme came from; absent for file or plugin themes. */
+  /** Marketplace listing this theme came from; absent for file themes. */
   marketplace?: ThemeMarketplaceSource
-  /** GitHub repository this theme came from; absent for file, Marketplace or plugin themes. */
+  /** GitHub repository this theme came from; absent for file or Marketplace themes. */
   github?: ThemeGithubSource
-  /** The plugin that brings it, which it leaves with; none for a theme installed from a file. */
-  plugin?: { id: string; title: string }
   /** True when this theme package includes a validated `theme.css`. */
   hasCss?: boolean
   /** Parts of the interface this theme draws with its own templates. */
@@ -1056,13 +1054,6 @@ export interface InstalledTheme {
 
 export type ThemeLoadFailure =
   { code: 'missing' } | { code: 'unreadable' } | { code: 'invalid'; error: ThemeFileError }
-
-/** A plugin-provided theme that failed validation, kept visible instead of only logged. */
-export interface FailedPluginTheme {
-  id: string
-  plugin: { id: string; title: string }
-  failure: ThemeLoadFailure
-}
 
 export interface ThemeSafeModeState {
   active: boolean
@@ -1082,8 +1073,6 @@ export interface ThemesState {
     failure: ThemeLoadFailure
     marketplace?: ThemeMarketplaceSource
   } | null
-  /** Plugin themes that failed validation, shown so broken plugin themes are not silently hidden. */
-  failedPlugins?: FailedPluginTheme[]
   /** Active when started in safe mode or after recovering from a crashing/hanging theme. */
   safeMode?: ThemeSafeModeState | null
   /** Per-theme user tweaks keyed by theme id (including `kettu` for the built-in theme). */

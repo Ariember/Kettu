@@ -23,13 +23,13 @@ import type { LocalComputer } from './live-desktop-preferences'
 import { HostingService } from './live-hosting'
 import { parseHostingPresenceRequest } from './live-hosting-notifications'
 import { MigrationService } from './live-migration'
-import type { SlotAppearanceStore } from './live-market-slots'
 import type { LiveMarketCalls } from './live-market-calls'
 import type { LiveMcpInstall } from './live-mcp-install'
 import type { LiveNative } from './live-native'
 import { LiveProviderBridgeService } from './live-provider-bridge'
 import { ProjectsService, type ProjectDirectory } from './live-projects'
-import type { GitResume } from './live-sidecar'
+import type { GitResume, Resume } from './live-sidecar'
+import { parseViewerResume, VIEWER_TTL_MS, type ViewerResume } from './live-viewer-resume'
 import type { LiveResponse, ServiceName, ServiceRequest } from './live-protocol'
 import { RecoveryService } from './live-recovery'
 import { RemindersService } from './live-reminders'
@@ -45,7 +45,6 @@ import type { LiveTerminalBinding, TerminalAgentService } from './live-terminal-
 import { ALLOWED_REMOTE_SERVICES } from './live-protocol'
 import { ComputerControlService } from './live-computer-control'
 import type { RemoteMarketAdmin } from './live-market-servers'
-import type { LivePluginRemote } from './live-plugin-remote'
 import { PreviewError, toSafeErrorCode } from './protocol'
 import type { HostRequester } from './replica'
 
@@ -76,19 +75,16 @@ export interface DesktopRuntime {
   tunnelsOptions?: LiveRemoteTunnelsOptions
   remoteCalls?: import('./live-remote-calls').LiveRemoteCalls
   marketCalls?: LiveMarketCalls
-  pluginRemote?: LivePluginRemote
   mcpInstaller?: LiveMcpInstall
   terminalBinding?: LiveTerminalBinding
   diagnostics?: LiveDiagnostics
   mediaGrants?: Pick<import('./live-thread-media').LiveMediaGrantStore, 'resolve'>
   rebuildSearchIndex?: () => Promise<void>
   configSync?: ReturnType<AgentHost['localConfigSync']>
-  syncPlugins?: ReturnType<AgentHost['localSyncPlugins']>
   computer?: LocalComputer
   artifactRuntime?: import('./live-artifacts').ArtifactsServiceOptions['runtimeRequest']
   artifactImporter?: import('./live-artifacts').ArtifactsServiceOptions['importPath']
   decisionRenderer?: import('./live-genui-render').LiveDecisionRenderBridge
-  pluginDesktop?: import('./live-plugin-system').PluginDesktopBridge
   publishingHost?: import('../../../src/host-services/sharing').SharingHost
   deviceHost?: LiveDeviceHost
   hostingHost?: Pick<AgentHost, 'connect'>
@@ -126,6 +122,7 @@ interface Bindings {
   project(path: unknown): string
   workspace(id: number, path: unknown): string
   terminalWorkspace?(id: number, path: unknown): string
+  boundSession?(id: number): string | null | undefined
   session(id: number): string
   reviewEntry?(id: number, anchor: string): ThreadEntry | undefined
   recoverySession?(id: number): SessionView | undefined
@@ -214,6 +211,9 @@ export class LiveServices {
   private closing = false
   private nativeDesktop = false
   private gitInstance?: import('./live-git').GitService
+  private worktreesInstance?: import('./live-worktrees').WorktreesService
+  private filesInstance?: import('./live-files').FilesService
+  private pendingViewer?: ViewerResume
   private closedPromise?: Promise<void>
 
   constructor(
@@ -223,24 +223,12 @@ export class LiveServices {
     private readonly remote = false,
     remoteTerminal?: RemoteTerminalPort,
     private readonly remoteAdmin?: RemoteMarketAdmin,
-    private readonly slotAppearance?: SlotAppearanceStore,
   ) {
     // Remote workspaces must never touch the local DesktopRuntime (profile,
     // settings, account, RemoteHub, or local desktop callbacks).
     this.runtime = this.remote ? undefined : runtime
     this.remoteTerminal = this.remote ? remoteTerminal : undefined
     const localRuntime = this.runtime
-    localRuntime?.pluginDesktop?.bind((request) => {
-      if (!this.closing)
-        this.emit({
-          v: 1,
-          op: 'service',
-          service: 'market',
-          id: 0,
-          token: 0,
-          data: { event: 'pluginDesktop', ...request },
-        })
-    })
     localRuntime?.decisionRenderer?.bindEmitter((request) => {
       if (!this.closing)
         this.emit({
@@ -313,10 +301,6 @@ export class LiveServices {
     })
     this.pending.set(key, entry)
     return run
-  }
-
-  announceNoticeSupport(): void {
-    if (!this.closing && !this.remote) this.runtime?.pluginDesktop?.announceSupport()
   }
 
   resumeSync(): void {
@@ -572,24 +556,26 @@ export class LiveServices {
     }
     switch (service) {
       case 'files':
-        return lazy(
-          import('./live-files'),
-          ({ FilesService }) =>
-            new FilesService(
-              context,
-              this.remote
-                ? { readBytes: async () => ({ kind: 'unavailable' }) }
-                : runtime
-                  ? {
-                      allowLocalFileActions: true,
-                      ...(runtime.grantUploadPath
-                        ? { grantUploadPath: runtime.grantUploadPath }
-                        : {}),
-                      ...(runtime.editors ? { editors: runtime.editors } : {}),
-                    }
-                  : undefined,
-            ),
-        )
+        return lazy(import('./live-files'), ({ FilesService }) => {
+          const files = new FilesService(
+            context,
+            this.remote
+              ? { readBytes: async () => ({ kind: 'unavailable' }) }
+              : runtime
+                ? {
+                    allowLocalFileActions: true,
+                    ...(runtime.grantUploadPath
+                      ? { grantUploadPath: runtime.grantUploadPath }
+                      : {}),
+                    ...(runtime.editors ? { editors: runtime.editors } : {}),
+                  }
+                : undefined,
+          )
+          this.filesInstance = files
+          const pending = this.takePendingViewer()
+          if (pending) files.restoreViewer(pending)
+          return files
+        })
       case 'git':
         return lazy(
           import('./live-git'),
@@ -693,7 +679,6 @@ export class LiveServices {
               this.remote ? undefined : runtime?.native,
               this.remote ? this.remoteAdmin : undefined,
               this.remote || !runtime ? undefined : this.ensureRemoteHub(),
-              this.slotAppearance,
             ),
         )
       case 'bots':
@@ -728,7 +713,7 @@ export class LiveServices {
       case 'worktrees':
         return lazy(
           import('./live-worktrees'),
-          ({ WorktreesService }) => new WorktreesService(context),
+          ({ WorktreesService }) => (this.worktreesInstance = new WorktreesService(context)),
         )
       case 'recovery':
         return new RecoveryService(context)
@@ -896,7 +881,6 @@ export class LiveServices {
               }
             : {}),
           syncRelay: this.syncRelay,
-          pluginRemote: runtime.pluginRemote,
           settings: runtime.settings,
           prepareSettings: runtime.agentsReady,
           storage: createStorageCleanupService({
@@ -926,20 +910,7 @@ export class LiveServices {
         return lazy(
           import('./live-remote-workspace'),
           ({ RemoteWorkspaceService }) =>
-            new RemoteWorkspaceService(context, this.ensureRemoteHub(), {
-              slotAppearance: {
-                snapshot: () => {
-                  const { appearance, general } = runtime.settings.snapshot()
-                  return { appearance, general: { language: general.language } }
-                },
-                applyAgentPatch: async (raw) => {
-                  if (!raw || typeof raw !== 'object' || !('appearance' in raw))
-                    throw new PreviewError('invalid_request')
-                  await runtime.settings.applyAgentPatch({ appearance: raw.appearance })
-                },
-                onAppearanceChange: (fn) => runtime.settings.onAppearanceChange(fn),
-              },
-            }),
+            new RemoteWorkspaceService(context, this.ensureRemoteHub()),
         )
       case 'rd':
         if (!runtime) throw new PreviewError('operation_restricted')
@@ -1006,7 +977,6 @@ export class LiveServices {
       return
     }
     const decisionAnswer = service === 'review' && ownAction === 'decisionRenderAnswer'
-    const pluginEvent = service === 'market' && ownAction === 'pluginDesktopEvent'
     const sessionBrowserCall = service === 'settings' && ownAction === 'sessionBrowser'
     const archiveSearch =
       service === 'search' &&
@@ -1033,7 +1003,6 @@ export class LiveServices {
       (service === 'sessions' && ownAction === 'inspectDelete') ||
       archiveCancel ||
       decisionAnswer ||
-      pluginEvent ||
       service === 'computer' ||
       (service === 'devices' &&
         (ownAction === 'ack' || ownAction === 'unwatch' || ownAction === 'unwatchList')) ||
@@ -1045,10 +1014,7 @@ export class LiveServices {
       (service === 'projects' && (ownAction === 'cancelDeepScan' || ownAction === 'deepScan')) ||
       (service === 'git' && (ownAction === 'cancelDeepScan' || ownAction === 'deepScan')) ||
       (service === 'market' &&
-        // The plugin action can itself be waiting for this project decision.
-        (ownAction === 'views.answerProjectAdd' ||
-          ownAction === 'views.pendingProjectAdds' ||
-          ownAction === 'cancelMcpOAuth' ||
+        (ownAction === 'cancelMcpOAuth' ||
           ownAction === 'servers.cancelOAuth' ||
           ownAction === 'communityPage' ||
           ownAction === 'translateListing' ||
@@ -1101,12 +1067,6 @@ export class LiveServices {
         if (this.closing) return
         if (this.remote && !ALLOWED_REMOTE_SERVICES.has(service)) {
           throw new PreviewError('operation_restricted')
-        }
-        if (pluginEvent) {
-          if (id !== 0 || !this.runtime?.pluginDesktop?.receive(data))
-            throw new PreviewError('operation_restricted')
-          if (!this.closing) this.emit({ ...header, data: { ok: true } })
-          return
         }
         if (decisionAnswer) {
           const renderer = this.runtime?.decisionRenderer
@@ -1192,17 +1152,113 @@ export class LiveServices {
       if (event.type === 'reminder.changed' && !this.instances.has('reminders')) {
         this.instances.set('reminders', this.create('reminders'))
       }
+      if (this.pendingViewer) {
+        if (event.type === 'session.removed' && this.pendingViewer.session === event.sessionId) {
+          this.pendingViewer = undefined
+        } else if (
+          event.type === 'session.summary' &&
+          event.summary.archivedAt != null &&
+          this.pendingViewer.session === event.summary.id
+        ) {
+          this.pendingViewer = undefined
+        } else if (event.type === 'projects.changed') {
+          this.prunePendingViewer()
+        }
+      }
       this.sessionBrowser?.receive(event)
       for (const instance of this.instances.values()) instance.receive?.(event)
     }
   }
 
-  async restoreDesktop(git?: GitResume): Promise<void> {
+  private viewerMatchesBindings(viewer: ViewerResume): boolean {
+    if (this.closing || this.remote || Date.now() >= viewer.expiresAt) return false
+    if (typeof this.bindings.boundSession === 'function') {
+      const bound = this.bindings.boundSession(viewer.id)
+      if (bound === undefined || bound !== viewer.session) return false
+    }
+    try {
+      this.bindings.workspace(viewer.id, viewer.project)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  private prunePendingViewer(): void {
+    if (this.pendingViewer && !this.viewerMatchesBindings(this.pendingViewer)) {
+      this.pendingViewer = undefined
+    }
+  }
+
+  private takePendingViewer(): ViewerResume | undefined {
+    this.prunePendingViewer()
+    const pending = this.pendingViewer
+    this.pendingViewer = undefined
+    return pending
+  }
+
+  detachViewer(id: number): void {
+    if (this.pendingViewer?.id === id) this.pendingViewer = undefined
+    this.filesInstance?.detachRow(id)
+  }
+
+  clearViewerForSession(sessionId: string): void {
+    if (this.pendingViewer?.session === sessionId) this.pendingViewer = undefined
+    this.filesInstance?.clearViewerForSession(sessionId)
+  }
+
+  pruneViewer(): void {
+    this.prunePendingViewer()
+    this.filesInstance?.pruneViewer()
+  }
+
+  private hasActiveViewer(): boolean {
+    this.prunePendingViewer()
+    if (this.pendingViewer) return true
+    return this.filesInstance?.hasActiveViewer() === true
+  }
+
+  async restoreDesktop({
+    git,
+    searchArchives,
+    viewer,
+    worktrees,
+    sshRevision,
+  }: Pick<
+    Resume,
+    'git' | 'searchArchives' | 'viewer' | 'worktrees' | 'sshRevision'
+  >): Promise<void> {
     if (this.remote) return
     this.nativeDesktop = true
+    if (sshRevision !== undefined) this.runtime?.ssh?.restoreDesktopRevision(sshRevision)
+    if (worktrees !== undefined) {
+      if (!this.worktreesInstance) await this.loadService('worktrees')
+      this.worktreesInstance?.restoreWorktrees(worktrees)
+    }
+    if (searchArchives !== undefined) this.ensureSessions().restoreSearchArchives(searchArchives)
+    if (viewer !== undefined) {
+      const parsed = parseViewerResume(viewer)
+      const now = Date.now()
+      const remaining = Math.min(parsed.expiresAt - now, VIEWER_TTL_MS)
+      const bounded = remaining > 0 ? { ...parsed, expiresAt: now + remaining } : undefined
+      this.pendingViewer = undefined
+      this.filesInstance?.clearViewer()
+      if (bounded && this.viewerMatchesBindings(bounded)) {
+        if (this.filesInstance) this.filesInstance.restoreViewer(bounded)
+        else this.pendingViewer = bounded
+      }
+    }
     if (!git) return
     if (!this.gitInstance) await this.loadService('git')
     await this.gitInstance?.restoreGit(git)
+  }
+
+  sleepSshRevision(): number | undefined {
+    return this.remote ? undefined : this.runtime?.ssh?.desktopRevision
+  }
+
+  sleepWorktrees(): unknown {
+    return this.worktreesInstance?.sleepWorktrees()
   }
 
   sleepGit(): GitResume | undefined {
@@ -1210,7 +1266,14 @@ export class LiveServices {
   }
 
   canSleep(): boolean {
-    return !this.closing && !this.pending.size
+    const sessions = this.instances.get('sessions')
+    return (
+      !this.closing &&
+      !this.pending.size &&
+      !this.runtime?.ssh?.hasActiveImportBatch() &&
+      !(sessions instanceof SessionsService && sessions.hasActiveArchiveState()) &&
+      !this.hasActiveViewer()
+    )
   }
 
   async drain(): Promise<void> {
@@ -1237,10 +1300,11 @@ export class LiveServices {
       await runClose(() => accountBeforeClose.flushAutomaticSync())
     }
     this.closing = true
+    this.pendingViewer = undefined
+    this.filesInstance = undefined
     this.runtime?.hostingNotifications?.setPresent(false)
     this.sessionBrowser?.close()
     this.runtime?.decisionRenderer?.unbindEmitter()
-    this.runtime?.pluginDesktop?.close()
     const unbindRemoteAccountContext = this.unbindRemoteAccountContext
     this.unbindRemoteAccountContext = undefined
     unbindRemoteAccountContext?.()

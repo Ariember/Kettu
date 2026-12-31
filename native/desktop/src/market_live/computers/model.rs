@@ -3,7 +3,6 @@
 #![allow(dead_code)]
 
 use serde::Deserialize;
-use serde_json::Value;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -347,8 +346,6 @@ pub(crate) struct WireItemRailResponse {
     pub(crate) inputs: Vec<WireServerInput>,
     #[serde(default)]
     pub(crate) oauth_flow: Option<String>,
-    #[serde(default)]
-    pub(crate) plugin_source: Option<Value>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -389,8 +386,6 @@ pub(crate) struct WireQueuedAsk {
     pub(crate) item_id: String,
     #[serde(default)]
     pub(crate) listing_id: Option<String>,
-    #[serde(default)]
-    pub(crate) plugin_source: Option<Value>,
     #[serde(default)]
     pub(crate) publisher: Option<String>,
     #[serde(default)]
@@ -440,103 +435,6 @@ pub(crate) struct WireSetupLikeRunResponse {
     pub(crate) failed: usize,
     #[serde(default)]
     pub(crate) queued_asks: Vec<WireQueuedAsk>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct WirePluginPermission {
-    pub(crate) permission: String,
-    #[serde(default)]
-    pub(crate) risk: String,
-    #[serde(default)]
-    pub(crate) domain: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct WirePluginServer {
-    pub(crate) name: String,
-    pub(crate) server_type: String,
-    #[serde(default)]
-    pub(crate) host: String,
-    #[serde(default)]
-    pub(crate) risk: String,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct WirePluginRecall {
-    pub(crate) id: String,
-    #[serde(default)]
-    pub(crate) reason: String,
-    #[serde(default)]
-    pub(crate) advice: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct WirePluginProgram {
-    #[serde(default)]
-    pub(crate) name: Option<String>,
-    #[serde(default)]
-    pub(crate) from_folder: bool,
-    #[serde(default)]
-    pub(crate) hosted_build: Option<bool>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct WirePluginPreview {
-    #[serde(default)]
-    pub(crate) installable: bool,
-    #[serde(default)]
-    pub(crate) refusal_reason: Option<String>,
-    #[serde(default)]
-    pub(crate) blocked_reason: Option<String>,
-    pub(crate) title: String,
-    #[serde(default)]
-    pub(crate) description: String,
-    #[serde(default)]
-    pub(crate) publisher: String,
-    #[serde(default)]
-    pub(crate) version: String,
-    #[serde(default)]
-    pub(crate) permissions: Vec<WirePluginPermission>,
-    #[serde(default)]
-    pub(crate) servers: Vec<WirePluginServer>,
-    #[serde(default)]
-    pub(crate) recall: Option<WirePluginRecall>,
-    #[serde(default)]
-    pub(crate) program: Option<WirePluginProgram>,
-    #[serde(default)]
-    pub(crate) install_count: usize,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct WirePluginInspectResponse {
-    #[serde(default)]
-    pub(crate) handle: Option<String>,
-    #[serde(default)]
-    pub(crate) host_id: Option<String>,
-    pub(crate) host_name: String,
-    #[serde(default)]
-    pub(crate) host_generation: Option<u64>,
-    pub(crate) thing_key: String,
-    pub(crate) preview: WirePluginPreview,
-    #[serde(default)]
-    pub(crate) eligible_other_host_ids: Vec<Option<String>>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct WirePluginBatchInstallResponse {
-    #[serde(default)]
-    pub(crate) all_failed: bool,
-    #[serde(default)]
-    pub(crate) should_close: bool,
-    #[serde(default)]
-    pub(crate) results: Vec<WireInstallTargetResult>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -622,7 +520,6 @@ pub(crate) enum ComputersModal {
         oauth: Option<WireMcpOAuthState>,
         error: Option<String>,
     },
-    PluginConsent(WirePluginInspectResponse),
     RemoveConfirm(RemoveConfirmTarget),
 }
 
@@ -635,11 +532,6 @@ pub(crate) enum PendingKind {
     },
     SetupLikePlan,
     SetupLikeRun,
-    PluginInspect {
-        thing_key: String,
-    },
-    PluginInstall,
-    PluginDiscard,
     McpOAuthConnect {
         host_id: Option<String>,
         server_id: String,

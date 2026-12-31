@@ -12,6 +12,7 @@ import {
   decodeSyncItemId,
   DEFAULT_SYNC_OPTIONAL_DOMAINS,
   encodeSyncItemId,
+  isConfigSyncDomain,
   SYNC_MAX_BACKUPS,
   type ConfigSyncBotTakeoverFallback,
   type ConfigSyncDomain,
@@ -88,6 +89,7 @@ import {
   exportPortableWorkspace,
   isAddedAgentEnv,
   isClearedSetting,
+  isRetiredPluginSyncItem,
   prepareBotPersonaForApply,
   prepareRoutineForApply,
   sanitizeOwnRelay,
@@ -464,9 +466,7 @@ export function assertSyncRollbackSucceeded(
 
   if (failed.length === 0 && deferred.length === 0) return
 
-  const appliedSettingsCount = context?.batch
-    ? Object.keys(context.batch.settings).filter((key) => key !== 'memory.providers').length
-    : 0
+  const appliedSettingsCount = context?.batch ? Object.keys(context.batch.settings).length : 0
   const appliedCount = applied.length + appliedSettingsCount
   const status: SyncRollbackFailureStatus =
     appliedCount > 0 ? 'partial' : failed.length > 0 ? 'failed' : 'deferred'
@@ -926,7 +926,12 @@ export class ConfigSyncManager {
           ...parsed,
         }
         updateKeptBookmarks(this.state, computeSyncChecksum)
-        for (const entry of Object.values(this.state.items)) {
+        for (const [key, entry] of Object.entries(this.state.items)) {
+          if (!isConfigSyncDomain(entry.record.domain)) {
+            delete this.state.items[key]
+            needsScrubSave = true
+            continue
+          }
           if (entry.record.domain !== 'secrets') continue
           const hasPlaintext = entry.record.value !== null && entry.record.value !== undefined
           if (hasPlaintext) {
@@ -944,7 +949,13 @@ export class ConfigSyncManager {
             }
           }
         }
+        const activeConflicts: PersistedConflictCopy[] = []
         for (const conflict of this.state.conflicts) {
+          if (!isConfigSyncDomain(conflict.domain)) {
+            needsScrubSave = true
+            continue
+          }
+          activeConflicts.push(conflict)
           if (conflict.domain !== 'secrets') continue
           const hasPlaintext =
             (conflict.localValue !== null && conflict.localValue !== undefined) ||
@@ -963,6 +974,15 @@ export class ConfigSyncManager {
               delete conflict.encryptedValues
               needsScrubSave = true
             }
+          }
+        }
+        if (activeConflicts.length !== this.state.conflicts.length) {
+          this.state.conflicts = activeConflicts
+        }
+        for (const [approvalId, staged] of Object.entries(this.state.stagedExecutables)) {
+          if (!isConfigSyncDomain(staged.domain)) {
+            delete this.state.stagedExecutables[approvalId]
+            needsScrubSave = true
           }
         }
       }
@@ -1369,6 +1389,7 @@ export class ConfigSyncManager {
     }
     // What earlier versions uploaded stays as it is: never taken, changed or deleted from here.
     if (domain === 'secrets' && isAddedAgentEnv(itemId)) return false
+    if (isRetiredPluginSyncItem(domain, itemId)) return false
     return true
   }
 
@@ -4242,7 +4263,7 @@ export class ConfigSyncManager {
         const prepared = prepareBotPersonaForApply(opt as PortableBotPersonaItem, {
           sourceDeviceId,
         })
-        assertNoSensitiveLeak(prepared, `incoming sync item ${domain}`, { domain })
+        assertNoSensitiveLeak(prepared, `incoming sync item ${domain}`)
         return prepared
       }
       if (opt.kind === 'routine') {
@@ -4255,7 +4276,7 @@ export class ConfigSyncManager {
         )
       }
       if (opt.kind === 'ssh_credential') {
-        assertNoSensitiveLeak(value, `incoming sync item ${domain}`, { domain })
+        assertNoSensitiveLeak(value, `incoming sync item ${domain}`)
         return sanitizeSshCredential(value as import('@shared/ssh-vault').SshCredentialMeta)
       }
     }
@@ -4263,11 +4284,11 @@ export class ConfigSyncManager {
     if (domain === 'hosts-network') {
       const item = value as { kind?: string }
       if (item.kind === 'ssh_credential') {
-        assertNoSensitiveLeak(value, `incoming sync item ${domain}`, { domain })
+        assertNoSensitiveLeak(value, `incoming sync item ${domain}`)
         return sanitizeSshCredential(value as import('@shared/ssh-vault').SshCredentialMeta)
       }
       if (item.kind === 'own_relay') {
-        assertNoSensitiveLeak(value, `incoming sync item ${domain}`, { domain })
+        assertNoSensitiveLeak(value, `incoming sync item ${domain}`)
         return sanitizeOwnRelay(value as import('@shared/settings').OwnRelayConfig)
       }
     }
@@ -4277,7 +4298,7 @@ export class ConfigSyncManager {
       return value
     }
 
-    assertNoSensitiveLeak(value, `incoming sync item ${domain}`, { domain })
+    assertNoSensitiveLeak(value, `incoming sync item ${domain}`)
     return value
   }
 
@@ -4629,7 +4650,7 @@ export class ConfigSyncManager {
         groupId,
         fields: fieldsToUpload(workingGroup.fields, held, base),
       }
-      assertNoSensitiveLeak(payload, `settings/${groupId}`, { domain: 'settings' })
+      assertNoSensitiveLeak(payload, `settings/${groupId}`)
       const encrypted = this.payloads.seal(
         masterKey,
         'settings',
@@ -4796,7 +4817,7 @@ export class ConfigSyncManager {
       if (domain === 'secrets') {
         assertSafeSecretsVaultItem(payload.value, `${domain}/${itemId}`)
       } else {
-        assertNoSensitiveLeak(payload, `${domain}/${itemId}`, { domain })
+        assertNoSensitiveLeak(payload, `${domain}/${itemId}`)
       }
       const encrypted = this.payloads.seal(
         masterKey,

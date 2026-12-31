@@ -156,7 +156,7 @@ describe('StartupRunner', () => {
 
     let releaseFollowUp!: () => void
     const followUpStep = await runner.run(
-      'plugin-recalls',
+      'catalog-sync',
       () =>
         new Promise<void>((resolve) => {
           releaseFollowUp = resolve

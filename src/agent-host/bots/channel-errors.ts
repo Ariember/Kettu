@@ -2,11 +2,11 @@ import { HostError } from '../errors'
 import {
   BotChannelError,
   type BotChannelCredentials,
-  type BotChannelPluginTransport,
+  type BotChannelTransport,
 } from './channels/manager'
 
-export const NO_CHANNEL_PLUGINS: BotChannelPluginTransport = {
-  installedChannels: () => [],
+export const NO_BOT_CHANNELS: BotChannelTransport = {
+  channels: () => [],
   deliver: async () => {},
   hook: async () => [],
 }

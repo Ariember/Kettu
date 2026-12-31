@@ -64,7 +64,6 @@ pub(crate) enum ReviewKind {
     BotNotice,
     BotEvent,
     RemoteDelegation,
-    PluginDenial,
     #[serde(other)]
     Unknown,
 }
@@ -5493,6 +5492,36 @@ mod tests {
         assert_eq!(
             state.effective_selected_option(0, Some(&anchor), &no_rec),
             Some("opt-a")
+        );
+    }
+
+    #[test]
+    fn legacy_plugin_denial_deserializes_as_unknown_while_project_mcp_plugin_item_stays_valid() {
+        let legacy: Review = serde_json::from_value(json!({
+            "kind": "plugin_denial",
+            "status": "declined",
+            "digest": hex('a')
+        }))
+        .expect("legacy plugin_denial should deserialize safely");
+        assert_eq!(legacy.kind, ReviewKind::Unknown);
+
+        let project_cfg: Review = serde_json::from_value(json!({
+            "kind": "project_mcp",
+            "status": "pending",
+            "digest": hex('b'),
+            "projectMcp": {
+                "mode": "settings",
+                "files": [".opencode/opencode.json"],
+                "items": [
+                    { "kind": "plugin", "name": "opencode-plugin", "target": ".opencode/plugin/run.ts" }
+                ]
+            }
+        }))
+        .expect("project_mcp review with external CLI plugin item");
+        assert_eq!(project_cfg.kind, ReviewKind::ProjectMcp);
+        assert_eq!(
+            project_cfg.project_mcp.as_ref().unwrap().items[0].kind,
+            ProjectMcpItemKind::Plugin
         );
     }
 }

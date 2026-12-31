@@ -144,7 +144,6 @@ function createMockHost() {
         values,
         oauth,
         agentEnv,
-        pluginSecrets,
         backupKey,
         botWebhookSecrets,
         botChannelSecrets,
@@ -156,7 +155,6 @@ function createMockHost() {
           values,
           oauth,
           agentEnv,
-          pluginSecrets,
           backupKey,
           botWebhookSecrets,
           botChannelSecrets,
@@ -176,9 +174,6 @@ function createMockHost() {
       },
       mcpBackupKeyResult(callId, error) {
         recordReply('mcp-backup-key', callId, error)
-      },
-      pluginSecretResult(callId, error) {
-        recordReply('plugin-secret', callId, error)
       },
       botWebhookSecretResult(callId, error) {
         recordReply('bot-webhook-secret', callId, error)
@@ -216,16 +211,6 @@ export async function verifyLiveCredentials({
       const mock = createMockHost()
       assert.equal(
         answerUnboundCredentialCall(mock.host, { type: 'host:mcp-backup-key', callId: 1 }),
-        true,
-      )
-      assert.equal(
-        answerUnboundCredentialCall(mock.host, {
-          type: 'host:plugin-secret',
-          callId: 2,
-          pluginId: 'p1234567890ab',
-          key: 'token',
-          value: CANARY,
-        }),
         true,
       )
       assert.equal(
@@ -280,11 +265,11 @@ export async function verifyLiveCredentials({
         }),
         false,
       )
-      for (const id of [1, 2, 3, 4, 5]) {
+      for (const id of [1, 3, 4, 5]) {
         assert.equal(mock.replies.get(id)?.length, 1)
         assert.equal(mock.replies.get(id)[0].error, 'credentials_unavailable')
       }
-      assert.equal(mock.replies.size, 5)
+      assert.equal(mock.replies.size, 4)
 
       // Verify combined unbound dispatch (matching answerDesktopCall in live-service.ts).
       const settingsReplies = []
@@ -460,7 +445,6 @@ export async function verifyLiveCredentials({
     assert.equal(mock.pushes.length, 1)
     assert.deepEqual(mock.pushes[0].values, {})
     assert.deepEqual(mock.pushes[0].oauth, {})
-    assert.deepEqual(mock.pushes[0].pluginSecrets, {})
     assert.equal(mock.pushes[0].backupKey, undefined)
     assert.equal(mock.pushes[0].providerKeys, undefined)
 
@@ -476,9 +460,8 @@ export async function verifyLiveCredentials({
     assert.equal(backupEvents[1].type, 'reply')
     assert.equal(backupEvents[1].callId, 101)
 
-    // 4b. host:provider-key, host:plugin-secret, host:bot-webhook-secret, host:bot-channel-secret
+    // 4b. host:provider-key, host:bot-webhook-secret, host:bot-channel-secret
     const providerKeyVal = `sk-${CANARY}-provider`
-    const pluginSecretVal = `plg-${CANARY}-secret`
     const webhookSecretVal = `whs-${CANARY}-secret`
     const channelTokenVal = `chn-${CANARY}-token`
     const oauthStateVal = JSON.stringify({
@@ -490,13 +473,6 @@ export async function verifyLiveCredentials({
       callId: 102,
       providerId: 'openai',
       value: `  ${providerKeyVal}  `,
-    })
-    creds.handle(mock.host, {
-      type: 'host:plugin-secret',
-      callId: 103,
-      pluginId: 'p1234567890ab',
-      key: 'api_token',
-      value: pluginSecretVal,
     })
     creds.handle(mock.host, {
       type: 'host:bot-webhook-secret',
@@ -511,14 +487,12 @@ export async function verifyLiveCredentials({
       values: { botToken: channelTokenVal },
     })
 
-    const [r102, r103, r104, r105] = await Promise.all([
+    const [r102, r104, r105] = await Promise.all([
       mock.waitCall(102),
-      mock.waitCall(103),
       mock.waitCall(104),
       mock.waitCall(105),
     ])
     assert.deepEqual(r102, { kind: 'provider-key', error: null })
-    assert.deepEqual(r103, { kind: 'plugin-secret', error: null })
     assert.deepEqual(r104, { kind: 'bot-webhook-secret', error: null })
     assert.deepEqual(r105, { kind: 'bot-channel-secret', error: null })
 
@@ -561,13 +535,6 @@ export async function verifyLiveCredentials({
       value: `${CANARY}\nInjected: yes`,
     })
     creds.handle(mock.host, {
-      type: 'host:plugin-secret',
-      callId: 108,
-      pluginId: '../escape',
-      key: 'token',
-      value: CANARY,
-    })
-    creds.handle(mock.host, {
       type: 'host:bot-webhook-secret',
       callId: 109,
       entryId: 'short',
@@ -579,7 +546,7 @@ export async function verifyLiveCredentials({
       connectionId: 'bad',
       values: { token: CANARY },
     })
-    for (const id of [106, 107, 108, 109, 110]) {
+    for (const id of [106, 107, 109, 110]) {
       assert.equal((await mock.waitCall(id)).error, 'invalid_credential')
     }
 
@@ -595,7 +562,6 @@ export async function verifyLiveCredentials({
     reloaded.bind(mock2.host)
     assert.equal(mock2.pushes.length, 1)
     assert.equal(mock2.pushes[0].providerKeys?.openai, providerKeyVal)
-    assert.equal(mock2.pushes[0].pluginSecrets?.p1234567890ab?.api_token, pluginSecretVal)
     assert.equal(mock2.pushes[0].botWebhookSecrets?.wh_1234567890abcdef, webhookSecretVal)
     assert.equal(mock2.pushes[0].botChannelSecrets?.bcc_1234567890abcdef?.botToken, channelTokenVal)
     assert.equal(mock2.pushes[0].oauth?.[OAUTH_SERVER.id], oauthStateVal)
@@ -606,13 +572,6 @@ export async function verifyLiveCredentials({
       type: 'host:provider-key',
       callId: 201,
       providerId: 'openai',
-      value: null,
-    })
-    reloaded.handle(mock2.host, {
-      type: 'host:plugin-secret',
-      callId: 202,
-      pluginId: 'p1234567890ab',
-      key: null,
       value: null,
     })
     reloaded.handle(mock2.host, {
@@ -627,12 +586,11 @@ export async function verifyLiveCredentials({
       connectionId: 'bcc_1234567890abcdef',
       values: null,
     })
-    for (const id of [201, 202, 203, 204]) {
+    for (const id of [201, 203, 204]) {
       assert.equal((await mock2.waitCall(id)).error, null)
     }
     const latestAfterClear = mock2.pushes.at(-1)
     assert.equal(latestAfterClear.providerKeys, undefined)
-    assert.deepEqual(latestAfterClear.pluginSecrets, {})
     assert.equal(latestAfterClear.botWebhookSecrets, undefined)
     assert.equal(latestAfterClear.botChannelSecrets, undefined)
 

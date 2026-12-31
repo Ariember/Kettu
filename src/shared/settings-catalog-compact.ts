@@ -76,7 +76,6 @@ export const compactEntries = {
     keywords: 'agents.idle.compact.keywords',
     part: 'host',
     access: 'ask',
-    plugins: 'open',
     warning: 'agentSettings.warning.idleCompact',
     kind: 'switch',
     options: ON_OFF,

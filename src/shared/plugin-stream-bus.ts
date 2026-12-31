@@ -1,11 +1,9 @@
-// 插件流总线（Plugin Stream Bus）共享协议定义：
-// - Tier 3 本地 Unix Domain Socket / Windows Named Pipe 的 32 字节一次性会话认证与紧凑二进制帧编解码
-//   （大块数据零 JSON、零 base64 编码，严格校验魔数、版本、帧类型与载荷上限）；
-// - Tier 2 轻量消息通道的长度前缀 UTF-8 JSON 分帧编解码（单条消息硬上限 256 KiB）；
-// - 面向插件暴露的最小配对主机摘要类型（绝不包含网络地址、密钥或账号令牌）。
-// 仅使用跨平台标准原语，不依赖 Node.js 专属 API。
+// Shared binary framing protocol for the native component Stream Bus:
+// - 32-byte one-time session authentication token and compact binary framing over local
+//   Unix Domain Sockets / Windows Named Pipes (zero JSON / zero base64 for bulk binary data,
+//   with strict magic, version, frame type, and payload bounds checks).
+// Uses only cross-platform standard primitives with no Node.js-specific APIs.
 
-import type { Platform } from './platform'
 import { isPortError, PortRequestError, type PortError, type PortErrorCode } from './port-rpc'
 import {
   DEFAULT_STREAM_WINDOW_BYTES,
@@ -32,16 +30,10 @@ export const PLUGIN_STREAM_FRAME_MAGIC_1 = 0x53
 /** 单帧二进制载荷硬上限（256 KiB）。 */
 export const MAX_BUS_FRAME_PAYLOAD_BYTES = 256 * 1024
 
-/** 控制帧 JSON 载荷硬上限（32 KiB）。 */
+/** Control frame JSON payload hard limit (32 KiB). */
 export const MAX_BUS_CONTROL_PAYLOAD_BYTES = 32 * 1024
 
-/** Tier 2 轻量消息通道单条 JSON/UTF-8 消息硬上限（256 KiB = 262144 字节）。 */
-export const TIER2_MAX_MESSAGE_BYTES = 256 * 1024
-
-/** Tier 2 消息分帧长度头字节数（uint32 BE）。 */
-export const TIER2_MESSAGE_HEADER_BYTES = 4
-
-/** 帧类型编码常量。 */
+/** Frame type codes. */
 export const PluginStreamFrameType = {
   OPEN: 0x01,
   ACK: 0x02,
@@ -117,33 +109,9 @@ export interface PluginStreamOpenPayload {
   via?: 'direct' | 'relay'
 }
 
-/** `ACK` 控制帧载荷。 */
+/** `ACK` control frame payload. */
 export type PluginStreamAckPayload =
   { ok: true; initWindow: number } | { ok: false; error?: PortError }
-
-/** 面向持有 `remote.hosts` 权限的插件暴露的最小配对主机摘要（严格脱敏）。 */
-export interface PairedHostSummary {
-  id: string
-  name: string
-  platform: Platform
-  online: boolean
-}
-
-/** Tier 2 插件轻量消息通道接口（每条消息严格限制 `<= 256 KiB`）。 */
-export interface Tier2MessageChannel {
-  readonly streamId: number
-  readonly pluginId: string
-  readonly channel: string
-  readonly meta?: Record<string, unknown>
-  readonly closed: boolean
-  readonly done: Promise<void>
-  send(message: unknown): Promise<void>
-  onMessage(listener: (message: unknown) => void): () => void
-  onEnd(listener: () => void): () => void
-  onClose(listener: (error?: PortError) => void): () => void
-  end(): Promise<void>
-  cancel(error?: PortError): Promise<void>
-}
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
@@ -503,127 +471,6 @@ export class PluginStreamFrameDecoder {
   }
 
   private fail(code: 'protocol_error' | 'frame_too_large', message: string): FrameDecodeResult {
-    this.failed = true
-    this.buffer = EMPTY_BYTES
-    return { ok: false, code, message }
-  }
-}
-
-/**
- * 将 Tier 2 消息编码为 4 字节大端长度头 + UTF-8 JSON 字节。
- * 若 UTF-8 字节长度超过 `TIER2_MAX_MESSAGE_BYTES`（256 KiB），立刻抛出 `PortRequestError`。
- */
-export function encodeTier2Message(message: unknown): Uint8Array {
-  let json: string | undefined
-  try {
-    json = JSON.stringify(message)
-  } catch {
-    throw new PortRequestError({
-      code: 'invalid_params',
-      message: 'Tier 2 message is not JSON-serializable',
-    })
-  }
-  if (json === undefined) {
-    throw new PortRequestError({
-      code: 'invalid_params',
-      message: 'Tier 2 message cannot be undefined',
-    })
-  }
-  const body = textEncoder.encode(json)
-  if (body.byteLength > TIER2_MAX_MESSAGE_BYTES) {
-    throw new PortRequestError({
-      code: 'invalid_params',
-      message: `Tier 2 message exceeds ${TIER2_MAX_MESSAGE_BYTES} bytes (${body.byteLength} bytes)`,
-    })
-  }
-  const out = new Uint8Array(TIER2_MESSAGE_HEADER_BYTES + body.byteLength)
-  new DataView(out.buffer, out.byteOffset, TIER2_MESSAGE_HEADER_BYTES).setUint32(
-    0,
-    body.byteLength,
-    false,
-  )
-  out.set(body, TIER2_MESSAGE_HEADER_BYTES)
-  return out
-}
-
-export type Tier2DecodeResult =
-  | { ok: true; messages: unknown[]; byteLengths: number[] }
-  | { ok: false; code: 'message_too_large' | 'invalid_json'; message: string }
-
-/**
- * Tier 2 轻量消息流式解码器：
- * 解析 4 字节大端长度前缀的 UTF-8 JSON 消息，收到长度头即拦截超过 256 KiB 的超大消息。
- */
-export class Tier2MessageDecoder {
-  private buffer: Uint8Array = EMPTY_BYTES
-  private failed = false
-
-  push(chunk: Uint8Array): Tier2DecodeResult {
-    if (this.failed) {
-      return { ok: false, code: 'invalid_json', message: 'Tier 2 decoder is in failed state' }
-    }
-    if (chunk.byteLength === 0) return { ok: true, messages: [], byteLengths: [] }
-
-    if (this.buffer.byteLength === 0) {
-      this.buffer = chunk.slice()
-    } else {
-      const merged = new Uint8Array(this.buffer.byteLength + chunk.byteLength)
-      merged.set(this.buffer, 0)
-      merged.set(chunk, this.buffer.byteLength)
-      this.buffer = merged
-    }
-
-    const messages: unknown[] = []
-    const byteLengths: number[] = []
-    let offset = 0
-
-    while (this.buffer.byteLength - offset >= TIER2_MESSAGE_HEADER_BYTES) {
-      const length = new DataView(
-        this.buffer.buffer,
-        this.buffer.byteOffset + offset,
-        TIER2_MESSAGE_HEADER_BYTES,
-      ).getUint32(0, false)
-      if (length === 0) {
-        return this.fail('invalid_json', 'Tier 2 message body cannot be empty')
-      }
-      if (length > TIER2_MAX_MESSAGE_BYTES) {
-        return this.fail(
-          'message_too_large',
-          `Tier 2 message exceeds ${TIER2_MAX_MESSAGE_BYTES} bytes (${length} bytes)`,
-        )
-      }
-      const total = TIER2_MESSAGE_HEADER_BYTES + length
-      if (this.buffer.byteLength - offset < total) break
-      const slice = this.buffer.subarray(offset + TIER2_MESSAGE_HEADER_BYTES, offset + total)
-      let parsed: unknown
-      try {
-        parsed = JSON.parse(textDecoder.decode(slice)) as unknown
-      } catch {
-        return this.fail('invalid_json', 'Tier 2 message is not valid UTF-8 JSON')
-      }
-      messages.push(parsed)
-      byteLengths.push(total)
-      offset += total
-    }
-
-    if (offset > 0) {
-      this.buffer = offset === this.buffer.byteLength ? EMPTY_BYTES : this.buffer.slice(offset)
-    }
-
-    return { ok: true, messages, byteLengths }
-  }
-
-  /** Wire bytes currently buffered for an incomplete trailing message frame. */
-  get bufferedBytes(): number {
-    return this.buffer.byteLength
-  }
-
-  /** 判断在收到 EOF 时是否存在未完整收尾的截断尾部字节。 */
-  hasTrailingBytes(): boolean {
-    return this.buffer.byteLength > 0
-  }
-
-  private fail(code: 'message_too_large' | 'invalid_json', message: string): Tier2DecodeResult {
     this.failed = true
     this.buffer = EMPTY_BYTES
     return { ok: false, code, message }

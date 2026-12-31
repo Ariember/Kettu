@@ -7,7 +7,6 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import process from 'node:process'
 import { createInterface } from 'node:readline'
-import { writePluginProbe } from './plugin-probe.mjs'
 import { buildLiveBundle } from './live-service-build.mjs'
 import { initTestRepository, verifyWorkspace } from './live-workspace-check.mjs'
 
@@ -17,19 +16,6 @@ if (args.length && (args.length !== 2 || args[0] !== '--package' || !args[1])) {
   throw new Error('Expected --package DIRECTORY or no arguments')
 }
 let step = 'build'
-
-async function installProbe(port, root) {
-  const folder = await writePluginProbe(root)
-  const plan = await port.request('plugins.inspect', { source: { kind: 'local', path: folder } })
-  const { id: pluginId } = await port.request('plugins.install', { token: plan.token })
-  const run = () => port.request('plugins.actionRun', { pluginId, actionId: 'probe' })
-  assert.deepEqual(await run(), { ok: true, notice: 'PROBE' })
-  await port.request('plugins.setEnabled', { pluginId, enabled: false })
-  assert.equal((await run()).ok, false)
-  await port.request('plugins.setEnabled', { pluginId, enabled: true })
-  assert.deepEqual(await run(), { ok: true, notice: 'PROBE' })
-  return pluginId
-}
 
 async function check() {
   for (const key of Object.keys(process.env)) {
@@ -116,7 +102,6 @@ async function check() {
     await mkdir(join(legacy, 'keep'), { recursive: true })
     step = 'start'
     const service = await start()
-    let pluginId
     try {
       step = 'projects'
       const { port } = service
@@ -126,8 +111,6 @@ async function check() {
       step = 'open the usage database'
       const usage = await port.request('usage.total', { from: 0, to: 1 })
       assert.equal(usage.total, 0)
-      step = 'install and run a desktop plugin'
-      pluginId = await installProbe(port, root)
       step = 'agents.list'
       const agents = await port.request('agents.list', undefined)
       assert(!agents.some(({ id }) => id === 'fake-agent'))
@@ -263,14 +246,6 @@ async function check() {
         if (reply.op === 'project') {
           assert(!added)
           added = reply
-        } else if (reply.op === 'service') {
-          // The restored plugin host announces notification support during discovery.
-          assert.equal(reply.service, 'market')
-          assert.equal(reply.id, 0)
-          assert.equal(reply.token, 0)
-          assert.equal(reply.data.event, 'pluginDesktop')
-          assert.equal(reply.data.op, 'noticeSupport')
-          assert.equal(typeof reply.data.enabled, 'boolean')
         } else {
           assert.equal(reply.op, 'agents')
           assert.equal(new Set(reply.agents.map((a) => a.id)).size, reply.agents.length)
@@ -310,14 +285,6 @@ async function check() {
     step = 'persisted projects'
     const restarted = await start()
     try {
-      step = 'run the restored plugin and uninstall it'
-      const probe = { pluginId, actionId: 'probe' }
-      assert.deepEqual(await restarted.port.request('plugins.actionRun', probe), {
-        ok: true,
-        notice: 'PROBE',
-      })
-      await restarted.port.request('plugins.uninstall', { pluginId })
-      assert.equal((await restarted.port.request('plugins.actionRun', probe)).ok, false)
       step = 'persisted projects'
       const projects = await restarted.port.request('projects.list', undefined)
       assert.deepEqual(projects.map(({ path }) => path).sort(), [project, another].sort())

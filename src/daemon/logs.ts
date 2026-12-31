@@ -15,7 +15,6 @@ export const LOG_PROCESSES: readonly string[] = [
   'agent-host',
   'remote-host',
   'terminal-host',
-  'plugin-host',
   'device-host',
 ]
 

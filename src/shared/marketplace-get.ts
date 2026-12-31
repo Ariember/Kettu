@@ -5,9 +5,6 @@
 /** Where a skill comes from. */
 export type GetSkillSource = 'catalog' | 'kettu' | 'github' | 'local'
 
-/** Where a plugin package comes from. */
-export type GetPluginSource = 'kettu' | 'github' | 'local'
-
 /** Who stands behind an item: Kettu or a verified publisher, the user's own, or anyone. */
 export type GetTrust = 'official' | 'verified' | 'private' | 'community'
 
@@ -24,16 +21,6 @@ export type GetFacts =
       allowedTools: number
     }
   | {
-      kind: 'plugin'
-      source: GetPluginSource
-      /** A Tier 3 plugin that runs outside the sandbox. */
-      native: boolean
-      script: boolean
-      mcp: boolean
-      /** How many things its skills and commands let an agent do without asking. */
-      allowances: number
-    }
-  | {
       kind: 'mcp'
       /** It signs in through the browser or a device code. */
       signIn: boolean
@@ -44,9 +31,8 @@ export type GetFacts =
 
 /**
  * Whether getting the item waits for a confirmation panel. Themes, avatar packs, cards, trusted skills
- * without `allowed-tools`, content-only plugins from the Marketplace that let an agent do nothing
- * without asking and MCP servers that need nothing are got at once with Undo; everything else asks first, every native plugin and every
- * workflow included.
+ * without `allowed-tools` and MCP servers that need nothing are got at once with Undo; everything
+ * else asks first, every workflow included.
  */
 export function asksBeforeGetting(facts: GetFacts): boolean {
   switch (facts.kind) {
@@ -64,14 +50,6 @@ export function asksBeforeGetting(facts: GetFacts): boolean {
         facts.source === 'local' ||
         facts.trust === 'community' ||
         facts.allowedTools > 0
-      )
-    case 'plugin':
-      return (
-        facts.native ||
-        facts.script ||
-        facts.mcp ||
-        facts.allowances > 0 ||
-        facts.source !== 'kettu'
       )
   }
 }

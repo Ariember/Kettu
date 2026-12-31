@@ -166,7 +166,6 @@ pub(crate) const HARNESS_ORDER: &[&str] = &[
     "deveco",
     "doubao",
     "gitlab-duo",
-    "plugin",
     "external",
     "fake-agent",
 ];
@@ -1199,10 +1198,6 @@ pub(crate) fn harness_of(id: &str) -> &str {
     }
 }
 
-pub(crate) fn is_plugin_or_external_agent(id: &str) -> bool {
-    matches!(harness_of(id), "plugin" | "external")
-}
-
 fn is_lower_alnum_dash_slug(slug: &str, max_len: usize) -> bool {
     let bytes = slug.as_bytes();
     if bytes.is_empty() || bytes.len() > max_len {
@@ -1230,15 +1225,6 @@ pub(crate) fn is_agent_id(value: &str) -> bool {
     let Some((prefix, rest)) = value.split_once('~') else {
         return false;
     };
-    if prefix == "plugin" {
-        // `plugin~p<12 hex>-<slug 1..=24>`
-        let Some((pid, name)) = rest.split_once('-') else {
-            return false;
-        };
-        return pid.starts_with('p')
-            && is_hex_lower(&pid[1..], 12)
-            && is_lower_alnum_dash_slug(name, 24);
-    }
     if prefix == "external" {
         // `external~(muse|cue|dots)-<12 hex>`
         let Some((svc, hex)) = rest.split_once('-') else {
@@ -1249,7 +1235,7 @@ pub(crate) fn is_agent_id(value: &str) -> bool {
     MULTI_AGENT_HARNESSES.contains(&prefix) && is_lower_alnum_dash_slug(rest, 40)
 }
 
-/// Validates a trackable desktop built-in agent id (excludes fake-agent, retired, plugin, external).
+/// Validates a trackable desktop built-in agent id (excludes fake-agent, retired, external).
 pub(crate) fn is_trackable_builtin_agent(id: &str) -> bool {
     if !is_agent_id(id) {
         return false;

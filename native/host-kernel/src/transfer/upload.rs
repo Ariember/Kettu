@@ -1,6 +1,10 @@
 //! Non-blocking temporary upload files, streaming SHA-256 part writers, and atomic
 //! collision-safe finalization for remote file transfers.
 
+use kettu_host_core::transport::transfer::{
+    MAX_COLLISION_ATTEMPTS, finalize_sha256_hex, format_collision_filename,
+    is_valid_commit_filename,
+};
 use napi::bindgen_prelude::{Buffer, Env, Error, PromiseRaw, Result, Uint8Array};
 use napi_derive::napi;
 use sha2::{Digest, Sha256};
@@ -15,11 +19,10 @@ use crate::file_io::read::open_resolved_file;
 use crate::file_io::write::{close_file, open_exclusive_file, unique_hex_token};
 
 use super::{
-    FileWorker, MAX_UPLOAD_READ_BYTES, TransferError, TransferResult, os_error_code, parse_safe_u64,
+    FileWorker, MAX_UPLOAD_READ_BYTES, TransferError, TransferResult, os_error_code,
+    parse_safe_u64, transfer_error_from_io, transfer_error_into_napi,
 };
 
-const MAX_COLLISION_ATTEMPTS: usize = 10_000;
-const MAX_FILENAME_UTF8_BYTES: usize = 255;
 const TEMP_CREATE_RETRIES: usize = 8;
 const EXPECTED_UNSET: u64 = u64::MAX;
 
@@ -60,43 +63,6 @@ pub(super) struct PartWriterParams {
     pub(super) create_parent_dir: bool,
 }
 
-/// Formats a collision-avoiding filename (`foo (1).ext`, `foo (2).ext`, ...) while
-/// keeping UTF-8 byte length <= 255 and preserving the extension.
-pub(super) fn format_collision_filename(safe_name: &str, index: usize) -> String {
-    if index == 0 {
-        return safe_name.to_string();
-    }
-    let suffix = format!(" ({index})");
-    let last_dot = safe_name.rfind('.');
-    let has_ext = last_dot.is_some_and(|idx| idx > 0 && idx < safe_name.len() - 1);
-    let (stem, ext) = match (has_ext, last_dot) {
-        (true, Some(idx)) => (&safe_name[..idx], &safe_name[idx..]),
-        _ => (safe_name, ""),
-    };
-    let full = format!("{stem}{suffix}{ext}");
-    if full.len() <= MAX_FILENAME_UTF8_BYTES {
-        return full;
-    }
-    let reserve = suffix.len() + ext.len();
-    let max_stem_bytes = MAX_FILENAME_UTF8_BYTES.saturating_sub(reserve).max(1);
-    let mut truncated = String::new();
-    let mut used = 0usize;
-    for ch in stem.chars() {
-        let len = ch.len_utf8();
-        if used + len > max_stem_bytes {
-            break;
-        }
-        truncated.push(ch);
-        used += len;
-    }
-    let base = if truncated.is_empty() {
-        "file"
-    } else {
-        truncated.as_str()
-    };
-    format!("{base}{suffix}{ext}")
-}
-
 pub(super) fn clear_uploads_sync(folder: &str) -> TransferResult<()> {
     if folder.is_empty() || folder.contains('\0') {
         return Err(TransferError::InvalidArg("Invalid uploads folder path"));
@@ -106,19 +72,19 @@ pub(super) fn clear_uploads_sync(folder: &str) -> TransferResult<()> {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => {
-            return Err(TransferError::from_io(
+            return Err(transfer_error_from_io(
                 &err,
                 "Failed to clear uploads folder",
             ));
         }
     }
     fs::create_dir_all(dir)
-        .map_err(|err| TransferError::from_io(&err, "Failed to create uploads folder"))?;
+        .map_err(|err| transfer_error_from_io(&err, "Failed to create uploads folder"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-            .map_err(|err| TransferError::from_io(&err, "Failed to set uploads folder mode"))?;
+            .map_err(|err| transfer_error_from_io(&err, "Failed to set uploads folder mode"))?;
     }
     Ok(())
 }
@@ -144,7 +110,7 @@ impl WriterState {
         compute_sha256: bool,
     ) -> TransferResult<Self> {
         let meta = fstat_file(&file)
-            .map_err(|err| TransferError::from_io(&err, "Failed to identify transfer file"))?;
+            .map_err(|err| transfer_error_from_io(&err, "Failed to identify transfer file"))?;
         let file_id = meta.file_id.ok_or(TransferError::RealpathMismatch)?;
         Ok(Self {
             part_path,
@@ -175,7 +141,7 @@ impl WriterState {
             return Err(TransferError::Closed);
         }
         let meta = lstat_path(&self.part_path)
-            .map_err(|err| TransferError::from_io(&err, "Failed to verify transfer file"))?;
+            .map_err(|err| transfer_error_from_io(&err, "Failed to verify transfer file"))?;
         self.verify_part(&meta)?;
         if meta.size != self.bytes_written {
             return Err(TransferError::PersistedSizeMismatch {
@@ -212,7 +178,7 @@ impl WriterState {
                 return Err(TransferError::Closed);
             };
             file.write_all(data)
-                .map_err(|err| TransferError::from_io(&err, "Failed to write transfer chunk"))?;
+                .map_err(|err| transfer_error_from_io(&err, "Failed to write transfer chunk"))?;
             if let Some(hasher) = self.hasher.as_mut() {
                 hasher.update(data);
             }
@@ -244,10 +210,10 @@ impl WriterState {
         };
         if sync {
             file.sync_all()
-                .map_err(|err| TransferError::from_io(&err, "Failed to sync transfer file"))?;
+                .map_err(|err| transfer_error_from_io(&err, "Failed to sync transfer file"))?;
         }
         let meta = fstat_file(&file)
-            .map_err(|err| TransferError::from_io(&err, "Failed to stat transfer file"))?;
+            .map_err(|err| transfer_error_from_io(&err, "Failed to stat transfer file"))?;
         self.verify_part(&meta)?;
         if meta.size != self.bytes_written {
             return Err(TransferError::PersistedSizeMismatch {
@@ -256,16 +222,10 @@ impl WriterState {
             });
         }
         close_file(file)
-            .map_err(|err| TransferError::from_io(&err, "Failed to close transfer file"))?;
+            .map_err(|err| transfer_error_from_io(&err, "Failed to close transfer file"))?;
 
         if let Some(hasher) = self.hasher.take() {
-            let digest = hasher.finalize();
-            let mut hex = String::with_capacity(64);
-            for byte in digest {
-                use std::fmt::Write as _;
-                let _ = write!(&mut hex, "{byte:02x}");
-            }
-            self.sha256_hex = Some(hex);
+            self.sha256_hex = Some(finalize_sha256_hex(hasher));
         }
         self.finished = true;
         Ok(NativeTransferFinishResult {
@@ -286,14 +246,14 @@ impl WriterState {
         let mut bytes = Vec::with_capacity(expected);
         let read_result = (|| {
             let file = open_resolved_file(&self.part_path, false)
-                .map_err(|err| TransferError::from_io(&err, "Failed to open completed upload"))?;
+                .map_err(|err| transfer_error_from_io(&err, "Failed to open completed upload"))?;
             let meta = fstat_file(&file).map_err(|err| {
-                TransferError::from_io(&err, "Failed to identify completed upload")
+                transfer_error_from_io(&err, "Failed to identify completed upload")
             })?;
             self.verify_part(&meta)?;
             file.take(expected as u64 + 1)
                 .read_to_end(&mut bytes)
-                .map_err(|err| TransferError::from_io(&err, "Failed to read completed upload"))
+                .map_err(|err| transfer_error_from_io(&err, "Failed to read completed upload"))
         })();
         self.cleanup_part_file()?;
         read_result?;
@@ -309,7 +269,7 @@ impl WriterState {
     pub(super) fn commit_to_path(&mut self, dest: &Path) -> TransferResult<()> {
         self.verify_finished()?;
         fs::rename(&self.part_path, dest)
-            .map_err(|err| TransferError::from_io(&err, "Failed to finalize transfer file"))?;
+            .map_err(|err| transfer_error_from_io(&err, "Failed to finalize transfer file"))?;
         self.committed = true;
         Ok(())
     }
@@ -321,19 +281,13 @@ impl WriterState {
         replace: bool,
     ) -> TransferResult<NativeCommitResult> {
         self.verify_finished()?;
-        if safe_name.is_empty()
-            || matches!(safe_name, "." | "..")
-            || (cfg!(windows) && safe_name.contains(':'))
-            || safe_name.contains('/')
-            || safe_name.contains('\\')
-            || safe_name.contains('\0')
-        {
+        if !is_valid_commit_filename(safe_name) {
             return Err(TransferError::InvalidArg("Invalid destination filename"));
         }
         if replace {
             let dest = target_dir.join(safe_name);
             fs::rename(&self.part_path, &dest)
-                .map_err(|err| TransferError::from_io(&err, "Failed to replace target file"))?;
+                .map_err(|err| transfer_error_from_io(&err, "Failed to replace target file"))?;
             self.committed = true;
             return Ok(NativeCommitResult {
                 saved_name: safe_name.to_string(),
@@ -353,7 +307,7 @@ impl WriterState {
                 }
                 Err(err) if os_error_code(&err) == "EEXIST" => continue,
                 Err(err) => {
-                    return Err(TransferError::from_io(
+                    return Err(transfer_error_from_io(
                         &err,
                         "Failed to finalize uploaded file",
                     ));
@@ -380,7 +334,7 @@ impl WriterState {
                 return Ok(());
             }
             Err(err) => {
-                return Err(TransferError::from_io(
+                return Err(transfer_error_from_io(
                     &err,
                     "Failed to verify transfer part file",
                 ));
@@ -390,7 +344,7 @@ impl WriterState {
             Ok(()) => (),
             Err(err) if err.kind() == io::ErrorKind::NotFound => (),
             Err(err) => {
-                return Err(TransferError::from_io(
+                return Err(transfer_error_from_io(
                     &err,
                     "Failed to remove transfer part file",
                 ));
@@ -423,7 +377,7 @@ pub(super) fn open_upload_temp_sync(
             }
             Err(err) if os_error_code(&err) == "EEXIST" => continue,
             Err(err) => {
-                return Err(TransferError::from_io(
+                return Err(transfer_error_from_io(
                     &err,
                     "Failed to create upload temp file",
                 ));
@@ -443,10 +397,10 @@ pub(super) fn open_part_writer_sync(params: PartWriterParams) -> TransferResult<
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)
-            .map_err(|err| TransferError::from_io(&err, "Failed to create destination folder"))?;
+            .map_err(|err| transfer_error_from_io(&err, "Failed to create destination folder"))?;
     }
     let file = open_exclusive_file(&params.part_path, params.mode)
-        .map_err(|err| TransferError::from_io(&err, "Failed to open transfer part file"))?;
+        .map_err(|err| transfer_error_from_io(&err, "Failed to open transfer part file"))?;
     WriterState::new(
         params.part_path,
         file,
@@ -528,10 +482,10 @@ impl NativeTransferWriter {
     #[napi]
     pub fn set_expected_size(&self, size: f64) -> Result<()> {
         let parsed = parse_safe_u64(size, "expectedSize must be a non-negative safe integer")
-            .map_err(TransferError::into_napi)?;
+            .map_err(transfer_error_into_napi)?;
         self.inner
             .set_expected_size(parsed)
-            .map_err(TransferError::into_napi)
+            .map_err(transfer_error_into_napi)
     }
 
     #[napi]
@@ -541,7 +495,7 @@ impl NativeTransferWriter {
         data: Uint8Array,
     ) -> Result<PromiseRaw<'env, f64>> {
         if self.inner.file.is_cancelled() {
-            return Err(TransferError::Closed.into_napi());
+            return Err(transfer_error_into_napi(TransferError::Closed));
         }
         let bytes = data.as_ref().to_vec();
         let inner = Arc::clone(&self.inner);
@@ -578,7 +532,9 @@ impl NativeTransferWriter {
         dest_path: String,
     ) -> Result<PromiseRaw<'env, ()>> {
         if dest_path.is_empty() || dest_path.contains('\0') {
-            return Err(TransferError::InvalidArg("Invalid destination path").into_napi());
+            return Err(transfer_error_into_napi(TransferError::InvalidArg(
+                "Invalid destination path",
+            )));
         }
         let inner = Arc::clone(&self.inner);
         env.spawn_future(async move {
@@ -600,7 +556,9 @@ impl NativeTransferWriter {
         replace: bool,
     ) -> Result<PromiseRaw<'env, NativeCommitResult>> {
         if target_dir.is_empty() || target_dir.contains('\0') {
-            return Err(TransferError::InvalidArg("Invalid target directory").into_napi());
+            return Err(transfer_error_into_napi(TransferError::InvalidArg(
+                "Invalid target directory",
+            )));
         }
         let inner = Arc::clone(&self.inner);
         env.spawn_future(async move {
@@ -635,7 +593,7 @@ pub fn transfer_clear_uploads<'env>(
         tokio::task::spawn_blocking(move || clear_uploads_sync(&folder))
             .await
             .map_err(|_| Error::from_reason("TRANSFER_IO:EIO: Clear uploads task failed"))?
-            .map_err(TransferError::into_napi)
+            .map_err(transfer_error_into_napi)
     })
 }
 
@@ -649,12 +607,12 @@ pub fn transfer_open_upload_temp<'env>(
         declared_size,
         "declaredSize must be a non-negative safe integer",
     )
-    .map_err(TransferError::into_napi)?;
+    .map_err(transfer_error_into_napi)?;
     env.spawn_future(async move {
         let state = tokio::task::spawn_blocking(move || open_upload_temp_sync(&folder, size))
             .await
             .map_err(|_| Error::from_reason("TRANSFER_IO:EIO: Upload open task failed"))?
-            .map_err(TransferError::into_napi)?;
+            .map_err(transfer_error_into_napi)?;
         Ok(NativeTransferWriter {
             inner: Arc::new(WriterShared::new(state)),
         })
@@ -669,7 +627,7 @@ pub fn transfer_open_part_writer<'env>(
     let declared_size = match options.declared_size {
         Some(v) => Some(
             parse_safe_u64(v, "declaredSize must be a non-negative safe integer")
-                .map_err(TransferError::into_napi)?,
+                .map_err(transfer_error_into_napi)?,
         ),
         None => None,
     };
@@ -684,7 +642,7 @@ pub fn transfer_open_part_writer<'env>(
         let state = tokio::task::spawn_blocking(move || open_part_writer_sync(params))
             .await
             .map_err(|_| Error::from_reason("TRANSFER_IO:EIO: Part writer open task failed"))?
-            .map_err(TransferError::into_napi)?;
+            .map_err(transfer_error_into_napi)?;
         Ok(NativeTransferWriter {
             inner: Arc::new(WriterShared::new(state)),
         })

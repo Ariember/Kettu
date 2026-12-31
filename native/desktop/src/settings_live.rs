@@ -393,10 +393,6 @@ struct Notifications {
     updates: bool,
     #[serde(default = "default_true")]
     plan_limits: bool,
-    #[serde(default = "default_true")]
-    plugins: bool,
-    #[serde(default)]
-    plugin_kinds: BTreeMap<String, crate::settings::PluginNoticeChoice>,
     sound: bool,
     #[serde(default)]
     sound_timing: String,
@@ -687,8 +683,6 @@ impl Snapshot {
         s.notify_bot_work = n.bot_work;
         s.notify_updates = n.updates;
         s.notify_plan_limits = n.plan_limits;
-        s.notify_plugins = n.plugins;
-        s.notify_plugin_kinds.clone_from(&n.plugin_kinds);
         s.notify_sound = n.sound;
         s.notify_sound_always = n.sound_timing == "always";
         s.notify_sounds = n.sounds;
@@ -931,8 +925,6 @@ fn capture_notifications(s: &Settings) -> Value {
         "botWork": s.notify_bot_work,
         "updates": s.notify_updates,
         "planLimits": s.notify_plan_limits,
-        "plugins": s.notify_plugins,
-        "pluginKinds": s.notify_plugin_kinds,
         "sound": s.notify_sound,
         "soundTiming": if s.notify_sound_always { "always" } else { "background" },
         "sounds": s.notify_sounds,
@@ -1295,7 +1287,6 @@ pub(crate) struct State {
     pub(crate) site_visit_requests: crate::links::VisitRequests,
     pub(crate) browser_connection: browser::State,
     pub(crate) hotkeys: hotkeys::State,
-    pub(crate) plugin_notice_support: bool,
     startup_language: Option<bool>,
     welcome_language: Option<LanguagePref>,
     startup_dark: Option<bool>,
@@ -1401,8 +1392,6 @@ impl State {
     }
 
     pub(crate) fn disconnected(&mut self) {
-        self.hotkeys.clear_plugins();
-        self.plugin_notice_support = false;
         self.remembering = None;
         self.remembering_project = None;
         self.baseline = None;
@@ -1908,7 +1897,7 @@ impl Workbench {
             {
                 if matches!(
                     data["event"].as_str(),
-                    Some("attention" | "badge" | "sound" | "update" | "plugin")
+                    Some("attention" | "badge" | "sound" | "update")
                 ) {
                     self.handle_host_notification(data, window, cx);
                 } else if data["event"] == "usage" {
@@ -2277,17 +2266,15 @@ impl Workbench {
                     saved.general.archive_inactive_days,
                     saved.general.archive_inactive_confirmed_days,
                 );
-                if !self.native_host() {
-                    self.load_site_visits(cx);
-                }
+                self.load_site_visits(cx);
                 self.apply_initial_live_board_view(&saved, cx);
                 self.apply_initial_live_terminal_dock(&saved, cx);
                 self.sync_live_settings(cx);
                 let can_open_onboarding = self.restore_live_selection(&saved, window, cx);
                 self.handle_initial_live_onboarding(&saved, can_open_onboarding, cx);
+                self.ensure_live_plan_limits_loaded(cx);
                 if !self.native_host() {
                     self.load_live_account(cx);
-                    self.ensure_live_plan_limits_loaded(cx);
                     self.refresh_live_agents_overview(cx);
                 }
                 self.refresh_today(cx);
@@ -2533,7 +2520,6 @@ mod tests {
         settings.code_size = 14;
         settings.code_ligatures = true;
         settings.trust_in_kettu_look = true;
-        settings.notify_plugins = false;
         settings.notification_island = false;
         settings.idle_compact = true;
         settings.check_agents = false;
@@ -2549,7 +2535,6 @@ mod tests {
         assert_eq!(encoded["appearance"]["codeSize"], json!(14));
         assert_eq!(encoded["appearance"]["codeLigatures"], json!(true));
         assert_eq!(encoded["appearance"]["trustInKettuLook"], json!(true));
-        assert_eq!(encoded["notifications"]["plugins"], json!(false));
         assert_eq!(encoded["notifications"]["island"], json!(false));
         assert_eq!(encoded["idleSessions"]["compact"], json!(true));
         assert_eq!(encoded["updates"]["checkAgents"], json!(false));
@@ -2568,7 +2553,6 @@ mod tests {
         assert_eq!(restored.code_size, 14);
         assert!(restored.code_ligatures);
         assert!(restored.trust_in_kettu_look);
-        assert!(!restored.notify_plugins);
         assert!(!restored.notification_island);
         assert!(restored.idle_compact);
         assert!(!restored.check_agents);
@@ -2621,10 +2605,6 @@ mod tests {
         legacy["notifications"]
             .as_object_mut()
             .unwrap()
-            .remove("plugins");
-        legacy["notifications"]
-            .as_object_mut()
-            .unwrap()
             .remove("island");
         legacy["idleSessions"]
             .as_object_mut()
@@ -2645,7 +2625,6 @@ mod tests {
         settings.code_size = 20;
         settings.code_ligatures = true;
         settings.trust_in_kettu_look = true;
-        settings.notify_plugins = false;
         settings.notification_island = false;
         settings.idle_compact = true;
         settings.check_agents = false;
@@ -2661,7 +2640,6 @@ mod tests {
         assert_eq!(settings.code_size, 11);
         assert!(!settings.code_ligatures);
         assert!(!settings.trust_in_kettu_look);
-        assert!(settings.notify_plugins);
         assert!(settings.notification_island);
         assert!(!settings.idle_compact);
         assert!(settings.check_agents);
@@ -2877,36 +2855,20 @@ mod tests {
 
     #[test]
     fn synced_windows_settings_round_trip_default_and_patch_minimally() {
-        use crate::settings::{PluginNoticeChoice, sounds::Preset};
-
         let mut settings = Settings::default();
         assert!(!settings.minimize_on_close);
         assert!(!settings.effort_translated);
-        assert!(settings.notify_plugin_kinds.is_empty());
         assert!(settings.remote_desktop.share_clipboard);
 
         settings.keep_in_tray = true;
         settings.minimize_on_close = true;
         settings.effort_translated = true;
-        settings.notify_plugin_kinds.insert(
-            "acme.alerts/deploy".to_owned(),
-            PluginNoticeChoice {
-                sound: Some(Preset::Chime),
-                when: Some("background".to_owned()),
-            },
-        );
         settings.remote_desktop.share_clipboard = false;
 
         let encoded = capture(&settings);
         assert_eq!(encoded["general"]["background"], json!(true));
         assert_eq!(encoded["general"]["minimizeOnClose"], json!(true));
         assert_eq!(encoded["appearance"]["effortTranslated"], json!(true));
-        assert_eq!(
-            encoded["notifications"]["pluginKinds"],
-            json!({
-                "acme.alerts/deploy": { "sound": "chime", "when": "background" }
-            })
-        );
         assert_eq!(encoded["remoteDesktop"]["shareClipboard"], json!(false));
 
         let saved: Snapshot = serde_json::from_value(encoded.clone()).unwrap();
@@ -2915,13 +2877,6 @@ mod tests {
         assert!(restored.keep_in_tray);
         assert!(restored.minimize_on_close);
         assert!(restored.effort_translated);
-        assert_eq!(
-            restored.notify_plugin_kinds.get("acme.alerts/deploy"),
-            Some(&PluginNoticeChoice {
-                sound: Some(Preset::Chime),
-                when: Some("background".to_owned()),
-            })
-        );
         assert!(!restored.remote_desktop.share_clipboard);
         assert_eq!(delta(&encoded, &capture(&restored)), None);
 
@@ -2946,17 +2901,12 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("effortTranslated");
-        legacy["notifications"]
-            .as_object_mut()
-            .unwrap()
-            .remove("pluginKinds");
         legacy.as_object_mut().unwrap().remove("remoteDesktop");
         let parsed: Snapshot = serde_json::from_value(legacy).unwrap();
         let mut from_legacy = settings;
         parsed.install(&mut from_legacy);
         assert!(!from_legacy.minimize_on_close);
         assert!(!from_legacy.effort_translated);
-        assert!(from_legacy.notify_plugin_kinds.is_empty());
         assert!(from_legacy.remote_desktop.share_clipboard);
     }
 

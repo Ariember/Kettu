@@ -70,8 +70,6 @@ import {
   type SidebarStyle,
 } from './sidebar-style'
 import type { AgentId, HarnessId } from './thread'
-import type { PluginNoticeChoices } from './plugin-notice-choices'
-import type { PluginSlotChoices } from './plugin-slot-key'
 import {
   DEFAULT_TOOLBAR_HIDDEN,
   DEFAULT_TOOLBAR_LEFT,
@@ -466,10 +464,9 @@ export interface SettingsFile {
     sidebarArrangement: SidebarArrangement // how the sidebar lays out several computers: by computer or flat
     projectSort: ProjectSortMode // how each host orders its non-pinned projects in the sidebar
     thisComputerName: ThisComputerName // this computer's label without a custom name: "This computer" or its system name
-    // Every page of Kettu's once and any of plugins', as the sidebar lists them; replaced whole.
+    // Every page of Kettu's once, as the sidebar lists them; replaced whole.
     sidebarOrder: SidebarPage[]
     sidebarHidden: SidebarPage[] // pages the sidebar leaves out; replaced whole
-    pluginSlots: PluginSlotChoices // plugins' entries the user turned on or off, by entry; replaced whole
     toolbarLeft: ToolbarItem[] // optional title bar buttons in the left group, in order; replaced whole
     toolbarRight: ToolbarItem[] // optional title bar buttons in the right group, in order; replaced whole
     toolbarHidden: ToolbarHideableItem[] // toolbar entries the user turned off (history allowed); replaced whole
@@ -485,8 +482,6 @@ export interface SettingsFile {
     botWork: boolean // a Bot's background work session finished a turn or failed
     updates: boolean // Kettu's new version downloaded, or waiting for a step of the user's
     planLimits: boolean // a plan limit window at 90%, used up, or reset after it was used up
-    plugins: boolean // what plugins say with the system.notify permission
-    pluginKinds: PluginNoticeChoices // how the kinds of notices plugins declare show, by entry; replaced whole
     sound: boolean
     soundTiming: NotificationSoundTiming // play only in background or always
     sounds: NotificationSoundMap // per-scenario preset; merged by scenario on update
@@ -585,7 +580,7 @@ export interface SettingsFile {
     automatic: 'download' | 'restart' | 'notify' | 'off'
     source: 'auto' | 'github'
     channel: UpdateChannel
-    /** Automatically update low-risk Marketplace extensions (content plugins, unchanged-permission sandbox plugins, skills, themes) with rollback preserved. */
+    /** Automatically update low-risk Marketplace extensions (skills, themes, native components) with rollback preserved. */
     autoUpdateSafeExtensions: boolean
     /** Look for the agents' newer versions and offer them; off leaves only a check by hand. */
     checkAgents: boolean
@@ -1561,7 +1556,6 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     thisComputerName: 'thisComputer',
     sidebarOrder: [...SIDEBAR_PAGES],
     sidebarHidden: [],
-    pluginSlots: {},
     toolbarLeft: [...DEFAULT_TOOLBAR_LEFT],
     toolbarRight: [...DEFAULT_TOOLBAR_RIGHT],
     toolbarHidden: [...DEFAULT_TOOLBAR_HIDDEN],
@@ -1577,8 +1571,6 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     botWork: false,
     updates: true,
     planLimits: true,
-    plugins: true,
-    pluginKinds: {},
     sound: false,
     soundTiming: DEFAULT_NOTIFICATION_SOUND_TIMING,
     sounds: { ...DEFAULT_NOTIFICATION_SOUNDS },

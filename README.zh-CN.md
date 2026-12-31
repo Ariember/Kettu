@@ -35,12 +35,13 @@ Oinas 是面向终端编码 Agent 的桌面工作台——它本身不实现任�
 
 在本项目中，[`native/desktop`](./native/desktop) 下的桌面界面完全使用 **Rust** 与 [**GPUI**](https://github.com/zed-industries/gpui) 重写，将 I/O 与 Agent 运行时隔离在 UI 线程之外，同时保持对 Kettu 现有后端服务协议的兼容：
 
-| 层级                 | 技术栈      | 职责                                                                                                   |
-| :------------------- | :---------- | :----------------------------------------------------------------------------------------------------- |
-| **原生桌面界面**     | Rust + GPUI | 窗口渲染、侧边栏、分屏、输入框、流式 Markdown、工具与审批卡片、文件编辑、Git 视图、内置终端与菜单      |
-| **HTML 预览**        | WebView     | Windows 内嵌 WebView2，macOS 和 Linux 在独立的 WebKit 窗口中打开离线预览。                             |
-| **内置本地运行时**   | Node.js     | 随安装包和独立构建一起打包于可执行文件旁的 `runtime/` 目录，无需目标机器预装全局 Node.js               |
-| **复用的宿主服务层** | TypeScript  | Agent 协议驱动（`agent-host`）、PTY 终端（`terminal-host`）、QuickJS 插件（`plugin-host`）、设备与远程 |
+| 层级                 | 技术栈      | 职责                                                                                                           |
+| :------------------- | :---------- | :------------------------------------------------------------------------------------------------------------- |
+| **原生桌面界面**     | Rust + GPUI | 窗口渲染、侧边栏、分屏、输入框、流式 Markdown、工具与审批卡片、文件编辑、Git 视图、内置终端与菜单              |
+| **HTML 预览**        | WebView     | Windows 内嵌 WebView2，macOS 和 Linux 在独立的 WebKit 窗口中打开离线预览。                                     |
+| **本地宿主**         | Rust        | 在后台处理文件、多根项目、终端、搜索、偏好设置、会话历史、用量和产物。需要智能体或在线服务时按需启动 Node.js。 |
+| **内置本地运行时**   | Node.js     | 随安装包和独立构建一起打包于可执行文件旁的 `runtime/` 目录，无需目标机器预装全局 Node.js                       |
+| **复用的宿主服务层** | TypeScript  | Agent 协议驱动（`agent-host`）、PTY 终端（`terminal-host`）、设备与远程                                        |
 
 ### 实测体积与性能对比（Windows x64）
 
@@ -60,7 +61,7 @@ _说明：上述数据仅衡量本地界面与服务启动表现，不包含模�
 
 - **多 Agent 并排工作台**：直接复用本机已登录的 Agent CLI 与自定义模型服务商；支持多分屏、自动 Git Worktree 隔离、跨 Agent 交接、分叉（Fork）、回退撤销、旁路提问（`/btw`）与运行中插话。
 - **内联审批与结构化交互**：改动前审阅语法高亮 Diff、工具操作、多步提问、URL 授权卡片与声明式 GenUI 卡片。本机 `--live` 会话支持按需在隔离的离线 WebView 中打开 HTML GenUI 卡片。
-- **一体化项目与会话面板**：多标签 **Files** 编辑器、**Git** 状态/Diff/PR 创建、每会话 **Terminal**（侧边栏或底部停靠）、**Overview**、**Tasks**、**Board**、**Swarm**、**Artifacts** 与 **Deck**、**Routines**、**Workflows**、**Marketplace**（插件、Skills、MCP 服务器）、**Bots**、本地 **Devices**、**Usage**、主题管理与 **Settings**。
+- **一体化项目与会话面板**：多标签 **Files** 编辑器、**Git** 状态/Diff/PR 创建、每会话 **Terminal**（侧边栏或底部停靠）、**Overview**、**Tasks**、**Board**、**Swarm**、**Artifacts** 与 **Deck**、**Routines**、**Workflows**、**Marketplace**（Skills、MCP 服务器、工作流）、**Bots**、本地 **Devices**、**Usage**、主题管理与 **Settings**。
 - **本地优先与显式远程连接**：本机与局域网功能无需账号即可使用；连接远程主机、远程文件浏览、远程桌面查看/共享以及入站移动配对默认关闭，仅在用户主动确认后启用。
 
 ### 与上游版本的主要差异
@@ -150,12 +151,11 @@ pnpm package:gpui
 | [**KettuAI/android**](https://github.com/KettuAI/android)     | 原生 Kotlin & Jetpack Compose Android 应用（Android 8.0+）      |
 | [**KettuAI/harmonyos**](https://github.com/KettuAI/harmonyos) | 社区共建原生 ArkTS & ArkUI 应用（HarmonyOS NEXT，API 23+）      |
 | [**KettuAI/relay**](https://github.com/KettuAI/relay)         | 轻量级 Go 自建中继服务（`kettu-relay`），用于端到端加密远程连接 |
-| [**KettuAI/plugins**](https://github.com/KettuAI/plugins)     | 发布于 Kettu Marketplace（`@kettu-labs`）的官方沙箱插件源码     |
 | [**KettuAI/workflows**](https://github.com/KettuAI/workflows) | 发布于 Kettu Marketplace 的官方多 Agent 工作流模板              |
 | [**KettuAI/themes**](https://github.com/KettuAI/themes)       | 官方与社区配色主题库                                            |
 
 ## 许可证与版权声明
 
 - **上游致谢**：本项目衍生自 [**KettuAI/Kettu**](https://github.com/KettuAI/Kettu)，感谢原作者 `@Amigoer` 及社区贡献者。
-- **开源许可**：采用 [AGPL-3.0](./LICENSE) 开源许可（含 [LICENSE-EXCEPTION](./LICENSE-EXCEPTION) 中的 affectUI 附加授权说明）。[`packages/plugin-api`](./packages/plugin-api) 下的插件类型定义与示例采用 [MIT 许可证](./packages/plugin-api/LICENSE)。随桌面端打包的字体、图标与第三方素材许可声明保留于 [`native/desktop/assets/LICENSES.txt`](./native/desktop/assets/LICENSES.txt)。
+- **开源许可**：采用 [AGPL-3.0](./LICENSE) 开源许可（含 [LICENSE-EXCEPTION](./LICENSE-EXCEPTION) 中的 affectUI 附加授权说明）。随桌面端打包的字体、图标与第三方素材许可声明保留于 [`native/desktop/assets/LICENSES.txt`](./native/desktop/assets/LICENSES.txt)。
 - **商标声明**：Kettu 名称、Logo 与官方品牌资产归 KettuAI 所有，不包含在源码许可授权范围内。本仓库独立构建的版本为非官方发行版，与 KettuAI 无从属或背书关系。

@@ -202,7 +202,7 @@ export class GithubPublish {
       })
       staging.keepGithub(dir, item)
       const plan = await this.deps.check(target, item)
-      if (plan.ask || plan.convertible) return { ...plan, stagedPath: target }
+      if (plan.ask) return { ...plan, stagedPath: target }
       await staging.discard(dir)
       return plan
     } catch (error) {

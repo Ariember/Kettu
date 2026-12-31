@@ -7841,26 +7841,20 @@ describe('Bot folder work restart and dropped report guards (#3753)', () => {
       projects: () => [{ path: '/Users/dev/app', name: 'app', missing: false, lastOpenedAt: 1 }],
       agents: () => [fakeAgent('claude-code', 'Claude Code', true)],
       sessions: bridge,
-      channelPlugins: {
-        installedChannels: () => [
+      channelTransport: {
+        channels: () => [
           {
             channelKey: 'plugin:chat:main',
-            pluginId: 'chat',
-            pluginName: 'Chat',
-            pluginTitle: 'Chat',
-            pluginIcon: null,
+            title: 'Chat',
             channel: {
               id: 'main',
               title: { en: 'Chat' },
               shortLabel: 'CH',
-              // A chat plugin without per-Bot connections does not run, so this one is a shared app.
               capabilities: { sharedApp: true },
             },
-            permissions: [],
-            missingRequiredSettings: [],
           },
         ],
-        deliver: async (_pluginId, _trigger, event, payload) => {
+        deliver: async (_channelKey, event, payload) => {
           if (event === 'botChannel.reply') channelReplies.push({ event, payload })
         },
         hook: async () => [],

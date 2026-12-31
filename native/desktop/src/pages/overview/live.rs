@@ -826,10 +826,6 @@ impl Workbench {
             show_queue_bulk: !topbar_layout.bulk_in_topbar,
         };
 
-        if active_tab == OverviewTab::Panorama {
-            self.sync_overview_plugin_cards(cx);
-        }
-
         let body = match active_tab {
             OverviewTab::Review => self.render_live_review_desk(
                 &permissions,
@@ -4633,11 +4629,6 @@ impl Workbench {
         });
 
         let bots_section = self.render_panorama_bots_section(cx);
-        let plugin_cards = self.render_plugin_card_slot(
-            super::plugin_cards::CardSlotKind::Overview,
-            (width - if narrow { 32.0 } else { 64.0 }).min(1040.0),
-            cx,
-        );
 
         col()
             .flex_1()
@@ -4656,8 +4647,7 @@ impl Workbench {
                         .when_some(upcoming_reminders_section, |el, sec| el.child(sec))
                         .when_some(bots_section, |el, sec| el.child(sec))
                         .when_some(swarm_section, |el, sec| el.child(sec))
-                        .child(recent_section)
-                        .when_some(plugin_cards, |el, cards| el.child(cards)),
+                        .child(recent_section),
                     narrow,
                     t,
                 ),

@@ -3226,7 +3226,7 @@ describe('Workflow tasks', () => {
     again.close()
   })
 
-  it('round-trips tasks for plugin and every supported workflow source', () => {
+  it('round-trips tasks for every supported workflow source', () => {
     const file = tempFile()
     const db = open(file)
     WORKFLOW_SOURCES.forEach((source, index) => {
@@ -3240,9 +3240,6 @@ describe('Workflow tasks', () => {
     const again = open(file)
     const loaded = again.taskAll()
     expect(loaded.map((item) => item.workflowSource)).toEqual([...WORKFLOW_SOURCES])
-    expect(loaded.find((item) => item.workflowSource === 'plugin')).toMatchObject({
-      workflowSource: 'plugin',
-    })
     expect(logs.filter((entry) => entry.level === 'warn')).toEqual([])
     again.close()
   })

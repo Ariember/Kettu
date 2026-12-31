@@ -1775,20 +1775,143 @@ export async function verifyLiveSessions(LiveClient, PortError) {
   await client.close()
 }
 
-if (import.meta.main) {
-  const { runnerImport } = await import('vite')
-  const options = {
-    configFile: false,
-    envDir: false,
-    resolve: { alias: { '@shared': path.resolve(import.meta.dirname, '../../../src/shared') } },
-    logLevel: 'silent',
+async function verifyArchiveHandoff(load) {
+  const { parseResume } = await load('live-sidecar.ts')
+  const { ProjectDirectory } = await load('live-projects.ts')
+  const { SessionDirectory, SessionsService } = await load('live-sessions.ts')
+  const sessionHandle = '00000000-0000-4000-8000-000000000001'
+  const projectHandle = '00000000-0000-4000-8000-000000000002'
+  const activeHandle = '00000000-0000-4000-8000-000000000003'
+  const projectPath = path.resolve('archived-root')
+  const archives = {
+    archivedSessions: { hidden: [12, sessionHandle] },
+    archivedProjects: { [projectPath]: [10, projectHandle] },
+    cursors: ['12:hidden'],
   }
-  const [{ module }, { module: rpc }, { verifyLiveSessionControls }] = await Promise.all([
-    runnerImport(path.join(import.meta.dirname, 'live-client.ts'), options),
-    runnerImport(path.resolve(import.meta.dirname, '../../../src/shared/port-rpc.ts'), options),
-    import('./live-session-controls.test.mjs'),
+  const resume = { sessions: [['visible', activeHandle]], projects: [], rows: {}, visible: true }
+  const parse = (changes) =>
+    parseResume(JSON.stringify({ ...resume, archives: { ...archives, ...changes } }))
+  const header = parse()
+  const themeHeader = { ...resume, nativeThemeIcons: ['Add01Icon'] }
+  assert.deepEqual(
+    parseResume(JSON.stringify(themeHeader)).nativeThemeIcons,
+    themeHeader.nativeThemeIcons,
+  )
+  for (const icons of [null, 'invalid', ['../bad'], [42], Array(4097).fill('a')])
+    assert.throws(
+      () => parseResume(JSON.stringify({ ...resume, nativeThemeIcons: icons })),
+      /Invalid desktop theme/,
+    )
+  for (const searchArchives of [42, 'bad', [], { revision: 1, keys: ['grant'] }])
+    assert.throws(() => parseResume(JSON.stringify({ ...resume, searchArchives })))
+  for (const invalid of [
+    { hidden: [12, projectHandle] },
+    { hidden: [12, activeHandle] },
+    { visible: [12, sessionHandle] },
+    { hidden: [-1, sessionHandle] },
+    { hidden: [12, 'unknown'] },
   ])
-  await verifyLiveSessions(module.LiveClient, rpc.PortRequestError)
-  await verifyLiveSessionControls(module.LiveClient, rpc.PortRequestError)
+    assert.throws(() => parse({ archivedSessions: invalid }), /Invalid archived handle/)
+  assert.throws(() => parse({ cursors: ['hidden'] }), /Invalid archive cursor/)
+
+  const project = {
+    path: projectPath,
+    name: 'Archive',
+    archivedAt: 10,
+    missing: false,
+    pinnedAt: null,
+  }
+  const projects = new ProjectDirectory()
+  assert.deepEqual(projects.catalog([project], undefined, header.archives.archivedProjects), [])
+  assert.equal(projects.get(projectPath), undefined)
+  assert.equal(projects.forUnarchive(projectHandle)?.path, projectPath)
+  const changed = new ProjectDirectory()
+  changed.catalog([{ ...project, archivedAt: 15 }], undefined, header.archives.archivedProjects)
+  assert.equal(changed.forUnarchive(projectHandle), undefined)
+
+  const summary = {
+    id: 'hidden',
+    title: 'Archived',
+    agentId: 'codex',
+    status: 'closed',
+    projectPath,
+    origin: 'user',
+    createdAt: 1,
+    updatedAt: 2,
+    pinnedAt: null,
+    archivedAt: 12,
+    permissionCount: 0,
+    parentId: null,
+  }
+  for (const origin of ['task', 'routine', 'bot_main', 'bot_work']) {
+    const linked = { ...summary, archivedAt: null, id: 'visible', origin }
+    const other = { ...linked, id: 'unlinked' }
+    const restored = new SessionDirectory(() => false)
+    assert.deepEqual(
+      restored
+        .catalog([other, linked], new Map(header.sessions))
+        .map(({ id, handle }) => [id, handle]),
+      header.sessions,
+    )
+    assert.equal(restored.canReadThread('unlinked'), false)
+    const hidden = new SessionDirectory(() => false)
+    assert.deepEqual(hidden.catalog([{ ...linked, prepared: true }], new Map(header.sessions)), [])
+    assert.deepEqual(hidden.catalog([{ ...linked, archivedAt: 1 }], new Map(header.sessions)), [])
+  }
+  const dir = new SessionDirectory(() => false)
+  dir.resumeArchives(header.archives)
+  assert.equal(dir.canReadThread('hidden'), false)
+  const requested = []
+  const port = {
+    async request(method, params) {
+      requested.push([method, params])
+      if (method === 'sessions.summary') return { summary }
+      if (method === 'sessions.listArchived') return { items: [], nextCursor: null }
+      assert.fail(method)
+    },
+  }
+  await dir.resolveHandles(['unissued'], port)
+  assert.deepEqual(requested, [])
+  await dir.resolveHandles([sessionHandle], port)
+  assert.deepEqual(requested, [['sessions.summary', { sessionId: 'hidden' }]])
+  assert.equal(dir.get('hidden').handle, sessionHandle)
+  assert.equal(dir.has('hidden'), false)
+  assert.equal(dir.canReadThread('hidden'), true)
+  assert.deepEqual(dir.desktopHandles(), [])
+  assert.deepEqual(dir.archiveState(projects.archivedHandles()), archives)
+  const service = new SessionsService({ profile: '', sessionDirectory: dir, port })
+  const page = await service.handle(0, 1, { action: 'list', page: 1 })
+  assert.deepEqual(requested[1], ['sessions.listArchived', { limit: 25, cursor: '12:hidden' }])
+  assert.deepEqual(page.sessions, [])
+  assert.equal(page.more, false)
+  await service.close()
+
+  for (const patch of [
+    { archivedAt: 13 },
+    { archivedAt: null },
+    { id: 'another' },
+    { origin: 'subagent' },
+  ]) {
+    const stale = new SessionDirectory(() => false)
+    stale.resumeArchives(header.archives)
+    await stale.resolveArchive('hidden', {
+      request: async () => ({ summary: { ...summary, ...patch } }),
+    })
+    assert.equal(stale.canReadThread('hidden'), false)
+    assert.equal(stale.get('hidden'), undefined)
+    assert.deepEqual(stale.archiveState({}).archivedSessions, {})
+  }
+}
+
+if (import.meta.main) {
+  const { withHostModules } = await import('./host-import.mjs')
+  const { verifyLiveSessionControls } = await import('./live-session-controls.test.mjs')
+  await withHostModules(async (load) => {
+    const { LiveClient } = await load('live-client.ts')
+    const { PortRequestError } = await load('../../../src/shared/port-rpc.ts')
+    await verifyArchiveHandoff(load)
+    await verifyLiveSessions(LiveClient, PortRequestError)
+    await verifyLiveSessionControls(LiveClient, PortRequestError)
+  })
   console.log('Live session management checks passed.')
 }

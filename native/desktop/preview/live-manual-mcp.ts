@@ -11,7 +11,6 @@ import {
   redactMcpPreviewUrlsInText,
 } from '@shared/mcp-terminal'
 import { classifyHost } from '@shared/network-host'
-import { isPublicHost } from '../../../src/agent-host/plugin-runtime/network'
 
 const MANUAL_MCP_ID = /^manual:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const HEADER_NAME_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}$/
@@ -490,12 +489,12 @@ function validateManualHttpUrl(raw: unknown): string | null {
   if (parsed.protocol === 'http:') {
     if (!legalLoopback) return null
   } else if (!legalLoopback) {
+    if (classified.hasZone || classified.nonStandardIpv4Embedding) return null
     if (classified.kind !== 'hostname' && classified.kind !== 'public') return null
     const normalizedHost = parsed.hostname.endsWith('.')
       ? parsed.hostname.slice(0, -1)
       : parsed.hostname
     if (classified.kind === 'hostname' && !normalizedHost.includes('.')) return null
-    if (!isPublicHost(parsed.hostname)) return null
   }
 
   if (redactMcpPreviewUrl(raw) !== raw || redactMcpPreviewUrl(parsed.href) !== parsed.href) {

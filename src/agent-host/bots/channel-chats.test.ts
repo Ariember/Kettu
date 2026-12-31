@@ -15,13 +15,15 @@ import {
   type BotChat,
   type BotSessionRef,
 } from '@shared/bots'
-import { botChannelKey, PLUGIN_BOT_CHANNEL_EVENTS } from '@shared/plugin-bot-channels'
 import { DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
 import type { BotChannelReplyEntry, FromChannel, ThreadEntry, UserContent } from '@shared/thread'
-import type { PluginHookReply } from '@shared/plugin-host'
-import { OutboundFiles, type OutboundFile } from '../plugin-runtime/outbound-files'
+import { OutboundFiles, type OutboundFile } from '../host/outbound-files'
 import { setLocale } from '../i18n'
-import type { InstalledBotChannel } from '../plugins/service'
+import {
+  BOT_CHANNEL_EVENTS,
+  type BotChannelDefinition,
+  type ChannelHookReply,
+} from './channels/types'
 import {
   channelReplyText,
   chatTurnOf,
@@ -35,15 +37,11 @@ import type { BotManagerDeps, BotSessionBridge } from './manager-deps'
 import { parseHeldReplyFiles } from './reply-files'
 import { BotStorage } from './storage'
 
-const TG = 'p111111111111'
-const TG_KEY = botChannelKey(TG, 'telegram')
+const TG_KEY = 'plugin:telegram:telegram'
 
-const telegram: InstalledBotChannel = {
+const telegram: BotChannelDefinition = {
   channelKey: TG_KEY,
-  pluginId: TG,
-  pluginName: 'telegram-bot',
-  pluginTitle: 'Telegram',
-  pluginIcon: null,
+  title: 'Telegram',
   channel: {
     id: 'telegram',
     title: { en: 'Telegram' },
@@ -54,19 +52,13 @@ const telegram: InstalledBotChannel = {
       ownerIdentity: 'platform',
     },
   },
-  permissions: ['bots.bridge'],
-  missingRequiredSettings: [],
 }
 
-const GH = 'p222222222222'
-const GH_KEY = botChannelKey(GH, 'github')
+const GH_KEY = 'plugin:github:github'
 
-const github: InstalledBotChannel = {
+const github: BotChannelDefinition = {
   channelKey: GH_KEY,
-  pluginId: GH,
-  pluginName: 'github-bot',
-  pluginTitle: 'GitHub',
-  pluginIcon: null,
+  title: 'GitHub',
   channel: {
     id: 'github',
     title: { en: 'GitHub' },
@@ -80,8 +72,6 @@ const github: InstalledBotChannel = {
       replyModes: ['review_first', 'auto', 'kettu_only'],
     },
   },
-  permissions: ['bots.bridge'],
-  missingRequiredSettings: [],
 }
 
 function hostSettings(): HostSettings {
@@ -302,7 +292,7 @@ describe('a channel chat level and its stored entry', () => {
   })
 
   it('reads an entry saved before group replies could wait as sent at once', () => {
-    const key = (name: string) => botChannelKey(TG, name)
+    const key = (name: string) => `plugin:telegram:${name}`
     const channels = normalizeBotChannels({
       [key('a')]: { enabled: true, replyMode: 'full' },
       [key('b')]: { enabled: true, replyMode: 'review_first', replyLength: 'summary' },
@@ -344,7 +334,7 @@ describe('channel chats of a Bot', () => {
   let latestReply: string | null
   /** What the sessions of handed-out work say of themselves. */
   let refs: Map<string, BotSessionRef>
-  let proactiveSendHandler: ((payload: Record<string, unknown>) => Promise<PluginHookReply>) | null
+  let proactiveSendHandler: ((payload: Record<string, unknown>) => Promise<ChannelHookReply>) | null
   let proactiveSentPayloads: Record<string, unknown>[]
   /** Whether the Telegram plugin declares that it sends files, and those it was given. */
   let sendsFiles: boolean
@@ -398,8 +388,8 @@ describe('channel chats of a Bot', () => {
       projects: () => [],
       agents: () => [],
       sessions: bridge,
-      channelPlugins: {
-        installedChannels: () => {
+      channelTransport: {
+        channels: () => {
           const { channel } = telegram
           const capabilities = { ...channel.capabilities, outboundFiles: true }
           return [
@@ -407,17 +397,17 @@ describe('channel chats of a Bot', () => {
             github,
           ]
         },
-        lendFiles: (pluginId, files, use) => {
+        lendFiles: (channelKey, files, use) => {
           lent.push(...files)
-          return new OutboundFiles().lend(pluginId, files, use)
+          return new OutboundFiles().lend(channelKey, files, use)
         },
-        deliver: async (_pluginId, _trigger, event, payload) => {
-          if (event === PLUGIN_BOT_CHANNEL_EVENTS.reply) {
+        deliver: async (_channelKey, event, payload) => {
+          if (event === BOT_CHANNEL_EVENTS.reply) {
             delivered.push(payload as Record<string, unknown>)
           }
         },
-        hook: async (_pluginId, _trigger, event, payload) => {
-          if (event === PLUGIN_BOT_CHANNEL_EVENTS.send) {
+        hook: async (_channelKey, event, payload) => {
+          if (event === BOT_CHANNEL_EVENTS.send) {
             const rec = payload as Record<string, unknown>
             proactiveSentPayloads.push(rec)
             if (proactiveSendHandler) return (await proactiveSendHandler(rec)).answers
@@ -425,14 +415,14 @@ describe('channel chats of a Bot', () => {
           }
           return [{ ok: true, identity: { id: '111', label: 'Dev bot' } }]
         },
-        hookReply: async (_pluginId, _trigger, event, payload) => {
-          if (event === PLUGIN_BOT_CHANNEL_EVENTS.send) {
+        hookReply: async (_channelKey, event, payload) => {
+          if (event === BOT_CHANNEL_EVENTS.send) {
             const rec = payload as Record<string, unknown>
             proactiveSentPayloads.push(rec)
             if (proactiveSendHandler) return proactiveSendHandler(rec)
             return { answers: [], errors: [] }
           }
-          if (event === PLUGIN_BOT_CHANNEL_EVENTS.reply) {
+          if (event === BOT_CHANNEL_EVENTS.reply) {
             delivered.push(payload as Record<string, unknown>)
             return { answers: [], errors: [] }
           }
@@ -487,8 +477,7 @@ describe('channel chats of a Bot', () => {
       .find((c) => c.channelKey === TG_KEY)!
       .connections!.find((c) => c.botId === bot.id)!
     const { code } = manager.channels.startPairing(TG_KEY, bot.id)
-    await manager.channels.handlePluginInbound(TG, {
-      channel: 'telegram',
+    await manager.channels.receiveInbound(TG_KEY, {
       connection: conn.id,
       dedupId: 'pair',
       chatId: 'dm-1',
@@ -500,8 +489,7 @@ describe('channel chats of a Bot', () => {
     delivered = []
     let n = 0
     const say = (text: string, over: Record<string, unknown> = {}) =>
-      manager.channels.handlePluginInbound(TG, {
-        channel: 'telegram',
+      manager.channels.receiveInbound(TG_KEY, {
         connection: conn.id,
         dedupId: `m-${++n}`,
         chatId: 'dm-1',
@@ -1008,8 +996,7 @@ describe('channel chats of a Bot', () => {
         })
         await manager.configureChannel(GH_KEY, { enabled: true, defaultBotId: bot.id })
         await manager.bindChannel(bot.id, GH_KEY, { enabled: true, ...binding })
-        await manager.channels.handlePluginInbound(GH, {
-          channel: 'github',
+        await manager.channels.receiveInbound(GH_KEY, {
           dedupId: 'gh-1',
           chatId: 'KettuAI/Kettu',
           threadId: 'pr-12',
@@ -1267,8 +1254,7 @@ describe('channel chats of a Bot', () => {
     ).toMatchObject({
       accepted: false,
     })
-    const comment = await manager.channels.handlePluginInbound(GH, {
-      channel: 'github',
+    const comment = await manager.channels.receiveInbound(GH_KEY, {
       dedupId: 'gh-private',
       chatId: 'KettuAI/Kettu',
       threadId: 'pr-12',
@@ -1375,8 +1361,7 @@ describe('channel chats of a Bot', () => {
     })
     await manager.configureChannel(GH_KEY, { enabled: true, defaultBotId: bot.id })
     await manager.bindChannel(bot.id, GH_KEY, { enabled: true })
-    const said = await manager.channels.handlePluginInbound(GH, {
-      channel: 'github',
+    const said = await manager.channels.receiveInbound(GH_KEY, {
       dedupId: 'gh-1',
       chatId: 'KettuAI/Kettu',
       threadId: 'pr-12',
@@ -1431,8 +1416,7 @@ describe('channel chats of a Bot', () => {
     await manager.configureChannel(GH_KEY, { enabled: true, defaultBotId: bot.id })
     await manager.bindChannel(bot.id, GH_KEY, { enabled: true })
     const comment = (n: number) =>
-      manager.channels.handlePluginInbound(GH, {
-        channel: 'github',
+      manager.channels.receiveInbound(GH_KEY, {
         dedupId: `gh-${n}`,
         chatId: 'KettuAI/Kettu',
         threadId: 'pr-12',
@@ -1477,8 +1461,7 @@ describe('channel chats of a Bot', () => {
     await manager.configureChannel(GH_KEY, { enabled: true, defaultBotId: bot.id })
     await manager.bindChannel(bot.id, GH_KEY, { enabled: true, maxLevel: 'full' })
     const comment = (n: number) =>
-      manager.channels.handlePluginInbound(GH, {
-        channel: 'github',
+      manager.channels.receiveInbound(GH_KEY, {
         dedupId: `gh-${n}`,
         chatId: 'KettuAI/Kettu',
         threadId: 'pr-12',
@@ -1502,8 +1485,7 @@ describe('channel chats of a Bot', () => {
     await manager.configureChannel(GH_KEY, { enabled: true, defaultBotId: bot.id })
     await manager.bindChannel(bot.id, GH_KEY, { enabled: true, maxLevel: 'full' })
     const comment = (n: number) =>
-      manager.channels.handlePluginInbound(GH, {
-        channel: 'github',
+      manager.channels.receiveInbound(GH_KEY, {
         dedupId: `gh-${n}`,
         chatId: 'KettuAI/Kettu',
         threadId: `review-${n}`,

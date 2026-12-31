@@ -593,6 +593,27 @@ export class LiveSsh {
     await this.runSerialized(() => this.applyProbeResultsLocked(results))
   }
 
+  get desktopRevision(): number {
+    return this.revision
+  }
+
+  restoreDesktopRevision(revision: number): void {
+    // Keep any changes already made during startup so an old view conflicts.
+    const next = revision + (this.revision - 1)
+    if (!Number.isSafeInteger(next) || next < 1) throw new PreviewError('invalid_request')
+    this.revision = next
+  }
+
+  hasActiveImportBatch(now = Date.now()): boolean {
+    const batch = this.importBatch
+    if (!batch) return false
+    if (batch.revision !== this.revision || now - batch.createdAt > MAX_IMPORT_CACHE_MS) {
+      this.importBatch = null
+      return false
+    }
+    return batch.candidates.some((entry) => !entry.alreadyAdded)
+  }
+
   async credentialIds(): Promise<ReadonlySet<string>> {
     return this.runSerialized(async () => {
       const { vault } = this.requireAvailable()

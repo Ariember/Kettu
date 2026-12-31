@@ -834,7 +834,8 @@ impl Workbench {
         self.board.sync_subagents(children);
 
         let digest = session.host_info.background_digest.clone();
-        if self.live_board.needs_list_sync(id, &key, &digest)
+        if (!self.native_host() || digest.is_some())
+            && self.live_board.needs_list_sync(id, &key, &digest)
             && let Some(token) = self.send_service("board", id, json!({ "action": "list" }), cx)
         {
             self.live_board.begin_list(id, key.clone(), digest, token);
@@ -842,7 +843,7 @@ impl Workbench {
 
         // Sync live GitHub PR/Issue/Stack status & AutoFix watches for canonical references in the board.
         let urls = self.board.github_reference_urls();
-        if !urls.is_empty() {
+        if !self.native_host() && !urls.is_empty() {
             let needs_github = self
                 .live_board
                 .row_for(id, &key)

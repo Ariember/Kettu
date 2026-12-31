@@ -260,7 +260,6 @@
     "update_memory": "Update memory",
     "forget_memory": "Forget memory",
     "marketplace_check": "Check before publishing",
-    "marketplace_convert": "Convert to a Kettu plugin",
     "marketplace_publish": "Publish to Marketplace",
     "marketplace_mine": "List published",
     "marketplace_unlist": "Unlist from Marketplace",
@@ -269,9 +268,6 @@
     "list_extensions": "List extensions",
     "install_extension": "Install extension",
     "switch_extension": "Switch extensions",
-    "create_plugin": "Start plugin",
-    "reload_plugin": "Reload plugin",
-    "check_plugin": "Check plugin",
     "list_workflows": "List workflows",
     "get_workflow": "Inspect workflow",
     "list_tasks": "List workflow tasks",
@@ -385,11 +381,7 @@
       "allowedWithinBotUnnamed": "Allowed within the Bot's level",
       "cancelled": "Cancelled",
       "withdrawn": "No longer needed",
-      "onDevice": "{{answer}} · {{device}}",
-      "relayedAllow": "You allowed once, relayed by {{plugin}}",
-      "relayedAllowFrom": "You allowed once, from {{from}}, relayed by {{plugin}}",
-      "relayedDeny": "You denied it, relayed by {{plugin}}",
-      "relayedDenyFrom": "You denied it, from {{from}}, relayed by {{plugin}}"
+      "onDevice": "{{answer}} · {{device}}"
     },
     "answeredOn": "Already answered on {{device}}.",
     "answeredInWindow": "Already answered in another window.",
@@ -957,32 +949,9 @@
     "commandFromYours": "From Yours",
     "showSent": "Show what was sent",
     "hideSent": "Hide what was sent",
-    "changed": "Changed by {{plugins}}",
-    "showChanges": "Show what changed",
-    "hideChanges": "Hide what changed",
-    "changesLabel": "What you wrote, with what was taken out and added",
-    "sendOriginal": "Send as I wrote it",
-    "attached": "Added by {{plugin}}",
-    "attachedItems": "Added by {{plugin}}: {{items}}",
     "showAttached": "Show what was added",
     "hideAttached": "Hide what was added",
-    "attachedFailed": "Couldn’t add {{items}}: {{why}}",
-    "attachedWhy": {
-      "not_found": "it is no longer offered",
-      "disabled": "the plugin was turned off after it crashed too often",
-      "crashed": "the plugin was stopped for using too much time or memory",
-      "timeout": "the plugin took too long to answer",
-      "unavailable": "plugins weren’t running",
-      "failed": "the plugin couldn’t give it",
-      "invalid": "the plugin sent something Oinas can’t use",
-      "too_large": "the message already holds as much as plugins may add"
-    }
-  },
-  "pluginApproval": {
-    "text": "<plugin>{{plugin}}</plugin> approved <b>{{request}}</b> by its rules"
-  },
-  "pluginDenial": {
-    "text": "<b>{{plugin}}</b> denied <b>{{request}}</b>: {{reason}}"
+    "attachedFailed": "Couldn’t add {{items}}: {{why}}"
   },
   "kettuEvent": {
     "workAsks": {
@@ -2296,8 +2265,7 @@
     "alwaysSiteSession": "Always open {{site}} links in the session browser",
     "alwaysHost": "Always open this site in {{browser}}",
     "alwaysHostSession": "Always open this site in the session browser",
-    "openFailed": "Couldn’t open the link: {{error}}",
-    "pluginFailed": "{{plugin}} couldn’t show this link: {{message}}"
+    "openFailed": "Couldn’t open the link: {{error}}"
   },
   "alert": {
     "note": "Note",
@@ -3016,9 +2984,7 @@
     },
     "kind": {
       "skill": "Skill",
-      "plugin": "Plugin",
       "mcp-server": "MCP server",
-      "agent-plugin": "Plugin",
       "workflow": "Workflow",
       "theme": "Theme",
       "avatar-pack": "Bot avatar pack",
@@ -3140,45 +3106,6 @@
       "hide": "Hide the comparison"
     },
     "showAll": "Show all",
-    "pluginLeftOut": "Left out",
-    "script": {
-      "label": "Script",
-      "noPermissions": "Asks for no permissions.",
-      "onlyKettu": "Private script plugins go live for your computers right away; public ones require manual review."
-    },
-    "converted": {
-      "label": "Converted",
-      "from": "Made from a {{harness}} plugin. The folder it came from is unchanged.",
-      "carried": "Came over",
-      "count": {
-        "skills_one": "{{count}} skill",
-        "skills_other": "{{count}} skills",
-        "servers_one": "{{count}} MCP server",
-        "servers_other": "{{count}} MCP servers",
-        "commands_one": "{{count}} command",
-        "commands_other": "{{count}} commands",
-        "roles_one": "{{count}} role",
-        "roles_other": "{{count}} roles",
-        "workflows_one": "{{count}} Workflow",
-        "workflows_other": "{{count}} Workflows",
-        "themes_one": "{{count}} theme",
-        "themes_other": "{{count}} themes",
-        "templates_one": "{{count}} template",
-        "templates_other": "{{count}} templates"
-      },
-      "nothingLeftOut": "Nothing was left out.",
-      "leftOut_one": "{{count}} part was left out:",
-      "leftOut_other": "{{count}} parts were left out:",
-      "changed": "Changed on the way:",
-      "kind": {
-        "hook": "Hook",
-        "command": "Command",
-        "agent": "Agent",
-        "server": "MCP server",
-        "skill": "Skill",
-        "file": "File"
-      }
-    },
     "reviewNoticePublic": "Public listings go through automated safety checks and background review before appearing in Discover.",
     "reviewNoticePrivate": "Only me listings go live for your own computers right away after basic format, secret and hard-malicious checks; switching to public later triggers review."
   },
@@ -3495,7 +3422,6 @@
   },
   "extensionChange": {
     "installsAs": "Installs as",
-    "title_install_plugin": "Install plugin",
     "title_install_skill": "Install skill",
     "title_install_theme": "Install theme",
     "title_switch": "Change extensions",
@@ -3513,7 +3439,6 @@
     "allowedTools": "Allowed tools",
     "tier": "Runtime",
     "tier_1": "Tier 1 · Content only",
-    "tier_2": "Tier 2 · Sandbox script",
     "tier_3": "Tier 3 · Native plugin",
     "includes": "Includes",
     "count_skills_one": "{{count}} skill",
@@ -3537,8 +3462,6 @@
     "mcpPermissionsNote": "Its MCP servers run with your own permissions.",
     "nativeNote": "Native plugins run native code outside the script sandbox.",
     "externalSourceNote": "Installed from an unreviewed external source; review before installing.",
-    "hooksNote": "This plugin’s portable hooks do not run in Oinas.",
-    "kind_plugin": "Plugin",
     "kind_skill": "Skill",
     "kind_theme": "Theme",
     "trust_official": "Official",
@@ -3560,20 +3483,14 @@
     "undo": "Undo",
     "undoLabel": "Undo the change to {{name}}",
     "showRows": "Show the changes",
-    "installed_plugin": "Installed plugin <b>{{name}}</b>",
     "installed_skill": "Installed skill <b>{{name}}</b>",
     "installed_theme": "Installed theme <b>{{name}}</b>",
-    "notInstalled_plugin": "Didn’t install plugin <b>{{name}}</b>",
     "notInstalled_skill": "Didn’t install skill <b>{{name}}</b>",
     "notInstalled_theme": "Didn’t install theme <b>{{name}}</b>",
-    "undoneInstall_plugin": "Undid install of plugin <b>{{name}}</b>",
     "undoneInstall_skill": "Undid install of skill <b>{{name}}</b>",
     "undoneInstall_theme": "Undid install of theme <b>{{name}}</b>",
-    "switched_plugin_on": "Turned on plugin <b>{{name}}</b>",
-    "switched_plugin_off": "Turned off plugin <b>{{name}}</b>",
     "switched_skill_on": "Turned on skill <b>{{name}}</b>",
     "switched_skill_off": "Turned off skill <b>{{name}}</b>",
-    "switchedAgents_plugin": "Updated agents for plugin <b>{{name}}</b> to {{value}}",
     "switchedAgents_skill": "Updated agents for skill <b>{{name}}</b> to {{value}}",
     "switchedTheme": "Switched color theme to <b>{{name}}</b>",
     "switchedMany_one": "Changed {{count}} extension",

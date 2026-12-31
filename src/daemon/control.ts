@@ -290,7 +290,7 @@ export interface ControlCalls {
     params: { domain: ConfigSyncDomainKey; enabled: boolean }
     result: ConfigSyncState
   }
-  /** 切换 E2EE 密文存储后端（kettu-cloud / own-relay / plugin:*）。 */
+  /** 切换 E2EE 密文存储后端（kettu-cloud / own-relay）。 */
   'sync.setBackend': { params: { backendId: string }; result: ConfigSyncState }
   /** 切换已配对设备高信任自动转交同步主密钥策略。 */
   'sync.setAutoTrustHandoff': { params: { enabled: boolean }; result: ConfigSyncState }

@@ -1,11 +1,9 @@
 // Cross-computer Marketplace service (`computers.*` actions) for GPUI `--live` mode.
 // Implements Compare Computers (2..4 side-by-side), Install on Other Computers (per-item
 // computer rail, multi-host install picker, skill name conflict detection, MCP fingerprint
-// matching, per-computer OAuth & keychain isolation, and plugin consent verification with
-// `package_changed` protection), and "Set up <to> like <from>" with FIFO interactive ask queue.
-// Delegates actual MCP and Plugin operations to MarketServers and MarketPluginLifecycle bound
+// matching, and per-computer OAuth & keychain isolation), and "Set up <to> like <from>"
+// with FIFO interactive ask queue. Delegates actual MCP operations to MarketServers bound
 // to each host's real port + admin port and strictly validates remote `settingsGeneration`.
-import { randomBytes } from 'node:crypto'
 import process from 'node:process'
 import type { HostEvent } from '@shared/agent-host'
 import type { AgentId } from '@shared/agents'
@@ -30,7 +28,6 @@ import {
   pickDefaultCompareIds,
   pickSetUpGap,
   resolveComputerChoices,
-  resolveMultiHostPluginBatchOutcome,
   shapeRailRow,
   summarizePresence,
   thingKey,
@@ -40,15 +37,9 @@ import {
   type ItemFacts,
   type MatrixKind,
 } from '@shared/marketplace-computers'
-import { PLUGIN_ID, type InstalledKettuPlugin, type PluginSource } from '@shared/plugins'
 import type { Platform } from '@shared/platform'
 import { PortRequestError } from '@shared/port-rpc'
 import type { LiveMcpInstall } from './live-mcp-install'
-import {
-  MarketPluginLifecycle,
-  type PluginInspectMeta,
-  type WirePluginInstallPreview,
-} from './live-market-plugins'
 import { MarketServers, type RemoteMarketAdmin } from './live-market-servers'
 import type { LiveNative } from './live-native'
 import type { RemoteEvent, RemoteHub } from './live-remote-hub'
@@ -57,7 +48,6 @@ import type { LiveSettings } from './live-settings'
 import { PreviewError, toSafeErrorCode } from './protocol'
 import {
   checkAllowedKeys,
-  COMPARE_PLAN_HANDLE_RE,
   describeNativePluginId,
   failureKey,
   findInstalledMcpMatch,
@@ -79,8 +69,6 @@ import {
   parseExpectedGenerations,
   parseHostIdList,
   parseOptionalHostId,
-  pluginConsentFingerprint,
-  pluginKeyOfSource,
   projectWireServerInputs,
   projectWireThing,
   readLocalHostInventory,
@@ -146,17 +134,16 @@ export interface WireComputersOverview {
 export interface WireItemRailResponse {
   action: 'computers.itemRail'
   itemKey: string
-  kind: MatrixKind | 'native'
+  kind: MatrixKind
   id: string
   title: string
   meta: string
   presence: { installed: number; total: number; state: 'none' | 'some' | 'all' }
   defaultPicked: (string | null)[]
   rows: WireRailComputerRow[]
-  ask: 'consent' | 'sign-in' | 'key' | null
+  ask: 'sign-in' | 'key' | null
   inputs: ReturnType<typeof projectWireServerInputs>
   oauthFlow: 'browser' | 'device' | null
-  pluginSource: PluginSource | null
 }
 
 export interface WireSetupLikePlanResponse {
@@ -181,24 +168,6 @@ export interface WireSetupLikeRunResponse {
   failed: number
   results: (WireInstallTargetResult & { key: string; name: string })[]
   queuedAsks: WireQueuedAsk[]
-}
-
-export interface WirePluginInspectResponse {
-  action: 'computers.pluginInspect'
-  handle: string | null
-  hostId: string | null
-  hostName: string
-  hostGeneration: number | null
-  thingKey: string
-  preview: WirePluginInstallPreview
-  eligibleOtherHostIds: (string | null)[]
-}
-
-export interface WirePluginBatchInstallResponse {
-  action: 'computers.pluginInstall'
-  allFailed: boolean
-  shouldClose: boolean
-  results: WireInstallTargetResult[]
 }
 
 const OVERVIEW_KEYS = new Set([
@@ -234,23 +203,6 @@ const INSTALL_ON_KEYS = new Set([
 ])
 const SETUP_PLAN_KEYS = new Set(['action', 'fromHostId', 'toHostId', 'refresh'])
 const SETUP_RUN_KEYS = new Set(['action', 'fromHostId', 'toHostId', 'toGeneration', 'keys'])
-const PLUGIN_INSPECT_KEYS = new Set([
-  'action',
-  'hostId',
-  'thingKey',
-  'source',
-  'meta',
-  'expectedGeneration',
-])
-const PLUGIN_INSTALL_KEYS = new Set([
-  'action',
-  'handle',
-  'hostIds',
-  'expectedGenerations',
-  'acceptRecall',
-  'includeRequired',
-])
-const PLUGIN_DISCARD_KEYS = new Set(['action', 'handle'])
 const MCP_OAUTH_CONNECT_KEYS = new Set([
   'action',
   'hostId',
@@ -267,41 +219,22 @@ const REMOVE_ITEM_KEYS = new Set(['action', 'hostId', 'thingKey', 'confirm', 'ex
 const RETRY_ATTENTION_KEYS = new Set(['action', 'hostId', 'thingKey', 'expectedGeneration'])
 const DISMISS_FAILURE_KEYS = new Set(['action', 'hostId', 'thingKey'])
 
-const MAX_STAGED_PLUGIN_PLANS = 16
 const EVENT_COALESCE_MS = 350
 
 interface HostServicePoolEntry {
   hostId: string | null
   generation: number | null
   servers: MarketServers
-  plugins: MarketPluginLifecycle<{ id: string }>
-}
-
-interface StagedComparePluginPlan {
-  handle: string
-  hostId: string | null
-  hostGeneration: number | null
-  innerHandle: string
-  source: PluginSource
-  meta: PluginInspectMeta
-  thingKey: string
-  name: string
-  metaText: string
-  fingerprint: string
-  listingId: string | null
-  version: string | null
-  createdAt: number
 }
 
 interface ResolvedItemDescriptor {
-  kind: 'mcp' | 'skill' | 'plugin' | 'workflow' | 'native'
+  kind: 'mcp' | 'skill' | 'workflow' | 'native'
   id: string
   key: string
   title: string
   name: string
   listingId: string | null
   skillSource: SkillSource | null
-  pluginSource: PluginSource | null
   mcpServer: MarketServer | null
   mcpSpec: McpSpec | null
   mcpSourceKind: 'registry' | 'kettu' | 'manual' | null
@@ -341,31 +274,11 @@ function parseThingKey(raw: unknown): string {
   return raw
 }
 
-function parsePluginSourceInput(raw: unknown): PluginSource {
-  if (!isRecord(raw) || typeof raw.kind !== 'string') {
-    throw new PreviewError('invalid_request')
-  }
-  if (raw.kind === 'kettu') {
-    if (typeof raw.id !== 'string' || !LISTING_ID.test(raw.id)) {
-      throw new PreviewError('invalid_request')
-    }
-    return { kind: 'kettu', id: raw.id }
-  }
-  if (raw.kind === 'github') {
-    if (typeof raw.url !== 'string' || raw.url.length === 0 || raw.url.length > 512) {
-      throw new PreviewError('invalid_request')
-    }
-    return { kind: 'github', url: raw.url.trim() }
-  }
-  throw new PreviewError('invalid_request')
-}
-
 export class MarketComputers implements Required<Service> {
   private readonly inventories = new Map<string | null, HostInventory>()
   private readonly desktopInfo = new Map<string, boolean | null>()
   private readonly desktopInfoGeneration = new Map<string, number | null>()
   private readonly hostPools = new Map<string | null, HostServicePoolEntry>()
-  private readonly stagedPluginPlans = new Map<string, StagedComparePluginPlan>()
   private readonly failures = new Map<string, InstallFailureRecord>()
   private readonly busyKeys = new Set<string>()
   private readonly lastEmitAt = new Map<string, number>()
@@ -403,7 +316,6 @@ export class MarketComputers implements Required<Service> {
       }
       const t = event.event.type
       if (
-        t === 'plugins.changed' ||
         t === 'market.connectionChanged' ||
         t === 'market.mcpCheckChanged' ||
         t === 'market.mcpToolsChanged' ||
@@ -433,7 +345,6 @@ export class MarketComputers implements Required<Service> {
       localPool.servers.receive(event)
     }
     switch (event.type) {
-      case 'plugins.changed':
       case 'market.connectionChanged':
       case 'market.mcpCheckChanged':
       case 'market.mcpToolsChanged':
@@ -449,31 +360,9 @@ export class MarketComputers implements Required<Service> {
     this.unsubHub?.()
     this.unsubHub = undefined
 
-    const discardOps: Promise<void>[] = []
-    for (const plan of this.stagedPluginPlans.values()) {
-      const pool = this.hostPools.get(plan.hostId)
-      if (pool) {
-        discardOps.push(
-          pool.plugins.discardHandle(plan.innerHandle).then(
-            () => {},
-            () => {},
-          ),
-        )
-      }
-    }
-    this.stagedPluginPlans.clear()
-    await Promise.all(discardOps)
-
     const pools = [...this.hostPools.values()]
     this.hostPools.clear()
-    await Promise.all(
-      pools.map(async (pool) => {
-        await Promise.all([
-          pool.servers.close().catch(() => {}),
-          pool.plugins.close().catch(() => {}),
-        ])
-      }),
-    )
+    await Promise.all(pools.map((pool) => pool.servers.close().catch(() => {})))
 
     this.inventories.clear()
     this.desktopInfo.clear()
@@ -484,18 +373,10 @@ export class MarketComputers implements Required<Service> {
   }
 
   private async evictHostPool(hostId: string | null): Promise<void> {
-    for (const [handle, plan] of [...this.stagedPluginPlans.entries()]) {
-      if (plan.hostId === hostId) {
-        this.stagedPluginPlans.delete(handle)
-      }
-    }
     const existing = this.hostPools.get(hostId)
     if (!existing) return
     this.hostPools.delete(hostId)
-    await Promise.all([
-      existing.servers.close().catch(() => {}),
-      existing.plugins.close().catch(() => {}),
-    ])
+    await existing.servers.close().catch(() => {})
   }
 
   private assertRemoteHostReady(hostId: string, expectedGeneration?: number): number {
@@ -558,12 +439,6 @@ export class MarketComputers implements Required<Service> {
         hostId: null,
         generation: null,
         servers: new MarketServers(scopedCtx, this.settings, this.installer, undefined),
-        plugins: new MarketPluginLifecycle<{ id: string }>(scopedCtx, {
-          sanitizeText,
-          safeTokenLabel: (v, max = 128) => sanitizeText(v, max) || null,
-          projectInstalledPlugin: (plugin: InstalledKettuPlugin) => ({ id: plugin.id }),
-          setKnownPlugins: () => {},
-        }),
       }
       this.hostPools.set(null, entry)
       return entry
@@ -585,12 +460,6 @@ export class MarketComputers implements Required<Service> {
       hostId,
       generation: gen,
       servers: new MarketServers(scopedCtx, undefined, undefined, admin),
-      plugins: new MarketPluginLifecycle<{ id: string }>(scopedCtx, {
-        sanitizeText,
-        safeTokenLabel: (v, max = 128) => sanitizeText(v, max) || null,
-        projectInstalledPlugin: (plugin: InstalledKettuPlugin) => ({ id: plugin.id }),
-        setKnownPlugins: () => {},
-      }),
     }
     this.hostPools.set(hostId, entry)
     return entry
@@ -795,7 +664,6 @@ export class MarketComputers implements Required<Service> {
             marketplaceCatalog: false,
             servers: [],
             skills: [],
-            plugins: [],
             workflows: [],
             nativePlugins: [],
             standings: {},
@@ -1024,7 +892,7 @@ export class MarketComputers implements Required<Service> {
                 ? 'skill'
                 : row.kind === 'workflows'
                   ? 'workflow'
-                  : 'plugin'),
+                  : 'native'),
           ask: wireRef?.ask ?? null,
           cells,
         }
@@ -1042,11 +910,6 @@ export class MarketComputers implements Required<Service> {
       } else if (entry?.source.kind === 'mcp') {
         actionKind =
           item.why === 'sign-in' ? 'signIn' : item.why === 'failed' ? 'checkMcp' : 'review'
-      } else if (entry?.source.kind === 'plugin') {
-        actionKind =
-          item.why === 'failed' && entry.source.plugin.program?.state === 'failed'
-            ? 'startProgram'
-            : 'review'
       } else if (entry?.source.kind === 'native') {
         actionKind = item.why === 'failed' ? 'restartNative' : 'review'
       }
@@ -1111,7 +974,7 @@ export class MarketComputers implements Required<Service> {
                     ? 'skill'
                     : item.thing.kind === 'workflows'
                       ? 'workflow'
-                      : 'plugin',
+                      : 'native',
               itemId: item.key,
               listingId: null,
             },
@@ -1159,7 +1022,7 @@ export class MarketComputers implements Required<Service> {
     const rawId = raw.id
     if (
       typeof rawKind !== 'string' ||
-      !['mcp', 'skill', 'plugin', 'workflow', 'native'].includes(rawKind) ||
+      !['mcp', 'skill', 'workflow', 'native'].includes(rawKind) ||
       typeof rawId !== 'string' ||
       rawId.length === 0 ||
       rawId.length > MAX_ITEM_ID_CHARS ||
@@ -1177,23 +1040,17 @@ export class MarketComputers implements Required<Service> {
           ? rawId
           : null
 
-    const matrixKind: MatrixKind | 'native' =
+    const matrixKind: MatrixKind =
       kind === 'mcp'
         ? 'mcp'
         : kind === 'skill'
           ? 'skills'
           : kind === 'workflow'
             ? 'workflows'
-            : kind === 'plugin'
-              ? 'plugins'
-              : 'native'
+            : 'native'
 
     let key = thingKey(matrixKind, rawId)
-    if (kind === 'plugin' && listingId) {
-      key = thingKey('plugins', listingId)
-    } else if (kind === 'plugin' && typeof raw.githubUrl === 'string' && raw.githubUrl.trim()) {
-      key = pluginKeyOfSource({ kind: 'github', url: raw.githubUrl.trim() })
-    } else if (kind === 'workflow' && listingId) {
+    if (kind === 'workflow' && listingId) {
       key = thingKey('workflows', listingId)
     } else if (kind === 'mcp' && listingId && !rawId.startsWith('kettu:')) {
       key = thingKey('mcp', `kettu:${listingId}`)
@@ -1201,15 +1058,7 @@ export class MarketComputers implements Required<Service> {
       key = thingKey('skills', `kettu:${listingId}`)
     }
 
-    // The installed detail page uses the local instance id. A portable plugin's matrix key uses its source.
-    const installed =
-      kind === 'plugin'
-        ? this.inventories
-            .get(null)
-            ?.entries.find((e) => e.source.kind === 'plugin' && e.source.plugin.id === rawId)
-        : undefined
     const found =
-      (installed ? { entry: installed, hostId: null } : null) ??
       this.findSourceEntry(computers, key) ??
       this.findSourceEntry(computers, thingKey(matrixKind, rawId))
 
@@ -1235,11 +1084,8 @@ export class MarketComputers implements Required<Service> {
               ? listingIdOf(source.skill.id)
               : source.kind === 'workflow'
                 ? source.listingId
-                : source.kind === 'plugin' && source.source.kind === 'kettu'
-                  ? source.source.id
-                  : null),
+                : null),
         skillSource: source.kind === 'skill' ? source.source : null,
-        pluginSource: source.kind === 'plugin' ? source.source : null,
         mcpServer: source.kind === 'mcp' ? source.server : null,
         mcpSpec: source.kind === 'mcp' ? source.server.spec : null,
         mcpSourceKind:
@@ -1270,15 +1116,6 @@ export class MarketComputers implements Required<Service> {
             : { kind: 'catalog', id: rawId }
         : null
 
-    const pluginSource: PluginSource | null =
-      kind === 'plugin'
-        ? listingId
-          ? { kind: 'kettu', id: listingId }
-          : typeof raw.githubUrl === 'string' && raw.githubUrl.trim()
-            ? { kind: 'github', url: raw.githubUrl.trim() }
-            : null
-        : null
-
     return {
       kind,
       id: rawId,
@@ -1287,7 +1124,6 @@ export class MarketComputers implements Required<Service> {
       name: nameInput,
       listingId,
       skillSource,
-      pluginSource,
       mcpServer: null,
       mcpSpec: null,
       mcpSourceKind: kind === 'mcp' ? (listingId ? 'kettu' : 'registry') : null,
@@ -1342,16 +1178,6 @@ export class MarketComputers implements Required<Service> {
             conflicts.set(computer.id, `Name “${clash.name}” already used`)
           }
         }
-      } else if (desc.kind === 'plugin') {
-        matched = inv.entries.find(
-          (e) =>
-            e.source.kind === 'plugin' &&
-            (e.thing.key === desc.key ||
-              e.source.plugin.id === desc.id ||
-              (desc.listingId !== null &&
-                e.source.source.kind === 'kettu' &&
-                e.source.source.id === desc.listingId)),
-        )
       } else if (desc.kind === 'workflow') {
         matched = inv.entries.find(
           (e) =>
@@ -1420,16 +1246,13 @@ export class MarketComputers implements Required<Service> {
       }
     })
 
-    const ask: WireItemRailResponse['ask'] =
-      desc.kind === 'plugin'
-        ? 'consent'
-        : desc.mcpSpec
-          ? mcpOAuthFlowOf(desc.mcpSpec)
-            ? 'sign-in'
-            : projectWireServerInputs(desc.mcpSpec).some((i) => i.required || i.secret)
-              ? 'key'
-              : null
+    const ask: WireItemRailResponse['ask'] = desc.mcpSpec
+      ? mcpOAuthFlowOf(desc.mcpSpec)
+        ? 'sign-in'
+        : projectWireServerInputs(desc.mcpSpec).some((i) => i.required || i.secret)
+          ? 'key'
           : null
+      : null
 
     return {
       action: 'computers.itemRail',
@@ -1441,9 +1264,7 @@ export class MarketComputers implements Required<Service> {
             ? 'skills'
             : desc.kind === 'workflow'
               ? 'workflows'
-              : desc.kind === 'plugin'
-                ? 'plugins'
-                : 'native',
+              : 'native',
       id: desc.id,
       title: desc.title,
       meta: desc.meta,
@@ -1453,7 +1274,6 @@ export class MarketComputers implements Required<Service> {
       ask,
       inputs: desc.mcpSpec ? projectWireServerInputs(desc.mcpSpec) : [],
       oauthFlow: desc.mcpSpec ? mcpOAuthFlowOf(desc.mcpSpec) : null,
-      pluginSource: desc.pluginSource,
     }
   }
 
@@ -1557,34 +1377,6 @@ export class MarketComputers implements Required<Service> {
 
     if (desc.kind === 'native') {
       throw new PreviewError('operation_restricted')
-    }
-
-    if (desc.kind === 'plugin') {
-      // Plugins always require explicit permission consent per target host.
-      const queuedAsks: WireQueuedAsk[] = hostIds
-        .map((hostId) => hostMap.get(hostId))
-        .filter((c): c is ComputerFacts => Boolean(c && c.online && c.owned))
-        .map((computer) => ({
-          askKind: 'plugin-consent',
-          hostId: computer.id,
-          hostName: computer.name,
-          hostGeneration:
-            computer.id === null ? null : (this.hub?.settingsGeneration(computer.id) ?? null),
-          thingKey: desc.key,
-          name: desc.title,
-          meta: desc.meta,
-          itemId: desc.id,
-          listingId: desc.listingId,
-          ...(desc.pluginSource ? { pluginSource: desc.pluginSource } : {}),
-          official: desc.official,
-        }))
-      return {
-        action: 'computers.installOn',
-        status: 'needsConsent',
-        thingKey: desc.key,
-        results: [],
-        queuedAsks,
-      }
     }
 
     // Check whether an MCP server requires interactive sign-in or keys before installing.
@@ -1884,35 +1676,6 @@ export class MarketComputers implements Required<Service> {
       const { source, thing } = entry
       const wire = projectWireThing(entry)
 
-      if (source.kind === 'plugin') {
-        asks += 1
-        queuedAsks.push({
-          askKind: 'plugin-consent',
-          hostId: toHostId,
-          hostName: toFacts.name,
-          hostGeneration: access.generation,
-          thingKey: thing.key,
-          name: thing.name,
-          meta: thing.meta,
-          itemId: source.plugin.id,
-          listingId: source.source.kind === 'kettu' ? source.source.id : null,
-          pluginSource: source.source,
-          publisher: entry.official ? 'Kettu' : thing.meta,
-          official: entry.official,
-        })
-        results.push({
-          key: thing.key,
-          name: thing.name,
-          hostId: toHostId,
-          hostName: toFacts.name,
-          ok: true,
-          outcome: 'asks',
-          errorCode: null,
-          reason: null,
-        })
-        continue
-      }
-
       if (source.kind === 'mcp' && mcpServerAsks(source.server)) {
         asks += 1
         const flow = mcpOAuthFlowOf(source.server.spec)
@@ -2028,306 +1791,6 @@ export class MarketComputers implements Required<Service> {
       results,
       queuedAsks,
     }
-  }
-
-  private async handlePluginInspect(
-    data: Record<string, unknown>,
-  ): Promise<WirePluginInspectResponse> {
-    checkAllowedKeys(data, PLUGIN_INSPECT_KEYS)
-    const hostId = parseOptionalHostId(data.hostId)
-    let expectedGen: number | undefined
-    if (data.expectedGeneration !== undefined && data.expectedGeneration !== null) {
-      if (
-        typeof data.expectedGeneration !== 'number' ||
-        !Number.isSafeInteger(data.expectedGeneration) ||
-        data.expectedGeneration < 0
-      ) {
-        throw new PreviewError('invalid_request')
-      }
-      expectedGen = data.expectedGeneration
-    }
-
-    if (this.inventories.size === 0) {
-      await this.refreshAllInventories(false)
-    }
-    const { facts } = this.buildComputerList()
-    const targetComputer = facts.find((c) => c.id === hostId)
-    if (!targetComputer || !targetComputer.online || !targetComputer.owned) {
-      throw new PreviewError('agent_unavailable')
-    }
-
-    let source: PluginSource
-    let tKey: string
-    let meta: PluginInspectMeta = {}
-    let name = ''
-    let metaText = ''
-
-    if (data.source !== undefined) {
-      source = parsePluginSourceInput(data.source)
-      tKey =
-        typeof data.thingKey === 'string' ? parseThingKey(data.thingKey) : pluginKeyOfSource(source)
-      if (isRecord(data.meta)) {
-        meta = {
-          ...(typeof data.meta.publisher === 'string'
-            ? { publisher: sanitizeText(data.meta.publisher, 80) }
-            : {}),
-          ...(typeof data.meta.official === 'boolean' ? { official: data.meta.official } : {}),
-          ...(typeof data.meta.title === 'string'
-            ? { title: sanitizeText(data.meta.title, MAX_TITLE_CHARS) }
-            : {}),
-        }
-      }
-    } else if (typeof data.thingKey === 'string') {
-      tKey = parseThingKey(data.thingKey)
-      const found = this.findSourceEntry(facts, tKey)
-      if (!found || found.entry.source.kind !== 'plugin') {
-        throw new PreviewError('not_found')
-      }
-      if (found.entry.source.source.kind === 'local') {
-        throw new PreviewError('operation_restricted')
-      }
-      source = found.entry.source.source
-      name = found.entry.thing.name
-      metaText = found.entry.thing.meta
-      meta = {
-        publisher: found.entry.official ? 'Kettu' : found.entry.thing.meta,
-        official: found.entry.official,
-        title: found.entry.thing.name,
-      }
-    } else {
-      throw new PreviewError('invalid_request')
-    }
-
-    const pool = this.getOrCreateHostPool(hostId, expectedGen)
-    if (source.kind === 'local') {
-      throw new PreviewError('operation_restricted')
-    }
-    const preview = await pool.plugins.inspectPlugin(
-      source.kind === 'kettu'
-        ? { kind: 'kettu', id: source.id }
-        : { kind: 'github', url: source.url },
-      { meta },
-    )
-
-    if (this.stagedPluginPlans.size >= MAX_STAGED_PLUGIN_PLANS) {
-      const oldest = this.stagedPluginPlans.keys().next().value
-      if (oldest) {
-        const dropped = this.stagedPluginPlans.get(oldest)
-        this.stagedPluginPlans.delete(oldest)
-        if (dropped) {
-          const dropPool = this.hostPools.get(dropped.hostId)
-          if (dropPool) {
-            void dropPool.plugins.discardHandle(dropped.innerHandle).catch(() => {})
-          }
-        }
-      }
-    }
-
-    let handle: string | null = null
-    if (preview.handle && preview.installable) {
-      handle = `cmpplan_${randomBytes(16).toString('hex')}`
-      this.stagedPluginPlans.set(handle, {
-        handle,
-        hostId,
-        hostGeneration: pool.generation,
-        innerHandle: preview.handle,
-        source,
-        meta,
-        thingKey: tKey,
-        name: name || preview.title || preview.name,
-        metaText: metaText || preview.publisher,
-        fingerprint: pluginConsentFingerprint(preview),
-        listingId: source.kind === 'kettu' ? source.id : null,
-        version: preview.version || null,
-        createdAt: Date.now(),
-      })
-    }
-
-    const eligibleOtherHostIds = facts
-      .filter((c) => {
-        if (c.id === hostId || !c.online || !c.owned) return false
-        const inv = this.inventories.get(c.id)
-        if (!inv) return true
-        return !inv.entries.some((e) => e.thing.key === tKey)
-      })
-      .map((c) => c.id)
-
-    return {
-      action: 'computers.pluginInspect',
-      handle,
-      hostId,
-      hostName: targetComputer.name,
-      hostGeneration: pool.generation,
-      thingKey: tKey,
-      preview: { ...preview, handle },
-      eligibleOtherHostIds,
-    }
-  }
-
-  private async handlePluginInstall(
-    data: Record<string, unknown>,
-  ): Promise<WirePluginBatchInstallResponse> {
-    checkAllowedKeys(data, PLUGIN_INSTALL_KEYS)
-    if (typeof data.handle !== 'string' || !COMPARE_PLAN_HANDLE_RE.test(data.handle)) {
-      throw new PreviewError('invalid_request')
-    }
-    const staged = this.stagedPluginPlans.get(data.handle)
-    if (!staged) throw new PreviewError('not_found')
-
-    const expectedGens = parseExpectedGenerations(data.expectedGenerations)
-    const targetIds = data.hostIds !== undefined ? parseHostIdList(data.hostIds) : [staged.hostId]
-    const acceptRecall =
-      typeof data.acceptRecall === 'string' && data.acceptRecall.length > 0
-        ? data.acceptRecall
-        : null
-    const includeRequired = data.includeRequired !== false
-
-    const { facts } = this.buildComputerList()
-    const hostMap = new Map(facts.map((c) => [c.id, c]))
-
-    const results = await Promise.all(
-      targetIds.map(async (hostId): Promise<WireInstallTargetResult> => {
-        const computer = hostMap.get(hostId)
-        const hostName = computer?.name ?? hostId ?? 'This computer'
-        if (!computer || !computer.online || !computer.owned) {
-          return {
-            hostId,
-            hostName,
-            ok: false,
-            outcome: 'failed',
-            errorCode: 'agent_unavailable',
-            reason: 'agent_unavailable',
-          }
-        }
-        const expectedGen =
-          hostId === null
-            ? undefined
-            : expectedGens.has(hostId)
-              ? expectedGens.get(hostId)
-              : hostId === staged.hostId && staged.hostGeneration !== null
-                ? staged.hostGeneration
-                : undefined
-
-        try {
-          const pool = this.getOrCreateHostPool(hostId, expectedGen)
-          if (hostId === staged.hostId) {
-            await pool.plugins.installPlugin(staged.innerHandle, {
-              listingId: staged.listingId,
-              version: staged.version,
-              acceptRecall,
-              includeRequired,
-            })
-          } else {
-            // Inspect on each additional host and verify security-sensitive permissions match
-            // the reviewed plan before installing (matches upstream `packageChanged` guard).
-            const otherPreview = await pool.plugins.inspectPlugin(
-              staged.source.kind === 'kettu'
-                ? { kind: 'kettu', id: staged.source.id }
-                : staged.source.kind === 'github'
-                  ? { kind: 'github', url: staged.source.url }
-                  : { kind: 'local', path: staged.source.path },
-              { meta: staged.meta },
-            )
-            const otherHandle = otherPreview.handle
-            if (!otherHandle || !otherPreview.installable) {
-              if (otherHandle) await pool.plugins.discardHandle(otherHandle).catch(() => {})
-              throw new PreviewError('operation_restricted')
-            }
-            if (pluginConsentFingerprint(otherPreview) !== staged.fingerprint) {
-              await pool.plugins.discardHandle(otherHandle).catch(() => {})
-              const mismatchError = new PreviewError('conflict')
-              mismatchError.message = 'package_changed'
-              throw mismatchError
-            }
-            await pool.plugins.installPlugin(otherHandle, {
-              listingId: staged.listingId,
-              version: otherPreview.version || staged.version,
-              acceptRecall,
-              includeRequired,
-            })
-          }
-          this.clearFailure(hostId, staged.thingKey)
-          await this.refreshSingleHostInventory(hostId)
-          return {
-            hostId,
-            hostName,
-            ok: true,
-            outcome: 'done',
-            errorCode: null,
-            reason: null,
-          }
-        } catch (error) {
-          const errorCode = toSafeErrorCode(error, 'request_failed')
-          const reason =
-            error instanceof Error && error.message === 'package_changed'
-              ? 'package_changed'
-              : formatErrorReason(error)
-          this.recordFailure({
-            hostId,
-            key: staged.thingKey,
-            kind: 'plugins',
-            name: staged.name,
-            meta: staged.metaText,
-            reason,
-            at: Date.now(),
-          })
-          return { hostId, hostName, ok: false, outcome: 'failed', errorCode, reason }
-        }
-      }),
-    )
-
-    const outcome = resolveMultiHostPluginBatchOutcome(
-      staged.hostId,
-      results.map((r) => ({ hostId: r.hostId, ok: r.ok })),
-    )
-
-    if (outcome.shouldClose) {
-      this.stagedPluginPlans.delete(staged.handle)
-      if (outcome.shouldDiscardInitialPlan) {
-        const initialPool = this.hostPools.get(staged.hostId)
-        if (initialPool) {
-          await initialPool.plugins.discardHandle(staged.innerHandle).catch(() => {})
-        }
-      }
-    }
-
-    return {
-      action: 'computers.pluginInstall',
-      allFailed: outcome.allFailed,
-      shouldClose: outcome.shouldClose,
-      results,
-    }
-  }
-
-  private async handlePluginDiscard(data: Record<string, unknown>): Promise<unknown> {
-    checkAllowedKeys(data, PLUGIN_DISCARD_KEYS)
-    if (data.handle !== undefined) {
-      if (typeof data.handle !== 'string' || !COMPARE_PLAN_HANDLE_RE.test(data.handle)) {
-        throw new PreviewError('invalid_request')
-      }
-      const staged = this.stagedPluginPlans.get(data.handle)
-      if (!staged) return { action: 'computers.pluginDiscard', discarded: false }
-      this.stagedPluginPlans.delete(data.handle)
-      const pool = this.hostPools.get(staged.hostId)
-      if (pool) {
-        await pool.plugins.discardHandle(staged.innerHandle).catch(() => {})
-      }
-      return { action: 'computers.pluginDiscard', discarded: true }
-    }
-
-    let discarded = false
-    const plans = [...this.stagedPluginPlans.values()]
-    this.stagedPluginPlans.clear()
-    await Promise.all(
-      plans.map(async (plan) => {
-        discarded = true
-        const pool = this.hostPools.get(plan.hostId)
-        if (pool) {
-          await pool.plugins.discardHandle(plan.innerHandle).catch(() => {})
-        }
-      }),
-    )
-    return { action: 'computers.pluginDiscard', discarded }
   }
 
   private async handleMcpOAuthConnect(
@@ -2551,25 +2014,6 @@ export class MarketComputers implements Required<Service> {
       }
     }
 
-    if (source.kind === 'plugin') {
-      if (source.plugin.held) {
-        return {
-          action: 'computers.updateItem',
-          hostId,
-          thingKey: key,
-          outcome: 'needsReview',
-        }
-      }
-      await access.port.request('plugins.applyUpdate', { pluginId: source.plugin.id })
-      await this.refreshSingleHostInventory(hostId)
-      return {
-        action: 'computers.updateItem',
-        hostId,
-        thingKey: key,
-        outcome: 'updated',
-      }
-    }
-
     if (source.kind === 'skill') {
       if (!source.source) throw new PreviewError('operation_restricted')
       await installSkillOnHost({
@@ -2668,12 +2112,6 @@ export class MarketComputers implements Required<Service> {
         serverId: source.server.id,
         confirm: true,
       })
-    } else if (source.kind === 'plugin') {
-      if (!PLUGIN_ID.test(source.plugin.id)) throw new PreviewError('invalid_request')
-      const pool = this.getOrCreateHostPool(hostId, expectedGen)
-      await pool.plugins.uninstallPlugin(source.plugin.id, {
-        version: source.plugin.contents.version ?? null,
-      })
     } else if (source.kind === 'workflow') {
       await access.port.request('workflows.remove', { workflowId: source.entryId })
     } else {
@@ -2734,11 +2172,6 @@ export class MarketComputers implements Required<Service> {
       await this.refreshSingleHostInventory(hostId)
       return { action: 'computers.retryAttention', hostId, thingKey: key, ok: true }
     }
-    if (entry.source.kind === 'plugin') {
-      await access.port.request('plugins.startProgram', { pluginId: entry.source.plugin.id })
-      await this.refreshSingleHostInventory(hostId)
-      return { action: 'computers.retryAttention', hostId, thingKey: key, ok: true }
-    }
     if (entry.source.kind === 'native') {
       const nativeId = describeNativePluginId(entry.source.record.id)
       if (hostId !== null || !this.native || !nativeId) {
@@ -2780,12 +2213,6 @@ export class MarketComputers implements Required<Service> {
         return this.handleSetupLikePlan(data)
       case 'computers.setupLikeRun':
         return this.handleSetupLikeRun(id, data)
-      case 'computers.pluginInspect':
-        return this.handlePluginInspect(data)
-      case 'computers.pluginInstall':
-        return this.handlePluginInstall(data)
-      case 'computers.pluginDiscard':
-        return this.handlePluginDiscard(data)
       case 'computers.mcpOAuthConnect':
         return this.handleMcpOAuthConnect(id, data)
       case 'computers.mcpOAuthReopen':

@@ -3,8 +3,6 @@
 
 import {
   clampBotPageSize,
-  type BotChannelGroupsQuery,
-  type BotChannelGroupsResult,
   type BotChatsQuery,
   type BotChatsResult,
   type BotKeptWork,
@@ -17,6 +15,7 @@ import type { Bot, BotChat, BotRequest } from '@shared/bots'
 import { notFound } from '../errors'
 import type { BotRecords } from './bot-records'
 import type { BotChannelManager } from './channels/manager'
+import type { BotChannelGroupsQuery, BotChannelGroupsResult } from './channels/types'
 import type { BotChatViews } from './chat-view'
 import { projectRequestForClient } from './client-requests'
 import type { BotWorkSession } from './records/calls'
@@ -101,10 +100,10 @@ export class BotPages {
     // A group may hold many, one for each topic or issue: the latest is the one its row opens.
     const latest = new Map<string, BotChat>()
     for (const chat of bot.chats ?? []) {
-      if (chat.kind !== 'channel' || chat.archived || chat.channel?.channelKey !== channelKey)
-        continue
-      const other = latest.get(chat.channel.chatId)
-      if (!other || chat.updatedAt > other.updatedAt) latest.set(chat.channel.chatId, chat)
+      const ch = chat.channel
+      if (chat.kind !== 'channel' || chat.archived || !ch || ch.channelKey !== channelKey) continue
+      const other = latest.get(ch.chatId)
+      if (!other || chat.updatedAt > other.updatedAt) latest.set(ch.chatId, chat)
     }
     const chats = page.groups.flatMap(({ chatId }) => latest.get(chatId) ?? [])
     return { ...page, chats }

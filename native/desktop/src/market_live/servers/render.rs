@@ -58,7 +58,6 @@ fn tile_for_brand(brand: Option<&str>, id: &str, kind: &str) -> TileBrand {
         match kind {
             "skill" | "builtin-skill" => TileBrand::ReviewViolet,
             "workflow" => TileBrand::WorkflowTeal,
-            "plugin" | "agent-plugin" => TileBrand::DesignTeal,
             _ => TileBrand::Kettu,
         }
     }
@@ -152,7 +151,6 @@ fn source_label(source: &str, t: Theme) -> &'static str {
     match source {
         "registry" => t.tr("From official MCP registry", "来自官方 MCP 目录"),
         "kettu" => t.tr("From Kettu Marketplace", "来自 Kettu 社区市场"),
-        "plugin" => t.tr("Managed by plugin", "由插件托管"),
         _ => t.tr("Added manually", "手动添加"),
     }
 }
@@ -1261,14 +1259,7 @@ impl Workbench {
                                     .text_color(t.c("shell-muted"))
                                     .child(detail.publisher.clone())
                                     .child("·")
-                                    .child(t.tr("MCP server", "MCP 服务器"))
-                                    .when(inst.from_plugin, |el| {
-                                        el.child(status_pill(
-                                            t,
-                                            t.tr("Plugin", "插件自带"),
-                                            PillTone::Info,
-                                        ))
-                                    }),
+                                    .child(t.tr("MCP server", "MCP 服务器")),
                             )
                             .when(!detail.description.is_empty(), |el| {
                                 el.child(
@@ -2583,7 +2574,7 @@ impl Workbench {
                                 .child(source_label(&inst.source, t)),
                         ),
                 )
-                .when(!inst.from_plugin && inst.source != "manual", |el| {
+                .when(inst.source != "manual", |el| {
                     el.child(
                         button_base(
                             "srv-check-update",
@@ -2627,27 +2618,16 @@ impl Workbench {
                                 } else {
                                     t.c("shell-ink")
                                 })
-                                .child(if inst.from_plugin {
-                                    t.tr("Managed by plugin", "由插件统一管理")
-                                } else {
-                                    t.tr("Uninstall MCP server", "卸载此 MCP 服务器")
-                                }),
+                                .child(t.tr("Uninstall MCP server", "卸载此 MCP 服务器")),
                         )
                         .child(
                             div()
                                 .text_size(px(12.))
                                 .text_color(t.c("shell-muted"))
-                                .child(if inst.from_plugin {
-                                    t.tr(
-                                        "Uninstall the parent plugin to remove this server.",
-                                        "此服务器随插件安装，请在所属插件页面统一卸载。",
-                                    )
-                                } else {
-                                    t.tr(
-                                        "Removes this server and prunes its stored keys on this computer.",
-                                        "从本机移除此服务器并清理已保存的密钥与授权。",
-                                    )
-                                }),
+                                .child(t.tr(
+                                "Removes this server and prunes its stored keys on this computer.",
+                                "从本机移除此服务器并清理已保存的密钥与授权。",
+                            )),
                         ),
                 )
                 .when(inst.can_uninstall && detail.can_mutate, |el| {

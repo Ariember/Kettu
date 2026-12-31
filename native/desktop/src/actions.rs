@@ -34,7 +34,6 @@ impl Page {
                 | Self::Usage
                 | Self::Marketplace
                 | Self::Bots
-                | Self::PluginView
         )
     }
 
@@ -50,7 +49,6 @@ impl Page {
                 | Self::Settings
                 | Self::RemoteDesktop
                 | Self::Bots
-                | Self::PluginView
         )
     }
 }

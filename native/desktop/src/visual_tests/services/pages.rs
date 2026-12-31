@@ -639,19 +639,19 @@ pub(super) async fn exercise(
                 .live_market
                 .overview
                 .as_ref()
-                .is_some_and(|overview| overview.community.items.len() == 4)
+                .is_some_and(|overview| overview.community.items.len() == 3)
     })
     .await?;
     frame(path, "marketplace", cx).await?;
     cx.update(|_, cx| {
         view.update(cx, |app, cx| {
             app.open_live_market_detail(
-                crate::market_live::LiveDetailTarget::Community(extensions::PLUGIN.to_owned()),
+                crate::market_live::LiveDetailTarget::Community(extensions::LISTING.to_owned()),
                 cx,
             );
         })
     })?;
-    wait_for("plugin description", view, cx, |app| {
+    wait_for("listing description", view, cx, |app| {
         app.live_market.detail_data.is_some() && app.live_market.directory.document.is_some()
     })
     .await?;

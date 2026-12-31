@@ -333,7 +333,6 @@ export const HARNESS_CAPABILITIES: Readonly<Record<HarnessId, HarnessCapabilityM
     usageHistory: SUPPORTED,
     sideChat: SUPPORTED,
   }),
-  plugin: acpProfile(LIMITS_NOT_YET_SUPPORTED),
   // The other service's assistant works in its own cloud, so nothing of a session here applies.
   external: acpProfile(UNAVAILABLE, {
     fork: UNAVAILABLE,

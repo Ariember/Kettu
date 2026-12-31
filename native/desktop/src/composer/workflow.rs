@@ -139,21 +139,6 @@ impl Workbench {
         cx.notify();
     }
 
-    pub(crate) fn choose_plugin_workflow(&mut self, workflow_id: String, cx: &mut Context<Self>) {
-        if !self.settings.workflow.enabled || !self.is_new_session() {
-            return;
-        }
-        self.select_workflow_mode(cx);
-        if self.composer.drafts.current.launch_mode == LaunchMode::Workflow {
-            if self.live_workflows.is_loaded()
-                && self.live_workflows.workflow_by_id(&workflow_id).is_none()
-            {
-                self.request_live_workflows_list(cx);
-            }
-            self.set_workflow_selection(Some(WorkflowSelection::Library(workflow_id)));
-        }
-    }
-
     pub(super) fn active_workflow_selection(&self) -> Option<WorkflowSelection> {
         self.workflow_selection_for(self.active)
     }
@@ -3411,7 +3396,6 @@ mod tests {
             "source": "user",
             "readOnly": false,
             "removable": true,
-            "pluginName": null,
             "approval": "approved",
             "enabled": true,
             "usable": true,
@@ -3436,7 +3420,6 @@ mod tests {
             "source": "user",
             "readOnly": false,
             "removable": true,
-            "pluginName": null,
             "approval": "approved",
             "enabled": true,
             "usable": true,

@@ -1,8 +1,6 @@
 // What an artifact's page may load and use, wherever it runs: on the desktop's artifact origins and
 // in the frame the direct port serves the web client.
 
-import { NO_CONNECTIONS } from './plugin-frame/policy'
-
 /** The service's instructions name the same list. */
 export const ARTIFACT_CDNS = [
   'https://cdnjs.cloudflare.com',
@@ -74,20 +72,17 @@ export const NO_LINK_LOOKUPS = { 'X-DNS-Prefetch-Control': 'off' } as const
 export const NO_LINK_LOOKUPS_META = '<meta http-equiv="x-dns-prefetch-control" content="off">'
 
 /**
- * Sandbox shell modes: default web/canvas, strict capability isolation, built-in viewer, and a
- * plugin's own page.
+ * Sandbox shell modes: default web/canvas, strict capability isolation, and built-in viewer.
  */
-export type SandboxFrameMode = 'default' | 'strict' | 'viewer' | 'plugin'
+export type SandboxFrameMode = 'default' | 'strict' | 'viewer'
 
 /**
- * Static sandbox shell paths of the web clients (without .html suffix). Hosted and relay pages use
- * them all; the direct port has only the plugin's, which cards of agents' replies are shown in too.
+ * Static sandbox shell paths of the web clients (without .html suffix).
  */
 export const SANDBOX_FRAME_PATHS: Readonly<Record<SandboxFrameMode, string>> = {
   default: '/_kettu/frame',
   strict: '/_kettu/frame-strict',
   viewer: '/_kettu/frame-viewer',
-  plugin: '/_kettu/frame-plugin',
 }
 
 /** Static asset path prefix for built-in typed viewers (document and slides). */
@@ -136,13 +131,11 @@ export function sandboxFrameCsp(mode: SandboxFrameMode): string {
 }
 
 /**
- * What a shell answers with, besides its type and length. A plugin's page is refused every
- * connection, WebRTC's too, which its own document cannot ask for; an artifact's is not.
+ * What a shell answers with, besides its type and length.
  */
 export function sandboxFrameHeaders(mode: SandboxFrameMode): Record<string, string> {
   return {
     'Content-Security-Policy': sandboxFrameCsp(mode),
-    ...(mode === 'plugin' ? NO_CONNECTIONS : {}),
     ...NO_LINK_LOOKUPS,
     'Permissions-Policy': ARTIFACT_PERMISSIONS_POLICY,
     'X-Content-Type-Options': 'nosniff',

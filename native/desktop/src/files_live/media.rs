@@ -130,14 +130,6 @@ impl OfficeDoc {
             Self::Pptx(_) => OfficeArtifactFormat::Pptx,
         }
     }
-
-    pub(crate) fn size(&self) -> u64 {
-        match self {
-            Self::Docx(d) => d.size,
-            Self::Xlsx(x) => x.size,
-            Self::Pptx(p) => p.size,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]

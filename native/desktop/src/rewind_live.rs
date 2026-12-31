@@ -2156,6 +2156,7 @@ impl Workbench {
         // Read back persisted or updated `.rewound` state on initial open, reconnect,
         // or history changes without polling during streaming.
         let needs_sync = ready
+            && !self.native_host()
             && !session.running
             && !self.live_rewind.is_mutating(index, &session_key)
             && self

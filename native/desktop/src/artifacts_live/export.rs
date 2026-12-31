@@ -6,7 +6,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use gpui::{ClipboardItem, Context, PathPromptOptions, Window};
+use gpui::{ClipboardItem, Context, PathPromptOptions};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -16,7 +16,6 @@ use crate::{
         ArtifactContent, LiveKind, artifact_error_label, format_bytes_short, frame_window,
     },
     base64::decode_base64,
-    market_live::slots::Entry as SlotEntry,
     ui::Theme,
 };
 
@@ -607,7 +606,6 @@ impl Workbench {
         if self.live.is_none()
             || !self.services_ready()
             || self.live_artifacts.export_in_flight.is_some()
-            || self.live_export.is_busy()
         {
             return;
         }
@@ -647,101 +645,6 @@ impl Workbench {
             self.live_artifacts.export_error = None;
             self.live_artifacts.export_notice = None;
             cx.notify();
-        }
-    }
-
-    /// Exports the currently open artifact through a plugin's `export.format` slot.
-    pub(crate) fn request_live_artifact_plugin_export(
-        &mut self,
-        entry: SlotEntry,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.live.is_none()
-            || !self.services_ready()
-            || self.live_artifacts.export_in_flight.is_some()
-            || self.live_export.is_busy()
-        {
-            return;
-        }
-        if self.plugin_needs_setup(&entry.plugin_id) {
-            self.navigate(Page::Marketplace, window, cx);
-            self.open_market_views(entry.plugin_id, window, cx);
-            return;
-        }
-        let Some(detail) = self.live_artifacts.detail.as_ref() else {
-            return;
-        };
-        if detail.summary.deleted_at.is_some() {
-            return;
-        }
-        let artifact_id = detail.summary.id.clone();
-        let version = detail.version;
-        let title = if detail.title.trim().is_empty() {
-            detail.summary.title.clone()
-        } else {
-            detail.title.clone()
-        };
-        match (&detail.summary.kind, &detail.content) {
-            (
-                LiveKind::Document,
-                ArtifactContent::Document {
-                    markdown,
-                    truncated: false,
-                    ..
-                },
-            ) => {
-                let text = markdown.clone();
-                self.dispatch_artifact_plugin_export_text(
-                    entry,
-                    artifact_id,
-                    version,
-                    title,
-                    "document",
-                    text,
-                    cx,
-                );
-            }
-            (LiveKind::Document, ArtifactContent::Document { .. }) => {
-                self.request_artifact_source_for_plugin_export(
-                    entry,
-                    artifact_id,
-                    version,
-                    title,
-                    "document",
-                    crate::export::ArtifactSourceFetch::ExportMd,
-                    cx,
-                );
-            }
-            (LiveKind::Sheet, ArtifactContent::Sheet { .. }) => {
-                let sheet = self.live_artifacts.selected_sheet;
-                self.request_artifact_source_for_plugin_export(
-                    entry,
-                    artifact_id,
-                    version,
-                    title,
-                    "sheet",
-                    crate::export::ArtifactSourceFetch::ExportCsv { sheet },
-                    cx,
-                );
-            }
-            (LiveKind::Web, ArtifactContent::Web(web)) => {
-                let path = if web.entry_path.trim().is_empty() {
-                    "index.html".to_owned()
-                } else {
-                    web.entry_path.clone()
-                };
-                self.request_artifact_source_for_plugin_export(
-                    entry,
-                    artifact_id,
-                    version,
-                    title,
-                    "page",
-                    crate::export::ArtifactSourceFetch::ReadFile { path },
-                    cx,
-                );
-            }
-            _ => {}
         }
     }
 

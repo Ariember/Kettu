@@ -10,7 +10,7 @@ import {
   type BotChangeFailReason,
   type BotGrantLevel,
 } from '@shared/bots'
-import type { BotChannelReplyLength } from '@shared/plugin-bot-channels'
+import type { BotChannelReplyLength } from '@shared/bots'
 import type { UserContent } from '@shared/thread'
 import { cutText } from '@shared/whole-text'
 import { HostError, invalidParams } from '../errors'

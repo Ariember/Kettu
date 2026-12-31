@@ -266,7 +266,7 @@ fn render_webhook_list(this: &Workbench, view: &Snapshot, cx: &mut Context<Workb
             pill_badge(t.tr("In use", "在用"), t.c("success-tint"), t.c("success"))
         };
         list = list.child(
-            row()
+            crate::ui::test_target(row(), &format!("bot-webhook-row-{index}"))
                 .id(("bot-webhook-row", index))
                 .py(px(8.))
                 .px(px(8.))
@@ -1609,7 +1609,7 @@ fn render_webhook_detail(
         .filter(|e| e.webhook_index == index && e.field == WebhookEditField::Name);
 
     let enabled = hook.enabled;
-    let header = row()
+    let header = crate::ui::test_target(row(), "bot-webhook-detail")
         .flex_wrap()
         .justify_between()
         .gap(px(8.))

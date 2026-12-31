@@ -31,35 +31,17 @@ impl Workbench {
                 )
             }
             Section::Status => {
-                let plugin_count = self.board.plugin_status.len();
-                let ref_count = count.saturating_sub(plugin_count);
-                if plugin_count == 0 {
-                    format!(
-                        "{count} {}",
-                        t.tr(
-                            if count == 1 {
-                                "reference"
-                            } else {
-                                "references"
-                            },
-                            "条引用"
-                        )
+                format!(
+                    "{count} {}",
+                    t.tr(
+                        if count == 1 {
+                            "reference"
+                        } else {
+                            "references"
+                        },
+                        "条引用"
                     )
-                } else if ref_count == 0 {
-                    format!(
-                        "{plugin_count} {}",
-                        t.tr(
-                            if plugin_count == 1 {
-                                "status item"
-                            } else {
-                                "status items"
-                            },
-                            "条状态"
-                        )
-                    )
-                } else {
-                    format!("{count} {}", t.tr("items", "条状态"))
-                }
+                )
             }
             _ if self.board.section_history_only(id) => {
                 format!("{count} {}", t.tr("ended", "条历史"))
@@ -88,10 +70,7 @@ impl Workbench {
         let open = self.board.open(id);
         let first = self.board.visible.first() == Some(&id) && self.board.plan.is_none();
         let multi = self.board.visible.len() > 1;
-        let dot = if waiting_len > 0
-            || (id == Section::Git && self.board.project.behind > 0)
-            || (id == Section::Status && self.board.plugin_status_attention && !failed)
-        {
+        let dot = if waiting_len > 0 || (id == Section::Git && self.board.project.behind > 0) {
             Some(t.c("attention-dot"))
         } else if (matches!(id, Section::Agents | Section::Terminals) && shown_len > 0)
             || (id == Section::Git
@@ -321,9 +300,6 @@ impl Workbench {
         let open = self.board.drawer_open(id);
         let label = match id {
             Section::Artifacts => t.tr("More artifacts", "展开其余产物"),
-            Section::Status if !self.board.plugin_status_history.is_empty() => {
-                t.tr("More", "展开其余")
-            }
             Section::Status => t.tr("More references", "展开其余引用"),
             _ => t.tr("Ended", "已结束"),
         };

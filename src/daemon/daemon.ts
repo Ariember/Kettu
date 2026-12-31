@@ -4,11 +4,7 @@
 
 import { resolveCliAgentsSettings } from '@shared/cli-agents'
 import { resolveExternalMcpSettings } from '@shared/external-mcp'
-import {
-  isOwnRelaySyncBackendId,
-  parseOwnRelaySyncBackendId,
-  type ConfigSyncBackendOption,
-} from '@shared/config-sync'
+import { isOwnRelaySyncBackendId, parseOwnRelaySyncBackendId } from '@shared/config-sync'
 import { bundleForDevice, ReportShelf } from '@shared/log/report-bundle'
 import { watch, type FSWatcher } from 'node:fs'
 import { chmod, mkdir, readdir, rm } from 'node:fs/promises'
@@ -34,8 +30,6 @@ import {
 import type { DiagnosticsStatus } from '@shared/remote/host-admin'
 import { matchLocale, resolveLocale } from '@shared/locale'
 import type { MarketAccount, MarketCall } from '@shared/market-publish'
-import { parsePluginSyncBackendId } from '@shared/plugin-sync'
-import { PLUGIN_THEMES_FILE } from '@shared/plugin-themes'
 import { addressKey, MAX_OWN_ADDRESSES } from '@shared/remote/address'
 import { deviceId } from '@shared/remote/device'
 import { normalizeHostDisplayName } from '@shared/remote/hosts'
@@ -99,11 +93,9 @@ import { findAccounts } from '../host-services/sharing/cloudflare'
 import { SharingStore } from '../host-services/sharing/store'
 import { KettuCloudSyncBackend } from '../host-services/sync/cloud-backend'
 import { DesktopLocalSyncAdapter } from '../host-services/sync/local-adapter'
-import { createInstalledPluginSyncBackend } from '../host-services/sync/plugin-backend'
 import { hasNetwork } from '../host-services/sync/auto-sync'
 import { ConfigSyncService, resolveOwnRelaySyncConfigs } from '../host-services/sync/service'
 import {
-  readPluginThemes,
   readThemeFolder,
   setThemeAppVersion,
   readThemeSources,
@@ -1306,11 +1298,6 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
           () => null,
           (error: unknown) => (error as Error).message,
         ),
-      pluginSecret: (pluginId, key, value) =>
-        marketKeys.setPluginSecret(pluginId, key, value).then(
-          () => null,
-          (error: unknown) => (error as Error).message,
-        ),
       botWebhookSecret: (entryId, value) =>
         marketKeys.setBotWebhookSecret(entryId, value).then(
           () => null,
@@ -1328,8 +1315,6 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         ),
       firstStart: (harnesses) => settings.firstStart(harnesses),
       agentUsed: (agentId) => settings.agentUsed(agentId),
-      pluginThemes: () => admin?.refreshThemes(),
-      pluginRecalls: (list) => void nativePlugins.applyRecalls(list),
       privateKey: identity.privateKey,
       deviceKey: deviceKey?.privateKey ?? null,
       devicePlatform,
@@ -1363,9 +1348,9 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
             'remote.devices': hosts?.remoteAccess().devices.length ?? null,
             'advanced.data-folder': options.dataPath,
           }),
-          beforeChange: async (patch, patchOptions) => {
+          beforeChange: async (patch) => {
             const validated = validateSettingsPatch(patch)
-            const merged = mergeSettings(settings.get(), validated, patchOptions)
+            const merged = mergeSettings(settings.get(), validated)
             await assertSafeScratchSettingsOnDisk(merged, validated, {
               userDataPath: settings.dataPath,
             })
@@ -1420,7 +1405,6 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       relayUnauthorized: (token) => relayToken?.unauthorized(token),
       syncPeerNotified: (notification) => configSync?.handleIncomingPeerNotification(notification),
       syncHandoffConfirm: (prompt) => configSync?.handleIncomingKeyHandoffConfirm(prompt),
-      pluginSyncBackendsChanged: () => void configSync?.onPluginBackendsChanged(),
       ownRelayCapsChanged: () => void configSync?.onAccountChanged(),
     })
     hosts = running
@@ -1500,33 +1484,25 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     const themesDir = path.join(options.dataPath, 'themes')
     const themeTweaksDir = path.join(options.dataPath, 'theme-tweaks')
     const sourcesFile = path.join(options.dataPath, 'theme-sources.json')
-    const pluginThemesFile = path.join(options.dataPath, PLUGIN_THEMES_FILE)
     setThemeAppVersion(options.version)
-    const [daemonThemeFolder, daemonThemeSources, daemonPluginThemes] = await Promise.all([
+    const [daemonThemeFolder, daemonThemeSources] = await Promise.all([
       readThemeFolder(themesDir),
       readThemeSources(sourcesFile),
-      readPluginThemes(pluginThemesFile),
     ])
     const daemonThemeTweaks = await readThemeTweaksFolder(
       themeTweaksDir,
-      (id) =>
-        daemonThemeFolder.installed.find((item) => item.id === id) ??
-        daemonPluginThemes.installed.find((item) => item.id === id) ??
-        null,
-      (id) =>
-        daemonThemeFolder.packageRoots?.get(id) ?? daemonPluginThemes.packageRoots?.get(id) ?? null,
+      (id) => daemonThemeFolder.installed.find((item) => item.id === id) ?? null,
+      (id) => daemonThemeFolder.packageRoots?.get(id) ?? null,
     )
     const themes = new ThemeStore(
       daemonThemeFolder,
       daemonThemeSources,
-      daemonPluginThemes,
       settings.get().appearance.colorTheme || BUILTIN_THEME_ID,
       {
         dir: themesDir,
         tweaksDir: themeTweaksDir,
         initialTweaks: daemonThemeTweaks,
         sourcesFile,
-        pluginFile: pluginThemesFile,
         market: {
           call: daemonMarketCall,
           cloudEnabled: daemonMarketCatalogOn,
@@ -1712,16 +1688,6 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       ensureOwnRelaySyncCapabilities: async () => {
         await running.ensureOwnRelayCapabilities()
       },
-      listPluginBackends: (): ConfigSyncBackendOption[] =>
-        running.listPluginSyncBackends().map((backend) => ({
-          id: backend.id,
-          name: backend.name,
-          kind: 'plugin',
-          pluginId: backend.pluginId,
-          settingsRevision: backend.settingsRevision,
-          ...(backend.description ? { description: backend.description } : {}),
-          requiresPro: false,
-        })),
       createBackend: (backendId) => {
         if (backendId === 'kettu-cloud') {
           if (!accountBase) throw new Error('Account service URL is not configured')
@@ -1743,13 +1709,6 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
             getAccessToken: own.getAccessKey,
             deviceId: resolvedDaemonDeviceId,
             fetch: own.fetch,
-          })
-        }
-        if (parsePluginSyncBackendId(backendId)) {
-          return createInstalledPluginSyncBackend({
-            backendId,
-            availableBackends: running.listPluginSyncBackends(),
-            invoke: (call) => running.invokePluginSyncBackend(call),
           })
         }
         throw new Error(`Unsupported sync storage backend: ${backendId}`)

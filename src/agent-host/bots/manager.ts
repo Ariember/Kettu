@@ -98,14 +98,11 @@ import {
   type BotAvatar,
   type BotAuthorizedHost,
   type BotChannelBinding,
-  type BotChannelBindingPatch,
   type BotPausedCall,
   BOT_PAUSED_CALL_KEEP_MS,
   BOT_PAUSED_CALLS_KEPT,
   type BotChat,
   type BotChatStart,
-  type BotChannelConfig,
-  type BotChannelView,
   type BotChanges,
   type BotCheckFolderResult,
   type BotCreatedBy,
@@ -121,7 +118,6 @@ import {
   type BotMoveBundle,
   type BotMoveFile,
   type BotMoveInResult,
-  type BotPairingCode,
   type BotProposerInfo,
   type BotRemoteAnswer,
   type BotRemoteCall,
@@ -215,7 +211,6 @@ import {
   withRolePatch,
   type BotAskedIn,
 } from '@shared/bot-channel-roles'
-import { pluginOfStarter } from '@shared/plugin-caller'
 import {
   isRankedHarness,
   KETTU_ALLOW_BOT_MCP_OPTION_ID,
@@ -270,6 +265,10 @@ import { matchServiceTier, offeredServiceTierMeta } from '../started-options'
 import type { SessionStart } from '../turn-origin'
 import { BotChannelManager } from './channels/manager'
 import type {
+  BotChannelBindingPatch,
+  BotChannelConfig,
+  BotChannelView,
+  BotPairingCode,
   ChannelOutboundAuditEntry,
   ChannelPairedTarget,
   ChannelSendResult,
@@ -390,7 +389,7 @@ import type {
   BotReworkRearmHandle,
   BotWebhookDeps,
 } from './manager-deps'
-import { NO_CHANNEL_PLUGINS, memoryCredentials, channelError } from './channel-errors'
+import { NO_BOT_CHANNELS, memoryCredentials, channelError } from './channel-errors'
 import {
   makeId,
   chatTitleForAgent,
@@ -1033,15 +1032,9 @@ export class BotManager {
       locale: () => this.deps.locale?.() ?? this.deps.settings().locale ?? 'en',
       bots: () => [...this.bots.values()],
       botById: (botId) => this.bots.get(botId),
-      plugins: deps.channelPlugins ?? NO_CHANNEL_PLUGINS,
+      transport: deps.channelTransport ?? NO_BOT_CHANNELS,
       credentials: deps.channelCredentials ?? memoryCredentials(),
       lists: this.storage.records,
-      ...(deps.legacyChannelSettings ? { legacy: deps.legacyChannelSettings } : {}),
-      enableChannel: async (botId, channelKey) => {
-        await this.emitBotChanged(
-          await this.setChannelBinding(botId, channelKey, { enabled: true }),
-        )
-      },
       onAuthorizedMessage: (msg) => this.channelInbound.take(msg),
       onStatusCommand: (botId, toOwner) => this.formatStatusCommand(botId, toOwner),
       onStopCommand: (botId, where) => this.channelInbound.stop(botId, where),
@@ -1049,7 +1042,7 @@ export class BotManager {
         const bot = this.bots.get(botId)
         if (bot) void this.emitBotChanged(bot)
       },
-      onChannelsChanged: (channels) => this.deps.emit({ type: 'bot.channelsChanged', channels }),
+      onChannelsChanged: () => {},
       log: deps.log,
       now: deps.now,
     })
@@ -2969,11 +2962,7 @@ export class BotManager {
         botId: ref.botId,
       }
     }
-    // A plugin hands on what the session it works for right now asked for.
-    const forOutside =
-      pluginOfStarter(sessionId) !== null &&
-      this.deps.sessions.turnOrigin?.(sessionId) === 'outside'
-    return { origin: forOutside ? 'outside' : 'owner', chain: [], botId: null }
+    return { origin: 'owner', chain: [], botId: null }
   }
 
   /**
@@ -3690,13 +3679,6 @@ export class BotManager {
     } catch {
       return null
     }
-  }
-
-  /** The level of a plugin's job: how far its own sessions may go; reading for anything else. */
-  private async pluginLevel(starterId: string, agentId: AgentId): Promise<BotGrantLevel> {
-    const plugin = pluginOfStarter(starterId)
-    if (plugin === null) return 'read'
-    return grantLevelOfModeRank((await this.deps.sessions.pluginCeiling?.(plugin, agentId)) ?? 1)
   }
 
   /**
@@ -4845,7 +4827,6 @@ export class BotManager {
       bots,
       requests: requests.map(projectRequestForClient),
       olderRequests: older,
-      channels: this.channels.listChannels(),
     }
   }
 
@@ -7178,13 +7159,13 @@ export class BotManager {
     }
   }
 
-  /** Lists all installed plugin Bot channels with shared config and live connection state. */
+  /** Lists all registered Bot channels with shared config and live connection state. */
   async listChannels(): Promise<BotChannelView[]> {
     await this.load()
     return this.channels.listChannels()
   }
 
-  /** Updates host-level shared config for an installed plugin Bot channel. */
+  /** Updates host-level shared config for a registered Bot channel. */
   async configureChannel(
     channelKey: string,
     config: Partial<BotChannelConfig>,
@@ -7200,7 +7181,7 @@ export class BotManager {
     }
   }
 
-  /** Updates a single Bot's entry on an installed channel plugin: on or off, replies, ceiling, agent, project. */
+  /** Updates a single Bot's entry on a channel: on or off, replies, ceiling, agent, project. */
   async bindChannel(
     botId: string,
     channelKey: string,
@@ -7349,7 +7330,7 @@ export class BotManager {
   }
 
   /**
-   * Runs a channel plugin's `botChannel.test` hook: on a Bot's own connection when `botId` is
+   * Runs a channel's `botChannel.test` hook: on a Bot's own connection when `botId` is
    * given, else on a shared app's settings.
    */
   async testChannel(
@@ -9420,14 +9401,13 @@ export class BotManager {
    */
   private async computeHandoffCallerContext(
     sessionId: string,
-    targetAgentId: Bot['agentId'],
+    _targetAgentId: Bot['agentId'],
     outsideLevel: BotGrantLevel | null,
   ) {
     const sourceMainBotId = this.botIdOfChat(sessionId)
     const sourceMainBot = sourceMainBotId ? this.bots.get(sourceMainBotId) : undefined
     const ctx = await resolveHandoffCallerContext({
       sessionId,
-      targetAgentId,
       outsideLevel,
       sourceMainBot,
       sourceWorkRequest: sourceMainBotId ? undefined : this.findRequestBySession(sessionId),
@@ -9435,7 +9415,6 @@ export class BotManager {
       workspaceBaseLevel: (bot, sid) => this.workspaceBaseLevel(bot, sid),
       starterRank: (sid) => this.safeStarterRank(sid),
       nativeCallerLevel: (sid) => this.safeNativeCallerLevel(sid),
-      pluginLevel: (sid, agentId) => this.pluginLevel(sid, agentId),
       sessionTitle: (sid) => this.deps.sessions.sessionTitle?.(sid),
     })
     return {

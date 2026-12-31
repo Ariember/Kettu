@@ -1,5 +1,5 @@
 // Kettu's built-in Marketplace extension tools: read-only discovery & inventory plus tiered
-// install and toggle for Plugins, Skills, and Themes, with inline Undo and confirmation cards.
+// install and toggle for Skills and Themes, with inline Undo and confirmation cards.
 
 import type { CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js'
 import type { AgentStatus } from '@shared/agent-host'
@@ -8,7 +8,7 @@ import { CONTROL_WAIT_MS } from '@shared/control'
 import type { HostThemeSummary } from '@shared/host-control'
 import type { CommunityDirectory, CommunityItem, CommunityListing } from '@shared/market-community'
 import { kettuId, listingIdOf } from '@shared/market-community'
-import { LISTING_ID, type ListingVisibility, type PublishableKind } from '@shared/market-publish'
+import { LISTING_ID, type PublishableKind } from '@shared/market-publish'
 import {
   catalogSkillId,
   displayTitle,
@@ -21,15 +21,6 @@ import {
   type SkillSource,
 } from '@shared/marketplace'
 import { asksBeforeGetting, skillTrust } from '@shared/marketplace-get'
-import {
-  missingSettings,
-  permissionRisk,
-  pluginState,
-  type InstalledKettuPlugin,
-  type PluginSource,
-} from '@shared/plugins'
-import { allowanceRows, allowanceText } from '@shared/plugin-allowances'
-import { pluginOfCaller } from '@shared/plugin-caller'
 import type { ThemeMarketplaceInstallResult } from '@shared/themes'
 import type {
   ExtensionChangeEntry,
@@ -37,13 +28,11 @@ import type {
   ExtensionInstallPreview,
   ExtensionKind,
   ExtensionRestore,
-  ExtensionRiskLevel,
   ExtensionSwitchItem,
   ExtensionTrust,
 } from '@shared/thread'
 import type { Caller } from '../artifacts/tools'
 import type { GateAction, GateDecision } from '../permission-gates'
-import type { AgentApproval, AgentCall } from '../workflow/agent-approval'
 import { botToolOf } from '@shared/bot-tools'
 import { EVERYONE_ARG, givenText, type BotAdds, type BotAddTarget } from './bot-adds'
 import {
@@ -54,14 +43,6 @@ import {
   UNKNOWN_RISK_NOTE,
   communityTrust,
 } from './extension-search'
-import {
-  AUTHORING_TOOL_NAMES,
-  AUTHORING_TOOLS,
-  AuthoringRefusal,
-  PluginAuthoring,
-  RELOAD_PLUGIN,
-  type PluginAuthoringDeps,
-} from './plugin-authoring'
 import { githubSource } from './tarball'
 
 export const SEARCH_MARKETPLACE = 'search_marketplace'
@@ -74,7 +55,6 @@ export const EXTENSION_TOOL_NAMES: readonly string[] = [
   LIST_EXTENSIONS,
   INSTALL_EXTENSION,
   SWITCH_EXTENSION,
-  ...AUTHORING_TOOL_NAMES,
 ]
 
 export const EXTENSION_ASKING_TOOLS: readonly string[] = [INSTALL_EXTENSION, SWITCH_EXTENSION]
@@ -103,7 +83,7 @@ export const EXTENSION_TOOLS: Tool[] = [
     name: SEARCH_MARKETPLACE,
     title: 'Search the Kettu Marketplace',
     description:
-      'Searches Kettu Marketplace listings (plugins, skills, themes, and MCP servers) and the ' +
+      'Searches Kettu Marketplace listings (skills, themes, and MCP servers) and the ' +
       'built-in Skill repositories. Read-only; never asks. Returns item ids, publishers, trust ' +
       'badges, installed state, and risk summaries, `unknown` where a listing does not say what it ' +
       'runs. Falls back to built-in/cached catalogs when ' +
@@ -119,7 +99,7 @@ export const EXTENSION_TOOLS: Tool[] = [
         },
         kind: {
           type: 'string',
-          enum: ['plugin', 'skill', 'theme', 'mcp'],
+          enum: ['skill', 'theme', 'mcp'],
           description: 'Filter to one extension kind; omit to search across all kinds.',
         },
         source: {
@@ -142,16 +122,15 @@ export const EXTENSION_TOOLS: Tool[] = [
     name: LIST_EXTENSIONS,
     title: 'List installed extensions',
     description:
-      'Lists Kettu Plugins, Skills (including built-in kettu-* skills), and Themes installed on ' +
-      'this host, with enabled state, runtime tier, source, status, missing required setting keys ' +
-      '(never secret values), toolAgents, item counts, and held update flags. Read-only; never asks.',
+      'Lists Skills (including built-in kettu-* skills) and Themes installed on this host, with ' +
+      'enabled state and source. Read-only; never asks.',
     inputSchema: {
       type: 'object',
       properties: {
         kind: {
           type: 'string',
-          enum: ['plugin', 'skill', 'theme'],
-          description: 'Filter to one kind; omit to return plugins, skills, and themes together.',
+          enum: ['skill', 'theme'],
+          description: 'Filter to one kind; omit to return skills and themes together.',
         },
       },
       additionalProperties: false,
@@ -162,12 +141,11 @@ export const EXTENSION_TOOLS: Tool[] = [
     name: INSTALL_EXTENSION,
     title: 'Install a Marketplace extension',
     description:
-      'Installs one Kettu Plugin, Skill, or Theme per call. ' +
+      'Installs one Skill or Theme per call. ' +
       `${PROMPT_INJECTION_GUARD} ` +
-      'Low-risk Marketplace items (themes, skills from a trusted source without allowed-tools, and ' +
-      'content-only Tier 1 plugins that let agents do nothing without asking) install directly with inline Undo in interactive sessions when ' +
-      'Strict permissions is off. Skills with allowed-tools or from the community, plugins with a ' +
-      'script, MCP servers or skills with allowed-tools, Tier 3 native binaries, external GitHub/local sources, or calls under ' +
+      'Low-risk Marketplace items (themes and skills from a trusted source without allowed-tools) ' +
+      'install directly with inline Undo in interactive sessions when Strict permissions is off. ' +
+      'Skills with allowed-tools or from the community, external GitHub/local sources, or calls under ' +
       'Strict permissions / read-only / plan / delegated sessions always wait for a confirmation ' +
       `card. Never passes secrets. ${WAITS}`,
     inputSchema: {
@@ -175,7 +153,7 @@ export const EXTENSION_TOOLS: Tool[] = [
       properties: {
         kind: {
           type: 'string',
-          enum: ['plugin', 'skill', 'theme'],
+          enum: ['skill', 'theme'],
           description: 'Kind of extension to install.',
         },
         id: {
@@ -191,7 +169,7 @@ export const EXTENSION_TOOLS: Tool[] = [
           minLength: 1,
           maxLength: SOURCE_CHARS,
           description:
-            'External GitHub URL or local folder path on this host (plugin or skill only; always ' +
+            'External GitHub URL or local folder path on this host (skill only; always ' +
             'requires user confirmation). Mutually exclusive with id.',
         },
         activate: {
@@ -217,12 +195,11 @@ export const EXTENSION_TOOLS: Tool[] = [
     name: SWITCH_EXTENSION,
     title: 'Switch or configure installed extensions',
     description:
-      'Atomically turns installed plugins or skills on/off, changes their target agents, or ' +
+      'Atomically turns installed skills on/off, changes their target agents, or ' +
       'switches the active Oinas color theme (1 to 20 changes per call). ' +
       `${PROMPT_INJECTION_GUARD} ` +
       'Applies directly with inline Undo in interactive sessions when Strict permissions is off; ' +
-      'otherwise waits for a confirmation card. Enabling a plugin never applies a held permission ' +
-      `update. Does not uninstall extensions. ${WAITS}`,
+      `otherwise waits for a confirmation card. Does not uninstall extensions. ${WAITS}`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -235,18 +212,18 @@ export const EXTENSION_TOOLS: Tool[] = [
             properties: {
               kind: {
                 type: 'string',
-                enum: ['plugin', 'skill', 'theme'],
+                enum: ['skill', 'theme'],
                 description: 'Extension kind.',
               },
               id: {
                 type: 'string',
                 minLength: 1,
                 maxLength: ID_CHARS,
-                description: 'Installed extension id (or skill/plugin name from list_extensions).',
+                description: 'Installed extension id (or skill name from list_extensions).',
               },
               enabled: {
                 type: 'boolean',
-                description: 'Plugin or skill only: true to turn on, false to turn off.',
+                description: 'Skill only: true to turn on, false to turn off.',
               },
               agents: {
                 oneOf: [
@@ -257,8 +234,7 @@ export const EXTENSION_TOOLS: Tool[] = [
                     maxItems: 50,
                   },
                 ],
-                description:
-                  'Plugin (toolAgents) or managed skill only: "all" or list of agent ids.',
+                description: 'Managed skill only: "all" or list of agent ids.',
               },
               use: {
                 type: 'boolean',
@@ -277,7 +253,6 @@ export const EXTENSION_TOOLS: Tool[] = [
     },
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   },
-  ...AUTHORING_TOOLS,
 ]
 
 const NAMES = new Set(EXTENSION_TOOL_NAMES)
@@ -293,7 +268,7 @@ export type ExtensionAsk = Pick<ExtensionChangeEntry, 'action' | 'install' | 'it
 export type ExtensionAnswer =
   { decision: 'confirm' } | { decision: 'decline' | 'expired' | 'ended' }
 
-export interface ExtensionToolsDeps extends PluginAuthoringDeps {
+export interface ExtensionToolsDeps {
   /** Queries the Kettu Marketplace community directory (public + user's private listings). */
   searchCommunity(query: { q?: string; kind?: PublishableKind }): Promise<CommunityDirectory>
   /** Reads a single Marketplace listing metadata page without downloading files. */
@@ -304,13 +279,6 @@ export interface ExtensionToolsDeps extends PluginAuthoringDeps {
   searchMcpCatalog(query?: string): Promise<{ items: CatalogServer[]; error: string | null }>
   /** Installed MCP servers (used only for marking `installed` in `search_marketplace`). */
   mcpServers(): readonly MarketServer[]
-
-  /** Removes a plugin (used only by Undo of a newly installed plugin). */
-  uninstallPlugin(id: string): Promise<void>
-  /** Enables or disables an installed plugin (never applies held updates). */
-  setPluginEnabled(id: string, enabled: boolean): Promise<InstalledKettuPlugin>
-  /** Sets the agents a plugin's tools go to. */
-  setPluginToolAgents(id: string, agents: 'all' | readonly AgentId[]): Promise<InstalledKettuPlugin>
 
   /** Installed managed skills from settings. */
   listSkills(): readonly MarketSkill[]
@@ -349,25 +317,16 @@ export interface ExtensionToolsDeps extends PluginAuthoringDeps {
   directAccess(sessionId: string): boolean
   /**
    * Kettu's shared gate for the session (`gateFor`): `allow` applies every extension install and
-   * switch directly (Full access and Auto), and approves the workflows a plugin brings when it
-   * allows `workflow.approve`; `default` keeps the rules of `directAccess`.
+   * switch directly (Full access and Auto); `default` keeps the rules of `directAccess`.
    */
   gate?(sessionId: string, action: GateAction): GateDecision
+  fullAccess?(sessionId: string): boolean
   /** Installs in a Bot's session, which are for that Bot alone. */
   bots?: BotAdds
   /** Whether a folder is of the session's own making, so a skill in it is one its Bot wrote. */
   wroteIn?(sessionId: string, folder: string): boolean
   /** True when the caller is a Bot work session (write tools are refused). */
   isBotWork?(sessionId: string): boolean
-  /**
-   * Approves the workflows a plugin just installed brought, when Kettu's gate let the call approve
-   * workflows, and records each in the thread; otherwise they wait for the user's approval.
-   */
-  approvePluginWorkflows?(
-    call: AgentCall,
-    workflowIds: readonly string[],
-    version: string | null,
-  ): Promise<AgentApproval>
   /** Records a directly applied extension change in the thread with Undo snapshot. */
   recorded(
     sessionId: string,
@@ -491,12 +450,6 @@ function extractListingId(raw: string): string | null {
   return LISTING_ID.test(raw) ? raw : null
 }
 
-function pluginRuntimeTier(contents: { native?: boolean; script: unknown | null }): 1 | 2 | 3 {
-  if (contents.native === true) return 3
-  if (contents.script !== null) return 2
-  return 1
-}
-
 function agentsEqual(a: 'all' | readonly AgentId[], b: 'all' | readonly AgentId[]): boolean {
   if (a === 'all' || b === 'all') return a === b
   if (a.length !== b.length) return false
@@ -526,11 +479,8 @@ function formatThemeInstallError(code: string): string {
 
 export class ExtensionTools {
   private readonly jobs = new Map<string, CardJob[]>()
-  private readonly authoring: PluginAuthoring
 
-  constructor(private readonly deps: ExtensionToolsDeps) {
-    this.authoring = new PluginAuthoring(deps)
-  }
+  constructor(private readonly deps: ExtensionToolsDeps) {}
 
   /** Whether any Marketplace extension approval cards are currently pending. */
   hasPending(): boolean {
@@ -559,8 +509,7 @@ export class ExtensionTools {
         case LIST_EXTENSIONS:
           return await this.list(input)
       }
-      const authors = AUTHORING_TOOL_NAMES.includes(name)
-      if (!authors && !EXTENSION_ASKING_TOOLS.includes(name)) {
+      if (!EXTENSION_ASKING_TOOLS.includes(name)) {
         throw new Error(`Unknown tool ${name}`)
       }
       if (this.deps.isBotWork?.(caller.sessionId) && !this.passes(caller.sessionId)) {
@@ -569,7 +518,6 @@ export class ExtensionTools {
             "request to the Bot's main conversation so the user can approve it.",
         )
       }
-      if (authors) return await this.authoring.call(caller, name, input)
       const key = `${name}:${stable(input ?? {})}`
       const waiting = this.jobs.get(caller.sessionId)?.find((job) => job.key === key)
       if (waiting) return await this.follow(caller.sessionId, waiting, deadline)
@@ -605,7 +553,7 @@ export class ExtensionTools {
 
       return await this.open(caller.sessionId, key, plan)
     } catch (error) {
-      if (error instanceof Refusal || error instanceof AuthoringRefusal) {
+      if (error instanceof Refusal) {
         return failed(error.message)
       }
       throw error
@@ -620,32 +568,15 @@ export class ExtensionTools {
     if (restore.length === 0) return
 
     // Phase 1: verify every restore item still stands before mutating anything.
-    const needsPlugins = restore.some(
-      (r) =>
-        r.kind === 'uninstall_plugin' || r.kind === 'plugin_enabled' || r.kind === 'plugin_agents',
-    )
     const needsThemes = restore.some(
       (r) => r.kind === 'uninstall_theme' || r.kind === 'theme_active',
     )
-    const plugins = needsPlugins ? await this.deps.listPlugins() : []
     const themeState = needsThemes ? await this.deps.listThemes() : null
     const skills = this.deps.listSkills()
     const disabledBuiltin = new Set(this.deps.disabledBuiltinSkills())
 
     for (const item of restore) {
       switch (item.kind) {
-        case 'uninstall_plugin': {
-          const plugin = plugins.find((p) => p.id === item.pluginId)
-          if (!plugin) {
-            throw new ExtensionStaleUndo('The installed plugin is no longer present.')
-          }
-          if (plugin.updatedAt !== item.installedAt) {
-            throw new ExtensionStaleUndo(
-              `${plugin.contents.title} was changed since it was installed, so nothing was undone.`,
-            )
-          }
-          break
-        }
         case 'uninstall_skill': {
           const skill = skills.find((s) => s.id === item.skillId)
           if (!skill) {
@@ -666,31 +597,6 @@ export class ExtensionTools {
           if (item.previousThemeId !== null && themeState?.chosen !== item.themeId) {
             throw new ExtensionStaleUndo(
               `${theme.name} is no longer the active theme, so nothing was undone.`,
-            )
-          }
-          break
-        }
-        case 'plugin_enabled': {
-          const plugin = plugins.find((p) => p.id === item.pluginId)
-          if (!plugin) {
-            throw new ExtensionStaleUndo('A plugin this change switched is no longer installed.')
-          }
-          if (plugin.enabled !== item.to) {
-            throw new ExtensionStaleUndo(
-              `${plugin.contents.title} was changed again since, so nothing was undone.`,
-            )
-          }
-          break
-        }
-        case 'plugin_agents': {
-          const plugin = plugins.find((p) => p.id === item.pluginId)
-          if (!plugin) {
-            throw new ExtensionStaleUndo('A plugin this change switched is no longer installed.')
-          }
-          const current = plugin.toolAgents ?? 'all'
-          if (!agentsEqual(current, item.to)) {
-            throw new ExtensionStaleUndo(
-              `${plugin.contents.title} was changed again since, so nothing was undone.`,
             )
           }
           break
@@ -752,9 +658,6 @@ export class ExtensionTools {
 
     for (const item of restore) {
       switch (item.kind) {
-        case 'uninstall_plugin':
-          await this.deps.uninstallPlugin(item.pluginId)
-          break
         case 'uninstall_skill':
           skillsToRemove.push(item.skillId)
           break
@@ -763,12 +666,6 @@ export class ExtensionTools {
             await this.deps.setActiveTheme(item.previousThemeId)
           }
           await this.deps.removeTheme(item.themeId)
-          break
-        case 'plugin_enabled':
-          await this.deps.setPluginEnabled(item.pluginId, item.from)
-          break
-        case 'plugin_agents':
-          await this.deps.setPluginToolAgents(item.pluginId, item.from)
           break
         case 'skill_enabled':
         case 'skill_agents':
@@ -866,14 +763,8 @@ export class ExtensionTools {
     const o = fields(input, ['query', 'kind', 'source', 'limit'])
     const query = optionalText(o, 'query', QUERY_CHARS)
     const kind = o.kind as SearchResultItem['kind'] | undefined
-    if (
-      kind !== undefined &&
-      kind !== 'plugin' &&
-      kind !== 'skill' &&
-      kind !== 'theme' &&
-      kind !== 'mcp'
-    ) {
-      throw new Refusal('kind must be one of plugin, skill, theme, or mcp.')
+    if (kind !== undefined && kind !== 'skill' && kind !== 'theme' && kind !== 'mcp') {
+      throw new Refusal('kind must be one of skill, theme, or mcp.')
     }
     const source = o.source as 'official' | 'community' | 'mine' | undefined
     if (
@@ -897,20 +788,24 @@ export class ExtensionTools {
       limit = o.limit
     }
 
-    const [installedPlugins, themeState] = await Promise.all([
-      this.deps.listPlugins(),
-      this.deps.listThemes().catch(() => ({ chosen: 'kettu', themes: [] as HostThemeSummary[] })),
-    ])
-    const installedPluginListings = new Set(
-      installedPlugins
-        .filter((p) => p.source.kind === 'kettu')
-        .map((p) => (p.source as Extract<PluginSource, { kind: 'kettu' }>).id),
+    const themeState = await this.deps
+      .listThemes()
+      .catch(() => ({ chosen: 'kettu', themes: [] as HostThemeSummary[] }))
+    const installedSkillIds = new Set(
+      this.deps
+        .listSkills()
+        .filter((s) => s.source !== 'plugin')
+        .map((s) => s.id),
     )
-    const installedSkillIds = new Set(this.deps.listSkills().map((s) => s.id))
     const installedThemeListings = new Set(
       themeState.themes.map((t) => t.listingId).filter((id): id is string => Boolean(id)),
     )
-    const installedMcpIds = new Set(this.deps.mcpServers().map((s) => s.id))
+    const installedMcpIds = new Set(
+      this.deps
+        .mcpServers()
+        .filter((s) => s.source !== 'plugin')
+        .map((s) => s.id),
+    )
 
     const notes: string[] = []
     const items: SearchResultItem[] = []
@@ -957,13 +852,11 @@ export class ExtensionTools {
         if (source === 'mine' && trust !== 'private') continue
 
         const installed =
-          mappedKind === 'plugin'
-            ? installedPluginListings.has(entry.id)
-            : mappedKind === 'skill'
-              ? installedSkillIds.has(kettuId(entry.id))
-              : mappedKind === 'theme'
-                ? installedThemeListings.has(entry.id)
-                : installedMcpIds.has(kettuId(entry.id))
+          mappedKind === 'skill'
+            ? installedSkillIds.has(kettuId(entry.id))
+            : mappedKind === 'theme'
+              ? installedThemeListings.has(entry.id)
+              : installedMcpIds.has(kettuId(entry.id))
         const riskSummary = communityRiskSummary(entry)
         push({
           id: entry.id,
@@ -1092,67 +985,34 @@ export class ExtensionTools {
 
   private async list(input: unknown): Promise<CallToolResult> {
     const o = fields(input, ['kind'])
-    const kind = o.kind as ExtensionKind | undefined
-    if (kind !== undefined && kind !== 'plugin' && kind !== 'skill' && kind !== 'theme') {
-      throw new Refusal('kind must be one of plugin, skill, or theme.')
+    const kind = o.kind as Exclude<ExtensionKind, 'plugin'> | undefined
+    if (kind !== undefined && kind !== 'skill' && kind !== 'theme') {
+      throw new Refusal('kind must be one of skill or theme.')
     }
 
-    const wantPlugins = kind === undefined || kind === 'plugin'
     const wantSkills = kind === undefined || kind === 'skill'
     const wantThemes = kind === undefined || kind === 'theme'
 
-    const [rawPlugins, themeState] = await Promise.all([
-      wantPlugins ? this.deps.listPlugins() : Promise.resolve([] as InstalledKettuPlugin[]),
-      wantThemes
-        ? this.deps
-            .listThemes()
-            .catch(() => ({ chosen: 'kettu', themes: [] as HostThemeSummary[] }))
-        : Promise.resolve({ chosen: 'kettu', themes: [] as HostThemeSummary[] }),
-    ])
-
-    const plugins = rawPlugins.map((p) => {
-      const needsSetup = missingSettings(p).map((s) => s.key)
-      const source =
-        p.source.kind === 'kettu'
-          ? `kettu:${p.source.id}`
-          : p.source.kind === 'github'
-            ? p.source.url
-            : p.source.path
-      return {
-        id: p.id,
-        name: p.contents.name,
-        title: p.contents.title,
-        enabled: p.enabled,
-        runtimeTier: pluginRuntimeTier(p.contents),
-        source,
-        origin: p.origin,
-        status: pluginState(p),
-        needsSetup,
-        toolAgents: p.toolAgents ?? 'all',
-        counts: {
-          skills: p.contents.skills.length,
-          servers: p.contents.servers.length,
-          commands: p.contents.commands.length,
-          roles: p.contents.roles.length,
-          workflows: p.contents.workflows.length,
-          themes: p.contents.themes.length,
-          templates: p.contents.templates.length,
-        },
-        hasHeldUpdate: p.held !== null,
-      }
-    })
+    const themeState = wantThemes
+      ? await this.deps
+          .listThemes()
+          .catch(() => ({ chosen: 'kettu', themes: [] as HostThemeSummary[] }))
+      : { chosen: 'kettu', themes: [] as HostThemeSummary[] }
 
     const managedSkills = wantSkills
-      ? this.deps.listSkills().map((s) => ({
-          id: s.id,
-          name: s.name,
-          description: s.description,
-          enabled: s.on,
-          builtin: false,
-          source: s.source,
-          origin: s.origin,
-          agents: s.agents,
-        }))
+      ? this.deps
+          .listSkills()
+          .filter((s) => s.source !== 'plugin')
+          .map((s) => ({
+            id: s.id,
+            name: s.name,
+            description: s.description,
+            enabled: s.on,
+            builtin: false,
+            source: s.source,
+            origin: s.origin,
+            agents: s.agents,
+          }))
       : []
     const builtinSkills = wantSkills
       ? this.deps.builtinSkills().map((b) => ({
@@ -1176,33 +1036,10 @@ export class ExtensionTools {
           active: t.active,
           source: t.source,
           ...(t.listingId ? { listingId: t.listingId } : {}),
-          ...(t.pluginId ? { pluginId: t.pluginId } : {}),
         }))
       : []
 
     const sections: string[] = []
-    if (wantPlugins) {
-      if (plugins.length === 0) {
-        sections.push('Plugins: none installed.')
-      } else {
-        sections.push(
-          `Plugins (${plugins.length}):\n` +
-            plugins
-              .map((p) => {
-                const details = [
-                  p.enabled ? 'on' : 'off',
-                  `Tier ${p.runtimeTier}`,
-                  p.status,
-                  `tools: ${this.formatAgents(p.toolAgents)}`,
-                  p.hasHeldUpdate ? 'has held update' : null,
-                  p.needsSetup.length > 0 ? `needs setup: ${p.needsSetup.join(', ')}` : null,
-                ].filter(Boolean)
-                return `- ${p.id} "${p.title}" (${p.name}): ${details.join('; ')}`
-              })
-              .join('\n'),
-        )
-      }
-    }
 
     if (wantSkills) {
       if (skills.length === 0) {
@@ -1236,7 +1073,6 @@ export class ExtensionTools {
     }
 
     const data: Record<string, unknown> = {}
-    if (wantPlugins) data.plugins = plugins
     if (wantSkills) data.skills = skills
     if (wantThemes) data.themes = themes
     return reply(sections.join('\n\n'), data)
@@ -1248,8 +1084,8 @@ export class ExtensionTools {
   ): Promise<Plan | { result: CallToolResult }> {
     const o = fields(input, ['kind', 'id', 'source', 'activate', 'agents', 'everyone'])
     const kind = o.kind
-    if (kind !== 'plugin' && kind !== 'skill' && kind !== 'theme') {
-      throw new Refusal('kind must be one of plugin, skill, or theme.')
+    if (kind !== 'skill' && kind !== 'theme') {
+      throw new Refusal('kind must be one of skill or theme.')
     }
     const id = optionalText(o, 'id', ID_CHARS)
     const source = optionalText(o, 'source', SOURCE_CHARS)
@@ -1266,9 +1102,6 @@ export class ExtensionTools {
       throw new Refusal('agents is only valid when kind is skill.')
     }
 
-    if (kind === 'plugin') {
-      return await this.planInstallPlugin(sessionId, id, source)
-    }
     if (kind === 'skill') {
       return await this.planInstallSkill(sessionId, id, source, o.agents, o.everyone === true)
     }
@@ -1278,249 +1111,6 @@ export class ExtensionTools {
       source,
       o.activate === undefined ? true : o.activate,
     )
-  }
-
-  private async planInstallPlugin(
-    sessionId: string,
-    id: string | undefined,
-    source: string | undefined,
-  ): Promise<Plan> {
-    let pluginSource: PluginSource
-    let listingId: string | null = null
-    let listingOfficial = false
-    let listingHandle: string | null = null
-    let listingSlug: string | null = null
-    let listingVisibility: ListingVisibility | null = null
-
-    if (id !== undefined) {
-      const extracted = extractListingId(id)
-      if (!extracted) {
-        throw new Refusal(
-          `Not a Kettu Marketplace plugin listing id: ${id}. Use search_marketplace to find its id, ` +
-            'or pass a GitHub URL / local folder path in source.',
-        )
-      }
-      const found = await this.deps.getListing(extracted)
-      if (found.state !== 'listed') {
-        throw new Refusal(
-          found.state === 'taken-down'
-            ? `Plugin listing ${extracted} has been taken down.`
-            : `Plugin listing ${extracted} was not found on the Kettu Marketplace.`,
-        )
-      }
-      if (found.listing.kind !== 'agent-plugin') {
-        throw new Refusal(
-          `Listing ${extracted} is a ${found.listing.kind}, not a plugin. Match kind to the listing.`,
-        )
-      }
-      listingId = found.listing.id
-      listingOfficial = found.listing.official
-      listingHandle = found.listing.handle
-      listingSlug = found.listing.slug
-      listingVisibility = found.listing.visibility
-      pluginSource = { kind: 'kettu', id: listingId }
-    } else {
-      const gh = githubSource(source!)
-      if (!gh && /^https?:\/\//i.test(source!.trim())) {
-        throw new Refusal('Enter a valid GitHub repository URL or a local folder path.')
-      }
-      pluginSource = gh ? { kind: 'github', url: source! } : { kind: 'local', path: source! }
-    }
-
-    const plan = await this.deps.inspectPlugin(pluginSource)
-    // A folder is loaded again this way when what it asks for has grown, so the user sees it.
-    const again = plan.replaces !== null && pluginSource.kind === 'local'
-    if (plan.replaces !== null && !again) {
-      this.deps.discardPlugin(plan.token)
-      throw new Refusal(
-        `Nothing was done: plugin "${plan.contents.title}" is already installed (id ${plan.replaces}). ` +
-          `Use ${SWITCH_EXTENSION} to turn it on or configure its agents.`,
-      )
-    }
-    if (plan.blocked !== null) {
-      this.deps.discardPlugin(plan.token)
-      throw new Refusal(`Plugin "${plan.contents.title}" cannot be installed: ${plan.blocked}`)
-    }
-    if (plan.recall) {
-      this.deps.discardPlugin(plan.token)
-      throw new Refusal(
-        `Kettu recalled plugin "${plan.contents.title}": ${plan.recall.reason.en} ` +
-          'Only the user can install it, from the Marketplace. Do not try another source for it.',
-      )
-    }
-
-    const needed = plan.requires?.filter((item) => item.state === 'missing') ?? []
-    if (needed.length > 0) {
-      this.deps.discardPlugin(plan.token)
-      throw new Refusal(
-        `Nothing was done: plugin "${plan.contents.title}" needs ` +
-          `${needed.map((item) => item.plugin).join(', ')}, which would be installed with it, each ` +
-          'with permissions of its own. Install those first, or ask the user to install it from the ' +
-          'Marketplace, which shows them together.',
-      )
-    }
-
-    const { contents } = plan
-    const isNative = contents.native === true
-    const hasMcp = contents.servers.length > 0
-    const hasScript = contents.script !== null
-    const runtimeTier = pluginRuntimeTier(contents)
-    const permissions = contents.permissions.map((permission) => ({
-      permission,
-      risk: permissionRisk(permission),
-    }))
-    const hasHighPerm = permissions.some((p) => p.risk === 'high')
-    const hasElevatedPerm = permissions.some((p) => p.risk !== 'normal')
-    const isExternal = pluginSource.kind !== 'kettu'
-    const allowed = allowanceRows(contents.allows)
-
-    const alwaysAsk = asksBeforeGetting({
-      kind: 'plugin',
-      source: pluginSource.kind,
-      native: isNative,
-      script: hasScript,
-      mcp: hasMcp,
-      allowances: allowed.length,
-    })
-    // The session's mode when the tool was called decides, even if it changes while a card waits.
-    const approvesWorkflows = this.deps.gate?.(sessionId, 'workflow.approve') === 'allow'
-    const canDirect = this.passes(sessionId) || (!alwaysAsk && this.deps.directAccess(sessionId))
-
-    const trust: ExtensionTrust = isExternal
-      ? 'external'
-      : listingVisibility === 'private'
-        ? 'private'
-        : listingOfficial
-          ? 'official'
-          : 'community'
-    const risk: ExtensionRiskLevel =
-      isNative || hasMcp || hasHighPerm || isExternal || allowed.some((row) => row.high)
-        ? 'high'
-        : allowed.length > 0 || (hasScript && (!listingOfficial || hasElevatedPerm))
-          ? 'caution'
-          : 'low'
-    const sourceLabel =
-      pluginSource.kind === 'kettu'
-        ? listingHandle && listingSlug
-          ? `@${listingHandle}/${listingSlug}`
-          : listingId!
-        : pluginSource.kind === 'github'
-          ? pluginSource.url
-          : pluginSource.path
-
-    const counts: NonNullable<ExtensionInstallPreview['counts']> = {}
-    if (contents.skills.length) counts.skills = contents.skills.length
-    if (contents.servers.length) counts.servers = contents.servers.length
-    if (contents.commands.length) counts.commands = contents.commands.length
-    if (contents.roles.length) counts.roles = contents.roles.length
-    if (contents.workflows.length) counts.workflows = contents.workflows.length
-    if (contents.themes.length) counts.themes = contents.themes.length
-    if (contents.templates.length) counts.templates = contents.templates.length
-
-    const preview: ExtensionInstallPreview = {
-      kind: 'plugin',
-      installedId: null,
-      listingId,
-      name: contents.name,
-      title: contents.title,
-      publisher: listingHandle ? `@${listingHandle}` : contents.author,
-      trust,
-      sourceKind: pluginSource.kind,
-      sourceLabel,
-      risk,
-      runtimeTier,
-      counts,
-      ...(contents.servers.length > 0
-        ? {
-            servers: contents.servers.map((s) => ({
-              name: s.name,
-              type: s.type,
-              runs: s.runs,
-            })),
-          }
-        : {}),
-      hasScript,
-      ...(permissions.length > 0 ? { permissions } : {}),
-      ...(contents.hooks ? { hasHooks: true } : {}),
-      ...(allowed.length > 0 ? { allowedTools: allowed.map(allowanceText) } : {}),
-    }
-
-    let consumed = false
-    return {
-      ask: { action: 'install', install: preview, items: [] },
-      what: `install plugin "${contents.title}"`,
-      canDirect,
-      discard: () => {
-        if (!consumed) {
-          consumed = true
-          this.deps.discardPlugin(plan.token)
-        }
-      },
-      apply: async (asked) => {
-        consumed = true
-        const installed = await this.deps.installPlugin(plan.token)
-        const workflowIds = installed.kept.workflows
-        const { approved: approvedWorkflows, held } =
-          workflowIds.length > 0
-            ? ((await this.deps.approvePluginWorkflows?.(
-                { sessionId, direct: approvesWorkflows },
-                workflowIds,
-                installed.contents.version,
-              )) ?? { approved: [], held: [] })
-            : { approved: [], held: [] }
-        const heldNote =
-          held.length > 0
-            ? ` Workflows with problems were not approved, and any version approved before stays in use: ${held.join('; ')}.`
-            : ''
-        const workflowNote =
-          approvedWorkflows.length > 0
-            ? ` Approved its workflows, as this session's mode lets it: ${approvedWorkflows.map((w) => `"${w.name}"`).join(', ')}.`
-            : workflowIds.length > 0 && held.length === 0
-              ? ' Its workflows wait for the user to approve them in Marketplace before they can run.'
-              : ''
-        const needsSetup = missingSettings(installed).map((s) => s.key)
-        const settledPreview: ExtensionInstallPreview = {
-          ...preview,
-          installedId: installed.id,
-        }
-        const setupNote =
-          needsSetup.length > 0
-            ? ` Required settings still empty: ${needsSetup.join(', ')}. Direct the user to the plugin's page in Marketplace (or open_settings) to fill them in; never pass secrets through chat.`
-            : ''
-        const text =
-          (again
-            ? `Loaded plugin "${installed.contents.title}" (id ${installed.id}) from its folder again. ${RELOAD_PLUGIN} does so without a card while it asks for nothing more and adds or changes no skill, command, role or workflow.`
-            : asked
-              ? `Installed plugin "${installed.contents.title}" (id ${installed.id}).`
-              : `Installed plugin "${installed.contents.title}" (id ${installed.id}); the user can undo this from the thread.`) +
-          workflowNote +
-          heldNote +
-          setupNote
-        return {
-          text,
-          data: {
-            kind: 'plugin',
-            id: installed.id,
-            name: installed.contents.name,
-            title: installed.contents.title,
-            runtimeTier,
-            needsSetup,
-          },
-          outcome: { kind: 'done', ...(needsSetup.length > 0 ? { needsSetup } : {}) },
-          // Undo takes away what an install brought; a plugin that was here before stays.
-          restore: again
-            ? []
-            : [
-                {
-                  kind: 'uninstall_plugin',
-                  pluginId: installed.id,
-                  installedAt: installed.updatedAt,
-                },
-              ],
-          install: settledPreview,
-        }
-      },
-    }
   }
 
   private async planInstallSkill(
@@ -1703,13 +1293,6 @@ export class ExtensionTools {
       }
     }
 
-    if (alwaysAsk && pluginOfCaller(sessionId) !== null) {
-      discard?.()
-      throw new Refusal(
-        'Nothing was done: Oinas asks the user before it adds this skill, and a plugin has no ' +
-          'session to ask them in. Only they add it, in the Marketplace.',
-      )
-    }
     const canDirect = this.passes(sessionId) || (!alwaysAsk && this.deps.directAccess(sessionId))
     return {
       ask: { action: 'install', install: preview, items: [], ...(bot ? { bot } : {}) },
@@ -1934,17 +1517,14 @@ export class ExtensionTools {
       throw new Refusal(`changes must be a list of 1 to ${MAX_SWITCHES} items.`)
     }
 
-    const [plugins, themeState] = await Promise.all([
-      this.deps.listPlugins(),
-      this.deps.listThemes().catch(() => ({ chosen: 'kettu', themes: [] as HostThemeSummary[] })),
-    ])
-    const managedSkills = this.deps.listSkills()
+    const themeState = await this.deps
+      .listThemes()
+      .catch(() => ({ chosen: 'kettu', themes: [] as HostThemeSummary[] }))
+    const managedSkills = this.deps.listSkills().filter((s) => s.source !== 'plugin')
     const builtinList = this.deps.builtinSkills()
     const disabledBuiltin = new Set(this.deps.disabledBuiltinSkills())
 
     type Op =
-      | { kind: 'plugin_enabled'; plugin: InstalledKettuPlugin; to: boolean }
-      | { kind: 'plugin_agents'; plugin: InstalledKettuPlugin; to: 'all' | AgentId[] }
       | { kind: 'skill_enabled'; skill: MarketSkill; to: boolean }
       | { kind: 'skill_agents'; skill: MarketSkill; to: 'all' | AgentId[] }
       | { kind: 'builtin_skill_enabled'; skill: BuiltinSkillInfo; to: boolean }
@@ -1963,69 +1543,10 @@ export class ExtensionTools {
     for (const raw of o.changes) {
       const change = fields(raw, ['kind', 'id', 'enabled', 'agents', 'use'])
       const kind = change.kind
-      if (kind !== 'plugin' && kind !== 'skill' && kind !== 'theme') {
-        throw new Refusal('Each change kind must be plugin, skill, or theme.')
+      if (kind !== 'skill' && kind !== 'theme') {
+        throw new Refusal('Each change kind must be skill or theme.')
       }
       const id = requiredText(change, 'id', ID_CHARS)
-
-      if (kind === 'plugin') {
-        if (change.use !== undefined) {
-          throw new Refusal('use is only valid when kind is theme.')
-        }
-        if (change.enabled === undefined && change.agents === undefined) {
-          throw new Refusal(`Plugin change for "${id}" must specify enabled and/or agents.`)
-        }
-        if (change.enabled !== undefined && typeof change.enabled !== 'boolean') {
-          throw new Refusal('enabled must be true or false.')
-        }
-        const listingId = extractListingId(id)
-        const plugin =
-          plugins.find((p) => p.id === id) ??
-          plugins.find(
-            (p) => listingId !== null && p.source.kind === 'kettu' && p.source.id === listingId,
-          ) ??
-          plugins.find((p) => p.contents.name === id)
-        if (!plugin) {
-          throw new Refusal(
-            `There is no installed plugin "${id}". Call ${LIST_EXTENSIONS} for installed ids.`,
-          )
-        }
-        if (change.enabled !== undefined) {
-          const dedup = `plugin:${plugin.id}:enabled`
-          if (seen.has(dedup)) throw new Refusal(`Duplicate enabled change for plugin "${id}".`)
-          seen.add(dedup)
-          if (plugin.enabled !== change.enabled) {
-            ops.push({ kind: 'plugin_enabled', plugin, to: change.enabled })
-            items.push({
-              kind: 'plugin',
-              id: plugin.id,
-              title: plugin.contents.title,
-              field: 'enabled',
-              from: plugin.enabled,
-              to: change.enabled,
-            })
-          }
-        }
-        if (change.agents !== undefined) {
-          const dedup = `plugin:${plugin.id}:agents`
-          if (seen.has(dedup)) throw new Refusal(`Duplicate agents change for plugin "${id}".`)
-          seen.add(dedup)
-          const targetAgents = this.agentsArg(change.agents, true)
-          const currentAgents = plugin.toolAgents ?? 'all'
-          if (!agentsEqual(currentAgents, targetAgents)) {
-            ops.push({ kind: 'plugin_agents', plugin, to: targetAgents })
-            items.push({
-              kind: 'plugin',
-              id: plugin.id,
-              title: plugin.contents.title,
-              field: 'agents',
-              from: this.formatAgents(currentAgents),
-              to: this.formatAgents(targetAgents),
-            })
-          }
-        }
-        continue
-      }
 
       if (kind === 'skill') {
         if (change.use !== undefined) {
@@ -2166,28 +1687,18 @@ export class ExtensionTools {
           : `apply ${items.length} extension changes`,
       canDirect,
       apply: async (asked) => {
-        const hasPluginOp = ops.some(
-          (op) => op.kind === 'plugin_enabled' || op.kind === 'plugin_agents',
-        )
         const hasSkillOp = ops.some(
           (op) => op.kind === 'skill_enabled' || op.kind === 'skill_agents',
         )
         const hasThemeOp = ops.some((op) => op.kind === 'theme_active')
 
-        const livePlugins = hasPluginOp
-          ? new Map((await this.deps.listPlugins()).map((p) => [p.id, p]))
-          : new Map<string, InstalledKettuPlugin>()
         const liveSkills = hasSkillOp
           ? new Map(this.deps.listSkills().map((s) => [s.id, s]))
           : new Map<string, MarketSkill>()
         const liveThemes = hasThemeOp ? await this.deps.listThemes() : null
 
         for (const op of ops) {
-          if (op.kind === 'plugin_enabled' || op.kind === 'plugin_agents') {
-            if (!livePlugins.has(op.plugin.id)) {
-              throw new Error(`Plugin "${op.plugin.contents.title}" is no longer installed.`)
-            }
-          } else if (op.kind === 'skill_enabled' || op.kind === 'skill_agents') {
+          if (op.kind === 'skill_enabled' || op.kind === 'skill_agents') {
             if (!liveSkills.has(op.skill.id)) {
               throw new Error(`Skill "${op.skill.name}" is no longer installed.`)
             }
@@ -2207,77 +1718,12 @@ export class ExtensionTools {
         const restore: ExtensionRestore[] = []
         const applied: AppliedStep[] = []
         const appliedItems: ExtensionSwitchItem[] = []
-        const appliedHeldNotes: string[] = []
         const skillOps: Extract<Op, { kind: 'skill_enabled' | 'skill_agents' }>[] = []
         const builtinOps: Extract<Op, { kind: 'builtin_skill_enabled' }>[] = []
 
         try {
           for (const op of ops) {
             switch (op.kind) {
-              case 'plugin_enabled': {
-                const live = livePlugins.get(op.plugin.id)!
-                const prev = live.enabled
-                if (prev === op.to) break
-                await this.deps.setPluginEnabled(live.id, op.to)
-                const entry: ExtensionRestore = {
-                  kind: 'plugin_enabled',
-                  pluginId: live.id,
-                  from: prev,
-                  to: op.to,
-                }
-                restore.push(entry)
-                appliedItems.push({
-                  kind: 'plugin',
-                  id: live.id,
-                  title: live.contents.title,
-                  field: 'enabled',
-                  from: prev,
-                  to: op.to,
-                })
-                if (op.to && live.held !== null) {
-                  appliedHeldNotes.push(
-                    `"${live.contents.title}" has a held permission update waiting in Marketplace; only the approved version was enabled.`,
-                  )
-                }
-                applied.push({
-                  restores: [entry],
-                  summary: `${op.to ? 'enabled' : 'disabled'} plugin "${live.contents.title}"`,
-                  undo: async () => {
-                    await this.deps.setPluginEnabled(live.id, prev)
-                  },
-                })
-                break
-              }
-              case 'plugin_agents': {
-                const live = livePlugins.get(op.plugin.id)!
-                const rawPrev = live.toolAgents ?? 'all'
-                const prev: 'all' | AgentId[] = rawPrev === 'all' ? 'all' : [...rawPrev]
-                if (agentsEqual(prev, op.to)) break
-                await this.deps.setPluginToolAgents(live.id, op.to)
-                const entry: ExtensionRestore = {
-                  kind: 'plugin_agents',
-                  pluginId: live.id,
-                  from: prev,
-                  to: op.to,
-                }
-                restore.push(entry)
-                appliedItems.push({
-                  kind: 'plugin',
-                  id: live.id,
-                  title: live.contents.title,
-                  field: 'agents',
-                  from: this.formatAgents(prev),
-                  to: this.formatAgents(op.to),
-                })
-                applied.push({
-                  restores: [entry],
-                  summary: `updated plugin "${live.contents.title}" agents`,
-                  undo: async () => {
-                    await this.deps.setPluginToolAgents(live.id, prev)
-                  },
-                })
-                break
-              }
               case 'skill_enabled':
               case 'skill_agents':
                 skillOps.push(op)
@@ -2493,10 +1939,7 @@ export class ExtensionTools {
                 : `Updated ${item.kind} "${item.title}" agents: ${item.from} -> ${item.to}`,
           )
           .join('; ')
-        const noteSuffix = appliedHeldNotes.length > 0 ? ` Note: ${appliedHeldNotes.join(' ')}` : ''
-        const text =
-          (asked ? `${summary}.` : `${summary}; the user can undo this from the thread.`) +
-          noteSuffix
+        const text = asked ? `${summary}.` : `${summary}; the user can undo this from the thread.`
         return {
           text,
           data: { changed: true, items: appliedItems },

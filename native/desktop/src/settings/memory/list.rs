@@ -100,9 +100,6 @@ impl Workbench {
                 }),
             ));
         }
-        if ov.enabled || bot {
-            switches = self.memory_provider_rows(switches, ov, cx);
-        }
         let mut page = col().child(header(t)).child(switches);
         if let Some(code) = &m.overview_error {
             page = page.child(error_banner(
@@ -125,16 +122,10 @@ impl Workbench {
         if let Some(code) = &m.mutation_error {
             page = page.child(error_banner(t, error_label(code, t), None));
         }
-        if !m.forgotten.is_empty() {
-            page = page.child(self.render_forgotten_notices(&m.forgotten, cx));
-        }
         if ov.importable > 0 {
             page = page.child(self.memory_import_notice(ov, cx));
         }
         if let Some(inputs) = &m.inputs {
-            let semantic = [&ov.layers.global, &ov.layers.project]
-                .iter()
-                .any(|status| status.is_ready() && status.capabilities.semantic_search);
             let search = row()
                 .id("memory-search")
                 .mt(px(36.))
@@ -157,14 +148,7 @@ impl Workbench {
                             .text_size(px(t.ui))
                             .text_color(t.c("shell-ink")),
                     ),
-                )
-                .when(semantic, |el| {
-                    el.child(status_pill(
-                        t,
-                        PillTone::Neutral,
-                        t.setting("memory.search.semanticBadge"),
-                    ))
-                });
+                );
             page = page.child(state.apply(
                 search,
                 "memory-search",
@@ -173,7 +157,7 @@ impl Workbench {
                 t.setting("memory.search.placeholder"),
             ));
         }
-        if m.search_query.is_empty() || ov.layers.global.external || !m.query_items.is_empty() {
+        if m.search_query.is_empty() || !m.query_items.is_empty() {
             page = page.child(self.memory_layer_panel(ov, false, cx));
         }
         page.child(self.memory_layer_panel(ov, true, cx))
@@ -188,11 +172,6 @@ impl Workbench {
         let t = self.theme;
         let m = &self.live_memory;
         let c = &m.catalog;
-        let status = if project {
-            &ov.layers.project
-        } else {
-            &ov.layers.global
-        };
         let id = if project {
             "memory-project"
         } else {
@@ -209,52 +188,34 @@ impl Workbench {
             m.query_loaded()
         };
         let total = if project {
-            if status.external {
-                c.project_total.or(Some(c.projects.len()))
-            } else if c.all_projects {
+            if c.all_projects {
                 Some(ov.projects.iter().map(|p| p.count).sum())
             } else {
                 m.selected_project_info().map(|p| p.count)
             }
-        } else if status.external {
-            m.query_total.or(Some(m.query_items.len()))
         } else {
             Some(ov.global_count)
         };
-        let count = total.filter(|count| *count > 0 && status.is_ready());
+        let count = total.filter(|count| *count > 0);
         let has_items = if project {
             !c.projects.is_empty()
         } else {
-            !m.query_items.is_empty() || !status.external && ov.global_count > 0
+            !m.query_items.is_empty() || ov.global_count > 0
         };
-        let can_add =
-            status.is_ready() && status.capabilities.write && (!project || !ov.projects.is_empty());
+        let can_add = !project || !ov.projects.is_empty();
         let mut actions = row().flex_wrap().justify_end().gap(px(8.));
-        if status.external {
-            actions = actions.child(self.memory_source_pill(
-                ov,
-                status,
-                if project {
-                    "memory-project-source"
-                } else {
-                    "memory-global-source"
-                },
-                cx,
-            ));
-        }
-        if project && status.is_ready() && !ov.projects.is_empty() {
+        if project && !ov.projects.is_empty() {
             actions = actions.child(self.memory_project_picker(ov, false, cx));
         }
         if can_add && has_items {
             actions = actions.child(self.memory_add(ov, project, false, cx));
         }
         let group = group_head(t, title, count, Some(actions.into_any_element()), None);
-        let mut block =
-            col().child(
-                self.settings
-                    .row_state()
-                    .apply(group.id(id), id, t, true, title),
-            );
+        let block = col().child(
+            self.settings
+                .row_state()
+                .apply(group.id(id), id, t, true, title),
+        );
         let mut body = card(t, false);
         let error = if project {
             c.project_error.as_ref()
@@ -272,9 +233,7 @@ impl Workbench {
             m.query_has_more
         };
         let needle = m.search_query.trim();
-        if status.is_degraded() {
-            body = body.child(self.degraded_memory_panel(ov, project, cx));
-        } else if project && ov.projects.is_empty() {
+        if project && ov.projects.is_empty() {
             body = body.child(self.memory_empty(ov, true, false, cx));
         } else if !loaded && error.is_none() {
             body = body.child(pending(t));
@@ -292,11 +251,7 @@ impl Workbench {
                 )
             };
         } else {
-            let short = project
-                && !status.external
-                && needle.is_empty()
-                && !c.expanded
-                && c.projects.len() > 12;
+            let short = project && needle.is_empty() && !c.expanded && c.projects.len() > 12;
             if project {
                 for (index, ProjectItem { project, entry }) in c
                     .projects
@@ -382,21 +337,7 @@ impl Workbench {
                 )));
             }
         }
-        block = block.child(body);
-        if status.external {
-            block = block.child(
-                div()
-                    .mt(px(8.))
-                    .text_size(px(t.ui - 1.))
-                    .line_height(px(17.))
-                    .text_color(t.c("shell-muted"))
-                    .child(
-                        t.setting("memory.providers.syncBoundaryNote")
-                            .replace("{{provider}}", &status.backend_name),
-                    ),
-            );
-        }
-        block
+        block.child(body)
     }
 
     fn memory_empty(
@@ -538,7 +479,7 @@ impl Workbench {
         if self.settings.open_menu == Some(menu) {
             let count: usize = ov.projects.iter().map(|p| p.count).sum();
             let mut options = Vec::new();
-            if !adding && count > 0 && !ov.layers.project.external {
+            if !adding && count > 0 {
                 options.push((
                     None,
                     t.setting("memory.project.all").to_owned(),
@@ -708,118 +649,5 @@ impl Workbench {
                     }),
             )
             .child(trailing)
-    }
-
-    fn render_forgotten_notices(&self, notices: &[ForgottenNotice], cx: &mut Context<Self>) -> Div {
-        let t = self.theme;
-        let busy_any = self.live_memory.mutation_busy();
-        let mut stack = col().mt(px(12.)).gap(px(8.));
-        for (idx, notice) in notices.iter().enumerate() {
-            let count = notice.undos.len();
-            let key = if !t.zh && count == 1 {
-                "memory.forgotten_one"
-            } else {
-                "memory.forgotten_other"
-            };
-            let title = t
-                .setting(key)
-                .replace("{{plugin}}", &notice.plugin)
-                .replace("{{count}}", &count.to_string());
-            let plugin_undo = notice.plugin.clone();
-            let single_undo = (count == 1).then(|| notice.undos[0].clone());
-            let plugin_dismiss = notice.plugin.clone();
-            let undoing = self.live_memory.is_plugin_undo_busy(&notice.plugin);
-            let undo_label = if undoing {
-                t.tr("Undoing…", "撤销中…")
-            } else {
-                t.tr("Undo", "撤销")
-            };
-            let undo_btn = secondary_btn(
-                t,
-                SharedString::from(format!("memory-forgotten-undo-{idx}")),
-                undo_label,
-                Some("Undo02Icon"),
-                cx,
-                move |this, _, cx| {
-                    if !this.live_memory.mutation_busy() {
-                        if let Some(undo_id) = single_undo.as_ref() {
-                            this.undo_live_memory(undo_id.clone(), cx);
-                        } else {
-                            this.undo_forgotten_memory_plugin(plugin_undo.clone(), cx);
-                        }
-                    }
-                },
-            )
-            .when(busy_any, |el| el.opacity(0.5).cursor_default());
-            let dismiss_btn = row()
-                .id(SharedString::from(format!(
-                    "memory-forgotten-dismiss-{idx}"
-                )))
-                .role(Role::Button)
-                .aria_label(t.tr("Dismiss", "关闭"))
-                .focusable()
-                .tab_stop(true)
-                .size(px(28.))
-                .justify_center()
-                .rounded(px(7.))
-                .cursor_pointer()
-                .hover(|el| el.bg(t.c("shell-hover")))
-                .child(icon("Cancel01Icon", 13., t.c("shell-muted")))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.dismiss_forgotten_memory_plugin(&plugin_dismiss, cx);
-                }));
-            let container = if self.settings.narrow_page {
-                col()
-            } else {
-                row().justify_between()
-            };
-            stack = stack.child(
-                container
-                    .gap(px(10.))
-                    .px(px(12.))
-                    .py(px(10.))
-                    .rounded(px(10.))
-                    .bg(t.c("bg-subtle"))
-                    .border_1()
-                    .border_color(t.c("border-subtle"))
-                    .child(
-                        row()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(10.))
-                            .child(icon("PuzzleIcon", 15., t.c("shell-muted")))
-                            .child(
-                                col()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(px(2.))
-                                    .child(
-                                        div()
-                                            .text_size(px(t.ui))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(t.c("shell-strong"))
-                                            .child(title),
-                                    )
-                                    .when(count == 1 && !notice.title.is_empty(), |el| {
-                                        el.child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(t.ui - 1.))
-                                                .text_color(t.c("shell-muted"))
-                                                .child(notice.title.clone()),
-                                        )
-                                    }),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .gap(px(6.))
-                            .flex_shrink_0()
-                            .child(undo_btn)
-                            .child(dismiss_btn),
-                    ),
-            );
-        }
-        stack
     }
 }

@@ -92,7 +92,11 @@ function makePortError(PortRequestError, error) {
   return err
 }
 
-export async function verifyLiveWorktrees(WorktreesService, PortRequestError) {
+export async function verifyLiveWorktrees(
+  WorktreesService,
+  PortRequestError,
+  validateWorktreesResume,
+) {
   const calls = []
   const emitted = []
   const bindings = new Map()
@@ -644,6 +648,769 @@ export async function verifyLiveWorktrees(WorktreesService, PortRequestError) {
     name: 'PreviewError',
     code: 'request_failed',
   })
+  assert.equal(service.sleepWorktrees(), undefined)
+  assert.throws(() => service.restoreWorktrees({ v: 1, nextVersion: 2 }), {
+    name: 'PreviewError',
+    code: 'request_failed',
+  })
+
+  // 12. Cold <-> Hot resume/restore/sleep handoff, lazy verification, drift & forgery protection.
+  const makeHarness = () => {
+    const hCalls = []
+    const hEmitted = []
+    const hKilled = []
+    const hBindings = new Map()
+    const hDirectory = new Map()
+    const hSummaries = new Map()
+    const hInspections = new Map()
+    let hSetupLog = () => ({ log: 'setup line ok\n', start: 0, end: 14 })
+    let hProject = {
+      path: WORKSPACE_ROOT,
+      name: 'Repo',
+      missing: false,
+      archivedAt: null,
+      pinnedAt: null,
+      repositories: [
+        { path: FRONTEND_REPO, name: 'frontend', source: 'discovered', git: true },
+        { path: BACKEND_REPO, name: 'backend', source: 'discovered', git: true },
+      ],
+    }
+
+    hDirectory.set(OTHER_SESSION_ID, {
+      id: OTHER_SESSION_ID,
+      archivedAt: null,
+      title: 'Parallel review session',
+    })
+
+    const bind = (rowId, sessionId, summary, inspection) => {
+      hBindings.set(rowId, sessionId)
+      hDirectory.set(sessionId, {
+        id: sessionId,
+        archivedAt: summary.archivedAt,
+        title: summary.title,
+        worktree: summary.worktree
+          ? {
+              branch: summary.worktree.branch,
+              path: summary.worktree.path,
+              base: summary.worktree.base,
+              state: summary.worktree.state,
+            }
+          : undefined,
+      })
+      hSummaries.set(sessionId, summary)
+      if (inspection !== undefined) hInspections.set(sessionId, inspection)
+    }
+
+    const hCtx = {
+      locale: () => 'en',
+      emit(id, data) {
+        hEmitted.push({ id, data })
+      },
+      session(id) {
+        const sid = hBindings.get(id)
+        if (!sid) {
+          const err = new Error('session_not_started')
+          err.name = 'PreviewError'
+          err.code = 'session_not_started'
+          throw err
+        }
+        return sid
+      },
+      projectDirectory: {
+        hostPlatform: process.platform,
+        get(targetPath) {
+          return targetPath === WORKSPACE_ROOT ? hProject : undefined
+        },
+      },
+      sessionDirectory: {
+        get(sessionId) {
+          return hDirectory.get(sessionId)
+        },
+        has(sessionId) {
+          const s = hDirectory.get(sessionId)
+          return Boolean(s && s.archivedAt == null)
+        },
+      },
+      port: {
+        async request(method, params) {
+          hCalls.push([method, params])
+          switch (method) {
+            case 'sessions.summary':
+              return { summary: hSummaries.get(params.sessionId) ?? null }
+            case 'worktrees.inspect':
+              return hInspections.get(params.sessionId)
+            case 'worktrees.setupLog':
+              return hSetupLog(params)
+            case 'worktrees.retrySetup': {
+              const cur = hSummaries.get(params.sessionId)
+              if (cur?.worktree) {
+                cur.worktree = { ...cur.worktree, state: 'setup', failure: undefined }
+                hDirectory.get(params.sessionId).worktree.state = 'setup'
+              }
+              return undefined
+            }
+            case 'worktrees.skipSetup': {
+              const cur = hSummaries.get(params.sessionId)
+              if (cur?.worktree) {
+                cur.worktree = { ...cur.worktree, state: 'ready', failure: undefined }
+                hDirectory.get(params.sessionId).worktree.state = 'ready'
+              }
+              return undefined
+            }
+            case 'worktrees.remove': {
+              const cur = hSummaries.get(params.sessionId)
+              const nextState = params.branch === 'delete' ? 'gone' : 'removed'
+              cur.worktree = { ...cur.worktree, state: nextState, kept: [] }
+              hDirectory.get(params.sessionId).worktree.state = nextState
+              return { ...cur }
+            }
+            case 'worktrees.addRepository': {
+              const cur = hSummaries.get(params.sessionId)
+              const addedPath = path.join(WT_ROOT, path.basename(params.repositoryPath))
+              cur.worktree = {
+                ...cur.worktree,
+                repositories: [
+                  ...(cur.worktree.repositories ?? []),
+                  {
+                    repo: params.repositoryPath,
+                    path: addedPath,
+                    base: params.base ?? 'main',
+                    baseOid: 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678',
+                  },
+                ],
+              }
+              const insp = hInspections.get(params.sessionId)
+              if (insp) {
+                insp.repositories = [
+                  ...(insp.repositories ?? []),
+                  {
+                    repo: params.repositoryPath,
+                    path: addedPath,
+                    exists: true,
+                    branchExists: true,
+                    head: 'f0e1d2c3b4a5968778695a4b3c2d1e0f11223344',
+                    uncommitted: 0,
+                    unpushed: 0,
+                    merged: false,
+                    checkout: 'f0e1d2c3b4a5968778695a4b3c2d1e0f11223344',
+                  },
+                ]
+              }
+              return cur.worktree
+            }
+            default:
+              throw new Error(`Unexpected host method: ${method}`)
+          }
+        },
+      },
+    }
+
+    const svc = new WorktreesService(hCtx, {
+      async killWorktreeTerminals(worktreePath, sessionIds) {
+        hKilled.push({ worktreePath, sessionIds: [...sessionIds] })
+      },
+    })
+
+    return {
+      svc,
+      calls: hCalls,
+      emitted: hEmitted,
+      killed: hKilled,
+      bind,
+      summaries: hSummaries,
+      inspections: hInspections,
+      directory: hDirectory,
+      bindings: hBindings,
+      setProject: (next) => {
+        hProject = next
+      },
+      setSetupLog: (fn) => {
+        hSetupLog = fn
+      },
+    }
+  }
+
+  const checkValidate = (val) => {
+    if (validateWorktreesResume) validateWorktreesResume(val)
+  }
+
+  // 12a. Pristine service sleeps as undefined; empty views still preserve nextVersion.
+  {
+    const h = makeHarness()
+    assert.equal(h.svc.sleepWorktrees(), undefined)
+    h.bind(
+      1,
+      'sess-empty-ver',
+      makeSummary('sess-empty-ver', makeWorktree({ state: 'ready', failure: undefined })),
+      makeInspection({ uncommitted: 0, unpushed: 0, merged: true, others: [] }),
+    )
+    const insp = await h.svc.handle(1, 1, { action: 'inspect' })
+    assert.equal(insp.version, 1)
+    await h.svc.handle(1, 2, { action: 'remove', version: 1, branch: 'delete' })
+    const slept = h.svc.sleepWorktrees()
+    assert.deepEqual(slept, { v: 1, nextVersion: 2 })
+    checkValidate(slept)
+
+    const h2 = makeHarness()
+    h2.bind(
+      1,
+      'sess-empty-ver',
+      makeSummary('sess-empty-ver', makeWorktree({ state: 'ready', failure: undefined })),
+      makeInspection({ uncommitted: 0, unpushed: 0, merged: true, others: [] }),
+    )
+    h2.svc.restoreWorktrees(JSON.parse(JSON.stringify(slept)))
+    const next = await h2.svc.handle(1, 3, { action: 'inspect' })
+    assert.equal(next.version, 2, 'must never reuse version 1 after empty-view handoff')
+  }
+
+  // Helper building a realistic Rust-exported Worktrees::resume() payload.
+  const RUST_HANDLE = '0123456789abcdef0123456789abcdef'
+  const HEAD_OID = 'f0e1d2c3b4a5968778695a4b3c2d1e0f11223344'
+  const BASE_OID = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678'
+  const WT_ROW2 = path.join(WORKSPACE_ROOT, '.kettu', 'worktrees', 'row-two')
+  const makeRustResumeSeed = (overrides = {}) => ({
+    v: 1,
+    nextVersion: 3,
+    views: [
+      {
+        id: 20,
+        sessionId: 'sess-row-20',
+        projectPath: WORKSPACE_ROOT,
+        version: 2,
+        branch: 'kettu/row-two',
+        path: WT_ROW2,
+        base: 'main',
+        baseOid: BASE_OID,
+        state: 'ready',
+        others: [],
+        inspection: {
+          exists: true,
+          branchExists: true,
+          head: HEAD_OID,
+          uncommitted: 0,
+          unpushed: 0,
+          merged: true,
+          checkout: HEAD_OID,
+        },
+      },
+      {
+        id: 10,
+        sessionId: 'sess-row-10',
+        projectPath: WORKSPACE_ROOT,
+        version: 1,
+        branch: 'kettu/fix-auth',
+        path: WT_ROOT,
+        base: 'main',
+        baseOid: BASE_OID,
+        state: 'setup-failed',
+        others: [OTHER_SESSION_ID],
+        inspection: {
+          exists: true,
+          branchExists: true,
+          head: HEAD_OID,
+          uncommitted: 2,
+          unpushed: 1,
+          merged: false,
+          repositories: [
+            {
+              repo: FRONTEND_REPO,
+              path: path.join(WT_ROOT, 'frontend'),
+              exists: true,
+              branchExists: true,
+              head: HEAD_OID,
+              uncommitted: 2,
+              unpushed: 1,
+              merged: false,
+              checkout: HEAD_OID,
+            },
+          ],
+        },
+        addable: [[RUST_HANDLE, BACKEND_REPO]],
+        ...overrides,
+      },
+    ],
+  })
+
+  const bindBothRows = (h, row10WtOverrides = {}, row10InspOverrides = {}) => {
+    h.bind(
+      10,
+      'sess-row-10',
+      makeSummary('sess-row-10', makeWorktree(row10WtOverrides)),
+      makeInspection({
+        repositories: [
+          {
+            repo: FRONTEND_REPO,
+            path: path.join(WT_ROOT, 'frontend'),
+            exists: true,
+            branchExists: true,
+            head: HEAD_OID,
+            uncommitted: 2,
+            unpushed: 1,
+            merged: false,
+            checkout: HEAD_OID,
+          },
+        ],
+        ...row10InspOverrides,
+      }),
+    )
+    h.bind(
+      20,
+      'sess-row-20',
+      makeSummary(
+        'sess-row-20',
+        makeWorktree({
+          path: WT_ROW2,
+          branch: 'kettu/row-two',
+          state: 'ready',
+          failure: undefined,
+          repositories: undefined,
+        }),
+      ),
+      {
+        exists: true,
+        branchExists: true,
+        head: HEAD_OID,
+        uncommitted: 0,
+        unpushed: 0,
+        merged: true,
+        checkout: HEAD_OID,
+        others: [],
+      },
+    )
+  }
+
+  // 12b. Cold -> Hot handoff: lazy verification, retrySetup, skipSetup, addRepository(repoHandle), remove, setupLog, and Hot -> Cold -> Hot round-trip.
+  {
+    const seed = makeRustResumeSeed()
+    checkValidate(seed)
+
+    // setupLog: lazy verification runs once for row 10 only (row 20 untouched), second poll skips re-verify.
+    const hLog = makeHarness()
+    bindBothRows(hLog)
+    hLog.svc.restoreWorktrees(JSON.parse(JSON.stringify(seed)))
+    assert.equal(hLog.calls.length, 0, 'restoreWorktrees must be lazy and make zero RPC calls')
+    const log1 = await hLog.svc.handle(10, 1, { action: 'setupLog', version: 1 })
+    assert.equal(log1.version, 1)
+    assert.equal(hLog.calls.filter(([m]) => m === 'worktrees.inspect').length, 1)
+    assert.equal(
+      hLog.calls.filter(([, p]) => p?.sessionId === 'sess-row-20').length,
+      0,
+      'must not query other rows during lazy verify',
+    )
+    hLog.calls.length = 0
+    await hLog.svc.handle(10, 2, { action: 'setupLog', version: 1, from: 0 })
+    assert.deepEqual(
+      hLog.calls.map(([m]) => m),
+      ['worktrees.setupLog'],
+      'already verified view must not re-fetch summary/inspect on subsequent setupLog',
+    )
+
+    // retrySetup after Cold -> Hot: single authoritative verify, then retrySetup + fresh inspect with version 3.
+    const hRetry = makeHarness()
+    bindBothRows(hRetry)
+    hRetry.svc.restoreWorktrees(JSON.parse(JSON.stringify(seed)))
+    const retried = await hRetry.svc.handle(10, 3, { action: 'retrySetup', version: 1 })
+    assert.equal(retried.kind, 'worktree')
+    assert.equal(retried.version, 3)
+    assert.equal(retried.worktree.state, 'setup')
+    assert.equal(
+      hRetry.calls
+        .slice(0, 3)
+        .map(([m]) => m)
+        .join(','),
+      'sessions.summary,worktrees.inspect,worktrees.retrySetup',
+    )
+
+    // skipSetup after Cold -> Hot: transitions setup-failed -> ready with version 3.
+    const hSkip = makeHarness()
+    bindBothRows(hSkip)
+    hSkip.svc.restoreWorktrees(JSON.parse(JSON.stringify(seed)))
+    const skipped = await hSkip.svc.handle(10, 4, { action: 'skipSetup', version: 1 })
+    assert.equal(skipped.kind, 'worktree')
+    assert.equal(skipped.version, 3)
+    assert.equal(skipped.worktree.state, 'ready')
+
+    // addRepository via Rust-minted opaque repoHandle after Cold -> Hot.
+    const hAdd = makeHarness()
+    bindBothRows(hAdd)
+    hAdd.svc.restoreWorktrees(JSON.parse(JSON.stringify(seed)))
+    const added = await hAdd.svc.handle(10, 5, {
+      action: 'addRepository',
+      version: 1,
+      repoHandle: RUST_HANDLE,
+      base: 'main',
+    })
+    assert.equal(added.kind, 'worktree')
+    assert.equal(added.version, 3)
+    assert.equal(added.worktree.repositories.length, 2)
+    assert.equal(added.worktree.repositories[1].name, 'backend')
+    const addCall = hAdd.calls.find(([m]) => m === 'worktrees.addRepository')
+    assert.deepEqual(addCall?.[1], {
+      sessionId: 'sess-row-10',
+      repositoryPath: BACKEND_REPO,
+      base: 'main',
+    })
+
+    // remove after Cold -> Hot: passes authoritative expected (with checkout + repositories) and kills terminals.
+    const hRem = makeHarness()
+    bindBothRows(hRem)
+    hRem.svc.restoreWorktrees(JSON.parse(JSON.stringify(seed)))
+    const removed = await hRem.svc.handle(10, 6, {
+      action: 'remove',
+      version: 1,
+      branch: 'keep',
+      stopOthers: true,
+    })
+    assert.equal(removed.kind, 'removed')
+    assert.equal(hRem.killed.length, 1)
+    assert.deepEqual(hRem.killed[0].sessionIds, ['sess-row-10', OTHER_SESSION_ID])
+    const remCall = hRem.calls.find(([m]) => m === 'worktrees.remove')
+    assert.equal(remCall?.[1].expected.repositories[0].checkout, HEAD_OID)
+
+    // Untouched row 20 survives sleepWorktrees -> JSON -> restoreWorktrees -> remove!
+    const slept = hRem.svc.sleepWorktrees()
+    checkValidate(slept)
+    assert.equal(slept.nextVersion, 3)
+    assert.equal(slept.views.length, 1)
+    assert.equal(slept.views[0].id, 20)
+    const hRem2 = makeHarness()
+    bindBothRows(hRem2)
+    hRem2.svc.restoreWorktrees(JSON.parse(JSON.stringify(slept)))
+    const removed20 = await hRem2.svc.handle(20, 7, {
+      action: 'remove',
+      version: 2,
+      branch: 'delete',
+    })
+    assert.equal(removed20.kind, 'removed')
+    assert.equal(removed20.state, 'gone')
+  }
+
+  // 12c. Drift and forgery cases MUST all fail closed with conflict and NEVER mutate or kill terminals!
+  const driftCases = [
+    {
+      name: 'branch drift',
+      mutate: (h) => {
+        h.summaries.get('sess-row-10').worktree.branch = 'kettu/other-branch'
+      },
+      req: { action: 'skipSetup', version: 1 },
+    },
+    {
+      name: 'base drift',
+      mutate: (h) => {
+        h.summaries.get('sess-row-10').worktree.base = 'develop'
+      },
+      req: { action: 'skipSetup', version: 1 },
+    },
+    {
+      name: 'baseOid drift',
+      mutate: (h) => {
+        h.summaries.get('sess-row-10').worktree.baseOid = '1111111111111111111111111111111111111111'
+      },
+      req: { action: 'remove', version: 1, branch: 'keep', stopOthers: true },
+    },
+    {
+      name: 'projectPath drift',
+      mutate: (h) => {
+        h.summaries.get('sess-row-10').projectPath = ROGUE_REPO
+      },
+      req: { action: 'remove', version: 1, branch: 'keep', stopOthers: true },
+    },
+    {
+      name: 'state drift',
+      mutate: (h) => {
+        h.summaries.get('sess-row-10').worktree.state = 'ready'
+      },
+      req: { action: 'retrySetup', version: 1 },
+    },
+    {
+      name: 'others gained new session (unconfirmed peer)',
+      mutate: (h) => {
+        h.inspections.get('sess-row-10').others = [OTHER_SESSION_ID, 'sess-new-peer']
+      },
+      req: { action: 'remove', version: 1, branch: 'keep', stopOthers: true },
+    },
+    {
+      name: 'forged empty others to bypass stopOthers confirmation',
+      seedOverrides: { others: [] },
+      mutate: () => {},
+      req: { action: 'remove', version: 1, branch: 'keep', stopOthers: false },
+    },
+    {
+      name: 'forged victim session in others',
+      seedOverrides: { others: ['sess-victim-999'] },
+      mutate: (h) => {
+        h.inspections.get('sess-row-10').others = []
+      },
+      req: { action: 'remove', version: 1, branch: 'keep', stopOthers: true },
+    },
+    {
+      name: 'uncommitted count drift (dirty state changed)',
+      mutate: (h) => {
+        h.inspections.get('sess-row-10').uncommitted = 3
+        h.inspections.get('sess-row-10').repositories[0].uncommitted = 3
+      },
+      req: { action: 'remove', version: 1, branch: 'keep', stopOthers: true },
+    },
+    {
+      name: 'unpushed count drift',
+      mutate: (h) => {
+        h.inspections.get('sess-row-10').unpushed = 2
+        h.inspections.get('sess-row-10').repositories[0].unpushed = 2
+      },
+      req: { action: 'remove', version: 1, branch: 'keep', stopOthers: true },
+    },
+    {
+      name: 'head commit drift',
+      mutate: (h) => {
+        const nextHead = '2222222222222222222222222222222222222222'
+        h.inspections.get('sess-row-10').head = nextHead
+        h.inspections.get('sess-row-10').repositories[0].head = nextHead
+      },
+      req: { action: 'remove', version: 1, branch: 'keep', stopOthers: true },
+    },
+    {
+      name: 'detached checkout drift',
+      mutate: (h) => {
+        h.inspections.get('sess-row-10').repositories[0].checkout =
+          '3333333333333333333333333333333333333333'
+      },
+      req: { action: 'remove', version: 1, branch: 'keep', stopOthers: true },
+    },
+    {
+      name: 'unsavedHead became true',
+      mutate: (h) => {
+        h.inspections.get('sess-row-10').unsavedHead = true
+      },
+      req: { action: 'remove', version: 1, branch: 'keep', stopOthers: true },
+    },
+    {
+      name: 'unlisted became true',
+      mutate: (h) => {
+        h.inspections.get('sess-row-10').unlisted = true
+      },
+      req: { action: 'remove', version: 1, branch: 'keep', stopOthers: true },
+    },
+    {
+      name: 'merged status changed',
+      mutate: (h) => {
+        h.inspections.get('sess-row-10').merged = true
+      },
+      req: { action: 'remove', version: 1, branch: 'keep', stopOthers: true },
+    },
+    {
+      name: 'repository set drift (extra repo added externally)',
+      mutate: (h) => {
+        const extraPath = path.join(WT_ROOT, 'backend')
+        h.summaries.get('sess-row-10').worktree.repositories.push({
+          repo: BACKEND_REPO,
+          path: extraPath,
+          base: 'main',
+          baseOid: BASE_OID,
+        })
+        h.inspections.get('sess-row-10').repositories.push({
+          repo: BACKEND_REPO,
+          path: extraPath,
+          exists: true,
+          branchExists: true,
+          head: HEAD_OID,
+          uncommitted: 0,
+          unpushed: 0,
+          merged: false,
+          checkout: HEAD_OID,
+        })
+      },
+      req: { action: 'remove', version: 1, branch: 'keep', stopOthers: true },
+    },
+    {
+      name: 'forged repoHandle pointing outside project (rogue repo)',
+      seedOverrides: { addable: [[RUST_HANDLE, ROGUE_REPO]] },
+      mutate: () => {},
+      req: { action: 'addRepository', version: 1, repoHandle: RUST_HANDLE },
+    },
+    {
+      name: 'addable repo became missing in projectDirectory',
+      mutate: (h) => {
+        h.setProject({
+          path: WORKSPACE_ROOT,
+          name: 'Repo',
+          missing: false,
+          archivedAt: null,
+          pinnedAt: null,
+          repositories: [
+            { path: FRONTEND_REPO, name: 'frontend', source: 'discovered', git: true },
+            { path: BACKEND_REPO, name: 'backend', source: 'discovered', git: true, missing: true },
+          ],
+        })
+      },
+      req: { action: 'addRepository', version: 1, repoHandle: RUST_HANDLE },
+    },
+    {
+      name: 'forged repoHandle pointing to already-attached repo',
+      seedOverrides: { addable: [[RUST_HANDLE, FRONTEND_REPO]] },
+      mutate: () => {},
+      req: { action: 'addRepository', version: 1, repoHandle: RUST_HANDLE },
+    },
+  ]
+
+  for (const tc of driftCases) {
+    const h = makeHarness()
+    bindBothRows(h)
+    const seed = makeRustResumeSeed(tc.seedOverrides ?? {})
+    checkValidate(seed)
+    h.svc.restoreWorktrees(JSON.parse(JSON.stringify(seed)))
+    tc.mutate(h)
+    await assert.rejects(
+      () => h.svc.handle(10, 99, tc.req),
+      { name: 'PreviewError', code: 'conflict' },
+      `drift case must conflict: ${tc.name}`,
+    )
+    assert.equal(h.killed.length, 0, `must not kill terminals on conflict (${tc.name})`)
+    assert.ok(
+      !h.calls.some(([m]) =>
+        [
+          'worktrees.remove',
+          'worktrees.retrySetup',
+          'worktrees.skipSetup',
+          'worktrees.addRepository',
+        ].includes(m),
+      ),
+      `must not invoke mutating RPC on conflict (${tc.name})`,
+    )
+    // Row 20 must remain completely intact and operational after row 10's conflict!
+    const okRow20 = await h.svc.handle(20, 100, { action: 'setupLog', version: 2 })
+    assert.equal(okRow20.version, 2, `row 20 must be isolated from row 10 conflict (${tc.name})`)
+  }
+
+  // 12d. Push events invalidate unverified restored row without touching sibling rows.
+  {
+    const h = makeHarness()
+    bindBothRows(h)
+    h.svc.restoreWorktrees(makeRustResumeSeed())
+    h.svc.receive({
+      type: 'session.summary',
+      summary: makeSummary('sess-row-10', makeWorktree({ state: 'ready' })),
+    })
+    assert.equal(h.emitted.length, 1)
+    assert.equal(h.emitted[0].id, 10)
+    assert.equal(h.emitted[0].data.event, 'changed')
+    await assert.rejects(() => h.svc.handle(10, 101, { action: 'setupLog', version: 1 }), {
+      name: 'PreviewError',
+      code: 'conflict',
+    })
+    const ok20 = await h.svc.handle(20, 102, { action: 'setupLog', version: 2 })
+    assert.equal(ok20.version, 2)
+  }
+
+  // 12e. validateWorktreesResume & atomic restoreWorktrees reject malformed/oversized inputs.
+  {
+    const baseSeed = makeRustResumeSeed()
+    const baseView = baseSeed.views[1]
+    const badResumes = [
+      null,
+      [],
+      'bad',
+      { v: 2, nextVersion: 2 },
+      { v: 1, nextVersion: 0 },
+      { v: 1, nextVersion: 2, extra: true },
+      { v: 1, nextVersion: 1, views: [baseView] },
+      { v: 1, nextVersion: 3, views: [baseView, { ...baseView, version: 2 }] },
+      { v: 1, nextVersion: 3, views: [baseView, { ...baseView, id: 11 }] },
+      {
+        v: 1,
+        nextVersion: 3,
+        views: [baseView, { ...baseView, id: 11, version: 2 }],
+      }, // duplicate repoHandle across views
+      {
+        v: 1,
+        nextVersion: 3,
+        views: [{ ...baseView, addable: [['BADHANDLE', BACKEND_REPO]] }],
+      },
+      {
+        v: 1,
+        nextVersion: 3,
+        views: [{ ...baseView, addable: [[RUST_HANDLE, '/ws/../outside']] }],
+      },
+      {
+        v: 1,
+        nextVersion: 3,
+        views: [{ ...baseView, others: ['sess-row-10'] }],
+      },
+      {
+        v: 1,
+        nextVersion: 3,
+        views: [{ ...baseView, others: ['s2', 's2'] }],
+      },
+      {
+        v: 1,
+        nextVersion: 3,
+        views: [{ ...baseView, branch: 'bad\nbranch' }],
+      },
+      {
+        v: 1,
+        nextVersion: 3,
+        views: [{ ...baseView, branch: 'bad\ud800surrogate' }],
+      },
+      {
+        v: 1,
+        nextVersion: 3,
+        views: [{ ...baseView, inspection: { ...baseView.inspection, unsavedHead: false } }],
+      },
+      {
+        v: 1,
+        nextVersion: 3,
+        views: [{ ...baseView, inspection: { ...baseView.inspection, repositories: [] } }],
+      },
+      {
+        v: 1,
+        nextVersion: 3,
+        views: [{ ...baseView, extra: 1 }],
+      },
+      {
+        v: 1,
+        nextVersion: 100,
+        views: Array.from({ length: 65 }, (_, i) => ({
+          ...baseSeed.views[0],
+          id: i,
+          version: i + 1,
+        })),
+      },
+      {
+        v: 1,
+        nextVersion: 100,
+        views: Array.from({ length: 50 }, (_, i) => ({
+          ...baseSeed.views[0],
+          id: i,
+          version: i + 1,
+          path: '/' + 'a'.repeat(3500),
+          projectPath: '/' + 'a'.repeat(3500),
+        })),
+      },
+    ]
+
+    const h = makeHarness()
+    bindBothRows(h)
+    const live20 = await h.svc.handle(20, 110, { action: 'inspect' })
+    for (const bad of badResumes) {
+      assert.throws(() => checkValidate(bad), /Invalid worktrees resume/)
+      assert.throws(() => h.svc.restoreWorktrees(bad), /Invalid worktrees resume/)
+    }
+    // Atomicity: existing live view on row 20 is untouched after rejected restoreWorktrees.
+    const still20 = await h.svc.handle(20, 111, { action: 'setupLog', version: live20.version })
+    assert.equal(still20.version, live20.version)
+  }
+
+  // 12f. sleepWorktrees never truncates oversized others; drops that view while preserving sibling views & nextVersion.
+  {
+    const h = makeHarness()
+    bindBothRows(h, {}, { others: Array.from({ length: 130 }, (_, i) => `peer-${i}`) })
+    await h.svc.handle(10, 120, { action: 'inspect' })
+    await h.svc.handle(20, 121, { action: 'inspect' })
+    const slept = h.svc.sleepWorktrees()
+    checkValidate(slept)
+    assert.equal(slept.nextVersion, 3)
+    assert.equal(slept.views.length, 1)
+    assert.equal(slept.views[0].id, 20)
+  }
 }
 
 if (import.meta.main) {
@@ -656,6 +1423,10 @@ if (import.meta.main) {
     runnerImport(path.join(import.meta.dirname, 'live-worktrees.ts'), opts),
     runnerImport(path.resolve(import.meta.dirname, '../../../src/shared/port-rpc.ts'), opts),
   ])
-  await verifyLiveWorktrees(worktreesMod.WorktreesService, rpcMod.PortRequestError)
+  await verifyLiveWorktrees(
+    worktreesMod.WorktreesService,
+    rpcMod.PortRequestError,
+    worktreesMod.validateWorktreesResume,
+  )
   console.log('Live worktrees checks passed.')
 }

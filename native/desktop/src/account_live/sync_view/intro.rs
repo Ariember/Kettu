@@ -1,6 +1,5 @@
 //! Account sync has separate signed-out, key setup and active states.
 use super::*;
-use crate::Page;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Intro {
@@ -171,16 +170,6 @@ pub(super) fn render(this: &Workbench, mode: Intro, cx: &mut Context<Workbench>)
                     )),
                 )
                 .children(relay)
-                .when(this.page_available(Page::Marketplace), |el| {
-                    el.child(secondary_btn(
-                        t,
-                        "sync-browse-plugins",
-                        t.setting("sync.free.browsePlugins"),
-                        None,
-                        cx,
-                        |app, window, cx| app.open_channel_plugins(window, cx),
-                    ))
-                })
                 .when(missing_relay, |el| el.child(this.manage_sync_relays(cx)))
         }
         Intro::FirstDevice => actions
@@ -250,15 +239,9 @@ pub(super) fn render(this: &Workbench, mode: Intro, cx: &mut Context<Workbench>)
             t.setting("sections.sync"),
         )));
     match mode {
-        Intro::SignedOut => page
-            .child(group_head(
-                t,
-                t.setting("sync.free.availableGroup"),
-                None,
-                None,
-                None,
-            ))
-            .child(this.free_storage_group(cx)),
+        Intro::SignedOut => page.when(this.live_account.backends.has_choices(), |el| {
+            el.child(this.sync_storage_group(cx))
+        }),
         Intro::FirstDevice => page
             .when(this.live_account.backends.has_choices(), |el| {
                 el.child(this.sync_storage_group(cx))

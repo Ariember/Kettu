@@ -1,6 +1,4 @@
-// Who sent a message other than the user at this computer, or which plugins changed one, which the
-// agent's own history never says: Kettu keeps it apart from the thread, so a thread rebuilt from
-// that history gets it back.
+// Message origins are kept separately so they survive a rebuild from the agent's own history.
 
 import { parseCommentBatchMessage } from '@shared/artifact-comments'
 import {
@@ -10,17 +8,12 @@ import {
   type ThreadEntry,
   type UserContent,
 } from '@shared/thread'
-import { isPluginRewritten } from '@shared/thread-plugins'
 
 type UserEntry = Extract<ThreadEntry, { kind: 'user' }>
 
-/**
- * Another session, a paired device, a card's answer, Kettu itself or a Bot's chat channel, and the
- * plugins that changed the text with what the user wrote.
- */
 export type MessageOrigin = Pick<
   UserEntry,
-  'from' | 'device' | 'approval' | 'kettu' | 'channel' | 'rewritten' | 'commentBatch'
+  'from' | 'device' | 'approval' | 'kettu' | 'channel' | 'commentBatch'
 >
 
 /** A message Kettu marked, as its store keeps it: the text it was sent with and its origin. */
@@ -41,7 +34,6 @@ export function originOf(entry: ThreadEntry | undefined): MessageOrigin | null {
     ...(entry.approval ? { approval: entry.approval } : {}),
     ...(entry.kettu ? { kettu: entry.kettu } : {}),
     ...(channel ? { channel } : {}),
-    ...(isPluginRewritten(entry.rewritten) ? { rewritten: entry.rewritten } : {}),
     ...(commentBatch ? { commentBatch } : {}),
   }
   return Object.keys(origin).length > 0 ? origin : null

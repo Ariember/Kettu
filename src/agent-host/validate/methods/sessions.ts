@@ -1475,10 +1475,6 @@ export function sessionsValidators(
       const o = fields(params)
       return { sessionId: sessionId(o), entryId: string(o, 'entryId', ACP_ID_CHARS) }
     },
-    'sessions.sendOriginal': (params) => {
-      const o = fields(params)
-      return { sessionId: sessionId(o), entryId: string(o, 'entryId', ACP_ID_CHARS) }
-    },
     'sessions.retryEmpty': (params) => {
       const o = fields(params)
       const language = optionalLanguageTag(o)

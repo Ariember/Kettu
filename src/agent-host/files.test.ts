@@ -2571,12 +2571,12 @@ describe('FilesService upstream parity helpers and endpoints', () => {
     expect(replaced.version).toBe(versionOf(Buffer.from('one hit\ntwo hit\nthree hit\n')))
     expect(await readFile(movedFile, 'utf8')).toBe('one hit\ntwo hit\nthree hit\n')
 
-    // search respects explicit custom limit (used by plugin-runtime pagination).
+    // search respects explicit custom limit.
     const limited = await files.search(root, 'hit', 2)
     expect(limited.matches).toHaveLength(2)
     expect(limited.truncated).toBe(true)
 
-    // Low-level handle helpers used by plugin-runtime.
+    // Low-level file handle helpers.
     const handle = await open(movedFile, 'r+')
     try {
       expect((await readBytesAt(handle, 4, 3)).toString('utf8')).toBe('hit')

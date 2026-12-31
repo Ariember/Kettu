@@ -2,7 +2,6 @@
 //! only part of a destination that can be sent back to the host.
 use super::*;
 use crate::{
-    Page,
     account_live::sync::AccountScope,
     settings::{
         SectionId,
@@ -20,7 +19,6 @@ const MENU: &str = "sync-storage-menu";
 enum Kind {
     Official,
     Relay,
-    Plugin,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -285,22 +283,6 @@ impl Workbench {
         )
     }
 
-    fn browse_sync_plugins(&self, cx: &mut Context<Self>) -> AnyElement {
-        let t = self.theme;
-        if self.page_available(Page::Marketplace) && !self.is_remote_workspace() {
-            ghost_btn(
-                t,
-                "sync-browse-marketplace",
-                t.setting("sync.free.openMarketplace"),
-                cx,
-                |app, window, cx| app.open_channel_plugins(window, cx),
-            )
-            .into_any_element()
-        } else {
-            status_pill(t, PillTone::Neutral, t.tr("Unavailable", "暂不可用")).into_any_element()
-        }
-    }
-
     pub(super) fn guest_relay_action(&self, cx: &mut Context<Self>) -> Option<Div> {
         let t = self.theme;
         let menu = self.live_account.backends.menu.as_ref()?;
@@ -355,7 +337,7 @@ impl Workbench {
         first.reason.map(|issue| issue.message(self.theme))
     }
 
-    fn sync_backend_control(&self, plugins_only: bool, cx: &mut Context<Self>) -> Div {
+    fn sync_backend_control(&self, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let picker = &self.live_account.backends;
         let mut control = row().min_w_0().gap(px(6.)).flex_wrap();
@@ -384,21 +366,13 @@ impl Workbench {
                 .items
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| !plugins_only || e.kind == Kind::Plugin)
                 .map(|(i, e)| (i, e.label(t), e.hint(t)))
                 .collect::<Vec<_>>();
             if !rows.is_empty() {
                 let label = menu
                     .chosen()
-                    .filter(|e| !plugins_only || e.kind == Kind::Plugin)
                     .map(|e| e.label(t))
-                    .unwrap_or_else(|| {
-                        if plugins_only {
-                            t.setting("sync.free.selectPluginBackend")
-                        } else {
-                            t.tr("Choose storage", "选择存储位置")
-                        }
-                    });
+                    .unwrap_or_else(|| t.tr("Choose storage", "选择存储位置"));
                 if picker.pending.is_some() || self.live_account.sync.is_busy() {
                     control = control.child(status_pill(t, PillTone::Neutral, label));
                 } else {
@@ -434,50 +408,14 @@ impl Workbench {
                     }
                 }
             }
-        } else if !plugins_only {
+        } else {
             control = control.child(status_pill(
                 t,
                 PillTone::Neutral,
                 t.setting("sync.backend.officialOption"),
             ));
         }
-        if plugins_only {
-            control.child(self.browse_sync_plugins(cx))
-        } else {
-            control.child(self.manage_sync_relays(cx))
-        }
-    }
-    pub(super) fn free_storage_group(&self, cx: &mut Context<Self>) -> Div {
-        let t = self.theme;
-        let rows = self.settings.row_state();
-        let picker = &self.live_account.backends;
-        // A removed plugin or relay cannot be shown as the default service.
-        // Keep all alternatives available, including the way back to Cloud.
-        if picker.menu.as_ref().is_some_and(|m| m.selected.is_none()) {
-            return self.sync_storage_group(cx);
-        }
-        let count = picker.menu.as_ref().map_or(0, |m| {
-            m.items.iter().filter(|e| e.kind == Kind::Plugin).count()
-        });
-        let desc = if count == 0 {
-            t.setting("sync.free.pluginBackendDesc").to_owned()
-        } else {
-            t.setting(if count == 1 {
-                "sync.free.pluginBackendInstalledDesc_one"
-            } else {
-                "sync.free.pluginBackendInstalledDesc_other"
-            })
-            .replace("{{count}}", &count.to_string())
-        };
-        card(t, false).child(setting_row(
-            t,
-            "backend",
-            rows,
-            true,
-            t.setting("sync.free.pluginBackendName"),
-            Some(&desc),
-            self.sync_backend_control(true, cx),
-        ))
+        control.child(self.manage_sync_relays(cx))
     }
     pub(super) fn sync_storage_group(&self, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
@@ -493,9 +431,6 @@ impl Workbench {
             }) => t
                 .setting("sync.backend.ownRelayStorageDescStateful")
                 .replace("{{relay}}", name),
-            Some(Entry {
-                kind: Kind::Plugin, ..
-            }) => t.setting("sync.backend.pluginStorageDesc").to_owned(),
             None if menu.is_some() => t
                 .tr(
                     "The selected storage is no longer available. Choose another location.",
@@ -522,7 +457,7 @@ impl Workbench {
                     )
                 })
             })
-            .child(self.sync_backend_control(false, cx));
+            .child(self.sync_backend_control(cx));
         let show_relay_push = self.relay_push_on_remote_page();
         let relay_desc = if self
             .live_account
@@ -593,7 +528,7 @@ mod tests {
         json!({"action":"syncBackends","selected":selected,"revision":2,"relayPush":true,"items":[
             {"kind":"official","name":""},
             {"kind":"relay","name":"Studio","reason":"missing_access_key"},
-            {"kind":"plugin","name":"Example"}
+            {"kind":"relay","name":"Backup"}
         ]})
     }
     #[test]

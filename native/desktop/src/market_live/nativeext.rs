@@ -1,5 +1,5 @@
 //! Live Marketplace sub-module for Tier 3 client native plugins (Remote Desktop,
-//! Protocol converter, Dynamic Island) and read-only agent-owned plugins (`market.ownPlugins`).
+//! Protocol converter, Dynamic Island).
 //!
 //! Mirrors upstream `native-plugin-home.tsx`, `native-install-dialog.tsx`, and
 //! `NativePluginSessionGuardDialog` while preserving strict token ownership and local-only
@@ -19,14 +19,6 @@ use crate::{Workbench, ui::Theme};
 
 use super::{ExtensionPanel, LiveDetailTarget, market_error_label};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum OwnHarnessFilter {
-    #[default]
-    All,
-    ClaudeCode,
-    Codex,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BusyAction {
     Install,
@@ -45,7 +37,6 @@ pub(super) enum BusyAction {
 enum PendingRequest {
     Overview,
     Detail { plugin_id: String },
-    RefreshOwn,
     Install { plugin_id: String },
     SetEnabled { plugin_id: String },
     Restart { plugin_id: String },
@@ -300,36 +291,6 @@ impl From<RawWireNativePlugin> for WireNativePlugin {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct WireAgentOwnPluginDetail {
-    pub(crate) id: String,
-    pub(crate) name: String,
-    #[serde(default)]
-    pub(crate) marketplace: Option<String>,
-    pub(crate) harness: String,
-    pub(crate) agent_id: String,
-    #[serde(default)]
-    pub(crate) agent_name: String,
-    #[serde(default)]
-    pub(crate) version: Option<String>,
-    #[serde(default)]
-    pub(crate) scope: String,
-    #[serde(default)]
-    pub(crate) enabled: bool,
-    #[serde(default)]
-    pub(crate) project_label: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct WireAgentOwnPluginError {
-    #[serde(default)]
-    pub(crate) agent_name: String,
-    #[serde(default)]
-    pub(crate) message: String,
-}
-
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WireRemoteDesktopPermissions {
@@ -378,9 +339,6 @@ pub(crate) struct NativeExtOverview {
     pub(crate) platform: String,
     pub(crate) native_plugins: Vec<WireNativePlugin>,
     pub(crate) native_plugins_error: Option<String>,
-    pub(crate) own_plugins: Vec<WireAgentOwnPluginDetail>,
-    pub(crate) own_plugin_errors: Vec<WireAgentOwnPluginError>,
-    pub(crate) own_plugins_error: Option<String>,
     pub(crate) settings: Option<WireNativeExtSettings>,
 }
 
@@ -399,12 +357,6 @@ struct OverviewPayload {
     #[serde(default)]
     native_plugins_error: Option<String>,
     #[serde(default)]
-    own_plugins: Vec<WireAgentOwnPluginDetail>,
-    #[serde(default)]
-    own_plugin_errors: Vec<WireAgentOwnPluginError>,
-    #[serde(default)]
-    own_plugins_error: Option<String>,
-    #[serde(default)]
     settings: Option<WireNativeExtSettings>,
 }
 
@@ -421,16 +373,6 @@ struct DetailPayload {
     remote_desktop_permissions: Option<WireRemoteDesktopPermissions>,
     #[serde(default)]
     settings: Option<WireNativeExtSettings>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RefreshOwnPayload {
-    action: String,
-    #[serde(default)]
-    own_plugins: Vec<WireAgentOwnPluginDetail>,
-    #[serde(default)]
-    own_plugin_errors: Vec<WireAgentOwnPluginError>,
 }
 
 #[derive(Deserialize)]
@@ -480,7 +422,6 @@ pub(crate) struct State {
     pub(super) detail_missing: bool,
     pub(super) detail_error: Option<String>,
     pub(super) remote_desktop_permissions: Option<WireRemoteDesktopPermissions>,
-    pub(super) harness_filter: OwnHarnessFilter,
     pub(super) filter_input: Option<Entity<InputState>>,
     _filter_sub: Option<Subscription>,
     pub(super) scroll: ScrollHandle,
@@ -493,7 +434,6 @@ pub(crate) struct State {
     pub(super) busy_plugin: Option<(String, BusyAction)>,
     pub(super) overview_loading: bool,
     pub(super) detail_loading: bool,
-    pub(super) own_refreshing: bool,
     pub(super) checking_all_updates: bool,
     pub(super) perm_probing: bool,
     pending: HashMap<(usize, u32), PendingRequest>,
@@ -525,13 +465,11 @@ impl State {
         self.detail_missing = false;
         self.detail_error = None;
         self.remote_desktop_permissions = None;
-        self.harness_filter = OwnHarnessFilter::All;
         self.clear_dialogs();
         self.action_error = None;
         self.busy_plugin = None;
         self.overview_loading = false;
         self.detail_loading = false;
-        self.own_refreshing = false;
         self.checking_all_updates = false;
         self.perm_probing = false;
         self.pending.clear();
@@ -684,9 +622,6 @@ impl State {
                                 platform: payload.platform,
                                 native_plugins: plugins,
                                 native_plugins_error: payload.native_plugins_error,
-                                own_plugins: payload.own_plugins,
-                                own_plugin_errors: payload.own_plugin_errors,
-                                own_plugins_error: payload.own_plugins_error,
                                 settings: payload.settings,
                             });
                             self.overview_error = None;
@@ -724,31 +659,6 @@ impl State {
                         _ => self.detail_error = Some("request_failed".to_owned()),
                     },
                     Err(code) => self.detail_error = Some(code.clone()),
-                }
-                ApplyEffect::Updated
-            }
-            PendingRequest::RefreshOwn => {
-                self.own_refreshing = false;
-                match result {
-                    Ok(val) => match serde_json::from_value::<RefreshOwnPayload>(val.clone()) {
-                        Ok(payload) if payload.action == "nativeext.refreshOwn" => {
-                            if let Some(ov) = self.overview.as_mut() {
-                                ov.own_plugins = payload.own_plugins;
-                                ov.own_plugin_errors = payload.own_plugin_errors;
-                                ov.own_plugins_error = None;
-                            }
-                        }
-                        _ => {
-                            if let Some(ov) = self.overview.as_mut() {
-                                ov.own_plugins_error = Some("request_failed".to_owned());
-                            }
-                        }
-                    },
-                    Err(code) => {
-                        if let Some(ov) = self.overview.as_mut() {
-                            ov.own_plugins_error = Some(code.clone());
-                        }
-                    }
                 }
                 ApplyEffect::Updated
             }
@@ -1059,10 +969,7 @@ impl Workbench {
         if let Some(existing) = self.live_market.nativeext.filter_input.clone() {
             return existing;
         }
-        let ph = self.theme.tr(
-            "Filter native & agent plugins…",
-            "筛选原生扩展与智能体插件…",
-        );
+        let ph = self.theme.tr("Filter native extensions…", "筛选原生扩展…");
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
         let sub = cx.subscribe_in(
             &input,
@@ -1078,7 +985,7 @@ impl Workbench {
         input
     }
 
-    /// Opens the standalone Native & Agent Plugins overview page and loads current state.
+    /// Opens the standalone Native Extensions overview page and loads current state.
     pub(crate) fn open_market_nativeext(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.live_market.nativeext.rebind_row(self.active);
         self.live_market.nativeext.clear_dialogs();
@@ -1093,7 +1000,7 @@ impl Workbench {
         if self.live_market.nativeext.overview.is_none()
             && !self.live_market.nativeext.overview_loading
         {
-            self.request_nativeext_overview(false, cx);
+            self.request_nativeext_overview(cx);
         }
         cx.notify();
     }
@@ -1132,7 +1039,7 @@ impl Workbench {
         if self.live_market.nativeext.overview.is_none()
             && !self.live_market.nativeext.overview_loading
         {
-            self.request_nativeext_overview(false, cx);
+            self.request_nativeext_overview(cx);
         }
         if !self.is_remote_workspace() {
             self.request_nativeext_detail(plugin_id, cx);
@@ -1140,10 +1047,10 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Refreshes Tier 3 native plugins and optionally forces a fresh `market.ownPlugins` read.
-    pub(crate) fn refresh_market_nativeext(&mut self, refresh_own: bool, cx: &mut Context<Self>) {
+    /// Refreshes Tier 3 native plugins and the active native plugin detail.
+    pub(crate) fn refresh_market_nativeext(&mut self, cx: &mut Context<Self>) {
         self.live_market.nativeext.rebind_row(self.active);
-        self.request_nativeext_overview(refresh_own, cx);
+        self.request_nativeext_overview(cx);
         if let Some(pid) = self.live_market.nativeext.selected_plugin_id.clone()
             && !self.is_remote_workspace()
         {
@@ -1193,7 +1100,7 @@ impl Workbench {
         }
     }
 
-    /// Renders the standalone Native & Agent Plugins view or selected Tier 3 Plugin Home.
+    /// Renders the standalone Native Extensions view or selected Tier 3 Plugin Home.
     pub(crate) fn render_market_nativeext(
         &mut self,
         window: &mut Window,
@@ -1204,20 +1111,16 @@ impl Workbench {
             && self.live_market.nativeext.overview_error.is_none()
             && !self.live_market.nativeext.overview_loading
         {
-            self.request_nativeext_overview(false, cx);
+            self.request_nativeext_overview(cx);
         }
         self.render_nativeext_root(window, cx)
     }
 
-    pub(super) fn request_nativeext_overview(&mut self, refresh_own: bool, cx: &mut Context<Self>) {
+    pub(super) fn request_nativeext_overview(&mut self, cx: &mut Context<Self>) {
         let id = self.active;
         // Discovery also starts this request before the native panel has been opened.
         self.live_market.nativeext.rebind_row(id);
-        let payload = if refresh_own {
-            json!({ "action": "nativeext.overview", "refreshOwn": true })
-        } else {
-            json!({ "action": "nativeext.overview" })
-        };
+        let payload = json!({ "action": "nativeext.overview" });
         if let Some(token) = self.send_service("market", id, payload, cx) {
             self.live_market.nativeext.overview_loading = true;
             self.live_market
@@ -1245,18 +1148,6 @@ impl Workbench {
         } else {
             self.live_market.nativeext.detail_loading = false;
             self.live_market.nativeext.detail_error = Some("request_failed".into());
-        }
-    }
-
-    pub(super) fn request_nativeext_refresh_own(&mut self, cx: &mut Context<Self>) {
-        let id = self.active;
-        let payload = json!({ "action": "nativeext.refreshOwn" });
-        if let Some(token) = self.send_service("market", id, payload, cx) {
-            self.live_market.nativeext.own_refreshing = true;
-            self.live_market
-                .nativeext
-                .pending
-                .insert((id, token), PendingRequest::RefreshOwn);
         }
     }
 
@@ -1740,22 +1631,6 @@ mod tests {
                 sample_plugin_json("sh.kettu.protocol-bridge", "Protocol converter", "not-installed", false, false, 0)
             ],
             "nativePluginsError": null,
-            "ownPlugins": [
-                {
-                    "id": "linear@anthropic",
-                    "name": "linear",
-                    "marketplace": "anthropic",
-                    "harness": "claude-code",
-                    "agentId": "claude-code",
-                    "agentName": "Claude Code",
-                    "version": "1.2.0",
-                    "scope": "project",
-                    "enabled": true,
-                    "projectLabel": "my-app"
-                }
-            ],
-            "ownPluginErrors": [],
-            "ownPluginsError": null,
             "settings": null
         });
 
@@ -1799,9 +1674,6 @@ mod tests {
             platform: "win32".to_owned(),
             native_plugins: vec![],
             native_plugins_error: None,
-            own_plugins: vec![],
-            own_plugin_errors: vec![],
-            own_plugins_error: None,
             settings: None,
         });
 
@@ -1901,9 +1773,6 @@ mod tests {
             "platform": "darwin",
             "nativePlugins": [plugin],
             "nativePluginsError": null,
-            "ownPlugins": [],
-            "ownPluginErrors": [],
-            "ownPluginsError": null,
             "settings": null
         });
         assert_eq!(
@@ -1929,9 +1798,6 @@ mod tests {
             platform: "win32".to_owned(),
             native_plugins: vec![],
             native_plugins_error: None,
-            own_plugins: vec![],
-            own_plugin_errors: vec![],
-            own_plugins_error: None,
             settings: None,
         });
 
@@ -2088,9 +1954,6 @@ mod tests {
                 platform: "darwin".to_owned(),
                 native_plugins: Vec::new(),
                 native_plugins_error: None,
-                own_plugins: Vec::new(),
-                own_plugin_errors: Vec::new(),
-                own_plugins_error: None,
                 settings: None,
             }),
             ..State::default()

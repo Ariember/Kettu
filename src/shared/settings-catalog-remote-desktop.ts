@@ -52,7 +52,6 @@ export const remoteDesktopEntries = (onOff: readonly SettingOption[]) =>
       row: 'remote-desktop-quality',
       kind: 'choice',
       access: 'change',
-      plugins: 'closed',
       systems: SHARES_SCREEN,
       options: REMOTE_DESKTOP_QUALITIES.map((value) => ({
         value,
@@ -69,7 +68,6 @@ export const remoteDesktopEntries = (onOff: readonly SettingOption[]) =>
       options: onOff,
       // Off leaves the computer open to whoever sits at it once a session ends.
       access: 'ask',
-      plugins: 'closed',
       systems: SHARES_SCREEN,
       get: (file) => file.remoteDesktop.autoLockOnDisconnect,
       patch: (value) => ({ remoteDesktop: { autoLockOnDisconnect: value === true } }),
@@ -81,7 +79,6 @@ export const remoteDesktopEntries = (onOff: readonly SettingOption[]) =>
       kind: 'switch',
       options: onOff,
       access: 'change',
-      plugins: 'closed',
       systems: SHARES_SCREEN,
       get: (file) => file.remoteDesktop.shareClipboard,
       patch: (value) => ({ remoteDesktop: { shareClipboard: value === true } }),
@@ -93,7 +90,6 @@ export const remoteDesktopEntries = (onOff: readonly SettingOption[]) =>
       kind: 'switch',
       options: onOff,
       access: 'change',
-      plugins: 'closed',
       systems: SHARES_SCREEN,
       get: (file) => file.remoteDesktop.smartModifierMap,
       patch: (value) => ({ remoteDesktop: { smartModifierMap: value === true } }),

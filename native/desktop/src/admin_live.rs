@@ -713,9 +713,9 @@ impl Workbench {
                         {
                             self.scan_admin_storage(cx);
                         }
-                    }
-                    if self.live_admin.storage_stats.needs_load() {
-                        self.refresh_admin_storage_stats(cx);
+                        if self.live_admin.storage_stats.needs_load() {
+                            self.refresh_admin_storage_stats(cx);
+                        }
                     }
                     if self.settings.subpage == Some(SubPage::ArchivedSessions)
                         && !self.is_remote_workspace()

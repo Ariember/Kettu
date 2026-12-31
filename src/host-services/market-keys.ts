@@ -10,8 +10,6 @@ import { randomBytes } from 'node:crypto'
 import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { BOT_CHANNEL_CONNECTION_ID } from '@shared/plugin-bot-channels'
-import { PLUGIN_ID } from '@shared/plugins'
 import { PROVIDER_ID_RE, PROVIDER_MAX_COUNT } from '@shared/providers'
 import {
   specInputs,
@@ -34,8 +32,6 @@ export interface MarketKeysPush {
   values: MarketKeyValues
   oauth: Record<string, string>
   agentEnv: Record<string, Record<string, string>>
-  /** The secrets the plugins declare, by plugin id then key; only that plugin's script reads one. */
-  pluginSecrets: Record<string, Record<string, string>>
   /** The secrets of Bots' webhook entries, by entry id, left out with none; they check calls alone. */
   botWebhookSecrets?: Record<string, string>
   /** Each Bot channel connection's credentials, by connection id, left out with none. */
@@ -58,14 +54,13 @@ export const MAX_KEY_BYTES = 8192
 const MAX_SERVER_ID = 200
 const MAX_INPUT_NAME = 128
 const MAX_INPUTS = 64
-/** The most plugins that may keep secrets. */
-const MAX_SECRET_PLUGINS = 1000
 /** The most webhook entries whose secrets may be kept. */
 const MAX_WEBHOOK_SECRETS = 2000
 const WEBHOOK_ID = /^[A-Za-z0-9_-]{16,64}$/
 /** The most Bot channel connections whose credentials may be kept. */
 const MAX_CHANNEL_CONNECTIONS = 1000
 /** The most credentials one connection keeps. */
+const BOT_CHANNEL_CONNECTION_ID = /^bcc_[A-Za-z0-9_-]{8,64}$/
 const MAX_CHANNEL_FIELDS = 16
 /** The most addresses one model provider key is kept for. */
 const MAX_KEY_ADDRESSES = 64
@@ -97,7 +92,6 @@ interface Contents {
   keys: Keys
   oauth: Map<string, string>
   agentEnv: Map<string, Map<string, string>>
-  pluginSecrets: Keys
   botWebhookSecrets: Map<string, string>
   botChannelSecrets: Keys
   backupKey: string | null
@@ -264,7 +258,6 @@ function parseContents(raw: unknown, version: 1 | 2 | 3): Contents | null {
         keys,
         oauth: new Map(),
         agentEnv: new Map(),
-        pluginSecrets: new Map(),
         botWebhookSecrets: new Map(),
         botChannelSecrets: new Map(),
         backupKey: null,
@@ -277,9 +270,7 @@ function parseContents(raw: unknown, version: 1 | 2 | 3): Contents | null {
   const keys = parseValues(raw.values)
   const oauth = parseOAuth(raw.oauth)
   const agentEnv = version === 3 ? parseValues(raw.agentEnv) : new Map()
-  // Added within version 3: a file without it holds none.
-  const pluginSecrets =
-    raw.pluginSecrets === undefined ? new Map() : parseValues(raw.pluginSecrets, MAX_SECRET_PLUGINS)
+  // Legacy files may contain `pluginSecrets`; ignore it so existing key stores open cleanly.
   const botWebhookSecrets =
     raw.botWebhookSecrets === undefined ? new Map() : parseWebhookSecrets(raw.botWebhookSecrets)
   const botChannelSecrets =
@@ -293,14 +284,12 @@ function parseContents(raw: unknown, version: 1 | 2 | 3): Contents | null {
     keys &&
     oauth &&
     agentEnv &&
-    pluginSecrets &&
     botWebhookSecrets &&
     botChannelSecrets &&
     providerKeys && {
       keys,
       oauth,
       agentEnv,
-      pluginSecrets,
       botWebhookSecrets,
       botChannelSecrets,
       backupKey,
@@ -320,7 +309,6 @@ function contentsObject({
   keys,
   oauth,
   agentEnv,
-  pluginSecrets,
   botWebhookSecrets,
   botChannelSecrets,
   backupKey,
@@ -331,7 +319,6 @@ function contentsObject({
     values: toObject(keys),
     oauth: Object.fromEntries(oauth),
     agentEnv: toObject(agentEnv),
-    pluginSecrets: toObject(pluginSecrets),
     ...(botWebhookSecrets.size > 0
       ? { botWebhookSecrets: Object.fromEntries(botWebhookSecrets) }
       : {}),
@@ -364,7 +351,6 @@ function pruned(
     keys,
     oauth,
     agentEnv,
-    pluginSecrets,
     botWebhookSecrets,
     botChannelSecrets,
     backupKey,
@@ -377,7 +363,6 @@ function pruned(
     keys: new Map(),
     oauth: new Map(),
     agentEnv,
-    pluginSecrets,
     botWebhookSecrets,
     botChannelSecrets,
     backupKey,
@@ -507,7 +492,6 @@ export class MarketKeys {
       keys: new Map(),
       oauth: new Map(),
       agentEnv: new Map(),
-      pluginSecrets: new Map(),
       botWebhookSecrets: new Map(),
       botChannelSecrets: new Map(),
       backupKey: null,
@@ -658,45 +642,6 @@ export class MarketKeys {
         agentEnv.set(agentId, vars)
       } else agentEnv.delete(agentId)
       await this.commit({ ...this.contents, agentEnv }, true)
-    })
-  }
-
-  /**
-   * Keeps or, with a null value, clears a secret a plugin declares; with a null key, clears every
-   * secret of the plugin, as when it is removed. Settles once the file holds the change. Which keys
-   * a plugin declares is the agent host's to check, since the store knows no plugins.
-   */
-  async setPluginSecret(pluginId: unknown, key: unknown, value: unknown): Promise<void> {
-    if (typeof pluginId !== 'string' || !PLUGIN_ID.test(pluginId)) throw invalid('Not a plugin')
-    if (
-      key !== null &&
-      (typeof key !== 'string' || key.length === 0 || key.length > MAX_INPUT_NAME)
-    ) {
-      throw invalid('Not a secret of a plugin')
-    }
-    if (value !== null && typeof value !== 'string') throw invalid('A secret is a text')
-    await this.run(async () => {
-      if (this.readOnly) throw new MarketKeysError('unavailable', readOnlyText(this.readOnly))
-      const secrets = new Map(this.contents.pluginSecrets.get(pluginId))
-      if (key === null) secrets.clear()
-      else if (value === null) secrets.delete(key)
-      else {
-        const problem = valueProblem(value, false)
-        if (problem) throw invalid(valueProblemText(problem, key))
-        if (!secrets.has(key) && secrets.size >= MAX_INPUTS) {
-          throw invalid(`A plugin may keep at most ${MAX_INPUTS} secrets`)
-        }
-        secrets.set(key, value)
-      }
-      const pluginSecrets = new Map(this.contents.pluginSecrets)
-      if (secrets.size > 0) {
-        if (!pluginSecrets.has(pluginId) && pluginSecrets.size >= MAX_SECRET_PLUGINS) {
-          throw invalid('Too many plugins keep secrets')
-        }
-        pluginSecrets.set(pluginId, secrets)
-      } else pluginSecrets.delete(pluginId)
-      // A clearing is used at once, as a removal is; a secret only once it is written.
-      await this.commit({ ...this.contents, pluginSecrets }, value !== null && key !== null)
     })
   }
 
@@ -934,7 +879,6 @@ export class MarketKeys {
       mcpValues?: Record<string, Record<string, string> | null>
       mcpOauth?: Record<string, string | null>
       agentEnv?: Record<string, Record<string, string> | null>
-      pluginSecrets?: Record<string, Record<string, string> | null>
       botWebhookSecrets?: Record<string, string | null>
       botChannelSecrets?: Record<string, Record<string, string> | null>
     },
@@ -948,9 +892,6 @@ export class MarketKeys {
       const oauth = new Map(this.contents.oauth)
       const agentEnv: Keys = new Map(
         Array.from(this.contents.agentEnv, ([k, v]) => [k, new Map(v)]),
-      )
-      const pluginSecrets: Keys = new Map(
-        Array.from(this.contents.pluginSecrets, ([k, v]) => [k, new Map(v)]),
       )
       const botWebhookSecrets = new Map(this.contents.botWebhookSecrets)
       const botChannelSecrets: Keys = new Map(
@@ -1083,14 +1024,6 @@ export class MarketKeys {
         false,
       )
       applyNested('agentEnv', agentEnv, patch.agentEnv, isServerId, MAX_MARKET_SERVERS, MAX_INPUTS)
-      applyNested(
-        'pluginSecrets',
-        pluginSecrets,
-        patch.pluginSecrets,
-        (id) => PLUGIN_ID.test(id),
-        MAX_SECRET_PLUGINS,
-        MAX_INPUTS,
-      )
       applyFlat(
         'botWebhookSecrets',
         botWebhookSecrets,
@@ -1113,7 +1046,6 @@ export class MarketKeys {
         keys,
         oauth,
         agentEnv,
-        pluginSecrets,
         botWebhookSecrets,
         botChannelSecrets,
         backupKey: this.contents.backupKey,
@@ -1262,7 +1194,6 @@ export class MarketKeys {
       contents.keys.size === 0 &&
       contents.oauth.size === 0 &&
       contents.agentEnv.size === 0 &&
-      contents.pluginSecrets.size === 0 &&
       contents.botWebhookSecrets.size === 0 &&
       contents.botChannelSecrets.size === 0 &&
       contents.backupKey === null &&

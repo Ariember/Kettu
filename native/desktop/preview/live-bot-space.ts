@@ -61,16 +61,15 @@ import {
   MEMORY_TITLE_CHARS,
   type MemoryDecision,
   type MemoryEntry,
-  type MemoryLayerBackendState,
-  type MemoryLayerBackendStatus,
   type MemoryOverview,
-  type PluginMemoryBackendInfo,
 } from '@shared/memory'
 import {
   BUILTIN_MEMORY_BACKEND_ID,
   BUILTIN_MEMORY_CAPABILITIES,
   isValidExternalMemoryUrl,
-} from '@shared/plugin-memory'
+} from './live-memory-settings'
+
+type MemoryLayerBackendState = 'ready' | 'needs_setup' | 'disabled' | 'error'
 import {
   MIGRATION_SOURCE_IDS,
   type MigrationApplyResult,
@@ -110,13 +109,6 @@ const MAX_MEMORY_READ_TITLE_CHARS = 200
 const MAX_MEMORY_READ_DESCRIPTION_CHARS = 500
 const MAX_MEMORY_READ_BODY_CHARS = 16_000
 const INLINE_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
-const VALID_MEMORY_LAYER_STATES = new Set<MemoryLayerBackendState>([
-  'ready',
-  'needs_setup',
-  'disabled',
-  'error',
-  'missing',
-])
 
 const PALETTE_SET = new Set<string>(BOT_AVATAR_PALETTES)
 const PRESET_SET = new Set<string>(BOT_AVATAR_PRESETS)
@@ -750,33 +742,18 @@ function sniffImageMime(data: Uint8Array): string | null {
   return null
 }
 
-function projectBotMemoryLayerStatus(
-  layer: MemoryLayerBackendStatus | undefined,
-  backends: readonly PluginMemoryBackendInfo[] | undefined,
-): WireBotMemoryLayerStatus {
-  const backendId =
-    layer && typeof layer.backendId === 'string' && !hasControlOrSurrogate(layer.backendId)
-      ? layer.backendId
-      : BUILTIN_MEMORY_BACKEND_ID
-  const external = backendId !== BUILTIN_MEMORY_BACKEND_ID
-  const info = backends?.find((b) => b.id === backendId)
-  const backendName = external
-    ? cleanSingleLine(info?.name ?? backendId, 80) || backendId
-    : 'Built-in'
-  const state: MemoryLayerBackendState =
-    layer && VALID_MEMORY_LAYER_STATES.has(layer.state) ? layer.state : 'ready'
-  const caps = layer?.capabilities ?? (external ? null : BUILTIN_MEMORY_CAPABILITIES)
+function projectBotMemoryLayerStatus(): WireBotMemoryLayerStatus {
   return {
-    backendId,
-    backendName,
-    external,
-    overridden: layer?.overridden === true,
-    state,
+    backendId: BUILTIN_MEMORY_BACKEND_ID,
+    backendName: 'Built-in',
+    external: false,
+    overridden: false,
+    state: 'ready',
     capabilities: {
-      semanticSearch: caps?.semanticSearch === true,
-      write: caps?.write === true,
-      update: caps?.update === true,
-      delete: caps?.delete === true,
+      semanticSearch: BUILTIN_MEMORY_CAPABILITIES.semanticSearch,
+      write: BUILTIN_MEMORY_CAPABILITIES.write,
+      update: BUILTIN_MEMORY_CAPABILITIES.update,
+      delete: BUILTIN_MEMORY_CAPABILITIES.delete,
     },
   }
 }
@@ -1811,13 +1788,13 @@ export class BotSpaceService {
         typeof overview?.botEnabled === 'boolean'
           ? overview.botEnabled
           : overview?.enabled !== false
-      const layer = projectBotMemoryLayerStatus(overview?.layers?.bot, overview?.availableBackends)
+      const layer = projectBotMemoryLayerStatus()
       return { enabled, layer }
     } catch {
       // Older host without `memory.overview` or bot layer metadata: default to built-in ready.
       return {
         enabled: true,
-        layer: projectBotMemoryLayerStatus(undefined, undefined),
+        layer: projectBotMemoryLayerStatus(),
       }
     }
   }

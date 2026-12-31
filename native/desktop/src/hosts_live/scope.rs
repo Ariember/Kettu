@@ -77,6 +77,12 @@ impl Workbench {
             self.follow_workspace_target(window, cx);
             return;
         }
+        if self.native_host()
+            && !self.sidebar.is_host_popup_open()
+            && self.live_hosts.workspaces.active_filter.is_none()
+        {
+            return;
+        }
         self.load_live_hosts(cx);
         let _ = self.prepare_workspace_index("sessions", "", cx);
         if self

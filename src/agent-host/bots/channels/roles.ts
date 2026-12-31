@@ -1,5 +1,5 @@
 // Who wrote a channel message and what that lets it do: the owner by pairing, anyone else by the role
-// their plugin names, at what the Bot's owner chose for it.
+// the channel names, at what the Bot's owner chose for it.
 
 import {
   BOT_CHANNEL_KEY_CHARS,
@@ -8,7 +8,7 @@ import {
   botRoleAccess,
   parseBotChannelRoles,
   type BotRoleAccess,
-  type PluginBotChannelRole,
+  type BotChannelRole,
 } from '@shared/bot-channel-roles'
 import { botGrantHold, type Bot } from '@shared/bots'
 
@@ -20,11 +20,11 @@ export interface ChannelSender {
   access: BotRoleAccess
 }
 
-/** What a plugin says of a message beside its text: its session's key and its sender's role. */
+/** What a channel says of a message beside its text: its session's key and its sender's role. */
 export interface ChannelInboundMarks {
   key?: string
   keyTitle?: string
-  /** As the plugin names it, until the sender is known; from then on the role in effect. */
+  /** As the channel names it, until the sender is known; from then on the role in effect. */
   role?: string
 }
 
@@ -49,16 +49,16 @@ export function inboundMarks(raw: Record<string, unknown>): ChannelInboundMarks 
   }
 }
 
-/** Roles a running connection reports in place of its manifest's; undefined when it reports none. */
-export function reportedRoles(raw: unknown): PluginBotChannelRole[] | undefined {
+/** Roles a running connection reports in place of its declared ones; undefined when it reports none. */
+export function reportedRoles(raw: unknown): BotChannelRole[] | undefined {
   if (raw === undefined || raw === null) return undefined
   const parsed = parseBotChannelRoles(raw)
   if (!parsed.ok) throw new Error(`roles${parsed.field} is not valid`)
   return parsed.roles
 }
 
-/** Those a connection kept; ones that cannot be read any more are reported again by its plugin. */
-export function storedRoles(raw: unknown): PluginBotChannelRole[] | undefined {
+/** Those a connection kept; ones that cannot be read any more are reported again by its channel. */
+export function storedRoles(raw: unknown): BotChannelRole[] | undefined {
   try {
     return reportedRoles(raw)
   } catch {
@@ -66,22 +66,22 @@ export function storedRoles(raw: unknown): PluginBotChannelRole[] | undefined {
   }
 }
 
-export function withRoles(roles: PluginBotChannelRole[] | undefined): {
-  roles?: PluginBotChannelRole[]
+export function withRoles(roles: BotChannelRole[] | undefined): {
+  roles?: BotChannelRole[]
 } {
   return roles ? { roles } : {}
 }
 
 /**
  * The sender of a message to `bot`. With pairing only a paired account is the owner, whatever the
- * plugin says. Without it, the plugin says who the owner is; one from before roles names nobody, and
- * its messages are the owner's, as they always were.
+ * channel says. Without it, the channel says who the owner is; one from before roles names nobody,
+ * and its messages are the owner's, as they always were.
  */
 export function channelSender(params: {
   bot: Pick<Bot, 'channels' | 'grantHolds'>
   channelKey: string
   chatId: string
-  roles: readonly PluginBotChannelRole[]
+  roles: readonly BotChannelRole[]
   pairing: boolean
   paired: boolean
   claimed: string | undefined
@@ -102,7 +102,7 @@ export function accessOfRole(params: {
   bot: Pick<Bot, 'channels' | 'grantHolds'>
   channelKey: string
   chatId: string
-  roles: readonly PluginBotChannelRole[]
+  roles: readonly BotChannelRole[]
   pairing: boolean
   role: string
 }): BotRoleAccess {

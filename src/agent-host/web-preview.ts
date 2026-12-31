@@ -6,12 +6,12 @@
 import { constants as zlibConstants, gunzipSync, inflateRawSync, inflateSync } from 'node:zlib'
 import { parse as parseDomain } from 'tldts'
 import {
-  PLUGIN_REF_LIMITS as LIMITS,
-  type PluginLinkCard,
+  LINK_CARD_LIMITS as LIMITS,
+  type LinkCard,
   type WebLinkPreviewResult,
-} from '@shared/plugin-refs'
-import { CardImageProxy } from './plugin-runtime/card-images'
-import { isPublicHost, type BinaryHttpTransport } from './plugin-runtime/network'
+} from '@shared/link-card'
+import { CardImageProxy } from './host/card-images'
+import { isPublicHost, type BinaryHttpTransport } from './host/https-transport'
 
 export const WEB_PREVIEW_MAX_HTML_BYTES = 256 * 1024
 export const WEB_PREVIEW_MAX_DECOMPRESSED_BYTES = 512 * 1024
@@ -392,7 +392,7 @@ export class WebPreviewService {
       const showSecondary = siteText.toLowerCase() !== host.toLowerCase()
       const end = shortTypeLabel(meta.type)
 
-      let template: PluginLinkCard['template'] = 'summary'
+      let template: LinkCard['template'] = 'summary'
       if (resolvedMedia) {
         const wide =
           meta.twitterCard === 'summary_large_image' ||
@@ -400,7 +400,7 @@ export class WebPreviewService {
         template = wide ? 'media-banner' : 'media-row'
       }
 
-      const card: PluginLinkCard = {
+      const card: LinkCard = {
         template,
         label: host,
         ...(end ? { end } : {}),

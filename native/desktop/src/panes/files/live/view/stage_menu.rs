@@ -54,7 +54,6 @@ pub(super) fn trigger(
                     ws.stage_menu = menu;
                     ws.stage_menu_anchor = anchor.get();
                     ws.encoding_menu_open = false;
-                    ws.preview_menu_open = false;
                     ws.editors_menu_open = !open && menu == StageMenu::Editors;
                     if ws.editors_menu_open {
                         actions::request_editors_list(this, index, false, cx);

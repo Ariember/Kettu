@@ -154,10 +154,8 @@ async function assemble(dir) {
     'session-router.cjs',
     'agy-worker.cjs',
     'cline-host.cjs',
-    'plugin-host.cjs',
     'agents-cli.cjs',
     'kettu-mcp-bridge' + suffix,
-    'quickjs.wasm',
     'device-worker.cjs',
     'third-party-notices.txt',
   ]) {

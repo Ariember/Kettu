@@ -1,10 +1,26 @@
-//! Read-only native desktop implementation of common local `files` service actions.
+//! Native desktop implementation of local `files` service actions.
 //!
 //! Mirrors the request validation, wire shapes, path restrictions, secret redaction,
-//! and size limits of `native/desktop/preview/live-files.ts` and `src/agent-host/files.ts`.
+//! disk version checks, multi-root/worktree scoping, and size limits of
+//! `native/desktop/preview/live-files.ts` and `src/agent-host/files.ts`.
 //! All filesystem work runs synchronously on a dedicated non-UI host thread.
-//! Unsupported, stateful, git-backed, mutating, or uncertain cases return `Err("needs_host")`
-//! so the caller delegates them to the Node.js host service instead of guessing.
+//! Unsupported or host-dependent actions return `Err("needs_host")` strictly before any
+//! side effects; mutating failures always return a terminal `SafeErrorCode` and are never retried.
+
+mod agent_files;
+mod diff;
+mod git_list;
+mod git_read;
+mod mutate;
+mod outside;
+mod platform;
+mod roots;
+mod viewer;
+mod write;
+
+#[cfg(test)]
+#[path = "files/tests.rs"]
+mod native_tests;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde::Serialize;
@@ -64,14 +80,142 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 #[cfg(windows)]
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
-/// Dispatches read-only local `files` service requests against an already-authorized `root`.
+/// Stateful native desktop `files` service holder.
+///
+/// Retains ephemeral per-workspace state that cannot live in stateless calls — specifically the
+/// single in-memory `viewerPart` streaming transfer bound to `(row_id, session, project, root,
+/// path, stream, offset)` with a 30-second sliding TTL. Every other `files` action routes through
+/// the exact same scoped dispatch logic.
+#[derive(Default)]
+pub struct Files {
+    viewer: viewer::ViewerStore,
+}
+
+impl Files {
+    /// Creates a new stateful `files` service instance with no active viewer transfer.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clears ephemeral `files` state (any active `viewerPart` stream) owned by `row_id`.
+    /// Call from `Workspace::detach(id)` whenever a row detaches or rebinds sessions.
+    pub fn detach(&mut self, row_id: usize) {
+        self.viewer.detach(row_id);
+    }
+
+    /// Clears all ephemeral `files` state (for example when the workspace directory/catalog is
+    /// invalidated or before handing off to the Node.js sidecar).
+    pub fn clear(&mut self) {
+        self.viewer.clear();
+    }
+
+    /// Move the open viewer's continuation metadata to a private sidecar handshake.
+    pub fn take_viewer(&mut self, unix_ms: u64) -> Option<Value> {
+        self.viewer.take_resume(std::time::Instant::now(), unix_ms)
+    }
+
+    /// Release abandoned preview bytes even when no new file request arrives.
+    pub fn viewer_deadline(&mut self, now: std::time::Instant) -> Option<std::time::Instant> {
+        self.viewer.deadline(now)
+    }
+
+    /// Dispatches local `files` service requests with full profile, base-project, active
+    /// workspace/worktree scope, row id, and authoritative bound session id (`None` when the row
+    /// has no active session binding).
+    ///
+    /// Supports stateful `viewerPart` chunked streaming in addition to all stateless `files`
+    /// actions (including `diff`).
+    pub fn handle_scoped_with_session(
+        &mut self,
+        profile: &Path,
+        base: &Path,
+        workspace_root: &Path,
+        row_id: usize,
+        session: Option<&str>,
+        data: &Value,
+    ) -> Result<Value, &'static str> {
+        dispatch(
+            Some(profile),
+            base,
+            workspace_root,
+            agent_files::SessionScope::Bound(session),
+            Some((row_id, &mut self.viewer)),
+            data,
+        )
+    }
+}
+
+/// Dispatches local `files` service requests against an already-authorized `root`.
 ///
 /// The caller must verify that `root` is an approved local project/worktree directory (or an
 /// approved multi-root folder of `data["project"]` when `data["root"]` is supplied) before
 /// calling this function. Returns wire-faithful service `DATA` on success, `Err("needs_host")`
-/// to delegate unsupported or git/host-dependent cases, or a static `SafeErrorCode` string on
-/// validation/restriction failures. Never includes real filesystem paths or secrets in errors.
+/// to delegate unsupported or git/host-dependent cases before any side effects, or a static
+/// `SafeErrorCode` string on validation/restriction/write failures. Never includes real
+/// filesystem paths or secrets in errors.
 pub fn files(root: &Path, data: &Value) -> Result<Value, &'static str> {
+    dispatch(
+        None,
+        root,
+        root,
+        agent_files::SessionScope::Unknown,
+        None,
+        data,
+    )
+}
+
+/// Dispatches local `files` service requests with full profile, base-project, and active
+/// workspace/worktree scope so multi-root folders (`roots` and `data["root"]`), worktree
+/// isolation, and persisted encoding overrides are enforced natively.
+pub fn handle_scoped(
+    profile: &Path,
+    base: &Path,
+    workspace_root: &Path,
+    data: &Value,
+) -> Result<Value, &'static str> {
+    dispatch(
+        Some(profile),
+        base,
+        workspace_root,
+        agent_files::SessionScope::Unknown,
+        None,
+        data,
+    )
+}
+
+/// Dispatches local `files` service requests with full profile, base-project, active
+/// workspace/worktree scope, and the caller's authoritative bound session id (`None` when
+/// the row has no active session binding).
+///
+/// Passing `session` explicitly allows `agentFolder` and `readAgentFile` to verify real
+/// cold-state persisted session ownership without implicit authorization or waking Node.js.
+pub fn handle_scoped_with_session(
+    profile: &Path,
+    base: &Path,
+    workspace_root: &Path,
+    session: Option<&str>,
+    data: &Value,
+) -> Result<Value, &'static str> {
+    dispatch(
+        Some(profile),
+        base,
+        workspace_root,
+        agent_files::SessionScope::Bound(session),
+        None,
+        data,
+    )
+}
+
+fn dispatch(
+    profile: Option<&Path>,
+    base: &Path,
+    workspace_root: &Path,
+    session_scope: agent_files::SessionScope<'_>,
+    // Only the local desktop dispatcher supplies a live row. Stateless
+    // readers cannot own a media transfer or authorize a system trash call.
+    local_row: Option<(usize, &mut viewer::ViewerStore)>,
+    data: &Value,
+) -> Result<Value, &'static str> {
     let body = data.as_object().ok_or("invalid_request")?;
     let action = body
         .get("action")
@@ -91,17 +235,61 @@ pub fn files(root: &Path, data: &Value) -> Result<Value, &'static str> {
     if project.starts_with("kettu-host:") {
         return Err("needs_host");
     }
+    if profile.is_some() {
+        let ws_str = workspace_root.to_str().ok_or("operation_restricted")?;
+        if !roots::same_workspace_root(project, ws_str) {
+            return Err("operation_restricted");
+        }
+    }
 
     match action {
-        "list" => handle_list(root, body),
-        "folder" => handle_folder(root, body),
-        "stat" => handle_stat(root, body),
-        "read" => handle_read(root, body),
-        "probe" => handle_probe(root, body),
-        "preview" => handle_preview(root, body),
-        "search" => handle_search(root, body),
-        "linkTarget" => handle_link_target(root, body),
-        "attachmentMeta" => handle_attachment_meta(root, body),
+        "roots" => roots::handle_roots(profile, base, workspace_root, project, body),
+        "list" => handle_list(profile, base, workspace_root, project, body),
+        "folder" => handle_folder(profile, base, workspace_root, project, body),
+        "stat" => handle_stat(profile, base, workspace_root, project, body),
+        "statOutside" => outside::handle_stat_outside(body),
+        "read" => handle_read(profile, base, workspace_root, project, body),
+        "probe" => handle_probe(profile, base, workspace_root, project, body),
+        "preview" => handle_preview(profile, base, workspace_root, project, body),
+        "viewerPart" => match (local_row, session_scope) {
+            (Some((row_id, store)), agent_files::SessionScope::Bound(session)) => {
+                viewer::handle_viewer_part(
+                    store,
+                    profile,
+                    base,
+                    workspace_root,
+                    project,
+                    row_id,
+                    session,
+                    body,
+                )
+            }
+            _ => Err("needs_host"),
+        },
+        "search" => handle_search(profile, base, workspace_root, project, body),
+        "changes" => git_read::handle_changes(profile, base, workspace_root, project, body),
+        "diff" => diff::handle_diff(profile, base, workspace_root, project, body),
+        "launcher" => git_read::handle_launcher(workspace_root, body),
+        "agentFolder" => {
+            agent_files::handle_agent_folder(profile, base, workspace_root, session_scope, body)
+        }
+        "readAgentFile" => {
+            agent_files::handle_read_agent_file(profile, base, workspace_root, session_scope, body)
+        }
+        "linkTarget" => handle_link_target(profile, base, workspace_root, project, body),
+        "attachmentMeta" => handle_attachment_meta(profile, base, workspace_root, project, body),
+        "write" => write::handle_write(profile, base, workspace_root, project, body),
+        "saveCopy" => write::handle_save_copy(profile, base, workspace_root, project, body),
+        "create" => write::handle_create(profile, base, workspace_root, project, body),
+        "rename" => mutate::handle_rename(profile, base, workspace_root, project, body),
+        "move" => mutate::handle_move(profile, base, workspace_root, project, body),
+        "copy" => mutate::handle_copy(profile, base, workspace_root, project, body),
+        "upload" => write::handle_upload(profile, base, workspace_root, project, body),
+        "prepareDelete" => mutate::handle_prepare_delete(body),
+        "delete" if local_row.is_some() => {
+            mutate::handle_local_delete(profile, base, workspace_root, project, body, true)
+        }
+        "delete" => mutate::handle_delete(profile, base, workspace_root, project, body),
         _ => Err("needs_host"),
     }
 }
@@ -129,25 +317,6 @@ fn check_optional_fields(
         if !ok {
             return Err("invalid_request");
         }
-    }
-    Ok(())
-}
-
-fn check_optional_root(body: &Map<String, Value>) -> Result<(), &'static str> {
-    let Some(raw) = body.get("root") else {
-        return Ok(());
-    };
-    if raw.is_null() {
-        return Ok(());
-    }
-    let Some(root_str) = raw.as_str() else {
-        return Err("invalid_request");
-    };
-    if root_str.is_empty() || root_str.len() > MAX_ROOT_LEN || root_str.contains('\0') {
-        return Err("invalid_request");
-    }
-    if root_str.starts_with("kettu-host:") {
-        return Err("needs_host");
     }
     Ok(())
 }
@@ -850,11 +1019,18 @@ fn has_utf16_bom(bytes: &[u8]) -> bool {
 // Action: stat
 // ---------------------------------------------------------------------------
 
-fn handle_stat(root: &Path, body: &Map<String, Value>) -> Result<Value, &'static str> {
+fn handle_stat(
+    profile: Option<&Path>,
+    base: &Path,
+    workspace_root: &Path,
+    project: &str,
+    body: &Map<String, Value>,
+) -> Result<Value, &'static str> {
     check_optional_fields(body, &["path"], &["root"])?;
-    check_optional_root(body)?;
+    let target_root =
+        roots::resolve_target_root(profile, base, workspace_root, project, body.get("root"))?;
     let rel = require_safe_path(body, "path")?;
-    let canonical_root = validate_root(root)?;
+    let canonical_root = validate_root(&target_root)?;
 
     let target = match resolve_confined(&canonical_root, rel, false) {
         Ok(found) => found,
@@ -958,6 +1134,8 @@ fn is_dir_entry_symlink(dir_path: &Path, name: &str, ft: &fs::FileType) -> bool 
 fn project_listing_wire(
     paths: Vec<String>,
     folders: Vec<String>,
+    ignored: Vec<String>,
+    ignored_folders: Vec<String>,
     partial_folders: Option<Vec<String>>,
     external_symlinks: Vec<String>,
     mut truncated: bool,
@@ -981,14 +1159,16 @@ fn project_listing_wire(
 
     let kept_paths = keep(paths);
     let kept_folders = keep(folders);
+    let kept_ignored = keep(ignored);
+    let kept_ignored_folders = keep(ignored_folders);
     let kept_partial = partial_folders.map(&mut keep);
     let kept_external = keep(external_symlinks);
 
     let mut out = Map::new();
     out.insert("paths".to_string(), json!(kept_paths));
     out.insert("folders".to_string(), json!(kept_folders));
-    out.insert("ignored".to_string(), json!([]));
-    out.insert("ignoredFolders".to_string(), json!([]));
+    out.insert("ignored".to_string(), json!(kept_ignored));
+    out.insert("ignoredFolders".to_string(), json!(kept_ignored_folders));
     if let Some(partial) = kept_partial {
         out.insert("partialFolders".to_string(), json!(partial));
     }
@@ -1002,11 +1182,18 @@ fn project_listing_wire(
     Value::Object(out)
 }
 
-fn handle_folder(root: &Path, body: &Map<String, Value>) -> Result<Value, &'static str> {
+fn handle_folder(
+    profile: Option<&Path>,
+    base: &Path,
+    workspace_root: &Path,
+    project: &str,
+    body: &Map<String, Value>,
+) -> Result<Value, &'static str> {
     check_optional_fields(body, &["path"], &["root"])?;
-    check_optional_root(body)?;
+    let target_root =
+        roots::resolve_target_root(profile, base, workspace_root, project, body.get("root"))?;
     let rel = require_safe_path(body, "path")?;
-    let canonical_root = validate_root(root)?;
+    let canonical_root = validate_root(&target_root)?;
 
     let target = resolve_confined(&canonical_root, rel, false)?;
     let meta = fs::metadata(&target).map_err(|err| {
@@ -1065,6 +1252,8 @@ fn handle_folder(root: &Path, body: &Map<String, Value>) -> Result<Value, &'stat
     Ok(project_listing_wire(
         files,
         folders,
+        Vec::new(),
+        Vec::new(),
         None,
         external_symlinks,
         truncated,
@@ -1073,7 +1262,7 @@ fn handle_folder(root: &Path, body: &Map<String, Value>) -> Result<Value, &'stat
 }
 
 // ---------------------------------------------------------------------------
-// Action: list (non-git bounded BFS walk with fair water-filling & digest)
+// Action: list (git ls-files & non-git bounded BFS walk with fair water-filling & digest)
 // ---------------------------------------------------------------------------
 
 #[derive(Serialize)]
@@ -1081,6 +1270,10 @@ fn handle_folder(root: &Path, body: &Map<String, Value>) -> Result<Value, &'stat
 struct WalkFileList {
     paths: Vec<String>,
     folders: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ignored: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ignored_folders: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     partial_folders: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1545,15 +1738,37 @@ fn walk_non_git_project(
     Ok(WalkFileList {
         paths: selected.paths,
         folders: own_folders,
+        ignored: None,
+        ignored_folders: None,
         partial_folders: partial_opt,
         external_symlinks: ext_opt,
         truncated: truncated || selected.truncated,
     })
 }
 
-fn handle_list(root: &Path, body: &Map<String, Value>) -> Result<Value, &'static str> {
+fn list_project_tree(
+    canonical_root: &CanonicalRoot,
+    limit: usize,
+    folder_limit: usize,
+    max_depth: usize,
+) -> Result<WalkFileList, &'static str> {
+    if has_git_context(&canonical_root.path) {
+        git_list::list_git_project(canonical_root, limit, folder_limit, max_depth)
+    } else {
+        walk_non_git_project(canonical_root, limit, folder_limit, max_depth)
+    }
+}
+
+fn handle_list(
+    profile: Option<&Path>,
+    base: &Path,
+    workspace_root: &Path,
+    project: &str,
+    body: &Map<String, Value>,
+) -> Result<Value, &'static str> {
     check_optional_fields(body, &[], &["known", "root"])?;
-    check_optional_root(body)?;
+    let target_root =
+        roots::resolve_target_root(profile, base, workspace_root, project, body.get("root"))?;
     let known = match body.get("known") {
         None => None,
         Some(v) => {
@@ -1565,8 +1780,8 @@ fn handle_list(root: &Path, body: &Map<String, Value>) -> Result<Value, &'static
         }
     };
 
-    let canonical_root = validate_root(root)?;
-    let list = walk_non_git_project(
+    let canonical_root = validate_root(&target_root)?;
+    let list = list_project_tree(
         &canonical_root,
         FILE_LIST_LIMIT,
         FOLDER_LIMIT,
@@ -1591,6 +1806,8 @@ fn handle_list(root: &Path, body: &Map<String, Value>) -> Result<Value, &'static
     Ok(project_listing_wire(
         list.paths,
         list.folders,
+        list.ignored.unwrap_or_default(),
+        list.ignored_folders.unwrap_or_default(),
         list.partial_folders,
         list.external_symlinks.unwrap_or_default(),
         list.truncated,
@@ -1605,6 +1822,7 @@ fn handle_list(root: &Path, body: &Map<String, Value>) -> Result<Value, &'static
 enum ReadOutcome {
     Text {
         size: u64,
+        encoding: &'static str,
         text: String,
         redacted: bool,
         version: Option<String>,
@@ -1654,50 +1872,64 @@ fn read_non_media_file(
         return Ok(ReadOutcome::TooLarge { size, limit });
     }
 
-    if has_utf16_bom(&bytes) {
-        // Delegate UTF-16 decoding and encoding store updates to the host.
-        return Err("needs_host");
-    }
-
     let size = bytes.len() as u64;
-    let version = sha256_hex(&bytes);
-    if has_binary_nul(&bytes) {
-        return Ok(ReadOutcome::Binary { size, version });
-    }
-
-    let raw_text = match String::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(_) => {
-            // Non-UTF-8 files may use legacy encodings (GB18030, Shift_JIS, etc.).
-            return Err("needs_host");
+    let (raw_text, encoding, version) = if has_utf16_bom(&bytes) {
+        // A BOM determines the byte order. Saves always write UTF-8, so never
+        // grant an editable version for UTF-16, even in the raw editor.
+        let (decoder, name) = if bytes[0] == 0xff {
+            (encoding_rs::UTF_16LE, "utf-16le")
+        } else {
+            (encoding_rs::UTF_16BE, "utf-16be")
+        };
+        let text = decoder
+            .decode_without_bom_handling_and_without_replacement(&bytes[2..])
+            .filter(|s| !s.contains(['\0', '\u{fffe}', '\u{ffff}']))
+            .ok_or("needs_host")?;
+        (text.into_owned(), name, None)
+    } else {
+        let version = sha256_hex(&bytes);
+        if has_binary_nul(&bytes) {
+            return Ok(ReadOutcome::Binary { size, version });
         }
+        let text = String::from_utf8(bytes).map_err(|_| "needs_host")?;
+        (text, "utf-8", Some(version))
     };
 
-    if editor {
-        Ok(ReadOutcome::Text {
-            size,
-            text: raw_text,
-            redacted: false,
-            version: Some(version),
-        })
+    let (text, redacted) = if editor {
+        (raw_text, false)
     } else {
         let safe_text = redact_log_text(&raw_text);
         let redacted = safe_text != raw_text || safe_text.contains(REDACTED);
-        Ok(ReadOutcome::Text {
-            size,
-            text: safe_text,
-            redacted,
-            version: if redacted { None } else { Some(version) },
-        })
-    }
+        (safe_text, redacted)
+    };
+    Ok(ReadOutcome::Text {
+        size,
+        encoding,
+        text,
+        redacted,
+        version: version.filter(|_| !redacted),
+    })
 }
 
-fn handle_read(root: &Path, body: &Map<String, Value>) -> Result<Value, &'static str> {
+fn handle_read(
+    profile: Option<&Path>,
+    base: &Path,
+    workspace_root: &Path,
+    project: &str,
+    body: &Map<String, Value>,
+) -> Result<Value, &'static str> {
     check_optional_fields(body, &["path"], &["root", "editor"])?;
-    check_optional_root(body)?;
     let editor = parse_editor_flag(body)?;
+    let target_root =
+        roots::resolve_target_root(profile, base, workspace_root, project, body.get("root"))?;
     let rel = require_safe_path(body, "path")?;
-    let canonical_root = validate_root(root)?;
+    if !editor && is_sensitive_file(rel) {
+        return Err("operation_restricted");
+    }
+    if roots::has_encoding_override(profile, base, &target_root, rel)? {
+        return Err("needs_host");
+    }
+    let canonical_root = validate_root(&target_root)?;
 
     match read_non_media_file(&canonical_root, rel, editor)? {
         ReadOutcome::Directory => Err("invalid_request"),
@@ -1713,6 +1945,7 @@ fn handle_read(root: &Path, body: &Map<String, Value>) -> Result<Value, &'static
         })),
         ReadOutcome::Text {
             size,
+            encoding,
             text,
             redacted,
             version,
@@ -1722,17 +1955,30 @@ fn handle_read(root: &Path, body: &Map<String, Value>) -> Result<Value, &'static
             "text": text,
             "redacted": redacted,
             "version": version,
-            "encoding": { "used": "utf-8", "chosen": null },
+            "encoding": { "used": encoding, "chosen": null },
         })),
     }
 }
 
-fn handle_probe(root: &Path, body: &Map<String, Value>) -> Result<Value, &'static str> {
+fn handle_probe(
+    profile: Option<&Path>,
+    base: &Path,
+    workspace_root: &Path,
+    project: &str,
+    body: &Map<String, Value>,
+) -> Result<Value, &'static str> {
     check_optional_fields(body, &["path"], &["root", "editor"])?;
-    check_optional_root(body)?;
     let editor = parse_editor_flag(body)?;
+    let target_root =
+        roots::resolve_target_root(profile, base, workspace_root, project, body.get("root"))?;
     let rel = require_safe_path(body, "path")?;
-    let canonical_root = validate_root(root)?;
+    if !editor && is_sensitive_file(rel) {
+        return Err("operation_restricted");
+    }
+    if roots::has_encoding_override(profile, base, &target_root, rel)? {
+        return Err("needs_host");
+    }
+    let canonical_root = validate_root(&target_root)?;
 
     match read_non_media_file(&canonical_root, rel, editor)? {
         ReadOutcome::Directory => Ok(json!({ "kind": "directory" })),
@@ -2206,20 +2452,30 @@ fn media_image_fallback(
     Value::Object(out)
 }
 
-fn handle_preview(root: &Path, body: &Map<String, Value>) -> Result<Value, &'static str> {
+fn handle_preview(
+    profile: Option<&Path>,
+    base: &Path,
+    workspace_root: &Path,
+    project: &str,
+    body: &Map<String, Value>,
+) -> Result<Value, &'static str> {
     check_optional_fields(body, &["path"], &["root", "editor"])?;
-    check_optional_root(body)?;
     let editor = parse_editor_flag(body)?;
+    let target_root =
+        roots::resolve_target_root(profile, base, workspace_root, project, body.get("root"))?;
     let rel = require_safe_path(body, "path")?;
     // Preview always blocks sensitive files regardless of `editor`.
     if is_sensitive_file(rel) {
         return Err("operation_restricted");
     }
-    let canonical_root = validate_root(root)?;
+    let canonical_root = validate_root(&target_root)?;
 
     match classify_media_extension(rel) {
         MediaExtensionClass::OtherMediaOrDoc => Err("needs_host"),
         MediaExtensionClass::None => {
+            if roots::has_encoding_override(profile, base, &target_root, rel)? {
+                return Err("needs_host");
+            }
             // Check canonical target against sensitiveFile even when editor is true.
             let _ = resolve_confined(&canonical_root, rel, true)?;
             match read_non_media_file(&canonical_root, rel, editor)? {
@@ -2236,6 +2492,7 @@ fn handle_preview(root: &Path, body: &Map<String, Value>) -> Result<Value, &'sta
                 })),
                 ReadOutcome::Text {
                     size,
+                    encoding,
                     text,
                     redacted,
                     version,
@@ -2245,7 +2502,7 @@ fn handle_preview(root: &Path, body: &Map<String, Value>) -> Result<Value, &'sta
                     "text": text,
                     "redacted": redacted,
                     "version": version,
-                    "encoding": { "used": "utf-8", "chosen": null },
+                    "encoding": { "used": encoding, "chosen": null },
                 })),
             }
         }
@@ -2587,11 +2844,22 @@ fn sanitize_match_text(value: &str) -> String {
     redacted[..cut].to_string()
 }
 
-fn handle_search(root: &Path, body: &Map<String, Value>) -> Result<Value, &'static str> {
+fn handle_search(
+    profile: Option<&Path>,
+    base: &Path,
+    workspace_root: &Path,
+    project: &str,
+    body: &Map<String, Value>,
+) -> Result<Value, &'static str> {
     check_optional_fields(body, &["query"], &["root"])?;
-    check_optional_root(body)?;
+    let target_root =
+        roots::resolve_target_root(profile, base, workspace_root, project, body.get("root"))?;
     let query = check_search_query(body.get("query").ok_or("invalid_request")?)?;
-    let canonical_root = validate_root(root)?;
+    let canonical_root = validate_root(&target_root)?;
+
+    if has_git_context(&canonical_root.path) {
+        return git_list::search_git_project(&canonical_root, &query);
+    }
 
     let walked = walk_non_git_project(
         &canonical_root,
@@ -2712,11 +2980,18 @@ fn handle_search(root: &Path, body: &Map<String, Value>) -> Result<Value, &'stat
 // Action: linkTarget
 // ---------------------------------------------------------------------------
 
-fn handle_link_target(root: &Path, body: &Map<String, Value>) -> Result<Value, &'static str> {
+fn handle_link_target(
+    profile: Option<&Path>,
+    base: &Path,
+    workspace_root: &Path,
+    project: &str,
+    body: &Map<String, Value>,
+) -> Result<Value, &'static str> {
     check_optional_fields(body, &["path"], &["root"])?;
-    check_optional_root(body)?;
+    let target_root =
+        roots::resolve_target_root(profile, base, workspace_root, project, body.get("root"))?;
     let rel = require_safe_path(body, "path")?;
-    let canonical_root = validate_root(root)?;
+    let canonical_root = validate_root(&target_root)?;
 
     let mut current = canonical_root.path.clone();
     for seg in rel.split('/') {
@@ -2812,7 +3087,13 @@ fn is_model_image_type(mime: &str) -> bool {
     )
 }
 
-fn handle_attachment_meta(root: &Path, body: &Map<String, Value>) -> Result<Value, &'static str> {
+fn handle_attachment_meta(
+    profile: Option<&Path>,
+    base: &Path,
+    workspace_root: &Path,
+    project: &str,
+    body: &Map<String, Value>,
+) -> Result<Value, &'static str> {
     check_optional_fields(body, &["path"], &["outside", "root"])?;
     let outside = match body.get("outside") {
         None => false,
@@ -2821,12 +3102,13 @@ fn handle_attachment_meta(root: &Path, body: &Map<String, Value>) -> Result<Valu
     if outside {
         return Err("needs_host");
     }
-    check_optional_root(body)?;
+    let target_root =
+        roots::resolve_target_root(profile, base, workspace_root, project, body.get("root"))?;
     let rel = require_safe_path(body, "path")?;
     if is_sensitive_file(rel) {
         return Err("operation_restricted");
     }
-    let canonical_root = validate_root(root)?;
+    let canonical_root = validate_root(&target_root)?;
     let resolved = resolve_strict(&canonical_root, rel, true, true)?;
     let size = if resolved.is_dir {
         0
@@ -4502,12 +4784,52 @@ mod tests {
             Err("needs_host")
         );
         for delegated in [
-            "write", "delete", "create", "rename", "roots", "diff", "reveal", "open", "futureOp",
+            "roots",
+            "fileHistory",
+            "setEncoding",
+            "viewerPart",
+            "reveal",
+            "open",
+            "editorsList",
+            "htmlPreview",
+            "agentFolder",
+            "mediaOpen",
+            "futureOp",
         ] {
             assert_eq!(
                 files(&ws.path, &json!({"action": delegated, "project": p})),
                 Err("needs_host"),
                 "action {delegated} should delegate"
+            );
+        }
+        assert_eq!(
+            files(
+                &ws.path,
+                &json!({"action": "readAgentFile", "project": p, "path": "/tmp/plan.md"})
+            ),
+            Err("needs_host"),
+            "readAgentFile without explicit session scope should delegate"
+        );
+        for native_missing_fields in [
+            "diff",
+            "write",
+            "saveCopy",
+            "create",
+            "rename",
+            "move",
+            "copy",
+            "upload",
+            "delete",
+            "statOutside",
+            "readAgentFile",
+        ] {
+            assert_eq!(
+                files(
+                    &ws.path,
+                    &json!({"action": native_missing_fields, "project": p})
+                ),
+                Err("invalid_request"),
+                "native action {native_missing_fields} should validate required fields"
             );
         }
     }
@@ -4772,14 +5094,18 @@ mod tests {
             json!({"kind": "directory"})
         );
 
-        // Non-UTF-8 and UTF-16 BOM delegate to host encoding detector
+        let marked = files(
+            &ws.path,
+            &json!({"action":"read","project":p,"path":"utf16.txt"}),
+        )
+        .unwrap();
         assert_eq!(
-            files(
-                &ws.path,
-                &json!({"action": "read", "project": p, "path": "utf16.txt"})
-            ),
-            Err("needs_host")
+            marked,
+            json!({"kind":"text","text":"hi","size":6,"redacted":false,
+            "version":null,"encoding":{"used":"utf-16le","chosen":null}})
         );
+
+        // Ambiguous legacy encodings still need the host detector.
         assert_eq!(
             files(
                 &ws.path,
@@ -4800,6 +5126,51 @@ mod tests {
             r_big,
             json!({"kind": "too-large", "size": FILE_READ_LIMIT + 1, "limit": FILE_READ_LIMIT})
         );
+    }
+
+    #[test]
+    fn marked_utf16_respects_editor_and_preview_boundaries() {
+        let ws = TempWorkspace::new("read-utf16");
+        let p = ws.project_str();
+        let text = "Hello \u{1f98a} \u{4e16}\u{754c}\r\ntoken=supersecretvalue123\n";
+        let bytes: Vec<u8> = std::iter::once(0xfeff)
+            .chain(text.encode_utf16())
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        ws.write("notes.txt", &bytes);
+        let read = |action: &str, editor: bool| {
+            files(
+                &ws.path,
+                &json!({"action":action,"project":p,"path":"notes.txt","editor":editor}),
+            )
+        };
+        for action in ["read", "preview", "probe"] {
+            let raw = read(action, true).unwrap();
+            let safe = read(action, false).unwrap();
+            assert_eq!(raw["size"], bytes.len());
+            assert_eq!(raw["redacted"], false);
+            assert_eq!(safe["redacted"], true);
+            assert_eq!(raw.get("version"), Some(&Value::Null));
+            assert_eq!(safe.get("version"), Some(&Value::Null));
+            if action != "probe" {
+                assert_eq!(raw["text"], text);
+                assert_eq!(raw["encoding"]["used"], "utf-16be");
+                assert!(
+                    !safe["text"]
+                        .as_str()
+                        .unwrap()
+                        .contains("supersecretvalue123")
+                );
+            }
+        }
+        for malformed in [
+            &b"\xff\xfe\x00"[..],
+            b"\xfe\xff\xd8\x00",
+            b"\xfe\xff\x00\x00",
+        ] {
+            ws.write("notes.txt", malformed);
+            assert_eq!(read("read", true), Err("needs_host"));
+        }
     }
 
     #[test]

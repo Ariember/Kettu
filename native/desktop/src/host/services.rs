@@ -84,6 +84,34 @@ pub(super) struct BinaryFrame {
 }
 
 impl Frame {
+    // Resolve the service name before running a mutation. A completed operation
+    // must never be handed to the sidecar for a second attempt.
+    pub(super) fn local(
+        id: usize,
+        service: &str,
+        token: u32,
+        run: impl FnOnce() -> Result<Value, &'static str>,
+    ) -> Option<Self> {
+        let service = serde_json::from_value(Value::String(service.to_owned())).ok()?;
+        let (data, error) = match run() {
+            Ok(data) => (data, None),
+            Err("needs_host") => return None,
+            Err(reason) => (Value::Null, Some(reason.to_owned())),
+        };
+        Some(Self {
+            id,
+            service,
+            token,
+            data,
+            error,
+        })
+    }
+
+    #[cfg(all(test, feature = "visual-tests"))]
+    pub(super) fn local_error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
     #[cfg(test)]
     pub(super) fn service_reply(self) -> (u32, Result<Value, String>) {
         (self.token, self.error.map_or(Ok(self.data), Err))
@@ -167,15 +195,6 @@ impl Workbench {
             Service::Hosts => self.receive_hosts(id, token, result, window, cx),
             Service::Inbox => self.receive_inbox(id, token, result, window, cx),
             Service::Linkpreview => self.receive_linkpreview(id, token, result, window, cx),
-            Service::Market
-                if id == 0
-                    && token == 0
-                    && result.as_ref().is_ok_and(|v| v["event"] == "pluginDesktop") =>
-            {
-                if let Ok(data) = result {
-                    self.receive_plugin_desktop(data, window, cx);
-                }
-            }
             Service::Market => self.receive_market(id, token, result, window, cx),
             Service::Memory => self.receive_memory(id, token, result, window, cx),
             Service::Options => self.receive_options(id, token, result, window, cx),
@@ -273,12 +292,6 @@ impl Workbench {
         self.reset_overview_connection();
         self.live_artifacts = Default::default();
         self.live_routines = Default::default();
-        self.clear_plugin_search();
-        self.clear_plugin_export_on_disconnect();
-        self.clear_overview_plugin_cards_on_disconnect();
-        self.clear_usage_plugin_cards_on_disconnect();
-        self.clear_active_plugin_sidebar_page();
-        self.clear_market_views_on_disconnect();
         self.live_market = Default::default();
         if self.is_remote_workspace() {
             self.live_bots.clear_pending_for_offline();

@@ -4275,11 +4275,6 @@ export class CodexConnection implements AgentConnection {
                 (o) => o.kind === 'allow_once' || o.kind === 'allow_always',
               ))
       if (autoOption) {
-        // Respect PLUG-7: permission plugins may deny an approval before auto-allowing it.
-        if (target.hasPermissionPlugins?.() && target.checkPermissionPlugin) {
-          const denied = await target.checkPermissionPlugin(approval.request, signal)
-          if (denied !== null) return approval.respond(optionAnswer(denied))
-        }
         target.apply(approval.request.output)
         if (method === 'item/permissions/requestApproval' || isMcpToolApproval) {
           const settledOut: MapperOutput = { patches: [], effects: [] }

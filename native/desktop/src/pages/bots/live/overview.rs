@@ -1,7 +1,7 @@
 //! Live Bot Settings / Overview tab: interactive identity & inline ROLE.md editor with
 //! conflict feedback, Memory & Space quick paths, agent/model/effort, chat permissions,
 //! project/computer/folder/SSH/MCP grants, pending grant-hold confirmation, limits,
-//! collaboration/privacy, notifications, channels, routines, and real home-computer transfer/backup.
+//! collaboration/privacy, notifications, webhooks, routines, and real home-computer transfer/backup.
 
 mod avatar_card;
 mod helpers;
@@ -15,9 +15,9 @@ use serde_json::{Map, Value, json};
 use self::helpers::{HomeComputerInfo, platform_label, resolve_home_computer_info};
 use crate::{
     Workbench,
-    bots_live::{BotLevel, LiveBot, channel_state_label, grant_level_label, space::SpaceSection},
+    bots_live::{BotLevel, LiveBot, grant_level_label, space::SpaceSection},
     host::live::{self as host_live, Availability},
-    pages::kit::{action_btn, chip_btn, pill_badge, status_dot, surface_card},
+    pages::kit::{action_btn, chip_btn, pill_badge, surface_card},
     settings::controls::switch_btn,
     sidebar::agent_mark_color,
     ui::{Theme, col, icon, row},
@@ -70,7 +70,7 @@ impl Workbench {
             .child(self.render_overview_limits_card(bot, cx))
             .child(self.render_overview_collab_card(bot, cx))
             .child(self.render_overview_notifications_card(bot, cx))
-            .child(self.render_overview_channels_card(bot, cx))
+            .child(self.render_overview_webhooks_card(bot, cx))
             .child(self.render_overview_routines_card(bot, window, cx))
             .child(self.render_overview_computer_and_backup_card(bot, &home, cx));
 
@@ -2300,8 +2300,8 @@ impl Workbench {
                                     .text_size(px(11.5))
                                     .text_color(t.c("text-tertiary"))
                                     .child(t.tr(
-                                        "Hidden from other Bots and pauses group/webhook entries.",
-                                        "对其他 Bot 不可见，且暂停外部群聊与 Webhook 触发。",
+                                        "Hidden from other Bots and pauses webhook triggers.",
+                                        "对其他 Bot 不可见，且暂停 Webhook 触发。",
                                     )),
                             ),
                     )
@@ -2616,93 +2616,22 @@ impl Workbench {
         card
     }
 
-    fn render_overview_channels_card(&self, bot: &LiveBot, cx: &mut gpui::Context<Self>) -> Div {
+    fn render_overview_webhooks_card(&self, bot: &LiveBot, cx: &mut gpui::Context<Self>) -> Div {
         let t = self.theme;
-        let mut channels_list = col().gap(px(6.0));
-        if bot.channels.is_empty() {
-            channels_list = channels_list.child(
-                div()
-                    .whitespace_normal()
-                    .text_size(px(12.0))
-                    .text_color(t.c("text-tertiary"))
-                    .child(t.tr(
-                        "No channels configured. Channel credentials, tokens, and pairing codes stay hidden on the host.",
-                        "暂无已配置渠道。渠道凭据、令牌和配对码均由主机保管，不会进入桌面界面。",
-                    )),
-            );
-        } else {
-            for ch in &bot.channels {
-                let (dot_color, badge_bg, badge_fg) = match ch.state.as_str() {
-                    "connected" => (t.c("success"), t.c("success-tint"), t.c("success")),
-                    "connecting" | "reconnecting" => (t.c("info"), t.c("info-tint"), t.c("info")),
-                    "error" => (t.c("danger"), t.c("danger-tint"), t.c("danger")),
-                    _ => (
-                        t.c("text-tertiary"),
-                        t.c("bg-subtle"),
-                        t.c("text-secondary"),
-                    ),
-                };
-                channels_list = channels_list.child(
-                    row()
-                        .flex_wrap()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .px(px(10.0))
-                        .py(px(8.0))
-                        .rounded(px(8.0))
-                        .bg(t.c("bg-app"))
-                        .border_1()
-                        .border_color(t.c("border-subtle"))
-                        .child(
-                            row()
-                                .gap(px(8.0))
-                                .min_w_0()
-                                .child(status_dot(dot_color, 7.0))
-                                .child(pill_badge(
-                                    ch.short_label.clone(),
-                                    t.c("bg-subtle"),
-                                    t.c("text-secondary"),
-                                ))
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(12.5))
-                                        .text_color(t.c("text-primary"))
-                                        .child(ch.title.clone()),
-                                ),
-                        )
-                        .child(
-                            row()
-                                .gap(px(6.0))
-                                .when(!ch.enabled, |el| {
-                                    el.child(pill_badge(
-                                        t.tr("Disabled", "已停用"),
-                                        t.c("bg-subtle"),
-                                        t.c("text-tertiary"),
-                                    ))
-                                })
-                                .when(ch.conflict, |el| {
-                                    el.child(pill_badge(
-                                        t.tr("Conflict", "配置冲突"),
-                                        t.c("warning-tint"),
-                                        t.c("warning"),
-                                    ))
-                                })
-                                .child(pill_badge(
-                                    channel_state_label(&ch.state, t),
-                                    badge_bg,
-                                    badge_fg,
-                                )),
-                        ),
-                );
-            }
-        }
+        let fallback = div()
+            .whitespace_normal()
+            .text_size(px(12.0))
+            .text_color(t.c("text-tertiary"))
+            .child(t.tr(
+                "Webhook settings are unavailable right now. Webhook URLs and secrets stay hidden on the host.",
+                "当前无法加载 Webhook 配置。Webhook 地址与密钥均由主机保管，不会进入桌面界面。",
+            ));
 
         surface_card(t)
             .p(px(16.0))
             .gap(px(8.0))
-            .child(card_title(t.tr("Channels & Webhooks", "渠道与 Webhook"), t))
-            .child(self.render_bot_channels(bot, channels_list, cx))
+            .child(card_title(t.tr("Webhooks", "Webhook"), t))
+            .child(self.render_bot_channels(bot, fallback, cx))
     }
 
     fn render_overview_computer_and_backup_card(

@@ -7,7 +7,6 @@ import {
   type ImportReplicaTurn,
 } from '@shared/session-import'
 import type { HostParams, SideChatImageInput } from '@shared/agent-host'
-import { parseBotChannelKey } from '@shared/plugin-bot-channels'
 import { isTerminalTarget, type McpTerminalTarget } from '@shared/mcp-terminal'
 import { STEP_ALLOWED_PATH_CHARS, normalizeStepAllowedPath } from '@shared/workflow'
 import {
@@ -23,8 +22,6 @@ import type { ContentRef, FormValues, QuestionAnswer, UserContent } from '@share
 import { FORM_FIELDS, FORM_KEY_CHARS } from '../elicitation'
 import { invalidParams } from '../errors'
 import { t } from '../i18n'
-import { PLUGIN_ID } from '@shared/plugins'
-import { PLUGIN_REF_ID, PLUGIN_REF_LIMITS } from '@shared/plugin-refs'
 import {
   TEXT_CHARS,
   ID_CHARS,
@@ -37,7 +34,6 @@ import {
   PATH_CHARS,
   optionalString,
 } from './fields'
-import { asker } from './marketplace'
 
 export function validateImportReplica(value: unknown): ImportReplicaPayload {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
@@ -136,14 +132,6 @@ const SIDE_IMAGE_NAME_CHARS = 256
 const SIDE_IMAGE_MAX_BASE64 = sentBytes(IMAGE_BYTES)
 
 const PROMPT_ITEMS = 1_000
-
-export function botChannelKeyField(o: Fields): string {
-  const channelKey = string(o, 'channelKey', 160)
-  if (!parseBotChannelKey(channelKey)) {
-    throw invalidParams('channelKey must be a plugin Bot channel key')
-  }
-  return channelKey
-}
 
 /** Optional usage drill-down filter: allows '' (unknown model / no project), rejects NUL. */
 export function optionalUsageFilterValue(o: Fields, key: string, max: number): string | undefined {
@@ -344,21 +332,6 @@ function contentRef(value: unknown, at: string): { ref: ContentRef; bytes: numbe
       const name = string(o, 'name', TERMINAL_NAME_CHARS)
       return { ref: { kind: 'device', deviceId, name }, bytes: deviceId.length + name.length }
     }
-    case 'plugin': {
-      const pluginId = string(o, 'pluginId', ID_CHARS)
-      const source = string(o, 'source', ID_CHARS)
-      if (!PLUGIN_ID.test(pluginId) || !PLUGIN_REF_ID.test(source)) {
-        throw invalidParams(`${at}: pluginId and source must name a mention source`)
-      }
-      const item = string(o, 'item', PLUGIN_REF_LIMITS.itemId)
-      const word = string(o, 'word', PLUGIN_REF_LIMITS.itemWord)
-      if (/\s/.test(word)) throw invalidParams(`${at}: word must not hold white space`)
-      const name = string(o, 'name', PLUGIN_REF_LIMITS.itemTitle)
-      return {
-        ref: { kind: 'plugin', pluginId, source, item, word, name, ...asker(o) },
-        bytes: item.length + word.length + name.length,
-      }
-    }
     case 'attachment': {
       // Only the id counts: the host takes everything else from its own record.
       const id = string(fields(o.attachment), 'id', ID_CHARS)
@@ -366,7 +339,7 @@ function contentRef(value: unknown, at: string): { ref: ContentRef; bytes: numbe
     }
     default:
       throw invalidParams(
-        `${at}: a prompt can carry images, links, terminals, tabs, devices, plugin items and attachments only`,
+        `${at}: a prompt can carry images, links, terminals, tabs, devices and attachments only`,
       )
   }
 }
@@ -465,7 +438,6 @@ export function promptContent(value: unknown): UserContent[] {
   const out: UserContent[] = []
   let bytes = 0
   let attachments = 0
-  let mentions = 0
   let substance = false
   value.forEach((item: unknown, index) => {
     const at = `content[${index}]`
@@ -480,9 +452,6 @@ export function promptContent(value: unknown): UserContent[] {
       bytes += size
       if (ref.kind === 'attachment' && ++attachments > ATTACHMENT_LIMIT) {
         throw invalidParams(t('validate.promptAttachments', { max: ATTACHMENT_LIMIT }))
-      }
-      if (ref.kind === 'plugin' && ++mentions > PLUGIN_REF_LIMITS.perMessage) {
-        throw invalidParams(t('validate.promptMentions', { max: PLUGIN_REF_LIMITS.perMessage }))
       }
       substance = true
       out.push({ type: 'ref', ref })

@@ -889,12 +889,6 @@ export async function verifyLiveRemoteWorkspace(
       ['routines.list', undefined],
       ['sessions.listArchived', { limit: 100, includeDescendants: true }],
       ['sessions.search', { query: 'deploy', includeArchived: true }],
-      ['plugins.slotSearch', { pluginId: 'p0123456789ab', entryId: 'issues', query: 'deploy' }],
-      [
-        'plugins.slotRun',
-        { pluginId: 'p0123456789ab', entryId: 'issues', subject: { kind: 'result', id: 'ISS-42' } },
-      ],
-      ['plugins.viewData', { pluginId: 'p0123456789ab', viewId: 'issue-detail' }],
       ['devices.answerAccess', { deviceId: 'ios:123', decision: 'decline' }],
       ['host.load.watch', undefined],
       ['host.load.unwatch', undefined],

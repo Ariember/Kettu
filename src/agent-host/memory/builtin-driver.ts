@@ -13,14 +13,11 @@ import {
   type MemorySource,
 } from '@shared/memory'
 import type { Platform } from '@shared/platform'
-import {
-  BUILTIN_MEMORY_BACKEND_ID,
-  BUILTIN_MEMORY_CAPABILITIES,
-  type PluginMemoryStatusResult,
-} from '@shared/plugin-memory'
 import { pathKey } from '../paths'
 import { writeFileAtomic, writeFileAtomicExclusive, type LogFn } from '../storage'
 import {
+  BUILTIN_MEMORY_BACKEND_ID,
+  BUILTIN_MEMORY_CAPABILITIES,
   matchesMemoryWords,
   splitMemoryQueryWords,
   type MemoryBackendDriver,
@@ -28,6 +25,7 @@ import {
   type MemoryListOptions,
   type MemoryListPage,
   type MemorySessionContext,
+  type MemoryStatusResult,
 } from './driver'
 import {
   formatEntry,
@@ -627,7 +625,7 @@ export class BuiltinMarkdownDriver implements MemoryBackendDriver {
     }
   }
 
-  async getStatus(): Promise<PluginMemoryStatusResult> {
+  async getStatus(): Promise<MemoryStatusResult> {
     const globalCount = (await this.ids(this.globalLayer())).length
     const projectCounts = await Promise.all(
       this.deps.projects().map((project) => this.ids(this.projectLayer(project))),

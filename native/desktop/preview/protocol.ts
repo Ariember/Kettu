@@ -893,10 +893,6 @@ function userText(content: readonly UserContent[], includeImageAttachmentNames =
       if (item.text) parts.push(item.text)
     } else if (item.ref.kind === 'link') {
       parts.push(item.ref.name)
-    } else if (item.ref.kind === 'plugin') {
-      const mention = '@' + item.ref.word
-      if (!content.some((part) => part.type === 'text' && part.text.includes(mention)))
-        parts.push(mention)
     } else if (item.ref.kind === 'attachment') {
       if (includeImageAttachmentNames || item.ref.attachment.type !== 'image') {
         parts.push(item.ref.attachment.name)
@@ -986,7 +982,7 @@ function formatToolOutput(entry: ToolEntry, projectPath: string | null): string 
   return parts.join('\n\n')
 }
 
-// Keep the original kind for plugin matching. Only pass the display name and
+// Keep the original tool kind. Only pass the display name and
 // a memory slug, never an MCP argument object, to the native tool row.
 function mcpDisplay(entry: ToolEntry): WireToolInfo['mcpDisplay'] {
   const resolved = displayMcpCallsOf(entry.title, entry.rawInput)
@@ -1538,7 +1534,6 @@ function mapEntryUncached(
         entry.device ||
         entry.channel ||
         entry.shown ||
-        entry.attached?.length ||
         entry.content.some((item) => item.type !== 'text' || item.command !== undefined)
       return {
         kind: 'user',

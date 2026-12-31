@@ -1,16 +1,12 @@
 // Standalone Marketplace sub-service for Tier 3 client native plugins (Remote Desktop,
-// Protocol converter, Dynamic Island, etc.) and read-only listing of agent-owned plugins
-// (`market.ownPlugins` for Claude Code and Codex).
+// Protocol converter, Dynamic Island, etc.).
 //
-// Reuses `LiveNative` / `ClientNativePluginHost` for signed Tier 3 binary management and
-// `AgentHost`'s `market.ownPlugins` for read-only agent plugin discovery. Never calls any
-// `REMOVED_PLUGIN_METHODS` (`market.plugins`, etc.) and never leaks raw paths, URLs, or secrets.
+// Reuses `LiveNative` / `ClientNativePluginHost` for signed Tier 3 binary management.
+// Never calls `market.ownPlugins` or any `REMOVED_PLUGIN_METHODS` (`market.plugins`, etc.)
+// and never leaks raw paths, URLs, or secrets.
 
-import path from 'node:path'
 import type { HostEvent } from '@shared/agent-host'
-import { harnessOf, isAgentId } from '@shared/agents'
 import { defaultStopShortcut } from '@shared/computer-use'
-import type { AgentOwnPlugin } from '@shared/marketplace'
 import {
   DYNAMIC_ISLAND_PLUGIN_ID,
   formatNativePluginBytes,
@@ -27,7 +23,6 @@ import {
 } from '@shared/native-plugins'
 import type { Platform } from '@shared/platform'
 import { recallText } from '@shared/plugin-recalls'
-import { describePermission } from '@shared/plugins'
 import type { RemoteDesktopPermissionKind, RemoteDesktopQuality } from '@shared/remote-desktop'
 import type { IslandStyle } from '@shared/settings'
 import type { LiveNative } from './live-native'
@@ -43,9 +38,8 @@ const MAX_DETAIL_CHARS = 240
 const MAX_ERROR_CHARS = 240
 const PUSH_COALESCE_MS = 120
 
-const OVERVIEW_KEYS = new Set(['action', 'refreshOwn'])
+const OVERVIEW_KEYS = new Set(['action'])
 const DETAIL_KEYS = new Set(['action', 'pluginId'])
-const REFRESH_OWN_KEYS = new Set(['action'])
 const INSTALL_KEYS = new Set(['action', 'pluginId', 'confirmed', 'acceptRecall'])
 const SET_ENABLED_KEYS = new Set(['action', 'pluginId', 'enabled', 'acceptRecall'])
 const RESTART_KEYS = new Set(['action', 'pluginId'])
@@ -143,25 +137,6 @@ export interface WireNativePlugin {
   recall: WireNativePluginRecall | null
 }
 
-export interface WireAgentOwnPluginDetail {
-  id: string
-  name: string
-  marketplace: string | null
-  harness: 'claude-code' | 'codex'
-  agentId: string
-  agentName: string
-  version: string | null
-  scope: 'user' | 'project' | 'local'
-  enabled: boolean
-  projectLabel: string | null
-}
-
-export interface WireAgentOwnPluginError {
-  agentId: string
-  agentName: string
-  message: string
-}
-
 export interface WireRemoteDesktopPermissions {
   supported: boolean
   screenRecording: boolean
@@ -194,16 +169,12 @@ export interface WireNativeExtOverview {
   arch: string
   nativePlugins: WireNativePlugin[]
   nativePluginsError: string | null
-  ownPlugins: WireAgentOwnPluginDetail[]
-  ownPluginErrors: WireAgentOwnPluginError[]
-  ownPluginsError: string | null
   settings: WireNativeExtSettings | null
 }
 
 type ParsedRequest =
-  | { action: 'nativeext.overview'; refreshOwn: boolean }
+  | { action: 'nativeext.overview' }
   | { action: 'nativeext.detail'; pluginId: NativePluginId }
-  | { action: 'nativeext.refreshOwn' }
   | { action: 'nativeext.install'; pluginId: NativePluginId; acceptRecall?: string }
   | {
       action: 'nativeext.setEnabled'
@@ -297,15 +268,6 @@ function toPlatform(raw: NodeJS.Platform | string): Platform {
   return 'linux'
 }
 
-function isRealAgent(agentId: unknown): agentId is string {
-  return typeof agentId === 'string' && isAgentId(agentId) && harnessOf(agentId) !== 'fake-agent'
-}
-
-function defaultAgentLabel(agentId: string, harness: 'claude-code' | 'codex'): string {
-  if (harness === 'claude-code') return agentId === 'claude-code' ? 'Claude Code' : agentId
-  return agentId === 'codex' ? 'Codex' : agentId
-}
-
 function parsePluginId(raw: unknown): NativePluginId {
   if (!isNativePluginId(raw)) {
     throw new PreviewError('invalid_request')
@@ -340,10 +302,21 @@ function projectNativePlugin(record: NativePluginRecord, locale: string): WireNa
   const declared: WireNativePluginPermissionItem[] = []
   for (const perm of (manifest.permissions ?? []).slice(0, 32)) {
     if (typeof perm !== 'string') continue
-    const desc = describePermission(perm)
+    const highRisk =
+      perm === 'shell' ||
+      perm === 'native' ||
+      perm.startsWith('process') ||
+      perm.startsWith('screen') ||
+      perm.startsWith('input') ||
+      perm.startsWith('clipboard') ||
+      perm.startsWith('fs.write') ||
+      perm.startsWith('secrets') ||
+      perm.startsWith('env') ||
+      perm.startsWith('ssh') ||
+      perm.startsWith('remote')
     declared.push({
       permission: perm,
-      risk: desc?.risk ?? 'normal',
+      risk: highRisk ? 'high' : 'normal',
       isNetwork: perm.startsWith('network:'),
     })
   }
@@ -452,41 +425,6 @@ function projectNativePlugin(record: NativePluginRecord, locale: string): WireNa
   }
 }
 
-function sanitizeProjectLabel(projectPath: unknown): string | null {
-  if (typeof projectPath !== 'string') return null
-  const trimmed = projectPath.trim().replace(/[\\/]+$/, '')
-  if (!trimmed) return null
-  const base = path.win32.basename(trimmed) || path.posix.basename(trimmed)
-  return sanitizeText(base, 80) || null
-}
-
-function projectOwnPlugin(
-  plugin: AgentOwnPlugin,
-  agentNames: ReadonlyMap<string, string>,
-): WireAgentOwnPluginDetail | null {
-  if (!isRealAgent(plugin.agentId)) return null
-  const id = safeTokenLabel(plugin.id, 160)
-  if (!id) return null
-  const harness = plugin.harness === 'codex' ? 'codex' : 'claude-code'
-  const scope = plugin.scope === 'project' || plugin.scope === 'local' ? plugin.scope : 'user'
-  const atIdx = id.indexOf('@')
-  const name = atIdx > 0 ? id.slice(0, atIdx) : id
-  const marketplace = atIdx > 0 && atIdx < id.length - 1 ? id.slice(atIdx + 1) : null
-  const agentName = agentNames.get(plugin.agentId) ?? defaultAgentLabel(plugin.agentId, harness)
-  return {
-    id,
-    name: sanitizeText(name, 100) || id,
-    marketplace: marketplace ? sanitizeText(marketplace, 100) : null,
-    harness,
-    agentId: plugin.agentId,
-    agentName: sanitizeText(agentName, 64) || plugin.agentId,
-    version: safeTokenLabel(plugin.version, 48),
-    scope,
-    enabled: plugin.enabled === true,
-    projectLabel: sanitizeProjectLabel(plugin.projectPath),
-  }
-}
-
 export class MarketNativeExtensions {
   private closed = false
   private unsubscribeNative: (() => void) | null = null
@@ -538,18 +476,11 @@ export class MarketNativeExtensions {
     switch (data.action) {
       case 'nativeext.overview': {
         checkAllowedKeys(data, OVERVIEW_KEYS)
-        if (data.refreshOwn !== undefined && typeof data.refreshOwn !== 'boolean') {
-          throw new PreviewError('invalid_request')
-        }
-        return { action: 'nativeext.overview', refreshOwn: data.refreshOwn === true }
+        return { action: 'nativeext.overview' }
       }
       case 'nativeext.detail': {
         checkAllowedKeys(data, DETAIL_KEYS)
         return { action: 'nativeext.detail', pluginId: parsePluginId(data.pluginId) }
-      }
-      case 'nativeext.refreshOwn': {
-        checkAllowedKeys(data, REFRESH_OWN_KEYS)
-        return { action: 'nativeext.refreshOwn' }
       }
       case 'nativeext.install': {
         checkAllowedKeys(data, INSTALL_KEYS)
@@ -713,84 +644,24 @@ export class MarketNativeExtensions {
     }
   }
 
-  private async readAgentNames(): Promise<Map<string, string>> {
-    const names = new Map<string, string>()
-    try {
-      const list = await this.ctx.port.request('agents.list', undefined)
-      if (Array.isArray(list)) {
-        for (const agent of list) {
-          if (agent && typeof agent.id === 'string' && typeof agent.name === 'string') {
-            names.set(agent.id, agent.name)
-          }
-        }
-      }
-    } catch {
-      // Agent display names are optional; fall back to harness names.
-    }
-    return names
-  }
-
-  private async readOwnPlugins(refresh: boolean): Promise<{
-    ownPlugins: WireAgentOwnPluginDetail[]
-    ownPluginErrors: WireAgentOwnPluginError[]
-  }> {
-    const [res, agentNames] = await Promise.all([
-      this.ctx.port.request('market.ownPlugins', refresh ? { refresh: true } : {}),
-      this.readAgentNames(),
-    ])
-    const ownPlugins = (Array.isArray(res?.plugins) ? res.plugins : [])
-      .slice(0, MAX_LIST_ITEMS)
-      .map((item) => projectOwnPlugin(item, agentNames))
-      .filter((item): item is WireAgentOwnPluginDetail => item !== null)
-    const ownPluginErrors: WireAgentOwnPluginError[] = (
-      Array.isArray(res?.errors) ? res.errors : []
-    )
-      .slice(0, 32)
-      .filter((entry) => entry && isRealAgent(entry.agentId))
-      .map((entry) => {
-        const harness = harnessOf(entry.agentId) === 'codex' ? 'codex' : 'claude-code'
-        return {
-          agentId: entry.agentId,
-          agentName: sanitizeText(
-            agentNames.get(entry.agentId) ?? defaultAgentLabel(entry.agentId, harness),
-            64,
-          ),
-          message: sanitizeText(entry.message, MAX_ERROR_CHARS) || 'request_failed',
-        }
-      })
-    return { ownPlugins, ownPluginErrors }
-  }
-
-  private async loadOverview(refreshOwn: boolean): Promise<WireNativeExtOverview> {
+  private async loadOverview(): Promise<WireNativeExtOverview> {
     const locale = this.ctx.locale()
     const info = this.native?.nativeHostInfo()
     const platform = toPlatform(info?.platform ?? process.platform)
     const arch = info?.arch ?? process.arch
     const hostName = sanitizeText(info?.hostName ?? 'This computer', 80) || 'This computer'
 
-    const [nativeRes, ownRes] = await Promise.allSettled([
-      this.native ? this.native.listNativePlugins() : Promise.resolve<NativePluginRecord[]>([]),
-      this.readOwnPlugins(refreshOwn),
-    ])
-
     let nativePlugins: WireNativePlugin[] = []
     let nativePluginsError: string | null = null
-    if (nativeRes.status === 'fulfilled') {
-      nativePlugins = nativeRes.value
-        .slice(0, MAX_LIST_ITEMS)
-        .map((item) => projectNativePlugin(item, locale))
-    } else {
-      nativePluginsError = toSafeErrorCode(nativeRes.reason, 'request_failed')
-    }
-
-    let ownPlugins: WireAgentOwnPluginDetail[] = []
-    let ownPluginErrors: WireAgentOwnPluginError[] = []
-    let ownPluginsError: string | null = null
-    if (ownRes.status === 'fulfilled') {
-      ownPlugins = ownRes.value.ownPlugins
-      ownPluginErrors = ownRes.value.ownPluginErrors
-    } else {
-      ownPluginsError = toSafeErrorCode(ownRes.reason, 'request_failed')
+    if (this.native) {
+      try {
+        const list = await this.native.listNativePlugins()
+        nativePlugins = list
+          .slice(0, MAX_LIST_ITEMS)
+          .map((item) => projectNativePlugin(item, locale))
+      } catch (error) {
+        nativePluginsError = toSafeErrorCode(error, 'request_failed')
+      }
     }
 
     return {
@@ -802,9 +673,6 @@ export class MarketNativeExtensions {
       arch,
       nativePlugins,
       nativePluginsError,
-      ownPlugins,
-      ownPluginErrors,
-      ownPluginsError,
       settings: this.projectSettings(platform),
     }
   }
@@ -847,17 +715,9 @@ export class MarketNativeExtensions {
     try {
       switch (req.action) {
         case 'nativeext.overview':
-          return await this.loadOverview(req.refreshOwn)
+          return await this.loadOverview()
         case 'nativeext.detail':
           return await this.loadDetail(req.pluginId)
-        case 'nativeext.refreshOwn': {
-          const own = await this.readOwnPlugins(true)
-          return {
-            action: 'nativeext.refreshOwn',
-            ownPlugins: own.ownPlugins,
-            ownPluginErrors: own.ownPluginErrors,
-          }
-        }
         case 'nativeext.install': {
           const native = this.requireNative()
           const installed = await native.installNativePlugin(
@@ -1017,8 +877,7 @@ export class MarketNativeExtensions {
 
   /** Host events pass-through hook (reserved for future host notifications). */
   receive(event: HostEvent): void {
-    // Tier 3 native plugin changes flow directly through LiveNative's subscription;
-    // agent-owned plugins (`market.ownPlugins`) are refreshed on demand.
+    // Tier 3 native plugin changes flow directly through LiveNative's subscription.
     void event
   }
 

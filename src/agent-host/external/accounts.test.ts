@@ -28,7 +28,7 @@ function start(overrides: Partial<ExternalAccountsDeps> = {}) {
     arch: 'arm64',
     agents: {
       addExternalAgent: (agentId: AgentId) => void listed.push(agentId),
-      removePluginAgent: async () => {},
+      removeExternalAgent: async () => {},
       ensureReady: async () => {},
       sessionsChanged: () => {},
       stop: async () => {},

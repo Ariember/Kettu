@@ -93,10 +93,15 @@ fn gate_row(
     selected: bool,
     cx: &mut Context<Workbench>,
 ) -> gpui::Stateful<Div> {
-    let (kind,note)=match item.collection {
-        Collection::Mcp => (t.setting("sync.dialogs.gate.kindMcp"), t.setting("sync.dialogs.gate.noteMcp")),
-        Collection::Plugins => (t.setting("sync.dialogs.gate.kindPlugin"), t.tr("This plugin can run native code on this computer. Only approve it if you trust the source.","此插件可在本机运行原生代码。仅在信任其来源时批准。")),
-        _ => (t.setting("sync.dialogs.gate.kindWorkflow"),t.setting("sync.dialogs.gate.noteWorkflow")),
+    let (kind, note) = match item.collection {
+        Collection::Mcp => (
+            t.setting("sync.dialogs.gate.kindMcp"),
+            t.setting("sync.dialogs.gate.noteMcp"),
+        ),
+        _ => (
+            t.setting("sync.dialogs.gate.kindWorkflow"),
+            t.setting("sync.dialogs.gate.noteWorkflow"),
+        ),
     };
     let name = format!("{kind} · #{}", item.reference);
     let checkbox = row()

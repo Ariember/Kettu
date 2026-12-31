@@ -48,9 +48,6 @@ export async function verifyInstalledItems(LiveSettings, LiveClient) {
   const port = {
     async request(method, params) {
       switch (method) {
-        case 'plugins.list':
-        case 'plugins.checkUpdates':
-          return { plugins: [] }
         case 'workflows.list':
           return [
             {
@@ -155,7 +152,6 @@ export async function verifyInstalledItems(LiveSettings, LiveClient) {
       }
       applied.push(value)
     })
-    await settings.applyPluginMarketplaceEdit({ skillsEdit: { put: [plugin] } })
     const changes = []
     const unsubscribe = settings.onExternalChange((e) => changes.push(e))
     const original = await settings.readTrustedSnapshot()
@@ -175,7 +171,7 @@ export async function verifyInstalledItems(LiveSettings, LiveClient) {
     await settings.applySyncedMarketplace(
       original,
       {
-        marketplace: { skills: [source, plugin], disabledBuiltinSkills: ['kettu-artifacts'] },
+        marketplace: { skills: [source], disabledBuiltinSkills: ['kettu-artifacts'] },
         mcp: {
           kettu: { disabledGroups: ['browser'], disabledTools: ['view_artifact'], off: ['codex'] },
         },
@@ -189,7 +185,7 @@ export async function verifyInstalledItems(LiveSettings, LiveClient) {
     assert(!JSON.stringify(changes).includes(marker))
     assert(!JSON.stringify(changes).includes(source.origin))
     const initial = await reload()
-    assert.deepEqual(initial.marketplace.skills, [source, plugin])
+    assert.deepEqual(initial.marketplace.skills, [source])
     assert.deepEqual(initial.marketplace.disabledBuiltinSkills, ['kettu-artifacts'])
     assert.deepEqual(initial.mcp.kettu.disabledTools, ['view_artifact'])
     assert.deepEqual(initial.mcp.kettu.off, ['codex'])
@@ -214,7 +210,7 @@ export async function verifyInstalledItems(LiveSettings, LiveClient) {
       await assert.rejects(
         settings.applySyncedMarketplace(
           settings.snapshot(),
-          { marketplace: { skills: [{ ...source, origin }, plugin] } },
+          { marketplace: { skills: [{ ...source, origin }] } },
           () => {},
         ),
       )
@@ -250,10 +246,9 @@ export async function verifyInstalledItems(LiveSettings, LiveClient) {
     assert.equal(check.data.failed, false)
     assert.equal(check.data.available, 1)
     assert.equal(check.data.review, 1)
-    const [row, fromPlugin] = check.data.inventory.skills
+    const [row] = check.data.inventory.skills
+    assert.equal(check.data.inventory.skills.length, 1)
     assert.equal(row.id, source.id)
-    assert.equal(fromPlugin.id, plugin.id)
-    assert.equal(fromPlugin.plugin, 'p0123456789ab')
     assert.equal(row.update, latest.slice(0, 8))
     assert.equal(row.version, first.slice(0, 8))
     assert.equal(check.data.inventory.workflows[0].id, 'workflow-demo')
@@ -267,10 +262,6 @@ export async function verifyInstalledItems(LiveSettings, LiveClient) {
       'unexpected_field',
     )
     assert.equal((await edit('update', { key: row.key })).error, 'operation_restricted')
-    assert.equal(
-      (await edit('update', { key: fromPlugin.key, confirmed: true })).error,
-      'operation_restricted',
-    )
     assert.equal(installs, 0)
     assert.equal((await edit('update', { key: row.key, confirmed: true })).data.changed, true)
     assert.equal((await edit('update', { key: row.key, confirmed: true })).error, 'conflict')
@@ -279,8 +270,6 @@ export async function verifyInstalledItems(LiveSettings, LiveClient) {
     assert.equal(updated.version, latest)
     assert.equal(updated.on, false)
     assert.deepEqual(updated.agents, ['codex'])
-    assert.equal((await edit('enable', { key: fromPlugin.key, enabled: true })).data.changed, true)
-    assert.equal((await reload()).marketplace.skills.find((item) => item.id === plugin.id).on, true)
     assert.equal(
       (await edit('builtin', { name: 'kettu-browser', enabled: true })).error,
       'operation_restricted',
@@ -337,7 +326,6 @@ export async function verifyInstalledItems(LiveSettings, LiveClient) {
         marketplace: {
           skills: [
             (await reload()).marketplace.skills.find((item) => item.id === source.id),
-            (await reload()).marketplace.skills.find((item) => item.id === plugin.id),
             communitySkill,
           ],
         },

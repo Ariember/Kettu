@@ -1190,29 +1190,6 @@ describe('Nested handoff_to_bot chain lifecycle (#7473)', () => {
     })
   })
 
-  it('takes a job from a plugin at once, held to how far the user lets the plugin go', async () => {
-    let ceiling: ModeRank = 3
-    const pluginCeiling = vi.fn(async () => ceiling)
-    const manager = makeManager({ pluginCeiling })
-    await loadAndRecover(manager)
-    const full = await createBot(manager, 'Bot A', 'bot-a', 'full')
-    const reads = await createBot(manager, 'Bot B', 'bot-b', 'read')
-    for (const [bot, rank, level] of [
-      [full, 1, 'read'],
-      [full, 3, 'commands'],
-      [full, 4, 'full'],
-      [reads, 4, 'read'],
-    ] as const) {
-      ceiling = rank
-      const job = { botId: bot.id, sessionId: 'plugin:p0123456789ab', text: 'Look at it' }
-      expect(await manager.handoffAsk(job)).toBeNull()
-      const { requestId } = await manager.handoff(job)
-      const work = (await manager.workOf(bot.id)).find((item) => item.id === requestId)
-      expect(work?.level).toBe(level)
-      expect(pluginCeiling).toHaveBeenLastCalledWith('p0123456789ab', bot.agentId)
-    }
-  })
-
   describe('work from outside', () => {
     async function outsideWork(manager: BotManager, botId: string): Promise<string> {
       const work = await manager.dispatch({

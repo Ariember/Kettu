@@ -106,7 +106,6 @@ enum Page {
     Settings,
     RemoteDesktop,
     Bots,
-    PluginView,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,7 +124,6 @@ enum Pane {
     Requests,
     Surfaces,
     Artifacts,
-    Plugin,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -405,7 +403,6 @@ struct Workbench {
     live_inbox: inbox_live::State,
     live_linkpreview: linkpreview_live::State,
     live_market: market_live::State,
-    live_export: export::State,
     live_memory: memory_live::State,
     live_providers: providers_live::State,
     live_queueundo: queueundo_live::State,
@@ -619,7 +616,6 @@ impl Workbench {
             live_inbox: Default::default(),
             live_linkpreview: Default::default(),
             live_market: Default::default(),
-            live_export: Default::default(),
             live_memory: Default::default(),
             live_providers: Default::default(),
             live_queueundo: Default::default(),

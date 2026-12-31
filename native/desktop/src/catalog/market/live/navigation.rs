@@ -10,15 +10,12 @@ impl Workbench {
         if self.live.is_none() || self.live_workflows.visible {
             return false;
         }
-        if self.live_market.install.modal_mode.is_some() || self.market_add_wizard_open() {
+        if self.market_add_wizard_open() {
             self.close_market_add_wizard(cx);
         } else if self.market_publish_has_overlay() {
             if !self.live_market.publish.is_busy() {
                 self.live_market.publish.dialog = None;
             }
-        } else if self.is_market_views_open() {
-            self.clear_active_plugin_sidebar_page();
-            self.close_market_views(cx);
         } else if self.is_market_servers_open() {
             self.close_market_servers(cx);
         } else if let Some(panel) = self.live_market.extension_panel.take() {
@@ -29,7 +26,6 @@ impl Workbench {
                 self.close_market_skills(cx);
             }
         } else if self.live_market.active_detail.is_some() {
-            self.close_market_controls(window, cx);
             self.close_live_market_detail(cx);
         } else if self.live_market.manual_mcp.open {
             self.close_live_manual_mcp(cx);
@@ -39,6 +35,7 @@ impl Workbench {
         } else {
             return false;
         }
+        let _ = window;
         cx.notify();
         true
     }
@@ -48,10 +45,7 @@ impl Workbench {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
-        if self.is_market_views_open() {
-            self.clear_active_plugin_sidebar_page();
-            self.close_market_views(cx);
-        }
+        let _ = window;
         if self.is_market_servers_open() {
             self.close_market_servers(cx);
         }
@@ -61,11 +55,10 @@ impl Workbench {
         if self.live_market.extension_panel.take() == Some(ExtensionPanel::Skills) {
             self.close_market_skills(cx);
         }
-        if self.live_market.install.modal_mode.is_some() || self.market_add_wizard_open() {
+        if self.market_add_wizard_open() {
             self.close_market_add_wizard(cx);
         }
         if self.live_market.active_detail.is_some() {
-            self.close_market_controls(window, cx);
             self.close_live_market_detail(cx);
         }
         if self.market_publish_has_overlay() || self.live_market.current_space() == MarketSpace::You
@@ -92,23 +85,12 @@ impl Workbench {
         cx: &mut gpui::Context<Self>,
     ) -> Option<AnyElement> {
         let t = self.theme;
-        let inner = if self.is_market_views_open() {
-            return Some(self.render_market_views(window, cx));
-        } else if self.is_market_servers_open() {
+        let inner = if self.is_market_servers_open() {
             return Some(self.render_market_servers(window, cx));
         } else if let Some(panel) = self.live_market.extension_panel {
             match panel {
-                ExtensionPanel::Resources => div()
-                    .id("plugin-resources-scroll")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .px(px(24.))
-                    .py(px(16.))
-                    .child(self.render_market_contributions_resources_panel(window, cx))
-                    .into_any_element(),
                 ExtensionPanel::Skills => self.render_market_skills(window, cx),
                 ExtensionPanel::Native => self.render_market_nativeext(window, cx),
-                ExtensionPanel::Slots => self.render_plugin_entries(cx),
                 ExtensionPanel::Computers => self.render_market_computers(window, cx),
             }
         } else if !searching

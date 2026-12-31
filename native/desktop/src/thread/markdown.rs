@@ -28,11 +28,8 @@ use super::{
 pub(crate) mod command;
 mod media;
 pub(crate) mod mermaid;
-pub(crate) mod plugin_slot;
 pub(super) mod reply;
 mod tail;
-
-pub(super) use plugin_slot::CodeFenceSlots;
 
 const CODE_FOLD_THRESHOLD: usize = 20;
 const CODE_FOLD_HEAD_LINES: usize = 7;
@@ -1757,7 +1754,6 @@ struct MarkdownExtras<'a> {
     prose: f32,
     galleries: &'a [media::Gallery],
     reply_commands: Option<&'a command::ReplyCommandContext>,
-    fence_slots: Option<&'a CodeFenceSlots>,
     list_depth: usize,
     parent_unordered: bool,
 }
@@ -1832,7 +1828,6 @@ pub(super) fn render_markdown_doc_with_slots(
     rctx: &MarkdownRenderCtx<'_>,
     place: &mut reply::Place<'_>,
     reply_commands: Option<&command::ReplyCommandContext>,
-    fence_slots: Option<&CodeFenceSlots>,
     cx: &mut Context<Workbench>,
 ) -> Div {
     let t = rctx.theme;
@@ -1841,7 +1836,6 @@ pub(super) fn render_markdown_doc_with_slots(
         prose,
         galleries: &doc.galleries,
         reply_commands,
-        fence_slots,
         list_depth: 0,
         parent_unordered: false,
     };
@@ -2228,19 +2222,7 @@ fn render_code_frame(
     let reply_commands = extras.reply_commands;
     let t = rctx.theme;
     let key = (rctx.session_ix, rctx.msg_ix, code_ix);
-    let matched_fence = extras.fence_slots.and_then(|slots| {
-        slots.match_block(
-            code,
-            is_incomplete,
-            rctx.is_streaming_tail,
-            rctx.unclosed_fence,
-        )
-    });
-    let fence_source_mode = extras
-        .fence_slots
-        .is_some_and(|slots| slots.is_source_mode(key));
-    let show_fence_preview = matched_fence.is_some() && !fence_source_mode;
-    let is_mermaid = matched_fence.is_none() && mermaid::is_mermaid_fence(code);
+    let is_mermaid = mermaid::is_mermaid_fence(code);
     let mermaid_source_mode = is_mermaid && rctx.mermaid_source.contains(&key);
     let is_copied = rctx.copied == Some(CopiedTarget::CodeBlock(key));
     if is_mermaid && is_incomplete && !mermaid_source_mode {
@@ -2302,7 +2284,6 @@ fn render_code_frame(
 
     let compact = !is_runnable
         && !is_mermaid
-        && matched_fence.is_none()
         && !is_incomplete
         && code.filename.is_none()
         && code.line_count <= 3
@@ -2472,9 +2453,7 @@ fn render_code_frame(
     let tools = row()
         .flex_none()
         .gap(px(2.))
-        .when(!compact && !is_runnable && !show_fence_preview, |d| {
-            d.child(wrap_btn)
-        })
+        .when(!compact && !is_runnable, |d| d.child(wrap_btn))
         .child(copy_btn);
     let header = (!compact).then(|| {
         row()
@@ -2543,26 +2522,6 @@ fn render_code_frame(
                         .child(code.lang.clone()),
                 )
             })
-            .when_some(matched_fence.as_ref(), |d, (entry, _)| {
-                d.child(
-                    row()
-                        .flex_none()
-                        .gap(px(4.0))
-                        .px(px(6.0))
-                        .py(px(1.5))
-                        .rounded(px(4.0))
-                        .bg(t.c("bg-subtle"))
-                        .child(icon("PuzzleIcon", 11.0, t.c("control-on")))
-                        .child(
-                            div()
-                                .max_w(px(110.0))
-                                .truncate()
-                                .text_size(px(10.5))
-                                .text_color(t.c("text-secondary"))
-                                .child(entry.plugin_name.clone()),
-                        ),
-                )
-            })
             .when_some(
                 mermaid_parsed
                     .as_ref()
@@ -2590,14 +2549,6 @@ fn render_code_frame(
                 )
             })
             .child(div().flex_1())
-            .when(matched_fence.is_some(), |d| {
-                d.child(plugin_slot::render_preview_source_switch(
-                    key,
-                    fence_source_mode,
-                    t,
-                    cx,
-                ))
-            })
             .when(
                 is_mermaid && mermaid_parsed.as_ref().is_some_and(|(_, r)| r.is_ok()),
                 |d| {
@@ -2620,14 +2571,7 @@ fn render_code_frame(
             )
             .when_some(run_btn, |d, btn| d.child(btn))
     });
-    let stage_body = if let Some((entry, matched_lang)) = matched_fence
-        && show_fence_preview
-    {
-        plugin_slot::render_code_fence_stage(key, entry, &matched_lang, &code.code, cx)
-            .into_any_element()
-    } else {
-        body_row.into_any_element()
-    };
+    let stage_body = body_row.into_any_element();
     let mermaid_error_footer = mermaid_parsed
         .as_ref()
         .and_then(|(_, res)| res.as_ref().err())
@@ -2639,7 +2583,7 @@ fn render_code_frame(
         .children(mermaid_error_footer)
         .children(reply_footer);
 
-    if !show_fence_preview && !is_runnable && !is_incomplete && code.folded_code.is_some() {
+    if !is_runnable && !is_incomplete && code.folded_code.is_some() {
         let fold_label = if show_folded {
             if t.zh {
                 format!("再显示 {hidden_lines} 行")

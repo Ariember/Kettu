@@ -61,7 +61,7 @@ export interface ExternalAccount {
 
 export interface ExternalAgents {
   addExternalAgent(agentId: AgentId, def: AgentDefinition): void
-  removePluginAgent(agentId: AgentId): Promise<void>
+  removeExternalAgent(agentId: AgentId): Promise<void>
   ensureReady(agentId: AgentId): Promise<unknown>
   sessionsChanged(agentId: AgentId): void
   stop(agentId: AgentId): Promise<void>
@@ -253,7 +253,7 @@ export class ExternalAccounts {
     this.accounts.delete(agentId)
     this.states.delete(agentId)
     this.synced.delete(agentId)
-    await this.deps.agents.removePluginAgent(agentId)
+    await this.deps.agents.removeExternalAgent(agentId)
     if (account?.secret) await this.deps.secrets.set(account.secret, null)
     await rm(this.folder(agentId), { recursive: true, force: true })
     await this.save()
@@ -359,7 +359,7 @@ export class ExternalAccounts {
       await agents.ensureReady(agentId)
       return await use(await context)
     } finally {
-      await agents.removePluginAgent(agentId)
+      await agents.removeExternalAgent(agentId)
     }
   }
 

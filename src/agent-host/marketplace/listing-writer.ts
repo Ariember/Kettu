@@ -16,7 +16,6 @@ const CONTEXT_FILES = [
   'README.md',
   'SKILL.md',
   'workflow.yaml',
-  'plugin.json',
   'theme.json',
   'avatars.json',
   'server.json',

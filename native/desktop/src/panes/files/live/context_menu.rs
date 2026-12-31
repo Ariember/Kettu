@@ -30,7 +30,6 @@ pub(in crate::panes::files) fn open_tree_context_menu(
         ws.hover.dismiss();
         ws.stage_menu_open = false;
         ws.encoding_menu_open = false;
-        ws.preview_menu_open = false;
         if let Some(ref path) = target
             && root.is_none()
             && !ws.operations.selection.contains(path)
@@ -67,7 +66,6 @@ pub(in crate::panes::files) fn open_tab_context_menu(
     ws.hover.dismiss();
     ws.stage_menu_open = false;
     ws.encoding_menu_open = false;
-    ws.preview_menu_open = false;
     ws.context_menu = Some(FilesContextMenu::Tab {
         tab_index,
         path,

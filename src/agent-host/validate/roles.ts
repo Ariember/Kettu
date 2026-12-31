@@ -3,7 +3,7 @@
 import type { HostParams } from '@shared/agent-host'
 import { invalidParams } from '../errors'
 import { t } from '../i18n'
-import { PLUGIN_ITEM_NAME } from '@shared/plugins'
+import { ROLE_ITEM_NAME } from '../roles/service'
 import {
   ROLE_DESCRIPTION_CHARS,
   ROLE_FILE_BYTES,
@@ -16,7 +16,7 @@ import { string, fields } from './fields'
 
 export function roleSlug(o: Record<string, unknown>, key: string): string {
   const value = string(o, key, 64)
-  if (!PLUGIN_ITEM_NAME.test(value) || value.includes('..')) {
+  if (!ROLE_ITEM_NAME.test(value) || value.includes('..')) {
     throw invalidParams(t('roles.invalidSlug'))
   }
   return value

@@ -360,7 +360,7 @@ impl Workbench {
             .branch_bar
             .bind(index, Some(&session_key), session);
 
-        if self.live_handoff.branch_bar.needs_fetch() {
+        if !self.native_host() && self.live_handoff.branch_bar.needs_fetch() {
             self.request_live_branches(index, cx);
         }
 

@@ -1,12 +1,17 @@
 //! One desktop connection survives any number of local sidecar lifetimes.
 //! Only the host thread touches the profile, SQLite, or the child pipes.
+mod services;
 mod workspace;
 use super::super::Request;
 use super::*;
 use kettu_host_core::desktop::{
     agents, background, catalog, files, history,
+    management::Management,
     profile::{BrokerLock, ProfileLock, resolve_profile},
+    schedules,
+    search::Search,
     settings, usage,
+    worktrees::Worktrees,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -22,10 +27,34 @@ const DISCONNECTED: &str = "Agent host disconnected";
 struct Resume {
     projects: Vec<(String, String)>,
     sessions: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Management::is_empty")]
+    archives: Management,
+    #[serde(
+        default,
+        rename = "searchArchives",
+        skip_serializing_if = "Option::is_none"
+    )]
+    search_archives: Option<Value>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    viewer: Option<Value>,
+    #[serde(
+        default,
+        rename = "nativeThemeIcons",
+        skip_serializing_if = "Option::is_none"
+    )]
+    native_theme_icons: Option<Vec<String>>,
     rows: HashMap<String, Value>,
     visible: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     git: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worktrees: Option<Value>,
+    #[serde(
+        default,
+        rename = "sshRevision",
+        skip_serializing_if = "Option::is_none"
+    )]
+    ssh_revision: Option<u64>,
 }
 
 impl Resume {
@@ -46,9 +75,15 @@ impl Resume {
         Self {
             projects: handles("projects", "path"),
             sessions: handles("sessions", "id"),
+            archives: Management::default(),
+            search_archives: None,
+            viewer: None,
+            native_theme_icons: None,
             rows: HashMap::new(),
             visible: true,
             git: None,
+            worktrees: None,
+            ssh_revision: None,
         }
     }
 
@@ -67,9 +102,15 @@ fn now_ms() -> i64 {
 struct Local {
     raw: Value,
     settings: Value,
-    wake: Option<i64>,
+    wake: background::Deadlines,
+    last_zone_check: Instant,
     agents: Option<Value>,
+    recovery_revision: u64,
     older: HashMap<usize, u64>,
+    system_zh: bool,
+    launch_zh: Option<bool>,
+    worktrees: Worktrees,
+    search: Search,
 }
 
 impl Local {
@@ -89,16 +130,22 @@ impl Local {
             return Err("needs_host");
         }
         let now = now_ms();
-        let wake = background::background(path, &raw, now)?;
-        if wake.is_some_and(|when| when <= now) {
+        let wake = background::deadlines(path, &raw, now)?;
+        if wake.host_due(now) {
             return Err("needs_host");
         }
         Ok(Self {
             raw,
             settings,
             wake,
+            last_zone_check: Instant::now(),
             agents: None,
+            recovery_revision: 0,
             older: HashMap::new(),
+            system_zh: system,
+            launch_zh: launch,
+            worktrees: Worktrees::default(),
+            search: Search::new(),
         })
     }
 
@@ -127,19 +174,6 @@ impl Local {
         input["agents"] = entries;
         input["general"] = self.settings["general"].clone();
         input
-    }
-
-    fn service(&self, path: &Path, service: &str, data: &Value) -> Option<Value> {
-        let action = data.get("action")?.as_str()?;
-        match service {
-            "settings" if data.as_object()?.len() == 1 => match action {
-                "get" => Some(self.settings.clone()),
-                "today" => usage::today(path, &self.raw).ok(),
-                "agentsOverview" => agents::overview(path, &self.registered_agents()),
-                _ => None,
-            },
-            _ => None,
-        }
     }
 
     fn replay(&mut self, id: usize, page: history::HistoryReplay) -> Option<Vec<Response>> {
@@ -178,21 +212,51 @@ impl Local {
                 token,
                 data,
             } if *token != 0 => {
-                let result = match *service {
-                    "git" | "terminal" | "files" => {
-                        workspace.service(path, &self.raw, id, service, *token, data, inbox)
-                    }
-                    _ => Ok(self.service(path, service, data)?),
-                };
-                match result {
+                let frame =
+                    crate::host::services::Frame::local(id, service, *token, || match *service {
+                        "git" | "terminal" | "files" => {
+                            workspace.service(path, &self.raw, id, service, *token, data, inbox)
+                        }
+                        _ => self.service(
+                            path,
+                            resume,
+                            id,
+                            service,
+                            data,
+                            workspace,
+                            inbox.responses,
+                        ),
+                    })?;
+                return Some(vec![Response {
+                    v: VERSION,
+                    update: Update::Service(frame),
+                }]);
+            }
+            Request::AddProject { path: folder } => {
+                let data = json!({"action":"addProject","path":folder});
+                let result = self.service(
+                    path,
+                    resume,
+                    0,
+                    "projects",
+                    &data,
+                    workspace,
+                    inbox.responses,
+                );
+                let update = match result {
                     Err("needs_host") => return None,
                     Err(reason) => {
-                        json!({"v":VERSION,"op":"service","id":id,"service":service,"token":token,"error":reason})
+                        Update::Failure(crate::host::live::Failure::add_project(id, reason))
                     }
-                    Ok(value) => {
-                        json!({"v":VERSION,"op":"service","id":id,"service":service,"token":token,"data":value})
-                    }
-                }
+                    Ok(mut result) => match serde_json::from_value(result["project"].take()) {
+                        Ok(project) => Update::Project { id, project },
+                        Err(_) => Update::Failure(crate::host::live::Failure::add_project(
+                            id,
+                            "project_add_failed",
+                        )),
+                    },
+                };
+                return Some(vec![Response { v: VERSION, update }]);
             }
             Request::Detach { epoch } => {
                 if resume
@@ -200,7 +264,8 @@ impl Local {
                     .get(&key)
                     .is_some_and(|row| row["epoch"] == *epoch)
                 {
-                    workspace.detach(id);
+                    workspace.bind(id, None);
+                    self.worktrees.detach(id);
                     resume.rows.remove(&key);
                     self.older.remove(&id);
                 }
@@ -209,6 +274,7 @@ impl Local {
             Request::Open { session, epoch } if resume.has_session(session) => {
                 let page = history::open_with_cursor(path, id, u64::from(*epoch), session).ok()?;
                 let replies = self.replay(id, page)?;
+                self.worktrees.detach(id);
                 workspace.bind(id, Some(session));
                 resume.rows.insert(key, serde_json::to_value(command).ok()?);
                 return Some(replies);
@@ -243,6 +309,7 @@ impl Local {
                         row["id"] == *agent
                             && (row["state"] == "available" || row["state"] == "unchecked")
                     })?;
+                self.worktrees.detach(id);
                 workspace.bind(id, None);
                 let reply = json!({"v":VERSION,"op":"agent","id":id,"token":token,"agent":found});
                 resume.rows.insert(key, serde_json::to_value(command).ok()?);
@@ -256,26 +323,29 @@ impl Local {
 
 // No periodic polling when there is no scheduled work. Recheck wall time
 // after sleep/resume or a clock change while a deadline is outstanding.
-fn next_command(requests: &Receiver<CommandLine>, wake: Option<i64>) -> Option<CommandLine> {
-    let Some(when) = wake else {
+fn next_command(
+    requests: &Receiver<CommandLine>,
+    wake: Option<i64>,
+    viewer: Option<Instant>,
+) -> Option<CommandLine> {
+    let clock = wake
+        .map(|when| Duration::from_millis(when.saturating_sub(now_ms()).clamp(0, 30_000) as u64));
+    let expiry = viewer.map(|when| when.saturating_duration_since(Instant::now()));
+    let Some(wait) = clock.into_iter().chain(expiry).min() else {
         return requests.recv_blocking().ok();
     };
-    loop {
-        let left = when.saturating_sub(now_ms());
-        if left <= 0 {
-            return None;
-        }
-        let value = smol::block_on(smol::future::race(
-            async { requests.recv().await.ok() },
-            async {
-                smol::Timer::after(Duration::from_millis(left.min(30_000) as u64)).await;
-                None
-            },
-        ));
-        if value.is_some() || requests.is_closed() {
-            return value;
-        }
+    if wait.is_zero() {
+        return None;
     }
+    // Return to the broker even for an early timeout so it can detect a
+    // change to the system time zone while a wall-clock alarm is pending.
+    smol::block_on(smol::future::race(
+        async { requests.recv().await.ok() },
+        async {
+            smol::Timer::after(wait).await;
+            None
+        },
+    ))
 }
 
 fn emit(responses: &Sender<Event>, response: Response) -> ResultOf<()> {
@@ -314,7 +384,7 @@ pub(super) fn run(
         };
         let mut workspace = Workspace::new(responses, terminals.clone());
         let mut local = Local::load(target, &path).ok();
-        let raw = local
+        let mut raw = local
             .as_ref()
             .map(|l| l.raw.clone())
             .unwrap_or_else(|| json!({}));
@@ -347,23 +417,31 @@ pub(super) fn run(
             }
         }
         if let Some(mut services) = local {
-            if initial {
-                services.agents = agents::agents(&path, &services.registered_agents()).ok();
+            if let Some(state) = resume.worktrees.take() {
+                services.worktrees.restore(state)?;
             }
+            services.agents = agents::agents(&path, &services.registered_agents()).ok();
             let mut ready = !initial;
-            if let Some(data) = &services.agents
+            if initial
+                && let Some(data) = &services.agents
                 && let Ok(response) = serde_json::from_value(data.clone())
             {
                 emit(responses, response)?;
                 ready = true;
             }
             while ready && !requests.is_closed() {
+                if !services.poll_deadlines(&path, responses)? {
+                    break;
+                }
+                let viewer_deadline = workspace.files.viewer_deadline(Instant::now());
                 let Some(command) = inbox
                     .queued
                     .pop_front()
-                    .or_else(|| next_command(requests, services.wake))
+                    .or_else(|| next_command(requests, services.wake.next(), viewer_deadline))
                 else {
-                    break;
+                    // The clock expired or the sender closed. Recheck both
+                    // before deciding whether the sidecar is needed.
+                    continue;
                 };
                 if requests.is_closed() {
                     break;
@@ -380,6 +458,12 @@ pub(super) fn run(
                     }
                 }
             }
+            resume.worktrees = services.worktrees.resume();
+            resume.search_archives = services.search.export_archives(now_ms() as u64);
+            raw = services.raw;
+        }
+        if !requests.is_closed() {
+            resume.viewer = workspace.files.take_viewer(now_ms() as u64);
         }
         resume.git = workspace.git.resume();
         drop(workspace);
@@ -413,9 +497,9 @@ struct Inbox<'a> {
 }
 
 impl Inbox<'_> {
-    // Only input on existing PTYs and cancellation of this Git request may
-    // overtake it. Binding changes and sidecar handoffs stay ordered.
-    fn during_git(
+    // Only input on existing PTYs and cancellation of an active Git request
+    // may overtake workspace I/O. Binding changes and handoffs stay ordered.
+    fn during_workspace_io(
         &mut self,
         read: impl FnOnce() -> ResultOf<Value> + Send,
         mut input: impl FnMut(&CommandLine) -> Option<Response>,
@@ -537,7 +621,11 @@ fn write_requests(
             Input::Idle(ack, state) => {
                 // Ignore stale receipts and keep JS running for enabled listeners
                 // or a profile which requires migrations before native access.
-                if ack == seen && requests.is_empty() && Local::load(target, path).is_ok() {
+                if ack == seen
+                    && requests.is_empty()
+                    && Local::load(target, path)
+                        .is_ok_and(|services| services.wake.next().is_none_or(|at| at > now_ms()))
+                {
                     return serde_json::from_value(state)
                         .map(Some)
                         .map_err(|_| "Invalid desktop state");
@@ -657,7 +745,7 @@ mod tests {
         let path = resolve_profile(Some(parent), false).unwrap();
         let lock = ProfileLock::acquire(&path).unwrap();
         let local = Local::load(Target::Live { zh: false }, &path).expect("read native settings");
-        let agents = agents::agents(&path, &local.raw).expect("native agents");
+        let agents = agents::agents(&path, &local.registered_agents()).expect("native agents");
         serde_json::from_value::<Response>(agents).expect("agents wire shape");
         let catalog = catalog::catalog(&path).expect("native catalog");
         serde_json::from_value::<Response>(catalog).expect("catalog wire shape");
@@ -723,7 +811,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let connection = cold(root.path());
         for cycle in 0..2 {
-            service(&connection, "siteVisits", cycle + 3);
+            service(&connection, "workflowSettings", cycle + 3);
             loop {
                 match receive(&connection, 150) {
                     Update::Catalog { .. } => break,
@@ -732,6 +820,18 @@ mod tests {
                 }
             }
             eprintln!("sidecar {} connected", cycle + 1);
+            let expected = cycle + 1;
+            let saved = integration::ask(
+                &connection,
+                "ssh",
+                20 + cycle,
+                json!({
+                    "action": "setEnabled", "enabled": false, "expectedRevision": expected,
+                }),
+                true,
+            )
+            .unwrap();
+            assert_eq!(saved["revision"], expected + 1);
             if cycle == 0 {
                 let start = Instant::now();
                 loop {
@@ -741,6 +841,17 @@ mod tests {
                     }
                 }
                 eprintln!("native ownership reacquired after {:?}", start.elapsed());
+                let current = integration::ask(
+                    &connection,
+                    "ssh",
+                    30,
+                    json!({
+                        "action": "refresh"
+                    }),
+                    false,
+                )
+                .unwrap();
+                assert_eq!(current["revision"], saved["revision"]);
                 let path = resolve_profile(Some(root.path()), false).unwrap();
                 assert!(matches!(ProfileLock::acquire(&path), Err("profile_busy")));
             }

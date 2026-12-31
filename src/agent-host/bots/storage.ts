@@ -111,7 +111,7 @@ import {
 import { isAgentId, isExternalAgent } from '@shared/agents'
 import { parseBotDelivery } from '@shared/bot-delivery'
 import { parseExternalAccount } from '@shared/external-bots'
-import { isBotChannelReplyLength, type BotChannelReplyLength } from '@shared/plugin-bot-channels'
+import { isBotChannelReplyLength, type BotChannelReplyLength } from '@shared/bots'
 import { isWorkflowPermissionMode } from '@shared/permission-modes'
 import type { Platform } from '@shared/platform'
 import { isPermissionScope, isRoutineReportPolicy } from '@shared/routines'

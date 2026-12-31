@@ -507,7 +507,7 @@ export async function verifyLiveServicesIsolation(LiveServices) {
       id: 0,
       token: 18,
       service: 'market',
-      data: { action: 'communityPage', kind: 'agent-plugin' },
+      data: { action: 'communityPage', kind: 'skill' },
     })
     remoteAllowed.process({
       op: 'service',
@@ -819,6 +819,7 @@ export async function verifyLiveServicesIsolation(LiveServices) {
   await render.close()
   assert.equal(renderPush, undefined)
 
+  let importPending = false
   const sshFrames = []
   const methods = []
   const probe = Promise.withResolvers()
@@ -848,9 +849,23 @@ export async function verifyLiveServicesIsolation(LiveServices) {
       profile: path.join(tmpdir(), 'kettu-ssh-request'),
       settings: { locale: () => 'en', cloud: () => false },
       agentsReady: async () => {},
-      ssh: { credentialIds: async () => new Set(['worker-login']) },
+      ssh: {
+        credentialIds: async () => new Set(['worker-login']),
+        desktopRevision: 1,
+        restoreDesktopRevision(revision) {
+          this.desktopRevision = revision
+        },
+        hasActiveImportBatch: () => importPending,
+      },
     },
   )
+  await ssh.restoreDesktop({ sshRevision: 42 })
+  assert.equal(ssh.sleepSshRevision(), 42)
+  assert.equal(ssh.canSleep(), true)
+  importPending = true
+  assert.equal(ssh.canSleep(), false)
+  importPending = false
+  assert.equal(ssh.canSleep(), true)
   // An agent may request an interactive SSH prompt before the SSH settings page was opened.
   ssh.receive({ type: 'ssh.signInOffer', askId: 'login-01' })
   assert.ok(sshFrames.some((frame) => frame.token === 0 && frame.data?.event === 'signInOffer'))
@@ -886,37 +901,6 @@ export async function verifyLiveServicesIsolation(LiveServices) {
     await ssh.close()
   }
   assert.equal(sshFrames.at(-1)?.token, 1)
-
-  // projects.add waits for the user inside the action, so its answer must run independently.
-  const projectGate = Promise.withResolvers()
-  const projectFrames = []
-  const plugin = new LiveServices(makeBindings(), (frame) => projectFrames.push(frame), {
-    profile: path.join(tmpdir(), 'kettu-local-project-add'),
-    settings: { locale: () => 'en', cloud: () => false },
-    agentsReady: async () => {},
-  })
-  plugin.create = () => ({
-    async handle(_id, _token, data) {
-      if (data.action === 'controls.runAction') await projectGate.promise
-      return { action: data.action }
-    },
-    async close() {},
-  })
-  const askProject = (token, action) =>
-    plugin.process({ op: 'service', service: 'market', id: 0, token, data: { action } })
-  askProject(1, 'controls.runAction')
-  askProject(2, 'views.pendingProjectAdds')
-  askProject(3, 'views.answerProjectAdd')
-  await setImmediate()
-  try {
-    assert.deepEqual(projectFrames.map((frame) => frame.token).sort(), [2, 3])
-    assert.ok(projectFrames.every((frame) => !frame.error))
-  } finally {
-    projectGate.resolve()
-    await plugin.drain()
-    await plugin.close()
-  }
-  assert.equal(projectFrames.at(-1)?.token, 1)
 
   // providerBridge install and cancel use separate lanes, and close() must never block
   // waiting for in-flight providerBridge or sharing downloads to finish on their own.

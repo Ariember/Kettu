@@ -206,7 +206,11 @@ export async function verifyLiveSsh({ LiveSsh, SshService }) {
         return true
       },
     })
+    assert.equal(ssh.hasActiveImportBatch(), false)
+    assert.equal(ssh.desktopRevision, 1)
+    ssh.restoreDesktopRevision(5)
     const initial = await svc.handle(0, 1, { action: 'get' })
+    assert.equal(initial.revision, 5)
     assert.equal(initial.enabled, false)
     assert.equal(initial.encryptedSecrets, true)
     assert.equal(initial.activeLeases, 1)
@@ -241,6 +245,7 @@ export async function verifyLiveSsh({ LiveSsh, SshService }) {
     const discovered = await svc.handle(0, 5, { action: 'discoverConfig' })
     assert.equal(resolveCalls, 2)
     assert.equal(discovered.candidates.length, 2)
+    assert.equal(ssh.hasActiveImportBatch(), true)
     assert.equal(JSON.stringify(discovered).includes(fakeConfigFile), false)
     const prodCand = discovered.candidates.find((c) => c.alias === 'prod-api')
     const gitCand = discovered.candidates.find((c) => c.alias === 'github.com')
@@ -276,6 +281,8 @@ export async function verifyLiveSsh({ LiveSsh, SshService }) {
       expectedRevision: discovered.revision,
     })
     assert.equal(afterImport.importedCount, 1)
+    assert.equal(ssh.hasActiveImportBatch(), false)
+    assert.equal(ssh.desktopRevision, afterImport.revision)
     assert.equal(afterImport.servers.length, 1)
     assert.equal(afterImport.servers[0].alias, 'prod-api')
     assert.equal(afterImport.servers[0].tier, 'production')
@@ -723,6 +730,7 @@ export async function verifyLiveSsh({ LiveSsh, SshService }) {
       ].join('\n'),
     )
     assert.equal(selected.ready, 2)
+    assert.equal(ssh.hasActiveImportBatch(), true)
     assert.equal(selected.skipped, 1)
     assert.deepEqual(selected.errors, [
       { line: 4, code: 'duplicate' },
@@ -753,6 +761,7 @@ export async function verifyLiveSsh({ LiveSsh, SshService }) {
     await assert.rejects(accept({ configFile: fakeConfigFile }), { code: 'unexpected_field' })
     const added = await accept()
     assert.equal(added.importedCount, 2)
+    assert.equal(ssh.hasActiveImportBatch(), false)
     assert.equal(added.skippedCount, 0)
     const worker = added.servers.find((s) => s.alias === 'worker')
     assert.equal(worker.credentialId, csvCredId)
@@ -768,6 +777,14 @@ export async function verifyLiveSsh({ LiveSsh, SshService }) {
     await assert.rejects(accept(), { code: 'conflict' })
     await assert.rejects(accept({ expectedRevision: added.revision }), { code: 'conflict' })
     await assert.rejects(csv('a'.repeat(65537)), { code: 'invalid_request' })
+    const expiring = await csv('temporary,dev@temporary.example:22')
+    assert.equal(expiring.ready, 1)
+    assert.equal(ssh.hasActiveImportBatch(), true)
+    assert.equal(ssh.hasActiveImportBatch(Date.now() + 10 * 60_000 + 1), false)
+    await assert.rejects(
+      accept({ importToken: expiring.importToken, expectedRevision: expiring.revision }),
+      { code: 'conflict' },
+    )
     await assert.rejects(csv('a@a\0'), { code: 'invalid_request' })
     assert.equal(resolveCalls, callsBeforeCsv)
 

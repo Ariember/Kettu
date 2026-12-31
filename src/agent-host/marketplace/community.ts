@@ -1,8 +1,7 @@
 // The Kettu Marketplace as the host installs from it: its public listings and the account's own
 // Only me ones, read through main or the daemon; a version's files, downloaded for install or preview and
 // each checked against the SHA-256 the service gave before anything is written; and the workflows,
-// written into the workflow library to wait for the user's approval. Plugin listings are left out:
-// Kettu no longer installs the harnesses' plugins.
+// written into the workflow library to wait for the user's approval.
 
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
@@ -228,7 +227,7 @@ export interface CommunityDeps {
   ): Promise<{ entry: WorkflowEntry; updated: boolean }>
   /** Approves a newly installed workflow in one step (for detail-page Install & Approve). */
   approveWorkflow?(id: string, hash: string): Promise<WorkflowEntry>
-  /** A plugin version's icon as a data URL, checked; without it plugins show no icon. */
+  /** The checked icon for a catalog version as a data URL. */
   icon?(icon: MarketIcon | null | undefined): Promise<string | null>
   /** A theme listing's preview image as a data URL, checked; rectangular dimensions allowed. */
   themeImage?(image: MarketIcon | null | undefined): Promise<string | null>
@@ -293,8 +292,6 @@ function itemOf(listing: MarketListing): CommunityItem {
     ...(listing.publisher ? { publisher: listing.publisher } : {}),
     ...(listing.tips ? { tips: listing.tips } : {}),
     ...(listing.kind === 'workflow' ? flowOf(listing) : {}),
-    ...(listing.kind === 'agent-plugin' && listing.adds ? { adds: listing.adds } : {}),
-    ...(listing.kind === 'agent-plugin' && listing.native ? { native: listing.native } : {}),
     ...(listing.kind === 'theme' && listing.theme ? { theme: listing.theme } : {}),
     ...(listing.kind === 'avatar-pack' && listing.avatarPack
       ? { avatarPack: listing.avatarPack }
@@ -441,7 +438,7 @@ export class MarketCommunityService {
     }
     const items = await this.withIcons(
       picks
-        .filter((listing) => listing.visibility === 'public' && listing.kind !== 'plugin')
+        .filter((listing) => listing.visibility === 'public' && isPublishableKind(listing.kind))
         .map((listing) => [itemOf(listing), listing.icon, listing.theme?.image] as const),
     )
     this.featuredPicks = { at: this.now(), items }
@@ -469,7 +466,7 @@ export class MarketCommunityService {
     }
     const account = this.deps.account()
     const signedIn = account !== null
-    // Legacy harness plugins (`plugin`) are never listed or installable.
+    // Legacy harness plugins (`plugin`) and own plugins (`agent-plugin`) are never listed or installable.
     if (query.kind !== undefined && !isPublishableKind(query.kind)) {
       return { signedIn, items: [], next: null, yours: [], error: null }
     }
@@ -523,7 +520,9 @@ export class MarketCommunityService {
       page.status === 'fulfilled'
         ? await this.withIcons(
             page.value.items
-              .filter((listing) => listing.visibility === 'public' && listing.kind !== 'plugin')
+              .filter(
+                (listing) => listing.visibility === 'public' && isPublishableKind(listing.kind),
+              )
               .map((listing) => [itemOf(listing), listing.icon, listing.theme?.image] as const),
           )
         : []
@@ -534,7 +533,7 @@ export class MarketCommunityService {
               .filter(
                 (listing) =>
                   listing.visibility === 'private' &&
-                  listing.kind !== 'plugin' &&
+                  isPublishableKind(listing.kind) &&
                   listing.current !== null &&
                   listing.takenDown === null,
               )
@@ -571,7 +570,7 @@ export class MarketCommunityService {
   }
 
   /**
-   * The rows, a plugin's with its icon, a theme's with its preview image as data URLs, and a
+   * The rows with their icons and theme previews as data URLs, and a
    * workflow whose listing has other text than its author's enriched from its cached
    * `workflow.yaml`, so its card has the name its page has.
    */
@@ -583,8 +582,7 @@ export class MarketCommunityService {
     ])[],
   ): Promise<CommunityItem[]> {
     const enriched = await Promise.all(
-      rows.map(async ([item, icon, themeImg]) => {
-        if (item.kind === 'agent-plugin') return { ...item, icon: await this.iconOf(icon) }
+      rows.map(async ([item, , themeImg]) => {
         if (item.kind === 'theme') {
           const themeImage = await this.themeImageOf(themeImg)
           return themeImage !== null ? { ...item, themeImage } : item
@@ -635,10 +633,6 @@ export class MarketCommunityService {
     } catch {
       return undefined
     }
-  }
-
-  private async iconOf(icon: MarketIcon | null | undefined): Promise<string | null> {
-    return icon && this.deps.icon ? this.deps.icon(icon) : null
   }
 
   private async themeImageOf(image: MarketIcon | null | undefined): Promise<string | null> {
@@ -822,7 +816,7 @@ export class MarketCommunityService {
       )
       bundle = uploadedBundle(version.files) ?? urlBundle(listing.server)
     }
-    const icon = listing.kind === 'agent-plugin' ? await this.iconOf(listing.icon) : null
+    const icon = null
     const themeImage =
       listing.kind === 'theme' ? await this.themeImageOf(listing.theme?.image) : null
     const avatarPackPreviews =
@@ -1085,23 +1079,6 @@ export class MarketCommunityService {
     return { listing, files }
   }
 
-  /** Downloads a plugin listing while reporting per-file progress events when a listener is attached. */
-  downloadPlugin(
-    id: string,
-    emit?: (event: {
-      type: 'market.pluginProgress'
-      id: string
-      done: number
-      total: number
-    }) => void,
-  ): Promise<{ listing: MarketListing; files: DownloadedFile[] }> {
-    return this.download(
-      id,
-      'agent-plugin',
-      emit ? (done, total) => emit({ type: 'market.pluginProgress', id, done, total }) : undefined,
-    )
-  }
-
   /**
    * Adds a workflow listing's current version to the workflow library, or updates the one it has:
    * every file is checked before its `workflow.yaml` is read, and the library refuses one that does
@@ -1148,10 +1125,10 @@ export class MarketCommunityService {
   /** Where each item installed from the Kettu Marketplace stands with its listing. */
   async installed(refresh = false): Promise<CommunityInstalled> {
     const standings: Record<string, CommunityStanding> = {}
-    if (!this.isCatalogEnabled()) return { plugins: [], standings }
+    if (!this.isCatalogEnabled()) return { standings }
     const themeIds = await readThemeMarketplaceIds(this.deps.userDataPath)
     const ids = [...new Set([...this.deps.kept(), ...themeIds])]
-    if (ids.length === 0) return { plugins: [], standings }
+    if (ids.length === 0) return { standings }
     const pending: string[] = []
     for (const id of ids) {
       const hit = this.standings.get(id)
@@ -1161,7 +1138,7 @@ export class MarketCommunityService {
         pending.push(id)
       }
     }
-    if (pending.length === 0) return { plugins: [], standings }
+    if (pending.length === 0) return { standings }
     // Prefer the batch standings endpoint; fall back to per-listing queries on 404 or unsupported.
     let fallbackIds = pending
     try {
@@ -1187,7 +1164,7 @@ export class MarketCommunityService {
           error.failure.code === 'unexpected')
       if (!unsupported) {
         if (error instanceof MarketCallError && error.failure.code === 'signed_out') {
-          return { plugins: [], standings }
+          return { standings }
         }
         // Fall back to individual queries on transient errors so per-item errors surface cleanly.
       }
@@ -1199,7 +1176,7 @@ export class MarketCommunityService {
         }),
       )
     }
-    return { plugins: [], standings }
+    return { standings }
   }
 
   /** Counts an install or update of a version once; a failure is only logged. */
@@ -1231,7 +1208,7 @@ export class MarketCommunityService {
       if (call.do !== 'author') return { result } as MarketPeopleAnswer
       const { author, listings } = result as { author: MarketAuthor; listings: MarketListing[] }
       const shown = listings.filter(
-        (listing) => listing.visibility === 'public' && listing.kind !== 'plugin',
+        (listing) => listing.visibility === 'public' && isPublishableKind(listing.kind),
       )
       return {
         result: {
@@ -1254,8 +1231,8 @@ export class MarketCommunityService {
     await this.people({ do: 'count', kind, name, how })
   }
 
-  /** Sends a report of a listing, or of a plugin that has none, as the signed-in account. */
-  async report(call: Extract<MarketCall, { kind: 'report' | 'plugin-report' }>): Promise<void> {
+  /** Sends a report of a listing as the signed-in account. */
+  async report(call: Extract<MarketCall, { kind: 'report' }>): Promise<void> {
     const signedOut = () => new HostError('auth_required', t('marketCommunity.reportSignedOut'))
     if (!this.deps.account()) throw signedOut()
     try {
@@ -1319,7 +1296,7 @@ export class MarketCommunityService {
       }
       throw this.failure(error)
     }
-    if (listing.id !== id || listing.kind === 'plugin') {
+    if (listing.id !== id || !isPublishableKind(listing.kind)) {
       return { state: 'gone' }
     }
     // Another account's Only me listing never shows, whatever answered.

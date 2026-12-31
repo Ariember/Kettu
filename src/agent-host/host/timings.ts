@@ -26,9 +26,3 @@ export const HOST_BRIDGE_DISPATCH_TIMEOUT_MS = 120_000
 
 /** Retention window (ms) for adopting late `dispatch_session` responses that arrive after timeout. */
 export const LATE_REMOTE_DISPATCH_TTL_MS = 10 * 60_000
-
-/** 插件常规远程数据原语调用超时（毫秒）。 */
-export const PLUGIN_REMOTE_TIMEOUT_MS = 30_000
-
-/** 插件流式文件发送（`remote.inbox.send`）调用超时（毫秒）。 */
-export const PLUGIN_REMOTE_INBOX_SEND_TIMEOUT_MS = 120_000

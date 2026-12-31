@@ -96,12 +96,10 @@ pub(crate) enum WorkspaceKind {
     Routines,
     Artifacts,
     Bots,
-    Plugins,
     Workflows,
     Conversations,
     Projects,
     Search,
-    PluginResult,
 }
 
 impl WorkspaceKind {
@@ -112,12 +110,10 @@ impl WorkspaceKind {
             "routines" => Some(Self::Routines),
             "artifacts" => Some(Self::Artifacts),
             "bots" => Some(Self::Bots),
-            "plugins" => Some(Self::Plugins),
             "workflows" => Some(Self::Workflows),
             "conversations" => Some(Self::Conversations),
             "projects" => Some(Self::Projects),
             "search" => Some(Self::Search),
-            "plugin_result" => Some(Self::PluginResult),
             _ => None,
         }
     }
@@ -129,12 +125,10 @@ impl WorkspaceKind {
             Self::Routines => "routines",
             Self::Artifacts => "artifacts",
             Self::Bots => "bots",
-            Self::Plugins => "plugins",
             Self::Workflows => "workflows",
             Self::Conversations => "conversations",
             Self::Projects => "projects",
             Self::Search => "search",
-            Self::PluginResult => "plugin_result",
         }
     }
 
@@ -148,10 +142,10 @@ impl WorkspaceKind {
 
     /// Kind passed to `open_workspace_target(..., id = "")` when opening a host header.
     pub(crate) fn open_host_kind(self) -> &'static str {
-        match self {
-            Self::PluginResult => Self::Plugins.as_str(),
-            _ if self.is_navigable_target() => self.as_str(),
-            _ => Self::Sessions.as_str(),
+        if self.is_navigable_target() {
+            self.as_str()
+        } else {
+            Self::Sessions.as_str()
         }
     }
 }
@@ -242,20 +236,6 @@ pub(crate) struct WorkspaceItem {
     pub(crate) updated_at: Option<i64>,
     #[serde(default)]
     pub(crate) target: Option<String>,
-    #[serde(default)]
-    pub(crate) plugin_id: Option<String>,
-    #[serde(default)]
-    pub(crate) entry_id: Option<String>,
-    #[serde(default)]
-    pub(crate) row_id: Option<String>,
-    #[serde(default)]
-    pub(crate) view: Option<String>,
-    #[serde(default)]
-    pub(crate) params: std::collections::BTreeMap<String, String>,
-    #[serde(default)]
-    pub(crate) url: Option<String>,
-    #[serde(default)]
-    pub(crate) open_home: bool,
 }
 
 impl WorkspaceItem {
@@ -1087,7 +1067,6 @@ fn resolve_scoped_remotes(
 pub(super) enum TargetAction {
     Workspace { kind: String, id: String },
     ArchivedSession { session_id: String },
-    PluginSearchResult(crate::host::remote::RemotePluginSearchTarget),
 }
 
 pub(super) struct TargetActivation {
@@ -1233,9 +1212,6 @@ impl Workbench {
             }
             TargetAction::ArchivedSession { session_id } => {
                 self.open_remote_archived_session(target.host_id, session_id, window, cx);
-            }
-            TargetAction::PluginSearchResult(plugin_target) => {
-                self.open_remote_plugin_search_result(target.host_id, plugin_target, window, cx);
             }
         }
     }
@@ -2406,7 +2382,7 @@ mod tests {
     }
 
     #[test]
-    fn include_archived_and_plugin_result_items_are_isolated_and_serialized_strictly() {
+    fn include_archived_items_are_isolated_and_serialized_strictly() {
         // Wire request omits includeArchived when false or unsupported, includes true when supported.
         assert_eq!(
             workspace_page_request_with_options(
@@ -2462,7 +2438,7 @@ mod tests {
         assert!(!state.pages.contains_key(&active_key));
         assert!(state.pages.contains_key(&archived_key));
 
-        // Deserializes archived session & plugin_result payloads cleanly.
+        // Deserializes archived session payloads cleanly.
         let reply: WorkspacePageReply = serde_json::from_value(json!({
             "action": "workspacePage",
             "hostId": "h1",
@@ -2474,33 +2450,15 @@ mod tests {
                     "archived": true,
                     "status": "archived",
                     "target": "sessions"
-                },
-                {
-                    "id": "p0123456789ab/issues/0:ISS-42",
-                    "title": "Fix pipeline",
-                    "project": "Tracker",
-                    "status": "Issues",
-                    "target": "plugin_result",
-                    "pluginId": "p0123456789ab",
-                    "entryId": "issues",
-                    "rowId": "ISS-42",
-                    "view": "issue-detail",
-                    "params": { "issueId": "ISS-42" }
                 }
             ],
-            "total": 2
+            "total": 1
         }))
         .expect("valid reply");
         assert!(reply.items[0].archived);
         assert_eq!(
-            reply.items[1].resolved_target(WorkspaceKind::Search),
-            "plugin_result"
-        );
-        assert_eq!(reply.items[1].plugin_id.as_deref(), Some("p0123456789ab"));
-        assert_eq!(reply.items[1].view.as_deref(), Some("issue-detail"));
-        assert_eq!(
-            reply.items[1].params.get("issueId").map(String::as_str),
-            Some("ISS-42")
+            reply.items[0].resolved_target(WorkspaceKind::Search),
+            "sessions"
         );
     }
 }

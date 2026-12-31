@@ -5,7 +5,7 @@
 import type { LookupFunction } from 'node:net'
 import { normalizeHostName } from '@shared/network-host'
 import { hostFetch } from '../network'
-import { isPublicHost, publicLookup } from '../plugin-runtime/public-address'
+import { isPublicHost, publicLookup } from '../host/public-address'
 import { stripCrossOriginHeaders, withProxyFetchGuard, type Fetch } from '../proxy-fetch'
 
 const MAX_PROVIDER_REDIRECTS = 20

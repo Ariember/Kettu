@@ -26,7 +26,6 @@ pub struct NativeTurnDispatchPreflight {
     pub queue_len: u32,
     pub queue_paused: bool,
     pub waits_for_worktree: bool,
-    pub plugin_routing_waiting: bool,
 }
 
 #[napi(object, object_to_js = false, use_nullable = true)]
@@ -165,7 +164,6 @@ impl NativeTurnDispatch {
             queue_len: input.queue_len,
             queue_paused: input.queue_paused,
             waits_for_worktree: input.waits_for_worktree,
-            plugin_routing_waiting: input.plugin_routing_waiting,
         };
         let action = self
             .inner
@@ -175,17 +173,10 @@ impl NativeTurnDispatch {
     }
 
     #[napi]
-    pub fn submit_routing(
-        &mut self,
-        pre_send_switch: bool,
-        routes_next: bool,
-    ) -> Result<NativeTurnDispatchStep> {
+    pub fn submit_routing(&mut self, pre_send_switch: bool) -> Result<NativeTurnDispatchStep> {
         let action = self
             .inner
-            .submit_routing(RoutingInput {
-                pre_send_switch,
-                routes_next,
-            })
+            .submit_routing(RoutingInput { pre_send_switch })
             .map_err(map_dispatch_error)?;
         Ok(NativeTurnDispatchStep::from_action(action))
     }
@@ -266,11 +257,10 @@ mod tests {
 
     #[test]
     fn step_projection_preserves_action_fields() {
-        let stop = NativeTurnDispatchStep::from_action(DispatchAction::Stop(
-            StopReason::PluginRoutingWaiting,
-        ));
+        let stop =
+            NativeTurnDispatchStep::from_action(DispatchAction::Stop(StopReason::WaitsForWorktree));
         assert_eq!(stop.action, "stop");
-        assert_eq!(stop.stop_reason.as_deref(), Some("plugin_routing_waiting"));
+        assert_eq!(stop.stop_reason.as_deref(), Some("waits_for_worktree"));
 
         let compact = NativeTurnDispatchStep::from_action(DispatchAction::StartAutoCompact {
             persist_trimmed_queue: true,

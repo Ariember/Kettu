@@ -23,6 +23,9 @@
 //! or cross-file inconsistency returns `Err("needs_host")` or `Err("host_start_failed")`
 //! so the supervisor delegates to the full Node host rather than fabricating catalog state.
 
+pub mod management;
+
+use crate::desktop::agents::catalog::{harness_of, is_agent_id};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read};
@@ -66,77 +69,6 @@ const SQLITE_BUSY_TIMEOUT_MS: u64 = 500;
 
 const MINUTE_MS: u64 = 60_000;
 const HOUR_MS: u64 = 60 * MINUTE_MS;
-
-const HARNESS_IDS: &[&str] = &[
-    "claude-code",
-    "codex",
-    "opencode",
-    "pi",
-    "auggie",
-    "codebuddy",
-    "deepagents",
-    "dimcode",
-    "dirac",
-    "glm",
-    "nova",
-    "qoder",
-    "qoder-cn",
-    "sigit",
-    "agoragentic",
-    "autohand",
-    "antigravity",
-    "gemini",
-    "copilot",
-    "qwen",
-    "grok",
-    "cline",
-    "droid",
-    "bob",
-    "minimax",
-    "cursor",
-    "kimi",
-    "amp",
-    "goose",
-    "kilo",
-    "omp",
-    "hermes",
-    "muse",
-    "codewhale",
-    "deepseek",
-    "harn",
-    "kimchi",
-    "devin",
-    "cortex-code",
-    "corust-agent",
-    "crow-cli",
-    "junie",
-    "mistral-vibe",
-    "poolside",
-    "stakpak",
-    "vtcode",
-    "fast-agent",
-    "minion",
-    "zcode",
-    "kiro",
-    "trae",
-    "deveco",
-    "doubao",
-    "gitlab-duo",
-    "plugin",
-    "external",
-    "fake-agent",
-];
-
-const MULTI_AGENT_HARNESSES: &[&str] = &[
-    "claude-code",
-    "codex",
-    "deepseek",
-    "codebuddy",
-    "antigravity",
-    "zcode",
-    "kiro",
-    "trae",
-];
 
 /// Builds a cold `v: 1, op: "catalog"` frame directly from validated persisted profile files.
 ///
@@ -2592,59 +2524,6 @@ fn project_session_prs(
 // -----------------------------------------------------------------------------
 // Agent ID validation (mirrors src/shared/agents.ts and live/sessions.rs)
 // -----------------------------------------------------------------------------
-
-fn harness_of(agent_id: &str) -> &str {
-    match agent_id.find('~') {
-        Some(idx) => &agent_id[..idx],
-        None => agent_id,
-    }
-}
-
-fn is_lower_hex(s: &str) -> bool {
-    s.bytes()
-        .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-}
-
-fn is_agent_id(value: &str) -> bool {
-    if HARNESS_IDS.contains(&value) {
-        return true;
-    }
-    let Some((harness, slug)) = value.split_once('~') else {
-        return false;
-    };
-    if slug.contains('~') {
-        return false;
-    }
-    if harness == "plugin" {
-        let Some((plugin_id, name)) = slug.split_once('-') else {
-            return false;
-        };
-        return plugin_id.len() == 13
-            && plugin_id.starts_with('p')
-            && is_lower_hex(&plugin_id[1..])
-            && !name.is_empty()
-            && name.len() <= 24
-            && (name.as_bytes()[0].is_ascii_lowercase() || name.as_bytes()[0].is_ascii_digit())
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-    }
-    if harness == "external" {
-        let Some((provider, hex)) = slug.split_once('-') else {
-            return false;
-        };
-        return matches!(provider, "muse" | "cue" | "dots") && hex.len() == 12 && is_lower_hex(hex);
-    }
-    if !MULTI_AGENT_HARNESSES.contains(&harness) {
-        return false;
-    }
-    !slug.is_empty()
-        && slug.len() <= 40
-        && (slug.as_bytes()[0].is_ascii_lowercase() || slug.as_bytes()[0].is_ascii_digit())
-        && slug
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-}
 
 fn valid_live_agent_id(agent_id: &str) -> bool {
     if !is_agent_id(agent_id) || harness_of(agent_id) == "fake-agent" {

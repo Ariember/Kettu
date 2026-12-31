@@ -230,19 +230,6 @@ svg {
   font-weight: 500;
   font-variant-numeric: tabular-nums;
 }
-[data-tone='info'],
-[data-tone='success'] {
-  --tone: var(--tray-accent);
-  color: var(--tray-accent);
-}
-[data-tone='warning'] {
-  --tone: var(--tray-warn-ink);
-  color: var(--tray-warn-ink);
-}
-[data-tone='danger'] {
-  --tone: var(--tray-danger);
-  color: var(--tray-danger);
-}
 .gear {
   position: absolute;
   top: calc(50% - 11px);
@@ -288,24 +275,6 @@ svg {
 [data-state='failed'] .pill {
   background: var(--tray-danger-bg);
   color: var(--tone);
-}
-.progress {
-  position: absolute;
-  inset: auto 12px 5px;
-  overflow: hidden;
-  height: 2px;
-  border-radius: 99px;
-  background: var(--tray-divider);
-}
-.progress i {
-  display: block;
-  height: 100%;
-  border-radius: inherit;
-  background: var(--tray-accent);
-}
-.progress[data-tone='warning'] i,
-.progress[data-tone='danger'] i {
-  background: var(--tone);
 }
 
 /* The pages. */

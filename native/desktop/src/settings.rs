@@ -223,14 +223,6 @@ impl CloseBehavior {
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct PluginNoticeChoice {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) sound: Option<sounds::Preset>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) when: Option<String>,
-}
-
 fn default_remote_desktop_quality() -> String {
     "auto".to_owned()
 }
@@ -484,8 +476,6 @@ pub(crate) struct Settings {
     pub(crate) notify_bot_work: bool,
     pub(crate) notify_updates: bool,
     pub(crate) notify_plan_limits: bool,
-    pub(crate) notify_plugins: bool,
-    pub(crate) notify_plugin_kinds: std::collections::BTreeMap<String, PluginNoticeChoice>,
     pub(crate) notify_sound: bool,
     pub(crate) notify_sound_always: bool,
     pub(crate) notify_sounds: sounds::Sounds,
@@ -694,8 +684,6 @@ impl Default for Settings {
             notify_bot_work: false,
             notify_updates: true,
             notify_plan_limits: true,
-            notify_plugins: true,
-            notify_plugin_kinds: std::collections::BTreeMap::new(),
             notify_sound: false,
             notify_sound_always: false,
             notify_sounds: sounds::Sounds::default(),

@@ -11,7 +11,6 @@ import type { AttentionRequest } from '@shared/host-control'
 import { mcpCallOf } from '@shared/mcp-call'
 import type { NotificationSoundScenario } from '@shared/notification-sounds'
 import { plainLine } from '@shared/plain-line'
-import { isPluginStarter } from '@shared/plugins'
 import { splitRecommended } from '@shared/recommended'
 import type { LiveQuickOptions } from '@shared/remote/push'
 import type { HostSettings } from '@shared/settings'
@@ -478,7 +477,7 @@ export function shouldSuppressBotWorkAttention(
  * Whether how a session's turn ended stays with the session whose agent started it, which gets
  * the report and answers the user, unless they opted in via `notifications.subSessions`. Requests
  * always notify, as only the user can answer them. A sub-session the user opened is their own, and
- * one a plugin, the CLI or an external MCP client started has no session here to report to.
+ * one the CLI or an external MCP client started has no session here to report to.
  */
 export function shouldSuppressSubSessionAttention(
   kind: 'permission' | 'turn-ended' | 'error',
@@ -491,7 +490,7 @@ export function shouldSuppressSubSessionAttention(
   return (
     origin === 'user' &&
     startedBy !== null &&
-    !isPluginStarter(startedBy) &&
+    !startedBy.startsWith('plugin:') &&
     !isExternalStarter(startedBy)
   )
 }

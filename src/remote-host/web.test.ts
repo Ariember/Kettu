@@ -6,7 +6,7 @@ import path from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import WebSocket from 'ws'
-import { SANDBOX_FRAME_PATHS, SANDBOX_SHELL_HTML, sandboxFrameCsp } from '@shared/artifact-policy'
+import { SANDBOX_FRAME_PATHS } from '@shared/artifact-policy'
 import { MAX_EMBEDDED_DIAGRAMS_BYTES } from '@shared/diagram-embed'
 import type { Transport } from '@shared/remote/transport'
 import { resolveFrameEmbeddedDiagrams, type FrameEmbeddedDiagramsResult } from './frames'
@@ -107,18 +107,6 @@ describe("the direct port's artifact frames", () => {
     expect(tight).toContain(`connect-src ${new URL(base).host}/frame/${TOKEN}/ data: blob:;`)
   })
 
-  it('refuses every connection in the empty document cards and pages of plugins get', async () => {
-    const shell = await fetch(`${base}/_kettu/frame-plugin`)
-    expect(shell.status).toBe(200)
-    expect(shell.headers.get('connection-allowlist')).toBe('()')
-    expect(shell.headers.get('x-dns-prefetch-control')).toBe('off')
-    const csp = shell.headers.get('content-security-policy')!
-    expect(csp).toMatch(/^sandbox /)
-    expect(csp).not.toContain('allow-same-origin')
-    expect(csp).toContain("default-src 'none'")
-    expect(csp).not.toMatch(/https?:|\*|-src [^;]*'self'/)
-  })
-
   it.each([
     `/frame/${'B'.repeat(43)}/index.html`,
     `/frame/${TOKEN}/missing.css`,
@@ -195,12 +183,6 @@ describe('the direct port web client SPA routes with cache-busting query params'
       expect(asset.status).toBe(200)
       expect(asset.headers.get('cache-control')).toBe('public, max-age=31536000, immutable')
 
-      // The empty document a plugin's own page is written into.
-      const shell = await fetch(`${spaBase}${SANDBOX_FRAME_PATHS.plugin}`)
-      expect(await shell.text()).toBe(SANDBOX_SHELL_HTML)
-      expect(shell.headers.get('content-security-policy')).toBe(sandboxFrameCsp('strict'))
-      expect(shell.headers.get('connection-allowlist')).toBe('()')
-      expect(shell.headers.get('x-frame-options')).toBeNull()
       // Artifacts have the addresses under /frame/ here, so theirs is a page like any other.
       const none = await fetch(`${spaBase}${SANDBOX_FRAME_PATHS.strict}`)
       expect(await none.text()).toContain('kettu-web')

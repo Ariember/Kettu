@@ -10,9 +10,9 @@ import {
   type BotReplyFileProblem,
 } from '@shared/bot-reply-files'
 import type { Platform } from '@shared/platform'
-import type { BotChannelReplySend } from '@shared/plugin-bot-channels'
+import type { BotChannelReplySend } from '@shared/bots'
 import { HostError } from '../errors'
-import type { OutboundFile } from '../plugin-runtime/outbound-files'
+import type { OutboundFile } from '../host/outbound-files'
 import type { ChannelMessageFiles } from './channels/outbound'
 import {
   findLocalFile,

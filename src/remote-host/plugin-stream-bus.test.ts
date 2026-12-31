@@ -1,7 +1,8 @@
-// 插件流总线（PluginStreamBus）端到端与安全边界测试：
-// 覆盖 Tier 3 本地 0600 Unix Domain Socket 权限、32 字节一次性常量时间认证令牌（拒错与防重放）、
-// 经真实 DataLaneRouter + StreamMux + RemoteServer + HostClient 的全双工二进制流与信用背压/半关闭/取消、
-// 退出清理 socket 文件、Tier 2 256 KiB 消息上限校验、跨插件命名空间隔离、权限校验与配对主机脱敏。
+// End-to-end and security boundary tests for the native component Stream Bus:
+// covers 0600 local Unix Domain Socket permissions, 32-byte one-time constant-time auth token
+// (rejection & anti-replay), full-duplex binary streaming with credit backpressure/half-close/cancel
+// over real DataLaneRouter + StreamMux + RemoteServer + HostClient, socket cleanup on dispose,
+// cross-component namespace isolation, and remote.stream permission enforcement.
 
 import { createHash, randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
@@ -19,16 +20,13 @@ import {
   encodeCreditPayload,
   encodeErrorPayload,
   encodeOpenPayload,
-  encodeTier2Message,
   MAX_BUS_FRAME_PAYLOAD_BYTES,
   PLUGIN_STREAM_FRAME_HEADER_BYTES,
   PLUGIN_STREAM_TOKEN_BYTES,
   PluginStreamFrameDecoder,
   PluginStreamFrameType,
-  TIER2_MAX_MESSAGE_BYTES,
   type PluginStreamFrame,
 } from '@shared/plugin-stream-bus'
-import { PortRequestError } from '@shared/port-rpc'
 import { generateKeyPair } from '@shared/remote/noise'
 import { ActivityLog } from './activity'
 import { HostClient } from './client'
@@ -39,7 +37,6 @@ import { PairingCodes } from './pairing'
 import {
   attachPluginStreamBus,
   createPluginStreamBus,
-  type PairedHostInput,
   type PluginPermissionChecker,
 } from './plugin-stream-bus'
 import { RemoteServer } from './server'
@@ -175,7 +172,6 @@ class FakeNativePluginSocketClient {
 async function setupEndToEndPair(options: {
   clientPermissions: PluginPermissionChecker
   hostPermissions: PluginPermissionChecker
-  pairedHosts?: () => readonly PairedHostInput[]
 }) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'kettu-psb-'))
   const logs: string[] = []
@@ -257,7 +253,6 @@ async function setupEndToEndPair(options: {
     openDataStream: (hostId, target, meta, opts) =>
       client.openDataStream(hostId, target, meta, opts),
     permissions: options.clientPermissions,
-    listPairedHosts: options.pairedHosts,
     socketDir: path.join(dir, 's-c'),
     log,
   })
@@ -590,256 +585,7 @@ describe('Tier 3 本地 Unix Socket 安全认证、0600 权限与端到端二进
   )
 })
 
-describe('Tier 2 轻量消息通道与 256 KiB 硬上限', () => {
-  it('允许收发合法 JSON 消息，并在发送端与接收端双重强制 <= 256 KiB 上限', async () => {
-    const pluginId = 'sh.kettu.tier2-plugin'
-    const perms = makePermissions({
-      [pluginId]: { enabled: true, permissions: ['remote.stream'] },
-    })
-    const env = await setupEndToEndPair({ clientPermissions: perms, hostPermissions: perms })
-
-    const receivedOnHost: unknown[] = []
-    let hostClosedError: unknown = null
-    env.hostBus.registerMessageHandler(pluginId, 'rpc', (req) => {
-      const ch = req.accept()
-      ch.onMessage((msg) => {
-        receivedOnHost.push(msg)
-        void ch.send({ pong: msg })
-      })
-      ch.onEnd(() => {
-        void ch.end()
-      })
-      ch.onClose((err) => {
-        hostClosedError = err
-      })
-    })
-
-    const channel = await env.clientBus.openMessageChannel(pluginId, env.knownHost.id, 'rpc')
-
-    // 1. 正常消息往返（含接近 256 KiB 边界的有效载荷）
-    const nearLimitPayload = 'a'.repeat(TIER2_MAX_MESSAGE_BYTES - 32)
-    const replyPromise = new Promise<unknown>((resolve) => {
-      channel.onMessage((msg) => resolve(msg))
-    })
-    await channel.send({ text: nearLimitPayload })
-    const reply = (await replyPromise) as { pong: { text: string } }
-    expect(reply.pong.text.length).toBe(nearLimitPayload.length)
-    expect(receivedOnHost).toHaveLength(1)
-
-    // 2. 发送端严格拦截超过 256 KiB 的超大消息，不写入网络
-    const oversized = { text: 'x'.repeat(TIER2_MAX_MESSAGE_BYTES) }
-    expect(() => encodeTier2Message(oversized)).toThrow(PortRequestError)
-    await expect(channel.send(oversized)).rejects.toMatchObject({
-      name: 'PortRequestError',
-      code: 'invalid_params',
-    })
-    await channel.end()
-    await channel.done
-
-    // 3. 接收端防御：恶意发送端绕过 Tier 2 封装直接向底层 MuxStream 写入超过 256 KiB 的长度头
-    const rawStream = await env.clientBus.openStream(pluginId, env.knownHost.id, 'rpc')
-    const fakeHeader = new Uint8Array(8)
-    new DataView(fakeHeader.buffer).setUint32(0, TIER2_MAX_MESSAGE_BYTES + 1, false)
-    await rawStream.write(fakeHeader)
-    await rawStream.done
-    expect(hostClosedError).toMatchObject({ code: 'invalid_params' })
-  })
-
-  it('holds back receive credit until onMessage is registered, then flushes pending messages in order without loss or duplicates', async () => {
-    const pluginId = 'sh.kettu.tier2-backpressure'
-    const perms = makePermissions({
-      [pluginId]: { enabled: true, permissions: ['remote.stream'] },
-    })
-    const env = await setupEndToEndPair({ clientPermissions: perms, hostPermissions: perms })
-
-    let accepted: ReturnType<
-      Parameters<Parameters<typeof env.hostBus.registerMessageHandler>[2]>[0]['accept']
-    > | null = null
-    env.hostBus.registerMessageHandler(pluginId, 'delayed', (req) => {
-      accepted = req.accept({ initWindow: 128 * 1024 })
-    })
-
-    const sender = await env.clientBus.openMessageChannel(pluginId, env.knownHost.id, 'delayed')
-    const chunk = 'z'.repeat(60 * 1024)
-
-    // First two 60 KiB messages fit inside the 128 KiB window; the third must stall waiting for credit.
-    await sender.send({ seq: 1, chunk })
-    await sender.send({ seq: 2, chunk })
-    let thirdSent = false
-    const thirdPromise = sender.send({ seq: 3, chunk }).then(() => {
-      thirdSent = true
-    })
-    void thirdPromise.catch(() => {})
-
-    await new Promise((resolve) => setTimeout(resolve, 60))
-    expect(thirdSent).toBe(false)
-
-    // Delayed consumer attaches: buffered messages 1 & 2 flush in order and credit unblocks message 3.
-    const received: number[] = []
-    const allThree = new Promise<void>((resolve) => {
-      const unsub = accepted!.onMessage((msg) => {
-        const seq = (msg as { seq: number }).seq
-        received.push(seq)
-        if (seq === 3) {
-          unsub()
-          resolve()
-        }
-      })
-    })
-
-    await thirdPromise
-    await allThree
-    expect(thirdSent).toBe(true)
-    expect(received).toEqual([1, 2, 3])
-
-    // After unsubscribing, further messages pause flow control again until a new listener attaches.
-    await sender.send({ seq: 4, chunk })
-    await sender.send({ seq: 5, chunk })
-    let sixthSent = false
-    const sixthPromise = sender.send({ seq: 6, chunk }).then(() => {
-      sixthSent = true
-    })
-    void sixthPromise.catch(() => {})
-
-    await new Promise((resolve) => setTimeout(resolve, 60))
-    expect(sixthSent).toBe(false)
-
-    const secondBatch: number[] = []
-    const allSix = new Promise<void>((resolve) => {
-      accepted!.onMessage((msg) => {
-        secondBatch.push((msg as { seq: number }).seq)
-        if (secondBatch.length === 3) resolve()
-      })
-    })
-
-    await sixthPromise
-    await allSix
-    expect(sixthSent).toBe(true)
-    expect(secondBatch).toEqual([4, 5, 6])
-
-    await sender.end()
-    await accepted!.end()
-    await sender.done
-  })
-
-  it('preserves remaining messages when a listener unsubscribes mid-chunk', async () => {
-    const pluginId = 'sh.kettu.tier2-mid-unsub'
-    const perms = makePermissions({
-      [pluginId]: { enabled: true, permissions: ['remote.stream'] },
-    })
-    const env = await setupEndToEndPair({ clientPermissions: perms, hostPermissions: perms })
-
-    let accepted: ReturnType<
-      Parameters<Parameters<typeof env.hostBus.registerMessageHandler>[2]>[0]['accept']
-    > | null = null
-    const firstSeen: number[] = []
-    let unsubFirst: (() => void) | null = null
-    env.hostBus.registerMessageHandler(pluginId, 'mid-unsub', (req) => {
-      accepted = req.accept()
-      unsubFirst = accepted.onMessage((msg) => {
-        const seq = (msg as { seq: number }).seq
-        firstSeen.push(seq)
-        if (seq === 1) unsubFirst?.()
-      })
-    })
-
-    // Write two framed Tier 2 messages in one raw chunk so both decode together.
-    const rawStream = await env.clientBus.openStream(pluginId, env.knownHost.id, 'mid-unsub')
-    const combined = concatBytes([encodeTier2Message({ seq: 1 }), encodeTier2Message({ seq: 2 })])
-    await rawStream.write(combined)
-    await rawStream.end()
-
-    // Wait for message 1 to be delivered and unsubscribe first listener; message 2 stays queued.
-    await new Promise<void>((resolve) => {
-      const check = (): void => {
-        if (firstSeen.length >= 1) resolve()
-        else setTimeout(check, 5)
-      }
-      check()
-    })
-    expect(firstSeen).toEqual([1])
-
-    const secondSeen: number[] = []
-    accepted!.onMessage((msg) => {
-      secondSeen.push((msg as { seq: number }).seq)
-    })
-    expect(secondSeen).toEqual([2])
-
-    await accepted!.end()
-    await rawStream.done
-  })
-
-  it('cancels the channel when pending messages exceed the count limit with no onMessage listener', async () => {
-    const pluginId = 'sh.kettu.tier2-count-cap'
-    const perms = makePermissions({
-      [pluginId]: { enabled: true, permissions: ['remote.stream'] },
-    })
-    const env = await setupEndToEndPair({ clientPermissions: perms, hostPermissions: perms })
-
-    let hostCloseError: unknown = null
-    let senderCloseError: unknown = null
-    env.hostBus.registerMessageHandler(pluginId, 'flood-count', (req) => {
-      const ch = req.accept()
-      ch.onClose((err) => {
-        hostCloseError = err
-      })
-    })
-
-    const sender = await env.clientBus.openMessageChannel(pluginId, env.knownHost.id, 'flood-count')
-    sender.onClose((err) => {
-      senderCloseError = err
-    })
-    try {
-      for (let i = 0; i < 400; i++) {
-        await sender.send({ i })
-      }
-      await sender.end()
-    } catch {
-      // Expected once host cancels the channel mid-flood.
-    }
-    await sender.done
-
-    expect(hostCloseError).toMatchObject({ code: 'busy' })
-    expect(senderCloseError).toMatchObject({ code: 'busy' })
-  })
-
-  it('cancels the channel when pending bytes exceed the byte limit with no onMessage listener', async () => {
-    const pluginId = 'sh.kettu.tier2-byte-cap'
-    const perms = makePermissions({
-      [pluginId]: { enabled: true, permissions: ['remote.stream'] },
-    })
-    const env = await setupEndToEndPair({ clientPermissions: perms, hostPermissions: perms })
-
-    let hostCloseError: unknown = null
-    let senderCloseError: unknown = null
-    env.hostBus.registerMessageHandler(pluginId, 'flood-bytes', (req) => {
-      const ch = req.accept({ initWindow: 2 * 1024 * 1024 })
-      ch.onClose((err) => {
-        hostCloseError = err
-      })
-    })
-
-    const sender = await env.clientBus.openMessageChannel(pluginId, env.knownHost.id, 'flood-bytes')
-    sender.onClose((err) => {
-      senderCloseError = err
-    })
-    const body = 'b'.repeat(200 * 1024)
-    try {
-      for (let i = 0; i < 8; i++) {
-        await sender.send({ i, body })
-      }
-      await sender.end()
-    } catch {
-      // Expected if host cancels before the loop finishes.
-    }
-    await sender.done
-
-    expect(hostCloseError).toMatchObject({ code: 'busy' })
-    expect(senderCloseError).toMatchObject({ code: 'busy' })
-  })
-})
-
-describe('严格跨插件命名空间隔离、权限校验与配对主机脱敏', () => {
+describe('严格跨插件命名空间隔离与权限校验', () => {
   it('阻止跨插件访问（forbidden）、缺失权限（forbidden）与无监听器（not_found）', async () => {
     const perms = makePermissions({
       'plugin-a': { enabled: true, permissions: ['remote.stream'] },
@@ -904,87 +650,5 @@ describe('严格跨插件命名空间隔离、权限校验与配对主机脱敏'
     await expect(
       env.clientBus.openStream('plugin-a', env.knownHost.id, 'unregistered'),
     ).rejects.toMatchObject({ code: 'not_found' })
-  })
-
-  it('listPairedHosts 校验 remote.hosts 权限并严格剥离地址、公钥、中继与令牌等敏感字段', async () => {
-    const perms = makePermissions({
-      'plugin-with-hosts': { enabled: true, permissions: ['remote.hosts'] },
-      'plugin-without-hosts': { enabled: true, permissions: ['remote.stream'] },
-    })
-
-    const rawHosts: PairedHostInput[] = [
-      {
-        id: '0123456789abcdef0123456789abcdef',
-        name: 'studio-mac',
-        displayName: 'Studio Mac',
-        platform: 'darwin',
-        connection: { state: 'online' },
-        publicKey: 'SECRET_PUBLIC_KEY_BASE64',
-        addresses: [{ host: '10.0.0.8', port: 47821 }],
-        relay: { id: 'relay-id-secret', urls: ['https://relay.example.com'] },
-        ssh: { target: 'root@10.0.0.8', port: 22 },
-        account: 'acc_secret_123',
-        clientId: 'client_token_family_456',
-        accessToken: 'jwt-super-secret',
-      },
-      {
-        id: 'fedcba9876543210fedcba9876543210',
-        name: 'linux-ci',
-        platform: 'linux',
-        connection: { state: 'offline' },
-        publicKey: 'SECRET_PUBLIC_KEY_2',
-        addresses: [{ host: '192.168.1.9', port: 47821 }],
-      },
-      {
-        id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-        name: 'removed-box',
-        platform: 'linux',
-        removed: true,
-        online: false,
-      },
-    ]
-
-    const env = await setupEndToEndPair({
-      clientPermissions: perms,
-      hostPermissions: perms,
-      pairedHosts: () => rawHosts,
-    })
-
-    // 缺失 remote.hosts 权限 -> 拒绝 forbidden
-    expect(() => env.clientBus.listPairedHosts('plugin-without-hosts')).toThrow(PortRequestError)
-    try {
-      env.clientBus.listPairedHosts('plugin-without-hosts')
-    } catch (error) {
-      expect(error).toMatchObject({ code: 'forbidden' })
-    }
-
-    // 持有 remote.hosts 权限 -> 仅返回 4 个安全摘要字段，过滤已移除主机
-    const summaries = env.clientBus.listPairedHosts('plugin-with-hosts')
-    expect(summaries).toEqual([
-      {
-        id: '0123456789abcdef0123456789abcdef',
-        name: 'Studio Mac',
-        platform: 'darwin',
-        online: true,
-      },
-      {
-        id: 'fedcba9876543210fedcba9876543210',
-        name: 'linux-ci',
-        platform: 'linux',
-        online: false,
-      },
-    ])
-
-    // 断言序列化结果中绝不泄露任何敏感字段或值
-    for (const item of summaries) {
-      expect(Object.keys(item).sort()).toEqual(['id', 'name', 'online', 'platform'])
-    }
-    const serialized = JSON.stringify(summaries)
-    expect(serialized).not.toContain('SECRET_PUBLIC_KEY')
-    expect(serialized).not.toContain('10.0.0.8')
-    expect(serialized).not.toContain('relay.example.com')
-    expect(serialized).not.toContain('acc_secret_123')
-    expect(serialized).not.toContain('jwt-super-secret')
-    expect(serialized).not.toContain('removed-box')
   })
 })

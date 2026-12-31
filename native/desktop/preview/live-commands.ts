@@ -1,4 +1,4 @@
-// Live slash commands service for GPUI --live mode. Loads Kettu user/plugin commands
+// Live slash commands service for GPUI --live mode. Loads Kettu user commands
 // via `commands.list` and agent commands from the draft's prepared session or
 // the bound SessionView (or read-only `sessions.snapshot`), merges collisions per upstream
 // slash-list semantics, verifies row/session ownership across awaits, and projects
@@ -47,7 +47,7 @@ const HOST_ERROR_CODES: Readonly<Record<string, SafeErrorCode>> = {
 }
 
 export type WireCommandKind = 'command' | 'skill'
-export type WireCommandSourceKind = 'kettu' | 'user' | 'plugin' | 'agent'
+export type WireCommandSourceKind = 'kettu' | 'user' | 'agent'
 export type WireAgentCommandsState = 'loaded' | 'draft' | 'archived' | 'failed'
 
 export interface WireCommand {
@@ -157,21 +157,6 @@ function parseCommandName(value: unknown): string | null {
 function parseOrigin(value: unknown): CommandOrigin | null {
   if (!isRecord(value)) return null
   if (value.kind === 'user') return { kind: 'user' }
-  if (value.kind === 'plugin') {
-    if (
-      typeof value.id !== 'string' ||
-      typeof value.name !== 'string' ||
-      typeof value.title !== 'string' ||
-      hasForbiddenControl(value.name) ||
-      hasForbiddenControl(value.title)
-    ) {
-      return null
-    }
-    const name = normalizeSingleLine(value.name, MAX_SOURCE_LABEL_CHARS)
-    const title = normalizeSingleLine(value.title, MAX_SOURCE_LABEL_CHARS)
-    if (!name) return null
-    return { kind: 'plugin', id: value.id, name, title: title || name }
-  }
   return null
 }
 
@@ -279,10 +264,7 @@ export function mergeWireCommands(
         ? { inputHint: normalizeSingleLine(command.inputHint, MAX_HINT_CHARS) }
         : {}),
       kind: 'command',
-      sourceKind: command.origin.kind === 'plugin' ? 'plugin' : 'user',
-      ...(command.origin.kind === 'plugin'
-        ? { sourceLabel: normalizeSingleLine(command.origin.title, MAX_SOURCE_LABEL_CHARS) }
-        : {}),
+      sourceKind: 'user',
     })
     if (merged.length >= MAX_COMMANDS) return merged
   }
@@ -430,13 +412,6 @@ export class CommandsService {
 
   receive(event: HostEvent): void {
     if (this.closed || !isRecord(event)) return
-    if (event.type === 'plugins.changed') {
-      if (this.watchedRows.size === 0) return
-      for (const rowId of this.watchedRows.keys()) {
-        this.context.emit(rowId, { event: 'changed', scope: 'all' })
-      }
-      return
-    }
     if (event.type === 'session.removed' && typeof event.sessionId === 'string') {
       for (const [rowId, bound] of this.watchedRows.entries()) {
         if (bound === event.sessionId) {

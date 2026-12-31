@@ -704,10 +704,10 @@ export class HostAdmin {
     this.deps.send({ type: 'sshVault.changed', snapshot }, null)
   }
 
-  /** Reads the themes again, as when plugins bring or take away their own. */
+  /** Reads the themes folder again from disk. */
   refreshThemes(): void {
     void this.deps.themes.refresh({ rescan: true }).catch((error: unknown) => {
-      log.error('Could not read the themes plugins bring', error)
+      log.error('Could not refresh themes', error)
     })
   }
 

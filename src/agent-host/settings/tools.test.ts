@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { gateFor, type AccessTier } from '../permission-gates'
 import type { SettingsSnapshot } from '@shared/host-control'
-import type { ModeRank } from '@shared/permission-modes'
 import { DEFAULT_SETTINGS, type SettingsFile, type SettingsPatch } from '@shared/settings'
 import {
   CATALOG,
@@ -88,12 +87,10 @@ function makeTools(
       }
       return snapshot()
     },
-    setPluginSetting: vi.fn(async () => {}),
     local: async () => ({
       agents: [{ id: 'codex', name: 'Codex', harnessId: 'codex' }],
       harnesses: [{ id: 'codex', name: 'Codex' }],
       modes: {},
-      plugins: [],
       facts: {},
     }),
     directAccess: () => true,
@@ -483,7 +480,6 @@ describe('SettingsTools changes to several rows of one list', () => {
         file = mergeSettings(file, patch)
         return snapshot()
       },
-      setPluginSetting: async () => {},
       local: async () => ({
         agents: [
           { id: 'codex', name: 'Codex', harnessId: 'codex' },
@@ -491,7 +487,6 @@ describe('SettingsTools changes to several rows of one list', () => {
         ],
         harnesses: [],
         modes: {},
-        plugins: [],
         facts: {},
       }),
       directAccess: () => directAccess,
@@ -591,13 +586,10 @@ describe('SettingsTools direct-config fast-path, high-risk confirmation, and bot
       }
       return { file: structuredClone(file), facts: {}, desktop: true }
     })
-    const setMemorySpy = vi.fn(async () => {})
     const deps: SettingsToolsDeps = {
       platform: 'darwin',
       read: async () => ({ file: structuredClone(file), facts: {}, desktop: true }),
       apply: applySpy,
-      setPluginSetting: vi.fn(async () => {}),
-      setMemorySetting: setMemorySpy,
       local: async () => ({
         agents: [
           { id: 'codex', name: 'Codex', harnessId: 'codex' },
@@ -613,20 +605,7 @@ describe('SettingsTools direct-config fast-path, high-risk confirmation, and bot
             { value: 'agent-full-access', name: 'Full access' },
           ],
         },
-        plugins: [],
-        memoryBackends: [
-          {
-            id: 'plugin:p0123456789ab:mem0',
-            name: 'Mem0',
-            layers: ['global', 'project', 'bot'],
-          },
-        ],
-        facts: {
-          'memory.defaultBackend': 'builtin',
-          'memory.layerOverrides.global': null,
-          'memory.layerOverrides.project': null,
-          'memory.layerOverrides.bot': null,
-        },
+        facts: {},
       }),
       directAccess: () => options.directAccess,
       gate: (_sessionId, action) => gateFor(options.tier ?? 'ask', action),
@@ -643,7 +622,6 @@ describe('SettingsTools direct-config fast-path, high-risk confirmation, and bot
       askSpy,
       recordedSpy,
       applySpy,
-      setMemorySpy,
       readFile: () => file,
     }
   }
@@ -691,30 +669,21 @@ describe('SettingsTools direct-config fast-path, high-risk confirmation, and bot
       { id: 'remote.relay', value: false },
       { id: 'remote.own-relay', value: true },
       { id: 'about.source', value: 'github' },
-      { id: 'memory.defaultBackend', value: 'plugin:p0123456789ab:mem0' },
-      { id: 'memory.layerOverrides.global', value: 'plugin:p0123456789ab:mem0' },
-      { id: 'memory.layerOverrides.project', value: 'plugin:p0123456789ab:mem0' },
-      { id: 'memory.layerOverrides.bot', value: 'plugin:p0123456789ab:mem0' },
     ]
     for (const item of highRiskCases) {
       const h = makeBotSettingsTools({ directAccess: true, askDecision: 'keep' })
       const res = await h.tools.call(caller, CHANGE_SETTINGS, { changes: [item] })
       expect(h.askSpy, item.id).toHaveBeenCalledTimes(1)
       expect(h.applySpy, item.id).not.toHaveBeenCalled()
-      expect(h.setMemorySpy, item.id).not.toHaveBeenCalled()
       expect(res.structuredContent, item.id).toMatchObject({ changed: false })
     }
 
-    // Once user confirms on the card, setMemorySetting is called cleanly.
     const approved = makeBotSettingsTools({ directAccess: true, askDecision: 'change' })
     const okRes = await approved.tools.call(caller, CHANGE_SETTINGS, {
-      changes: [{ id: 'memory.defaultBackend', value: 'plugin:p0123456789ab:mem0' }],
+      changes: [{ id: 'general.agent-passwords', value: true }],
     })
     expect(approved.askSpy).toHaveBeenCalledTimes(1)
-    expect(approved.setMemorySpy).toHaveBeenCalledWith(
-      'memory.defaultBackend',
-      'plugin:p0123456789ab:mem0',
-    )
+    expect(approved.applySpy).toHaveBeenCalledWith({ general: { agentPasswords: true } })
     expect(okRes.structuredContent).toMatchObject({ changed: true })
   })
 
@@ -724,7 +693,6 @@ describe('SettingsTools direct-config fast-path, high-risk confirmation, and bot
       { id: 'computer-use.enabled', value: true },
       { id: 'agents.start-mode:codex', value: 'agent-full-access' },
       { id: 'remote.remote', value: true },
-      { id: 'memory.defaultBackend', value: 'plugin:p0123456789ab:mem0' },
     ]
     for (const item of rows) {
       const h = makeBotSettingsTools({ directAccess: false, tier: 'auto', isBotWork: true })
@@ -760,165 +728,17 @@ describe('SettingsTools direct-config fast-path, high-risk confirmation, and bot
   it('applies asksAlways settings directly in Full access even when directAccess is false or isBotWork is true', async () => {
     const h = makeBotSettingsTools({ directAccess: false, tier: 'full', isBotWork: true })
     const res = await h.tools.call({ sessionId: 'full-1', project: '/repo' }, CHANGE_SETTINGS, {
-      changes: [{ id: 'memory.defaultBackend', value: 'plugin:p0123456789ab:mem0' }],
+      changes: [{ id: 'general.agent-passwords', value: true }],
     })
     expect(res.isError).toBeUndefined()
     expect(h.askSpy).not.toHaveBeenCalled()
-    expect(h.setMemorySpy).toHaveBeenCalledWith(
-      'memory.defaultBackend',
-      'plugin:p0123456789ab:mem0',
-    )
+    expect(h.applySpy).toHaveBeenCalledWith({ general: { agentPasswords: true } })
     expect(h.recordedSpy).toHaveBeenCalledTimes(1)
     expect(res.structuredContent).toMatchObject({ changed: true })
   })
 })
 
-describe('SettingsTools for a plugin, which asks nobody', () => {
-  const plugin = {
-    sessionId: 'plugin-caller:1:p0123456789ab',
-    project: '',
-    external: { starterId: 'plugin:p0123456789ab', label: 'Digest', transport: 'plugin' as const },
-  }
-
-  function setup(cloud = true, ceiling: ModeRank = 3) {
-    const applied: SettingsPatch[] = []
-    const read = async (): Promise<SettingsSnapshot> => ({
-      file: structuredClone({
-        ...DEFAULT_SETTINGS,
-        cloud: { ...DEFAULT_SETTINGS.cloud, enabled: cloud },
-      }),
-      facts: {},
-      desktop: true,
-    })
-    const tools = new SettingsTools({
-      platform: 'darwin',
-      read,
-      apply: async (patch) => {
-        applied.push(patch)
-        return read()
-      },
-      setPluginSetting: vi.fn(async () => {}),
-      pluginCeiling: async (pluginId, agentId) =>
-        pluginId === 'p0123456789ab' && agentId === 'claude-code' ? ceiling : 1,
-      local: async () => ({
-        agents: [{ id: 'claude-code', name: 'Claude Code', harnessId: 'claude-code' }],
-        harnesses: [],
-        modes: {
-          'claude-code': [
-            { value: 'default', name: 'Ask' },
-            { value: 'auto', name: 'Auto' },
-            { value: 'bypassPermissions', name: 'Full access' },
-          ],
-        },
-        plugins: [],
-        facts: {},
-      }),
-      directAccess: () => false,
-      gate: () => 'allow',
-      ask: () => {
-        throw new Error('A plugin has no session to ask in')
-      },
-      recorded: () => null,
-      settle: () => {},
-      open: () => false,
-      words: (key) => key,
-      english: (key) => key,
-    })
-    const change = async (id: string, value: unknown) => {
-      const result = await tools.call(plugin, CHANGE_SETTINGS, { changes: [{ id, value }] })
-      const [content] = result.content
-      return { failed: result.isError === true, text: content?.type === 'text' ? content.text : '' }
-    }
-    return { tools, applied, change }
-  }
-
-  it('refuses every row that is closed to plugins, with the reason, and changes nothing', async () => {
-    const { change, applied } = setup()
-    for (const [id, value] of [
-      ['remote.remote', true],
-      ['remote.direct', true],
-      ['remote.discoverable', true],
-      ['remote.relay', false],
-      ['general.strict-permissions', false],
-      ['browser.isolate-tabs', false],
-      ['browser.confirm-links', false],
-      ['computer-use.enabled', true],
-      ['general.cloud', false],
-      ['about.source', 'github'],
-    ] as const) {
-      const { failed, text } = await change(id, value)
-      expect(failed, id).toBe(true)
-      expect(text, id).toContain('closed to plugins: it is the user’s own answer')
-    }
-    // The Marketplace's catalog, which says what is recalled, has a row while the cloud is off.
-    const { text } = await setup(false).change('general.marketplace-catalog', false)
-    expect(text).toContain('closed to plugins')
-    // One closed row keeps the others of the call from changing.
-    const both = await setup().tools.call(plugin, CHANGE_SETTINGS, {
-      changes: [
-        { id: 'general.session-titles', value: false },
-        { id: 'remote.remote', value: true },
-      ],
-    })
-    expect(both.isError).toBe(true)
-    expect(applied).toEqual([])
-  })
-
-  it('takes a start mode up to Auto, and applies an open row without a card', async () => {
-    const { change, applied } = setup()
-    for (const mode of ['bypassPermissions', null]) {
-      const { failed, text } = await change('agents.start-mode:claude-code', mode)
-      expect(failed).toBe(true)
-      expect(text).toContain('a mode no wider than Auto')
-    }
-    expect(applied).toEqual([])
-    expect(await change('agents.start-mode:claude-code', 'auto')).toMatchObject({ failed: false })
-    const { failed, text } = await change('agents.idle-compact', true)
-    expect(failed).toBe(false)
-    expect(text).not.toContain('thread')
-    expect(applied).toEqual([
-      { startModes: { 'claude-code': 'auto' } },
-      { idleSessions: { compact: true } },
-    ])
-  })
-
-  // "Same as my new sessions" follows the start mode, so a plugin could let itself go further.
-  it('takes no start mode past what the user lets the plugin do, and none past Auto anyway', async () => {
-    const row = 'agents.start-mode:claude-code'
-    const asks = setup(true, 1)
-    const { failed, text } = await asks.change(row, 'auto')
-    expect(failed).toBe(true)
-    expect(text).toContain('The user lets this plugin set modes up to "ask"')
-    expect(asks.applied).toEqual([])
-    expect(await asks.change(row, 'default')).toMatchObject({ failed: false })
-
-    const full = setup(true, 4)
-    expect((await full.change(row, 'bypassPermissions')).text).toContain('no wider than Auto')
-    expect(full.applied).toEqual([])
-  })
-
-  it('lists the closed rows as ones it cannot change, and only to a plugin', async () => {
-    const { tools } = setup()
-    type Found = { id: string; change: string; access: string; values?: { value: unknown }[] }
-    const list = async (caller: Parameters<SettingsTools['call']>[0]) => {
-      const { structuredContent } = await tools.call(caller, FIND_SETTINGS, {})
-      return new Map((structuredContent as { rows: Found[] }).rows.map((row) => [row.id, row]))
-    }
-    const found = await list(plugin)
-    expect(found.get('remote.remote')).toMatchObject({
-      change: 'no',
-      access: expect.stringContaining('closed to plugins'),
-    })
-    expect(found.get('general.session-titles')).toMatchObject({ change: 'yes' })
-    expect(found.get('agents.start-mode:claude-code')).toMatchObject({
-      change: 'yes',
-      values: [{ value: 'default' }, { value: 'auto' }],
-    })
-    const session = await list({ sessionId: 's1', project: '/project' })
-    expect(session.get('remote.remote')).toMatchObject({ change: 'asks' })
-    expect(session.get('agents.start-mode:claude-code')!.values).toHaveLength(4)
-  })
-
+describe('SettingsTools Antigravity auto-compact and idle-compact policy controls', () => {
   it('exposes Antigravity threshold auto-compact and idle-compact policy controls for change_settings', async () => {
     const applied: SettingsPatch[] = []
     let file = structuredClone(DEFAULT_SETTINGS)
@@ -935,7 +755,6 @@ describe('SettingsTools for a plugin, which asks nobody', () => {
         file = mergeSettings(file, patch)
         return snapshot()
       },
-      setPluginSetting: vi.fn(async () => {}),
       local: async () => ({
         agents: [
           { id: 'antigravity', name: 'Google Antigravity', harnessId: 'antigravity' },
@@ -946,7 +765,6 @@ describe('SettingsTools for a plugin, which asks nobody', () => {
           { id: 'claude-code', name: 'Claude Code' },
         ],
         modes: {},
-        plugins: [],
         facts: {},
       }),
       directAccess: () => true,

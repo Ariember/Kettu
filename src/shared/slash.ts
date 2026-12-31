@@ -236,11 +236,10 @@ export class SlashPopoverTracker {
 
 /**
  * The slash list as the composer shows it: the app's own commands, the commands of Kettu's that
- * plugins and the user's folder hold, then the agent's, each of its names once, since an older host
- * may send one twice. A name two of them share is listed for each: the agent's own as it is, a
- * file command with its source before it, as `plugin:command`, or `plugin:command#pluginId` when
- * two commands also share that qualified name; a command of the app's own takes the agent's of its
- * name.
+ * the user's folder holds, then the agent's, each of its names once, since an older host may send
+ * one twice. A name two of them share is listed for each: the agent's own as it is, a file command
+ * with its source before it, as `user:command`; a command of the app's own takes the agent's of
+ * its name.
  */
 export function mergeCommands({
   builtin,
@@ -260,27 +259,16 @@ export function mergeCommands({
   }
   const agentNames = new Set(agent.map((command) => command.name))
   const counts = new Map<string, number>()
-  const qualifiedCounts = new Map<string, number>()
   for (const command of kettu) {
     counts.set(command.name, (counts.get(command.name) ?? 0) + 1)
-    const qualified = qualifiedCommandName(command.name, command.origin)
-    qualifiedCounts.set(qualified, (qualifiedCounts.get(qualified) ?? 0) + 1)
   }
   const files = kettu.map((command): SlashCommand => {
     const clash =
       builtinNames.has(command.name) ||
       agentNames.has(command.name) ||
       counts.get(command.name)! > 1
-    const qualified = qualifiedCommandName(command.name, command.origin)
-    const qualifiedClash =
-      command.origin.kind === 'plugin' &&
-      (builtinNames.has(qualified) ||
-        agentNames.has(qualified) ||
-        qualifiedCounts.get(qualified)! > 1)
     return {
-      name: clash
-        ? qualifiedCommandName(command.name, command.origin, qualifiedClash)
-        : command.name,
+      name: clash ? qualifiedCommandName(command.name, command.origin) : command.name,
       description: command.description,
       ...(command.inputHint === undefined ? {} : { inputHint: command.inputHint }),
       source: command.origin,
@@ -291,7 +279,7 @@ export function mergeCommands({
 
 function sourceKey(source: CommandSource | undefined): string {
   if (!source) return 'agent'
-  return source.kind === 'plugin' ? `plugin:${source.id}` : source.kind
+  return source.kind
 }
 
 /**

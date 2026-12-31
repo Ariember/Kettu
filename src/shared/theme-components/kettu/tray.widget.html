@@ -2,7 +2,7 @@
   class="tile {size == '4x2-bars' ? 'card' : size == '4x2' ? 'card' : ''}"
   data-kind="{kind}"
   data-size="{size}"
-  data-state="{kind == 'usage' || kind == 'plugin' ? '' : state}"
+  data-state="{kind == 'usage' ? '' : state}"
 >
   <k-each of="pages" as="page">
     <button class="page" k-action="{page.id}">
@@ -25,7 +25,7 @@
       <span class="note">
         <span class="keys" k-if="shortcut">{shortcut}</span>
         <i class="dot"></i>
-        <span class="value" k-if="value" data-tone="{tone}">{value}</span>
+        <span class="value" k-if="value">{value}</span>
         <span class="said" k-if="note">{note}</span>
         <span class="cut" k-if="next && state != 'busy'">· {next}</span>
       </span>
@@ -43,16 +43,13 @@
     </button>
   </div>
 
-  <div
-    class="line"
-    k-if="size == '4x1' && (kind == 'new-session' || kind == 'routines' || kind == 'plugin')"
-  >
+  <div class="line" k-if="size == '4x1' && (kind == 'new-session' || kind == 'routines')">
     <k-part class="icon" name="icon" size="15" />
     <b>{title}</b>
-    <span class="cut" k-if="detail || (kind == 'plugin' && note)">{detail ? detail : note}</span>
+    <span class="cut" k-if="detail">{detail}</span>
     <k-space />
     <span class="keys" k-if="shortcut">{shortcut}</span>
-    <span class="value" k-if="value" data-tone="{tone}">{value}</span>
+    <span class="value" k-if="value">{value}</span>
     <span class="pill" k-if="kind == 'routines'">{note}</span>
   </div>
 
@@ -184,8 +181,4 @@
     </div>
     <button k-action="{state == 'failed' ? 'retry' : 'open'}">{button}</button>
   </div>
-
-  <span class="progress" k-if="progress >= 0" data-tone="{tone}">
-    <i style="width: {progress}%"></i>
-  </span>
 </div>

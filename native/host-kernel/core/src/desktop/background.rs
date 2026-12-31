@@ -15,7 +15,11 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset};
+
+use super::schedules::time_calc::{
+    MINUTE_MS, TzResolver, evaluate_routine_schedule, parse_once_civil, parse_stored_schedule,
+    resolve_local_wall_time,
+};
 
 const NEEDS_HOST: &str = "needs_host";
 
@@ -25,7 +29,6 @@ const MAX_REMINDERS_ID_CHARS: usize = 200;
 const MAX_SESSIONS_VERSION: i64 = 1;
 const MAX_ROUTINES_VERSION: i64 = 1;
 const MAX_REMINDERS_VERSION: i64 = 1;
-const MAX_PLUGINS_VERSION: i64 = 1;
 const MAX_EXTERNAL_ACCOUNTS_VERSION: i64 = 1;
 const MAX_RUNNING_SESSIONS_VERSION: i64 = 1;
 const MAX_AGENT_PROCESSES_VERSION: i64 = 1;
@@ -33,13 +36,6 @@ const MAX_ACCOUNT_VERSION: i64 = 1;
 const MAX_THREADS_DB_VERSION: i64 = 20;
 const MAX_BOTS_DB_VERSION: i64 = 1;
 
-const MINUTE_MS: i64 = 60_000;
-const HOUR_MS: i64 = 60 * MINUTE_MS;
-const DAY_MS: i64 = 24 * HOUR_MS;
-const SCHEDULE_HORIZON_MS: i64 = 5 * 366 * DAY_MS;
-const EVERY_MIN_MINUTES: i64 = 5;
-const EVERY_MAX_MINUTES: i64 = 720;
-const MIN_PLUGIN_WAKE_MS: i64 = 60_000;
 const CONTINUE_AFTER_RESET_MS: i64 = 30_000;
 const UPDATE_RESUME_MAX_AGE_MS: i64 = 30 * MINUTE_MS;
 const UPDATE_RESUME_FUTURE_SKEW_MS: i64 = MINUTE_MS;
@@ -47,17 +43,53 @@ const FILE_ACCESS_REOPEN_MAX_AGE_MS: i64 = 30 * MINUTE_MS;
 const FILE_ACCESS_REOPEN_FUTURE_SKEW_MS: i64 = MINUTE_MS;
 const SQLITE_BUSY_TIMEOUT_MS: u64 = 200;
 
-/// Evaluates whether the profile has active background services or upcoming
-/// scheduled work that requires the live Node host.
+/// A live listener or routine takes priority over simultaneous local reminders.
+/// The live host must see the original pending rows to deliver its notifications.
+#[derive(Default)]
+pub struct Deadlines {
+    host: Option<i64>,
+    reminders: Option<i64>,
+    local_zone: Option<jiff::tz::TimeZone>,
+}
+
+impl Deadlines {
+    pub fn host_now(now: i64) -> Self {
+        Self {
+            host: Some(now),
+            ..Self::default()
+        }
+    }
+
+    pub fn host_due(&self, now: i64) -> bool {
+        self.host.is_some_and(|at| at <= now)
+    }
+
+    pub fn next(&self) -> Option<i64> {
+        self.host.into_iter().chain(self.reminders).min()
+    }
+
+    pub fn time_zone_changed(&self) -> bool {
+        let Some(previous) = &self.local_zone else {
+            return false;
+        };
+        jiff::tz::reset_system_time_zone_cache();
+        jiff::tz::TimeZone::try_system().as_ref().ok() != Some(previous)
+    }
+}
+
+pub fn deadlines(profile: &Path, raw: &Value, now: i64) -> Result<Deadlines, &'static str> {
+    deadlines_with_tz(profile, raw, now, &TzResolver::local())
+}
+
+/// Returns the next deadline for callers that only need the earliest wake time.
 ///
-/// - `Ok(None)`: truly idle (no live JS service needed now or in the future).
-/// - `Ok(Some(now_ms))`: active background service or overdue/pending task
-///   requires live JS now.
+/// - `Ok(None)`: no current or scheduled work.
+/// - `Ok(Some(now_ms))`: active background service or a task due now.
 /// - `Ok(Some(epoch_ms))`: next scheduled due event (`epoch_ms > now_ms`).
 /// - `Err("needs_host")`: fail-closed delegation when fidelity or safety
 ///   requires starting the full host.
 pub fn background(profile: &Path, raw: &Value, now_ms: i64) -> Result<Option<i64>, &'static str> {
-    background_with_tz(profile, raw, now_ms, &TzResolver::Local)
+    background_with_tz(profile, raw, now_ms, &TzResolver::local())
 }
 
 fn background_with_tz(
@@ -66,6 +98,15 @@ fn background_with_tz(
     now_ms: i64,
     tz: &TzResolver,
 ) -> Result<Option<i64>, &'static str> {
+    Ok(deadlines_with_tz(profile, raw, now_ms, tz)?.next())
+}
+
+fn deadlines_with_tz(
+    profile: &Path,
+    raw: &Value,
+    now_ms: i64,
+    tz: &TzResolver,
+) -> Result<Deadlines, &'static str> {
     let settings = parse_settings(raw)?;
 
     // Validate profile root before any short-circuit so a symlinked or
@@ -74,11 +115,11 @@ fn background_with_tz(
 
     // Settings-driven background listeners that require the live Node host now.
     if settings.remote_enabled || settings.external_mcp_enabled || settings.cli_agents_enabled {
-        return Ok(Some(now_ms));
+        return Ok(Deadlines::host_now(now_ms));
     }
 
     if !profile_exists {
-        return Ok(None);
+        return Ok(Deadlines::default());
     }
 
     // Immediate startup recovery markers and live local listeners on disk.
@@ -89,7 +130,7 @@ fn background_with_tz(
         || check_running_sessions(profile)?
         || check_agent_processes(profile)?
     {
-        return Ok(Some(now_ms));
+        return Ok(Deadlines::host_now(now_ms));
     }
 
     // Account sign-in metadata (read-only; sign-in alone does not wake).
@@ -109,23 +150,17 @@ fn background_with_tz(
     let sessions_info = load_sessions_and_check_continues(profile, &settings, now_ms)?;
     if let Some(due) = sessions_info.next_continue_at {
         if due <= now_ms {
-            return Ok(Some(now_ms));
+            return Ok(Deadlines::host_now(now_ms));
         }
         update_earliest(&mut earliest, due);
     }
 
-    // Session reminders (pending non-archived reminders only).
-    if let Some(due) = check_reminders(profile, &sessions_info, now_ms, tz)? {
-        if due <= now_ms {
-            return Ok(Some(now_ms));
-        }
-        update_earliest(&mut earliest, due);
-    }
+    let reminders = check_reminders(profile, &sessions_info, now_ms, tz)?;
 
     // Routines (enabled schedules and one-time waits).
     if let Some(due) = check_routines(profile, now_ms, tz)? {
         if due <= now_ms {
-            return Ok(Some(now_ms));
+            return Ok(Deadlines::host_now(now_ms));
         }
         update_earliest(&mut earliest, due);
     }
@@ -133,33 +168,27 @@ fn background_with_tz(
     // Threads SQLite database (active routine runs, running/pending workflow
     // tasks, active autofix PR watches).
     if check_threads_db(profile)? {
-        return Ok(Some(now_ms));
+        return Ok(Deadlines::host_now(now_ms));
     }
 
     // Cross-host session dispatches waiting for remote completion/idle reports.
     if check_dispatches(profile)? {
-        return Ok(Some(now_ms));
+        return Ok(Deadlines::host_now(now_ms));
     }
 
-    // Installed plugins (auto-start background scripts, background schedules,
-    // native auto-start programs, and enabled bot-channel declarations).
-    let plugins_info = load_plugins_and_check_background(profile, now_ms)?;
-    if let Some(due) = plugins_info.next_due_at {
-        if due <= now_ms {
-            return Ok(Some(now_ms));
-        }
-        update_earliest(&mut earliest, due);
-    }
-
-    // Bots: external accounts, bot channels, webhooks, pending requests,
+    // Bots: external accounts, webhooks, pending requests,
     // in-flight handoffs, and pending runtime work.
     let has_webhook_route =
         (settings.cloud_effective && signed_in_account_id.is_some()) || settings.own_relays_enabled;
-    if check_bots(profile, &plugins_info, has_webhook_route)? {
-        return Ok(Some(now_ms));
+    if check_bots(profile, has_webhook_route)? {
+        return Ok(Deadlines::host_now(now_ms));
     }
 
-    Ok(earliest)
+    Ok(Deadlines {
+        host: earliest,
+        reminders,
+        local_zone: tz.resolved_zone(),
+    })
 }
 
 fn update_earliest(slot: &mut Option<i64>, candidate: i64) {
@@ -782,7 +811,7 @@ fn check_sync_state(
         }
     }
 
-    // Alternative destination (own-relay or plugin vault) can run even when
+    // Alternative destination (own-relay vault) can run even when
     // Kettu Cloud is off; check whether any local vault account dir has a grant.
     if has_backend_override
         && let Some(account_dirs) = read_safe_dir_names(profile, &["sync", "accounts"])?
@@ -819,6 +848,9 @@ fn load_sessions_and_check_continues(
     settings: &ParsedSettings,
     now_ms: i64,
 ) -> Result<SessionsInfo, &'static str> {
+    if resolve_safe_path(profile, &["state", "sessions-unreadable.json"], false)?.is_some() {
+        return Err(NEEDS_HOST);
+    }
     let Some(val) = read_safe_json(profile, &["state", "sessions.json"], MAX_JSON_BYTES)? else {
         return Ok(SessionsInfo {
             active_ids: HashSet::new(),
@@ -1081,21 +1113,26 @@ fn check_routines(
         if trigger.get("kind").and_then(Value::as_str) != Some("schedule") {
             return Err(NEEDS_HOST);
         }
-        let schedule = trigger
-            .get("schedule")
-            .and_then(Value::as_object)
-            .ok_or(NEEDS_HOST)?;
+        let schedule_val = trigger.get("schedule").ok_or(NEEDS_HOST)?;
+        let parsed = parse_stored_schedule(schedule_val)?;
 
         // One-time routine with a persisted waiting run must be reviewed on boot.
-        if schedule.get("kind").and_then(Value::as_str) == Some("once")
-            && let Some(waiting) = rec.get("waiting").and_then(Value::as_object)
-            && waiting.get("for").and_then(Value::as_str).is_some()
-            && json_finite_i64(waiting.get("at")).is_some()
+        if matches!(
+            parsed,
+            super::schedules::time_calc::ParsedSchedule::Once { .. }
+        ) && let Some(waiting) = rec.get("waiting").and_then(Value::as_object)
+            && waiting.get("for").and_then(Value::as_str).is_some_and(|r| {
+                matches!(
+                    r,
+                    "plan_limit" | "overlap" | "bot_slots" | "bot_daily" | "storage"
+                )
+            })
+            && json_finite_i64(waiting.get("at")).is_some_and(|t| t >= 0)
         {
             return Ok(Some(now_ms));
         }
 
-        if let Some(due) = evaluate_routine_schedule(schedule, checked_through, now_ms, tz)? {
+        if let Some(due) = evaluate_routine_schedule(&parsed, checked_through, now_ms, tz)? {
             if due <= now_ms {
                 return Ok(Some(now_ms));
             }
@@ -1104,731 +1141,6 @@ fn check_routines(
     }
 
     Ok(earliest)
-}
-
-fn evaluate_routine_schedule(
-    schedule: &serde_json::Map<String, Value>,
-    checked_through: i64,
-    now_ms: i64,
-    tz: &TzResolver,
-) -> Result<Option<i64>, &'static str> {
-    let kind = schedule
-        .get("kind")
-        .and_then(Value::as_str)
-        .ok_or(NEEDS_HOST)?;
-
-    if kind == "every" {
-        let minutes = schedule
-            .get("minutes")
-            .and_then(Value::as_i64)
-            .ok_or(NEEDS_HOST)?;
-        if !(EVERY_MIN_MINUTES..=EVERY_MAX_MINUTES).contains(&minutes) {
-            return Err(NEEDS_HOST);
-        }
-        let from = json_finite_i64(schedule.get("from")).ok_or(NEEDS_HOST)?;
-        if from < 0 {
-            return Err(NEEDS_HOST);
-        }
-        let step = minutes.checked_mul(MINUTE_MS).ok_or(NEEDS_HOST)?;
-        if has_every_occurrence_between(from, step, checked_through, now_ms) {
-            return Ok(Some(now_ms));
-        }
-        let after = checked_through.max(now_ms);
-        return Ok(next_every_after(from, step, after));
-    }
-
-    // Civil-time schedules (`once`, `weekly`, `cron`) support optional `timeZone`.
-    // Without an IANA tzdb crate, only omitted (host local) and UTC/GMT zones can
-    // be evaluated with exact fidelity; any other IANA zone delegates to Node.
-    let zone = match schedule.get("timeZone") {
-        None | Some(Value::Null) => ScheduleTz::Local(tz),
-        Some(Value::String(name)) => {
-            if is_utc_zone_name(name) {
-                ScheduleTz::Utc
-            } else {
-                return Err(NEEDS_HOST);
-            }
-        }
-        _ => return Err(NEEDS_HOST),
-    };
-
-    match kind {
-        "once" => {
-            let at_str = schedule
-                .get("at")
-                .and_then(Value::as_str)
-                .ok_or(NEEDS_HOST)?;
-            let civil = parse_once_civil(at_str).ok_or(NEEDS_HOST)?;
-            let run_at = resolve_civil_instant(civil, zone)?;
-            if run_at > checked_through && run_at <= now_ms {
-                return Ok(Some(now_ms));
-            }
-            let after = checked_through.max(now_ms);
-            if run_at > after {
-                Ok(Some(run_at))
-            } else {
-                Ok(None)
-            }
-        }
-        "weekly" => {
-            let days_arr = schedule
-                .get("days")
-                .and_then(Value::as_array)
-                .ok_or(NEEDS_HOST)?;
-            if days_arr.is_empty() || days_arr.len() > 7 {
-                return Err(NEEDS_HOST);
-            }
-            let mut days_mask: u8 = 0;
-            for d in days_arr {
-                let day = d.as_i64().ok_or(NEEDS_HOST)?;
-                if !(0..=6).contains(&day) {
-                    return Err(NEEDS_HOST);
-                }
-                let bit = 1u8 << (day as u8);
-                if (days_mask & bit) != 0 {
-                    return Err(NEEDS_HOST);
-                }
-                days_mask |= bit;
-            }
-            let time_str = schedule
-                .get("time")
-                .and_then(Value::as_str)
-                .ok_or(NEEDS_HOST)?;
-            let (hour, minute) = parse_clock_hm(time_str).ok_or(NEEDS_HOST)?;
-
-            if now_ms > checked_through {
-                let floor = checked_through.max(now_ms.saturating_sub(SCHEDULE_HORIZON_MS));
-                if find_first_weekly(days_mask, hour, minute, floor, now_ms, zone)?.is_some() {
-                    return Ok(Some(now_ms));
-                }
-            }
-            let after = checked_through.max(now_ms);
-            let until = after.saturating_add(SCHEDULE_HORIZON_MS);
-            find_first_weekly(days_mask, hour, minute, after, until, zone)
-        }
-        "cron" => {
-            let expr = schedule
-                .get("expression")
-                .and_then(Value::as_str)
-                .ok_or(NEEDS_HOST)?;
-            if expr.trim().is_empty() || expr.len() > 200 {
-                return Err(NEEDS_HOST);
-            }
-            let cron = parse_cron(expr).ok_or(NEEDS_HOST)?;
-
-            if now_ms > checked_through {
-                let floor = checked_through.max(now_ms.saturating_sub(SCHEDULE_HORIZON_MS));
-                if find_first_cron(&cron, floor, now_ms, zone)?.is_some() {
-                    return Ok(Some(now_ms));
-                }
-            }
-            let after = checked_through.max(now_ms);
-            let until = after.saturating_add(SCHEDULE_HORIZON_MS);
-            find_first_cron(&cron, after, until, zone)
-        }
-        _ => Err(NEEDS_HOST),
-    }
-}
-
-fn is_utc_zone_name(name: &str) -> bool {
-    matches!(
-        name,
-        "UTC" | "Etc/UTC" | "GMT" | "Etc/GMT" | "Etc/GMT+0" | "Etc/GMT-0" | "Etc/GMT0"
-    )
-}
-
-fn has_every_occurrence_between(from: i64, step: i64, after: i64, until: i64) -> bool {
-    if until <= after || step <= 0 {
-        return false;
-    }
-    let floor = after.max(until.saturating_sub(SCHEDULE_HORIZON_MS));
-    match next_every_after(from, step, floor) {
-        Some(at) => at <= until,
-        None => false,
-    }
-}
-
-fn next_every_after(from: i64, step: i64, after: i64) -> Option<i64> {
-    if step <= 0 {
-        return None;
-    }
-    let diff = after.checked_sub(from)?;
-    let mut index = if diff < 0 {
-        0i64
-    } else {
-        (diff / step).checked_add(1)?
-    };
-    loop {
-        let offset = index.checked_mul(step)?;
-        let at = from.checked_add(offset)?;
-        if at > after {
-            return Some(at);
-        }
-        index = index.checked_add(1)?;
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Civil time, timezone resolution, and 5-field Cron matching
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy)]
-enum TzResolver {
-    Local,
-    #[cfg(test)]
-    Custom(fn(OffsetDateTime) -> Result<UtcOffset, ()>),
-}
-
-impl TzResolver {
-    fn offset_at(&self, utc: OffsetDateTime) -> Result<UtcOffset, &'static str> {
-        match self {
-            TzResolver::Local => UtcOffset::local_offset_at(utc).map_err(|_| NEEDS_HOST),
-            #[cfg(test)]
-            TzResolver::Custom(f) => f(utc).map_err(|_| NEEDS_HOST),
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum ScheduleTz<'a> {
-    Utc,
-    Local(&'a TzResolver),
-}
-
-impl<'a> ScheduleTz<'a> {
-    fn offset_at(&self, utc: OffsetDateTime) -> Result<UtcOffset, &'static str> {
-        match self {
-            ScheduleTz::Utc => Ok(UtcOffset::UTC),
-            ScheduleTz::Local(tz) => tz.offset_at(utc),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CivilTime {
-    year: i32,
-    month: u8,
-    day: u8,
-    hour: u8,
-    minute: u8,
-}
-
-fn is_leap_year(year: i32) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
-}
-
-fn days_in_month(year: i32, month: u8) -> u8 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap_year(year) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
-}
-
-/// Days since 1970-01-01 (Howard Hinnant's civil-to-days algorithm).
-fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
-    let y = i64::from(year) - if month <= 2 { 1 } else { 0 };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let m = i64::from(month);
-    let d = i64::from(day);
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-/// Inverse of `days_from_civil`: returns `(year, month, day)`.
-fn civil_from_days(z: i64) -> (i32, u8, u8) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = mp + if mp < 10 { 3 } else { -9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-    (year as i32, m as u8, d as u8)
-}
-
-/// Weekday matching JavaScript / schedule.ts: 0 = Sunday .. 6 = Saturday.
-fn weekday_of_day(day_num: i64) -> u8 {
-    (day_num + 4).rem_euclid(7) as u8
-}
-
-fn utc_ms_of_civil(c: CivilTime) -> i64 {
-    let days = days_from_civil(c.year, c.month, c.day);
-    days * DAY_MS + i64::from(c.hour) * HOUR_MS + i64::from(c.minute) * MINUTE_MS
-}
-
-fn parse_once_civil(s: &str) -> Option<CivilTime> {
-    let b = s.as_bytes();
-    if b.len() != 16 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' {
-        return None;
-    }
-    let year: i32 = s.get(0..4)?.parse().ok()?;
-    let month: u8 = s.get(5..7)?.parse().ok()?;
-    let day: u8 = s.get(8..10)?.parse().ok()?;
-    let hour: u8 = s.get(11..13)?.parse().ok()?;
-    let minute: u8 = s.get(14..16)?.parse().ok()?;
-    if !(1..=12).contains(&month)
-        || day < 1
-        || day > days_in_month(year, month)
-        || hour > 23
-        || minute > 59
-    {
-        return None;
-    }
-    Some(CivilTime {
-        year,
-        month,
-        day,
-        hour,
-        minute,
-    })
-}
-
-fn parse_clock_hm(s: &str) -> Option<(u8, u8)> {
-    let b = s.as_bytes();
-    if b.len() != 5 || b[2] != b':' {
-        return None;
-    }
-    let hour: u8 = s.get(0..2)?.parse().ok()?;
-    let minute: u8 = s.get(3..5)?.parse().ok()?;
-    if hour > 23 || minute > 59 {
-        return None;
-    }
-    Some((hour, minute))
-}
-
-fn offset_datetime_from_ms(ms: i64) -> Result<OffsetDateTime, &'static str> {
-    let nanos = i128::from(ms).checked_mul(1_000_000).ok_or(NEEDS_HOST)?;
-    OffsetDateTime::from_unix_timestamp_nanos(nanos).map_err(|_| NEEDS_HOST)
-}
-
-fn offset_ms_at(tz: ScheduleTz<'_>, utc_ms: i64) -> Result<i64, &'static str> {
-    let dt = offset_datetime_from_ms(utc_ms)?;
-    let off = tz.offset_at(dt)?;
-    Ok(i64::from(off.whole_seconds()) * 1000)
-}
-
-fn wall_utc_ms_at(tz: ScheduleTz<'_>, utc_ms: i64) -> Result<i64, &'static str> {
-    let dt = offset_datetime_from_ms(utc_ms)?;
-    let off = tz.offset_at(dt)?;
-    let local = dt.to_offset(off);
-    let days = days_from_civil(local.year(), local.month() as u8, local.day());
-    Ok(days * DAY_MS
-        + i64::from(local.hour()) * HOUR_MS
-        + i64::from(local.minute()) * MINUTE_MS
-        + i64::from(local.second()) * 1000)
-}
-
-fn local_day_of(tz: ScheduleTz<'_>, utc_ms: i64) -> Result<i64, &'static str> {
-    let dt = offset_datetime_from_ms(utc_ms)?;
-    let off = tz.offset_at(dt)?;
-    let local = dt.to_offset(off);
-    Ok(days_from_civil(
-        local.year(),
-        local.month() as u8,
-        local.day(),
-    ))
-}
-
-/// Resolves a reminder's local `wall` time matching `reminders_live::local_moment`
-/// and JS `new Date(y, m-1, d, h, min)`.
-fn resolve_local_wall_time(c: CivilTime, tz: &TzResolver) -> Result<Option<i64>, &'static str> {
-    let Ok(month) = Month::try_from(c.month) else {
-        return Ok(None);
-    };
-    let Ok(date) = Date::from_calendar_date(c.year, month, c.day) else {
-        return Ok(None);
-    };
-    let Ok(t) = Time::from_hms(c.hour, c.minute, 0) else {
-        return Ok(None);
-    };
-    let wall = PrimitiveDateTime::new(date, t);
-    let utc = wall.assume_utc();
-    let before = tz.offset_at(utc.saturating_sub(time::Duration::DAY))?;
-    let first = wall.assume_offset(before);
-    let actual = tz.offset_at(first)?;
-    let resolved = if actual == before {
-        first
-    } else {
-        let adjusted = wall.assume_offset(actual);
-        if tz.offset_at(adjusted)? == actual {
-            adjusted
-        } else {
-            first.to_offset(actual)
-        }
-    };
-    Ok(Some((resolved.unix_timestamp_nanos() / 1_000_000) as i64))
-}
-
-/// Resolves a civil schedule time in `tz`, matching `src/shared/schedule.ts::resolveCivil`:
-/// - Repeated time (DST fall-back overlap): runs once at the earliest instant.
-/// - Missing time (DST spring-forward gap): runs once at the gap's end.
-fn resolve_civil_instant(c: CivilTime, tz: ScheduleTz<'_>) -> Result<i64, &'static str> {
-    let nominal = utc_ms_of_civil(c);
-    if matches!(tz, ScheduleTz::Utc) {
-        return Ok(nominal);
-    }
-
-    let mut offsets: Vec<i64> = Vec::with_capacity(7);
-    for hours in [-48i64, -24, -12, 0, 12, 24, 48] {
-        let off = offset_ms_at(tz, nominal.saturating_add(hours * HOUR_MS))?;
-        if !offsets.contains(&off) {
-            offsets.push(off);
-        }
-    }
-
-    let mut best_exact: Option<i64> = None;
-    for &off in &offsets {
-        let at = nominal.saturating_sub(off);
-        if wall_utc_ms_at(tz, at)? == nominal {
-            best_exact = Some(match best_exact {
-                Some(prev) => prev.min(at),
-                None => at,
-            });
-        }
-    }
-    if let Some(at) = best_exact {
-        return Ok(at);
-    }
-
-    // DST spring-forward gap: binary search for the earliest instant whose wall clock >= nominal.
-    let mut candidates: Vec<i64> = offsets
-        .iter()
-        .map(|&off| nominal.saturating_sub(off))
-        .collect();
-    candidates.sort_unstable();
-    let mut low = *candidates.first().ok_or(NEEDS_HOST)?;
-    let mut high = *candidates.last().ok_or(NEEDS_HOST)?;
-    if wall_utc_ms_at(tz, low)? >= nominal {
-        low = nominal.saturating_sub(48 * HOUR_MS);
-    }
-    for _ in 0..40 {
-        if high - low <= 1 {
-            break;
-        }
-        let mid = low + (high - low) / 2;
-        if wall_utc_ms_at(tz, mid)? >= nominal {
-            high = mid;
-        } else {
-            low = mid;
-        }
-    }
-    Ok(high)
-}
-
-fn constant_day_offset(tz: ScheduleTz<'_>, day_num: i64) -> Result<Option<i64>, &'static str> {
-    if matches!(tz, ScheduleTz::Utc) {
-        return Ok(Some(0));
-    }
-    let midnight = day_num.saturating_mul(DAY_MS);
-    let before = offset_ms_at(tz, midnight.saturating_sub(18 * HOUR_MS))?;
-    let mid = offset_ms_at(tz, midnight.saturating_add(12 * HOUR_MS))?;
-    if mid != before {
-        return Ok(None);
-    }
-    let after = offset_ms_at(tz, midnight.saturating_add(42 * HOUR_MS))?;
-    Ok(if after == before { Some(before) } else { None })
-}
-
-fn find_first_weekly(
-    days_mask: u8,
-    hour: u8,
-    minute: u8,
-    after: i64,
-    until: i64,
-    tz: ScheduleTz<'_>,
-) -> Result<Option<i64>, &'static str> {
-    if until <= after || days_mask == 0 {
-        return Ok(None);
-    }
-    let start_day = local_day_of(tz, after)?.saturating_sub(1);
-    let end_day = local_day_of(tz, until)?.saturating_add(1);
-    for day in start_day..=end_day {
-        let wd = weekday_of_day(day);
-        if (days_mask & (1u8 << wd)) == 0 {
-            continue;
-        }
-        let (year, month, d) = civil_from_days(day);
-        let at = resolve_civil_instant(
-            CivilTime {
-                year,
-                month,
-                day: d,
-                hour,
-                minute,
-            },
-            tz,
-        )?;
-        if at <= after {
-            continue;
-        }
-        if at > until {
-            return Ok(None);
-        }
-        return Ok(Some(at));
-    }
-    Ok(None)
-}
-
-struct CronSpec {
-    minutes: Vec<u8>,
-    hours: Vec<u8>,
-    dom_mask: u32,   // bits 1..=31
-    month_mask: u16, // bits 1..=12
-    dow_mask: u8,    // bits 0..=6
-    dom_star: bool,
-    dow_star: bool,
-}
-
-impl CronSpec {
-    fn day_matches(&self, month: u8, day: u8, day_num: i64) -> bool {
-        if (self.month_mask & (1u16 << month)) == 0 {
-            return false;
-        }
-        let dom = (self.dom_mask & (1u32 << day)) != 0;
-        let dow = (self.dow_mask & (1u8 << weekday_of_day(day_num))) != 0;
-        if self.dom_star || self.dow_star {
-            dom && dow
-        } else {
-            dom || dow
-        }
-    }
-}
-
-fn parse_cron(expression: &str) -> Option<CronSpec> {
-    let trimmed = expression.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    let expanded = match lower.as_str() {
-        "@yearly" | "@annually" => "0 0 1 1 *",
-        "@monthly" => "0 0 1 * *",
-        "@weekly" => "0 0 * * 0",
-        "@daily" | "@midnight" => "0 0 * * *",
-        "@hourly" => "0 * * * *",
-        _ => {
-            if trimmed.starts_with('@') {
-                return None;
-            }
-            trimmed
-        }
-    };
-
-    let fields: Vec<&str> = expanded.split_whitespace().collect();
-    if fields.len() != 5 {
-        return None;
-    }
-
-    let minutes = parse_cron_field(fields[0], 0, 59, CronFieldKind::Number)?;
-    let hours = parse_cron_field(fields[1], 0, 23, CronFieldKind::Number)?;
-    let doms = parse_cron_field(fields[2], 1, 31, CronFieldKind::Number)?;
-    let months = parse_cron_field(fields[3], 1, 12, CronFieldKind::Month)?;
-    let dows = parse_cron_field(fields[4], 0, 7, CronFieldKind::DayOfWeek)?;
-
-    let mut dom_mask = 0u32;
-    for d in doms {
-        dom_mask |= 1u32 << d;
-    }
-    let mut month_mask = 0u16;
-    for m in months {
-        month_mask |= 1u16 << m;
-    }
-    let mut dow_mask = 0u8;
-    for w in dows {
-        dow_mask |= 1u8 << (if w == 7 { 0 } else { w });
-    }
-
-    Some(CronSpec {
-        minutes,
-        hours,
-        dom_mask,
-        month_mask,
-        dow_mask,
-        dom_star: fields[2].contains('*'),
-        dow_star: fields[4].contains('*'),
-    })
-}
-
-#[derive(Clone, Copy)]
-enum CronFieldKind {
-    Number,
-    Month,
-    DayOfWeek,
-}
-
-fn parse_cron_value(raw: &str, min: u8, max: u8, kind: CronFieldKind) -> Option<u8> {
-    let lower = raw.to_ascii_lowercase();
-    let named = match kind {
-        CronFieldKind::Number => None,
-        CronFieldKind::Month => match lower.as_str() {
-            "jan" => Some(1),
-            "feb" => Some(2),
-            "mar" => Some(3),
-            "apr" => Some(4),
-            "may" => Some(5),
-            "jun" => Some(6),
-            "jul" => Some(7),
-            "aug" => Some(8),
-            "sep" => Some(9),
-            "oct" => Some(10),
-            "nov" => Some(11),
-            "dec" => Some(12),
-            _ => None,
-        },
-        CronFieldKind::DayOfWeek => match lower.as_str() {
-            "sun" => Some(0),
-            "mon" => Some(1),
-            "tue" => Some(2),
-            "wed" => Some(3),
-            "thu" => Some(4),
-            "fri" => Some(5),
-            "sat" => Some(6),
-            _ => None,
-        },
-    };
-    if let Some(v) = named {
-        return Some(v);
-    }
-    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let value: u16 = raw.parse().ok()?;
-    if value < u16::from(min) || value > u16::from(max) {
-        return None;
-    }
-    Some(value as u8)
-}
-
-fn parse_cron_field(text: &str, min: u8, max: u8, kind: CronFieldKind) -> Option<Vec<u8>> {
-    let mut set = [false; 64];
-    for term in text.split(',') {
-        if term.is_empty() {
-            return None;
-        }
-        let mut slash = term.split('/');
-        let body = slash.next()?;
-        let step_str = slash.next();
-        if slash.next().is_some() {
-            return None;
-        }
-        let step: u8 = if let Some(s) = step_str {
-            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            let n: u16 = s.parse().ok()?;
-            if n < 1 || n > 63 {
-                return None;
-            }
-            n as u8
-        } else {
-            1
-        };
-
-        let (from, to) = if body == "*" {
-            (min, max)
-        } else if let Some((a, b)) = body.split_once('-') {
-            if b.contains('-') {
-                return None;
-            }
-            let from = parse_cron_value(a, min, max, kind)?;
-            let to = parse_cron_value(b, min, max, kind)?;
-            if from > to {
-                return None;
-            }
-            (from, to)
-        } else {
-            let v = parse_cron_value(body, min, max, kind)?;
-            if step_str.is_some() { (v, max) } else { (v, v) }
-        };
-
-        let mut cur = from;
-        while cur <= to {
-            let norm = if matches!(kind, CronFieldKind::DayOfWeek) && cur == 7 {
-                0
-            } else {
-                cur
-            };
-            set[usize::from(norm)] = true;
-            match cur.checked_add(step) {
-                Some(next) => cur = next,
-                None => break,
-            }
-        }
-    }
-
-    let values: Vec<u8> = (0u8..64).filter(|&i| set[usize::from(i)]).collect();
-    if values.is_empty() {
-        None
-    } else {
-        Some(values)
-    }
-}
-
-fn find_first_cron(
-    cron: &CronSpec,
-    after: i64,
-    until: i64,
-    tz: ScheduleTz<'_>,
-) -> Result<Option<i64>, &'static str> {
-    if until <= after {
-        return Ok(None);
-    }
-    let start_day = local_day_of(tz, after)?.saturating_sub(1);
-    let end_day = local_day_of(tz, until)?.saturating_add(1);
-    let after_wall = wall_utc_ms_at(tz, after)?;
-
-    for day in start_day..=end_day {
-        let (year, month, d) = civil_from_days(day);
-        if !cron.day_matches(month, d, day) {
-            continue;
-        }
-        let day_offset = constant_day_offset(tz, day)?;
-        let mut best_on_day: Option<i64> = None;
-        for &hour in &cron.hours {
-            for &minute in &cron.minutes {
-                let civil = CivilTime {
-                    year,
-                    month,
-                    day: d,
-                    hour,
-                    minute,
-                };
-                let nominal = utc_ms_of_civil(civil);
-                if nominal < after_wall.saturating_sub(3 * HOUR_MS) {
-                    continue;
-                }
-                let at = match day_offset {
-                    Some(off) => nominal.saturating_sub(off),
-                    None => resolve_civil_instant(civil, tz)?,
-                };
-                if at <= after || at > until {
-                    continue;
-                }
-                best_on_day = Some(match best_on_day {
-                    Some(prev) => prev.min(at),
-                    None => at,
-                });
-                if day_offset.is_some() {
-                    // Constant offset preserves chronological order within the day.
-                    return Ok(best_on_day);
-                }
-            }
-        }
-        if best_on_day.is_some() {
-            return Ok(best_on_day);
-        }
-    }
-    Ok(None)
 }
 
 // ---------------------------------------------------------------------------
@@ -1946,264 +1258,18 @@ fn check_dispatches(profile: &Path) -> Result<bool, &'static str> {
 }
 
 // ---------------------------------------------------------------------------
-// Installed Plugins (state/kettu-plugins.json + per-plugin background.json)
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum InstalledBotChannelMode {
-    Shared,
-    Connections,
-    Legacy,
-}
-
-struct PluginsInfo {
-    /// Earliest plugin background wake timestamp (or `now_ms` if immediate).
-    next_due_at: Option<i64>,
-    /// Enabled bot channels keyed by `plugin:<pluginId>:<channelId>`.
-    bot_channels: HashMap<String, InstalledBotChannelMode>,
-}
-
-fn load_plugins_and_check_background(
-    profile: &Path,
-    now_ms: i64,
-) -> Result<PluginsInfo, &'static str> {
-    let Some(val) = read_safe_json(profile, &["state", "kettu-plugins.json"], MAX_JSON_BYTES)?
-    else {
-        return Ok(PluginsInfo {
-            next_due_at: None,
-            bot_channels: HashMap::new(),
-        });
-    };
-    let Some(obj) = val.as_object() else {
-        return Err(NEEDS_HOST);
-    };
-    let version = obj
-        .get("version")
-        .and_then(Value::as_i64)
-        .ok_or(NEEDS_HOST)?;
-    if version < 1 || version > MAX_PLUGINS_VERSION {
-        return Err(NEEDS_HOST);
-    }
-    let plugins = obj
-        .get("plugins")
-        .and_then(Value::as_object)
-        .ok_or(NEEDS_HOST)?;
-
-    let mut next_due_at: Option<i64> = None;
-    let mut bot_channels = HashMap::new();
-
-    for (plugin_id, raw_record) in plugins {
-        let Some(rec) = raw_record.as_object() else {
-            return Err(NEEDS_HOST);
-        };
-        let enabled = rec.get("enabled").and_then(Value::as_bool).unwrap_or(false);
-        if !enabled {
-            continue;
-        }
-        let Some(contents) = rec.get("contents").and_then(Value::as_object) else {
-            return Err(NEEDS_HOST);
-        };
-
-        // 1. Native auto-start program (`contents.programs.start == "auto"`).
-        if let Some(programs) = contents.get("programs").and_then(Value::as_object)
-            && programs.get("start").and_then(Value::as_str) == Some("auto")
-        {
-            update_earliest(&mut next_due_at, now_ms);
-        }
-
-        let permissions: Vec<&str> = contents
-            .get("permissions")
-            .and_then(Value::as_array)
-            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default();
-
-        // 2. Installed bot channels for plugins holding `bots.bridge`.
-        if permissions.contains(&"bots.bridge")
-            && let Some(channels) = contents.get("botChannels").and_then(Value::as_array)
-        {
-            for ch in channels {
-                let Some(ch_obj) = ch.as_object() else {
-                    continue;
-                };
-                let Some(ch_id) = ch_obj.get("id").and_then(Value::as_str) else {
-                    continue;
-                };
-                if ch_id.is_empty() {
-                    continue;
-                }
-                let mode = if ch_obj.get("connection").is_some_and(|v| !v.is_null()) {
-                    InstalledBotChannelMode::Connections
-                } else {
-                    let caps = ch_obj.get("capabilities").and_then(Value::as_object);
-                    let shared_app = caps
-                        .and_then(|c| c.get("sharedApp"))
-                        .and_then(Value::as_bool)
-                        == Some(true);
-                    let direct =
-                        caps.and_then(|c| c.get("direct")).and_then(Value::as_bool) == Some(true);
-                    let pairing_false =
-                        caps.and_then(|c| c.get("pairing")).and_then(Value::as_bool) == Some(false);
-                    if shared_app || (!direct && pairing_false) {
-                        InstalledBotChannelMode::Shared
-                    } else {
-                        InstalledBotChannelMode::Legacy
-                    }
-                };
-                let key = format!("plugin:{plugin_id}:{ch_id}");
-                bot_channels.insert(key, mode);
-            }
-        }
-
-        // 3. Background scripts and schedules (`contents.script` + `background` permission).
-        let has_script = contents
-            .get("script")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty());
-        if has_script && permissions.contains(&"background") {
-            let declared_bg = contents.get("background").and_then(Value::as_object);
-            if let Some(bg) = declared_bg
-                && bg.get("start").and_then(Value::as_bool) == Some(true)
-            {
-                update_earliest(&mut next_due_at, now_ms);
-                continue;
-            }
-            if let Some(due) =
-                check_plugin_background_schedules(profile, plugin_id, declared_bg, now_ms)?
-            {
-                update_earliest(&mut next_due_at, due);
-            }
-        }
-    }
-
-    Ok(PluginsInfo {
-        next_due_at,
-        bot_channels,
-    })
-}
-
-fn check_plugin_background_schedules(
-    profile: &Path,
-    plugin_id: &str,
-    declared_bg: Option<&serde_json::Map<String, Value>>,
-    now_ms: i64,
-) -> Result<Option<i64>, &'static str> {
-    if !is_safe_segment(plugin_id) {
-        return Err(NEEDS_HOST);
-    }
-    let mut declared_map: HashMap<&str, i64> = HashMap::new();
-    if let Some(bg) = declared_bg
-        && let Some(schedules) = bg.get("schedules").and_then(Value::as_array)
-    {
-        for item in schedules {
-            if let Some(obj) = item.as_object()
-                && let Some(name) = obj.get("name").and_then(Value::as_str)
-                && let Some(every) = json_finite_i64(obj.get("every"))
-                && every >= MIN_PLUGIN_WAKE_MS
-            {
-                declared_map.insert(name, every);
-            }
-        }
-    }
-
-    let kept_val = read_safe_json(
-        profile,
-        &["marketplace", "kettu-plugins", plugin_id, "background.json"],
-        MAX_SMALL_JSON_BYTES,
-    )?;
-
-    let mut cancelled: HashSet<String> = HashSet::new();
-    let mut kept_names: HashMap<String, (Option<i64>, i64, bool)> = HashMap::new();
-
-    if let Some(val) = kept_val {
-        let Some(root) = val.as_object() else {
-            return Err(NEEDS_HOST);
-        };
-        if let Some(bg) = root.get("background").and_then(Value::as_object) {
-            if let Some(arr) = bg.get("cancelled").and_then(Value::as_array) {
-                for item in arr {
-                    if let Some(s) = item.as_str() {
-                        cancelled.insert(s.to_owned());
-                    }
-                }
-            }
-            if let Some(scheds) = bg.get("schedules").and_then(Value::as_object) {
-                for (name, item) in scheds {
-                    let Some(obj) = item.as_object() else {
-                        continue;
-                    };
-                    let Some(next_at) = json_finite_i64(obj.get("nextAt")) else {
-                        continue;
-                    };
-                    let every = match obj.get("every") {
-                        Some(Value::Null) => None,
-                        other => match json_finite_i64(other) {
-                            Some(e) if e >= MIN_PLUGIN_WAKE_MS => Some(e),
-                            _ => continue,
-                        },
-                    };
-                    let own = obj.get("own").and_then(Value::as_bool).unwrap_or(false);
-                    kept_names.insert(name.clone(), (every, next_at, own));
-                }
-            }
-        }
-    }
-
-    let mut earliest: Option<i64> = None;
-
-    // Persisted schedules still active (script-owned or still declared in manifest).
-    for (name, (every, next_at, own)) in &kept_names {
-        let still_valid = if *own {
-            true
-        } else {
-            declared_map
-                .get(name.as_str())
-                .is_some_and(|&decl_every| *every == Some(decl_every))
-                && !cancelled.contains(name)
-        };
-        if still_valid {
-            let clamped = if *next_at <= now_ms { now_ms } else { *next_at };
-            update_earliest(&mut earliest, clamped);
-        }
-    }
-
-    // Newly declared manifest schedules not cancelled and not already persisted with same interval.
-    for (name, every) in declared_map {
-        if cancelled.contains(name) {
-            continue;
-        }
-        let already_kept = kept_names
-            .get(name)
-            .is_some_and(|(kept_every, _, own)| *own || *kept_every == Some(every));
-        if !already_kept {
-            let due = now_ms.saturating_add(every);
-            update_earliest(&mut earliest, due);
-        }
-    }
-
-    Ok(earliest)
-}
-
-// ---------------------------------------------------------------------------
-// Bots, External Accounts, Bot Channels, Webhooks, and Pending Bot Work
+// Bots, External Accounts, Webhooks, and Pending Bot Work
 // ---------------------------------------------------------------------------
 
 struct LoadedBot {
-    id: String,
     agent_id: String,
     paused: bool,
-    private: bool,
     external_receive_off: bool,
-    enabled_channels: HashSet<String>,
     has_enabled_webhook: bool,
 }
 
-fn check_bots(
-    profile: &Path,
-    plugins: &PluginsInfo,
-    has_webhook_route: bool,
-) -> Result<bool, &'static str> {
+fn check_bots(profile: &Path, has_webhook_route: bool) -> Result<bool, &'static str> {
     let bots = load_bots(profile)?;
-    let bots_by_id: HashMap<&str, &LoadedBot> = bots.iter().map(|b| (b.id.as_str(), b)).collect();
 
     // 1. Bot webhooks require live WebhookConnector when a route is available.
     if has_webhook_route && bots.iter().any(|b| b.has_enabled_webhook) {
@@ -2215,17 +1281,12 @@ fn check_bots(
         return Ok(true);
     }
 
-    // 3. Enabled plugin Bot channels (`state/bots-channels.json`).
-    if check_bot_channels(profile, plugins, &bots, &bots_by_id)? {
-        return Ok(true);
-    }
-
-    // 4. Open/pending Bot requests in `state/bots.db` and fallback `state/bots-requests.json`.
+    // 3. Open/pending Bot requests in `state/bots.db` and fallback `state/bots-requests.json`.
     if check_bots_db(profile)? || check_bots_requests_file(profile)? {
         return Ok(true);
     }
 
-    // 5. In-flight local/remote Bot handoffs and pending runtime state.
+    // 4. In-flight local/remote Bot handoffs and pending runtime state.
     if check_bots_handoffs(profile)?
         || check_bots_remote_handoffs(profile)?
         || check_bots_runtime(profile)?
@@ -2273,32 +1334,12 @@ fn load_bots(profile: &Path) -> Result<Vec<LoadedBot>, &'static str> {
             continue;
         }
         let paused = obj.get("paused").and_then(Value::as_bool).unwrap_or(false);
-        let private = obj
-            .get("collab")
-            .and_then(Value::as_object)
-            .and_then(|c| c.get("private"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         let external_receive_off = obj
             .get("external")
             .and_then(Value::as_object)
             .and_then(|e| e.get("receiveOff"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-
-        let mut enabled_channels = HashSet::new();
-        if let Some(channels) = obj.get("channels").and_then(Value::as_object) {
-            for (ch_key, binding) in channels {
-                if binding
-                    .as_object()
-                    .and_then(|b| b.get("enabled"))
-                    .and_then(Value::as_bool)
-                    == Some(true)
-                {
-                    enabled_channels.insert(ch_key.clone());
-                }
-            }
-        }
 
         let has_enabled_webhook =
             obj.get("webhooks")
@@ -2313,12 +1354,9 @@ fn load_bots(profile: &Path) -> Result<Vec<LoadedBot>, &'static str> {
                 });
 
         out.push(LoadedBot {
-            id: id.to_owned(),
             agent_id: agent_id.to_owned(),
             paused,
-            private,
             external_receive_off,
-            enabled_channels,
             has_enabled_webhook,
         });
     }
@@ -2361,89 +1399,6 @@ fn check_external_bot_accounts(profile: &Path, bots: &[LoadedBot]) -> Result<boo
             return Ok(true);
         }
     }
-    Ok(false)
-}
-
-fn check_bot_channels(
-    profile: &Path,
-    plugins: &PluginsInfo,
-    bots: &[LoadedBot],
-    bots_by_id: &HashMap<&str, &LoadedBot>,
-) -> Result<bool, &'static str> {
-    if plugins.bot_channels.is_empty() || bots.is_empty() {
-        return Ok(false);
-    }
-    let Some(val) = read_safe_json(
-        profile,
-        &["state", "bots-channels.json"],
-        MAX_SMALL_JSON_BYTES,
-    )?
-    else {
-        return Ok(false);
-    };
-    let Some(obj) = val.as_object() else {
-        return Err(NEEDS_HOST);
-    };
-    let version = obj.get("version").and_then(Value::as_i64).unwrap_or(0);
-    if version > 3 {
-        return Err(NEEDS_HOST);
-    }
-
-    // Shared-app channels (version 2 or 3).
-    if (version == 2 || version == 3)
-        && let Some(configs) = obj.get("configs").and_then(Value::as_object)
-    {
-        for (ch_key, cfg_val) in configs {
-            if plugins.bot_channels.get(ch_key) != Some(&InstalledBotChannelMode::Shared) {
-                continue;
-            }
-            let Some(cfg) = cfg_val.as_object() else {
-                continue;
-            };
-            if cfg.get("enabled").and_then(Value::as_bool) != Some(true) {
-                continue;
-            }
-            let default_bot_id = cfg.get("defaultBotId").and_then(Value::as_str);
-            let any_bot_allows = bots.iter().any(|b| {
-                if b.private {
-                    return false;
-                }
-                if b.enabled_channels.contains(ch_key) {
-                    return true;
-                }
-                default_bot_id == Some(b.id.as_str())
-            });
-            if any_bot_allows {
-                return Ok(true);
-            }
-        }
-    }
-
-    // Per-Bot connection channels (version 3).
-    if version == 3
-        && let Some(connections) = obj.get("connections").and_then(Value::as_object)
-    {
-        for conn_val in connections.values() {
-            let Some(conn) = conn_val.as_object() else {
-                continue;
-            };
-            let Some(bot_id) = conn.get("botId").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(ch_key) = conn.get("channelKey").and_then(Value::as_str) else {
-                continue;
-            };
-            if plugins.bot_channels.get(ch_key) != Some(&InstalledBotChannelMode::Connections) {
-                continue;
-            }
-            if let Some(bot) = bots_by_id.get(bot_id)
-                && bot.enabled_channels.contains(ch_key)
-            {
-                return Ok(true);
-            }
-        }
-    }
-
     Ok(false)
 }
 
@@ -2676,7 +1631,7 @@ mod tests {
     }
 
     fn utc_tz() -> TzResolver {
-        TzResolver::Custom(|_| Ok(UtcOffset::UTC))
+        TzResolver::utc()
     }
 
     // 2026-06-15T12:00:00Z
@@ -2902,6 +1857,43 @@ mod tests {
     }
 
     #[test]
+    fn local_clock_changes_rearm_wall_reminders_and_never_mask_host_work() {
+        let p = TempProfile::new("wall-zone");
+        p.write_json(
+            "state/sessions.json",
+            &json!({"version":1,"sessions":[{
+                "id":"s1","origin":"user","agentId":"codex"
+            }]}),
+        );
+        p.write_json(
+            "state/reminders.json",
+            &json!({"version":1, "reminders":[{
+                "id":"r1","sessionId":"s1","status":"pending","setAt":NOW-1000,
+                "at":NOW + 60 * MINUTE_MS,"wall":"2026-06-15T13:00"
+            }]}),
+        );
+        let before = deadlines_with_tz(p.path(), &json!({}), NOW, &utc_tz()).unwrap();
+        let east = TzResolver::from_iana("Asia/Shanghai");
+        let moved = deadlines_with_tz(p.path(), &json!({}), NOW, &east).unwrap();
+        assert_ne!(before.local_zone, moved.local_zone);
+        assert_eq!(before.next(), Some(NOW + 60 * MINUTE_MS));
+        assert_eq!(moved.next(), Some(NOW));
+        assert!(!moved.host_due(NOW));
+        let listening =
+            deadlines_with_tz(p.path(), &json!({"remote":{"enabled":true}}), NOW, &east).unwrap();
+        assert!(listening.host_due(NOW));
+        let tick =
+            deadlines_with_tz(p.path(), &json!({}), NOW + 60 * MINUTE_MS, &utc_tz()).unwrap();
+        assert!(!tick.host_due(NOW + 60 * MINUTE_MS));
+        p.write_json("state/routines.json", &json!({"version":1,"routines":[{
+            "id":"r2","enabled":true,"checkedThrough":NOW - 120 * MINUTE_MS,
+            "trigger":{"kind":"schedule","schedule":{"kind":"once","at":"2026-06-15T11:59","timeZone":"UTC"}}
+        }]}));
+        let simultaneous = deadlines_with_tz(p.path(), &json!({}), NOW, &east).unwrap();
+        assert!(simultaneous.host_due(NOW));
+    }
+
+    #[test]
     fn routines_every_weekly_cron_and_overdue_catchup() {
         let p = TempProfile::new("routines");
         // NOW = 2026-06-15T12:00:00Z (Monday = weekday 1).
@@ -2959,8 +1951,16 @@ mod tests {
     }
 
     #[test]
-    fn non_utc_iana_routine_timezone_delegates_to_host() {
-        let p = TempProfile::new("iana-tz");
+    fn ordinary_iana_routine_timezones_run_locally_without_waking_node() {
+        let p = TempProfile::new("iana-tz-local");
+
+        // 2026-12-15T08:59:00Z = 16:59 Asia/Shanghai (Tuesday = weekday 2) = 03:59 America/New_York (EST).
+        let now = jiff::Timestamp::from_second(1_797_325_140)
+            .unwrap()
+            .as_millisecond();
+
+        // 1. Asia/Shanghai weekly Tuesday 17:00 = 2026-12-15T09:00:00Z (1 minute ahead).
+        let expected_shanghai = now + MINUTE_MS;
         p.write_json(
             "state/routines.json",
             &json!({
@@ -2969,12 +1969,349 @@ mod tests {
                     {
                         "id": "r-000000000020",
                         "enabled": true,
-                        "checkedThrough": NOW,
-                        "trigger": { "kind": "schedule", "schedule": { "kind": "weekly", "days": [1], "time": "09:00", "timeZone": "America/New_York" } }
+                        "checkedThrough": now,
+                        "trigger": {
+                            "kind": "schedule",
+                            "schedule": {
+                                "kind": "weekly",
+                                "days": [2],
+                                "time": "17:00",
+                                "timeZone": "Asia/Shanghai"
+                            }
+                        }
+                    },
+                    {
+                        "id": "r-000000000021",
+                        "enabled": true,
+                        "checkedThrough": now,
+                        "trigger": {
+                            "kind": "schedule",
+                            "schedule": {
+                                "kind": "cron",
+                                "expression": "0 9 * * *",
+                                "timeZone": "America/New_York"
+                            }
+                        }
                     }
                 ]
             }),
         );
+        // Host timezone is UTC, yet both Asia/Shanghai and America/New_York evaluate locally!
+        assert_eq!(
+            background_with_tz(p.path(), &json!({}), now, &utc_tz()),
+            Ok(Some(expected_shanghai))
+        );
+        // Host timezone is America/New_York, result is identical!
+        assert_eq!(
+            background_with_tz(
+                p.path(),
+                &json!({}),
+                now,
+                &TzResolver::from_iana("America/New_York")
+            ),
+            Ok(Some(expected_shanghai))
+        );
+
+        // 2. America/New_York daily 09:00 EST (2026-12-15T14:00:00Z) vs EDT (2026-06-15T13:00:00Z).
+        p.write_json(
+            "state/routines.json",
+            &json!({
+                "version": 1,
+                "routines": [
+                    {
+                        "id": "r-000000000022",
+                        "enabled": true,
+                        "checkedThrough": now,
+                        "trigger": {
+                            "kind": "schedule",
+                            "schedule": {
+                                "kind": "weekly",
+                                "days": [2],
+                                "time": "09:00",
+                                "timeZone": "America/New_York"
+                            }
+                        }
+                    }
+                ]
+            }),
+        );
+        // 2026-12-15T14:00:00Z (EST = UTC-5)
+        assert_eq!(
+            background_with_tz(p.path(), &json!({}), now, &utc_tz()),
+            Ok(Some(1_797_343_200_000))
+        );
+        // NOW = 2026-06-15T12:00:00Z (Monday = weekday 1, EDT = UTC-4): 09:00 EDT = 13:00:00Z.
+        p.write_json(
+            "state/routines.json",
+            &json!({
+                "version": 1,
+                "routines": [
+                    {
+                        "id": "r-000000000023",
+                        "enabled": true,
+                        "checkedThrough": NOW,
+                        "trigger": {
+                            "kind": "schedule",
+                            "schedule": {
+                                "kind": "weekly",
+                                "days": [1],
+                                "time": "09:00",
+                                "timeZone": "America/New_York"
+                            }
+                        }
+                    }
+                ]
+            }),
+        );
+        assert_eq!(
+            background_with_tz(p.path(), &json!({}), NOW, &utc_tz()),
+            Ok(Some(NOW + 60 * MINUTE_MS))
+        );
+
+        // 3. Omitted timeZone uses the host local timezone (Asia/Shanghai: 17:00 = 09:00Z).
+        p.write_json(
+            "state/routines.json",
+            &json!({
+                "version": 1,
+                "routines": [
+                    {
+                        "id": "r-000000000024",
+                        "enabled": true,
+                        "checkedThrough": now,
+                        "trigger": {
+                            "kind": "schedule",
+                            "schedule": {
+                                "kind": "once",
+                                "at": "2026-12-15T17:00"
+                            }
+                        }
+                    }
+                ]
+            }),
+        );
+        assert_eq!(
+            background_with_tz(
+                p.path(),
+                &json!({}),
+                now,
+                &TzResolver::from_iana("Asia/Shanghai")
+            ),
+            Ok(Some(expected_shanghai))
+        );
+    }
+
+    #[test]
+    fn dst_spring_forward_fall_back_and_expired_routines_never_false_trigger() {
+        let p = TempProfile::new("dst-no-false-wake");
+
+        // America/New_York spring-forward: 2027-03-14 01:59 EST (06:59Z) -> 03:00 EDT (07:00Z).
+        let before_gap = 1_805_007_540_000i64; // 2027-03-14T06:59:00Z
+        let gap_end = 1_805_007_600_000i64; // 2027-03-14T07:00:00Z
+        let next_day_2am_edt = 1_805_090_400_000i64; // 2027-03-15T06:00:00Z (02:00 EDT)
+
+        p.write_json(
+            "state/routines.json",
+            &json!({
+                "version": 1,
+                "routines": [
+                    {
+                        "id": "r-000000000030",
+                        "enabled": true,
+                        "checkedThrough": before_gap - 60 * MINUTE_MS,
+                        "trigger": {
+                            "kind": "schedule",
+                            "schedule": {
+                                "kind": "cron",
+                                "expression": "0,30 2 * * *",
+                                "timeZone": "America/New_York"
+                            }
+                        }
+                    }
+                ]
+            }),
+        );
+        // Before gap: wakes at exact gap end (07:00:00Z).
+        assert_eq!(
+            background_with_tz(p.path(), &json!({}), before_gap, &utc_tz()),
+            Ok(Some(gap_end))
+        );
+        // At gap end (unaccounted): wakes now.
+        assert_eq!(
+            background_with_tz(p.path(), &json!({}), gap_end, &utc_tz()),
+            Ok(Some(gap_end))
+        );
+        // After gap run is accounted (`checkedThrough = gap_end`), 07:30Z must NOT re-trigger
+        // (both 02:00 and 02:30 merged at gap_end); next wake is tomorrow 02:00 EDT.
+        p.write_json(
+            "state/routines.json",
+            &json!({
+                "version": 1,
+                "routines": [
+                    {
+                        "id": "r-000000000030",
+                        "enabled": true,
+                        "checkedThrough": gap_end,
+                        "trigger": {
+                            "kind": "schedule",
+                            "schedule": {
+                                "kind": "cron",
+                                "expression": "0,30 2 * * *",
+                                "timeZone": "America/New_York"
+                            }
+                        }
+                    }
+                ]
+            }),
+        );
+        assert_eq!(
+            background_with_tz(p.path(), &json!({}), gap_end + 30 * MINUTE_MS, &utc_tz()),
+            Ok(Some(next_day_2am_edt))
+        );
+
+        // America/New_York fall-back: 2027-11-07 01:00 EDT (05:00Z) repeated at 01:00 EST (06:00Z).
+        let before_fold = 1_825_563_540_000i64; // 2027-11-07T04:59:00Z
+        let first_one_am = 1_825_563_600_000i64; // 2027-11-07T05:00:00Z (01:00 EDT)
+        let second_one_am = 1_825_567_200_000i64; // 2027-11-07T06:00:00Z (01:00 EST)
+        let two_am_est = 1_825_570_800_000i64; // 2027-11-07T07:00:00Z (02:00 EST)
+
+        p.write_json(
+            "state/routines.json",
+            &json!({
+                "version": 1,
+                "routines": [
+                    {
+                        "id": "r-000000000031",
+                        "enabled": true,
+                        "checkedThrough": before_fold,
+                        "trigger": {
+                            "kind": "schedule",
+                            "schedule": {
+                                "kind": "cron",
+                                "expression": "0 * * * *",
+                                "timeZone": "America/New_York"
+                            }
+                        }
+                    }
+                ]
+            }),
+        );
+        assert_eq!(
+            background_with_tz(p.path(), &json!({}), before_fold, &utc_tz()),
+            Ok(Some(first_one_am))
+        );
+        // After first 01:00 EDT is accounted, the repeated 01:00 EST at 06:00Z MUST NOT trigger!
+        p.write_json(
+            "state/routines.json",
+            &json!({
+                "version": 1,
+                "routines": [
+                    {
+                        "id": "r-000000000031",
+                        "enabled": true,
+                        "checkedThrough": first_one_am,
+                        "trigger": {
+                            "kind": "schedule",
+                            "schedule": {
+                                "kind": "cron",
+                                "expression": "0 * * * *",
+                                "timeZone": "America/New_York"
+                            }
+                        }
+                    }
+                ]
+            }),
+        );
+        assert_eq!(
+            background_with_tz(p.path(), &json!({}), second_one_am, &utc_tz()),
+            Ok(Some(two_am_est))
+        );
+        assert_eq!(
+            background_with_tz(
+                p.path(),
+                &json!({}),
+                second_one_am + 30 * MINUTE_MS,
+                &utc_tz()
+            ),
+            Ok(Some(two_am_est))
+        );
+
+        // Expired one-time routine (already accounted via checkedThrough) and backward clock jump
+        // (`checkedThrough > now`) must stay idle and never false-trigger!
+        p.write_json(
+            "state/routines.json",
+            &json!({
+                "version": 1,
+                "routines": [
+                    {
+                        "id": "r-000000000032",
+                        "enabled": true,
+                        "checkedThrough": first_one_am,
+                        "trigger": {
+                            "kind": "schedule",
+                            "schedule": {
+                                "kind": "once",
+                                "at": "2027-11-07T01:00",
+                                "timeZone": "America/New_York"
+                            }
+                        }
+                    }
+                ]
+            }),
+        );
+        assert_eq!(
+            background_with_tz(p.path(), &json!({}), second_one_am, &utc_tz()),
+            Ok(None)
+        );
+        // Clock jumped backward before checkedThrough: still idle!
+        assert_eq!(
+            background_with_tz(p.path(), &json!({}), before_fold, &utc_tz()),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn unsupported_and_invalid_stored_timezones_delegate_to_host() {
+        let p = TempProfile::new("tz-delegate");
+
+        for bad_schedule in [
+            // ECMA-402 numeric offset accepted by Node Intl -> real fallback to Node.
+            json!({ "kind": "weekly", "days": [1], "time": "09:00", "timeZone": "+08:00" }),
+            // Invalid timezone strings on disk -> fail closed so Node handles corrupt-file recovery.
+            json!({ "kind": "weekly", "days": [1], "time": "09:00", "timeZone": "local" }),
+            json!({ "kind": "weekly", "days": [1], "time": "09:00", "timeZone": "Mars/Olympus" }),
+            json!({ "kind": "weekly", "days": [1], "time": "09:00", "timeZone": "Etc/Unknown" }),
+            json!({ "kind": "weekly", "days": [1], "time": "09:00", "timeZone": "Factory" }),
+            json!({ "kind": "weekly", "days": [1], "time": "09:00", "timeZone": null }),
+            // `every` with `timeZone` is invalid in JS `isSchedule`.
+            json!({ "kind": "every", "minutes": 15, "from": NOW, "timeZone": "UTC" }),
+        ] {
+            p.write_json(
+                "state/routines.json",
+                &json!({
+                    "version": 1,
+                    "routines": [
+                        {
+                            "id": "r-000000000040",
+                            "enabled": true,
+                            "checkedThrough": NOW,
+                            "trigger": { "kind": "schedule", "schedule": bad_schedule }
+                        }
+                    ]
+                }),
+            );
+            assert_eq!(
+                background_with_tz(p.path(), &json!({}), NOW, &utc_tz()),
+                Err(NEEDS_HOST),
+                "expected needs_host for {bad_schedule}"
+            );
+        }
+
+        // sessions-unreadable.json also fails closed to Node.
+        p.write_json(
+            "state/routines.json",
+            &json!({ "version": 1, "routines": [] }),
+        );
+        p.write("state/sessions-unreadable.json", "{}");
         assert_eq!(
             background_with_tz(p.path(), &json!({}), NOW, &utc_tz()),
             Err(NEEDS_HOST)
@@ -2983,23 +2320,25 @@ mod tests {
 
     #[test]
     fn dst_gap_and_overlap_resolution_matches_schedule_contract() {
+        use super::super::schedules::time_calc::{ScheduleTz, resolve_civil_instant};
+
         // Synthetic DST zone: offset switches +00:00 -> +01:00 at 2026-03-29T01:00:00Z (gap 01:00..02:00)
         // and switches +01:00 -> +00:00 at 2026-10-25T01:00:00Z (overlap 01:00..02:00).
-        fn synthetic_tz(utc: OffsetDateTime) -> Result<UtcOffset, ()> {
-            let spring = OffsetDateTime::from_unix_timestamp(1_774_746_000).unwrap(); // 2026-03-29T01:00:00Z
-            let fall = OffsetDateTime::from_unix_timestamp(1_792_890_000).unwrap(); // 2026-10-25T01:00:00Z
-            if utc >= spring && utc < fall {
-                Ok(UtcOffset::from_hms(1, 0, 0).unwrap())
+        fn synthetic_tz(utc_ms: i64) -> Result<i32, ()> {
+            let spring = 1_774_746_000_000i64; // 2026-03-29T01:00:00Z
+            let fall = 1_792_890_000_000i64; // 2026-10-25T01:00:00Z
+            if utc_ms >= spring && utc_ms < fall {
+                Ok(3600)
             } else {
-                Ok(UtcOffset::UTC)
+                Ok(0)
             }
         }
-        let tz = TzResolver::Custom(synthetic_tz);
+        let tz = TzResolver::custom(synthetic_tz);
 
         // Gap: 2026-03-29T01:30 local does not exist -> runs at gap end (01:00:00Z = 02:00 local).
         let gap_at = resolve_civil_instant(
             parse_once_civil("2026-03-29T01:30").unwrap(),
-            ScheduleTz::Local(&tz),
+            &ScheduleTz::Local(&tz),
         )
         .unwrap();
         assert_eq!(gap_at, 1_774_746_000_000);
@@ -3007,10 +2346,21 @@ mod tests {
         // Overlap: 2026-10-25T01:30 occurs at 00:30:00Z (+01:00) and 01:30:00Z (+00:00) -> earliest.
         let overlap_at = resolve_civil_instant(
             parse_once_civil("2026-10-25T01:30").unwrap(),
-            ScheduleTz::Local(&tz),
+            &ScheduleTz::Local(&tz),
         )
         .unwrap();
         assert_eq!(overlap_at, 1_792_890_000_000 - 30 * MINUTE_MS);
+
+        // Real America/New_York IANA zone via jiff:
+        let ny = ScheduleTz::Zone(jiff::tz::TimeZone::get("America/New_York").unwrap());
+        assert_eq!(
+            resolve_civil_instant(parse_once_civil("2027-03-14T02:30").unwrap(), &ny).unwrap(),
+            1_805_007_600_000 // 2027-03-14T07:00:00Z (gap end = 03:00 EDT)
+        );
+        assert_eq!(
+            resolve_civil_instant(parse_once_civil("2027-11-07T01:30").unwrap(), &ny).unwrap(),
+            1_825_565_400_000 // 2027-11-07T05:30:00Z (earliest = 01:30 EDT)
+        );
     }
 
     #[test]
@@ -3080,8 +2430,8 @@ mod tests {
     }
 
     #[test]
-    fn plugins_background_schedules_and_bot_channels() {
-        let p = TempProfile::new("plugins");
+    fn leftover_script_plugins_and_plugin_channels_stay_idle() {
+        let p = TempProfile::new("plugins-ignored");
         p.write_json(
             "state/kettu-plugins.json",
             &json!({
@@ -3091,60 +2441,25 @@ mod tests {
                         "enabled": true,
                         "contents": {
                             "script": "index.js",
-                            "permissions": ["background"],
+                            "permissions": ["background", "bots.bridge"],
                             "background": {
-                                "start": false,
+                                "start": true,
                                 "schedules": [{ "name": "poll", "every": 600000 }]
-                            }
-                        }
-                    },
-                    "plug-off": {
-                        "enabled": false,
-                        "contents": {
-                            "script": "index.js",
-                            "permissions": ["background"],
-                            "background": { "start": true, "schedules": [] }
+                            },
+                            "programs": { "start": "auto" },
+                            "botChannels": [{ "id": "telegram", "connection": { "fields": [] } }]
                         }
                     }
                 }
             }),
         );
-        // No background.json yet -> declared schedule arms at now + every.
-        assert_eq!(
-            background_with_tz(p.path(), &json!({}), NOW, &utc_tz()),
-            Ok(Some(NOW + 600_000))
-        );
-
-        // Persisted background.json with earlier nextAt wins.
         p.write_json(
             "marketplace/kettu-plugins/plug-sched/background.json",
             &json!({
                 "background": {
                     "lastWokeAt": NOW - 60_000,
-                    "schedules": { "poll": { "every": 600000, "nextAt": NOW + 120_000, "own": false } },
+                    "schedules": { "poll": { "every": 600000, "nextAt": NOW - 10_000, "own": true } },
                     "cancelled": []
-                }
-            }),
-        );
-        assert_eq!(
-            background_with_tz(p.path(), &json!({}), NOW, &utc_tz()),
-            Ok(Some(NOW + 120_000))
-        );
-
-        // Enabled bot channel plugin + enabled bot connection wakes immediately.
-        p.write_json(
-            "state/kettu-plugins.json",
-            &json!({
-                "version": 1,
-                "plugins": {
-                    "tg": {
-                        "enabled": true,
-                        "contents": {
-                            "script": "index.js",
-                            "permissions": ["bots.bridge"],
-                            "botChannels": [{ "id": "telegram", "connection": { "fields": [] } }]
-                        }
-                    }
                 }
             }),
         );
@@ -3153,7 +2468,7 @@ mod tests {
             &json!({
                 "id": "bot-chan0001",
                 "agentId": "claude-code",
-                "channels": { "plugin:tg:telegram": { "enabled": true } }
+                "channels": { "plugin:plug-sched:telegram": { "enabled": true } }
             }),
         );
         p.write_json(
@@ -3162,13 +2477,13 @@ mod tests {
                 "version": 3,
                 "configs": {},
                 "connections": {
-                    "c1": { "id": "c1", "botId": "bot-chan0001", "channelKey": "plugin:tg:telegram" }
+                    "c1": { "id": "c1", "botId": "bot-chan0001", "channelKey": "plugin:plug-sched:telegram" }
                 }
             }),
         );
         assert_eq!(
             background_with_tz(p.path(), &json!({}), NOW, &utc_tz()),
-            Ok(Some(NOW))
+            Ok(None)
         );
     }
 

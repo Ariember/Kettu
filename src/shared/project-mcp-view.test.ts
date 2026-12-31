@@ -92,17 +92,6 @@ describe('classifyManagedServerForProject', () => {
       active: false,
       scope: 'disabled-global',
       canToggle: false,
-      pluginDisabled: false,
-    })
-
-    const pluginOff = makeServer({ id: 'plugin:acme:tools', name: 'tools', source: 'plugin' })
-    expect(
-      classifyManagedServerForProject(pluginOff, PROJECT_A, { pluginDisabled: true }),
-    ).toMatchObject({
-      active: false,
-      scope: 'disabled-global',
-      canToggle: false,
-      pluginDisabled: true,
     })
   })
 })

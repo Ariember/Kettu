@@ -298,8 +298,6 @@ export interface AgentManagerDeps extends DriverOverrides {
   settings(): HostSettings
   /** The gateways the agents' own configurations name; a test may leave them out. */
   gateways?: Pick<AgentGateways, 'offered' | 'view'>
-  /** Whether a plugin looks at tools before they run; a test may leave it out. */
-  toolPlugins?(): boolean
   /** The folder hidden sessions run in: the reports' and the one that reads the options. */
   reportsDir: string
   /** `<userData>/agents`, where package agents are installed. */

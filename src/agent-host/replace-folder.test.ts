@@ -16,7 +16,6 @@ import type { MarketServer } from '@shared/marketplace'
 import { emptyThemeTweak } from '@shared/theme-tweaks'
 import { BUILTIN_THEME_ID } from '@shared/themes'
 import {
-  readPluginThemes,
   readThemeFolder,
   readThemeSources,
   readThemeTweaksFolder,
@@ -226,13 +225,11 @@ describe('what replaces its folders this way', () => {
     const dir = path.join(root, 'themes')
     const tweaksDir = path.join(root, 'theme-tweaks')
     const sourcesFile = path.join(root, 'theme-sources.json')
-    const pluginFile = path.join(root, 'plugin-themes.json')
     const store = new ThemeStore(
       await readThemeFolder(dir),
       await readThemeSources(sourcesFile),
-      await readPluginThemes(pluginFile),
       BUILTIN_THEME_ID,
-      { dir, tweaksDir, sourcesFile, pluginFile, select: () => {}, changed: () => {} },
+      { dir, tweaksDir, sourcesFile, select: () => {}, changed: () => {} },
     )
     const themeId = BUILTIN_THEME_ID
     const apply = (cssText: string) =>

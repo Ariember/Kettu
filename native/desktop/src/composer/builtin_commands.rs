@@ -1,6 +1,6 @@
 //! Upstream-aligned local builtin slash commands (`/btw` and `/swarm board`).
 //! Builtins are injected only when the active live session supports them,
-//! shadow same-name agent commands while qualifying same-name user/plugin
+//! shadow same-name agent commands while qualifying same-name user
 //! commands, and are intercepted locally on submit so they never leak to the
 //! main model.
 
@@ -95,30 +95,11 @@ pub(crate) fn builtin_commands(caps: BuiltinCaps, t: Theme) -> Vec<LiveCommand> 
     list
 }
 
-fn plugin_qualifier(label: &str) -> String {
-    let slug: String = label
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let trimmed = slug.trim_matches('-');
-    if trimmed.is_empty() {
-        "plugin".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
 /// Merges local builtins ahead of loaded Kettu/agent commands using upstream
 /// `slash-list.ts` precedence:
 /// - Builtin commands take the name over agent commands of the same name.
-/// - Same-name Kettu user/plugin file commands stay listed under a qualified name
-///   (`user:<name>` or `<plugin>:<name>`).
+/// - Same-name Kettu user file commands stay listed under a qualified name
+///   (`user:<name>`).
 pub(crate) fn merge_with_builtins(
     commands: &[LiveCommand],
     caps: BuiltinCaps,
@@ -150,18 +131,6 @@ pub(crate) fn merge_with_builtins(
                     cmd.name.to_string()
                 } else {
                     format!("user:{}", cmd.name)
-                };
-                out.push(LiveCommand {
-                    command: SharedString::from(format!("/{qualified}")),
-                    name: SharedString::from(qualified),
-                    ..cmd.clone()
-                });
-            }
-            CommandSource::Plugin(label) => {
-                let qualified = if cmd.name.contains(':') {
-                    cmd.name.to_string()
-                } else {
-                    format!("{}:{}", plugin_qualifier(label), cmd.name)
                 };
                 out.push(LiveCommand {
                     command: SharedString::from(format!("/{qualified}")),
@@ -402,13 +371,20 @@ mod tests {
     }
 
     #[test]
-    fn builtin_merge_shadows_agent_and_qualifies_user_or_plugin_collisions() {
+    fn builtin_merge_shadows_agent_and_qualifies_user_collisions() {
         let t = test_theme();
         let loaded = vec![
             cmd("btw", CommandSource::User),
-            cmd("btw", CommandSource::Plugin("Quick Pack".into())),
             cmd("btw", CommandSource::Agent(Some("Claude Code".into()))),
             cmd("compact", CommandSource::Agent(Some("Claude Code".into()))),
+            LiveCommand {
+                command: SharedString::from("/github:review-pr"),
+                name: SharedString::from("github:review-pr"),
+                description: SharedString::from("MCP skill"),
+                input_hint: None,
+                kind: CommandKind::Skill,
+                source: CommandSource::Agent(Some("Claude Code".into())),
+            },
         ];
         let merged = merge_with_builtins(
             &loaded,
@@ -428,8 +404,8 @@ mod tests {
                 ("swarm board", true),
                 ("btw", true),
                 ("user:btw", false),
-                ("quick-pack:btw", false),
                 ("compact", false),
+                ("github:review-pr", false),
             ]
         );
     }

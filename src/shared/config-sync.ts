@@ -13,7 +13,6 @@ export const CONFIG_SYNC_DOMAINS = [
   'mcp',
   'workflows',
   'commands-roles',
-  'plugins',
   'optional',
   'memory',
   'secrets',
@@ -256,7 +255,7 @@ export interface SyncConflictCopy {
 }
 
 /** 新机需要经过本地确认门禁的可执行资产类别。 */
-export type PendingExecutableKind = 'mcp_stdio' | 'plugin_code' | 'workflow'
+export type PendingExecutableKind = 'mcp_stdio' | 'workflow'
 
 /** 可执行资产门禁的审批状态。 */
 export type PendingExecutableStatus = 'pending' | 'approved' | 'rejected'
@@ -503,7 +502,6 @@ export const CONFIG_SYNC_CORE_DOMAINS = [
   'mcp',
   'workflows',
   'commands-roles',
-  'plugins',
   'memory',
   'secrets',
   'hosts-network',
@@ -545,11 +543,7 @@ export type SyncBackendUnavailableReason =
 export interface ConfigSyncBackendOption {
   id: string
   name: string
-  kind: 'official' | 'own-relay' | 'plugin'
-  /** 当 `kind === 'plugin'` 时指向提供该存储后端的已安装插件 ID。 */
-  pluginId?: string
-  /** Changes with the settings and secrets of the plugin. */
-  settingsRevision?: number
+  kind: 'official' | 'own-relay'
   description?: string
   requiresPro?: boolean
   /** 为 `true` 时在后端选择器中以禁用态展示，不可切换至该后端。 */
@@ -744,7 +738,7 @@ export interface ConfigSyncApi {
   onChange(listener: (state: ConfigSyncState) => void): () => void
 }
 
-/** Placeholder sync account ID used in local (unauthenticated / cloud-off) mode with self-hosted or plugin backends. */
+/** Placeholder sync account ID used in local (unauthenticated / cloud-off) mode with self-hosted relay backends. */
 export const LOCAL_SYNC_ACCOUNT_ID = '__local__'
 
 /** 官方默认云端密文存储后端 ID。 */
@@ -779,16 +773,6 @@ export function isOwnRelaySyncBackendId(backendId: string): boolean {
 /** 云同步设置页三种视图形态：开启态 / 首次引导态 / 未登录（需登录或选后端）引导态。 */
 export type SyncPageMode = 'active' | 'onboarding' | 'free'
 
-/** Free / 未登录态下「自选存储后端插件」行的交互状态摘要。 */
-export interface FreePluginBackendRowState {
-  /** 是否至少已安装一个第三方同步存储后端插件。 */
-  hasInstalledPlugins: boolean
-  /** 所有已安装的 `kind === 'plugin'` 存储后端列表。 */
-  pluginBackends: ConfigSyncBackendOption[]
-  /** 下拉选择控件当前匹配的插件后端 ID（未选中或原插件已卸载时为空串以显示占位提示）。 */
-  selectedBackendId: string
-}
-
 /** 面向后端选择控件的存储后端选项结构。 */
 export interface SyncBackendSelectOption {
   value: string
@@ -797,24 +781,12 @@ export interface SyncBackendSelectOption {
   disabled?: boolean
 }
 
-/** 判断当前是否已选定一个已安装且可用的第三方插件存储后端。 */
-export function isUsingPluginSyncBackend(state: ConfigSyncState | null): boolean {
-  if (!state) return false
-  return (
-    state.backendId !== OFFICIAL_SYNC_BACKEND_ID &&
-    !isOwnRelaySyncBackendId(state.backendId) &&
-    state.availableBackends.some(
-      (item) => item.id === state.backendId && item.kind === 'plugin' && !item.disabled,
-    )
-  )
-}
-
 /** Returns whether the state's currently configured `backendId` is installed and available. */
 export function isConfiguredSyncBackendAvailable(state: ConfigSyncState | null): boolean {
   if (!state) return false
   if (state.backendId === OFFICIAL_SYNC_BACKEND_ID) return true
   if (isOwnRelaySyncBackendId(state.backendId)) return isUsingOwnRelaySyncBackend(state)
-  return isUsingPluginSyncBackend(state)
+  return false
 }
 
 /** Returns whether an available self-hosted relay sync backend (`'own-relay'` or `'own-relay:<id>'`) is active. */
@@ -828,14 +800,6 @@ export function isUsingOwnRelaySyncBackend(state: ConfigSyncState | null): boole
     return state.availableBackends.some((item) => item.kind === 'own-relay' && !item.disabled)
   }
   return false
-}
-
-/** 列出当前已安装的第三方同步存储后端插件选项。 */
-export function listInstalledPluginBackends(
-  state: ConfigSyncState | null,
-): ConfigSyncBackendOption[] {
-  if (!state) return []
-  return state.availableBackends.filter((item) => item.kind === 'plugin')
 }
 
 /** Structured error code thrown by enableFresh when this device already has a sync master key. */
@@ -989,12 +953,7 @@ export function resolveSyncHandoffDialogView(
 /** Resolves the sync settings page mode strictly from keyInitialized once a backend is available. */
 export function resolveSyncPageMode(state: ConfigSyncState | null): SyncPageMode {
   if (!state) return 'onboarding'
-  if (
-    state.plan === 'pro' ||
-    state.plan === 'free' ||
-    isUsingOwnRelaySyncBackend(state) ||
-    isUsingPluginSyncBackend(state)
-  ) {
+  if (state.plan === 'pro' || state.plan === 'free' || isUsingOwnRelaySyncBackend(state)) {
     return state.keyInitialized ? 'active' : 'onboarding'
   }
   return 'free'
@@ -1009,20 +968,7 @@ export function shouldShowSyncRelayPushRow(state: ConfigSyncState | null): boole
   return resolveSyncPageMode(state) === 'active'
 }
 
-/** 推导未登录态下「自选存储后端」行应展示引导还是后端选择器。 */
-export function resolveFreePluginBackendRowState(
-  state: ConfigSyncState | null,
-): FreePluginBackendRowState {
-  const pluginBackends = listInstalledPluginBackends(state)
-  const matched = state ? pluginBackends.find((item) => item.id === state.backendId) : undefined
-  return {
-    hasInstalledPlugins: pluginBackends.length > 0,
-    pluginBackends,
-    selectedBackendId: matched?.id ?? '',
-  }
-}
-
-/** 判断引导态是否应展示存储后端选择行（存在自建 Relay 或第三方插件后端时展示）。 */
+/** 判断引导态是否应展示存储后端选择行（存在自建 Relay 后端时展示）。 */
 export function shouldShowOnboardingBackendRow(state: ConfigSyncState | null): boolean {
   if (!state) return false
   return (
@@ -1031,7 +977,7 @@ export function shouldShowOnboardingBackendRow(state: ConfigSyncState | null): b
   )
 }
 
-/** 构造存储后端下拉选择控件的选项列表（支持全部后端或仅第三方插件后端）。 */
+/** 构造存储后端下拉选择控件的选项列表。 */
 export function buildSyncBackendOptions(
   state: ConfigSyncState | null,
   labels: {
@@ -1040,11 +986,9 @@ export function buildSyncBackendOptions(
     ownRelayOption?: string
     ownRelayUnavailableHints?: Partial<Record<SyncBackendUnavailableReason, string>>
   },
-  options?: { pluginsOnly?: boolean },
 ): SyncBackendSelectOption[] {
   if (!state) return []
-  const source = options?.pluginsOnly ? listInstalledPluginBackends(state) : state.availableBackends
-  return source.map((backend) => {
+  return state.availableBackends.map((backend) => {
     if (backend.id === OFFICIAL_SYNC_BACKEND_ID) {
       return {
         value: backend.id,
@@ -1091,7 +1035,6 @@ export type SyncActionErrorTarget =
   | 'reset-vault'
   | 'onboarding-hero'
   | 'free-hero'
-  | 'free-plugin-backend'
   | 'dialog-gate'
   | 'dialog-key'
   | 'dialog-conflict'
@@ -1113,7 +1056,6 @@ export function resolveSyncActionErrorTarget(
   if (action === 'reset-vault') return 'reset-vault'
   if (action === 'enable-fresh') return 'onboarding-hero'
   if (action === 'set-backend:own-relay') return 'free-hero'
-  if (action === 'set-backend:plugin') return 'free-plugin-backend'
   if (action === 'resolve-gate') return 'dialog-gate'
   if (
     action === 'restore-code' ||

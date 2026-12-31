@@ -33,7 +33,6 @@ import {
   type SignedReleaseManifest,
 } from '@shared/native-plugins'
 import type { PluginRecallList } from '@shared/plugin-recalls'
-import type { PluginSlotKey } from '@shared/plugin-slot-key'
 import { PortRequestError } from '@shared/port-rpc'
 import type { Platform } from '@shared/platform'
 import { protocolBridgeFile, type ProtocolBridgeFailureCode } from '@shared/protocol-bridge'
@@ -884,10 +883,6 @@ export class LiveNative {
         this.options.onIslandOpen?.(target)
       },
       updateStatus: () => this.options.updateStatus?.() ?? null,
-      pluginLines: () =>
-        Object.entries(this.settings.snapshot().appearance.pluginSlots)
-          .filter(([, shown]) => shown)
-          .map(([key]) => key as PluginSlotKey),
       noticeAction: (action) => {
         this.options.onIslandNoticeAction?.(action)
       },

@@ -135,13 +135,8 @@ impl Workbench {
     /// external MCP servers and external agent Skills.
     pub(crate) fn open_market_import_agents(&mut self, cx: &mut Context<Self>) {
         self.ensure_live_market_loaded(cx);
-        self.discard_modal_plugin_preview_quiet(cx);
-        self.live_market.install.modal_mode = None;
         self.release_wizard_unpacked_local_quiet(cx);
         self.live_market.install.wizard.clear_results();
-        self.live_market.install.wizard.pending_plugins.clear();
-        self.live_market.install.wizard.plugin_batch_total = 0;
-        self.live_market.install.wizard.plugin_batch_index = 0;
         self.live_market.install.wizard.tab = None;
 
         self.live_market.install.agent_import.close();

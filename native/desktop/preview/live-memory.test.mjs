@@ -161,63 +161,6 @@ export async function verifyLiveMemory(MemoryService, PortRequestError, PreviewE
                 },
               ],
               importable: 2,
-              providers: {
-                defaultBackend: 'builtin',
-                layerOverrides: { bot: 'plugin:p0123456789ab:ext' },
-              },
-              availableBackends: [
-                {
-                  id: 'plugin:p0123456789ab:ext',
-                  pluginId: 'p0123456789ab',
-                  backendId: 'ext',
-                  name: 'External Cloud',
-                  layers: ['global', 'project'],
-                  capabilities: {
-                    semanticSearch: true,
-                    write: true,
-                    update: true,
-                    delete: true,
-                    sessionContext: true,
-                  },
-                  state: 'needs_setup',
-                  statusText: `Missing key ${SECRET}`,
-                },
-              ],
-              layers: {
-                global: {
-                  backendId: 'builtin',
-                  overridden: false,
-                  state: 'ready',
-                  capabilities: {
-                    semanticSearch: false,
-                    write: true,
-                    update: true,
-                    delete: true,
-                    sessionContext: true,
-                  },
-                },
-                project: {
-                  backendId: 'plugin:p0123456789ab:ext',
-                  overridden: true,
-                  state: 'needs_setup',
-                  capabilities: {
-                    semanticSearch: true,
-                    write: true,
-                    update: true,
-                    delete: true,
-                    sessionContext: true,
-                  },
-                  error: `API token invalid: ${SECRET}`,
-                  statusText: `Config path ${SECRET}`,
-                },
-                bot: {
-                  backendId: 'plugin:p0123456789ab:ext',
-                  overridden: true,
-                  state: 'error',
-                  capabilities: null,
-                  error: `Bot leak ${SECRET}`,
-                },
-              },
             }
           }
           case 'memory.query': {
@@ -301,25 +244,6 @@ export async function verifyLiveMemory(MemoryService, PortRequestError, PreviewE
             if (params.undo === 'abc123456-11111111') return 'changed'
             return 'gone'
           }
-          case 'memory.backendStatus': {
-            if (params.backendId === 'builtin') {
-              return {
-                backendId: 'builtin',
-                state: 'ready',
-                healthy: true,
-                summary: 'Local Markdown store ready',
-                counts: { global: globalStore.size, project: 1, bot: 0 },
-              }
-            }
-            return {
-              backendId: params.backendId,
-              state: 'error',
-              healthy: false,
-              summary: `Bearer ${SECRET}`,
-              quota: { used: 42, limit: 100 },
-              error: `Upstream auth failed: ${SECRET}`,
-            }
-          }
           default:
             throw new Error(`Unexpected method: ${method}`)
         }
@@ -340,6 +264,7 @@ export async function verifyLiveMemory(MemoryService, PortRequestError, PreviewE
     [[], 'invalid_request'],
     [{}, 'invalid_request'],
     [{ action: 'setProviders' }, 'unsupported_op'],
+    [{ action: 'configureProvider', layer: 'default', backend: 'builtin' }, 'unsupported_op'],
     [{ action: 'import' }, 'unsupported_op'],
     [{ action: 'overview', extra: 1 }, 'unexpected_field'],
     [{ action: 'query', scope: { layer: 'bot', botId: 'bot-1' } }, 'operation_restricted'],
@@ -439,14 +364,14 @@ export async function verifyLiveMemory(MemoryService, PortRequestError, PreviewE
       'invalid_request',
     ],
     [{ action: 'undo', undos: [] }, 'invalid_request'],
-    [{ action: 'backendStatus', backendId: 'invalid id!' }, 'invalid_request'],
+    [{ action: 'backendStatus', backendId: 'builtin' }, 'unsupported_op'],
   ]) {
     const before = calls.length
     await assert.rejects(() => service.handle(2, 1, bad), { name: 'PreviewError', code })
     assert.equal(calls.length, before, `Rejected input must not call host: ${JSON.stringify(bad)}`)
   }
 
-  // 2. Overview filters unauthorized projects, strips bot layer & raw plugin error/status secrets.
+  // 2. Overview filters unauthorized projects and projects only built-in overview fields.
   const ov = await service.handle(2, 2, { action: 'overview' })
   const ovJson = JSON.stringify(ov)
   assert.ok(!ovJson.includes(SECRET), 'Overview leaked secret')
@@ -455,19 +380,13 @@ export async function verifyLiveMemory(MemoryService, PortRequestError, PreviewE
   assert.equal(ov.enabled, true)
   assert.equal(ov.importable, 2)
   assert.equal(ov.globalCount, 3)
+  assert.equal(ov.globalEntries.length, 3)
   assert.deepEqual(
     ov.projects.map((p) => p.path),
     [AUTHORIZED_PROJECT, SECOND_PROJECT],
   )
-  assert.equal(ov.layers.global.backendId, 'builtin')
-  assert.equal(ov.layers.global.state, 'ready')
-  assert.equal(ov.layers.project.external, true)
-  assert.equal(ov.layers.project.backendName, 'External Cloud')
-  assert.equal(ov.layers.project.state, 'needs_setup')
-  assert.equal(ov.layers.bot.backendId, 'plugin:p0123456789ab:ext')
-  assert.equal(ov.layers.bot.state, 'error')
-  assert.equal('error' in ov.layers.project, false, 'Raw plugin error must not be exposed')
-  assert.equal('error' in ov.layers.bot, false, 'Raw bot plugin error must not be exposed')
+  assert.equal('routing' in ov, false, 'Overview must not expose plugin routing')
+  assert.equal('layers' in ov, false, 'Overview must not expose plugin layer statuses')
 
   // 3. Query supports search + pagination and projects only whitelisted entry fields.
   const page1 = await service.handle(0, 3, {
@@ -530,10 +449,10 @@ export async function verifyLiveMemory(MemoryService, PortRequestError, PreviewE
     sessionDirectory: { has: (key) => key === 'known-session' },
     port: {
       async request(_method, params) {
-        if (params?.id === 'plugin-fact') {
+        if (params?.id === 'legacy-fact') {
           return makeEntry({
-            id: 'plugin-fact',
-            source: { agentId: null, sessionId: 'plugin:p0123456789ab' },
+            id: 'legacy-fact',
+            source: { agentId: null, sessionId: `legacy-unlisted-${SECRET}` },
           })
         }
         return makeEntry({ source: { agentId: 'codex', sessionId: 'known-session' } })
@@ -547,14 +466,15 @@ export async function verifyLiveMemory(MemoryService, PortRequestError, PreviewE
   })
   assert.equal(attribution.entry.sourceSessionId, 'known-session')
   assert.equal(attribution.entry.sourceKind, 'agent')
-  const pluginWritten = await linked.handle(1, 61, {
+  const legacyEntry = await linked.handle(1, 61, {
     action: 'get',
     scope: { layer: 'global' },
-    id: 'plugin-fact',
+    id: 'legacy-fact',
   })
-  assert.equal(pluginWritten.entry.sourceAgentId, null)
-  assert.equal(pluginWritten.entry.sourceSessionId, undefined)
-  assert.equal(pluginWritten.entry.sourceKind, 'plugin')
+  assert.equal(legacyEntry.entry.sourceAgentId, null)
+  assert.equal(legacyEntry.entry.sourceSessionId, undefined)
+  assert.equal(legacyEntry.entry.sourceKind, 'user')
+  assert.ok(!JSON.stringify(legacyEntry).includes(SECRET))
   await linked.close()
 
   const missing = await service.handle(1, 7, {
@@ -698,7 +618,7 @@ export async function verifyLiveMemory(MemoryService, PortRequestError, PreviewE
   assert.equal(enabled, false)
   assert.deepEqual(calls.slice(beforeToggle), [['memory.setEnabled', { enabled: false }]])
 
-  // 8b. memory.undo supports single and grouped plugin-forgotten undo tokens.
+  // 8b. memory.undo supports single and batched built-in undo tokens.
   const undoOne = await service.handle(0, 181, {
     action: 'undo',
     undo: 'abc123456-deadbeef',
@@ -708,7 +628,14 @@ export async function verifyLiveMemory(MemoryService, PortRequestError, PreviewE
   assert.equal(undoOne.undo, 'abc123456-deadbeef')
   assert.deepEqual(undoOne.results, [{ undo: 'abc123456-deadbeef', status: 'undone' }])
 
-  const undoBatch = await service.handle(0, 182, {
+  const undoGone = await service.handle(0, 182, {
+    action: 'undo',
+    undo: 'abc123456-99999999',
+  })
+  assert.equal(undoGone.status, 'gone')
+  assert.deepEqual(undoGone.results, [{ undo: 'abc123456-99999999', status: 'gone' }])
+
+  const undoBatch = await service.handle(0, 183, {
     action: 'undo',
     undos: ['abc123456-deadbeef', 'abc123456-11111111', 'abc123456-deadbeef'],
   })
@@ -717,29 +644,6 @@ export async function verifyLiveMemory(MemoryService, PortRequestError, PreviewE
     { undo: 'abc123456-deadbeef', status: 'undone' },
     { undo: 'abc123456-11111111', status: 'changed' },
   ])
-
-  // 8c. memory.backendStatus probes health, counts, and quota without leaking secrets.
-  const builtinStatus = await service.handle(0, 183, {
-    action: 'backendStatus',
-    backendId: 'builtin',
-  })
-  assert.equal(builtinStatus.action, 'backendStatus')
-  assert.equal(builtinStatus.healthy, true)
-  assert.equal(builtinStatus.state, 'ready')
-  assert.equal(builtinStatus.summary, 'Local Markdown store ready')
-  assert.equal(builtinStatus.counts.project, 1)
-  assert.equal(builtinStatus.hasError, false)
-
-  const extStatus = await service.handle(0, 184, {
-    action: 'backendStatus',
-    backendId: 'plugin:p0123456789ab:ext',
-  })
-  assert.ok(!JSON.stringify(extStatus).includes(SECRET), 'backendStatus must not leak secrets')
-  assert.equal(extStatus.healthy, false)
-  assert.equal(extStatus.state, 'error')
-  assert.equal(extStatus.summary, undefined, 'Summary containing secret is stripped')
-  assert.deepEqual(extStatus.quota, { used: 42, limit: 100 })
-  assert.equal(extStatus.hasError, true)
 
   // 9. Host error never leaks secrets.
   failOverview = true
@@ -755,8 +659,6 @@ export async function verifyLiveMemory(MemoryService, PortRequestError, PreviewE
   failOverview = false
 
   // The settings-specific calls must never turn the Bot switch into a Bot entry API.
-  const partial = 'plugin:p0123456789ab:partial'
-  const full = 'plugin:p0123456789ab:full'
   const metadata = {
     enabled: false,
     botEnabled: true,
@@ -766,25 +668,7 @@ export async function verifyLiveMemory(MemoryService, PortRequestError, PreviewE
       { path: SECOND_PROJECT, name: 'Second repo', count: 1 },
       { path: UNAUTHORIZED_PROJECT, name: SECRET, count: 1 },
     ],
-    providers: { defaultBackend: 'builtin' },
-    availableBackends: [
-      {
-        id: partial,
-        name: 'Personal notes',
-        pluginId: 'p0123456789ab',
-        state: 'ready',
-        layers: ['global'],
-        statusText: SECRET,
-      },
-      {
-        id: full,
-        name: 'All notes',
-        pluginId: 'p0123456789ab',
-        state: 'ready',
-        layers: ['global', 'project', 'bot'],
-        error: SECRET,
-      },
-    ],
+    importable: 1,
   }
   const scanSource = {
     agentId: 'codex',
@@ -797,7 +681,6 @@ export async function verifyLiveMemory(MemoryService, PortRequestError, PreviewE
     ],
   }
   const applied = []
-  const writes = []
   const settings = new MemoryService({
     ...ctx,
     port: {
@@ -808,10 +691,6 @@ export async function verifyLiveMemory(MemoryService, PortRequestError, PreviewE
           case 'memory.setBotEnabled':
             metadata.botEnabled = params.enabled
             return
-          case 'memory.setProviders':
-            writes.push(params)
-            metadata.providers = params
-            return params
           case 'memory.list':
             assert.ok(authorizedProjects.has(params.scope.project))
             return [makeEntry({ updatedAt: params.scope.project === SECOND_PROJECT ? 4 : 2 })]
@@ -834,7 +713,8 @@ export async function verifyLiveMemory(MemoryService, PortRequestError, PreviewE
   const submit = (data) => settings.handle(1, 42, data)
   const initial = await submit({ action: 'overview' })
   assert.equal(initial.botEnabled, true)
-  assert.equal(initial.routing.backends.length, 2)
+  assert.equal('routing' in initial, false)
+  assert.equal('layers' in initial, false)
   assert.ok(!JSON.stringify(initial).includes(SECRET))
   await assert.rejects(submit({ action: 'setBotEnabled', enabled: false, confirmed: false }), {
     code: 'invalid_request',
@@ -854,32 +734,6 @@ export async function verifyLiveMemory(MemoryService, PortRequestError, PreviewE
     [AUTHORIZED_PROJECT],
   )
 
-  const change = (layer, backend, other = {}) =>
-    submit({
-      action: 'configureProvider',
-      layer,
-      backend,
-      previous: metadata.providers,
-      ...other,
-    })
-  await change('default', partial)
-  assert.deepEqual(writes.at(-1), {
-    defaultBackend: 'builtin',
-    layerOverrides: { global: partial },
-  })
-  await assert.rejects(change('bot', partial), { code: 'operation_restricted' })
-  await assert.rejects(change('global', null, { previous: initial.routing.providers }), {
-    code: 'conflict',
-  })
-  await assert.rejects(change('default', 'plugin:p0123456789ab:missing'), { code: 'not_found' })
-  assert.equal(writes.length, 1)
-  await change('default', full)
-  assert.deepEqual(writes.at(-1), { defaultBackend: full, layerOverrides: { global: partial } })
-  await change('global', null)
-  assert.deepEqual(writes.at(-1), { defaultBackend: full })
-  for (const layer of ['bot', 'project', 'global']) await change(layer, 'builtin', { reset: true })
-  assert.deepEqual(writes.at(-1), { defaultBackend: 'builtin' })
-
   const reviewed = await submit({ action: 'scanImport' })
   assert.ok(!JSON.stringify(reviewed).includes(SECRET))
   assert.equal(reviewed.groups.length, 1)
@@ -893,9 +747,6 @@ export async function verifyLiveMemory(MemoryService, PortRequestError, PreviewE
   scanSource.entries[0].title = 'Different preference'
   await assert.rejects(apply(reviewed.scan, [0]), { code: 'conflict' })
   const secondScan = await submit({ action: 'scanImport' })
-  metadata.layers = { global: { state: 'ready', capabilities: { write: false } } }
-  await assert.rejects(apply(secondScan.scan, [0]), { code: 'operation_restricted' })
-  delete metadata.layers
   assert.equal(applied.length, 0)
   const imported = await apply(secondScan.scan, [0])
   assert.ok(!JSON.stringify(imported).includes(SECRET))
@@ -906,31 +757,14 @@ export async function verifyLiveMemory(MemoryService, PortRequestError, PreviewE
   await assert.rejects(apply(secondScan.scan, [0]), { code: 'conflict' })
   await settings.close()
 
-  // 10. Push events `memory.changed` and `memory.forgotten` emit safely and stop after close.
+  // 10. Push event `memory.changed` emits safely and stops after close.
   emitted.length = 0
   service.receive({ type: 'memory.changed' })
-  service.receive({
-    type: 'memory.forgotten',
-    plugin: 'Notes Plugin',
-    title: 'Old fact',
-    undo: 'abc123456-deadbeef',
-  })
-  service.receive({
-    type: 'memory.forgotten',
-    plugin: 'Bad',
-    title: 'Invalid undo',
-    undo: '../bad',
-  })
   service.receive({ type: 'projects.changed', projects: [] })
-  assert.equal(emitted.length, 2)
+  assert.equal(emitted.length, 1)
   assert.equal(emitted[0].id, 0)
   assert.equal(emitted[0].data.event, 'changed')
   assert.ok(emitted[0].data.revision > toggled.revision)
-  assert.equal(emitted[1].id, 0)
-  assert.equal(emitted[1].data.event, 'forgotten')
-  assert.equal(emitted[1].data.plugin, 'Notes Plugin')
-  assert.equal(emitted[1].data.title, 'Old fact')
-  assert.equal(emitted[1].data.undo, 'abc123456-deadbeef')
 
   await service.close()
   emitted.length = 0

@@ -289,6 +289,26 @@ export async function verifyMarketServers({
                 error: null,
               }
             case 'market.communityListing': {
+              if (params?.id === 'legacyag23' || params?.id === 'legacypl23') {
+                return {
+                  state: 'listed',
+                  listing: {
+                    id: params.id,
+                    handle: 'acme',
+                    slug: 'legacy-plugin',
+                    name: 'Legacy Plugin',
+                    kind: params.id === 'legacyag23' ? 'agent-plugin' : 'plugin',
+                    description: 'Retired plugin listing',
+                    visibility: 'public',
+                    official: false,
+                    version: '1.0.0',
+                    installs: 5,
+                    updatedAt: '2026-06-15T00:00:00Z',
+                  },
+                  server: makeCommunityPage().server,
+                  bundle: null,
+                }
+              }
               if (params?.id === 'bun234567a') {
                 return {
                   state: 'listed',
@@ -981,6 +1001,21 @@ export async function verifyMarketServers({
     assert.equal(afterDisconnect.status?.connectionState, 'disconnected')
 
     // 7. Community listing detail -> install -> checkUpdate -> update.
+    for (const legacyId of ['legacyag23', 'legacypl23']) {
+      await assert.rejects(
+        () => svc.handle(0, 23, { action: 'servers.community', listingId: legacyId }),
+        { code: 'operation_restricted' },
+      )
+      await assert.rejects(
+        () =>
+          svc.handle(0, 231, {
+            action: 'servers.installCommunity',
+            listingId: legacyId,
+            agents: 'all',
+          }),
+        { code: 'operation_restricted' },
+      )
+    }
     const commDetail = await svc.handle(0, 24, {
       action: 'servers.community',
       listingId: 'abcdefgh23',

@@ -9,6 +9,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use kettu_host_core::transport::transfer::{
+    INBOX_META_SUFFIX, INBOX_PART_PREFIX, INBOX_PART_SUFFIX, MAX_COLLISION_ATTEMPTS,
+    finalize_sha256_hex, format_collision_filename, is_valid_transfer_id, join_single_child_name,
+    normalize_sha256_hex, validate_inbox_filename as core_validate_inbox_filename,
+};
 use napi::Status;
 use napi::bindgen_prelude::{Env, Error, PromiseRaw, Result, Uint8Array};
 use napi_derive::napi;
@@ -16,22 +21,18 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::file_io::platform::{
-    EntryKind, EntryMetadata, fstat_file, lstat_path, os_error_code, read_bytes_at,
+    EntryKind, EntryMetadata, fstat_file, lstat_path, move_file_new, os_error_code, read_bytes_at,
 };
 use crate::file_io::read::open_resolved_file;
 use crate::file_io::write::{close_file, open_exclusive_file, unique_hex_token};
 use crate::host_paths::path_key;
 
-use super::upload::format_collision_filename;
-use super::{DEFAULT_CHUNK_BYTES, FileWorker, TransferError, canonicalize_strip, parse_safe_u64};
-use crate::file_io::platform::move_file_new;
+use super::{
+    DEFAULT_CHUNK_BYTES, FileWorker, TransferError, canonicalize_strip, parse_safe_u64,
+    transfer_error_from_io, transfer_error_into_napi,
+};
 
-const INBOX_PART_PREFIX: &str = ".kettu-drop-";
-const INBOX_PART_SUFFIX: &str = ".part";
-const INBOX_META_SUFFIX: &str = ".part.json";
 const FILE_MODE: u32 = 0o600;
-const MAX_COLLISION_ATTEMPTS: usize = 10_000;
-const MAX_FILENAME_UTF8_BYTES: usize = 255;
 const MAX_SIDECAR_BYTES: u64 = 16 * 1024;
 const MAX_DEVICE_ID_BYTES: usize = 256;
 const SIDECAR_VERSION: u32 = 1;
@@ -58,13 +59,13 @@ impl InboxError {
         if os_error_code(err) == "ELOOP" {
             return Self::Symlink("Refusing to follow symbolic link inside inbox");
         }
-        Self::Transfer(TransferError::from_io(err, detail))
+        Self::Transfer(transfer_error_from_io(err, detail))
     }
 
     fn into_napi(self) -> Error {
         // Error strings cross N-API and may reach logs or remote peers; never include paths or data.
         match self {
-            Self::Transfer(err) => err.into_napi(),
+            Self::Transfer(err) => transfer_error_into_napi(err),
             Self::InvalidFilename(msg) => {
                 Error::from_reason(format!("INBOX_INVALID_FILENAME: {msg}"))
             }
@@ -158,114 +159,8 @@ fn now_epoch_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-fn is_valid_transfer_id(id: &str) -> bool {
-    let bytes = id.as_bytes();
-    if bytes.is_empty() || bytes.len() > 128 || id.contains("..") {
-        return false;
-    }
-    if !bytes[0].is_ascii_alphanumeric() {
-        return false;
-    }
-    bytes
-        .iter()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
-fn is_windows_reserved_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name);
-    let lower = stem.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "con"
-            | "prn"
-            | "aux"
-            | "nul"
-            | "com1"
-            | "com2"
-            | "com3"
-            | "com4"
-            | "com5"
-            | "com6"
-            | "com7"
-            | "com8"
-            | "com9"
-            | "lpt1"
-            | "lpt2"
-            | "lpt3"
-            | "lpt4"
-            | "lpt5"
-            | "lpt6"
-            | "lpt7"
-            | "lpt8"
-            | "lpt9"
-    )
-}
-
-fn has_forbidden_chars(text: &str) -> bool {
-    text.chars().any(|ch| {
-        let code = ch as u32;
-        code < 0x20
-            || code == 0x7f
-            || matches!(
-                ch,
-                '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}'
-            )
-    })
-}
-
 fn validate_inbox_filename(raw: &str) -> InboxResult<String> {
-    if raw.is_empty() || has_forbidden_chars(raw) {
-        return Err(InboxError::InvalidFilename(
-            "Inbox filename is invalid or unsafe",
-        ));
-    }
-    if raw.contains('/') || raw.contains('\\') {
-        return Err(InboxError::InvalidFilename(
-            "Inbox filename must not contain directory separators",
-        ));
-    }
-    let bytes = raw.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return Err(InboxError::InvalidFilename(
-            "Inbox filename must not contain drive prefixes",
-        ));
-    }
-    if raw.trim() != raw {
-        return Err(InboxError::InvalidFilename(
-            "Inbox filename must not have leading or trailing whitespace",
-        ));
-    }
-    if raw == "." || raw == ".." || raw.ends_with('.') {
-        return Err(InboxError::InvalidFilename(
-            "Inbox filename is invalid or unsafe",
-        ));
-    }
-    if raw
-        .bytes()
-        .any(|b| matches!(b, b'<' | b'>' | b':' | b'"' | b'|' | b'?' | b'*'))
-    {
-        return Err(InboxError::InvalidFilename(
-            "Inbox filename contains forbidden characters",
-        ));
-    }
-    if is_windows_reserved_name(raw) || raw.starts_with(INBOX_PART_PREFIX) {
-        return Err(InboxError::InvalidFilename(
-            "Inbox filename is reserved or forbidden",
-        ));
-    }
-    if raw.len() > MAX_FILENAME_UTF8_BYTES {
-        return Err(InboxError::InvalidFilename(
-            "Inbox filename exceeds maximum UTF-8 byte length",
-        ));
-    }
-    Ok(raw.to_string())
-}
-
-fn normalize_sha256(raw: &str) -> InboxResult<String> {
-    if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(TransferError::InvalidArg("sha256 must be a 64-character hex digest").into());
-    }
-    Ok(raw.to_ascii_lowercase())
+    core_validate_inbox_filename(raw).map_err(InboxError::InvalidFilename)
 }
 
 fn validate_offer(
@@ -279,7 +174,7 @@ fn validate_offer(
         return Err(TransferError::InvalidArg("Invalid inbox transferId").into());
     }
     let safe_filename = validate_inbox_filename(&filename)?;
-    let normalized_sha = normalize_sha256(&sha256)?;
+    let normalized_sha = normalize_sha256_hex(&sha256)?;
     if device_id.is_empty() || device_id.len() > MAX_DEVICE_ID_BYTES || device_id.contains('\0') {
         return Err(TransferError::InvalidArg("Invalid inbox deviceId").into());
     }
@@ -293,26 +188,9 @@ fn validate_offer(
 }
 
 fn join_single_child(real_root: &Path, name: &str) -> InboxResult<PathBuf> {
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains('\0')
-    {
-        return Err(InboxError::PathEscape(
-            "Target path escaped inbox root directory",
-        ));
-    }
-    let candidate = real_root.join(name);
-    if candidate.parent() != Some(real_root)
-        || candidate.file_name().and_then(|s| s.to_str()) != Some(name)
-    {
-        return Err(InboxError::PathEscape(
-            "Target path escaped inbox root directory",
-        ));
-    }
-    Ok(candidate)
+    join_single_child_name(real_root, name).ok_or(InboxError::PathEscape(
+        "Target path escaped inbox root directory",
+    ))
 }
 
 fn part_and_meta_paths(real_root: &Path, transfer_id: &str) -> InboxResult<(PathBuf, PathBuf)> {
@@ -520,16 +398,6 @@ fn safe_remove_regular_file(path: &Path, expected_file_id: Option<(u64, u64)>) {
         return;
     }
     let _ = fs::remove_file(path);
-}
-
-fn sha256_to_hex(hasher: Sha256) -> String {
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    hex
 }
 
 fn probe_inbox_sync(root_dir: &str, offer: ValidatedOffer) -> InboxResult<NativeInboxProbeResult> {
@@ -846,7 +714,7 @@ impl InboxReceiverState {
             return Err(InboxError::from_io(&err, "Failed to close inbox part file"));
         }
 
-        let actual_sha256 = sha256_to_hex(hasher);
+        let actual_sha256 = finalize_sha256_hex(hasher);
         if actual_sha256 != self.offer.sha256 {
             self.closed = true;
             safe_remove_regular_file(&self.part_path, self.part_file_id);
@@ -941,7 +809,7 @@ impl InboxReceiverState {
         self.closed = true;
         if let Some(file) = self.file.take() {
             close_file(file)
-                .map_err(|err| TransferError::from_io(&err, "Failed to close inbox part file"))?;
+                .map_err(|err| transfer_error_from_io(&err, "Failed to close inbox part file"))?;
         }
         Ok(())
     }
@@ -1018,14 +886,14 @@ impl NativeInboxReceiver {
         data: Uint8Array,
     ) -> Result<PromiseRaw<'env, f64>> {
         if self.inner.file.is_cancelled() {
-            return Err(TransferError::Closed.into_napi());
+            return Err(transfer_error_into_napi(TransferError::Closed));
         }
         let current = self.inner.bytes_written.load(Ordering::Acquire);
         if current
             .checked_add(data.len() as u64)
             .is_none_or(|n| n > self.inner.declared_size)
         {
-            return Err(TransferError::SizeOverflow.into_napi());
+            return Err(transfer_error_into_napi(TransferError::SizeOverflow));
         }
         let bytes = data.as_ref().to_vec();
         let inner = Arc::clone(&self.inner);
@@ -1071,7 +939,7 @@ pub fn transfer_inbox_probe<'env>(
         options.size_bytes,
         "sizeBytes must be a non-negative safe integer",
     )
-    .map_err(TransferError::into_napi)?;
+    .map_err(transfer_error_into_napi)?;
     let offer = validate_offer(
         options.transfer_id,
         options.filename,
@@ -1105,12 +973,12 @@ pub fn transfer_inbox_open<'env>(
         options.size_bytes,
         "sizeBytes must be a non-negative safe integer",
     )
-    .map_err(TransferError::into_napi)?;
+    .map_err(transfer_error_into_napi)?;
     let expected_resume_offset = parse_safe_u64(
         options.expected_resume_offset,
         "expectedResumeOffset must be a non-negative safe integer",
     )
-    .map_err(TransferError::into_napi)?;
+    .map_err(transfer_error_into_napi)?;
     let offer = validate_offer(
         options.transfer_id,
         options.filename,
@@ -1156,9 +1024,7 @@ mod tests {
     }
 
     fn sha256_hex(bytes: &[u8]) -> String {
-        let mut hasher = Sha256::new();
-        hasher.update(bytes);
-        sha256_to_hex(hasher)
+        kettu_host_core::transport::transfer::sha256_hex(bytes)
     }
 
     fn offer_for(

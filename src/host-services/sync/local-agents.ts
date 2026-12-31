@@ -1,7 +1,7 @@
 // Settings that name one agent, while that agent is an account added on this computer. Sync leaves
 // them out of what it sends; here they stay as chosen until the account is removed.
 
-import { isDefaultAgent, pluginAgent, type AgentId } from '@shared/agents'
+import { isDefaultAgent, type AgentId } from '@shared/agents'
 import type { PortableClientPrefsItem, PortableSettingKey } from './provider'
 import { sameValue, settingDefaults, type SettingRecord } from './settings-merge'
 
@@ -48,8 +48,6 @@ function localAgentOf(value: unknown): string | null {
 }
 
 function isPresent(settings: Record<string, unknown>, agentId: string): boolean {
-  // Settings do not list the agents of plugins.
-  if (pluginAgent(agentId)) return true
   const added = settings['addedAgents']
   // Without a list there is no telling that it was removed.
   return !Array.isArray(added) || added.some((agent) => isRecord(agent) && agent['id'] === agentId)

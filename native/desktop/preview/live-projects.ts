@@ -26,7 +26,6 @@ import {
 } from '@shared/git'
 import { skillTitle, specRuns, type MarketServer, type MarketSkill } from '@shared/marketplace'
 import { buildProjectSkillSummary, toggleSkillForProject } from '@shared/project-skill-view'
-import { pluginItem } from '@shared/plugins'
 import { PortRequestError } from '@shared/port-rpc'
 import {
   buildProjectMcpSummary,
@@ -1110,7 +1109,20 @@ export class ProjectDirectory {
     )
   }
 
-  catalog(projects: Project[], previous?: ReadonlyMap<string, string>) {
+  archivedHandles(): import('./live-sidecar').ArchivedHandles {
+    return Object.fromEntries(
+      [...this.archived.values()].map(({ path, archivedAt, handle }) => [
+        path,
+        [archivedAt, handle],
+      ]),
+    )
+  }
+
+  catalog(
+    projects: Project[],
+    previous?: ReadonlyMap<string, string>,
+    archived?: import('./live-sidecar').ArchivedHandles,
+  ) {
     const seen = new Set<string>()
     return projects.flatMap((project) => {
       if (!project.path || !isAbsolutePath(project.path, this.hostPlatform)) {
@@ -1119,7 +1131,18 @@ export class ProjectDirectory {
       const key = projectKey(project.path, this.hostPlatform)
       if (seen.has(key)) throw new PreviewError('conflict')
       seen.add(key)
-      if (project.archivedAt != null) return []
+      if (project.archivedAt != null) {
+        const saved =
+          archived && Object.hasOwn(archived, project.path) ? archived[project.path] : null
+        if (saved && saved[0] === project.archivedAt && validNonNegInt(project.archivedAt)) {
+          this.archived.set(key, {
+            path: project.path,
+            archivedAt: project.archivedAt,
+            handle: saved[1],
+          })
+        }
+        return []
+      }
       const row = this.track(project)
       const handle = previous?.get(project.path)
       if (row.handle && handle) row.handle = handle
@@ -2662,28 +2685,10 @@ export class ProjectsService {
       }
     }
     const skills = await readSkills()
-    const disabled = new Set<string>()
-    let unknownPlugins = false
-    if (skills?.some((skill) => pluginItem(skill.id))) {
-      try {
-        const { plugins } = await this.ctx.port.request('plugins.list', undefined)
-        for (const plugin of plugins) {
-          if (plugin.enabled === false) disabled.add(plugin.id)
-        }
-      } catch (error) {
-        if (!isUnknownMethodError(error) && errorCodeOf(error) !== 'forbidden')
-          throw mapHostError(error)
-        unknownPlugins = true
-      }
-    }
     const summarize = (items: readonly MarketSkill[]) =>
       buildProjectSkillSummary({
-        skills: items,
+        skills: items.filter((skill) => skill.source !== 'plugin'),
         projectPath: target.path,
-        isPluginDisabled: (id) => {
-          const plugin = pluginItem(id)
-          return plugin !== null && (unknownPlugins || disabled.has(plugin.pluginId))
-        },
       })
     const changed = (items: readonly MarketSkill[]): MarketSkill[] => {
       assertActive()
@@ -2722,14 +2727,14 @@ export class ProjectsService {
     const summary = summarize(latest ?? [])
     const managed = summary.managed
       .slice(0, MAX_PROJECT_SKILLS)
-      .map(({ skill, active, scope, canToggle, pluginDisabled }) => ({
+      .map(({ skill, active, scope, canToggle }) => ({
         id: skill.id,
         title: sanitizeBrowseLabel(skillTitle(skill), ''),
         description: sanitizeBrowseLabel(skill.description, ''),
         active,
         scope,
         canToggle,
-        pluginDisabled,
+        pluginDisabled: false,
       }))
     // Project-owned skills are read-only. A switch in the library does not change the files.
     let own: { name: string; description: string; folder: string }[] | undefined
@@ -2850,34 +2855,10 @@ export class ProjectsService {
     if (this.closed) throw new PreviewError('operation_restricted')
     if (!servers) return { managed: [], managedSupported: false }
 
-    const disabledPlugins = new Set<string>()
-    try {
-      const { plugins } = await this.ctx.port.request('plugins.list', undefined)
-      if (Array.isArray(plugins)) {
-        for (const plugin of plugins) {
-          if (
-            plugin &&
-            typeof plugin === 'object' &&
-            plugin.enabled === false &&
-            typeof plugin.id === 'string'
-          ) {
-            disabledPlugins.add(plugin.id)
-          }
-        }
-      }
-    } catch {
-      // Older hosts or restricted scopes may omit plugins.list; treat all plugins as enabled.
-    }
-    if (this.closed) throw new PreviewError('operation_restricted')
-
     const summary = buildProjectMcpSummary({
-      servers,
+      servers: servers.filter((server) => server.source !== 'plugin'),
       projectPath: targetPath,
       declared,
-      isPluginDisabled: (serverId) => {
-        const ref = pluginItem(serverId)
-        return ref !== null && disabledPlugins.has(ref.pluginId)
-      },
     })
     const managed: SafeProjectManagedMcpServer[] = summary.managed
       .slice(0, MAX_DECLARED_MCP)
@@ -2893,7 +2874,7 @@ export class ProjectsService {
           active: item.active,
           scope: item.scope,
           canToggle: item.canToggle,
-          pluginDisabled: item.pluginDisabled,
+          pluginDisabled: false,
         }
       })
     return { managed, managedSupported: true }

@@ -503,32 +503,6 @@ pub(crate) fn stage(
         .map(|pct| SharedString::from(format!("{pct}%")))
         .unwrap_or_else(|| SharedString::from(t.tr("Fit", "适应")));
     let more_open = ws.stage_menu_open;
-    let preview_menu_open = ws.preview_menu_open;
-    let active_session_id = this
-        .sessions
-        .get(this.active)
-        .and_then(|s| s.live.session_key())
-        .map(str::to_owned);
-    let ext_key = crate::files_live::preview_extension_key(&rel_path_owned);
-    let preview_entries = crate::files_live::match_file_preview_entries(
-        this.plugin_slots("file.preview"),
-        &rel_path_owned,
-        is_agent_tab,
-        doc.is_some(),
-    );
-    let is_binary_doc = matches!(doc, Some(Document::Binary { .. }));
-    let chosen_preview_key = this
-        .live_files
-        .plugin_slots
-        .preview_choices
-        .get(&ext_key)
-        .map(String::as_str);
-    let shown_plugin_preview = crate::files_live::resolve_file_preview_choice(
-        &preview_entries,
-        chosen_preview_key,
-        is_binary_doc,
-    )
-    .cloned();
 
     let header = row()
         .flex_none()
@@ -648,10 +622,9 @@ pub(crate) fn stage(
                     .child(t.tr("Saving…", "正在保存…")),
             )
         })
-        .when(
-            markdown || is_mermaid || (static_html && shown_plugin_preview.is_none()),
-            |d| d.child(mode_toggle(index, preview, static_html, t, cx)),
-        )
+        .when(markdown || is_mermaid || static_html, |d| {
+            d.child(mode_toggle(index, preview, static_html, t, cx))
+        })
         .when_some(change_status, |d, status| {
             d.child(diff_view::live_change_badge(status, t))
         })
@@ -906,15 +879,6 @@ pub(crate) fn stage(
         .when(local_actions && valid_ref_path, |d| {
             d.child(stage_menu::trigger(index, StageMenu::Editors, ws, t, cx))
         })
-        .when(!preview_entries.is_empty(), |d| {
-            d.child(media_view::preview_choice_trigger(
-                index,
-                shown_plugin_preview.as_ref(),
-                preview_menu_open,
-                t,
-                cx,
-            ))
-        })
         .child(stage_menu::trigger(index, StageMenu::More, ws, t, cx));
     let key_path = path.clone();
     let drop_folder = parent_folder(path).to_owned();
@@ -946,18 +910,6 @@ pub(crate) fn stage(
     }
     if let Some(review_pop) = review_view::review_composer_card(this, index, path, t, cx) {
         stage = stage.child(review_pop);
-    }
-    if preview_menu_open && !preview_entries.is_empty() {
-        stage = stage.child(media_view::preview_choice_menu(
-            media_view::FilePreviewMenuCtx {
-                index,
-                ext_key: ext_key.clone(),
-                entries: preview_entries,
-                shown_key: shown_plugin_preview.as_ref().map(|e| e.key.clone()),
-            },
-            t,
-            cx,
-        ));
     }
     if more_open {
         stage = stage.child(stage_menu::overlay(
@@ -1008,24 +960,6 @@ pub(crate) fn stage(
             t,
             cx,
         ));
-    }
-    if let Some(plugin_entry) = shown_plugin_preview {
-        return stage
-            .child(media_view::plugin_file_preview_stage(
-                media_view::FilePreviewStageCtx {
-                    row: this.active,
-                    project_root,
-                    path: path.clone(),
-                    session_id: active_session_id,
-                    entry: plugin_entry,
-                    revision: crate::files_live::file_preview_revision(doc),
-                    size: crate::files_live::document_byte_size(doc),
-                    is_text: text.is_some(),
-                },
-                t,
-                cx,
-            ))
-            .when_some(dock, |d, dock| d.child(dock));
     }
     if !is_agent_tab && let Some(kind) = doc.and_then(crate::files_live::viewer::Kind::for_document)
     {

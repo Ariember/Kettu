@@ -7,7 +7,6 @@ import type { PullRequest } from '@shared/git'
 import type { PullRequestDiscussionComment } from '@shared/git-discussions'
 import { isOtherHostMethod } from '@shared/host-sessions'
 import type { GitServiceApi } from '../git/api'
-import { HOST_FUNCTIONS } from '../../plugin-host/host-functions'
 import { startTestHost, TestPort, type TestHost } from '../testing/harness'
 
 vi.setConfig({ testTimeout: 60_000 })
@@ -109,10 +108,6 @@ describe('merging a pull request', () => {
     })
     expect(merges).toEqual([])
   })
-
-  it('is no function of a plugin', () => {
-    expect(Object.keys(HOST_FUNCTIONS).filter((name) => /merge/i.test(name))).toEqual([])
-  })
 })
 
 describe('answering and resolving PR discussions', () => {
@@ -161,9 +156,5 @@ describe('answering and resolving PR discussions', () => {
       port.request('git.resolvePullRequestDiscussion', resolveParams),
     ).rejects.toMatchObject({ code: 'forbidden' })
     expect(discussionWrites).toEqual([])
-  })
-
-  it('is no function of a plugin', () => {
-    expect(Object.keys(HOST_FUNCTIONS).filter((name) => /discussion/i.test(name))).toEqual([])
   })
 })

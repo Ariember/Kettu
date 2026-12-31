@@ -2896,15 +2896,8 @@ export class DshConnection implements AgentConnection {
         { id: OPTION.reject, name: t('dsh.permission.reject'), kind: 'reject_once' as const },
       ],
     }
-    // 会话已切到完全访问（含正在运行的回合与已启动原生子代理）时自动放行，但先遵守 PLUG-7 插件预检。
+    // 会话已切到完全访问（含正在运行的回合与已启动原生子代理）时自动放行。
     if (!session.plan && session.preset === 'danger-full-access') {
-      if (target.hasPermissionPlugins?.() && target.checkPermissionPlugin) {
-        const denied = await target.checkPermissionPlugin(request, signal)
-        if (denied !== null) {
-          const picked = optionAnswer(denied)
-          return picked === 'cancelled' ? 'cancelled' : 'rejected'
-        }
-      }
       return 'allowed-once'
     }
     proc.openApprovals++

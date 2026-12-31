@@ -140,9 +140,6 @@ import {
   BROWSER_FEATURE,
   IMAGE_REFS_FEATURE,
   PATCH_IMAGE_REFS_FEATURE,
-  PLUGIN_AGENTS_FEATURE,
-  PLUGIN_FRAMES_FEATURE,
-  PLUGIN_PAGES_FEATURE,
   MAX_PACE_MS,
   MIN_PROTOCOL_VERSION,
   PROTOCOL_VERSION,
@@ -564,7 +561,7 @@ export interface HostClientOptions {
   ownKey?(): Promise<string | null>
   /** Local ports owned by Kettu itself that browser forwards must never bind directly. */
   isForwardPortReserved?(port: number): boolean
-  /** Whether the client holds any active user/plugin forward tunnels to `hostId`. */
+  /** Whether the client holds any active user forward tunnels to `hostId`. */
   hasActiveHostTunnels?(hostId: string): boolean
   /** Optional override converting an SSH route's idle policy to ms, for deterministic tests. */
   sshIdleTimeoutMs?(route: SshRoute): number
@@ -6011,9 +6008,6 @@ export class HostClient {
         TOOL_OUTPUT_APPEND_FEATURE,
         STRUCTURED_DIFF_FEATURE,
         RESPONSE_STREAM_FEATURE,
-        PLUGIN_PAGES_FEATURE,
-        PLUGIN_FRAMES_FEATURE,
-        PLUGIN_AGENTS_FEATURE,
         ...(this.options.relay?.regions ? [REGIONS_CHANNEL_FEATURE] : []),
       ],
     }
@@ -6688,7 +6682,7 @@ export class HostClient {
     this.links.get(id)?.sshIdlePolicyChanged()
   }
 
-  /** Whether `hostId` has active Data Lane streams or active client/plugin forward tunnels. */
+  /** Whether `hostId` has active Data Lane streams or active client forward tunnels. */
   hasActiveDataWork(hostId: string): boolean {
     if ((this.dataLanes.getActiveLane(hostId)?.activeStreams ?? 0) > 0) return true
     if (this.options.hasActiveHostTunnels?.(hostId)) return true

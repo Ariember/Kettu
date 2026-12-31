@@ -13,7 +13,7 @@ Oinas 桌面版的开发进度和后续计划。部分功能沿用上游 Kettu�
 - Diff、Git 状态和 Pull Request，回复里的 GitHub 引用，标签页里的文件面板，每个会话自己的终端，以及 Agent 能操作的内置浏览器
 - Artifacts：带版本的网页、文档、幻灯片和画布，Agent 会读的留言，导出成 Word 和 PowerPoint，以及发布到 kettu.page 的页面，可以只有自己能看、凭访问码看或公开
 - 会话旁边的移动设备，你和 Agent 都能操作；打开之后的 Computer use
-- Routines，带每个账号套餐额度的用量和费用，管理插件、Skills、MCP 服务器和工作流的 Marketplace，以及什么都能搜的命令面板
+- Routines，带每个账号套餐额度的用量和费用，管理 Skills、MCP 服务器和工作流的 Marketplace，以及什么都能搜的命令面板
 - 随处可用：任何浏览器打开 app.kettu.sh 经 Kettu 中继连回电脑，在你自己的网络里不用账号，另一台电脑上的 Kettu，经 SSH 加进来的开发机，全部端到端加密
 - iPhone 和 iPad 应用，正在 [TestFlight 公开测试](https://testflight.apple.com/join/zsbFyAPQ)
 - 浅色和深色模式，主题，简体中文和英文，以及从应用里发送问题报告
@@ -54,18 +54,17 @@ Oinas 桌面版的开发进度和后续计划。部分功能沿用上游 Kettu�
 
 - [x] 在回合运行时展示思考量估算和实测生成速度。思考量估算不计入计费用量。
 - [x] 使用深浅两套主题预览图表页面，支持按页批注/跳转并将所选页面导出为 SVG 或 Mermaid。
-- [x] 完成会话提醒、移动项目、机器人分组、交互式工作流提问、Diff 面板左右分栏与上下处改动步进、Windows 默认系统字体（`Segoe UI`，可切回 `Inter`）、Git 快捷键组与新同步 Windows 设置项（`close-window`、`effort-translated`、`plugin-kinds`、`toolbar-pin`、`notifications.subSessions`、`remoteDesktop.shareClipboard`）的原生操作入口。
+- [x] 完成会话提醒、移动项目、机器人分组、交互式工作流提问、Diff 面板左右分栏与上下处改动步进、Windows 默认系统字体（`Segoe UI`，可切回 `Inter`）、Git 快捷键组与新同步 Windows 设置项（`close-window`、`effort-translated`、`toolbar-pin`、`notifications.subSessions`、`remoteDesktop.shareClipboard`）的原生操作入口。
 
 **桌面集成**
 
-- [x] [插件系统](native/desktop/preview/live-plugin-system.ts)。Windows 端通过原生工作进程处理全局快捷键与通知回调。
 - [x] [文件预览](native/desktop/src/files_live/viewer.rs)。项目文件标签页支持播放和拖动进度，音视频上限为 128 MiB。PDF.js 可逐页渲染不超过 25 MB 的 PDF，包括扫描页。保留原有的波形、文件信息和文本预览。
-- [ ] HTML 交互。Windows 已将离线 WebView2 交互卡、插件页面和文件预览嵌入会话或面板。实机联调还需核对键盘焦点、滚动、尺寸变化和弹层遮挡。
-- [ ] 视觉细节。Bot 对话标签支持横向滚动，插件市场的列表页已收窄。还需在 Windows 下对照中英文、明暗主题和宽窄窗口中的市场、Bot 对话、设置与工作台字体、动画和焦点。
+- [ ] HTML 交互。Windows 已将离线 WebView2 交互卡和文件预览嵌入会话或面板。实机联调还需核对键盘焦点、滚动、尺寸变化和弹层遮挡。
+- [ ] 视觉细节。Bot 对话标签支持横向滚动，市场的列表页已收窄。还需在 Windows 下对照中英文、明暗主题和宽窄窗口中的市场、Bot 对话、设置与工作台字体、动画和焦点。
 
 **已有实现，尚待实机人工确认**
 
-- [ ] 插件市场。早期隔离环境跑通过公开下载、安装、运行、停用、卸载和重启。技能、MCP 和工作流的安装状态与管理入口、远端目录设置、插件升级和登录发布仍需实机确认。不适配市场主题和 Bot 头像包。
+- [ ] 扩展市场。技能、MCP 和工作流的安装状态与管理入口、远端目录设置和登录发布仍需实机确认。不适配市场主题和 Bot 头像包。
 - [ ] Bot。早期跑过本地渠道配置、记忆、项目和重启流程。逐项目授权、只读限制、两台电脑上同名 Bot 的 `@` 转交、附件传输、失败清理、断线重连和真实渠道双向收发仍需实机确认。
 - [ ] 其他服务。云账号登录与同步、SSH 和中继工作区、设备串流与控制、桌面共享、睡眠唤醒、作品导出、Git 子仓库、MCP、工作流和定时任务需在最终版本对接真实环境确认。
 - [x] Windows 自动化构建与测试状态。Windows 端已通过 Rust（`native/host-kernel`、`native/desktop` 的 `fmt`/`clippy`/`test`/`build`）、TypeScript（`lint`、`format:check`、`typecheck`、`test:unit`、`test:integration`、`build:services`）及 GPUI 桌面预览回归套件（`preview/verify.mjs` 含提醒、项目迁移、Bot 分组、工作流问答与图表）。视觉矩阵与 NSIS 安装包打包留待发布前验证。

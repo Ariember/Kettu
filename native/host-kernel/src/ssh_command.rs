@@ -8,16 +8,14 @@ use std::time::Duration;
 
 use crate::process_status::{exit_signal, os_error_code};
 use crate::ssh::ssh_client;
+use kettu_host_core::transport::ssh::{BoundedOutput, READ_CHUNK_BYTES, clamp_master_fd_grace_ms};
 use napi::bindgen_prelude::{Buffer, Env, Error, PromiseRaw, Result};
 use napi_derive::napi;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
-const DEFAULT_MASTER_FD_GRACE_MS: u32 = 250;
-const MAX_MASTER_FD_GRACE_MS: u32 = 30_000;
 const KILL_REAP_GRACE: Duration = Duration::from_millis(150);
-const READ_CHUNK_BYTES: usize = 8 * 1024;
 
 #[napi(object)]
 pub struct SshCommandRequest {
@@ -125,37 +123,17 @@ pub fn create_ssh_command_cancel() -> SshCommandCancel {
     }
 }
 
-struct BoundedOutput {
-    bytes: Vec<u8>,
-    limit: usize,
-    truncated: bool,
-}
-
-impl BoundedOutput {
-    fn new(limit: usize) -> Self {
-        Self {
-            bytes: Vec::new(),
-            limit,
-            truncated: false,
-        }
-    }
-
-    fn append(&mut self, chunk: &[u8]) {
-        let available = self.limit - self.bytes.len();
-        self.bytes
-            .extend_from_slice(&chunk[..available.min(chunk.len())]);
-        self.truncated |= chunk.len() > available;
-    }
-
-    async fn read(&mut self, pipe: &mut (impl AsyncRead + Unpin)) -> Result<bool> {
-        let mut buf = [0; READ_CHUNK_BYTES];
-        let n = pipe
-            .read(&mut buf)
-            .await
-            .map_err(|_| Error::from_reason("SSH command output read failed"))?;
-        self.append(&buf[..n]);
-        Ok(n > 0)
-    }
+async fn read_bounded(
+    output: &mut BoundedOutput,
+    pipe: &mut (impl AsyncRead + Unpin),
+) -> Result<bool> {
+    let mut buf = [0; READ_CHUNK_BYTES];
+    let n = pipe
+        .read(&mut buf)
+        .await
+        .map_err(|_| Error::from_reason("SSH command output read failed"))?;
+    output.append(&buf[..n]);
+    Ok(n > 0)
 }
 
 async fn execute_command(
@@ -184,10 +162,7 @@ async fn execute_command(
     let (mut timed_out, mut cancelled) = (false, false);
     let mut status = None;
     let mut deadline = Instant::now() + Duration::from_millis(request.timeout_ms.into());
-    let grace = request
-        .master_fd_grace_ms
-        .unwrap_or(DEFAULT_MASTER_FD_GRACE_MS)
-        .min(MAX_MASTER_FD_GRACE_MS);
+    let grace = clamp_master_fd_grace_ms(request.master_fd_grace_ms);
 
     // Read both pipes while waiting. A ControlPersist master may inherit them,
     // so waiting for EOF after a successful exit also needs a deadline.
@@ -205,8 +180,8 @@ async fn execute_command(
                 status = Some(exit.map_err(|_| Error::from_reason("SSH process wait failed"))?);
                 deadline = Instant::now() + Duration::from_millis(grace.into());
             }
-            next = output.read(&mut stdout), if reading_stdout => reading_stdout = next?,
-            next = diagnostics.read(&mut stderr), if reading_stderr => reading_stderr = next?,
+            next = read_bounded(&mut output, &mut stdout), if reading_stdout => reading_stdout = next?,
+            next = read_bounded(&mut diagnostics, &mut stderr), if reading_stderr => reading_stderr = next?,
         }
     }
     if status.is_none() {

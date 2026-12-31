@@ -30,7 +30,6 @@ export type NotificationEvent =
       level?: 'near' | 'reached' | 'reset'
     }
   | { event: 'update'; stage: DesktopUpdateNoticeStage }
-  | { event: 'plugin'; plugin: string }
 
 /** How long a plan-limit notice with the same account/window key and level counts as repeated. */
 export const PLAN_LIMIT_REPEAT_MS = 30 * 60_000
@@ -38,7 +37,6 @@ export const PLAN_LIMIT_REPEAT_MS = 30 * 60_000
 const MAX_SEEN_PLAN_LIMITS = 64
 const MAX_NOTIFIED_UPDATES = 64
 const MAX_VERSION_CHARS = 64
-const MAX_PLUGIN_LABEL_CHARS = 48
 
 function sanitizeVersion(value: unknown): string | null {
   if (typeof value !== 'string') return null
@@ -51,19 +49,6 @@ function sanitizeVersion(value: unknown): string | null {
     return null
   }
   return trimmed
-}
-
-function sanitizePluginName(value: unknown): string | null {
-  if (typeof value !== 'string') return null
-  const cleaned = value
-    .replace(/[\p{Cc}\u202a-\u202e\u2066-\u2069\ud800-\udfff]/gu, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-  if (cleaned.length === 0) return null
-  const chars = Array.from(cleaned)
-  return chars.length <= MAX_PLUGIN_LABEL_CHARS
-    ? cleaned
-    : chars.slice(0, MAX_PLUGIN_LABEL_CHARS).join('').trim()
 }
 
 // Only signal a category, a navigable local id and a tone. Requests, credentials,
@@ -161,14 +146,6 @@ export class DesktopNotifications {
     }
     this.notifiedUpdates.add(clean)
     this.emit({ event: 'update', stage })
-    return true
-  }
-
-  /** Emits a sanitized plugin notification event without forwarding untrusted body/URL text. */
-  notifyPlugin(plugin: string): boolean {
-    const clean = sanitizePluginName(plugin)
-    if (!clean) return false
-    this.emit({ event: 'plugin', plugin: clean })
     return true
   }
 }

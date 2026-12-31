@@ -315,17 +315,12 @@ impl Workbench {
         if tab == Pane::Git && self.turn_review_title().is_some() {
             return self.theme.tr("Turn changes", "本轮改动").into();
         }
-        if tab == Pane::Plugin {
-            return self.active_plugin_pane_tab_label();
-        }
         tab.label(self.theme).into()
     }
 
     fn close_surface(&mut self, tab: Pane, window: &mut Window, cx: &mut Context<Self>) {
         if tab == Pane::Git && self.turn_review_title().is_some() {
             self.close_turn_review(cx);
-        } else if tab == Pane::Plugin && self.sessions[self.active].panel.plugin_panes.len() > 1 {
-            self.close_active_plugin_side_pane(window, cx);
         } else {
             self.close_panel_tab(tab, window, cx);
         }
@@ -1438,7 +1433,6 @@ mod tests {
             Pane::Devices,
             Pane::SideChat,
             Pane::Requests,
-            Pane::Plugin,
         ];
         assert_eq!(filter_visible_side_tabs(&all, false, false), all.to_vec());
         assert_eq!(
@@ -1450,7 +1444,6 @@ mod tests {
                 Pane::Diff,
                 Pane::SideChat,
                 Pane::Requests,
-                Pane::Plugin,
             ]
         );
         assert_eq!(
@@ -1461,7 +1454,6 @@ mod tests {
                 Pane::Diff,
                 Pane::SideChat,
                 Pane::Requests,
-                Pane::Plugin,
             ]
         );
     }

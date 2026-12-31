@@ -1,74 +1,19 @@
 //! The two memory sections have independent loading, paging and failure states.
-//! Provider and import operations are bound to the active service instance.
+//! Bot toggle and import operations are bound to the active service instance.
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeSet, HashSet},
     time::Duration,
 };
 
 use gpui::{Context, Window};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    MEMORY_PAGE_SIZE, MemoryEntry, MemoryLayerState, MemoryOverview, MemoryScope, MemoryView,
-    QueryResponse, State, preview::Preview,
+    MEMORY_PAGE_SIZE, MemoryEntry, MemoryOverview, MemoryScope, MemoryView, QueryResponse, State,
+    preview::Preview,
 };
 use crate::{Workbench, ui::Theme};
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct MemoryBackend {
-    pub(crate) id: String,
-    pub(crate) name: String,
-    pub(crate) plugin_id: String,
-    pub(crate) layers: Vec<String>,
-    pub(crate) state: MemoryLayerState,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct Providers {
-    pub(crate) default_backend: String,
-    #[serde(default)]
-    pub(crate) layer_overrides: BTreeMap<String, String>,
-}
-
-impl Default for Providers {
-    fn default() -> Self {
-        Self {
-            default_backend: "builtin".to_owned(),
-            layer_overrides: BTreeMap::new(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-pub(crate) struct Routing {
-    pub(crate) providers: Providers,
-    #[serde(default)]
-    pub(crate) backends: Vec<MemoryBackend>,
-}
-
-impl Routing {
-    pub(crate) fn backend(&self, id: &str) -> Option<&MemoryBackend> {
-        self.backends.iter().find(|backend| backend.id == id)
-    }
-
-    pub(crate) fn label(&self, id: &str, t: Theme) -> String {
-        if id == "builtin" {
-            return t.setting("memory.providers.builtinOption").to_owned();
-        }
-        self.backend(id)
-            .map(|backend| backend.name.clone())
-            .unwrap_or_else(|| id.rsplit(':').next().unwrap_or(id).to_owned())
-    }
-
-    pub(crate) fn configurable(&self) -> bool {
-        self.providers.default_backend != "builtin"
-            || !self.providers.layer_overrides.is_empty()
-            || !self.backends.is_empty()
-    }
-}
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub(crate) struct ProjectItem {
@@ -81,7 +26,6 @@ pub(crate) struct ProjectItem {
 struct AllEntries {
     items: Vec<ProjectItem>,
     query: String,
-    total: usize,
     has_more: bool,
 }
 
@@ -115,10 +59,6 @@ impl Scan {
 #[derive(Clone, Debug)]
 enum Change {
     Bot(bool),
-    Routing {
-        partial: Option<MemoryBackend>,
-        reset: Option<&'static str>,
-    },
     Import,
 }
 
@@ -142,12 +82,10 @@ struct ProjectQuery {
 pub(crate) struct Catalog {
     pub(crate) all_projects: bool,
     pub(crate) projects: Vec<ProjectItem>,
-    pub(crate) project_total: Option<usize>,
     pub(crate) project_loaded: bool,
     pub(crate) project_error: Option<String>,
     pub(crate) project_more: bool,
     pub(crate) expanded: bool,
-    pub(crate) per_layer: Option<bool>,
     pub(crate) import_open: bool,
     pub(crate) dialog_focus: Option<gpui::FocusHandle>,
     pub(crate) scan: Option<Scan>,
@@ -179,7 +117,6 @@ impl Catalog {
         self.invalidate_projects();
         self.projects.clear();
         self.project_more = false;
-        self.project_total = None;
         self.expanded = false;
     }
 
@@ -189,13 +126,7 @@ impl Catalog {
         self.global_keys.clear();
     }
 
-    fn merge_project_page(
-        &mut self,
-        mut items: Vec<ProjectItem>,
-        has_more: bool,
-        total: Option<usize>,
-        append: bool,
-    ) {
+    fn merge_project_page(&mut self, mut items: Vec<ProjectItem>, has_more: bool, append: bool) {
         if !append {
             self.projects.clear();
         }
@@ -208,7 +139,6 @@ impl Catalog {
         self.projects.extend(items);
         self.project_loaded = true;
         self.project_more = has_more;
-        self.project_total = total.or_else(|| append.then_some(self.project_total).flatten());
         self.project_error = None;
     }
 }
@@ -226,8 +156,6 @@ impl State {
         self.confirm_remove = None;
         self.detail_pending = None;
         self.mutation_pending = None;
-        self.backend_status_pending.clear();
-        self.backend_status_error = None;
         self.undo_pending = None;
         self.catalog.pending = None;
         self.catalog.scan_pending = None;
@@ -245,9 +173,6 @@ impl State {
         let Some(overview) = &self.overview else {
             return false;
         };
-        if overview.layers.global.external {
-            return false;
-        }
         let Some(entries) = &overview.global_entries else {
             return false;
         };
@@ -257,8 +182,6 @@ impl State {
             .filter(|entry| entry.matches(&needle))
             .cloned()
             .collect();
-        self.query_total = Some(entries.len());
-        self.query_mode = None;
         self.query_dirty = false;
         self.query_loaded = true;
         self.query_has_more = false;
@@ -269,7 +192,7 @@ impl State {
 
     fn project_result(&mut self, pending: &ProjectQuery, value: Value) -> Result<(), String> {
         let invalid = || "invalid_response".to_owned();
-        let (items, more, total) = match &pending.project {
+        let (items, more) = match &pending.project {
             Some(project) => {
                 let response: QueryResponse =
                     serde_json::from_value(value).map_err(|_| invalid())?;
@@ -289,14 +212,14 @@ impl State {
                         entry,
                     })
                     .collect();
-                (items, response.has_more, response.total)
+                (items, response.has_more)
             }
             None => {
                 let response: AllEntries = serde_json::from_value(value).map_err(|_| invalid())?;
                 if response.query != pending.query {
                     return Err(invalid());
                 }
-                (response.items, response.has_more, Some(response.total))
+                (response.items, response.has_more)
             }
         };
         let overview = self.overview.as_ref().ok_or_else(invalid)?;
@@ -306,8 +229,7 @@ impl State {
         {
             return Err(invalid());
         }
-        self.catalog
-            .merge_project_page(items, more, total, pending.append);
+        self.catalog.merge_project_page(items, more, pending.append);
         Ok(())
     }
 
@@ -329,14 +251,6 @@ impl MemoryEntry {
     }
 }
 
-fn layer_label(layer: &str, t: Theme) -> &'static str {
-    t.setting(match layer {
-        "global" => "memory.providers.layerShort.global",
-        "project" => "memory.providers.layerShort.project",
-        _ => "memory.providers.layerShort.bot",
-    })
-}
-
 fn change_notice(
     overview: &mut MemoryOverview,
     change: &Change,
@@ -351,32 +265,6 @@ fn change_notice(
             }
             overview.bot_enabled = Some(*enabled);
             Ok(None)
-        }
-        Change::Routing { partial, reset } => {
-            let routing = &mut overview.routing;
-            routing.providers =
-                serde_json::from_value(value["providers"].clone()).map_err(|_| invalid())?;
-            if let Some(layer) = reset {
-                return Ok(Some(
-                    t.setting("memory.degraded.switchedBuiltinToast")
-                        .replace("{{layer}}", layer_label(layer, t)),
-                ));
-            }
-            Ok(partial.as_ref().map(|backend| {
-                let layers = backend
-                    .layers
-                    .iter()
-                    .map(|l| layer_label(l, t))
-                    .collect::<Vec<_>>()
-                    .join(if t.zh { "和" } else { " and " });
-                t.setting("memory.providers.routedPartialToast")
-                    .replace("{{name}}", &backend.name)
-                    .replace("{{layers}}", &layers)
-                    .replace(
-                        "{{defaultName}}",
-                        &routing.label(&routing.providers.default_backend, t),
-                    )
-            }))
         }
         Change::Import => {
             let count = value["imported"].as_u64().ok_or_else(invalid)?;
@@ -470,7 +358,6 @@ impl Workbench {
             && memory.catalog.scan_error.is_none()
             && memory.catalog.scan_pending.is_none();
         let need_projects = !overview.projects.is_empty()
-            && overview.layers.project.is_ready()
             && !memory.catalog.project_loaded
             && !memory.catalog.loading_project()
             && memory.catalog.project_error.is_none();
@@ -493,9 +380,7 @@ impl Workbench {
             self.live_memory.catalog.all_projects = false;
             self.live_memory.selected_project = Some(project);
         } else {
-            if overview.layers.project.external
-                || !overview.projects.iter().any(|item| item.count != 0)
-            {
+            if !overview.projects.iter().any(|item| item.count != 0) {
                 return;
             }
             self.live_memory.catalog.all_projects = true;
@@ -581,32 +466,6 @@ impl Workbench {
         );
     }
 
-    pub(crate) fn set_memory_provider(
-        &mut self,
-        layer: &'static str,
-        backend: Option<String>,
-        reset: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(overview) = &self.live_memory.overview else {
-            return;
-        };
-        let partial = backend
-            .as_deref()
-            .and_then(|id| overview.routing.backend(id))
-            .filter(|backend| layer == "default" && backend.layers.len() < 3)
-            .cloned();
-        self.submit_memory_change(
-            Change::Routing {
-                partial,
-                reset: reset.then_some(layer),
-            },
-            json!({"action":"configureProvider","layer":layer,"backend":backend,
-                "reset":reset,"previous":overview.routing.providers}),
-            cx,
-        );
-    }
-
     fn submit_memory_change(&mut self, change: Change, payload: Value, cx: &mut Context<Self>) {
         if self.live_memory.mutation_busy() {
             return;
@@ -671,15 +530,6 @@ impl Workbench {
                     .and_then(|value| change_notice(overview, &pending.change, value, self.theme));
                 match outcome {
                     Ok(notice) => {
-                        if matches!(
-                            pending.change,
-                            Change::Routing {
-                                partial: Some(_),
-                                ..
-                            }
-                        ) {
-                            memory.catalog.per_layer = Some(true);
-                        }
                         memory.catalog.close_import();
                         memory.catalog.scan = None;
                         memory.catalog.scan_error = None;
