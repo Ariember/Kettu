@@ -117,6 +117,10 @@ pub(crate) enum ParsedRequest {
     },
     SaveToProject {
         id: String,
+        version: i64,
+        path: String,
+        sync: bool,
+        replace: bool,
     },
     StopSync {
         id: String,
@@ -125,12 +129,19 @@ pub(crate) enum ParsedRequest {
     },
     OfficeSummary {
         project_path: String,
+        path: String,
     },
     OpenOfficeFile {
         project_path: String,
+        path: String,
+        sync: bool,
     },
     SaveBack {
         id: String,
+        version: i64,
+        sync: Option<bool>,
+        ask: Option<bool>,
+        replace: bool,
     },
     InspectHtml {
         id: String,
@@ -172,6 +183,9 @@ pub(crate) enum ParsedRequest {
     },
     Export {
         id: String,
+        version: i64,
+        format: String,
+        sheet: Option<i64>,
     },
     Image {
         id: String,
@@ -180,13 +194,21 @@ pub(crate) enum ParsedRequest {
     },
     OpenFrame {
         id: String,
+        inline: bool,
+        prefer_static: bool,
+        version: Option<i64>,
+        path: Option<String>,
+        has_legacy_page: bool,
     },
     ReadFile {
         id: String,
         version: i64,
         path: String,
     },
-    Import,
+    Import {
+        path: String,
+        project: Option<String>,
+    },
     PrepareCapture {
         id: String,
     },
@@ -866,21 +888,18 @@ fn validate_export_format(val: Option<&Value>) -> Result<String, &'static str> {
     Ok(s.to_owned())
 }
 
-fn validate_export_sheet(val: Option<&Value>, format: &str) -> Result<(), &'static str> {
+fn validate_export_sheet(val: Option<&Value>, format: &str) -> Result<Option<i64>, &'static str> {
     let Some(v) = val else {
-        return Ok(());
+        return Ok(None);
     };
-    if v.is_null() {
-        return Ok(());
-    }
-    if format != "csv" {
+    if format != "csv" && format != "svg" && format != "mmd" {
         return Err("invalid_request");
     }
     let n = safe_i64(v).ok_or("invalid_request")?;
     if !(0..=255).contains(&n) {
         return Err("invalid_request");
     }
-    Ok(())
+    Ok(Some(n))
 }
 
 fn validate_legacy_page(val: Option<&Value>) -> Result<(), &'static str> {
@@ -1188,7 +1207,7 @@ pub(crate) fn parse_request(
                 ],
             )?;
             let id = parse_artifact_id_val(obj.get("id"))?;
-            let _version = parse_version_val(obj.get("version"))?;
+            let version = parse_version_val(obj.get("version"))?;
             let raw_path = obj
                 .get("path")
                 .and_then(Value::as_str)
@@ -1200,7 +1219,7 @@ pub(crate) fn parse_request(
             if project_file_problem(trimmed, &["md"]).is_some() {
                 return Err("invalid_path");
             }
-            let _sync = match obj.get("sync") {
+            let sync = match obj.get("sync") {
                 None => false,
                 Some(v) => v.as_bool().ok_or("invalid_request")?,
             };
@@ -1215,7 +1234,13 @@ pub(crate) fn parse_request(
             if confirm_replace == Some(false) && replace {
                 return Err("invalid_request");
             }
-            Ok(ParsedRequest::SaveToProject { id })
+            Ok(ParsedRequest::SaveToProject {
+                id,
+                version,
+                path: normalize_project_file(trimmed),
+                sync,
+                replace,
+            })
         }
         "stopSync" => {
             check_allowed_keys(obj, &["action", "id", "version", "projectFile", "confirm"])?;
@@ -1261,9 +1286,10 @@ pub(crate) fn parse_request(
             {
                 return Err("invalid_path");
             }
-            let _path = parse_office_file_path(obj.get("path"))?;
+            let path = parse_office_file_path(obj.get("path"))?;
             Ok(ParsedRequest::OfficeSummary {
                 project_path: raw_project.to_owned(),
+                path,
             })
         }
         "openOfficeFile" => {
@@ -1278,27 +1304,40 @@ pub(crate) fn parse_request(
             {
                 return Err("invalid_path");
             }
-            let _path = parse_office_file_path(obj.get("path"))?;
-            let _sync = obj
+            let path = parse_office_file_path(obj.get("path"))?;
+            let sync = obj
                 .get("sync")
                 .and_then(Value::as_bool)
                 .ok_or("invalid_request")?;
             Ok(ParsedRequest::OpenOfficeFile {
                 project_path: raw_project.to_owned(),
+                path,
+                sync,
             })
         }
         "saveBack" => {
             check_allowed_keys(obj, &["action", "id", "version", "sync", "ask", "replace"])?;
             let id = parse_artifact_id_val(obj.get("id"))?;
-            let _version = parse_version_val(obj.get("version"))?;
-            for key in ["sync", "ask", "replace"] {
-                if let Some(v) = obj.get(key)
-                    && !v.is_boolean()
-                {
-                    return Err("invalid_request");
-                }
-            }
-            Ok(ParsedRequest::SaveBack { id })
+            let version = parse_version_val(obj.get("version"))?;
+            let sync = match obj.get("sync") {
+                None => None,
+                Some(v) => Some(v.as_bool().ok_or("invalid_request")?),
+            };
+            let ask = match obj.get("ask") {
+                None => None,
+                Some(v) => Some(v.as_bool().ok_or("invalid_request")?),
+            };
+            let replace = match obj.get("replace") {
+                None => false,
+                Some(v) => v.as_bool().ok_or("invalid_request")?,
+            };
+            Ok(ParsedRequest::SaveBack {
+                id,
+                version,
+                sync,
+                ask,
+                replace,
+            })
         }
         "inspectHtml" => {
             check_allowed_keys(obj, &["action", "id", "version", "path"])?;
@@ -1446,10 +1485,15 @@ pub(crate) fn parse_request(
         "export" => {
             check_allowed_keys(obj, &["action", "id", "version", "format", "sheet"])?;
             let id = parse_artifact_id_val(obj.get("id"))?;
-            let _version = parse_version_val(obj.get("version"))?;
+            let version = parse_version_val(obj.get("version"))?;
             let format = validate_export_format(obj.get("format"))?;
-            validate_export_sheet(obj.get("sheet"), &format)?;
-            Ok(ParsedRequest::Export { id })
+            let sheet = validate_export_sheet(obj.get("sheet"), &format)?;
+            Ok(ParsedRequest::Export {
+                id,
+                version,
+                format,
+                sheet,
+            })
         }
         "image" => {
             check_allowed_keys(obj, &["action", "id", "version", "path"])?;
@@ -1473,28 +1517,29 @@ pub(crate) fn parse_request(
                     "legacyPage",
                 ],
             )?;
-            if let Some(v) = obj.get("inline")
-                && !v.is_boolean()
-            {
-                return Err("invalid_request");
-            }
-            if let Some(v) = obj.get("preferStatic")
-                && !v.is_boolean()
-            {
-                return Err("invalid_request");
-            }
+            let inline = match obj.get("inline") {
+                None => false,
+                Some(v) => v.as_bool().ok_or("invalid_request")?,
+            };
+            let prefer_static = match obj.get("preferStatic") {
+                None => false,
+                Some(v) => v.as_bool().ok_or("invalid_request")?,
+            };
             let id = parse_artifact_id_val(obj.get("id"))?;
-            if let Some(v) = obj.get("version") {
-                parse_version_val(Some(v))?;
-            }
-            if let Some(v) = obj.get("path")
-                && !v.is_null()
-            {
-                let s = v.as_str().ok_or("invalid_path")?;
-                if artifact_path_problem(s).is_some() {
-                    return Err("invalid_path");
+            let version = match obj.get("version") {
+                None => None,
+                Some(v) => Some(parse_version_val(Some(v))?),
+            };
+            let path = match obj.get("path") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let s = v.as_str().ok_or("invalid_path")?;
+                    if artifact_path_problem(s).is_some() {
+                        return Err("invalid_path");
+                    }
+                    Some(s.to_owned())
                 }
-            }
+            };
             if !matches!(
                 obj.get("theme").and_then(Value::as_str),
                 Some("light" | "dark")
@@ -1505,7 +1550,15 @@ pub(crate) fn parse_request(
                 return Err("invalid_request");
             }
             validate_legacy_page(obj.get("legacyPage"))?;
-            Ok(ParsedRequest::OpenFrame { id })
+            let has_legacy_page = obj.get("legacyPage").is_some_and(|v| !v.is_null());
+            Ok(ParsedRequest::OpenFrame {
+                id,
+                inline,
+                prefer_static,
+                version,
+                path,
+                has_legacy_page,
+            })
         }
         "readFile" => {
             check_allowed_keys(obj, &["action", "id", "version", "path"])?;
@@ -1544,18 +1597,26 @@ pub(crate) fn parse_request(
             if !is_abs || trimmed.split(['/', '\\']).any(|seg| seg == "..") {
                 return Err("invalid_path");
             }
-            if let Some(v) = obj.get("project")
-                && !v.is_null()
-            {
-                let s = v.as_str().ok_or("invalid_request")?;
-                if s.trim().is_empty() || utf16_len(s) > MAX_PROJECT_CHARS || has_control_chars(s) {
-                    return Err("invalid_request");
+            let project = match obj.get("project") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let s = v.as_str().ok_or("invalid_request")?;
+                    if s.trim().is_empty()
+                        || utf16_len(s) > MAX_PROJECT_CHARS
+                        || has_control_chars(s)
+                    {
+                        return Err("invalid_request");
+                    }
+                    if !projects.iter().any(|(p, _)| p == s) {
+                        return Err("project_unavailable");
+                    }
+                    Some(s.to_owned())
                 }
-                if !projects.iter().any(|(p, _)| p == s) {
-                    return Err("project_unavailable");
-                }
-            }
-            Ok(ParsedRequest::Import)
+            };
+            Ok(ParsedRequest::Import {
+                path: trimmed.to_owned(),
+                project,
+            })
         }
         "prepareCapture" => {
             check_allowed_keys(

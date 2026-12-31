@@ -552,8 +552,13 @@ fn extract_inline_image_targets(markdown: &str) -> Vec<String> {
     let mut targets = Vec::new();
     for cap in re.captures_iter(&non_code) {
         if let Some(m) = cap.get(1) {
-            let raw = m.as_str().trim();
-            let target = raw.split_whitespace().next().unwrap_or("");
+            let trimmed = m.as_str().trim_start();
+            let target_len = if trimmed.starts_with('<') {
+                trimmed.find('>').map(|i| i + 1).unwrap_or(trimmed.len())
+            } else {
+                trimmed.find(char::is_whitespace).unwrap_or(trimmed.len())
+            };
+            let target = &trimmed[..target_len];
             if !target.is_empty() {
                 targets.push(target.to_owned());
             }
@@ -597,6 +602,163 @@ pub(crate) fn extract_document_images(markdown: &str, files: &[StoredFile]) -> V
     ordered
 }
 
+pub(crate) fn has_kettu_diagram_refs(markdown: &str) -> bool {
+    let non_code = strip_code_from_markdown(markdown);
+    non_code.to_ascii_lowercase().contains("kettu://")
+}
+
+pub(crate) fn has_reference_images(markdown: &str) -> bool {
+    let non_code = strip_code_from_markdown(markdown);
+    let ref_img_re = regex::Regex::new(r"!\[[^\]]*\](?:\[[^\]]*\]|[^(])").unwrap();
+    ref_img_re.is_match(&non_code)
+}
+
+fn encode_image_path(target: &str) -> String {
+    target
+        .split('/')
+        .map(|seg| {
+            let mut out = String::with_capacity(seg.len());
+            for ch in seg.chars() {
+                if ch.is_whitespace() || matches!(ch, '(' | ')' | '<' | '>' | '#' | '?' | '%' | '"')
+                {
+                    let mut buf = [0u8; 4];
+                    for &b in ch.encode_utf8(&mut buf).as_bytes() {
+                        use std::fmt::Write as _;
+                        let _ = write!(&mut out, "%{b:02X}");
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+            out
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn rewrite_image_target(raw: &str, targets: &HashMap<String, String>) -> Option<String> {
+    let wrapped = raw.starts_with('<') && raw.ends_with('>');
+    let inner = if wrapped { &raw[1..raw.len() - 1] } else { raw };
+    let artifact_path = image_path_of(inner)?;
+    let mapped = targets.get(&artifact_path)?;
+    if mapped == &artifact_path {
+        return None;
+    }
+    let suffix = match inner.find(['?', '#']) {
+        Some(idx) => &inner[idx..],
+        None => "",
+    };
+    let next = format!("{mapped}{suffix}");
+    if wrapped && !next.contains(['<', '>', '\r', '\n']) {
+        Some(format!("<{next}>"))
+    } else {
+        Some(format!("{}{suffix}", encode_image_path(mapped)))
+    }
+}
+
+/// Rewrites inline Markdown image targets (`![alt](target)`) whose resolved artifact path appears
+/// in `targets`, skipping fenced/indented code blocks and inline code spans.
+pub(crate) fn rewrite_inline_markdown_images(
+    markdown: &str,
+    targets: &HashMap<String, String>,
+) -> String {
+    if targets.is_empty() {
+        return markdown.to_owned();
+    }
+    let mut block_code_ranges: Vec<(usize, usize)> = Vec::new();
+    for block in markdown_blocks(markdown) {
+        if block.kind == "FencedCode" || block.kind == "CodeBlock" {
+            block_code_ranges.push((block.from_byte, block.to_byte));
+        }
+    }
+    let in_block_code = |byte_pos: usize| {
+        block_code_ranges
+            .iter()
+            .any(|&(s, e)| byte_pos >= s && byte_pos < e)
+    };
+
+    // Collect inline code spans outside block code.
+    let mut inline_code_ranges: Vec<(usize, usize)> = Vec::new();
+    let bytes = markdown.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if in_block_code(idx) {
+            idx += 1;
+            continue;
+        }
+        if bytes[idx] == b'`' {
+            let start = idx;
+            let mut ticks = 0usize;
+            while idx + ticks < bytes.len() && bytes[idx + ticks] == b'`' {
+                ticks += 1;
+            }
+            let mut j = idx + ticks;
+            let mut closed = None;
+            while j + ticks <= bytes.len() {
+                if bytes[j..j + ticks].iter().all(|&b| b == b'`')
+                    && bytes.get(j + ticks) != Some(&b'`')
+                {
+                    closed = Some(j + ticks);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = closed {
+                inline_code_ranges.push((start, end));
+                idx = end;
+                continue;
+            }
+            idx += ticks;
+            continue;
+        }
+        idx += 1;
+    }
+
+    let in_any_code = |byte_pos: usize| {
+        block_code_ranges
+            .iter()
+            .chain(inline_code_ranges.iter())
+            .any(|&(s, e)| byte_pos >= s && byte_pos < e)
+    };
+
+    let re = regex::Regex::new(r"!\[[^\]]*\]\(([^)\r\n]+)\)").unwrap();
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    for cap in re.captures_iter(markdown) {
+        let Some(whole) = cap.get(0) else {
+            continue;
+        };
+        if in_any_code(whole.start()) {
+            continue;
+        }
+        let Some(inner_m) = cap.get(1) else {
+            continue;
+        };
+        let raw_inner = inner_m.as_str();
+        let lead_ws = raw_inner.len() - raw_inner.trim_start().len();
+        let trimmed = raw_inner.trim_start();
+        let target_len = if trimmed.starts_with('<') {
+            trimmed.find('>').map(|i| i + 1).unwrap_or(trimmed.len())
+        } else {
+            trimmed.find(char::is_whitespace).unwrap_or(trimmed.len())
+        };
+        let raw_target = &trimmed[..target_len];
+        if let Some(replacement) = rewrite_image_target(raw_target, targets) {
+            let from = inner_m.start() + lead_ws;
+            let to = from + target_len;
+            edits.push((from, to, replacement));
+        }
+    }
+
+    if edits.is_empty() {
+        return markdown.to_owned();
+    }
+    let mut out = markdown.to_owned();
+    for (from, to, repl) in edits.into_iter().rev() {
+        out.replace_range(from..to, &repl);
+    }
+    out
+}
+
 /// Validates Markdown content for safe native `writeContent`.
 /// Delegates complex reference-style images or embedded `kettu://` diagrams to the Node host
 /// before any write occurs.
@@ -604,13 +766,7 @@ pub(crate) fn check_document_for_write(
     markdown: &str,
     existing_paths: &HashSet<String>,
 ) -> Result<(), &'static str> {
-    let non_code = strip_code_from_markdown(markdown);
-    if non_code.to_ascii_lowercase().contains("kettu://") {
-        return Err(NEEDS_HOST);
-    }
-    // Delegate reference-style images (`![alt][ref]` or `![ref]`) to Node's full Lezer validator.
-    let ref_img_re = regex::Regex::new(r"!\[[^\]]*\](?:\[[^\]]*\]|[^(])").unwrap();
-    if ref_img_re.is_match(&non_code) {
+    if has_kettu_diagram_refs(markdown) || has_reference_images(markdown) {
         return Err(NEEDS_HOST);
     }
     for target in extract_inline_image_targets(markdown) {

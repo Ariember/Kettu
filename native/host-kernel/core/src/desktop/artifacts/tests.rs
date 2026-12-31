@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::Path;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rusqlite::{Connection, params};
 use serde_json::json;
 use tempfile::tempdir;
@@ -1384,7 +1385,7 @@ fn validation_and_needs_host_delegation_before_writes() {
         Err("project_unavailable")
     );
 
-    // Delegated JS/host services return needs_host after validation & auth.
+    // Office conversion uses the same project capability as local files.
     assert_eq!(
         service(
             profile,
@@ -1393,18 +1394,16 @@ fn validation_and_needs_host_delegation_before_writes() {
             &projects,
             &[],
         ),
-        Err("needs_host")
+        Err("project_unavailable")
     );
-    assert_eq!(
-        service(
+    let docx = service(
             profile,
             &json!({ "action": "export", "id": DOC_ID, "version": 1, "format": "docx" }),
             None,
             &projects,
             &[],
-        ),
-        Err("needs_host")
-    );
+        ).unwrap();
+    check_office_package(&docx, "word/document.xml");
     assert_eq!(
         service(
             profile,
@@ -1418,12 +1417,22 @@ fn validation_and_needs_host_delegation_before_writes() {
     assert_eq!(
         service(
             profile,
+            &json!({ "action": "openOfficeFile", "projectPath": "/repo/proj", "path": "a.docx", "sync": false }),
+            None,
+            &projects,
+            &[],
+        ),
+        Err("project_unavailable")
+    );
+    assert_eq!(
+        service(
+            profile,
             &json!({ "action": "saveToProject", "id": DOC_ID, "version": 1, "path": "docs/a.md" }),
             None,
             &projects,
             &[],
         ),
-        Err("needs_host")
+        Err("project_unavailable")
     );
     // Schema mismatch fails closed with needs_host.
     let conn = Connection::open(profile.join("state").join("threads.db")).unwrap();
@@ -2730,4 +2739,1264 @@ fn invalid_or_unread_settings_fails_closed_before_artifact_access() {
         )
         .unwrap();
     assert_eq!(exists, 1);
+}
+
+fn check_office_package(response: &serde_json::Value, entry: &str) {
+    assert_eq!(response["status"], "ready");
+    let bytes = STANDARD.decode(response["base64"].as_str().unwrap()).unwrap();
+    let mut package = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    assert!(package.by_name("[Content_Types].xml").unwrap().size() > 0);
+    assert!(package.by_name(entry).unwrap().size() > 0);
+}
+
+#[test]
+fn export_local_text_binary_bundles_pdf_and_delegations() {
+    let dir = tempdir().unwrap();
+    let profile = dir.path();
+    let conn = init_db(profile);
+
+    let png = make_png(12, 8, false);
+    let pdf_bytes = b"%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n";
+
+    // Single-file HTML web artifact.
+    seed_artifact(
+        &conn,
+        profile,
+        WEB_ID,
+        "/repo/proj",
+        "Report: Q4?",
+        "sess-1",
+        None,
+        &[(
+            "index.html",
+            b"<!doctype html><html><body><h1>Hello</h1></body></html>",
+        )],
+        1,
+        None,
+        Some(1),
+        None,
+    );
+    // Multi-file HTML + binary PNG + binary PDF bundle.
+    seed_artifact(
+        &conn,
+        profile,
+        CANVAS_ID,
+        "/repo/proj",
+        "Bundle App",
+        "sess-1",
+        None,
+        &[
+            (
+                "index.html",
+                b"<!doctype html><html><body>Bundle</body></html>",
+            ),
+            ("assets/logo.png", &png),
+            ("docs/handout.pdf", pdf_bytes),
+        ],
+        1,
+        None,
+        Some(1),
+        None,
+    );
+    // Document with no images -> single md export; v2 adds image -> bundle export; v3 adds kettu:// -> needs_host.
+    seed_artifact(
+        &conn,
+        profile,
+        DOC_ID,
+        "/repo/proj",
+        "Design Doc",
+        "sess-1",
+        Some("document"),
+        &[("document.md", b"# Design\n\nPlain text.")],
+        1,
+        None,
+        Some(1),
+        None,
+    );
+    add_version(
+        &conn,
+        profile,
+        DOC_ID,
+        2,
+        Some("document"),
+        &[
+            ("document.md", b"# Design\n\n![Chart](images/chart.png)"),
+            ("images/chart.png", &png),
+        ],
+        1,
+        None,
+        None,
+    );
+    let diagram_md = format!("# Design\n\n![Flow](kettu://artifact/{DIAGRAM_ID})");
+    add_version(
+        &conn,
+        profile,
+        DOC_ID,
+        3,
+        Some("document"),
+        &[("document.md", diagram_md.as_bytes())],
+        1,
+        None,
+        None,
+    );
+    // Sheet with hidden row, hidden column, formula, and formula-trigger string cell.
+    seed_artifact(
+        &conn,
+        profile,
+        SHEET_ID,
+        "/repo/proj",
+        "Budget",
+        "sess-1",
+        Some("sheet"),
+        &[(
+            "workbook.json",
+            br#"{"sheets":[{"name":"Q4","cells":{"A1":"Item","B1":"Secret","C1":"Amount","A2":{"v":"=cmd"},"B2":"skip","C2":42,"A3":"HiddenRow","C3":99,"A4":"Total","C4":{"f":"=SUM(C2:C3)","v":141}},"hiddenRows":["3"],"hiddenColumns":["B"]}]}"#,
+        )],
+        1,
+        None,
+        Some(1),
+        None,
+    );
+    // Diagram with nodes, lane, edge, color.
+    seed_artifact(
+        &conn,
+        profile,
+        DIAGRAM_ID,
+        "/repo/proj",
+        "Architecture",
+        "sess-1",
+        Some("diagram"),
+        &[(
+            "diagram.json",
+            br#"{"pages":[{"id":"main","name":"Main Flow","direction":"down","nodes":[{"id":"lane1","shape":"lane","text":"Core"},{"id":"start","shape":"start-end","text":"Start","lane":"lane1","color":"blue"},{"id":"end","shape":"step","text":"Finish","lane":"lane1"}],"edges":[{"from":"start","to":"end","text":"go"}]}]}"#,
+        )],
+        1,
+        None,
+        Some(1),
+        None,
+    );
+    // Artifact with disallowed executable file in bundle.
+    seed_artifact(
+        &conn,
+        profile,
+        OWN_ACCT_ID,
+        "/repo/proj",
+        "Unsafe Bundle",
+        "sess-1",
+        None,
+        &[
+            ("index.html", b"<html><body>hi</body></html>"),
+            ("scripts/run.sh", b"#!/bin/sh\necho hi\n"),
+        ],
+        1,
+        None,
+        Some(1),
+        None,
+    );
+    drop(conn);
+
+    // 1. Single-file HTML export.
+    let html_exp = service(
+        profile,
+        &json!({ "action": "export", "id": WEB_ID, "version": 1, "format": "html" }),
+        None,
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(html_exp["status"], "ready");
+    assert_eq!(html_exp["extension"], "html");
+    assert_eq!(html_exp["suggestedName"], "Report Q4.html");
+    let html_decoded = STANDARD
+        .decode(html_exp["base64"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(
+        html_decoded,
+        b"<!doctype html><html><body><h1>Hello</h1></body></html>"
+    );
+
+    // 2. Multi-file HTML bundle export preserves binary PNG and binary PDF.
+    let bundle_exp = service(
+        profile,
+        &json!({ "action": "export", "id": CANVAS_ID, "version": 1, "format": "html" }),
+        None,
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(bundle_exp["status"], "ready_bundle");
+    assert_eq!(bundle_exp["suggestedFolder"], "Bundle App");
+    let bfiles = bundle_exp["files"].as_array().unwrap();
+    assert_eq!(bfiles.len(), 3);
+    let pdf_entry = bfiles
+        .iter()
+        .find(|f| f["path"] == "docs/handout.pdf")
+        .unwrap();
+    assert_eq!(
+        STANDARD
+            .decode(pdf_entry["base64"].as_str().unwrap())
+            .unwrap(),
+        pdf_bytes
+    );
+
+    // readFile on stored binary PDF returns application/pdf and exact bytes.
+    let read_pdf = service(
+        profile,
+        &json!({ "action": "readFile", "id": CANVAS_ID, "version": 1, "path": "docs/handout.pdf" }),
+        None,
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(read_pdf["type"], "application/pdf");
+    assert_eq!(
+        STANDARD
+            .decode(read_pdf["base64"].as_str().unwrap())
+            .unwrap(),
+        pdf_bytes
+    );
+
+    // Disallowed executable extension in bundle is rejected.
+    assert_eq!(
+        service(
+            profile,
+            &json!({ "action": "export", "id": OWN_ACCT_ID, "version": 1, "format": "html" }),
+            None,
+            &[],
+            &[],
+        ),
+        Err("request_failed")
+    );
+
+    // 3. Markdown export: single file v1, binary image bundle v2, kettu:// diagram v3 -> needs_host.
+    let md_v1 = service(
+        profile,
+        &json!({ "action": "export", "id": DOC_ID, "version": 1, "format": "md" }),
+        None,
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(md_v1["status"], "ready");
+    assert_eq!(md_v1["suggestedName"], "Design Doc.md");
+    assert_eq!(
+        STANDARD.decode(md_v1["base64"].as_str().unwrap()).unwrap(),
+        b"# Design\n\nPlain text."
+    );
+
+    let md_v2 = service(
+        profile,
+        &json!({ "action": "export", "id": DOC_ID, "version": 2, "format": "md" }),
+        None,
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(md_v2["status"], "ready_bundle");
+    let md_files = md_v2["files"].as_array().unwrap();
+    assert_eq!(md_files.len(), 2);
+    let img_entry = md_files
+        .iter()
+        .find(|f| f["path"] == "images/chart.png")
+        .unwrap();
+    assert_eq!(
+        STANDARD
+            .decode(img_entry["base64"].as_str().unwrap())
+            .unwrap(),
+        png
+    );
+
+    assert_eq!(
+        service(
+            profile,
+            &json!({ "action": "export", "id": DOC_ID, "version": 3, "format": "md" }),
+            None,
+            &[],
+            &[],
+        ),
+        Err("needs_host")
+    );
+
+    // 4. CSV export respects hidden rows/columns and escapes formula-trigger text.
+    let csv_exp = service(
+        profile,
+        &json!({ "action": "export", "id": SHEET_ID, "version": 1, "format": "csv", "sheet": 0 }),
+        None,
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(csv_exp["status"], "ready");
+    assert_eq!(csv_exp["suggestedName"], "Budget.csv");
+    let csv_text = String::from_utf8(
+        STANDARD
+            .decode(csv_exp["base64"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(csv_text, "\u{feff}Item,Amount\r\n'=cmd,42\r\nTotal,141\r\n");
+
+    // Out-of-bounds sheet index and null sheet rejected.
+    assert_eq!(
+        service(
+            profile,
+            &json!({ "action": "export", "id": SHEET_ID, "version": 1, "format": "csv", "sheet": 2 }),
+            None,
+            &[],
+            &[],
+        ),
+        Err("invalid_request")
+    );
+    assert_eq!(
+        service(
+            profile,
+            &json!({ "action": "export", "id": SHEET_ID, "version": 1, "format": "csv", "sheet": null }),
+            None,
+            &[],
+            &[],
+        ),
+        Err("invalid_request")
+    );
+
+    // 5. Mermaid export locally; SVG validates page index then delegates; PDF rejected as invalid_request.
+    let mmd_exp = service(
+        profile,
+        &json!({ "action": "export", "id": DIAGRAM_ID, "version": 1, "format": "mmd", "sheet": 0 }),
+        None,
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(mmd_exp["status"], "ready");
+    let mmd_text = String::from_utf8(
+        STANDARD
+            .decode(mmd_exp["base64"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(mmd_text.contains("flowchart TB"));
+    assert!(mmd_text.contains("subgraph lane1[\"Core\"]"));
+    assert!(mmd_text.contains("start -->|\"go\"| n_end"));
+
+    assert_eq!(
+        service(
+            profile,
+            &json!({ "action": "export", "id": DIAGRAM_ID, "version": 1, "format": "svg", "sheet": 3 }),
+            None,
+            &[],
+            &[],
+        ),
+        Err("invalid_request")
+    );
+    assert_eq!(
+        service(
+            profile,
+            &json!({ "action": "export", "id": DIAGRAM_ID, "version": 1, "format": "svg", "sheet": 0 }),
+            None,
+            &[],
+            &[],
+        ),
+        Err("needs_host")
+    );
+    assert_eq!(
+        service(
+            profile,
+            &json!({ "action": "export", "id": DOC_ID, "version": 1, "format": "pdf" }),
+            None,
+            &[],
+            &[],
+        ),
+        Err("invalid_request")
+    );
+    let xlsx = service(
+            profile,
+            &json!({ "action": "export", "id": SHEET_ID, "version": 1, "format": "xlsx" }),
+            None,
+            &[],
+            &[],
+        ).unwrap();
+    check_office_package(&xlsx, "xl/worksheets/sheet1.xml");
+    assert_eq!(
+        service(
+            profile,
+            &json!({ "action": "export", "id": SHEET_ID, "version": 1, "format": "docx" }),
+            None,
+            &[],
+            &[],
+        ),
+        Err("operation_restricted")
+    );
+}
+
+#[test]
+fn write_content_slides_sheet_diagram_and_format_guards() {
+    let dir = tempdir().unwrap();
+    let profile = dir.path();
+    let conn = init_db(profile);
+    let png = make_png(16, 16, false);
+
+    seed_artifact(
+        &conn,
+        profile,
+        SLIDES_ID,
+        "/repo/proj",
+        "Deck",
+        "sess-1",
+        Some("slides"),
+        &[
+            (
+                "slides.json",
+                br#"{"title":"Deck","slides":[{"layout":"title","title":"V1"}]}"#,
+            ),
+            ("images/pic.png", &png),
+        ],
+        1,
+        None,
+        Some(1),
+        None,
+    );
+    seed_artifact(
+        &conn,
+        profile,
+        SHEET_ID,
+        "/repo/proj",
+        "Sheet",
+        "sess-1",
+        Some("sheet"),
+        &[(
+            "workbook.json",
+            br#"{"sheets":[{"name":"Data","cells":{"A1":"X","B1":1}}]}"#,
+        )],
+        1,
+        None,
+        Some(1),
+        None,
+    );
+    seed_artifact(
+        &conn,
+        profile,
+        DIAGRAM_ID,
+        "/repo/proj",
+        "Flow",
+        "sess-1",
+        Some("diagram"),
+        &[(
+            "diagram.json",
+            br#"{"pages":[{"id":"p1","name":"One","nodes":[],"edges":[]}]}"#,
+        )],
+        1,
+        None,
+        Some(1),
+        None,
+    );
+    seed_artifact(
+        &conn,
+        profile,
+        DOC_ID,
+        "/repo/proj",
+        "Spaced Image Doc",
+        "sess-1",
+        Some("document"),
+        &[("document.md", b"# Init"), ("images/my photo.png", &png)],
+        1,
+        None,
+        Some(1),
+        None,
+    );
+    drop(conn);
+
+    // 1. Slides writeContent validates deck & image references.
+    assert_eq!(
+        service(
+            profile,
+            &json!({
+                "action": "writeContent",
+                "id": SLIDES_ID,
+                "baseVersion": 1,
+                "text": r#"{"slides":[{"layout":"image","image":"images/missing.png","alt":"Missing"}]}"#
+            }),
+            None,
+            &[],
+            &[],
+        ),
+        Err("invalid_request")
+    );
+    let (slides_v2, ev_s) = service_with_events(
+        profile,
+        &json!({
+            "action": "writeContent",
+            "id": SLIDES_ID,
+            "baseVersion": 1,
+            "text": r#"{"title":"Deck","aspect":"16:9","slides":[{"layout":"title","title":"V2"},{"layout":"image","image":"images/pic.png","alt":"Chart"}]}"#
+        }),
+        None,
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(slides_v2["version"], 2);
+    assert_eq!(slides_v2["detail"]["content"]["totalSlides"], 2);
+    assert_eq!(
+        ev_s,
+        vec![
+            json!({ "event": "changed" }),
+            json!({ "event": "version", "id": SLIDES_ID, "version": 2 }),
+        ]
+    );
+
+    // 2. Sheet writeContent rejects overlapping merges, accepts valid workbook update.
+    assert_eq!(
+        service(
+            profile,
+            &json!({
+                "action": "writeContent",
+                "id": SHEET_ID,
+                "baseVersion": 1,
+                "text": r#"{"sheets":[{"name":"Data","cells":{"A1":1},"merges":["A1:B2","B2:C3"]}]}"#
+            }),
+            None,
+            &[],
+            &[],
+        ),
+        Err("invalid_request")
+    );
+    let (sheet_v2, ev_sh) = service_with_events(
+        profile,
+        &json!({
+            "action": "writeContent",
+            "id": SHEET_ID,
+            "baseVersion": 1,
+            "text": r#"{"sheets":[{"name":"Data","cells":{"A1":"X","B1":2,"B2":{"f":"=B1*10","v":20}}}]}"#
+        }),
+        None,
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(sheet_v2["version"], 2);
+    assert_eq!(
+        sheet_v2["detail"]["content"]["sheets"][0]["rows"][1][1],
+        "20"
+    );
+    assert_eq!(
+        ev_sh,
+        vec![
+            json!({ "event": "changed" }),
+            json!({ "event": "version", "id": SHEET_ID, "version": 2 }),
+        ]
+    );
+
+    // 3. Diagram writeContent rejects bad JSON with invalid_entry even on stale baseVersion, and delegates valid JSON.
+    assert_eq!(
+        service(
+            profile,
+            &json!({ "action": "writeContent", "id": DIAGRAM_ID, "baseVersion": 99, "text": "{}" }),
+            None,
+            &[],
+            &[],
+        ),
+        Err("invalid_entry")
+    );
+    assert_eq!(
+        service(
+            profile,
+            &json!({
+                "action": "writeContent",
+                "id": DIAGRAM_ID,
+                "baseVersion": 1,
+                "text": r#"{"pages":[{"id":"p1","name":"Updated","nodes":[],"edges":[]}]}"#
+            }),
+            None,
+            &[],
+            &[],
+        ),
+        Err("needs_host")
+    );
+
+    // 4. Angle-bracketed image path with space works in document writeContent.
+    let doc_v2 = service(
+        profile,
+        &json!({
+            "action": "writeContent",
+            "id": DOC_ID,
+            "baseVersion": 1,
+            "text": "# Init\n\n![Photo](<images/my photo.png>)"
+        }),
+        None,
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(doc_v2["version"], 2);
+
+    // 5. Unknown future format version delegates before writing.
+    let conn = Connection::open(profile.join("state").join("threads.db")).unwrap();
+    conn.execute(
+        "UPDATE artifact_types SET format = 2 WHERE artifact_id = ? AND n = 2",
+        params![DOC_ID],
+    )
+    .unwrap();
+    drop(conn);
+    assert_eq!(
+        service(
+            profile,
+            &json!({ "action": "writeContent", "id": DOC_ID, "baseVersion": 2, "text": "# V3" }),
+            None,
+            &[],
+            &[],
+        ),
+        Err("needs_host")
+    );
+}
+
+#[test]
+fn save_to_project_markdown_binary_images_and_sync_lifecycle() {
+    let dir = tempdir().unwrap();
+    let profile = dir.path().join("profile");
+    let project_dir = dir.path().join("repo");
+    fs::create_dir_all(&project_dir).unwrap();
+    let proj_str = project_dir.to_string_lossy().to_string();
+
+    let conn = init_db(&profile);
+    let png = make_png(10, 10, false);
+    let md_src = "# Spec\n\n![Arch](images/arch.png)\n\n```md\n![Example](images/arch.png)\n```\n";
+    seed_artifact(
+        &conn,
+        &profile,
+        DOC_ID,
+        &proj_str,
+        "Spec",
+        "sess-1",
+        Some("document"),
+        &[
+            ("document.md", md_src.as_bytes()),
+            ("images/arch.png", &png),
+        ],
+        1,
+        None,
+        Some(1),
+        None,
+    );
+    let kettu_md = format!("# Embedded\n\n![Diag](kettu://artifact/{DIAGRAM_ID})");
+    seed_artifact(
+        &conn,
+        &profile,
+        OWN_ACCT_ID,
+        &proj_str,
+        "Embedded",
+        "sess-1",
+        Some("document"),
+        &[("document.md", kettu_md.as_bytes())],
+        1,
+        None,
+        Some(1),
+        None,
+    );
+    drop(conn);
+
+    let projects = vec![(proj_str.clone(), "p1".to_owned())];
+
+    // Unauthorized project refused before touching disk.
+    assert_eq!(
+        service(
+            &profile,
+            &json!({ "action": "saveToProject", "id": DOC_ID, "version": 1, "path": "docs/spec.md", "sync": true }),
+            None,
+            &[],
+            &[],
+        ),
+        Err("project_unavailable")
+    );
+
+    // Embedded kettu:// diagram delegates before writing anything.
+    assert_eq!(
+        service(
+            &profile,
+            &json!({ "action": "saveToProject", "id": OWN_ACCT_ID, "version": 1, "path": "docs/emb.md", "sync": false }),
+            None,
+            &projects,
+            &[],
+        ),
+        Err("needs_host")
+    );
+    assert!(!project_dir.join("docs").join("emb.md").exists());
+
+    // Save document with binary image and sync enabled.
+    let (saved, ev) = service_with_events(
+        &profile,
+        &json!({
+            "action": "saveToProject",
+            "id": DOC_ID,
+            "version": 1,
+            "path": "docs/spec.md",
+            "sync": true,
+            "replace": false
+        }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(saved["action"], "saveToProject");
+    assert_eq!(saved["path"], "docs/spec.md");
+    assert_eq!(saved["sync"], true);
+    assert_eq!(ev, vec![json!({ "event": "changed" })]);
+    let saved_item = saved["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == DOC_ID)
+        .unwrap();
+    assert_eq!(saved_item["projectFile"], "docs/spec.md");
+
+    // Verify saved Markdown rewrote inline image path but preserved fenced code block.
+    let on_disk_md = fs::read_to_string(project_dir.join("docs").join("spec.md")).unwrap();
+    assert!(on_disk_md.contains("![Arch](images/spec/arch.png)"));
+    assert!(on_disk_md.contains("```md\n![Example](images/arch.png)\n```"));
+    // Verify binary PNG image bytes were copied faithfully.
+    let on_disk_png = fs::read(
+        project_dir
+            .join("docs")
+            .join("images")
+            .join("spec")
+            .join("arch.png"),
+    )
+    .unwrap();
+    assert_eq!(on_disk_png, png);
+
+    // Non-replace save over existing file returns conflict.
+    assert_eq!(
+        service(
+            &profile,
+            &json!({
+                "action": "saveToProject",
+                "id": DOC_ID,
+                "version": 1,
+                "path": "docs/spec.md",
+                "sync": false,
+                "replace": false
+            }),
+            None,
+            &projects,
+            &[],
+        ),
+        Err("conflict")
+    );
+
+    // Active sync delegates writeContent to host before writing.
+    assert_eq!(
+        service(
+            &profile,
+            &json!({ "action": "writeContent", "id": DOC_ID, "baseVersion": 1, "text": "# Changed" }),
+            None,
+            &projects,
+            &[],
+        ),
+        Err("needs_host")
+    );
+
+    // stopSync stops sync and restores local writeContent ability.
+    let stopped = service(
+        &profile,
+        &json!({ "action": "stopSync", "id": DOC_ID, "version": 1, "projectFile": "docs/spec.md" }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(stopped["stoppedPath"], "docs/spec.md");
+}
+
+#[test]
+fn import_local_html_csv_multifile_binary_and_canvas_folders() {
+    let dir = tempdir().unwrap();
+    let profile = dir.path().join("profile");
+    let project_dir = dir.path().join("proj");
+    let inputs_dir = dir.path().join("inputs");
+    fs::create_dir_all(&project_dir).unwrap();
+    fs::create_dir_all(&inputs_dir).unwrap();
+    let proj_str = project_dir.to_string_lossy().to_string();
+
+    let conn = init_db(&profile);
+    drop(conn);
+    let projects = vec![(proj_str.clone(), "p1".to_owned())];
+
+    // 1. Single HTML file import (no project -> isolated scratch folder).
+    let html_file = inputs_dir.join("landing.html");
+    fs::write(
+        &html_file,
+        b"<!doctype html><html><head><title>Landing &amp; Co</title></head><body><h1>Hi</h1></body></html>",
+    )
+    .unwrap();
+    let (imp_html, ev_html) = service_with_events(
+        &profile,
+        &json!({ "action": "import", "path": html_file.to_string_lossy() }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(imp_html["status"], "imported");
+    assert_eq!(ev_html, vec![json!({ "event": "changed" })]);
+    let html_id = imp_html["id"].as_str().unwrap().to_owned();
+    let read_html = service(
+        &profile,
+        &json!({ "action": "read", "id": html_id }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(read_html["detail"]["title"], "Landing & Co");
+    assert_eq!(read_html["detail"]["summary"]["scratch"], true);
+
+    // 2. Single CSV file import into project -> typed sheet artifact.
+    let csv_file = inputs_dir.join("metrics.csv");
+    fs::write(&csv_file, b"Name,Score\nAlice,95\nBob,88\n").unwrap();
+    let (imp_csv, _) = service_with_events(
+        &profile,
+        &json!({ "action": "import", "path": csv_file.to_string_lossy(), "project": proj_str }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(imp_csv["status"], "imported");
+    let csv_id = imp_csv["id"].as_str().unwrap().to_owned();
+    let read_csv = service(
+        &profile,
+        &json!({ "action": "read", "id": csv_id }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(read_csv["detail"]["summary"]["kind"], "sheet");
+    assert_eq!(
+        read_csv["detail"]["content"]["sheets"][0]["rows"][1],
+        json!(["Alice", "95"])
+    );
+
+    // 3. Multi-file folder import with binary PNG & binary PDF preserved across readFile & export.
+    let bundle_dir = inputs_dir.join("site-bundle");
+    fs::create_dir_all(bundle_dir.join("docs")).unwrap();
+    let png = make_png(6, 6, false);
+    let pdf = b"%PDF-1.7\n%%EOF\n";
+    fs::write(
+        bundle_dir.join("index.html"),
+        b"<!doctype html><html><body>Bundle</body></html>",
+    )
+    .unwrap();
+    fs::write(bundle_dir.join("logo.png"), &png).unwrap();
+    fs::write(bundle_dir.join("docs").join("spec.pdf"), pdf).unwrap();
+    let (imp_bundle, _) = service_with_events(
+        &profile,
+        &json!({ "action": "import", "path": bundle_dir.to_string_lossy(), "project": proj_str }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(imp_bundle["status"], "imported");
+    let bundle_id = imp_bundle["id"].as_str().unwrap().to_owned();
+    let rf_pdf = service(
+        &profile,
+        &json!({ "action": "readFile", "id": bundle_id, "version": 1, "path": "docs/spec.pdf" }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(rf_pdf["type"], "application/pdf");
+    assert_eq!(
+        STANDARD.decode(rf_pdf["base64"].as_str().unwrap()).unwrap(),
+        pdf
+    );
+
+    // 4. Canvas folder import strips generated kettu-canvas-overview index.html.
+    let canvas_dir = inputs_dir.join("my-canvas");
+    fs::create_dir_all(&canvas_dir).unwrap();
+    fs::write(
+        canvas_dir.join("index.html"),
+        b"<!doctype html><html><head><meta name=\"generator\" content=\"kettu-canvas-overview\"><title>My Canvas</title></head><body></body></html>",
+    )
+    .unwrap();
+    fs::write(
+        canvas_dir.join("canvas.json"),
+        br#"{"format":1,"canvases":[{"id":"c1","name":"Main"}],"pages":[{"id":"p1","canvas":"c1","name":"Home","file":"home.html","x":0,"y":0,"width":1280,"height":800}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        canvas_dir.join("home.html"),
+        b"<!doctype html><html><body>Home</body></html>",
+    )
+    .unwrap();
+    let (imp_canvas, _) = service_with_events(
+        &profile,
+        &json!({ "action": "import", "path": canvas_dir.to_string_lossy(), "project": proj_str }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(imp_canvas["status"], "imported");
+    let canvas_id = imp_canvas["id"].as_str().unwrap().to_owned();
+    let read_canvas = service(
+        &profile,
+        &json!({ "action": "read", "id": canvas_id }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(read_canvas["detail"]["summary"]["kind"], "canvas");
+    assert_eq!(read_canvas["detail"]["title"], "My Canvas");
+    assert!(
+        !read_canvas["detail"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["path"] == "index.html")
+    );
+
+    // Invalid input must leave the library unchanged.
+    let empty_dir = inputs_dir.join("empty-dir");
+    fs::create_dir_all(&empty_dir).unwrap();
+    let (fail_no_idx, ev_fail) = service_with_events(
+        &profile,
+        &json!({ "action": "import", "path": empty_dir.to_string_lossy() }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(fail_no_idx["status"], "failed");
+    assert_eq!(fail_no_idx["reason"], "no_index");
+    assert!(ev_fail.is_empty());
+
+    let bad_utf8 = inputs_dir.join("bad.html");
+    fs::write(&bad_utf8, &[0xff, 0xfe, 0x00]).unwrap();
+    let fail_utf8 = service(
+        &profile,
+        &json!({ "action": "import", "path": bad_utf8.to_string_lossy() }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(fail_utf8["status"], "failed");
+    assert_eq!(fail_utf8["reason"], "not_utf8");
+
+    let xlsx_file = inputs_dir.join("book.xlsx");
+    fs::write(&xlsx_file, b"PK\x03\x04fake").unwrap();
+    let unreadable = service(
+            &profile,
+            &json!({ "action": "import", "path": xlsx_file.to_string_lossy(), "project": proj_str }),
+            None,
+            &projects,
+            &[],
+        ).unwrap();
+    assert_eq!(unreadable, json!({"action":"import","status":"failed","reason":"unreadable"}));
+
+    let ghost_proj = dir.path().join("ghost-proj").to_string_lossy().to_string();
+    let projects_with_ghost = vec![(ghost_proj.clone(), "p2".to_owned())];
+    let fail_unavail = service(
+        &profile,
+        &json!({ "action": "import", "path": html_file.to_string_lossy(), "project": ghost_proj }),
+        None,
+        &projects_with_ghost,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(fail_unavail["status"], "failed");
+    assert_eq!(fail_unavail["reason"], "unavailable");
+}
+
+#[test]
+fn office_csv_summary_open_save_back_and_conflict_guards() {
+    let dir = tempdir().unwrap();
+    let profile = dir.path().join("profile");
+    let project_dir = dir.path().join("proj");
+    fs::create_dir_all(project_dir.join("data")).unwrap();
+    let proj_str = project_dir.to_string_lossy().to_string();
+
+    let conn = init_db(&profile);
+    drop(conn);
+
+    let csv_path = project_dir.join("data").join("sales.csv");
+    fs::write(
+        &csv_path,
+        "\"Region\",Amount\n\"North\",100\n\"South\",200\n",
+    )
+    .unwrap();
+    let projects = vec![(proj_str.clone(), "p1".to_owned())];
+
+    // 1. officeSummary on CSV works locally.
+    let summary = service(
+        &profile,
+        &json!({ "action": "officeSummary", "projectPath": proj_str, "path": "data/sales.csv" }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(summary["action"], "officeSummary");
+    assert_eq!(summary["summary"]["format"], "csv");
+    assert_eq!(summary["summary"]["rows"], 3);
+    assert_eq!(summary["summary"]["columns"], 2);
+
+    // 2. openOfficeFile imports CSV as sheet and links office file with sync: true.
+    let (opened, ev_open) = service_with_events(
+        &profile,
+        &json!({ "action": "openOfficeFile", "projectPath": proj_str, "path": "data/sales.csv", "sync": true }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(opened["action"], "openOfficeFile");
+    assert_eq!(ev_open, vec![json!({ "event": "changed" })]);
+    let sheet_id = opened["id"].as_str().unwrap().to_owned();
+    assert_eq!(opened["items"][0]["officeFile"]["format"], "csv");
+    assert_eq!(opened["items"][0]["officeFile"]["sync"], true);
+
+    // 3. stopSync turns off CSV office sync while keeping the link.
+    let stopped = service(
+        &profile,
+        &json!({ "action": "stopSync", "id": sheet_id }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(stopped["stoppedPath"], "data/sales.csv");
+    assert_eq!(stopped["items"][0]["officeFile"]["sync"], false);
+
+    // 4. Edit sheet via writeContent -> v2, then saveBack preserves unchanged quotes & LF endings!
+    service(
+        &profile,
+        &json!({
+            "action": "writeContent",
+            "id": sheet_id,
+            "baseVersion": 1,
+            "text": r#"{"sheets":[{"name":"sales","cells":{"A1":"Region","B1":"Amount","A2":"North","B2":150,"A3":"South","B3":200}}]}"#
+        }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
+    let (saved_back, ev_sb) = service_with_events(
+        &profile,
+        &json!({ "action": "saveBack", "id": sheet_id, "version": 2, "sync": false, "ask": false }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(saved_back["action"], "saveBack");
+    assert_eq!(saved_back["path"], "data/sales.csv");
+    assert_eq!(saved_back["items"][0]["officeFile"]["ask"], false);
+    assert_eq!(ev_sb, vec![json!({ "event": "changed" })]);
+    let updated_csv = fs::read_to_string(&csv_path).unwrap();
+    assert_eq!(
+        updated_csv,
+        "\"Region\",Amount\n\"North\",150\n\"South\",200\n"
+    );
+
+    // 5. External modification causes conflict on saveBack(replace=false), succeeds with replace=true.
+    fs::write(
+        &csv_path,
+        "\"Region\",Amount\n\"North\",999\n\"South\",200\n\"East\",300\n",
+    )
+    .unwrap();
+    assert_eq!(
+        service(
+            &profile,
+            &json!({ "action": "saveBack", "id": sheet_id, "version": 2, "replace": false }),
+            None,
+            &projects,
+            &[],
+        ),
+        Err("conflict")
+    );
+    let replaced = service(
+        &profile,
+        &json!({ "action": "saveBack", "id": sheet_id, "version": 2, "replace": true }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(replaced["path"], "data/sales.csv");
+    let after_replace = fs::read_to_string(&csv_path).unwrap();
+    assert!(after_replace.contains("\"North\",150"));
+    assert!(!after_replace.contains("East"));
+}
+
+#[test]
+fn open_frame_serves_static_and_safe_interactive_html_and_delegates_browser() {
+    let dir = tempdir().unwrap();
+    let profile = dir.path();
+    let conn = init_db(profile);
+
+    seed_artifact(
+        &conn,
+        profile,
+        WEB_ID,
+        "/repo/proj",
+        "Static Card",
+        "sess-1",
+        None,
+        &[(
+            "index.html",
+            b"<!doctype html><html><body><h1>Static</h1><p>Fast path</p></body></html>",
+        )],
+        1,
+        None,
+        Some(1),
+        None,
+    );
+    seed_artifact(
+        &conn,
+        profile,
+        OWN_ACCT_ID,
+        "/repo/proj",
+        "Interactive Counter",
+        "sess-1",
+        None,
+        &[(
+            "index.html",
+            b"<!doctype html><html><body><button id=\"b\">+1</button><script>const el = document.getElementById('b'); el.addEventListener('click', () => { el.textContent = '2'; });</script></body></html>",
+        )],
+        1,
+        None,
+        Some(1),
+        None,
+    );
+    seed_artifact(
+        &conn,
+        profile,
+        OTHER_ACCT_ID,
+        "/repo/proj",
+        "Browser App",
+        "sess-1",
+        None,
+        &[(
+            "index.html",
+            b"<!doctype html><html><body><script>fetch('/api')</script></body></html>",
+        )],
+        1,
+        None,
+        Some(1),
+        None,
+    );
+    drop(conn);
+
+    // 1. Static single-file HTML fast path.
+    let static_frame = service(
+        profile,
+        &json!({
+            "action": "openFrame",
+            "id": WEB_ID,
+            "inline": true,
+            "preferStatic": true,
+            "theme": "light",
+            "locale": "en"
+        }),
+        None,
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(static_frame["action"], "openFrame");
+    assert_eq!(static_frame["path"], "index.html");
+    assert!(
+        static_frame["staticHtml"]
+            .as_str()
+            .unwrap()
+            .contains("Fast path")
+    );
+    assert!(static_frame.get("hasScript").is_none());
+
+    // 2. Safe inline interactive HTML fast path.
+    let interactive_frame = service(
+        profile,
+        &json!({
+            "action": "openFrame",
+            "id": OWN_ACCT_ID,
+            "inline": true,
+            "preferStatic": true,
+            "theme": "dark",
+            "locale": "zh"
+        }),
+        None,
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(interactive_frame["action"], "openFrame");
+    assert_eq!(interactive_frame["hasScript"], true);
+
+    // 3. Browser API (`fetch`) delegates to host.
+    assert_eq!(
+        service(
+            profile,
+            &json!({
+                "action": "openFrame",
+                "id": OTHER_ACCT_ID,
+                "inline": true,
+                "preferStatic": true,
+                "theme": "light",
+                "locale": "en"
+            }),
+            None,
+            &[],
+            &[],
+        ),
+        Err("needs_host")
+    );
+
+    // 4. Non-preferStatic or strict capability delegates to host.
+    assert_eq!(
+        service(
+            profile,
+            &json!({
+                "action": "openFrame",
+                "id": WEB_ID,
+                "inline": true,
+                "preferStatic": false,
+                "theme": "light",
+                "locale": "en"
+            }),
+            None,
+            &[],
+            &[],
+        ),
+        Err("needs_host")
+    );
+    let conn = Connection::open(profile.join("state").join("threads.db")).unwrap();
+    conn.execute(
+        "UPDATE artifact_runtime SET capabilities = '[\"files\"]' WHERE artifact_id = ? AND n = 1",
+        params![WEB_ID],
+    )
+    .unwrap();
+    drop(conn);
+    assert_eq!(
+        service(
+            profile,
+            &json!({
+                "action": "openFrame",
+                "id": WEB_ID,
+                "inline": true,
+                "preferStatic": true,
+                "theme": "light",
+                "locale": "en"
+            }),
+            None,
+            &[],
+            &[],
+        ),
+        Err("needs_host")
+    );
 }

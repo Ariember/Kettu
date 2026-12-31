@@ -62,16 +62,17 @@ pub(crate) fn open_read(profile: &Path) -> Result<Option<Connection>, &'static s
 }
 
 /// Opens an existing `<profile>/state/threads.db` read-write with foreign keys enabled and
-/// trusted_schema disabled. Never creates a new database file; fails closed with `Err("needs_host")`
-/// if missing, symlinked, or at an unsupported schema version.
-pub(crate) fn open_write(profile: &Path) -> Result<Connection, &'static str> {
+/// trusted_schema disabled. Returns `Ok(None)` when the database and sidecars do not exist yet,
+/// and fails closed with `Err("needs_host")` on symlinks, reparse points, stray sidecars, or
+/// schema mismatch.
+pub(crate) fn open_write_if_exists(profile: &Path) -> Result<Option<Connection>, &'static str> {
     let Some((db_path, meta)) = probe_rel_entry(profile, &["state", "threads.db"])? else {
         for suffix in ["threads.db-wal", "threads.db-shm", "threads.db-journal"] {
             if probe_rel_entry(profile, &["state", suffix])?.is_some() {
                 return Err(NEEDS_HOST);
             }
         }
-        return Err("not_found");
+        return Ok(None);
     };
     if !meta.is_file() {
         return Err(NEEDS_HOST);
@@ -101,7 +102,14 @@ pub(crate) fn open_write(profile: &Path) -> Result<Connection, &'static str> {
     conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF;")
         .map_err(|_| NEEDS_HOST)?;
     check_schema_version(&conn)?;
-    Ok(conn)
+    Ok(Some(conn))
+}
+
+/// Opens an existing `<profile>/state/threads.db` read-write with foreign keys enabled and
+/// trusted_schema disabled. Never creates a new database file; returns `Err("not_found")` if
+/// absent and `Err("needs_host")` on symlinks or schema mismatch.
+pub(crate) fn open_write(profile: &Path) -> Result<Connection, &'static str> {
+    open_write_if_exists(profile)?.ok_or("not_found")
 }
 
 pub(crate) fn has_unclaimed_legacy_owners(
@@ -400,6 +408,88 @@ pub(crate) fn declaration_at(
     };
     let caps: Vec<String> = serde_json::from_str(&caps_json).map_err(|_| "request_failed")?;
     Ok((caps, runtime))
+}
+
+pub(crate) fn is_strict_artifact(
+    conn: &Connection,
+    id: &str,
+    head: i64,
+) -> Result<bool, &'static str> {
+    let (caps, _) = declaration_at(conn, id, head)?;
+    Ok(caps.iter().any(|c| c == "files" || c == "sample"))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_artifact(
+    conn: &mut Connection,
+    profile: &Path,
+    id: &str,
+    project: &str,
+    session_id: &str,
+    title: &str,
+    files: &[(String, Vec<u8>)],
+    pages: i64,
+    note: Option<&str>,
+    type_info: Option<&ArtifactTypeInfo>,
+    at: i64,
+    owner_account_id: Option<&str>,
+) -> Result<(), &'static str> {
+    let mut stored: Vec<StoredFile> = Vec::with_capacity(files.len());
+    let mut total_size = 0i64;
+    for (file_path, bytes) in files {
+        let hash = put_content(profile, bytes)?;
+        let size = bytes.len() as i64;
+        total_size = total_size.saturating_add(size);
+        stored.push(StoredFile {
+            path: file_path.clone(),
+            hash,
+            size,
+        });
+    }
+
+    let author: Option<&str> = if session_id.is_empty() {
+        None
+    } else {
+        Some(session_id)
+    };
+    let seen: Option<i64> = if author.is_none() { Some(1) } else { None };
+
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| "request_failed")?;
+    tx.execute(
+        "INSERT INTO artifacts (id, project, title, head, session_id, created_at, updated_at, seen, owner_account_id)
+         VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?)",
+        params![id, project, title, session_id, at, at, seen, owner_account_id],
+    )
+    .map_err(|_| "request_failed")?;
+    tx.execute(
+        "INSERT INTO artifact_versions (artifact_id, n, size, pages, author, note, created_at, batch_id)
+         VALUES (?, 1, ?, ?, ?, ?, ?, NULL)",
+        params![id, total_size, pages, author, note, at],
+    )
+    .map_err(|_| "request_failed")?;
+    for f in &stored {
+        tx.execute(
+            "INSERT INTO artifact_files (artifact_id, n, path, hash, size) VALUES (?, 1, ?, ?, ?)",
+            params![id, f.path, f.hash, f.size],
+        )
+        .map_err(|_| "request_failed")?;
+    }
+    if let Some(ti) = type_info {
+        tx.execute(
+            "INSERT INTO artifact_types (artifact_id, n, type, format) VALUES (?, 1, ?, ?)",
+            params![id, ti.name, ti.format],
+        )
+        .map_err(|_| "request_failed")?;
+    }
+    tx.execute(
+        "INSERT INTO artifact_runtime (artifact_id, n, capabilities, runtime) VALUES (?, 1, '[]', ?)",
+        params![id, RUNTIME_VERSION],
+    )
+    .map_err(|_| "request_failed")?;
+    tx.commit().map_err(|_| "request_failed")?;
+    Ok(())
 }
 
 pub(crate) fn see_artifact(

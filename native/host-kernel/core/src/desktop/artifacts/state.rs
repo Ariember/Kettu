@@ -261,10 +261,27 @@ pub(crate) struct SessionMeta {
     pub(crate) agent_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FileStamp {
+    pub(crate) mtime: f64,
+    pub(crate) size: i64,
+}
+
+impl FileStamp {
+    pub(crate) fn to_json(&self) -> Value {
+        if self.mtime.fract() == 0.0 && self.mtime >= 0.0 && self.mtime <= MAX_SAFE_INT as f64 {
+            json!({ "mtime": self.mtime as i64, "size": self.size })
+        } else {
+            json!({ "mtime": self.mtime, "size": self.size })
+        }
+    }
+}
+
 pub(crate) struct ProfileContext {
     pub(crate) account_id: Option<String>,
     pub(crate) sessions_meta: HashMap<String, SessionMeta>,
     pub(crate) project_files: ProjectFilesState,
+    has_custom_scratch_root: bool,
     scratch: ScratchChecker,
 }
 
@@ -287,6 +304,7 @@ impl ProfileContext {
             allowed_sessions.iter().map(|(id, _)| id.as_str()).collect();
         let (sessions_meta, scratch_sessions) = load_sessions_meta(profile, &allowed_set)?;
         let registered_projects = load_registered_project_paths(profile)?;
+        let has_custom_scratch_root = settings.scratch_root.is_some();
         let scratch = ScratchChecker::build(
             profile,
             settings.scratch_root.as_deref(),
@@ -298,12 +316,17 @@ impl ProfileContext {
             account_id,
             sessions_meta,
             project_files,
+            has_custom_scratch_root,
             scratch,
         })
     }
 
     pub(crate) fn is_scratch(&self, folder: &str) -> bool {
         self.scratch.contains(folder)
+    }
+
+    pub(crate) fn has_custom_scratch_root(&self) -> bool {
+        self.has_custom_scratch_root
     }
 }
 
@@ -652,6 +675,67 @@ impl ProjectFilesState {
             .and_then(Value::as_bool)
             == Some(true)
     }
+
+    pub(crate) fn synced_entry_raw(&self, id: &str) -> Option<&Value> {
+        self.raw_doc.as_ref()?.get("synced")?.as_object()?.get(id)
+    }
+
+    pub(crate) fn office_link_raw(&self, id: &str) -> Option<&Value> {
+        self.raw_doc.as_ref()?.get("office")?.as_object()?.get(id)
+    }
+
+    pub(crate) fn is_images_dir_claimed_by_other<F>(
+        &self,
+        id: &str,
+        folder: &str,
+        file: &str,
+        candidate: &str,
+        exists: F,
+    ) -> bool
+    where
+        F: Fn(&str) -> bool,
+    {
+        let Some(synced) = self
+            .raw_doc
+            .as_ref()
+            .and_then(|v| v.get("synced"))
+            .and_then(Value::as_object)
+        else {
+            return false;
+        };
+        let folder_lower = folder.to_lowercase();
+        let file_lower = file.to_lowercase();
+        let candidate_lower = candidate.to_lowercase();
+        for (other_id, entry) in synced {
+            if other_id == id {
+                continue;
+            }
+            let Some(obj) = entry.as_object() else {
+                continue;
+            };
+            let Some(other_dir) = obj.get("imagesDir").and_then(Value::as_str) else {
+                continue;
+            };
+            if other_dir.to_lowercase() != candidate_lower {
+                continue;
+            }
+            let Some(other_path) = obj.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            let norm = normalize_project_file(other_path);
+            let other_folder = match norm.rfind('/') {
+                Some(idx) => &norm[..idx],
+                None => "",
+            };
+            if other_folder.to_lowercase() != folder_lower || norm.to_lowercase() == file_lower {
+                continue;
+            }
+            if exists(&norm) {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 pub(crate) fn sanitize_office_file(raw: &Value) -> Option<Value> {
@@ -770,6 +854,138 @@ pub(crate) fn stop_project_file_sync(profile: &Path, id: &str) -> Result<bool, &
     let bytes = serde_json::to_vec(&Value::Object(root)).map_err(|_| "request_failed")?;
     write_atomic_state_file(profile, "artifact-project-files.json", &bytes)?;
     Ok(true)
+}
+
+fn load_or_init_project_files_root(profile: &Path) -> Result<Map<String, Value>, &'static str> {
+    let state = load_project_files(profile)?;
+    if let Some(Value::Object(mut root)) = state.raw_doc {
+        if !root.get("synced").is_some_and(Value::is_object) {
+            root.insert("synced".into(), Value::Object(Map::new()));
+        }
+        return Ok(root);
+    }
+    let mut root = Map::new();
+    root.insert("version".into(), json!(1));
+    root.insert("synced".into(), Value::Object(Map::new()));
+    Ok(root)
+}
+
+pub(crate) fn save_project_file_sync(
+    profile: &Path,
+    id: &str,
+    file: &str,
+    at: i64,
+    images_dir: Option<&str>,
+    stamp: &FileStamp,
+    pictures: Option<&HashMap<String, String>>,
+) -> Result<bool, &'static str> {
+    let mut root = load_or_init_project_files_root(profile)?;
+    let synced = root
+        .get_mut("synced")
+        .and_then(Value::as_object_mut)
+        .ok_or("request_failed")?;
+    let prev = synced.get(id).and_then(Value::as_object);
+    let same_file = prev
+        .and_then(|o| o.get("path").and_then(Value::as_str))
+        .is_some_and(|p| normalize_project_file(p) == file);
+    let kept_at = if same_file {
+        prev.and_then(|o| o.get("at").and_then(safe_i64))
+            .unwrap_or(at)
+    } else {
+        at
+    };
+    let mut entry = Map::new();
+    entry.insert("path".into(), json!(file));
+    entry.insert("at".into(), json!(kept_at));
+    if let Some(dir) = images_dir {
+        entry.insert("imagesDir".into(), json!(dir));
+    }
+    entry.insert("stamp".into(), stamp.to_json());
+    if let Some(pics) = pictures
+        && !pics.is_empty()
+    {
+        let mut pmap = Map::new();
+        for (k, v) in pics {
+            pmap.insert(k.clone(), json!(v));
+        }
+        entry.insert("pictures".into(), Value::Object(pmap));
+    }
+    synced.insert(id.to_owned(), Value::Object(entry));
+    let bytes = serde_json::to_vec(&Value::Object(root)).map_err(|_| "request_failed")?;
+    write_atomic_state_file(profile, "artifact-project-files.json", &bytes)?;
+    Ok(!same_file)
+}
+
+pub(crate) fn clear_project_file_sync(profile: &Path, id: &str) -> Result<bool, &'static str> {
+    let state = load_project_files(profile)?;
+    let Some(Value::Object(mut root)) = state.raw_doc else {
+        return Ok(false);
+    };
+    let removed = root
+        .get_mut("synced")
+        .and_then(Value::as_object_mut)
+        .is_some_and(|m| m.remove(id).is_some());
+    if !removed {
+        return Ok(false);
+    }
+    let bytes = serde_json::to_vec(&Value::Object(root)).map_err(|_| "request_failed")?;
+    write_atomic_state_file(profile, "artifact-project-files.json", &bytes)?;
+    Ok(true)
+}
+
+pub(crate) fn save_office_link(profile: &Path, id: &str, link: Value) -> Result<(), &'static str> {
+    let mut root = load_or_init_project_files_root(profile)?;
+    if !root.get("office").is_some_and(Value::is_object) {
+        root.insert("office".into(), Value::Object(Map::new()));
+    }
+    let office = root
+        .get_mut("office")
+        .and_then(Value::as_object_mut)
+        .ok_or("request_failed")?;
+    office.insert(id.to_owned(), link);
+    let bytes = serde_json::to_vec(&Value::Object(root)).map_err(|_| "request_failed")?;
+    write_atomic_state_file(profile, "artifact-project-files.json", &bytes)
+}
+
+fn utc_date_ymd(ms: i64) -> (i64, u32, u32) {
+    // Howard Hinnant's civil-from-days algorithm (UTC, exact for Gregorian calendar).
+    let days = ms.div_euclid(86_400_000);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    if m <= 2 {
+        y += 1;
+    }
+    (y, m, d)
+}
+
+pub(crate) fn create_isolated_scratch_dir(
+    profile: &Path,
+    at_ms: i64,
+) -> Result<PathBuf, &'static str> {
+    let scratch_root = ensure_safe_dir(profile, &["scratch"])?;
+    let (year, month, day) = utc_date_ymd(at_ms);
+    for _ in 0..8 {
+        let mut rand = [0u8; 3];
+        getrandom::fill(&mut rand).map_err(|_| "request_failed")?;
+        let name = format!(
+            "scratch-{year:04}-{month:02}-{day:02}-{:02x}{:02x}{:02x}",
+            rand[0], rand[1], rand[2]
+        );
+        let dir = scratch_root.join(name);
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err("request_failed"),
+        }
+    }
+    Err("request_failed")
 }
 
 pub(crate) fn read_local_position(profile: &Path, id: &str) -> Result<Option<Value>, &'static str> {

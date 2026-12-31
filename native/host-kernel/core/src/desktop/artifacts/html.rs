@@ -42,6 +42,186 @@ const TEXT_BLOCK_TAGS: &[&str] = &[
 
 const PAGE_SCAN_BYTES: usize = 2 * 1024 * 1024;
 const TEXT_WINDOW_UTF16: usize = 2_000;
+const MAX_NATIVE_HTML_BYTES: usize = 512 * 1024;
+
+const STATIC_TAGS: &[&str] = &[
+    "html",
+    "head",
+    "body",
+    "title",
+    "meta",
+    "style",
+    "main",
+    "article",
+    "header",
+    "footer",
+    "section",
+    "aside",
+    "nav",
+    "div",
+    "span",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "p",
+    "br",
+    "wbr",
+    "hr",
+    "ul",
+    "ol",
+    "li",
+    "dl",
+    "dt",
+    "dd",
+    "blockquote",
+    "pre",
+    "code",
+    "kbd",
+    "samp",
+    "var",
+    "b",
+    "i",
+    "strong",
+    "em",
+    "small",
+    "s",
+    "u",
+    "sub",
+    "sup",
+    "mark",
+    "abbr",
+    "time",
+    "del",
+    "ins",
+    "q",
+    "cite",
+    "figure",
+    "figcaption",
+    "table",
+    "caption",
+    "colgroup",
+    "col",
+    "thead",
+    "tbody",
+    "tfoot",
+    "tr",
+    "th",
+    "td",
+    "img",
+    "svg",
+    "g",
+    "path",
+    "line",
+    "circle",
+    "ellipse",
+    "rect",
+    "polygon",
+    "polyline",
+    "text",
+    "tspan",
+    "desc",
+];
+
+const CONTROL_TAGS: &[&str] = &[
+    "button", "input", "label", "select", "option", "optgroup", "textarea",
+];
+
+const BROWSER_ATTRIBUTES: &[&str] = &[
+    "src",
+    "srcset",
+    "href",
+    "xlink:href",
+    "background",
+    "usemap",
+    "ismap",
+    "contenteditable",
+    "tabindex",
+    "draggable",
+    "popover",
+    "http-equiv",
+];
+
+const BROWSER_APIS: &[&str] = &[
+    "fetch",
+    "XMLHttpRequest",
+    "WebSocket",
+    "EventSource",
+    "WebTransport",
+    "Worker",
+    "SharedWorker",
+    "import",
+    "localStorage",
+    "sessionStorage",
+    "indexedDB",
+    "caches",
+    "navigator",
+    "location",
+    "history",
+    "performance",
+    "postMessage",
+    "MessageChannel",
+    "BroadcastChannel",
+    "chrome",
+    "parent",
+    "opener",
+    "frames",
+    "self",
+    "matchMedia",
+    "getComputedStyle",
+    "ResizeObserver",
+    "MutationObserver",
+    "IntersectionObserver",
+    "alert",
+    "prompt",
+    "confirm",
+    "console",
+    "crypto",
+    "URL",
+    "URLSearchParams",
+    "Blob",
+    "Image",
+    "Audio",
+    "FileReader",
+    "CustomEvent",
+    "Event",
+    "dispatchEvent",
+    "attachShadow",
+    "getContext",
+    "toDataURL",
+    "DOMParser",
+    "innerHTML",
+    "outerHTML",
+    "innerText",
+    "insertAdjacentHTML",
+    "append",
+    "prepend",
+    "removeChild",
+    "replaceChild",
+    "scrollIntoView",
+    "scrollTop",
+    "scrollLeft",
+    "clientWidth",
+    "clientHeight",
+    "offsetWidth",
+    "offsetHeight",
+    "React",
+    "ReactDOM",
+    "Vue",
+    "angular",
+    "jQuery",
+    "eval",
+    "Function",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HtmlPreviewMode {
+    Static,
+    Interactive,
+    Browser,
+}
 
 fn is_html_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | 0x0c | b'\r')
@@ -1062,4 +1242,281 @@ pub(crate) fn inspect_html_source(path: &str, version: i64, html: &str) -> Value
         "elements": elements,
         "elementsTruncated": elements_truncated,
     })
+}
+
+fn blank_js_strings_and_comments(source: &str) -> String {
+    let re = regex::Regex::new(
+        r#"//[^\r\n]*|/\*[\s\S]*?(?:\*/|$)|"(?:[^"\\]|\\[\s\S])*"?|'(?:[^'\\]|\\[\s\S])*'?"#,
+    )
+    .unwrap();
+    let mut out = String::with_capacity(source.len());
+    let mut last = 0usize;
+    for m in re.find_iter(source) {
+        out.push_str(&source[last..m.start()]);
+        for _ in 0..m.as_str().len() {
+            out.push(' ');
+        }
+        last = m.end();
+    }
+    out.push_str(&source[last..]);
+    out
+}
+
+fn supports_inline_script(source: &str) -> bool {
+    let code = blank_js_strings_and_comments(source);
+    let doc_re = regex::Regex::new(r"\bdocument\b").unwrap();
+    let allowed_doc_re = regex::Regex::new(
+        r"^\s*\??\.\s*(?:body|getElementById|querySelector(?:All)?|createElement|addEventListener|removeEventListener)\b",
+    )
+    .unwrap();
+    for m in doc_re.find_iter(&code) {
+        if !allowed_doc_re.is_match(&code[m.end()..]) {
+            return false;
+        }
+    }
+    let win_re = regex::Regex::new(r"\b(?:window|globalThis)\b").unwrap();
+    let allowed_win_re = regex::Regex::new(
+        r"^\s*\??\.\s*(?:document|(?:set|clear)(?:Timeout|Interval)|(?:request|cancel)AnimationFrame)\b",
+    )
+    .unwrap();
+    for m in win_re.find_iter(&code) {
+        if !allowed_win_re.is_match(&code[m.end()..]) {
+            return false;
+        }
+    }
+    let bad_prop_re = regex::Regex::new(r"\.\s*on[a-z]+\b|\bcapture\s*:\s*true\b").unwrap();
+    if bad_prop_re.is_match(&code) {
+        return false;
+    }
+    let ident_re = regex::Regex::new(r"[$A-Za-z0-9_]+").unwrap();
+    for m in ident_re.find_iter(&code) {
+        if BROWSER_APIS.contains(&m.as_str()) {
+            return false;
+        }
+    }
+    let call_re = regex::Regex::new(r"\b(addEventListener|createElement)\s*\(").unwrap();
+    let event_re = regex::Regex::new(
+        r#"^\s*['"](?:click|input|change|keydown|keyup|focus|blur|focusin|focusout)['"]\s*,"#,
+    )
+    .unwrap();
+    let elem_re = regex::Regex::new(
+        r#"(?i)^\s*['"](?:div|p|span|b|strong|em|i|code|pre|ul|ol|li|br|button|input|textarea|select|option|optgroup|label|section|article|h[123])['"]\s*\)"#,
+    )
+    .unwrap();
+    for cap in call_re.captures_iter(&code) {
+        let Some(whole) = cap.get(0) else {
+            continue;
+        };
+        let Some(kind) = cap.get(1).map(|m| m.as_str()) else {
+            continue;
+        };
+        let first = &source[whole.end()..];
+        let ok = if kind == "addEventListener" {
+            event_re.is_match(first)
+        } else {
+            elem_re.is_match(first)
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn supports_static_attributes(
+    tag: &StartTag,
+    browser_css: &regex::Regex,
+    static_image: &regex::Regex,
+    input_types: &regex::Regex,
+    js_mime: &regex::Regex,
+) -> bool {
+    for attr in &tag.attributes {
+        let name = attr.name.as_str();
+        let value = attr.value.as_deref();
+        if name == "src" && tag.name == "img" && value.is_some_and(|v| static_image.is_match(v)) {
+            continue;
+        }
+        if name.starts_with("on")
+            || name.starts_with("data-kettu-")
+            || BROWSER_ATTRIBUTES.contains(&name)
+        {
+            return false;
+        }
+        if tag.name == "select" && name == "multiple" {
+            return false;
+        }
+        if tag.name == "input"
+            && name == "type"
+            && let Some(v) = value
+            && !input_types.is_match(v)
+        {
+            return false;
+        }
+        if tag.name == "script" {
+            if name == "nomodule" || name == "language" {
+                return false;
+            }
+            if name == "type"
+                && let Some(v) = value
+                && !v.trim().is_empty()
+                && !js_mime.is_match(v.trim())
+            {
+                return false;
+            }
+        }
+        if let Some(v) = value
+            && (browser_css.is_match(v) || (name == "style" && v.contains('&')))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Classifies whether a single-file web HTML artifact can render natively in GPUI (`Static` or
+/// `Interactive`) or requires the full WebView browser shell (`Browser`), matching
+/// `htmlPreviewMode` in `native/desktop/preview/live-artifact-html.ts`.
+pub(crate) fn html_preview_mode(path: &str, html: &str) -> HtmlPreviewMode {
+    if !is_html_path(path) || html.len() > MAX_NATIVE_HTML_BYTES {
+        return HtmlPreviewMode::Browser;
+    }
+    let browser_css = regex::Regex::new(
+        r"(?i)\\|@(?:import|font-face|(?:-webkit-)?keyframes)\b|(?:url|image|image-set|src|paint)\s*\(|:(?:focus|target)\b|\b(?:animation|transition)\b",
+    )
+    .unwrap();
+    let pointer_css = regex::Regex::new(r"(?i):(?:hover|active)\b").unwrap();
+    let static_image =
+        regex::Regex::new(r"(?i)^data:image/(?:png|jpeg|webp);base64,[a-z0-9+/]+={0,2}$").unwrap();
+    let input_types = regex::Regex::new(
+        r"(?i)^(?:text|password|email|url|search|tel|number|checkbox|radio|hidden|button)$",
+    )
+    .unwrap();
+    let js_mime = regex::Regex::new(r"(?i)^(?:text|application)/javascript$").unwrap();
+    let close_script = regex::Regex::new(r"(?i)</script[\s/>]").unwrap();
+
+    let mut supported = false;
+    let mut has_script = false;
+    let mut needs_interaction = false;
+    let mut svg_depth = 0usize;
+
+    let bytes = html.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    while i < n {
+        let Some(rel) = html[i..].find('<') else {
+            break;
+        };
+        let lt = i + rel;
+        if lt + 1 >= n {
+            break;
+        }
+        let next = bytes[lt + 1];
+        if html[lt..].starts_with("<!--") {
+            let Some(end_rel) = html[lt + 4..].find("-->") else {
+                break;
+            };
+            i = lt + 4 + end_rel + 3;
+            continue;
+        }
+        if next == b'/' {
+            let Some(end_rel) = html[lt + 2..].find('>') else {
+                break;
+            };
+            let close_name = html[lt + 2..lt + 2 + end_rel].trim().to_ascii_lowercase();
+            if close_name == "svg" && svg_depth > 0 {
+                svg_depth -= 1;
+            }
+            i = lt + 2 + end_rel + 1;
+            continue;
+        }
+        if next == b'!' || next == b'?' {
+            let Some(end_rel) = html[lt + 2..].find('>') else {
+                break;
+            };
+            i = lt + 2 + end_rel + 1;
+            continue;
+        }
+        if !next.is_ascii_alphabetic() {
+            i = lt + 1;
+            continue;
+        }
+        let mut name_end = lt + 2;
+        while name_end < n {
+            let c = bytes[name_end];
+            if is_html_space(c) || c == b'/' || c == b'>' {
+                break;
+            }
+            name_end += 1;
+        }
+        let Some((end, attributes)) = read_attributes(html, name_end) else {
+            break;
+        };
+        let name = html[lt + 1..name_end].to_ascii_lowercase();
+        let tag = StartTag {
+            start: lt,
+            name: name.clone(),
+            name_end,
+            end,
+            attributes,
+        };
+        if tag.name == "svg" && end >= 2 && bytes[end - 2] != b'/' {
+            svg_depth += 1;
+        }
+        supported =
+            supports_static_attributes(&tag, &browser_css, &static_image, &input_types, &js_mime);
+        if !supported {
+            break;
+        }
+        if tag.name == "script" {
+            let source = close_script
+                .find(&html[tag.end..])
+                .map(|m| &html[tag.end..tag.end + m.start()]);
+            supported = svg_depth == 0 && source.is_some_and(supports_inline_script);
+            if source.is_some_and(|s| !s.trim().is_empty()) {
+                has_script = true;
+            }
+        } else if tag.name == "style" {
+            let close_pos = html[tag.end..].find('<').map(|p| tag.end + p);
+            supported = close_pos.is_some_and(|pos| {
+                let css = &html[tag.end..pos];
+                let ok_close = html
+                    .get(pos..pos + 7)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("</style"));
+                if ok_close && pointer_css.is_match(css) {
+                    needs_interaction = true;
+                }
+                ok_close && !browser_css.is_match(css)
+            });
+        } else if CONTROL_TAGS.contains(&tag.name.as_str()) {
+            needs_interaction = true;
+        } else {
+            supported = STATIC_TAGS.contains(&tag.name.as_str());
+        }
+        if tag.attributes.iter().any(|a| {
+            a.name == "style" && a.value.as_deref().is_some_and(|v| pointer_css.is_match(v))
+        }) {
+            needs_interaction = true;
+        }
+        if !supported {
+            break;
+        }
+        i = end;
+        if name == "plaintext" {
+            break;
+        }
+        if RAW_TEXT_TAGS.contains(&name.as_str()) {
+            let Some(close_end) = find_raw_text_close(html, end, &name) else {
+                break;
+            };
+            i = close_end;
+        }
+    }
+
+    if !supported || (needs_interaction && !has_script) {
+        HtmlPreviewMode::Browser
+    } else if has_script {
+        HtmlPreviewMode::Interactive
+    } else {
+        HtmlPreviewMode::Static
+    }
 }

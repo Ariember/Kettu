@@ -1,4 +1,6 @@
 use crate::desktop::agents::catalog::{harness_of, is_agent_id};
+use std::collections::HashMap;
+use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
 
 pub(crate) const NEEDS_HOST: &str = "needs_host";
@@ -39,6 +41,10 @@ pub(crate) const MAX_READ_FILE_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_INLINE_FILE_BYTES: usize = 5 * 1024 * 1024;
 pub(crate) const MAX_DISK_FILE_BYTES: usize = 20 * 1024 * 1024;
 pub(crate) const MAX_VERSION_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const VERSION_FILES: usize = 256;
+pub(crate) const MAX_EXPORT_BYTES: usize = 6 * 1024 * 1024;
+pub(crate) const MAX_EXPORT_BUNDLE_BYTES: usize = 24 * 1024 * 1024;
+pub(crate) const MAX_EXPORT_BUNDLE_FILES: usize = 128;
 pub(crate) const MAX_HTML_INSPECT_CHARS: usize = 512 * 1024;
 pub(crate) const MAX_PREVIEW_CHARS: usize = 64_000;
 pub(crate) const MAX_DOC_ANCHORS: usize = 80;
@@ -385,6 +391,35 @@ pub(crate) fn artifact_path_problem(path: &str) -> Option<&'static str> {
     None
 }
 
+pub(crate) fn new_artifact_path_problem(path: &str) -> Option<&'static str> {
+    if let Some(prob) = artifact_path_problem(path) {
+        return Some(prob);
+    }
+    for seg in path.split('/') {
+        if seg.len() > 255 {
+            return Some("segment_too_long_bytes");
+        }
+        if is_windows_reserved_name(seg) {
+            return Some("windows_reserved");
+        }
+    }
+    None
+}
+
+pub(crate) fn has_case_clash(paths: &[String]) -> bool {
+    let mut seen: HashMap<String, &str> = HashMap::with_capacity(paths.len());
+    for p in paths {
+        let key: String = p.nfc().collect::<String>().to_lowercase();
+        if let Some(&prev) = seen.get(&key)
+            && prev != p.as_str()
+        {
+            return true;
+        }
+        seen.insert(key, p.as_str());
+    }
+    false
+}
+
 pub(crate) fn project_file_problem(value: &str, extensions: &[&str]) -> Option<&'static str> {
     let units = utf16_len(value);
     if units == 0 || units > 1024 {
@@ -612,6 +647,10 @@ pub(crate) fn new_ulid(now_ms: i64) -> Result<String, &'static str> {
         bits >>= 5;
     }
     Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+pub(crate) fn new_artifact_id(now_ms: i64) -> Result<String, &'static str> {
+    Ok(format!("art_{}", new_ulid(now_ms)?))
 }
 
 pub(crate) fn new_thread_id(now_ms: i64) -> Result<String, &'static str> {

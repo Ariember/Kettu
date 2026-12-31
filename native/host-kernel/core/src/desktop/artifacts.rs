@@ -10,11 +10,16 @@
 
 mod content;
 mod db;
+mod export;
 mod html;
 mod image;
+mod office;
 mod parse;
+mod project_fs;
+mod sheet_csv;
 mod state;
 mod types;
+mod validate;
 
 #[cfg(test)]
 mod tests;
@@ -32,8 +37,8 @@ use content::{
     find_document_anchor, read_canvas_overview, sanitize_thread_wire,
 };
 use html::{
-    count_pages, edit_element, find_html_anchor, inspect_html_source, start_tag_at,
-    with_param_values,
+    HtmlPreviewMode, count_pages, edit_element, find_html_anchor, html_preview_mode,
+    inspect_html_source, start_tag_at, with_param_values,
 };
 use image::build_image_response;
 use parse::{ParsedCommentAnchorInput, ParsedRequest, parse_request};
@@ -714,13 +719,19 @@ pub fn service_with_events(
             let Some(type_info) = &found.type_info else {
                 return Err("operation_restricted");
             };
+            if type_info.format != 1 {
+                return Err(NEEDS_HOST);
+            }
+            if type_info.name == "diagram" {
+                // Validate diagram JSON before delegating; rendering diagram detail needs host SVG engine.
+                validate::parse_diagram_validate(&text)?;
+                return Err(NEEDS_HOST);
+            }
             if found.artifact.head != base_version {
                 return Err("conflict");
             }
-            // Active project/office sync, non-document typed schema validators, or node-anchored
-            // threads delegate to Node before any write happens.
+            // Active project/office sync or node-anchored threads delegate to Node before any write.
             if ctx.project_files.is_actively_synced(&id)
-                || type_info.name != "document"
                 || db::has_node_anchored_threads(&conn, &id)?
             {
                 return Err(NEEDS_HOST);
@@ -731,13 +742,31 @@ pub fn service_with_events(
             }
             let existing_paths: HashSet<String> =
                 found.files.iter().map(|f| f.path.clone()).collect();
-            check_document_for_write(&text, &existing_paths)?;
+            let entry_path = match type_info.name.as_str() {
+                "document" => {
+                    check_document_for_write(&text, &existing_paths)?;
+                    DOCUMENT_ENTRY
+                }
+                "slides" => {
+                    let existing_images: HashSet<String> = existing_paths
+                        .into_iter()
+                        .filter(|p| is_image_path(p))
+                        .collect();
+                    validate::parse_deck_validate(&text, &existing_images)?;
+                    SLIDES_ENTRY
+                }
+                "sheet" => {
+                    validate::parse_workbook_validate(&text)?;
+                    SHEET_ENTRY
+                }
+                _ => return Err("operation_restricted"),
+            };
             let next_ver = db::write_single_file_version(
                 &mut conn,
                 profile,
                 &id,
                 base_version,
-                DOCUMENT_ENTRY,
+                entry_path,
                 bytes,
                 Some(1),
                 Some(type_info),
@@ -896,60 +925,83 @@ pub fn service_with_events(
                 events,
             ))
         }
-        // Actions requiring JS services, Office parsers, exporters, frame/capture builders,
-        // live canvas OT, or live runtime state: validate ownership & project authorization
-        // first, then return `needs_host` before any write.
-        ParsedRequest::SaveToProject { id } => {
+        ParsedRequest::SaveToProject {
+            id,
+            version,
+            path,
+            sync,
+            replace,
+        } => {
             let Some(conn) = db::open_read(profile)? else {
                 return Err("not_found");
             };
             check_legacy_owners(Some(&conn), &legacy_owner_ids)?;
-            let found = db::get_found_version(&conn, &id, None, ctx.account_id.as_deref())?;
-            if found.artifact.deleted_at.is_some() {
-                return Err("conflict");
-            }
-            let kind = classify_kind(
-                found.type_info.as_ref().map(|t| t.name.as_str()),
-                found.version.pages,
-                found.files.iter().any(|f| f.path == CANVAS_FILE),
-            );
-            if kind != "document"
-                || ctx.is_scratch(&found.artifact.project)
-                || found.artifact.project.is_empty()
-            {
-                return Err("operation_restricted");
-            }
-            if !is_authorized_project(&found.artifact.project, projects) {
-                return Err("project_unavailable");
-            }
-            Err(NEEDS_HOST)
+            let (saved_path, sync_changed) = project_fs::handle_save_to_project(
+                profile, &conn, &mut ctx, projects, &id, version, &path, sync, replace,
+            )?;
+            let mut lists = fetch_lists_from_conn(Some(&conn), &ctx).map_err(post_commit_err)?;
+            lists.insert("action".into(), json!("saveToProject"));
+            lists.insert("id".into(), json!(id));
+            lists.insert("version".into(), json!(version));
+            lists.insert("path".into(), json!(saved_path));
+            lists.insert("sync".into(), json!(sync));
+            let events = if sync_changed {
+                vec![event_changed()]
+            } else {
+                Vec::new()
+            };
+            Ok((Value::Object(lists), events))
         }
-        ParsedRequest::OfficeSummary { project_path }
-        | ParsedRequest::OpenOfficeFile { project_path } => {
+        ParsedRequest::OfficeSummary { project_path, path } => {
             if !is_authorized_project(&project_path, projects) {
                 return Err("project_unavailable");
             }
-            Err(NEEDS_HOST)
+            let summary = project_fs::handle_office_summary(&project_path, &path)?;
+            Ok((summary, Vec::new()))
         }
-        ParsedRequest::SaveBack { id } => {
+        ParsedRequest::OpenOfficeFile {
+            project_path,
+            path,
+            sync,
+        } => {
+            if !is_authorized_project(&project_path, projects) {
+                return Err("project_unavailable");
+            }
+            let mut conn = db::open_write_if_exists(profile)?;
+            check_legacy_owners(conn.as_ref(), &legacy_owner_ids)?;
+            let id = project_fs::handle_open_office_file(
+                profile,
+                &mut conn,
+                &mut ctx,
+                &project_path,
+                &path,
+                sync,
+            )?;
+            let mut lists = fetch_lists_from_conn(conn.as_ref(), &ctx).map_err(post_commit_err)?;
+            lists.insert("action".into(), json!("openOfficeFile"));
+            lists.insert("id".into(), json!(id));
+            Ok((Value::Object(lists), vec![event_changed()]))
+        }
+        ParsedRequest::SaveBack {
+            id,
+            version,
+            sync,
+            ask,
+            replace,
+        } => {
             let Some(conn) = db::open_read(profile)? else {
                 return Err("not_found");
             };
             check_legacy_owners(Some(&conn), &legacy_owner_ids)?;
-            let artifact = db::get_artifact_record(&conn, &id, ctx.account_id.as_deref())?;
-            if artifact.deleted_at.is_some() {
-                return Err("conflict");
-            }
-            if ctx.is_scratch(&artifact.project)
-                || artifact.project.is_empty()
-                || !ctx.project_files.office.contains_key(&id)
-            {
-                return Err("operation_restricted");
-            }
-            if !is_authorized_project(&artifact.project, projects) {
-                return Err("project_unavailable");
-            }
-            Err(NEEDS_HOST)
+            let saved_path = project_fs::handle_save_back(
+                profile, &conn, &mut ctx, projects, &id, version, sync, ask, replace,
+            )?;
+            let mut lists = fetch_lists_from_conn(Some(&conn), &ctx).map_err(post_commit_err)?;
+            lists.insert("action".into(), json!("saveBack"));
+            lists.insert("id".into(), json!(id));
+            lists.insert("version".into(), json!(version));
+            lists.insert("path".into(), json!(saved_path));
+            Ok((Value::Object(lists), vec![event_changed()]))
         }
         ParsedRequest::CanvasOps { id } | ParsedRequest::CanvasConvert { id } => {
             let Some(conn) = db::open_read(profile)? else {
@@ -967,19 +1019,119 @@ pub fn service_with_events(
             }
             Err(NEEDS_HOST)
         }
-        ParsedRequest::Export { id } => {
+        ParsedRequest::Export {
+            id,
+            version,
+            format,
+            sheet,
+        } => {
             let Some(conn) = db::open_read(profile)? else {
                 return Err("not_found");
             };
             check_legacy_owners(Some(&conn), &legacy_owner_ids)?;
-            let artifact = db::get_artifact_record(&conn, &id, ctx.account_id.as_deref())?;
-            if artifact.deleted_at.is_some() {
-                return Err("conflict");
+            let result = export::handle_export(profile, &conn, &ctx, &id, version, &format, sheet)?;
+            Ok((result, Vec::new()))
+        }
+        ParsedRequest::OpenFrame {
+            id,
+            inline,
+            prefer_static,
+            version,
+            path,
+            has_legacy_page,
+        } => {
+            let Some(conn) = db::open_read(profile)? else {
+                return Err("not_found");
+            };
+            check_legacy_owners(Some(&conn), &legacy_owner_ids)?;
+            let head = db::get_found_version(&conn, &id, None, ctx.account_id.as_deref())?;
+            let found = match version {
+                None => head.clone(),
+                Some(v) => db::get_found_version(&conn, &id, Some(v), ctx.account_id.as_deref())?,
+            };
+            let kind = classify_kind(
+                head.type_info.as_ref().map(|t| t.name.as_str()),
+                head.version.pages,
+                head.files.iter().any(|f| f.path == CANVAS_FILE),
+            );
+            if inline
+                && prefer_static
+                && kind == "web"
+                && !has_legacy_page
+                && found.type_info.is_none()
+                && found.files.len() == 1
+                && !db::is_strict_artifact(&conn, &id, head.artifact.head)?
+            {
+                let target_path = match path {
+                    Some(p) if found.files.iter().any(|f| f.path == p.as_str()) => p,
+                    _ => {
+                        if found.files.iter().any(|f| f.path == ARTIFACT_ENTRY) {
+                            ARTIFACT_ENTRY.to_owned()
+                        } else {
+                            found
+                                .files
+                                .iter()
+                                .find(|f| is_html_path(&f.path))
+                                .map(|f| f.path.clone())
+                                .unwrap_or_else(|| ARTIFACT_ENTRY.to_owned())
+                        }
+                    }
+                };
+                let entry = found
+                    .files
+                    .iter()
+                    .find(|f| f.path == target_path)
+                    .ok_or("not_found")?;
+                if entry.size.max(0) as usize <= MAX_HTML_INSPECT_CHARS
+                    && let Ok(bytes) =
+                        read_content_bytes(profile, &entry.hash, MAX_HTML_INSPECT_CHARS)
+                {
+                    let source_text = decode_utf8_ignore_bom(&bytes);
+                    match html_preview_mode(&target_path, &source_text) {
+                        HtmlPreviewMode::Static => {
+                            return Ok((
+                                json!({
+                                    "action": "openFrame",
+                                    "artifactId": id,
+                                    "version": found.version.version.max(1),
+                                    "path": target_path,
+                                    "staticHtml": source_text,
+                                }),
+                                Vec::new(),
+                            ));
+                        }
+                        HtmlPreviewMode::Interactive => {
+                            return Ok((
+                                json!({
+                                    "action": "openFrame",
+                                    "artifactId": id,
+                                    "version": found.version.version.max(1),
+                                    "path": target_path,
+                                    "staticHtml": source_text,
+                                    "hasScript": true,
+                                }),
+                                Vec::new(),
+                            ));
+                        }
+                        HtmlPreviewMode::Browser => {}
+                    }
+                }
             }
             Err(NEEDS_HOST)
         }
+        ParsedRequest::Import { path, project } => {
+            let mut conn = db::open_write_if_exists(profile)?;
+            check_legacy_owners(conn.as_ref(), &legacy_owner_ids)?;
+            let (resp, imported) =
+                project_fs::handle_import(profile, &mut conn, &ctx, &path, project.as_deref())?;
+            let events = if imported {
+                vec![event_changed()]
+            } else {
+                Vec::new()
+            };
+            Ok((resp, events))
+        }
         ParsedRequest::Runtime { artifact_id }
-        | ParsedRequest::OpenFrame { id: artifact_id }
         | ParsedRequest::PrepareCapture { id: artifact_id } => {
             let Some(conn) = db::open_read(profile)? else {
                 return Err("not_found");
@@ -988,7 +1140,7 @@ pub fn service_with_events(
             let _ = db::get_artifact_record(&conn, &artifact_id, ctx.account_id.as_deref())?;
             Err(NEEDS_HOST)
         }
-        ParsedRequest::Consent | ParsedRequest::Import => Err(NEEDS_HOST),
+        ParsedRequest::Consent => Err(NEEDS_HOST),
     }
 }
 
@@ -1021,14 +1173,19 @@ fn handle_without_profile(
             "rows": [],
         })),
         ParsedRequest::Unwatch { id } => Ok(json!({ "action": "unwatch", "id": id })),
-        ParsedRequest::OfficeSummary { project_path }
-        | ParsedRequest::OpenOfficeFile { project_path } => {
+        ParsedRequest::OfficeSummary { project_path, path } => {
+            if !is_authorized_project(project_path, projects) {
+                return Err("project_unavailable");
+            }
+            project_fs::handle_office_summary(project_path, path)
+        }
+        ParsedRequest::OpenOfficeFile { project_path, .. } => {
             if !is_authorized_project(project_path, projects) {
                 return Err("project_unavailable");
             }
             Err(NEEDS_HOST)
         }
-        ParsedRequest::Consent | ParsedRequest::Import => Err(NEEDS_HOST),
+        ParsedRequest::Consent | ParsedRequest::Import { .. } => Err(NEEDS_HOST),
         _ => Err("not_found"),
     }
 }
