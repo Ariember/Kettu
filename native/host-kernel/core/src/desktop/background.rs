@@ -43,12 +43,14 @@ const FILE_ACCESS_REOPEN_MAX_AGE_MS: i64 = 30 * MINUTE_MS;
 const FILE_ACCESS_REOPEN_FUTURE_SKEW_MS: i64 = MINUTE_MS;
 const SQLITE_BUSY_TIMEOUT_MS: u64 = 200;
 
-/// A live listener or routine takes priority over simultaneous local reminders.
+/// A live listener takes priority over simultaneous local reminders.
 /// The live host must see the original pending rows to deliver its notifications.
 #[derive(Default)]
 pub struct Deadlines {
     host: Option<i64>,
     reminders: Option<i64>,
+    routines: Option<i64>,
+    pub recover_routines: bool,
     local_zone: Option<jiff::tz::TimeZone>,
 }
 
@@ -65,7 +67,15 @@ impl Deadlines {
     }
 
     pub fn next(&self) -> Option<i64> {
-        self.host.into_iter().chain(self.reminders).min()
+        self.host
+            .into_iter()
+            .chain(self.reminders)
+            .chain(self.routines)
+            .min()
+    }
+
+    pub fn routines_due(&self, now: i64) -> bool {
+        self.routines.is_some_and(|at| at <= now)
     }
 
     pub fn time_zone_changed(&self) -> bool {
@@ -79,6 +89,47 @@ impl Deadlines {
 
 pub fn deadlines(profile: &Path, raw: &Value, now: i64) -> Result<Deadlines, &'static str> {
     deadlines_with_tz(profile, raw, now, &TzResolver::local())
+}
+
+/// Only the desktop broker can keep the loopback endpoints available across
+/// worker shutdown. Other callers still need a running host for those ports.
+pub fn broker_deadlines(profile: &Path, raw: &Value, now: i64) -> Result<Deadlines, &'static str> {
+    inspect(profile, raw, now, &TzResolver::local(), true)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Loopback {
+    pub cli: bool,
+    pub external: bool,
+    pub http: Option<u16>,
+}
+
+impl Loopback {
+    pub fn from_profile(raw: &Value) -> Result<Self, &'static str> {
+        let cli = opt_bool(raw.pointer("/cli/agents/enabled"), false)?;
+        let Some(endpoint) = raw.pointer("/desktopPreferences/builtin/external") else {
+            return Ok(Self {
+                cli,
+                ..Self::default()
+            });
+        };
+        let endpoint = endpoint.as_object().ok_or(NEEDS_HOST)?;
+        let external = opt_bool(endpoint.get("enabled"), false)?;
+        let http = opt_bool(endpoint.get("httpEnabled"), true)?;
+        let port = match endpoint.get("port") {
+            None => 0,
+            Some(value) => value
+                .as_u64()
+                .and_then(|port| u16::try_from(port).ok())
+                .filter(|port| *port == 0 || *port >= 1024)
+                .ok_or(NEEDS_HOST)?,
+        };
+        Ok(Self {
+            cli,
+            external,
+            http: (external && http).then_some(port),
+        })
+    }
 }
 
 /// Returns the next deadline for callers that only need the earliest wake time.
@@ -107,14 +158,27 @@ fn deadlines_with_tz(
     now_ms: i64,
     tz: &TzResolver,
 ) -> Result<Deadlines, &'static str> {
+    inspect(profile, raw, now_ms, tz, false)
+}
+
+fn inspect(
+    profile: &Path,
+    raw: &Value,
+    now_ms: i64,
+    tz: &TzResolver,
+    broker: bool,
+) -> Result<Deadlines, &'static str> {
     let settings = parse_settings(raw)?;
+    let local = Loopback::from_profile(raw)?;
 
     // Validate profile root before any short-circuit so a symlinked or
     // unreadable profile always fails closed.
     let profile_exists = validate_profile_dir(profile)?;
 
     // Settings-driven background listeners that require the live Node host now.
-    if settings.remote_enabled || settings.external_mcp_enabled || settings.cli_agents_enabled {
+    if settings.external_mcp_enabled
+        || (!broker && (settings.remote_enabled || local.external || local.cli))
+    {
         return Ok(Deadlines::host_now(now_ms));
     }
 
@@ -158,7 +222,8 @@ fn deadlines_with_tz(
     let reminders = check_reminders(profile, &sessions_info, now_ms, tz)?;
 
     // Routines (enabled schedules and one-time waits).
-    if let Some(due) = check_routines(profile, now_ms, tz)? {
+    let mut routines = check_routines(profile, now_ms, tz)?;
+    if !broker && let Some(due) = routines.take() {
         if due <= now_ms {
             return Ok(Deadlines::host_now(now_ms));
         }
@@ -167,8 +232,12 @@ fn deadlines_with_tz(
 
     // Threads SQLite database (active routine runs, running/pending workflow
     // tasks, active autofix PR watches).
-    if check_threads_db(profile)? {
+    let mut recover_routines = false;
+    if check_threads_db(profile, &mut recover_routines)? || (!broker && recover_routines) {
         return Ok(Deadlines::host_now(now_ms));
+    }
+    if recover_routines {
+        routines = Some(now_ms);
     }
 
     // Cross-host session dispatches waiting for remote completion/idle reports.
@@ -187,6 +256,8 @@ fn deadlines_with_tz(
     Ok(Deadlines {
         host: earliest,
         reminders,
+        routines,
+        recover_routines,
         local_zone: tz.resolved_zone(),
     })
 }
@@ -214,7 +285,6 @@ struct ParsedSettings {
     remote_enabled: bool,
     own_relays_enabled: bool,
     external_mcp_enabled: bool,
-    cli_agents_enabled: bool,
     continue_after_limit: bool,
     at_limit_modes: HashMap<String, AtLimitMode>,
 }
@@ -228,7 +298,6 @@ fn parse_settings(raw: &Value) -> Result<ParsedSettings, &'static str> {
                 remote_enabled: false,
                 own_relays_enabled: false,
                 external_mcp_enabled: false,
-                cli_agents_enabled: false,
                 continue_after_limit: true,
                 at_limit_modes: HashMap::new(),
             });
@@ -271,15 +340,16 @@ fn parse_settings(raw: &Value) -> Result<ParsedSettings, &'static str> {
     let cloud_effective = onboarding_selected && cloud_enabled;
 
     // remote
-    let (remote_enabled, own_relays_enabled) = match map.get("remote") {
-        None | Some(Value::Null) => (false, false),
-        Some(Value::Object(obj)) => {
-            let enabled = opt_bool(obj.get("enabled"), false)?;
-            let own_relays = has_enabled_own_relay(obj)?;
-            (enabled, own_relays)
-        }
-        _ => return Err(NEEDS_HOST),
-    };
+    let (remote_enabled, own_relays_enabled) =
+        match map.get("hosting").or_else(|| map.get("remote")) {
+            None | Some(Value::Null) => (false, false),
+            Some(Value::Object(obj)) => {
+                let enabled = opt_bool(obj.get("enabled"), false)?;
+                let own_relays = has_enabled_own_relay(obj)?;
+                (enabled, own_relays)
+            }
+            _ => return Err(NEEDS_HOST),
+        };
 
     // mcp.kettu.external.enabled
     let external_mcp_enabled = match map.get("mcp") {
@@ -296,16 +366,15 @@ fn parse_settings(raw: &Value) -> Result<ParsedSettings, &'static str> {
         _ => return Err(NEEDS_HOST),
     };
 
-    // cli.agents.enabled
-    let cli_agents_enabled = match map.get("cli") {
-        None | Some(Value::Null) => false,
-        Some(Value::Object(cli)) => match cli.get("agents") {
-            None | Some(Value::Null) => false,
-            Some(Value::Object(agents)) => opt_bool(agents.get("enabled"), false)?,
-            _ => return Err(NEEDS_HOST),
-        },
-        _ => return Err(NEEDS_HOST),
-    };
+    if let Some(cli) = map.get("cli").filter(|v| !v.is_null()) {
+        let cli = cli.as_object().ok_or(NEEDS_HOST)?;
+        if cli
+            .get("agents")
+            .is_some_and(|v| !v.is_null() && !v.is_object())
+        {
+            return Err(NEEDS_HOST);
+        }
+    }
 
     // general.continueAfterLimit (defaults to true)
     let continue_after_limit = match map.get("general") {
@@ -342,7 +411,6 @@ fn parse_settings(raw: &Value) -> Result<ParsedSettings, &'static str> {
         remote_enabled,
         own_relays_enabled,
         external_mcp_enabled,
-        cli_agents_enabled,
         continue_after_limit,
         at_limit_modes,
     })
@@ -1147,7 +1215,7 @@ fn check_routines(
 // Threads SQLite (state/threads.db)
 // ---------------------------------------------------------------------------
 
-fn check_threads_db(profile: &Path) -> Result<bool, &'static str> {
+fn check_threads_db(profile: &Path, recover_routines: &mut bool) -> Result<bool, &'static str> {
     let Some(conn) =
         open_readonly_sqlite(profile, &["state", "threads.db"], MAX_THREADS_DB_VERSION)?
     else {
@@ -1162,9 +1230,7 @@ fn check_threads_db(profile: &Path) -> Result<bool, &'static str> {
                  WHERE status IN ('queued', 'starting', 'running', 'waiting') LIMIT 1",
             )
             .map_err(|_| NEEDS_HOST)?;
-        if stmt.exists([]).map_err(|_| NEEDS_HOST)? {
-            return Ok(true);
-        }
+        *recover_routines = stmt.exists([]).map_err(|_| NEEDS_HOST)?;
     }
 
     // 2. Running workflow tasks, or ended/cancelled tasks with pending remote stops.

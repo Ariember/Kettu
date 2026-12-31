@@ -29,7 +29,7 @@ import {
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import http from 'node:http'
-import type { AddressInfo } from 'node:net'
+import type { AddressInfo, Socket } from 'node:net'
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import type { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import type { CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js'
@@ -221,7 +221,15 @@ export interface AgentProcess {
   readonly closed: Promise<void>
 }
 
+/** Private, in-process handoff from the desktop broker. Never sent to a client. */
+export interface BrokerPorts {
+  port: number
+  key: string
+  external?: { configured: number; port: number }
+}
+
 export interface ArtifactServiceDeps extends ArtifactToolsDeps {
+  broker?: BrokerPorts
   log: LogFn
   appVersion: string
   /** 当前宿主平台，用于按平台规则规范化目录路径键（如 Windows 忽略大小写与分隔符）。 */
@@ -485,6 +493,7 @@ function refuse(
 }
 
 export class ArtifactService {
+  private readonly brokerSockets = new WeakSet<Socket>()
   private server: http.Server | null = null
   private port: number | null = null
   /** The live tokens by their SHA-256, so a lookup compares no secret byte by byte. */
@@ -535,7 +544,9 @@ export class ArtifactService {
 
   constructor(private readonly deps: ArtifactServiceDeps) {
     this.platform = deps.platform ?? (process.platform as Platform)
+    if (deps.broker) addLogSecret(deps.broker.key)
     this.externalHttp = new ExternalHttpListener({
+      ...(deps.broker?.external ? { broker: deps.broker.external } : {}),
       log: deps.log,
       handle: (req, res) => this.handleExternalHttp(req, res),
       refuse,
@@ -702,6 +713,22 @@ export class ArtifactService {
     server.unref()
     this.server = server
     this.port = (server.address() as AddressInfo).port
+  }
+
+  acceptDesktopSocket(socket: Socket, external: boolean): void {
+    if (!this.deps.broker || !this.server) {
+      socket.destroy()
+    } else if (external) {
+      this.externalHttp.accept(socket)
+    } else {
+      this.brokerSockets.add(socket)
+      this.server.emit('connection', socket)
+    }
+  }
+
+  private localHost(req: http.IncomingMessage): boolean {
+    const port = this.brokerSockets.has(req.socket) ? this.deps.broker?.port : this.port
+    return !!port && req.headers.host === `127.0.0.1:${port}`
   }
 
   /** Stops listening; every token ends with it. */
@@ -1963,7 +1990,7 @@ export class ArtifactService {
       )
     }
     if (req.headers.origin !== undefined) return deny(403, 'Requests from web pages are refused')
-    if (req.headers.host !== `127.0.0.1:${this.port}`) return deny(403, 'Unknown host')
+    if (!this.localHost(req)) return deny(403, 'Unknown host')
     const path = (req.url ?? '').split('?')[0]!
     if (!path.startsWith(BRIDGE_PREFIX)) return deny(404, 'Not found')
     if (req.headers.upgrade?.toLowerCase() !== BRIDGE_UPGRADE) return deny(404, 'Not found')
@@ -2462,7 +2489,7 @@ export class ArtifactService {
       return refuse(res, 403, 'Requests from web pages are refused')
     }
     // A name that resolves here by DNS rebinding still carries its own Host.
-    if (req.headers.host !== `127.0.0.1:${this.port}`) {
+    if (!this.localHost(req)) {
       return refuse(res, 403, 'Unknown host')
     }
     const path = (req.url ?? '').split('?')[0]!

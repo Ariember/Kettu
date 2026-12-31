@@ -2,6 +2,7 @@
 // use the same encrypted sessions, device store, approval flow and restricted agent port.
 import { createHash, randomInt } from 'node:crypto'
 import { chmod, lstat, mkdir, stat } from 'node:fs/promises'
+import type { Socket } from 'node:net'
 import { hostname, networkInterfaces } from 'node:os'
 import { basename, isAbsolute, join } from 'node:path'
 import process from 'node:process'
@@ -309,6 +310,8 @@ export interface HostingDirectListener {
   readonly status: DirectStatus
   apply(settings: DirectSettings | undefined): Promise<void>
   stop(): void
+  acceptDesktopSocket?(socket: Socket, peer: string, local: string, port: number): boolean
+  readonly hasPendingWork?: boolean
 }
 
 export interface HostingNativeBridge {
@@ -392,6 +395,7 @@ interface ActiveHosting {
   port: number
   boundPort: number | null
   unbindNative: (() => void) | null
+  ready: boolean
 }
 
 interface PendingInviteLink {
@@ -963,6 +967,7 @@ export class HostingService {
   private closed = false
   private closingPromise: Promise<void> | null = null
   private queue: Promise<void> = Promise.resolve()
+  private pendingOps = 0
   private generation = 0
   private active: ActiveHosting | null = null
   private revision = 0
@@ -1028,21 +1033,82 @@ export class HostingService {
   }
 
   /** Starts hosting at launch when remote access was left on. */
-  resume(): Promise<void> {
+  resume(preferredPort?: number): Promise<void> {
+    const preferred =
+      isPort(preferredPort) && preferredPort >= MIN_OWN_PORT ? preferredPort : undefined
     return this.enqueue(async () => {
       if (this.closed || this.active || !this.options.settings) return
       await this.options.prepareSettings?.()
       if (this.closed || this.active || !this.remote.enabled) return
       try {
-        await this.handleStart()
+        await this.handleStart(undefined, preferred)
       } catch {
         this.logWriter('error', 'hosting', 'hosting_resume_failed')
       }
     })
   }
 
+  /** Accepts a dormant direct peer socket handed off by the desktop broker over loopback. */
+  acceptDesktopSocket(socket: Socket, peer: string, local: string, port: number): void {
+    if (!socket || typeof socket.destroy !== 'function') return
+    socket.on('error', () => {})
+    if (socket.destroyed) return
+    const active = this.active
+    if (!active?.ready || this.closed || this.closingPromise) return void socket.destroy()
+    if (active.generation !== this.generation || !this.remote.direct.enabled) {
+      return void socket.destroy()
+    }
+    const status = active.listener.status
+    const accept = active.listener.acceptDesktopSocket
+    if (status.state !== 'listening' || !isPort(port) || active.port !== port) {
+      return void socket.destroy()
+    }
+    if (status.port !== port || typeof accept !== 'function') return void socket.destroy()
+    try {
+      if (!accept.call(active.listener, socket, peer, local, port)) socket.destroy()
+    } catch {
+      socket.destroy()
+    }
+  }
+
+  /** True only when hosting is disabled or active direct-only with no live hosting work. */
+  canSleep(): boolean {
+    if (this.closed || this.closingPromise || this.pendingOps > 0) return false
+    if (this.minting || this.revocations.size || this.short || this.pendingLink) return false
+    if (isPairingActive(this.activePairing) || this.discovery) return false
+    const active = this.active
+    if (!active) return !(this.options.settings && this.remote.enabled)
+    const cloudOn = this.ctx.cloud() && (this.remote.officialRelay || this.remote.communityRelay)
+    const relayOn = cloudOn || this.remote.ownRelays.some((entry) => entry.enabled)
+    const wantDirect = this.remote.direct.enabled ? 'listening' : 'off'
+    if (!active.ready || active.generation !== this.generation || active.port < MIN_OWN_PORT) {
+      return false
+    }
+    if (relayOn || active.listener.status.state !== wantDirect) return false
+    if (active.listener.hasPendingWork !== false) return false
+    const relay = active.relays.snapshot()
+    const poolLive = (p: WireHostingRelay['pools'][number]) =>
+      p.connected > 0 || p.nodes.length > 0 || p.state === 'connecting' || p.state === 'connected'
+    if (active.relays.connected || active.relays.payload() || active.relays.canShareDesktop) {
+      return false
+    }
+    if (relay.measuring || relay.listed || relay.pools.some(poolLive)) return false
+    if (active.devices.list().length || active.server.online().length) return false
+    if (active.server.sessionReports().length || active.openPorts.size) return false
+    if (active.remotePairCodes.size || active.discovery.pending()) return false
+    const data = active.data?.snapshot()
+    return !data || (data.active.length === 0 && data.pending === undefined)
+  }
+
   private enqueue<T>(task: () => Promise<T>): Promise<T> {
-    const next = this.queue.then(task)
+    this.pendingOps++
+    const next = this.queue.then(async () => {
+      try {
+        return await task()
+      } finally {
+        this.pendingOps--
+      }
+    })
     this.queue = next.then(
       () => undefined,
       () => undefined,
@@ -1450,6 +1516,7 @@ export class HostingService {
     current: ActiveHosting,
     reason: 'remote_off' | 'stopping',
   ): Promise<void> {
+    current.ready = false
     this.unbindNativeSync(current)
     this.discovery = undefined
     current.detachNotifications?.()
@@ -1533,12 +1600,17 @@ export class HostingService {
     return this.commitSnapshot(this.buildBody(), true)!
   }
 
-  private async resolvePort(profile: string, requested?: number): Promise<number> {
+  private async resolvePort(
+    profile: string,
+    requested?: number,
+    preferred?: number,
+  ): Promise<number> {
     if (requested !== undefined) return requested
     if (this.remote.direct.port !== null) return this.remote.direct.port
     if (this.lastPort !== null) return this.lastPort
     const configured = await readConfiguredDirectPort(profile)
     if (configured !== null) return configured
+    if (preferred !== undefined && isPort(preferred) && preferred >= MIN_OWN_PORT) return preferred
     const picked = (this.options.pickPort ?? randomDirectPort)()
     if (!isPort(picked) || picked < MIN_OWN_PORT) {
       throw new PreviewError('host_start_failed')
@@ -2131,9 +2203,12 @@ export class HostingService {
     })
   }
 
-  private async handleStart(requestedPort?: number): Promise<WireHostingSnapshot> {
+  private async handleStart(
+    requestedPort?: number,
+    preferredPort?: number,
+  ): Promise<WireHostingSnapshot> {
     const profile = validateProfileRoot(this.ctx.profile)
-    const port = await this.resolvePort(profile, requestedPort)
+    const port = await this.resolvePort(profile, requestedPort, preferredPort)
 
     // Reuse the active server when retrying a failed bind on the same port;
     // changing port synchronously unbinds native sharing and tears down the old
@@ -2415,6 +2490,7 @@ export class HostingService {
       port,
       boundPort: null,
       unbindNative: null,
+      ready: false,
     }
     activeRef = active
     active.admin = this.createAdminBridge(active, profile, cipher, runtime)
@@ -2464,6 +2540,7 @@ export class HostingService {
       throw new PreviewError('operation_restricted')
     }
 
+    active.ready = true
     this.syncNativeAttachment(active)
     return this.commitSnapshot(this.buildBody(), true)!
   }
@@ -2474,6 +2551,7 @@ export class HostingService {
     this.activePairing = null
     this.lastAddedDeviceId = null
     if (this.active) {
+      this.active.ready = false
       this.unbindNativeSync(this.active)
       this.suppressEmit = true
       try {
@@ -2970,6 +3048,7 @@ export class HostingService {
     this.activePairing = null
     this.lastAddedDeviceId = null
     if (this.active) {
+      this.active.ready = false
       this.unbindNativeSync(this.active)
       this.active.pairing.stop()
       this.active.listener.stop()

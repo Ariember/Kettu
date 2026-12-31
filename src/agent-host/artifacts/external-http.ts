@@ -2,11 +2,13 @@
 // following the same backoff schedule as direct connections.
 
 import http from 'node:http'
-import type { AddressInfo } from 'node:net'
+import type { AddressInfo, Socket } from 'node:net'
 import { PORT_IN_USE_RETRY_DELAYS_MS } from '@shared/port-retry'
 import type { LogFn } from '../storage'
 
 export interface ExternalHttpListenerOptions {
+  /** The broker bound this endpoint before the service started. */
+  broker?: { configured: number; port: number }
   log: LogFn
   handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void>
   refuse(res: http.ServerResponse, status: number, message: string): void
@@ -20,6 +22,7 @@ export interface ExternalHttpListenerOptions {
 
 export class ExternalHttpListener {
   private server: http.Server | null = null
+  private readonly accepted = new Set<Socket>()
   private listeningPort: number | null = null
   private lastError: string | null = null
   private stopped = false
@@ -35,6 +38,17 @@ export class ExternalHttpListener {
 
   get port(): number | null {
     return this.listeningPort
+  }
+
+  accept(socket: Socket): void {
+    if (this.server && this.listeningPort === this.options.broker?.port) {
+      // HTTP servers that never called listen() do not track these sockets.
+      this.accepted.add(socket)
+      socket.once('close', () => this.accepted.delete(socket))
+      this.server.emit('connection', socket)
+    } else {
+      socket.destroy()
+    }
   }
 
   get error(): string | null {
@@ -68,9 +82,11 @@ export class ExternalHttpListener {
     const server = this.server
     this.server = null
     this.listeningPort = null
+    for (const socket of this.accepted) socket.destroy()
+    this.accepted.clear()
     if (!server) return
     server.closeAllConnections()
-    await new Promise<void>((resolve) => server.close(() => resolve()))
+    if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()))
   }
 
   /** Permanently stops listening and cancels every pending retry timer. */
@@ -95,6 +111,12 @@ export class ExternalHttpListener {
         else res.destroy()
       })
     })
+    if (this.options.broker?.configured === port) {
+      this.lastError = null
+      this.server = server
+      this.listeningPort = this.options.broker.port
+      return
+    }
     try {
       await new Promise<void>((resolve, reject) => {
         server.once('error', reject)

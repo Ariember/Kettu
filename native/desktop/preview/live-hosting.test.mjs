@@ -9,6 +9,7 @@ import console from 'node:console'
 import { createECDH, randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { connect, createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { setTimeout } from 'node:timers'
@@ -87,6 +88,9 @@ function createMockListenerFactory(controller) {
     const listener = {
       get status() {
         return status
+      },
+      get hasPendingWork() {
+        return controller.hasPendingWork ?? false
       },
       async apply(settings) {
         controller.applies.push(settings)
@@ -1107,6 +1111,7 @@ export async function verifyLiveHosting(deps) {
     await verifyLoopbackPairing(deps, root, cleanups)
     await verifyWebPushAndAdmin(deps, root, cleanups)
     await verifyPresenceAndOnlyAway(deps, root, cleanups)
+    await verifyDesktopHandoffAndSleep(deps, root, cleanups)
     await verifyLazyHostingRuntime(deps, root)
   } finally {
     for (const cleanup of cleanups.splice(0).reverse()) {
@@ -3207,6 +3212,10 @@ async function verifyPresenceAndOnlyAway(deps, root, cleanups) {
       return localServices.close()
     })
 
+    assert.equal(localServices.sleepPresence(), undefined)
+    localServices.resumeHosting(false)
+    assert.equal(feed.currentPresent, false)
+    assert.equal(localServices.sleepPresence(), false)
     localServices.process({
       id: 0,
       token: 1,
@@ -3216,6 +3225,7 @@ async function verifyPresenceAndOnlyAway(deps, root, cleanups) {
     await localServices.drain()
     assert.deepEqual(replies.at(-1)?.data, { ok: true, present: true })
     assert.equal(feed.currentPresent, true)
+    assert.equal(localServices.sleepPresence(), true)
 
     localServices.process({
       id: 0,
@@ -3399,6 +3409,405 @@ async function verifyPresenceAndOnlyAway(deps, root, cleanups) {
 
     await client.stop()
     await service.close()
+  }
+}
+
+async function verifyDesktopHandoffAndSleep(deps, root, cleanups) {
+  const {
+    HostingService,
+    LiveSettings,
+    DirectListener,
+    HostClient,
+    HostStore,
+    connectTransport,
+    generateKeyPair,
+    parsePairingLink,
+  } = deps
+
+  async function allocateFreePort() {
+    const srv = createServer()
+    await new Promise((resolve) => srv.listen({ host: '127.0.0.1', port: 0 }, resolve))
+    const addr = srv.address()
+    const port = typeof addr === 'object' && addr ? addr.port : 0
+    await new Promise((resolve) => srv.close(() => resolve()))
+    return port
+  }
+
+  async function openLoopbackPair() {
+    let resolveBroker
+    const brokerReady = new Promise((resolve) => {
+      resolveBroker = resolve
+    })
+    const pipeServer = createServer((socket) => {
+      socket.on('error', () => {})
+      resolveBroker(socket)
+    })
+    await new Promise((resolve) => pipeServer.listen({ host: '127.0.0.1', port: 0 }, resolve))
+    const addr = pipeServer.address()
+    const handed = connect({ host: '127.0.0.1', port: addr.port })
+    handed.on('error', () => {})
+    await new Promise((resolve, reject) => {
+      handed.once('connect', resolve)
+      handed.once('error', reject)
+    })
+    const broker = await brokerReady
+    return {
+      broker,
+      handed,
+      close: async () => {
+        broker.destroy()
+        handed.destroy()
+        await new Promise((resolve) => pipeServer.close(() => resolve()))
+      },
+    }
+  }
+
+  // 1. resume(preferredPort): uses preferredPort only for previously-random port and never mutates
+  // an explicit persisted port on mismatch.
+  {
+    const randomProfile = path.join(root, 'resume-random')
+    await mkdir(randomProfile)
+    const settings = new LiveSettings(randomProfile, 'en')
+    await settings.load()
+    await settings.bind(async () => {})
+    await settings.mutate((cur) => ({
+      ...cur,
+      remote: {
+        ...cur.remote,
+        enabled: true,
+        communityRelay: false,
+        officialRelay: false,
+        direct: { ...cur.remote.direct, enabled: true, port: null },
+      },
+    }))
+    const ctrl = { applies: [], stops: 0, current: null }
+    const service = new HostingService(createCtx(randomProfile, []), createFakeAgentHost().host, {
+      settings,
+      cipher: makeTestCipher(),
+      createListener: createMockListenerFactory(ctrl),
+      pickPort: () => 59991,
+    })
+    cleanups.push(() => service.close())
+    assert.equal(service.canSleep(), false, 'enabled settings before resume must not sleep')
+    await service.resume(54321)
+    const snap = await service.handle(0, 1, { action: 'status' })
+    assert.equal(snap.state, 'listening')
+    assert.equal(snap.port, 54321)
+    assert.equal(settings.snapshot().remote.direct.port, 54321)
+    assert.equal(service.canSleep(), true)
+    await service.close()
+    assert.equal(service.canSleep(), false, 'closed service must not sleep')
+  }
+
+  {
+    const explicitProfile = path.join(root, 'resume-explicit')
+    await mkdir(explicitProfile)
+    const settings = new LiveSettings(explicitProfile, 'en')
+    await settings.load()
+    await settings.bind(async () => {})
+    await settings.mutate((cur) => ({
+      ...cur,
+      remote: {
+        ...cur.remote,
+        enabled: true,
+        communityRelay: false,
+        officialRelay: false,
+        direct: { ...cur.remote.direct, enabled: true, port: 55111 },
+      },
+    }))
+    const ctrl = { applies: [], stops: 0, current: null }
+    const service = new HostingService(
+      createCtx(explicitProfile, []),
+      createFakeAgentHost().host,
+      {
+        settings,
+        cipher: makeTestCipher(),
+        createListener: createMockListenerFactory(ctrl),
+        pickPort: () => 59992,
+      },
+    )
+    cleanups.push(() => service.close())
+    await service.resume(54322)
+    const snap = await service.handle(0, 1, { action: 'status' })
+    assert.equal(snap.state, 'listening')
+    assert.equal(snap.port, 55111, 'explicit port must override mismatched preferredPort')
+    assert.equal(settings.snapshot().remote.direct.port, 55111)
+    const reloaded = new LiveSettings(explicitProfile, 'en')
+    await reloaded.load()
+    assert.equal(reloaded.snapshot().remote.direct.port, 55111, 'persisted port must not change on mismatch')
+    await service.close()
+  }
+
+  {
+    const invalidPortProfile = path.join(root, 'resume-invalid-preferred')
+    await mkdir(invalidPortProfile)
+    const settings = new LiveSettings(invalidPortProfile, 'en')
+    await settings.load()
+    await settings.bind(async () => {})
+    await settings.mutate((cur) => ({
+      ...cur,
+      remote: {
+        ...cur.remote,
+        enabled: true,
+        communityRelay: false,
+        officialRelay: false,
+        direct: { ...cur.remote.direct, enabled: true, port: null },
+      },
+    }))
+    const service = new HostingService(
+      createCtx(invalidPortProfile, []),
+      createFakeAgentHost().host,
+      {
+        settings,
+        cipher: makeTestCipher(),
+        createListener: createMockListenerFactory({ applies: [], stops: 0, current: null }),
+        pickPort: () => 59123,
+      },
+    )
+    cleanups.push(() => service.close())
+    await service.resume(80)
+    const snap = await service.handle(0, 1, { action: 'status' })
+    assert.equal(snap.port, 59123, 'invalid privileged preferredPort must be ignored')
+    await service.close()
+  }
+
+  // 2. Real DirectListener handoff, fail-closed checks, HTTP/web & Noise peer IP propagation,
+  // no wire action, and complete canSleep() coverage.
+  {
+    const profile = path.join(root, 'desktop-handoff')
+    const phone = path.join(root, 'desktop-handoff-phone')
+    const webRoot = path.join(root, 'desktop-handoff-web')
+    await mkdir(profile)
+    await mkdir(phone)
+    await mkdir(path.join(webRoot, 'assets'), { recursive: true })
+    await writeFile(path.join(webRoot, 'index.html'), 'desktop handoff web')
+
+    const settings = new LiveSettings(profile, 'en')
+    await settings.load()
+    await settings.bind(async () => {})
+    const emitted = []
+    let cloudEnabled = false
+    const ctx = {
+      profile,
+      locale: () => 'en',
+      cloud: () => cloudEnabled,
+      emit(id, data) {
+        emitted.push({ id, data })
+      },
+    }
+    const host = createFakeAgentHost()
+    const service = new HostingService(ctx, host.host, {
+      settings,
+      webRoot,
+      cipher: makeTestCipher(),
+      createListener: (options) =>
+        new DirectListener({
+          ...options,
+          host: '127.0.0.1',
+          interfaces: () => ({ lan: [{ internal: false, address: '192.168.2.7' }] }),
+        }),
+    })
+    cleanups.push(() => service.close())
+
+    let token = 0
+    const send = (action, params = {}) => service.handle(0, ++token, { action, ...params })
+
+    // No wire action exists for acceptDesktopSocket.
+    await assert.rejects(() => send('acceptDesktopSocket'), { code: 'invalid_request' })
+
+    // Disabled service can sleep and fails closed on acceptDesktopSocket.
+    assert.equal(service.canSleep(), true)
+    const whileOff = await openLoopbackPair()
+    cleanups.push(() => whileOff.close())
+    service.acceptDesktopSocket(whileOff.handed, '203.0.113.1', '127.0.0.1', 55000)
+    assert.equal(whileOff.handed.destroyed, true)
+
+    // Enable and resume with a previously-random direct port on a real DirectListener.
+    const freePort = await allocateFreePort()
+    await settings.mutate((cur) => ({
+      ...cur,
+      remote: {
+        ...cur.remote,
+        enabled: true,
+        communityRelay: false,
+        officialRelay: false,
+        direct: { ...cur.remote.direct, enabled: true, port: null },
+      },
+    }))
+    await service.resume(freePort)
+    const started = await send('status')
+    assert.equal(started.state, 'listening')
+    assert.equal(started.port, freePort)
+    assert.equal(service.canSleep(), true)
+
+    // Fail closed on wrong port, wrong local binding, invalid IP, and non-loopback origin.
+    const badPort = await openLoopbackPair()
+    cleanups.push(() => badPort.close())
+    service.acceptDesktopSocket(badPort.handed, '203.0.113.2', '127.0.0.1', freePort + 1)
+    assert.equal(badPort.handed.destroyed, true)
+
+    const badLocal = await openLoopbackPair()
+    cleanups.push(() => badLocal.close())
+    service.acceptDesktopSocket(badLocal.handed, '203.0.113.2', '192.168.2.7', freePort)
+    assert.equal(badLocal.handed.destroyed, true)
+
+    const badPeer = await openLoopbackPair()
+    cleanups.push(() => badPeer.close())
+    service.acceptDesktopSocket(badPeer.handed, 'not-an-ip', '127.0.0.1', freePort)
+    assert.equal(badPeer.handed.destroyed, true)
+
+    const nonLoop = await openLoopbackPair()
+    cleanups.push(() => nonLoop.close())
+    Object.defineProperty(nonLoop.handed, 'remoteAddress', {
+      configurable: true,
+      get: () => '203.0.113.9',
+    })
+    service.acceptDesktopSocket(nonLoop.handed, '203.0.113.2', '127.0.0.1', freePort)
+    assert.equal(nonLoop.handed.destroyed, true)
+    assert.equal(service.canSleep(), true)
+
+    // Open direct socket blocks canSleep(); HTTP rejected while directWeb is false.
+    const httpOff = await openLoopbackPair()
+    cleanups.push(() => httpOff.close())
+    service.acceptDesktopSocket(httpOff.handed, '203.0.113.42', '127.0.0.1', freePort)
+    assert.equal(httpOff.handed.destroyed, false)
+    assert.equal(service.canSleep(), false, 'open direct socket must block sleep')
+    const offClosed = new Promise((resolve) => httpOff.handed.once('close', resolve))
+    httpOff.broker.write('GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n')
+    await offClosed
+    assert.equal(service.canSleep(), true)
+
+    // Enable directWeb and serve HTTP over handed-off socket, ignoring X-Forwarded-For.
+    const curSnap = await send('status')
+    const webOn = await send('directWeb', {
+      enabled: true,
+      confirmed: true,
+      revision: curSnap.revision,
+    })
+    assert.equal(webOn.webEnabled, true)
+    const httpOn = await openLoopbackPair()
+    cleanups.push(() => httpOn.close())
+    service.acceptDesktopSocket(httpOn.handed, '203.0.113.43', '127.0.0.1', freePort)
+    assert.equal(service.canSleep(), false)
+    let httpBody = ''
+    const httpDone = new Promise((resolve) => {
+      httpOn.broker.on('data', (chunk) => {
+        httpBody += chunk.toString('utf8')
+      })
+      httpOn.broker.once('end', resolve)
+      httpOn.broker.once('close', resolve)
+    })
+    httpOn.broker.write(
+      'GET /pair HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-For: 127.0.0.1\r\nConnection: close\r\n\r\n',
+    )
+    await httpDone
+    assert.match(httpBody, /200 OK/)
+    assert.match(httpBody, /desktop handoff web/)
+    await waitFor(() => service.canSleep(), { label: 'canSleep after HTTP close' })
+
+    // Active pairing link blocks canSleep(); cancelling restores canSleep().
+    const invited = await send('invite')
+    assert.equal(service.canSleep(), false, 'active pairing link must block sleep')
+    await send('cancel', { codeId: invited.pairing.codeId })
+    assert.equal(service.canSleep(), true)
+
+    // Relay enabled in settings blocks canSleep().
+    cloudEnabled = true
+    await settings.mutate((cur) => ({ ...cur, remote: { ...cur.remote, communityRelay: true } }))
+    assert.equal(service.canSleep(), false, 'enabled cloud relay must block sleep')
+    cloudEnabled = false
+    await settings.mutate((cur) => ({ ...cur, remote: { ...cur.remote, communityRelay: false } }))
+    assert.equal(service.canSleep(), true)
+
+    await settings.mutate((cur) => ({
+      ...cur,
+      remote: {
+        ...cur.remote,
+        ownRelays: [
+          {
+            id: 'own1',
+            url: 'https://relay.example.org',
+            pin: null,
+            name: 'Own',
+            enabled: true,
+          },
+        ],
+      },
+    }))
+    assert.equal(service.canSleep(), false, 'enabled own relay must block sleep')
+    await settings.mutate((cur) => ({ ...cur, remote: { ...cur.remote, ownRelays: [] } }))
+    assert.equal(service.canSleep(), true)
+
+    // Full end-to-end Noise pairing & session over handed-off desktop socket propagates peer IP.
+    const { pairing } = await send('invite')
+    const link = await send('display', { codeId: pairing.codeId })
+    const payload = parsePairingLink(link.link)
+    const brokerPeerIp = '192.168.1.77'
+    const broker = createServer((peerEnd) => {
+      service.acceptDesktopSocket(peerEnd, brokerPeerIp, '127.0.0.1', freePort)
+    })
+    await new Promise((resolve) => broker.listen({ host: '127.0.0.1', port: 0 }, resolve))
+    cleanups.push(() => new Promise((resolve) => broker.close(() => resolve())))
+    const brokerPort = broker.address().port
+
+    const client = new HostClient({
+      key: await generateKeyPair(),
+      hosts: await HostStore.load(phone, () => {}),
+      client: { kind: 'android', version: '1.0.0', platform: 'Android' },
+      name: () => 'Handoff Phone',
+      networkCheckMs: null,
+      timeoutMs: 5000,
+      changed: () => {},
+      log: () => {},
+      connect: (_, signal) => connectTransport({ host: '127.0.0.1', port: brokerPort }, signal),
+      pairing: () => {},
+    })
+    client.start()
+    cleanups.push(() => client.stop())
+    client.pair(1, payload, 'Handoff Phone')
+    const confirm = await waitFor(
+      () => emitted.find(({ data }) => data.pairing?.state === 'confirm')?.data.pairing,
+      { label: 'handoff pairing confirm' },
+    )
+    await send('answer', { codeId: confirm.codeId, requestId: confirm.requestId, accept: true })
+    const connectedSnap = await waitFor(
+      () => {
+        const entry = emitted
+          .slice()
+          .reverse()
+          .find(({ data }) => Array.isArray(data.sessions) && data.sessions.length > 0)
+        return entry?.data
+      },
+      { label: 'handoff session online' },
+    )
+    assert.equal(connectedSnap.sessions[0].via, 'lan-direct')
+    assert.equal(
+      connectedSnap.sessions[0].address,
+      '192.168.1.77',
+      'LAN peer IP must propagate instead of loopback 127.0.0.1',
+    )
+    assert.equal(service.canSleep(), false, 'active paired device must block sleep')
+
+    // Revoking device and stopping client returns service to idle sleepable state.
+    const latest = await send('status')
+    await send('revoke', {
+      deviceId: latest.devices[0].id,
+      confirmed: true,
+      revision: latest.revision,
+    })
+    await client.stop()
+    await waitFor(() => service.canSleep(), { label: 'canSleep after revoke' })
+
+    // Stop disables hosting; canSleep() is true and acceptDesktopSocket fails closed.
+    await send('stop')
+    assert.equal(service.canSleep(), true)
+    const afterStop = await openLoopbackPair()
+    cleanups.push(() => afterStop.close())
+    service.acceptDesktopSocket(afterStop.handed, '203.0.113.55', '127.0.0.1', freePort)
+    assert.equal(afterStop.handed.destroyed, true)
+
+    await service.close()
+    assert.equal(service.canSleep(), false)
   }
 }
 

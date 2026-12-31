@@ -3,11 +3,11 @@
 // host answers as any other. No TLS: the channel inside is the encryption.
 // connectTransport is the other side, for a device or the desktop app.
 
-import { connect, createServer, isIPv4, isIPv6, type Server, type Socket } from 'node:net'
+import { Socket, connect, createServer, isIPv4, isIPv6, type Server } from 'node:net'
 import { networkInterfaces } from 'node:os'
 import { PORT_IN_USE_RETRY_DELAYS_MS } from '@shared/port-retry'
 import type { DirectStatus, DirectUnavailable } from '@shared/host-control'
-import { listenText, readListen, type DirectListen } from '@shared/remote/listen'
+import { canonicalIp, listenText, readListen, type DirectListen } from '@shared/remote/listen'
 import type { DirectAddress } from '@shared/remote/protocol'
 import type { Transport } from '@shared/remote/transport'
 import type { DirectSettings } from '@shared/settings'
@@ -89,6 +89,7 @@ export class DirectListener {
   private failure: Extract<DirectStatus, { state: 'failed' }> | null = null
   private current: DirectStatus = { state: 'off' }
   private readonly sockets = new Set<Socket>()
+  private readonly handedOff = new WeakSet<Socket>()
   /** Connections that have sent nothing yet. */
   private readonly unread = new Set<Socket>()
   private readonly unreadBySource = new Map<string, number>()
@@ -115,6 +116,54 @@ export class DirectListener {
 
   get status(): DirectStatus {
     return this.current
+  }
+
+  get hasPendingWork(): boolean {
+    return this.sockets.size > 0 || this.limits.inFlight > 0 || this.retryTimer !== null
+  }
+
+  /** Admits a broker-forwarded loopback direct socket through `take()` after validation. */
+  acceptDesktopSocket(socket: Socket, peer: string, local: string, port: number): boolean {
+    if (!(socket instanceof Socket)) return false
+    socket.on('error', () => {})
+    const peerIp = normalizeIp(peer)
+    const localIp = normalizeIp(local)
+    const dead = socket.destroyed || socket.connecting || this.sockets.has(socket)
+    const loop = isLoopbackIp(socket.remoteAddress) && isLoopbackIp(socket.localAddress)
+    const validPort = Number.isSafeInteger(port) && port >= 1 && port <= 65535
+    if (dead || this.handedOff.has(socket) || !loop || !peerIp || !localIp || !validPort) {
+      socket.destroy()
+      return false
+    }
+    if (
+      isIPv4(peerIp) !== isIPv4(localIp) ||
+      !isUsableIp(peerIp) ||
+      !isUsableIp(localIp) ||
+      !this.matchesBinding(localIp, port)
+    ) {
+      socket.destroy()
+      return false
+    }
+    this.handedOff.add(socket)
+    try {
+      const set = (k: string, v: unknown) =>
+        Object.defineProperty(socket, k, {
+          configurable: true,
+          enumerable: true,
+          get: () => (socket.destroyed ? undefined : v),
+        })
+      set('remoteAddress', peerIp)
+      set('remoteFamily', isIPv4(peerIp) ? 'IPv4' : 'IPv6')
+      set('localAddress', localIp)
+      set('localPort', port)
+    } catch {
+      socket.destroy()
+      return false
+    }
+    socket.setNoDelay?.(true)
+    socket.setKeepAlive?.(true, KEEPALIVE_MS)
+    this.take(socket)
+    return true
   }
 
   /** Listens, stops or takes new addresses as the settings say; changes apply in order. */
@@ -444,6 +493,26 @@ export class DirectListener {
     }
   }
 
+  private matchesBinding(localIp: string, port: number): boolean {
+    const active = !this.stopped && this.current.state === 'listening' && this.boundPort === port
+    const s = this.lastSettings
+    if (!active || !s?.enabled || (s.port !== 0 && s.port !== port)) return false
+    if (JSON.stringify(readListen(s.listen)) !== JSON.stringify(this.listen)) return false
+    if (this.listen !== null) {
+      for (const [host, srv] of this.listeners) {
+        const addr = normalizeIp(host) === localIp && srv.listening ? srv.address() : null
+        if (typeof addr === 'object' && addr?.port === port) return true
+      }
+      return false
+    }
+    const srv = this.listeners.get(EVERYWHERE)
+    const addr = srv?.listening ? srv.address() : null
+    if (!addr || typeof addr !== 'object' || addr.port !== port) return false
+    const bound = normalizeIp(addr.address)
+    if (bound === '::') return this.options.host?.includes(':') ? isIPv6(localIp) : true
+    return bound === '0.0.0.0' ? isIPv4(localIp) : bound === localIp
+  }
+
   private readInterfaces(): Interfaces {
     try {
       return (this.options.interfaces ?? networkInterfaces)()
@@ -484,6 +553,29 @@ function isLanRemoteAddress(raw: string): boolean {
     return (head & 0xfe00) === 0xfc00 || (head & 0xffc0) === 0xfe80
   }
   return false
+}
+
+function normalizeIp(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  if (isIPv4(raw)) return raw
+  const ip = isIPv6(raw) ? canonicalIp(raw) : null
+  if (!ip) return null
+  const m = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(ip)
+  if (!m) return ip
+  const hi = parseInt(m[1]!, 16)
+  const lo = parseInt(m[2]!, 16)
+  return `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`
+}
+
+function isUsableIp(ip: string): boolean {
+  if (!isIPv4(ip)) return ip !== '::' && !ip.startsWith('ff')
+  const first = Number(ip.split('.')[0])
+  return first > 0 && first < 224
+}
+
+function isLoopbackIp(raw: unknown): boolean {
+  const ip = normalizeIp(raw)
+  return ip !== null && (isIPv4(ip) ? ip.startsWith('127.') : ip === '::1')
 }
 
 /** A socket's transport, whose close gives up on an end that does not close in turn. */

@@ -27,9 +27,14 @@ import type { LogReader } from '../usage/model'
 import type { NativeUsageReads } from '../usage/native-stats'
 import type { UsageWorkerFactory } from '../usage/store'
 import type { AgentHost } from '../host'
+import type { BrokerPorts } from '../artifacts/service'
 import type { StartupHooks } from './startup'
 
+export type DesktopRoutineClaim = Readonly<{ runId: string; routineId: string }>
+
 export interface HostOptions {
+  desktopListeners?: BrokerPorts
+  desktopRoutineRuns?: readonly DesktopRoutineClaim[]
   userDataPath: string
   appVersion: string
   platform: Platform

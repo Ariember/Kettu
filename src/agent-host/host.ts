@@ -2261,6 +2261,7 @@ export class AgentHost {
     })
     this.artifactService = new ArtifactService({
       platform,
+      ...(options.desktopListeners ? { broker: options.desktopListeners } : {}),
       workflow: {
         library: this.workflowLibrary,
         marketplace: this.marketCommunity,
@@ -2504,7 +2505,7 @@ export class AgentHost {
       },
       router: this.mcpRouter,
       terminal: {
-        key: () => this.terminalKey,
+        key: () => this.options.desktopListeners?.key ?? this.terminalKey,
         caller: (agent, cwd) => this.terminalCaller(agent, cwd),
       },
       external: {
@@ -4921,7 +4922,7 @@ export class AgentHost {
       pendingFileAccessReopen,
       hooks: options.startup,
       log: startupLog,
-      reconcileRoutines: () => host.routines.reconcileActiveRuns(),
+      reconcileRoutines: () => host.routines.reconcileActiveRuns(options.desktopRoutineRuns),
       startRoutines: () => {
         if (!host.stopping) host.routines.start()
       },
@@ -6977,6 +6978,7 @@ export class AgentHost {
 
   /** The connect file a terminal's bridge reads: this start's port and a fresh key. */
   private async writeConnect(): Promise<void> {
+    if (this.options.desktopListeners) return
     const url = this.artifactService.url
     if (!url) return
     this.terminalKey ??= newTerminalKey()
@@ -7899,6 +7901,7 @@ export class AgentHost {
       this.mcpChecking.size > 0 ||
       this.runtimeRequests.hasPending() ||
       this.cliSessionListeners.size > 0 ||
+      this.artifactService.externalActiveConnections > 0 ||
       this.terminalTurns.size > 0 ||
       this.deviceTurns.size > 0 ||
       this.browserAsksInFlight.size > 0 ||

@@ -675,3 +675,339 @@ describe('the addresses told to devices when the owner picked where to listen', 
     expect(unheard('192.168.1.8', 7000)).toBe(false)
   })
 })
+
+describe('DirectListener desktop socket handoff', () => {
+  async function openLoopbackPair(): Promise<{
+    broker: Socket
+    handed: Socket
+    close: () => Promise<void>
+  }> {
+    let resolveBroker!: (socket: Socket) => void
+    const brokerReady = new Promise<Socket>((resolve) => {
+      resolveBroker = resolve
+    })
+    const pipeServer = createServer((socket) => {
+      socket.on('error', () => {})
+      resolveBroker(socket)
+    })
+    await new Promise<void>((resolve) => pipeServer.listen({ host: '127.0.0.1', port: 0 }, resolve))
+    const addr = pipeServer.address()
+    if (!addr || typeof addr === 'string') throw new Error('Expected loopback pipe port')
+    const handed = connect({ host: '127.0.0.1', port: addr.port })
+    handed.on('error', () => {})
+    await new Promise<void>((resolve, reject) => {
+      handed.once('connect', resolve)
+      handed.once('error', reject)
+    })
+    const broker = await brokerReady
+    return {
+      broker,
+      handed,
+      close: async () => {
+        broker.destroy()
+        handed.destroy()
+        await new Promise<void>((resolve) => pipeServer.close(() => resolve()))
+      },
+    }
+  }
+
+  it('validates loopback origin, typed IPs, port, duplicate handoff, and scoped bindings', async () => {
+    const direct = new DirectListener({
+      server: {
+        accept: (transport) => transport.close(),
+        refusedOne: () => {},
+        setAddresses: () => {},
+      },
+      changed: () => {},
+      log: () => {},
+      host: '127.0.0.1',
+      interfaces: () => fakeInterfaces({ lo: ['127.0.0.1', '::1'] }),
+      firstBytesTimeoutMs: 30_000,
+    })
+    const pairs: Array<{ close: () => Promise<void> }> = []
+    const makePair = async () => {
+      const pair = await openLoopbackPair()
+      pairs.push(pair)
+      return pair
+    }
+
+    try {
+      // Rejects before listening starts and rejects non-Socket values.
+      expect(
+        direct.acceptDesktopSocket({} as unknown as Socket, '203.0.113.1', '127.0.0.1', 51000),
+      ).toBe(false)
+      const beforeStart = await makePair()
+      expect(direct.acceptDesktopSocket(beforeStart.handed, '203.0.113.1', '127.0.0.1', 51000)).toBe(
+        false,
+      )
+      expect(beforeStart.handed.destroyed).toBe(true)
+
+      await direct.apply({
+        enabled: true,
+        web: false,
+        port: 0,
+        addresses: [],
+        listen: [{ address: '127.0.0.1' }],
+      })
+      expect(direct.status.state).toBe('listening')
+      const port = direct.status.state === 'listening' ? direct.status.port : 0
+      expect(direct.hasPendingWork).toBe(false)
+
+      // Rejects non-loopback original socket endpoints.
+      const nonLoopRemote = await makePair()
+      Object.defineProperty(nonLoopRemote.handed, 'remoteAddress', {
+        configurable: true,
+        get: () => '203.0.113.9',
+      })
+      expect(direct.acceptDesktopSocket(nonLoopRemote.handed, '203.0.113.1', '127.0.0.1', port)).toBe(
+        false,
+      )
+      expect(nonLoopRemote.handed.destroyed).toBe(true)
+
+      const nonLoopLocal = await makePair()
+      Object.defineProperty(nonLoopLocal.handed, 'localAddress', {
+        configurable: true,
+        get: () => '192.168.1.5',
+      })
+      expect(direct.acceptDesktopSocket(nonLoopLocal.handed, '203.0.113.1', '127.0.0.1', port)).toBe(
+        false,
+      )
+      expect(nonLoopLocal.handed.destroyed).toBe(true)
+
+      // Rejects invalid peer/local IP arguments, family mismatch, bad port, and unbound scoped local.
+      const badCases: Array<[unknown, unknown, unknown]> = [
+        ['example.com', '127.0.0.1', port],
+        ['0.0.0.0', '127.0.0.1', port],
+        ['224.0.0.1', '127.0.0.1', port],
+        ['127.0.0.1:443', '127.0.0.1', port],
+        [1234, '127.0.0.1', port],
+        ['203.0.113.1', '0.0.0.0', port],
+        ['2001:db8::1', '127.0.0.1', port],
+        ['2001:db8::1', '::1', port],
+        ['203.0.113.1', '127.0.0.1', port + 1],
+        ['203.0.113.1', '127.0.0.1', 0],
+      ]
+      for (const [peer, local, badPort] of badCases) {
+        const pair = await makePair()
+        expect(
+          direct.acceptDesktopSocket(
+            pair.handed,
+            peer as string,
+            local as string,
+            badPort as number,
+          ),
+        ).toBe(false)
+        expect(pair.handed.destroyed).toBe(true)
+      }
+
+      // Valid handoff succeeds, tracks pending work, and rejects duplicate handoff on same socket.
+      const ok = await makePair()
+      expect(direct.acceptDesktopSocket(ok.handed, '203.0.113.10', '127.0.0.1', port)).toBe(true)
+      expect(direct.hasPendingWork).toBe(true)
+      expect(direct.acceptDesktopSocket(ok.handed, '203.0.113.10', '127.0.0.1', port)).toBe(false)
+      expect(ok.handed.destroyed).toBe(true)
+      await expect.poll(() => direct.hasPendingWork).toBe(false)
+
+      // Rejects after stop.
+      direct.stop()
+      const afterStop = await makePair()
+      expect(direct.acceptDesktopSocket(afterStop.handed, '203.0.113.10', '127.0.0.1', port)).toBe(
+        false,
+      )
+      expect(afterStop.handed.destroyed).toBe(true)
+    } finally {
+      direct.stop()
+      await Promise.all(pairs.map((p) => p.close()))
+    }
+  })
+
+  it('propagates peer IP for LAN classification, channel info, and per-source unread limits', async () => {
+    const accepted: Array<{
+      transport: Transport
+      via: string | undefined
+      info: { address?: string } | undefined
+    }> = []
+    let refused = 0
+    const direct = new DirectListener({
+      server: {
+        accept: (transport, via, info) => {
+          accepted.push({ transport, via, info })
+        },
+        refusedOne: () => {
+          refused++
+        },
+        setAddresses: () => {},
+      },
+      changed: () => {},
+      log: () => {},
+      host: '127.0.0.1',
+      interfaces: () => ({}),
+      limits: new HandshakeLimits(),
+      firstBytesTimeoutMs: 30_000,
+    })
+    const pairs: Array<{ broker: Socket; handed: Socket; close: () => Promise<void> }> = []
+    const makePair = async () => {
+      const pair = await openLoopbackPair()
+      pairs.push(pair)
+      return pair
+    }
+
+    try {
+      await direct.apply({ enabled: true, web: false, port: 0, addresses: [] })
+      const port = direct.status.state === 'listening' ? direct.status.port : 0
+
+      // Public IPv4 (and IPv4-mapped IPv6) must classify as direct, never lan-direct.
+      const pub = await makePair()
+      expect(direct.acceptDesktopSocket(pub.handed, '203.0.113.5', '127.0.0.1', port)).toBe(true)
+      pub.broker.write(Buffer.from([0x00, 0x02, 0xaa, 0xbb]))
+      await expect.poll(() => accepted.length).toBe(1)
+      expect(accepted[0]!.via).toBe('direct')
+      expect(accepted[0]!.info).toEqual({ address: '203.0.113.5' })
+
+      const mappedPub = await makePair()
+      expect(
+        direct.acceptDesktopSocket(mappedPub.handed, '::ffff:203.0.113.6', '::ffff:127.0.0.1', port),
+      ).toBe(true)
+      mappedPub.broker.write(Buffer.from([0x00, 0x02, 0xcc, 0xdd]))
+      await expect.poll(() => accepted.length).toBe(2)
+      expect(accepted[1]!.via).toBe('direct')
+      expect(accepted[1]!.info).toEqual({ address: '203.0.113.6' })
+
+      // Private LAN peer classifies as lan-direct with real peer IP.
+      const lan = await makePair()
+      expect(direct.acceptDesktopSocket(lan.handed, '192.168.1.50', '127.0.0.1', port)).toBe(true)
+      lan.broker.write(Buffer.from([0x00, 0x02, 0x11, 0x22]))
+      await expect.poll(() => accepted.length).toBe(3)
+      expect(accepted[2]!.via).toBe('lan-direct')
+      expect(accepted[2]!.info).toEqual({ address: '192.168.1.50' })
+
+      // Per-source unread limits track peer IP, not the loopback broker pipe IP.
+      for (let i = 0; i < MAX_UNREAD_PER_SOURCE; i++) {
+        const idle = await makePair()
+        expect(direct.acceptDesktopSocket(idle.handed, '198.51.100.10', '127.0.0.1', port)).toBe(
+          true,
+        )
+        expect(idle.handed.destroyed).toBe(false)
+      }
+      const capped = await makePair()
+      expect(
+        direct.acceptDesktopSocket(capped.handed, '::ffff:198.51.100.10', '127.0.0.1', port),
+      ).toBe(true)
+      expect(capped.handed.destroyed).toBe(true)
+      expect(refused).toBe(1)
+
+      const otherPeer = await makePair()
+      expect(direct.acceptDesktopSocket(otherPeer.handed, '198.51.100.20', '127.0.0.1', port)).toBe(
+        true,
+      )
+      expect(otherPeer.handed.destroyed).toBe(false)
+    } finally {
+      for (const entry of accepted) entry.transport.close()
+      direct.stop()
+      await Promise.all(pairs.map((p) => p.close()))
+    }
+  })
+
+  it('routes handed-off HTTP and WebSocket /channel through direct web without trusting headers', async () => {
+    const webRoot = mkdtempSync(path.join(os.tmpdir(), 'kettu-direct-handoff-web-'))
+    mkdirSync(path.join(webRoot, 'assets'), { recursive: true })
+    writeFileSync(
+      path.join(webRoot, 'index.html'),
+      '<!doctype html><html><body>handoff-web</body></html>',
+    )
+    const limits = new HandshakeLimits()
+    const admitSpy = vi.spyOn(limits, 'admit')
+    const accepted: Transport[] = []
+    const direct = new DirectListener({
+      server: {
+        accept: (transport) => accepted.push(transport),
+        refusedOne: () => {},
+        setAddresses: () => {},
+        frameFile: async () => null,
+      },
+      changed: () => {},
+      log: () => {},
+      host: '127.0.0.1',
+      interfaces: () => ({}),
+      limits,
+      webRoot,
+      firstBytesTimeoutMs: 30_000,
+    })
+    const pairs: Array<{ broker: Socket; handed: Socket; close: () => Promise<void> }> = []
+    const makePair = async () => {
+      const pair = await openLoopbackPair()
+      pairs.push(pair)
+      return pair
+    }
+
+    try {
+      await direct.apply({ enabled: true, web: false, port: 0, addresses: [] })
+      const port = direct.status.state === 'listening' ? direct.status.port : 0
+
+      // HTTP is rejected while direct.web is false.
+      const blocked = await makePair()
+      expect(direct.acceptDesktopSocket(blocked.handed, '203.0.113.7', '127.0.0.1', port)).toBe(
+        true,
+      )
+      const blockedClosed = new Promise<void>((resolve) =>
+        blocked.handed.once('close', () => resolve()),
+      )
+      blocked.broker.write(
+        'GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-For: 127.0.0.1\r\n\r\n',
+      )
+      await blockedClosed
+      expect(blocked.handed.destroyed).toBe(true)
+
+      // Enable direct.web and serve HTTP over handed-off socket.
+      await direct.apply({ enabled: true, web: true, port: 0, addresses: [] })
+      const httpPair = await makePair()
+      expect(direct.acceptDesktopSocket(httpPair.handed, '203.0.113.7', '127.0.0.1', port)).toBe(
+        true,
+      )
+      let responseText = ''
+      const httpDone = new Promise<void>((resolve) => {
+        httpPair.broker.on('data', (chunk: Buffer) => {
+          responseText += chunk.toString('utf8')
+        })
+        httpPair.broker.once('end', resolve)
+        httpPair.broker.once('close', resolve)
+      })
+      httpPair.broker.write(
+        'GET /pair HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-For: 127.0.0.1\r\nConnection: close\r\n\r\n',
+      )
+      await httpDone
+      expect(responseText).toContain('200 OK')
+      expect(responseText).toContain('handoff-web')
+
+      // WebSocket /channel upgrade uses propagated peer IP in HandshakeLimits, ignoring X-Forwarded-For.
+      const wsPair = await makePair()
+      expect(direct.acceptDesktopSocket(wsPair.handed, '203.0.113.8', '127.0.0.1', port)).toBe(true)
+      let upgradeText = ''
+      wsPair.broker.on('data', (chunk: Buffer) => {
+        upgradeText += chunk.toString('utf8')
+      })
+      wsPair.broker.write(
+        [
+          'GET /channel HTTP/1.1',
+          `Host: 127.0.0.1:${port}`,
+          'Upgrade: websocket',
+          'Connection: Upgrade',
+          'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+          'Sec-WebSocket-Version: 13',
+          'X-Forwarded-For: 127.0.0.1',
+          '',
+          '',
+        ].join('\r\n'),
+      )
+      await expect.poll(() => accepted.length).toBe(1)
+      await expect.poll(() => upgradeText).toContain('101 Switching Protocols')
+      expect(admitSpy).toHaveBeenCalledWith('203.0.113.8')
+      expect(admitSpy).not.toHaveBeenCalledWith('127.0.0.1')
+    } finally {
+      for (const transport of accepted) transport.close()
+      direct.stop()
+      await Promise.all(pairs.map((p) => p.close()))
+      rmSync(webRoot, { recursive: true, force: true })
+    }
+  })
+})
