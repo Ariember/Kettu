@@ -6,6 +6,7 @@ use std::time::Instant;
 #[cfg(not(windows))]
 use std::{thread, time::Duration};
 
+use super::super::pi::{self, PiMcpLaunch};
 use super::super::{DriverResult, Turn};
 
 pub(super) fn validate_turn(turn: &Turn) -> DriverResult<()> {
@@ -133,13 +134,34 @@ pub(super) struct ChildGuard {
     job: Option<crate::pty::windows_job::WindowsJobGroup>,
     cached_status: Option<ExitStatus>,
     reaped: bool,
+    _pi_mcp: Option<PiMcpLaunch>,
 }
 
 impl ChildGuard {
     pub(super) fn spawn(turn: &Turn) -> DriverResult<Self> {
+        let pi_mcp = if turn.agent == "pi" && !turn.mcp_servers.is_empty() {
+            Some(pi::prepare_mcp_launch(turn)?)
+        } else {
+            None
+        };
+
         let mut cmd = Command::new(&turn.program);
-        cmd.args(&turn.args)
-            .current_dir(&turn.cwd)
+        if let Some(ref launch) = pi_mcp {
+            if let Some(sep_idx) = turn.args.iter().position(|arg| arg == "--") {
+                cmd.args(&turn.args[..sep_idx]);
+                cmd.args(&launch.extra_args);
+                cmd.args(&turn.args[sep_idx..]);
+            } else {
+                cmd.args(&turn.args);
+                cmd.args(&launch.extra_args);
+            }
+            for (key, value) in &launch.extra_env {
+                cmd.env(key, value);
+            }
+        } else {
+            cmd.args(&turn.args);
+        }
+        cmd.current_dir(&turn.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -197,6 +219,7 @@ impl ChildGuard {
             job,
             cached_status,
             reaped,
+            _pi_mcp: pi_mcp,
         })
     }
 

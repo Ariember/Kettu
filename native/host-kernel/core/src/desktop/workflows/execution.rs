@@ -23,7 +23,8 @@ pub use self::policy::ResolvedStepPermission;
 pub use self::wire::{
     ExecutionDirectiveKind, ExecutionPreflight, active_task_ids, allows_auto_fallback,
     has_open_task_of, is_active_step_session, is_execution_action, mode_option_id,
-    preflight_execute, preflight_execute_at, resolve_step_permission_mode, try_execute,
+    parse_step_session, preflight_execute, preflight_execute_at, preview_execute,
+    resolve_step_permission_mode, try_execute,
 };
 
 use std::collections::{BTreeMap, HashSet};
@@ -663,12 +664,9 @@ pub(self) fn start_plan(
     for pick in initial_pins.values() {
         check_agent_for_pin(profile, raw, &pick.agent_id)?;
     }
-    let mut conn = if commit {
-        Some(open_threads_rw(profile)?)
-    } else {
-        let _ro = open_threads_ro(profile)?.ok_or(NEEDS_HOST)?;
-        None
-    };
+    // A new profile has no thread store. Validate any existing schema during
+    // preflight, and publish a new one only after all dispatch checks pass.
+    open_threads_ro(profile)?;
 
     let mut start_options = options;
     if let Some(ref dm) = draft_model
@@ -886,8 +884,9 @@ pub(self) fn start_plan(
         &mut actions,
     )?;
 
-    if let Some(ref mut c) = conn {
-        save_task(c, &task)?;
+    if commit {
+        crate::desktop::threads::create_if_missing(profile)?;
+        save_task(&mut open_threads_rw(profile)?, &task)?;
     }
     let status = task_status(&task).to_owned();
     let reply = json!({
@@ -1031,6 +1030,29 @@ pub fn record_turn_started(
             json!({ "taskId": task_id, "roundId": round_id, "turned": true }),
             Vec::new(),
         )
+    })
+}
+
+/// Mirror approval state only for the live session of the named round.
+pub fn record_permission(
+    profile: &Path,
+    task_id: &str,
+    round_id: &str,
+    session: &str,
+    waiting: bool,
+    now: i64,
+) -> Result<(), &'static str> {
+    with_profile_write_lock(profile, || {
+        let mut ctx = LoadedTask::open(profile, task_id)?;
+        let round = find_round_mut(&mut ctx.task, round_id).ok_or("not_found")?;
+        if round.get("sessionId").and_then(Value::as_str) != Some(session) {
+            return Err("conflict");
+        }
+        if matches!(round_state(round), "working" | "picking") {
+            round.insert("asking".into(), json!(waiting));
+            ctx.commit(now, Value::Null, Vec::new())?;
+        }
+        Ok(())
     })
 }
 
@@ -1215,10 +1237,29 @@ fn record_turn_ended_inner(
             outcome,
             note,
             document: draft_doc,
-            deliverables,
+            mut deliverables,
         } => {
             if step.hand_in == "document" && turn.document.is_none() {
                 if let Some(doc_draft) = draft_doc {
+                    if let Err(reason) = engine::validate_hand_in(
+                        &ctx.task,
+                        &step,
+                        outcome.as_deref(),
+                        &mut deliverables,
+                    ) {
+                        return remind_or_stick(
+                            ctx,
+                            &wf,
+                            &step,
+                            round_id,
+                            session_id.as_deref(),
+                            std::slice::from_ref(&reason),
+                            &reason,
+                            &wf_pins,
+                            &local_roles,
+                            now_ms,
+                        );
+                    }
                     let sid = session_id.ok_or(REQUEST_FAILED)?;
                     let project_path = PathBuf::from(
                         ctx.task
@@ -1358,6 +1399,101 @@ fn remind_or_stick(
         json!({ "taskId": task_id, "roundId": round_id, "state": reply_state }),
         actions,
     )
+}
+
+/// Validate MCP fields and bind a report to its live round, independently of
+/// any ids supplied by the model. Fenced reports use the same payload parser.
+pub fn report_tool(
+    profile: &Path,
+    raw: &Value,
+    task_id: &str,
+    round_id: &str,
+    session: &str,
+    args: &Map<String, Value>,
+    now: i64,
+) -> Result<ExecutionOutcome, &'static str> {
+    assert_allowed_keys(
+        args,
+        &[
+            "outcome",
+            "note",
+            "artifact_id",
+            "deliverables",
+            "waiting_for_user",
+        ],
+    )?;
+    for (field, max) in [
+        ("outcome", 60),
+        ("note", 8000),
+        ("artifact_id", 64),
+        ("waiting_for_user", 2000),
+    ] {
+        if let Some(value) = args.get(field) {
+            let text = value.as_str().ok_or("invalid_request")?;
+            if utf16_len(text) > max || has_forbidden_multiline(text) {
+                return Err("invalid_request");
+            }
+        }
+    }
+    if let Some(items) = args.get("deliverables") {
+        for item in items.as_array().ok_or("invalid_request")? {
+            let fields = item.as_object().ok_or("invalid_request")?;
+            assert_allowed_keys(fields, &["title", "detail", "path", "url"])?;
+            if fields
+                .values()
+                .any(|v| v.as_str().is_none_or(has_forbidden_control))
+            {
+                return Err("invalid_request");
+            }
+        }
+    }
+    let question = question_of(args.get("waiting_for_user"));
+    if args.contains_key("waiting_for_user") && (question.is_none() || args.len() != 1) {
+        return Err("invalid_request");
+    }
+    let ParsedStepReport::Ok {
+        outcome,
+        note,
+        deliverables,
+        ..
+    } = policy::parse_report_object(args)
+    else {
+        return Err("invalid_request");
+    };
+    with_profile_write_lock(profile, || {
+        let ctx = LoadedTask::open_mode(profile, Some(raw), task_id, false)?;
+        let round = find_round(&ctx.task, round_id).ok_or("not_found")?;
+        if round.get("sessionId").and_then(Value::as_str) != Some(session)
+            || round_state(round) != "working"
+            || round.get("asking").and_then(Value::as_bool) == Some(true)
+        {
+            return Err("conflict");
+        }
+        let project = ctx
+            .task
+            .get("projectPath")
+            .and_then(Value::as_str)
+            .ok_or("project_unavailable")?;
+        let document = args
+            .get("artifact_id")
+            .and_then(Value::as_str)
+            .map(|id| crate::desktop::artifacts::step_document(profile, project, session, id))
+            .transpose()?;
+        report_step_inner(
+            profile,
+            raw,
+            task_id,
+            round_id,
+            StepReportInput {
+                outcome,
+                note,
+                deliverables,
+                document,
+                question,
+            },
+            now,
+        )
+    })
 }
 
 /// Applies an explicit step report (e.g. after `PersistDocument` or MCP `report_step`).

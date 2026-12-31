@@ -1972,6 +1972,9 @@ mod tests {
 
         let res3 = dispatch::run_now_with_tz(p.path(), r3, NOW + 2000, &utc_tz()).unwrap();
         assert_eq!(res3.response["run"]["status"], "queued");
+        let queued = dispatch::queued_claims(p.path()).unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].run_id, res3.response["run"]["id"]);
         assert!(res3.host_commands.is_empty());
         let run3_id = res3.response["run"]["id"].as_str().unwrap().to_owned();
 
@@ -2548,6 +2551,11 @@ mod tests {
 
         // count_removed_run_sessions sees 3 excess (s-stale + s-01 + s-02), holding s-pinned & s-followup.
         assert_eq!(count_removed_run_sessions(p.path(), r1, 10), Ok(3));
+        assert_eq!(dispatch::requires_session_cleanup(p.path(), r1), Ok(true));
+        assert_eq!(
+            dispatch::requires_session_cleanup(p.path(), r_bot),
+            Ok(false)
+        );
 
         // plan_and_prune_old_runs clears s-stale directly from threads.db and returns s-01, s-02 for host deletion.
         let plan = plan_and_prune_old_runs(p.path(), r1, Some(10)).unwrap();

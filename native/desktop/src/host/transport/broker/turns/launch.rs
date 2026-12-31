@@ -31,7 +31,7 @@ fn checked_prompt(submission: &Submission) -> ResultOf<&str> {
 }
 
 impl Local {
-    fn plan_turn(
+    pub(super) fn plan_turn(
         &self,
         profile: &Path,
         agent: &str,
@@ -41,18 +41,12 @@ impl Local {
         mode: Option<String>,
         effort: Option<String>,
         submission: &Submission,
+        background: bool,
     ) -> ResultOf<PlannedTurn> {
         let text = checked_prompt(submission)?;
-        // Per-session Oinas tools require the authenticated MCP grant. Never
-        // silently omit them or replace a configured provider with a CLI default.
-        if !self
-            .raw
-            .pointer("/desktopPreferences/builtin/off")
-            .and_then(Value::as_array)
-            .is_some_and(|off| off.iter().any(|id| id == agent))
-            || self.raw["managedSkills"]["skills"]
-                .as_array()
-                .is_some_and(|a| !a.is_empty())
+        if self.raw["managedSkills"]["skills"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
         {
             return Err("needs_host");
         }
@@ -63,7 +57,24 @@ impl Local {
             mode.as_deref(),
             upstream.as_deref(),
         )?;
-        let mcp_servers = runtime::mcp::servers(profile, &self.raw, agent, &cwd)?;
+        let mut mcp_servers = runtime::mcp::servers(profile, &self.raw, agent, &cwd)?;
+        let builtin = if background {
+            if !mcp_servers.is_empty() {
+                return Err("needs_host");
+            }
+            None
+        } else {
+            let generation = self.turns.next.checked_add(1).ok_or("request_failed")?;
+            tools::bind(
+                profile,
+                &self.raw,
+                agent,
+                tools::can_dispatch(agent, mode.as_deref()),
+                generation,
+                self.turns.wake.clone(),
+                &mut mcp_servers,
+            )?
+        };
         let (submission, mut media) = if submission.is_plain() {
             (None, runtime::attachments::Attachments::default())
         } else {
@@ -98,6 +109,8 @@ impl Local {
             turn,
             submission,
             media,
+            builtin,
+            job: None,
         })
     }
 
@@ -127,6 +140,7 @@ impl Local {
             writer.mode.clone(),
             writer.effort.clone(),
             text,
+            false,
         )?;
         let base = if let Some(&count) = self.lengths.get(&id) {
             count
@@ -206,7 +220,8 @@ impl Local {
         } else {
             PathBuf::from(project)
         };
-        let mut plan = self.plan_turn(profile, agent, base, None, model, mode, None, text)?;
+        let mut plan =
+            self.plan_turn(profile, agent, base, None, model, mode, None, text, false)?;
         let turn = &mut plan.turn;
         let mut options = json!({});
         if let Some(value) = &turn.model {

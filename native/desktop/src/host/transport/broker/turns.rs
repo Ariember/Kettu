@@ -1,6 +1,8 @@
 //! The profile owner is the only thread that commits transcripts. A child may
 //! stream on its own thread, but it cannot write the index or publish UI rows.
+mod jobs;
 mod launch;
+pub(super) use jobs::Job;
 #[cfg(test)]
 mod tests;
 
@@ -17,6 +19,8 @@ struct PlannedTurn {
     turn: Turn,
     submission: Option<TurnContent>,
     media: runtime::attachments::Attachments,
+    builtin: Option<runtime::builtin::BuiltinMcpServer>,
+    job: Option<jobs::Progress>,
 }
 
 enum Change {
@@ -86,9 +90,26 @@ struct Active {
     // The driver may read a materialized image until its process exits.
     _media: runtime::attachments::Attachments,
     stopped: bool,
+    builtin: Option<runtime::builtin::BuiltinMcpServer>,
+    job: Option<jobs::Progress>,
 }
 
 impl Active {
+    fn stop(&mut self) {
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
+        if let Some(server) = &self.builtin {
+            server.cancel();
+        }
+        if let Some(worker) = &self.driver {
+            // Closed controls mean drive has returned. Its queued End still
+            // owns settlement, including a timeout racing the reply.
+            let _ = worker.send(runtime::Input::Cancel);
+        }
+    }
+
     fn bound(&self, resume: &Resume) -> bool {
         resume.bound(self.id) == Some(self.session.as_str())
             && resume.rows[&self.id.to_string()]["epoch"] == self.epoch
@@ -121,6 +142,12 @@ impl Active {
         resume: &Resume,
         responses: &Sender<Event>,
     ) -> ResultOf<()> {
+        if let Some(server) = self.builtin.take() {
+            // Revoke the turn synchronously. A client still reading its
+            // response must not delay approvals in other sessions.
+            server.cancel();
+            smol::spawn(smol::unblock(move || drop(server))).detach();
+        }
         self.driver.take();
         self.waiting.take();
         let changed = self
@@ -138,10 +165,7 @@ impl Active {
     ) -> ResultOf<()> {
         match request {
             Request::Cancel => {
-                if let Some(worker) = self.driver.as_ref() {
-                    worker.send(runtime::Input::Cancel)?;
-                }
-                self.stopped = true;
+                self.stop();
                 Ok(())
             }
             Request::Choose {
@@ -238,6 +262,8 @@ impl Turns {
             turn,
             submission,
             media,
+            builtin,
+            job,
         } = plan;
         let now = now_ms() as u64;
         let mut changed = match submission {
@@ -260,6 +286,8 @@ impl Turns {
             waiting: None,
             stopped: false,
             _media: media,
+            builtin,
+            job,
         };
         if let Err(error) = active.publish(changed, true, resume, responses) {
             active
@@ -283,6 +311,59 @@ impl Turns {
         Ok(())
     }
 
+    pub(super) fn interactive_job(&self, session: &str) -> bool {
+        self.running
+            .values()
+            .any(|a| a.session == session && a.job.as_ref().is_some_and(|j| !j.bot))
+    }
+
+    pub(super) fn grant(&self, generation: u64) -> Option<(&str, &str, bool, Option<&str>)> {
+        let active = self.running.get(&generation)?;
+        (active.builtin.is_some() && !active.stopped && active.driver.is_some()).then_some((
+            active.session.as_str(),
+            active.writer.agent.as_str(),
+            active.job.is_some(),
+            active.writer.mode.as_deref(),
+        ))
+    }
+
+    pub(super) fn set_plan(
+        &mut self,
+        generation: u64,
+        items: &[Value],
+        resume: &Resume,
+        responses: &Sender<Event>,
+    ) -> ResultOf<Value> {
+        let active = self.running.get_mut(&generation).ok_or("session_closed")?;
+        let plan = active.writer.set_plan(items, now_ms() as u64)?;
+        let frame = active
+            .projection
+            .set_task_plan(plan, active.length)
+            .map_err(committed)?;
+        if active.bound(resume) {
+            emit(
+                responses,
+                serde_json::from_value(frame).map_err(|_| "snapshot_failed")?,
+            )?;
+        }
+        let done = items
+            .iter()
+            .filter(|item| item["status"] == "completed")
+            .count();
+        let next = items
+            .iter()
+            .find(|item| item["status"] == "in_progress")
+            .or_else(|| items.iter().find(|item| item["status"] == "pending"))
+            .map(|item| &item["content"]);
+        Ok(json!({"done":done,"total":items.len(),"next":next}))
+    }
+
+    pub(super) fn tool_ports(&self) -> impl Iterator<Item = u16> + '_ {
+        self.running
+            .values()
+            .filter_map(|a| a.builtin.as_ref().map(|s| s.port()))
+    }
+
     pub(super) fn busy(&self) -> bool {
         !self.running.is_empty()
     }
@@ -292,13 +373,12 @@ impl Turns {
     }
 
     pub(super) fn shutdown(&mut self) -> ResultOf<()> {
-        for active in self.running.values() {
-            if let Some(worker) = &active.driver {
-                let _ = worker.send(runtime::Input::Cancel);
-            }
+        for active in self.running.values_mut() {
+            active.stop();
         }
         let mut result = Ok(());
         for (_, mut active) in self.running.drain() {
+            active.builtin.take();
             active.driver.take();
             if let Err(error) = active.writer.finish(Err("interrupted"), now_ms() as u64) {
                 result = Err(committed(error));
@@ -351,6 +431,12 @@ impl Local {
             .find(|(_, a)| a.id == command.id && a.bound(resume))
         {
             active.handle(&command.request, resume, inbox.responses)?;
+            if active.job.is_some() && matches!(command.request, Request::Choose { .. }) {
+                let session = active.session.clone();
+                return self
+                    .automation_permission(path, inbox.responses, &session, false)
+                    .map_err(committed);
+            }
             if active.stopped && active.waiting.is_some() {
                 self.settle_turn(
                     generation,
@@ -449,11 +535,30 @@ impl Local {
         };
         let outcome = match driver.changes.try_recv() {
             Ok(Change::Event(event)) => {
+                let permission =
+                    matches!(event, runtime::Event::Permission { .. }) && active.job.is_some();
+                if permission && active.job.as_ref().is_some_and(|j| j.bot) {
+                    return self.settle_turn(
+                        generation,
+                        Err("permission_denied"),
+                        path,
+                        resume,
+                        workspace,
+                        responses,
+                    );
+                }
+                if let Some(job) = &mut active.job {
+                    job.record(&event);
+                }
                 match active
                     .writer
                     .apply(&event, now_ms() as u64)
                     .and_then(|entries| active.publish(entries, true, resume, responses))
                 {
+                    Ok(()) if permission => {
+                        let session = active.session.clone();
+                        return self.automation_permission(path, responses, &session, true);
+                    }
                     Ok(()) => return Ok(()),
                     Err(reason) => Err(committed(reason)),
                 }
@@ -476,13 +581,39 @@ impl Local {
         let Some(mut active) = self.turns.running.remove(&generation) else {
             return Ok(());
         };
+        let outcome = if active.stopped {
+            Ok(Outcome::Cancelled)
+        } else {
+            outcome
+        };
         let completed = outcome == Ok(Outcome::Completed);
+        let result = match outcome {
+            Ok(Outcome::Completed) => Ok(()),
+            Ok(Outcome::Cancelled) => Err("cancelled"),
+            Err(reason) => Err(reason),
+        };
         active.finish(outcome, resume, responses)?;
-        if completed {
-            self.star_changed(path, responses, true)?;
-        }
+        // Completion may immediately start the next turn on this binding.
         if active.bound(resume) {
             self.lengths.insert(active.id, active.length);
+        }
+        if let Some(job) = active.job.take() {
+            let result = result.and_then(|_| job.output());
+            if job.bot {
+                self.webhook_finished(path, resume, workspace, responses, &active.session, result)?;
+            } else {
+                self.automation_finished(
+                    path,
+                    resume,
+                    workspace,
+                    responses,
+                    &active.session,
+                    result,
+                )?;
+            }
+        }
+        if completed {
+            self.star_changed(path, responses, true)?;
         }
         let mut catalog = self.refresh_directory(path, resume, workspace, false);
         if let Some(row) = catalog["sessions"]

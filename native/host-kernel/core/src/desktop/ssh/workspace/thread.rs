@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 use crate::desktop::agents::catalog::{harness_of, is_agent_id};
 use crate::desktop::history::live::Projection;
 
+use super::permissions;
 use super::requests::prompt_prefix;
 use super::{
     INVALID_REQUEST, MAX_ENTRY_ID_CHARS, json_i64_opt, json_u64_opt, parse_entry_id_str,
@@ -54,6 +55,7 @@ pub(super) struct RemoteThreadReplica {
     by_id: HashMap<String, Value>,
     projection: Projection,
     answered_permissions: HashMap<String, String>,
+    painted_forms: HashMap<String, Value>,
     last_meta: Option<Value>,
     last_painted_len: usize,
     had_pending_inter_session: bool,
@@ -79,6 +81,7 @@ impl RemoteThreadReplica {
             by_id: HashMap::new(),
             projection: Projection::new(session_id, row_id, epoch, 0, false),
             answered_permissions: HashMap::new(),
+            painted_forms: HashMap::new(),
             last_meta: None,
             last_painted_len: 0,
             had_pending_inter_session: false,
@@ -314,6 +317,14 @@ impl RemoteThreadReplica {
         }
         self.prune_answered_permissions();
 
+        // Changes to a form's hidden mappings do not change the shared
+        // single-option projection. Repaint before accepting a new answer.
+        if changed_ids
+            .iter()
+            .any(|id| self.painted_forms.contains_key(id))
+        {
+            need_full_rebuild = true;
+        }
         if need_full_rebuild {
             return match self.rebuild_full_frame(summary_title) {
                 Ok(frame) => PatchApplyResult::Frame(frame),
@@ -444,74 +455,67 @@ impl RemoteThreadReplica {
         prompts
     }
 
-    pub(super) fn validate_choose(
+    pub(super) fn choose(
         &self,
         entry_id: &str,
         request_id: &str,
-        option_id: &str,
+        choice: &Map<String, Value>,
         binding: Option<&str>,
         note: Option<&str>,
-    ) -> Result<(), &'static str> {
-        let Some(entry) = self.by_id.get(entry_id).and_then(Value::as_object) else {
-            return Err("permission_not_pending");
-        };
-        if entry.get("kind").and_then(Value::as_str) != Some("tool") {
-            return Err("permission_not_pending");
-        }
-        let Some(perm) = entry.get("permission").and_then(Value::as_object) else {
-            return Err("permission_not_pending");
-        };
-        if perm.get("requestId").and_then(Value::as_str) != Some(request_id) {
-            return Err("permission_request_mismatch");
-        }
-        if perm.get("questions").is_some_and(|v| !v.is_null())
-            || perm.get("elicitation").is_some_and(|v| !v.is_null())
-            || entry.get("elicitation").is_some_and(|v| !v.is_null())
+    ) -> Result<Value, &'static str> {
+        let entry = self.by_id.get(entry_id).ok_or("permission_not_pending")?;
+        if entry["kind"] != "tool"
+            || !entry["permission"].is_object()
+            || !entry["permissionResult"].is_null()
         {
-            return Err("permission_unsupported");
+            return Err("permission_not_pending");
         }
-        if let Some(b) = binding {
-            if !is_sha256_hex(b) || !self.projection.permits(entry_id, request_id, b, option_id) {
-                return Err("permission_request_mismatch");
-            }
-        }
-        let options = perm
-            .get("options")
-            .and_then(Value::as_array)
-            .ok_or("permission_option_missing")?;
-        let mut matched: Option<&Map<String, Value>> = None;
-        for opt in options {
-            let Some(o) = opt.as_object() else {
-                continue;
-            };
-            if o.get("id").and_then(Value::as_str) == Some(option_id) {
-                if matched.is_some() {
-                    return Err("permission_unsupported");
-                }
-                matched = Some(o);
-            }
-        }
-        let picked = matched.ok_or("permission_option_missing")?;
-        let opt_kind = picked.get("kind").and_then(Value::as_str).unwrap_or("");
-        if !matches!(
-            opt_kind,
-            "allow_once" | "allow_always" | "reject_once" | "reject_always"
-        ) {
-            return Err("permission_unsupported");
-        }
-        let allows_note = picked.get("note").and_then(Value::as_bool) == Some(true);
-        if let Some(note_text) = note {
-            if !allows_note
-                || utf16_len(note_text) > MAX_PERMISSION_NOTE_CHARS
-                || note_text.contains('\0')
-            {
-                return Err("invalid_permission_note");
-            }
+        let b = binding
+            .filter(|s| is_sha256_hex(s))
+            .ok_or("permission_request_mismatch")?;
+        if entry["permission"]["requestId"] != request_id
+            || self
+                .by_id
+                .values()
+                .filter(|v| v["kind"] == "tool" && v["permission"]["requestId"] == request_id)
+                .count()
+                != 1
+        {
+            return Err("permission_request_mismatch");
         }
         if self.answered_permissions.contains_key(request_id) {
             return Err("permission_already_answered");
         }
-        Ok(())
+        if permissions::structured(entry) {
+            let card = self
+                .painted_forms
+                .get(entry_id)
+                .ok_or("permission_unsupported")?;
+            return permissions::response(&self.session_id, entry, card, choice);
+        }
+        if choice.contains_key("answers") || choice.contains_key("fields") {
+            return Err("permission_unsupported");
+        }
+        let option = choice
+            .get("option")
+            .and_then(Value::as_str)
+            .ok_or("permission_option_missing")?;
+        if !self.projection.permits(entry_id, request_id, b, option) {
+            return Err("permission_request_mismatch");
+        }
+        let picked = entry["permission"]["options"]
+            .as_array()
+            .and_then(|opts| opts.iter().find(|o| o["id"] == option))
+            .ok_or("permission_option_missing")?;
+        let mut params =
+            json!({"sessionId":self.session_id,"requestId":request_id,"optionId":option});
+        if let Some(note) = note {
+            if picked["note"] != true || note.trim().is_empty() {
+                return Err("invalid_permission_note");
+            }
+            params["note"] = json!(note.trim());
+        }
+        Ok(params)
     }
 
     pub(super) fn mark_permission_answered(&mut self, request_id: &str, entry_id: &str) {
@@ -564,6 +568,7 @@ impl RemoteThreadReplica {
     }
 
     fn rebuild_full_frame(&mut self, summary_title: Option<&str>) -> Result<Value, &'static str> {
+        self.painted_forms.clear();
         self.projection = Projection::new(
             &self.session_id,
             self.row_id,
@@ -620,6 +625,20 @@ impl RemoteThreadReplica {
     }
 
     fn enrich_frame(&mut self, mut frame: Value, summary_title: Option<&str>) -> Value {
+        if let Some(messages) = frame["messages"].as_array_mut() {
+            for row in messages
+                .iter_mut()
+                .filter(|row| row["kind"] == "permission")
+            {
+                if let Some(id) = row["entry"].as_str()
+                    && let Some(entry) = self.by_id.get(id)
+                    && let Some(card) = permissions::project(&self.session_id, entry, row)
+                {
+                    self.painted_forms.insert(id.to_owned(), card.clone());
+                    *row = card;
+                }
+            }
+        }
         let fallback_status = frame
             .get("info")
             .and_then(|i| i.get("status"))

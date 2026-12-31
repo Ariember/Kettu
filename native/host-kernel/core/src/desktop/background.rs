@@ -16,6 +16,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use super::bots::inbound::state::work::Work as WebhookWork;
 use super::schedules::time_calc::{
     MINUTE_MS, TzResolver, evaluate_routine_schedule, parse_once_civil, parse_stored_schedule,
     resolve_local_wall_time,
@@ -51,6 +52,7 @@ pub struct Deadlines {
     reminders: Option<i64>,
     routines: Option<i64>,
     pub recover_routines: bool,
+    pub native_hooks: bool,
     local_zone: Option<jiff::tz::TimeZone>,
 }
 
@@ -94,7 +96,35 @@ pub fn deadlines(profile: &Path, raw: &Value, now: i64) -> Result<Deadlines, &'s
 /// Only the desktop broker can keep the loopback endpoints available across
 /// worker shutdown. Other callers still need a running host for those ports.
 pub fn broker_deadlines(profile: &Path, raw: &Value, now: i64) -> Result<Deadlines, &'static str> {
-    inspect(profile, raw, now, &TzResolver::local(), true)
+    broker_deadlines_active(profile, raw, now, false, false, None)
+}
+
+pub fn broker_deadlines_active(
+    profile: &Path,
+    raw: &Value,
+    now: i64,
+    active_routines: bool,
+    active_workflows: bool,
+    active_webhook: Option<&WebhookWork>,
+) -> Result<Deadlines, &'static str> {
+    inspect(
+        profile,
+        raw,
+        now,
+        &TzResolver::local(),
+        Some(Active {
+            routines: active_routines,
+            workflows: active_workflows,
+            webhook: active_webhook,
+        }),
+    )
+}
+
+#[derive(Default)]
+struct Active<'a> {
+    routines: bool,
+    workflows: bool,
+    webhook: Option<&'a WebhookWork>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -158,7 +188,7 @@ fn deadlines_with_tz(
     now_ms: i64,
     tz: &TzResolver,
 ) -> Result<Deadlines, &'static str> {
-    inspect(profile, raw, now_ms, tz, false)
+    inspect(profile, raw, now_ms, tz, None)
 }
 
 fn inspect(
@@ -166,8 +196,14 @@ fn inspect(
     raw: &Value,
     now_ms: i64,
     tz: &TzResolver,
-    broker: bool,
+    owner: Option<Active<'_>>,
 ) -> Result<Deadlines, &'static str> {
+    let broker = owner.is_some();
+    let Active {
+        routines: active_routines,
+        workflows: active_workflows,
+        webhook: active_webhook,
+    } = owner.unwrap_or_default();
     let settings = parse_settings(raw)?;
     let local = Loopback::from_profile(raw)?;
 
@@ -200,13 +236,13 @@ fn inspect(
     // Account sign-in metadata (read-only; sign-in alone does not wake).
     let signed_in_account_id = read_signed_in_account_id(profile)?;
 
-    // Encrypted config sync grant check (fail-closed if active sync preferences
-    // exist on disk because DPAPI/keychain decryption stays in the host).
-    check_sync_state(
-        profile,
-        settings.cloud_effective,
-        signed_in_account_id.as_deref(),
-    )?;
+    if !broker || !super::account::handles_sync(profile, raw) {
+        check_sync_state(
+            profile,
+            settings.cloud_effective,
+            signed_in_account_id.as_deref(),
+        )?;
+    }
 
     let mut earliest: Option<i64> = None;
 
@@ -222,7 +258,11 @@ fn inspect(
     let reminders = check_reminders(profile, &sessions_info, now_ms, tz)?;
 
     // Routines (enabled schedules and one-time waits).
-    let mut routines = check_routines(profile, now_ms, tz)?;
+    let mut routines = if active_routines {
+        super::schedules::next_routine_deadline(profile, now_ms)?
+    } else {
+        check_routines(profile, now_ms, tz)?
+    };
     if !broker && let Some(due) = routines.take() {
         if due <= now_ms {
             return Ok(Deadlines::host_now(now_ms));
@@ -233,9 +273,12 @@ fn inspect(
     // Threads SQLite database (active routine runs, running/pending workflow
     // tasks, active autofix PR watches).
     let mut recover_routines = false;
-    if check_threads_db(profile, &mut recover_routines)? || (!broker && recover_routines) {
+    if check_threads_db(profile, &mut recover_routines, active_workflows)?
+        || (!broker && recover_routines)
+    {
         return Ok(Deadlines::host_now(now_ms));
     }
+    recover_routines &= !active_routines;
     if recover_routines {
         routines = Some(now_ms);
     }
@@ -249,12 +292,15 @@ fn inspect(
     // in-flight handoffs, and pending runtime work.
     let has_webhook_route =
         (settings.cloud_effective && signed_in_account_id.is_some()) || settings.own_relays_enabled;
-    if check_bots(profile, has_webhook_route)? {
+    let native_hooks =
+        broker && has_webhook_route && super::bots::inbound::native_supported(profile, raw);
+    if check_bots(profile, has_webhook_route, native_hooks, active_webhook)? {
         return Ok(Deadlines::host_now(now_ms));
     }
 
     Ok(Deadlines {
         host: earliest,
+        native_hooks,
         reminders,
         routines,
         recover_routines,
@@ -1215,7 +1261,11 @@ fn check_routines(
 // Threads SQLite (state/threads.db)
 // ---------------------------------------------------------------------------
 
-fn check_threads_db(profile: &Path, recover_routines: &mut bool) -> Result<bool, &'static str> {
+fn check_threads_db(
+    profile: &Path,
+    recover_routines: &mut bool,
+    active_workflows: bool,
+) -> Result<bool, &'static str> {
     let Some(conn) =
         open_readonly_sqlite(profile, &["state", "threads.db"], MAX_THREADS_DB_VERSION)?
     else {
@@ -1238,7 +1288,7 @@ fn check_threads_db(profile: &Path, recover_routines: &mut bool) -> Result<bool,
         let mut running_stmt = conn
             .prepare("SELECT 1 FROM workflow_tasks WHERE status = 'running' LIMIT 1")
             .map_err(|_| NEEDS_HOST)?;
-        if running_stmt.exists([]).map_err(|_| NEEDS_HOST)? {
+        if !active_workflows && running_stmt.exists([]).map_err(|_| NEEDS_HOST)? {
             return Ok(true);
         }
 
@@ -1334,11 +1384,16 @@ struct LoadedBot {
     has_enabled_webhook: bool,
 }
 
-fn check_bots(profile: &Path, has_webhook_route: bool) -> Result<bool, &'static str> {
+fn check_bots(
+    profile: &Path,
+    has_webhook_route: bool,
+    native_hooks: bool,
+    active_webhook: Option<&WebhookWork>,
+) -> Result<bool, &'static str> {
     let bots = load_bots(profile)?;
 
     // 1. Bot webhooks require live WebhookConnector when a route is available.
-    if has_webhook_route && bots.iter().any(|b| b.has_enabled_webhook) {
+    if has_webhook_route && !native_hooks && bots.iter().any(|b| b.has_enabled_webhook) {
         return Ok(true);
     }
 
@@ -1348,14 +1403,14 @@ fn check_bots(profile: &Path, has_webhook_route: bool) -> Result<bool, &'static 
     }
 
     // 3. Open/pending Bot requests in `state/bots.db` and fallback `state/bots-requests.json`.
-    if check_bots_db(profile)? || check_bots_requests_file(profile)? {
+    if check_bots_db(profile, active_webhook)? || check_bots_requests_file(profile)? {
         return Ok(true);
     }
 
     // 4. In-flight local/remote Bot handoffs and pending runtime state.
     if check_bots_handoffs(profile)?
         || check_bots_remote_handoffs(profile)?
-        || check_bots_runtime(profile)?
+        || check_bots_runtime(profile, native_hooks)?
     {
         return Ok(true);
     }
@@ -1503,7 +1558,10 @@ fn is_bot_request_active(req: &Value) -> Result<bool, &'static str> {
     Ok(false)
 }
 
-fn check_bots_db(profile: &Path) -> Result<bool, &'static str> {
+fn check_bots_db(
+    profile: &Path,
+    active_webhook: Option<&WebhookWork>,
+) -> Result<bool, &'static str> {
     let Some(conn) = open_readonly_sqlite(profile, &["state", "bots.db"], MAX_BOTS_DB_VERSION)?
     else {
         return Ok(false);
@@ -1519,6 +1577,11 @@ fn check_bots_db(profile: &Path) -> Result<bool, &'static str> {
         .map_err(|_| NEEDS_HOST)?;
     for row in rows {
         let json_text = row.map_err(|_| NEEDS_HOST)?;
+        // The broker already owns this exact turn. A restart or a changed
+        // row still needs the manager's normal recovery path.
+        if active_webhook.is_some_and(|work| work.owns(&json_text)) {
+            continue;
+        }
         let parsed: Value = serde_json::from_str(&json_text).map_err(|_| NEEDS_HOST)?;
         if is_bot_request_active(&parsed)? {
             return Ok(true);
@@ -1590,7 +1653,7 @@ fn check_bots_remote_handoffs(profile: &Path) -> Result<bool, &'static str> {
     Ok(has_outbound)
 }
 
-fn check_bots_runtime(profile: &Path) -> Result<bool, &'static str> {
+fn check_bots_runtime(profile: &Path, native_hooks: bool) -> Result<bool, &'static str> {
     let Some(val) = read_safe_json(
         profile,
         &["state", "bots-runtime.json"],
@@ -1626,9 +1689,20 @@ fn check_bots_runtime(profile: &Path) -> Result<bool, &'static str> {
         return Ok(true);
     }
 
-    // Check webhookSessions.*.waiting queues.
+    // Legacy queues still need migration. Only the broker can drain the
+    // current per-key queues without waking the live manager.
     if let Some(ws) = obj.get("webhookSessions").and_then(Value::as_object) {
         for entry in ws.values() {
+            if !native_hooks
+                && let Some(sessions) = entry.get("sessions").and_then(Value::as_array)
+                && sessions.iter().any(|s| {
+                    s.get("waiting")
+                        .and_then(Value::as_array)
+                        .is_some_and(|items| !items.is_empty())
+                })
+            {
+                return Ok(true);
+            }
             if entry
                 .as_object()
                 .and_then(|e| e.get("waiting"))

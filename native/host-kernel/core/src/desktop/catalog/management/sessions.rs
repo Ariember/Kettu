@@ -365,6 +365,7 @@ impl Management {
                 sessions,
                 local_state,
                 None,
+                None,
                 now,
             );
         }
@@ -596,10 +597,90 @@ impl Management {
     pub fn claim_prepared(local_state: &mut Value, target: &Value) -> ResultOf<Option<Value>> {
         local::claim_prepared(local_state, target)
     }
-
 }
 
 impl Management {
+    pub fn open_running_job(
+        &self,
+        profile: &Path,
+        session: &str,
+        sessions: &Handles,
+    ) -> ResultOf<Value> {
+        let store = Index::sessions(profile)?;
+        let rows = parse_sessions_file(&store.value)?;
+        let record = rows
+            .iter()
+            .find(|row| row.id == session)
+            .ok_or("not_found")?;
+        if !matches!(record.origin, SessionOrigin::Task | SessionOrigin::Routine)
+            || record.archived_at.is_some()
+            || record.has_side
+            || !linkable_session(record)
+        {
+            return Err(RESTRICTED);
+        }
+        let handle = match sessions.iter().find(|(id, _)| id == session) {
+            Some((_, handle)) => handle.clone(),
+            None => mint_exclusive_handle(sessions, &self.archived_sessions)?,
+        };
+        let raw = store.value["sessions"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["id"] == session))
+            .ok_or(HOST)?;
+        let entry = CatalogEntry {
+            record,
+            scratch: record.scratch,
+            raw_parent_id: None,
+            resolved_parent_id: None,
+        };
+        let mut summary =
+            project_session_summary(&entry, &handle, &HashMap::new(), &HashSet::new());
+        summary["origin"] = raw["origin"].clone();
+        summary["taskId"] = raw["task"]["taskId"].clone();
+        summary["stepName"] = raw["task"]["stepName"].clone();
+        summary["routineId"] = raw["routine"]["routineId"].clone();
+        summary["status"] = json!("running");
+        Ok(json!({"action":"openLinked","session":summary}))
+    }
+
+    /// Job identity is supplied by the scheduler, never by a desktop request.
+    pub fn create_job(
+        &self,
+        profile: &Path,
+        data: &Value,
+        projects: &Handles,
+        sessions: &Handles,
+        job: turn::JobOrigin<'_>,
+        now: u64,
+    ) -> ResultOf<String> {
+        job.validate()?;
+        if data.get("parentHandle").is_some() || data.get("provider").is_some() {
+            return Err(RESTRICTED);
+        }
+        let mut store = Index::sessions(profile)?;
+        let records = parse_sessions_file(&store.value)?;
+        let owners = parse_projects_file(&Index::projects(profile)?.value, HOST_IS_WINDOWS)?;
+        let directory = Directory::load(profile, &records, &owners.projects)?;
+        let result = local::create_local(
+            self,
+            profile,
+            &directory,
+            &owners.projects,
+            &mut store,
+            data,
+            projects,
+            sessions,
+            None,
+            None,
+            Some(job),
+            now,
+        )?;
+        result["session"]["id"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or(FAILED)
+    }
+
     // Only the native broker can supply a checkout. The wire request cannot
     // override the path, branch, or commit returned by the worktree manager.
     pub fn create_in_worktree(
@@ -619,8 +700,20 @@ impl Management {
         let records = parse_sessions_file(&store.value)?;
         let owners = parse_projects_file(&Index::projects(profile)?.value, HOST_IS_WINDOWS)?;
         let directory = Directory::load(profile, &records, &owners.projects)?;
-        local::create_local(self, profile, &directory, &owners.projects, &mut store,
-            data, projects, sessions, None, Some(checkout), now)
+        local::create_local(
+            self,
+            profile,
+            &directory,
+            &owners.projects,
+            &mut store,
+            data,
+            projects,
+            sessions,
+            None,
+            Some(checkout),
+            None,
+            now,
+        )
     }
 }
 

@@ -15,6 +15,7 @@ pub mod history;
 pub mod hosting;
 pub mod jobs;
 pub mod market;
+pub mod memory;
 pub use catalog::management;
 pub mod profile;
 pub mod runtime;

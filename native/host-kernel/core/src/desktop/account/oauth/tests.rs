@@ -181,6 +181,55 @@ fn test_lock_options<'a>(
 }
 
 #[test]
+fn cached_access_is_bound_to_account_and_grant_and_coalesces_refusals() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let cipher = TestXorCipher::enabled();
+    write_account_doc(path, "acct-a", "a@example.test", "initial", &cipher);
+    let transport = FakeTransport::new(|_, _, token| {
+        Ok(json_response(
+            200,
+            &json!({
+                "access_token":"synthetic-access","refresh_token":format!("{token}x"),
+                "expires_in":3600,
+            }),
+        ))
+    });
+    let now = std::cell::Cell::new(1_700_000_000_000);
+    let clock = || now.get();
+    let opts = test_lock_options(&clock, &|_| false);
+    let get = |refused: Option<&super::Access>| {
+        super::access_with(
+            path,
+            &json!({}),
+            refused,
+            &cipher,
+            &transport,
+            &env_from(&[]),
+            &opts,
+        )
+        .unwrap()
+    };
+    let first = get(None);
+    assert!(Arc::ptr_eq(&first, &get(None)));
+    let rotated = get(Some(&first));
+    assert!(Arc::ptr_eq(&rotated, &get(Some(&first))));
+    assert_eq!(transport.call_count(), 2);
+    now.set(rotated.expires_at);
+    let latest = get(None);
+    assert!(!Arc::ptr_eq(&rotated, &latest));
+    assert!(latest.matches_account("acct-a"));
+    write_account_doc(path, "acct-b", "b@example.test", "different", &cipher);
+    assert!(get(None).matches_account("acct-b"));
+    assert_eq!(transport.call_count(), 4);
+    assert_eq!(
+        super::save_me(path, &latest, &json!({"account":{"id":"acct-a"}})),
+        Err("conflict")
+    );
+    super::clear(path);
+}
+
+#[test]
 fn rotates_sealed_grant_atomically_never_persists_access_and_redacts_debug() {
     let dir = tempfile::tempdir().unwrap();
     let profile = dir.path().join("Oinas");

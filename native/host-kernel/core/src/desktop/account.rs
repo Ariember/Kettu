@@ -1,4 +1,4 @@
-//! Local desktop `account` service handler.
+//! Desktop `account` service and background cloud worker.
 //!
 //! Handles read-only account profile/status snapshots, local-only sign-out when
 //! Kettu Cloud is off, authorization checks, offline sync status/preferences,
@@ -24,6 +24,7 @@ pub mod oauth;
 pub(super) mod store;
 mod sync;
 pub mod vault;
+pub use sync::cloud::{self, handles_sync};
 
 #[cfg(test)]
 mod tests;
@@ -107,6 +108,7 @@ struct SyncResume {
 /// The private resume header carries revision fences only. The next owner
 /// must independently open the credential store and match the active account.
 pub fn take_resume(profile: &Path) -> Option<DesktopResume> {
+    oauth::clear(profile);
     let state = profile_states().lock().unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&profile_state_key(profile))?;
     let revision = (state.account_revision > 0).then_some(state.account_revision);
@@ -257,6 +259,7 @@ pub(crate) fn service_with_cipher(
             AccountLoadState::SignedIn(_) if settings.cloud => Err(NEEDS_HOST),
             AccountLoadState::SignedIn(_) => {
                 // Cloud-off sign-out is strictly local (no `/api/oauth/revoke` call).
+                oauth::clear(profile);
                 check_profile_dir(profile)?;
                 check_store_file(&account_file(profile)).map_err(|_| REQUEST_FAILED)?;
                 with_profile_state(profile, ProfileState::invalidate_sync_and_backends);

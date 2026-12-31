@@ -60,7 +60,45 @@ struct TrackedPermission {
     entry: Value,
 }
 
-/// Interactive turn writer for one existing local desktop user session.
+#[derive(Clone, Copy)]
+pub enum JobOrigin<'a> {
+    Routine(&'a Value),
+    Task(&'a Value),
+    Bot(&'a Value),
+}
+
+impl<'a> JobOrigin<'a> {
+    pub(super) fn fields(self) -> (&'static str, &'static str, &'a Value) {
+        match self {
+            Self::Routine(r) => ("routine", "routine", r),
+            Self::Task(t) => ("task", "task", t),
+            Self::Bot(b) => ("bot_work", "bot", b),
+        }
+    }
+
+    pub(super) fn validate(self) -> ResultOf<()> {
+        let id = |v: &Value| v.as_str().and_then(parse_entry_id).is_some();
+        let valid = match self {
+            Self::Routine(r) => id(&r["routineId"]),
+            Self::Task(t) => parse_task_ref_id(Some(t)).is_some(),
+            Self::Bot(b) => {
+                b["role"] == "work"
+                    && id(&b["requestId"])
+                    && b["botId"]
+                        .as_str()
+                        .and_then(|s| s.strip_prefix("bot-"))
+                        .is_some_and(|s| {
+                            (6..=24).contains(&s.len())
+                                && s.bytes()
+                                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                        })
+            }
+        };
+        valid.then_some(()).ok_or(INVALID)
+    }
+}
+
+/// A single broker-owned turn. Interactive callers cannot open a job as a user session.
 pub struct Writer {
     pub agent: String,
     pub cwd: PathBuf,
@@ -105,6 +143,19 @@ pub struct Writer {
 impl Writer {
     /// Preflights an existing local desktop user session without mutating disk.
     pub fn open(profile: &Path, session: &str) -> Result<Writer, &'static str> {
+        Self::open_scoped(profile, session, None)
+    }
+
+    pub fn open_job(
+        profile: &Path,
+        session: &str,
+        job: JobOrigin<'_>,
+    ) -> Result<Writer, &'static str> {
+        job.validate()?;
+        Self::open_scoped(profile, session, Some(job))
+    }
+
+    fn open_scoped(profile: &Path, session: &str, job: Option<JobOrigin<'_>>) -> ResultOf<Self> {
         let session_id = parse_entry_id(session).ok_or(INVALID)?;
         if !validate_profile_root(profile)? {
             return Err("not_found");
@@ -129,9 +180,14 @@ impl Writer {
             .find(|r| r["id"] == session_id)
             .ok_or("not_found")?;
 
-        if record.origin != SessionOrigin::User
+        let authorized = if let Some(job) = job {
+            let (origin, key, reference) = job.fields();
+            row["origin"] == origin && row.get(key) == Some(reference)
+        } else {
+            record.origin == SessionOrigin::User && is_listed_session(record, &directory.records)
+        };
+        if !authorized
             || !linkable_session(record)
-            || !is_listed_session(record, &directory.records)
             || record.archived_at.is_some()
             || is_archived_session(record, &directory.records)
             || row.get("prepared") == Some(&Value::Bool(true))
@@ -161,6 +217,10 @@ impl Writer {
         for key in [
             "provider",
             "carry",
+            "remoteStartedBy",
+            "startedBy",
+            "authorizedRoots",
+            "allowedPaths",
             "rewound",
             "promptPrefix",
             "promptPrefixSnapshot",
@@ -470,6 +530,37 @@ impl Writer {
         self.last_flush_at = now;
         self.had_interrupted = false;
         Ok(changed)
+    }
+
+    /// Keep a plan update in the same sequence as the streaming agent entries.
+    pub fn set_plan(&mut self, items: &[Value], now: u64) -> ResultOf<Value> {
+        if self.phase != TurnPhase::Running
+            || now > MAX_SAFE_INT
+            || !(1..=20).contains(&items.len())
+        {
+            return Err(INVALID);
+        }
+        let mut active = false;
+        for item in items {
+            if item.as_object().is_none_or(|m| m.len() != 2)
+                || item["content"].as_str().is_none_or(|s| {
+                    s.trim().is_empty() || s.chars().count() > 60 || s.chars().any(char::is_control)
+                })
+            {
+                return Err(INVALID);
+            }
+            match item["status"].as_str() {
+                Some("pending" | "completed") => {}
+                Some("in_progress") if !active => active = true,
+                _ => return Err(INVALID),
+            }
+        }
+        let entry =
+            json!({"kind":"plan", "id":self.alloc_entry_id(), "updatedAt":now, "items":items});
+        let pos = self.alloc_pos();
+        self.stage_entry(pos, entry.clone());
+        self.flush_db(now)?;
+        crate::desktop::history::live::task_plan(&entry)
     }
 
     /// Applies one runtime event, coalescing streaming deltas and flushing at checkpoints.

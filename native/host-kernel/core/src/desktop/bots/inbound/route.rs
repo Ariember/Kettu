@@ -38,6 +38,7 @@ use super::{
 pub struct RouteState {
     gate: InboundGate,
     runtime_revision: Option<RuntimeRevision>,
+    native_dispatch: bool,
 }
 
 impl fmt::Debug for RouteState {
@@ -57,6 +58,7 @@ impl RouteState {
         Self {
             gate,
             runtime_revision: None,
+            native_dispatch: false,
         }
     }
 
@@ -67,7 +69,15 @@ impl RouteState {
         Ok(Self {
             gate,
             runtime_revision: Some(imported.revision),
+            native_dispatch: false,
         })
+    }
+
+    /// Only the broker that owns a native queue consumer can accept one-shot calls.
+    pub fn open_native(profile: &Path, gate: InboundGate, now_ms: i64) -> Result<Self, StateError> {
+        let mut route = Self::open(profile, gate, now_ms)?;
+        route.native_dispatch = true;
+        Ok(route)
     }
 
     pub fn gate(&self) -> &InboundGate {
@@ -764,13 +774,14 @@ pub fn route_with_cipher_at(
         expected_revision: None,
     };
 
-    match state::commit_accepted_delivery_at(
+    match state::commit_delivery(
         profile,
         &mut state.gate,
         commit,
         &mut lease,
         now_ms,
         tz,
+        state.native_dispatch,
     ) {
         Ok(CommitOutcome::Committed(committed)) => {
             state.runtime_revision = Some(committed.revision.clone());

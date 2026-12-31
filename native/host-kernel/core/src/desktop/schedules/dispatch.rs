@@ -73,6 +73,8 @@ pub struct RoutineExecutionDispatch {
     pub time_limit_minutes: i64,
     pub hold: Option<Value>,
     pub started_outside: bool,
+    #[serde(default)]
+    pub requires_delivery: bool,
     pub run: Value,
 }
 
@@ -619,6 +621,22 @@ fn dispatch_tick(
 /// active run wall-clock timeouts, and pending approval expiries.
 pub fn next_routine_deadline(profile: &Path, now: i64) -> Result<Option<i64>, &'static str> {
     next_routine_deadline_with_tz(profile, now, &TzResolver::local())
+}
+
+/// A run that never acquired a session may still be waiting behind a start
+/// deferred to the worker. Read the final queue after all promotions settle.
+pub fn queued_claims(profile: &Path) -> Result<Vec<RoutineClaim>, &'static str> {
+    let Some(conn) = open_threads_readonly(profile)? else {
+        return Ok(Vec::new());
+    };
+    Ok(get_active_runs(&conn)?
+        .into_iter()
+        .filter(|run| run.status == "queued" && run.session_id.is_none())
+        .map(|run| RoutineClaim {
+            run_id: run.id,
+            routine_id: run.routine_id,
+        })
+        .collect())
 }
 
 pub(crate) fn next_routine_deadline_with_tz(
@@ -1969,6 +1987,22 @@ pub(crate) fn record_session_archived_with_tz(
     )
 }
 
+/// A worker must own the run from launch when its completion will delete
+/// sessions. Starting the worker after completion cannot replay retention.
+pub fn requires_session_cleanup(profile: &Path, routine_id: &str) -> Result<bool, &'static str> {
+    let routines = load_routines_file(profile)?;
+    let routine = routines
+        .iter()
+        .find(|r| r.id == routine_id)
+        .ok_or("not_found")?;
+    if routine.keep_all_run_sessions {
+        return Ok(false);
+    }
+    let remaining = routine.kept_run_sessions.saturating_sub(1).max(0) as usize;
+    let plan = plan_old_run_cleanup(profile, routine_id, Some(remaining))?;
+    Ok(!plan.sessions_to_delete.is_empty())
+}
+
 /// Returns how many historical run sessions would be deleted if `routine_id` kept at most
 /// `kept_run_sessions` runs, matching `RoutinesManager::countRemoved`.
 pub fn count_removed_run_sessions(
@@ -2841,6 +2875,7 @@ fn emit_once_execution_dispatch(
         time_limit_minutes: routine.time_limit_minutes,
         hold: routine.raw.get("hold").cloned(),
         started_outside: routine.raw.get("startedOutside") == Some(&Value::Bool(true)),
+        requires_delivery: routine.raw.get("deliverTo").is_some_and(|v| !v.is_null()),
         run: projected_run,
     };
     out.host_commands
@@ -3328,7 +3363,7 @@ fn compute_next_deadline(
     }
 
     for run in active_runs {
-        if !run.is_timed() {
+        if !run.is_timed() || with_runtime(profile, |rt| rt.cancel_intents.contains_key(&run.id)) {
             continue;
         }
         let routine_limit = routines

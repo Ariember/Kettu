@@ -587,6 +587,7 @@ pub(super) fn create_local(
     active_sessions: &Handles,
     mut local_state: Option<&mut Value>,
     checkout: Option<&crate::desktop::worktrees::CreatedWorktree>,
+    job: Option<turn::JobOrigin<'_>>,
     now: u64,
 ) -> ResultOf<Value> {
     fields(
@@ -690,6 +691,15 @@ pub(super) fn create_local(
                 parent_folders,
                 None,
             )
+        } else if let Some(turn::JobOrigin::Bot(reference)) = job
+            && let Some(pp) = raw_project_path
+            && profile
+                .join("bots")
+                .join(reference["botId"].as_str().ok_or(INVALID)?)
+                .join("workspace")
+                == Path::new(pp)
+        {
+            (pp.to_owned(), false, None, None, None)
         } else if let Some(pp) = raw_project_path {
             let owner = resolve_authorized_project(pp, owners, active_projects)?;
             let multi_folders = if !owner.folders.is_empty() {
@@ -815,6 +825,11 @@ pub(super) fn create_local(
         "description": Value::Null,
         "branch": Value::Null,
     });
+    if let Some(job) = job {
+        let (origin, key, reference) = job.fields();
+        row["origin"] = json!(origin);
+        row[key] = reference.clone();
+    }
     if is_scratch {
         row["scratch"] = json!(true);
     }
@@ -854,7 +869,12 @@ pub(super) fn create_local(
             return Err(if err == HOST { FAILED } else { err });
         }
     };
-    let projected = match directory.project(&parsed, &handle) {
+    let projection = if job.is_some() {
+        Ok(json!({"id": session_id}))
+    } else {
+        directory.project(&parsed, &handle)
+    };
+    let projected = match projection {
         Ok(summary) => summary,
         Err(err) => {
             rollback_prepared(&mut local_state, &adopted);

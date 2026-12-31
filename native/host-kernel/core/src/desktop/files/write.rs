@@ -115,7 +115,7 @@ fn truncate_file_stem(stem: &str, max_units: usize, utf16: bool) -> &str {
 
 /// Formats the `n`th copy filename (`a copy.ts`, `a copy 2.ts`; folders omit extensions),
 /// clamping to 255 UTF-16 units on Windows or 255 UTF-8 bytes on POSIX.
-pub(super) fn copy_file_name(
+pub(in crate::desktop) fn copy_file_name(
     name: &str,
     n: usize,
     folder: bool,

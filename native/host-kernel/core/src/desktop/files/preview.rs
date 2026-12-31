@@ -246,7 +246,7 @@ fn nominate_media_kind(file_name: &str) -> Option<MediaKind> {
     }
 }
 
-fn detect_image_mime(head: &[u8]) -> Option<&'static str> {
+pub(in crate::desktop) fn detect_image_mime(head: &[u8]) -> Option<&'static str> {
     if head.len() >= 8 && &head[..8] == b"\x89PNG\r\n\x1a\n" {
         return Some("image/png");
     }
@@ -1178,56 +1178,63 @@ fn preview_image(
             None,
             "unsupported",
         )),
-        StrictBytes::Bytes(bytes) => {
-            if detect_image_mime(&bytes) != Some(mime) {
-                return Ok(media_fallback(
-                    MediaKind::Image,
-                    mime,
-                    size,
-                    grant_dims,
-                    false,
-                    None,
-                    "unsupported",
-                ));
-            }
-            match inspect_image_bytes(mime, &bytes) {
-                InspectedImage::Ok { width, height } => Ok(json!({
-                    "kind": "image",
-                    "mimeType": mime,
-                    "size": bytes.len(),
-                    "width": width,
-                    "height": height,
-                    "data": BASE64_STANDARD.encode(&bytes),
-                })),
-                InspectedImage::TooLarge { width, height } => Ok(media_fallback(
-                    MediaKind::Image,
-                    mime,
-                    bytes.len() as u64,
-                    Some((width, height)),
-                    true,
-                    Some(IMAGE_PREVIEW_LIMIT),
-                    "too-large",
-                )),
-                InspectedImage::Animated { width, height } => Ok(media_fallback(
-                    MediaKind::Image,
-                    mime,
-                    bytes.len() as u64,
-                    width.zip(height),
-                    false,
-                    None,
-                    "animated",
-                )),
-                InspectedImage::Unsupported => Ok(media_fallback(
-                    MediaKind::Image,
-                    mime,
-                    size,
-                    grant_dims,
-                    false,
-                    None,
-                    "unsupported",
-                )),
-            }
-        }
+        StrictBytes::Bytes(bytes) => inline_image(mime, &bytes, grant_dims),
+    }
+}
+
+pub(in crate::desktop) fn inline_image(
+    mime: &str,
+    bytes: &[u8],
+    grant_dims: Option<(u32, u32)>,
+) -> Result<Value, &'static str> {
+    let size = bytes.len() as u64;
+    if detect_image_mime(bytes) != Some(mime) {
+        return Ok(media_fallback(
+            MediaKind::Image,
+            mime,
+            size,
+            grant_dims,
+            false,
+            None,
+            "unsupported",
+        ));
+    }
+    match inspect_image_bytes(mime, bytes) {
+        InspectedImage::Ok { width, height } => Ok(json!({
+            "kind": "image",
+            "mimeType": mime,
+            "size": bytes.len(),
+            "width": width,
+            "height": height,
+            "data": BASE64_STANDARD.encode(bytes),
+        })),
+        InspectedImage::TooLarge { width, height } => Ok(media_fallback(
+            MediaKind::Image,
+            mime,
+            bytes.len() as u64,
+            Some((width, height)),
+            true,
+            Some(IMAGE_PREVIEW_LIMIT),
+            "too-large",
+        )),
+        InspectedImage::Animated { width, height } => Ok(media_fallback(
+            MediaKind::Image,
+            mime,
+            bytes.len() as u64,
+            width.zip(height),
+            false,
+            None,
+            "animated",
+        )),
+        InspectedImage::Unsupported => Ok(media_fallback(
+            MediaKind::Image,
+            mime,
+            size,
+            grant_dims,
+            false,
+            None,
+            "unsupported",
+        )),
     }
 }
 

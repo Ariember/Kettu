@@ -368,10 +368,10 @@ fn validate_agent(agent: &str) -> Result<&'static str, &'static str> {
 }
 
 fn harness_supports_native_mcp(harness: &str) -> bool {
-    // Pi requires Kettu's JS extension for MCP; SDK/custom harnesses have no native Rust driver.
+    // SDK/custom harnesses have no native Rust driver.
     !matches!(
         harness,
-        "pi" | "claude-code" | "deepseek" | "zcode" | "external" | "fake-agent"
+        "claude-code" | "deepseek" | "zcode" | "external" | "fake-agent"
     )
 }
 

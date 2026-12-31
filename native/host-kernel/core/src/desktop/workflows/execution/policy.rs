@@ -757,9 +757,15 @@ fn is_valid_http_url_no_creds(url: &str) -> bool {
     {
         return false;
     }
-    let rest = if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
+    let rest = if url
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+    {
         &url[8..]
-    } else if url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://") {
+    } else if url
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+    {
         &url[7..]
     } else {
         return false;
@@ -787,7 +793,10 @@ pub(super) fn parse_structured_step_report(reply: &str) -> ParsedStepReport {
             "The `{REMOTE_REPORT_FENCE}` JSON block must be an object."
         ));
     };
+    parse_report_object(obj)
+}
 
+pub(super) fn parse_report_object(obj: &Map<String, Value>) -> ParsedStepReport {
     let outcome = match obj.get("outcome") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if utf16_len(s) <= 60 => {
@@ -952,8 +961,9 @@ fn structured_how_text(step: &WorkflowStep) -> String {
         String::new()
     };
     format!(
-        "Oinas moves the task along the workflow; you never start, skip or end steps yourself.{interactive_guidance} \
-When your step is done, end your reply with a fenced `{REMOTE_REPORT_FENCE}` JSON block so Oinas can verify and advance the workflow:\n\n\
+        "Oinas moves the task along the workflow. You never start, skip or end steps yourself.{interactive_guidance} \
+When your step is done you can use report_step if available. After an accepted report, end your turn. \
+For an inline document or when the tool is unavailable, end your reply with a fenced `{REMOTE_REPORT_FENCE}` JSON block so Oinas can verify and advance the workflow:\n\n\
 ```{REMOTE_REPORT_FENCE}\n{{\n  \"outcome\": {outcome_hint},\n  \"note\": \"What you did and how you verified it\"{doc_field}\n}}\n```\n\n\
 When you cannot go on without the user, include `\"{WAIT_FIELD}\": \"your question\"` inside the `{REMOTE_REPORT_FENCE}` block and end your turn."
     )

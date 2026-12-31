@@ -165,6 +165,62 @@ impl TurnHarness {
 }
 
 #[test]
+fn job_transcript_requires_the_exact_owner_and_never_becomes_a_user_session() {
+    let h = TurnHarness::new();
+    let management = Management::default();
+    let source = json!({"taskId":"t1","roundId":"r1","stepId":"s1","titleLocked":true});
+    let origin = JobOrigin::Task(&source);
+    let data = json!({"action":"createLocal","projectPath":h.project,"agentId":"codex","options":{"mode":"read-only"},"title":"Inspect"});
+    let session = management
+        .create_job(
+            h.profile(),
+            &data,
+            &[(h.project_str(), "project".into())],
+            &[],
+            origin,
+            100,
+        )
+        .unwrap();
+    assert!(Writer::open(h.profile(), &session).is_err());
+    let wrong = json!({"taskId":"t2","roundId":"r1","stepId":"s1"});
+    assert!(Writer::open_job(h.profile(), &session, JobOrigin::Task(&wrong)).is_err());
+    let mut writer = Writer::open_job(h.profile(), &session, origin).unwrap();
+    assert_eq!(writer.mode.as_deref(), Some("read-only"));
+    let start = writer.next_position();
+    let entries = writer.start("Inspect", 101).unwrap();
+    let mut projection = history::live::Projection::new(&session, 0, 1, 0, false);
+    projection.apply(entries, true).unwrap();
+    let summary = management
+        .open_running_job(h.profile(), &session, &[])
+        .unwrap();
+    assert_eq!(summary["session"]["taskId"], "t1");
+    let page = projection.reattach(h.profile(), 3, 1, start, None).unwrap();
+    assert_eq!(page.frames[0]["running"], true);
+    writer.finish(Ok(Outcome::Completed), 102).unwrap();
+    assert_eq!(h.read_sessions()["sessions"][0]["origin"], "task");
+}
+
+#[test]
+fn native_plan_is_persisted_and_cannot_have_two_current_steps() {
+    let h = TurnHarness::new();
+    h.write_sessions(json!([h.user_row("s1", "codex", "")]));
+    let mut writer = Writer::open(h.profile(), "s1").unwrap();
+    writer.start("Plan", 101).unwrap();
+    let step = json!({"content":"Verify","status":"in_progress"});
+    assert!(writer.set_plan(&[step.clone(), step.clone()], 102).is_err());
+    let plan = writer.set_plan(&[step], 103).unwrap();
+    assert!(plan["body"].as_str().unwrap().contains("Verify"));
+    writer.finish(Ok(Outcome::Completed), 104).unwrap();
+    assert_eq!(
+        h.db_entries("s1")
+            .iter()
+            .filter(|row| row.4["kind"] == "plan")
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn full_turn_persists_coalesced_entries_permissions_usage_and_replays_via_history() {
     let h = TurnHarness::new();
     let _conn = h.init_threads_db(20);

@@ -91,10 +91,19 @@ pub(super) struct PromptPayload {
     pub(super) files: Vec<PromptFile>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(super) struct NormalizedMcp {
     pub(super) name: String,
     pub(super) config: Value,
+}
+
+impl std::fmt::Debug for NormalizedMcp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NormalizedMcp")
+            .field("name", &self.name)
+            .field("config", &"<redacted>")
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug)]

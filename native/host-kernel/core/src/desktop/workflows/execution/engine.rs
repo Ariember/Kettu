@@ -36,19 +36,13 @@ pub(super) enum ReportRejection {
 // Core transition engine
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn apply_step_report(
-    task: &mut Map<String, Value>,
-    wf: &Workflow,
+pub(super) fn validate_hand_in(
+    task: &Map<String, Value>,
     step: &WorkflowStep,
-    round_id: &str,
-    input: StepReportInput,
-    wf_pins: &BTreeMap<String, StepPick>,
-    local_roles: &[LocalRole],
-    now_ms: i64,
-    actions: &mut Vec<ExecutionAction>,
-) -> Result<&'static str, ReportRejection> {
-    let outcome = if let Some(ref raw_name) = input.outcome {
+    outcome: Option<&str>,
+    deliverables: &mut [StepDeliverable],
+) -> Result<WorkflowOutcome, String> {
+    let outcome = if let Some(raw_name) = outcome {
         outcome_of(step, raw_name)
             .ok_or_else(|| {
                 let valid = step
@@ -57,21 +51,56 @@ pub(super) fn apply_step_report(
                     .map(|o| format!("\"{}\"", o.name))
                     .collect::<Vec<_>>()
                     .join(", ");
-                ReportRejection::Validation(format!(
+                format!(
                     "Outcome \"{raw_name}\" is not valid for step \"{}\"; expected one of {valid}.",
                     step.name
-                ))
+                )
             })?
             .clone()
     } else if step.outcomes.len() == 1 {
         step.outcomes[0].clone()
     } else {
-        return Err(ReportRejection::Validation(format!(
+        return Err(format!(
             "Step \"{}\" requires choosing one of its outcomes.",
             step.name
-        )));
+        ));
     };
 
+    for item in deliverables {
+        if let StepDeliverable::File { path, .. } = item {
+            *path = task
+                .get("projectPath")
+                .and_then(Value::as_str)
+                .and_then(|root| {
+                    super::store::resolve_deliverable(std::path::Path::new(root), path)
+                })
+                .ok_or_else(|| {
+                    "A deliverable must be an existing file in this project.".to_owned()
+                })?;
+        }
+    }
+    Ok(outcome)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_step_report(
+    task: &mut Map<String, Value>,
+    wf: &Workflow,
+    step: &WorkflowStep,
+    round_id: &str,
+    mut input: StepReportInput,
+    wf_pins: &BTreeMap<String, StepPick>,
+    local_roles: &[LocalRole],
+    now_ms: i64,
+    actions: &mut Vec<ExecutionAction>,
+) -> Result<&'static str, ReportRejection> {
+    let outcome = validate_hand_in(
+        task,
+        step,
+        input.outcome.as_deref(),
+        &mut input.deliverables,
+    )
+    .map_err(ReportRejection::Validation)?;
     if step.hand_in == "document" && input.document.is_none() {
         return Err(ReportRejection::Validation(
             "This step must hand in a verified document artifact.".to_owned(),
@@ -1905,7 +1934,9 @@ pub(super) fn update_needing_flag(task: &mut Map<String, Value>) {
                     let st = r.get("state").and_then(Value::as_str).unwrap_or("");
                     matches!(st, "reviewing" | "person" | "stuck")
                         || (matches!(st, "starting" | "working" | "picking")
-                            && (r.get("question").is_some_and(|q| !q.is_null())
+                            && (r.get("asking").and_then(Value::as_bool) == Some(true)
+                                || r.get("awaitingUser").and_then(Value::as_bool) == Some(true)
+                                || r.get("question").is_some_and(|q| !q.is_null())
                                 || r.get("limited").is_some_and(|l| !l.is_null())))
                 })
             });

@@ -686,7 +686,54 @@ impl HostSessionEngine {
         timeout_ms: Option<u64>,
         now_ms: u64,
     ) -> Result<Option<u64>, SessionError> {
+        self.send_request_with_upload(
+            generation,
+            caller_id,
+            method.into(),
+            params,
+            None,
+            timeout_ms,
+            now_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_request_with_upload(
+        &mut self,
+        generation: u64,
+        caller_id: i64,
+        method: String,
+        mut params: Value,
+        upload: Option<(u32, Vec<u8>)>,
+        timeout_ms: Option<u64>,
+        now_ms: u64,
+    ) -> Result<Option<u64>, SessionError> {
         self.check_generation(generation)?;
+        if let Some((stream, data)) = &upload {
+            if !self.is_online()
+                || !self
+                    .welcome()
+                    .is_some_and(|w| w.has_feature(super::BYTES_FEATURE))
+            {
+                return Err(SessionError::InvalidState("Binary uploads are unavailable"));
+            }
+            if stream % 2 != 1
+                || data.len() > 20 * 1024 * 1024
+                || !matches!(method.as_str(), "files.upload" | "attachments.add")
+                || !params["source"].as_object().is_some_and(|o| {
+                    if method == "files.upload" {
+                        o.is_empty()
+                    } else {
+                        o.len() == 2
+                            && o.get("name").is_some_and(Value::is_string)
+                            && o.get("mimeType").is_some_and(Value::is_string)
+                    }
+                })
+            {
+                return Err(SessionError::InvalidParam("Invalid binary upload"));
+            }
+            params["source"]["bytes"] = json!({ "$stream": stream });
+        }
         if !matches!(
             self.phase,
             SessionPhase::Online | SessionPhase::Detached { .. }
@@ -706,7 +753,7 @@ impl HostSessionEngine {
         }
         let (wire_id, outbound_json) = self
             .requests
-            .submit(caller_id, method.into(), params, timeout_ms, now_ms)
+            .submit(caller_id, method, params, timeout_ms, now_ms)
             .map_err(|err| match err {
                 RequestSubmitError::InvalidId => {
                     SessionError::InvalidParam("Request id must be non-zero")
@@ -718,6 +765,24 @@ impl HostSessionEngine {
                 RequestSubmitError::CapacityExceeded => SessionError::CapacityExceeded,
             })?;
         if let Some(frame) = outbound_json {
+            // Enqueue the stream and its referencing RPC only after request admission.
+            if let Some((stream, data)) = upload {
+                self.outbound
+                    .push_back(OutboundFrame::normal(ChannelFrame::Json(
+                        super::protocol::stream_open_json(stream, data.len() as u64),
+                    )));
+                for chunk in data.chunks(super::BYTES_PER_FRAME) {
+                    self.outbound
+                        .push_back(OutboundFrame::normal(ChannelFrame::Bytes {
+                            stream,
+                            data: chunk.to_vec(),
+                        }));
+                }
+                self.outbound
+                    .push_back(OutboundFrame::normal(ChannelFrame::Json(
+                        super::protocol::stream_end_json(stream),
+                    )));
+            }
             self.outbound
                 .push_back(OutboundFrame::normal(ChannelFrame::Json(frame)));
         }

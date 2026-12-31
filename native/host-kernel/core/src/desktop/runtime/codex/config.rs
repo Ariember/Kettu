@@ -281,8 +281,9 @@ pub(super) struct TranslatedMcp {
 }
 
 /// Validates and converts `Turn.mcp_servers` into Codex `config.mcp_servers`.
-/// Returns `None` if any entry is unsupported (e.g. `sse`, `replaces`,
-/// `autoAllow`, `prompt`, or malformed) so preflight delegates before mutation.
+/// Allows the injected built-in `kettu` HTTP MCP server. Returns `None` if any entry is unsupported (e.g.
+/// `sse`, `replaces`, `prompt`, `kettu` over stdio, or malformed) so preflight
+/// delegates before mutation.
 pub(super) fn build_mcp_servers(servers: &[Value]) -> Option<TranslatedMcp> {
     if servers.len() > MAX_MCP_SERVERS {
         return None;
@@ -292,7 +293,7 @@ pub(super) fn build_mcp_servers(servers: &[Value]) -> Option<TranslatedMcp> {
 
     for server in servers {
         let obj = server.as_object()?;
-        // Host-managed workflow/replacement/auto-allow features require the
+        // Host-managed workflow/replacement/prompt features require the
         // Node.js host (`ensureResumedKettuMcp`, `developerInstructions`, etc.).
         if obj.get("replaces").is_some_and(|v| !v.is_null())
             || obj.get("autoAllow").is_some_and(|v| !v.is_null())
@@ -302,11 +303,7 @@ pub(super) fn build_mcp_servers(servers: &[Value]) -> Option<TranslatedMcp> {
         }
 
         let raw_name = obj.get("name").and_then(Value::as_str)?.trim();
-        if raw_name.is_empty()
-            || raw_name.len() > 128
-            || raw_name.chars().any(char::is_control)
-            || raw_name == "kettu"
-        {
+        if raw_name.is_empty() || raw_name.len() > 128 || raw_name.chars().any(char::is_control) {
             return None;
         }
         let name = normalize_mcp_server_name(raw_name);
@@ -317,6 +314,9 @@ pub(super) fn build_mcp_servers(servers: &[Value]) -> Option<TranslatedMcp> {
         let kind = obj.get("type").and_then(Value::as_str)?;
         let translated = match kind {
             "stdio" => {
+                if raw_name == "kettu" {
+                    return None;
+                }
                 let command = obj.get("command").and_then(Value::as_str)?.trim();
                 if command.is_empty() || command.chars().any(char::is_control) {
                     return None;

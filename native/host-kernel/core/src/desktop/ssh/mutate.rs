@@ -2071,24 +2071,45 @@ impl Ssh {
         let (encrypted_secrets, plain_text_secrets) =
             check_secrets_metadata(&profile.join(SECRETS_FILE), runtime.cipher.can_encrypt())?;
 
-        // Collect all matched active servers first; delegate to Node BEFORE probing if ANY
-        // target requires ssh2 credential transport rather than system ssh_config transport.
-        let mut targets: Vec<Map<String, Value>> = Vec::new();
+        // Preflight the whole batch before allowing any outbound connection.
+        let mut targets = Vec::new();
+        let (home, windows) = runtime.home_and_platform();
         for id in &ids {
             if let Some(srv) = find_active_server(&doc.servers, id) {
-                if server_sign_in_mode(srv) != "ssh_config" {
-                    return Err(NEEDS_HOST);
-                }
-                targets.push(srv.clone());
+                let login = if server_sign_in_mode(srv) == "ssh_config" {
+                    None
+                } else {
+                    Some(super::probe::credential::Login::resolve(
+                        profile,
+                        &doc,
+                        srv,
+                        home.as_deref(),
+                        windows,
+                    )?)
+                };
+                targets.push((srv, login));
             }
         }
 
         let mut results = Vec::with_capacity(targets.len());
         if !targets.is_empty() {
             let env = runtime.resolve_config_env()?;
-            for server in &targets {
-                let res = probe_ssh_config_server(profile, server, &env, runtime.runner)?;
+            for (server, login) in targets {
+                let res = match login {
+                    Some(login) => login.probe(profile, server, runtime.runner)?,
+                    None => probe_ssh_config_server(profile, server, &env, runtime.runner)?,
+                };
                 results.push(res);
+            }
+            // A later probe can outlive an edit to an earlier target or its
+            // credential. Do not restore that stale snapshot on writeback.
+            let live = read_vault_document(profile).map_err(|_| CONFLICT)?;
+            if live.enabled != doc.enabled
+                || live.config_sign_in_migrated != doc.config_sign_in_migrated
+                || live.servers != doc.servers
+                || live.credentials != doc.credentials
+            {
+                return Err(CONFLICT);
             }
         }
 

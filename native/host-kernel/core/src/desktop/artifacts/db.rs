@@ -768,6 +768,20 @@ pub(crate) fn restore_version(
     Ok(n)
 }
 
+pub(super) struct AgentEdit<'a> {
+    pub(super) author: &'a str,
+    pub(super) title: Option<&'a str>,
+    pub(super) note: Option<&'a str>,
+    pub(super) expected: &'a ArtifactRecord,
+}
+
+pub(super) struct VersionEdit<'a> {
+    pub(super) files: HashMap<&'a str, Option<&'a [u8]>>,
+    pub(super) pages: Option<i64>,
+    pub(super) expected_type: Option<&'a ArtifactTypeInfo>,
+    pub(super) agent: Option<AgentEdit<'a>>,
+}
+
 pub(crate) fn write_single_file_version(
     conn: &mut Connection,
     profile: &Path,
@@ -780,6 +794,31 @@ pub(crate) fn write_single_file_version(
     at: i64,
     account_id: Option<&str>,
 ) -> Result<i64, &'static str> {
+    write_version(
+        conn,
+        profile,
+        id,
+        base_version,
+        VersionEdit {
+            files: HashMap::from([(file_path, Some(bytes))]),
+            pages: pages_if_entry,
+            expected_type,
+            agent: None,
+        },
+        at,
+        account_id,
+    )
+}
+
+pub(super) fn write_version(
+    conn: &mut Connection,
+    profile: &Path,
+    id: &str,
+    base_version: i64,
+    edit: VersionEdit<'_>,
+    at: i64,
+    account_id: Option<&str>,
+) -> Result<i64, &'static str> {
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|_| "request_failed")?;
@@ -787,7 +826,25 @@ pub(crate) fn write_single_file_version(
     if artifact.deleted_at.is_some() {
         return Err("conflict");
     }
-    check_from_base(&tx, &artifact, base_version, &[file_path.to_owned()], false)?;
+    if let Some(agent) = &edit.agent {
+        if artifact.project != agent.expected.project
+            || artifact.head != agent.expected.head
+            || artifact.owner_account_id != agent.expected.owner_account_id
+            || (agent.title.is_some() && agent.expected.title != artifact.title)
+        {
+            return Err("conflict");
+        }
+        if has_node_anchored_threads(&tx, id)? {
+            return Err("operation_restricted");
+        }
+    }
+    let paths = edit
+        .files
+        .keys()
+        .map(|p| (*p).to_owned())
+        .collect::<Vec<_>>();
+    check_from_base(&tx, &artifact, base_version, &paths, edit.agent.is_some())?;
+    let expected_type = edit.expected_type;
 
     let mut files: HashMap<String, StoredFile> = get_version_files(&tx, id, artifact.head)?
         .into_iter()
@@ -812,24 +869,29 @@ pub(crate) fn write_single_file_version(
 
     let projected_size: i64 = files
         .values()
-        .filter(|f| f.path != file_path)
+        .filter(|f| !edit.files.contains_key(f.path.as_str()))
         .map(|f| f.size)
         .sum::<i64>()
-        .saturating_add(bytes.len() as i64);
+        .saturating_add(edit.files.values().flatten().map(|b| b.len() as i64).sum());
     if projected_size as usize > MAX_VERSION_BYTES {
         return Err("text_too_long");
     }
 
-    let hash = put_content(profile, bytes)?;
-    files.insert(
-        file_path.to_owned(),
-        StoredFile {
-            path: file_path.to_owned(),
-            hash,
-            size: bytes.len() as i64,
-        },
-    );
-    let total_size: i64 = files.values().map(|f| f.size).sum();
+    for (&file_path, bytes) in &edit.files {
+        if let Some(bytes) = bytes {
+            let hash = put_content(profile, bytes)?;
+            files.insert(
+                file_path.to_owned(),
+                StoredFile {
+                    path: file_path.to_owned(),
+                    hash,
+                    size: bytes.len() as i64,
+                },
+            );
+        } else {
+            files.remove(file_path);
+        }
+    }
 
     let head_pages: i64 = tx
         .query_row(
@@ -838,9 +900,10 @@ pub(crate) fn write_single_file_version(
             |r| r.get(0),
         )
         .map_err(|_| "request_failed")?;
-    let entry_changed = file_path == ARTIFACT_ENTRY || file_path == CANVAS_FILE;
+    let entry_changed =
+        edit.files.contains_key(ARTIFACT_ENTRY) || edit.files.contains_key(CANVAS_FILE);
     let pages = if entry_changed {
-        pages_if_entry.unwrap_or(head_pages)
+        edit.pages.unwrap_or(head_pages)
     } else if expected_type.is_some() {
         1
     } else {
@@ -848,10 +911,18 @@ pub(crate) fn write_single_file_version(
     };
 
     let n = artifact.head + 1;
+    let author = edit.agent.as_ref().map(|change| change.author);
+    let title = edit.agent.as_ref().and_then(|change| change.title);
+    let note = edit.agent.as_ref().and_then(|change| change.note);
+    let seen = if author.is_some() {
+        artifact.seen
+    } else {
+        Some(n)
+    };
     tx.execute(
         "INSERT INTO artifact_versions (artifact_id, n, size, pages, author, note, created_at, batch_id)
-         VALUES (?, ?, ?, ?, NULL, NULL, ?, NULL)",
-        params![id, n, total_size, pages, at],
+         VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+        params![id, n, projected_size, pages, author, note, at],
     )
     .map_err(|_| "request_failed")?;
     for f in files.values() {
@@ -876,8 +947,8 @@ pub(crate) fn write_single_file_version(
     )
     .map_err(|_| "request_failed")?;
     tx.execute(
-        "UPDATE artifacts SET head = ?, updated_at = ?, seen = ? WHERE id = ?",
-        params![n, at, n, id],
+        "UPDATE artifacts SET head = ?, updated_at = ?, seen = ?, title = COALESCE(?, title) WHERE id = ?",
+        params![n, at, seen, title, id],
     )
     .map_err(|_| "request_failed")?;
     tx.commit().map_err(|_| "request_failed")?;

@@ -501,7 +501,7 @@ fn validate_native_mcp_agent(agent: &str) -> Result<&'static str, &'static str> 
     let spec = find_harness(harness).ok_or("agent_unavailable")?;
     if matches!(
         spec.id,
-        "pi" | "claude-code" | "deepseek" | "zcode" | "external" | "fake-agent"
+        "claude-code" | "deepseek" | "zcode" | "external" | "fake-agent"
     ) {
         return Err("needs_host");
     }

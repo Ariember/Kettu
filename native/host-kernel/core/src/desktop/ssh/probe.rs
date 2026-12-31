@@ -1,4 +1,4 @@
-//! Real non-interactive host probe for `ssh_config` Managed SSH Servers using the shared
+//! Real non-interactive host probes for Managed SSH Servers using the shared
 //! `crate::transport::ssh` subprocess primitives.
 //!
 //! Mirrors `src/agent-host/ssh/system-transport.ts` (`SystemSshTransport.probe`),
@@ -44,6 +44,7 @@ use super::vault::{
 };
 use super::wsl::ChildTreeGuard;
 
+pub(super) mod credential;
 #[cfg(test)]
 mod tests;
 

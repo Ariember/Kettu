@@ -353,11 +353,7 @@ fn filters_by_enabled_harness_project_scope_and_skips_inactive_unsupported_serve
     let names_agy: Vec<&str> = agy_a.iter().map(|v| v["name"].as_str().unwrap()).collect();
     assert_eq!(names_agy, vec!["except-b"]);
 
-    // Pi rejects active MCP servers natively, but succeeds when none apply (repo_b).
-    assert_eq!(
-        servers(&profile, &settings, "pi", &repo_a),
-        Err("needs_host")
-    );
+    assert_eq!(servers(&profile, &settings, "pi", &repo_a).unwrap(), agy_a);
     assert_eq!(servers(&profile, &settings, "pi", &repo_b), Ok(Vec::new()));
 }
 

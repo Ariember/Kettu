@@ -1243,11 +1243,21 @@ fn an_overdue_reminder_is_delivered_once_without_starting_a_sidecar() {
     local.raw["remote"] = json!({"enabled":true});
     local.reschedule(&path);
     assert!(local.wake.host_due(now_ms()));
-    assert!(!local.poll_deadlines(&path, &responses).unwrap());
+    let mut resume = Resume::new(None);
+    let mut workspace = Workspace::new(&responses, Workspace::terminals(&responses));
+    assert!(
+        !local
+            .poll_deadlines(&path, &mut resume, &mut workspace, &responses)
+            .unwrap()
+    );
     assert!(events.is_empty());
     assert_eq!(fs::read(state.join("reminders.json")).unwrap(), original);
     let mut local = Local::load(Target::Live { zh: false }, &path).unwrap();
-    assert!(local.dispatch_due(&path, &responses).unwrap());
+    assert!(
+        local
+            .dispatch_due(&path, &mut resume, &mut workspace, &responses)
+            .unwrap()
+    );
     let Update::Service(frame) = events.try_recv().unwrap().unwrap().update else {
         panic!("missing reminder notification")
     };
@@ -1259,7 +1269,11 @@ fn an_overdue_reminder_is_delivered_once_without_starting_a_sidecar() {
     assert_eq!(event["reminder"]["status"], "due");
     let mut reopened = Local::load(Target::Live { zh: false }, &path).unwrap();
     assert!(reopened.wake.next().is_none());
-    assert!(reopened.dispatch_due(&path, &responses).unwrap());
+    assert!(
+        reopened
+            .dispatch_due(&path, &mut resume, &mut workspace, &responses)
+            .unwrap()
+    );
     assert!(events.is_empty());
 }
 

@@ -13,7 +13,7 @@
 //! `inbox.list`, detail reads, step-session transcript inspection, layout
 //! persistence, and settled local management mutations without waking Node.
 //!
-//! Any running workflow task, live session delivery, startup migration or
+//! An unowned running workflow task, live session delivery, startup migration or
 //! reconciliation, corrupt/unsupported schema, or symlink/reparse entry fails
 //! closed with `Err("needs_host")` strictly before any mutation.
 
@@ -67,10 +67,23 @@ pub fn service_with_events(
     now_ms: i64,
 ) -> Result<(Value, Vec<(&'static str, Value)>), &'static str> {
     match service {
-        "tasks" => tasks::handle(profile, data, projects, locale, now_ms),
+        "tasks" => tasks::handle(profile, data, projects, locale, now_ms, &Default::default()),
         "inbox" => inbox::handle(profile, data, now_ms),
         _ => Err(storage::NEEDS_HOST),
     }
+}
+
+/// Include running tasks in read-only projections while the desktop owns them.
+/// Mutation paths retain the settled-task checks.
+pub fn broker_tasks(
+    profile: &Path,
+    data: &Value,
+    projects: Option<&[(String, String)]>,
+    locale: &str,
+    now_ms: i64,
+    owned: &std::collections::HashSet<String>,
+) -> Result<(Value, Vec<(&'static str, Value)>), &'static str> {
+    tasks::handle(profile, data, projects, locale, now_ms, owned)
 }
 
 /// Clears per-profile in-memory revision, pagination, undo, and known-item caches

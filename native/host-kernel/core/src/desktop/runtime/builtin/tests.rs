@@ -1116,7 +1116,7 @@ fn auth_mode_and_turn_entry_match_native_mcp_cli_support() {
         AuthMode::for_agent("antigravity"),
         Ok(AuthMode::BearerHeader)
     );
-    assert_eq!(AuthMode::for_agent("pi"), Err("needs_host"));
+    assert_eq!(AuthMode::for_agent("pi"), Ok(AuthMode::BearerHeader));
     assert_eq!(AuthMode::for_agent("claude-code"), Err("needs_host"));
     assert_eq!(AuthMode::for_agent("external"), Err("needs_host"));
     assert_eq!(AuthMode::for_agent("fake-agent"), Err("agent_unavailable"));
@@ -1142,7 +1142,7 @@ fn auth_mode_and_turn_entry_match_native_mcp_cli_support() {
             .unwrap()
             .starts_with("Bearer ")
     );
-    assert_eq!(server.turn_entry_for_agent("pi"), Err("needs_host"));
+    assert_eq!(server.turn_entry_for_agent("pi").unwrap(), entry);
 }
 
 #[test]

@@ -13,6 +13,7 @@ mod db;
 mod export;
 mod html;
 mod image;
+pub mod mcp;
 mod office;
 mod parse;
 mod project_fs;
@@ -1242,6 +1243,88 @@ fn open_write_checked(profile: &Path, legacy_ids: &[String]) -> Result<Connectio
 
 fn is_authorized_project(project_path: &str, projects: &[(String, String)]) -> bool {
     !project_path.is_empty() && projects.iter().any(|(p, _)| p == project_path)
+}
+
+pub(crate) fn step_document(
+    profile: &Path,
+    project: &str,
+    session: &str,
+    id: &str,
+) -> Result<super::workflows::execution::DocumentRef, &'static str> {
+    if !is_artifact_id(id) || !check_profile_ready_for_local(profile)? {
+        return Err("invalid_request");
+    }
+    let ctx = ProfileContext::load(profile, &[])?;
+    let conn = db::open_read(profile)?.ok_or("not_found")?;
+    check_legacy_owners(Some(&conn), &read_legacy_kettu_owner_ids(profile)?)?;
+    let doc = db::get_found_version(&conn, id, None, ctx.account_id.as_deref())?;
+    if doc.artifact.project != project
+        || doc.artifact.session_id != session
+        || doc.artifact.deleted_at.is_some()
+        || doc.version.author.as_deref() != Some(session)
+        || !doc
+            .type_info
+            .is_some_and(|info| info.name == "document" && info.format == 1)
+    {
+        return Err("not_found");
+    }
+    Ok(super::workflows::execution::DocumentRef {
+        artifact_id: id.to_owned(),
+        version: doc.version.version,
+        title: doc.artifact.title,
+    })
+}
+
+/// Store a structured workflow hand-in as an agent-authored Markdown version.
+pub fn create_step_document(
+    profile: &Path,
+    project: &str,
+    session: &str,
+    title: &str,
+    content: &str,
+    projects: &[(String, String)],
+    sessions: &[(String, String)],
+) -> Result<String, &'static str> {
+    if !check_profile_ready_for_local(profile)? || !is_authorized_project(project, projects) {
+        return Err("project_unavailable");
+    }
+    let ctx = ProfileContext::load(profile, sessions)?;
+    if !ctx.sessions_meta.contains_key(session) {
+        return Err("invalid_session_id");
+    }
+    let title = title.trim();
+    if title.is_empty()
+        || title.chars().any(char::is_control)
+        || longer_codepoints(title, ARTIFACT_TITLE_CHARS)
+        || content.trim().is_empty()
+        || content.len() > MAX_DOCUMENT_BYTES
+        || content.contains('\0')
+    {
+        return Err("invalid_request");
+    }
+    check_document_for_write(content, &HashSet::new())?;
+    let mut conn = open_write_checked(profile, &read_legacy_kettu_owner_ids(profile)?)?;
+    let at = now_ms();
+    let id = new_artifact_id(at)?;
+    db::create_artifact(
+        &mut conn,
+        profile,
+        &id,
+        project,
+        session,
+        title,
+        &[(DOCUMENT_ENTRY.to_owned(), content.as_bytes().to_vec())],
+        1,
+        None,
+        Some(&ArtifactTypeInfo {
+            name: "document".to_owned(),
+            format: 1,
+        }),
+        at,
+        ctx.account_id.as_deref(),
+    )
+    .map_err(post_commit_err)?;
+    Ok(id)
 }
 
 fn decode_utf8_ignore_bom(bytes: &[u8]) -> String {

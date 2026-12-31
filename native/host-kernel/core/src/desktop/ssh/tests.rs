@@ -1912,6 +1912,173 @@ fn native_mutations_revisions_config_import_csv_and_credentials_end_to_end() {
 }
 
 #[test]
+fn credential_probe_requires_vault_pin_before_using_the_selected_agent() {
+    let root = tempdir().unwrap();
+    let profile = root.path();
+    let mut material = 32u32.to_be_bytes().to_vec();
+    material.extend_from_slice(&[33u8; 32]);
+    let (public, fingerprint) = make_ssh_pub_blob("ssh-ed25519", &material);
+    let vault = profile.join("ssh-servers.json");
+    let mut doc = json!({
+        "version":1,"enabled":true,"configSignInMigrated":true,
+        "credentials":[{"id":"cred","name":"Agent","authType":"ssh_agent","agentProvider":"system",
+            "agentPublicKey":format!("ssh-ed25519 {public}"),"updatedAt":10}],
+        "servers":[{"id":"chosen","alias":"box","host":"example.test","port":2222,"username":"ops",
+            "groups":[],"tier":"standard","note":"","signIn":"credential","source":"manual",
+            "updatedAt":10,"credentialId":"cred"}]
+    });
+    fs::write(&vault, doc.to_string()).unwrap();
+    let offered = public.clone();
+    let key_path = profile.join("selected_id");
+    let expected_key_path = key_path.clone();
+    let runner = MockRunner::new(move |cmd, args| {
+        assert_eq!(cmd, "ssh");
+        assert!(!args.iter().any(|a| a.contains("PRIVATE KEY")));
+        assert_eq!(&args[..2], ["-F", "none"]);
+        assert!(args.iter().any(|a| a == "BatchMode=yes"));
+        assert!(args.iter().any(|a| a == "GlobalKnownHostsFile=none"));
+        assert!(!args.iter().any(|a| a.contains(&offered)));
+        let kh = args
+            .iter()
+            .find_map(|a| a.strip_prefix("UserKnownHostsFile="))
+            .unwrap();
+        let files = split_known_hosts_opt(kh);
+        assert_eq!(files.len(), 1);
+        if args.iter().any(|a| a == "PreferredAuthentications=none") {
+            assert!(args.iter().any(|a| a == "IdentityAgent=none"));
+            assert!(args.iter().any(|a| a == "PubkeyAuthentication=no"));
+            assert!(!args.iter().any(|a| a == "-i"));
+            fs::write(
+                &files[0],
+                format!("[example.test]:2222 ssh-ed25519 {offered}\n"),
+            )
+            .unwrap();
+            return ok_cmd("", "Permission denied (publickey).", 255);
+        }
+        assert!(args.iter().any(|a| a == "StrictHostKeyChecking=yes"));
+        assert!(args.iter().any(|a| a == "IdentitiesOnly=yes"));
+        assert!(
+            args.iter()
+                .any(|a| a == "PreferredAuthentications=publickey")
+        );
+        assert!(fs::read_to_string(&files[0]).unwrap().contains(&offered));
+        let i = args.iter().position(|a| a == "-i").unwrap();
+        if args.iter().any(|a| a == "IdentityAgent=none") {
+            assert_eq!(std::path::Path::new(&args[i + 1]), expected_key_path);
+        } else {
+            assert_eq!(
+                fs::read_to_string(&args[i + 1]).unwrap(),
+                format!("ssh-ed25519 {offered}")
+            );
+        }
+        ok_cmd("__KETTU_OS__=Linux|Ubuntu\n", "", 0)
+    });
+    let runtime = SshRuntime {
+        cipher: &XorCipher {
+            available: true,
+            fail_encrypt: false,
+        },
+        config_env: Some(SshConfigEnv {
+            home: profile.into(),
+            config_file: profile.join("unused"),
+            windows: cfg!(windows),
+        }),
+        runner: &runner,
+        opener: &RecordingOpener::new(true),
+        now_ms: 2000,
+    };
+    let mut ssh = Ssh::new();
+    let request = json!({"action":"probeServers","serverIds":["chosen"]});
+    let (seen, rev) = ssh
+        .service_with_runtime(profile, "ssh", &request, 1, &runtime)
+        .unwrap();
+    assert_eq!(seen["results"][0]["status"], "new_fingerprint");
+    assert_eq!(runner.calls.lock().unwrap().len(), 1);
+    let trust = json!({
+        "action":"trustKey","serverId":"chosen","algorithm":"ssh-ed25519","fingerprint":fingerprint,
+        "expected":null,"expectedRevision":rev
+    });
+    let (_, rev) = ssh
+        .service_with_runtime(profile, "ssh", &trust, rev, &runtime)
+        .unwrap();
+    let (checked, rev) = ssh
+        .service_with_runtime(profile, "ssh", &request, rev, &runtime)
+        .unwrap();
+    assert_eq!(checked["results"][0]["status"], "verified");
+    assert_eq!(checked["results"][0]["remoteOs"], "linux");
+    assert!(!checked["results"][0].to_string().contains(&public));
+    assert_eq!(runner.calls.lock().unwrap().len(), 3);
+    doc["servers"][0]["hostKey"] = json!({"algorithm":"ssh-ed25519","fingerprint":make_ssh_pub_blob("ssh-ed25519",&[24;32]).1,"trustSource":"vault"});
+    fs::write(&vault, doc.to_string()).unwrap();
+    let (changed, rev) = ssh
+        .service_with_runtime(profile, "ssh", &request, rev, &runtime)
+        .unwrap();
+    assert_eq!(changed["results"][0]["status"], "mismatch");
+    assert_eq!(runner.calls.lock().unwrap().len(), 4);
+    for denied in [
+        json!({"jumpServerId":"other"}),
+        json!({"syncCredentialIssue":"source_conflict"}),
+        json!({"signIn":false}),
+    ] {
+        let mut bad = doc.clone();
+        bad["servers"][0]
+            .as_object_mut()
+            .unwrap()
+            .extend(denied.as_object().unwrap().clone());
+        fs::write(&vault, bad.to_string()).unwrap();
+        assert_eq!(
+            ssh.service_with_runtime(profile, "ssh", &request, rev, &runtime),
+            Err("needs_host")
+        );
+    }
+    assert_eq!(runner.calls.lock().unwrap().len(), 4);
+    let (key, key_fp) = make_openssh_ed25519_private_key(false, 35);
+    fs::write(&key_path, &key).unwrap();
+    doc["servers"][0]["hostKey"]["fingerprint"] = json!(fingerprint);
+    doc["credentials"][0] = json!({"id":"cred","name":"Local","authType":"key_file",
+        "keyFilePath":key_path,"keyFingerprint":key_fp,"updatedAt":11});
+    fs::write(&vault, doc.to_string()).unwrap();
+    let (checked, rev) = ssh
+        .service_with_runtime(profile, "ssh", &request, rev, &runtime)
+        .unwrap();
+    assert_eq!(checked["results"][0]["status"], "verified");
+    assert!(!checked.to_string().contains("PRIVATE KEY"));
+    assert_eq!(runner.calls.lock().unwrap().len(), 6);
+    for rejected in [
+        make_openssh_ed25519_private_key(true, 35).0,
+        make_openssh_ed25519_private_key(false, 36).0,
+    ] {
+        fs::write(&key_path, rejected).unwrap();
+        assert_eq!(
+            ssh.service_with_runtime(profile, "ssh", &request, rev, &runtime),
+            Err("needs_host")
+        );
+    }
+    assert_eq!(runner.calls.lock().unwrap().len(), 6);
+    fs::write(&key_path, &key).unwrap();
+    let vault_path = vault.clone();
+    let revoked = MockRunner::new(move |_, args| {
+        assert!(args.iter().any(|a| a == "PreferredAuthentications=none"));
+        let mut live: Value = serde_json::from_slice(&fs::read(&vault_path).unwrap()).unwrap();
+        live["credentials"] = json!([]);
+        fs::write(&vault_path, live.to_string()).unwrap();
+        ok_cmd("", "Permission denied (publickey).", 255)
+    });
+    let runtime = SshRuntime {
+        runner: &revoked,
+        ..runtime
+    };
+    assert_eq!(
+        ssh.service_with_runtime(profile, "ssh", &request, rev, &runtime),
+        Err("conflict")
+    );
+    assert_eq!(revoked.calls.lock().unwrap().len(), 1);
+    let live: Value = serde_json::from_slice(&fs::read(&vault).unwrap()).unwrap();
+    assert_eq!(live["credentials"], json!([]));
+    assert_eq!(fs::read_dir(profile.join("ssh-rt")).unwrap().count(), 0);
+}
+
+#[test]
 fn probe_servers_runs_real_ssh_config_flow_and_delegates_credential_servers() {
     let root = tempdir().expect("root tempdir");
     let profile = root.path().join("profile");

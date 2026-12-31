@@ -190,6 +190,21 @@ pub fn preflight_execute_at(
     Ok(Some(summarize_preflight(svc, action, task_id, &outcome)))
 }
 
+/// Resolve complete dispatch options before the broker accepts a command.
+/// These directives must never be executed. A committed start mints new IDs.
+pub fn preview_execute(
+    profile: &Path,
+    raw: &Value,
+    service: &str,
+    data: &Value,
+    now: i64,
+) -> Result<Option<ExecutionOutcome>, &'static str> {
+    let Some((svc, action, obj)) = classify_wire_request(service, data)? else {
+        return Ok(None);
+    };
+    dispatch_wire(profile, raw, svc, action, obj, data, now, false).map(Some)
+}
+
 /// Typed wire entry point for native workflow and task execution actions.
 ///
 /// Maps actual `"workflows"` (`"start"`) and `"tasks"` execution wire actions to
@@ -883,24 +898,42 @@ fn dispatch_wire(
             }
             Err(NEEDS_HOST)
         }
-        "promptStepSession" => {
-            assert_allowed_keys(obj, PROMPT_STEP_SESSION_KEYS)?;
-            let text = parse_optional_multiline(obj.get("text"), TASK_TEXT_CHARS)?;
-            if text.is_none() {
-                return Err("invalid_request");
-            }
-            let _ = parse_required_id(obj.get("taskId"), MAX_ID_CHARS)?;
-            let _ = parse_required_id(obj.get("sessionId"), MAX_ID_CHARS)?;
-            Err(NEEDS_HOST)
-        }
-        "cancelStepSession" => {
-            assert_allowed_keys(obj, CANCEL_STEP_SESSION_KEYS)?;
-            let _ = parse_required_id(obj.get("taskId"), MAX_ID_CHARS)?;
-            let _ = parse_required_id(obj.get("sessionId"), MAX_ID_CHARS)?;
+        "promptStepSession" | "cancelStepSession" => {
+            parse_step_session(data)?;
             Err(NEEDS_HOST)
         }
         _ => Err("unsupported_op"),
     }
+}
+
+pub struct StepSessionRequest {
+    pub task: String,
+    pub session: String,
+    pub text: Option<String>,
+}
+
+/// Only the broker can authorize a request against its live step bindings.
+pub fn parse_step_session(data: &Value) -> Result<StepSessionRequest, &'static str> {
+    let obj = data.as_object().ok_or("invalid_request")?;
+    let text = match obj.get("action").and_then(Value::as_str) {
+        Some("promptStepSession") => {
+            assert_allowed_keys(obj, PROMPT_STEP_SESSION_KEYS)?;
+            Some(
+                parse_optional_multiline(obj.get("text"), TASK_TEXT_CHARS)?
+                    .ok_or("invalid_request")?,
+            )
+        }
+        Some("cancelStepSession") => {
+            assert_allowed_keys(obj, CANCEL_STEP_SESSION_KEYS)?;
+            None
+        }
+        _ => return Err("unsupported_op"),
+    };
+    Ok(StepSessionRequest {
+        task: parse_required_id(obj.get("taskId"), MAX_ID_CHARS)?,
+        session: parse_required_id(obj.get("sessionId"), MAX_ID_CHARS)?,
+        text,
+    })
 }
 
 // ---------------------------------------------------------------------------

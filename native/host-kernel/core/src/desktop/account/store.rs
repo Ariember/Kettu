@@ -497,7 +497,7 @@ fn rename_with_retries(from: &Path, to: &Path) -> Result<(), &'static str> {
     Err(REQUEST_FAILED)
 }
 
-fn parse_stored_account(raw: &Value) -> Option<StoredAccount> {
+pub(super) fn parse_stored_account(raw: &Value) -> Option<StoredAccount> {
     let obj = raw.as_object()?;
     if json_i64_opt(obj.get("version")) != Some(ACCOUNT_VERSION) {
         return None;

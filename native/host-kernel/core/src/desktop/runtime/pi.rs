@@ -5,10 +5,13 @@
 
 mod dialogs;
 mod mapper;
+mod mcp;
 mod preflight;
 mod protocol;
 #[cfg(test)]
 mod tests;
+
+pub(super) use self::mcp::{PiMcpLaunch, prepare_mcp_launch};
 
 use self::{
     dialogs::DialogTracker,

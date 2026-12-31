@@ -191,3 +191,160 @@ fn installed_codex_streams_rebinds_cancels_and_resumes() {
         );
     }
 }
+
+#[test]
+fn a_partial_job_response_is_never_a_successful_report() {
+    let mut progress = jobs::Progress::default();
+    progress.record(&runtime::Event::Text("x".repeat(4 * 1024 * 1024)));
+    progress.record(&runtime::Event::Text("suffix".into()));
+    assert_eq!(progress.output(), Err("output_too_large"));
+    progress.record(&runtime::Event::Reasoning("working".into()));
+    progress.record(&runtime::Event::Text("final".into()));
+    assert_eq!(progress.output(), Ok("final"));
+}
+
+#[test]
+fn builtin_tool_round_trip_observes_live_grants_and_persists_the_plan() {
+    use std::io::{Read, Write};
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("isolated");
+    fixture(root.path(), &repo);
+    let path = resolve_profile(Some(root.path()), false).unwrap();
+    let _lock = ProfileLock::acquire(&path).unwrap();
+    let mut local = Local::load(Target::Live { zh: false }, &path).unwrap();
+    let catalog = catalog::catalog(&path).unwrap();
+    let mut resume = Resume::new(Some(&catalog));
+    let (responses, _events) = async_channel::unbounded();
+    let mut workspace = Workspace::new(&responses, Workspace::terminals(&responses));
+    let reply = resume
+        .archives
+        .sessions_with_state(
+            &path,
+            &json!({"action":"createLocal","agentId":"codex","options":{},"projectPath":repo}),
+            &resume.projects,
+            &resume.sessions,
+            Some(&mut local.prepared),
+            now_ms() as u64,
+        )
+        .unwrap();
+    resume.update_directory("sessions", &reply).unwrap();
+    let session = reply["session"]["id"].as_str().unwrap().to_owned();
+    resume
+        .rows
+        .insert("1".to_owned(), json!({"session":session,"epoch":1}));
+    let mut writer = Writer::open(&path, &session).unwrap();
+    let live_start = writer.next_position();
+    writer.start("test", now_ms() as u64).unwrap();
+    writer
+        .apply(
+            &runtime::Event::Session("isolated-thread".into()),
+            now_ms() as u64,
+        )
+        .unwrap();
+    let mut servers = Vec::new();
+    let builtin = tools::bind(
+        &path,
+        &local.raw,
+        "codex",
+        false,
+        1,
+        local.turns.wake.clone(),
+        &mut servers,
+    )
+    .unwrap()
+    .unwrap();
+    let port = builtin.port();
+    let (controls, _input) = mpsc::channel();
+    let (_updates, changes) = async_channel::unbounded();
+    local.turns.running.insert(
+        1,
+        Active {
+            session: session.clone(),
+            id: 1,
+            epoch: 1,
+            writer,
+            live_start,
+            projection: Projection::new(&session, 1, 1, 0, false),
+            length: 0,
+            driver: Some(Driver {
+                controls,
+                changes,
+                worker: None,
+            }),
+            waiting: None,
+            _media: Default::default(),
+            stopped: false,
+            builtin: Some(builtin),
+            job: None,
+        },
+    );
+    let endpoint = servers.pop().unwrap();
+    let target = endpoint["url"]
+        .as_str()
+        .unwrap()
+        .strip_prefix(&format!("http://127.0.0.1:{port}"))
+        .unwrap();
+    let body=json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"set_plan","arguments":{"steps":[{"content":"Verify","status":"in_progress"}]}}}).to_string();
+    let mut http = format!(
+        "POST {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    for header in endpoint["headers"].as_array().unwrap() {
+        http.push_str(&format!(
+            "{}: {}\r\n",
+            header["name"].as_str().unwrap(),
+            header["value"].as_str().unwrap()
+        ));
+    }
+    http.push_str("\r\n");
+    http.push_str(&body);
+    for revoked in [false, true] {
+        if revoked {
+            local.raw["version"] = json!(1);
+            local.raw["mcp"] = json!({"kettu":{"off":["codex"]}});
+        }
+        let bytes = http.clone();
+        let client = thread::spawn(move || {
+            let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream.write_all(bytes.as_bytes()).unwrap();
+            let mut output = String::new();
+            stream.read_to_string(&mut output).unwrap();
+            let (_, body) = output.split_once("\r\n\r\n").unwrap();
+            serde_json::from_str::<Value>(body).unwrap()
+        });
+        let (_send, requests) = bounded(1);
+        let Next::Tool(call) = next_command(
+            &requests,
+            &local.turns.pending,
+            None,
+            Some(now_ms() + 5000),
+            None,
+            None,
+        )
+        .unwrap() else {
+            panic!("missing MCP request")
+        };
+        call.dispatch(&mut local, &path, &mut resume, &mut workspace, &responses);
+        let result = client.join().unwrap();
+        if revoked {
+            assert_eq!(result["result"]["isError"], true);
+        } else {
+            assert_eq!(result["result"]["structuredContent"]["next"], "Verify");
+        }
+    }
+    drop(_input);
+    let active = local.turns.running.get_mut(&1).unwrap();
+    active.stop();
+    assert!(active.builtin.as_ref().unwrap().is_cancelled());
+    assert!(local.turns.grant(1).is_none());
+    local.turns.shutdown().unwrap();
+    let page = history::open_with_cursor(&path, 1, 1, &session).unwrap();
+    assert!(
+        page.frames
+            .iter()
+            .any(|f| f["info"]["taskPlan"].is_object())
+    );
+}

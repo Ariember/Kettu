@@ -22,6 +22,9 @@ mod trash;
 mod viewer;
 mod write;
 
+pub(super) use preview::{detect_image_mime, inline_image};
+pub(super) use write::copy_file_name;
+
 #[cfg(test)]
 #[path = "files/tests.rs"]
 mod native_tests;
@@ -44,11 +47,11 @@ const FILE_READ_LIMIT: u64 = 1024 * 1024;
 const HTML_PREVIEW_LIMIT: u64 = 10_000_000;
 const BINARY_PROBE_BYTES: usize = 8_000;
 
-const IMAGE_PREVIEW_LIMIT: u64 = 4 * 1024 * 1024;
+pub(super) const IMAGE_PREVIEW_LIMIT: u64 = 4 * 1024 * 1024;
 const MAX_IMAGE_DIMENSION: u32 = 8_192;
 const MAX_IMAGE_PIXELS: u64 = 16_777_216;
 const MAX_INSPECT_CHUNKS: usize = 128;
-const MEDIA_HEAD_BYTES: usize = 64 * 1024;
+pub(super) const MEDIA_HEAD_BYTES: usize = 64 * 1024;
 
 const FILE_SEARCH_LIMIT: usize = 500;
 const FILE_MATCH_CHARS: usize = 300;
@@ -381,7 +384,7 @@ fn check_optional_fields(
     Ok(())
 }
 
-fn parse_editor_flag(body: &Map<String, Value>) -> Result<bool, &'static str> {
+pub(super) fn parse_editor_flag(body: &Map<String, Value>) -> Result<bool, &'static str> {
     let Some(raw) = body.get("editor") else {
         return Ok(false);
     };
@@ -475,7 +478,11 @@ fn is_git_or_short_alias(segment: &str) -> bool {
     if segment.eq_ignore_ascii_case(".git") {
         return true;
     }
-    if segment.len() > 4 && segment[..4].eq_ignore_ascii_case("git~") {
+    if segment.len() > 4
+        && segment
+            .get(..4)
+            .is_some_and(|s| s.eq_ignore_ascii_case("git~"))
+    {
         return segment[4..].bytes().all(|b| b.is_ascii_digit());
     }
     false
@@ -483,7 +490,7 @@ fn is_git_or_short_alias(segment: &str) -> bool {
 
 /// Exact parity with `safePath` in `native/desktop/preview/live-files.ts` and
 /// `workingPath` in `native/desktop/preview/working.ts`.
-fn is_safe_path(value: &str) -> bool {
+pub(super) fn is_safe_path(value: &str) -> bool {
     if value.is_empty() || utf16_len(value) > MAX_PATH_U16 || value.contains('\\') {
         return false;
     }
@@ -510,7 +517,7 @@ fn is_safe_path(value: &str) -> bool {
 }
 
 /// Exact parity with `sensitiveFile` in `native/desktop/preview/live-files.ts`.
-fn is_sensitive_file(rel_path: &str) -> bool {
+pub(super) fn is_sensitive_file(rel_path: &str) -> bool {
     let segments: Vec<&str> = rel_path.split('/').collect();
     let Some(&last) = segments.last() else {
         return false;
@@ -560,7 +567,7 @@ fn is_html_path(path: &str) -> bool {
         || (len >= 4 && bytes[len - 4..].eq_ignore_ascii_case(b".htm"))
 }
 
-fn file_read_limit(path: &str) -> u64 {
+pub(super) fn file_read_limit(path: &str) -> u64 {
     if is_html_path(path) {
         HTML_PREVIEW_LIMIT
     } else {

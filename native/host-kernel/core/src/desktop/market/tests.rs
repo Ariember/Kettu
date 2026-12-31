@@ -15,6 +15,28 @@ fn write_json(path: &Path, value: &Value) {
     fs::write(path, serde_json::to_string_pretty(value).unwrap()).unwrap();
 }
 
+#[test]
+fn native_server_catalog_excludes_transport_values_and_process_arguments() {
+    use super::native_servers;
+    let root = tempfile::tempdir().unwrap();
+    let raw = json!({"version":1,"marketplace":{"mcp":[
+        {"id":"local","name":"first","spec":{"type":"stdio","command":"private-command","args":["private-arg"],"env":[{"name":"TOKEN","value":"private-env"}]}},
+        {"id":"remote","name":"second","spec":{"type":"http","url":"https://example.invalid/private-url","headers":[{"name":"Authorization","value":"private-header"}]}}
+    ]}});
+    let all = native_servers(root.path(), &raw, None).unwrap();
+    assert_eq!(all["servers"].as_array().unwrap().len(), 2);
+    for name in ["local", "second"] {
+        let result = native_servers(root.path(), &raw, Some(name)).unwrap();
+        assert!(result["server"]["name"].is_string());
+        assert!(!result.to_string().contains("private-"));
+    }
+    assert!(!all.to_string().contains("private-"));
+    assert_eq!(
+        native_servers(root.path(), &raw, Some("missing")),
+        Err("not_found")
+    );
+}
+
 fn sample_settings() -> Value {
     json!({
         "version": 1,

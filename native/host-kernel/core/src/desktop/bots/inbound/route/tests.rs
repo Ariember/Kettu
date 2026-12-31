@@ -385,6 +385,242 @@ fn signed_keyed_req(
     .expect("valid signed keyed request")
 }
 
+fn native_profile(label: &str) -> (TempProfile, TestXorCipher, RouteState, Connection) {
+    let (profile, cipher, _) = setup_profile(label, Some(5), None);
+    let conn = profile.create_bots_db_v1();
+    let mut raw = bot_json(BOT_ID, false, Some(5), None);
+    raw["agentId"] = json!("codex");
+    raw["model"] = json!("test-model");
+    profile.write_json(&format!("bots/{BOT_ID}/bot.json"), &raw);
+    profile.write(&format!("bots/{BOT_ID}/ROLE.md"), "Check the build.");
+    let gate = build_gate(&profile, &cipher);
+    let route = RouteState::open_native(profile.path(), gate, NOW_MS).unwrap();
+    assert!(super::super::state::work::supported(profile.path()).is_ok());
+    (profile, cipher, route, conn)
+}
+
+fn call_row(db: &Connection, id: &str) -> Value {
+    let raw: String = db
+        .query_row("SELECT json FROM webhook_calls WHERE id=?1", [id], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+
+#[test]
+fn native_deadlines_defer_only_unowned_work_to_the_live_manager() {
+    use super::super::state::work;
+    use crate::desktop::background::{broker_deadlines, broker_deadlines_active};
+    use crate::desktop::management::{
+        Management,
+        turn::{JobOrigin, Writer},
+    };
+
+    let (p, cipher, _, _db) = native_profile("deadlines");
+    let mut raw = bot_json(BOT_ID, false, Some(5), None);
+    raw["agentId"] = json!("codex");
+    raw["model"] = json!("test-model");
+    for hook in raw["webhooks"].as_array_mut().unwrap() {
+        hook["authMode"] = json!("none");
+    }
+    let config = format!("bots/{BOT_ID}/bot.json");
+    p.write_json(&config, &raw);
+    let settings = default_settings();
+    let deadlines = || broker_deadlines(p.path(), &settings, NOW_MS).unwrap();
+    let none = broker_deadlines(p.path(), &json!({"cloud":{"enabled":false}}), NOW_MS).unwrap();
+    assert!(!none.native_hooks);
+    assert!(!none.host_due(NOW_MS));
+    let mut route = RouteState::open_native(p.path(), build_gate(&p, &cipher), NOW_MS).unwrap();
+    let req = signed_keyed_req("wh_running", "build", None, br#"{"key":1}"#);
+    let decision = route
+        .route_with_cipher_at(p.path(), &req, NOW_MS, &cipher, &TimeZone::UTC)
+        .unwrap();
+    assert!(decision.is_committed());
+    assert!(deadlines().native_hooks);
+    assert!(!deadlines().host_due(NOW_MS));
+    let mut work = work::next(p.path(), NOW_MS).unwrap().unwrap();
+    work.claim(p.path(), NOW_MS).unwrap();
+    let session = Management::default()
+        .create_job(
+            p.path(),
+            &json!({"action":"createLocal","agentId":work.agent,"projectPath":work.project,
+            "options":{"mode":"read-only","model":work.model,"thought_level":work.effort}}),
+            &[],
+            &[],
+            JobOrigin::Bot(&work.bot),
+            NOW_MS as u64,
+        )
+        .unwrap();
+    assert!(Writer::open(p.path(), &session).is_err());
+    let writer = Writer::open_job(p.path(), &session, JobOrigin::Bot(&work.bot)).unwrap();
+    assert_eq!(writer.mode.as_deref(), Some("read-only"));
+    assert_eq!(writer.cwd, Path::new(&work.project));
+    drop(writer);
+    work.bind(p.path(), &session, NOW_MS).unwrap();
+    let running =
+        broker_deadlines_active(p.path(), &settings, NOW_MS, false, false, Some(&work)).unwrap();
+    assert!(running.native_hooks);
+    assert!(!running.host_due(NOW_MS));
+    assert!(deadlines().host_due(NOW_MS));
+    work.finish(p.path(), Ok("ok"), NOW_MS + 1).unwrap();
+    assert!(!deadlines().host_due(NOW_MS));
+    raw["agentId"] = json!("claude-code");
+    p.write_json(&config, &raw);
+    assert!(deadlines().host_due(NOW_MS));
+}
+
+#[test]
+fn native_one_shot_dispatch_persists_a_scoped_request_and_deduplicates() {
+    use super::super::state::work;
+    let (p, cipher, mut route, db) = native_profile("one-shot");
+    let req = |delivery: &str| {
+        InboundRequest::from_parts(
+            delivery.into(),
+            ENTRY_TOK.into(),
+            "POST",
+            hdrs(&[
+                ("x-kettu-token", TEST_SECRET),
+                ("x-kettu-delivery", "external-1"),
+                ("content-type", "application/json"),
+            ]),
+            None,
+            br#"{"value":"pipeline-123"}"#.to_vec(),
+            NOW_MS,
+        )
+        .unwrap()
+    };
+    let first = route
+        .route_with_cipher_at(p.path(), &req("wh_first"), NOW_MS, &cipher, &TimeZone::UTC)
+        .unwrap();
+    assert!(first.is_committed());
+    assert_eq!(first.acks()[0].http_status, 202);
+    let duplicate = route
+        .route_with_cipher_at(p.path(), &req("wh_retry"), NOW_MS, &cipher, &TimeZone::UTC)
+        .unwrap();
+    assert!(matches!(duplicate, RouteDecision::RepeatAccepted { .. }));
+    let mut job = work::next(p.path(), NOW_MS).unwrap().unwrap();
+    assert_eq!(job.bot["role"], "work");
+    assert_eq!(job.bot["visibility"], "bot_private");
+    assert_eq!(job.bot["sourceKind"], "webhook");
+    assert!(job.prompt.contains("Check the build."));
+    assert!(job.prompt.contains("Check deployment status."));
+    assert!(job.prompt.contains("pipeline-123"));
+    assert!(!job.prompt.contains(TEST_SECRET));
+    let request = job.bot["requestId"].clone();
+    job.claim(p.path(), NOW_MS).unwrap();
+    assert!(work::next(p.path(), NOW_MS).unwrap().is_none());
+    job.bind(p.path(), "s-native", NOW_MS + 1).unwrap();
+    job.finish(p.path(), Ok("Ready"), NOW_MS + 2).unwrap();
+    let row: String = db
+        .query_row(
+            "SELECT json FROM requests WHERE session_id='s-native' AND open=0",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let row: Value = serde_json::from_str(&row).unwrap();
+    assert_eq!(row["id"], request);
+    assert_eq!(row["source"]["webhookKey"], Value::Null);
+    assert_eq!(row["status"], "delivered");
+    assert_eq!(row["summary"], "Ready");
+    assert_eq!(call_row(&db, "wh_first")["result"], "done");
+    let again = route
+        .route_with_cipher_at(
+            p.path(),
+            &req("wh_again"),
+            NOW_MS + 3,
+            &cipher,
+            &TimeZone::UTC,
+        )
+        .unwrap();
+    assert!(matches!(again, RouteDecision::RepeatAccepted { .. }));
+    assert!(work::next(p.path(), NOW_MS + 3).unwrap().is_none());
+}
+
+#[test]
+fn native_keyed_calls_serialize_and_keep_ownership_through_failure() {
+    use super::super::state::work;
+    let (p, cipher, mut route, db) = native_profile("keyed");
+    let mut dispatch = |id, bytes: &[u8]| {
+        route
+            .route_with_cipher_at(
+                p.path(),
+                &signed_keyed_req(id, "build", None, bytes),
+                NOW_MS,
+                &cipher,
+                &TimeZone::UTC,
+            )
+            .unwrap()
+    };
+    assert!(dispatch("wh_one", b"first").is_committed());
+    let mut stale = work::next(p.path(), NOW_MS).unwrap().unwrap();
+    assert!(dispatch("wh_two", b"second").is_committed());
+    assert_eq!(stale.claim(p.path(), NOW_MS), Err("webhook_changed"));
+    let mut job = work::next(p.path(), NOW_MS).unwrap().unwrap();
+    let bot = job.bot.clone();
+    job.claim(p.path(), NOW_MS).unwrap();
+    job.bind(p.path(), "s-job", NOW_MS + 1).unwrap();
+    job.finish(p.path(), Ok("ok"), NOW_MS + 2).unwrap();
+    let mut job = work::next(p.path(), NOW_MS + 3).unwrap().unwrap();
+    assert_eq!(job.bot, bot);
+    assert_eq!(job.session.as_deref(), Some("s-job"));
+    assert!(job.prompt.contains("second"));
+    job.claim(p.path(), NOW_MS + 3).unwrap();
+    assert_eq!(
+        job.bind(p.path(), "unrelated", NOW_MS + 3),
+        Err("webhook_changed")
+    );
+    job.bind(p.path(), "s-job", NOW_MS + 4).unwrap();
+    job.finish(p.path(), Err(TEST_SECRET), NOW_MS + 5).unwrap();
+    assert!(work::next(p.path(), NOW_MS + 6).unwrap().is_none());
+    assert_eq!(call_row(&db, "wh_one")["result"], "done");
+    assert_eq!(call_row(&db, "wh_two")["outcome"], "joined");
+    assert_eq!(call_row(&db, "wh_two")["result"], "failed");
+    let row: String = db
+        .query_row(
+            "SELECT json FROM requests WHERE session_id='s-job' AND open=1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!row.contains(TEST_SECRET));
+    assert_eq!(
+        serde_json::from_str::<Value>(&row).unwrap()["failureSeen"],
+        false
+    );
+}
+
+#[test]
+fn native_queue_rechecks_changes_before_dispatch() {
+    use super::super::state::work;
+    let (p, cipher, mut route, _db) = native_profile("restriction");
+    let call = signed_keyed_req("wh_test", "build", None, b"first");
+    let result = route
+        .route_with_cipher_at(p.path(), &call, NOW_MS, &cipher, &TimeZone::UTC)
+        .unwrap();
+    assert!(result.is_committed());
+    let file = format!("bots/{BOT_ID}/bot.json");
+    let raw = p.read_json(&file);
+    for key in ["maxLevel", "callbackUrl", "project"] {
+        let mut changed = raw.clone();
+        changed["webhooks"][0][key] = match key {
+            "maxLevel" => json!("full"),
+            "callbackUrl" => json!("https://callback.example.invalid/"),
+            _ => json!({"path":"/repo","hostId":"other"}),
+        };
+        p.write_json(&file, &changed);
+        assert_eq!(work::supported(p.path()), Err("needs_host"));
+        assert_eq!(work::next(p.path(), NOW_MS).err(), Some("needs_host"));
+    }
+    p.write_json(&file, &raw);
+    let mut work = work::next(p.path(), NOW_MS).unwrap().unwrap();
+    work.claim(p.path(), NOW_MS).unwrap();
+    work.finish(p.path(), Err("agent_unavailable"), NOW_MS + 1)
+        .unwrap();
+    assert_eq!(call_row(&_db, "wh_test")["cause"], "start_failed");
+}
+
 fn token_keyed_req(
     delivery_id: &str,
     key: &str,

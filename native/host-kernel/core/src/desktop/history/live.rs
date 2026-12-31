@@ -30,6 +30,7 @@ pub struct Projection {
     epoch: u32,
     base: usize,
     more: bool,
+    task_plan: Option<Value>,
     index_by_id: HashMap<String, usize>,
     entries: Vec<EntrySlot>,
     painted: Vec<usize>,
@@ -113,7 +114,22 @@ struct ParsedUpdate {
     state: EntryState,
 }
 
+pub(crate) fn task_plan(entry: &Value) -> Result<Value, &'static str> {
+    super::plan::project_task_plan(
+        entry.as_object().ok_or(ERR_INVALID)?,
+        true,
+        &[],
+        &HashMap::new(),
+        None,
+    )
+}
+
 impl Projection {
+    pub fn set_task_plan(&mut self, plan: Value, from: usize) -> Result<Value, &'static str> {
+        self.task_plan = Some(plan);
+        self.build_frame(from, Vec::new(), None, self.compute_status(true), true)
+    }
+
     pub fn new(session: &str, id: usize, epoch: u32, base: usize, more: bool) -> Self {
         Self {
             session: session.to_owned(),
@@ -121,6 +137,7 @@ impl Projection {
             epoch,
             base,
             more,
+            task_plan: None,
             index_by_id: HashMap::new(),
             entries: Vec::new(),
             painted: Vec::new(),
@@ -896,7 +913,11 @@ impl Projection {
         if let Some(app) = append {
             frame.insert("append".to_owned(), app);
         }
-        frame.insert("info".to_owned(), json!({ "status": status }));
+        let mut info = json!({ "status": status });
+        if let Some(plan) = &self.task_plan {
+            info["taskPlan"] = plan.clone();
+        }
+        frame.insert("info".to_owned(), info);
         frame.insert("running".to_owned(), Value::Bool(running));
         frame.insert("more".to_owned(), Value::Bool(self.more));
         frame.insert("queue".to_owned(), Value::Array(Vec::new()));

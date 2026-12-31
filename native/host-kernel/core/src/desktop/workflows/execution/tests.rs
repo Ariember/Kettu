@@ -293,6 +293,136 @@ You design safe, minimal interfaces before implementation.
 "#;
 
 #[test]
+fn broker_previews_without_creating_storage_and_projects_only_owned_work() {
+    use crate::desktop::{artifacts, jobs};
+    let env = ExecTestEnv::new("broker-preview");
+    let profile = env.profile();
+    let db = profile.join("state/threads.db");
+    fs::remove_file(&db).unwrap();
+    env.install_workflow("review", REVIEW_LOOP_YAML, true, false);
+    let request = json!({
+        "action": "start", "workflowId": "review", "projectPath": env.project_str(),
+        "agentId": "codex", "permissionMode": "ask", "text": "Test approval."
+    });
+    let raw = env.settings();
+    let plan = preview_execute(profile, &raw, "workflows", &request, T0)
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(&plan.actions[..], [ExecutionAction::DispatchAgent(d)] if d.mode.as_deref() == Some("read-only"))
+    );
+    assert!(!db.exists());
+    let task = try_execute(profile, &raw, "workflows", &request, T0)
+        .unwrap()
+        .unwrap();
+    let projects = [(env.project_str(), "project".to_owned())];
+    let owned = HashSet::from([task.task_id.clone()]);
+    let get = json!({"action":"get", "taskId":task.task_id});
+    assert_eq!(
+        jobs::service(profile, "tasks", &get).unwrap_err(),
+        "needs_host"
+    );
+    let (view, _) = jobs::broker_tasks(profile, &get, Some(&projects), "en", T0, &owned).unwrap();
+    assert_eq!(view["task"]["rounds"][0]["state"], "starting");
+    let sid = "s-1";
+    env.write_json("state/sessions.json", &json!({
+        "version":1,"sessions":[{"id":sid,"origin":"task","projectPath":env.project_str(),"agentId":"codex"}]
+    }));
+    let sessions = [(sid.to_owned(), "session".to_owned())];
+    let create = |id| {
+        artifacts::create_step_document(
+            profile,
+            &env.project_str(),
+            id,
+            "Plan",
+            "## Safe",
+            &projects,
+            &sessions,
+        )
+    };
+    assert_eq!(create("another").unwrap_err(), "invalid_session_id");
+    let artifact = create(sid).unwrap();
+    let document = artifacts::service(
+        profile,
+        &json!({"action":"read","id":artifact}),
+        Some(sid),
+        &projects,
+        &sessions,
+    )
+    .unwrap();
+    assert_eq!(document["detail"]["content"]["markdown"], "## Safe");
+
+    let task_id = &task.task_id;
+    let round = view["task"]["rounds"][0]["id"].as_str().unwrap();
+    begin_dispatch(profile, task_id, round, sid, T0 + 1).unwrap();
+    record_turn_started(profile, task_id, round, false, T0 + 2).unwrap();
+    let report = |session: &str, args: Value| {
+        report_tool(
+            profile,
+            &raw,
+            task_id,
+            round,
+            session,
+            args.as_object().unwrap(),
+            T0 + 6,
+        )
+    };
+    record_permission(profile, task_id, round, sid, true, T0 + 3).unwrap();
+    assert_eq!(env.read_task(task_id)["needing"], true);
+    assert_eq!(report(sid, json!({})).unwrap_err(), "conflict");
+    record_permission(profile, task_id, round, sid, false, T0 + 4).unwrap();
+    assert_eq!(env.read_task(task_id)["needing"], false);
+    assert_eq!(report("another", json!({})).unwrap_err(), "conflict");
+    assert_eq!(
+        report(
+            sid,
+            json!({"waiting_for_user":"What next?", "note":"extra"})
+        )
+        .unwrap_err(),
+        "invalid_request"
+    );
+    let question = report(sid, json!({"waiting_for_user":"What next?"})).unwrap();
+    assert_eq!(question.reply["question"], "What next?");
+    assert!(is_active_step_session(profile, sid).unwrap());
+    let prompt = parse_step_session(
+        &json!({"action":"promptStepSession","taskId":task_id,"sessionId":sid,"text":" Continue "}),
+    )
+    .unwrap();
+    assert_eq!(prompt.text.as_deref(), Some("Continue"));
+    record_turn_started(profile, task_id, round, true, T0 + 6).unwrap();
+    assert!(
+        report(
+            sid,
+            json!({"deliverables":[{"title":"Outside","path":"../profile/state/sessions.json"}]})
+        )
+        .is_err()
+    );
+    fs::write(env.project.join("result.txt"), "done").unwrap();
+    let done = report(
+        sid,
+        json!({"artifact_id":artifact,"deliverables":[{"title":"Output","path":"result.txt"}]}),
+    )
+    .unwrap();
+    assert_eq!(done.reply["state"], "done");
+    assert!(
+        matches!(&done.actions[..],[ExecutionAction::DispatchAgent(d)] if d.step_id == "review")
+    );
+    assert_eq!(report(sid, json!({})).unwrap_err(), "conflict");
+    let (view, _) =
+        jobs::broker_tasks(profile, &get, Some(&projects), "en", T0 + 7, &owned).unwrap();
+    assert_eq!(
+        view["task"]["rounds"][0]["document"]["artifactId"],
+        artifact
+    );
+    assert_eq!(
+        env.read_task(task_id)["rounds"][0]["deliverables"][0]["path"],
+        env.project.join("result.txt").to_string_lossy().as_ref()
+    );
+    assert_eq!(view["task"]["deliverables"][0]["title"], "Output");
+    assert!(view["task"]["deliverables"][0].get("path").is_none());
+}
+
+#[test]
 fn preflight_enforces_approval_project_agent_role_and_unsupported_features_before_mutation() {
     let env = ExecTestEnv::new("preflight");
     let raw = env.settings();

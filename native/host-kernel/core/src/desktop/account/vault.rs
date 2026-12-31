@@ -362,49 +362,54 @@ pub(crate) fn inspect_sync_key_readonly(
     account_id: &str,
     cipher: &dyn CredentialCipher,
 ) -> SyncKeyInspection {
+    match sync_key(profile, account_id, cipher) {
+        Ok(_) => SyncKeyInspection::Present,
+        Err(reason) => reason,
+    }
+}
+
+pub(super) fn sync_key(
+    profile: &Path,
+    account_id: &str,
+    cipher: &dyn CredentialCipher,
+) -> Result<SecretBytes, SyncKeyInspection> {
     let key_file = profile
         .join("sync")
         .join(format!("sync-key-{}.json", sync_key_hash(account_id)));
     let bytes = match read_checked_file(&key_file, MAX_KEY_FILE_BYTES) {
-        Ok(None) => return SyncKeyInspection::Missing,
+        Ok(None) => return Err(SyncKeyInspection::Missing),
         Ok(Some(bytes)) => bytes,
         Err(err) => {
-            return if is_permission_error(&err) {
+            return Err(if is_permission_error(&err) {
                 SyncKeyInspection::Corrupt("permissions")
             } else {
                 SyncKeyInspection::Corrupt("storage")
-            };
+            });
         }
     };
     let Ok(text) = String::from_utf8(bytes) else {
-        return SyncKeyInspection::Corrupt("storage");
+        return Err(SyncKeyInspection::Corrupt("storage"));
     };
     let trimmed = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let Ok(raw) = serde_json::from_str::<Value>(trimmed) else {
-        return SyncKeyInspection::Corrupt("storage");
+        return Err(SyncKeyInspection::Corrupt("storage"));
     };
     let Some(master_key_b64) = parse_encrypted_stored_key(&raw) else {
-        return SyncKeyInspection::Corrupt("storage");
+        return Err(SyncKeyInspection::Corrupt("storage"));
     };
     if !cipher.available() || cipher.plain_text() {
-        return SyncKeyInspection::CipherUnavailable;
+        return Err(SyncKeyInspection::CipherUnavailable);
     }
     let Ok(ciphertext) = STANDARD.decode(master_key_b64.as_bytes()) else {
-        return SyncKeyInspection::Corrupt("storage");
+        return Err(SyncKeyInspection::Corrupt("storage"));
     };
-    let Ok(mut decrypted) = cipher.decrypt(&ciphertext) else {
-        return SyncKeyInspection::Corrupt("key");
-    };
-    let valid = match std::str::from_utf8(&decrypted) {
-        Ok(b64_key) => is_canonical_master_key_b64(b64_key),
-        Err(_) => false,
-    };
-    zero_bytes(&mut decrypted);
-    if valid {
-        SyncKeyInspection::Present
-    } else {
-        SyncKeyInspection::Corrupt("key")
+    let fail = SyncKeyInspection::Corrupt("key");
+    let base64 = SecretBytes::new(cipher.decrypt(&ciphertext).map_err(|_| fail)?);
+    let key = SecretBytes::new(STANDARD.decode(base64.as_bytes()).map_err(|_| fail)?);
+    if key.len() != SYNC_MASTER_KEY_BYTES {
+        return Err(fail);
     }
+    Ok(key)
 }
 
 fn parse_encrypted_stored_key(raw: &Value) -> Option<&str> {
@@ -439,22 +444,6 @@ fn is_base64_chars(text: &str) -> bool {
         .iter()
         .all(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/')
         && bytes[pad_start..].iter().all(|&b| b == b'=')
-}
-
-fn is_canonical_master_key_b64(text: &str) -> bool {
-    let Ok(mut raw) = STANDARD.decode(text.as_bytes()) else {
-        return false;
-    };
-    let ok = if raw.len() == SYNC_MASTER_KEY_BYTES {
-        let mut reencoded = STANDARD.encode(&raw);
-        let matches = reencoded == text;
-        zero_string(&mut reencoded);
-        matches
-    } else {
-        false
-    };
-    zero_bytes(&mut raw);
-    ok
 }
 
 #[cfg(test)]

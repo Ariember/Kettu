@@ -101,6 +101,31 @@ pub fn resolve(profile: &Path, raw: &Value) -> Result<Option<Target>, &'static s
     resolve_with_cipher_and_env(profile, raw, None, &SystemCredentialCipher, process_env)
 }
 
+/// Bind the temporary bearer to the profile again after the asynchronous
+/// OAuth exchange. Do not register an old user's entries on a new account.
+pub fn connector_target(
+    profile: &Path,
+    raw: &Value,
+    access: &crate::desktop::account::oauth::Access,
+    entries: Vec<String>,
+) -> Result<super::connector::ConnectorTarget, &'static str> {
+    let AccountLoadState::SignedIn(account) = read_account_state(profile) else {
+        return Err(NEEDS_HOST);
+    };
+    if !access.matches_account(&account.profile.id) {
+        return Err(NEEDS_HOST);
+    }
+    let target =
+        resolve_with_official_token(profile, raw, access.token.as_str().map_err(|_| NEEDS_HOST)?)?
+            .ok_or(NEEDS_HOST)?;
+    Ok(super::connector::ConnectorTarget::new(
+        target.url,
+        super::SecretBytes::new(target.token.into_bytes()),
+        target.host_id,
+        entries,
+    ))
+}
+
 /// Resolves the official connector target using a caller-supplied live OAuth
 /// access token after running all profile, settings, route, proxy, allowlist,
 /// and OS credential preflight checks.

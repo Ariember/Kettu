@@ -28,6 +28,10 @@ mod fold;
 mod global;
 mod index;
 mod redact;
+
+pub(super) fn redact_tool_text(text: &str) -> String {
+    redact::redact_log_text(text)
+}
 mod resources;
 mod session;
 mod state;

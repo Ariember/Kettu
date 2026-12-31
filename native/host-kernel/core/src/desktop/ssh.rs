@@ -10,7 +10,8 @@
 //!   `inspectKeyFile`, `listKeyFiles`) with monotonic `revision` tracking, `expectedRevision`
 //!   conflict checks, atomic `0600` persistence, and safe Windows DPAPI credential storage
 //!   (failing closed with `operation_restricted` instead of writing plaintext secrets).
-//! - Real non-interactive host probing (`probeServers` for `ssh_config` servers when
+//! - Real non-interactive host probing (`probeServers` for SSH config, system agent
+//!   and unencrypted key-file servers when
 //!   `signIn != true`) using [`crate::transport::ssh`] subprocess primitives with bounded
 //!   output, hard timeout, and ephemeral `0600` host-key capture.
 //! - Native host discovery for `hosts.wslDistros` (Windows `wsl.exe` discovery with UTF-16LE
@@ -20,7 +21,7 @@
 //! - Strict validation and fail-closed `Err("needs_host")` delegation BEFORE any side effect
 //!   for actions requiring live Node runtime state or `ssh2` cryptography (`probeDraft`,
 //!   `cancelDraftProbe`, `claimSignIn`, `answerSignIn`, `listAgentKeys`, `revokeLease`,
-//!   `stopForward`, interactive/credential `probeServers`, encrypted/legacy-PEM `managed_key`
+//!   `stopForward`, interactive and secret-backed `probeServers`, encrypted/legacy-PEM `managed_key`
 //!   passphrase validation, and live `remote` / `tunnels` / `hosts` hub operations).
 //!
 //! Shared pure-Rust codec, framing, transfer, and SSH subprocess primitives live in

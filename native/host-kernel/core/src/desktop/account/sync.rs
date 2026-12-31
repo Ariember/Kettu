@@ -19,6 +19,8 @@
 //! - Once a local write begins (`syncConfigure` offline preferences or `syncBackends`
 //!   selection), errors return safe static error codes and never `Err("needs_host")`.
 
+pub mod cloud;
+
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;

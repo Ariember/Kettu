@@ -21,10 +21,122 @@
 
 mod builtin;
 mod catalog;
+
+/// Tool exposure uses the same effective settings as the Marketplace, including
+/// per-agent switches, feature flags, disabled groups and locked protocol tools.
+pub fn native_tools(
+    profile: &Path,
+    raw: &Value,
+    agent: &str,
+) -> Result<Option<Vec<Value>>, &'static str> {
+    let settings = load_effective_settings(profile, raw)?;
+    if settings.kettu_off_agents.iter().any(|off| off == agent)
+        || settings
+            .raw_obj
+            .get("desktopPreferences")
+            .and_then(|p| p.pointer("/builtin/off"))
+            .and_then(Value::as_array)
+            .is_some_and(|off| off.iter().any(|id| id == agent))
+    {
+        return Ok(None);
+    }
+    let flags = BuiltinFeatureFlags::from_profile(
+        profile,
+        &settings,
+        profile_account_signed_in(profile, &settings),
+    )?;
+    let mut catalog = build_builtin_mcp(&settings, &flags, None);
+    let tools = catalog["tools"].as_array_mut().ok_or(NEEDS_HOST)?;
+    tools.retain(|tool| tool["off"] == false && tool["asks"] == false);
+    Ok(Some(std::mem::take(tools)))
+}
+
+/// Only whitelisted catalog fields cross the tool boundary. A command, URL,
+/// header or environment value can carry credentials even in a manual entry.
+pub fn native_servers(
+    profile: &Path,
+    raw: &Value,
+    wanted: Option<&str>,
+) -> Result<Value, &'static str> {
+    use storage::{McpServerSpec, SkillAgents};
+    let settings = load_effective_settings(profile, raw)?;
+    let status = project_mcp_server_statuses(profile, &settings)?;
+    let mut servers = Vec::new();
+    let by_id = wanted.is_some_and(|id| status.iter().any(|s| s["serverId"] == id));
+    for row in status {
+        if let Some(key) = wanted
+            && (if by_id {
+                row["serverId"] != key
+            } else {
+                row["name"] != key
+            })
+        {
+            continue;
+        }
+        let server = settings
+            .mcp_servers
+            .iter()
+            .find(|s| row["serverId"] == s.id)
+            .ok_or(NEEDS_HOST)?;
+        let agents = match &server.agents {
+            SkillAgents::All => json!("all"),
+            SkillAgents::List(ids) => json!(ids),
+        };
+        let (kind, variables) = match &server.spec {
+            McpServerSpec::Http { headers, .. } => ("http", headers),
+            McpServerSpec::Stdio { env, .. } => ("stdio", env),
+        };
+        let mut entry = json!({"id":row["serverId"],"name":row["name"],"title":row["title"],
+            "on":server.on,"agents":agents,"projectsMode":server.projects_mode,
+            "type":kind,"state":row["runState"],"tools":row["toolsCount"],
+            "activeTools":row["activeToolsCount"],"toolsOff":server.tools_off.len(),
+            "pendingToolChanges":row["pendingToolChanges"]});
+        if wanted.is_some() {
+            let detail = handle_top_mcp_detail(profile, &settings, &server.id)?;
+            let names: Vec<_> = variables.iter().map(|var| &var.name).collect();
+            entry["variables"] = json!(names);
+            entry["toolList"] = detail["detail"]["tools"].clone();
+        }
+        servers.push(entry);
+    }
+    match (wanted, servers.len()) {
+        (None, _) => Ok(json!({"servers":servers})),
+        (Some(_), 0) => Err("not_found"),
+        (Some(_), 1) => Ok(json!({"server":servers.remove(0)})),
+        _ => Err("conflict"),
+    }
+}
+
+pub fn native_skill(
+    profile: &Path,
+    raw: &Value,
+    name: Option<&str>,
+) -> Result<Value, &'static str> {
+    let settings = load_effective_settings(profile, raw)?;
+    let flags = BuiltinFeatureFlags::from_profile(
+        profile,
+        &settings,
+        profile_account_signed_in(profile, &settings),
+    )?;
+    if let Some(name) = name {
+        let skill = builtin::resolve_builtin_skill(profile, &settings, &flags, name)?
+            .filter(|s| s.wire["enabled"] == true)
+            .ok_or("not_found")?;
+        return Ok(
+            json!({"name":name,"text":skill.tree.skill_md,"truncated":skill.tree.truncated}),
+        );
+    }
+    let skills: Vec<_> = builtin_skills_wire(&settings, &flags)
+        .into_iter()
+        .filter(|s| s["enabled"] == true)
+        .collect();
+    Ok(json!({"skills":skills}))
+}
+
 mod servers;
 mod skills;
 mod storage;
-mod text;
+pub(super) mod text;
 
 #[cfg(test)]
 mod tests;

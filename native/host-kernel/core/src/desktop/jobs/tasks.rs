@@ -892,11 +892,18 @@ fn parse_request(data: &Value) -> Result<ParsedRequest, &'static str> {
 // ---------------------------------------------------------------------------
 
 fn ensure_no_running_tasks(conn: &Connection) -> Result<(), &'static str> {
+    ensure_owned_tasks(conn, &HashSet::new())
+}
+
+fn ensure_owned_tasks(conn: &Connection, owned: &HashSet<String>) -> Result<(), &'static str> {
     let mut stmt = conn
-        .prepare("SELECT 1 FROM workflow_tasks WHERE status = 'running' LIMIT 1")
+        .prepare("SELECT task_id FROM workflow_tasks WHERE status = 'running'")
         .map_err(|_| NEEDS_HOST)?;
-    if stmt.exists([]).map_err(|_| NEEDS_HOST)? {
-        return Err(NEEDS_HOST);
+    let mut rows = stmt.query([]).map_err(|_| NEEDS_HOST)?;
+    while let Some(row) = rows.next().map_err(|_| NEEDS_HOST)? {
+        if !owned.contains(&row.get::<_, String>(0).map_err(|_| NEEDS_HOST)?) {
+            return Err(NEEDS_HOST);
+        }
     }
     let mut stops_stmt = conn
         .prepare(
@@ -915,15 +922,18 @@ fn ensure_no_running_tasks(conn: &Connection) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn load_all_settled_tasks(conn: &Connection) -> Result<Vec<Map<String, Value>>, &'static str> {
-    ensure_no_running_tasks(conn)?;
+fn load_all_tasks(
+    conn: &Connection,
+    owned: &HashSet<String>,
+) -> Result<Vec<Map<String, Value>>, &'static str> {
+    ensure_owned_tasks(conn, owned)?;
     let mut stmt = conn
         .prepare("SELECT task_id, json FROM workflow_tasks ORDER BY updated_at")
         .map_err(|_| NEEDS_HOST)?;
     let mut rows = stmt.query([]).map_err(|_| NEEDS_HOST)?;
     let mut tasks = Vec::new();
     while let Some(row) = rows.next().map_err(|_| NEEDS_HOST)? {
-        let _task_id: String = row.get(0).map_err(|_| NEEDS_HOST)?;
+        let task_id: String = row.get(0).map_err(|_| NEEDS_HOST)?;
         let raw_json: String = row.get(1).map_err(|_| NEEDS_HOST)?;
         let Ok(parsed) = serde_json::from_str::<Value>(&raw_json) else {
             continue;
@@ -934,7 +944,9 @@ fn load_all_settled_tasks(conn: &Connection) -> Result<Vec<Map<String, Value>>, 
         let Value::Object(mut obj) = parsed else {
             continue;
         };
-        if obj.get("status").and_then(Value::as_str) == Some("running")
+        if obj.get("id").and_then(Value::as_str) != Some(&task_id)
+            || (obj.get("status").and_then(Value::as_str) == Some("running")
+                && !owned.contains(&task_id))
             || has_pending_remote_stops(&obj)
         {
             return Err(NEEDS_HOST);
@@ -984,6 +996,23 @@ fn load_task_by_id(
         obj.remove("pinScope");
     }
     Ok(Some(obj))
+}
+
+fn read_task(
+    conn: &Connection,
+    task_id: &str,
+    owned: &HashSet<String>,
+) -> Result<Map<String, Value>, &'static str> {
+    ensure_owned_tasks(conn, owned)?;
+    let task = load_task_by_id(conn, task_id)?.ok_or("not_found")?;
+    if task.get("id").and_then(Value::as_str) != Some(task_id)
+        || (task.get("status").and_then(Value::as_str) == Some("running")
+            && !owned.contains(task_id))
+        || has_pending_remote_stops(&task)
+    {
+        return Err(NEEDS_HOST);
+    }
+    Ok(task)
 }
 
 fn write_task_record(conn: &mut Connection, task: &Map<String, Value>) -> Result<(), &'static str> {
@@ -1121,6 +1150,7 @@ pub(crate) fn handle(
     projects: Option<&[(String, String)]>,
     locale: &str,
     now_ms: i64,
+    owned: &HashSet<String>,
 ) -> Result<(Value, Vec<(&'static str, Value)>), &'static str> {
     let req = parse_request(data)?;
     if matches!(req, ParsedRequest::DelegateToHost) {
@@ -1165,7 +1195,7 @@ pub(crate) fn handle(
                 ));
             }
 
-            let raw_tasks = load_all_settled_tasks(&conn)?;
+            let raw_tasks = load_all_tasks(&conn, owned)?;
             let mut projected: Vec<Value> = raw_tasks
                 .iter()
                 .filter_map(|t| project_task_summary(t, &authorized, locale))
@@ -1212,13 +1242,7 @@ pub(crate) fn handle(
             if !sqlite_table_exists(&conn, "workflow_tasks")? {
                 return Err("not_found");
             }
-            ensure_no_running_tasks(&conn)?;
-            let task = load_task_by_id(&conn, &task_id)?.ok_or("not_found")?;
-            if task.get("status").and_then(Value::as_str) == Some("running")
-                || has_pending_remote_stops(&task)
-            {
-                return Err(NEEDS_HOST);
-            }
+            let task = read_task(&conn, &task_id, owned)?;
             let view = build_projected_task_view(profile, &task, &authorized, &sessions, locale)?;
 
             let mut guard = memory().lock().unwrap_or_else(|e| e.into_inner());
@@ -1253,13 +1277,7 @@ pub(crate) fn handle(
             if !sqlite_table_exists(&conn, "workflow_tasks")? {
                 return Err("not_found");
             }
-            ensure_no_running_tasks(&conn)?;
-            let task_rec = load_task_by_id(&conn, &task_id)?.ok_or("not_found")?;
-            if task_rec.get("status").and_then(Value::as_str) == Some("running")
-                || has_pending_remote_stops(&task_rec)
-            {
-                return Err(NEEDS_HOST);
-            }
+            let task_rec = read_task(&conn, &task_id, owned)?;
             let view =
                 build_projected_task_view(profile, &task_rec, &authorized, &sessions, locale)?;
             if view.get("archived").and_then(Value::as_bool) == Some(true) {
@@ -1295,8 +1313,21 @@ pub(crate) fn handle(
                     });
                     let round_id = round.and_then(|r| r.get("id").and_then(Value::as_str));
                     let source_id = source.and_then(|r| r.get("id").and_then(Value::as_str));
-                    // For settled non-running tasks, resolveTaskStepSendMode always returns "retrigger".
-                    let mode = "retrigger";
+                    let mode = if status == "running"
+                        && source.is_some_and(|r| {
+                            r["hostId"].as_str().is_none_or(str::is_empty)
+                                && r["sessionId"]
+                                    .as_str()
+                                    .is_some_and(|id| !id.trim().is_empty())
+                                && matches!(
+                                    r["state"].as_str(),
+                                    Some("starting" | "working" | "picking")
+                                )
+                        }) {
+                        "queue"
+                    } else {
+                        "retrigger"
+                    };
                     let blocked = status == "cancelled" || breaker_tripped || source_id != round_id;
 
                     let mut entry = Map::new();
@@ -1365,7 +1396,7 @@ pub(crate) fn handle(
                 return Err("not_found");
             }
             let sessions = SessionsSnapshot::load(profile)?;
-            if !sessions.running_ids.is_empty() {
+            if !sessions.running_ids.is_empty() && !owned.contains(&task_id) {
                 return Err(NEEDS_HOST);
             }
             let Some(conn) = open_threads_readonly(profile)? else {
@@ -1374,14 +1405,7 @@ pub(crate) fn handle(
             if !sqlite_table_exists(&conn, "workflow_tasks")? {
                 return Err("not_found");
             }
-            ensure_no_running_tasks(&conn)?;
-            let task = load_task_by_id(&conn, &task_id)?.ok_or("not_found")?;
-            if task.get("status").and_then(Value::as_str) == Some("running")
-                || has_pending_remote_stops(&task)
-            {
-                return Err(NEEDS_HOST);
-            }
-
+            let task = read_task(&conn, &task_id, owned)?;
             let mut step_by_session: HashMap<String, (String, String)> = HashMap::new();
             if let Some(rounds) = task.get("rounds").and_then(Value::as_array) {
                 for r in rounds {
@@ -1436,7 +1460,7 @@ pub(crate) fn handle(
                 return Err("not_found");
             }
             let sessions = SessionsSnapshot::load(profile)?;
-            if sessions.running_ids.contains(&session_id) {
+            if sessions.running_ids.contains(&session_id) && !owned.contains(&task_id) {
                 return Err(NEEDS_HOST);
             }
             let Some(conn) = open_threads_readonly(profile)? else {
@@ -1445,13 +1469,7 @@ pub(crate) fn handle(
             if !sqlite_table_exists(&conn, "workflow_tasks")? {
                 return Err("not_found");
             }
-            ensure_no_running_tasks(&conn)?;
-            let task = load_task_by_id(&conn, &task_id)?.ok_or("not_found")?;
-            if task.get("status").and_then(Value::as_str) == Some("running")
-                || has_pending_remote_stops(&task)
-            {
-                return Err(NEEDS_HOST);
-            }
+            let task = read_task(&conn, &task_id, owned)?;
             // Enforce step-session ownership: sessionId must belong to a local round of task_id.
             let owns_session = local_step_session_ids(&task)
                 .iter()

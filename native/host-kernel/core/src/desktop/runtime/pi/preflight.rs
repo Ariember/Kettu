@@ -30,9 +30,11 @@ pub(super) struct PromptPayload {
 
 /// Strict preflight check before spawning or speaking Pi RPC.
 ///
-/// Rejects any configuration that requires Kettu's Pi JS extension (MCP servers,
-/// managed permission modes other than native/full-access, custom `kettu_*`
-/// providers, host-intercepted slash commands) or lacks proper RPC/resume CLI args.
+/// Validates MCP servers (delivered via ephemeral `-e` extension + `KETTU_MCP_SERVERS`
+/// env var) and rejects configurations that require the Node.js host (managed
+/// permission modes other than native/full-access, custom `kettu_*` providers,
+/// host-intercepted slash commands, SSE/prompt MCP servers) or lack proper
+/// RPC/resume CLI args.
 pub(super) fn supports(turn: &Turn) -> bool {
     supports_for_platform(turn, cfg!(windows))
 }
@@ -50,8 +52,8 @@ pub(super) fn supports_for_platform(turn: &Turn, is_windows: bool) -> bool {
     if !has_rpc_mode_arg(pi_args) {
         return false;
     }
-    // Pi accepts Kettu-managed MCP servers only through Kettu's JS extension (`-e`).
-    if !turn.mcp_servers.is_empty() {
+    // Validate MCP servers (injected via ephemeral `-e` extension + `KETTU_MCP_SERVERS`).
+    if super::mcp::validate_mcp_servers(&turn.mcp_servers).is_err() {
         return false;
     }
     // Never widen permissions: restricted modes require Kettu's extension tool gate.

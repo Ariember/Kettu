@@ -75,9 +75,15 @@ const DEFAULT_LOCK_CORRUPT_GRACE_MS: i64 = 2_000;
 pub struct Access {
     pub token: SecretBytes,
     pub expires_at: i64,
+    account_id: String,
+    grant: String,
 }
 
 impl Access {
+    pub fn matches_account(&self, id: &str) -> bool {
+        self.account_id == id
+    }
+
     /// Returns `true` when this access token should be considered expired at `now_ms`.
     pub fn is_expired_at(&self, now_ms: i64) -> bool {
         now_ms >= self.expires_at
@@ -222,9 +228,125 @@ fn refresh_with(
 
     // Serialize concurrent refresh rotations for this profile in-process and cross-process.
     let profile_mutex = profile_refresh_mutex(profile);
-    let _in_process_guard = profile_mutex
+    let mut cache = profile_mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *cache = None;
+    rotate(profile, cipher, transport, lock_opts, &endpoint)
+}
+
+/// Obtain a token for the current grant. Passing a refused token only rotates
+/// it if another connector has not already done so after the same 401.
+pub fn access(
+    profile: &Path,
+    raw: &Value,
+    refused: Option<&Access>,
+) -> Result<Arc<Access>, &'static str> {
+    access_with(
+        profile,
+        raw,
+        refused,
+        &SystemCredentialCipher,
+        &ReqwestTokenTransport,
+        &|key| std::env::var(key).ok(),
+        &LockOptions::default(),
+    )
+}
+
+fn access_with(
+    profile: &Path,
+    raw: &Value,
+    refused: Option<&Access>,
+    cipher: &dyn CredentialCipher,
+    transport: &dyn TokenTransport,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+    lock_opts: &LockOptions<'_>,
+) -> Result<Arc<Access>, &'static str> {
+    let endpoint = preflight(profile, raw, cipher, env_lookup)?;
+    let slot = profile_refresh_mutex(profile);
+    let mut cache = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(token) = cache.as_ref()
+        && !token.is_expired_at((lock_opts.now_ms)())
+        && !refused.is_some_and(|old| std::ptr::eq(old, token.as_ref()))
+        && let AccountLoadState::SignedIn(account) = read_account_state(profile)
+        && token.matches_account(&account.profile.id)
+        && token.grant == super::store::sha256_hex(account.token.as_bytes())
+    {
+        return Ok(Arc::clone(token));
+    }
+    *cache = None;
+    let token = Arc::new(rotate(profile, cipher, transport, lock_opts, &endpoint)?);
+    *cache = Some(Arc::clone(&token));
+    Ok(token)
+}
+
+pub(super) fn clear(profile: &Path) {
+    profile_refresh_mutex(profile)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+}
+
+pub(super) fn supported(profile: &Path, raw: &Value) -> bool {
+    preflight(profile, raw, &SystemCredentialCipher, &|key| {
+        std::env::var(key).ok()
+    })
+    .is_ok()
+}
+
+/// Refresh profile metadata under the same lock as grant rotation. A late
+/// /me response must never bring a signed-out account back or undo a rotation.
+pub(super) fn save_me(profile: &Path, access: &Access, me: &Value) -> Result<(), &'static str> {
+    let slot = profile_refresh_mutex(profile);
+    let _guard = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _file_lock = acquire_refresh_lock(profile, &LockOptions::default())?;
+    let file = account_file(profile);
+    check_profile_dir(profile)?;
+    check_store_file(&file)?;
+    let AccountLoadState::SignedIn(current) = read_account_state(profile) else {
+        return Err(OPERATION_RESTRICTED);
+    };
+    if !access.matches_account(&current.profile.id)
+        || current.profile.id != me["account"]["id"]
+        || access.grant != super::store::sha256_hex(current.token.as_bytes())
+    {
+        return Err(CONFLICT);
+    }
+    let doc = json!({
+        "version": ACCOUNT_VERSION,
+        "profile": {
+            "id":current.profile.id,
+            "email":me["account"]["email"],
+            "name":me["account"]["name"],
+            "avatarUrl":me["account"]["avatarUrl"],
+        },
+        "subscription":me["subscription"]["status"],
+        "token":current.token,
+        "encrypted":current.encrypted,
+        "plainText":current.plain_text,
+    });
+    if me["account"].get("avatarUrl").is_none() || me["account"].get("name").is_none() {
+        return Err(REQUEST_FAILED);
+    }
+    let updated = super::store::parse_stored_account(&doc).ok_or(REQUEST_FAILED)?;
+    if current != updated {
+        let text = SecretBytes::new(serde_json::to_vec(&doc).map_err(|_| REQUEST_FAILED)?);
+        write_file_atomic(&file, text.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn rotate(
+    profile: &Path,
+    cipher: &dyn CredentialCipher,
+    transport: &dyn TokenTransport,
+    lock_opts: &LockOptions<'_>,
+    endpoint: &Url,
+) -> Result<Access, &'static str> {
     let _file_lock_guard = acquire_refresh_lock(profile, lock_opts)?;
 
     // Re-read the account inside the lock so queued callers see any just-persisted rotation.
@@ -240,7 +362,7 @@ fn refresh_with(
     let original_refresh = open_and_validate_refresh_token(&original, cipher)?;
 
     // Perform the single bounded refresh exchange. No `needs_host` fallback beyond this point.
-    let response = transport.post_refresh(&endpoint, DESKTOP_CLIENT_ID, &original_refresh)?;
+    let response = transport.post_refresh(endpoint, DESKTOP_CLIENT_ID, &original_refresh)?;
     drop(original_refresh);
 
     let now_ms = (lock_opts.now_ms)();
@@ -248,11 +370,13 @@ fn refresh_with(
     drop(response);
 
     // Re-verify disk state and compare the original sealed grant before atomic persistence.
-    persist_rotated_grant(profile, &file, &original, parsed.refresh_token, cipher)?;
+    let grant = persist_rotated_grant(profile, &file, &original, parsed.refresh_token, cipher)?;
 
     Ok(Access {
         token: parsed.access_token,
         expires_at: parsed.expires_at,
+        account_id: original.profile.id,
+        grant,
     })
 }
 
@@ -592,7 +716,7 @@ fn persist_rotated_grant(
     original: &StoredAccount,
     new_refresh: SecretBytes,
     cipher: &dyn CredentialCipher,
-) -> Result<(), &'static str> {
+) -> Result<String, &'static str> {
     check_profile_dir(profile)?;
     check_store_file(file)?;
     let current = match read_account_state(profile) {
@@ -639,7 +763,7 @@ fn persist_rotated_grant(
     if !sealed.encrypted {
         zero_string(&mut serialized);
     }
-    write_res
+    write_res.map(|()| super::store::sha256_hex(sealed.token.as_bytes()))
 }
 
 fn profile_lock_key(profile: &Path) -> PathBuf {
@@ -654,14 +778,16 @@ fn profile_lock_key(profile: &Path) -> PathBuf {
     }
 }
 
-fn profile_refresh_mutex(profile: &Path) -> Arc<Mutex<()>> {
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+type AccessSlot = Arc<Mutex<Option<Arc<Access>>>>;
+
+fn profile_refresh_mutex(profile: &Path) -> AccessSlot {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, AccessSlot>>> = OnceLock::new();
     let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let key = profile_lock_key(profile);
     let mut guard = map
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+    Arc::clone(guard.entry(key).or_default())
 }
 
 fn refresh_lock_file(profile: &Path) -> PathBuf {

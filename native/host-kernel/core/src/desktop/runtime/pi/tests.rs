@@ -8,6 +8,30 @@ use serde_json::{Value, json};
 use std::{collections::VecDeque, path::PathBuf, time::Duration};
 use tempfile::TempDir;
 
+#[test]
+fn mcp_extension_hands_the_grant_only_to_the_child_environment() {
+    let mut turn = base_turn();
+    turn.mcp_servers = vec![json!({
+        "name":"kettu", "type":"http", "url":"http://127.0.0.1:8080/mcp",
+        "headers":[{"name":"Authorization","value":"Bearer test-session-grant"}]
+    })];
+    assert!(supports(&turn));
+    let launch = super::mcp::prepare_mcp_launch_with_mode(&turn, false).unwrap();
+    assert_eq!(launch.extra_args[0], "-e");
+    let script = std::path::PathBuf::from(&launch.extra_args[1]);
+    let source = std::fs::read_to_string(&script).unwrap();
+    assert!(source.contains("delete env.KETTU_MCP_SERVERS"));
+    assert!(!source.contains("test-session-grant"));
+    assert!(!format!("{launch:?}").contains("test-session-grant"));
+    let servers: Value = serde_json::from_str(&launch.extra_env[0].1).unwrap();
+    assert_eq!(
+        servers[0]["config"]["headers"]["Authorization"],
+        "Bearer test-session-grant"
+    );
+    drop(launch);
+    assert!(!script.exists());
+}
+
 struct ScriptedChannel {
     inputs: VecDeque<Input>,
     sent: Vec<Value>,
@@ -140,8 +164,9 @@ fn supports_enforces_strict_authorization_and_support_boundaries() {
     }
     turn.mode = None;
 
-    // MCP servers require Kettu's Pi JS extension.
     turn.mcp_servers = vec![json!({ "name": "local", "type": "stdio", "command": "mcp" })];
+    assert!(supports(&turn));
+    turn.mcp_servers[0]["type"] = json!("sse");
     assert!(!supports(&turn));
     turn.mcp_servers.clear();
 

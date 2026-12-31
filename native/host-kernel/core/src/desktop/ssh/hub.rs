@@ -514,6 +514,24 @@ impl HubRequestChannel {
         )
     }
 
+    pub(super) fn upload(
+        &self,
+        method: &str,
+        params: Value,
+        bytes: Vec<u8>,
+    ) -> Result<Value, HubError> {
+        let inner = self.upgrade_checked()?;
+        dispatch_rpc_with_upload(
+            &inner,
+            self.generation,
+            method.to_owned(),
+            params,
+            Some(bytes),
+            self.default_timeout,
+        )
+        .map(RpcResponse::into_result)
+    }
+
     /// Convenience helper returning only the JSON `result` of an RPC.
     pub fn request_json(
         &self,
@@ -768,6 +786,17 @@ fn dispatch_rpc(
     params: Value,
     timeout: Duration,
 ) -> Result<RpcResponse, HubError> {
+    dispatch_rpc_with_upload(inner, generation, method, params, None, timeout)
+}
+
+fn dispatch_rpc_with_upload(
+    inner: &Arc<HubInner>,
+    generation: u64,
+    method: String,
+    params: Value,
+    upload: Option<Vec<u8>>,
+    timeout: Duration,
+) -> Result<RpcResponse, HubError> {
     inner.require_worker_running()?;
     let caller_id = inner.allocate_caller_id()?;
     let timeout_ms = Some(timeout.as_millis().max(1).try_into().unwrap_or(u64::MAX));
@@ -778,6 +807,7 @@ fn dispatch_rpc(
         method,
         params,
         timeout_ms,
+        upload,
         waiter: Arc::clone(&waiter),
     }) {
         return Err(HubError::Closed);

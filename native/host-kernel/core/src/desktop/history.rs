@@ -175,7 +175,7 @@ fn replay_impl(
     let threads_path = state_dir.join("threads.db");
     let blobs_dir = state_dir.join("blobs");
 
-    let index = read_session_index(profile, &sessions_path, session)?;
+    let index = read_session_index(profile, &sessions_path, session, live_start.is_some())?;
     let record = &index.record;
 
     // Truly empty unstarted local sessions (`acpSessionId == ""`, no replica import)
@@ -659,7 +659,7 @@ pub(super) fn message_anchor(session_id: &str, entry_id: &str) -> String {
     hex_lower(&digest[..])
 }
 
-fn is_full_access_mode(value: &str, agent_id: &str) -> bool {
+pub fn is_full_access_mode(value: &str, agent_id: &str) -> bool {
     if harness_of(agent_id) == "kimi" {
         if value == "auto" {
             return true;
@@ -830,6 +830,7 @@ fn read_session_index(
     profile: &Path,
     sessions_path: &Path,
     target_session: &str,
+    live: bool,
 ) -> Result<SessionIndexMatch, &'static str> {
     ensure_regular_file(sessions_path, Some(MAX_SESSIONS_JSON_BYTES))?;
     let bytes = fs::read(sessions_path).map_err(|_| ERR_NEEDS_HOST)?;
@@ -866,7 +867,7 @@ fn read_session_index(
     if has_archived_ancestor(target_session, &by_id) {
         return Err(ERR_NEEDS_HOST);
     }
-    let record = parse_and_check_session_record(raw)?;
+    let record = parse_and_check_session_record(raw, live)?;
     if is_owning_project_archived(
         profile,
         &record.project_path,
@@ -931,6 +932,7 @@ fn read_session_index(
 
 fn parse_and_check_session_record(
     raw: &Map<String, Value>,
+    live: bool,
 ) -> Result<SessionRecordInfo, &'static str> {
     let _id = raw
         .get("id")
@@ -1054,7 +1056,9 @@ fn parse_and_check_session_record(
     // Distinguish truly empty unstarted local sessions (`acpSessionId == ""` with clean local state)
     // from sessions that require an agent start or stored replica replay.
     let is_unstarted_local = if acp_session_id.is_empty() && !is_replica_import {
-        if origin != "user"
+        // A scheduler-owned session can be opened before the adapter emits its upstream id.
+        let launching_job = live && matches!(origin.as_str(), "task" | "routine");
+        if (origin != "user" && !launching_job)
             || imported
             || instructions_ahead
             || rewound

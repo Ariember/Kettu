@@ -30,6 +30,7 @@ use sha2::{Digest, Sha256};
 
 #[cfg(test)]
 mod tests;
+pub mod work;
 
 use super::super::project::{is_bot_id, is_terminal_status, parse_stored_bot, same_local_day};
 use super::super::storage::{
@@ -525,6 +526,18 @@ pub fn commit_accepted_delivery_at(
     now_ms: i64,
     tz: &TimeZone,
 ) -> Result<CommitOutcome, StateError> {
+    commit_delivery(profile, gate, commit, lease, now_ms, tz, false)
+}
+
+pub(super) fn commit_delivery(
+    profile: &Path,
+    gate: &mut InboundGate,
+    commit: CommitDelivery<'_>,
+    lease: &mut Option<SignedDeliveryLease>,
+    now_ms: i64,
+    tz: &TimeZone,
+    native: bool,
+) -> Result<CommitOutcome, StateError> {
     validate_commit_inputs(commit.webhook, commit.raw_body, now_ms)?;
     let lease_info = validate_lease(gate, commit.webhook, lease.as_ref())?;
     validate_profile_root_for_write(profile)?;
@@ -623,9 +636,10 @@ pub fn commit_accepted_delivery_at(
         }
     }
 
-    // 8. Unkeyed deliveries have no persisted queue in `bots-runtime.json`.
-    //    Check unkeyed repeatId dedup first, then hand off for live agent dispatch.
-    let Some(session_key) = commit.webhook.session_key.as_deref() else {
+    // Native dispatch uses a one-shot queue for unkeyed calls. Keep the key
+    // null on disk so a worker recovering a crash opens an independent session.
+    let session_key = commit.webhook.session_key.as_deref();
+    if session_key.is_none() {
         if let Some(repeat_id) = commit.webhook.repeat_id.as_deref()
             && let Some(ref db) = db_tx
         {
@@ -639,10 +653,12 @@ pub fn commit_accepted_delivery_at(
                 });
             }
         }
-        return Ok(CommitOutcome::Handoff(
-            HandoffReason::RequiresAgentContinuation,
-        ));
-    };
+        if !native || db_tx.is_none() {
+            return Ok(CommitOutcome::Handoff(
+                HandoffReason::RequiresAgentContinuation,
+            ));
+        }
+    }
 
     // 9. Keyed delivery: enforce daily limit (matching `BotManager::routeKeyedCall`).
     if let Some(max_daily) = hook_meta.max_daily {
@@ -669,11 +685,26 @@ pub fn commit_accepted_delivery_at(
     } else {
         now_ms
     };
-    let key_hash = webhook_key_hash(
-        &commit.webhook.bot_id,
-        &commit.webhook.entry_id,
-        session_key,
-    );
+    let key_hash = match session_key {
+        Some(key) => webhook_key_hash(&commit.webhook.bot_id, &commit.webhook.entry_id, key),
+        None => webhook_key_hash(
+            &commit.webhook.bot_id,
+            &commit.webhook.entry_id,
+            &format!(
+                "\0{}:{}",
+                if commit.webhook.repeat_id.is_some() {
+                    "repeat"
+                } else {
+                    "delivery"
+                },
+                commit
+                    .webhook
+                    .repeat_id
+                    .as_deref()
+                    .unwrap_or(&commit.webhook.delivery_id)
+            ),
+        ),
+    };
 
     let bot_sessions = doc
         .webhook_sessions
@@ -703,14 +734,14 @@ pub fn commit_accepted_delivery_at(
         idx
     } else {
         created_session = true;
-        let earlier = match db_tx.as_ref() {
-            Some(db) => db_request_of_key(
+        let earlier = match (db_tx.as_ref(), session_key) {
+            (Some(db), Some(key)) => db_request_of_key(
                 &db.conn,
                 &commit.webhook.bot_id,
                 &commit.webhook.entry_id,
-                session_key,
+                key,
             )?,
-            None => None,
+            _ => None,
         };
         let (request_id, place) = match earlier {
             Some((id, req_place)) => (Some(id), req_place),
@@ -747,7 +778,7 @@ pub fn commit_accepted_delivery_at(
         at: delivery_at,
         title,
         data,
-        key: Some(session_key.to_owned()),
+        key: session_key.map(str::to_owned),
         reset: commit.webhook.session_reset,
         repeat_id: commit.webhook.repeat_id.clone(),
     });
@@ -1893,6 +1924,10 @@ enum DbOpen {
 }
 
 fn open_bots_db_tx(profile: &Path) -> Result<DbOpen, StateError> {
+    open_bots_db(profile, false)
+}
+
+fn open_bots_db(profile: &Path, read_only: bool) -> Result<DbOpen, StateError> {
     let Some(db_path) = resolve_existing_state_file(profile, "bots.db")? else {
         return Ok(DbOpen::Missing);
     };
@@ -1915,9 +1950,12 @@ fn open_bots_db_tx(profile: &Path) -> Result<DbOpen, StateError> {
         }
     }
 
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-        | OpenFlags::SQLITE_OPEN_NO_MUTEX
-        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let access = if read_only {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    };
+    let flags = access | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let conn = match Connection::open_with_flags(&db_path, flags) {
         Ok(c) => c,
         Err(err) => return Ok(classify_sqlite_open_err(&err)),
@@ -1932,7 +1970,11 @@ fn open_bots_db_tx(profile: &Path) -> Result<DbOpen, StateError> {
         return Ok(DbOpen::Incompatible);
     }
 
-    match conn.execute_batch("BEGIN IMMEDIATE;") {
+    match conn.execute_batch(if read_only {
+        "BEGIN;"
+    } else {
+        "BEGIN IMMEDIATE;"
+    }) {
         Ok(()) => {}
         Err(err) => return Ok(classify_sqlite_open_err(&err)),
     }

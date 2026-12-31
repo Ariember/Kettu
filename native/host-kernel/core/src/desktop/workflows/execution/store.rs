@@ -118,6 +118,35 @@ fn resolve_safe_path(
     Ok(Some(cur))
 }
 
+/// Reports may name files in the project, never a different volume, an
+/// alternate data stream or a path reached through a reparse point.
+pub(super) fn resolve_deliverable(project: &Path, file: &str) -> Option<String> {
+    let path = Path::new(file);
+    let relative = if path.is_absolute() {
+        path.strip_prefix(project).ok()?
+    } else {
+        path
+    };
+    let mut parts = Vec::new();
+    for part in relative.components() {
+        match part {
+            std::path::Component::Normal(name) => {
+                let name = name.to_str()?;
+                if name.contains(':') || name.chars().any(char::is_control) {
+                    return None;
+                }
+                parts.push(name);
+            }
+            std::path::Component::CurDir => (),
+            _ => return None,
+        }
+    }
+    resolve_safe_path(project, &parts, false)
+        .ok()??
+        .to_str()
+        .map(str::to_owned)
+}
+
 fn open_safe_regular_file(path: &Path, lstat_meta: &fs::Metadata) -> Result<File, &'static str> {
     if !is_regular_single_link_file(lstat_meta) {
         return Err(NEEDS_HOST);

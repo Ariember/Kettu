@@ -4,10 +4,10 @@ use super::*;
 use kettu_host_core::desktop::ssh::{
     binding::{self, SavedRow},
     host_files::HostFiles,
-    hub::{HubEvent, HubState, SshHostHub},
+    hub::{HubEvent, HubRequestChannel, HubState, SshHostHub},
     identity,
     tunnels::{LiveRemoteTunnelsOptions, TunnelsService},
-    workspace::{WorkspaceCapabilities, Workspaces},
+    workspace::{self, WorkspaceCapabilities, Workspaces},
 };
 use std::{collections::BTreeSet, sync::RwLock};
 
@@ -31,11 +31,13 @@ pub(super) struct State {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Ports(Arc<RwLock<[u16; 3]>>);
+pub(super) struct Ports(Arc<RwLock<Vec<u16>>>);
 
 impl Ports {
-    pub fn set(&self, ports: [u16; 3]) {
-        *self.0.write().unwrap_or_else(|e| e.into_inner()) = ports;
+    pub fn set(&self, ports: impl IntoIterator<Item = u16>) {
+        let mut blocked = self.0.write().unwrap_or_else(|e| e.into_inner());
+        blocked.clear();
+        blocked.extend(ports.into_iter().filter(|port| *port != 0));
     }
 }
 
@@ -123,7 +125,55 @@ fn committed(error: &'static str) -> &'static str {
     }
 }
 
+pub(super) struct Destination {
+    pub host: String,
+    pub generation: u64,
+    pub platform: workspace::HostPlatform,
+    pub channel: HubRequestChannel,
+}
+
 impl Hosts {
+    pub(super) fn tool_targets(&self) -> ResultOf<Vec<Value>> {
+        self.links
+            .iter()
+            .filter(|link| {
+                self.state.shown.contains(&link.row.id)
+                    && !self.state.disconnected.contains(&link.row.id)
+            })
+            .map(|link| {
+                let row = link.row.project(&link.hub.snapshot()).map_err(committed)?;
+                Ok(
+                    json!({"host_id":link.row.id, "self":false, "name":row["name"],
+                    "platform":row["platform"],"online":row["online"]}),
+                )
+            })
+            .collect()
+    }
+
+    pub(super) fn destination(&mut self, host: &str) -> ResultOf<Destination> {
+        if self.state.disconnected.contains(host) {
+            return Err("not_found");
+        }
+        let link = self.link(host)?;
+        let snapshot = link.hub.snapshot();
+        let via = if link.row.is_ssh { "ssh" } else { "wsl" };
+        let caps = WorkspaceCapabilities::from_hub_snapshot(&snapshot, Some(via))?;
+        let platform = workspace::resolve_trusted_host_platform(&caps.raw_platform)?;
+        let channel = link
+            .hub
+            .request_channel()
+            .map_err(|err| committed(err.code()))?;
+        if channel.generation() != snapshot.generation || channel.host_id() != host {
+            return Err("conflict");
+        }
+        Ok(Destination {
+            host: host.to_owned(),
+            generation: snapshot.generation,
+            platform,
+            channel,
+        })
+    }
+
     pub fn open(
         path: &Path,
         raw: &Value,

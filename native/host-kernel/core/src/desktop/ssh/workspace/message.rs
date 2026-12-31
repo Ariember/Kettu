@@ -65,6 +65,7 @@ pub(super) enum AttachmentSelection {
         data: String,
     },
     Picture {
+        thumb: Option<String>,
         name: String,
         data: String,
     },
@@ -182,7 +183,6 @@ fn parse_attachment_selection(raw: &Value) -> Result<AttachmentSelection, &'stat
         "picture" => {
             if obj.contains_key("thumb") {
                 exact_keys(obj, &["kind", "name", "data", "thumb"])?;
-                let _ = parse_optional_thumb(obj)?;
             } else {
                 exact_keys(obj, &["kind", "name", "data"])?;
             }
@@ -200,6 +200,7 @@ fn parse_attachment_selection(raw: &Value) -> Result<AttachmentSelection, &'stat
                 return Err(INVALID_REQUEST);
             }
             Ok(AttachmentSelection::Picture {
+                thumb: parse_optional_thumb(obj)?,
                 name: name.to_owned(),
                 data: data.to_owned(),
             })
@@ -498,9 +499,7 @@ fn prompt_share(att: &Map<String, Value>) -> u64 {
 /// `attachments.remove` on any failure.
 ///
 /// Remote workspaces never read local disk (`local`/`localImage` -> `operation_restricted`).
-/// Binary byte uploads (`copy`/`picture`) require the `$stream` binary upload lane, which
-/// `WorkspaceRpcChannel` / `HubRequestChannel` does not yet expose; they are validated and
-/// rejected fail-closed with `operation_restricted` before any RPC is issued.
+/// Copied bytes are handed directly to the authenticated RPC stream.
 pub(super) fn stage_remote_attachments<F>(
     items: &[AttachmentSelection],
     project_path: Option<&str>,
@@ -509,7 +508,7 @@ pub(super) fn stage_remote_attachments<F>(
     rpc: &mut F,
 ) -> Result<Vec<Value>, &'static str>
 where
-    F: FnMut(&str, Value) -> Result<Value, &'static str>,
+    F: FnMut(&str, Value, Option<Vec<u8>>) -> Result<Value, &'static str>,
 {
     if items.is_empty() {
         return Ok(Vec::new());
@@ -538,10 +537,12 @@ where
         basename: &'a str,
         thumb: Option<&'a str>,
         expected_size: Option<u64>,
+        upload: Option<(&'static str, Vec<u8>)>,
     }
 
     let mut planned: Vec<Planned<'_>> = Vec::with_capacity(items.len());
     let mut preflight_total: u64 = 0;
+    let mut copied_total = 0;
 
     for item in items {
         match item {
@@ -549,7 +550,7 @@ where
                 return Err(OPERATION_RESTRICTED);
             }
             AttachmentSelection::Copy { name, data }
-            | AttachmentSelection::Picture { name, data } => {
+            | AttachmentSelection::Picture { name, data, .. } => {
                 if !is_safe_attachment_rel_path(name) {
                     return Err(OPERATION_RESTRICTED);
                 }
@@ -559,12 +560,40 @@ where
                 if BASE64_STANDARD.encode(&decoded) != *data {
                     return Err(INVALID_REQUEST);
                 }
-                if decoded.len() as u64 > IMAGE_BYTES {
+                let size = decoded.len() as u64;
+                copied_total += size;
+                preflight_total += size;
+                if copied_total > IMAGE_BYTES || preflight_total > ATTACHMENT_BYTES {
                     return Err(TEXT_TOO_LONG);
                 }
-                // `WorkspaceRpcChannel` only supports JSON RPC; binary `$stream` upload for
-                // pasted `copy`/`picture` bytes is not yet available on `HubRequestChannel`.
-                return Err(OPERATION_RESTRICTED);
+                let mime = match crate::desktop::files::detect_image_mime(&decoded) {
+                    Some(mime @ ("image/png" | "image/jpeg" | "image/gif" | "image/webp")) => mime,
+                    _ if matches!(item, AttachmentSelection::Picture { .. }) => {
+                        return Err(INVALID_REQUEST);
+                    }
+                    _ if size <= EMBED_BYTES
+                        && !decoded.contains(&0)
+                        && std::str::from_utf8(&decoded).is_ok() =>
+                    {
+                        let text = std::str::from_utf8(&decoded).map_err(|_| INVALID_REQUEST)?;
+                        if crate::desktop::files::redact_log_text(text) != text {
+                            return Err(OPERATION_RESTRICTED);
+                        }
+                        "text/plain"
+                    }
+                    _ => "application/octet-stream",
+                };
+                planned.push(Planned {
+                    item,
+                    rel_path: name,
+                    basename: name,
+                    thumb: match item {
+                        AttachmentSelection::Picture { thumb, .. } => thumb.as_deref(),
+                        _ => None,
+                    },
+                    expected_size: Some(size),
+                    upload: Some((mime, decoded)),
+                });
             }
             AttachmentSelection::File { path, size } => {
                 if !is_safe_attachment_rel_path(path) {
@@ -582,6 +611,7 @@ where
                     basename,
                     thumb: None,
                     expected_size: *size,
+                    upload: None,
                 });
             }
             AttachmentSelection::Image { path, size, thumb } => {
@@ -600,6 +630,7 @@ where
                     basename,
                     thumb: thumb.as_deref(),
                     expected_size: *size,
+                    upload: None,
                 });
             }
             AttachmentSelection::Folder { path } => {
@@ -613,12 +644,12 @@ where
                     basename,
                     thumb: None,
                     expected_size: None,
+                    upload: None,
                 });
             }
         }
     }
 
-    let project = resolved_project.ok_or(PROJECT_UNAVAILABLE)?;
     let mut staged: Vec<Value> = Vec::with_capacity(planned.len());
     let mut seen_ids: HashSet<String> = HashSet::with_capacity(planned.len());
     let mut actual_total: u64 = 0;
@@ -628,19 +659,24 @@ where
         let thumb_val = entry
             .thumb
             .map_or(Value::Null, |t| Value::String(t.to_owned()));
+        let (source, bytes) = match entry.upload {
+            Some((mime, bytes)) => (
+                json!({ "name":entry.basename,"mimeType":mime }),
+                Some(bytes),
+            ),
+            None => (
+                json!({ "projectPath": resolved_project, "path": entry.rel_path }),
+                None,
+            ),
+        };
         let added = match rpc(
             "attachments.add",
-            json!({
-                "source": {
-                    "projectPath": project,
-                    "path": entry.rel_path,
-                },
-                "thumb": thumb_val,
-            }),
+            json!({"source":source,"thumb":thumb_val}),
+            bytes,
         ) {
             Ok(val) => val,
             Err(code) => {
-                release_remote_attachments(&staged, rpc);
+                release_remote_attachments(&staged, &mut |m, p| rpc(m, p, None));
                 return Err(code);
             }
         };
@@ -698,6 +734,17 @@ where
                     }
                     sz
                 }
+                AttachmentSelection::Copy { .. } | AttachmentSelection::Picture { .. } => {
+                    let sz = json_u64_opt(obj.get("size")).ok_or(INVALID_PATH)?;
+                    if Some(sz) != entry.expected_size
+                        || !matches!(att_type, "file" | "text" | "image")
+                        || matches!(entry.item, AttachmentSelection::Picture { .. })
+                            && att_type != "image"
+                    {
+                        return Err(INVALID_PATH);
+                    }
+                    sz
+                }
                 _ => return Err(OPERATION_RESTRICTED),
             };
 
@@ -724,11 +771,11 @@ where
             staged.push(added.clone());
         }
         if let Err(code) = validation {
-            release_remote_attachments(&staged, rpc);
+            release_remote_attachments(&staged, &mut |m, p| rpc(m, p, None));
             return Err(code);
         }
         if !added_id_present {
-            release_remote_attachments(&staged, rpc);
+            release_remote_attachments(&staged, &mut |m, p| rpc(m, p, None));
             return Err(INVALID_REQUEST);
         }
     }

@@ -1259,3 +1259,59 @@ fn data_lane_coordination_flow_control_draining_and_generation_cleanup() {
     let _ = KeepaliveTimings::HOST;
     let _ = PortError::unavailable("ok");
 }
+
+#[test]
+fn upload_streams_before_rpc_only_on_the_authorized_online_generation() {
+    let mut engine = HostSessionEngine::new(desktop_config());
+    let generation = engine.begin_connect(false, 0).unwrap();
+    let _ = engine.drain_outbound();
+    let send = |engine: &mut HostSessionEngine, generation, stream, source: Value| {
+        engine.send_request_with_upload(
+            generation,
+            10,
+            "files.upload".into(),
+            json!({"projectPath":"/repo","path":"a","source":source}),
+            Some((stream, vec![42; BYTES_PER_FRAME + 1])),
+            None,
+            20,
+        )
+    };
+    assert!(send(&mut engine, generation, 1, json!({})).is_err());
+    engine
+        .on_frame(generation, ChannelFrame::Json(welcome_fixture()), 10)
+        .unwrap();
+    let _ = engine.drain_outbound();
+    assert!(send(&mut engine, generation + 1, 1, json!({})).is_err());
+    assert!(send(&mut engine, generation, 2, json!({})).is_err());
+    assert!(send(&mut engine, generation, 1, json!({"grantId":"g"})).is_err());
+    assert!(engine.drain_outbound().is_empty());
+    let id = send(&mut engine, generation, 3, json!({}))
+        .unwrap()
+        .unwrap();
+    assert!(send(&mut engine, generation, 5, json!({})).is_err());
+    let frames = engine.drain_outbound();
+    assert_eq!(frames.len(), 5);
+    assert_eq!(
+        frames[0].frame,
+        ChannelFrame::Json(json!({"type":"stream.open","stream":3,"size":BYTES_PER_FRAME+1}))
+    );
+    assert!(
+        matches!(&frames[1].frame,ChannelFrame::Bytes{stream:3,data} if data.len()==BYTES_PER_FRAME)
+    );
+    assert_eq!(
+        frames[2].frame,
+        ChannelFrame::Bytes {
+            stream: 3,
+            data: vec![42]
+        }
+    );
+    assert_eq!(
+        frames[3].frame,
+        ChannelFrame::Json(json!({"type":"stream.end","stream":3}))
+    );
+    let ChannelFrame::Json(req) = &frames[4].frame else {
+        panic!("missing request")
+    };
+    assert_eq!(req["id"], id);
+    assert_eq!(req["params"]["source"], json!({"bytes":{"$stream":3}}));
+}

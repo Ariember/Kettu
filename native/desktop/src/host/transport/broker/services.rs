@@ -1,9 +1,7 @@
 //! Routes that operate on a locked local profile. Only an explicit
 //! needs_host result may transfer a request to the sidecar.
 use super::*;
-use kettu_host_core::desktop::{
-    account, artifacts, bots, commands, drafts, jobs, market, workflows,
-};
+use kettu_host_core::desktop::{artifacts, bots, commands, drafts, jobs, market, workflows};
 
 impl Resume {
     pub(super) fn bound(&self, id: usize) -> Option<&str> {
@@ -139,7 +137,7 @@ impl Local {
         }
     }
 
-    fn locale(&self) -> &'static str {
+    pub(super) fn locale(&self) -> &'static str {
         let zh = self.launch_zh.unwrap_or_else(|| {
             match self
                 .raw
@@ -257,16 +255,29 @@ impl Local {
         }
         // A changed profile may now need recovery or a live listener. Wake
         // separately, after delivering the result of the completed mutation.
-        self.wake = background::broker_deadlines(path, &self.raw, now)
-            .unwrap_or_else(|_| background::Deadlines::host_now(now));
+        self.schedule_at(path, now);
+    }
+
+    fn schedule_at(&mut self, path: &Path, now: i64) {
+        self.wake = background::broker_deadlines_active(
+            path,
+            &self.raw,
+            now,
+            self.automation.has_runs(),
+            !self.automation.tasks.is_empty(),
+            self.webhooks.active(),
+        )
+        .unwrap_or_else(|_| background::Deadlines::host_now(now));
     }
 
     pub(super) fn poll_deadlines(
         &mut self,
         path: &Path,
+        resume: &mut Resume,
+        workspace: &mut Workspace,
         responses: &Sender<Event>,
     ) -> ResultOf<bool> {
-        if !self.routine_runs.is_empty() {
+        if !self.routine_runs.is_empty() || self.automation.handoff {
             return Ok(false);
         }
         let Some(at) = self.wake.next() else {
@@ -278,11 +289,11 @@ impl Local {
             if self.wake.time_zone_changed() {
                 self.reschedule(path);
                 // Update stored wall times even when the new deadline is later.
-                return self.dispatch_due(path, responses);
+                return self.dispatch_due(path, resume, workspace, responses);
             }
         }
         if due {
-            self.dispatch_due(path, responses)
+            self.dispatch_due(path, resume, workspace, responses)
         } else {
             Ok(true)
         }
@@ -291,6 +302,8 @@ impl Local {
     pub(super) fn dispatch_due(
         &mut self,
         path: &Path,
+        resume: &mut Resume,
+        workspace: &mut Workspace,
         responses: &Sender<Event>,
     ) -> ResultOf<bool> {
         let now = now_ms();
@@ -312,8 +325,8 @@ impl Local {
                 Err(error) => return Err(error),
             };
             notify(responses, "routines", tick.notifications)?;
-            self.routine_runs = tick.claims;
-            if !self.routine_runs.is_empty() || !tick.host_commands.is_empty() {
+            self.routine_commands(path, resume, workspace, responses, tick.host_commands)?;
+            if !self.routine_runs.is_empty() || self.automation.handoff {
                 return Ok(false);
             }
         }
@@ -325,8 +338,7 @@ impl Local {
         notify(responses, "reminders", events)?;
         // Use the same clock sample for both sides. A listener or an overdue
         // routine is reported as "now", even if the disk read took a while.
-        self.wake = background::broker_deadlines(path, &self.raw, now)
-            .unwrap_or_else(|_| background::Deadlines::host_now(now));
+        self.schedule_at(path, now);
         Ok(self.wake.next().is_none_or(|at| at > now))
     }
 
@@ -400,6 +412,9 @@ impl Local {
             "settings" if matches!(action, "today" | "sync" | "clearRecord" | "reimport") => {
                 usage::settings_action(path, &self.raw, data)
             }
+            "tasks" | "workflows" if workflows::execution::is_execution_action(service, action) => {
+                self.execute_workflow(path, resume, workspace, responses, service, data)
+            }
             "workflows" => {
                 let (reply, events) =
                     workflows::service_with_events(path, &self.raw, service, data)?;
@@ -457,7 +472,7 @@ impl Local {
                 &self.prepared,
                 &workspace.directory.available_projects(resume),
             ),
-            "account" => account::service(path, &self.raw, data),
+            "account" => self.cloud.service(path, &self.raw, data),
             "market" => {
                 let (reply, updated) = market::service_with_context(path, &self.raw, data, || {
                     self.listener_status.clone()
@@ -469,6 +484,27 @@ impl Local {
             }
             "tasks" if action == "checkRoles" => {
                 workflows::execution::check_roles(path, &self.raw, data)
+            }
+            "tasks" if !self.automation.tasks.is_empty() => {
+                let (mut reply, events) = jobs::broker_tasks(
+                    path,
+                    data,
+                    Some(&resume.projects),
+                    self.locale(),
+                    now_ms(),
+                    &self.automation.tasks,
+                )?;
+                if action == "readStepSession"
+                    && reply["sessionId"]
+                        .as_str()
+                        .is_some_and(|id| self.turns.owns(id))
+                {
+                    reply["status"] = json!("working");
+                }
+                for (target, event) in events {
+                    notify(responses, target, vec![event])?;
+                }
+                Ok(reply)
             }
             "tasks" | "inbox" => {
                 let (reply, events) = jobs::service_with_events(
@@ -560,7 +596,17 @@ impl Local {
                     {
                         resume.check_session_row(id, data)?;
                     }
-                    if matches!(action, "prepare" | "setPreparedOption") {
+                    if action == "openLinked"
+                        && let Some(session) = data["sessionId"].as_str()
+                        && self.turns.interactive_job(session)
+                    {
+                        if data.as_object().is_none_or(|obj| obj.len() != 2) {
+                            return Err("unexpected_field");
+                        }
+                        resume
+                            .archives
+                            .open_running_job(path, session, &resume.sessions)?
+                    } else if matches!(action, "prepare" | "setPreparedOption") {
                         // Check that the private handoff can represent this
                         // draft before publishing any of its handles.
                         let mut candidate = self.prepared.clone();
@@ -621,19 +667,20 @@ impl Local {
                 }
                 Ok(reply)
             }
-            "routines" if action == "runNow" => {
-                let started =
-                    schedules::service_with_host(path, service, data, &resume.sessions, now_ms())?;
-                let run = &started.response["run"];
-                self.routine_runs.push(schedules::RoutineClaim {
-                    run_id: run["id"].as_str().ok_or("request_failed")?.to_owned(),
-                    routine_id: run["routineId"]
-                        .as_str()
-                        .ok_or("request_failed")?
-                        .to_owned(),
-                });
-                notify(responses, service, started.notifications)?;
-                Ok(started.response)
+            "routines"
+                if action == "runNow"
+                    || (self.automation.has_runs()
+                        && matches!(
+                            action,
+                            "list"
+                                | "runs"
+                                | "readRunSession"
+                                | "cancelRun"
+                                | "markSeen"
+                                | "markAllSeen"
+                        )) =>
+            {
+                self.routine_action(path, resume, workspace, responses, data)
             }
             "reminders" | "routines" => {
                 let (result, events) =

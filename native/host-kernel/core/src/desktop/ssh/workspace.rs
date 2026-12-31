@@ -14,10 +14,13 @@
 //! never falls back to local host state, never exposes credentials or uncontracted paths, and
 //! never performs arbitrary RPC pass-through.
 
+pub mod dispatch;
+mod files;
 mod mentions;
 mod message;
 #[cfg(test)]
 mod parity_tests;
+mod permissions;
 mod requests;
 mod thread;
 
@@ -34,6 +37,7 @@ use crate::transport::session::{HOST_FS_FEATURE, LOAD_FEATURE, PortErrorCode, We
 
 use super::hub::{
     ALLOWED_REMOTE_TERMINAL_METHODS, HubError, HubEvent, HubRequestChannel, HubSnapshot, HubState,
+    RpcResponse,
 };
 use super::vault::{generate_uuid_v4, json_i64_opt, sanitize_diagnostic_text, utf16_len};
 use message::{
@@ -795,6 +799,13 @@ pub trait WorkspaceRpcChannel: Send + Sync {
         params: Value,
         timeout: Option<Duration>,
     ) -> Result<Value, HubError>;
+    fn media(&self, params: Value) -> Result<RpcResponse, HubError> {
+        self.request("media.read", params, None)
+            .map(RpcResponse::Json)
+    }
+    fn upload(&self, _method: &str, _params: Value, _bytes: Vec<u8>) -> Result<Value, HubError> {
+        Err(HubError::OperationRestricted("upload_unsupported"))
+    }
     fn notify(&self, method: &str, params: Value) -> Result<(), HubError>;
     fn terminal_request(
         &self,
@@ -824,6 +835,14 @@ impl WorkspaceRpcChannel for HubRequestChannel {
         timeout: Option<Duration>,
     ) -> Result<Value, HubError> {
         self.request_json(method, params, timeout)
+    }
+
+    fn media(&self, params: Value) -> Result<RpcResponse, HubError> {
+        HubRequestChannel::request(self, "media.read", params, None)
+    }
+
+    fn upload(&self, method: &str, params: Value, bytes: Vec<u8>) -> Result<Value, HubError> {
+        HubRequestChannel::upload(self, method, params, bytes)
     }
 
     fn notify(&self, method: &str, params: Value) -> Result<(), HubError> {
@@ -2424,7 +2443,7 @@ impl Workspace {
             resolved_project.as_deref(),
             self.host_platform,
             msg.text.len(),
-            &mut |method, params| self.rpc_request(method, params, None),
+            &mut |method, params, bytes| self.request_with_source(method, params, bytes),
         ) {
             Ok(s) => s,
             Err(code) => return fail_create(self, code),
@@ -2671,7 +2690,7 @@ impl Workspace {
             attachment_project.as_deref(),
             self.host_platform,
             msg.text.len(),
-            &mut |method, params| self.rpc_request(method, params, None),
+            &mut |method, params, bytes| self.request_with_source(method, params, bytes),
         ) {
             Ok(s) => s,
             Err(code) => {
@@ -2746,22 +2765,11 @@ impl Workspace {
                 self.frame_notification(json!({ "v": 1, "op": "error", "error": INVALID_REQUEST })),
             ];
         }
-        if obj.contains_key("answers") || obj.contains_key("fields") {
-            return vec![self.frame_notification(json!({
-                "v": 1,
-                "op": "failure",
-                "action": "choose",
-                "id": row_id,
-                "entry": entry,
-                "error": "permission_unsupported",
-            }))];
-        }
-        let Some(option_id) = obj.get("option").and_then(Value::as_str) else {
-            return vec![
-                self.frame_notification(json!({ "v": 1, "op": "error", "error": INVALID_REQUEST })),
-            ];
-        };
-        if parse_entry_id_str(option_id).is_err() {
+        if let Some(option) = obj.get("option")
+            && option
+                .as_str()
+                .is_none_or(|id| parse_entry_id_str(id).is_err())
+        {
             return vec![
                 self.frame_notification(json!({ "v": 1, "op": "error", "error": INVALID_REQUEST })),
             ];
@@ -2794,33 +2802,21 @@ impl Workspace {
                 "error": SESSION_NOT_STARTED,
             }))];
         };
-        let session_id = binding.replica.session_id().to_owned();
-        if let Err(code) = binding.replica.validate_choose(
-            entry,
-            request_id,
-            option_id,
-            binding_hash,
-            note.as_deref(),
-        ) {
-            return vec![self.frame_notification(json!({
-                "v": 1,
-                "op": "failure",
-                "action": "choose",
-                "id": row_id,
-                "entry": entry,
-                "error": code,
-            }))];
-        }
+        let params =
+            match binding
+                .replica
+                .choose(entry, request_id, obj, binding_hash, note.as_deref())
+            {
+                Ok(params) => params,
+                Err(code) => {
+                    return vec![self.frame_notification(json!({
+                        "v":1, "op":"failure", "action":"choose", "id":row_id,
+                        "entry":entry, "error":code,
+                    }))];
+                }
+            };
         if let Some(b) = self.rows.get_mut(&row_id) {
             b.replica.mark_permission_answered(request_id, entry);
-        }
-        let mut params = json!({
-            "sessionId": session_id,
-            "requestId": request_id,
-            "optionId": option_id,
-        });
-        if let Some(note_text) = note {
-            params["note"] = Value::String(note_text);
         }
         match self.rpc_request("permissions.respond", params, None) {
             Ok(_) => Vec::new(),
@@ -3034,7 +3030,7 @@ impl Workspace {
             attachment_project.as_deref(),
             self.host_platform,
             msg.text.len(),
-            &mut |method, params| self.rpc_request(method, params, None),
+            &mut |method, params, bytes| self.request_with_source(method, params, bytes),
         ) {
             Ok(s) => s,
             Err(code) => {
@@ -3642,7 +3638,7 @@ impl Workspace {
         let result = match service {
             "projects" => self.handle_projects_service(row_id, action, data),
             "sessions" => self.handle_sessions_service(row_id, action, data),
-            "files" => self.handle_files_service(action, data),
+            "files" => self.handle_files_service(row_id, action, data),
             "git" => self.handle_git_service(action, data),
             "search" => self.handle_search_service(action, data),
             "terminal" => self.handle_terminal_service(row_id, action, data),
@@ -4203,6 +4199,7 @@ impl Workspace {
 
     fn handle_files_service(
         &mut self,
+        row_id: usize,
         action: &str,
         data: &Map<String, Value>,
     ) -> Result<Value, &'static str> {
@@ -4216,6 +4213,9 @@ impl Workspace {
             .path
             .clone();
         match action {
+            "upload" | "create" | "rename" | "move" | "copy" | "write" | "saveCopy" => {
+                self.file_mutation(row_id, &project, action, data)
+            }
             "list" => {
                 check_allowed_keys(data, &["action", "project"])?;
                 if !self.watched_file_projects.contains(&project) {
@@ -4227,45 +4227,7 @@ impl Workspace {
                     self.rpc_request("files.list", json!({ "projectPath": project }), None)?;
                 Ok(listed)
             }
-            "read" => {
-                check_allowed_keys(data, &["action", "project", "path", "editor"])?;
-                let rel_path = data
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .ok_or(INVALID_REQUEST)?;
-                if !is_safe_relative_path(rel_path) {
-                    return Err(INVALID_PATH);
-                }
-                self.rpc_request(
-                    "files.read",
-                    json!({ "projectPath": project, "path": rel_path }),
-                    None,
-                )
-            }
-            "preview" => {
-                check_allowed_keys(data, &["action", "project", "path"])?;
-                let rel_path = data
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .ok_or(INVALID_REQUEST)?;
-                if !is_safe_relative_path(rel_path) {
-                    return Err(INVALID_PATH);
-                }
-                let res = self.rpc_request(
-                    "files.read",
-                    json!({ "projectPath": project, "path": rel_path }),
-                    None,
-                )?;
-                if res.get("kind").and_then(Value::as_str) == Some("media") {
-                    // Remote workspace never reads local disk bytes for inline image preview.
-                    return Ok(json!({
-                        "kind": "media",
-                        "path": rel_path,
-                        "reason": "unsupported",
-                    }));
-                }
-                Ok(res)
-            }
+            "read" | "probe" | "preview" => self.read_remote_file(&project, action, data),
             "unwatch" => {
                 check_allowed_keys(data, &["action", "project"])?;
                 if self.watched_file_projects.remove(&project) {
@@ -5925,6 +5887,17 @@ mod tests {
             (self.responder)(method, &params, false)
         }
 
+        fn upload(
+            &self,
+            method: &str,
+            mut params: Value,
+            bytes: Vec<u8>,
+        ) -> Result<Value, HubError> {
+            assert_eq!(params["source"], json!({}));
+            params["source"]["bytes"] = json!(bytes);
+            self.request(method, params, None)
+        }
+
         fn notify(&self, _method: &str, _params: Value) -> Result<(), HubError> {
             if !self.is_active() {
                 return Err(HubError::NotOnline);
@@ -6100,11 +6073,17 @@ mod tests {
                     "folders": ["src"],
                     "truncated": false
                 })),
+                "files.upload" => Ok(Value::Null),
+                "files.write" => Ok(
+                    json!({"size":2,"version":crate::desktop::account::store::sha256_hex(b"hi")}),
+                ),
                 "files.read" => {
                     if params["path"] == "logo.png" {
                         Ok(json!({ "kind": "media", "path": "logo.png" }))
                     } else {
-                        Ok(json!({ "kind": "text", "path": params["path"], "text": "# Remote\n" }))
+                        Ok(
+                            json!({ "kind": "text", "path": params["path"], "text": "# Remote\n","size":9,"editable":true,"version":"a".repeat(64) }),
+                        )
                     }
                 }
                 "git.status" => Ok(json!({
@@ -6439,7 +6418,14 @@ mod tests {
             Some("sess-linux-1")
         );
 
-        let choose = ws
+        let binding = open_sess.notifications[0].to_wire_value()["frame"]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["entry"] == "perm-1")
+            .unwrap()["binding"]
+            .clone();
+        let unsigned = ws
             .send(&json!({
                 "action": "send",
                 "workspaceId": opened.workspace_id,
@@ -6447,6 +6433,14 @@ mod tests {
                 "request": { "v": 1, "id": 1, "op": "choose", "entry": "perm-1", "request": "req-1", "option": "allow" }
             }))
             .unwrap();
+        assert_eq!(
+            unsigned.notifications[0].to_wire_value()["frame"]["error"],
+            "permission_request_mismatch"
+        );
+        let choose = ws.send(&json!({
+            "action":"send","workspaceId":opened.workspace_id,"generation":1,
+            "request":{"v":1,"id":1,"op":"choose","entry":"perm-1","request":"req-1","option":"allow","binding":binding}
+        })).unwrap();
         assert!(choose.notifications.is_empty());
 
         let prompt = ws
@@ -6537,6 +6531,79 @@ mod tests {
         assert_eq!(
             posix_on_win.notifications[0].to_wire_value()["frame"]["error"],
             INVALID_PATH
+        );
+    }
+
+    #[test]
+    fn remote_files_use_bound_rows_editor_contract_and_binary_uploads() {
+        let mut ws = Workspaces::new();
+        let ch = standard_linux_channel(1);
+        let opened = ws
+            .open_with_channel(
+                ch.clone(),
+                linux_caps("host-linux", false),
+                &json!({"action":"open","hostId":"host-linux","generation":1}),
+            )
+            .unwrap();
+        ws.send(
+            &json!({"action":"send","workspaceId":opened.workspace_id,"generation":1,
+            "request":{"v":1,"id":1,"op":"open","epoch":1,"session":"sess-linux-1"}}),
+        )
+        .unwrap();
+        let mut files = |id: usize, mut data: Value| {
+            data["project"] = json!("/home/alice/repo");
+            let response = ws
+                .send(
+                    &json!({"action":"send","workspaceId":opened.workspace_id,"generation":1,
+                "request":{"v":1,"id":id,"op":"service","service":"files","token":1,"data":data}}),
+                )
+                .unwrap();
+            response.notifications[0].to_wire_value()["frame"].clone()
+        };
+        ch.clear_calls();
+        let upload = json!({"action":"upload","folder":"src","name":"\u{4f60}\u{597d}.txt","dataBase64":"aGk="});
+        assert_eq!(files(2, upload.clone())["error"], OPERATION_RESTRICTED);
+        assert_eq!(
+            files(
+                1,
+                json!({"action":"upload","folder":"","name":"a","localPath":"C:\\a"})
+            )["error"],
+            OPERATION_RESTRICTED
+        );
+        assert_eq!(
+            files(
+                1,
+                json!({"action":"upload","folder":".git","name":"a","dataBase64":"aGk="})
+            )["error"],
+            INVALID_PATH
+        );
+        assert!(ch.calls().is_empty());
+        assert_eq!(
+            files(1, upload)["data"],
+            json!({"path":"src/\u{4f60}\u{597d}.txt","size":2})
+        );
+        assert_eq!(
+            ch.calls()[0].params,
+            json!({"projectPath":"/home/alice/repo","path":"src/\u{4f60}\u{597d}.txt","replace":false,"source":{"bytes":[104,105]}})
+        );
+        let editor = json!({"action":"preview","editor":true,"path":"README.md"});
+        assert_eq!(files(1, editor)["data"]["text"], "# Remote\n");
+        let probe = files(
+            1,
+            json!({"action":"probe","path":"README.md","editor":true}),
+        );
+        assert!(probe["data"].get("text").is_none());
+        let mut write = json!({"action":"write","path":"README.md","version":"b".repeat(64),"editor":true,"text":"hi"});
+        assert_eq!(files(1, write.clone())["error"], CONFLICT);
+        assert!(!ch.calls().iter().any(|call| call.method == "files.write"));
+        write["version"] = probe["data"]["version"].clone();
+        assert_eq!(files(1, write)["data"]["size"], 2);
+        assert_eq!(
+            files(
+                1,
+                json!({"action":"saveCopy","path":"src/demo.txt","editor":true,"text":"hi"})
+            )["data"]["path"],
+            "src/demo copy.txt"
         );
     }
 

@@ -511,6 +511,25 @@ pub struct InboundGate {
 }
 
 impl InboundGate {
+    /// External configuration changes must not let a formerly unauthenticated
+    /// entry keep accepting calls after the owner enables authentication.
+    pub fn current(
+        &self,
+        profile: &Path,
+        raw: &Value,
+        access: &crate::desktop::account::oauth::Access,
+    ) -> bool {
+        use crate::desktop::account::store::{AccountLoadState, read_account_state};
+        let AccountLoadState::SignedIn(account) = read_account_state(profile) else {
+            return false;
+        };
+        if !access.matches_account(&account.profile.id) {
+            return false;
+        }
+        matches!(preflight(profile,raw), Ok(InboundPreflight::Ready(now))
+            if self.entries == now.entries && self.config == now.config)
+    }
+
     pub fn config(&self) -> InboundConfig {
         self.config
     }
@@ -900,6 +919,13 @@ impl InboundConfig {
 
 pub fn preflight(profile: &Path, raw: &Value) -> Result<InboundPreflight, &'static str> {
     preflight_with_cipher(profile, raw, &SystemCredentialCipher)
+}
+
+/// A single connector owns all entries for this host. Leave the entire
+/// registration with the live service if any entry needs its policy engine.
+pub fn native_supported(profile: &Path, raw: &Value) -> bool {
+    matches!(preflight(profile, raw), Ok(InboundPreflight::Ready(_)))
+        && state::work::supported(profile).is_ok()
 }
 
 pub fn preflight_with_cipher(

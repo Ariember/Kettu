@@ -187,6 +187,7 @@ pub(super) enum WorkerInput {
         method: String,
         params: Value,
         timeout_ms: Option<u64>,
+        upload: Option<Vec<u8>>,
         waiter: Arc<RpcWaiter>,
     },
     CancelRpc {
@@ -673,7 +674,7 @@ struct ControlForwardTransport {
     host_id: String,
     generation: u64,
     inbox: Arc<WorkerInbox>,
-    next_stream: AtomicU64,
+    next_stream: Arc<AtomicU64>,
 }
 
 impl ForwardTransport for ControlForwardTransport {
@@ -753,6 +754,7 @@ struct WorkerRuntime {
     active_reader: Option<ActiveReader>,
     connect_waiters: Vec<Arc<ConnectWaiter>>,
     rpc_waiters: HashMap<i64, Arc<RpcWaiter>>,
+    next_stream: Arc<AtomicU64>,
     next_reconnect_at: Option<Instant>,
     consecutive_failures: u32,
     ever_connected: bool,
@@ -789,6 +791,7 @@ impl WorkerRuntime {
             active_reader: None,
             connect_waiters: Vec::new(),
             rpc_waiters: HashMap::new(),
+            next_stream: Arc::new(AtomicU64::new(1)),
             next_reconnect_at: None,
             consecutive_failures: 0,
             ever_connected: false,
@@ -993,6 +996,7 @@ impl WorkerRuntime {
                 method,
                 params,
                 timeout_ms,
+                upload,
                 waiter,
             } => {
                 let Some(engine_gen) = self.unmap_generation(generation) else {
@@ -1003,10 +1007,19 @@ impl WorkerRuntime {
                     return true;
                 };
                 let now_ms = self.now_ms();
-                match self
-                    .engine
-                    .send_request(engine_gen, caller_id, method, params, timeout_ms, now_ms)
-                {
+                let upload = if let Some(data) = upload {
+                    let Ok(id) = u32::try_from(self.next_stream.fetch_add(2, Ordering::Relaxed))
+                    else {
+                        waiter.resolve(Err(HubError::OperationRestricted("stream_id_exhausted")));
+                        return true;
+                    };
+                    Some((id, data))
+                } else {
+                    None
+                };
+                match self.engine.send_request_with_upload(
+                    engine_gen, caller_id, method, params, upload, timeout_ms, now_ms,
+                ) {
                     Ok(_) => {
                         self.rpc_waiters.insert(caller_id, waiter);
                         self.process_engine_outputs();
@@ -1679,7 +1692,7 @@ impl WorkerRuntime {
                         host_id: resolved_host_id.clone(),
                         generation: ext_gen,
                         inbox: Arc::clone(&self.inner.inbox),
-                        next_stream: AtomicU64::new(1),
+                        next_stream: Arc::clone(&self.next_stream),
                     });
                     let forwards =
                         Arc::new(ClientForwards::new(ClientForwardsOptions::new(transport)));

@@ -1,11 +1,15 @@
 //! One desktop connection survives any number of local sidecar lifetimes.
 //! Only the host thread touches the profile, SQLite, or the child pipes.
+mod automation;
 mod browser;
+mod cloud;
 mod listeners;
 mod remote;
 mod selection;
 mod services;
+mod tools;
 mod turns;
+mod webhooks;
 mod workspace;
 use super::super::Request;
 use super::*;
@@ -163,6 +167,9 @@ struct Local {
     draft_agents: HashMap<usize, Value>,
     lengths: HashMap<usize, usize>,
     turns: turns::Turns,
+    automation: automation::Automation,
+    cloud: cloud::Cloud,
+    webhooks: webhooks::Hooks,
     star: settings::star::Star,
     recovery_revision: u64,
     older: HashMap<usize, u64>,
@@ -226,6 +233,9 @@ impl Local {
             draft_agents: HashMap::new(),
             lengths: HashMap::new(),
             turns: turns::Turns::default(),
+            automation: Default::default(),
+            cloud: Default::default(),
+            webhooks: Default::default(),
             star: settings::star::Star::default(),
             recovery_revision: 0,
             older: HashMap::new(),
@@ -314,6 +324,9 @@ impl Local {
                 token,
                 data,
             } if *token != 0 => {
+                if *service == "account" && self.start_cloud_request(path, id, *token, data) {
+                    return Some(vec![]);
+                }
                 let frame =
                     crate::host::services::Frame::local(id, service, *token, || match *service {
                         "git" | "terminal" | "files" => {
@@ -447,6 +460,8 @@ enum Next {
     Hosts(remote::Message),
     Star,
     Turn(u64),
+    Tool(tools::Call),
+    Webhook(webhooks::Call),
     Tick,
     Activate,
 }
@@ -651,15 +666,25 @@ fn serve_profile(
                     ports.set_hot(false);
                 }
                 services.listener_status = listeners.as_ref().map(Listeners::market_status);
-                services.remote_ports.set([
-                    listeners.as_ref().map_or(0, Listeners::bound_port),
+                if services.turns.tool_ports().next().is_some() {
                     services
                         .listener_status
-                        .as_ref()
-                        .and_then(|s| s.external_http_port)
-                        .unwrap_or(0),
-                    services.direct.as_ref().map_or(0, Direct::bound_port),
-                ]);
+                        .get_or_insert_with(Default::default)
+                        .builtin_running = true;
+                }
+                services.remote_ports.set(
+                    [
+                        listeners.as_ref().map_or(0, Listeners::bound_port),
+                        services
+                            .listener_status
+                            .as_ref()
+                            .and_then(|s| s.external_http_port)
+                            .unwrap_or(0),
+                        services.direct.as_ref().map_or(0, Direct::bound_port),
+                    ]
+                    .into_iter()
+                    .chain(services.turns.tool_ports()),
+                );
                 if publish_agents {
                     let Some(response) = services
                         .agents
@@ -671,17 +696,41 @@ fn serve_profile(
                     emit(responses, response)?;
                     publish_agents = false;
                 }
-                if !handoff && !services.poll_deadlines(path, responses)? {
+                if !services.poll_cloud(path, responses, handoff)?
+                    || (!handoff
+                        && !services.poll_webhooks(path, &mut resume, &mut workspace, responses)?)
+                    || (!handoff
+                        && !services.poll_deadlines(
+                            path,
+                            &mut resume,
+                            &mut workspace,
+                            responses,
+                        )?)
+                {
                     handoff = true;
                 }
-                if handoff && !services.worktrees.has_active_setup() && !services.turns.busy() {
-                    break;
-                }
+                let scheduled = if handoff {
+                    services.stop_webhooks(path)?;
+                    if !services.worktrees.has_active_setup()
+                        && !services.turns.busy()
+                        && !services.cloud.busy()
+                        && !services.webhooks.busy()
+                    {
+                        break;
+                    }
+                    services.poll_active_routines()?
+                } else {
+                    services.wake.next()
+                };
                 let viewer_deadline = workspace.files.viewer_deadline(Instant::now());
                 let command = if let Some(command) = inbox.queued.pop_front() {
                     command
                 } else {
-                    let wake = if handoff { None } else { services.wake.next() };
+                    let wake = scheduled
+                        .into_iter()
+                        .chain(services.cloud.deadline().filter(|_| !handoff))
+                        .chain(services.webhooks.deadline())
+                        .min();
                     let ports = if handoff { None } else { listeners.as_mut() };
                     match next_command(
                         requests,
@@ -699,6 +748,28 @@ fn serve_profile(
                         Next::Hosts(event) => {
                             if let Some(hosts) = &mut services.hosts {
                                 hosts.changed(event, responses)?;
+                            }
+                            continue;
+                        }
+                        Next::Tool(call) => {
+                            call.dispatch(
+                                &mut services,
+                                path,
+                                &mut resume,
+                                &mut workspace,
+                                responses,
+                            );
+                            continue;
+                        }
+                        Next::Webhook(call) => {
+                            if !services.webhook_call(
+                                path,
+                                &mut resume,
+                                &mut workspace,
+                                responses,
+                                call,
+                            )? {
+                                handoff = true;
                             }
                             continue;
                         }
@@ -732,7 +803,10 @@ fn serve_profile(
                 if requests.is_closed() {
                     break;
                 }
+                let linked = matches!(&command.request, Request::Service {service:"sessions", data, ..}
+                    if data["action"] == "openLinked" && data["sessionId"].as_str().is_some_and(|id| services.turns.interactive_job(id)));
                 if handoff
+                    && !linked
                     && !matches!(
                         command.request,
                         Request::Service {
@@ -763,6 +837,8 @@ fn serve_profile(
                     }
                 }
             }
+            services.cloud.close()?;
+            services.webhooks.shutdown(path)?;
             services.star.close();
             services.turns.shutdown()?;
             resume.validate_browser_focus();
@@ -799,6 +875,7 @@ fn serve_profile(
                 resume.direct = Some(direct.handoff(&mut direct_relays)?);
             }
             resume.account = account::take_resume(path);
+            services.include_queued_runs(path)?;
             resume.routine_runs = services.routine_runs;
             schedules::clear_runtime_state(path);
             kettu_host_core::desktop::jobs::clear_profile_state(path);
