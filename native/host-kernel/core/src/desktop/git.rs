@@ -1,26 +1,75 @@
 //! Local Git operations bound to the repository and entries shown in a desktop row.
+mod advanced;
 mod command;
 mod diff;
+mod discussions;
+mod drafts;
+mod failure;
+mod history;
+mod pr;
+mod preferences;
+mod references;
+mod repositories;
 mod selected;
 mod stash;
 mod status;
 mod switch;
+mod sync;
+#[cfg(test)]
+mod tests;
+mod view;
 mod workspace;
 
 use command::run;
+use failure::Failure;
 use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
+use view::View;
 
 fn safe_text(text: &str) -> bool {
     !text
         .chars()
         .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-        && super::files::redact_log_text(text) == text
+        && redact(text) == text
 }
 
+fn redact(text: &str) -> String {
+    super::files::redact_log_text(text)
+}
+
+fn is_oid(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn fields(data: &Value, required: &[&str], optional: &[&str]) -> Result<(), &'static str> {
+    exact_fields(data, &["action", "project", "version"], required, optional)
+}
+
+fn exact_fields(
+    data: &Value,
+    base: &[&str],
+    required: &[&str],
+    optional: &[&str],
+) -> Result<(), &'static str> {
+    let map = data.as_object().ok_or(INVALID)?;
+    if base.iter().chain(required).all(|&k| map.contains_key(k))
+        && map.keys().all(|k| {
+            [base, required, optional]
+                .iter()
+                .any(|set| set.contains(&k.as_str()))
+        })
+    {
+        Ok(())
+    } else {
+        Err(INVALID)
+    }
+}
+
+const INVALID: &str = "invalid_request";
+const RESTRICTED: &str = "operation_restricted";
 const HOST: &str = "needs_host";
 type Emit = Arc<dyn Fn(usize, Value) + Send + Sync>;
 
@@ -118,78 +167,6 @@ struct WritePlan {
     stdin: Option<Vec<u8>>,
 }
 
-struct View {
-    watch: Watch,
-    root: PathBuf,
-    status: Value,
-    branches: Option<Value>,
-    stashes: Option<Value>,
-}
-
-impl View {
-    fn resume(&self) -> Value {
-        let watch = &self.watch;
-        let status = &self.status;
-        let mut seed = json!({"id":watch.id,"project":watch.project,"version":watch.version,
-            "kind":status["kind"],"branch":status["branch"],"oid":status["oid"],
-            "operation":status["operation"],"files":status["files"]});
-        if let Some(list) = &self.branches {
-            seed["branches"] = list["branches"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|b| b["selectable"] == true)
-                .map(|b| b["name"].clone())
-                .collect();
-            seed["remotes"] = list["remotes"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|r| r["name"].clone())
-                .collect();
-        }
-        if let Some(list) = &self.stashes {
-            seed["stashes"] = list["entries"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|s| json!([s["ref"], s["oid"]]))
-                .collect();
-        }
-        seed
-    }
-
-    fn prepare(
-        &self,
-        root: &Path,
-        action: &str,
-        data: &Value,
-    ) -> Result<command::PreparedWrite, &'static str> {
-        let old = &self.status;
-        let allow_blocked = action == "stashDrop";
-        if !writable(old, allow_blocked) || root.canonicalize().ok().as_ref() != Some(&self.root) {
-            return Err("operation_restricted");
-        }
-        let fresh = status::status(root)?;
-        if !writable(&fresh, allow_blocked)
-            || ["oid", "branch", "detached"]
-                .iter()
-                .any(|&k| old[k] != fresh[k])
-        {
-            return Err("operation_restricted");
-        }
-        let plan = match action {
-            "commit" | "discard" => selected::prepare(root, data, old, &fresh)?,
-            "switch" => switch::prepare(root, data, &fresh, self.branches.as_ref())?,
-            "stashPush" | "stashApply" | "stashPop" | "stashDrop" => {
-                stash::prepare(root, data, old, &fresh, self.stashes.as_ref())?
-            }
-            _ => return Err(HOST),
-        };
-        command::prepare_write(root, plan)
-    }
-}
-
 fn writable(status: &Value, allow_blocked: bool) -> bool {
     status["kind"] == "repo"
         && status["workspacePrefix"].is_null()
@@ -200,6 +177,9 @@ pub struct Git {
     emit: Emit,
     view: Option<View>,
     workspace: Option<Watch>,
+    failure: Option<Failure>,
+    references: references::References,
+    draft: Option<Value>,
 }
 
 impl Git {
@@ -208,12 +188,19 @@ impl Git {
             emit: Arc::new(emit),
             view: None,
             workspace: None,
+            failure: None,
+            references: references::References::default(),
+            draft: None,
         }
     }
 
     pub fn detach(&mut self, id: usize) {
         if self.view.as_ref().is_some_and(|v| v.watch.id == id) {
-            self.view = None
+            self.view = None;
+            self.draft = None;
+        }
+        if self.failure.as_ref().is_some_and(|log| log.id == id) {
+            self.failure = None;
         }
         if self.workspace.as_ref().is_some_and(|w| w.id == id) {
             self.workspace = None
@@ -227,6 +214,9 @@ impl Git {
         }
         if let Some(watch) = &self.workspace {
             seed["workspace"] = json!({"id":watch.id,"project":watch.project});
+        }
+        if let Some(draft) = &self.draft {
+            seed["draft"] = draft.clone();
         }
         (self.workspace.is_some() || self.view.is_some()).then_some(seed)
     }
@@ -258,12 +248,18 @@ impl Git {
             .view
             .as_ref()
             .is_some_and(|v| v.watch.project == data["project"]);
-        let result = write.execute();
+        let result = write.execute_logged();
         if affected {
             self.invalidate();
         }
-        if result.is_err() {
-            return Ok(failed());
+        if let Err(log) = result {
+            let local = failure::conflict(&log).is_some();
+            let dirty = ["tracked", "untracked"]
+                .into_iter()
+                .any(|k| fresh[k].as_u64().is_some_and(|n| n > 0));
+            return Ok(
+                json!({"ok":false,"kind":if local {"localChanges"} else {"failed"},"suggestWorktree":local||dirty}),
+            );
         }
         // The switch may have landed even if reading its result fails. Never replay it.
         let after = workspace::workspace(root, profile).map_err(|_| "request_failed")?;
@@ -284,117 +280,406 @@ impl Git {
         token: u32,
         data: &Value,
     ) -> Result<Value, &'static str> {
-        let action = data["action"].as_str().ok_or(HOST)?;
-        let count = data.as_object().ok_or(HOST)?.len();
+        self.handle_scoped(profile, root, root, id, token, data)
+    }
+
+    pub fn handle_scoped(
+        &mut self,
+        profile: &Path,
+        base: &Path,
+        root: &Path,
+        id: usize,
+        token: u32,
+        data: &Value,
+    ) -> Result<Value, &'static str> {
+        let action = data["action"].as_str().ok_or(INVALID)?;
         if data["project"].as_str() != root.to_str()
             || !root.is_absolute()
+            || !base.is_absolute()
             || token == 0
-            || data.get("handle").is_some()
         {
-            return Err(HOST);
+            return Err(INVALID);
         }
-        match (action, count) {
-            ("workspace", 2) => {
+        self.draft = None;
+        let base_fields = &["action", "project"];
+        match action {
+            "workspace" => {
+                exact_fields(data, base_fields, &[], &[])?;
                 let watch = Watch::start(root, id, token, true, self.emit.clone())?;
                 let result = workspace::workspace(root, profile)?;
                 self.workspace = Some(watch);
                 return Ok(result);
             }
-            ("workspaceBranches", 2) => return workspace::branches(root),
-            ("workspaceSwitch", 4) => return self.workspace_switch(profile, root, data),
-            ("status", 2) => {
-                let watch = Watch::start(root, id, token, false, self.emit.clone())?;
-                let result = status::status(root)?;
-                if result["workspacePrefix"]
-                    .as_str()
-                    .is_some_and(|v| !v.is_empty())
-                {
-                    return Err(HOST);
+            "workspaceBranches" => {
+                exact_fields(data, base_fields, &[], &["repo"])?;
+                if let Some(repo) = data.get("repo") {
+                    let path = Path::new(repo.as_str().ok_or(INVALID)?);
+                    if path != root {
+                        let mut repos = repositories::Repositories::default();
+                        let status = status::status(root)?;
+                        let list = repos.handle(
+                            profile,
+                            base,
+                            root,
+                            &status,
+                            &json!({"project":root,"action":"repositories","version":token}),
+                            |_| {},
+                        )?;
+                        for entry in list["repositories"].as_array().into_iter().flatten() {
+                            if let Some(handle) = entry["handle"].as_str() {
+                                let actual = repos.resolve(profile, base, root, handle)?;
+                                if actual == path {
+                                    return workspace::branches(&actual);
+                                }
+                            }
+                        }
+                        return Err(RESTRICTED);
+                    }
                 }
-                self.view = Some(View {
-                    watch,
-                    root: root.canonicalize().map_err(|_| HOST)?,
-                    status: result.clone(),
-                    branches: None,
-                    stashes: None,
-                });
+                return workspace::branches(root);
+            }
+            "workspaceSwitch" => return self.workspace_switch(profile, root, data),
+            "workspaceTemplate" => {
+                exact_fields(data, base_fields, &["branchTemplate"], &[])?;
+                return preferences::template(profile, root, data);
+            }
+            "avatarUrl" => return self.references.avatar(root, data, None),
+            "searchReferences" => return self.search(profile, base, root, id, token, data),
+            "status" => {
+                exact_fields(data, base_fields, &[], &[])?;
+                self.view = None;
+                if self
+                    .failure
+                    .as_ref()
+                    .is_some_and(|s| s.id != id || s.project != root)
+                {
+                    self.failure = None;
+                }
+                let watch = Watch::start(root, id, token, false, self.emit.clone())?;
+                let view = View::new(watch, root)?;
+                let result = view.main.status.clone();
+                self.view = Some(view);
                 return Ok(result);
             }
-            ("repositories" | "branches" | "stashes", 3)
-            | ("diff", 5)
-            | (
-                "commit" | "discard" | "switch" | "stashPush" | "stashApply" | "stashPop"
-                | "stashDrop",
-                _,
-            ) => {}
-            _ => return Err(HOST),
+            _ => {}
         }
-        let view = self.view.as_mut().ok_or("invalid_request")?;
-        if view.watch.id != id
-            || view.watch.project != data["project"]
-            || data["version"] != view.watch.version
-        {
-            return Err("invalid_request");
-        }
+        let view = self
+            .view
+            .as_mut()
+            .filter(|view| {
+                view.watch.id == id
+                    && view.watch.project == data["project"]
+                    && view.watch.version == data["version"]
+            })
+            .ok_or(INVALID)?;
         match action {
-            "repositories" => repositories(root, &view.status),
-            "branches" | "stashes" if view.status["kind"] != "repo" => Err("invalid_request"),
-            "branches" => {
-                let list = switch::branches(root)?;
-                view.branches = Some(list.clone());
-                Ok(list)
-            }
-            "stashes" => {
-                let list = stash::list(root)?;
-                view.stashes = Some(list.clone());
-                Ok(list)
-            }
-            "diff" => {
-                if data.get("oid") != Some(&Value::Null) {
-                    return Err(HOST);
-                }
-                let path = data["path"].as_str().ok_or("invalid_request")?;
-                let file = view.status["files"]
-                    .as_array()
-                    .and_then(|items| items.iter().find(|f| f["path"] == path))
-                    .ok_or("invalid_request")?;
-                diff::diff(root, file)
-            }
-            _ => {
-                let write = match view.prepare(root, action, data) {
-                    Err("operation_restricted") => {
-                        self.invalidate();
-                        return Err("operation_restricted");
-                    }
-                    result => result?,
+            "repositories" | "rescanRepositories" | "deepScanRepositories" | "addRepository" => {
+                let result = view.repos.handle(
+                    profile,
+                    base,
+                    root,
+                    &view.main.status,
+                    data,
+                    |progress| (self.emit)(id, progress),
+                )?;
+                let payload = if matches!(action, "deepScanRepositories" | "addRepository") {
+                    &result["repositories"]
+                } else {
+                    &result
                 };
-                // Consume the exact row/version before dispatch, including on command failure.
-                self.view = None;
-                write.execute()?;
-                Ok(json!({"kind":"done"}))
+                if let Some(entries) = payload["repositories"].as_array() {
+                    if view
+                        .active
+                        .as_ref()
+                        .is_some_and(|s| !entries.iter().any(|e| e["handle"] == s.handle))
+                    {
+                        view.active = None;
+                    }
+                    view.entries = payload["repositories"].clone();
+                }
+                return Ok(result);
             }
+            "cancelDeepScan" => {
+                fields(data, &[], &["scanId"])?;
+                if data
+                    .get("scanId")
+                    .is_some_and(|s| !s.as_str().is_some_and(valid_scan_id))
+                {
+                    return Err(INVALID);
+                }
+                if base != root {
+                    return Err(RESTRICTED);
+                }
+                return Ok(json!({"cancelled":false}));
+            }
+            "subrepoStatus" => {
+                fields(data, &["handle"], &[])?;
+                return view.subrepo(
+                    profile,
+                    base,
+                    root,
+                    data["handle"].as_str().ok_or(INVALID)?,
+                    self.emit.clone(),
+                );
+            }
+            _ => {}
         }
+        let handle = match data.get("handle") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(handle)) => Some(handle.as_str()),
+            _ => return Err(INVALID),
+        };
+        if handle.is_none() && matches!(action, "subrepoDetails" | "subrepoDiff") {
+            return Err(INVALID);
+        }
+        let repo = view.target(profile, base, root, handle)?;
+        let mut request;
+        let data = if data.get("handle").is_some() {
+            request = data.clone();
+            request.as_object_mut().ok_or(INVALID)?.remove("handle");
+            request["project"] = json!(repo.root);
+            request["action"] = json!(match action {
+                "subrepoDetails" => "details",
+                "subrepoDiff" => "diff",
+                a => a,
+            });
+            &request
+        } else {
+            data
+        };
+        let path = &repo.root;
+
+        let result = match action {
+            "branches" | "stashes" => return repo.list(action, data),
+            "details" | "subrepoDetails" | "graph" | "incoming" => {
+                if repo.status["kind"] != "repo" {
+                    return Err(INVALID);
+                }
+                return repo.history.read(path, &repo.status, data);
+            }
+            "cancelGraph" => {
+                fields(data, &["requestId"], &[])?;
+                if !data["requestId"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty() && s.encode_utf16().count() <= 128)
+                {
+                    return Err(INVALID);
+                }
+                return Ok(json!({"cancelled":false}));
+            }
+            "commitAvatar" => {
+                return self
+                    .references
+                    .avatar(path, data, Some(&repo.history.avatars));
+            }
+            "failureLog" => return Failure::page(self.failure.as_ref(), id, root, path, data),
+            "diff" | "subrepoDiff" | "setEncoding" => {
+                let edit = action == "setEncoding";
+                if edit {
+                    fields(data, &["path", "encoding"], &["oid"])?;
+                } else {
+                    fields(data, &["path", "oid"], &[])?;
+                }
+                let (file, oid) = repo.file(data)?;
+                let name = data["path"].as_str().ok_or(INVALID)?;
+                let store = preferences::EncodingStore::open(profile, base, root, path, name)?;
+                if !edit {
+                    return diff::preview(path, file, oid, store.choice());
+                }
+                let enc = match &data["encoding"] {
+                    Value::Null => None,
+                    Value::String(s) if diff::valid_encoding(s) => Some(s.as_str()),
+                    _ => return Err(INVALID),
+                };
+                let insisted = enc.is_some_and(|encoding| diff::insisted(path, name, encoding));
+                return store.set(enc, insisted);
+            }
+            "pushTags" => {
+                repo.remote_config.verify(path)?;
+                return sync::push_tags(path, data, &repo.status, repo.branches.as_ref());
+            }
+            "commitMessage" | "prDraft" => {
+                if action == "prDraft"
+                    && !repo.pr.allows_base(data["base"].as_str().ok_or(INVALID)?)
+                {
+                    return Err(RESTRICTED);
+                }
+                let mut context = drafts::context(path, &repo.status, data)?;
+                drafts::sanitize(&mut context);
+                // Only generation belongs to the configured agent. This private
+                // seed is bound to the exact request and never sent to the UI.
+                let draft = json!({"action":action,"token":token,"root":path,"paths":data["paths"],"base":data["base"],"context":context});
+                if serde_json::to_vec(&draft).is_ok_and(|buf| buf.len() <= 1024 * 1024) {
+                    self.draft = Some(draft);
+                }
+                return Err(HOST);
+            }
+            "pr" | "mergeOptions" => return repo.pr.handle(path, &repo.status, data),
+            "prDiscussions" | "replyPrDiscussion" | "resolvePrDiscussion" | "prFiles" => {
+                if matches!(action, "replyPrDiscussion" | "resolvePrDiscussion") {
+                    repo.verify_discussion_target()?;
+                }
+                return discussions::handle(path, &repo.status, repo.pr.url(), data);
+            }
+            "mergePr" | "createPr" | "publishRepo" => {
+                self.failure = None;
+                repo.remote_config
+                    .verify(path)
+                    .and_then(|()| repo.pr.handle(path, &repo.status, data))
+            }
+            "commit" | "discard" | "switch" | "stashPush" | "stashApply" | "stashPop"
+            | "stashDrop" | "fetch" | "pull" | "push" | "publishBranch" | "init" | "amend"
+            | "createBranch" | "createTag" | "cherryPick" | "revert" | "continueOperation"
+            | "abortOperation" => match repo.prepare(action, data) {
+                Ok(write) => match write.execute_logged() {
+                    Ok(()) => Ok(json!({"kind":"done"})),
+                    Err(log) => {
+                        self.failure = Failure::new(id, root, path, action, &log);
+                        if matches!(action, "pull" | "switch")
+                            && let Some(conflict) = failure::conflict(&log)
+                        {
+                            Ok(conflict)
+                        } else if matches!(action, "cherryPick" | "revert" | "continueOperation") {
+                            advanced::finish_failed(path, data, &log)
+                        } else {
+                            Err("request_failed")
+                        }
+                    }
+                },
+                Err(reason) => Err(reason),
+            },
+            _ => return Err(INVALID),
+        };
+        // There is no other writer on this worker. Retire the exact capability
+        // on both success and failure, before the next queued request runs.
+        if matches!(result, Err(HOST | INVALID)) {
+            return result;
+        }
+        if result.is_ok() {
+            self.failure = None;
+        }
+        if handle.is_some() {
+            view.active = None;
+            if result == Err(RESTRICTED) {
+                (self.emit)(
+                    id,
+                    json!({"action":"subrepoChanged","project":root,"version":view.watch.version,"handle":handle}),
+                );
+            }
+        } else if result == Err(RESTRICTED) {
+            self.invalidate();
+        } else {
+            self.view = None;
+        }
+        result
+    }
+
+    fn search(
+        &mut self,
+        profile: &Path,
+        base: &Path,
+        root: &Path,
+        id: usize,
+        token: u32,
+        data: &Value,
+    ) -> Result<Value, &'static str> {
+        let mut authorized = Vec::new();
+        if let Some(view) = self
+            .view
+            .as_ref()
+            .filter(|v| v.watch.id == id && v.watch.project == data["project"])
+        {
+            if let Some(sub) = &view.active
+                && data["handle"] == sub.handle
+            {
+                view.repos.resolve(profile, base, root, &sub.handle)?;
+                authorized.push(sub.repo.status["remote"]["github"].clone());
+            }
+            authorized.push(view.main.status["remote"]["github"].clone());
+            authorized.extend(view.repos.github_repos());
+        }
+        if !authorized.iter().any(Value::is_object) {
+            let mut repos = repositories::Repositories::default();
+            let status = status::status(root)?;
+            authorized.push(status["remote"]["github"].clone());
+            repos.handle(
+                profile,
+                base,
+                root,
+                &status,
+                &json!({"action":"repositories","project":root,"version":token}),
+                |_| {},
+            )?;
+            authorized.extend(repos.github_repos());
+        }
+        self.references.search(root, data, &authorized)
     }
 }
 
-fn repositories(root: &Path, status: &Value) -> Result<Value, &'static str> {
-    let is_repo = status["kind"] == "repo";
-    let mut entries = vec![];
-    if is_repo {
-        let name = root
-            .file_name()
-            .and_then(|v| v.to_str())
-            .filter(|s| safe_text(s))
-            .ok_or(HOST)?;
-        let upstream = &status["upstream"];
-        let changed = status["files"].as_array().ok_or(HOST)?.len() as u64
-            + status["omitted"].as_u64().ok_or(HOST)?;
-        entries.push(json!({
-            "handle":null,"name":name,"location":null,"source":"root","isRoot":true,
-            "branch":status["branch"],"upstream":upstream["name"],
-            "ahead":upstream["ahead"].as_u64().unwrap_or(0),"behind":upstream["behind"].as_u64().unwrap_or(0),
-            "changed":changed,"unborn":status["oid"].is_null(),"failed":false,"github":status["remote"]["github"],
-        }));
+fn valid_scan_id(id: &str) -> bool {
+    (1..=80).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+// A cancellation can overtake its own read only. The broker still serializes
+// requests that could change the row binding or transfer profile ownership.
+#[derive(Default)]
+pub struct Cancellation(Arc<std::sync::atomic::AtomicU8>);
+
+impl Cancellation {
+    pub fn cancel(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.0
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
-    Ok(json!({"rootIsRepo":is_repo,"showSwitcher":false,"repositories":entries,"omitted":0}))
+
+    pub fn run(
+        &self,
+        data: &Value,
+        read: impl FnOnce() -> Result<Value, &'static str>,
+    ) -> Result<Value, &'static str> {
+        let result = command::cancellable(self.0.clone(), read);
+        if self.0.load(std::sync::atomic::Ordering::Acquire) == 1
+            && data["action"] == "graph"
+            && !matches!(result, Err(INVALID | RESTRICTED))
+        {
+            return Ok(
+                json!({"commits":[],"headOid":null,"currentBranch":null,"detached":false,
+                "hasMore":false,"nextSkip":data["skip"].as_u64().unwrap_or(0),"omitted":0,"cancelled":true}),
+            );
+        }
+        result
+    }
+
+    pub fn matches(request: &Value, other: &Value) -> bool {
+        if !request["version"]
+            .as_u64()
+            .is_some_and(|v| v > 0 && v <= u32::MAX as u64)
+            || !request["project"].is_string()
+            || request["version"] != other["version"]
+            || request["project"] != other["project"]
+            || request["handle"] != other["handle"]
+        {
+            return false;
+        }
+        match (request["action"].as_str(), other["action"].as_str()) {
+            (Some("graph"), Some("cancelGraph")) => {
+                request["requestId"]
+                    .as_str()
+                    .is_some_and(|v| !v.is_empty() && v.encode_utf16().count() <= 128)
+                    && request["requestId"] == other["requestId"]
+                    && fields(other, &["requestId"], &["handle"]).is_ok()
+            }
+            (Some("deepScanRepositories"), Some("cancelDeepScan")) => {
+                fields(other, &[], &["scanId"]).is_ok()
+                    && other.get("scanId").is_none_or(|id| {
+                        id.as_str().is_some_and(valid_scan_id) && request.get("scanId") == Some(id)
+                    })
+            }
+            _ => false,
+        }
+    }
 }

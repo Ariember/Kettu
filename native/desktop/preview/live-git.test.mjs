@@ -272,6 +272,18 @@ export async function verifyLiveGit(GitService) {
       emit: (id, data) => events.push([id, data]),
     },
     {
+      writer: {
+        async writeGitCommitMessage(root, context) {
+          assert.equal(root, project)
+          assert.equal(context.diff, 'native change')
+          return 'native message token=hidden-secret'
+        },
+        async writeGitPullRequestDraft(root, context) {
+          assert.equal(root, project)
+          assert.equal(context.base, 'main')
+          return { title: 'Native draft', body: 'token=hidden-secret' }
+        },
+      },
       avatarFetch: async (url, init) => {
         avatarFetches.push([url, init])
         return new Response(globalThis.Buffer.from(avatarPngBase64, 'base64'), {
@@ -481,6 +493,32 @@ export async function verifyLiveGit(GitService) {
   await service.restoreGit({ view })
   assert.deepEqual(service.sleepGit().view, { id: 7, project, version: restoredVersion })
   assert.equal((await send({ ...diff, version: restoredVersion })).kind, 'text')
+  const nativeMessage = {
+    action: 'commitMessage',
+    project,
+    version: restoredVersion,
+    paths: ['new.txt'],
+  }
+  const seed = {
+    action: 'commitMessage',
+    root: project,
+    paths: nativeMessage.paths,
+    context: { files: [], diff: 'native change', omitted: 0, recent: [], own: [] },
+  }
+  await service.restoreGit({ view, draft: { ...seed, token: token + 1 } })
+  const generated = await send(nativeMessage)
+  assert.match(generated.message, /^native message/)
+  assert(!generated.message.includes('hidden-secret'))
+  assert.equal(count('git.commitMessage'), 0)
+  await send(nativeMessage)
+  assert.equal(count('git.commitMessage'), 1)
+  await service.restoreGit({ view, draft: { ...seed, token: token + 1, paths: ['other.txt'] } })
+  await send(nativeMessage)
+  assert.equal(count('git.commitMessage'), 2)
+  await service.restoreGit({ view, draft: { ...seed, token: token + 2 } })
+  await send({ ...diff, version: restoredVersion })
+  await send(nativeMessage)
+  assert.equal(count('git.commitMessage'), 3)
   await service.restoreGit({ view: { ...view, branches: [], stashes: [] } })
   await invalid({ ...change, version: restoredVersion })
   const applyRestored = {
@@ -1378,7 +1416,7 @@ export async function verifyLiveGit(GitService) {
 
   // Open PR projects canonicalUrl safely; merged PR strips Checks and Review.
   current = remoteStatus
-  await load()
+  const prOpenStatus = await load()
   const prOpenVer = token
   currentPr = {
     provider: 'github',
@@ -1494,6 +1532,38 @@ export async function verifyLiveGit(GitService) {
     }),
     { code: 'operation_restricted' },
   )
+  // A wake does not make a network request. The next merge rechecks the URL,
+  // base, head and available methods before the provider can be called.
+  const mergeSeed = {
+    url: prView.canonicalUrl,
+    merge: { base: 'main', headOid: oid, methods: ['squash'] },
+  }
+  const restoreOpen = (openPr) =>
+    service.restoreGit({ view: { ...prOpenStatus, project, version: prOpenVer, id: 7, openPr } })
+  const confirmedMerge = {
+    action: 'mergePr',
+    project,
+    version: prOpenVer,
+    confirmed: true,
+    headOid: oid,
+    base: 'main',
+    method: 'squash',
+  }
+  const oldCalls = count('git.currentPullRequest')
+  const oldMerges = count('git.mergePullRequest')
+  await restoreOpen({ ...mergeSeed, url: 'https://github.com/octo/kettu/pull/7' })
+  assert.equal(count('git.currentPullRequest'), oldCalls)
+  await assert.rejects(send(confirmedMerge), { code: 'operation_restricted' })
+  assert.equal(count('git.currentPullRequest'), oldCalls + 1)
+  await restoreOpen({ ...mergeSeed, merge: { ...mergeSeed.merge, headOid: graphOid } })
+  await assert.rejects(send(confirmedMerge), { code: 'operation_restricted' })
+  await restoreOpen(mergeSeed)
+  await assert.rejects(send({ ...confirmedMerge, method: 'rebase' }), {
+    code: 'operation_restricted',
+  })
+  assert.equal(count('git.mergePullRequest'), oldMerges)
+  await restoreOpen(mergeSeed)
+
   // Structured MergeFailure maps cleanly to { kind: 'failed', reason, blocker }.
   mergePrHandler = async () => {
     const err = new Error('blocked ' + privateField)
@@ -1585,7 +1655,7 @@ export async function verifyLiveGit(GitService) {
     headRef: 'feature',
   }
   current = prReadyStatus
-  await load()
+  const readySnapshot = await load()
   const readyVer = token
   const readyPr = await send({ action: 'pr', project, version: readyVer })
   assert.equal(readyPr.kind, 'none')
@@ -1676,6 +1746,34 @@ export async function verifyLiveGit(GitService) {
     send({ action: 'prDraft', project, version: readyVer, base: 'nonexistent' }),
     { code: 'operation_restricted' },
   )
+
+  // A native draft must not turn rehydration into a new PR confirmation.
+  await service.restoreGit({
+    view: {
+      ...readySnapshot,
+      id: 7,
+      project,
+      version: readyVer,
+      createPr: {
+        expected: expectedTarget,
+        bases: ['main', 'unlisted'],
+        token: readyPr.confirmToken,
+      },
+    },
+    draft: {
+      action: 'prDraft',
+      token: token + 1,
+      root: project,
+      base: 'main',
+      context: { branch: current.head.branch, base: 'main', commits: [], files: [] },
+    },
+  })
+  const nativeDraft = await send({ action: 'prDraft', project, version: readyVer, base: 'main' })
+  assert.equal(nativeDraft.title, 'Native draft')
+  assert(!nativeDraft.body.includes('hidden-secret'))
+  await assert.rejects(send({ action: 'prDraft', project, version: readyVer, base: 'unlisted' }), {
+    code: 'operation_restricted',
+  })
 
   // Valid createPr passes upstream params and consumes single-use token when provided.
   let seenCreateParams = null
@@ -3000,6 +3098,16 @@ export async function verifyMultiRepo(GitService) {
   assert.equal(calls.at(-2)[0], 'git.status')
   assert.deepEqual(calls.at(-2)[1], { projectPath: childWeb, watcher: 'gpui-git-subrepo' })
 
+  await service.restoreGit({
+    view: {
+      ...emptySnap,
+      id: 1,
+      project: container,
+      version: containerVer,
+      handles: [[webHandle, childWeb]],
+      active: { ...subSnap, root: childWeb },
+    },
+  })
   const subDiff = await send({
     action: 'subrepoDiff',
     project: container,

@@ -4566,6 +4566,7 @@ name = "kettu-host-core"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "encoding_rs",
  "flate2",
  "getrandom 0.3.4",
  "libc",
@@ -4576,6 +4577,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "time",
  "unicode-segmentation",
  "unicode-width",

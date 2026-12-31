@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use crate::git::parse_status_snapshot;
 
 const NEEDS_HOST: &str = "needs_host";
-const DEFAULT_BRANCH_TEMPLATE: &str = "kettu/{slug}";
+pub(super) const DEFAULT_BRANCH_TEMPLATE: &str = "kettu/{slug}";
 const FINGERPRINT_FILES: usize = 1_000;
 const LIST_BUDGET: isize = 512 * 1024;
 
@@ -748,7 +748,7 @@ fn parse_projects_for_prefs(
     })
 }
 
-fn safe_symlink_meta(path: &Path) -> Result<Option<Metadata>, &'static str> {
+pub(super) fn safe_symlink_meta(path: &Path) -> Result<Option<Metadata>, &'static str> {
     match fs::symlink_metadata(path) {
         Ok(meta) if is_symlink_or_reparse(&meta) => Err(NEEDS_HOST),
         Ok(meta) => Ok(Some(meta)),
@@ -757,7 +757,7 @@ fn safe_symlink_meta(path: &Path) -> Result<Option<Metadata>, &'static str> {
     }
 }
 
-fn read_safe_json(path: &Path, max_bytes: usize) -> Result<Option<Value>, &'static str> {
+pub(super) fn read_safe_json(path: &Path, max_bytes: usize) -> Result<Option<Value>, &'static str> {
     let Some(meta) = safe_symlink_meta(path)? else {
         return Ok(None);
     };
@@ -867,7 +867,7 @@ fn is_absolute_path(value: &str, is_windows: bool) -> bool {
         || (b.len() >= 3 && b[0] == b'\\' && b[1] == b'\\' && b[2] != b'\\')
 }
 
-fn path_key(value: &str, is_windows: bool) -> String {
+pub(super) fn path_key(value: &str, is_windows: bool) -> String {
     if !is_windows {
         let joined = resolve_segments(value.split('/').filter(|s| !s.is_empty()), '/');
         return if value.starts_with('/') {

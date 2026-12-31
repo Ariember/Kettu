@@ -9305,6 +9305,13 @@ export class AgentHost {
         choiceOf: (file) => this.encodingChoice(p, file),
       }),
     )
+    return this.writeGitCommitMessage(projectPath, context)
+  }
+
+  async writeGitCommitMessage(
+    projectPath: string,
+    context: import('./git/commit-context').CommitContext,
+  ): Promise<string> {
     const dir = path.join(this.options.userDataPath, 'agent-reports')
     try {
       const { value } = await runHiddenLightTask({
@@ -9479,6 +9486,13 @@ export class AgentHost {
     base: string,
   ): Promise<{ title: string; body: string; agent?: string; fallbackFrom?: string }> {
     const context = await this.gitProjectCall(projectPath, (g, p) => g.pullRequestContext(p, base))
+    return this.writeGitPullRequestDraft(projectPath, context)
+  }
+
+  async writeGitPullRequestDraft(
+    projectPath: string,
+    context: import('./git/pull-request-context').PullRequestContext,
+  ): Promise<{ title: string; body: string; agent?: string; fallbackFrom?: string }> {
     const dir = path.join(this.options.userDataPath, 'agent-reports')
     try {
       const { target, value, fallback } = await runHiddenLightTask({

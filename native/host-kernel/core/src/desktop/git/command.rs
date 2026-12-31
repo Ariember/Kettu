@@ -1,15 +1,21 @@
 //! Bounded Git command runner for desktop services.
 //!
-//! Runs a fixed allowlist of read-only Git invocations using an explicitly
-//! resolved native executable, `-C <root>`, disabled shell/pager/external-diff/
-//! textconv/hooks/fsmonitor/prompts/optional-locks, `CREATE_NO_WINDOW` on
-//! Windows, linked-worktree awareness, and bounded timeout and stdout size.
+//! Reads suppress hooks, prompts and network access. A separately validated
+//! write may enable the hooks, signing and transport of that specific verb.
 
+mod tools;
+pub(super) use tools::{avatar, forge};
+
+use std::cell::RefCell;
 use std::fs::{self, File, Metadata};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,6 +26,32 @@ const READ_CHUNK_BYTES: usize = 16 * 1024;
 const MAX_ANCESTOR_STEPS: usize = 64;
 const MAX_GITDIR_FILE_BYTES: u64 = 4_096;
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
+// The broker runs one request per worker. Keep cancellation scoped to this
+// stack so a later write can never inherit a cancelled read.
+thread_local! {
+    static CANCEL: RefCell<Option<Arc<AtomicU8>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn cancellable<T>(cancel: Arc<AtomicU8>, run: impl FnOnce() -> T) -> T {
+    let old = CANCEL.replace(Some(cancel));
+    let result = run();
+    finish_read();
+    CANCEL.set(old);
+    result
+}
+
+pub(super) fn cancelled() -> bool {
+    CANCEL.with_borrow(|v| v.as_ref().is_some_and(|v| v.load(Ordering::Acquire) == 1))
+}
+
+// Close the cancellation window before the first persistent scan change.
+pub(super) fn finish_read() -> bool {
+    CANCEL.with_borrow(|flag| {
+        flag.as_ref()
+            .is_none_or(|v| v.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire) != Err(1))
+    })
+}
 
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
@@ -70,6 +102,7 @@ const FIXED_CHILD_ENV: &[(&str, &str)] = &[
 
 const BASE_CONFIG_OVERRIDES: &[&str] = &[
     "core.fsmonitor=false",
+    "core.quotepath=false",
     "core.pager=cat",
     "core.hooksPath=/dev/null",
     "core.alternateRefsCommand=",
@@ -87,7 +120,40 @@ const BASE_CONFIG_OVERRIDES: &[&str] = &[
 /// unsupported, timed-out, oversized, non-UTF-8, or non-zero outcome returns
 /// `Err("needs_host")` so the caller delegates to the normal host service.
 pub(super) fn run(root: &Path, args: &[&str]) -> Result<String, &'static str> {
-    run_with_limits(root, args, COMMAND_TIMEOUT, MAX_STDOUT_BYTES)
+    if let ["check-ignore", "--", paths @ ..] = args {
+        if paths.is_empty()
+            || paths
+                .iter()
+                .any(|p| p.is_empty() || p.starts_with(':') || p.contains('\0'))
+        {
+            return Err(NEEDS_HOST);
+        }
+        let mut cmd = build_command(
+            root,
+            ArgPlan {
+                skip_config_overrides: false,
+                final_args: vec!["check-ignore".into(), "-z".into(), "--stdin".into()],
+            },
+        )?;
+        let input = paths.iter().flat_map(|s| s.bytes().chain([0])).collect();
+        let output = capture(&mut cmd, Some(input), COMMAND_TIMEOUT, MAX_STDOUT_BYTES)?;
+        return match output.status.code() {
+            Some(0 | 1) => String::from_utf8(output.stdout).map_err(|_| NEEDS_HOST),
+            _ => Err(NEEDS_HOST),
+        };
+    }
+    let timeout = match args.first() {
+        Some(&"ls-remote") => Duration::from_secs(15),
+        Some(&"log") if args.iter().any(|s| s.starts_with("-S")) => Duration::from_secs(90),
+        Some(&"log") => Duration::from_secs(30),
+        _ => COMMAND_TIMEOUT,
+    };
+    run_with_limits(root, args, timeout, MAX_STDOUT_BYTES)
+}
+
+pub(super) fn run_bytes(root: &Path, args: &[&str]) -> Result<Vec<u8>, &'static str> {
+    let mut cmd = build_command(root, validate_and_plan_args(args)?)?;
+    execute_bounded(&mut cmd, COMMAND_TIMEOUT, MAX_STDOUT_BYTES)
 }
 
 fn run_with_limits(
@@ -97,7 +163,7 @@ fn run_with_limits(
     max_stdout_bytes: usize,
 ) -> Result<String, &'static str> {
     let mut cmd = build_command(root, validate_and_plan_args(args)?)?;
-    execute_bounded(&mut cmd, timeout, max_stdout_bytes)
+    String::from_utf8(execute_bounded(&mut cmd, timeout, max_stdout_bytes)?).map_err(|_| NEEDS_HOST)
 }
 
 fn build_command(root: &Path, plan: ArgPlan) -> Result<Command, &'static str> {
@@ -115,6 +181,7 @@ fn build_command(root: &Path, plan: ArgPlan) -> Result<Command, &'static str> {
 
     let repo_dirs = resolve_repo_dirs(&effective_root)?;
     if !plan.skip_config_overrides
+        && plan.final_args.first().is_none_or(|s| s != "check-ignore")
         && let Some(dirs) = repo_dirs.as_ref()
     {
         ensure_safe_repo_config(dirs)?;
@@ -137,6 +204,16 @@ fn build_command(root: &Path, plan: ArgPlan) -> Result<Command, &'static str> {
     let safe_path = sanitize_path_env(&path_env, &excluded, is_windows);
 
     let mut cmd = Command::new(&git_exe);
+    let verb = plan
+        .final_args
+        .iter()
+        .find(|s| !s.starts_with('-'))
+        .map(String::as_str);
+    let network = matches!(verb, Some("fetch" | "pull" | "push" | "ls-remote"));
+    let hooks = matches!(
+        verb,
+        Some("commit" | "switch" | "cherry-pick" | "revert" | "push" | "pull")
+    );
     // Start git in its own directory rather than the untrusted repo root so
     // Windows DLL and helper lookups cannot hit files inside the repository.
     cmd.current_dir(safe_cwd)
@@ -145,6 +222,11 @@ fn build_command(root: &Path, plan: ArgPlan) -> Result<Command, &'static str> {
         .arg("--no-pager");
     if !plan.skip_config_overrides {
         for pair in BASE_CONFIG_OVERRIDES {
+            if (hooks && pair.starts_with("core.hooksPath="))
+                || (network && matches!(*pair, "core.sshCommand=" | "core.askPass="))
+            {
+                continue;
+            }
             cmd.arg("-c").arg(pair);
         }
     }
@@ -156,8 +238,12 @@ fn build_command(root: &Path, plan: ArgPlan) -> Result<Command, &'static str> {
         cmd.env_remove(key);
     }
     for (key, value) in FIXED_CHILD_ENV {
+        if network && matches!(*key, "GIT_ALLOW_PROTOCOL" | "GIT_NO_LAZY_FETCH") {
+            continue;
+        }
         cmd.env(key, value);
     }
+    cmd.env("GIT_EDITOR", "true");
     cmd.env("PATH", &safe_path);
 
     #[cfg(windows)]
@@ -175,10 +261,19 @@ fn build_command(root: &Path, plan: ArgPlan) -> Result<Command, &'static str> {
 pub(super) struct PreparedWrite {
     command: Command,
     input: Option<Vec<u8>>,
+    timeout: Duration,
 }
 
 fn check_write_target(root: &Path, verb: &str) -> Result<(), &'static str> {
-    let dirs = resolve_repo_dirs(root)?.ok_or(NEEDS_HOST)?;
+    let repo = resolve_repo_dirs(root)?;
+    if verb == "init" {
+        return if repo.is_none() && !root.join(".git").try_exists().map_err(|_| NEEDS_HOST)? {
+            Ok(())
+        } else {
+            Err("operation_restricted")
+        };
+    }
+    let dirs = repo.ok_or(NEEDS_HOST)?;
     if dirs.work_tree.as_deref() != Some(root) {
         return Err(NEEDS_HOST);
     }
@@ -190,38 +285,11 @@ fn check_write_target(root: &Path, verb: &str) -> Result<(), &'static str> {
             _ => return Err(NEEDS_HOST),
         }
     }
-    // Native reads suppress hooks. Explicit writes must never silently skip
-    // a configured hook or a signing step that may need user interaction.
-    if verb != "restore" {
-        let hooks = dirs.common_dir.join("hooks");
-        match fs::symlink_metadata(&hooks) {
-            Ok(meta) if meta.is_dir() && !is_symlink_or_reparse(&meta) => {
-                for hook in fs::read_dir(&hooks).map_err(|_| NEEDS_HOST)? {
-                    let name = hook.map_err(|_| NEEDS_HOST)?.file_name();
-                    if !name.to_str().is_some_and(|n| n.ends_with(".sample")) {
-                        return Err(NEEDS_HOST);
-                    }
-                }
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            _ => return Err(NEEDS_HOST),
-        }
-    }
     let config = run(root, &["config", "--null", "--list"])?;
     for line in config.split_terminator('\0') {
-        let (key, value) = line.split_once('\n').unwrap_or((line, ""));
+        let key = line.split_once('\n').map_or(line, |(key, _)| key);
         match key {
             "core.worktree" | "core.sparsecheckout" | "extensions.partialclone" => {
-                return Err(NEEDS_HOST);
-            }
-            "core.hookspath" if verb != "restore" => return Err(NEEDS_HOST),
-            "commit.gpgsign"
-                if verb == "commit"
-                    && !matches!(
-                        value.to_ascii_lowercase().as_str(),
-                        "false" | "off" | "no" | "0"
-                    ) =>
-            {
                 return Err(NEEDS_HOST);
             }
             _ if key.starts_with("merge.") && key.ends_with(".driver") => return Err(NEEDS_HOST),
@@ -235,13 +303,59 @@ pub(super) fn prepare_write(
     root: &Path,
     plan: super::WritePlan,
 ) -> Result<PreparedWrite, &'static str> {
+    prepare_index_write(root, plan, None)
+}
+
+pub(super) fn prepare_index_write(
+    root: &Path,
+    plan: super::WritePlan,
+    index: Option<&Path>,
+) -> Result<PreparedWrite, &'static str> {
     let super::WritePlan { mut args, stdin } = plan;
     let verb = args.first().ok_or("invalid_request")?.as_str();
     let allowed = match verb {
         "commit" => stdin
             .as_ref()
             .is_some_and(|v| !v.is_empty() && v.len() <= 3 * 65_536),
-        "restore" | "switch" => stdin.is_none(),
+        "restore" | "switch" | "init" | "branch" | "cherry-pick" | "revert" | "fetch" | "pull"
+        | "add" => stdin.is_none(),
+        "read-tree" => index.is_some() && stdin.is_none() && args.len() == 2 && args[1] == "HEAD",
+        "update-index" => {
+            stdin.is_none()
+                && (args
+                    .get(1..3)
+                    .is_some_and(|p| p == ["--force-remove", "--"])
+                    && args.len() > 3
+                    || index.is_some()
+                        && args
+                            .get(1..4)
+                            .is_some_and(|p| p == ["--add", "--remove", "--replace"]))
+        }
+        "reset" => {
+            index.is_none()
+                && stdin.is_none()
+                && args
+                    .get(1..4)
+                    .is_some_and(|p| p == ["--quiet", "HEAD", "--"])
+                && args.len() > 4
+        }
+        "push" => {
+            stdin.is_none()
+                && args
+                    .iter()
+                    .all(|arg| arg != "-f" && !arg.starts_with("--force") && !arg.starts_with('+'))
+        }
+        "clean" => {
+            stdin.is_none() && args.get(1..3).is_some_and(|p| p == ["-f", "--"]) && args.len() > 3
+        }
+        "rm" => {
+            stdin.is_none()
+                && (args.get(1..4).is_some_and(|p| p == ["-f", "--quiet", "--"])
+                    || args.get(1..6).is_some_and(|p| {
+                        p == ["--cached", "--force", "--quiet", "--ignore-unmatch", "--"]
+                    }))
+        }
+        "tag" => stdin.as_ref().is_none_or(|v| v.len() <= 3 * 65_536),
         "stash" => {
             stdin.is_none()
                 && matches!(
@@ -255,6 +369,11 @@ pub(super) fn prepare_write(
         return Err("invalid_request");
     }
     check_write_target(root, verb)?;
+    let timeout = if matches!(verb, "fetch" | "pull" | "push") {
+        Duration::from_secs(120)
+    } else {
+        Duration::from_secs(60)
+    };
     args.insert(0, "--literal-pathspecs".into());
     let mut command = build_command(
         root,
@@ -263,40 +382,35 @@ pub(super) fn prepare_write(
             final_args: args,
         },
     )?;
-    command.stdout(Stdio::null());
-    if stdin.is_some() {
-        command.stdin(Stdio::piped());
+    if let Some(index) = index {
+        command.env("GIT_INDEX_FILE", index);
     }
+    command.stderr(Stdio::piped());
     Ok(PreparedWrite {
         command,
         input: stdin,
+        timeout,
     })
 }
 
 impl PreparedWrite {
-    pub(super) fn execute(mut self) -> Result<(), &'static str> {
-        const FAILED: &str = "request_failed";
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let mut guard = ChildGuard::spawn(&mut self.command).map_err(|_| FAILED)?;
-        let writer = if let Some(input) = self.input {
-            let mut pipe = guard.child.stdin.take().ok_or(FAILED)?;
-            Some(
-                thread::Builder::new()
-                    .name("kettu-git-stdin".into())
-                    .spawn(move || pipe.write_all(&input))
-                    .map_err(|_| FAILED)?,
-            )
+    pub(super) fn execute(self) -> Result<(), &'static str> {
+        self.execute_logged().map_err(|_| "request_failed")
+    }
+
+    pub(super) fn execute_logged(mut self) -> Result<(), String> {
+        let output = capture(&mut self.command, self.input, self.timeout, 1024 * 1024)
+            .map_err(|_| "Git did not complete within the command limits.".to_owned())?;
+        if output.status.success() {
+            Ok(())
         } else {
-            None
-        };
-        let result = guard.wait_until(deadline);
-        if result.is_none() {
-            guard.terminate_and_reap();
+            let log = if output.stderr.is_empty() {
+                &output.stdout
+            } else {
+                &output.stderr
+            };
+            Err(String::from_utf8_lossy(log).into_owned())
         }
-        if let Some(writer) = writer {
-            writer.join().map_err(|_| FAILED)?.map_err(|_| FAILED)?;
-        }
-        result.filter(ExitStatus::success).map(|_| ()).ok_or(FAILED)
     }
 }
 
@@ -441,8 +555,18 @@ fn validate_and_plan_args(args: &[&str]) -> Result<ArgPlan, &'static str> {
                 final_args: owned(),
             })
         }
+        "ls-remote"
+            if !rest
+                .iter()
+                .any(|a| a.starts_with("--upload-pack") || a.starts_with("--exec")) =>
+        {
+            Ok(ArgPlan {
+                skip_config_overrides: false,
+                final_args: owned(),
+            })
+        }
         "status" | "rev-parse" | "for-each-ref" | "ls-tree" | "ls-files" | "check-attr"
-        | "merge-base" | "show-ref" => Ok(ArgPlan {
+        | "check-ref-format" | "merge-base" | "show-ref" => Ok(ArgPlan {
             skip_config_overrides: false,
             final_args: owned(),
         }),
@@ -688,7 +812,10 @@ fn config_has_filter_or_include(content: &str) -> bool {
     false
 }
 
-fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Result<Option<String>, &'static str> {
+pub(super) fn read_bounded_utf8(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Option<String>, &'static str> {
     let lmeta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
@@ -766,14 +893,23 @@ fn resolve_git_executable(
     excluded: &[String],
     is_windows: bool,
 ) -> Option<PathBuf> {
-    let names: Vec<String> = if is_windows {
-        let exts = windows_runnable_exts(pathext_env);
-        if exts.is_empty() {
-            return None;
-        }
-        exts.into_iter().map(|ext| format!("git{ext}")).collect()
+    resolve_executable("git", path_env, pathext_env, excluded, is_windows)
+}
+
+fn resolve_executable(
+    tool: &str,
+    path_env: &str,
+    pathext_env: Option<&str>,
+    excluded: &[String],
+    is_windows: bool,
+) -> Option<PathBuf> {
+    let names = if is_windows {
+        windows_runnable_exts(pathext_env)
+            .into_iter()
+            .map(|ext| format!("{tool}{ext}"))
+            .collect::<Vec<_>>()
     } else {
-        vec!["git".to_owned()]
+        vec![tool.to_owned()]
     };
 
     for dir in parse_safe_path_dirs(path_env, is_windows) {
@@ -1020,9 +1156,21 @@ fn read_bounded_stream<R: Read>(mut reader: R, max_bytes: usize) -> ReadOutcome 
 }
 
 fn wait_reader_outcome(rx: &Receiver<ReadOutcome>, deadline: Instant) -> Option<ReadOutcome> {
-    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        Ok(outcome) => Some(outcome),
-        Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => None,
+    loop {
+        if cancelled() {
+            return None;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let wait = if CANCEL.with_borrow(Option::is_some) {
+            remaining.min(Duration::from_millis(40))
+        } else {
+            remaining
+        };
+        match rx.recv_timeout(wait) {
+            Ok(outcome) => return Some(outcome),
+            Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
+            Err(_) => return None,
+        }
     }
 }
 
@@ -1154,53 +1302,96 @@ fn execute_bounded(
     cmd: &mut Command,
     timeout: Duration,
     max_stdout_bytes: usize,
-) -> Result<String, &'static str> {
-    let deadline = Instant::now() + timeout;
-    let mut guard = ChildGuard::spawn(cmd)?;
-    let Some(stdout) = guard.child.stdout.take() else {
-        guard.terminate_and_reap();
-        return Err(NEEDS_HOST);
-    };
-
-    let (tx, rx) = mpsc::sync_channel(1);
-    let reader = match thread::Builder::new()
-        .name("kettu-git-read".to_owned())
-        .spawn(move || {
-            let _ = tx.send(read_bounded_stream(stdout, max_stdout_bytes));
-        }) {
-        Ok(handle) => handle,
-        Err(_) => {
-            guard.terminate_and_reap();
-            return Err(NEEDS_HOST);
-        }
-    };
-
-    let bytes = match wait_reader_outcome(&rx, deadline) {
-        Some(ReadOutcome::Done(bytes)) => bytes,
-        Some(ReadOutcome::TooLarge | ReadOutcome::IoError) => {
-            guard.terminate_and_reap();
-            let _ = reader.join();
-            return Err(NEEDS_HOST);
-        }
-        None => {
-            guard.terminate_and_reap();
-            #[cfg(windows)]
-            if guard.job.is_some() {
-                let _ = reader.join();
-            }
-            return Err(NEEDS_HOST);
-        }
-    };
-
-    let _ = reader.join();
-    let Some(status) = guard.wait_until(deadline) else {
-        guard.terminate_and_reap();
-        return Err(NEEDS_HOST);
-    };
-    if !status.success() {
+) -> Result<Vec<u8>, &'static str> {
+    let output = capture(cmd, None, timeout, max_stdout_bytes)?;
+    if !output.status.success() {
         return Err(NEEDS_HOST);
     }
-    String::from_utf8(bytes).map_err(|_| NEEDS_HOST)
+    Ok(output.stdout)
+}
+
+struct Captured {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+fn reader(
+    pipe: impl Read + Send + 'static,
+    limit: usize,
+) -> Result<Receiver<ReadOutcome>, &'static str> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("kettu-git-read".to_owned())
+        .spawn(move || {
+            let _ = tx.send(read_bounded_stream(pipe, limit));
+        })
+        .map_err(|_| NEEDS_HOST)?;
+    Ok(rx)
+}
+
+fn collect(rx: &Receiver<ReadOutcome>, deadline: Instant) -> Result<Vec<u8>, &'static str> {
+    match wait_reader_outcome(rx, deadline) {
+        Some(ReadOutcome::Done(bytes)) => Ok(bytes),
+        _ => Err(NEEDS_HOST),
+    }
+}
+
+fn capture(
+    cmd: &mut Command,
+    input: Option<Vec<u8>>,
+    timeout: Duration,
+    limit: usize,
+) -> Result<Captured, &'static str> {
+    if cancelled() {
+        return Err("cancelled");
+    }
+    let deadline = Instant::now() + timeout;
+    cmd.stdout(Stdio::piped());
+    if input.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    let mut guard = ChildGuard::spawn(cmd)?;
+    let stdout = reader(guard.child.stdout.take().ok_or(NEEDS_HOST)?, limit)?;
+    let stderr = guard
+        .child
+        .stderr
+        .take()
+        .map(|pipe| reader(pipe, 1024 * 1024))
+        .transpose()?;
+    let writer = if let Some(input) = input {
+        let mut pipe = guard.child.stdin.take().ok_or(NEEDS_HOST)?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("kettu-git-stdin".into())
+            .spawn(move || {
+                let _ = tx.send(pipe.write_all(&input));
+            })
+            .map_err(|_| NEEDS_HOST)?;
+        Some(rx)
+    } else {
+        None
+    };
+    let stdout = collect(&stdout, deadline)?;
+    let stderr = stderr
+        .as_ref()
+        .map(|rx| collect(rx, deadline))
+        .transpose()?
+        .unwrap_or_default();
+    let status = guard.wait_until(deadline).ok_or(NEEDS_HOST)?;
+    if status.success()
+        && let Some(writer) = writer
+    {
+        writer
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|_| NEEDS_HOST)?
+            .map_err(|_| NEEDS_HOST)?;
+    }
+    Ok(Captured {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 #[cfg(test)]

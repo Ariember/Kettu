@@ -36,12 +36,9 @@ pub(super) fn branches(root: &Path) -> Result<Value, &'static str> {
     )
 }
 
-/// Validates `switch` or `workspaceSwitch` and returns a pure `super::WritePlan` for a clean
-/// local single-root `--no-guess` or `--create` switch.
-///
-/// `listed` is the prior pane `'branches'` reply with `selectable` flags and is mandatory for
-/// `switch` with `create = false`. Dirty trees, unborn repos, linked worktree checkouts,
-/// missing refs, and ref collisions delegate via `Err("needs_host")` before any write runs.
+/// The pane may only switch to a selectable branch it previously listed.
+/// Never force the checkout. Git can carry unrelated changes across branches
+/// and reports conflicting paths if a tracked file would be overwritten.
 pub(super) fn prepare(
     root: &Path,
     request: &Value,
@@ -214,7 +211,7 @@ where
         (branch, create)
     };
 
-    let current_branch = validate_fresh_clean_root(fresh, is_workspace)?;
+    let current_branch = validate_fresh_root(fresh, is_workspace)?;
     if !create && current_branch == Some(branch) {
         return Err(if is_workspace {
             NEEDS_HOST
@@ -263,10 +260,7 @@ where
     })
 }
 
-fn validate_fresh_clean_root(
-    fresh: &Value,
-    is_workspace: bool,
-) -> Result<Option<&str>, &'static str> {
+fn validate_fresh_root(fresh: &Value, is_workspace: bool) -> Result<Option<&str>, &'static str> {
     let blocked = if is_workspace {
         NEEDS_HOST
     } else {
@@ -302,14 +296,7 @@ fn validate_fresh_clean_root(
         (false, Some(Value::String(name))) if !name.is_empty() => Some(name.as_str()),
         _ => return Err(NEEDS_HOST),
     };
-    let clean = obj.get("tracked").and_then(Value::as_u64) == Some(0)
-        && obj.get("untracked").and_then(Value::as_u64) == Some(0)
-        && obj.get("omitted").and_then(Value::as_u64) == Some(0)
-        && obj
-            .get("files")
-            .and_then(Value::as_array)
-            .is_some_and(Vec::is_empty);
-    clean.then_some(current).ok_or(NEEDS_HOST)
+    Ok(current)
 }
 
 fn is_authorized_listed<S: Fn(&str) -> bool>(
@@ -334,7 +321,7 @@ fn is_authorized_listed<S: Fn(&str) -> bool>(
 }
 
 /// Validates a Git branch or ref name per `src/shared/branch-name.ts` (`branchFormatProblem`).
-fn is_valid_ref_name(name: &str, max_u16_len: usize) -> bool {
+pub(super) fn is_valid_ref_name(name: &str, max_u16_len: usize) -> bool {
     !name.is_empty()
         && name.encode_utf16().count() <= max_u16_len
         && !name.starts_with(['-', '/'])
@@ -720,17 +707,16 @@ mod tests {
         ));
         let mut dirty = fresh.clone();
         dirty["tracked"] = json!(1);
-        assert!(matches!(
-            prepare_with(
-                Path::new("/repo"),
-                &req,
-                &dirty,
-                Some(&listed),
-                mock_refs(refs),
-                safe_ok
-            ),
-            Err(NEEDS_HOST)
-        ));
+        let guarded = prepare_with(
+            Path::new("/repo"),
+            &req,
+            &dirty,
+            Some(&listed),
+            mock_refs(refs),
+            safe_ok,
+        )
+        .unwrap();
+        assert_eq!(guarded.args, ["switch", "--no-guess", "feat/a"]);
         let other_wt = "refs/heads/main\0/repo\0\nrefs/heads/feat/a\0/other-wt\0\n";
         assert!(matches!(
             prepare_with(

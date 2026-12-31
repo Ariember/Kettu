@@ -414,3 +414,350 @@ fn local_writes_are_versioned_and_never_wake_or_replay() {
     assert_eq!(git(&["log", "-1", "--format=%s"]), "commit pending change");
     finish(connection);
 }
+
+#[test]
+#[ignore = "uses nested Git repositories and the real cold desktop broker"]
+fn history_scans_and_subrepo_diffs_stay_on_the_cold_broker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("workspace");
+    let parent = tmp.path().join("profile");
+    let child = root.join("packages").join("nested");
+    fixture(&parent, &root);
+    fixture(&tmp.path().join("unused"), &child);
+    let connection = cold(&parent);
+    let request = |token, mut data: Value| {
+        data["project"] = json!(root);
+        ask(&connection, "git", token, data, false)
+    };
+    let snapshot = request(3, json!({"action":"status"})).unwrap();
+    let page=request(4,json!({"action":"graph","version":3,"limit":20,"skip":0,"stats":true,"requestId":"graph-1"})).unwrap();
+    let oid = &snapshot["oid"];
+    assert_eq!(&page["headOid"], oid);
+    assert_eq!(&page["commits"][0]["oid"], oid);
+    assert_eq!(page["commits"][0]["subject"], "start");
+    let details = request(5, json!({"action":"details","version":3,"oid":oid})).unwrap();
+    assert_eq!(details["files"][0]["path"], "story.txt");
+    let past = request(
+        6,
+        json!({"action":"diff","version":3,"oid":oid,"path":"story.txt"}),
+    )
+    .unwrap();
+    assert!(
+        past["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r[2] == "one")
+    );
+    assert_eq!(request(7,json!({"action":"setEncoding","version":3,"path":"story.txt","oid":oid,"encoding":"utf-8"})).unwrap()["kind"],"done");
+    let set = request(
+        8,
+        json!({"action":"workspaceTemplate","branchTemplate":"feat/{slug}"}),
+    )
+    .unwrap();
+    assert_eq!(set["branchTemplate"], "feat/{slug}");
+    assert_eq!(
+        request(9, json!({"action":"workspace"})).unwrap()["branchTemplate"],
+        "feat/{slug}"
+    );
+    let scan = request(
+        10,
+        json!({"action":"deepScanRepositories","version":3,"scanId":"nested-1"}),
+    )
+    .unwrap();
+    assert_eq!(scan["cancelled"], false);
+    let handle = scan["repositories"]["repositories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|r| r["handle"].as_str())
+        .expect("nested repository");
+    let sub = request(
+        11,
+        json!({"action":"subrepoStatus","version":3,"handle":handle}),
+    )
+    .unwrap();
+    assert_eq!(sub["files"][0]["path"], "story.txt");
+    let current = request(
+        12,
+        json!({"action":"subrepoDiff","version":3,"handle":handle,"path":"story.txt","oid":null}),
+    )
+    .unwrap();
+    assert!(
+        current["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r[2] == "two")
+    );
+    let graph = request(
+        13,
+        json!({"action":"graph","version":3,"handle":handle,"limit":20,"skip":0}),
+    )
+    .unwrap();
+    let detail=request(14,json!({"action":"subrepoDetails","version":3,"handle":handle,"oid":graph["commits"][0]["oid"]})).unwrap();
+    assert_eq!(detail["subject"], "start");
+    let discard = json!({"action":"discard","handle":handle,"version":3,"confirmed":true,"paths":["story.txt"]});
+    assert_eq!(request(15, discard.clone()).unwrap()["kind"], "done");
+    assert_eq!(
+        fs::read_to_string(child.join("story.txt")).unwrap().trim(),
+        "one"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("story.txt")).unwrap().trim(),
+        "two"
+    );
+    assert_eq!(request(16, discard).unwrap_err(), "invalid_request");
+    request(17, json!({"action":"status"})).unwrap();
+    assert!(
+        request(
+            18,
+            json!({"action":"subrepoStatus","version":17,"handle":handle})
+        )
+        .is_err()
+    );
+    finish(connection);
+}
+
+#[test]
+#[ignore = "runs a rejecting hook and a failed signing command in an isolated repository"]
+fn failed_amend_rolls_back_and_preserves_the_original_error_without_replay() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("hook-repo");
+    let parent = tmp.path().join("profile");
+    fixture(&parent, &root);
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "fixture command failed: {args:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    for (key, value) in [
+        ("user.name", "Fixture"),
+        ("user.email", "fixture@example.invalid"),
+        ("core.hooksPath", ".git/hooks"),
+        ("commit.gpgSign", "false"),
+        ("gpg.format", "openpgp"),
+        ("gpg.program", "kettu-nonexistent-signer"),
+    ] {
+        git(&["config", key, value]);
+    }
+    fs::write(root.join("new.txt"), "new\n").unwrap();
+    fs::write(root.join("held.txt"), "staged\n").unwrap();
+    git(&["add", "held.txt"]);
+    let hook = root.join(".git/hooks/pre-commit");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(
+        &hook,
+        "#!/bin/sh\necho once >>.git/hook-count\necho 'fixture refused' >&2\nexit 1\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let connection = cold(&parent);
+    let request = |token, mut data: Value| {
+        data["project"] = json!(root);
+        ask(&connection, "git", token, data, false)
+    };
+    let original = request(3, json!({"action":"status"})).unwrap()["oid"].clone();
+    let mut amend = json!({"action":"amend","version":3,"expectedHead":original,"paths":["new.txt"],"message":"selected"});
+    assert_eq!(request(4, amend.clone()).unwrap_err(), "request_failed");
+    assert_eq!(request(5, amend.clone()).unwrap_err(), "invalid_request");
+    assert_eq!(
+        fs::read_to_string(root.join(".git/hook-count")).unwrap(),
+        "once\n"
+    );
+    assert_eq!(git(&["diff", "--cached", "--name-only"]), "held.txt");
+    assert_eq!(
+        git(&["ls-files", "--others", "--exclude-standard"]),
+        "new.txt"
+    );
+    assert_eq!(
+        request(6, json!({"action":"status"})).unwrap()["oid"],
+        original
+    );
+    let log = request(7, json!({"action":"failureLog","version":6})).unwrap();
+    assert_eq!(log["operation"], "amend");
+    assert!(log["lines"].to_string().contains("fixture refused"));
+    fs::remove_file(&hook).unwrap();
+    git(&["config", "commit.gpgSign", "true"]);
+    amend["version"] = json!(6);
+    assert_eq!(request(8, amend.clone()).unwrap_err(), "request_failed");
+    assert_eq!(
+        request(9, json!({"action":"status"})).unwrap()["oid"],
+        original
+    );
+    assert_eq!(git(&["diff", "--cached", "--name-only"]), "held.txt");
+    git(&["config", "commit.gpgSign", "false"]);
+    amend["version"] = json!(9);
+    assert_eq!(request(10, amend).unwrap()["kind"], "done");
+    assert_ne!(
+        request(11, json!({"action":"status"})).unwrap()["oid"],
+        original
+    );
+    assert_eq!(git(&["show", "HEAD:new.txt"]), "new");
+    assert_eq!(git(&["show", "HEAD:story.txt"]), "one");
+    assert_eq!(git(&["diff", "--cached", "--name-only"]), "held.txt");
+    assert_eq!(
+        request(12, json!({"action":"failureLog","version":11})).unwrap()["hasLog"],
+        false
+    );
+    finish(connection);
+}
+
+#[test]
+#[ignore = "uses a real Git repository with the broker's in-flight cancellation queue"]
+fn only_the_matching_git_cancel_can_pass_pending_refreshes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let parent = tmp.path().join("profile");
+    let root = tmp.path().join("history");
+    fixture(&parent, &root);
+    let profile = resolve_profile(Some(&parent), false).unwrap();
+    let lock = ProfileLock::acquire(&profile).unwrap();
+    let (responses, events) = bounded(32);
+    let (sender, requests) = bounded(8);
+    let mut inbox = Inbox {
+        requests: &requests,
+        responses: &responses,
+        queued: VecDeque::new(),
+    };
+    let mut workspace = Workspace::new(&responses, Workspace::terminals(&responses));
+    let catalog = catalog::catalog(&profile).unwrap();
+    workspace.directory = Directory::from_catalog(&catalog, &Resume::new(Some(&catalog)));
+    let mut ask = |inbox: &mut Inbox, token, mut data: Value| {
+        data["project"] = json!(root);
+        workspace
+            .service(&profile, &json!({}), 7, "git", token, &data, inbox)
+            .unwrap()
+    };
+    assert_eq!(
+        ask(&mut inbox, 3, json!({"action":"status"}))["kind"],
+        "repo"
+    );
+    let cancel = |id, token, req: &str| CommandLine {
+        v: VERSION,
+        id,
+        request: Request::Service {
+            service: "git",
+            token,
+            data: json!({"action":"cancelGraph","project":root,"version":3,"requestId":req}),
+        },
+    };
+    let graph = json!({"action":"graph","skip":0,"limit":20,"version":3,"requestId":"active"});
+    inbox.queued.push_back(CommandLine {
+        v: VERSION,
+        id: 7,
+        request: Request::Visibility { visible: false },
+    });
+    inbox.queued.push_back(cancel(8, 5, "active"));
+    sender.try_send(cancel(7, 6, "old")).unwrap();
+    sender.try_send(cancel(7, 7, "active")).unwrap();
+    assert_eq!(ask(&mut inbox, 4, graph.clone())["cancelled"], true);
+    let reply = events.try_recv().unwrap().unwrap();
+    let Update::Service(frame) = reply.update else {
+        panic!("expected cancel response")
+    };
+    assert_eq!(frame.service_reply(), (7, Ok(json!({"cancelled":true}))));
+    assert_eq!(inbox.queued.len(), 3);
+    assert!(matches!(
+        &inbox.queued[0].request,
+        Request::Visibility { .. }
+    ));
+    assert_eq!(inbox.queued[1].id, 8);
+    assert!(matches!(
+        &inbox.queued[2].request,
+        Request::Service { token: 6, .. }
+    ));
+    inbox.queued.clear();
+
+    inbox.queued.push_back(CommandLine {
+        v: VERSION,
+        id: 7,
+        request: Request::Detach { epoch: 1 },
+    });
+    inbox.queued.push_back(cancel(7, 9, "active"));
+    assert_eq!(ask(&mut inbox, 8, graph)["commits"][0]["subject"], "start");
+    assert_eq!(inbox.queued.len(), 2);
+    assert!(events.try_recv().is_err());
+    drop(workspace);
+    lock.release().unwrap();
+}
+
+#[test]
+#[ignore = "restores a nested Git view in the real development sidecar"]
+fn history_and_subrepo_diffs_survive_the_handoff_to_node() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("workspace");
+    let parent = tmp.path().join("profile");
+    fixture(&parent, &root);
+    fixture(&tmp.path().join("unused"), &root.join("nested"));
+    let connection = cold(&parent);
+    let request = |token, mut data: Value, awake| {
+        data["project"] = json!(root);
+        ask(&connection, "git", token, data, awake)
+    };
+    let status = request(3, json!({"action":"status"}), false).unwrap();
+    let oid = &status["oid"];
+    let details = request(4, json!({"action":"details","version":3,"oid":oid}), false).unwrap();
+    assert_eq!(details["subject"], "start");
+    let repos = request(5, json!({"action":"rescanRepositories","version":3}), false).unwrap();
+    let handle = repos["repositories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|r| r["handle"].as_str())
+        .expect("nested repository");
+    let sub = request(
+        6,
+        json!({"action":"subrepoStatus","version":3,"handle":handle}),
+        false,
+    )
+    .unwrap();
+    let sub_oid = &sub["oid"];
+    let child_revision = json!({
+        "action":"subrepoDetails","version":3,"handle":handle,"oid":sub_oid
+    });
+    assert_eq!(
+        request(7, child_revision, false).unwrap()["subject"],
+        "start"
+    );
+    ask(
+        &connection,
+        "settings",
+        8,
+        json!({"action":"siteVisits","op":"load"}),
+        true,
+    )
+    .unwrap();
+
+    for (token, action, handle, revision, expected) in [
+        (9, "diff", None, Some(oid), "one"),
+        (10, "subrepoDiff", Some(handle), Some(sub_oid), "one"),
+        (11, "subrepoDiff", Some(handle), None, "two"),
+    ] {
+        let mut query = json!({"action":action,"version":3,"oid":revision,"path":"story.txt"});
+        if let Some(handle) = handle {
+            query["handle"] = json!(handle);
+        }
+        let result = request(token, query, true).unwrap();
+        assert!(
+            result["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row[2] == expected)
+        );
+    }
+    let invalid = json!({
+        "action":"subrepoDiff","version":3,"oid":sub_oid,"handle":handle,"path":"outside.txt"
+    });
+    assert_eq!(request(12, invalid, true).unwrap_err(), "invalid_request");
+    finish(connection);
+}

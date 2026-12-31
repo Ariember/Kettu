@@ -50,6 +50,10 @@ import { PreviewError, toSafeErrorCode } from './protocol'
 import type { HostRequester } from './replica'
 
 export interface DesktopRuntime {
+  gitWriter?: Pick<
+    import('../../../src/agent-host/host').AgentHost,
+    'writeGitCommitMessage' | 'writeGitPullRequestDraft'
+  >
   remoteClipboard?: import('@shared/remote-desktop-clipboard').RemoteDesktopOwnClipboard
   onHostAccount?(
     id: string | null,
@@ -589,7 +593,8 @@ export class LiveServices {
       case 'git':
         return lazy(
           import('./live-git'),
-          ({ GitService }) => (this.gitInstance = new GitService(context)),
+          ({ GitService }) =>
+            (this.gitInstance = new GitService(context, { writer: runtime?.gitWriter })),
         )
       case 'terminal':
         if (context.terminalWorkspace) context.workspace = context.terminalWorkspace

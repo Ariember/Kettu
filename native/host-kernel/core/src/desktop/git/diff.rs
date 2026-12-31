@@ -1,33 +1,35 @@
-//! Native local working-tree `diff` preview for plain UTF-8 files.
+//! Native local Git `diff` preview for working-tree and historical commit diffs.
 //!
-//! Mirrors the single working-tree `'diff'` (`oid: null`) wire payload produced by
-//! `preview(diff, file)` in `native/desktop/preview/live-git.ts` backed by
-//! `readFileDiff` in `src/agent-host/git/details.ts`.
+//! Mirrors the `'diff'` wire payload produced by `preview(diff, file)` in
+//! `native/desktop/preview/live-git.ts` backed by `readFileDiff` in
+//! `src/agent-host/git/details.ts` and `src/agent-host/text-encoding/`.
 //!
-//! Runs synchronously on a dedicated non-UI host thread. Any symlink, junction,
-//! path traversal, unusual encoding, repository filter, redaction/control trigger,
-//! large two-sided patch, or Git error returns `Err("needs_host")` so the caller
-//! delegates to the full Node.js host service instead of guessing.
+//! Runs synchronously on a dedicated non-UI host thread. Handles working-tree
+//! diffs (`oid: None`), historical commit diffs (`oid: Some(...)`, including
+//! root commits, first-parent merge diffs, and renames), binary files,
+//! non-UTF-8 detection and explicit encoding overrides, redaction (`masked`),
+//! bounded >1 MiB unified patch fallback, and subrepository roots.
 
+mod encoding;
+mod myers;
+mod patch;
+
+use super::preferences::Preference;
+use encoding::{EncodingChoice, PatchSide, TextEncoding};
+use myers::{Op, diff_lines_myers_ops};
+use patch::{
+    DIFF_PATCH_MAX_BYTES, DIFF_PATCH_MAX_LINE_CHARS, MAX_PREVIEW_CHARS, MAX_PREVIEW_LINE_CHARS,
+    MAX_PREVIEW_LINES, PREVIEW_CHAR_BUDGET, has_long_patch_line, has_single_section_and_hunk,
+    is_binary_git_diff_bytes, preview_patch, utf16_len,
+};
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
-const NEEDS_HOST: &str = "needs_host";
-
 const DIFF_SIDE_LIMIT: u64 = 1024 * 1024;
-const BINARY_SNIFF_BYTES: usize = 8_000;
 const LARGE_DISK_BINARY_SNIFF_BYTES: usize = 8 * 1024;
-
-const MAX_PREVIEW_LINES: usize = 200;
-const MAX_PREVIEW_CHARS: usize = 200_000;
-const MAX_PREVIEW_LINE_CHARS: usize = 8_192;
-const PREVIEW_CHAR_BUDGET: isize = 64 * 1024;
-
-const DIFF_MAX_LINES: usize = 20_000;
-const DIFF_MAX_MYERS_D: usize = 1_500;
+const ENCODING_SAMPLE_BYTES: usize = 64 * 1024;
 
 const MAX_PATH_U16: usize = 4_096;
 const MAX_SEGMENT_U16: usize = 255;
@@ -38,13 +40,57 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 #[cfg(windows)]
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
+/// Returns whether `s` is one of the supported WHATWG text encoding labels.
+pub(super) fn valid_encoding(s: &str) -> bool {
+    encoding::valid_encoding(s)
+}
+
+// A missing or unreadable working file still allows an explicit choice for
+// historical diffs. A choice that fits the current file can be reconsidered
+// after its contents change.
+pub(super) fn insisted(root: &Path, name: &str, encoding: &str) -> bool {
+    let Ok(RawSide::Bytes(bytes)) =
+        validate_repo_root(root).and_then(|root| read_disk_side(&root, name))
+    else {
+        return true;
+    };
+    let Some(file) = TextEncoding::parse(encoding) else {
+        return true;
+    };
+    encoding::is_insisted(&bytes, file)
+}
+
 /// Computes wire DATA for a single working-tree `'diff'` (`oid: null`) request.
 ///
-/// `root` is an authorized local repository root and `file` is one projected
-/// `filesForPane(status)` entry. Returns `Err("needs_host")` whenever exact
-/// fidelity or safety requires the full host service.
+/// Kept for existing callers and tests; delegates to [`preview`].
+#[cfg(test)]
 pub fn diff(root: &Path, file: &Value) -> Result<Value, &'static str> {
-    diff_with(root, file, super::run, super::safe_text)
+    preview(root, file, None, Preference::default())
+}
+
+/// Computes wire DATA for a working-tree (`oid: None`) or historical commit
+/// (`oid: Some(...)`) diff preview against an authorized repository `root`.
+///
+/// Callers validate file capability, `oid` capability, repository authorization,
+/// and encoding persistence; this function handles decoding, redaction, and
+/// wire preview generation for root repositories and subrepositories alike.
+pub(super) fn preview(
+    root: &Path,
+    file: &Value,
+    oid: Option<&str>,
+    encoding: Preference<'_>,
+) -> Result<Value, &'static str> {
+    preview_with(
+        root,
+        file,
+        oid,
+        encoding,
+        super::run,
+        super::command::run_bytes,
+        super::is_oid,
+        super::safe_text,
+        super::super::files::redact_log_text,
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -54,7 +100,9 @@ enum FileStatus {
     Deleted,
     Renamed,
     Copied,
+    Typechange,
     Untracked,
+    Conflicted,
 }
 
 struct ParsedFile<'a> {
@@ -63,71 +111,308 @@ struct ParsedFile<'a> {
     status: FileStatus,
 }
 
-enum Side {
+enum RawSide {
     Missing,
     Binary,
     TooLarge,
-    Text(String),
+    Bytes(Vec<u8>),
 }
 
-enum HeadEntry {
+impl RawSide {
+    fn is_present(&self) -> bool {
+        !matches!(self, Self::Missing)
+    }
+
+    fn is_binary(&self) -> bool {
+        matches!(self, Self::Binary)
+    }
+
+    fn is_too_large(&self) -> bool {
+        matches!(self, Self::TooLarge)
+    }
+
+    fn bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Bytes(b) => Some(b.as_slice()),
+            _ => None,
+        }
+    }
+}
+
+enum TreeEntry {
     Missing,
-    Blob { size: u64 },
+    Blob { size: u64, is_symlink: bool },
 }
 
-fn diff_with<R, S>(
+#[allow(clippy::too_many_arguments)]
+fn preview_with<R, B, O, S, D>(
     root: &Path,
     file: &Value,
+    oid: Option<&str>,
+    encoding_override: Preference<'_>,
     run_git: R,
+    run_git_bytes: B,
+    is_oid: O,
     is_safe_text: S,
+    redact: D,
 ) -> Result<Value, &'static str>
 where
     R: Fn(&Path, &[&str]) -> Result<String, &'static str>,
+    B: Fn(&Path, &[&str]) -> Result<Vec<u8>, &'static str>,
+    O: Fn(&str) -> bool,
     S: Fn(&str) -> bool,
+    D: Fn(&str) -> String,
 {
+    let choice = EncodingChoice {
+        file: encoding_override
+            .file
+            .map(|raw| TextEncoding::parse(raw).ok_or("invalid_request"))
+            .transpose()?,
+        project: encoding_override.project.and_then(TextEncoding::parse),
+        insisted: encoding_override.insisted,
+    };
+
     let parsed = parse_file(file, &is_safe_text)?;
     let old_name = parsed.old_path.unwrap_or(parsed.path);
     let canonical_root = validate_repo_root(root)?;
-    let disk_side = read_disk_side(&canonical_root, parsed.path)?;
-    let head_entry = probe_head_entry(root, old_name, parsed.path, parsed.status, &run_git)?;
 
-    if matches!(disk_side, Side::Binary) {
-        return Ok(with_encoding(json!({ "kind": "binary" }), None, None));
-    }
-
-    let head_side = match (&head_entry, &disk_side) {
-        (HeadEntry::Blob { .. }, Side::TooLarge) => return Err(NEEDS_HOST),
-        (HeadEntry::Blob { size }, Side::Text(_)) if *size > DIFF_SIDE_LIMIT => {
-            return Err(NEEDS_HOST);
+    let (old_side, new_side, commit_revs): (RawSide, RawSide, Option<(String, String)>) = match oid
+    {
+        None => {
+            let disk_side = read_disk_side(&canonical_root, parsed.path)?;
+            if disk_side.is_binary() {
+                return Ok(with_encoding(
+                    json!({ "kind": "binary" }),
+                    None,
+                    None,
+                    choice.file.map(TextEncoding::as_str),
+                ));
+            }
+            let head_entry =
+                probe_head_entry(root, old_name, parsed.path, parsed.status, &run_git)?;
+            let head_side = match head_entry {
+                TreeEntry::Missing => RawSide::Missing,
+                TreeEntry::Blob { size, .. } if size > DIFF_SIDE_LIMIT => RawSide::TooLarge,
+                TreeEntry::Blob {
+                    size,
+                    is_symlink: true,
+                } => read_raw_blob(root, "HEAD", old_name, size, &run_git_bytes)?,
+                TreeEntry::Blob {
+                    size,
+                    is_symlink: false,
+                } => read_checkout_blob(root, old_name, size, &run_git, &run_git_bytes)?,
+            };
+            (head_side, disk_side, None)
         }
-        (HeadEntry::Blob { size }, Side::Missing) if *size > DIFF_SIDE_LIMIT => {
-            return Ok(with_encoding(json!({ "kind": "large" }), None, None));
+        Some(raw_oid) => {
+            if !is_oid(raw_oid) {
+                return Err("invalid_request");
+            }
+            let (resolved_oid, parent_oid) =
+                resolve_commit_parents(root, raw_oid, &run_git, &is_oid)?;
+            let old_side = match parent_oid.as_deref() {
+                None => RawSide::Missing,
+                Some(parent) => read_commit_side(root, parent, old_name, &run_git, &run_git_bytes)?,
+            };
+            let new_side =
+                read_commit_side(root, &resolved_oid, parsed.path, &run_git, &run_git_bytes)?;
+            let revs = parent_oid.map(|parent| (parent, resolved_oid));
+            (old_side, new_side, revs)
         }
-        (HeadEntry::Missing, Side::TooLarge) => {
-            return Ok(with_encoding(json!({ "kind": "large" }), None, None));
-        }
-        (HeadEntry::Missing, Side::Missing) => return Err(NEEDS_HOST),
-        (HeadEntry::Missing, Side::Text(_)) => Side::Missing,
-        (HeadEntry::Blob { size }, _) => read_head_blob(root, old_name, *size, &run_git)?,
-        (_, Side::Binary) => unreachable!(),
     };
 
-    build_preview(head_side, disk_side, parsed.status, &is_safe_text)
+    let decoded = encoding::decode_sides(
+        old_side.bytes().unwrap_or(&[]),
+        new_side.bytes().unwrap_or(&[]),
+        choice,
+    );
+    let binary = old_side.is_binary()
+        || new_side.is_binary()
+        || decoded.before.is_none()
+        || decoded.after.is_none();
+    let too_large = !binary && (old_side.is_too_large() || new_side.is_too_large());
+
+    if too_large && old_side.is_present() && new_side.is_present() {
+        return build_large_fallback_preview(
+            root,
+            &canonical_root,
+            &parsed,
+            &old_side,
+            &new_side,
+            commit_revs.as_ref().map(|(p, c)| (p.as_str(), c.as_str())),
+            oid.is_none(),
+            choice,
+            &run_git,
+            &run_git_bytes,
+            &redact,
+        );
+    }
+
+    if binary {
+        return Ok(with_encoding(
+            json!({ "kind": "binary" }),
+            None,
+            None,
+            choice.file.map(TextEncoding::as_str),
+        ));
+    }
+    if too_large {
+        return Ok(unread_large());
+    }
+
+    let before_dec = old_side.bytes().and(decoded.before.as_ref());
+    let after_dec = new_side.bytes().and(decoded.after.as_ref());
+    let b_enc = before_dec.map(|d| d.encoding.as_str());
+    let a_enc = after_dec.map(|d| d.encoding.as_str());
+    let chosen_enc = before_dec
+        .and_then(|d| d.chosen)
+        .or_else(|| after_dec.and_then(|d| d.chosen))
+        .map(TextEncoding::as_str);
+
+    build_text_preview(
+        before_dec.map(|d| d.text.as_str()),
+        after_dec.map(|d| d.text.as_str()),
+        parsed.status,
+        b_enc,
+        a_enc,
+        chosen_enc,
+        &redact,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_large_fallback_preview<R, B, D>(
+    root: &Path,
+    canonical_root: &CanonicalRoot,
+    parsed: &ParsedFile<'_>,
+    old_side: &RawSide,
+    new_side: &RawSide,
+    commit_revs: Option<(&str, &str)>,
+    is_working_tree: bool,
+    choice: EncodingChoice,
+    run_git: &R,
+    run_git_bytes: &B,
+    redact: &D,
+) -> Result<Value, &'static str>
+where
+    R: Fn(&Path, &[&str]) -> Result<String, &'static str>,
+    B: Fn(&Path, &[&str]) -> Result<Vec<u8>, &'static str>,
+    D: Fn(&str) -> String,
+{
+    let old_name = parsed.old_path.unwrap_or(parsed.path);
+    let renamed = parsed.old_path.is_some_and(|old| old != parsed.path);
+
+    if is_working_tree {
+        check_attr_allows_filters(root, old_name, run_git)?;
+        if renamed {
+            check_attr_allows_filters(root, parsed.path, run_git)?;
+        }
+    } else if commit_revs.is_none() {
+        return Ok(unread_large());
+    }
+
+    let mut args: Vec<&str> = vec![
+        "--literal-pathspecs",
+        "diff",
+        "--no-ext-diff",
+        "--no-color",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+    ];
+    if renamed {
+        args.push("-C");
+    }
+    args.push("-U3");
+    match commit_revs {
+        None => args.push("HEAD"),
+        Some((parent, commit)) => {
+            args.push(parent);
+            args.push(commit);
+        }
+    }
+    args.push("--");
+    if let Some(old) = parsed.old_path
+        && renamed
+    {
+        args.push(old);
+    }
+    args.push(parsed.path);
+
+    let raw_bytes = match run_git_bytes(root, &args) {
+        Ok(bytes) if !bytes.is_empty() => bytes,
+        _ => return Ok(unread_large()),
+    };
+
+    if is_binary_git_diff_bytes(&raw_bytes) {
+        return Ok(unread_binary());
+    }
+    if raw_bytes.len() > DIFF_PATCH_MAX_BYTES {
+        return Ok(unread_large());
+    }
+
+    let old_rev = commit_revs.map_or("HEAD", |(parent, _)| parent);
+    let new_rev = commit_revs.map(|(_, commit)| commit);
+
+    let decoded = encoding::decode_patch(&raw_bytes, choice, |side| match side {
+        PatchSide::Before => {
+            if let Some(bytes) = old_side.bytes() {
+                return Some(bytes[..bytes.len().min(ENCODING_SAMPLE_BYTES)].to_vec());
+            }
+            read_blob_sample(root, old_rev, old_name, run_git_bytes)
+        }
+        PatchSide::After => {
+            if let Some(bytes) = new_side.bytes() {
+                return Some(bytes[..bytes.len().min(ENCODING_SAMPLE_BYTES)].to_vec());
+            }
+            match new_rev {
+                None => read_disk_sample(canonical_root, parsed.path),
+                Some(rev) => read_blob_sample(root, rev, parsed.path, run_git_bytes),
+            }
+        }
+    });
+
+    if !has_single_section_and_hunk(&decoded.patch)
+        || has_long_patch_line(&decoded.patch, DIFF_PATCH_MAX_LINE_CHARS)
+    {
+        return Ok(unread_large());
+    }
+
+    let payload = preview_patch(&decoded.patch, redact);
+    Ok(with_encoding(
+        payload,
+        Some(decoded.before.as_str()),
+        Some(decoded.after.as_str()),
+        decoded.chosen.map(TextEncoding::as_str),
+    ))
+}
+
+fn read_blob_sample<B>(root: &Path, rev: &str, path: &str, run_git_bytes: &B) -> Option<Vec<u8>>
+where
+    B: Fn(&Path, &[&str]) -> Result<Vec<u8>, &'static str>,
+{
+    let spec = format!("{rev}:{path}");
+    let mut bytes = run_git_bytes(root, &["cat-file", "blob", &spec]).ok()?;
+    bytes.truncate(ENCODING_SAMPLE_BYTES);
+    Some(bytes)
 }
 
 fn parse_file<'a, S>(file: &'a Value, is_safe_text: &S) -> Result<ParsedFile<'a>, &'static str>
 where
     S: Fn(&str) -> bool,
 {
-    let obj = file.as_object().ok_or(NEEDS_HOST)?;
-    let path = obj.get("path").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
+    let obj = file.as_object().ok_or("invalid_request")?;
+    let path = obj
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or("invalid_request")?;
     if !is_valid_rel_path(path, is_safe_text) {
-        return Err(NEEDS_HOST);
+        return Err("invalid_request");
     }
     let old_path = match obj.get("oldPath") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if is_valid_rel_path(s, is_safe_text) => Some(s.as_str()),
-        Some(_) => return Err(NEEDS_HOST),
+        Some(_) => return Err("invalid_request"),
     };
     let status = match obj.get("status").and_then(Value::as_str) {
         Some("added") => FileStatus::Added,
@@ -135,26 +420,19 @@ where
         Some("deleted") => FileStatus::Deleted,
         Some("renamed") => FileStatus::Renamed,
         Some("copied") => FileStatus::Copied,
+        Some("typechange") => FileStatus::Typechange,
         Some("untracked") => FileStatus::Untracked,
-        _ => return Err(NEEDS_HOST),
+        Some("conflicted") => FileStatus::Conflicted,
+        _ => return Err("invalid_request"),
     };
     if old_path.is_some() && !matches!(status, FileStatus::Renamed | FileStatus::Copied) {
-        return Err(NEEDS_HOST);
+        return Err("invalid_request");
     }
     Ok(ParsedFile {
         path,
         old_path,
         status,
     })
-}
-
-fn utf16_len(text: &str) -> usize {
-    if text.is_ascii() {
-        return text.len();
-    }
-    text.bytes()
-        .map(|b| usize::from(b & 0xc0 != 0x80) + usize::from(b >= 0xf0))
-        .sum()
 }
 
 fn is_windows_device_name(segment: &str) -> bool {
@@ -252,34 +530,34 @@ fn is_gone_error(err: &io::Error) -> bool {
 }
 
 fn validate_repo_root(root: &Path) -> Result<CanonicalRoot, &'static str> {
-    let raw = root.to_str().ok_or(NEEDS_HOST)?;
+    let raw = root.to_str().ok_or(super::HOST)?;
     if raw.is_empty() || raw.contains('\0') || !root.is_absolute() {
-        return Err(NEEDS_HOST);
+        return Err(super::HOST);
     }
     if cfg!(windows) {
         if raw.starts_with(r"\\.\") || raw.starts_with(r"\??\") {
-            return Err(NEEDS_HOST);
+            return Err(super::HOST);
         }
         if let Some(rest) = raw.strip_prefix(r"\\?\")
-            && rest.as_bytes().len() >= 5
+            && rest.len() >= 5
             && rest.as_bytes()[..5].eq_ignore_ascii_case(b"pipe\\")
         {
-            return Err(NEEDS_HOST);
+            return Err(super::HOST);
         }
     }
-    let raw_meta = fs::symlink_metadata(root).map_err(|_| NEEDS_HOST)?;
+    let raw_meta = fs::symlink_metadata(root).map_err(|_| super::HOST)?;
     if !raw_meta.is_dir() || is_symlink_or_reparse(&raw_meta) {
-        return Err(NEEDS_HOST);
+        return Err(super::HOST);
     }
-    let canonical = fs::canonicalize(root).map_err(|_| NEEDS_HOST)?;
-    let meta = fs::symlink_metadata(&canonical).map_err(|_| NEEDS_HOST)?;
+    let canonical = fs::canonicalize(root).map_err(|_| super::HOST)?;
+    let meta = fs::symlink_metadata(&canonical).map_err(|_| super::HOST)?;
     if !meta.is_dir() || is_symlink_or_reparse(&meta) {
-        return Err(NEEDS_HOST);
+        return Err(super::HOST);
     }
-    // Require a direct `.git` dir or worktree gitfile so `root` is a repo toplevel.
-    let git_meta = fs::symlink_metadata(canonical.join(".git")).map_err(|_| NEEDS_HOST)?;
+    // Accept both standard `.git` directories and worktree/submodule `.git` gitfiles.
+    let git_meta = fs::symlink_metadata(canonical.join(".git")).map_err(|_| super::HOST)?;
     if is_symlink_or_reparse(&git_meta) || (!git_meta.is_dir() && !git_meta.is_file()) {
-        return Err(NEEDS_HOST);
+        return Err(super::HOST);
     }
     #[cfg(unix)]
     let dev = {
@@ -317,7 +595,24 @@ fn verify_confined_segments(root: &Path, canonical: &Path, segments: &[&str]) ->
     comps.next().is_none()
 }
 
-fn read_disk_side(root: &CanonicalRoot, rel: &str) -> Result<Side, &'static str> {
+fn read_symlink_target_bytes(path: &Path) -> Result<RawSide, &'static str> {
+    let target = fs::read_link(path).map_err(|_| super::HOST)?;
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        target.as_os_str().as_bytes().to_vec()
+    };
+    #[cfg(not(unix))]
+    let bytes = target.to_string_lossy().into_owned().into_bytes();
+    if bytes.len() as u64 > DIFF_SIDE_LIMIT {
+        return Ok(RawSide::TooLarge);
+    }
+    Ok(RawSide::Bytes(bytes))
+}
+
+type Leaf<'a> = (PathBuf, Vec<&'a str>, fs::Metadata);
+
+fn walk_to_leaf<'a>(root: &CanonicalRoot, rel: &'a str) -> Result<Option<Leaf<'a>>, &'static str> {
     let segments: Vec<&str> = rel.split('/').collect();
     let mut current = root.path.clone();
 
@@ -325,50 +620,63 @@ fn read_disk_side(root: &CanonicalRoot, rel: &str) -> Result<Side, &'static str>
         current.push(seg);
         let meta = match fs::symlink_metadata(&current) {
             Ok(meta) => meta,
-            Err(err) if is_gone_error(&err) => return Ok(Side::Missing),
-            Err(_) => return Err(NEEDS_HOST),
+            Err(err) if is_gone_error(&err) => return Ok(None),
+            Err(_) => return Err(super::HOST),
         };
-        if is_symlink_or_reparse(&meta) {
-            return Err(NEEDS_HOST);
-        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             if meta.dev() != root.dev {
-                return Err(NEEDS_HOST);
+                return Err(super::HOST);
             }
         }
         if idx + 1 < segments.len() {
+            if is_symlink_or_reparse(&meta) {
+                return Err(super::HOST);
+            }
             if meta.is_dir() {
                 continue;
             }
             // Parent folder was replaced by a regular file; child does not exist.
             return if meta.is_file() {
-                Ok(Side::Missing)
+                Ok(None)
             } else {
-                Err(NEEDS_HOST)
+                Err(super::HOST)
             };
         }
-        if meta.is_dir() {
-            return Ok(Side::Missing);
-        }
-        if !meta.is_file() {
-            return Err(NEEDS_HOST);
-        }
-        return read_regular_file(root, &current, &segments, &meta);
+        return Ok(Some((current, segments, meta)));
     }
-    Err(NEEDS_HOST)
+    Err(super::HOST)
 }
 
-fn read_regular_file(
-    root: &CanonicalRoot,
-    current: &Path,
-    segments: &[&str],
-    pre: &fs::Metadata,
-) -> Result<Side, &'static str> {
-    let canonical = fs::canonicalize(current).map_err(|_| NEEDS_HOST)?;
-    if !verify_confined_segments(&root.path, &canonical, segments) {
-        return Err(NEEDS_HOST);
+fn read_disk_side(root: &CanonicalRoot, rel: &str) -> Result<RawSide, &'static str> {
+    let Some((current, segments, meta)) = walk_to_leaf(root, rel)? else {
+        return Ok(RawSide::Missing);
+    };
+    if meta.file_type().is_symlink() {
+        // Git stores a symlink's target string directly and never follows the link.
+        return read_symlink_target_bytes(&current);
+    }
+    if is_symlink_or_reparse(&meta) {
+        return Err(super::HOST);
+    }
+    if meta.is_dir() {
+        return Ok(RawSide::Missing);
+    }
+    if !meta.is_file() {
+        return Err(super::HOST);
+    }
+    read_regular_file(root, &current, &segments, &meta)
+}
+
+fn read_disk_sample(root: &CanonicalRoot, rel: &str) -> Option<Vec<u8>> {
+    let (current, segments, meta) = walk_to_leaf(root, rel).ok()??;
+    if is_symlink_or_reparse(&meta) || !meta.is_file() {
+        return None;
+    }
+    let canonical = fs::canonicalize(&current).ok()?;
+    if !verify_confined_segments(&root.path, &canonical, &segments) {
+        return None;
     }
     let mut opts = OpenOptions::new();
     opts.read(true);
@@ -377,20 +685,59 @@ fn read_regular_file(
         use std::os::windows::fs::OpenOptionsExt;
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(&canonical).ok()?;
+    let post = file.metadata().ok()?;
+    if is_symlink_or_reparse(&post) || !post.is_file() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(ENCODING_SAMPLE_BYTES.min(post.len() as usize));
+    file.take(ENCODING_SAMPLE_BYTES as u64)
+        .read_to_end(&mut out)
+        .ok()?;
+    Some(out)
+}
+
+fn read_regular_file(
+    root: &CanonicalRoot,
+    current: &Path,
+    segments: &[&str],
+    pre: &fs::Metadata,
+) -> Result<RawSide, &'static str> {
+    let canonical = fs::canonicalize(current).map_err(|_| super::HOST)?;
+    if !verify_confined_segments(&root.path, &canonical, segments) {
+        return Err(super::HOST);
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
     let file = match opts.open(&canonical) {
         Ok(file) => file,
-        Err(err) if is_gone_error(&err) => return Ok(Side::Missing),
-        Err(_) => return Err(NEEDS_HOST),
+        Err(err) if is_gone_error(&err) => return Ok(RawSide::Missing),
+        Err(_) => return Err(super::HOST),
     };
-    let post = file.metadata().map_err(|_| NEEDS_HOST)?;
+    let post = file.metadata().map_err(|_| super::HOST)?;
     if is_symlink_or_reparse(&post) || !post.is_file() {
-        return Err(NEEDS_HOST);
+        return Err(super::HOST);
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if post.dev() != pre.dev() || post.ino() != pre.ino() || post.nlink() > 1 {
-            return Err(NEEDS_HOST);
+            return Err(super::HOST);
         }
     }
     #[cfg(not(unix))]
@@ -400,42 +747,60 @@ fn read_regular_file(
         let mut probe = Vec::with_capacity(LARGE_DISK_BINARY_SNIFF_BYTES);
         file.take(LARGE_DISK_BINARY_SNIFF_BYTES as u64)
             .read_to_end(&mut probe)
-            .map_err(|_| NEEDS_HOST)?;
-        return classify_large_probe(&probe);
+            .map_err(|_| super::HOST)?;
+        return Ok(classify_large_probe(&probe));
     }
 
     let mut bytes = Vec::with_capacity((post.len() as usize).min(64 * 1024));
     file.take(DIFF_SIDE_LIMIT + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| super::HOST)?;
     if (bytes.len() as u64) > DIFF_SIDE_LIMIT {
-        return classify_large_probe(&bytes[..bytes.len().min(LARGE_DISK_BINARY_SNIFF_BYTES)]);
+        return Ok(classify_large_probe(
+            &bytes[..bytes.len().min(LARGE_DISK_BINARY_SNIFF_BYTES)],
+        ));
     }
-    if has_utf16_bom(&bytes) {
-        return Err(NEEDS_HOST);
-    }
-    if bytes[..bytes.len().min(BINARY_SNIFF_BYTES)].contains(&0) {
-        return Ok(Side::Binary);
-    }
-    String::from_utf8(bytes)
-        .map(Side::Text)
-        .map_err(|_| NEEDS_HOST)
+    Ok(RawSide::Bytes(bytes))
 }
 
-fn has_utf16_bom(bytes: &[u8]) -> bool {
-    bytes.len() >= 2
-        && ((bytes[0] == 0xff && bytes[1] == 0xfe) || (bytes[0] == 0xfe && bytes[1] == 0xff))
-}
-
-fn classify_large_probe(probe: &[u8]) -> Result<Side, &'static str> {
-    if has_utf16_bom(probe) {
-        return Err(NEEDS_HOST);
-    }
-    Ok(if probe.contains(&0) {
-        Side::Binary
+fn classify_large_probe(probe: &[u8]) -> RawSide {
+    if memchr::memchr(0, probe).is_some() {
+        RawSide::Binary
     } else {
-        Side::TooLarge
-    })
+        RawSide::TooLarge
+    }
+}
+
+fn resolve_commit_parents<R, O>(
+    root: &Path,
+    oid: &str,
+    run_git: &R,
+    is_oid: &O,
+) -> Result<(String, Option<String>), &'static str>
+where
+    R: Fn(&Path, &[&str]) -> Result<String, &'static str>,
+    O: Fn(&str) -> bool,
+{
+    let out = run_git(root, &["rev-list", "--parents", "-n", "1", oid, "--"])?;
+    let trimmed = out.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() || trimmed.contains(['\r', '\n']) {
+        return Err(super::HOST);
+    }
+    let mut parts = trimmed.split_ascii_whitespace();
+    let commit = parts.next().ok_or(super::HOST)?;
+    if !is_oid(commit) || !commit.eq_ignore_ascii_case(oid) {
+        return Err(super::HOST);
+    }
+    let mut first_parent = None;
+    for parent in parts {
+        if !is_oid(parent) {
+            return Err(super::HOST);
+        }
+        if first_parent.is_none() {
+            first_parent = Some(parent.to_owned());
+        }
+    }
+    Ok((commit.to_owned(), first_parent))
 }
 
 fn run_with_pathspec<'a, R>(
@@ -457,18 +822,31 @@ where
     run_git(root, &full)
 }
 
+fn probe_tree_entry<R>(
+    root: &Path,
+    rev: &str,
+    path: &str,
+    run_git: &R,
+) -> Result<TreeEntry, &'static str>
+where
+    R: Fn(&Path, &[&str]) -> Result<String, &'static str>,
+{
+    let output = run_with_pathspec(root, path, &["ls-tree", "-z", "-l", rev], run_git)?;
+    parse_ls_tree_entry(&output, path)
+}
+
 fn probe_head_entry<R>(
     root: &Path,
     old_name: &str,
     path: &str,
     status: FileStatus,
     run_git: &R,
-) -> Result<HeadEntry, &'static str>
+) -> Result<TreeEntry, &'static str>
 where
     R: Fn(&Path, &[&str]) -> Result<String, &'static str>,
 {
-    match run_with_pathspec(root, old_name, &["ls-tree", "-z", "-l", "HEAD"], run_git) {
-        Ok(output) => parse_ls_tree_entry(&output, old_name),
+    match probe_tree_entry(root, "HEAD", old_name, run_git) {
+        Ok(entry) => Ok(entry),
         Err(_) if matches!(status, FileStatus::Added | FileStatus::Untracked) => {
             let out = run_with_pathspec(
                 root,
@@ -483,26 +861,26 @@ where
                 run_git,
             )?;
             if out.split('\0').any(|rec| rec == "# branch.oid (initial)") {
-                Ok(HeadEntry::Missing)
+                Ok(TreeEntry::Missing)
             } else {
-                Err(NEEDS_HOST)
+                Err(super::HOST)
             }
         }
-        Err(_) => Err(NEEDS_HOST),
+        Err(_) => Err(super::HOST),
     }
 }
 
-fn parse_ls_tree_entry(output: &str, expected_path: &str) -> Result<HeadEntry, &'static str> {
+fn parse_ls_tree_entry(output: &str, expected_path: &str) -> Result<TreeEntry, &'static str> {
     if output.is_empty() {
-        return Ok(HeadEntry::Missing);
+        return Ok(TreeEntry::Missing);
     }
-    let record = output.strip_suffix('\0').ok_or(NEEDS_HOST)?;
+    let record = output.strip_suffix('\0').ok_or(super::HOST)?;
     if record.contains('\0') {
-        return Err(NEEDS_HOST);
+        return Err(super::HOST);
     }
-    let (meta, entry_path) = record.split_once('\t').ok_or(NEEDS_HOST)?;
+    let (meta, entry_path) = record.split_once('\t').ok_or(super::HOST)?;
     if entry_path != expected_path {
-        return Err(NEEDS_HOST);
+        return Err(super::HOST);
     }
     let mut parts = meta.split_ascii_whitespace();
     let (Some(mode), Some(obj_type), Some(oid), Some(size_str), None) = (
@@ -512,39 +890,33 @@ fn parse_ls_tree_entry(output: &str, expected_path: &str) -> Result<HeadEntry, &
         parts.next(),
         parts.next(),
     ) else {
-        return Err(NEEDS_HOST);
+        return Err(super::HOST);
     };
     if !(oid.len() == 40 || oid.len() == 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(NEEDS_HOST);
-    }
-    if mode == "120000" {
-        return Err(NEEDS_HOST);
+        return Err(super::HOST);
     }
     if obj_type != "blob" {
-        return Ok(HeadEntry::Missing);
+        return Ok(TreeEntry::Missing);
     }
-    if mode.len() != 6
-        || !mode.starts_with("100")
-        || !mode.bytes().all(|b| matches!(b, b'0'..=b'7'))
+    let is_symlink = mode == "120000";
+    let is_regular = mode.len() == 6
+        && mode.starts_with("100")
+        && mode.bytes().all(|b| matches!(b, b'0'..=b'7'));
+    if (!is_symlink && !is_regular)
         || size_str.is_empty()
         || !size_str.bytes().all(|b| b.is_ascii_digit())
     {
-        return Err(NEEDS_HOST);
+        return Err(super::HOST);
     }
-    let size = size_str.parse::<u64>().map_err(|_| NEEDS_HOST)?;
-    Ok(HeadEntry::Blob { size })
+    let size = size_str.parse::<u64>().map_err(|_| super::HOST)?;
+    Ok(TreeEntry::Blob { size, is_symlink })
 }
 
-fn read_head_blob<R>(
-    root: &Path,
-    old_name: &str,
-    size: u64,
-    run_git: &R,
-) -> Result<Side, &'static str>
+fn check_attr_allows_filters<R>(root: &Path, path: &str, run_git: &R) -> Result<bool, &'static str>
 where
     R: Fn(&Path, &[&str]) -> Result<String, &'static str>,
 {
-    // Refuse external smudge filters and non-UTF-8 working-tree encodings before `--filters`.
+    // Refuse external smudge filters before invoking `--filters` or working-tree `git diff`.
     let attr_out = run_git(
         root,
         &[
@@ -553,114 +925,175 @@ where
             "filter",
             "working-tree-encoding",
             "--",
-            old_name,
+            path,
         ],
     )?;
     let fields: Vec<&str> = attr_out
         .strip_suffix('\0')
-        .ok_or(NEEDS_HOST)?
+        .ok_or(super::HOST)?
         .split('\0')
         .collect();
     if fields.len() != 6
-        || fields[0] != old_name
+        || fields[0] != path
         || fields[1] != "filter"
         || !matches!(fields[2], "unspecified" | "unset")
-        || fields[3] != old_name
+        || fields[3] != path
         || fields[4] != "working-tree-encoding"
-        || !matches!(fields[5], "unspecified" | "unset")
     {
-        return Err(NEEDS_HOST);
+        return Err(super::HOST);
     }
-    if size == 0 {
-        return Ok(Side::Text(String::new()));
+    Ok(!matches!(fields[5], "unspecified" | "unset"))
+}
+
+fn read_checkout_blob<R, B>(
+    root: &Path,
+    old_name: &str,
+    size: u64,
+    run_git: &R,
+    run_git_bytes: &B,
+) -> Result<RawSide, &'static str>
+where
+    R: Fn(&Path, &[&str]) -> Result<String, &'static str>,
+    B: Fn(&Path, &[&str]) -> Result<Vec<u8>, &'static str>,
+{
+    let has_wte = check_attr_allows_filters(root, old_name, run_git)?;
+    if size == 0 && !has_wte {
+        return Ok(RawSide::Bytes(Vec::new()));
     }
     let spec = format!("HEAD:{old_name}");
-    let text = run_git(root, &["cat-file", "--filters", &spec])?;
-    let bytes = text.as_bytes();
-    if has_utf16_bom(bytes) {
-        return Err(NEEDS_HOST);
-    }
-    if bytes[..bytes.len().min(BINARY_SNIFF_BYTES)].contains(&0) {
-        return Ok(Side::Binary);
-    }
-    Ok(Side::Text(text))
+    let bytes = run_git_bytes(root, &["cat-file", "--filters", &spec])?;
+    Ok(RawSide::Bytes(bytes))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Op {
-    Equal,
-    Delete,
-    Insert,
+fn read_raw_blob<B>(
+    root: &Path,
+    rev: &str,
+    path: &str,
+    size: u64,
+    run_git_bytes: &B,
+) -> Result<RawSide, &'static str>
+where
+    B: Fn(&Path, &[&str]) -> Result<Vec<u8>, &'static str>,
+{
+    if size == 0 {
+        return Ok(RawSide::Bytes(Vec::new()));
+    }
+    let spec = format!("{rev}:{path}");
+    let bytes = run_git_bytes(root, &["cat-file", "blob", &spec])?;
+    Ok(RawSide::Bytes(bytes))
 }
 
-fn with_encoding(mut payload: Value, before: Option<&str>, after: Option<&str>) -> Value {
+fn read_commit_side<R, B>(
+    root: &Path,
+    rev: &str,
+    path: &str,
+    run_git: &R,
+    run_git_bytes: &B,
+) -> Result<RawSide, &'static str>
+where
+    R: Fn(&Path, &[&str]) -> Result<String, &'static str>,
+    B: Fn(&Path, &[&str]) -> Result<Vec<u8>, &'static str>,
+{
+    match probe_tree_entry(root, rev, path, run_git)? {
+        TreeEntry::Missing => Ok(RawSide::Missing),
+        TreeEntry::Blob { size, .. } if size > DIFF_SIDE_LIMIT => Ok(RawSide::TooLarge),
+        TreeEntry::Blob { size, .. } => read_raw_blob(root, rev, path, size, run_git_bytes),
+    }
+}
+
+fn with_encoding(
+    mut payload: Value,
+    before: Option<&str>,
+    after: Option<&str>,
+    chosen: Option<&str>,
+) -> Value {
     if let Value::Object(ref mut map) = payload {
         map.insert(
             "encoding".to_owned(),
-            json!({ "before": before, "after": after, "chosen": Value::Null }),
+            json!({ "before": before, "after": after, "chosen": chosen }),
         );
     }
     payload
 }
 
-fn build_preview<S>(
-    old_side: Side,
-    new_side: Side,
+fn unread_large() -> Value {
+    with_encoding(json!({ "kind": "large" }), None, None, None)
+}
+
+fn unread_binary() -> Value {
+    with_encoding(json!({ "kind": "binary" }), None, None, None)
+}
+
+fn build_text_preview<D>(
+    old_text: Option<&str>,
+    new_text: Option<&str>,
     status: FileStatus,
-    is_safe_text: &S,
+    b_enc: Option<&str>,
+    a_enc: Option<&str>,
+    chosen_enc: Option<&str>,
+    redact: &D,
 ) -> Result<Value, &'static str>
 where
-    S: Fn(&str) -> bool,
+    D: Fn(&str) -> String,
 {
-    if matches!(old_side, Side::Binary) || matches!(new_side, Side::Binary) {
-        return Ok(with_encoding(json!({ "kind": "binary" }), None, None));
-    }
-    if matches!(old_side, Side::TooLarge) || matches!(new_side, Side::TooLarge) {
-        return Ok(with_encoding(json!({ "kind": "large" }), None, None));
-    }
-
-    let old_text = match old_side {
-        Side::Text(s) => Some(s),
-        Side::Missing => None,
-        Side::Binary | Side::TooLarge => unreachable!(),
-    };
-    let new_text = match new_side {
-        Side::Text(s) => Some(s),
-        Side::Missing => None,
-        Side::Binary | Side::TooLarge => unreachable!(),
-    };
-    let b_enc = old_text.as_ref().map(|_| "utf-8");
-    let a_enc = new_text.as_ref().map(|_| "utf-8");
-
     if old_text == new_text && status == FileStatus::Renamed {
-        return Ok(with_encoding(json!({ "kind": "renamed" }), b_enc, a_enc));
+        return Ok(with_encoding(
+            json!({ "kind": "renamed" }),
+            b_enc,
+            a_enc,
+            chosen_enc,
+        ));
     }
-    if old_text.is_none() && new_text.as_deref() == Some("") {
-        return Ok(with_encoding(json!({ "kind": "emptyAdded" }), b_enc, a_enc));
+    if old_text.is_none() && new_text == Some("") {
+        return Ok(with_encoding(
+            json!({ "kind": "emptyAdded" }),
+            b_enc,
+            a_enc,
+            chosen_enc,
+        ));
     }
-    if old_text.as_deref() == Some("") && new_text.is_none() {
+    if old_text == Some("") && new_text.is_none() {
         return Ok(with_encoding(
             json!({ "kind": "emptyDeleted" }),
             b_enc,
             a_enc,
+            chosen_enc,
         ));
     }
     if old_text == new_text {
-        return Ok(with_encoding(json!({ "kind": "same" }), b_enc, a_enc));
+        return Ok(with_encoding(
+            json!({ "kind": "same" }),
+            b_enc,
+            a_enc,
+            chosen_enc,
+        ));
     }
 
     let total_u16 = old_text
-        .as_deref()
         .map_or(0, utf16_len)
-        .saturating_add(new_text.as_deref().map_or(0, utf16_len));
+        .saturating_add(new_text.map_or(0, utf16_len));
     if total_u16 > MAX_PREVIEW_CHARS {
-        return Ok(with_encoding(json!({ "kind": "large" }), b_enc, a_enc));
+        return Ok(with_encoding(
+            json!({ "kind": "large" }),
+            b_enc,
+            a_enc,
+            chosen_enc,
+        ));
     }
 
-    let before = old_text.as_deref().unwrap_or("");
-    let after = new_text.as_deref().unwrap_or("");
-    if !is_safe_text(before) || !is_safe_text(after) {
-        return Err(NEEDS_HOST);
+    // Redact whole sides before line splitting so multi-line keys never leak fragments.
+    let raw_before = old_text.unwrap_or("");
+    let raw_after = new_text.unwrap_or("");
+    let before = redact(raw_before);
+    let after = redact(raw_after);
+    let masked = before != raw_before || after != raw_after;
+    if before == after {
+        return Ok(with_encoding(
+            json!({ "kind": "masked" }),
+            b_enc,
+            a_enc,
+            chosen_enc,
+        ));
     }
 
     let old_lines: Vec<&str> = if before.is_empty() {
@@ -686,7 +1119,12 @@ where
             .collect()
     } else {
         let Some(kinds) = diff_lines_myers_ops(&old_lines, &new_lines) else {
-            return Ok(with_encoding(json!({ "kind": "large" }), b_enc, a_enc));
+            return Ok(with_encoding(
+                json!({ "kind": "large" }),
+                b_enc,
+                a_enc,
+                chosen_enc,
+            ));
         };
         let (mut oi, mut ni) = (0usize, 0usize);
         kinds
@@ -742,7 +1180,12 @@ where
 
         let line_u16 = utf16_len(line);
         if line_u16 > MAX_PREVIEW_LINE_CHARS {
-            return Ok(with_encoding(json!({ "kind": "large" }), b_enc, a_enc));
+            return Ok(with_encoding(
+                json!({ "kind": "large" }),
+                b_enc,
+                a_enc,
+                chosen_enc,
+            ));
         }
         remaining -= line_u16 as isize;
         if rows.len() >= MAX_PREVIEW_LINES || remaining < 0 {
@@ -765,161 +1208,23 @@ where
     }
 
     Ok(with_encoding(
-        json!({ "kind": "text", "rows": rows, "truncated": truncated, "masked": false }),
+        json!({ "kind": "text", "rows": rows, "truncated": truncated, "masked": masked }),
         b_enc,
         a_enc,
+        chosen_enc,
     ))
-}
-
-fn myers_core<T: PartialEq>(mid_old: &[T], mid_new: &[T], max_d: usize) -> Option<Vec<Op>> {
-    let (n, m) = (mid_old.len(), mid_new.len());
-    let (n_i32, m_i32) = (i32::try_from(n).ok()?, i32::try_from(m).ok()?);
-    i32::try_from(max_d).ok()?;
-    let v_len = max_d.checked_mul(2)?.checked_add(1)?;
-
-    let offset = max_d as isize;
-    let mut v = vec![0i32; v_len];
-    let mut trace = Vec::new();
-    let mut found_d = None;
-
-    for d in 0..=max_d {
-        trace.extend_from_slice(&v[max_d - d..=max_d + d]);
-        let d_i = d as isize;
-        let mut k = -d_i;
-        while k <= d_i {
-            let mut x = if d == 0 {
-                0
-            } else if k == -d_i
-                || (k != d_i && v[(offset + k - 1) as usize] < v[(offset + k + 1) as usize])
-            {
-                v[(offset + k + 1) as usize]
-            } else {
-                v[(offset + k - 1) as usize] + 1
-            };
-            let mut y = x - (k as i32);
-            while x < n_i32 && y < m_i32 && mid_old[x as usize] == mid_new[y as usize] {
-                x += 1;
-                y += 1;
-            }
-            v[(offset + k) as usize] = x;
-            if x >= n_i32 && y >= m_i32 {
-                found_d = Some(d);
-                break;
-            }
-            k += 2;
-        }
-        if found_d.is_some() {
-            break;
-        }
-    }
-
-    let found_d = found_d?;
-    let mut mid_ops = Vec::with_capacity(n.max(m) + found_d);
-    let (mut x, mut y) = (n_i32, m_i32);
-    for d in (1..=found_d).rev() {
-        let prev = &trace[d * d..d * d + 2 * d + 1];
-        let d_i = d as isize;
-        let k = (x - y) as isize;
-        let prev_k = if k == -d_i
-            || (k != d_i && prev[(k - 1 + d_i) as usize] < prev[(k + 1 + d_i) as usize])
-        {
-            k + 1
-        } else {
-            k - 1
-        };
-        let prev_x = prev[(prev_k + d_i) as usize];
-        let prev_y = prev_x - (prev_k as i32);
-        while x > prev_x && y > prev_y {
-            mid_ops.push(Op::Equal);
-            x -= 1;
-            y -= 1;
-        }
-        if x == prev_x {
-            mid_ops.push(Op::Insert);
-            y -= 1;
-        } else {
-            mid_ops.push(Op::Delete);
-            x -= 1;
-        }
-    }
-    while x > 0 && y > 0 {
-        mid_ops.push(Op::Equal);
-        x -= 1;
-        y -= 1;
-    }
-    mid_ops.reverse();
-    Some(mid_ops)
-}
-
-fn diff_lines_myers_ops<'a>(old_lines: &[&'a str], new_lines: &[&'a str]) -> Option<Vec<Op>> {
-    let min_len = old_lines.len().min(new_lines.len());
-    let mut prefix = 0usize;
-    while prefix < min_len && old_lines[prefix] == new_lines[prefix] {
-        prefix += 1;
-    }
-    let max_suffix = (old_lines.len() - prefix).min(new_lines.len() - prefix);
-    let mut suffix = 0usize;
-    while suffix < max_suffix
-        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
-
-    let mid_old = &old_lines[prefix..old_lines.len() - suffix];
-    let mid_new = &new_lines[prefix..new_lines.len() - suffix];
-    let (n, m) = (mid_old.len(), mid_new.len());
-    if n + m > DIFF_MAX_LINES {
-        return None;
-    }
-    if n == 0 && m == 0 {
-        return Some(vec![Op::Equal; prefix]);
-    }
-    let max_d = (n + m).min(DIFF_MAX_MYERS_D);
-    if n.abs_diff(m) > max_d {
-        return None;
-    }
-    if n == 0 || m == 0 {
-        let change = if n == 0 { Op::Insert } else { Op::Delete };
-        let mut out = vec![Op::Equal; prefix + n + m + suffix];
-        out[prefix..prefix + n + m].fill(change);
-        return Some(out);
-    }
-
-    let mid_ops = if n + m > 32 {
-        let mut ids: HashMap<&'a str, u32> = HashMap::with_capacity((n + m).min(4096));
-        let mut next_id = 0u32;
-        let mut intern = |slice: &[&'a str]| {
-            slice
-                .iter()
-                .map(|&line| {
-                    *ids.entry(line).or_insert_with(|| {
-                        let id = next_id;
-                        next_id += 1;
-                        id
-                    })
-                })
-                .collect::<Vec<_>>()
-        };
-        let old_ids = intern(mid_old);
-        let new_ids = intern(mid_new);
-        myers_core(&old_ids, &new_ids, max_d)?
-    } else {
-        myers_core(mid_old, mid_new, max_d)?
-    };
-
-    let mut out = Vec::with_capacity(prefix + mid_ops.len() + suffix);
-    out.resize(prefix, Op::Equal);
-    out.extend_from_slice(&mid_ops);
-    out.resize(out.len() + suffix, Op::Equal);
-    Some(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const FAKE_OID: &str = "0123456789abcdef0123456789abcdef01234567";
+    const PARENT_OID: &str = "1111111111111111111111111111111111111111";
+    const MERGE_SECOND_PARENT: &str = "2222222222222222222222222222222222222222";
+    const COMMIT_OID: &str = "3333333333333333333333333333333333333333";
 
     struct TempRepo {
         dir: PathBuf,
@@ -956,6 +1261,14 @@ mod tests {
         true
     }
 
+    fn no_redact(s: &str) -> String {
+        s.to_owned()
+    }
+
+    fn is_hex_oid(s: &str) -> bool {
+        (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
     fn ls_blob(path: &str, size: usize) -> String {
         format!("100644 blob {FAKE_OID} {size:>7}\t{path}\0")
     }
@@ -964,29 +1277,32 @@ mod tests {
         format!("{path}\0filter\0unspecified\0{path}\0working-tree-encoding\0unspecified\0")
     }
 
-    fn mock_head_blob(
-        expected_path: &'static str,
-        content: &'static str,
-    ) -> impl Fn(&Path, &[&str]) -> Result<String, &'static str> {
-        move |_root, args| match args {
-            ["ls-tree", "-z", "-l", "HEAD", "--", p] if *p == expected_path => {
-                Ok(ls_blob(expected_path, content.len()))
-            }
-            [
-                "check-attr",
-                "-z",
-                "filter",
-                "working-tree-encoding",
-                "--",
-                p,
-            ] if *p == expected_path => Ok(attr_unspecified(expected_path)),
-            ["cat-file", "--filters", spec]
-                if spec.strip_prefix("HEAD:") == Some(expected_path) =>
-            {
-                Ok(content.to_owned())
-            }
-            _ => Err(NEEDS_HOST),
-        }
+    fn run_wt_mock<R, B>(
+        root: &Path,
+        file: &Value,
+        encoding: Option<&str>,
+        run_git: R,
+        run_git_bytes: B,
+    ) -> Result<Value, &'static str>
+    where
+        R: Fn(&Path, &[&str]) -> Result<String, &'static str>,
+        B: Fn(&Path, &[&str]) -> Result<Vec<u8>, &'static str>,
+    {
+        preview_with(
+            root,
+            file,
+            None,
+            Preference {
+                file: encoding,
+                project: None,
+                insisted: true,
+            },
+            run_git,
+            run_git_bytes,
+            is_hex_oid,
+            always_safe,
+            no_redact,
+        )
     }
 
     #[test]
@@ -997,9 +1313,10 @@ mod tests {
         repo.write("src/app.txt", new.as_bytes());
         let file = json!({ "path": "src/app.txt", "oldPath": null, "status": "modified" });
 
-        let out = diff_with(
+        let out = run_wt_mock(
             &repo.dir,
             &file,
+            None,
             |_root, args| match args {
                 ["ls-tree", "-z", "-l", "HEAD", "--", "src/app.txt"] => {
                     Ok(ls_blob("src/app.txt", old.len()))
@@ -1012,10 +1329,12 @@ mod tests {
                     "--",
                     "src/app.txt",
                 ] => Ok(attr_unspecified("src/app.txt")),
-                ["cat-file", "--filters", "HEAD:src/app.txt"] => Ok(old.clone()),
-                _ => Err(NEEDS_HOST),
+                _ => Err(super::super::HOST),
             },
-            always_safe,
+            |_root, args| match args {
+                ["cat-file", "--filters", "HEAD:src/app.txt"] => Ok(old.as_bytes().to_vec()),
+                _ => Err(super::super::HOST),
+            },
         )
         .expect("modified diff");
 
@@ -1037,11 +1356,26 @@ mod tests {
         );
 
         repo.write("note.txt", b"keep\r\nnew-no-nl");
-        let eof = diff_with(
+        let eof = run_wt_mock(
             &repo.dir,
             &json!({ "path": "note.txt", "oldPath": null, "status": "modified" }),
-            mock_head_blob("note.txt", "keep\r\nold-no-nl"),
-            always_safe,
+            None,
+            |_root, args| match args {
+                ["ls-tree", "-z", "-l", "HEAD", "--", "note.txt"] => Ok(ls_blob("note.txt", 15)),
+                [
+                    "check-attr",
+                    "-z",
+                    "filter",
+                    "working-tree-encoding",
+                    "--",
+                    "note.txt",
+                ] => Ok(attr_unspecified("note.txt")),
+                _ => Err(super::super::HOST),
+            },
+            |_root, args| match args {
+                ["cat-file", "--filters", "HEAD:note.txt"] => Ok(b"keep\r\nold-no-nl".to_vec()),
+                _ => Err(super::super::HOST),
+            },
         )
         .expect("crlf diff");
         assert_eq!(
@@ -1064,20 +1398,22 @@ mod tests {
         repo.write("new.txt", b"same\n");
         repo.write("\u{4e2d}\u{6587}.txt", "hi\n".as_bytes());
 
-        let utf8_name = diff_with(
+        let utf8_name = run_wt_mock(
             &repo.dir,
             &json!({ "path": "\u{4e2d}\u{6587}.txt", "oldPath": null, "status": "untracked" }),
+            None,
             |_, _| Ok(String::new()),
-            always_safe,
+            |_, _| Err(super::super::HOST),
         )
         .expect("utf8 filename");
         assert_eq!(utf8_name["rows"], json!([[null, 1, "hi"]]));
 
-        let empty_added = diff_with(
+        let empty_added = run_wt_mock(
             &repo.dir,
             &json!({ "path": "empty.txt", "oldPath": null, "status": "untracked" }),
+            None,
             |_, _| Ok(String::new()),
-            always_safe,
+            |_, _| Err(super::super::HOST),
         )
         .expect("empty added");
         assert_eq!(
@@ -1088,11 +1424,12 @@ mod tests {
             })
         );
 
-        let unborn = diff_with(
+        let unborn = run_wt_mock(
             &repo.dir,
             &json!({ "path": "fresh.txt", "oldPath": null, "status": "untracked" }),
+            None,
             |_root, args| match args {
-                ["ls-tree", "-z", "-l", "HEAD", "--", "fresh.txt"] => Err(NEEDS_HOST),
+                ["ls-tree", "-z", "-l", "HEAD", "--", "fresh.txt"] => Err(super::super::HOST),
                 [
                     "status",
                     "--porcelain=v2",
@@ -1102,18 +1439,33 @@ mod tests {
                     "--",
                     "fresh.txt",
                 ] => Ok("# branch.oid (initial)\0# branch.head main\0".to_owned()),
-                _ => Err(NEEDS_HOST),
+                _ => Err(super::super::HOST),
             },
-            always_safe,
+            |_, _| Err(super::super::HOST),
         )
         .expect("unborn untracked");
         assert_eq!(unborn["rows"], json!([[null, 1, "one"], [null, 2, "two"]]));
 
-        let deleted = diff_with(
+        let deleted = run_wt_mock(
             &repo.dir,
             &json!({ "path": "gone.txt", "oldPath": null, "status": "deleted" }),
-            mock_head_blob("gone.txt", "bye\n"),
-            always_safe,
+            None,
+            |_root, args| match args {
+                ["ls-tree", "-z", "-l", "HEAD", "--", "gone.txt"] => Ok(ls_blob("gone.txt", 4)),
+                [
+                    "check-attr",
+                    "-z",
+                    "filter",
+                    "working-tree-encoding",
+                    "--",
+                    "gone.txt",
+                ] => Ok(attr_unspecified("gone.txt")),
+                _ => Err(super::super::HOST),
+            },
+            |_root, args| match args {
+                ["cat-file", "--filters", "HEAD:gone.txt"] => Ok(b"bye\n".to_vec()),
+                _ => Err(super::super::HOST),
+            },
         )
         .expect("deleted");
         assert_eq!(deleted["rows"], json!([[1, null, "bye"]]));
@@ -1122,284 +1474,700 @@ mod tests {
             json!({ "before": "utf-8", "after": null, "chosen": null })
         );
 
-        let empty_deleted = diff_with(
+        let renamed_same = run_wt_mock(
             &repo.dir,
-            &json!({ "path": "zero.txt", "oldPath": null, "status": "deleted" }),
+            &json!({ "path": "new.txt", "oldPath": "old.txt", "status": "renamed" }),
+            None,
             |_root, args| match args {
-                ["ls-tree", "-z", "-l", "HEAD", "--", "zero.txt"] => Ok(ls_blob("zero.txt", 0)),
+                ["ls-tree", "-z", "-l", "HEAD", "--", "old.txt"] => Ok(ls_blob("old.txt", 5)),
                 [
                     "check-attr",
                     "-z",
                     "filter",
                     "working-tree-encoding",
                     "--",
-                    "zero.txt",
-                ] => Ok(attr_unspecified("zero.txt")),
-                _ => Err(NEEDS_HOST),
+                    "old.txt",
+                ] => Ok(attr_unspecified("old.txt")),
+                _ => Err(super::super::HOST),
             },
-            always_safe,
-        )
-        .expect("empty deleted");
-        assert_eq!(empty_deleted["kind"], "emptyDeleted");
-
-        let renamed_same = diff_with(
-            &repo.dir,
-            &json!({ "path": "new.txt", "oldPath": "old.txt", "status": "renamed" }),
-            mock_head_blob("old.txt", "same\n"),
-            always_safe,
+            |_root, args| match args {
+                ["cat-file", "--filters", "HEAD:old.txt"] => Ok(b"same\n".to_vec()),
+                _ => Err(super::super::HOST),
+            },
         )
         .expect("renamed same");
         assert_eq!(renamed_same["kind"], "renamed");
+    }
 
-        repo.write("new.txt", b"changed\n");
-        let renamed_edit = diff_with(
+    #[test]
+    fn historical_commit_handles_root_merge_rename_and_non_blob() {
+        let repo = TempRepo::new();
+
+        // Root commit (0 parents): old side is missing.
+        let root_out = preview_with(
             &repo.dir,
-            &json!({ "path": "new.txt", "oldPath": "old.txt", "status": "renamed" }),
-            mock_head_blob("old.txt", "same\n"),
+            &json!({ "path": "init.txt", "oldPath": null, "status": "added" }),
+            Some(COMMIT_OID),
+            Preference::default(),
+            |_root, args| match args {
+                ["rev-list", "--parents", "-n", "1", oid, "--"] if *oid == COMMIT_OID => {
+                    Ok(format!("{COMMIT_OID}\n"))
+                }
+                ["ls-tree", "-z", "-l", oid, "--", "init.txt"] if *oid == COMMIT_OID => {
+                    Ok(ls_blob("init.txt", 6))
+                }
+                _ => Err(super::super::HOST),
+            },
+            |_root, args| match args {
+                ["cat-file", "blob", spec] if *spec == format!("{COMMIT_OID}:init.txt") => {
+                    Ok(b"hello\n".to_vec())
+                }
+                _ => Err(super::super::HOST),
+            },
+            is_hex_oid,
             always_safe,
+            no_redact,
         )
-        .expect("renamed edit");
+        .expect("root commit diff");
+        assert_eq!(root_out["kind"], "text");
+        assert_eq!(root_out["rows"], json!([[null, 1, "hello"]]));
         assert_eq!(
-            renamed_edit["rows"],
-            json!([[1, null, "same"], [null, 1, "changed"]])
+            root_out["encoding"],
+            json!({ "before": null, "after": "utf-8", "chosen": null })
+        );
+
+        // Merge commit compares against first parent only and supports rename + symlink blobs.
+        let merge_rename = preview_with(
+            &repo.dir,
+            &json!({ "path": "dst.txt", "oldPath": "src.txt", "status": "renamed" }),
+            Some(COMMIT_OID),
+            Preference::default(),
+            |_root, args| match args {
+                ["rev-list", "--parents", "-n", "1", oid, "--"] if *oid == COMMIT_OID => {
+                    Ok(format!("{COMMIT_OID} {PARENT_OID} {MERGE_SECOND_PARENT}\n"))
+                }
+                ["ls-tree", "-z", "-l", p, "--", "src.txt"] if *p == PARENT_OID => {
+                    Ok(ls_blob("src.txt", 4))
+                }
+                ["ls-tree", "-z", "-l", c, "--", "dst.txt"] if *c == COMMIT_OID => {
+                    Ok(ls_blob("dst.txt", 4))
+                }
+                _ => Err(super::super::HOST),
+            },
+            |_root, args| match args {
+                ["cat-file", "blob", spec] if *spec == format!("{PARENT_OID}:src.txt") => {
+                    Ok(b"old\n".to_vec())
+                }
+                ["cat-file", "blob", spec] if *spec == format!("{COMMIT_OID}:dst.txt") => {
+                    Ok(b"new\n".to_vec())
+                }
+                _ => Err(super::super::HOST),
+            },
+            is_hex_oid,
+            always_safe,
+            no_redact,
+        )
+        .expect("merge commit rename diff");
+        assert_eq!(
+            merge_rename["rows"],
+            json!([[1, null, "old"], [null, 1, "new"]])
+        );
+
+        // Gitlink (160000 commit) replaced by regular file treats parent gitlink as absent.
+        let gitlink_replaced = preview_with(
+            &repo.dir,
+            &json!({ "path": "sub", "oldPath": null, "status": "added" }),
+            Some(COMMIT_OID),
+            Preference::default(),
+            |_root, args| match args {
+                ["rev-list", "--parents", "-n", "1", oid, "--"] if *oid == COMMIT_OID => {
+                    Ok(format!("{COMMIT_OID} {PARENT_OID}\n"))
+                }
+                ["ls-tree", "-z", "-l", p, "--", "sub"] if *p == PARENT_OID => {
+                    Ok(format!("160000 commit {FAKE_OID}       -\tsub\0"))
+                }
+                ["ls-tree", "-z", "-l", c, "--", "sub"] if *c == COMMIT_OID => {
+                    Ok(ls_blob("sub", 5))
+                }
+                _ => Err(super::super::HOST),
+            },
+            |_root, args| match args {
+                ["cat-file", "blob", spec] if *spec == format!("{COMMIT_OID}:sub") => {
+                    Ok(b"file\n".to_vec())
+                }
+                _ => Err(super::super::HOST),
+            },
+            is_hex_oid,
+            always_safe,
+            no_redact,
+        )
+        .expect("gitlink replaced");
+        assert_eq!(gitlink_replaced["rows"], json!([[null, 1, "file"]]));
+
+        // Symlink blob (120000) in commit reads target bytes safely.
+        let symlink_commit = preview_with(
+            &repo.dir,
+            &json!({ "path": "link.txt", "oldPath": null, "status": "added" }),
+            Some(COMMIT_OID),
+            Preference::default(),
+            |_root, args| match args {
+                ["rev-list", "--parents", "-n", "1", oid, "--"] if *oid == COMMIT_OID => {
+                    Ok(format!("{COMMIT_OID} {PARENT_OID}\n"))
+                }
+                ["ls-tree", "-z", "-l", p, "--", "link.txt"] if *p == PARENT_OID => {
+                    Ok(String::new())
+                }
+                ["ls-tree", "-z", "-l", c, "--", "link.txt"] if *c == COMMIT_OID => {
+                    Ok(format!("120000 blob {FAKE_OID}       8\tlink.txt\0"))
+                }
+                _ => Err(super::super::HOST),
+            },
+            |_root, args| match args {
+                ["cat-file", "blob", spec] if *spec == format!("{COMMIT_OID}:link.txt") => {
+                    Ok(b"keep.txt".to_vec())
+                }
+                _ => Err(super::super::HOST),
+            },
+            is_hex_oid,
+            always_safe,
+            no_redact,
+        )
+        .expect("commit symlink");
+        assert_eq!(
+            symlink_commit["rows"],
+            json!([[null, 1, "keep.txt"], [null, null, ""]])
         );
     }
 
     #[test]
-    fn delegates_unsafe_paths_encodings_filters_links_and_redaction() {
+    fn handles_non_utf8_encoding_override_binary_redaction_and_invalid_inputs() {
         let repo = TempRepo::new();
-        repo.write("a.txt", b"hello\n");
 
+        // Auto-detected GB18030 file and UTF-16LE BOM file work natively.
+        let gbk_text = "// \u{521d}\u{59cb}\u{5316}\u{6570}\u{636e}\u{5e93}\u{8fde}\u{63a5}\u{ff0c}\u{5931}\u{8d25}\u{65f6}\u{8fd4}\u{56de}\u{9519}\u{8bef}\u{4fe1}\u{606f}\n";
+        let (gbk_bytes, _, _) = encoding_rs::GB18030.encode(gbk_text);
+        repo.write("gbk.txt", &gbk_bytes);
+        let gbk_out = run_wt_mock(
+            &repo.dir,
+            &json!({ "path": "gbk.txt", "oldPath": null, "status": "untracked" }),
+            None,
+            |_, _| Ok(String::new()),
+            |_, _| Err(super::super::HOST),
+        )
+        .expect("gbk auto");
+        assert_eq!(gbk_out["kind"], "text");
+        assert_eq!(gbk_out["rows"][0][2], gbk_text.trim_end_matches('\n'));
+        assert_eq!(
+            gbk_out["encoding"],
+            json!({ "before": null, "after": "gb18030", "chosen": null })
+        );
+
+        let mut utf16_bytes = vec![0xff, 0xfe];
+        for unit in "hello\n".encode_utf16() {
+            utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        repo.write("utf16.txt", &utf16_bytes);
+        let utf16_out = run_wt_mock(
+            &repo.dir,
+            &json!({ "path": "utf16.txt", "oldPath": null, "status": "untracked" }),
+            None,
+            |_, _| Ok(String::new()),
+            |_, _| Err(super::super::HOST),
+        )
+        .expect("utf16 bom");
+        assert_eq!(utf16_out["rows"], json!([[null, 1, "hello"]]));
+        assert_eq!(
+            utf16_out["encoding"],
+            json!({ "before": null, "after": "utf-16le", "chosen": null })
+        );
+
+        // Explicit encoding override decodes short legacy bytes and preserves `chosen`.
+        let (short_gbk, _, _) = encoding_rs::GB18030.encode("\u{4e2d}\n");
+        repo.write("short.txt", &short_gbk);
+        let forced = run_wt_mock(
+            &repo.dir,
+            &json!({ "path": "short.txt", "oldPath": null, "status": "untracked" }),
+            Some("gb18030"),
+            |_, _| Ok(String::new()),
+            |_, _| Err(super::super::HOST),
+        )
+        .expect("encoding override");
+        assert_eq!(forced["rows"], json!([[null, 1, "\u{4e2d}"]]));
+        assert_eq!(
+            forced["encoding"],
+            json!({ "before": null, "after": "gb18030", "chosen": "gb18030" })
+        );
+
+        // Binary with encoding override keeps chosen in encoding payload.
+        repo.write("bin.dat", &[1, 0, 2, 3]);
+        let bin = run_wt_mock(
+            &repo.dir,
+            &json!({ "path": "bin.dat", "oldPath": null, "status": "untracked" }),
+            Some("gb18030"),
+            |_, _| Ok(String::new()),
+            |_, _| Err(super::super::HOST),
+        )
+        .expect("binary");
+        assert_eq!(
+            bin,
+            json!({
+                "kind": "binary",
+                "encoding": { "before": null, "after": null, "chosen": "gb18030" },
+            })
+        );
+
+        // Redaction masks secrets in place and returns `kind: "masked"` when only secret differs.
+        repo.write("secret.env", b"token=new-secret\n");
+        let masked_only = preview_with(
+            &repo.dir,
+            &json!({ "path": "secret.env", "oldPath": null, "status": "modified" }),
+            None,
+            Preference::default(),
+            |_root, args| match args {
+                ["ls-tree", "-z", "-l", "HEAD", "--", "secret.env"] => {
+                    Ok(ls_blob("secret.env", 17))
+                }
+                [
+                    "check-attr",
+                    "-z",
+                    "filter",
+                    "working-tree-encoding",
+                    "--",
+                    "secret.env",
+                ] => Ok(attr_unspecified("secret.env")),
+                _ => Err(super::super::HOST),
+            },
+            |_root, args| match args {
+                ["cat-file", "--filters", "HEAD:secret.env"] => Ok(b"token=old-secret\n".to_vec()),
+                _ => Err(super::super::HOST),
+            },
+            is_hex_oid,
+            always_safe,
+            |s| {
+                s.replace("old-secret", "<redacted>")
+                    .replace("new-secret", "<redacted>")
+            },
+        )
+        .expect("masked only");
+        assert_eq!(masked_only["kind"], "masked");
+
+        // Invalid paths, invalid status/oldPath combos, invalid oid, and invalid encoding fail closed.
         for bad in [
             json!({ "path": "../escape.txt", "oldPath": null, "status": "modified" }),
             json!({ "path": "dir/.git/config", "oldPath": null, "status": "modified" }),
             json!({ "path": "CON.txt", "oldPath": null, "status": "untracked" }),
             json!({ "path": "a\\b.txt", "oldPath": null, "status": "modified" }),
-            json!({ "path": "a.txt", "oldPath": null, "status": "typechange" }),
-            json!({ "path": "a.txt", "oldPath": null, "status": "conflicted" }),
             json!({ "path": "a.txt", "oldPath": "b.txt", "status": "modified" }),
         ] {
             assert_eq!(
-                diff_with(&repo.dir, &bad, |_, _| Ok(String::new()), always_safe),
-                Err(NEEDS_HOST)
-            );
-        }
-
-        // UTF-16 BOM and legacy non-UTF-8 bytes delegate to host.
-        repo.write("utf16.txt", &[0xff, 0xfe, b'a', 0x00]);
-        repo.write("gbk.txt", &[0xd6, 0xd0, b'\n']);
-        for name in ["utf16.txt", "gbk.txt"] {
-            assert_eq!(
-                diff_with(
+                run_wt_mock(
                     &repo.dir,
-                    &json!({ "path": name, "oldPath": null, "status": "untracked" }),
+                    &bad,
+                    None,
                     |_, _| Ok(String::new()),
-                    always_safe,
+                    |_, _| Err(super::super::HOST),
                 ),
-                Err(NEEDS_HOST)
+                Err("invalid_request")
             );
         }
-
-        // Symlink in HEAD (mode 120000) delegates to host.
         assert_eq!(
-            diff_with(
+            preview_with(
                 &repo.dir,
-                &json!({ "path": "a.txt", "oldPath": null, "status": "modified" }),
-                |_, _| Ok(format!("120000 blob {FAKE_OID}      10\ta.txt\0")),
+                &json!({ "path": "short.txt", "oldPath": null, "status": "modified" }),
+                Some("not-an-oid"),
+                Preference::default(),
+                |_, _| Ok(String::new()),
+                |_, _| Err(super::super::HOST),
+                is_hex_oid,
                 always_safe,
+                no_redact,
             ),
-            Err(NEEDS_HOST)
+            Err("invalid_request")
+        );
+        assert_eq!(
+            run_wt_mock(
+                &repo.dir,
+                &json!({ "path": "short.txt", "oldPath": null, "status": "untracked" }),
+                Some("bogus-encoding"),
+                |_, _| Ok(String::new()),
+                |_, _| Err(super::super::HOST),
+            ),
+            Err("invalid_request")
         );
 
-        // Active filter attribute delegates before cat-file --filters is ever called.
+        // Active filter attribute delegates before `cat-file --filters` runs.
+        repo.write("lfs.bin", b"hello\n");
         assert_eq!(
-            diff_with(
+            run_wt_mock(
                 &repo.dir,
-                &json!({ "path": "a.txt", "oldPath": null, "status": "modified" }),
+                &json!({ "path": "lfs.bin", "oldPath": null, "status": "modified" }),
+                None,
                 |_root, args| match args {
-                    ["ls-tree", "-z", "-l", "HEAD", "--", "a.txt"] => Ok(ls_blob("a.txt", 4)),
+                    ["ls-tree", "-z", "-l", "HEAD", "--", "lfs.bin"] => Ok(ls_blob("lfs.bin", 6)),
                     [
                         "check-attr",
                         "-z",
                         "filter",
                         "working-tree-encoding",
                         "--",
-                        "a.txt",
-                    ] => {
-                        Ok(
-                            "a.txt\0filter\0lfs\0a.txt\0working-tree-encoding\0unspecified\0"
-                                .to_owned(),
-                        )
-                    }
-                    _ => panic!("cat-file must not run when filter attribute is set"),
+                        "lfs.bin",
+                    ] => Ok(
+                        "lfs.bin\0filter\0lfs\0lfs.bin\0working-tree-encoding\0unspecified\0"
+                            .to_owned(),
+                    ),
+                    _ => panic!("unexpected git text call: {args:?}"),
                 },
-                always_safe,
+                |_root, args| panic!("cat-file must not run when filter is set: {args:?}"),
             ),
-            Err(NEEDS_HOST)
+            Err(super::super::HOST)
         );
-
-        // Redaction/control safety failure delegates to host.
-        repo.write("secret.txt", b"token=secret-value\n");
-        assert_eq!(
-            diff_with(
-                &repo.dir,
-                &json!({ "path": "secret.txt", "oldPath": null, "status": "untracked" }),
-                |_, _| Ok(String::new()),
-                |text| !text.contains("secret-value"),
-            ),
-            Err(NEEDS_HOST)
-        );
-
-        // Symlink on disk delegates to host.
-        let target = repo.dir.join("a.txt");
-        let link = repo.dir.join("link.txt");
-        #[cfg(unix)]
-        let linked = std::os::unix::fs::symlink(&target, &link).is_ok();
-        #[cfg(windows)]
-        let linked = std::os::windows::fs::symlink_file(&target, &link).is_ok();
-        if linked {
-            assert_eq!(
-                diff_with(
-                    &repo.dir,
-                    &json!({ "path": "link.txt", "oldPath": null, "status": "untracked" }),
-                    |_, _| Ok(String::new()),
-                    always_safe,
-                ),
-                Err(NEEDS_HOST)
-            );
-        }
     }
 
     #[test]
-    fn binary_size_limits_truncation_tree_replace_and_brackets() {
+    fn large_two_sided_diff_uses_bounded_patch_fallback() {
         let repo = TempRepo::new();
-
-        repo.write("bin.dat", &[1, 0, 2, 3]);
-        assert_eq!(
-            diff_with(
-                &repo.dir,
-                &json!({ "path": "bin.dat", "oldPath": null, "status": "untracked" }),
-                |_, _| Ok(String::new()),
-                always_safe,
-            )
-            .expect("binary"),
-            json!({
-                "kind": "binary",
-                "encoding": { "before": null, "after": null, "chosen": null },
-            })
-        );
-
-        repo.write("many.txt", "x\n".repeat(220).as_bytes());
-        let clipped = diff_with(
-            &repo.dir,
-            &json!({ "path": "many.txt", "oldPath": null, "status": "untracked" }),
-            |_, _| Ok(String::new()),
-            always_safe,
-        )
-        .expect("clipped");
-        assert_eq!(clipped["truncated"], true);
-        assert_eq!(clipped["rows"].as_array().map(Vec::len), Some(200));
-
-        // Single line > 8192 UTF-16 code units yields kind=large.
-        repo.write("wide.txt", format!("{}\n", "z".repeat(8_193)).as_bytes());
-        let wide = diff_with(
-            &repo.dir,
-            &json!({ "path": "wide.txt", "oldPath": null, "status": "untracked" }),
-            |_, _| Ok(String::new()),
-            always_safe,
-        )
-        .expect("wide");
-        assert_eq!(
-            wide,
-            json!({
-                "kind": "large",
-                "encoding": { "before": null, "after": "utf-8", "chosen": null },
-            })
-        );
-
-        // Two-sided >1 MiB delegates so host runs bounded unified patch fallback.
-        let big = vec![b'x'; (DIFF_SIDE_LIMIT as usize) + 16];
+        let big = vec![b'a'; (DIFF_SIDE_LIMIT as usize) + 32];
         repo.write("big.txt", &big);
-        assert_eq!(
-            diff_with(
-                &repo.dir,
-                &json!({ "path": "big.txt", "oldPath": null, "status": "modified" }),
-                |_root, args| match args {
-                    ["ls-tree", "-z", "-l", "HEAD", "--", "big.txt"] => Ok(ls_blob("big.txt", 10)),
-                    _ => Err(NEEDS_HOST),
-                },
-                always_safe,
-            ),
-            Err(NEEDS_HOST)
-        );
-        // Untracked >1 MiB text returns kind=large directly.
-        assert_eq!(
-            diff_with(
-                &repo.dir,
-                &json!({ "path": "big.txt", "oldPath": null, "status": "untracked" }),
-                |_, _| Ok(String::new()),
-                always_safe,
-            )
-            .expect("untracked big"),
-            json!({
-                "kind": "large",
-                "encoding": { "before": null, "after": null, "chosen": null },
-            })
-        );
 
-        // Directory in HEAD replaced by regular file on disk.
-        repo.write("folder", b"now a file\n");
-        let replaced = diff_with(
-            &repo.dir,
-            &json!({ "path": "folder", "oldPath": null, "status": "added" }),
-            |_root, args| match args {
-                ["ls-tree", "-z", "-l", "HEAD", "--", "folder"] => {
-                    Ok(format!("040000 tree {FAKE_OID}       -\tfolder\0"))
-                }
-                _ => Err(NEEDS_HOST),
-            },
-            always_safe,
+        let patch_bytes = concat!(
+            "diff --git a/big.txt b/big.txt\n",
+            "--- a/big.txt\n",
+            "+++ b/big.txt\n",
+            "@@ -100,3 +100,3 @@\n",
+            " keep\n",
+            "-old_line\n",
+            "+new_line\n",
         )
-        .expect("tree replaced");
-        assert_eq!(replaced["rows"], json!([[null, 1, "now a file"]]));
+        .as_bytes()
+        .to_vec();
 
-        // Bracket path uses `--literal-pathspecs`.
-        repo.write("app/[id]/page.tsx", b"export default 2;\n");
-        let bracket = diff_with(
+        let out = run_wt_mock(
             &repo.dir,
-            &json!({ "path": "app/[id]/page.tsx", "oldPath": null, "status": "modified" }),
+            &json!({ "path": "big.txt", "oldPath": null, "status": "modified" }),
+            None,
             |_root, args| match args {
-                [
-                    "--literal-pathspecs",
-                    "ls-tree",
-                    "-z",
-                    "-l",
-                    "HEAD",
-                    "--",
-                    "app/[id]/page.tsx",
-                ] => Ok(ls_blob("app/[id]/page.tsx", 18)),
+                ["ls-tree", "-z", "-l", "HEAD", "--", "big.txt"] => {
+                    Ok(ls_blob("big.txt", (DIFF_SIDE_LIMIT as usize) + 32))
+                }
                 [
                     "check-attr",
                     "-z",
                     "filter",
                     "working-tree-encoding",
                     "--",
-                    "app/[id]/page.tsx",
-                ] => Ok(attr_unspecified("app/[id]/page.tsx")),
-                ["cat-file", "--filters", "HEAD:app/[id]/page.tsx"] => {
-                    Ok("export default 1;\n".to_owned())
-                }
-                _ => Err(NEEDS_HOST),
+                    "big.txt",
+                ] => Ok(attr_unspecified("big.txt")),
+                _ => Err(super::super::HOST),
             },
-            always_safe,
+            |_root, args| match args {
+                [
+                    "--literal-pathspecs",
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-color",
+                    "--no-textconv",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
+                    "-U3",
+                    "HEAD",
+                    "--",
+                    "big.txt",
+                ] => Ok(patch_bytes.clone()),
+                _ => Err(super::super::HOST),
+            },
         )
-        .expect("bracket path");
+        .expect("bounded patch fallback");
         assert_eq!(
-            bracket["rows"],
+            out,
+            json!({
+                "kind": "text",
+                "rows": [
+                    [100, 100, "keep"],
+                    [101, null, "old_line"],
+                    [null, 101, "new_line"],
+                ],
+                "truncated": false,
+                "masked": false,
+                "encoding": { "before": "utf-8", "after": "utf-8", "chosen": null },
+            })
+        );
+
+        // Late-NUL >1 MiB binary detected via `git diff` binary marker.
+        let bin_out = run_wt_mock(
+            &repo.dir,
+            &json!({ "path": "big.txt", "oldPath": null, "status": "modified" }),
+            None,
+            |_root, args| match args {
+                ["ls-tree", "-z", "-l", "HEAD", "--", "big.txt"] => {
+                    Ok(ls_blob("big.txt", (DIFF_SIDE_LIMIT as usize) + 32))
+                }
+                [
+                    "check-attr",
+                    "-z",
+                    "filter",
+                    "working-tree-encoding",
+                    "--",
+                    "big.txt",
+                ] => Ok(attr_unspecified("big.txt")),
+                _ => Err(super::super::HOST),
+            },
+            |_root, args| match args {
+                ["--literal-pathspecs", "diff", ..] => {
+                    Ok(b"diff --git a/big.txt b/big.txt\nBinary files a/big.txt and b/big.txt differ\n".to_vec())
+                }
+                _ => Err(super::super::HOST),
+            },
+        )
+        .expect("late-nul binary");
+        assert_eq!(bin_out["kind"], "binary");
+    }
+
+    #[test]
+    fn runs_real_temp_repo_root_merge_rename_encoding_binary_and_subrepo() {
+        let git_ok = Command::new("git")
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !git_ok {
+            return;
+        }
+
+        // Git for Windows does not accept a verbatim path in GIT_CONFIG_GLOBAL.
+        let root =
+            std::env::temp_dir().join(format!("kettu-diff-real-{}", getrandom::u64().unwrap()));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let repo = root.join("main-repo");
+        let subrepo = repo.join("packages").join("sub");
+        let worktree = root.join("linked-wt");
+        let empty_cfg = root.join("empty.gitconfig");
+        fs::create_dir_all(&subrepo).expect("create repo dirs");
+        fs::write(&empty_cfg, "").expect("write empty gitconfig");
+
+        let git = |dir: &Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", &empty_cfg)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .env("LC_ALL", "C")
+                .stdin(Stdio::null())
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git failed ({args:?}): {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+
+        // Initialize main repo with a root commit containing UTF-8, GB18030, and binary files.
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["config", "core.autocrlf", "false"]);
+        fs::write(repo.join("a.txt"), "root line\n").unwrap();
+        let gbk_v1 = "// \u{521d}\u{59cb}\u{5316}\u{6570}\u{636e}\u{5e93}\u{8fde}\u{63a5}\u{ff0c}\u{5931}\u{8d25}\u{65f6}\u{8fd4}\u{56de}\u{9519}\u{8bef}\u{4fe1}\u{606f}\n";
+        let (gbk_v1_bytes, _, _) = encoding_rs::GB18030.encode(gbk_v1);
+        fs::write(repo.join("legacy.txt"), &gbk_v1_bytes).unwrap();
+        fs::write(repo.join("img.bin"), [0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]).unwrap();
+        git(&repo, &["add", "a.txt", "legacy.txt", "img.bin"]);
+        git(
+            &repo,
+            &["-c", "commit.gpgsign=false", "commit", "-m", "root"],
+        );
+        let root_oid = git(&repo, &["rev-parse", "HEAD"]);
+
+        // Root commit diff: old side is absent.
+        let root_diff = preview(
+            &repo,
+            &json!({ "path": "a.txt", "oldPath": null, "status": "added" }),
+            Some(&root_oid),
+            Preference::default(),
+        )
+        .expect("root commit diff");
+        assert_eq!(root_diff["rows"], json!([[null, 1, "root line"]]));
+
+        // Root commit binary diff.
+        let bin_diff = preview(
+            &repo,
+            &json!({ "path": "img.bin", "oldPath": null, "status": "added" }),
+            Some(&root_oid),
+            Preference::default(),
+        )
+        .expect("root binary diff");
+        assert_eq!(bin_diff["kind"], "binary");
+
+        // Branch + merge commit + rename.
+        git(&repo, &["checkout", "-b", "feat"]);
+        fs::write(repo.join("feat.txt"), "from feat\n").unwrap();
+        git(&repo, &["add", "feat.txt"]);
+        git(
+            &repo,
+            &["-c", "commit.gpgsign=false", "commit", "-m", "feat"],
+        );
+
+        git(&repo, &["checkout", "main"]);
+        git(&repo, &["mv", "a.txt", "b.txt"]);
+        fs::write(repo.join("b.txt"), "renamed line\n").unwrap();
+        git(&repo, &["add", "b.txt"]);
+        git(
+            &repo,
+            &["-c", "commit.gpgsign=false", "commit", "-m", "rename"],
+        );
+        let rename_oid = git(&repo, &["rev-parse", "HEAD"]);
+
+        let rename_diff = preview(
+            &repo,
+            &json!({ "path": "b.txt", "oldPath": "a.txt", "status": "renamed" }),
+            Some(&rename_oid),
+            Preference::default(),
+        )
+        .expect("rename commit diff");
+        assert_eq!(
+            rename_diff["rows"],
+            json!([[1, null, "root line"], [null, 1, "renamed line"]])
+        );
+
+        git(
+            &repo,
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "merge",
+                "--no-ff",
+                "feat",
+                "-m",
+                "merge feat",
+            ],
+        );
+        let merge_oid = git(&repo, &["rev-parse", "HEAD"]);
+        let merge_diff = preview(
+            &repo,
+            &json!({ "path": "feat.txt", "oldPath": null, "status": "added" }),
+            Some(&merge_oid),
+            Preference::default(),
+        )
+        .expect("merge commit first-parent diff");
+        assert_eq!(merge_diff["rows"], json!([[null, 1, "from feat"]]));
+
+        // Working-tree non-UTF-8 modification and encoding override.
+        let gbk_v2 = "// \u{66f4}\u{65b0}\u{6570}\u{636e}\u{5e93}\u{8fde}\u{63a5}\u{ff0c}\u{5931}\u{8d25}\u{65f6}\u{8fd4}\u{56de}\u{9519}\u{8bef}\u{4fe1}\u{606f}\n";
+        let (gbk_v2_bytes, _, _) = encoding_rs::GB18030.encode(gbk_v2);
+        fs::write(repo.join("legacy.txt"), &gbk_v2_bytes).unwrap();
+        let gbk_wt = preview(
+            &repo,
+            &json!({ "path": "legacy.txt", "oldPath": null, "status": "modified" }),
+            None,
+            Preference::default(),
+        )
+        .expect("gbk working tree diff");
+        assert_eq!(
+            gbk_wt["encoding"],
+            json!({ "before": "gb18030", "after": "gb18030", "chosen": null })
+        );
+        assert_eq!(gbk_wt["rows"][0][2], gbk_v1.trim_end_matches('\n'));
+        assert_eq!(gbk_wt["rows"][1][2], gbk_v2.trim_end_matches('\n'));
+
+        let override_wt = preview(
+            &repo,
+            &json!({ "path": "legacy.txt", "oldPath": null, "status": "modified" }),
+            None,
+            Preference {
+                file: Some("gb18030"),
+                project: None,
+                insisted: true,
+            },
+        )
+        .expect("gbk override diff");
+        assert_eq!(override_wt["encoding"]["chosen"], "gb18030");
+
+        // Independent nested subrepository reuses `preview` directly via its own root.
+        git(&subrepo, &["init", "-b", "main"]);
+        git(&subrepo, &["config", "core.autocrlf", "false"]);
+        fs::write(subrepo.join("lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+        git(&subrepo, &["add", "lib.rs"]);
+        git(
+            &subrepo,
+            &["-c", "commit.gpgsign=false", "commit", "-m", "sub init"],
+        );
+        fs::write(subrepo.join("lib.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
+        let sub_diff = preview(
+            &subrepo,
+            &json!({ "path": "lib.rs", "oldPath": null, "status": "modified" }),
+            None,
+            Preference::default(),
+        )
+        .expect("subrepo working tree diff");
+        assert_eq!(
+            sub_diff["rows"],
             json!([
-                [1, null, "export default 1;"],
-                [null, 1, "export default 2;"],
+                [1, null, "pub fn v() -> u32 { 1 }"],
+                [null, 1, "pub fn v() -> u32 { 2 }"],
             ])
+        );
+
+        // Linked worktree (`.git` file) works through both `diff` and `preview`.
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "wt-branch",
+                worktree.to_str().expect("utf8 worktree path"),
+            ],
+        );
+        fs::write(worktree.join("b.txt"), "worktree edit\n").unwrap();
+        let wt_diff = diff(
+            &worktree,
+            &json!({ "path": "b.txt", "oldPath": null, "status": "modified" }),
+        )
+        .expect("worktree diff");
+        assert_eq!(
+            wt_diff["rows"],
+            json!([[1, null, "renamed line"], [null, 1, "worktree edit"]])
+        );
+
+        // Large (>1 MiB) tracked file falls back to bounded unified patch.
+        let mut lines: Vec<String> = (1..=18_000)
+            .map(|i| format!("line_{i:05}_{}", "x".repeat(56)))
+            .collect();
+        let large_v1 = format!("{}\n", lines.join("\n"));
+        assert!(large_v1.len() as u64 > DIFF_SIDE_LIMIT);
+        fs::write(repo.join("big.txt"), &large_v1).unwrap();
+        git(&repo, &["add", "big.txt"]);
+        git(
+            &repo,
+            &["-c", "commit.gpgsign=false", "commit", "-m", "large"],
+        );
+        lines[14_999] = "line_15000_UPDATED".to_owned();
+        fs::write(repo.join("big.txt"), format!("{}\n", lines.join("\n"))).unwrap();
+        let large_wt = preview(
+            &repo,
+            &json!({ "path": "big.txt", "oldPath": null, "status": "modified" }),
+            None,
+            Preference::default(),
+        )
+        .expect("large bounded patch");
+        assert_eq!(large_wt["kind"], "text");
+        assert!(
+            large_wt["rows"]
+                .as_array()
+                .expect("rows")
+                .iter()
+                .any(|row| row[2] == "line_15000_UPDATED")
         );
     }
 }

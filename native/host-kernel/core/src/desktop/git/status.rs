@@ -6,6 +6,7 @@
 //! return `Err("needs_host")` so the broker delegates them to the Node.js host service.
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
@@ -110,6 +111,36 @@ struct RepoPaths {
 /// `{ "kind": "repo", ... }` for a standard repository or subfolder, or `Err("needs_host")`
 /// whenever Git fails, paths are ambiguous, or safety checks require host-side handling.
 pub fn status(root: &Path) -> Result<Value, &'static str> {
+    snapshot(root).map(|(data, _)| data)
+}
+
+// A remote name alone does not identify a destination. Keep only a digest of
+// the effective routing configuration, never the credential-bearing URLs.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct RemoteConfig([u8; 32]);
+
+impl RemoteConfig {
+    fn from_entries(config: &[(&str, &str)]) -> Self {
+        let mut digest = Sha256::new();
+        for (key, value) in config {
+            digest.update(key.as_bytes());
+            digest.update([0]);
+            digest.update(value.as_bytes());
+            digest.update([0]);
+        }
+        Self(digest.finalize().into())
+    }
+
+    pub(super) fn verify(&self, root: &Path) -> Result<(), &'static str> {
+        let output = super::run(root, &["config", "-z", "--list"])?;
+        if *self != Self::from_entries(&parse_filtered_config(&output)) {
+            return Err(super::RESTRICTED);
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn snapshot(root: &Path) -> Result<(Value, RemoteConfig), &'static str> {
     if GIT_ENV_OVERRIDES
         .iter()
         .any(|k| std::env::var_os(k).is_some())
@@ -132,7 +163,7 @@ fn status_with<F>(
     has_env_glab: bool,
     run_git: &mut F,
     safe: &dyn Fn(&str) -> bool,
-) -> Result<Value, &'static str>
+) -> Result<(Value, RemoteConfig), &'static str>
 where
     F: FnMut(&Path, &[&str]) -> Result<String, &'static str>,
 {
@@ -148,7 +179,7 @@ where
     let canon_root = fs::canonicalize(root).map_err(|_| "needs_host")?;
 
     let Some(repo) = resolve_repo(root, root_str, &canon_root, run_git, safe)? else {
-        return Ok(json!({ "kind": "empty" }));
+        return Ok((json!({ "kind": "empty" }), RemoteConfig::default()));
     };
 
     let porcelain = run_git(
@@ -247,7 +278,7 @@ where
         None => Value::Null,
     };
 
-    let operation = read_operation(&repo.git_dir)?;
+    let operation = read_operation(&repo.git_dir, oid.as_deref())?;
     let last_fetched_at = read_last_fetched_at(&repo.git_dir, &repo.common_dir);
 
     let (default_branch, base, commits) = if unborn {
@@ -406,7 +437,7 @@ where
     }
     let omitted = total_parsed_files.saturating_sub(wire_files.len());
 
-    Ok(json!({
+    let data = json!({
         "kind": "repo",
         "workspacePrefix": repo.workspace_prefix,
         "branch": branch,
@@ -427,7 +458,8 @@ where
         "commits": commits,
         "files": wire_files,
         "omitted": omitted,
-    }))
+    });
+    Ok((data, RemoteConfig::from_entries(&config)))
 }
 
 fn resolve_repo<F>(
@@ -1171,28 +1203,79 @@ fn parse_shortstat(output: &str) -> (u64, u64) {
     (ins, del)
 }
 
-fn read_operation(git_dir: &Path) -> Result<Option<&'static str>, &'static str> {
-    let exists = |rel: &Path| fs::metadata(git_dir.join(rel)).is_ok();
-    if exists(Path::new("rebase-merge")) {
+pub(super) fn read_operation(
+    git_dir: &Path,
+    head: Option<&str>,
+) -> Result<Option<&'static str>, &'static str> {
+    use super::{HOST, command::read_bounded_utf8};
+    let exists = |name: &str, dir: bool| match fs::symlink_metadata(git_dir.join(name)) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(meta)
+            if !is_symlink_or_reparse(&meta)
+                && (if dir { meta.is_dir() } else { meta.is_file() }) =>
+        {
+            Ok(true)
+        }
+        _ => Err(HOST),
+    };
+    if exists("rebase-merge", true)?
+        || (exists("rebase-apply", true)? && !exists("rebase-apply/applying", false)?)
+    {
         return Ok(Some("rebase"));
     }
-    if exists(Path::new("rebase-apply")) && !exists(&Path::new("rebase-apply").join("applying")) {
-        return Ok(Some("rebase"));
+    for (name, kind) in [
+        ("MERGE_HEAD", "merge"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+    ] {
+        if exists(name, false)? {
+            return Ok(Some(kind));
+        }
     }
-    if exists(Path::new("MERGE_HEAD")) {
-        return Ok(Some("merge"));
+    if !exists("sequencer", true)? {
+        return Ok(None);
     }
-    if exists(Path::new("CHERRY_PICK_HEAD")) {
-        return Ok(Some("cherry-pick"));
+    let Some(todo) = read_bounded_utf8(&git_dir.join("sequencer/todo"), 1024 * 1024)? else {
+        return Ok(None);
+    };
+    let mut kind = None;
+    let mut count = 0usize;
+    for line in todo
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('#'))
+    {
+        let mut parts = line.split_ascii_whitespace();
+        let step = match parts.next() {
+            Some("pick") => "cherry-pick",
+            Some("revert") => "revert",
+            _ => return Err(HOST),
+        };
+        if kind.is_some_and(|k| k != step)
+            || !parts.next().is_some_and(|s| {
+                (4..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        {
+            return Err(HOST);
+        }
+        kind = Some(step);
+        count += 1;
     }
-    if exists(Path::new("REVERT_HEAD")) {
-        return Ok(Some("revert"));
+    if count == 0 {
+        return Ok(None);
     }
-    if exists(&Path::new("sequencer").join("todo")) {
-        // Pending sequencer state after manual conflict commits is handled by host.
-        return Err("needs_host");
+    let safety = read_bounded_utf8(&git_dir.join("sequencer/abort-safety"), 128)?.ok_or(HOST)?;
+    let old = safety.trim();
+    let current = head.filter(|s| is_oid(s)).ok_or(HOST)?;
+    if !is_oid(old) {
+        return Err(HOST);
     }
-    Ok(None)
+    // After manual conflict resolution Git leaves the just-committed step
+    // at the top of the todo list until the next --continue.
+    if count == 1 && !current.eq_ignore_ascii_case(old) {
+        return Ok(None);
+    }
+    Ok(kind)
 }
 
 fn read_last_fetched_at(git_dir: &Path, common_dir: &Path) -> Option<i64> {
@@ -1485,7 +1568,7 @@ mod tests {
         let dir = TempDir::new("non-repo");
         let work = dir.mkdir("plain/nested");
 
-        let res = status_with(
+        let (res, _) = status_with(
             &work,
             false,
             &mut |_, args| match args[0] {
@@ -1561,7 +1644,7 @@ mod tests {
         .join("\0");
 
         let rev_out = rev_parse_output(&repo, &git_dir, &git_dir);
-        let res = status_with(
+        let (res, _) = status_with(
             &sub,
             false,
             &mut |_, args| match args[0] {
@@ -1663,7 +1746,7 @@ mod tests {
         .join("\0");
         let rev_out = rev_parse_output(&repo, &git_dir, &git_dir);
 
-        let res = status_with(
+        let (res, _) = status_with(
             &repo,
             false,
             &mut |_, args| match args[0] {
@@ -1704,7 +1787,7 @@ mod tests {
         let config = "remote.origin.url\ngit@gitlab.com:org/sub/project.git\0";
         let topic_range = format!("{H2}...HEAD");
 
-        let res = status_with(
+        let (res, _) = status_with(
             &repo,
             false,
             &mut |_, args| match args[0] {
@@ -1747,17 +1830,17 @@ mod tests {
         let other = dir.mkdir("other");
         let git_dir = dir.mkdir("repo/.git");
 
-        assert_eq!(read_operation(&git_dir).unwrap(), None);
+        assert_eq!(read_operation(&git_dir, None).unwrap(), None);
         dir.write("repo/.git/rebase-apply/applying", b"");
-        assert_eq!(read_operation(&git_dir).unwrap(), None);
+        assert_eq!(read_operation(&git_dir, None).unwrap(), None);
         fs::remove_file(git_dir.join("rebase-apply/applying")).unwrap();
-        assert_eq!(read_operation(&git_dir).unwrap(), Some("rebase"));
+        assert_eq!(read_operation(&git_dir, None).unwrap(), Some("rebase"));
         fs::remove_dir_all(git_dir.join("rebase-apply")).unwrap();
 
         dir.write("repo/.git/sequencer/todo", b"pick 1234567 msg\n");
-        assert_eq!(read_operation(&git_dir).unwrap_err(), "needs_host");
+        assert_eq!(read_operation(&git_dir, None).unwrap_err(), "needs_host");
         dir.write("repo/.git/MERGE_HEAD", H3.as_bytes());
-        assert_eq!(read_operation(&git_dir).unwrap(), Some("merge"));
+        assert_eq!(read_operation(&git_dir, None).unwrap(), Some("merge"));
 
         let rev_out = rev_parse_output(&repo, &git_dir, &git_dir);
         let porcelain = format!("# branch.oid {H1}\0# branch.head secret-token\0");

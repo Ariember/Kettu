@@ -826,6 +826,12 @@ export async function startLiveService(
     }
     settings.onAppearanceChange(pushAppearance)
     const runtime: DesktopRuntime = {
+      gitWriter: {
+        writeGitCommitMessage: (root, context) =>
+          requireHost().writeGitCommitMessage(root, context),
+        writeGitPullRequestDraft: (root, context) =>
+          requireHost().writeGitPullRequestDraft(root, context),
+      },
       remoteClipboard: clipboard,
       onHostAccount(id, market) {
         if (closing) return

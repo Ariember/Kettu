@@ -413,8 +413,8 @@ struct Inbox<'a> {
 }
 
 impl Inbox<'_> {
-    // Allow only operations on existing PTYs to overtake a read-only Git
-    // request. A binding change or sidecar handoff remains strictly ordered.
+    // Only input on existing PTYs and cancellation of this Git request may
+    // overtake it. Binding changes and sidecar handoffs stay ordered.
     fn during_git(
         &mut self,
         read: impl FnOnce() -> ResultOf<Value> + Send,
@@ -423,6 +423,27 @@ impl Inbox<'_> {
         enum Next {
             Done(ResultOf<Value>),
             Command(Option<CommandLine>),
+        }
+        // A refresh or visibility notification can precede the matching
+        // cancel. Stop looking at any command that can rebind this row.
+        let can_wait = |cmd: &CommandLine| {
+            matches!(
+                &cmd.request,
+                Request::Visibility { .. } | Request::Service { service: "git", .. }
+            )
+        };
+        let limit = self.requests.capacity().unwrap_or(1);
+        let mut index = 0;
+        while let Some(command) = self.queued.get(index).filter(|cmd| can_wait(cmd)) {
+            if let Some(reply) = input(command) {
+                self.queued.remove(index);
+                emit(self.responses, reply)?;
+            } else {
+                index += 1;
+            }
+        }
+        if index != self.queued.len() || index >= limit {
+            return read();
         }
         thread::scope(|scope| {
             let (tx, done) = bounded(1);
@@ -437,11 +458,17 @@ impl Inbox<'_> {
                 match next {
                     Next::Done(result) => return result,
                     Next::Command(Some(command)) => {
-                        if let Some(reply) = input(&command) {
+                        let defer = can_wait(&command);
+                        if (self.queued.is_empty() || defer)
+                            && let Some(reply) = input(&command)
+                        {
                             emit(self.responses, reply)?;
                             continue;
                         }
                         self.queued.push_back(command);
+                        if defer && self.queued.len() < limit {
+                            continue;
+                        }
                     }
                     Next::Command(None) => {}
                 }

@@ -72,8 +72,8 @@ import {
   type RepoHandleEntry,
   type RepoScope,
 } from './live-git-repositories'
-import type { ServiceContext } from './live-services'
-import type { GitResume } from './live-sidecar'
+import type { DesktopRuntime, ServiceContext } from './live-services'
+import type { GitRepoResume, GitResume, NativeGitDraft } from './live-sidecar'
 import { PreviewError, toSafeErrorCode } from './protocol'
 import { workingPath } from './working'
 
@@ -786,13 +786,17 @@ export class GitService {
     truncated: boolean
   }
   private readonly avatars: Avatars
+  private readonly writer?: DesktopRuntime['gitWriter']
+  private readonly openPrOnWake = new WeakMap<RepoViewState, NonNullable<GitRepoResume['openPr']>>()
+  private pendingDraft?: { state: RepoViewState; draft: NativeGitDraft }
   private writing = false
   private closed = false
 
   constructor(
     private readonly ctx: ServiceContext,
-    options?: { avatarFetch?: AvatarFetch },
+    options?: { avatarFetch?: AvatarFetch; writer?: DesktopRuntime['gitWriter'] },
   ) {
+    this.writer = options?.writer
     const fetchImpl: AvatarFetch =
       options?.avatarFetch ??
       ((url, init) => fetch(url, { ...init, credentials: 'omit', redirect: 'manual' }))
@@ -929,7 +933,8 @@ export class GitService {
 
   // Restore capabilities only from a new host read. Never use the incoming
   // file list for a mutation or reuse a version after HEAD or a path changed.
-  async restoreGit({ view, workspace }: GitResume): Promise<void> {
+  async restoreGit({ view, workspace, draft }: GitResume): Promise<void> {
+    this.pendingDraft = undefined
     if (workspace) {
       const { id, project } = workspace
       try {
@@ -942,46 +947,47 @@ export class GitService {
     const { id, project, version } = view
     try {
       const status = await this.status(id, version, this.ctx.workspace(id, project))
-      if (status.kind === 'empty' && view.kind === 'empty') return
-      const current = this.view
-      if (
-        view.kind === 'repo' &&
-        current &&
-        current.version === version &&
-        current.status.head.oid === view.oid &&
-        current.status.head.branch === view.branch &&
-        (current.status.operation?.kind ?? null) === view.operation &&
-        Array.isArray(view.files) &&
-        current.files.length === view.files.length &&
-        view.files.every(({ path, status, oldPath, insertions, deletions }, index) => {
-          const file = current.files[index]!
-          return (
-            file.path === path &&
-            file.oldPath === oldPath &&
-            file.status === status &&
-            (insertions === undefined || insertions === file.insertions) &&
-            (deletions === undefined || deletions === file.deletions)
-          )
-        })
-      ) {
-        // Revalidate only the choices already displayed before the sidecar started.
-        if (view.branches || view.remotes) {
-          const branches = new Set(view.branches)
-          const remotes = new Set(view.remotes)
-          await this.handle(id, version, { action: 'branches', project, version })
-          for (const name of current.branches)
-            if (!branches.has(name)) current.branches.delete(name)
-          for (const name of current.remotes) if (!remotes.has(name)) current.remotes.delete(name)
-        }
-        if (view.stashes) {
-          const stashes = new Map(view.stashes)
-          await this.handle(id, version, { action: 'stashes', project, version })
-          for (const [ref, oid] of current.stashes) {
-            if (stashes.get(ref) !== oid) current.stashes.delete(ref)
-          }
-        }
-        return
+      const scope = this.repoScope
+      if (!scope || scope.version !== version || scope.id !== id || status.kind !== view.kind)
+        throw new PreviewError('operation_restricted')
+      if (status.kind === 'repo') {
+        const current = this.view
+        requireValid(current && current.version === version)
+        await this.restoreRepo(view, current, scope)
+      } else {
+        requireValid(status.kind === 'empty')
       }
+
+      if (view.handles?.length) {
+        // Rebuild the allowlist from the project directory before retaining a
+        // handle. A stored path alone never makes a repository selectable.
+        await this.repositories(scope)
+        const handles = new Map(view.handles.map(([handle, root]) => [repoPathKey(root), handle]))
+        const rebound = new Map<string, RepoHandleEntry>()
+        for (const entry of scope.handles.values()) {
+          const handle = handles.get(repoPathKey(entry.root)) ?? entry.handle
+          requireValid(isValidRepoHandle(handle) && !rebound.has(handle))
+          rebound.set(handle, { ...entry, handle })
+        }
+        scope.handles = rebound
+      }
+      if (view.active) {
+        const active = view.active
+        const entry = scope.handles.get(active.handle)
+        requireValid(entry && sameRepoPath(active.root, entry.root))
+        await this.subrepoStatus(scope, active.handle)
+        const state = scope.activeSubrepo
+        requireValid(state && state.handle === active.handle)
+        await this.restoreRepo(active, state, scope, active.handle)
+      }
+      if (this.repoScope !== scope) throw new PreviewError('operation_restricted')
+      if (draft && this.writer) {
+        const sub = scope.activeSubrepo
+        const state = sub && sameRepoPath(sub.root, draft.root) ? sub : this.view
+        if (state && sameRepoPath(draft.root, state.status.repo?.root ?? ''))
+          this.pendingDraft = { state, draft }
+      }
+      return
     } catch {
       // The row can disappear while the sidecar is starting.
     }
@@ -990,7 +996,108 @@ export class GitService {
     this.ctx.emit(id, { action: 'changed', project, version })
   }
 
+  private async restoreRepo(
+    seed: GitRepoResume,
+    state: RepoViewState,
+    scope: RepoScope,
+    handle?: string,
+  ): Promise<void> {
+    const { id, workspace: project, version } = scope
+    const { status, files } = state
+    requireValid(
+      seed.kind === 'repo' &&
+        status.head.oid === seed.oid &&
+        status.head.branch === seed.branch &&
+        (status.operation?.kind ?? null) === seed.operation &&
+        Array.isArray(seed.files) &&
+        files.length === seed.files.length &&
+        seed.files.every(({ path, status, oldPath, insertions, deletions }, index) => {
+          const file = files[index]!
+          return (
+            file.path === path &&
+            file.oldPath === oldPath &&
+            file.status === status &&
+            (insertions === undefined || insertions === file.insertions) &&
+            (deletions === undefined || deletions === file.deletions)
+          )
+        }),
+    )
+    const target = { project, version, ...(handle ? { handle } : {}) }
+    if (seed.branches || seed.remotes) {
+      const branches = new Set(seed.branches)
+      const remotes = new Set(seed.remotes)
+      await this.handle(id, version, { action: 'branches', ...target })
+      for (const name of state.branches) if (!branches.has(name)) state.branches.delete(name)
+      for (const name of state.remotes) if (!remotes.has(name)) state.remotes.delete(name)
+    }
+    if (seed.stashes) {
+      const stashes = new Map(seed.stashes)
+      await this.handle(id, version, { action: 'stashes', ...target })
+      for (const [ref, oid] of state.stashes) {
+        if (stashes.get(ref) !== oid) state.stashes.delete(ref)
+      }
+    }
+    // Objects are immutable. Re-read the named revision to recover its file
+    // capabilities instead of copying paths from the previous service.
+    for (const oid of seed.graphOids?.slice(0, MAX_GRAPH_OIDS) ?? [])
+      if (OID_RE.test(oid)) state.graphOids.add(oid)
+    if (seed.revision)
+      await this.handle(id, version, { action: 'details', oid: seed.revision, ...target })
+    if (seed.openPr) this.openPrOnWake.set(state, seed.openPr)
+    if (seed.createPr && status.repo) {
+      const { expected, bases, token } = seed.createPr
+      const list = await this.ctx.port.request('git.branches', { projectPath: status.repo.root })
+      const fresh = collectBaseChoices(status, list)
+      for (const base of bases)
+        if (fresh.includes(base) && verifyFreshCreatePrStatus(status, expected, base))
+          state.pr.bases.add(base)
+      if (state.pr.bases.size && typeof token === 'string' && token.length >= 16) {
+        state.pr.createAllowed = true
+        state.pr.target = expected
+        state.pr.confirmToken = token
+      }
+    }
+  }
+
+  // Waking the agent host should not contact a forge. Recheck a resumed
+  // merge dialog against the current pull request on its next use.
+  private async restoreOpenPr(target: RepoTarget, merging: boolean): Promise<void> {
+    const state = targetState(target)
+    const seed = this.openPrOnWake.get(state)
+    if (!seed) return
+    this.openPrOnWake.delete(state)
+    const projectPath = targetPath(target)
+    const current = await this.ctx.port.request('git.currentPullRequest', { projectPath })
+    if (
+      !current ||
+      current.state !== 'open' ||
+      canonicalPrUrl(current, state.status) !== seed.url ||
+      !this.isTargetStillBound(target)
+    )
+      throw new PreviewError('operation_restricted')
+    state.pr.currentPrUrl = seed.url
+    state.pr.currentPrState = current.state
+    if (merging && seed.merge) {
+      const raw = await this.ctx.port.request('git.mergeOptions', { projectPath, url: seed.url })
+      const fresh = sanitizeMergeOptions(raw, seed.url)
+      if (
+        !fresh ||
+        fresh.headOid !== seed.merge.headOid ||
+        fresh.base !== seed.merge.base ||
+        !this.isTargetStillBound(target)
+      )
+        throw new PreviewError('operation_restricted')
+      const shown = new Set(seed.merge.methods)
+      state.pr.mergeOptions = {
+        ...fresh,
+        methods: fresh.methods.filter((method) => shown.has(method)),
+      }
+    }
+  }
+
   async handle(id: number, token: number, data: unknown): Promise<unknown> {
+    const pending = this.pendingDraft
+    this.pendingDraft = undefined
     try {
       requireValid(!this.closed && Number.isInteger(token) && token > 0 && token <= 0xffff_ffff)
       requireValid(typeof data === 'object' && data !== null && !Array.isArray(data))
@@ -1152,6 +1259,12 @@ export class GitService {
       const target = this.resolveTarget(id, project, req)
       const state = targetState(target)
       const repoPath = targetPath(target)
+      const prepared =
+        pending?.state === state &&
+        pending.draft.token === token &&
+        sameRepoPath(pending.draft.root, repoPath)
+          ? pending.draft
+          : undefined
 
       switch (req.action) {
         case 'branches': {
@@ -1396,14 +1509,22 @@ export class GitService {
             new Set(paths).size === paths.length &&
               paths.every((p) => validPath(p) && allowed.has(p)),
           )
-          const written = await this.ctx.port.request('git.commitMessage', {
-            projectPath: repoPath,
-            paths: [...paths] as string[],
-          })
+          const draft = prepared
+          const written =
+            this.writer &&
+            draft?.action === 'commitMessage' &&
+            paths.length === draft.paths.length &&
+            paths.every((path, i) => path === draft.paths[i])
+              ? await this.writer.writeGitCommitMessage(repoPath, draft.context)
+              : await this.ctx.port.request('git.commitMessage', {
+                  projectPath: repoPath,
+                  paths: [...paths] as string[],
+                })
           return { message: typeof written === 'string' ? redact(written) : '' }
         }
         case 'pr': {
           fieldsOpt(req, ['version'], ['handle'])
+          this.openPrOnWake.delete(state)
           clearPrViewState(state.pr)
           const remote = state.status.remote
           const provider = remote?.github ? 'github' : remote?.gitlab ? 'gitlab' : null
@@ -1440,6 +1561,7 @@ export class GitService {
         }
         case 'mergeOptions': {
           fieldsOpt(req, ['version'], ['handle'])
+          await this.restoreOpenPr(target, false)
           const prUrl = state.pr.currentPrUrl
           if (!prUrl || state.pr.currentPrState !== 'open') {
             throw new PreviewError('operation_restricted')
@@ -1484,6 +1606,7 @@ export class GitService {
               redact(base) === base &&
               isSafeMergeMethod(method),
           )
+          await this.restoreOpenPr(target, true)
           const mergeOptions = state.pr.mergeOptions
           if (
             !mergeOptions ||
@@ -1508,10 +1631,13 @@ export class GitService {
           if (state.pr.bases.size > 0 && !state.pr.bases.has(base)) {
             throw new PreviewError('operation_restricted')
           }
-          const draft = await this.ctx.port.request('git.pullRequestDraft', {
-            projectPath: repoPath,
-            base,
-          })
+          const draft =
+            this.writer && prepared?.action === 'prDraft' && base === prepared.base
+              ? await this.writer.writeGitPullRequestDraft(repoPath, prepared.context)
+              : await this.ctx.port.request('git.pullRequestDraft', {
+                  projectPath: repoPath,
+                  base,
+                })
           return {
             title: redact(draft.title),
             body: redact(draft.body),
@@ -1528,6 +1654,7 @@ export class GitService {
           )
           const validated = validateCreatePrRequest(req, state.status, state.pr, this.usedPrTokens)
           // Consume PR state and any single-use confirmation token before async preflight.
+          this.openPrOnWake.delete(state)
           clearPrViewState(state.pr)
           if (validated.confirmToken !== null) {
             recordUsedPrToken(this.usedPrTokens, validated.confirmToken)

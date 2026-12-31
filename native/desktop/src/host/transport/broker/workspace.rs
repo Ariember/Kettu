@@ -1,6 +1,6 @@
 use super::*;
 use kettu_host_core::desktop::{
-    git::Git,
+    git::{Cancellation, Git},
     terminal::{Scope, Terminals},
 };
 use std::sync::{Arc, Mutex};
@@ -21,7 +21,7 @@ fn updates(
 
 #[derive(Default)]
 pub(super) struct Directory {
-    projects: HashMap<String, bool>,
+    projects: std::collections::HashSet<String>,
     sessions: HashMap<String, (String, String)>,
     bound: HashMap<usize, String>,
 }
@@ -43,8 +43,7 @@ impl Directory {
             if row["missing"] == false
                 && let Some(path) = row["path"].as_str().filter(|p| safe_path(p))
             {
-                dir.projects
-                    .insert(path.to_owned(), row["singleRoot"] == true);
+                dir.projects.insert(path.to_owned());
             }
         }
         for row in catalog["sessions"].as_array().into_iter().flatten() {
@@ -53,7 +52,7 @@ impl Directory {
             };
             if row["scratch"] == true
                 || !row["archivedAt"].is_null()
-                || !dir.projects.contains_key(base)
+                || !dir.projects.contains(base)
             {
                 continue;
             }
@@ -173,34 +172,92 @@ impl Workspace {
         let main = service == "git"
             && matches!(
                 data["action"].as_str(),
-                Some("workspace" | "workspaceBranches" | "workspaceSwitch")
+                Some("workspace" | "workspaceBranches" | "workspaceSwitch" | "workspaceTemplate")
             );
         let scope = self
             .directory
             .scope(id, project, main)
+            .or_else(|| {
+                if service == "git"
+                    && matches!(
+                        data["action"].as_str(),
+                        Some("avatarUrl" | "searchReferences")
+                    )
+                {
+                    self.directory.scope(id, project, true)
+                } else {
+                    None
+                }
+            })
             .ok_or("needs_host")?;
         match service {
-            "git" if self.directory.projects.get(&scope.base) == Some(&true) => {
+            "git" => {
                 let git = &mut self.git;
-                if !self.terminals.lock().is_ok_and(|tabs| tabs.has_tabs()) {
-                    return git.handle(profile, Path::new(project), id, token, data);
+                let mut handle = || {
+                    git.handle_scoped(
+                        profile,
+                        Path::new(&scope.base),
+                        Path::new(project),
+                        id,
+                        token,
+                        data,
+                    )
+                };
+                let cancellable = matches!(
+                    data["action"].as_str(),
+                    Some("graph" | "deepScanRepositories")
+                );
+                if !cancellable && !self.terminals.lock().is_ok_and(|tabs| tabs.has_tabs()) {
+                    return handle();
                 }
                 let directory = &self.directory;
                 let terminals = &self.terminals;
+                let cancellation = Cancellation::default();
                 inbox.during_git(
-                    || git.handle(profile, Path::new(project), id, token, data),
+                    || {
+                        if cancellable {
+                            cancellation.run(data, handle)
+                        } else {
+                            handle()
+                        }
+                    },
                     |cmd| {
-                        let Request::Service { service: "terminal", token, data } = &cmd.request else {
+                        let Request::Service {
+                            service,
+                            token,
+                            data: other,
+                        } = &cmd.request else {
                             return None;
                         };
+                        if *service == "git"
+                            && *token != 0
+                            && cmd.id == id
+                            && cancellable
+                            && Cancellation::matches(data, other)
+                        {
+                            let cancelled = cancellation.cancel();
+                            return serde_json::from_value(json!({
+                                "op":"service", "v":VERSION, "id":id, "service":"git",
+                                "token":token, "data":{"cancelled":cancelled}
+                            })).ok();
+                        }
+                        if *service != "terminal" {
+                            return None;
+                        }
+                        let data = other;
                         if *token == 0
-                            || !matches!(data["action"].as_str(), Some("input" | "resize" | "scroll" | "clear" | "search" | "rename"))
+                            || !matches!(
+                                data["action"].as_str(),
+                                Some("input" | "resize" | "scroll" | "clear" | "search" | "rename")
+                            )
                             || !data["terminal"].as_str()?.starts_with("native-")
                         {
                             return None;
                         }
                         let scope = directory.scope(cmd.id, data["project"].as_str()?, false)?;
-                        let mut frame = json!({"op":"service","v":VERSION,"id":cmd.id,"service":"terminal","token":token});
+                        let mut frame = json!({
+                            "op":"service","v":VERSION,"id":cmd.id,"service":"terminal","token":token
+                        });
                         match terminals.lock().ok()?.handle(profile, settings, &scope, data) {
                             Ok(value) => frame["data"] = value,
                             Err(reason) => frame["error"] = json!(reason),
