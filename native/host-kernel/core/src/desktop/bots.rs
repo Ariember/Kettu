@@ -14,6 +14,7 @@
 //! entry fails closed with `Err("needs_host")`.
 
 mod groups;
+pub mod inbound;
 mod project;
 mod storage;
 
