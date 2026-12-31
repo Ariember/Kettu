@@ -376,6 +376,26 @@ async function run() {
         readOnly: false,
       })
       assert.equal(focused.ok, true)
+      const focus = rowService.sleepFocus()
+      assert.deepEqual(focus, {
+        rowId: 3,
+        session: 'sess-row-3',
+        title: 'Row 3 Chat',
+        agentName: 'codex',
+        readOnly: false,
+      })
+      assert.equal(rowService.canSleep(), false)
+      await rowService.handle(3, {
+        action: 'sessionBrowser',
+        command: 'focusSession',
+        focused: false,
+      })
+      rowKeys.set(3, 'different')
+      await rowService.restoreFocus(focus)
+      assert.equal(rowService.sleepFocus(), undefined)
+      rowKeys.set(3, 'sess-row-3')
+      await rowService.restoreFocus(focus)
+      assert.deepEqual(rowService.sleepFocus(), focus)
 
       const rowSwitched = await rowService.handle(3, {
         action: 'sessionBrowser',

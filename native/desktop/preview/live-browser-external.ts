@@ -3,6 +3,7 @@
 // controls onto connected Chrome/Edge extensions (Native Messaging) and Chrome 144+ AutoConnect.
 
 import { isAbsolute, join, resolve } from 'node:path'
+import type { BrowserFocus } from './live-sidecar'
 import type { HostEvent } from '@shared/agent-host'
 import type {
   BrowserCallAnswer,
@@ -710,6 +711,31 @@ export class LiveSessionBrowserService {
 
   receiveBuiltin(rowId: number, data: Record<string, unknown>): void {
     if (!this.closed) this.host.tools.builtin?.receive(rowId, data)
+  }
+
+  canSleep(): boolean {
+    return this.host.tools.external.canSleep() && (this.host.tools.builtin?.canSleep() ?? true)
+  }
+
+  sleepFocus(): BrowserFocus | undefined {
+    const active = this.host.tools.external.activeSession()
+    if (!active) return
+    const { sessionId: session, title, agentName, readOnly } = active
+    const rowId = this.rowBySession.get(session)
+    if (rowId === undefined || this.ctx.rowKey(rowId) !== session) return
+    return { rowId, session, title, agentName, readOnly }
+  }
+
+  async restoreFocus(focus: BrowserFocus): Promise<void> {
+    const { rowId, session, title, agentName, readOnly } = focus
+    if (this.ctx.rowKey(rowId) !== session) return
+    await this.handle(rowId, {
+      action: 'sessionBrowser',
+      command: 'focusSession',
+      title,
+      agentName,
+      readOnly,
+    })
   }
 
   private resolveSessionId(rowId: number): string {

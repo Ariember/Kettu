@@ -647,6 +647,10 @@ export class BuiltinBrowser {
     for (const page of [...(this.tabs.get(session) ?? [])]) this.remove(page)
   }
 
+  canSleep(): boolean {
+    return !this.byId.size && !this.busy.size
+  }
+
   shutdown(): void {
     for (const session of this.tabs.keys()) this.close(session)
   }

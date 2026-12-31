@@ -362,6 +362,24 @@ export class ExternalBrowserManager {
   }
 
   /** 同步渲染进程当前聚焦的会话摘要；若存在暂存共享标签且新焦点为普通会话，立即自动认领。 */
+  canSleep(): boolean {
+    return (
+      !this.connecting &&
+      !this.isConnected() &&
+      !this.extensionServer.isListening &&
+      !this.hasPendingSharedTabs() &&
+      !this.sessions.size &&
+      !this.sessionModes.size &&
+      !this.pendingDetaches.size &&
+      !this.pendingOriginChecks.size &&
+      !this.pendingEndedOwnedTabs.size
+    )
+  }
+
+  activeSession(): Readonly<ExternalActiveSession> | null {
+    return this.focusedSession
+  }
+
   setActiveSession(active: ExternalActiveSession | null): void {
     this.hasFocusedSessionSync = true
     const prev = this.focusedSession
