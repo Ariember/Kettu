@@ -154,6 +154,33 @@ const view = (changes: Partial<SessionView>): SessionView => ({
 })
 
 describe('the thread database', () => {
+  it('opens the same fresh schema in the Rust broker and in the agent service', () => {
+    const inspect = (sql: string) => {
+      const db = new DatabaseSync(':memory:')
+      try {
+        db.exec(sql)
+        return {
+          version: db.prepare('PRAGMA user_version').get(),
+          entries: db
+            .prepare(
+              "SELECT type, name, sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )
+            .all()
+            .map((row) => ({ ...row, sql: String(row.sql).replace(/\s+/g, ' ').trim() })),
+        }
+      } finally {
+        db.close()
+      }
+    }
+    const script = path.resolve(
+      import.meta.dirname,
+      '../../../native/host-kernel/core/src/desktop/threads.sql',
+    )
+    expect(inspect(readFileSync(script, 'utf8'))).toEqual(
+      inspect(`${schemaAt(SCHEMA_VERSION)} PRAGMA user_version = ${SCHEMA_VERSION};`),
+    )
+  })
+
   it('creates its schema once and keeps threads across a reopen', () => {
     const file = tempFile()
     const db = open(file)

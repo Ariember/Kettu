@@ -20,6 +20,7 @@ pub mod ssh;
 pub mod terminal;
 mod terminal_metadata;
 mod terminal_view;
+mod threads;
 pub mod usage;
 pub mod worktrees;
 
