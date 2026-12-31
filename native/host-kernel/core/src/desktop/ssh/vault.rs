@@ -1,22 +1,27 @@
-//! Read-only Managed SSH Servers vault reader and wire projector for cold GPUI sessions.
+//! Managed SSH Servers vault reader, writer, validator, CSV parser, and wire projector.
 //!
-//! Mirrors `native/desktop/preview/live-ssh.ts` (`LiveSsh.load`, `LiveSsh.readSnapshot`),
-//! `native/desktop/preview/live-ssh-trust.ts`, `src/host-services/ssh-vault.ts`, and
-//! `src/host-services/ssh-audit.ts`.
+//! Mirrors `native/desktop/preview/live-ssh.ts`, `native/desktop/preview/live-ssh-trust.ts`,
+//! `src/host-services/ssh-vault.ts`, `src/host-services/ssh-audit.ts`, and
+//! `src/shared/ssh-vault.ts`.
 //!
 //! Invariants:
-//! - Never decrypts `ssh-secrets.json` and never returns secret material or raw key paths.
-//! - Never reads `~/.ssh`, probes networks, spawns `ssh`, or writes/quarantines profile files.
-//! - Refuses symlinks, Windows reparse points, hardlinks, and non-regular store files.
-//! - Fails closed with `Err("needs_host")` on corrupt, newer, or unreadable files so the Node
-//!   host handles diagnostics consistently without risking data loss.
+//! - Cold reads never decrypt `ssh-secrets.json`, never return secret material or raw key paths,
+//!   and never create/modify/quarantine files.
+//! - Refuses symlinks, Windows reparse points, hardlinks (`nlink != 1`), and non-regular store
+//!   files (and their `.tmp` siblings).
+//! - Fails closed with `Err("needs_host")` on corrupt, newer-version, or unreadable files before
+//!   any mutation so existing data is never overwritten or lost.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, Read};
-use std::path::Path;
+use std::io::{self, Read, Write};
+use std::net::Ipv6Addr;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::alphabet::STANDARD as BASE64_ALPHABET;
@@ -27,30 +32,40 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::transport::transfer::format_host_key_fingerprint;
 
-const NEEDS_HOST: &str = "needs_host";
-const OPERATION_RESTRICTED: &str = "operation_restricted";
+pub(crate) const NEEDS_HOST: &str = "needs_host";
+pub(crate) const OPERATION_RESTRICTED: &str = "operation_restricted";
+pub(crate) const REQUEST_FAILED: &str = "request_failed";
+pub(crate) const INVALID_REQUEST: &str = "invalid_request";
 
-const VAULT_FILE: &str = "ssh-servers.json";
-const SECRETS_FILE: &str = "ssh-secrets.json";
+pub(crate) const VAULT_FILE: &str = "ssh-servers.json";
+pub(crate) const SECRETS_FILE: &str = "ssh-secrets.json";
 const AUDIT_FILE: &str = "ssh-audit.jsonl";
 const AUDIT_ROTATED_FILE: &str = "ssh-audit.jsonl.1";
 const KNOWN_HOSTS_FILE: &str = "ssh-known-hosts";
 
 const MAX_VAULT_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_SEALED_CHARS: usize = 32 * 1024 * 1024;
-const MAX_SECRETS_FILE_BYTES: u64 = 34 * 1024 * 1024;
+pub(crate) const MAX_SECRETS_FILE_BYTES: u64 = 34 * 1024 * 1024;
 const MAX_AUDIT_FILE_BYTES: u64 = 12 * 1024 * 1024;
 
 const AUDIT_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 const MAX_AUDIT_RETURN: usize = 200;
 const MAX_AUDIT_SERVERS: usize = 16;
-const MAX_ID_CHARS: usize = 128;
-const MAX_SSH_ALIAS_CHARS: usize = 64;
+pub(crate) const MAX_ID_CHARS: usize = 128;
+pub(crate) const MAX_SSH_ALIAS_CHARS: usize = 64;
 const MAX_SSH_SERVER_NAME_CHARS: usize = 40;
+pub(crate) const MAX_NOTE_CHARS: usize = 240;
+pub(crate) const MAX_MANAGED_SSH_SERVERS: usize = 500;
+pub(crate) const MAX_SSH_CREDENTIALS: usize = 100;
+const MAX_SSH_JUMP_HOPS: usize = 3;
 const MAX_AGENT_PUBLIC_KEY_CHARS: usize = 16_384;
 const MAX_RAW_SSH_ERROR_CHARS: usize = 1024;
 const MAX_DIAGNOSTIC_CHARS: usize = 512;
 const MAX_PUBLIC_KEY_B64_CHARS: usize = 16_384;
+pub(crate) const MAX_SAFE_REVISION: u64 = 9_007_199_254_740_991;
+
+const RENAME_RETRIES: u32 = 5;
+const RENAME_RETRY_BASE: Duration = Duration::from_millis(20);
 
 const AUDIT_ACTIONS: &[&str] = &[
     "grant",
@@ -65,6 +80,65 @@ const AUDIT_ACTIONS: &[&str] = &[
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
+/// Parsed contents of `<profile>/ssh-servers.json` preserving schema v1 and tombstones.
+#[derive(Clone, Debug)]
+pub(crate) struct VaultDocument {
+    pub(crate) enabled: bool,
+    pub(crate) config_sign_in_migrated: bool,
+    pub(crate) servers: Vec<Value>,
+    pub(crate) credentials: Vec<Value>,
+}
+
+impl VaultDocument {
+    pub(crate) fn active_server_count(&self) -> usize {
+        self.servers
+            .iter()
+            .filter_map(Value::as_object)
+            .filter(|obj| is_valid_stored_server(obj) && !is_deleted(obj))
+            .count()
+    }
+
+    pub(crate) fn active_credential_count(&self) -> usize {
+        self.credentials
+            .iter()
+            .filter_map(Value::as_object)
+            .filter(|obj| is_valid_stored_credential(obj) && !is_deleted(obj))
+            .count()
+    }
+}
+
+pub(crate) fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+pub(crate) fn generate_uuid_v4() -> Result<String, &'static str> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|_| REQUEST_FAILED)?;
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    Ok(format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
+    ))
+}
+
 /// Reads a cold `WireSshSnapshot` from `<profile>` without decrypting `ssh-secrets.json`,
 /// touching `~/.ssh`, writing to disk, or starting the Node host.
 pub fn read_snapshot(
@@ -72,33 +146,50 @@ pub fn read_snapshot(
     login_details: bool,
     revision: u64,
 ) -> Result<Value, &'static str> {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
     let can_encrypt = cfg!(windows);
-    read_snapshot_with_env(profile, login_details, now_ms, can_encrypt, revision)
+    read_snapshot_with_env(profile, login_details, now_ms(), can_encrypt, revision)
 }
 
 pub(crate) fn read_snapshot_with_env(
     profile: &Path,
     login_details: bool,
-    now_ms: i64,
+    now_ms_val: i64,
     can_encrypt: bool,
     revision: u64,
 ) -> Result<Value, &'static str> {
-    if !(1..=9_007_199_254_740_991).contains(&revision) {
+    if !(1..=MAX_SAFE_REVISION).contains(&revision) {
         return Err(NEEDS_HOST);
     }
     check_all_store_paths(profile)?;
 
-    let (enabled, raw_servers, raw_credentials) = read_vault_file(&profile.join(VAULT_FILE))?;
+    let doc = read_vault_document(profile)?;
     let (encrypted_secrets, plain_text_secrets) =
         check_secrets_metadata(&profile.join(SECRETS_FILE), can_encrypt)?;
-    let audit = read_audit_entries(profile, now_ms)?;
+    project_snapshot_from_doc(
+        profile,
+        &doc,
+        login_details,
+        now_ms_val,
+        encrypted_secrets,
+        plain_text_secrets,
+        revision,
+    )
+}
+
+pub(crate) fn project_snapshot_from_doc(
+    profile: &Path,
+    doc: &VaultDocument,
+    login_details: bool,
+    now_ms_val: i64,
+    encrypted_secrets: bool,
+    plain_text_secrets: bool,
+    revision: u64,
+) -> Result<Value, &'static str> {
+    let audit = read_audit_entries(profile, now_ms_val)?;
 
     let mut active_credentials: Vec<&Map<String, Value>> = Vec::new();
     let mut cred_names: HashMap<&str, &str> = HashMap::new();
-    for entry in &raw_credentials {
+    for entry in &doc.credentials {
         let Some(obj) = entry.as_object() else {
             continue;
         };
@@ -115,7 +206,7 @@ pub(crate) fn read_snapshot_with_env(
     }
 
     let mut servers = Vec::new();
-    for entry in &raw_servers {
+    for entry in &doc.servers {
         let Some(obj) = entry.as_object() else {
             continue;
         };
@@ -132,7 +223,7 @@ pub(crate) fn read_snapshot_with_env(
 
     Ok(json!({
         "revision": revision,
-        "enabled": enabled,
+        "enabled": doc.enabled,
         "encryptedSecrets": encrypted_secrets,
         "plainTextSecrets": plain_text_secrets,
         "servers": servers,
@@ -159,6 +250,16 @@ pub(crate) fn check_all_store_paths(profile: &Path) -> Result<(), &'static str> 
         let mut tmp = file.into_os_string();
         tmp.push(".tmp");
         check_regular_file_or_missing(Path::new(&tmp))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_private_profile_dir(profile: &Path) -> Result<(), &'static str> {
+    check_all_store_paths(profile)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(profile, fs::Permissions::from_mode(0o700));
     }
     Ok(())
 }
@@ -194,7 +295,7 @@ fn check_regular_file_or_missing(path: &Path) -> Result<(), &'static str> {
     }
 }
 
-fn is_symlink_or_reparse(meta: &Metadata) -> bool {
+pub(crate) fn is_symlink_or_reparse(meta: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -205,7 +306,7 @@ fn is_symlink_or_reparse(meta: &Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
-fn is_regular_single_link_file(meta: &Metadata) -> bool {
+pub(crate) fn is_regular_single_link_file(meta: &Metadata) -> bool {
     if is_symlink_or_reparse(meta) || !meta.is_file() {
         return false;
     }
@@ -220,7 +321,7 @@ fn is_regular_single_link_file(meta: &Metadata) -> bool {
 }
 
 #[cfg(windows)]
-fn windows_handle_nlink(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<u32> {
+pub(crate) fn windows_handle_nlink(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<u32> {
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
     };
@@ -231,7 +332,7 @@ fn windows_handle_nlink(handle: windows_sys::Win32::Foundation::HANDLE) -> Optio
 }
 
 #[cfg(windows)]
-fn windows_path_nlink(path: &Path) -> Option<u32> {
+pub(crate) fn windows_path_nlink(path: &Path) -> Option<u32> {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
@@ -265,7 +366,7 @@ fn windows_path_nlink(path: &Path) -> Option<u32> {
     None
 }
 
-fn open_regular_readonly(path: &Path) -> io::Result<File> {
+pub(crate) fn open_regular_readonly(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -281,7 +382,10 @@ fn open_regular_readonly(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
-fn read_checked_file(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>, &'static str> {
+pub(crate) fn read_checked_file(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>, &'static str> {
     let lmeta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -324,9 +428,127 @@ fn read_checked_file(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>, &'s
     Ok(Some(bytes))
 }
 
-fn read_vault_file(path: &Path) -> Result<(bool, Vec<Value>, Vec<Value>), &'static str> {
-    let Some(bytes) = read_checked_file(path, MAX_VAULT_BYTES)? else {
-        return Ok((false, Vec::new(), Vec::new()));
+/// Atomically writes `bytes` to `target` using a unique sibling temporary file (`0600` on Unix),
+/// `sync_all`, and Windows-safe retry rename. Never returns `Err("needs_host")`.
+pub(crate) fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), &'static str> {
+    let Some(parent) = target.parent() else {
+        return Err(REQUEST_FAILED);
+    };
+    if parent.as_os_str().is_empty() {
+        return Err(REQUEST_FAILED);
+    }
+    let parent_meta = fs::symlink_metadata(parent).map_err(|_| REQUEST_FAILED)?;
+    if is_symlink_or_reparse(&parent_meta) || !parent_meta.is_dir() {
+        return Err(OPERATION_RESTRICTED);
+    }
+
+    // Refuse symlinks, reparse points, hardlinks, or directories at target or `<target>.tmp`.
+    check_writable_regular_or_missing(target)?;
+    let mut legacy_tmp_os = target.as_os_str().to_os_string();
+    legacy_tmp_os.push(".tmp");
+    let legacy_tmp = PathBuf::from(legacy_tmp_os);
+    check_writable_regular_or_missing(&legacy_tmp)?;
+
+    let (tmp_path, mut file) = open_unique_temp_file(target)?;
+    let write_res = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|_| REQUEST_FAILED);
+    drop(file);
+
+    let rename_res = write_res.and_then(|()| rename_with_retries(&tmp_path, target));
+    if rename_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    rename_res
+}
+
+fn check_writable_regular_or_missing(path: &Path) -> Result<(), &'static str> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !is_regular_single_link_file(&meta) {
+                return Err(OPERATION_RESTRICTED);
+            }
+            #[cfg(windows)]
+            if windows_path_nlink(path) != Some(1) {
+                return Err(OPERATION_RESTRICTED);
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(REQUEST_FAILED),
+    }
+}
+
+fn open_unique_temp_file(target: &Path) -> Result<(PathBuf, File), &'static str> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let start = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = target.with_file_name(format!(
+        ".kettu-ssh-{}-{start:x}-{id:x}.tmp",
+        std::process::id()
+    ));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(&tmp)
+        .map(|file| (tmp, file))
+        .map_err(|_| REQUEST_FAILED)
+}
+
+fn is_transient_rename_error(err: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        if matches!(
+            err.raw_os_error(),
+            Some(5 | 16 | 32 | 33 | 108 | 170 | 1314 | 1920)
+        ) {
+            return true;
+        }
+    }
+    matches!(
+        err.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ResourceBusy
+    )
+}
+
+fn rename_with_retries(from: &Path, to: &Path) -> Result<(), &'static str> {
+    for attempt in 0..=RENAME_RETRIES {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if !is_transient_rename_error(&err) || attempt >= RENAME_RETRIES {
+                    return Err(REQUEST_FAILED);
+                }
+                #[cfg(windows)]
+                if fs::symlink_metadata(to).is_ok_and(|meta| meta.is_dir()) {
+                    return Err(REQUEST_FAILED);
+                }
+                let wait = RENAME_RETRY_BASE.saturating_mul(attempt + 1);
+                thread::sleep(wait);
+            }
+        }
+    }
+    Err(REQUEST_FAILED)
+}
+
+pub(crate) fn read_vault_document(profile: &Path) -> Result<VaultDocument, &'static str> {
+    let path = profile.join(VAULT_FILE);
+    let Some(bytes) = read_checked_file(&path, MAX_VAULT_BYTES)? else {
+        return Ok(VaultDocument {
+            enabled: false,
+            config_sign_in_migrated: true,
+            servers: Vec::new(),
+            credentials: Vec::new(),
+        });
     };
     let text = String::from_utf8(bytes).map_err(|_| NEEDS_HOST)?;
     let trimmed = text.strip_prefix('\u{feff}').unwrap_or(&text);
@@ -339,6 +561,10 @@ fn read_vault_file(path: &Path) -> Result<(bool, Vec<Value>, Vec<Value>), &'stat
         .get("enabled")
         .and_then(Value::as_bool)
         .ok_or(NEEDS_HOST)?;
+    let config_sign_in_migrated = obj
+        .get("configSignInMigrated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let servers = obj
         .get("servers")
         .and_then(Value::as_array)
@@ -349,10 +575,40 @@ fn read_vault_file(path: &Path) -> Result<(bool, Vec<Value>, Vec<Value>), &'stat
         .and_then(Value::as_array)
         .cloned()
         .ok_or(NEEDS_HOST)?;
-    Ok((enabled, servers, credentials))
+    Ok(VaultDocument {
+        enabled,
+        config_sign_in_migrated,
+        servers,
+        credentials,
+    })
 }
 
-fn check_secrets_metadata(path: &Path, can_encrypt: bool) -> Result<(bool, bool), &'static str> {
+pub(crate) fn write_vault_document(
+    profile: &Path,
+    doc: &VaultDocument,
+) -> Result<(), &'static str> {
+    ensure_private_profile_dir(profile)?;
+    let mut obj = Map::new();
+    obj.insert("version".to_owned(), Value::from(1));
+    obj.insert("enabled".to_owned(), Value::Bool(doc.enabled));
+    if doc.config_sign_in_migrated {
+        obj.insert("configSignInMigrated".to_owned(), Value::Bool(true));
+    }
+    obj.insert("servers".to_owned(), Value::Array(doc.servers.clone()));
+    obj.insert(
+        "credentials".to_owned(),
+        Value::Array(doc.credentials.clone()),
+    );
+    let mut serialized =
+        serde_json::to_string_pretty(&Value::Object(obj)).map_err(|_| REQUEST_FAILED)?;
+    serialized.push('\n');
+    write_file_atomic(&profile.join(VAULT_FILE), serialized.as_bytes())
+}
+
+pub(crate) fn check_secrets_metadata(
+    path: &Path,
+    can_encrypt: bool,
+) -> Result<(bool, bool), &'static str> {
     let Some(bytes) = read_checked_file(path, MAX_SECRETS_FILE_BYTES)? else {
         return Ok((can_encrypt, !can_encrypt));
     };
@@ -380,19 +636,17 @@ fn check_secrets_metadata(path: &Path, can_encrypt: bool) -> Result<(bool, bool)
         if sealed.len() > MAX_SEALED_CHARS {
             return Err(NEEDS_HOST);
         }
-        // Never decrypt payload in the cold path; match SshSecretsStore's flag.
         Ok((can_encrypt, plain_text))
     } else {
         if !payload.is_object() {
             return Err(NEEDS_HOST);
         }
-        // Unencrypted payload always sets plainTextSecrets = true in SshSecretsStore.load.
         Ok((can_encrypt, true))
     }
 }
 
-fn read_audit_entries(profile: &Path, now_ms: i64) -> Result<Vec<Value>, &'static str> {
-    let cutoff = now_ms.saturating_sub(AUDIT_RETENTION_MS);
+fn read_audit_entries(profile: &Path, now_ms_val: i64) -> Result<Vec<Value>, &'static str> {
+    let cutoff = now_ms_val.saturating_sub(AUDIT_RETENTION_MS);
     let mut all_records: Vec<Value> = Vec::new();
     for name in [AUDIT_ROTATED_FILE, AUDIT_FILE] {
         let path = profile.join(name);
@@ -408,7 +662,6 @@ fn read_audit_entries(profile: &Path, now_ms: i64) -> Result<Vec<Value>, &'stati
                 continue;
             }
             let Ok(parsed) = serde_json::from_str::<Value>(trimmed) else {
-                // Ignore truncated trailing lines from crashes, matching SshAuditLog.readAll.
                 continue;
             };
             if let Some(projected) = project_audit_entry(&parsed, cutoff) {
@@ -458,7 +711,7 @@ fn project_audit_entry(raw: &Value, cutoff: i64) -> Option<Value> {
     }))
 }
 
-fn is_deleted(obj: &Map<String, Value>) -> bool {
+pub(crate) fn is_deleted(obj: &Map<String, Value>) -> bool {
     match obj.get("deletedAt") {
         None | Some(Value::Null) | Some(Value::Bool(false)) => false,
         Some(Value::String(s)) => !s.is_empty(),
@@ -467,7 +720,27 @@ fn is_deleted(obj: &Map<String, Value>) -> bool {
     }
 }
 
-fn is_valid_stored_server(obj: &Map<String, Value>) -> bool {
+pub(crate) fn server_sign_in_mode(obj: &Map<String, Value>) -> &'static str {
+    match obj.get("signIn").and_then(Value::as_str) {
+        Some("ssh_config") => "ssh_config",
+        _ => "credential",
+    }
+}
+
+pub(crate) fn is_config_ssh_server(obj: &Map<String, Value>) -> bool {
+    obj.get("source").and_then(Value::as_str) == Some("ssh_config")
+        || obj.get("signIn").and_then(Value::as_str) == Some("ssh_config")
+}
+
+pub(crate) fn credential_may_store_secret(obj: &Map<String, Value>) -> bool {
+    match obj.get("authType").and_then(Value::as_str) {
+        Some("managed_key" | "managed_password") => true,
+        Some("key_file") => obj.get("hasPassphrase").and_then(Value::as_bool) == Some(true),
+        _ => false,
+    }
+}
+
+pub(crate) fn is_valid_stored_server(obj: &Map<String, Value>) -> bool {
     let has_str = |k: &str| obj.get(k).and_then(Value::as_str).is_some();
     let opt_str = |k: &str| match obj.get(k) {
         None => true,
@@ -497,7 +770,7 @@ fn is_valid_stored_server(obj: &Map<String, Value>) -> bool {
         && obj.get("updatedAt").and_then(json_finite_f64).is_some()
 }
 
-fn is_valid_stored_credential(obj: &Map<String, Value>) -> bool {
+pub(crate) fn is_valid_stored_credential(obj: &Map<String, Value>) -> bool {
     if obj.get("id").and_then(Value::as_str).is_none()
         || obj.get("name").and_then(Value::as_str).is_none()
         || obj.get("updatedAt").and_then(json_finite_f64).is_none()
@@ -539,6 +812,17 @@ pub(crate) fn is_ssh_agent_socket_path(path: &str) -> bool {
     }
 }
 
+pub(crate) fn normalize_ssh_agent_socket_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        return trimmed[1..trimmed.len() - 1].trim().to_owned();
+    }
+    trimmed.to_owned()
+}
+
 fn windows_agent_pipe_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -547,11 +831,408 @@ fn windows_agent_pipe_re() -> &'static Regex {
     })
 }
 
-fn project_server(obj: &Map<String, Value>, cred_names: &HashMap<&str, &str>) -> Value {
-    let sign_in = match obj.get("signIn").and_then(Value::as_str) {
-        Some("ssh_config") => "ssh_config",
-        _ => "credential",
+pub(crate) fn validate_ssh_alias(alias: &str) -> Option<&'static str> {
+    if alias.is_empty() {
+        return Some("empty");
+    }
+    let all_allowed = alias
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !all_allowed {
+        if alias.chars().any(|c| (c as u32) > 0x7f) {
+            return Some("nonAscii");
+        }
+        let allowed_with_ws = alias.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') || c.is_whitespace()
+        });
+        if alias.chars().any(char::is_whitespace) && allowed_with_ws {
+            return Some("whitespace");
+        }
+        return Some("invalidChars");
+    }
+    if !alias.as_bytes()[0].is_ascii_alphanumeric() {
+        return Some("invalidStart");
+    }
+    if alias.len() > MAX_SSH_ALIAS_CHARS {
+        return Some("tooLong");
+    }
+    None
+}
+
+pub(crate) fn is_valid_ssh_alias(alias: &str) -> bool {
+    validate_ssh_alias(alias).is_none()
+}
+
+pub(crate) fn is_valid_ssh_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || host.starts_with('-') {
+        return false;
+    }
+    if host.contains(':') {
+        let addr_part = if let Some((addr, zone)) = host.split_once('%') {
+            let zone_ok = !zone.is_empty()
+                && zone.len() <= 64
+                && zone.as_bytes()[0].is_ascii_alphanumeric()
+                && zone
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+            if !zone_ok {
+                return false;
+            }
+            addr
+        } else {
+            host
+        };
+        return Ipv6Addr::from_str(addr_part).is_ok();
+    }
+    host.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+pub(crate) fn is_valid_ssh_username(username: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"^[\p{L}\p{N}._][\p{L}\p{N}\p{M}._-]{0,63}$").expect("valid username regex")
+    });
+    !username.starts_with('-')
+        && re.is_match(username)
+        && !username.chars().any(is_invisible_name_char)
+}
+
+pub(crate) fn is_valid_ssh_port(port: i64) -> bool {
+    (1..=65_535).contains(&port)
+}
+
+pub(crate) fn normalize_ssh_groups(groups: &[String]) -> Vec<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"^[\p{L}\p{N}._-][\p{L}\p{N}\p{M}._-]{0,47}$").expect("valid group regex")
+    });
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in groups {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !re.is_match(trimmed) {
+            continue;
+        }
+        let key = trimmed.to_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed.to_owned());
+            if out.len() >= 16 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn generate_ssh_server_alias(
+    host: &str,
+    taken_lower: &HashSet<String>,
+    port: u16,
+) -> String {
+    let address = if port == 22 {
+        host.trim().to_owned()
+    } else {
+        format!("{}-{port}", host.trim())
     };
+    let unbracketed = address
+        .strip_prefix('[')
+        .unwrap_or(&address)
+        .strip_suffix(']')
+        .unwrap_or(&address);
+
+    // Replace runs of disallowed chars with a single `-`.
+    let mut replaced = String::new();
+    let mut in_dash = false;
+    for ch in unbracketed.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+            replaced.push(ch);
+            in_dash = false;
+        } else if !in_dash {
+            replaced.push('-');
+            in_dash = true;
+        }
+    }
+    let trimmed_start = replaced.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+    let mut base: String = trimmed_start
+        .chars()
+        .take(MAX_SSH_ALIAS_CHARS - 4)
+        .collect();
+    if base.is_empty() {
+        base = "server".to_owned();
+    }
+    if !taken_lower.contains(&base.to_ascii_lowercase()) {
+        return base;
+    }
+    for n in 2..10_000u32 {
+        let candidate = format!("{base}-{n}");
+        if !taken_lower.contains(&candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+    }
+    format!("{base}-{}", now_ms())
+}
+
+pub(crate) fn find_duplicate_ssh_server(
+    servers: &[Value],
+    host: &str,
+    port: u16,
+    username: &str,
+    except_id: Option<&str>,
+) -> bool {
+    let host_lower = host.trim().to_ascii_lowercase();
+    let user = username.trim();
+    servers.iter().filter_map(Value::as_object).any(|s| {
+        !is_deleted(s)
+            && s.get("id").and_then(Value::as_str) != except_id
+            && s.get("host")
+                .and_then(Value::as_str)
+                .is_some_and(|h| h.to_ascii_lowercase() == host_lower)
+            && json_i64_opt(s.get("port")) == Some(i64::from(port))
+            && s.get("username").and_then(Value::as_str) == Some(user)
+    })
+}
+
+pub(crate) fn find_ssh_server_name_conflict(
+    servers: &[Value],
+    name: &str,
+    except_id: Option<&str>,
+) -> bool {
+    let key = normalize_ssh_server_name(name).to_lowercase();
+    if key.is_empty() {
+        return false;
+    }
+    servers.iter().filter_map(Value::as_object).any(|s| {
+        if is_deleted(s) || s.get("id").and_then(Value::as_str) == except_id {
+            return false;
+        }
+        let alias_match = s
+            .get("alias")
+            .and_then(Value::as_str)
+            .is_some_and(|a| a.to_lowercase() == key);
+        let name_match = s
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|n| normalize_ssh_server_name(n).to_lowercase() == key);
+        alias_match || name_match
+    })
+}
+
+pub(crate) fn validate_jump_chain(
+    servers: &[Value],
+    server_id: Option<&str>,
+    jump_server_id: &str,
+) -> Result<(), &'static str> {
+    if jump_server_id.is_empty() {
+        return Ok(());
+    }
+    if server_id == Some(jump_server_id) {
+        return Err(INVALID_REQUEST);
+    }
+    let by_id: HashMap<&str, &Map<String, Value>> = servers
+        .iter()
+        .filter_map(Value::as_object)
+        .filter(|s| !is_deleted(s))
+        .filter_map(|s| Some((s.get("id")?.as_str()?, s)))
+        .collect();
+    if !by_id.contains_key(jump_server_id) {
+        return Err(INVALID_REQUEST);
+    }
+    let mut visited: HashSet<&str> = HashSet::new();
+    if let Some(id) = server_id {
+        visited.insert(id);
+    }
+    let mut current: Option<&str> = Some(jump_server_id);
+    let mut hops = 0usize;
+    while let Some(id) = current {
+        if !visited.insert(id) {
+            return Err(INVALID_REQUEST);
+        }
+        hops += 1;
+        if hops > MAX_SSH_JUMP_HOPS {
+            return Err(INVALID_REQUEST);
+        }
+        current = by_id
+            .get(id)
+            .and_then(|s| s.get("jumpServerId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CsvCandidate {
+    pub(crate) alias: String,
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) username: String,
+    pub(crate) groups: Vec<String>,
+    pub(crate) tier: &'static str,
+    pub(crate) already_added: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CsvError {
+    pub(crate) line: usize,
+    pub(crate) code: &'static str,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CsvParseResult {
+    pub(crate) candidates: Vec<CsvCandidate>,
+    pub(crate) errors: Vec<CsvError>,
+}
+
+/// Parses multi-line CSV / quick-paste batches (`parseSshCsvBatch` in `src/shared/ssh-vault.ts`).
+pub(crate) fn parse_ssh_csv_batch(
+    text: &str,
+    existing_aliases_lower: &HashSet<String>,
+) -> CsvParseResult {
+    let mut candidates = Vec::new();
+    let mut errors = Vec::new();
+    let mut seen = HashSet::new();
+
+    for (idx, raw_line) in text.replace('\r', "").split('\n').enumerate() {
+        let raw = raw_line.trim();
+        if raw.is_empty() || raw.starts_with('#') {
+            continue;
+        }
+        let line_no = idx + 1;
+        let cols: Vec<&str> = raw.split(',').map(str::trim).collect();
+
+        let (alias, endpoint, group_col, tier_col) = if cols.len() == 1 {
+            let ep = cols[0];
+            let host_port = match ep.find('@') {
+                Some(at) => &ep[at + 1..],
+                None => ep,
+            };
+            let host_only = match host_port.rfind(':') {
+                Some(colon) if colon > 0 => &host_port[..colon],
+                _ => host_port,
+            };
+            let sanitized: String = host_only
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .take(MAX_SSH_ALIAS_CHARS)
+                .collect();
+            (sanitized, ep, "", "")
+        } else {
+            (
+                cols.first().copied().unwrap_or_default().to_owned(),
+                cols.get(1).copied().unwrap_or_default(),
+                cols.get(2).copied().unwrap_or_default(),
+                cols.get(3).copied().unwrap_or_default(),
+            )
+        };
+
+        let Some(at) = endpoint.find('@') else {
+            errors.push(CsvError {
+                line: line_no,
+                code: "endpoint",
+            });
+            continue;
+        };
+        if at == 0 {
+            errors.push(CsvError {
+                line: line_no,
+                code: "endpoint",
+            });
+            continue;
+        }
+        let username = &endpoint[..at];
+        let host_port = &endpoint[at + 1..];
+        let mut host = host_port;
+        let mut port: u16 = 22;
+        if let Some(colon) = host_port.rfind(':')
+            && colon > 0
+            && !host_port.ends_with(']')
+        {
+            let port_str = &host_port[colon + 1..];
+            match port_str.parse::<i64>() {
+                Ok(parsed_port) if is_valid_ssh_port(parsed_port) => {
+                    host = &host_port[..colon];
+                    port = parsed_port as u16;
+                }
+                _ => {
+                    errors.push(CsvError {
+                        line: line_no,
+                        code: "port",
+                    });
+                    continue;
+                }
+            }
+        }
+
+        if let Some(alias_err) = validate_ssh_alias(&alias) {
+            errors.push(CsvError {
+                line: line_no,
+                code: alias_err,
+            });
+            continue;
+        }
+        if !is_valid_ssh_username(username) {
+            errors.push(CsvError {
+                line: line_no,
+                code: "user",
+            });
+            continue;
+        }
+        if !is_valid_ssh_host(host) {
+            errors.push(CsvError {
+                line: line_no,
+                code: "host",
+            });
+            continue;
+        }
+        let lower_alias = alias.to_ascii_lowercase();
+        if !seen.insert(lower_alias.clone()) {
+            errors.push(CsvError {
+                line: line_no,
+                code: "duplicate",
+            });
+            continue;
+        }
+        let tier = if tier_col.eq_ignore_ascii_case("production")
+            || tier_col.eq_ignore_ascii_case("prod")
+        {
+            "production"
+        } else {
+            "standard"
+        };
+        let raw_groups: Vec<String> = if group_col.is_empty() {
+            Vec::new()
+        } else {
+            group_col
+                .split(|c: char| c == ';' || c == '|' || c.is_whitespace())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        let groups = normalize_ssh_groups(&raw_groups);
+
+        candidates.push(CsvCandidate {
+            alias,
+            host: host.to_owned(),
+            port,
+            username: username.to_owned(),
+            groups,
+            tier,
+            already_added: existing_aliases_lower.contains(&lower_alias),
+        });
+    }
+
+    CsvParseResult { candidates, errors }
+}
+
+fn project_server(obj: &Map<String, Value>, cred_names: &HashMap<&str, &str>) -> Value {
+    let sign_in = server_sign_in_mode(obj);
     let source = match obj.get("source").and_then(Value::as_str) {
         Some("ssh_config") => "ssh_config",
         Some("manual") => "manual",
@@ -756,7 +1437,7 @@ fn project_trusted_key(server: &Map<String, Value>) -> Option<Value> {
     }))
 }
 
-fn project_key_review(
+pub(crate) fn project_key_review(
     server: &Map<String, Value>,
     sign_in: &str,
     host: &str,
@@ -840,7 +1521,7 @@ pub(crate) fn is_valid_host_key_digest(algorithm: &str, fingerprint: &str) -> bo
     is_valid_algorithm(algorithm) && is_valid_fingerprint(fingerprint)
 }
 
-fn is_valid_algorithm(algorithm: &str) -> bool {
+pub(crate) fn is_valid_algorithm(algorithm: &str) -> bool {
     !algorithm.is_empty()
         && algorithm.len() <= 128
         && algorithm
@@ -858,7 +1539,7 @@ fn is_valid_fingerprint(fingerprint: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
 }
 
-fn is_valid_base64_blob(value: &str) -> bool {
+pub(crate) fn is_valid_base64_blob(value: &str) -> bool {
     let trimmed_eq = value.trim_end_matches('=');
     let pad = value.len() - trimmed_eq.len();
     pad <= 2
@@ -868,7 +1549,7 @@ fn is_valid_base64_blob(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
 }
 
-fn decode_lenient_base64(value: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode_lenient_base64(value: &str) -> Option<Vec<u8>> {
     static ENGINE: OnceLock<GeneralPurpose> = OnceLock::new();
     let engine = ENGINE.get_or_init(|| {
         GeneralPurpose::new(

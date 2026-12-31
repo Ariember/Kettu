@@ -1,8 +1,12 @@
 // Run alone with `node native/desktop/preview/live-hosts.test.mjs` or pass the bundled class.
 // Mock-only verification: never touches real network, SSH processes, credentials, or user profiles.
 import assert from 'node:assert/strict'
+import { Buffer } from 'node:buffer'
 import console from 'node:console'
+import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import path from 'node:path'
+import process from 'node:process'
 
 const SECRET_PAIR_SECRET = Uint8Array.from({ length: 32 }, (_, i) => (i + 17) & 0xff)
 const SECRET_HOST_KEY = Uint8Array.from({ length: 32 }, (_, i) => (i + 91) & 0xff)
@@ -3967,6 +3971,625 @@ export async function verifyLiveHosts(HostsService, pairingLink, initialPart) {
     )
     await webSvc.close()
   }
+
+  // Desktop resume handoff: restore revision and shown IDs only before use (no route slots from
+  // Rust, fresh auth checks), empty-hosts parking with generation 0, and workflow/transfer guards.
+  {
+    const makeResumeHarness = (initialHosts = [], options = {}) => {
+      let hubStarted = false
+      let hubStartCount = 0
+      let hubCanSleep = true
+      let hubGen = options.generation ?? 0
+      let hubDisconnected = [...(options.disconnected ?? [])]
+      let relayState = { state: 'off', enabled: false, candidates: [] }
+      const rows = new Map(initialHosts.map((entry) => [entry.row.id, { ...entry.row }]))
+      const details = new Map(initialHosts.map((entry) => [entry.detail.id, { ...entry.detail }]))
+      const hubListeners = new Set()
+      const disconnectCalls = []
+      const pairCalls = []
+      const closePairingCalls = []
+      const addWslCalls = []
+
+      const emitHub = (event) => {
+        for (const listener of [...hubListeners]) listener(event)
+      }
+
+      const client = {
+        statusOf(id) {
+          return details.get(id) ?? null
+        },
+        disconnect(id) {
+          disconnectCalls.push(id)
+          const detail = details.get(id)
+          if (!detail || detail.removed) return false
+          detail.connection = { state: 'offline', disconnected: true }
+          const row = rows.get(id)
+          if (row) {
+            row.online = false
+            row.state = 'offline'
+          }
+          if (!hubDisconnected.includes(id)) hubDisconnected.push(id)
+          return true
+        },
+        pair(pairId) {
+          pairCalls.push(pairId)
+        },
+        closePairing(pairId) {
+          closePairingCalls.push(pairId)
+        },
+        addWsl(pairId, distro, startup) {
+          addWslCalls.push({ pairId, distro, startup })
+        },
+        async remove(id) {
+          const existed = rows.delete(id)
+          details.delete(id)
+          hubDisconnected = hubDisconnected.filter((item) => item !== id)
+          return existed
+        },
+      }
+
+      const hub = {
+        relay: {
+          snapshot: () => relayState,
+          enable: async () => {
+            relayState = { state: 'ready', enabled: true, candidates: [] }
+          },
+          refresh: async () => {},
+          disable: () => {
+            relayState = { state: 'off', enabled: false, candidates: [] }
+          },
+          pair: () => {},
+        },
+        identityStatus: () => ({ plainTextKey: false, keyFailed: false, degraded: false }),
+        deviceId: () => (hubStarted ? 'self0123456789abcdef0123456789ab' : null),
+        generation: () => hubGen,
+        disconnectedHosts: () => [...hubDisconnected],
+        canSleep: () => hubCanSleep,
+        settingsGeneration: (id) =>
+          details.get(id)?.connection.state === 'online' ? Math.max(1, hubGen) : null,
+        port: () => ({
+          async request(method) {
+            if (method === 'fs.roots') {
+              return {
+                sep: '/',
+                home: '/home/dev',
+                roots: [{ label: 'Home', path: '/home/dev', kind: 'home' }],
+              }
+            }
+            if (method === 'fs.stat') {
+              return {
+                path: '/home/dev',
+                name: 'dev',
+                kind: 'dir',
+                size: 0,
+                mtimeMs: 1,
+                readable: true,
+                writable: true,
+              }
+            }
+            if (method === 'fs.listDir') {
+              return { path: '/home/dev', parent: '/home', entries: [], truncated: false }
+            }
+            if (method === 'host.info') {
+              return { remotePair: true }
+            }
+            if (method === 'remote.pair') {
+              return 11
+            }
+            if (method === 'remote.closePairing') {
+              return { ok: true }
+            }
+            if (method === 'remote.status') {
+              return { state: 'on', online: [], devices: [], direct: { state: 'off' } }
+            }
+            if (method === 'settings.get') {
+              return { remote: { direct: { enabled: false, web: false, addresses: [] } } }
+            }
+            return []
+          },
+        }),
+        workspacePort(id) {
+          const gen = this.settingsGeneration(id)
+          if (gen === null) throw Object.assign(new Error('offline'), { code: 'agent_unavailable' })
+          return { generation: gen, port: this.port(id) }
+        },
+        async start() {
+          hubStartCount += 1
+          hubStarted = true
+        },
+        list: () => [...rows.values()],
+        client: () => client,
+        subscribe(listener) {
+          hubListeners.add(listener)
+          return () => hubListeners.delete(listener)
+        },
+      }
+
+      const svc = new HostsService(
+        {
+          locale: () => 'en',
+          cloud: () => false,
+          emit: () => {},
+        },
+        hub,
+        undefined,
+        undefined,
+        { platform: 'win32' },
+      )
+
+      return {
+        svc,
+        hub,
+        emitHub,
+        setRelayState(next) {
+          relayState = next
+        },
+        setHubCanSleep(next) {
+          hubCanSleep = next
+        },
+        setHubGen(next) {
+          hubGen = next
+        },
+        get hubStartCount() {
+          return hubStartCount
+        },
+        disconnectCalls,
+        closePairingCalls,
+        addWslCalls,
+      }
+    }
+
+    // 1. Cold restore before use, no route slots from Rust, fresh auth checks, monotonic revision.
+    const restoredEntry = {
+      row: {
+        id: HOST_A,
+        name: 'Studio Mac',
+        platform: 'darwin',
+        online: true,
+        state: 'online',
+        version: '0.9.4',
+        via: 'direct',
+      },
+      detail: {
+        id: HOST_A,
+        publicKey: SECRET_PUBLIC_KEY,
+        name: 'Studio Mac',
+        platform: 'darwin',
+        version: '0.9.4',
+        addresses: [{ host: '192.168.1.10', port: 44123 }],
+        deviceName: 'My Desktop',
+        addedAt: 1_700_000_000_000,
+        lastOnlineAt: 1_700_000_500_000,
+        removed: false,
+        connection: { state: 'online', address: { host: '192.168.1.10', port: 44123 } },
+      },
+    }
+    const h1 = makeResumeHarness([restoredEntry], { generation: 3, disconnected: [HOST_A] })
+    assert.equal(h1.svc.sleepDesktopState(), undefined)
+    assert.equal(h1.svc.canSleep(), true)
+
+    h1.svc.restoreDesktopState({
+      revision: 4,
+      shown: [HOST_A],
+      disconnected: [HOST_A],
+      generation: 3,
+    })
+    assert.equal(h1.hubStartCount, 0)
+    assert.deepEqual(
+      assertNoSecrets(h1.svc.sleepDesktopState()),
+      { revision: 4, shown: [HOST_A], disconnected: [HOST_A], generation: 3 },
+    )
+    assert.throws(
+      () =>
+        h1.svc.restoreDesktopState({
+          revision: 4,
+          shown: [HOST_A],
+          disconnected: [HOST_A],
+          generation: 3,
+        }),
+      { code: 'conflict' },
+    )
+
+    // No route slots or cached display rows were imported from Rust: route/rename edits fail closed.
+    await assert.rejects(
+      () =>
+        h1.svc.handle(0, ++token, {
+          action: 'hostRoute',
+          hostId: HOST_A,
+          selection: 'auto',
+          expectedRevision: 4,
+        }),
+      { code: 'operation_restricted' },
+    )
+    await assert.rejects(
+      () =>
+        h1.svc.handle(0, ++token, {
+          action: 'hostAddresses',
+          hostId: HOST_A,
+          selection: [],
+          expectedRevision: 4,
+        }),
+      { code: 'operation_restricted' },
+    )
+    await assert.rejects(
+      () =>
+        h1.svc.handle(0, ++token, {
+          action: 'rename',
+          hostId: HOST_A,
+          generation: 3,
+          expectedRevision: 4,
+          name: 'Renamed',
+        }),
+      { code: 'operation_restricted' },
+    )
+    // Stale revision and unknown host IDs are rejected against restored revision & shown set.
+    await assert.rejects(
+      () =>
+        h1.svc.handle(0, ++token, {
+          action: 'disconnect',
+          hostId: HOST_A,
+          confirmed: true,
+          expectedRevision: 3,
+        }),
+      { code: 'conflict' },
+    )
+    await assert.rejects(
+      () =>
+        h1.svc.handle(0, ++token, {
+          action: 'disconnect',
+          hostId: HOST_B,
+          confirmed: true,
+          expectedRevision: 4,
+        }),
+      { code: 'not_found' },
+    )
+    // Matching restored revision + shown ID succeeds with fresh live check and increments revision.
+    const disconnectedSnap = await h1.svc.handle(0, ++token, {
+      action: 'disconnect',
+      hostId: HOST_A,
+      confirmed: true,
+      expectedRevision: 4,
+    })
+    assert.equal(disconnectedSnap.revision, 5)
+    assert.deepEqual(h1.disconnectCalls, [HOST_A])
+    assert.deepEqual(assertNoSecrets(h1.svc.sleepDesktopState()), {
+      revision: 5,
+      shown: [HOST_A],
+      disconnected: [HOST_A],
+      generation: 3,
+    })
+    await h1.svc.close()
+
+    // Restoring after any handle() call or after close() is rejected.
+    const hUsed = makeResumeHarness([])
+    await hUsed.svc.handle(0, ++token, { action: 'fleetTopology', active: false })
+    assert.throws(
+      () =>
+        hUsed.svc.restoreDesktopState({
+          revision: 1,
+          shown: [],
+          disconnected: [],
+          generation: 0,
+        }),
+      { code: 'conflict' },
+    )
+    await hUsed.svc.close()
+    assert.throws(
+      () =>
+        hUsed.svc.restoreDesktopState({
+          revision: 1,
+          shown: [],
+          disconnected: [],
+          generation: 0,
+        }),
+      { code: 'operation_restricted' },
+    )
+
+    // 2. Empty hosts after list allows parking with generation 0; active workflows/transfers block.
+    const hEmpty = makeResumeHarness([])
+    const emptySnap = await hEmpty.svc.handle(0, ++token, { action: 'list' })
+    assert.equal(emptySnap.revision, 1)
+    assert.deepEqual(emptySnap.hosts, [])
+    assert.equal(hEmpty.svc.canSleep(), true)
+    assert.deepEqual(assertNoSecrets(hEmpty.svc.sleepDesktopState()), {
+      revision: 1,
+      shown: [],
+      disconnected: [],
+      generation: 0,
+    })
+
+    // Pairing workflow blocks until cancelled and dismissed.
+    const pairingSnap = await hEmpty.svc.handle(0, ++token, { action: 'pair', link: validLink })
+    assert.equal(hEmpty.svc.canSleep(), false)
+    await hEmpty.svc.handle(0, ++token, {
+      action: 'cancelPairing',
+      pairId: pairingSnap.pairing.pairId,
+    })
+    assert.equal(hEmpty.svc.canSleep(), false)
+    await hEmpty.svc.handle(0, ++token, { action: 'dismissPairing' })
+    assert.equal(hEmpty.svc.canSleep(), true)
+
+    // Fleet topology polling blocks while active.
+    await hEmpty.svc.handle(0, ++token, { action: 'fleetTopology', active: true })
+    assert.equal(hEmpty.svc.canSleep(), false)
+    await hEmpty.svc.handle(0, ++token, { action: 'fleetTopology', active: false })
+    assert.equal(hEmpty.svc.canSleep(), true)
+
+    // Active relay discovery blocks until disabled.
+    hEmpty.setRelayState({ state: 'ready', enabled: true, candidates: [] })
+    assert.equal(hEmpty.svc.canSleep(), false)
+    await hEmpty.svc.handle(0, ++token, { action: 'disableRelay' })
+    assert.equal(hEmpty.svc.canSleep(), true)
+
+    // Active WSL add workflow blocks until cancelled and dismissed.
+    const wslSnap = await hEmpty.svc.handle(0, ++token, {
+      action: 'addWsl',
+      distro: 'Ubuntu',
+      startup: 'on_demand',
+    })
+    assert.equal(hEmpty.svc.canSleep(), false)
+    await hEmpty.svc.handle(0, ++token, {
+      action: 'cancelWslAdd',
+      pairId: wslSnap.wslAdds[0].pairId,
+    })
+    assert.equal(hEmpty.svc.canSleep(), false)
+    await hEmpty.svc.handle(0, ++token, { action: 'dismissWslAdd', distro: 'Ubuntu' })
+    assert.equal(hEmpty.svc.canSleep(), true)
+
+    // Underlying RemoteHub.canSleep() === false blocks HostsService.canSleep().
+    hEmpty.setHubCanSleep(false)
+    assert.equal(hEmpty.svc.canSleep(), false)
+    hEmpty.setHubCanSleep(true)
+    assert.equal(hEmpty.svc.canSleep(), true)
+    await hEmpty.svc.close()
+
+    // 3. Active hostFiles browser and remotePair admin sessions block canSleep() until closed.
+    const hOnline = makeResumeHarness([restoredEntry], { generation: 2 })
+    await hOnline.svc.handle(0, ++token, { action: 'list' })
+    assert.equal(hOnline.svc.canSleep(), true)
+    await hOnline.svc.handle(0, ++token, {
+      action: 'hostFiles',
+      hostId: HOST_A,
+      generation: 2,
+      page: 1,
+      op: 'open',
+    })
+    assert.equal(hOnline.svc.canSleep(), false)
+    await hOnline.svc.handle(0, ++token, {
+      action: 'hostFiles',
+      hostId: HOST_A,
+      generation: 2,
+      page: 1,
+      op: 'dismiss',
+    })
+    assert.equal(hOnline.svc.canSleep(), true)
+
+    const pairAdmin = await hOnline.svc.handle(0, ++token, {
+      action: 'remotePairStart',
+      hostId: HOST_A,
+    })
+    assert.equal(hOnline.svc.canSleep(), false)
+    await hOnline.svc.handle(0, ++token, {
+      action: 'remotePairClose',
+      hostId: HOST_A,
+      codeId: pairAdmin.codeId,
+    })
+    assert.equal(hOnline.svc.canSleep(), true)
+    await hOnline.svc.close()
+  }
+}
+
+export async function verifyHostsDesktopHandoff({ parseResume, LiveClient, RemoteHub }) {
+  const baseResume = (extra = {}) => ({
+    projects: [],
+    sessions: [],
+    rows: {},
+    visible: true,
+    ...extra,
+  })
+
+  // 1. Sidecar parseResume validation for optional hosts handoff.
+  for (const validHosts of [
+    { revision: 0, shown: [], disconnected: [], generation: 0 },
+    { revision: 1, shown: [], disconnected: [], generation: 0 },
+    { revision: 6, shown: [HOST_A], disconnected: [HOST_A], generation: 4 },
+  ]) {
+    const parsed = parseResume(JSON.stringify(baseResume({ hosts: validHosts })))
+    assert.deepEqual(parsed.hosts, validHosts)
+  }
+  for (const badHosts of [
+    null,
+    [],
+    { revision: 1, shown: [], disconnected: [] },
+    { revision: 1, shown: [], disconnected: [], generation: 0, approved: true },
+    { revision: 1, shown: [], disconnected: [], generation: 0, token: 'secret' },
+    { revision: 1, shown: [], disconnected: [], generation: 0, routeSlots: ['direct'] },
+    { revision: -1, shown: [], disconnected: [], generation: 0 },
+    { revision: 1.5, shown: [], disconnected: [], generation: 0 },
+    { revision: 0, shown: [HOST_A], disconnected: [], generation: 0 },
+    { revision: 1, shown: [], disconnected: [], generation: -1 },
+    { revision: 1, shown: [HOST_A, HOST_A], disconnected: [], generation: 0 },
+    { revision: 1, shown: [], disconnected: [HOST_A, HOST_A], generation: 0 },
+    { revision: 1, shown: ['*'], disconnected: [], generation: 0 },
+    { revision: 1, shown: ['all'], disconnected: [], generation: 0 },
+    { revision: 1, shown: ['a b'], disconnected: [], generation: 0 },
+    { revision: 1, shown: ['a\u0000b'], disconnected: [], generation: 0 },
+    { revision: 1, shown: ['x'.repeat(129)], disconnected: [], generation: 0 },
+    {
+      revision: 1,
+      shown: Array.from({ length: 201 }, (_, i) => `host-${i}`),
+      disconnected: [],
+      generation: 0,
+    },
+  ]) {
+    assert.throws(() => parseResume(JSON.stringify(baseResume({ hosts: badHosts }))), {
+      name: 'PreviewError',
+      code: 'invalid_request',
+    })
+  }
+
+  // 2. Lazy LiveServices / LiveClient preserves inactive handoff on park without instantiating
+  // HostsService, and applies it seamlessly once HostsService is lazily created.
+  const root = await mkdtemp(path.join(tmpdir(), 'kettu-hosts-handoff-'))
+  try {
+    const profile = path.join(root, 'profile')
+    await mkdir(profile)
+    const testCipher = {
+      available: async () => true,
+      plainText: () => false,
+      encrypt: async (value) => Buffer.from(`enc:${value}`, 'utf8'),
+      decrypt: async (encrypted) => ({
+        result: encrypted.toString('utf8').slice(4),
+        shouldReEncrypt: false,
+      }),
+    }
+    let capturedDisconnected = null
+    let fakeHostClient = null
+    let clientCreated = 0
+    const hub = new RemoteHub(profile, {
+      cipher: testCipher,
+      loadPeers: async () => null,
+      createClient: (opts) => {
+        clientCreated += 1
+        capturedDisconnected = opts.disconnected
+        let list = [
+          {
+            id: HOST_A,
+            publicKey: SECRET_PUBLIC_KEY,
+            name: 'Studio Mac',
+            platform: 'darwin',
+            version: '0.9.4',
+            addresses: [],
+            deviceName: 'My Desktop',
+            addedAt: 1_700_000_000_000,
+            lastOnlineAt: 1_700_000_500_000,
+            removed: false,
+            connection: { state: 'offline', disconnected: true },
+          },
+        ]
+        fakeHostClient = {
+          options: opts,
+          start() {},
+          list: () => list,
+          statusOf: (id) => list.find((item) => item.id === id) ?? null,
+          online: (id) => list.find((item) => item.id === id)?.connection.state === 'online',
+          setList(next) {
+            list = next
+          },
+          openMainPort: (id) => opts.openMainPort(id),
+          async stop() {},
+        }
+        return fakeHostClient
+      },
+    })
+
+    const frames = []
+    const port = {
+      async request(method) {
+        if (method === 'projects.list' || method === 'sessions.list') return []
+        return null
+      },
+    }
+    const runtime = {
+      profile,
+      remoteHub: hub,
+      agentsReady: async () => {},
+      settings: {
+        locale: () => 'en',
+        cloud: () => false,
+        snapshot: () => ({
+          remote: {
+            enabled: false,
+            relayPreference: 'auto',
+            autoUpdateSshDaemons: false,
+          },
+          workflow: { customModels: {} },
+          agentOrder: undefined,
+        }),
+        onCloudDisable: () => () => {},
+      },
+    }
+
+    const client = new LiveClient(port, (frame) => frames.push(frame), runtime)
+    const incomingHosts = {
+      revision: 6,
+      shown: [HOST_A],
+      disconnected: [HOST_A],
+      generation: 4,
+    }
+    await client.start(parseResume(JSON.stringify(baseResume({ hosts: incomingHosts }))))
+
+    // Before any hosts request: HostsService is not created, RemoteHub is not started,
+    // and parking preserves the full inactive handoff without discarding state.
+    assert.equal(clientCreated, 0)
+    assert.equal(hub.isStarted(), false)
+    const parkedInactive = client.sleepState()
+    assert.ok(parkedInactive)
+    assert.deepEqual(assertNoSecrets(parkedInactive.hosts), incomingHosts)
+
+    // Lazily invoking hosts list creates HostsService with restored revision, passes disconnected
+    // IDs to HostClient before start(), and increments revision monotonically to 7.
+    client.processLine(
+      JSON.stringify({ v: 1, op: 'service', service: 'hosts', id: 0, token: 1, data: { action: 'list' } }),
+    )
+    await client.drain()
+    assert.equal(clientCreated, 1)
+    assert.deepEqual(capturedDisconnected, [HOST_A])
+    const listFrame = frames.find(
+      (f) => f.op === 'service' && f.service === 'hosts' && f.token === 1,
+    )
+    assert.ok(listFrame && !listFrame.error)
+    assert.equal(listFrame.data.revision, 7)
+
+    // Live port allocates generation 5 (> floor 4) and blocks sleep until closed.
+    fakeHostClient.setList([
+      ...fakeHostClient.list(),
+      {
+        id: HOST_B,
+        publicKey: SECRET_PUBLIC_KEY,
+        name: 'Build Box',
+        platform: 'linux',
+        version: '0.9.4',
+        addresses: [],
+        deviceName: 'My Desktop',
+        addedAt: 1_700_000_000_000,
+        lastOnlineAt: 1_700_000_500_000,
+        removed: false,
+        connection: { state: 'online', address: { host: '10.0.0.2', port: 9000 } },
+      },
+    ])
+    const livePort = await fakeHostClient.openMainPort(HOST_B)
+    assert.equal(livePort.generation, 5)
+    assert.equal(client.sleepState(), undefined)
+
+    // Closing port and leaving only explicitly disconnected HOST_A allows parking with
+    // current shown IDs, revision, disconnected state, and highest generation 5.
+    livePort.close()
+    fakeHostClient.setList([fakeHostClient.list()[0]])
+    client.processLine(
+      JSON.stringify({ v: 1, op: 'service', service: 'hosts', id: 0, token: 2, data: { action: 'list' } }),
+    )
+    await client.drain()
+    const parkedAfterUse = client.sleepState()
+    assert.ok(parkedAfterUse)
+    // Opening the second port also publishes a token-zero directory update.
+    const directories = frames.filter((f) => f.op === 'service' && f.service === 'hosts')
+    assert.deepEqual(
+      directories.map((f) => [f.token, f.data.revision]),
+      [[1, 7], [0, 8], [2, 9]],
+    )
+    assert.deepEqual(assertNoSecrets(parkedAfterUse.hosts), {
+      revision: 9,
+      shown: [HOST_A],
+      disconnected: [HOST_A],
+      generation: 5,
+    })
+
+    await client.close()
+    await hub.close()
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
 }
 
 if (import.meta.main) {
@@ -3993,6 +4616,19 @@ if (import.meta.main) {
     hostsMod.HostsService,
     pairingMod.pairingLink,
     admin.hostSettingsPart(settings.DEFAULT_SETTINGS),
+  )
+  const prebuiltKernel = process.env.KETTU_TEST_KERNEL_FILE
+  const { withHostModules } = await import('./host-import.mjs')
+  await withHostModules(
+    async (load) => {
+      const { parseResume } = await load('live-sidecar.ts')
+      const { LiveClient } = await load('live-client.ts')
+      const { RemoteHub } = await load('live-remote-hub.ts')
+      await verifyHostsDesktopHandoff({ parseResume, LiveClient, RemoteHub })
+    },
+    prebuiltKernel
+      ? { define: { __KETTU_KERNEL_FILE__: JSON.stringify(prebuiltKernel) } }
+      : {},
   )
   console.log('Live hosts checks passed.')
 }

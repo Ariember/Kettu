@@ -30,6 +30,7 @@ import type { UpdateConfirmationAction, UpdateStatus } from '@shared/updates'
 import {
   hostDisplayName,
   HOSTS_FILE,
+  isHostDisconnected,
   type HostPairingState,
   type HostStatus,
 } from '@shared/remote/hosts'
@@ -59,6 +60,7 @@ import type { OpenDataStreamOptions } from '../../../src/remote-host/data-lane'
 import type { HostStore } from '../../../src/remote-host/hosts'
 import { liveIdentityCipher } from './live-identity-cipher'
 import { LiveRemoteRelay } from './live-remote-relay'
+import type { HostsDesktopResume } from './live-sidecar'
 import { PreviewError, toSafeErrorCode, type SafeErrorCode } from './protocol'
 import type { HostRequester } from './replica'
 
@@ -102,7 +104,10 @@ export interface RemoteIdentityStatus {
 }
 
 /** Optional dependency overrides for isolated unit tests. */
+export type RemoteHubDesktopResume = Pick<HostsDesktopResume, 'disconnected' | 'generation'>
+
 export interface RemoteHubOptions {
+  desktopResume?: RemoteHubDesktopResume
   cipher?: IdentityCipher
   loadKey?: (userDataPath: string, cipher: IdentityCipher) => Promise<RemoteIdentity>
   loadHosts?: (userDataPath: string, log: LogFn) => Promise<HostStore>
@@ -130,6 +135,15 @@ const DEFAULT_MAX_IN_FLIGHT = 256
 const DEFAULT_MAX_PRE_LISTENER_QUEUE = 64
 const DEFAULT_REQUEST_TIMEOUT_MS = 60_000
 const MAX_HOST_ID_CHARS = 128
+const MAX_DISCONNECTED_HOSTS = 200
+const RESUME_HOST_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
+const HUB_RESUME_KEYS: ReadonlySet<string> = new Set(['disconnected', 'generation'])
+const FULL_HOSTS_RESUME_KEYS: ReadonlySet<string> = new Set([
+  'revision',
+  'shown',
+  'disconnected',
+  'generation',
+])
 const MAX_PORT_ERROR_MESSAGE_CHARS = 256
 const MAX_TERMINAL_ID_CHARS = 128
 const MAX_TERMINAL_DATA_CHARS = 256 * 1024
@@ -211,6 +225,67 @@ function defaultReportSubscriberError(code: SafeErrorCode): void {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (!isRecord(value)) return false
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
+function parseResumeNonNegativeInt(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new PreviewError('invalid_request')
+  }
+  return value
+}
+
+function parseResumeHostIds(raw: unknown): string[] {
+  if (!Array.isArray(raw) || raw.length > MAX_DISCONNECTED_HOSTS) {
+    throw new PreviewError('invalid_request')
+  }
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of raw) {
+    if (
+      typeof item !== 'string' ||
+      item.length === 0 ||
+      item.length > MAX_HOST_ID_CHARS ||
+      item.trim() !== item ||
+      /\s/.test(item) ||
+      /[\p{Cc}\ud800-\udfff]/u.test(item) ||
+      item === '*' ||
+      item.includes('*') ||
+      item.toLowerCase() === 'all' ||
+      !RESUME_HOST_ID_RE.test(item) ||
+      seen.has(item)
+    ) {
+      throw new PreviewError('invalid_request')
+    }
+    seen.add(item)
+    out.push(item)
+  }
+  return out
+}
+
+function parseRemoteHubDesktopResume(raw: unknown): RemoteHubDesktopResume {
+  if (!isPlainRecord(raw)) throw new PreviewError('invalid_request')
+  const keys = Object.keys(raw)
+  const full = Object.hasOwn(raw, 'revision') || Object.hasOwn(raw, 'shown')
+  const allowed = full ? FULL_HOSTS_RESUME_KEYS : HUB_RESUME_KEYS
+  if (keys.length !== allowed.size) throw new PreviewError('invalid_request')
+  for (const key of keys) {
+    if (!allowed.has(key)) throw new PreviewError('invalid_request')
+  }
+  if (full) {
+    const revision = parseResumeNonNegativeInt(raw.revision)
+    const shown = parseResumeHostIds(raw.shown)
+    if (revision === 0 && shown.length > 0) throw new PreviewError('invalid_request')
+  }
+  return {
+    disconnected: parseResumeHostIds(raw.disconnected),
+    generation: parseResumeNonNegativeInt(raw.generation),
+  }
 }
 
 function hasControlChar(value: string): boolean {
@@ -1035,6 +1110,9 @@ export class RemoteHub {
   private ready = false
   private startingClient = false
   private nextGen = 0
+  private initialDisconnected: string[] = []
+  private activeDataStreamOpens = 0
+  private readonly activeDataStreams = new Set<MuxStream>()
   private readonly ports = new Map<string, RemoteHostPort>()
   private readonly listeners = new Set<(event: RemoteEvent) => void>()
   private identity: RemoteIdentityStatus = {
@@ -1058,6 +1136,9 @@ export class RemoteHub {
     )
     this.requestTimeoutMs = Math.max(1, options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS)
     this.reportSubscriberError = options.onSubscriberError ?? defaultReportSubscriberError
+    if (options.desktopResume !== undefined) {
+      this.restoreDesktopState(options.desktopResume)
+    }
     const createRelay =
       options.createRelay ??
       ((client: () => HostClient | null, changed: () => void) =>
@@ -1077,6 +1158,93 @@ export class RemoteHub {
 
   identityStatus(): RemoteIdentityStatus {
     return { ...this.identity }
+  }
+
+  isStarted(): boolean {
+    return !this.closed && (this.hostClient !== null || this.starting !== null)
+  }
+
+  generation(): number {
+    return this.nextGen
+  }
+
+  disconnectedHosts(): string[] {
+    if (this.closed) return []
+    if (!this.hostClient) return [...this.initialDisconnected]
+    const out: string[] = []
+    const seen = new Set<string>()
+    for (const host of this.hostClient.list()) {
+      if (
+        host &&
+        typeof host.id === 'string' &&
+        host.id.length > 0 &&
+        host.id.length <= MAX_HOST_ID_CHARS &&
+        !host.removed &&
+        isHostDisconnected(host.connection) &&
+        !seen.has(host.id)
+      ) {
+        seen.add(host.id)
+        out.push(host.id)
+        if (out.length >= MAX_DISCONNECTED_HOSTS) break
+      }
+    }
+    return out
+  }
+
+  /**
+   * Seeds explicit disconnected host IDs and generation floor before HostClient starts.
+   * Rejects late restoration once start() has begun so running links are never mutated.
+   */
+  restoreDesktopState(raw: unknown): void {
+    if (this.closed) throw new PreviewError('operation_restricted')
+    if (this.hostClient !== null || this.starting !== null) {
+      throw new PreviewError('conflict')
+    }
+    const parsed = parseRemoteHubDesktopResume(raw)
+    this.nextGen = Math.max(this.nextGen, parsed.generation)
+    this.initialDisconnected = [...parsed.disconnected]
+  }
+
+  canSleep(): boolean {
+    if (this.closed || this.closingStarted || this.closing !== null || this.starting !== null) {
+      return false
+    }
+    if (this.ports.size > 0 || this.activeDataStreamOpens > 0) {
+      return false
+    }
+    for (const stream of [...this.activeDataStreams]) {
+      if (stream.closed) this.activeDataStreams.delete(stream)
+    }
+    if (this.activeDataStreams.size > 0) {
+      return false
+    }
+    try {
+      const relaySnap = this.relay.snapshot()
+      if (relaySnap.enabled || relaySnap.state !== 'off' || relaySnap.candidates.length > 0) {
+        return false
+      }
+      if (this.relay.clientOptions().relay?.token() != null) {
+        return false
+      }
+    } catch {
+      return false
+    }
+    if (!this.hostClient) {
+      return true
+    }
+    for (const host of this.hostClient.list()) {
+      if (!host) return false
+      if (host.connection.state === 'stopped') continue
+      if (
+        host.connection.state === 'offline' &&
+        isHostDisconnected(host.connection) &&
+        host.connection.retrying !== true
+      ) {
+        continue
+      }
+      return false
+    }
+    return true
   }
 
   p2pAvailable(): boolean {
@@ -1136,7 +1304,34 @@ export class RemoteHub {
     if (typeof this.hostClient.openDataStream !== 'function') {
       return Promise.reject(new PreviewError('operation_restricted'))
     }
-    return this.hostClient.openDataStream(hostId, target, meta, options)
+    this.activeDataStreamOpens++
+    return this.hostClient
+      .openDataStream(hostId, target, meta, options)
+      .then((stream) => {
+        if (
+          stream &&
+          !stream.closed &&
+          (typeof stream.onClose === 'function' || typeof stream.done?.finally === 'function')
+        ) {
+          this.activeDataStreams.add(stream)
+          const release = () => {
+            this.activeDataStreams.delete(stream)
+          }
+          if (typeof stream.onClose === 'function') {
+            try {
+              stream.onClose(release)
+            } catch {
+              this.activeDataStreams.delete(stream)
+            }
+          } else {
+            void stream.done.finally(release)
+          }
+        }
+        return stream
+      })
+      .finally(() => {
+        this.activeDataStreamOpens--
+      })
   }
 
   /**
@@ -1269,6 +1464,7 @@ export class RemoteHub {
         port.close()
       }
       this.ports.clear()
+      this.activeDataStreams.clear()
       const client = this.hostClient
       this.hostClient = null
       this.clientDeviceId = null
@@ -1365,6 +1561,9 @@ export class RemoteHub {
       browser: false,
       // Disable background auto-heal discovery; relay discovery is explicit-only.
       autoHealMs: null,
+      ...(this.initialDisconnected.length > 0
+        ? { disconnected: [...this.initialDisconnected] }
+        : {}),
       ...(this.options.relayPreference ? { relayPreference: this.options.relayPreference() } : {}),
       name: () => normalizeDeviceName(hostName()) ?? 'Oinas',
       openMainPort: (hostId) => this.openMainPort(hostId),
@@ -1423,6 +1622,9 @@ export class RemoteHub {
     const previous = this.ports.get(hostId)
     if (previous) {
       previous.close()
+    }
+    if (this.nextGen >= Number.MAX_SAFE_INTEGER) {
+      return null
     }
     const generation = ++this.nextGen
     const port: RemoteHostPort = new RemoteHostPort(

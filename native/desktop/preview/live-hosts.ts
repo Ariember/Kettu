@@ -46,6 +46,7 @@ import type {
   WireRelayDiscoveryState,
 } from './live-remote-relay'
 import type { ServiceContext } from './live-services'
+import type { HostsDesktopResume } from './live-sidecar'
 import { PreviewError, toSafeErrorCode } from './protocol'
 import { readHostSettings, type HostSettingsView } from './live-host-settings'
 import { HostFiles, type HostFilesView } from './live-host-files'
@@ -111,6 +112,8 @@ import {
   type WireRemotePairedDevice,
 } from './live-host-remote-pair'
 import type { AccountService } from './live-account'
+
+export type { HostsDesktopResume }
 
 export type {
   ListSshConfigFn,
@@ -457,6 +460,56 @@ function parseHostIdParam(value: unknown): string {
     throw new PreviewError('invalid_request')
   }
   return value
+}
+
+const HOSTS_DESKTOP_RESUME_KEYS: ReadonlySet<string> = new Set([
+  'revision',
+  'shown',
+  'disconnected',
+  'generation',
+])
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (!isRecord(value)) return false
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
+function parseResumeNonNegativeInt(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new PreviewError('invalid_request')
+  }
+  return value
+}
+
+function parseResumeHostIds(raw: unknown): string[] {
+  if (!Array.isArray(raw) || raw.length > MAX_HOSTS) {
+    throw new PreviewError('invalid_request')
+  }
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of raw) {
+    const id = parseHostIdParam(item)
+    if (seen.has(id)) throw new PreviewError('invalid_request')
+    seen.add(id)
+    out.push(id)
+  }
+  return out
+}
+
+export function parseHostsDesktopResume(raw: unknown): HostsDesktopResume {
+  if (!isPlainRecord(raw)) throw new PreviewError('invalid_request')
+  const keys = Object.keys(raw)
+  if (keys.length !== HOSTS_DESKTOP_RESUME_KEYS.size) throw new PreviewError('invalid_request')
+  for (const key of keys) {
+    if (!HOSTS_DESKTOP_RESUME_KEYS.has(key)) throw new PreviewError('invalid_request')
+  }
+  const revision = parseResumeNonNegativeInt(raw.revision)
+  const generation = parseResumeNonNegativeInt(raw.generation)
+  const shown = parseResumeHostIds(raw.shown)
+  const disconnected = parseResumeHostIds(raw.disconnected)
+  if (revision === 0 && shown.length > 0) throw new PreviewError('invalid_request')
+  return { revision, shown, disconnected, generation }
 }
 
 function isOpaqueCandidateId(value: unknown): value is string {
@@ -1032,6 +1085,11 @@ function projectHostRow(row: RemoteHostRow, detail: HostStatus | null): WireHost
 
 export class HostsService {
   private closed = false
+  private used = false
+  private restored = false
+  private restoredDisconnected: string[] = []
+  private restoredGeneration = 0
+  private inFlightOps = 0
   private started = false
   private starting: Promise<void> | null = null
   private unsubscribe: (() => void) | null = null
@@ -1045,6 +1103,11 @@ export class HostsService {
   private lastBody: SnapshotBody | null = null
   private displayedRoutes = new Map<string, string[]>()
   private shownHostIds = new Set<string>()
+  private activeFilesScope: { hostId: string; generation: number } | null = null
+  private activeTransfer = false
+  private activeRemotePairHost: string | null = null
+  private readonly watchedRemoteDeviceHosts = new Set<string>()
+  private readonly watchedWorkspaceHosts = new Set<string>()
   private readonly fleet: FleetUpdates
   private readonly fleetTopology: FleetTopologyStatuses
   private readonly workspace: LiveWorkspaceIndex
@@ -1117,6 +1180,118 @@ export class HostsService {
         ...(options?.shortCodes ? { shortCodes: options.shortCodes } : {}),
       },
     )
+  }
+
+  /**
+   * Restores revision and shown host IDs from Rust handoff before any request
+   * or startup occurs. Route slots, relay candidates, and approvals are never
+   * imported and always require fresh checks.
+   */
+  restoreDesktopState(raw: unknown): void {
+    if (this.closed) throw new PreviewError('operation_restricted')
+    if (
+      this.used ||
+      this.restored ||
+      this.started ||
+      this.starting !== null ||
+      this.revision > 0 ||
+      this.lastBody !== null ||
+      this.shownHostIds.size > 0
+    ) {
+      throw new PreviewError('conflict')
+    }
+    const parsed = parseHostsDesktopResume(raw)
+    this.revision = parsed.revision
+    this.shownHostIds = new Set(parsed.shown)
+    this.restoredDisconnected = [...parsed.disconnected]
+    this.restoredGeneration = parsed.generation
+    this.restored = true
+  }
+
+  private currentDisconnectedHostIds(): string[] {
+    if (typeof this.hub.disconnectedHosts === 'function') {
+      return this.hub.disconnectedHosts()
+    }
+    if (!this.started) return [...this.restoredDisconnected]
+    const client = this.hub.client()
+    const out: string[] = []
+    const seen = new Set<string>()
+    for (const row of this.hub.list()) {
+      if (!row || typeof row.id !== 'string' || seen.has(row.id)) continue
+      const detail = typeof client.statusOf === 'function' ? client.statusOf(row.id) : null
+      if (detail && !detail.removed && isHostExplicitlyDisconnected(detail)) {
+        seen.add(row.id)
+        out.push(row.id)
+        if (out.length >= MAX_HOSTS) break
+      }
+    }
+    return out
+  }
+
+  sleepDesktopState(): HostsDesktopResume | undefined {
+    if (this.closed || (!this.restored && !this.used && !this.started)) return undefined
+    const shown = [...this.shownHostIds]
+    const disconnected = this.currentDisconnectedHostIds()
+    const generation =
+      typeof this.hub.generation === 'function'
+        ? Math.max(this.restoredGeneration, this.hub.generation())
+        : this.restoredGeneration
+    if (
+      this.revision === 0 &&
+      shown.length === 0 &&
+      disconnected.length === 0 &&
+      generation === 0
+    ) {
+      return undefined
+    }
+    return {
+      revision: this.revision,
+      shown,
+      disconnected,
+      generation,
+    }
+  }
+
+  canSleep(): boolean {
+    if (this.closed || this.starting !== null || this.inFlightOps > 0) {
+      return false
+    }
+    if (
+      this.activePairing !== null ||
+      this.redeeming !== null ||
+      this.activeConnectAll !== null
+    ) {
+      return false
+    }
+    if (this.wsl.snapshotAdds().length > 0) {
+      return false
+    }
+    if (this.fleetTopology.isActive()) {
+      return false
+    }
+    if (this.activeFilesScope !== null || this.activeTransfer) {
+      return false
+    }
+    if (this.activeRemotePairHost !== null || this.watchedRemoteDeviceHosts.size > 0) {
+      return false
+    }
+    if (this.watchedWorkspaceHosts.size > 0) {
+      return false
+    }
+    const relay = this.readOptionalRelaySnapshot()
+    if (relay && (relay.enabled || relay.state !== 'off' || relay.candidates.length > 0)) {
+      return false
+    }
+    if (typeof this.hub.canSleep === 'function' && !this.hub.canSleep()) {
+      return false
+    }
+    return true
+  }
+
+  private clearFilesScopeForHost(hostId: string): void {
+    if (this.activeFilesScope?.hostId === hostId && !this.activeTransfer) {
+      this.activeFilesScope = null
+    }
   }
 
   private getRelay(): RelayDiscoveryController | null {
@@ -1362,6 +1537,9 @@ export class HostsService {
     ) {
       return null
     }
+    if (this.revision >= Number.MAX_SAFE_INTEGER) {
+      throw new PreviewError('conflict')
+    }
     this.displayedRoutes = displayedRoutes
     this.lastBody = body
     this.shownHostIds = new Set(body.hosts.map((host) => host.id))
@@ -1388,12 +1566,22 @@ export class HostsService {
     switch (event.type) {
       case 'changed': {
         const online = this.onlineHostGenerations()
+        if (
+          this.activeFilesScope &&
+          !this.activeTransfer &&
+          online.get(this.activeFilesScope.hostId) !== this.activeFilesScope.generation
+        ) {
+          this.activeFilesScope = null
+        }
         this.fleetTopology.syncOnline(online)
         this.workspace.syncGenerations(online)
         this.emitIfChanged()
         return
       }
       case 'closed': {
+        this.clearFilesScopeForHost(event.hostId)
+        this.watchedRemoteDeviceHosts.delete(event.hostId)
+        if (this.activeRemotePairHost === event.hostId) this.activeRemotePairHost = null
         this.fleetTopology.invalidateHost(event.hostId)
         this.fleetTopology.syncOnline(this.onlineHostGenerations())
         this.workspace.invalidateHost(event.hostId, null)
@@ -1403,6 +1591,9 @@ export class HostsService {
       }
       case 'resync': {
         const online = this.onlineHostGenerations()
+        this.clearFilesScopeForHost(event.hostId)
+        this.watchedRemoteDeviceHosts.delete(event.hostId)
+        if (this.activeRemotePairHost === event.hostId) this.activeRemotePairHost = null
         this.fleetTopology.invalidateHost(event.hostId)
         this.fleetTopology.syncOnline(online)
         this.workspace.invalidateHost(event.hostId, online.get(event.hostId) ?? null)
@@ -1421,10 +1612,20 @@ export class HostsService {
         }
         this.applyPairingEvent(event.pairId, event.state)
         return
-      case 'event':
+      case 'event': {
+        const raw = event.event as unknown as Record<string, unknown>
+        if (
+          this.activeRemotePairHost === event.hostId &&
+          raw?.type === 'remote.pairing' &&
+          isRecord(raw.pairing) &&
+          (raw.pairing.state === 'added' || raw.pairing.state === 'void')
+        ) {
+          this.activeRemotePairHost = null
+        }
         this.workspace.onHostEvent(event.hostId, event.event)
         this.remoteAdmin.onHostEvent(event.hostId, event.event)
         return
+      }
     }
   }
 
@@ -1855,6 +2056,9 @@ export class HostsService {
     if (!client.disconnect(hostId)) {
       throw new PreviewError('conflict')
     }
+    this.clearFilesScopeForHost(hostId)
+    this.watchedRemoteDeviceHosts.delete(hostId)
+    if (this.activeRemotePairHost === hostId) this.activeRemotePairHost = null
     this.fleetTopology.invalidateHost(hostId)
     this.fleetTopology.syncOnline(this.onlineHostGenerations())
     this.workspace.invalidateHost(hostId, null)
@@ -2018,6 +2222,10 @@ export class HostsService {
     if (!removed) {
       throw new PreviewError('conflict')
     }
+    this.clearFilesScopeForHost(hostId)
+    this.watchedRemoteDeviceHosts.delete(hostId)
+    this.watchedWorkspaceHosts.delete(hostId)
+    if (this.activeRemotePairHost === hostId) this.activeRemotePairHost = null
     this.fleetTopology.invalidateHost(hostId)
     this.fleetTopology.syncOnline(this.onlineHostGenerations())
     this.workspace.forgetHost(hostId)
@@ -2399,6 +2607,10 @@ export class HostsService {
       manageAction,
     )
     if (reply.ok && action === 'uninstallSsh') {
+      this.clearFilesScopeForHost(hostId)
+      this.watchedRemoteDeviceHosts.delete(hostId)
+      this.watchedWorkspaceHosts.delete(hostId)
+      if (this.activeRemotePairHost === hostId) this.activeRemotePairHost = null
       this.fleetTopology.invalidateHost(hostId)
       this.fleetTopology.syncOnline(this.onlineHostGenerations())
       this.workspace.forgetHost(hostId)
@@ -2433,9 +2645,13 @@ export class HostsService {
       manageAction,
     )
     if (reply.ok && (action === 'disconnectWsl' || action === 'uninstallWsl')) {
+      this.clearFilesScopeForHost(hostId)
+      this.watchedRemoteDeviceHosts.delete(hostId)
+      if (this.activeRemotePairHost === hostId) this.activeRemotePairHost = null
       this.fleetTopology.invalidateHost(hostId)
       this.fleetTopology.syncOnline(this.onlineHostGenerations())
       if (action === 'uninstallWsl') {
+        this.watchedWorkspaceHosts.delete(hostId)
         this.workspace.forgetHost(hostId)
       } else {
         this.workspace.invalidateHost(hostId, null)
@@ -2484,6 +2700,36 @@ export class HostsService {
     | { action: 'remoteRemoveDevice'; hostId: string; deviceId: string; removed: boolean }
   > {
     if (this.closed) throw new PreviewError('operation_restricted')
+    this.used = true
+    this.inFlightOps++
+    try {
+      return await this.handleTracked(id, data)
+    } finally {
+      this.inFlightOps--
+    }
+  }
+
+  private async handleTracked(
+    id: number,
+    data: unknown,
+  ): Promise<
+    | WireHostsSnapshot
+    | WireSshHostReply
+    | HostSettingsView
+    | FleetView
+    | HostFilesView
+    | WireFleetTopologyReply
+    | WorkspacePageResponse
+    | WireWslDistrosReply
+    | WireWslManageReply
+    | WireSshConfigReply
+    | WireSshManageReply
+    | WireRemoteDevicesSnapshot
+    | WireRemoteDeviceActivityReply
+    | WireRemotePairSession
+    | WireRemotePairShortCodeReply
+    | { action: 'remoteRemoveDevice'; hostId: string; deviceId: string; removed: boolean }
+  > {
     if (!Number.isSafeInteger(id) || id < 0) throw new PreviewError('invalid_session_id')
     if (isRecord(data) && (data.action === 'setSshPolicy' || data.action === 'sshRunningWork')) {
       if (id !== 0) throw new PreviewError('invalid_session_id')
@@ -2501,7 +2747,9 @@ export class HostsService {
     if (isRecord(data) && data.action === 'workspacePage') {
       if (id !== 0) throw new PreviewError('invalid_session_id')
       try {
-        return await this.workspace.handle(data)
+        const response = await this.workspace.handle(data)
+        this.watchedWorkspaceHosts.add(response.hostId)
+        return response
       } catch (error) {
         throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
       }
@@ -2520,6 +2768,21 @@ export class HostsService {
         const view = await this.files.handle(data, this.shownHostIds)
         if (this.closed || !this.shownHostIds.has(view.hostId))
           throw new PreviewError('session_closed')
+        if (view.kind === 'closed') {
+          this.activeFilesScope = null
+          this.activeTransfer = false
+        } else {
+          this.activeFilesScope = { hostId: view.hostId, generation: view.generation }
+          if (view.kind === 'released') {
+            this.activeTransfer = false
+          } else if (
+            view.kind !== 'directory' &&
+            view.kind !== 'preview' &&
+            view.kind !== 'changed'
+          ) {
+            this.activeTransfer = true
+          }
+        }
         return view
       } catch (error) {
         throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
@@ -2669,9 +2932,12 @@ export class HostsService {
             kind: 'uninstall',
             data: request.data,
           })
-        case 'remoteDevices':
+        case 'remoteDevices': {
           this.requireShownHostForAdmin(request.hostId)
-          return await this.remoteAdmin.readDevices(request.hostId)
+          const snapshot = await this.remoteAdmin.readDevices(request.hostId)
+          this.watchedRemoteDeviceHosts.add(request.hostId)
+          return snapshot
+        }
         case 'remoteDeviceActivity':
           this.requireShownHostForAdmin(request.hostId)
           return await this.remoteAdmin.readDeviceActivity(request.hostId, request.deviceId)
@@ -2681,21 +2947,36 @@ export class HostsService {
         case 'remoteRemoveDevice':
           this.requireShownHostForAdmin(request.hostId)
           return await this.remoteAdmin.removeSelfDevice(request.hostId, request.deviceId, true)
-        case 'remotePairStart':
+        case 'remotePairStart': {
           this.requireShownHostForAdmin(request.hostId)
-          return await this.remoteAdmin.startPair(request.hostId)
-        case 'remotePairAnswer':
+          const session = await this.remoteAdmin.startPair(request.hostId)
+          this.activeRemotePairHost =
+            session.phase !== 'void' && session.phase !== 'added' ? request.hostId : null
+          return session
+        }
+        case 'remotePairAnswer': {
           this.requireShownHostForAdmin(request.hostId)
-          return await this.remoteAdmin.answerPair(
+          const session = await this.remoteAdmin.answerPair(
             request.hostId,
             request.codeId,
             request.add,
             request.name,
             request.attempt,
           )
-        case 'remotePairClose':
+          if (
+            this.activeRemotePairHost === request.hostId &&
+            (session.phase === 'void' || session.phase === 'added')
+          ) {
+            this.activeRemotePairHost = null
+          }
+          return session
+        }
+        case 'remotePairClose': {
           this.requireShownHostForAdmin(request.hostId)
-          return await this.remoteAdmin.closePair(request.hostId, request.codeId)
+          const session = await this.remoteAdmin.closePair(request.hostId, request.codeId)
+          if (this.activeRemotePairHost === request.hostId) this.activeRemotePairHost = null
+          return session
+        }
         case 'remotePairShortCode':
           this.requireShownHostForAdmin(request.hostId)
           return await this.remoteAdmin.createShortCode(request.hostId, request.codeId)
@@ -2726,6 +3007,11 @@ export class HostsService {
     this.redeeming = null
     this.activePairing = null
     this.activeConnectAll = null
+    this.activeFilesScope = null
+    this.activeTransfer = false
+    this.activeRemotePairHost = null
+    this.watchedRemoteDeviceHosts.clear()
+    this.watchedWorkspaceHosts.clear()
     this.unsubscribe?.()
     this.unsubscribe = null
     const relay = this.getRelay()

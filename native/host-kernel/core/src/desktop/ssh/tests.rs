@@ -1,13 +1,20 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
+use super::Ssh;
+use super::config::{ConfigOpener, SshConfigEnv};
+use super::known_hosts::{hmac_sha1, match_known_hosts_pattern, parse_known_hosts_text};
+use super::mutate::SshRuntime;
+use super::probe::{BufferedCommandResult, CommandRunner};
+use super::secrets::{SecretCipher, SshSecretsStore};
 use super::vault::{read_snapshot_with_env, sanitize_ssh_raw_error};
 use crate::transport::codec::{CodecError, MAX_CODEC_BYTES, deflate_raw_bytes, inflate_raw_bytes};
 use crate::transport::framer::{
@@ -435,7 +442,7 @@ fn fails_closed_on_corrupt_newer_or_non_regular_store_files() {
 }
 
 #[test]
-fn ssh_mutating_and_live_actions_validate_then_return_needs_host_without_side_effects() {
+fn ssh_host_only_actions_validate_then_return_needs_host_without_side_effects() {
     let dir = tempdir().expect("tempdir");
 
     // Unexpected fields and invalid types fail locally without waking Node.
@@ -467,24 +474,41 @@ fn ssh_mutating_and_live_actions_validate_then_return_needs_host_without_side_ef
         ),
         Err("invalid_request")
     );
+    assert_eq!(
+        service(
+            dir.path(),
+            "ssh",
+            &json!({ "action": "listAgentKeys", "agentProvider": "custom" })
+        ),
+        Err("invalid_request")
+    );
+    assert_eq!(
+        service(
+            dir.path(),
+            "ssh",
+            &json!({ "action": "answerSignIn", "askId": "ask-1", "round": 1, "answers": ["bad\nline"] })
+        ),
+        Err("invalid_request")
+    );
 
-    // Every valid mutating, key-reading, config-reading, probing, or runtime action returns needs_host.
+    // Every genuinely live-runtime / host-only action validates then delegates to Node before any side effect.
     let host_required = [
-        json!({ "action": "setEnabled", "enabled": true, "expectedRevision": 1 }),
-        json!({ "action": "discoverConfig" }),
-        json!({ "action": "openConfig", "serverId": "srv-1", "expectedRevision": 1 }),
-        json!({ "action": "listKeyFiles" }),
-        json!({ "action": "listAgentKeys", "agentProvider": "system" }),
-        json!({ "action": "inspectKeyFile", "keyFilePath": "/tmp/id_ed25519" }),
-        json!({ "action": "probeServers", "serverIds": ["srv-1"], "signIn": false }),
+        json!({
+            "action": "probeDraft",
+            "requestId": "draft-1",
+            "host": "198.51.100.10",
+            "port": 22,
+            "username": "ops",
+            "login": { "kind": "saved", "credentialId": "cred-1" }
+        }),
+        json!({ "action": "probeServers", "serverIds": ["srv-1"], "signIn": true }),
         json!({ "action": "cancelDraftProbe", "requestId": "req-1" }),
         json!({ "action": "claimSignIn", "askId": "ask-1" }),
         json!({ "action": "answerSignIn", "askId": "ask-1", "round": 1, "answers": null }),
+        json!({ "action": "answerSignIn", "askId": "ask-1", "round": 1, "answers": ["123456"] }),
+        json!({ "action": "listAgentKeys", "agentProvider": "system" }),
         json!({ "action": "revokeLease", "all": true }),
         json!({ "action": "stopForward", "all": true }),
-        json!({ "action": "deleteServer", "serverId": "srv-1", "expectedRevision": 1 }),
-        json!({ "action": "deleteCredential", "credentialId": "cred-1", "expectedRevision": 1 }),
-        json!({ "action": "upsertCredential", "name": "Key", "authType": "managed_password" }),
     ];
     for req in host_required {
         assert_eq!(
@@ -1009,6 +1033,1257 @@ fn rejects_hardlinked_store_files_with_operation_restricted() {
         assert_eq!(
             service(dir.path(), "ssh", &json!({ "action": "get" })),
             Err("operation_restricted")
+        );
+    }
+}
+
+struct XorCipher {
+    available: bool,
+    fail_encrypt: bool,
+}
+
+impl SecretCipher for XorCipher {
+    fn can_encrypt(&self) -> bool {
+        self.available
+    }
+
+    fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>, &'static str> {
+        if !self.available {
+            return Err("operation_restricted");
+        }
+        if self.fail_encrypt {
+            return Err("request_failed");
+        }
+        Ok(plaintext.iter().map(|b| b ^ 0x5a).collect())
+    }
+
+    fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>, &'static str> {
+        if !self.available {
+            return Err("operation_restricted");
+        }
+        Ok(ciphertext.iter().map(|b| b ^ 0x5a).collect())
+    }
+}
+
+struct RecordingOpener {
+    edit_ok: bool,
+    events: Mutex<Vec<(String, PathBuf)>>,
+}
+
+impl RecordingOpener {
+    fn new(edit_ok: bool) -> Self {
+        Self {
+            edit_ok,
+            events: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl ConfigOpener for RecordingOpener {
+    fn edit(&self, path: &Path) -> bool {
+        self.events
+            .lock()
+            .unwrap()
+            .push(("edit".to_owned(), path.to_path_buf()));
+        self.edit_ok
+    }
+
+    fn reveal(&self, path: &Path) -> bool {
+        self.events
+            .lock()
+            .unwrap()
+            .push(("reveal".to_owned(), path.to_path_buf()));
+        true
+    }
+}
+
+type RunnerFn = Box<dyn Fn(&str, &[String]) -> BufferedCommandResult + Send + Sync>;
+
+struct MockRunner {
+    calls: Mutex<Vec<(String, Vec<String>)>>,
+    handler: RunnerFn,
+}
+
+impl MockRunner {
+    fn new(
+        handler: impl Fn(&str, &[String]) -> BufferedCommandResult + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            handler: Box::new(handler),
+        }
+    }
+}
+
+impl CommandRunner for MockRunner {
+    fn run_buffered(
+        &self,
+        command: &str,
+        args: &[String],
+        _timeout_ms: u64,
+        _max_stdout_bytes: usize,
+        _max_stderr_bytes: usize,
+    ) -> BufferedCommandResult {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((command.to_owned(), args.to_vec()));
+        (self.handler)(command, args)
+    }
+}
+
+fn split_known_hosts_opt(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    for ch in raw.chars() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if ch.is_whitespace() && !in_quotes {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn ok_cmd(stdout: &str, stderr: &str, code: i32) -> BufferedCommandResult {
+    BufferedCommandResult {
+        stdout: stdout.as_bytes().to_vec(),
+        stderr: stderr.to_owned(),
+        code: Some(code),
+        timed_out: false,
+        truncated: false,
+        spawn_error_code: None,
+        spawn_error_message: None,
+    }
+}
+
+fn make_openssh_ed25519_private_key(encrypted: bool, seed_byte: u8) -> (String, String) {
+    let mut pub_blob = Vec::new();
+    let algo = b"ssh-ed25519";
+    pub_blob.extend_from_slice(&(algo.len() as u32).to_be_bytes());
+    pub_blob.extend_from_slice(algo);
+    pub_blob.extend_from_slice(&(32u32).to_be_bytes());
+    pub_blob.extend_from_slice(&[seed_byte; 32]);
+    let fp = format_host_key_fingerprint(&pub_blob);
+
+    let cipher = if encrypted {
+        b"aes256-ctr".as_slice()
+    } else {
+        b"none".as_slice()
+    };
+    let kdf = if encrypted {
+        b"bcrypt".as_slice()
+    } else {
+        b"none".as_slice()
+    };
+    let kdf_opts: &[u8] = if encrypted {
+        &[0, 0, 0, 4, 1, 2, 3, 4, 0, 0, 0, 16]
+    } else {
+        &[]
+    };
+
+    let mut priv_block = Vec::new();
+    priv_block.extend_from_slice(&0x1234_5678u32.to_be_bytes());
+    priv_block.extend_from_slice(&0x1234_5678u32.to_be_bytes());
+    priv_block.extend_from_slice(&(algo.len() as u32).to_be_bytes());
+    priv_block.extend_from_slice(algo);
+    priv_block.extend_from_slice(&(32u32).to_be_bytes());
+    priv_block.extend_from_slice(&[seed_byte; 32]);
+    priv_block.extend_from_slice(&(64u32).to_be_bytes());
+    priv_block.extend_from_slice(&[seed_byte; 64]);
+    priv_block.extend_from_slice(&0u32.to_be_bytes()); // empty comment
+    let mut pad = 1u8;
+    while priv_block.len() % 8 != 0 {
+        priv_block.push(pad);
+        pad += 1;
+    }
+
+    let mut body = Vec::new();
+    body.extend_from_slice(b"openssh-key-v1\0");
+    for slice in [cipher, kdf, kdf_opts] {
+        body.extend_from_slice(&(slice.len() as u32).to_be_bytes());
+        body.extend_from_slice(slice);
+    }
+    body.extend_from_slice(&1u32.to_be_bytes());
+    body.extend_from_slice(&(pub_blob.len() as u32).to_be_bytes());
+    body.extend_from_slice(&pub_blob);
+    body.extend_from_slice(&(priv_block.len() as u32).to_be_bytes());
+    body.extend_from_slice(&priv_block);
+
+    let encoded = STANDARD.encode(&body);
+    let pem = format!(
+        "-----BEGIN OPENSSH PRIVATE KEY-----\n{encoded}\n-----END OPENSSH PRIVATE KEY-----\n"
+    );
+    (pem, fp)
+}
+
+#[test]
+fn native_mutations_revisions_config_import_csv_and_credentials_end_to_end() {
+    const CANARY: &str = "ssh-secret-canary-4419";
+    let root = tempdir().expect("root tempdir");
+    let profile = root.path().join("profile");
+    fs::create_dir(&profile).unwrap();
+    let fake_home = root.path().join("fake-home");
+    let fake_ssh = fake_home.join(".ssh");
+    fs::create_dir_all(&fake_ssh).unwrap();
+    let fake_config = fake_ssh.join("config");
+    fs::write(
+        &fake_config,
+        "Host prod-api\n  HostName 10.0.0.10\n  User deploy\nHost github.com\n  User git\n",
+    )
+    .unwrap();
+
+    let (unenc_pem, unenc_fp) = make_openssh_ed25519_private_key(false, 9);
+    let (enc_pem, _) = make_openssh_ed25519_private_key(true, 10);
+    let key_file = fake_ssh.join("id_ed25519");
+    fs::write(&key_file, &unenc_pem).unwrap();
+
+    let cipher = XorCipher {
+        available: true,
+        fail_encrypt: false,
+    };
+    let opener_edit = RecordingOpener::new(true);
+    let opener_reveal = RecordingOpener::new(false);
+    let runner = MockRunner::new(|_cmd, args| {
+        if args.iter().any(|a| a == "-G") {
+            let alias = args.last().map(String::as_str).unwrap_or("");
+            if alias == "prod-api" {
+                return ok_cmd(
+                    "hostname 10.0.0.10\nuser deploy\nport 2222\nproxyjump bastion\n",
+                    "",
+                    0,
+                );
+            }
+            if alias == "github.com" {
+                return ok_cmd("hostname github.com\nuser git\nport 22\n", "", 0);
+            }
+        }
+        ok_cmd("", "unknown", 255)
+    });
+
+    let cfg_env = SshConfigEnv {
+        home: fake_home.clone(),
+        config_file: fake_config.clone(),
+        windows: cfg!(windows),
+    };
+    let now = 1_750_000_000_000i64;
+    let runtime = SshRuntime {
+        cipher: &cipher,
+        config_env: Some(cfg_env.clone()),
+        runner: &runner,
+        opener: &opener_edit,
+        now_ms: now,
+    };
+
+    let mut ssh = Ssh::new();
+    let mut rev = 5u64;
+
+    // 1. setEnabled enforces expectedRevision and increments revision.
+    assert_eq!(
+        ssh.service_with_runtime(
+            &profile,
+            "ssh",
+            &json!({ "action": "setEnabled", "enabled": true, "expectedRevision": 999 }),
+            rev,
+            &runtime,
+        ),
+        Err("conflict")
+    );
+    let (enabled_snap, next_rev) = ssh
+        .service_with_runtime(
+            &profile,
+            "ssh",
+            &json!({ "action": "setEnabled", "enabled": true, "expectedRevision": rev }),
+            rev,
+            &runtime,
+        )
+        .unwrap();
+    assert_eq!(next_rev, 6);
+    assert_eq!(enabled_snap["revision"], 6);
+    assert_eq!(enabled_snap["enabled"], true);
+    rev = next_rev;
+
+    // 2. discoverConfig + importConfig + openConfig (edit + reveal fallback + NUL rejection).
+    let (discovered, next_rev) = ssh
+        .service_with_runtime(
+            &profile,
+            "ssh",
+            &json!({ "action": "discoverConfig" }),
+            rev,
+            &runtime,
+        )
+        .unwrap();
+    assert_eq!(next_rev, rev);
+    assert_eq!(discovered["candidates"].as_array().unwrap().len(), 2);
+    assert!(ssh.has_active_import_batch_at(rev, now));
+    assert!(
+        !serde_json::to_string(&discovered)
+            .unwrap()
+            .contains(&fake_config.to_string_lossy().to_string())
+    );
+    let imp_token = discovered["importToken"].as_str().unwrap().to_owned();
+
+    // Duplicate aliases and illegal group fail validation without consuming batch.
+    assert_eq!(
+        ssh.service_with_runtime(
+            &profile,
+            "ssh",
+            &json!({
+                "action": "importConfig",
+                "importToken": imp_token,
+                "aliases": ["prod-api", "prod-api"],
+                "tier": "production",
+                "expectedRevision": rev
+            }),
+            rev,
+            &runtime,
+        ),
+        Err("invalid_request")
+    );
+    assert_eq!(
+        ssh.service_with_runtime(
+            &profile,
+            "ssh",
+            &json!({
+                "action": "importConfig",
+                "importToken": imp_token,
+                "aliases": ["prod-api"],
+                "tier": "production",
+                "group": "illegal group",
+                "expectedRevision": rev
+            }),
+            rev,
+            &runtime,
+        ),
+        Err("invalid_request")
+    );
+
+    let (after_import, next_rev) = ssh
+        .service_with_runtime(
+            &profile,
+            "ssh",
+            &json!({
+                "action": "importConfig",
+                "importToken": imp_token,
+                "aliases": ["prod-api"],
+                "tier": "production",
+                "group": "Prod",
+                "confirmed": true,
+                "expectedRevision": rev
+            }),
+            rev,
+            &runtime,
+        )
+        .unwrap();
+    assert_eq!(next_rev, rev + 1);
+    rev = next_rev;
+    assert!(!ssh.has_active_import_batch_at(rev, now));
+    assert_eq!(after_import["importedCount"], 1);
+    assert_eq!(after_import["servers"][0]["alias"], "prod-api");
+    assert_eq!(after_import["servers"][0]["groups"], json!(["Prod"]));
+    let imported_id = after_import["servers"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // openConfig: edit works, reveal fallback works, NUL byte rejected.
+    let (open_res, open_rev) = ssh
+        .service_with_runtime(
+            &profile,
+            "ssh",
+            &json!({ "action": "openConfig", "serverId": imported_id, "expectedRevision": rev }),
+            rev,
+            &runtime,
+        )
+        .unwrap();
+    assert_eq!(open_rev, rev);
+    assert_eq!(open_res, json!({ "result": "opened" }));
+
+    let runtime_reveal = SshRuntime {
+        cipher: &cipher,
+        config_env: Some(cfg_env.clone()),
+        runner: &runner,
+        opener: &opener_reveal,
+        now_ms: now,
+    };
+    let (reveal_res, _) = ssh
+        .service_with_runtime(
+            &profile,
+            "ssh",
+            &json!({ "action": "openConfig", "serverId": imported_id, "expectedRevision": rev }),
+            rev,
+            &runtime_reveal,
+        )
+        .unwrap();
+    assert_eq!(reveal_res, json!({ "result": "revealed" }));
+    assert_eq!(opener_reveal.events.lock().unwrap().len(), 2);
+
+    let orig_cfg = fs::read(&fake_config).unwrap();
+    let mut with_nul = orig_cfg.clone();
+    with_nul.push(0);
+    fs::write(&fake_config, &with_nul).unwrap();
+    assert_eq!(
+        ssh.service_with_runtime(
+            &profile,
+            "ssh",
+            &json!({ "action": "openConfig", "serverId": imported_id, "expectedRevision": rev }),
+            rev,
+            &runtime,
+        ),
+        Err("operation_restricted")
+    );
+    fs::write(&fake_config, &orig_cfg).unwrap();
+
+    // Imported ssh_config server forbids host edit, allows metadata annotation.
+    assert_eq!(
+        ssh.service_with_runtime(
+            &profile,
+            "ssh",
+            &json!({
+                "action": "upsertServer",
+                "id": imported_id,
+                "alias": "prod-api",
+                "host": "evil.example",
+                "port": 2222,
+                "username": "deploy",
+                "tier": "production",
+                "signIn": "ssh_config",
+                "expectedRevision": rev
+            }),
+            rev,
+            &runtime,
+        ),
+        Err("operation_restricted")
+    );
+    let (annotated, next_rev) = ssh
+        .service_with_runtime(
+            &profile,
+            "ssh",
+            &json!({
+                "action": "upsertServer",
+                "id": imported_id,
+                "alias": "prod-api",
+                "name": "Production Edge",
+                "host": "10.0.0.10",
+                "port": 2222,
+                "username": "deploy",
+                "tier": "production",
+                "note": "Annotated",
+                "signIn": "ssh_config",
+                "expectedRevision": rev
+            }),
+            rev,
+            &runtime,
+        )
+        .unwrap();
+    rev = next_rev;
+    assert_eq!(annotated["servers"][0]["name"], "Production Edge");
+    assert_eq!(annotated["servers"][0]["note"], "Annotated");
+    assert_eq!(annotated["servers"][0]["groups"], json!(["Prod"]));
+
+    // 3. Credentials: inspectKeyFile, listKeyFiles, managed_password, unencrypted managed_key,
+    // encrypted managed_key -> needs_host before any write, key_file + passphrase retain/clear.
+    let (listed_files, _) = ssh
+        .service_with_runtime(
+            &profile,
+            "ssh",
+            &json!({ "action": "listKeyFiles" }),
+            rev,
+            &runtime,
+        )
+        .unwrap();
+    assert_eq!(listed_files["files"].as_array().unwrap().len(), 1);
+    assert_eq!(listed_files["files"][0]["displayPath"], "~/.ssh/id_ed25519");
+
+    let (inspected, _) = ssh
+        .service_with_runtime(
+            &profile,
+            "ssh",
+            &json!({
+                "action": "inspectKeyFile",
+                "keyFilePath": key_file.to_string_lossy(),
+                "expectedRevision": rev
+            }),
+            rev,
+            &runtime,
+        )
+        .unwrap();
+    assert_eq!(
+        inspected,
+        json!({ "format": "openssh", "encrypted": false, "algorithm": "ssh-ed25519" })
+    );
+
+    // Encrypted OpenSSH managed_key delegates to needs_host BEFORE any mutation.
+    assert_eq!(
+        ssh.service_with_runtime(
+            &profile,
+            "ssh",
+            &json!({
+                "action": "upsertCredential",
+                "name": "Encrypted Key",
+                "authType": "managed_key",
+                "privateKey": enc_pem,
+                "passphrase": CANARY,
+                "expectedRevision": rev
+            }),
+            rev,
+            &runtime,
+        ),
+        Err("needs_host")
+    );
+
+    let (with_pass, next_rev) = ssh
+        .service_with_runtime(
+            &profile,
+            "ssh",
+            &json!({
+                "action": "upsertCredential",
+                "name": "Lab Pass",
+                "authType": "managed_password",
+                "password": CANARY,
+                "expectedRevision": rev
+            }),
+            rev,
+            &runtime,
+        )
+        .unwrap();
+    rev = next_rev;
+    let pass_cred_id = with_pass["credentialId"].as_str().unwrap().to_owned();
+    assert!(!serde_json::to_string(&with_pass).unwrap().contains(CANARY));
+    let raw_secrets = fs::read_to_string(profile.join("ssh-secrets.json")).unwrap();
+    assert!(!raw_secrets.contains(CANARY));
+    assert_eq!(
+        serde_json::from_str::<Value>(&raw_secrets).unwrap()["encrypted"],
+        true
+    );
+
+    let (with_key, next_rev) = ssh
+        .service_with_runtime(
+            &profile,
+            "ssh",
+            &json!({
+                "action": "upsertCredential",
+                "name": "Plain Ed25519",
+                "authType": "managed_key",
+                "privateKey": unenc_pem,
+                "passphrase": CANARY,
+                "expectedRevision": rev,
+                "loginDetails": true
+            }),
+            rev,
+            &runtime,
+        )
+        .unwrap();
+    rev = next_rev;
+    let key_cred_id = with_key["credentialId"].as_str().unwrap().to_owned();
+    let key_row = with_key["credentials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == key_cred_id)
+        .unwrap();
+    assert_eq!(key_row["keyAlgorithm"], "ssh-ed25519");
+    assert_eq!(key_row["keyFingerprint"], unenc_fp);
+    assert_eq!(key_row["hasPassphrase"], true);
+
+    // Clear passphrase on existing managed_key without re-uploading privateKey.
+    let (cleared_key, next_rev) = ssh
+        .service_with_runtime(
+            &profile,
+            "ssh",
+            &json!({
+                "action": "upsertCredential",
+                "id": key_cred_id,
+                "name": "Plain Ed25519",
+                "authType": "managed_key",
+                "clearPassphrase": true,
+                "expectedRevision": rev
+            }),
+            rev,
+            &runtime,
+        )
+        .unwrap();
+    rev = next_rev;
+    assert_eq!(
+        cleared_key["credentials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == key_cred_id)
+            .unwrap()["hasPassphrase"],
+        false
+    );
+
+    // 4. Add manual server with jumpServerId + inlineLogin rollback test + bulkUpdateServers + deleteServers.
+    let creds_before_conflict = cleared_key["credentials"].as_array().unwrap().len();
+    assert_eq!(
+        ssh.service_with_runtime(
+            &profile,
+            "ssh",
+            &json!({
+                "action": "upsertServer",
+                "alias": "prod-api",
+                "host": "203.0.113.99",
+                "port": 22,
+                "username": "ops",
+                "tier": "standard",
+                "signIn": "credential",
+                "inlineLogin": {
+                    "mode": "create",
+                    "name": "Should Not Persist",
+                    "authType": "managed_password",
+                    "password": CANARY
+                },
+                "expectedRevision": rev
+            }),
+            rev,
+            &runtime,
+        ),
+        Err("conflict")
+    );
+    let (after_conflict_snap, _) = ssh
+        .service_with_runtime(&profile, "ssh", &json!({ "action": "get" }), rev, &runtime)
+        .unwrap();
+    assert_eq!(
+        after_conflict_snap["credentials"].as_array().unwrap().len(),
+        creds_before_conflict
+    );
+
+    let (_, trust_fp) = make_ssh_pub_blob("ssh-ed25519", &[5u8; 32]);
+    let (inline_created, next_rev) = ssh
+        .service_with_runtime(
+            &profile,
+            "ssh",
+            &json!({
+                "action": "upsertServer",
+                "name": "Osaka App",
+                "host": "203.0.113.60",
+                "port": 22,
+                "username": "deploy",
+                "tier": "standard",
+                "group": "Lab",
+                "jumpServerId": imported_id,
+                "signIn": "credential",
+                "trustKey": { "algorithm": "ssh-ed25519", "fingerprint": trust_fp },
+                "inlineLogin": {
+                    "mode": "create",
+                    "name": "Osaka Pass",
+                    "authType": "managed_password",
+                    "password": CANARY
+                },
+                "expectedRevision": rev
+            }),
+            rev,
+            &runtime,
+        )
+        .unwrap();
+    rev = next_rev;
+    let osaka_id = inline_created["serverId"].as_str().unwrap().to_owned();
+    let osaka_cred_id = inline_created["credentialId"].as_str().unwrap().to_owned();
+    let osaka_srv = inline_created["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == osaka_id)
+        .unwrap();
+    assert_eq!(osaka_srv["name"], "Osaka App");
+    assert_eq!(osaka_srv["groups"], json!(["Lab"]));
+    assert_eq!(osaka_srv["hasHostKey"], true);
+    assert_eq!(osaka_srv["jumpServerId"], imported_id);
+    assert!(
+        !serde_json::to_string(&inline_created)
+            .unwrap()
+            .contains(CANARY)
+    );
+
+    // Deleting an in-use credential is refused without mutating the vault.
+    assert_eq!(
+        ssh.service_with_runtime(
+            &profile,
+            "ssh",
+            &json!({ "action": "deleteCredential", "credentialId": osaka_cred_id, "expectedRevision": rev }),
+            rev,
+            &runtime,
+        ),
+        Err("request_failed")
+    );
+
+    // Bind a replica to the same password, then update inline -> returns both affectedServerIds.
+    let (replica_snap, next_rev) = ssh
+        .service_with_runtime(
+            &profile,
+            "ssh",
+            &json!({
+                "action": "upsertServer",
+                "name": "Osaka Replica",
+                "host": "203.0.113.61",
+                "port": 22,
+                "username": "deploy",
+                "tier": "standard",
+                "signIn": "credential",
+                "credentialId": osaka_cred_id,
+                "expectedRevision": rev
+            }),
+            rev,
+            &runtime,
+        )
+        .unwrap();
+    rev = next_rev;
+    let replica_id = replica_snap["serverId"].as_str().unwrap().to_owned();
+
+    let (shared_updated, next_rev) = ssh
+        .service_with_runtime(
+            &profile,
+            "ssh",
+            &json!({
+                "action": "upsertServer",
+                "id": osaka_id,
+                "alias": osaka_srv["alias"],
+                "name": "Osaka App",
+                "host": "203.0.113.60",
+                "port": 22,
+                "username": "deploy",
+                "tier": "standard",
+                "signIn": "credential",
+                "credentialId": osaka_cred_id,
+                "inlineLogin": {
+                    "mode": "update",
+                    "id": osaka_cred_id,
+                    "name": "Osaka Pass",
+                    "authType": "managed_password",
+                    "password": format!("rotated-{CANARY}")
+                },
+                "expectedRevision": rev
+            }),
+            rev,
+            &runtime,
+        )
+        .unwrap();
+    rev = next_rev;
+    let affected = shared_updated["affectedServerIds"].as_array().unwrap();
+    assert!(affected.contains(&json!(osaka_id)));
+    assert!(affected.contains(&json!(replica_id)));
+
+    // bulkUpdateServers adds group + updates tier.
+    let (bulked, next_rev) = ssh
+        .service_with_runtime(
+            &profile,
+            "ssh",
+            &json!({
+                "action": "bulkUpdateServers",
+                "ids": [osaka_id, replica_id],
+                "patch": { "tier": "production", "addGroup": "Edge" },
+                "expectedRevision": rev
+            }),
+            rev,
+            &runtime,
+        )
+        .unwrap();
+    rev = next_rev;
+    let updated_osaka = bulked["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == osaka_id)
+        .unwrap();
+    assert_eq!(updated_osaka["tier"], "production");
+    assert_eq!(updated_osaka["groups"], json!(["Lab", "Edge"]));
+
+    // 5. previewCsv + importCsv with inlineLogin, typed errors never leak secrets.
+    let (csv_prev, _) = ssh
+        .service_with_runtime(
+            &profile,
+            "ssh",
+            &json!({
+                "action": "previewCsv",
+                "text": format!(
+                    "# comment\nworker, alex@batch.example:2020, Team|Lab, prod\nprod-api, sam@dup.example\nbad, sam:{CANARY}@bad.example\n"
+                )
+            }),
+            rev,
+            &runtime,
+        )
+        .unwrap();
+    assert_eq!(csv_prev["ready"], 1);
+    assert_eq!(csv_prev["skipped"], 1);
+    assert_eq!(csv_prev["errors"], json!([{ "line": 4, "code": "user" }]));
+    assert!(!serde_json::to_string(&csv_prev).unwrap().contains(CANARY));
+    let csv_token = csv_prev["importToken"].as_str().unwrap().to_owned();
+
+    let (csv_imported, next_rev) = ssh
+        .service_with_runtime(
+            &profile,
+            "ssh",
+            &json!({
+                "action": "importCsv",
+                "importToken": csv_token,
+                "inlineLogin": {
+                    "mode": "create",
+                    "name": "Batch Agent",
+                    "authType": "ssh_agent",
+                    "agentProvider": "system"
+                },
+                "expectedRevision": rev
+            }),
+            rev,
+            &runtime,
+        )
+        .unwrap();
+    rev = next_rev;
+    assert_eq!(csv_imported["importedCount"], 1);
+    assert!(csv_imported["credentialId"].is_string());
+    // Reusing consumed token returns conflict.
+    assert_eq!(
+        ssh.service_with_runtime(
+            &profile,
+            "ssh",
+            &json!({
+                "action": "importCsv",
+                "importToken": csv_token,
+                "expectedRevision": rev
+            }),
+            rev,
+            &runtime,
+        ),
+        Err("conflict")
+    );
+
+    // Deleting both Osaka servers orphans their shared password credential and removes its secret.
+    let (after_del, next_rev) = ssh
+        .service_with_runtime(
+            &profile,
+            "ssh",
+            &json!({
+                "action": "deleteServers",
+                "serverIds": [osaka_id, replica_id],
+                "expectedRevision": rev
+            }),
+            rev,
+            &runtime,
+        )
+        .unwrap();
+    rev = next_rev;
+    assert!(
+        !after_del["credentials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == osaka_cred_id)
+    );
+    let loaded_secrets = SshSecretsStore::load(&profile, &cipher).unwrap();
+    assert!(!loaded_secrets.has(&osaka_cred_id));
+    assert!(loaded_secrets.has(&pass_cred_id));
+
+    // Delete unused password credential cleans up its secret too.
+    let (after_cred_del, next_rev) = ssh
+        .service_with_runtime(
+            &profile,
+            "ssh",
+            &json!({
+                "action": "deleteCredential",
+                "credentialId": pass_cred_id,
+                "expectedRevision": rev
+            }),
+            rev,
+            &runtime,
+        )
+        .unwrap();
+    assert_eq!(next_rev, rev + 1);
+    assert!(
+        !after_cred_del["credentials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == pass_cred_id)
+    );
+    assert!(
+        !SshSecretsStore::load(&profile, &cipher)
+            .unwrap()
+            .has(&pass_cred_id)
+    );
+}
+
+#[test]
+fn probe_servers_runs_real_ssh_config_flow_and_delegates_credential_servers() {
+    let root = tempdir().expect("root tempdir");
+    let profile = root.path().join("profile");
+    fs::create_dir(&profile).unwrap();
+    let fake_home = root.path().join("home");
+    let fake_ssh = fake_home.join(".ssh");
+    fs::create_dir_all(&fake_ssh).unwrap();
+    let fake_config = fake_ssh.join("config");
+    fs::write(
+        &fake_config,
+        "Host edge\n  HostName 10.20.30.40\n  User ops\n",
+    )
+    .unwrap();
+
+    let (pub_b64, offered_fp) = make_ssh_pub_blob("ssh-ed25519", &[33u8; 32]);
+    let vault = json!({
+        "version": 1,
+        "enabled": true,
+        "configSignInMigrated": true,
+        "credentials": [],
+        "servers": [
+            {
+                "id": "srv-cfg",
+                "alias": "edge",
+                "host": "10.20.30.40",
+                "port": 2222,
+                "username": "ops",
+                "groups": [],
+                "tier": "standard",
+                "note": "",
+                "signIn": "ssh_config",
+                "source": "ssh_config",
+                "updatedAt": 1000
+            },
+            {
+                "id": "srv-cred",
+                "alias": "manual-box",
+                "host": "10.20.30.41",
+                "port": 22,
+                "username": "ops",
+                "groups": [],
+                "tier": "standard",
+                "note": "",
+                "signIn": "credential",
+                "source": "manual",
+                "updatedAt": 1000
+            }
+        ]
+    });
+    fs::write(
+        profile.join("ssh-servers.json"),
+        serde_json::to_string_pretty(&vault).unwrap(),
+    )
+    .unwrap();
+
+    let cipher = XorCipher {
+        available: true,
+        fail_encrypt: false,
+    };
+    let opener = RecordingOpener::new(true);
+    let pub_b64_clone = pub_b64.clone();
+    let runner = MockRunner::new(move |_cmd, args| {
+        if args.iter().any(|a| a == "-G") {
+            return ok_cmd("hostname 10.20.30.40\nuser ops\nport 2222\n", "", 0);
+        }
+        // Capture pass: write host key to the ephemeral cap-* file.
+        if args.iter().any(|a| a == "StrictHostKeyChecking=accept-new") {
+            if let Some(opt) = args.iter().find(|a| a.starts_with("UserKnownHostsFile=")) {
+                let paths = split_known_hosts_opt(opt.trim_start_matches("UserKnownHostsFile="));
+                if let Some(first_path) = paths.first() {
+                    fs::write(
+                        first_path,
+                        format!("[10.20.30.40]:2222 ssh-ed25519 {pub_b64_clone}\n"),
+                    )
+                    .unwrap();
+                }
+            }
+            return ok_cmd("", "Permission denied (publickey).", 255);
+        }
+        // Strict probe pass: check whether kettu ssh-known-hosts already trusts the key.
+        let kh_opt = args
+            .iter()
+            .find(|a| a.starts_with("UserKnownHostsFile="))
+            .cloned()
+            .unwrap_or_default();
+        let has_trusted = split_known_hosts_opt(kh_opt.trim_start_matches("UserKnownHostsFile="))
+            .into_iter()
+            .any(|p| {
+                fs::read_to_string(p)
+                    .map(|t| t.contains(&pub_b64_clone))
+                    .unwrap_or(false)
+            });
+        if has_trusted {
+            ok_cmd("__KETTU_OS__=Linux|Ubuntu 24.04.1 LTS\n", "", 0)
+        } else {
+            ok_cmd("", "Host key verification failed.\n", 255)
+        }
+    });
+
+    let runtime = SshRuntime {
+        cipher: &cipher,
+        config_env: Some(SshConfigEnv {
+            home: fake_home,
+            config_file: fake_config,
+            windows: cfg!(windows),
+        }),
+        runner: &runner,
+        opener: &opener,
+        now_ms: 1_750_000_000_000,
+    };
+
+    let mut ssh = Ssh::new();
+
+    // Credential-mode server delegates to needs_host BEFORE running any command.
+    assert_eq!(
+        ssh.service_with_runtime(
+            &profile,
+            "ssh",
+            &json!({ "action": "probeServers", "serverIds": ["srv-cfg", "srv-cred"] }),
+            1,
+            &runtime,
+        ),
+        Err("needs_host")
+    );
+    assert_eq!(runner.calls.lock().unwrap().len(), 0);
+
+    // First probe of ssh_config server discovers untrusted host key and cleans up ephemeral capture file.
+    let (probed1, rev2) = ssh
+        .service_with_runtime(
+            &profile,
+            "ssh",
+            &json!({ "action": "probeServers", "serverIds": ["srv-cfg"] }),
+            1,
+            &runtime,
+        )
+        .unwrap();
+    assert_eq!(rev2, 2);
+    assert_eq!(probed1["results"][0]["status"], "new_fingerprint");
+    assert_eq!(probed1["results"][0]["fingerprint"], offered_fp);
+    assert_eq!(
+        probed1["servers"][0]["keyReview"],
+        json!({
+            "algorithm": "ssh-ed25519",
+            "fingerprint": offered_fp,
+            "expected": null
+        })
+    );
+    // Ephemeral capture files inside ssh-rt must be removed on drop.
+    let rt_entries: Vec<_> = fs::read_dir(profile.join("ssh-rt"))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert!(rt_entries.is_empty());
+
+    // Trust key writes `<profile>/ssh-known-hosts`, never leaking key payload in reply.
+    let (trusted, rev3) = ssh
+        .service_with_runtime(
+            &profile,
+            "ssh",
+            &json!({
+                "action": "trustKey",
+                "serverId": "srv-cfg",
+                "algorithm": "ssh-ed25519",
+                "fingerprint": offered_fp,
+                "expected": null,
+                "expectedRevision": rev2
+            }),
+            rev2,
+            &runtime,
+        )
+        .unwrap();
+    assert_eq!(rev3, 3);
+    assert_eq!(trusted["servers"][0]["keyReview"], Value::Null);
+    assert_eq!(
+        trusted["servers"][0]["trustedKey"],
+        json!({
+            "algorithm": "ssh-ed25519",
+            "fingerprint": offered_fp,
+            "source": "kettu_known_hosts"
+        })
+    );
+    assert!(!serde_json::to_string(&trusted).unwrap().contains(&pub_b64));
+    let kh_text = fs::read_to_string(profile.join("ssh-known-hosts")).unwrap();
+    assert_eq!(
+        kh_text.trim(),
+        format!("[10.20.30.40]:2222 ssh-ed25519 {pub_b64}")
+    );
+
+    // Second probe now verifies against ssh-known-hosts and detects Linux OS label.
+    let (probed2, rev4) = ssh
+        .service_with_runtime(
+            &profile,
+            "ssh",
+            &json!({ "action": "probeServers", "serverIds": ["srv-cfg"] }),
+            rev3,
+            &runtime,
+        )
+        .unwrap();
+    assert_eq!(rev4, 4);
+    assert_eq!(probed2["results"][0]["status"], "verified");
+    assert_eq!(probed2["results"][0]["remoteOs"], "linux");
+    assert_eq!(probed2["results"][0]["remoteOsLabel"], "Ubuntu 24.04");
+    assert_eq!(probed2["servers"][0]["checkStatus"], "ready");
+    assert_eq!(probed2["servers"][0]["remoteOsLabel"], "Ubuntu 24.04");
+}
+
+#[test]
+fn refuses_plaintext_secrets_when_os_encryption_unavailable() {
+    let dir = tempdir().expect("tempdir");
+    let cipher = XorCipher {
+        available: false,
+        fail_encrypt: false,
+    };
+    let opener = RecordingOpener::new(true);
+    let runner = MockRunner::new(|_, _| ok_cmd("", "", 255));
+    let runtime = SshRuntime {
+        cipher: &cipher,
+        config_env: None,
+        runner: &runner,
+        opener: &opener,
+        now_ms: 1_750_000_000_000,
+    };
+
+    let mut ssh = Ssh::new();
+    assert_eq!(
+        ssh.service_with_runtime(
+            dir.path(),
+            "ssh",
+            &json!({
+                "action": "upsertCredential",
+                "name": "Blocked Pass",
+                "authType": "managed_password",
+                "password": "canary-no-plaintext",
+                "expectedRevision": 1
+            }),
+            1,
+            &runtime,
+        ),
+        Err("operation_restricted")
+    );
+    assert!(!dir.path().join("ssh-secrets.json").exists());
+
+    // ssh_agent credential does not require OS secret encryption.
+    let (snap, rev) = ssh
+        .service_with_runtime(
+            dir.path(),
+            "ssh",
+            &json!({
+                "action": "upsertCredential",
+                "name": "System Agent",
+                "authType": "ssh_agent",
+                "expectedRevision": 1
+            }),
+            1,
+            &runtime,
+        )
+        .unwrap();
+    assert_eq!(rev, 2);
+    assert_eq!(snap["encryptedSecrets"], false);
+    assert_eq!(snap["credentials"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn known_hosts_matches_hmac_sha1_hashed_wildcards_and_negations() {
+    // RFC 2202 test case 1: key = 0x0b * 20, data = "Hi There"
+    let digest = hmac_sha1(&[0x0bu8; 20], b"Hi There");
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(hex, "b617318655057264e28bc0b6fb378c8ef146be00");
+
+    // OpenSSH |1|<salt>|<hash> line matching `[prod.example]:2222`.
+    let salt = b"0123456789abcdef0123";
+    let mac = hmac_sha1(salt, b"[prod.example]:2222");
+    let hashed = format!("|1|{}|{}", STANDARD.encode(salt), STANDARD.encode(mac));
+    assert!(match_known_hosts_pattern(&hashed, "[prod.example]:2222"));
+    assert!(!match_known_hosts_pattern(&hashed, "[other.example]:2222"));
+    assert!(match_known_hosts_pattern(
+        "*.example,!bad.example",
+        "good.example"
+    ));
+    assert!(!match_known_hosts_pattern(
+        "*.example,!bad.example",
+        "bad.example"
+    ));
+
+    let (b64, fp) = make_ssh_pub_blob("ssh-ed25519", &[99u8; 32]);
+    let parsed = parse_known_hosts_text(&format!("{hashed} ssh-ed25519 {b64}\n"), "kh");
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].fingerprint, fp);
+}
+
+#[test]
+fn ssh_handle_tracks_resume_revision_and_system_dpapi_round_trip() {
+    let dir = tempdir().expect("tempdir");
+    let mut ssh = Ssh::new();
+    let mut resume_rev: Option<u64> = None;
+
+    let initial = ssh
+        .handle(
+            dir.path(),
+            "ssh",
+            &json!({ "action": "get" }),
+            &mut resume_rev,
+        )
+        .unwrap();
+    assert_eq!(initial["revision"], 1);
+    assert_eq!(resume_rev, None);
+
+    let toggled = ssh
+        .handle(
+            dir.path(),
+            "ssh",
+            &json!({ "action": "setEnabled", "enabled": true, "expectedRevision": 1 }),
+            &mut resume_rev,
+        )
+        .unwrap();
+    assert_eq!(toggled["revision"], 2);
+    assert_eq!(resume_rev, Some(2));
+
+    let agent_fp = format!("SHA256:{}", STANDARD_NO_PAD.encode([7u8; 32]));
+    let cred = ssh
+        .handle(
+            dir.path(),
+            "ssh",
+            &json!({
+                "action": "upsertCredential",
+                "name": "Agent Filter",
+                "authType": "ssh_agent",
+                "agentProvider": "system",
+                "agentPublicKey": agent_fp,
+                "expectedRevision": 2
+            }),
+            &mut resume_rev,
+        )
+        .unwrap();
+    assert_eq!(cred["revision"], 3);
+    assert_eq!(resume_rev, Some(3));
+
+    #[cfg(windows)]
+    {
+        const DPAPI_CANARY: &str = "windows-dpapi-secret-canary-7731";
+        let pw_res = ssh
+            .handle(
+                dir.path(),
+                "ssh",
+                &json!({
+                    "action": "upsertCredential",
+                    "name": "Win DPAPI Pass",
+                    "authType": "managed_password",
+                    "password": DPAPI_CANARY,
+                    "expectedRevision": 3
+                }),
+                &mut resume_rev,
+            )
+            .unwrap();
+        assert_eq!(pw_res["revision"], 4);
+        assert_eq!(resume_rev, Some(4));
+        assert!(
+            !serde_json::to_string(&pw_res)
+                .unwrap()
+                .contains(DPAPI_CANARY)
+        );
+        let disk = fs::read_to_string(dir.path().join("ssh-secrets.json")).unwrap();
+        assert!(!disk.contains(DPAPI_CANARY));
+        let parsed: Value = serde_json::from_str(&disk).unwrap();
+        assert_eq!(parsed["encrypted"], true);
+        assert_eq!(parsed["plainText"], false);
+
+        let cid = pw_res["credentialId"].as_str().unwrap();
+        let store = SshSecretsStore::load(dir.path(), &super::secrets::SystemCipher).unwrap();
+        assert_eq!(
+            store.get(cid).and_then(|s| s.password.as_deref()),
+            Some(DPAPI_CANARY)
         );
     }
 }

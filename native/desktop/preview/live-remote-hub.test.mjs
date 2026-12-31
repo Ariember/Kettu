@@ -1589,6 +1589,217 @@ export async function verifyLiveRemoteHub(RemoteHub, logHelpers) {
         code: 'session_closed',
       })
     }
+
+    // 17. Desktop resume handoff: disconnected list before HostClient.start(), generation floor,
+    // empty-host sleepability, active traffic/stream/relay blocking, and stale-rejection state.
+    {
+      const HOST_A = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+      const HOST_B = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+      const HOST_C = 'cccccccccccccccccccccccccccccccc'
+
+      // 17a. Generation 0 allowed on cold resume; unstarted hub preserves handoff and can sleep.
+      const profileZero = path.join(root, 'resume-zero')
+      await mkdir(profileZero)
+      const hubZero = makeHub(profileZero, {
+        cipher: makeTestCipher(),
+        desktopResume: { disconnected: [], generation: 0 },
+      })
+      assert.equal(hubZero.isStarted(), false)
+      assert.equal(hubZero.generation(), 0)
+      assert.deepEqual(hubZero.disconnectedHosts(), [])
+      assert.equal(hubZero.canSleep(), true)
+      await hubZero.close()
+
+      // 17b. Validation rejects malformed or over-limit resume payloads before start.
+      const profileBad = path.join(root, 'resume-bad')
+      await mkdir(profileBad)
+      const hubBad = makeHub(profileBad, { cipher: makeTestCipher() })
+      for (const bad of [
+        null,
+        [],
+        { disconnected: [], generation: -1 },
+        { disconnected: [], generation: 1.5 },
+        { disconnected: [], generation: Number.MAX_SAFE_INTEGER + 1 },
+        { disconnected: [], generation: 0, token: 'secret' },
+        { revision: 1, shown: [], disconnected: [], generation: 0, routeSlots: [] },
+        { revision: 0, shown: [HOST_A], disconnected: [], generation: 0 },
+        { disconnected: [HOST_A, HOST_A], generation: 0 },
+        { disconnected: ['*'], generation: 0 },
+        { disconnected: ['all'], generation: 0 },
+        { disconnected: ['bad id'], generation: 0 },
+        { disconnected: ['bad\u0000id'], generation: 0 },
+        { disconnected: ['x'.repeat(129)], generation: 0 },
+        {
+          disconnected: Array.from({ length: 201 }, (_, i) => `host-${i}`),
+          generation: 0,
+        },
+      ]) {
+        assert.throws(() => hubBad.restoreDesktopState(bad), {
+          name: 'PreviewError',
+          code: 'invalid_request',
+        })
+      }
+      await hubBad.close()
+
+      // 17c. Seeded disconnected list reaches HostClient before start(); nextGen starts at floor.
+      const profileSeeded = path.join(root, 'resume-seeded')
+      await mkdir(profileSeeded)
+      let capturedDisconnectedAtCreate = null
+      let startedBeforeCreate = null
+      let client = null
+      const hubSeeded = makeHub(profileSeeded, {
+        cipher: makeTestCipher(),
+        desktopResume: {
+          revision: 3,
+          shown: [HOST_A],
+          disconnected: [HOST_A],
+          generation: 7,
+        },
+        createClient: (opts) => {
+          capturedDisconnectedAtCreate = opts.disconnected
+          client = makeFakeHostClient(opts)
+          startedBeforeCreate = client.started
+          return client
+        },
+      })
+      assert.equal(hubSeeded.isStarted(), false)
+      assert.equal(hubSeeded.generation(), 7)
+      assert.deepEqual(hubSeeded.disconnectedHosts(), [HOST_A])
+      assert.equal(hubSeeded.canSleep(), true)
+
+      await hubSeeded.start()
+      assert.equal(hubSeeded.isStarted(), true)
+      assert.ok(hubSeeded.deviceId())
+      assert.equal(startedBeforeCreate, false)
+      assert.deepEqual(capturedDisconnectedAtCreate, [HOST_A])
+      assert.throws(() => hubSeeded.restoreDesktopState({ disconnected: [], generation: 9 }), {
+        name: 'PreviewError',
+        code: 'conflict',
+      })
+
+      // Empty hosts must allow sleeping even though deviceId() is populated.
+      client.setHosts([])
+      assert.equal(hubSeeded.canSleep(), true)
+      assert.deepEqual(hubSeeded.disconnectedHosts(), [])
+
+      // Online host and open port block sleep; generation increments strictly above floor 7.
+      client.setHosts([
+        makeHostStatus({ id: HOST_A, connection: { state: 'offline', disconnected: true } }),
+        makeHostStatus({
+          id: HOST_B,
+          connection: { state: 'online', address: { host: '10.0.0.2', port: 9000 } },
+        }),
+      ])
+      assert.equal(hubSeeded.canSleep(), false)
+      const port = await client.openMainPort(HOST_B)
+      assert.equal(port.generation, 8)
+      assert.equal(hubSeeded.generation(), 8)
+
+      // Open data stream blocks sleep until closed.
+      let closeDataStream = null
+      const fakeStream = {
+        target: { kind: 'core:ports' },
+        closed: false,
+        onClose(cb) {
+          closeDataStream = cb
+        },
+      }
+      client.openDataStream = async () => fakeStream
+      await hubSeeded.openDataStream(HOST_B, { kind: 'core:ports' })
+      client.setHosts([])
+      assert.equal(hubSeeded.canSleep(), false)
+      port.close()
+      assert.equal(hubSeeded.canSleep(), false)
+      fakeStream.closed = true
+      closeDataStream()
+      assert.equal(hubSeeded.canSleep(), true)
+      assert.equal(hubSeeded.generation(), 8)
+
+      // Connecting, retrying, or non-disconnected offline hosts keep blocking sleep.
+      for (const blockingConn of [
+        { state: 'connecting' },
+        { state: 'offline' },
+        { state: 'offline', disconnected: true, retrying: true },
+        { state: 'offline', wslPaused: 'idle' },
+        { state: 'offline', sshPaused: 'idle' },
+      ]) {
+        client.setHosts([makeHostStatus({ id: HOST_A, connection: blockingConn })])
+        assert.equal(
+          hubSeeded.canSleep(),
+          false,
+          `expected canSleep=false for ${JSON.stringify(blockingConn)}`,
+        )
+      }
+
+      // Explicitly disconnected and stopped hosts allow parking with exact disconnected IDs.
+      client.setHosts([
+        makeHostStatus({ id: HOST_A, connection: { state: 'offline', disconnected: true } }),
+        makeHostStatus({
+          id: HOST_B,
+          connection: { state: 'offline', wslPaused: 'disconnected' },
+        }),
+        makeHostStatus({
+          id: HOST_C,
+          removed: true,
+          connection: { state: 'stopped', reason: 'removed' },
+        }),
+      ])
+      assert.equal(hubSeeded.canSleep(), true)
+      assert.deepEqual(hubSeeded.disconnectedHosts(), [HOST_A, HOST_B])
+
+      await hubSeeded.close()
+      assert.equal(hubSeeded.canSleep(), false)
+      assert.throws(() => hubSeeded.restoreDesktopState({ disconnected: [], generation: 0 }), {
+        name: 'PreviewError',
+        code: 'operation_restricted',
+      })
+
+      // 17d. Active relay discovery or live relay token blocks RemoteHub.canSleep().
+      const profileRelay = path.join(root, 'resume-relay')
+      await mkdir(profileRelay)
+      let relaySnap = { state: 'off', enabled: false, candidates: [] }
+      let relayToken = null
+      const hubRelay = makeHub(profileRelay, {
+        cipher: makeTestCipher(),
+        createClient: (opts) => makeFakeHostClient(opts),
+        createRelay: () => ({
+          bindAccount: () => () => {},
+          clientOptions: () => ({
+            relay: {
+              main: 'https://relay.kettu.sh',
+              token: () => relayToken,
+              openSocket: () => {
+                throw new Error('unused')
+              },
+            },
+          }),
+          stunServers: () => [],
+          snapshot: () => relaySnap,
+          enable: async () => {},
+          refresh: async () => {},
+          disable: () => {
+            relaySnap = { state: 'off', enabled: false, candidates: [] }
+            relayToken = null
+          },
+          pair: () => {},
+          close: () => {},
+        }),
+      })
+      await hubRelay.start()
+      assert.equal(hubRelay.canSleep(), true)
+      relaySnap = { state: 'ready', enabled: true, candidates: [] }
+      assert.equal(hubRelay.canSleep(), false)
+      relaySnap = { state: 'loading', enabled: false, candidates: [] }
+      assert.equal(hubRelay.canSleep(), false)
+      relaySnap = { state: 'failed', enabled: false, reason: 'unavailable', candidates: [] }
+      assert.equal(hubRelay.canSleep(), false)
+      relaySnap = { state: 'off', enabled: false, candidates: [] }
+      relayToken = 'live-relay-token'
+      assert.equal(hubRelay.canSleep(), false)
+      relayToken = null
+      assert.equal(hubRelay.canSleep(), true)
+      await hubRelay.close()
+    }
   } finally {
     for (const hub of hubs) await hub.close().catch(() => {})
     await rm(root, { recursive: true, force: true })
