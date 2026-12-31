@@ -10,6 +10,7 @@ use std::fs::{self, File, Metadata};
 use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,8 +29,10 @@ use super::state::{AgentDirCopy, StoredWorktree};
 const NEEDS_HOST: &str = "needs_host";
 const REQUEST_FAILED: &str = "request_failed";
 
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
-const HEAVY_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const HEAVY_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const WORKTREE_ADD_TIMEOUT: Duration = Duration::from_secs(300);
+pub(super) const WORKTREE_REMOVE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 256 * 1024;
 const MAX_ANCESTOR_STEPS: usize = 64;
@@ -39,11 +42,11 @@ const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
 const MAX_CONTAINER_EXTRA_FILES: usize = 10_000;
 const COMPARE_CHUNK_BYTES: usize = 64 * 1024;
-const DEFAULT_AGENT_DIR_MAX_BYTES: u64 = 10 * 1024 * 1024;
-const DEFAULT_AGENT_DIR_MAX_FILES: usize = 500;
+pub(super) const DEFAULT_AGENT_DIR_MAX_BYTES: u64 = 10 * 1024 * 1024;
+pub(super) const DEFAULT_AGENT_DIR_MAX_FILES: usize = 500;
 const MAX_SHARE_DEPTH: usize = 2;
 
-const LIGHTWEIGHT_AGENT_CONFIG_DIRS: &[&str] = &[
+pub(super) const LIGHTWEIGHT_AGENT_CONFIG_DIRS: &[&str] = &[
     ".agents",
     ".agent",
     ".claude",
@@ -153,20 +156,22 @@ pub(super) struct WorktreeInspection {
 }
 
 #[derive(Debug, Clone)]
-struct ListedWorktree {
-    path: String,
-    head: Option<String>,
-    branch: Option<String>,
+pub(super) struct ListedWorktree {
+    pub(super) path: String,
+    pub(super) head: Option<String>,
+    pub(super) branch: Option<String>,
+    pub(super) prunable: bool,
 }
 
 #[derive(Debug)]
-struct GitOutput {
-    code: Option<i32>,
-    stdout: String,
+pub(super) struct GitOutput {
+    pub(super) code: Option<i32>,
+    pub(super) stdout: String,
+    pub(super) stderr: String,
 }
 
 impl GitOutput {
-    fn ok(&self) -> bool {
+    pub(super) fn ok(&self) -> bool {
         self.code == Some(0)
     }
 }
@@ -368,7 +373,7 @@ fn inspect_one(
     })
 }
 
-fn entry_of(
+pub(super) fn entry_of(
     repo_path: &str,
     worktree_path: &str,
     is_windows: bool,
@@ -381,7 +386,10 @@ fn entry_of(
         .find(|entry| same_path(&entry.path, &target, is_windows)))
 }
 
-fn list_worktrees(repo_path: &str, is_windows: bool) -> Result<Vec<ListedWorktree>, &'static str> {
+pub(super) fn list_worktrees(
+    repo_path: &str,
+    is_windows: bool,
+) -> Result<Vec<ListedWorktree>, &'static str> {
     let res = run_git(
         Path::new(repo_path),
         &["worktree", "list", "--porcelain", "-z"],
@@ -403,6 +411,7 @@ fn parse_worktree_list(output: &str, is_windows: bool) -> Vec<ListedWorktree> {
                 path: resolved,
                 head: None,
                 branch: None,
+                prunable: false,
             });
         } else if let Some(current) = listed.last_mut() {
             if let Some(oid_raw) = field.strip_prefix("HEAD ") {
@@ -412,20 +421,22 @@ fn parse_worktree_list(output: &str, is_windows: bool) -> Vec<ListedWorktree> {
                 }
             } else if let Some(branch) = field.strip_prefix("branch refs/heads/") {
                 current.branch = Some(branch.to_owned());
+            } else if field == "prunable" || field.starts_with("prunable ") {
+                current.prunable = true;
             }
         }
     }
     listed
 }
 
-fn is_commit_oid(value: &str) -> bool {
+pub(super) fn is_commit_oid(value: &str) -> bool {
     matches!(value.len(), 40 | 64)
         && value
             .bytes()
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
-fn resolve_commit(cwd: &str, rev: &str) -> Result<Option<String>, &'static str> {
+pub(super) fn resolve_commit(cwd: &str, rev: &str) -> Result<Option<String>, &'static str> {
     if rev.is_empty() || rev.contains('\0') {
         return Ok(None);
     }
@@ -451,7 +462,7 @@ fn resolve_commit(cwd: &str, rev: &str) -> Result<Option<String>, &'static str> 
     Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
 }
 
-fn branch_head(cwd: &str, branch: &str) -> Result<Option<String>, &'static str> {
+pub(super) fn branch_head(cwd: &str, branch: &str) -> Result<Option<String>, &'static str> {
     resolve_commit(cwd, &format!("refs/heads/{branch}"))
 }
 
@@ -522,7 +533,11 @@ fn merge_targets(repo_path: &str, base_ref_name: &str) -> Result<Vec<String>, &'
     Ok(out)
 }
 
-fn revision_count(repo: &str, oid: &str, excluded: &[&str]) -> Result<usize, &'static str> {
+pub(super) fn revision_count(
+    repo: &str,
+    oid: &str,
+    excluded: &[&str],
+) -> Result<usize, &'static str> {
     let mut args = vec!["rev-list", "--count", oid, "--not", "--remotes"];
     args.extend_from_slice(excluded);
     let res = run_git(Path::new(repo), &args, HEAVY_COMMAND_TIMEOUT)?;
@@ -532,7 +547,7 @@ fn revision_count(repo: &str, oid: &str, excluded: &[&str]) -> Result<usize, &'s
     res.stdout.trim().parse().map_err(|_| REQUEST_FAILED)
 }
 
-fn is_ancestor(cwd: &str, a: &str, b: &str) -> Result<bool, &'static str> {
+pub(super) fn is_ancestor(cwd: &str, a: &str, b: &str) -> Result<bool, &'static str> {
     let res = run_git(
         Path::new(cwd),
         &["merge-base", "--is-ancestor", a, b],
@@ -710,7 +725,7 @@ fn fields_after(record: &str, count: usize) -> Option<&str> {
     (!tail.is_empty()).then_some(tail)
 }
 
-fn is_safe_leftover_dir(
+pub(super) fn is_safe_leftover_dir(
     repo_path: &str,
     target_path: &str,
     container_root: Option<&str>,
@@ -803,7 +818,7 @@ fn is_copied_agent_dir(name: &str, win_share_mode: bool) -> bool {
         .any(|dir| name.eq_ignore_ascii_case(dir))
 }
 
-fn agent_digest(root: &Path) -> Option<String> {
+pub(super) fn agent_digest(root: &Path) -> Option<String> {
     let mut stack = vec![(root.to_path_buf(), String::new())];
     let mut remaining = DEFAULT_AGENT_DIR_MAX_BYTES;
     let mut lines = Vec::new();
@@ -838,7 +853,7 @@ fn agent_digest(root: &Path) -> Option<String> {
     Some(format!("{:x}", Sha256::digest(lines.join("\n").as_bytes())))
 }
 
-fn same_file_content(file_a: &Path, file_b: &Path) -> bool {
+pub(super) fn same_file_content(file_a: &Path, file_b: &Path) -> bool {
     let Ok(info_a) = fs::symlink_metadata(file_a) else {
         return false;
     };
@@ -1054,17 +1069,37 @@ struct RepoDirs {
     common_dir: PathBuf,
 }
 
-fn run_git(root: &Path, args: &[&str], timeout: Duration) -> Result<GitOutput, &'static str> {
-    if args.is_empty() || args.iter().any(|a| a.contains('\0')) {
-        return Err(NEEDS_HOST);
-    }
+pub(super) fn run_git(
+    root: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<GitOutput, &'static str> {
+    run_git_inner(root, args, timeout, None, false)
+}
+
+/// Runs a hardened Git mutation command (without `GIT_OPTIONAL_LOCKS=0`), checking repository
+/// safety BEFORE spawning. Returns `Err("needs_host")` only when `allow_needs_host` is true
+/// (pre-mutation check); post-mutation callers pass `allow_needs_host = false` so `needs_host`
+/// is never emitted after a side effect.
+pub(super) fn run_git_mut(
+    root: &Path,
+    args: &[&str],
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    allow_needs_host: bool,
+) -> Result<GitOutput, &'static str> {
+    run_git_inner(root, args, timeout, cancel, !allow_needs_host)
+}
+
+/// Pre-mutation repository safety check: returns `Err("needs_host")` if the repo config has
+/// filters/includes/submodules, blocked GIT_* env vars, symlinked `.git`, or missing git binary.
+pub(super) fn ensure_repo_safe(root: &Path) -> Result<(), &'static str> {
     if BLOCKED_GIT_ENV
         .iter()
         .any(|k| std::env::var_os(k).is_some())
     {
         return Err(NEEDS_HOST);
     }
-
     let is_windows = cfg!(windows);
     let root_str = path_to_clean_str(root, is_windows).ok_or(NEEDS_HOST)?;
     if !is_clean_local_absolute_path(&root_str, is_windows) || has_parent_dir_segment(&root_str) {
@@ -1074,12 +1109,10 @@ fn run_git(root: &Path, args: &[&str], timeout: Duration) -> Result<GitOutput, &
     if !fs::metadata(&effective_root).is_ok_and(|m| m.is_dir()) {
         return Err(NEEDS_HOST);
     }
-
     let repo_dirs = resolve_repo_dirs(&effective_root)?;
     if let Some(dirs) = repo_dirs.as_ref() {
         ensure_safe_repo_config(dirs)?;
     }
-
     let excluded = collect_excluded_keys(&effective_root, repo_dirs.as_ref(), is_windows);
     let path_env = std::env::var("PATH").map_err(|_| NEEDS_HOST)?;
     let pathext_env = match std::env::var("PATHEXT") {
@@ -1087,12 +1120,64 @@ fn run_git(root: &Path, args: &[&str], timeout: Duration) -> Result<GitOutput, &
         Err(std::env::VarError::NotPresent) => None,
         Err(std::env::VarError::NotUnicode(_)) => return Err(NEEDS_HOST),
     };
-    let git_exe = resolve_git_executable(&path_env, pathext_env.as_deref(), &excluded, is_windows)
+    resolve_git_executable(&path_env, pathext_env.as_deref(), &excluded, is_windows)
         .ok_or(NEEDS_HOST)?;
+    Ok(())
+}
+
+fn run_git_inner(
+    root: &Path,
+    args: &[&str],
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    forbid_needs_host: bool,
+) -> Result<GitOutput, &'static str> {
+    let env_err = if forbid_needs_host {
+        REQUEST_FAILED
+    } else {
+        NEEDS_HOST
+    };
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(REQUEST_FAILED);
+    }
+    if args.is_empty() || args.iter().any(|a| a.contains('\0')) {
+        return Err(env_err);
+    }
+    if BLOCKED_GIT_ENV
+        .iter()
+        .any(|k| std::env::var_os(k).is_some())
+    {
+        return Err(env_err);
+    }
+
+    let is_windows = cfg!(windows);
+    let root_str = path_to_clean_str(root, is_windows).ok_or(env_err)?;
+    if !is_clean_local_absolute_path(&root_str, is_windows) || has_parent_dir_segment(&root_str) {
+        return Err(env_err);
+    }
+    let effective_root = PathBuf::from(&root_str);
+    if !fs::metadata(&effective_root).is_ok_and(|m| m.is_dir()) {
+        return Err(env_err);
+    }
+
+    let repo_dirs = resolve_repo_dirs(&effective_root).map_err(|_| env_err)?;
+    if let Some(dirs) = repo_dirs.as_ref() {
+        ensure_safe_repo_config(dirs).map_err(|_| env_err)?;
+    }
+
+    let excluded = collect_excluded_keys(&effective_root, repo_dirs.as_ref(), is_windows);
+    let path_env = std::env::var("PATH").map_err(|_| env_err)?;
+    let pathext_env = match std::env::var("PATHEXT") {
+        Ok(val) => Some(val),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => return Err(env_err),
+    };
+    let git_exe = resolve_git_executable(&path_env, pathext_env.as_deref(), &excluded, is_windows)
+        .ok_or(env_err)?;
     let safe_cwd = git_exe
         .parent()
         .filter(|dir| fs::metadata(dir).is_ok_and(|m| m.is_dir()))
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(env_err)?;
     let safe_path = sanitize_path_env(&path_env, &excluded, is_windows);
 
     let mut cmd = Command::new(&git_exe);
@@ -1103,6 +1188,9 @@ fn run_git(root: &Path, args: &[&str], timeout: Duration) -> Result<GitOutput, &
     for pair in BASE_CONFIG_OVERRIDES {
         cmd.arg("-c").arg(pair);
     }
+    if is_windows {
+        cmd.arg("-c").arg("core.longpaths=true");
+    }
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1112,6 +1200,9 @@ fn run_git(root: &Path, args: &[&str], timeout: Duration) -> Result<GitOutput, &
         cmd.env_remove(key);
     }
     for (key, value) in FIXED_CHILD_ENV {
+        if forbid_needs_host && *key == "GIT_OPTIONAL_LOCKS" {
+            continue;
+        }
         cmd.env(key, value);
     }
     cmd.env("GIT_EDITOR", "true");
@@ -1124,24 +1215,30 @@ fn run_git(root: &Path, args: &[&str], timeout: Duration) -> Result<GitOutput, &
         cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     }
 
-    let mut child = cmd.spawn().map_err(|_| NEEDS_HOST)?;
-    let stdout_pipe = child.stdout.take().ok_or(NEEDS_HOST)?;
-    let stderr_pipe = child.stderr.take().ok_or(NEEDS_HOST)?;
+    let mut child = cmd.spawn().map_err(|_| env_err)?;
+    let stdout_pipe = child.stdout.take().ok_or(env_err)?;
+    let stderr_pipe = child.stderr.take().ok_or(env_err)?;
 
     let out_handle = thread::spawn(move || read_pipe_bounded(stdout_pipe, MAX_STDOUT_BYTES));
     let err_handle = thread::spawn(move || read_pipe_bounded(stderr_pipe, MAX_STDERR_BYTES));
 
-    let status = wait_with_timeout(&mut child, timeout)?;
+    let status = wait_with_timeout(&mut child, timeout, cancel, env_err)?;
     let out_bytes = out_handle
         .join()
-        .map_err(|_| NEEDS_HOST)?
-        .map_err(|_| NEEDS_HOST)?;
-    let _ = err_handle.join();
+        .map_err(|_| env_err)?
+        .map_err(|_| env_err)?;
+    let err_bytes = err_handle
+        .join()
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
 
-    let stdout = String::from_utf8(out_bytes).map_err(|_| NEEDS_HOST)?;
+    let stdout = String::from_utf8(out_bytes).map_err(|_| env_err)?;
+    let stderr = String::from_utf8_lossy(&err_bytes).into_owned();
     Ok(GitOutput {
         code: status.code(),
         stdout,
+        stderr,
     })
 }
 
@@ -1163,26 +1260,191 @@ fn read_pipe_bounded<R: Read>(mut reader: R, limit: usize) -> Result<Vec<u8>, ()
     }
 }
 
-fn wait_with_timeout(child: &mut Child, timeout: Duration) -> Result<ExitStatus, &'static str> {
+fn wait_with_timeout(
+    child: &mut Child,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    err_code: &'static str,
+) -> Result<ExitStatus, &'static str> {
     let deadline = Instant::now() + timeout;
     loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(REQUEST_FAILED);
+        }
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(NEEDS_HOST);
+                    return Err(err_code);
                 }
                 thread::sleep(Duration::from_millis(5));
             }
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(NEEDS_HOST);
+                return Err(err_code);
             }
         }
     }
+}
+
+/// Exact parity with `same_inspection` in `native/host-kernel/src/worktrees/ops.rs`.
+pub(super) fn same_inspection(now: &WorktreeInspection, shown: &WorktreeInspection) -> bool {
+    if now.exists != shown.exists
+        || now.head != shown.head
+        || now.uncommitted != shown.uncommitted
+        || now.unpushed != shown.unpushed
+        || now.unsaved_head != shown.unsaved_head
+        || !(now.checkout == shown.checkout || (shown.checkout.is_none() && !shown.unsaved_head))
+        || !(now.merged || !shown.merged)
+    {
+        return false;
+    }
+    if shown.repositories.is_empty() {
+        return now.repositories.is_empty();
+    }
+    if now.repositories.len() != shown.repositories.len() {
+        return false;
+    }
+    let is_windows = cfg!(windows);
+    let shown_by_key: HashMap<String, &WorktreeRepoInspection> = shown
+        .repositories
+        .iter()
+        .map(|entry| (path_key(&entry.path, is_windows), entry))
+        .collect();
+    now.repositories.iter().all(|entry| {
+        shown_by_key
+            .get(&path_key(&entry.path, is_windows))
+            .is_some_and(|before| {
+                entry.exists == before.exists
+                    && entry.head == before.head
+                    && entry.uncommitted == before.uncommitted
+                    && entry.unpushed == before.unpushed
+                    && entry.unsaved_head == before.unsaved_head
+                    && (entry.checkout == before.checkout
+                        || (before.checkout.is_none() && !before.unsaved_head))
+                    && (entry.merged || !before.merged)
+            })
+    })
+}
+
+/// Verifies that `worktree_path` holds a valid linked-worktree `.git` file pointing to an
+/// existing non-symlink directory whose `gitdir` back-pointer resolves back to `.git`.
+pub(super) fn verify_dot_git(worktree_path: &str, is_windows: bool) -> Result<String, String> {
+    let dot_git_str = join_path(worktree_path, ".git", is_windows);
+    let dot_git = Path::new(&dot_git_str);
+    let meta = fs::symlink_metadata(dot_git)
+        .map_err(|_| "Worktree .git file is missing or unreadable".to_owned())?;
+    if is_symlink_or_reparse(&meta) || !meta.is_file() {
+        return Err("Worktree .git entry is not a regular file".to_owned());
+    }
+    let text = read_bounded_utf8(dot_git, MAX_DOT_GIT_FILE_BYTES)
+        .map_err(|_| "Worktree .git file could not be read".to_owned())?
+        .ok_or_else(|| "Worktree .git file is missing".to_owned())?;
+    let first_line = text
+        .trim_start_matches('\u{feff}')
+        .split('\n')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('\r')
+        .trim();
+    let pointer = first_line
+        .strip_prefix("gitdir:")
+        .or_else(|| {
+            (first_line.len() >= 7 && first_line[..7].eq_ignore_ascii_case("gitdir:"))
+                .then(|| &first_line[7..])
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Worktree .git file does not contain a gitdir pointer".to_owned())?;
+    let resolved_git_dir = resolve_git_path(worktree_path, pointer, is_windows);
+    let dir_meta = fs::symlink_metadata(&resolved_git_dir)
+        .map_err(|_| "Worktree gitdir target does not exist".to_owned())?;
+    if is_symlink_or_reparse(&dir_meta) || !dir_meta.is_dir() {
+        return Err("Worktree gitdir target is not a real directory".to_owned());
+    }
+    let canon_git_dir =
+        canonicalize_clean(&resolved_git_dir, is_windows).unwrap_or(resolved_git_dir);
+    Ok(canon_git_dir)
+}
+
+/// True when Git stderr indicates a branch was created concurrently during `worktree add`.
+pub(super) fn is_branch_made_meanwhile(stderr: &str) -> bool {
+    for raw_line in stderr.split('\n') {
+        let lower = raw_line
+            .strip_suffix('\r')
+            .unwrap_or(raw_line)
+            .to_ascii_lowercase();
+        if let Some(pos) = lower.find("a branch named ")
+            && lower[pos + "a branch named ".len()..].contains(" already exists")
+        {
+            return true;
+        }
+        if let Some(pos) = lower.find("cannot lock ref ") {
+            let tail = &lower[pos + "cannot lock ref ".len()..];
+            if tail.contains("file exists") || tail.contains("reference already exists") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Extracts `<id>` from Git stderr mentioning unreadable `worktrees/<id>/commondir`.
+pub(super) fn extract_unreadable_worktree_id(stderr: &str) -> Option<String> {
+    for raw_line in stderr.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let lower = line.to_ascii_lowercase();
+        let Some(failed_pos) = lower.find("failed to read ") else {
+            continue;
+        };
+        let rest_offset = failed_pos + "failed to read ".len();
+        let rest_lower = &lower[rest_offset..];
+        let rest_orig = &line[rest_offset..];
+        let mut search_from = 0usize;
+        while let Some(rel) = rest_lower[search_from..].find("worktrees") {
+            let wt_pos = search_from + rel;
+            let after_wt = wt_pos + "worktrees".len();
+            let valid_before =
+                wt_pos == 0 || matches!(rest_lower.as_bytes()[wt_pos - 1], b'/' | b'\\' | b'\'');
+            if valid_before && matches!(rest_lower.as_bytes().get(after_wt), Some(b'/' | b'\\')) {
+                let id_start = after_wt + 1;
+                let tail_lower = &rest_lower[id_start..];
+                if let Some(sep_rel) = tail_lower.find(['/', '\\']) {
+                    let id = &rest_orig[id_start..id_start + sep_rel];
+                    let after_sep = &tail_lower[sep_rel + 1..];
+                    if !id.is_empty() && after_sep.starts_with("commondir") {
+                        return Some(id.to_owned());
+                    }
+                }
+            }
+            search_from = wt_pos + 1;
+        }
+    }
+    None
+}
+
+/// True when `git worktree remove` failed due to a transient lock/handle error (never `is locked`).
+pub(super) fn is_retryable_worktree_remove_error(result: &GitOutput) -> bool {
+    let combined = format!("{}\n{}", result.stderr, result.stdout).to_ascii_lowercase();
+    if combined.contains("is locked") {
+        return false;
+    }
+    [
+        "permission denied",
+        "resource busy",
+        "ebusy",
+        "directory not empty",
+        "failed to delete",
+        "unable to unlink",
+        "being used by another process",
+    ]
+    .iter()
+    .any(|needle| combined.contains(needle))
 }
 
 fn resolve_repo_dirs(root: &Path) -> Result<Option<RepoDirs>, &'static str> {

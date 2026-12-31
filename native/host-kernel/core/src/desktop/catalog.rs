@@ -25,6 +25,13 @@
 
 pub mod management;
 
+// A setup supervisor can complete while the broker is saving a session.
+// Cross-process ownership is enforced separately by ProfileLock.
+pub(crate) fn session_write_guard() -> Result<std::sync::MutexGuard<'static, ()>, &'static str> {
+    static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    WRITER.lock().map_err(|_| "request_failed")
+}
+
 use crate::desktop::agents::catalog::{harness_of, is_agent_id};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -233,7 +240,7 @@ fn validate_profile_root(profile: &Path) -> Result<bool, &'static str> {
     }
 }
 
-fn probe_rel_entry(
+pub(super) fn probe_rel_entry(
     profile: &Path,
     segments: &[&str],
 ) -> Result<Option<(PathBuf, fs::Metadata)>, &'static str> {

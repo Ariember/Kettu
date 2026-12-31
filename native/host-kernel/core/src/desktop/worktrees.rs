@@ -1,33 +1,44 @@
 //! Native desktop `worktrees` service mirroring `native/desktop/preview/live-worktrees.ts`.
 //!
-//! Takes over read-only session worktree inspection (`inspect`) and setup log reads
-//! (`setupLog`) directly against persisted profile state and hardened read-only Git
-//! commands without starting Node.js. Validates envelopes, session bindings, snapshot
-//! versions, target drift, path boundaries, and log redaction before every operation.
-//! Mutating operations that require live host coordination (`retrySetup`, `skipSetup`,
-//! `remove`, and new `addRepository` checkouts) return `Err("needs_host")` before any
-//! side effect.
+//! Executes session worktree inspection (`inspect`), live redacted setup log streaming
+//! (`setupLog`), local setup supervision (`retrySetup`, `skipSetup`), safe worktree removal
+//! (`remove`), multi-repo checkout (`addRepository`), creation (`create_worktree`), and
+//! recovery (`recreate_worktree`, `prune_missing_worktree`) directly against persisted
+//! profile state and hardened local Git commands without starting Node.js.
+//! Validates envelopes, session bindings, snapshot versions, target drift, path boundaries,
+//! repository safety, and log redaction before every operation. Never returns `"needs_host"`
+//! after performing any side effect; genuine unsupported cases (remote `kettu-host:` paths,
+//! unsafe repository configs/submodules, active running sessions, unsettled profile markers)
+//! are delegated before any mutation.
 
+mod copy;
 mod git_inspect;
+mod layout;
+mod ops;
 mod paths;
 mod resume;
 mod sanitize;
+mod setup;
 mod state;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use serde_json::{Map, Value, json};
 
 use git_inspect::WorktreeInspection;
+use ops::{CreateLocalParams, KeptRepo, WorktreeOpError};
 use paths::{
-    HOST_IS_WINDOWS, base_ref_problem, canonicalize_clean, display_repo_name, has_control_char,
-    has_parent_dir_segment, is_absolute_for_platform, is_clean_local_absolute_path,
-    is_existing_dir, relative_repo_location, same_path, utf16_len,
+    HOST_IS_WINDOWS, base_ref_problem, branch_problem, canonicalize_clean, display_repo_name,
+    fill_branch_template, has_control_char, has_parent_dir_segment, is_absolute_for_platform,
+    is_clean_local_absolute_path, is_existing_dir, is_inside, path_key, relative_repo_location,
+    same_path, slug_of, utf16_len,
 };
 use sanitize::{safe_oid, sanitize_label, sanitize_worktree_text};
+use setup::{SetupManager, SetupStatus};
 use state::{BotWorkVisibility, ProfileState, SessionOrigin, SessionRecord, StoredWorktree};
 
 const MAX_BRANCH_CHARS: usize = 240;
@@ -40,6 +51,7 @@ const MAX_SETUP_LOG_OFFSET: u32 = 100_000_000;
 const MAX_REPOSITORY_PATH_U16: usize = 4_096;
 const MAX_REPOSITORIES: usize = 24;
 const MAX_OTHER_TITLES: usize = 20;
+const MAX_KEPT_REASONS: usize = 12;
 
 const INSPECT_KEYS: &[&str] = &["action"];
 const SETUP_LOG_KEYS: &[&str] = &["action", "version", "from"];
@@ -96,6 +108,7 @@ enum ParsedRequest {
     },
     Remove {
         version: u32,
+        delete_branch: bool,
         stop_others: bool,
     },
     AddRepository {
@@ -105,13 +118,111 @@ enum ParsedRequest {
     },
 }
 
+/// Input parameters for creating a new local Git worktree (single-repo or multi-repo task folder).
+#[derive(Debug, Clone)]
+pub struct CreateWorktreeRequest {
+    pub project_path: String,
+    pub project_root: Option<String>,
+    pub base: Option<String>,
+    pub branch: Option<String>,
+    pub repositories: Option<Vec<String>>,
+    pub single_repository: bool,
+    pub text: String,
+    pub branch_type: Option<String>,
+    pub issue: Option<String>,
+}
+
+/// Created repository entry inside a multi-repo task-folder worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedWorktreeRepo {
+    pub repo: String,
+    pub path: String,
+    pub base: String,
+    pub base_oid: String,
+}
+
+/// Copied lightweight agent config directory digest inside a task-folder worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedAgentCopy {
+    pub path: String,
+    pub source: String,
+    pub digest: String,
+}
+
+/// Result of creating a local Git worktree, ready to persist in `state/sessions.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedWorktree {
+    pub path: String,
+    pub cwd: Option<String>,
+    pub branch: String,
+    pub base: String,
+    pub base_oid: String,
+    pub repositories: Vec<CreatedWorktreeRepo>,
+    pub agent_copies: Vec<CreatedAgentCopy>,
+}
+
+impl CreatedWorktree {
+    /// Serializes this worktree in the exact persisted `state/sessions.json` `worktree` schema.
+    pub fn to_session_value(&self, pending: bool) -> Value {
+        let mut obj = Map::new();
+        obj.insert("path".to_owned(), json!(self.path));
+        if let Some(ref cwd) = self.cwd {
+            obj.insert("cwd".to_owned(), json!(cwd));
+        }
+        obj.insert("branch".to_owned(), json!(self.branch));
+        obj.insert("base".to_owned(), json!(self.base));
+        obj.insert("baseOid".to_owned(), json!(self.base_oid));
+        if !self.repositories.is_empty() {
+            let repos: Vec<Value> = self
+                .repositories
+                .iter()
+                .map(|r| {
+                    json!({
+                        "repo": r.repo,
+                        "path": r.path,
+                        "base": r.base,
+                        "baseOid": r.base_oid,
+                    })
+                })
+                .collect();
+            obj.insert("repositories".to_owned(), Value::Array(repos));
+        }
+        if !self.agent_copies.is_empty() {
+            let copies: Vec<Value> = self
+                .agent_copies
+                .iter()
+                .map(|c| {
+                    json!({
+                        "path": c.path,
+                        "source": c.source,
+                        "digest": c.digest,
+                    })
+                })
+                .collect();
+            obj.insert("agentCopies".to_owned(), Value::Array(copies));
+        }
+        if pending {
+            obj.insert("pending".to_owned(), Value::Bool(true));
+        }
+        Value::Object(obj)
+    }
+}
+
 /// Stateful per-row desktop `worktrees` service handler.
 #[derive(Default)]
 pub struct Worktrees {
     views: HashMap<usize, BoundView>,
     next_version: u32,
+    setup: SetupManager,
+    kept: HashMap<String, Vec<KeptRepo>>,
     #[cfg(test)]
     test_logs: HashMap<String, (String, u32)>,
+}
+
+impl Drop for Worktrees {
+    fn drop(&mut self) {
+        self.setup.stop_all();
+    }
 }
 
 impl Worktrees {
@@ -123,6 +234,33 @@ impl Worktrees {
     /// Clears all cached row views while preserving the monotonic version counter.
     pub fn clear_views(&mut self) {
         self.views.clear();
+    }
+
+    /// Registers a callback invoked with the worktree path once a local setup run reaches
+    /// a final status (`ready` or `setup-failed`) after `state/sessions.json` persistence.
+    pub fn on_setup_changed(&mut self, callback: impl Fn(String) + Send + Sync + 'static) {
+        self.setup.set_on_changed(callback);
+    }
+
+    /// Returns true while any local worktree setup command is actively running.
+    pub fn has_active_setup(&self) -> bool {
+        self.setup.has_active()
+    }
+
+    pub fn setup_running(&self, path: &str) -> bool {
+        self.setup.is_running(path)
+    }
+
+    /// Joins all currently running local setup supervisor threads without cancelling them,
+    /// ensuring persistence and completion callbacks settle cleanly on normal handoff.
+    pub fn wait_for_setup_idle(&self) -> Result<(), &'static str> {
+        self.setup.wait_for_idle()
+    }
+
+    /// Cancels any running local setup command for `worktree_path` and waits for its
+    /// process tree to exit cleanly.
+    pub fn stop_setup(&self, worktree_path: &str) {
+        self.setup.stop_and_wait(worktree_path);
     }
 
     /// Exports bounded confirmation metadata and opaque addable-repository handles for
@@ -140,6 +278,491 @@ impl Worktrees {
         self.next_version = self.next_version.max(parsed.next_version.saturating_sub(1));
         self.views = parsed.views;
         Ok(())
+    }
+
+    /// Creates a new local Git worktree (single-repo or multi-repo task folder) using the
+    /// project's persisted worktree settings and `settings.json` `git.worktreeRoot`.
+    /// Delegates remote/unsafe repositories with `Err("needs_host")` before any side effect,
+    /// and rolls back atomically on failure or cancellation.
+    pub fn create_worktree(
+        &self,
+        profile: &Path,
+        request: &CreateWorktreeRequest,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<CreatedWorktree, &'static str> {
+        if request.project_path.starts_with("kettu-host:") {
+            return Err("needs_host");
+        }
+        if !is_clean_local_absolute_path(&request.project_path, HOST_IS_WINDOWS)
+            || has_parent_dir_segment(&request.project_path)
+        {
+            return Err("invalid_request");
+        }
+        if let Some(ref root) = request.project_root {
+            if root.starts_with("kettu-host:") {
+                return Err("needs_host");
+            }
+            if !is_clean_local_absolute_path(root, HOST_IS_WINDOWS) || has_parent_dir_segment(root)
+            {
+                return Err("invalid_request");
+            }
+        }
+        if let Some(ref base) = request.base
+            && base_ref_problem(base).is_some()
+        {
+            return Err("invalid_request");
+        }
+
+        let profile_state = state::load_profile_state(profile, HOST_IS_WINDOWS)?;
+        let owner_project = request
+            .project_root
+            .as_deref()
+            .and_then(|root| profile_state.find_project(root, HOST_IS_WINDOWS))
+            .or_else(|| profile_state.find_project(&request.project_path, HOST_IS_WINDOWS));
+        let settings = owner_project
+            .map(|p| p.worktree.clone())
+            .unwrap_or_default();
+
+        let wanted_branch = if let Some(explicit) = request.branch.as_deref() {
+            let trimmed = explicit.trim();
+            if trimmed.is_empty() || branch_problem(trimmed).is_some() {
+                return Err("invalid_request");
+            }
+            trimmed.to_owned()
+        } else {
+            let raw_slug = slug_of(&request.text);
+            let slug = if raw_slug.is_empty() {
+                "work"
+            } else {
+                raw_slug.as_str()
+            };
+            let filled = fill_branch_template(
+                &settings.branch_template,
+                slug,
+                request.branch_type.as_deref(),
+                request.issue.as_deref(),
+            )
+            .ok_or("invalid_request")?;
+            if branch_problem(&filled).is_some() {
+                return Err("invalid_request");
+            }
+            filled
+        };
+
+        let (project_root, project_repos) = if request.single_repository {
+            (request.project_root.clone(), None)
+        } else if let Some(proj) = owner_project {
+            let discovered: Vec<String> =
+                state::discover_project_repositories(proj, HOST_IS_WINDOWS)
+                    .into_iter()
+                    .map(|r| r.path)
+                    .collect();
+            if discovered.is_empty() {
+                (request.project_root.clone(), None)
+            } else {
+                (
+                    Some(
+                        request
+                            .project_root
+                            .clone()
+                            .unwrap_or_else(|| proj.path.clone()),
+                    ),
+                    Some(discovered),
+                )
+            }
+        } else {
+            (request.project_root.clone(), None)
+        };
+
+        let params = CreateLocalParams {
+            project_path: request.project_path.clone(),
+            project_root,
+            configured_root: profile_state.worktree_root.clone(),
+            base: request.base.clone(),
+            wanted_branch,
+            requested_repos: if request.single_repository {
+                None
+            } else {
+                request.repositories.clone()
+            },
+            project_repos,
+            default_repos: settings.repositories.clone(),
+        };
+
+        let created = ops::create_worktree_local(&params, cancel, HOST_IS_WINDOWS)
+            .map_err(WorktreeOpError::into_code)?;
+
+        Ok(CreatedWorktree {
+            path: created.path,
+            cwd: created.cwd,
+            branch: created.branch,
+            base: created.base,
+            base_oid: created.base_oid,
+            repositories: created
+                .repositories
+                .into_iter()
+                .map(|r| CreatedWorktreeRepo {
+                    repo: r.repo,
+                    path: r.path,
+                    base: r.base,
+                    base_oid: r.base_oid,
+                })
+                .collect(),
+            agent_copies: created
+                .agent_copies
+                .into_iter()
+                .map(|c| CreatedAgentCopy {
+                    path: c.path,
+                    source: c.source,
+                    digest: c.digest,
+                })
+                .collect(),
+        })
+    }
+
+    /// Safely rolls back a newly-created, untouched local worktree and its branch when
+    /// subsequent session creation fails. Refuses with `Err("conflict")` without modifying
+    /// disk if any files, commits, detached HEAD, branch switches, or unregistered paths
+    /// are detected. Never returns `Err("needs_host")`.
+    pub fn rollback_creation(
+        &self,
+        project: &str,
+        created: &CreatedWorktree,
+    ) -> Result<(), &'static str> {
+        if project.starts_with("kettu-host:")
+            || created.path.starts_with("kettu-host:")
+            || !is_clean_local_absolute_path(project, HOST_IS_WINDOWS)
+            || has_parent_dir_segment(project)
+            || !is_clean_local_absolute_path(&created.path, HOST_IS_WINDOWS)
+            || has_parent_dir_segment(&created.path)
+            || created.branch.is_empty()
+            || branch_problem(&created.branch).is_some()
+            || !git_inspect::is_commit_oid(&created.base_oid)
+        {
+            return Err("invalid_request");
+        }
+        if let Some(ref cwd) = created.cwd
+            && (cwd.starts_with("kettu-host:")
+                || !is_clean_local_absolute_path(cwd, HOST_IS_WINDOWS)
+                || has_parent_dir_segment(cwd)
+                || (!same_path(cwd, &created.path, HOST_IS_WINDOWS)
+                    && !is_inside(cwd, &created.path, HOST_IS_WINDOWS)))
+        {
+            return Err("invalid_request");
+        }
+        if same_path(&created.path, project, HOST_IS_WINDOWS)
+            || is_inside(project, &created.path, HOST_IS_WINDOWS)
+        {
+            return Err("operation_restricted");
+        }
+        for entry in &created.repositories {
+            if entry.repo.starts_with("kettu-host:")
+                || entry.path.starts_with("kettu-host:")
+                || !is_clean_local_absolute_path(&entry.repo, HOST_IS_WINDOWS)
+                || has_parent_dir_segment(&entry.repo)
+                || !is_clean_local_absolute_path(&entry.path, HOST_IS_WINDOWS)
+                || has_parent_dir_segment(&entry.path)
+                || !git_inspect::is_commit_oid(&entry.base_oid)
+                || (!same_path(&entry.path, &created.path, HOST_IS_WINDOWS)
+                    && !is_inside(&entry.path, &created.path, HOST_IS_WINDOWS))
+            {
+                return Err("invalid_request");
+            }
+            if same_path(&entry.path, &entry.repo, HOST_IS_WINDOWS)
+                || is_inside(&entry.repo, &entry.path, HOST_IS_WINDOWS)
+            {
+                return Err("operation_restricted");
+            }
+        }
+        for copy in &created.agent_copies {
+            if !is_clean_local_absolute_path(&copy.path, HOST_IS_WINDOWS)
+                || has_parent_dir_segment(&copy.path)
+                || !is_clean_local_absolute_path(&copy.source, HOST_IS_WINDOWS)
+                || has_parent_dir_segment(&copy.source)
+                || copy.digest.is_empty()
+            {
+                return Err("invalid_request");
+            }
+        }
+
+        let wt = StoredWorktree {
+            path: created.path.clone(),
+            cwd: created.cwd.clone(),
+            branch: created.branch.clone(),
+            base: created.base.clone(),
+            base_oid: created.base_oid.clone(),
+            repositories: created
+                .repositories
+                .iter()
+                .map(|r| state::StoredWorktreeRepo {
+                    repo: r.repo.clone(),
+                    path: r.path.clone(),
+                    base: r.base.clone(),
+                    base_oid: r.base_oid.clone(),
+                })
+                .collect(),
+            agent_copies: created
+                .agent_copies
+                .iter()
+                .map(|c| state::AgentDirCopy {
+                    path: c.path.clone(),
+                    source: c.source.clone(),
+                    digest: c.digest.clone(),
+                })
+                .collect(),
+            removed: None,
+            pending: false,
+            external_worktree: false,
+            unreadable: false,
+        };
+
+        self.setup.stop_and_wait(&wt.path);
+        ensure_worktree_repos_safe(project, &wt).map_err(no_needs_host)?;
+        let live =
+            git_inspect::inspect_worktree(project, &wt, HOST_IS_WINDOWS).map_err(no_needs_host)?;
+
+        if !live.exists && !live.branch_exists {
+            // Git cannot distinguish a removed checkout from an unrelated
+            // directory now occupying its path. Only absence is idempotent.
+            match std::fs::symlink_metadata(&created.path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => return Err("conflict"),
+                Err(_) => return Err("request_failed"),
+            }
+            self.setup.clear_status(&wt.path);
+            self.setup.clear_log(&wt.path);
+            return Ok(());
+        }
+
+        if is_worktree_held(&live) {
+            return Err("conflict");
+        }
+
+        if created.repositories.is_empty() {
+            if live.head.as_deref() != Some(created.base_oid.as_str()) {
+                return Err("conflict");
+            }
+            if live.exists {
+                if live.checkout.as_deref() != Some(created.base_oid.as_str()) {
+                    return Err("conflict");
+                }
+                verify_untouched_linked_checkout(
+                    project,
+                    &created.path,
+                    &created.branch,
+                    &created.base_oid,
+                )?;
+            }
+        } else {
+            if live.repositories.len() != created.repositories.len() {
+                return Err("conflict");
+            }
+            let by_key: HashMap<String, &git_inspect::WorktreeRepoInspection> = live
+                .repositories
+                .iter()
+                .map(|entry| (path_key(&entry.path, HOST_IS_WINDOWS), entry))
+                .collect();
+            if by_key.len() != created.repositories.len() {
+                return Err("conflict");
+            }
+            let mut any_registered = false;
+            for entry in &created.repositories {
+                let Some(rs) = by_key.get(&path_key(&entry.path, HOST_IS_WINDOWS)).copied() else {
+                    return Err("conflict");
+                };
+                if rs.uncommitted > 0
+                    || rs.unlisted
+                    || rs.unsaved_head
+                    || (rs.unpushed > 0 && !rs.merged)
+                    || rs.head.as_deref() != Some(entry.base_oid.as_str())
+                {
+                    return Err("conflict");
+                }
+                if rs.exists {
+                    if rs.checkout.as_deref() != Some(entry.base_oid.as_str()) {
+                        return Err("conflict");
+                    }
+                    verify_untouched_linked_checkout(
+                        &entry.repo,
+                        &entry.path,
+                        &created.branch,
+                        &entry.base_oid,
+                    )?;
+                    any_registered = true;
+                }
+            }
+            if is_existing_dir(&created.path) && !any_registered {
+                return Err("conflict");
+            }
+        }
+
+        let outcome =
+            ops::remove_worktree_local(project, &wt, &live, true, false, HOST_IS_WINDOWS, || {})
+                .map_err(|err| no_needs_host(err.into_code()))?;
+
+        if !outcome.kept.is_empty() || !outcome.branch_deleted {
+            return Err("conflict");
+        }
+
+        self.setup.clear_status(&wt.path);
+        self.setup.clear_log(&wt.path);
+        Ok(())
+    }
+
+    /// Starts local file copy and configured setup command supervision for `session_id`'s
+    /// worktree. Returns `Ok(true)` if preparation completed immediately to `"ready"`, or
+    /// `Ok(false)` if setup is now running asynchronously or failed during copy.
+    pub fn prepare_worktree(&self, profile: &Path, session_id: &str) -> Result<bool, &'static str> {
+        if session_id.is_empty() {
+            return Err("session_not_started");
+        }
+        let profile_state = state::load_profile_state(profile, HOST_IS_WINDOWS)?;
+        let record = profile_state
+            .find_session(session_id)
+            .filter(|r| !profile_state.is_archived(r))
+            .ok_or("session_closed")?;
+        let wt = record
+            .worktree
+            .as_ref()
+            .filter(|w| !w.is_unreadable() && w.removed.is_none())
+            .ok_or("not_found")?;
+        check_user_writable_and_managed(record)?;
+        ensure_worktree_repos_safe(&record.project_path, wt)?;
+        if !git_inspect::worktree_exists_on_disk(&record.project_path, wt, HOST_IS_WINDOWS)? {
+            return Err("not_found");
+        }
+        let settings = trusted_worktree_settings(&profile_state, record);
+        if settings.setup.is_some() {
+            update_sessions_with_retry(profile, &wt.path, |wt_obj| {
+                wt_obj.insert("pending".to_owned(), Value::Bool(true));
+                Ok(())
+            })?;
+        }
+        self.setup
+            .start_prepare(profile, &record.project_path, wt, &settings)
+            .map_err(no_needs_host)
+    }
+
+    /// Recreates a missing or removed (`removed == "worktree"`) local worktree checkout from
+    /// its existing Git branch, re-shares plain entries and copies local files, updates all
+    /// sessions sharing the worktree in `state/sessions.json`, and invalidates stale views.
+    pub fn recreate_worktree(
+        &mut self,
+        profile: &Path,
+        session_id: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Value, &'static str> {
+        if session_id.is_empty() {
+            return Err("session_not_started");
+        }
+        let profile_state = state::load_profile_state(profile, HOST_IS_WINDOWS)?;
+        let record = profile_state
+            .find_session(session_id)
+            .filter(|r| !profile_state.is_archived(r))
+            .ok_or("session_closed")?;
+        let wt = record
+            .worktree
+            .as_ref()
+            .filter(|w| !w.is_unreadable())
+            .ok_or("not_found")?;
+        if wt.removed.as_deref() == Some("branch") {
+            return Err("operation_restricted");
+        }
+        check_user_writable_and_managed(record)?;
+
+        let owner_project = find_owner_project(&profile_state, record);
+        let owner_root = owner_project.map(|p| p.path.as_str());
+        let project_repos: Vec<String> = owner_project
+            .map(|p| {
+                state::discover_project_repositories(p, HOST_IS_WINDOWS)
+                    .into_iter()
+                    .map(|r| r.path)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let copy_entries = owner_project
+            .map(|p| p.worktree.copy.clone())
+            .unwrap_or_default();
+
+        let copies = ops::recreate_worktree_local(
+            &record.project_path,
+            wt,
+            owner_root,
+            &project_repos,
+            &copy_entries,
+            cancel,
+            HOST_IS_WINDOWS,
+        )
+        .map_err(WorktreeOpError::into_code)?;
+
+        // Post-mutation persistence: never emit `needs_host` after checkout succeeded.
+        update_sessions_with_retry(profile, &wt.path, |wt_obj| {
+            wt_obj.remove("removed");
+            if !copies.is_empty() {
+                let new_keys: HashSet<String> = copies
+                    .iter()
+                    .map(|c| path_key(&c.path, HOST_IS_WINDOWS))
+                    .collect();
+                let mut merged: Vec<Value> = wt_obj
+                    .get("agentCopies")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|item| {
+                        item.get("path")
+                            .and_then(Value::as_str)
+                            .is_none_or(|p| !new_keys.contains(&path_key(p, HOST_IS_WINDOWS)))
+                    })
+                    .collect();
+                for copy in &copies {
+                    merged.push(json!({
+                        "path": copy.path,
+                        "source": copy.source,
+                        "digest": copy.digest,
+                    }));
+                }
+                wt_obj.insert("agentCopies".to_owned(), Value::Array(merged));
+            }
+            Ok(())
+        })?;
+
+        let wt_key = path_key(&wt.path, HOST_IS_WINDOWS);
+        self.kept.remove(&wt_key);
+        self.invalidate_path_views(&wt.path);
+
+        Ok(json!({
+            "recovered": true,
+            "path": wt.path,
+            "branch": wt.branch,
+        }))
+    }
+
+    /// Non-destructively prunes stale Git worktree metadata and expired `refs/kettu/removed/*`
+    /// refs for a missing local worktree whose repository still exists on disk.
+    pub fn prune_missing_worktree(
+        &self,
+        profile: &Path,
+        session_id: &str,
+    ) -> Result<bool, &'static str> {
+        if session_id.is_empty() {
+            return Err("session_not_started");
+        }
+        let profile_state = state::load_profile_state(profile, HOST_IS_WINDOWS)?;
+        let record = profile_state
+            .find_session(session_id)
+            .filter(|r| !profile_state.is_archived(r))
+            .ok_or("session_closed")?;
+        let wt = record
+            .worktree
+            .as_ref()
+            .filter(|w| !w.is_unreadable())
+            .ok_or("not_found")?;
+        if record.is_external_worktree() {
+            return Ok(false);
+        }
+        ops::prune_missing_worktree_local(&record.project_path, wt)
+            .map_err(WorktreeOpError::into_code)
     }
 
     /// Handles a `"worktrees"` desktop service request for GPUI row `id` and its
@@ -168,20 +791,31 @@ impl Worktrees {
                 self.setup_log(id, session_id, version, from, record)
             }
             ParsedRequest::RetrySetup { version } => {
-                self.validate_setup_action(id, session_id, version, false, record)
+                self.retry_setup(profile, id, session_id, version, &profile_state, record)
             }
             ParsedRequest::SkipSetup { version } => {
-                self.validate_setup_action(id, session_id, version, true, record)
+                self.skip_setup(profile, id, session_id, version, record)
             }
             ParsedRequest::Remove {
                 version,
+                delete_branch,
                 stop_others,
-            } => self.validate_remove(id, session_id, version, stop_others, &profile_state, record),
+            } => self.remove_worktree(
+                profile,
+                id,
+                session_id,
+                version,
+                delete_branch,
+                stop_others,
+                &profile_state,
+                record,
+            ),
             ParsedRequest::AddRepository {
                 version,
                 target,
                 base,
-            } => self.validate_add_repository(
+            } => self.add_repository(
+                profile,
                 id,
                 session_id,
                 version,
@@ -199,6 +833,46 @@ impl Worktrees {
             paths::path_key(worktree_path, HOST_IS_WINDOWS),
             (log, written),
         );
+    }
+
+    #[cfg(test)]
+    fn set_test_setup_timeout(&mut self, timeout: std::time::Duration) {
+        self.setup.set_test_timeout(timeout);
+    }
+
+    #[cfg(test)]
+    fn wait_for_setup(&self, worktree_path: &str, max_wait: std::time::Duration) -> bool {
+        self.setup.wait_for_completion(worktree_path, max_wait);
+        !self.setup.is_running(worktree_path)
+    }
+
+    fn effective_worktree_state(&self, wt: &StoredWorktree) -> &'static str {
+        if wt.removed.is_none() && wt.pending && self.setup.is_running(&wt.path) {
+            "setup"
+        } else {
+            wt.effective_state()
+        }
+    }
+
+    fn invalidate_path_views(&mut self, wt_path: &str) {
+        self.views
+            .retain(|_, view| !same_path(&view.path, wt_path, HOST_IS_WINDOWS));
+    }
+
+    fn reload_and_inspect_after_mutation(
+        &mut self,
+        profile: &Path,
+        id: usize,
+        session_id: &str,
+    ) -> Result<Value, &'static str> {
+        let next_state =
+            state::load_profile_state(profile, HOST_IS_WINDOWS).map_err(no_needs_host)?;
+        let next_record = next_state
+            .find_session(session_id)
+            .filter(|r| !next_state.is_archived(r))
+            .ok_or("session_closed")?;
+        self.inspect_loaded(id, session_id, &next_state, next_record)
+            .map_err(no_needs_host)
     }
 
     fn allocate_version(&mut self) -> u32 {
@@ -279,28 +953,54 @@ impl Worktrees {
             .collect();
 
         let (addable_list, addable_map) = resolve_addable_repositories(profile_state, record, wt)?;
-        let wt_state = wt.effective_state();
+        let wt_state = self.effective_worktree_state(wt);
 
         let failure = if wt_state == "setup-failed" {
-            let msg = if profile_state.zh_locale {
-                INTERRUPTED_ZH
-            } else {
-                INTERRUPTED_EN
-            };
-            let (text, truncated) = sanitize_worktree_text(
-                msg,
-                MAX_FAILURE_MESSAGE_CHARS,
-                MAX_FAILURE_MESSAGE_LINES,
-                true,
-            );
-            Some(json!({
-                "stage": "setup",
-                "exitCode": Value::Null,
-                "message": text.trim_end(),
-                "truncated": truncated,
-            }))
+            match self.setup.status(&wt.path) {
+                Some(SetupStatus::Failed(fail)) => {
+                    let (text, truncated) = sanitize_worktree_text(
+                        &fail.message,
+                        MAX_FAILURE_MESSAGE_CHARS,
+                        MAX_FAILURE_MESSAGE_LINES,
+                        true,
+                    );
+                    Some(json!({
+                        "stage": fail.stage,
+                        "exitCode": fail.exit_code,
+                        "message": text.trim_end(),
+                        "truncated": truncated,
+                    }))
+                }
+                _ => {
+                    let msg = if profile_state.zh_locale {
+                        INTERRUPTED_ZH
+                    } else {
+                        INTERRUPTED_EN
+                    };
+                    let (text, truncated) = sanitize_worktree_text(
+                        msg,
+                        MAX_FAILURE_MESSAGE_CHARS,
+                        MAX_FAILURE_MESSAGE_LINES,
+                        true,
+                    );
+                    Some(json!({
+                        "stage": "setup",
+                        "exitCode": Value::Null,
+                        "message": text.trim_end(),
+                        "truncated": truncated,
+                    }))
+                }
+            }
         } else {
             None
+        };
+
+        let wt_key = path_key(&wt.path, HOST_IS_WINDOWS);
+        let kept_count = if wt.removed.is_some() || !inspection.exists {
+            self.kept.remove(&wt_key);
+            0
+        } else {
+            self.kept.get(&wt_key).map_or(0, Vec::len)
         };
 
         let total_repos = inspection.repositories.len();
@@ -367,7 +1067,7 @@ impl Worktrees {
             "repositories": repositories,
             "repositoriesOmitted": repositories_omitted,
             "addableRepositories": addable_wire,
-            "keptCount": 0,
+            "keptCount": kept_count,
         });
 
         let version = self.allocate_version();
@@ -408,26 +1108,29 @@ impl Worktrees {
         if !matches!(view.state, "setup" | "setup-failed" | "ready") {
             return Err("conflict");
         }
-        let current_state = wt.effective_state();
-        if current_state != view.state {
+        let current_state = self.effective_worktree_state(wt);
+        let allowed_transition = view.state == "setup"
+            && matches!(current_state, "setup" | "ready" | "setup-failed")
+            && self.setup.read_log(&wt.path).is_some();
+        if current_state != view.state && !allowed_transition {
             self.views.remove(&id);
             return Err("conflict");
         }
-        if view.state == "setup" {
+        if view.state == "setup" && !self.setup.is_running(&wt.path) && !allowed_transition {
             return Err("needs_host");
         }
 
         let (raw_log, total_written) = self.stored_setup_log(&wt.path);
-        let log_u16_len = utf16_len(raw_log) as u32;
+        let log_u16_len = utf16_len(&raw_log) as u32;
         let end = total_written.max(log_u16_len);
         let buf_start = end.saturating_sub(log_u16_len);
 
         let (slice_text, start) = match from {
             Some(offset) if offset >= buf_start && offset <= end => {
                 let skip_u16 = (offset - buf_start) as usize;
-                (slice_from_u16(raw_log, skip_u16), offset)
+                (slice_from_u16(&raw_log, skip_u16), offset)
             }
-            _ => (raw_log, buf_start),
+            _ => (raw_log.as_str(), buf_start),
         };
         let reset = from.is_none() || from != Some(start);
         let (clean, truncated) =
@@ -443,36 +1146,33 @@ impl Worktrees {
         }))
     }
 
-    fn stored_setup_log(&self, worktree_path: &str) -> (&str, u32) {
+    fn stored_setup_log(&self, worktree_path: &str) -> (String, u32) {
         #[cfg(test)]
         {
             if let Some((text, written)) = self
                 .test_logs
                 .get(&paths::path_key(worktree_path, HOST_IS_WINDOWS))
             {
-                return (text.as_str(), *written);
+                return (text.clone(), *written);
             }
         }
-        let _ = worktree_path;
-        ("", 0)
+        self.setup
+            .read_log(worktree_path)
+            .unwrap_or_else(|| (String::new(), 0))
     }
 
-    fn validate_setup_action(
+    fn retry_setup(
         &mut self,
+        profile: &Path,
         id: usize,
         session_id: &str,
         version: u32,
-        is_skip: bool,
+        profile_state: &ProfileState,
         record: &SessionRecord,
     ) -> Result<Value, &'static str> {
         let (view, wt) = self.require_view(id, session_id, version, record)?;
-        let current_state = wt.effective_state();
-        let allowed = if is_skip {
-            matches!(current_state, "setup" | "setup-failed")
-        } else {
-            current_state == "setup-failed"
-        };
-        if current_state != view.state || !allowed {
+        let current_state = self.effective_worktree_state(wt);
+        if current_state != view.state || current_state != "setup-failed" {
             self.views.remove(&id);
             return Err("conflict");
         }
@@ -483,15 +1183,61 @@ impl Worktrees {
             return Err("conflict");
         }
         check_user_writable_and_managed(record)?;
-        // Starting or cancelling background setup and broadcasting session summaries requires the host.
-        Err("needs_host")
+        ensure_worktree_repos_safe(&record.project_path, wt)?;
+
+        let settings = trusted_worktree_settings(profile_state, record);
+
+        // Side effects begin here: never return `needs_host` past this line.
+        let wt_path = wt.path.clone();
+        self.setup
+            .start_prepare(profile, &record.project_path, wt, &settings)
+            .map_err(no_needs_host)?;
+        self.invalidate_path_views(&wt_path);
+        self.reload_and_inspect_after_mutation(profile, id, session_id)
     }
 
-    fn validate_remove(
+    fn skip_setup(
         &mut self,
+        profile: &Path,
         id: usize,
         session_id: &str,
         version: u32,
+        record: &SessionRecord,
+    ) -> Result<Value, &'static str> {
+        let (view, wt) = self.require_view(id, session_id, version, record)?;
+        let current_state = self.effective_worktree_state(wt);
+        if current_state != view.state || !matches!(current_state, "setup" | "setup-failed") {
+            self.views.remove(&id);
+            return Err("conflict");
+        }
+        let exists =
+            git_inspect::worktree_exists_on_disk(&record.project_path, wt, HOST_IS_WINDOWS)?;
+        if !exists {
+            self.views.remove(&id);
+            return Err("conflict");
+        }
+        check_user_writable_and_managed(record)?;
+
+        // Side effects begin here: never return `needs_host` past this line.
+        let wt_path = wt.path.clone();
+        self.setup.stop_and_wait(&wt_path);
+        self.setup.clear_status(&wt_path);
+        update_sessions_with_retry(profile, &wt_path, |wt_obj| {
+            wt_obj.remove("pending");
+            Ok(())
+        })?;
+        self.invalidate_path_views(&wt_path);
+        self.reload_and_inspect_after_mutation(profile, id, session_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn remove_worktree(
+        &mut self,
+        profile: &Path,
+        id: usize,
+        session_id: &str,
+        version: u32,
+        delete_branch: bool,
         stop_others: bool,
         profile_state: &ProfileState,
         record: &SessionRecord,
@@ -504,7 +1250,7 @@ impl Worktrees {
         if !view.others.is_empty() && !stop_others {
             return Err("invalid_request");
         }
-        let current_state = wt.effective_state();
+        let current_state = self.effective_worktree_state(wt);
         if wt.removed.is_some() || !can_remove_state(current_state) || current_state != view.state {
             self.views.remove(&id);
             return Err("conflict");
@@ -521,13 +1267,116 @@ impl Worktrees {
             self.views.remove(&id);
             return Err("conflict");
         }
-        // Removal requires closing live terminals/sessions, git cleanup, and session persistence in the host.
-        Err("needs_host")
+
+        // Pre-mutation safety check before stopping setup or running Git mutations.
+        ensure_worktree_repos_safe(&record.project_path, wt)?;
+
+        let outcome = match ops::remove_worktree_local(
+            &record.project_path,
+            wt,
+            &view.inspection,
+            delete_branch,
+            profile_state.zh_locale,
+            HOST_IS_WINDOWS,
+            || self.setup.stop_and_wait(&wt.path),
+        ) {
+            Ok(out) => out,
+            Err(WorktreeOpError::NeedsHost) => return Err("needs_host"),
+            Err(WorktreeOpError::Conflict) => {
+                self.views.remove(&id);
+                return Err("conflict");
+            }
+            Err(WorktreeOpError::GitRefused(msg)) => {
+                let (text, truncated) = sanitize_worktree_text(
+                    &msg,
+                    MAX_FAILURE_MESSAGE_CHARS,
+                    MAX_FAILURE_MESSAGE_LINES,
+                    true,
+                );
+                return Ok(json!({
+                    "kind": "gitRefused",
+                    "message": text,
+                    "truncated": truncated,
+                }));
+            }
+            Err(other) => return Err(other.into_code()),
+        };
+
+        // Side effects have occurred: settle sessions.json and never return `needs_host`.
+        let wt_path = wt.path.clone();
+        let wt_branch = wt.branch.clone();
+        let wt_key = path_key(&wt_path, HOST_IS_WINDOWS);
+        self.setup.clear_status(&wt_path);
+
+        let next_state = if !outcome.kept.is_empty() {
+            let kept_keys: HashSet<String> = outcome
+                .kept
+                .iter()
+                .map(|item| path_key(&item.path, HOST_IS_WINDOWS))
+                .collect();
+            update_sessions_with_retry(profile, &wt_path, |wt_obj| {
+                if let Some(arr) = wt_obj.get_mut("repositories").and_then(Value::as_array_mut) {
+                    arr.retain(|item| {
+                        item.get("path")
+                            .and_then(Value::as_str)
+                            .is_some_and(|p| kept_keys.contains(&path_key(p, HOST_IS_WINDOWS)))
+                    });
+                }
+                wt_obj.remove("pending");
+                Ok(())
+            })?;
+            self.kept.insert(wt_key, outcome.kept.clone());
+            if is_existing_dir(&wt_path) {
+                "ready"
+            } else {
+                "missing"
+            }
+        } else {
+            let removed_marker = if outcome.branch_deleted {
+                "branch"
+            } else {
+                "worktree"
+            };
+            update_sessions_with_retry(profile, &wt_path, |wt_obj| {
+                wt_obj.insert(
+                    "removed".to_owned(),
+                    Value::String(removed_marker.to_owned()),
+                );
+                wt_obj.remove("pending");
+                Ok(())
+            })?;
+            self.setup.clear_log(&wt_path);
+            self.kept.remove(&wt_key);
+            if outcome.branch_deleted {
+                "gone"
+            } else {
+                "removed"
+            }
+        };
+
+        self.invalidate_path_views(&wt_path);
+
+        let kept_reasons: Vec<String> = outcome
+            .kept
+            .iter()
+            .take(MAX_KEPT_REASONS)
+            .map(|item| sanitize_label(&item.reason, 240))
+            .filter(|text| !text.is_empty())
+            .collect();
+
+        Ok(json!({
+            "kind": "removed",
+            "branch": sanitize_label(&wt_branch, MAX_BRANCH_CHARS),
+            "state": next_state,
+            "deletedBranch": next_state == "gone",
+            "keptReasons": kept_reasons,
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn validate_add_repository(
+    fn add_repository(
         &mut self,
+        profile: &Path,
         id: usize,
         session_id: &str,
         version: u32,
@@ -537,7 +1386,7 @@ impl Worktrees {
         record: &SessionRecord,
     ) -> Result<Value, &'static str> {
         let (view, wt) = self.require_view(id, session_id, version, record)?;
-        if wt.removed.is_some() || wt.effective_state() != view.state {
+        if wt.removed.is_some() || self.effective_worktree_state(wt) != view.state {
             self.views.remove(&id);
             return Err("conflict");
         }
@@ -617,9 +1466,186 @@ impl Worktrees {
             return self.inspect_loaded(id, session_id, profile_state, record);
         }
 
-        // Checking out a new repository worktree, copying local files, and updating sharing sessions requires the host.
-        Err("needs_host")
+        let copy_entries = find_owner_project(profile_state, record)
+            .map(|p| p.worktree.copy.clone())
+            .unwrap_or_default();
+
+        let added = match ops::add_repository_local(
+            &record.project_path,
+            wt,
+            &target_repo_path,
+            base,
+            &copy_entries,
+            None,
+            HOST_IS_WINDOWS,
+        ) {
+            Ok(res) => res,
+            Err(WorktreeOpError::NeedsHost) => return Err("needs_host"),
+            Err(WorktreeOpError::Conflict) => {
+                self.views.remove(&id);
+                return Err("conflict");
+            }
+            Err(other) => return Err(other.into_code()),
+        };
+
+        // Side effects occurred on disk: persist atomically, rolling back checkout on error.
+        let wt_path = wt.path.clone();
+        let wt_branch = wt.branch.clone();
+        let entry_clone = added.entry.clone();
+        let persist_res = update_sessions_with_retry(profile, &wt_path, |wt_obj| {
+            let repos = wt_obj
+                .entry("repositories")
+                .or_insert_with(|| Value::Array(Vec::new()));
+            let Some(arr) = repos.as_array_mut() else {
+                return Err("request_failed");
+            };
+            let exists = arr.iter().any(|item| {
+                item.get("repo")
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| same_path(r, &entry_clone.repo, HOST_IS_WINDOWS))
+            });
+            if !exists {
+                arr.push(json!({
+                    "repo": entry_clone.repo,
+                    "path": entry_clone.path,
+                    "base": entry_clone.base,
+                    "baseOid": entry_clone.base_oid,
+                }));
+            }
+            Ok(())
+        });
+        if let Err(err) = persist_res {
+            ops::rollback_attempted_worktree(
+                &added.attempt,
+                &wt_branch,
+                Some(&added.container_root),
+                HOST_IS_WINDOWS,
+            );
+            return Err(no_needs_host(err));
+        }
+
+        self.kept.remove(&path_key(&wt_path, HOST_IS_WINDOWS));
+        self.invalidate_path_views(&wt_path);
+        self.reload_and_inspect_after_mutation(profile, id, session_id)
     }
+}
+
+fn no_needs_host(err: &'static str) -> &'static str {
+    if err == "needs_host" {
+        "request_failed"
+    } else {
+        err
+    }
+}
+
+fn ensure_worktree_repos_safe(project_path: &str, wt: &StoredWorktree) -> Result<(), &'static str> {
+    if !is_clean_local_absolute_path(project_path, HOST_IS_WINDOWS)
+        || !is_clean_local_absolute_path(&wt.path, HOST_IS_WINDOWS)
+    {
+        return Err("needs_host");
+    }
+    if wt.repositories.is_empty() {
+        if is_existing_dir(project_path) {
+            git_inspect::ensure_repo_safe(Path::new(project_path))?;
+        }
+    } else {
+        for entry in &wt.repositories {
+            if !is_clean_local_absolute_path(&entry.repo, HOST_IS_WINDOWS)
+                || !is_clean_local_absolute_path(&entry.path, HOST_IS_WINDOWS)
+            {
+                return Err("needs_host");
+            }
+            if is_existing_dir(&entry.repo) {
+                git_inspect::ensure_repo_safe(Path::new(&entry.repo))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn update_sessions_with_retry<F>(
+    profile: &Path,
+    worktree_path: &str,
+    mut mutate: F,
+) -> Result<usize, &'static str>
+where
+    F: FnMut(&mut Map<String, Value>) -> Result<(), &'static str>,
+{
+    for attempt in 0..2 {
+        match state::update_worktree_sessions(
+            profile,
+            worktree_path,
+            HOST_IS_WINDOWS,
+            None,
+            &mut mutate,
+        ) {
+            Ok(n) => return Ok(n),
+            Err("conflict") if attempt == 0 => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                continue;
+            }
+            Err(err) => return Err(no_needs_host(err)),
+        }
+    }
+    Err("conflict")
+}
+
+fn is_worktree_held(insp: &WorktreeInspection) -> bool {
+    if insp.uncommitted > 0
+        || insp.unlisted
+        || insp.unsaved_head
+        || (insp.unpushed > 0 && !insp.merged)
+    {
+        return true;
+    }
+    insp.repositories.iter().any(|repo| {
+        repo.uncommitted > 0
+            || repo.unlisted
+            || repo.unsaved_head
+            || (repo.unpushed > 0 && !repo.merged)
+    })
+}
+
+fn verify_untouched_linked_checkout(
+    repo_path: &str,
+    wt_path: &str,
+    expected_branch: &str,
+    expected_oid: &str,
+) -> Result<(), &'static str> {
+    let listed = git_inspect::list_worktrees(repo_path, HOST_IS_WINDOWS).map_err(no_needs_host)?;
+    let canon_wt = canonicalize_clean(wt_path, HOST_IS_WINDOWS)
+        .unwrap_or_else(|| paths::resolve_path(wt_path, HOST_IS_WINDOWS));
+    let Some(main) = listed.first() else {
+        return Err("conflict");
+    };
+    if same_path(&main.path, &canon_wt, HOST_IS_WINDOWS)
+        || is_inside(&main.path, &canon_wt, HOST_IS_WINDOWS)
+    {
+        return Err("operation_restricted");
+    }
+    let Some(own) = listed[1..]
+        .iter()
+        .find(|entry| same_path(&entry.path, &canon_wt, HOST_IS_WINDOWS))
+    else {
+        return Err("conflict");
+    };
+    if own.prunable
+        || own.branch.as_deref() != Some(expected_branch)
+        || own.head.as_deref() != Some(expected_oid)
+    {
+        return Err("conflict");
+    }
+    Ok(())
+}
+
+fn trusted_worktree_settings(
+    profile_state: &ProfileState,
+    record: &SessionRecord,
+) -> state::ProjectWorktreeSettings {
+    find_owner_project(profile_state, record)
+        .filter(|p| !p.archived)
+        .map(|p| p.worktree.clone())
+        .unwrap_or_default()
 }
 
 fn check_user_writable_and_managed(record: &SessionRecord) -> Result<(), &'static str> {
@@ -877,16 +1903,18 @@ fn parse_request(data: &Value) -> Result<ParsedRequest, &'static str> {
         "remove" => {
             assert_keys(raw, REMOVE_KEYS)?;
             let version = parse_version(raw)?;
-            match raw.get("branch").and_then(Value::as_str) {
-                Some("keep" | "delete") => {}
+            let delete_branch = match raw.get("branch").and_then(Value::as_str) {
+                Some("keep") => false,
+                Some("delete") => true,
                 _ => return Err("invalid_request"),
-            }
+            };
             let stop_others = match raw.get("stopOthers") {
                 None => false,
                 Some(val) => val.as_bool().ok_or("invalid_request")?,
             };
             Ok(ParsedRequest::Remove {
                 version,
+                delete_branch,
                 stop_others,
             })
         }

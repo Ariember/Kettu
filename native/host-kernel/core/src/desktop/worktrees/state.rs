@@ -3,15 +3,16 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::paths::{
-    canonicalize_clean, has_control_char, is_absolute_for_platform, is_existing_dir, is_inside,
-    is_symlink_or_reparse, normalize_relative_repo_path, path_key, relative_key, resolve_path,
-    utf16_len,
+    DEFAULT_BRANCH_TEMPLATE, canonicalize_clean, has_control_char, is_absolute_for_platform,
+    is_clean_local_absolute_path, is_existing_dir, is_inside, is_symlink_or_reparse,
+    normalize_relative_repo_path, path_key, relative_key, resolve_path, same_path, utf16_len,
 };
 
 const PROJECTS_VERSION: u64 = 1;
@@ -132,12 +133,46 @@ impl SessionRecord {
 }
 
 #[derive(Debug, Clone)]
+pub(super) enum DefaultRepositoriesSetting {
+    All,
+    List(Vec<String>),
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ProjectWorktreeSettings {
+    pub(super) branch_template: String,
+    pub(super) copy: Vec<String>,
+    pub(super) setup: Option<String>,
+    pub(super) setup_minutes: u64,
+    #[allow(dead_code)]
+    pub(super) wait_for_setup: bool,
+    pub(super) repositories: Option<DefaultRepositoriesSetting>,
+    #[allow(dead_code)]
+    pub(super) bots_on_current_branch: bool,
+}
+
+impl Default for ProjectWorktreeSettings {
+    fn default() -> Self {
+        Self {
+            branch_template: DEFAULT_BRANCH_TEMPLATE.to_owned(),
+            copy: Vec::new(),
+            setup: None,
+            setup_minutes: 10,
+            wait_for_setup: true,
+            repositories: None,
+            bots_on_current_branch: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct ProjectRecord {
     pub(super) path: String,
     pub(super) folders: Vec<String>,
     pub(super) ignore_repositories: Vec<String>,
     pub(super) remembered_repositories: Vec<String>,
     pub(super) archived: bool,
+    pub(super) worktree: ProjectWorktreeSettings,
 }
 
 #[derive(Debug, Clone)]
@@ -145,6 +180,7 @@ pub(super) struct ProfileState {
     pub(super) sessions: Vec<SessionRecord>,
     pub(super) projects: Vec<ProjectRecord>,
     pub(super) zh_locale: bool,
+    pub(super) worktree_root: Option<String>,
 }
 
 impl ProfileState {
@@ -231,11 +267,26 @@ impl ProfileState {
         {
             return Some(found);
         }
+        if let Some(found) = self.projects.iter().find(|p| {
+            p.folders
+                .iter()
+                .any(|f| path_key(f, is_windows) == target_key)
+        }) {
+            return Some(found);
+        }
         let canon = canonicalize_clean(target, is_windows)?;
         let canon_key = path_key(&canon, is_windows);
-        self.projects.iter().find(|p| {
+        if let Some(found) = self.projects.iter().find(|p| {
             canonicalize_clean(&p.path, is_windows)
                 .is_some_and(|cp| path_key(&cp, is_windows) == canon_key)
+        }) {
+            return Some(found);
+        }
+        self.projects.iter().find(|p| {
+            p.folders.iter().any(|f| {
+                canonicalize_clean(f, is_windows)
+                    .is_some_and(|cf| path_key(&cf, is_windows) == canon_key)
+            })
         })
     }
 }
@@ -249,6 +300,7 @@ pub(super) fn load_profile_state(
             sessions: Vec::new(),
             projects: Vec::new(),
             zh_locale: false,
+            worktree_root: None,
         });
     }
 
@@ -256,13 +308,14 @@ pub(super) fn load_profile_state(
         return Err("needs_host");
     }
 
-    let zh_locale = load_zh_locale(profile)?;
+    let (zh_locale, worktree_root) = load_settings_fields(profile, is_windows)?;
 
     let Some((_, state_meta)) = probe_rel_entry(profile, &["state"])? else {
         return Ok(ProfileState {
             sessions: Vec::new(),
             projects: Vec::new(),
             zh_locale,
+            worktree_root,
         });
     };
     if !state_meta.is_dir() {
@@ -300,6 +353,7 @@ pub(super) fn load_profile_state(
         sessions,
         projects,
         zh_locale,
+        worktree_root,
     })
 }
 
@@ -430,9 +484,12 @@ fn json_time_f64(value: &Value) -> Option<f64> {
     (f.is_finite() && f >= 0.0).then_some(f)
 }
 
-fn load_zh_locale(profile: &Path) -> Result<bool, &'static str> {
+fn load_settings_fields(
+    profile: &Path,
+    is_windows: bool,
+) -> Result<(bool, Option<String>), &'static str> {
     let Some(raw) = read_safe_json(profile, &["settings.json"], MAX_SETTINGS_JSON_BYTES)? else {
-        return Ok(false);
+        return Ok((false, None));
     };
     let obj = raw.as_object().ok_or("needs_host")?;
     if let Some(v) = obj.get("version") {
@@ -446,7 +503,16 @@ fn load_zh_locale(profile: &Path) -> Result<bool, &'static str> {
         .and_then(Value::as_object)
         .and_then(|g| g.get("language"))
         .and_then(Value::as_str);
-    Ok(lang.is_some_and(|l| l.eq_ignore_ascii_case("zh-CN") || l.starts_with("zh")))
+    let zh = lang.is_some_and(|l| l.eq_ignore_ascii_case("zh-CN") || l.starts_with("zh"));
+    let worktree_root = obj
+        .get("git")
+        .and_then(Value::as_object)
+        .and_then(|g| g.get("worktreeRoot"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && is_clean_local_absolute_path(s, is_windows))
+        .map(str::to_owned);
+    Ok((zh, worktree_root))
 }
 
 fn check_running_sessions(profile: &Path) -> Result<(), &'static str> {
@@ -839,16 +905,190 @@ fn parse_projects_file(raw: &Value, is_windows: bool) -> Result<Vec<ProjectRecor
             }
         }
 
+        let worktree = parse_project_worktree_settings(rec.get("worktree"), is_windows);
+
         records.push(ProjectRecord {
             path: path_str.to_owned(),
             folders,
             ignore_repositories,
             remembered_repositories,
             archived,
+            worktree,
         });
     }
 
     Ok(records)
+}
+
+fn parse_project_worktree_settings(
+    value: Option<&Value>,
+    is_windows: bool,
+) -> ProjectWorktreeSettings {
+    let mut settings = ProjectWorktreeSettings::default();
+    let Some(obj) = value.and_then(Value::as_object) else {
+        return settings;
+    };
+    if let Some(tpl) = obj
+        .get("branchTemplate")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && utf16_len(s) <= 200 && !has_control_char(s))
+    {
+        settings.branch_template = tpl.to_owned();
+    }
+    if let Some(arr) = obj.get("copy").and_then(Value::as_array) {
+        let mut copy = Vec::new();
+        for item in arr.iter().take(128) {
+            if let Some(raw) = item
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && utf16_len(s) <= 512 && !s.contains('\0'))
+                && !copy.iter().any(|c| c == raw)
+            {
+                copy.push(raw.to_owned());
+            }
+        }
+        settings.copy = copy;
+    }
+    if let Some(setup_val) = obj.get("setup") {
+        match setup_val {
+            Value::Null => settings.setup = None,
+            Value::String(s) if utf16_len(s) <= 8_000 && !s.contains('\0') => {
+                let trimmed = s.trim();
+                settings.setup = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            }
+            _ => {}
+        }
+    }
+    if let Some(mins) = obj.get("setupMinutes").and_then(json_safe_nonneg_u64)
+        && matches!(mins, 10 | 30 | 60)
+    {
+        settings.setup_minutes = mins;
+    }
+    if let Some(wait) = obj.get("waitForSetup").and_then(Value::as_bool) {
+        settings.wait_for_setup = wait;
+    }
+    if let Some(bots) = obj.get("botsOnCurrentBranch").and_then(Value::as_bool) {
+        settings.bots_on_current_branch = bots;
+    }
+    if let Some(repos_val) = obj.get("repositories") {
+        if repos_val.as_str() == Some("all") {
+            settings.repositories = Some(DefaultRepositoriesSetting::All);
+        } else if let Some(arr) = repos_val.as_array() {
+            let list: Vec<String> = arr
+                .iter()
+                .take(MAX_PROJECT_FOLDERS)
+                .filter_map(Value::as_str)
+                .filter(|s| {
+                    !s.is_empty()
+                        && utf16_len(s) <= MAX_PATH_U16
+                        && !has_control_char(s)
+                        && is_absolute_for_platform(s, is_windows)
+                })
+                .map(str::to_owned)
+                .collect();
+            settings.repositories = Some(DefaultRepositoriesSetting::List(list));
+        }
+    }
+    settings
+}
+
+fn read_sessions_bytes(profile: &Path) -> Result<Option<Vec<u8>>, &'static str> {
+    if !validate_profile_root(profile).map_err(|_| "request_failed")? {
+        return Ok(None);
+    }
+    let Some((path, meta)) =
+        probe_rel_entry(profile, &["state", "sessions.json"]).map_err(|_| "request_failed")?
+    else {
+        return Ok(None);
+    };
+    if !meta.is_file() || meta.len() > MAX_SESSIONS_JSON_BYTES as u64 {
+        return Err("request_failed");
+    }
+    let file = open_safe_regular_file(&path, &meta).map_err(|_| "request_failed")?;
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_SESSIONS_JSON_BYTES));
+    file.take((MAX_SESSIONS_JSON_BYTES as u64) + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| "request_failed")?;
+    if buf.len() > MAX_SESSIONS_JSON_BYTES {
+        return Err("request_failed");
+    }
+    Ok(Some(buf))
+}
+
+/// Atomically mutates the `worktree` object of every session in `state/sessions.json` whose
+/// `worktree.path` matches `worktree_path`, preserving all other fields and sessions verbatim.
+///
+/// Serializes against concurrent session management writes via `catalog::session_write_guard()`
+/// strictly around the read-modify-CAS-rename transaction. Never returns `Err("needs_host")`.
+pub(super) fn update_worktree_sessions<F>(
+    profile: &Path,
+    worktree_path: &str,
+    is_windows: bool,
+    cancel: Option<&AtomicBool>,
+    mut mutate: F,
+) -> Result<usize, &'static str>
+where
+    F: FnMut(&mut Map<String, Value>) -> Result<(), &'static str>,
+{
+    let _write_guard =
+        crate::desktop::catalog::session_write_guard().map_err(|_| "request_failed")?;
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err("cancelled");
+    }
+    let original = read_sessions_bytes(profile)?.ok_or("conflict")?;
+    let mut doc: Value = serde_json::from_slice(&original).map_err(|_| "request_failed")?;
+    let obj = doc.as_object_mut().ok_or("request_failed")?;
+    if obj.get("version").and_then(json_safe_nonneg_u64) != Some(SESSIONS_VERSION) {
+        return Err("request_failed");
+    }
+    let list = obj
+        .get_mut("sessions")
+        .and_then(Value::as_array_mut)
+        .ok_or("request_failed")?;
+
+    let mut matched = 0usize;
+    for item in list.iter_mut() {
+        let Some(rec) = item.as_object_mut() else {
+            continue;
+        };
+        let Some(wt) = rec.get_mut("worktree").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        let matches = wt
+            .get("path")
+            .and_then(Value::as_str)
+            .is_some_and(|p| !p.is_empty() && same_path(p, worktree_path, is_windows));
+        if matches {
+            mutate(wt)?;
+            matched += 1;
+        }
+    }
+    if matched == 0 {
+        return Err("conflict");
+    }
+
+    let next_bytes = serde_json::to_vec(&doc).map_err(|_| "request_failed")?;
+    if next_bytes.len() > MAX_SESSIONS_JSON_BYTES {
+        return Err("request_failed");
+    }
+
+    // Compare-and-swap against disk before renaming to avoid clobbering concurrent writes.
+    if read_sessions_bytes(profile)?.as_deref() != Some(original.as_slice()) {
+        return Err("conflict");
+    }
+    if next_bytes == original {
+        return Ok(matched);
+    }
+
+    let state_dir = profile.join("state");
+    let mut temp = tempfile::NamedTempFile::new_in(&state_dir).map_err(|_| "request_failed")?;
+    temp.write_all(&next_bytes)
+        .and_then(|_| temp.as_file().sync_all())
+        .map_err(|_| "request_failed")?;
+    temp.persist(state_dir.join("sessions.json"))
+        .map_err(|_| "request_failed")?;
+    Ok(matched)
 }
 
 // ---------------------------------------------------------------------------

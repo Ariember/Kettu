@@ -175,3 +175,18 @@ pub(super) fn sanitize_label(raw: &str, max_chars: usize) -> String {
     let (clean, _) = sanitize_worktree_text(raw, max_chars, 1, false);
     clean.split_whitespace().collect::<Vec<_>>().join(" ")
 }
+
+/// Last `count` lines of trimmed output, matching `lastLines` in `manager.ts`.
+pub(super) fn last_lines(text: &str, count: usize) -> String {
+    let trimmed = text.trim_end();
+    if trimmed.is_empty() || count == 0 {
+        return String::new();
+    }
+    let normalized = trimmed.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    if lines.len() <= count {
+        normalized
+    } else {
+        lines[lines.len() - count..].join("\n")
+    }
+}

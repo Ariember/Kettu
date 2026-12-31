@@ -15,5 +15,6 @@ pub mod send_recovery;
 pub mod transport;
 pub mod turn_dispatch;
 pub mod turn_lifecycle;
+pub mod worktree_fs;
 
 pub use search::{count_match_byte_spans, find_match_byte_spans, is_fast_foldable};

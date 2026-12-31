@@ -12,7 +12,8 @@ use crate::worktrees::{inside_root, is_symlink_or_junction, validate_platform};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
+use std::fs;
+pub(crate) use kettu_host_core::worktree_fs::copy_file_excl;
 use std::io;
 use std::path::Path;
 
@@ -463,31 +464,6 @@ fn is_symlink_privilege_error(err: &io::Error) -> bool {
         return true;
     }
     err.kind() == io::ErrorKind::PermissionDenied
-}
-
-/// Atomically creates `target` with `create_new(true)` (`O_EXCL` / `CREATE_NEW`) so existing files
-/// or symlinks at `target` are never overwritten or followed.
-pub(crate) fn copy_file_excl(source: &Path, target: &Path) -> io::Result<()> {
-    let mut src = fs::File::open(source)?;
-    let src_meta = src.metadata()?;
-    let mut dst = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(target)?;
-    if let Err(err) = io::copy(&mut src, &mut dst) {
-        drop(dst);
-        let _ = fs::remove_file(target);
-        return Err(err);
-    }
-    #[cfg(unix)]
-    {
-        let _ = dst.set_permissions(src_meta.permissions());
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = src_meta;
-    }
-    Ok(())
 }
 
 /// Ensures `rel` is a real directory strictly inside `ctx.worktree` one component at a time so a

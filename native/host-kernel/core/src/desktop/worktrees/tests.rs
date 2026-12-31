@@ -3,17 +3,65 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::Worktrees;
-use super::paths::{HOST_IS_WINDOWS, canonicalize_clean};
+use super::paths::{HOST_IS_WINDOWS, canonicalize_clean, same_path};
 use super::sanitize::sanitize_worktree_text;
+use super::{CreateWorktreeRequest, CreatedWorktree, Worktrees};
 
 const SECRET_TOKEN: &str = "sk-worktree-canary-secret-1234567890abcdef";
 const SECRET_GH: &str = "ghp_WorktreeSecretCanaryToken9876543210";
 const SECRET_NPM: &str = "npm_WorktreeSecretNpmToken1234567890";
+
+#[test]
+fn shared_project_entries_are_visible_without_overwriting_or_removing_sources() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("project");
+    let dst = dir.path().join("checkout");
+    fs::create_dir_all(src.join("docs")).unwrap();
+    fs::create_dir_all(src.join(".agents")).unwrap();
+    fs::create_dir_all(&dst).unwrap();
+    fs::write(src.join("docs/source.txt"), "source").unwrap();
+    fs::write(src.join(".agents/README"), "guide").unwrap();
+    fs::write(src.join("project.txt"), "original").unwrap();
+    fs::write(dst.join("project.txt"), "existing").unwrap();
+    let copies = super::layout::share_plain_entries(
+        src.to_str().unwrap(),
+        dst.to_str().unwrap(),
+        &[],
+        HOST_IS_WINDOWS,
+    )
+    .unwrap();
+    assert_eq!(copies.len(), 1);
+    assert_eq!(
+        fs::read_to_string(dst.join("project.txt")).unwrap(),
+        "existing"
+    );
+    assert_eq!(
+        fs::read_to_string(dst.join("docs/source.txt")).unwrap(),
+        "source"
+    );
+    fs::write(src.join("docs/source.txt"), "changed").unwrap();
+    assert_eq!(
+        fs::read_to_string(dst.join("docs/source.txt")).unwrap(),
+        "changed"
+    );
+    fs::write(dst.join(".agents/README"), "local").unwrap();
+    super::layout::remove_container_safely(dst.to_str().unwrap()).unwrap();
+    assert_eq!(
+        fs::read_to_string(src.join("docs/source.txt")).unwrap(),
+        "changed"
+    );
+    assert_eq!(
+        fs::read_to_string(src.join(".agents/README")).unwrap(),
+        "guide"
+    );
+}
 const SECRET_PASS: &str = "SuperSecretPass9988";
 const OTHER_SESSION_ID: &str = "sess-other-private-id-7741";
 
@@ -415,9 +463,9 @@ fn inspect_multi_repo_task_folder_hides_paths_and_mints_opaque_handles() {
         .unwrap()
         .to_owned();
 
-    // Valid new addRepository via opaque handle delegates cleanly before any side effect.
-    assert_eq!(
-        svc.service(
+    // Valid new addRepository via opaque handle executes locally and refreshes snapshot.
+    let added = svc
+        .service(
             &fx.profile,
             2,
             Some("sess-multi"),
@@ -426,12 +474,32 @@ fn inspect_multi_repo_task_folder_hides_paths_and_mints_opaque_handles() {
                 "version": already["version"],
                 "repoHandle": fresh_handle,
                 "base": "main",
-            })
-        ),
-        Err("needs_host")
+            }),
+        )
+        .expect("addRepository executes locally via opaque handle");
+    assert_eq!(added["kind"], "worktree");
+    assert_eq!(added["version"], 3);
+    assert_eq!(
+        added["worktree"]["repositories"].as_array().unwrap().len(),
+        2
     );
-    // Verify no side effect occurred in wt_root.
-    assert!(!wt_root.join("backend").exists());
+    assert!(
+        added["worktree"]["addableRepositories"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(wt_root.join("backend").is_dir());
+    assert!(wt_root.join("backend").join(".git").is_file());
+    let persisted: Value =
+        serde_json::from_slice(&fs::read(fx.profile.join("state/sessions.json")).unwrap()).unwrap();
+    assert_eq!(
+        persisted["sessions"][0]["worktree"]["repositories"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
 }
 
 #[test]
@@ -755,35 +823,23 @@ fn version_drift_detach_duplicate_guards_and_needs_host_boundaries() {
         ),
         Err("invalid_request")
     );
-    // With stopOthers: true -> delegates to host before any side effect.
-    assert_eq!(
-        svc.service(
-            &fx.profile,
-            1,
-            Some("s1"),
-            &json!({ "action": "remove", "version": v, "branch": "keep", "stopOthers": true })
-        ),
-        Err("needs_host")
+    // Running-sessions marker forces needs_host before any local mutation side effect.
+    fx.write_profile_json(
+        "state/running-sessions.json",
+        &json!({ "version": 1, "sessions": ["s1"] }),
     );
-    // Valid retrySetup / skipSetup on setup-failed worktree -> needs_host before any side effect.
-    assert_eq!(
-        svc.service(
-            &fx.profile,
-            1,
-            Some("s1"),
-            &json!({ "action": "retrySetup", "version": v })
-        ),
-        Err("needs_host")
-    );
-    assert_eq!(
-        svc.service(
-            &fx.profile,
-            1,
-            Some("s1"),
-            &json!({ "action": "skipSetup", "version": v })
-        ),
-        Err("needs_host")
-    );
+    for action in [
+        json!({ "action": "remove", "version": v, "branch": "keep", "stopOthers": true }),
+        json!({ "action": "retrySetup", "version": v }),
+        json!({ "action": "skipSetup", "version": v }),
+    ] {
+        assert_eq!(
+            svc.service(&fx.profile, 1, Some("s1"), &action),
+            Err("needs_host"),
+            "action under active running-sessions: {action}"
+        );
+    }
+    fs::remove_file(fx.profile.join("state/running-sessions.json")).unwrap();
     // Worktree is completely untouched on disk.
     assert!(wt.exists());
 
@@ -1322,8 +1378,8 @@ fn resume_and_restore_round_trip_single_and_multi_repo_with_handles_and_checkout
     let mut restored = Worktrees::default();
     restored.restore(parsed_wire).expect("restore succeeds");
 
-    // Restored views support setupLog directly and hand off mutating ops via needs_host
-    // without losing views or reusing versions.
+    // Restored views support setupLog directly, preserve views on pre-mutation needs_host,
+    // and execute local mutations with restored opaque handles without reusing versions.
     let log = restored
         .service(
             &fx.profile,
@@ -1334,6 +1390,11 @@ fn resume_and_restore_round_trip_single_and_multi_repo_with_handles_and_checkout
         .unwrap();
     assert_eq!(log["version"], 1);
 
+    // Pre-mutation needs_host (active running sessions) keeps restored views intact for re-export.
+    fx.write_profile_json(
+        "state/running-sessions.json",
+        &json!({ "version": 1, "sessions": ["s-multi"] }),
+    );
     for action in [
         json!({ "action": "retrySetup", "version": 1 }),
         json!({ "action": "skipSetup", "version": 1 }),
@@ -1346,22 +1407,42 @@ fn resume_and_restore_round_trip_single_and_multi_repo_with_handles_and_checkout
             "action: {action}"
         );
     }
+    fs::remove_file(fx.profile.join("state/running-sessions.json")).unwrap();
 
     // View survives needs_host so broker can re-export it to Node.
     let re_exported = restored.resume().expect("re-exported after needs_host");
     assert_eq!(re_exported["nextVersion"], 3);
     assert_eq!(re_exported["views"].as_array().unwrap().len(), 2);
 
-    // Row 20 remains independently valid and next inspect allocates version 3.
+    // Restored opaque handle executes addRepository locally and bumps version to 3.
+    let added_from_restored = restored
+        .service(
+            &fx.profile,
+            10,
+            Some("s-multi"),
+            &json!({ "action": "addRepository", "version": 1, "repoHandle": backend_handle }),
+        )
+        .expect("restored handle executes addRepository locally");
+    assert_eq!(added_from_restored["version"], 3);
     assert_eq!(
-        restored.service(
+        added_from_restored["worktree"]["repositories"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(wt_root.join("backend").is_dir());
+
+    // Row 20 remains independently valid and next inspect allocates version 4.
+    let det_log = restored
+        .service(
             &fx.profile,
             20,
             Some("s-det"),
-            &json!({ "action": "remove", "version": det_insp["version"], "branch": "keep" }),
-        ),
-        Err("needs_host")
-    );
+            &json!({ "action": "setupLog", "version": det_insp["version"] }),
+        )
+        .unwrap();
+    assert_eq!(det_log["version"], 2);
     let next_insp = restored
         .service(
             &fx.profile,
@@ -1370,7 +1451,7 @@ fn resume_and_restore_round_trip_single_and_multi_repo_with_handles_and_checkout
             &json!({ "action": "inspect" }),
         )
         .unwrap();
-    assert_eq!(next_insp["version"], 3);
+    assert_eq!(next_insp["version"], 4);
 }
 
 #[test]
@@ -1730,4 +1811,1639 @@ fn resume_bounds_never_truncate_others_and_cap_total_bytes() {
     restored
         .restore(exported)
         .expect("bounded export always restores cleanly");
+}
+
+fn read_profile_json(profile: &Path, rel: &str) -> Value {
+    let bytes = fs::read(profile.join(rel)).expect("read profile json");
+    serde_json::from_slice(&bytes).expect("parse profile json")
+}
+
+#[test]
+fn retry_setup_copies_local_files_streams_redacted_log_handles_failure_and_timeout() {
+    let fx = Fixture::new();
+    let (repo, base_oid) = fx.init_repo("repo");
+    fs::write(repo.join(".worktreeinclude"), ".env.local\nREADME.md\n").unwrap();
+    fs::write(repo.join(".env.local"), "LOCAL_FLAG=1\n").unwrap();
+    fs::write(repo.join("extra.local"), "EXTRA_COPY=2\n").unwrap();
+    let wt = fx.add_worktree(&repo, "repo-worktrees/setup-ok", "kettu/setup-ok");
+
+    #[cfg(windows)]
+    let ok_cmd = format!("echo NPM_TOKEN={SECRET_NPM} & echo SETUP_DONE_OK");
+    #[cfg(not(windows))]
+    let ok_cmd = format!("echo NPM_TOKEN={SECRET_NPM} && echo SETUP_DONE_OK");
+
+    let mut project = make_project(&repo, "Repo");
+    project["worktree"] = json!({
+        "copy": ["extra.local"],
+        "setup": ok_cmd,
+        "setupMinutes": 10,
+    });
+    fx.write_profile_json(
+        "state/projects.json",
+        &json!({ "version": 1, "projects": [project] }),
+    );
+    fx.write_profile_json(
+        "state/sessions.json",
+        &json!({
+            "version": 1,
+            "sessions": [
+                make_session("s1", &repo, Some("Setup Ok"), Some(json!({
+                    "path": wt.to_string_lossy(),
+                    "branch": "kettu/setup-ok",
+                    "base": "main",
+                    "baseOid": base_oid,
+                    "pending": true,
+                }))),
+                make_session("s2", &repo, Some("Peer"), Some(json!({
+                    "path": wt.to_string_lossy(),
+                    "branch": "kettu/setup-ok",
+                    "base": "main",
+                    "baseOid": base_oid,
+                    "pending": true,
+                }))),
+            ]
+        }),
+    );
+
+    let mut svc = Worktrees::default();
+    let before = svc
+        .service(&fx.profile, 1, Some("s1"), &json!({ "action": "inspect" }))
+        .unwrap();
+    assert_eq!(before["worktree"]["state"], "setup-failed");
+
+    let retried = svc
+        .service(
+            &fx.profile,
+            1,
+            Some("s1"),
+            &json!({ "action": "retrySetup", "version": before["version"] }),
+        )
+        .expect("retrySetup runs locally");
+    assert_eq!(retried["kind"], "worktree");
+    assert!(svc.wait_for_setup(&wt.to_string_lossy(), Duration::from_secs(10)));
+
+    // Untracked `.worktreeinclude` and `copy` files were copied; tracked README.md untouched.
+    assert_eq!(
+        fs::read_to_string(wt.join(".env.local")).unwrap(),
+        "LOCAL_FLAG=1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("extra.local")).unwrap(),
+        "EXTRA_COPY=2\n"
+    );
+
+    let after = svc
+        .service(&fx.profile, 1, Some("s1"), &json!({ "action": "inspect" }))
+        .unwrap();
+    assert_eq!(after["worktree"]["state"], "ready");
+    assert_eq!(after["worktree"]["failure"], Value::Null);
+
+    // Both sharing sessions had `pending` cleared in sessions.json.
+    let stored = read_profile_json(&fx.profile, "state/sessions.json");
+    assert!(stored["sessions"][0]["worktree"].get("pending").is_none());
+    assert!(stored["sessions"][1]["worktree"].get("pending").is_none());
+
+    // Setup log captured command output and redacted secrets.
+    let log = svc
+        .service(
+            &fx.profile,
+            1,
+            Some("s1"),
+            &json!({ "action": "setupLog", "version": after["version"] }),
+        )
+        .unwrap();
+    let log_text = log["log"].as_str().unwrap();
+    assert!(log_text.contains("SETUP_DONE_OK"), "log: {log_text}");
+    assert!(!log_text.contains(SECRET_NPM), "secret leaked: {log_text}");
+
+    // Failing command records exitCode and redacted tail, leaving `pending: true`.
+    #[cfg(windows)]
+    let fail_cmd = format!("echo --token {SECRET_TOKEN} 1>&2 & echo FAIL_MARKER 1>&2 & exit /b 7");
+    #[cfg(not(windows))]
+    let fail_cmd = format!("echo \"--token {SECRET_TOKEN}\" >&2; echo FAIL_MARKER >&2; exit 7");
+
+    let mut fail_proj = make_project(&repo, "Repo");
+    fail_proj["worktree"] = json!({ "setup": fail_cmd, "setupMinutes": 10 });
+    fx.write_profile_json(
+        "state/projects.json",
+        &json!({ "version": 1, "projects": [fail_proj] }),
+    );
+    fx.write_profile_json(
+        "state/sessions.json",
+        &json!({
+            "version": 1,
+            "sessions": [make_session("s1", &repo, Some("Fail"), Some(json!({
+                "path": wt.to_string_lossy(),
+                "branch": "kettu/setup-ok",
+                "base": "main",
+                "baseOid": base_oid,
+                "pending": true,
+            })))]
+        }),
+    );
+
+    let fail_insp = svc
+        .service(&fx.profile, 1, Some("s1"), &json!({ "action": "inspect" }))
+        .unwrap();
+    let _ = svc
+        .service(
+            &fx.profile,
+            1,
+            Some("s1"),
+            &json!({ "action": "retrySetup", "version": fail_insp["version"] }),
+        )
+        .unwrap();
+    assert!(svc.wait_for_setup(&wt.to_string_lossy(), Duration::from_secs(10)));
+
+    let failed = svc
+        .service(&fx.profile, 1, Some("s1"), &json!({ "action": "inspect" }))
+        .unwrap();
+    assert_eq!(failed["worktree"]["state"], "setup-failed");
+    assert_eq!(failed["worktree"]["failure"]["stage"], "setup");
+    assert_eq!(failed["worktree"]["failure"]["exitCode"], 7);
+    let fail_msg = failed["worktree"]["failure"]["message"].as_str().unwrap();
+    assert!(fail_msg.contains("FAIL_MARKER"), "msg: {fail_msg}");
+    assert!(
+        !fail_msg.contains(SECRET_TOKEN),
+        "secret leaked: {fail_msg}"
+    );
+
+    // Timed-out command terminates process tree cleanly and reports failure.
+    #[cfg(windows)]
+    let slow_cmd = "ping -n 10 127.0.0.1 >nul";
+    #[cfg(not(windows))]
+    let slow_cmd = "sleep 10";
+
+    let mut slow_proj = make_project(&repo, "Repo");
+    slow_proj["worktree"] = json!({ "setup": slow_cmd, "setupMinutes": 10 });
+    fx.write_profile_json(
+        "state/projects.json",
+        &json!({ "version": 1, "projects": [slow_proj] }),
+    );
+    svc.set_test_setup_timeout(Duration::from_millis(150));
+    let _ = svc
+        .service(
+            &fx.profile,
+            1,
+            Some("s1"),
+            &json!({ "action": "retrySetup", "version": failed["version"] }),
+        )
+        .unwrap();
+    assert!(svc.wait_for_setup(&wt.to_string_lossy(), Duration::from_secs(10)));
+    let timed = svc
+        .service(&fx.profile, 1, Some("s1"), &json!({ "action": "inspect" }))
+        .unwrap();
+    assert_eq!(timed["worktree"]["state"], "setup-failed");
+    assert!(
+        timed["worktree"]["failure"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("timed out")
+    );
+}
+
+#[test]
+fn skip_setup_cancels_running_process_and_clears_pending_across_sessions() {
+    let fx = Fixture::new();
+    let (repo, base_oid) = fx.init_repo("repo");
+    let wt = fx.add_worktree(&repo, "repo-worktrees/skip-me", "kettu/skip-me");
+
+    #[cfg(windows)]
+    let slow_cmd = "echo RUNNING_SETUP_NOW & ping -n 10 127.0.0.1 >nul";
+    #[cfg(not(windows))]
+    let slow_cmd = "echo RUNNING_SETUP_NOW; sleep 10";
+
+    let mut project = make_project(&repo, "Repo");
+    project["worktree"] = json!({ "setup": slow_cmd, "setupMinutes": 10 });
+    fx.write_profile_json(
+        "state/projects.json",
+        &json!({ "version": 1, "projects": [project] }),
+    );
+    let wt_json = json!({
+        "path": wt.to_string_lossy(),
+        "branch": "kettu/skip-me",
+        "base": "main",
+        "baseOid": base_oid,
+        "pending": true,
+    });
+    fx.write_profile_json(
+        "state/sessions.json",
+        &json!({
+            "version": 1,
+            "sessions": [
+                make_session("s1", &repo, Some("Skip 1"), Some(wt_json.clone())),
+                make_session("s2", &repo, Some("Skip 2"), Some(wt_json)),
+            ]
+        }),
+    );
+
+    let mut svc = Worktrees::default();
+    let insp = svc
+        .service(&fx.profile, 1, Some("s1"), &json!({ "action": "inspect" }))
+        .unwrap();
+    let running = svc
+        .service(
+            &fx.profile,
+            1,
+            Some("s1"),
+            &json!({ "action": "retrySetup", "version": insp["version"] }),
+        )
+        .unwrap();
+    assert_eq!(running["worktree"]["state"], "setup");
+    assert_eq!(running["worktree"]["canSkipSetup"], true);
+    assert_eq!(running["worktree"]["canRetrySetup"], false);
+    assert_eq!(running["worktree"]["canRemove"], false);
+    assert!(svc.has_active_setup());
+
+    // Live setupLog reads directly without needs_host while setup is running.
+    let live_log = svc
+        .service(
+            &fx.profile,
+            1,
+            Some("s1"),
+            &json!({ "action": "setupLog", "version": running["version"] }),
+        )
+        .expect("live setupLog works locally");
+    assert_eq!(live_log["version"], running["version"]);
+
+    // skipSetup cancels the running process tree and marks all sharing sessions ready.
+    let skipped = svc
+        .service(
+            &fx.profile,
+            1,
+            Some("s1"),
+            &json!({ "action": "skipSetup", "version": running["version"] }),
+        )
+        .expect("skipSetup stops running setup and transitions to ready");
+    assert_eq!(skipped["worktree"]["state"], "ready");
+    assert!(!svc.has_active_setup());
+
+    let stored = read_profile_json(&fx.profile, "state/sessions.json");
+    assert!(stored["sessions"][0]["worktree"].get("pending").is_none());
+    assert!(stored["sessions"][1]["worktree"].get("pending").is_none());
+}
+
+#[test]
+fn remove_single_repo_handles_keep_delete_protects_current_and_unmerged_and_saves_commits() {
+    let fx = Fixture::new();
+    let (repo, base_oid) = fx.init_repo("repo");
+
+    // 1. Clean merged worktree with branch: "delete" -> state: "gone", branch deleted.
+    let wt_merged = fx.add_worktree(&repo, "repo-worktrees/merged", "kettu/merged");
+    fx.write_profile_json(
+        "state/sessions.json",
+        &json!({
+            "version": 1,
+            "sessions": [make_session("s-merged", &repo, Some("Merged"), Some(json!({
+                "path": wt_merged.to_string_lossy(),
+                "branch": "kettu/merged",
+                "base": "main",
+                "baseOid": base_oid,
+            })))]
+        }),
+    );
+
+    let mut svc = Worktrees::default();
+    let insp = svc
+        .service(
+            &fx.profile,
+            1,
+            Some("s-merged"),
+            &json!({ "action": "inspect" }),
+        )
+        .unwrap();
+    let removed = svc
+        .service(
+            &fx.profile,
+            1,
+            Some("s-merged"),
+            &json!({ "action": "remove", "version": insp["version"], "branch": "delete" }),
+        )
+        .expect("remove merged worktree");
+    assert_eq!(removed["kind"], "removed");
+    assert_eq!(removed["state"], "gone");
+    assert_eq!(removed["deletedBranch"], true);
+    assert_eq!(removed["keptReasons"], json!([]));
+    assert!(!wt_merged.exists());
+    assert!(
+        run_git(&repo, &["branch", "--list", "kettu/merged"])
+            .trim()
+            .is_empty()
+    );
+    let stored = read_profile_json(&fx.profile, "state/sessions.json");
+    assert_eq!(stored["sessions"][0]["worktree"]["removed"], "branch");
+
+    // 2. Dirty drift after inspect -> conflict without deleting worktree.
+    let wt_drift = fx.add_worktree(&repo, "repo-worktrees/drift", "kettu/drift");
+    fx.write_profile_json(
+        "state/sessions.json",
+        &json!({
+            "version": 1,
+            "sessions": [make_session("s-drift", &repo, Some("Drift"), Some(json!({
+                "path": wt_drift.to_string_lossy(),
+                "branch": "kettu/drift",
+                "base": "main",
+                "baseOid": base_oid,
+            })))]
+        }),
+    );
+    let drift_insp = svc
+        .service(
+            &fx.profile,
+            2,
+            Some("s-drift"),
+            &json!({ "action": "inspect" }),
+        )
+        .unwrap();
+    fs::write(wt_drift.join("late.txt"), "new dirty file\n").unwrap();
+    assert_eq!(
+        svc.service(
+            &fx.profile,
+            2,
+            Some("s-drift"),
+            &json!({ "action": "remove", "version": drift_insp["version"], "branch": "keep" }),
+        ),
+        Err("conflict")
+    );
+    assert!(wt_drift.exists());
+
+    // 3. Unmerged commits with branch: "delete" -> removes worktree, PROTECTS unmerged branch.
+    let wt_unmerged = fx.add_worktree(&repo, "repo-worktrees/unmerged", "kettu/unmerged");
+    fs::write(wt_unmerged.join("work.txt"), "precious\n").unwrap();
+    run_git(&wt_unmerged, &["add", "work.txt"]);
+    run_git(&wt_unmerged, &["commit", "-m", "unmerged work"]);
+    fx.write_profile_json(
+        "state/sessions.json",
+        &json!({
+            "version": 1,
+            "sessions": [make_session("s-unmerged", &repo, Some("Unmerged"), Some(json!({
+                "path": wt_unmerged.to_string_lossy(),
+                "branch": "kettu/unmerged",
+                "base": "main",
+                "baseOid": base_oid,
+            })))]
+        }),
+    );
+    let unmerged_insp = svc
+        .service(
+            &fx.profile,
+            3,
+            Some("s-unmerged"),
+            &json!({ "action": "inspect" }),
+        )
+        .unwrap();
+    let unmerged_rem = svc
+        .service(
+            &fx.profile,
+            3,
+            Some("s-unmerged"),
+            &json!({ "action": "remove", "version": unmerged_insp["version"], "branch": "delete" }),
+        )
+        .unwrap();
+    assert_eq!(unmerged_rem["state"], "removed");
+    assert_eq!(unmerged_rem["deletedBranch"], false);
+    assert!(!wt_unmerged.exists());
+    assert!(
+        !run_git(&repo, &["branch", "--list", "kettu/unmerged"])
+            .trim()
+            .is_empty()
+    );
+
+    // 4. Detached unsaved commit is preserved under refs/kettu/removed/* before removal.
+    let wt_det = fx.add_worktree(&repo, "repo-worktrees/detached", "kettu/detached");
+    run_git(&wt_det, &["checkout", "--detach", "HEAD"]);
+    fs::write(wt_det.join("saved.txt"), "keep me\n").unwrap();
+    run_git(&wt_det, &["add", "saved.txt"]);
+    run_git(&wt_det, &["commit", "-m", "detached commit"]);
+    let loose_oid = run_git(&wt_det, &["rev-parse", "HEAD"]).trim().to_owned();
+    fx.write_profile_json(
+        "state/sessions.json",
+        &json!({
+            "version": 1,
+            "sessions": [make_session("s-det", &repo, Some("Det"), Some(json!({
+                "path": wt_det.to_string_lossy(),
+                "branch": "kettu/detached",
+                "base": "main",
+                "baseOid": base_oid,
+            })))]
+        }),
+    );
+    let det_insp = svc
+        .service(
+            &fx.profile,
+            4,
+            Some("s-det"),
+            &json!({ "action": "inspect" }),
+        )
+        .unwrap();
+    let det_rem = svc
+        .service(
+            &fx.profile,
+            4,
+            Some("s-det"),
+            &json!({ "action": "remove", "version": det_insp["version"], "branch": "delete" }),
+        )
+        .unwrap();
+    assert_eq!(det_rem["kind"], "removed");
+    let saved_refs = run_git(&repo, &["for-each-ref", "refs/kettu/removed/"]);
+    assert!(
+        saved_refs.contains(&loose_oid),
+        "expected detached commit {loose_oid} in refs/kettu/removed/, got: {saved_refs}"
+    );
+
+    // 5. Missing worktree whose branch is currently checked out in main repo protects current branch.
+    let wt_cur = fx.add_worktree(&repo, "repo-worktrees/current", "kettu/current");
+    fs::remove_dir_all(&wt_cur).unwrap();
+    run_git(&repo, &["worktree", "prune"]);
+    run_git(&repo, &["checkout", "kettu/current"]);
+    fx.write_profile_json(
+        "state/sessions.json",
+        &json!({
+            "version": 1,
+            "sessions": [make_session("s-cur", &repo, Some("Cur"), Some(json!({
+                "path": wt_cur.to_string_lossy(),
+                "branch": "kettu/current",
+                "base": "main",
+                "baseOid": base_oid,
+            })))]
+        }),
+    );
+    let cur_insp = svc
+        .service(
+            &fx.profile,
+            5,
+            Some("s-cur"),
+            &json!({ "action": "inspect" }),
+        )
+        .unwrap();
+    let cur_rem = svc
+        .service(
+            &fx.profile,
+            5,
+            Some("s-cur"),
+            &json!({ "action": "remove", "version": cur_insp["version"], "branch": "delete" }),
+        )
+        .unwrap();
+    assert_eq!(cur_rem["state"], "removed");
+    assert_eq!(cur_rem["deletedBranch"], false);
+    assert_eq!(
+        run_git(&repo, &["symbolic-ref", "--short", "HEAD"]).trim(),
+        "kettu/current"
+    );
+}
+
+#[test]
+fn remove_multi_repo_keeps_dirty_repo_and_removes_clean_repo_then_finishes_cleanly() {
+    let fx = Fixture::new();
+    let workspace = fx.root.join("workspace");
+    let (frontend, f_oid) = fx.init_repo("workspace/frontend");
+    let (backend, b_oid) = fx.init_repo("workspace/backend");
+
+    let wt_root = fx.root.join("workspace-worktrees/multi-clean");
+    let wt_frontend = fx.add_worktree(
+        &frontend,
+        "workspace-worktrees/multi-clean/frontend",
+        "kettu/multi-clean",
+    );
+    let wt_backend = fx.add_worktree(
+        &backend,
+        "workspace-worktrees/multi-clean/backend",
+        "kettu/multi-clean",
+    );
+    // Make backend dirty so only frontend is removed on first pass.
+    fs::write(wt_backend.join("wip.txt"), "dirty\n").unwrap();
+
+    fx.write_profile_json(
+        "state/projects.json",
+        &json!({ "version": 1, "projects": [make_project(&workspace, "Workspace")] }),
+    );
+    fx.write_profile_json(
+        "state/sessions.json",
+        &json!({
+            "version": 1,
+            "sessions": [make_session("s-multi", &workspace, Some("Multi"), Some(json!({
+                "path": wt_root.to_string_lossy(),
+                "branch": "kettu/multi-clean",
+                "base": "main",
+                "baseOid": f_oid,
+                "repositories": [
+                    {
+                        "repo": frontend.to_string_lossy(),
+                        "path": wt_frontend.to_string_lossy(),
+                        "base": "main",
+                        "baseOid": f_oid,
+                    },
+                    {
+                        "repo": backend.to_string_lossy(),
+                        "path": wt_backend.to_string_lossy(),
+                        "base": "main",
+                        "baseOid": b_oid,
+                    },
+                ]
+            })))]
+        }),
+    );
+
+    let mut svc = Worktrees::default();
+    let insp = svc
+        .service(
+            &fx.profile,
+            1,
+            Some("s-multi"),
+            &json!({ "action": "inspect" }),
+        )
+        .unwrap();
+    let partial = svc
+        .service(
+            &fx.profile,
+            1,
+            Some("s-multi"),
+            &json!({ "action": "remove", "version": insp["version"], "branch": "delete" }),
+        )
+        .expect("partial multi-repo removal");
+    assert_eq!(partial["kind"], "removed");
+    assert_eq!(partial["state"], "ready");
+    assert_eq!(partial["deletedBranch"], false);
+    let reasons = partial["keptReasons"].as_array().unwrap();
+    assert_eq!(reasons.len(), 1);
+    assert!(reasons[0].as_str().unwrap().contains("backend"));
+    assert!(!wt_frontend.exists());
+    assert!(wt_backend.exists());
+    assert!(wt_root.exists());
+
+    // Subsequent inspect reflects keptCount == 1 and only backend remaining.
+    let mid = svc
+        .service(
+            &fx.profile,
+            1,
+            Some("s-multi"),
+            &json!({ "action": "inspect" }),
+        )
+        .unwrap();
+    assert_eq!(mid["worktree"]["keptCount"], 1);
+    assert_eq!(mid["worktree"]["repositories"].as_array().unwrap().len(), 1);
+    assert_eq!(mid["worktree"]["repositories"][0]["name"], "backend");
+
+    // Clean backend, re-inspect, and finish removal -> container and branch both gone.
+    fs::remove_file(wt_backend.join("wip.txt")).unwrap();
+    let clean_insp = svc
+        .service(
+            &fx.profile,
+            1,
+            Some("s-multi"),
+            &json!({ "action": "inspect" }),
+        )
+        .unwrap();
+    let final_rem = svc
+        .service(
+            &fx.profile,
+            1,
+            Some("s-multi"),
+            &json!({ "action": "remove", "version": clean_insp["version"], "branch": "delete" }),
+        )
+        .expect("final multi-repo removal");
+    assert_eq!(final_rem["state"], "gone");
+    assert_eq!(final_rem["deletedBranch"], true);
+    assert!(!wt_root.exists());
+}
+
+#[test]
+fn add_repository_rolls_back_on_conflict_and_preserves_existing_branch() {
+    let fx = Fixture::new();
+    let workspace = fx.root.join("workspace");
+    let (frontend, f_oid) = fx.init_repo("workspace/frontend");
+    let (backend, _b_oid) = fx.init_repo("workspace/backend");
+    // Pre-create branch `kettu/rollback` in backend so `worktree add -b` fails.
+    run_git(&backend, &["branch", "kettu/rollback"]);
+
+    let wt_root = fx.root.join("workspace-worktrees/rollback");
+    let wt_frontend = fx.add_worktree(
+        &frontend,
+        "workspace-worktrees/rollback/frontend",
+        "kettu/rollback",
+    );
+
+    fx.write_profile_json(
+        "state/projects.json",
+        &json!({ "version": 1, "projects": [make_project(&workspace, "Workspace")] }),
+    );
+    fx.write_profile_json(
+        "state/sessions.json",
+        &json!({
+            "version": 1,
+            "sessions": [make_session("s-rb", &workspace, Some("Rollback"), Some(json!({
+                "path": wt_root.to_string_lossy(),
+                "branch": "kettu/rollback",
+                "base": "main",
+                "baseOid": f_oid,
+                "repositories": [
+                    {
+                        "repo": frontend.to_string_lossy(),
+                        "path": wt_frontend.to_string_lossy(),
+                        "base": "main",
+                        "baseOid": f_oid,
+                    }
+                ]
+            })))]
+        }),
+    );
+
+    let mut svc = Worktrees::default();
+    let insp = svc
+        .service(
+            &fx.profile,
+            1,
+            Some("s-rb"),
+            &json!({ "action": "inspect" }),
+        )
+        .unwrap();
+    let handle = insp["worktree"]["addableRepositories"][0]["handle"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Existing branch causes git worktree add to fail and roll back without deleting branch.
+    assert_eq!(
+        svc.service(
+            &fx.profile,
+            1,
+            Some("s-rb"),
+            &json!({ "action": "addRepository", "version": insp["version"], "repoHandle": handle }),
+        ),
+        Err("request_failed")
+    );
+    assert!(
+        !run_git(&backend, &["branch", "--list", "kettu/rollback"])
+            .trim()
+            .is_empty(),
+        "rollback must preserve pre-existing branch"
+    );
+    assert!(!wt_root.join("backend").exists());
+
+    // Remove the conflicting branch, place a non-empty file at target path -> conflict.
+    run_git(&backend, &["branch", "-D", "kettu/rollback"]);
+    fs::write(wt_root.join("backend"), "occupied\n").unwrap();
+    assert_eq!(
+        svc.service(
+            &fx.profile,
+            1,
+            Some("s-rb"),
+            &json!({ "action": "addRepository", "version": insp["version"], "repoHandle": handle }),
+        ),
+        Err("conflict")
+    );
+    assert_eq!(
+        fs::read_to_string(wt_root.join("backend")).unwrap(),
+        "occupied\n"
+    );
+}
+
+#[test]
+fn create_worktree_helper_handles_single_repo_multi_root_cancellation_and_suffixes() {
+    let fx = Fixture::new();
+    let workspace = fx.root.join("workspace");
+    let (frontend, _) = fx.init_repo("workspace/frontend");
+    fx.init_repo("workspace/backend");
+    fs::create_dir_all(workspace.join(".agents")).unwrap();
+    fs::write(workspace.join(".agents").join("rules.md"), "rule 1\n").unwrap();
+
+    let configured_root = fx.root.join("custom-worktrees");
+    fx.write_profile_json(
+        "settings.json",
+        &json!({
+            "version": 1,
+            "git": { "worktreeRoot": configured_root.to_string_lossy() }
+        }),
+    );
+    fx.write_profile_json(
+        "state/projects.json",
+        &json!({ "version": 1, "projects": [make_project(&workspace, "Workspace")] }),
+    );
+    fx.write_profile_json(
+        "state/sessions.json",
+        &json!({ "version": 1, "sessions": [] }),
+    );
+
+    let svc = Worktrees::default();
+
+    // 1. Pre-cancelled creation aborts without leaving folders or branches.
+    let cancel = AtomicBool::new(true);
+    assert_eq!(
+        svc.create_worktree(
+            &fx.profile,
+            &CreateWorktreeRequest {
+                project_path: frontend.to_string_lossy().into_owned(),
+                project_root: None,
+                base: Some("main".to_owned()),
+                branch: None,
+                repositories: None,
+                single_repository: true,
+                text: "cancelled task".to_owned(),
+                branch_type: None,
+                issue: None,
+            },
+            Some(&cancel),
+        ),
+        Err("request_failed")
+    );
+    assert!(
+        run_git(&frontend, &["branch", "--list", "kettu/cancelled-task"])
+            .trim()
+            .is_empty()
+    );
+
+    // 2. Single-repo creation + collision suffixing (-2).
+    let req_single = CreateWorktreeRequest {
+        project_path: frontend.to_string_lossy().into_owned(),
+        project_root: None,
+        base: Some("main".to_owned()),
+        branch: None,
+        repositories: None,
+        single_repository: true,
+        text: "Fix login flow".to_owned(),
+        branch_type: None,
+        issue: None,
+    };
+    let first = svc
+        .create_worktree(&fx.profile, &req_single, None)
+        .expect("create first single-repo worktree");
+    assert_eq!(first.branch, "kettu/fix-login-flow");
+    assert!(Path::new(&first.path).join(".git").is_file());
+    assert!(first.repositories.is_empty());
+    let first_val = first.to_session_value(false);
+    assert_eq!(first_val["branch"], "kettu/fix-login-flow");
+
+    let second = svc
+        .create_worktree(&fx.profile, &req_single, None)
+        .expect("create second single-repo worktree with suffix");
+    assert_eq!(second.branch, "kettu/fix-login-flow-2");
+    assert!(Path::new(&second.path).join(".git").is_file());
+
+    // 3. Multi-root task folder creation shares .agents with digest and checks out both repos.
+    let multi = svc
+        .create_worktree(
+            &fx.profile,
+            &CreateWorktreeRequest {
+                project_path: workspace.to_string_lossy().into_owned(),
+                project_root: Some(workspace.to_string_lossy().into_owned()),
+                base: Some("main".to_owned()),
+                branch: None,
+                repositories: None,
+                single_repository: false,
+                text: "Multi root feature".to_owned(),
+                branch_type: None,
+                issue: None,
+            },
+            None,
+        )
+        .expect("create multi-root task folder worktree");
+    assert_eq!(multi.branch, "kettu/multi-root-feature");
+    assert_eq!(multi.repositories.len(), 2);
+    assert_eq!(multi.agent_copies.len(), 1);
+    for entry in &multi.repositories {
+        assert!(Path::new(&entry.path).join(".git").is_file());
+    }
+    assert!(
+        Path::new(&multi.agent_copies[0].path)
+            .join("rules.md")
+            .is_file()
+    );
+}
+
+#[test]
+fn recovery_recreates_missing_worktree_and_prunes_stale_metadata() {
+    let fx = Fixture::new();
+    let (repo, base_oid) = fx.init_repo("repo");
+    fs::write(repo.join(".worktreeinclude"), ".env.local\n").unwrap();
+    fs::write(repo.join(".env.local"), "RECOVERED=1\n").unwrap();
+
+    let wt = fx.add_worktree(&repo, "repo-worktrees/recover", "kettu/recover");
+    fx.write_profile_json(
+        "state/sessions.json",
+        &json!({
+            "version": 1,
+            "sessions": [make_session("s-rec", &repo, Some("Recover"), Some(json!({
+                "path": wt.to_string_lossy(),
+                "branch": "kettu/recover",
+                "base": "main",
+                "baseOid": base_oid,
+                "removed": "worktree",
+            })))]
+        }),
+    );
+
+    // Delete checkout directory externally while keeping branch.
+    fs::remove_dir_all(&wt).unwrap();
+    assert!(!wt.exists());
+
+    let mut svc = Worktrees::default();
+    assert_eq!(svc.prune_missing_worktree(&fx.profile, "s-rec"), Ok(true));
+
+    // Recreate restores checkout, copies local files, and clears `removed` in sessions.json.
+    let rec = svc
+        .recreate_worktree(&fx.profile, "s-rec", None)
+        .expect("recreate missing worktree from branch");
+    assert_eq!(rec["recovered"], true);
+    assert!(wt.join(".git").is_file());
+    assert_eq!(
+        fs::read_to_string(wt.join(".env.local")).unwrap(),
+        "RECOVERED=1\n"
+    );
+
+    let insp = svc
+        .service(
+            &fx.profile,
+            1,
+            Some("s-rec"),
+            &json!({ "action": "inspect" }),
+        )
+        .unwrap();
+    assert_eq!(insp["worktree"]["state"], "ready");
+    assert_eq!(insp["worktree"]["exists"], true);
+
+    // `removed: "branch"` cannot be recreated from branch -> operation_restricted.
+    fx.write_profile_json(
+        "state/sessions.json",
+        &json!({
+            "version": 1,
+            "sessions": [make_session("s-gone", &repo, Some("Gone"), Some(json!({
+                "path": wt.to_string_lossy(),
+                "branch": "kettu/recover",
+                "base": "main",
+                "baseOid": base_oid,
+                "removed": "branch",
+            })))]
+        }),
+    );
+    assert_eq!(
+        svc.recreate_worktree(&fx.profile, "s-gone", None),
+        Err("operation_restricted")
+    );
+}
+
+#[test]
+fn on_setup_changed_fires_after_persistence_and_wait_for_setup_idle_does_not_cancel() {
+    let fx = Fixture::new();
+    let (repo, base_oid) = fx.init_repo("repo");
+    let wt = fx.add_worktree(&repo, "repo-worktrees/cb-ok", "kettu/cb-ok");
+    let marker = wt.join("ran-to-completion.txt");
+
+    #[cfg(windows)]
+    let ok_cmd = "ping -n 2 127.0.0.1 >nul & echo done > ran-to-completion.txt";
+    #[cfg(not(windows))]
+    let ok_cmd = "sleep 0.3 && printf done > ran-to-completion.txt";
+
+    let mut project = make_project(&repo, "Repo");
+    project["worktree"] = json!({ "setup": ok_cmd, "setupMinutes": 10 });
+    fx.write_profile_json(
+        "state/projects.json",
+        &json!({ "version": 1, "projects": [project] }),
+    );
+    fx.write_profile_json(
+        "state/sessions.json",
+        &json!({
+            "version": 1,
+            "sessions": [make_session("s-cb", &repo, Some("Callback"), Some(json!({
+                "path": wt.to_string_lossy(),
+                "branch": "kettu/cb-ok",
+                "base": "main",
+                "baseOid": base_oid,
+                "pending": true,
+            })))]
+        }),
+    );
+
+    let events: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_cb = Arc::clone(&events);
+    let profile_for_cb = fx.profile.clone();
+
+    let mut svc = Worktrees::default();
+    svc.on_setup_changed(move |wt_path| {
+        let stored = read_profile_json(&profile_for_cb, "state/sessions.json");
+        let pending_cleared = stored["sessions"][0]["worktree"].get("pending").is_none();
+        events_cb.lock().unwrap().push((wt_path, pending_cleared));
+    });
+
+    let before = svc
+        .service(
+            &fx.profile,
+            1,
+            Some("s-cb"),
+            &json!({ "action": "inspect" }),
+        )
+        .unwrap();
+    let started = svc
+        .service(
+            &fx.profile,
+            1,
+            Some("s-cb"),
+            &json!({ "action": "retrySetup", "version": before["version"] }),
+        )
+        .unwrap();
+    assert_eq!(started["worktree"]["state"], "setup");
+    assert!(svc.has_active_setup());
+
+    // Normal handoff waits for active setup without cancelling it.
+    svc.wait_for_setup_idle()
+        .expect("wait_for_setup_idle joins cleanly");
+    assert!(!svc.has_active_setup());
+    assert!(
+        marker.is_file(),
+        "setup script must finish naturally without cancellation"
+    );
+
+    let recorded = events.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1);
+    assert!(same_path(
+        &recorded[0].0,
+        &wt.to_string_lossy(),
+        HOST_IS_WINDOWS
+    ));
+    assert!(
+        recorded[0].1,
+        "sessions.json persistence must complete before on_setup_changed fires"
+    );
+
+    let after = svc
+        .service(
+            &fx.profile,
+            1,
+            Some("s-cb"),
+            &json!({ "action": "inspect" }),
+        )
+        .unwrap();
+    assert_eq!(after["worktree"]["state"], "ready");
+
+    // Failing setup also fires on_setup_changed with final setup-failed state.
+    #[cfg(windows)]
+    let fail_cmd = "echo boom 1>&2 & exit /b 5";
+    #[cfg(not(windows))]
+    let fail_cmd = "echo boom >&2; exit 5";
+
+    let mut fail_proj = make_project(&repo, "Repo");
+    fail_proj["worktree"] = json!({ "setup": fail_cmd, "setupMinutes": 10 });
+    fx.write_profile_json(
+        "state/projects.json",
+        &json!({ "version": 1, "projects": [fail_proj] }),
+    );
+    fx.write_profile_json(
+        "state/sessions.json",
+        &json!({
+            "version": 1,
+            "sessions": [make_session("s-cb", &repo, Some("Callback"), Some(json!({
+                "path": wt.to_string_lossy(),
+                "branch": "kettu/cb-ok",
+                "base": "main",
+                "baseOid": base_oid,
+                "pending": true,
+            })))]
+        }),
+    );
+
+    let fail_before = svc
+        .service(
+            &fx.profile,
+            1,
+            Some("s-cb"),
+            &json!({ "action": "inspect" }),
+        )
+        .unwrap();
+    let _ = svc
+        .service(
+            &fx.profile,
+            1,
+            Some("s-cb"),
+            &json!({ "action": "retrySetup", "version": fail_before["version"] }),
+        )
+        .unwrap();
+    svc.wait_for_setup_idle()
+        .expect("wait_for_setup_idle joins failed setup");
+
+    let recorded = events.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 2);
+    assert!(same_path(
+        &recorded[1].0,
+        &wt.to_string_lossy(),
+        HOST_IS_WINDOWS
+    ));
+    assert!(!recorded[1].1, "failed setup must keep pending: true");
+
+    // Synchronous completion without a setup command clears pending and fires callback.
+    let plain_proj = make_project(&repo, "Repo");
+    fx.write_profile_json(
+        "state/projects.json",
+        &json!({ "version": 1, "projects": [plain_proj] }),
+    );
+    assert_eq!(svc.prepare_worktree(&fx.profile, "s-cb"), Ok(true));
+    let recorded = events.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 3);
+    assert!(same_path(
+        &recorded[2].0,
+        &wt.to_string_lossy(),
+        HOST_IS_WINDOWS
+    ));
+    assert!(recorded[2].1);
+}
+
+#[test]
+fn cancellation_stop_setup_and_drop_kill_process_tree_without_firing_callback() {
+    let fx = Fixture::new();
+    let (repo, base_oid) = fx.init_repo("repo");
+    let wt = fx.add_worktree(&repo, "repo-worktrees/cancel-tree", "kettu/cancel-tree");
+    let sentinel = wt.join("should-never-exist.txt");
+
+    #[cfg(windows)]
+    let slow_cmd = "cmd /c \"ping -n 15 127.0.0.1 >nul & echo leaked > should-never-exist.txt\"";
+    #[cfg(not(windows))]
+    let slow_cmd = "sh -c 'sleep 15 && printf leaked > should-never-exist.txt'";
+
+    let mut project = make_project(&repo, "Repo");
+    project["worktree"] = json!({ "setup": slow_cmd, "setupMinutes": 10 });
+    fx.write_profile_json(
+        "state/projects.json",
+        &json!({ "version": 1, "projects": [project] }),
+    );
+    let write_pending = || {
+        fx.write_profile_json(
+            "state/sessions.json",
+            &json!({
+                "version": 1,
+                "sessions": [make_session("s-cancel", &repo, Some("Cancel"), Some(json!({
+                    "path": wt.to_string_lossy(),
+                    "branch": "kettu/cancel-tree",
+                    "base": "main",
+                    "baseOid": base_oid,
+                    "pending": true,
+                })))]
+            }),
+        );
+    };
+    write_pending();
+
+    let cb_count = Arc::new(AtomicUsize::new(0));
+
+    // 1. skipSetup cancels running process tree and never fires on_setup_changed.
+    {
+        let mut svc = Worktrees::default();
+        let count_ref = Arc::clone(&cb_count);
+        svc.on_setup_changed(move |_| {
+            count_ref.fetch_add(1, Ordering::SeqCst);
+        });
+        let insp = svc
+            .service(
+                &fx.profile,
+                1,
+                Some("s-cancel"),
+                &json!({ "action": "inspect" }),
+            )
+            .unwrap();
+        let running = svc
+            .service(
+                &fx.profile,
+                1,
+                Some("s-cancel"),
+                &json!({ "action": "retrySetup", "version": insp["version"] }),
+            )
+            .unwrap();
+        assert!(svc.has_active_setup());
+        let skipped = svc
+            .service(
+                &fx.profile,
+                1,
+                Some("s-cancel"),
+                &json!({ "action": "skipSetup", "version": running["version"] }),
+            )
+            .unwrap();
+        assert_eq!(skipped["worktree"]["state"], "ready");
+        assert!(!svc.has_active_setup());
+        assert_eq!(cb_count.load(Ordering::SeqCst), 0);
+
+        // 2. stop_setup cancels running job and clears active status without firing callback.
+        write_pending();
+        let insp2 = svc
+            .service(
+                &fx.profile,
+                1,
+                Some("s-cancel"),
+                &json!({ "action": "inspect" }),
+            )
+            .unwrap();
+        let _ = svc
+            .service(
+                &fx.profile,
+                1,
+                Some("s-cancel"),
+                &json!({ "action": "retrySetup", "version": insp2["version"] }),
+            )
+            .unwrap();
+        assert!(svc.has_active_setup());
+        svc.stop_setup(&wt.to_string_lossy());
+        assert!(!svc.has_active_setup());
+        assert_eq!(cb_count.load(Ordering::SeqCst), 0);
+
+        // 3. Drop kills active setup process tree promptly without firing callback.
+        let insp3 = svc
+            .service(
+                &fx.profile,
+                1,
+                Some("s-cancel"),
+                &json!({ "action": "inspect" }),
+            )
+            .unwrap();
+        let _ = svc
+            .service(
+                &fx.profile,
+                1,
+                Some("s-cancel"),
+                &json!({ "action": "retrySetup", "version": insp3["version"] }),
+            )
+            .unwrap();
+        assert!(svc.has_active_setup());
+    }
+
+    assert_eq!(cb_count.load(Ordering::SeqCst), 0);
+    assert!(
+        !sentinel.exists(),
+        "child process tree must be terminated on cancellation and Drop"
+    );
+}
+
+#[test]
+fn setup_completion_serializes_with_session_write_guard_without_clobbering_concurrent_writes() {
+    let fx = Fixture::new();
+    let (repo, base_oid) = fx.init_repo("repo");
+    let wt = fx.add_worktree(&repo, "repo-worktrees/guard-tx", "kettu/guard-tx");
+    let marker = wt.join("script-done.txt");
+
+    #[cfg(windows)]
+    let cmd = "echo ok > script-done.txt";
+    #[cfg(not(windows))]
+    let cmd = "printf ok > script-done.txt";
+
+    let mut project = make_project(&repo, "Repo");
+    project["worktree"] = json!({ "setup": cmd, "setupMinutes": 10 });
+    fx.write_profile_json(
+        "state/projects.json",
+        &json!({ "version": 1, "projects": [project] }),
+    );
+    fx.write_profile_json(
+        "state/sessions.json",
+        &json!({
+            "version": 1,
+            "sessions": [make_session("s-guard", &repo, Some("Initial Title"), Some(json!({
+                "path": wt.to_string_lossy(),
+                "branch": "kettu/guard-tx",
+                "base": "main",
+                "baseOid": base_oid,
+                "pending": true,
+            })))]
+        }),
+    );
+
+    let fired = Arc::new(AtomicUsize::new(0));
+    let fired_cb = Arc::clone(&fired);
+    let mut svc = Worktrees::default();
+    svc.on_setup_changed(move |_| {
+        fired_cb.fetch_add(1, Ordering::SeqCst);
+    });
+
+    let insp = svc
+        .service(
+            &fx.profile,
+            1,
+            Some("s-guard"),
+            &json!({ "action": "inspect" }),
+        )
+        .unwrap();
+
+    // Hold the shared session write guard across the script run to prove:
+    // (1) the script itself does not block on session_write_guard(),
+    // (2) persistence waits for the guard before editing sessions.json or firing callback,
+    // (3) concurrent session edits made under the guard are preserved verbatim.
+    let guard =
+        crate::desktop::catalog::session_write_guard().expect("acquire shared session_write_guard");
+
+    let _ = svc
+        .service(
+            &fx.profile,
+            1,
+            Some("s-guard"),
+            &json!({ "action": "retrySetup", "version": insp["version"] }),
+        )
+        .unwrap();
+
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while !marker.is_file() && Instant::now() < wait_deadline {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        marker.is_file(),
+        "setup script must execute without holding session_write_guard"
+    );
+
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(
+        fired.load(Ordering::SeqCst),
+        0,
+        "callback must not fire while session_write_guard is held"
+    );
+
+    // Simulate a concurrent session management edit under the same guard.
+    let mut sessions_doc = read_profile_json(&fx.profile, "state/sessions.json");
+    sessions_doc["sessions"][0]["customTitle"] = json!("Renamed Concurrently");
+    fx.write_profile_json("state/sessions.json", &sessions_doc);
+    drop(guard);
+
+    svc.wait_for_setup_idle()
+        .expect("setup finishes once session_write_guard is released");
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+
+    let final_doc = read_profile_json(&fx.profile, "state/sessions.json");
+    assert_eq!(
+        final_doc["sessions"][0]["customTitle"], "Renamed Concurrently",
+        "setup persistence must not overwrite concurrent session edits"
+    );
+    assert!(
+        final_doc["sessions"][0]["worktree"]
+            .get("pending")
+            .is_none(),
+        "setup persistence must clear pending after acquiring guard"
+    );
+
+    let after = svc
+        .service(
+            &fx.profile,
+            1,
+            Some("s-guard"),
+            &json!({ "action": "inspect" }),
+        )
+        .unwrap();
+    assert_eq!(after["worktree"]["state"], "ready");
+}
+
+#[test]
+fn rollback_creation_removes_untouched_and_refuses_touched_or_unsafe_worktrees() {
+    let fx = Fixture::new();
+    let workspace = fx.root.join("workspace");
+    let (frontend, f_oid) = fx.init_repo("workspace/frontend");
+    let (backend, _b_oid) = fx.init_repo("workspace/backend");
+    let subdir = frontend.join("packages").join("app");
+    fs::create_dir_all(&subdir).unwrap();
+    fs::write(subdir.join("index.txt"), "app\n").unwrap();
+    run_git(&frontend, &["add", "packages/app/index.txt"]);
+    run_git(&frontend, &["commit", "-m", "add subdir"]);
+
+    fs::create_dir_all(workspace.join(".agents")).unwrap();
+    fs::write(workspace.join(".agents").join("rules.md"), "rule\n").unwrap();
+
+    let configured_root = fx.root.join("rb-worktrees");
+    fx.write_profile_json(
+        "settings.json",
+        &json!({
+            "version": 1,
+            "git": { "worktreeRoot": configured_root.to_string_lossy() }
+        }),
+    );
+    fx.write_profile_json(
+        "state/projects.json",
+        &json!({ "version": 1, "projects": [make_project(&workspace, "Workspace")] }),
+    );
+    fx.write_profile_json(
+        "state/sessions.json",
+        &json!({ "version": 1, "sessions": [] }),
+    );
+
+    let svc = Worktrees::default();
+
+    // 1. Newly-created untouched single-repo worktree rolls back cleanly and is idempotent.
+    let created_single = svc
+        .create_worktree(
+            &fx.profile,
+            &CreateWorktreeRequest {
+                project_path: frontend.to_string_lossy().into_owned(),
+                project_root: None,
+                base: Some("main".to_owned()),
+                branch: None,
+                repositories: None,
+                single_repository: true,
+                text: "rollback single".to_owned(),
+                branch_type: None,
+                issue: None,
+            },
+            None,
+        )
+        .unwrap();
+    assert!(Path::new(&created_single.path).is_dir());
+    assert_eq!(
+        svc.rollback_creation(&frontend.to_string_lossy(), &created_single),
+        Ok(())
+    );
+    assert!(!Path::new(&created_single.path).exists());
+    assert!(
+        run_git(&frontend, &["branch", "--list", &created_single.branch])
+            .trim()
+            .is_empty()
+    );
+    assert_eq!(
+        svc.rollback_creation(&frontend.to_string_lossy(), &created_single),
+        Ok(())
+    );
+
+    // 2. Single-repo worktree created from a subdirectory (`cwd.is_some()`) rolls back cleanly.
+    let created_sub = svc
+        .create_worktree(
+            &fx.profile,
+            &CreateWorktreeRequest {
+                project_path: subdir.to_string_lossy().into_owned(),
+                project_root: None,
+                base: Some("main".to_owned()),
+                branch: None,
+                repositories: None,
+                single_repository: true,
+                text: "rollback subdir".to_owned(),
+                branch_type: None,
+                issue: None,
+            },
+            None,
+        )
+        .unwrap();
+    assert!(created_sub.cwd.is_some());
+    assert_eq!(
+        svc.rollback_creation(&subdir.to_string_lossy(), &created_sub),
+        Ok(())
+    );
+    assert!(!Path::new(&created_sub.path).exists());
+    assert!(
+        run_git(&frontend, &["branch", "--list", &created_sub.branch])
+            .trim()
+            .is_empty()
+    );
+
+    // 3. Multi-repo task folder with `.agents` copies rolls back cleanly when untouched.
+    let created_multi = svc
+        .create_worktree(
+            &fx.profile,
+            &CreateWorktreeRequest {
+                project_path: workspace.to_string_lossy().into_owned(),
+                project_root: Some(workspace.to_string_lossy().into_owned()),
+                base: Some("main".to_owned()),
+                branch: None,
+                repositories: None,
+                single_repository: false,
+                text: "rollback multi".to_owned(),
+                branch_type: None,
+                issue: None,
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(created_multi.repositories.len(), 2);
+    assert_eq!(created_multi.agent_copies.len(), 1);
+    assert_eq!(
+        svc.rollback_creation(&workspace.to_string_lossy(), &created_multi),
+        Ok(())
+    );
+    assert!(!Path::new(&created_multi.path).exists());
+    assert!(
+        run_git(&frontend, &["branch", "--list", &created_multi.branch])
+            .trim()
+            .is_empty()
+    );
+    assert!(
+        run_git(&backend, &["branch", "--list", &created_multi.branch])
+            .trim()
+            .is_empty()
+    );
+
+    // 4. Touched worktree (uncommitted file, new commit, switched branch) is refused with conflict.
+    let touched = svc
+        .create_worktree(
+            &fx.profile,
+            &CreateWorktreeRequest {
+                project_path: frontend.to_string_lossy().into_owned(),
+                project_root: None,
+                base: Some("main".to_owned()),
+                branch: None,
+                repositories: None,
+                single_repository: true,
+                text: "rollback touched".to_owned(),
+                branch_type: None,
+                issue: None,
+            },
+            None,
+        )
+        .unwrap();
+    let touched_dir = Path::new(&touched.path);
+
+    // 4a. Uncommitted file -> conflict, preserved.
+    fs::write(touched_dir.join("wip.txt"), "keep\n").unwrap();
+    assert_eq!(
+        svc.rollback_creation(&frontend.to_string_lossy(), &touched),
+        Err("conflict")
+    );
+    assert!(touched_dir.is_dir());
+
+    // 4b. Committed change -> conflict, preserved.
+    run_git(touched_dir, &["add", "wip.txt"]);
+    run_git(touched_dir, &["commit", "-m", "new work"]);
+    assert_eq!(
+        svc.rollback_creation(&frontend.to_string_lossy(), &touched),
+        Err("conflict")
+    );
+    assert!(touched_dir.is_dir());
+    assert!(
+        !run_git(&frontend, &["branch", "--list", &touched.branch])
+            .trim()
+            .is_empty()
+    );
+
+    // 4c. Switched branch inside worktree -> conflict, preserved.
+    let switched = svc
+        .create_worktree(
+            &fx.profile,
+            &CreateWorktreeRequest {
+                project_path: frontend.to_string_lossy().into_owned(),
+                project_root: None,
+                base: Some("main".to_owned()),
+                branch: None,
+                repositories: None,
+                single_repository: true,
+                text: "rollback switched".to_owned(),
+                branch_type: None,
+                issue: None,
+            },
+            None,
+        )
+        .unwrap();
+    run_git(Path::new(&switched.path), &["checkout", "--detach", "HEAD"]);
+    assert_eq!(
+        svc.rollback_creation(&frontend.to_string_lossy(), &switched),
+        Err("conflict")
+    );
+    assert!(Path::new(&switched.path).is_dir());
+
+    // 4d. Multi-repo with extra container file -> conflict, preserved.
+    let multi_dirty = svc
+        .create_worktree(
+            &fx.profile,
+            &CreateWorktreeRequest {
+                project_path: workspace.to_string_lossy().into_owned(),
+                project_root: Some(workspace.to_string_lossy().into_owned()),
+                base: Some("main".to_owned()),
+                branch: None,
+                repositories: None,
+                single_repository: false,
+                text: "rollback multi dirty".to_owned(),
+                branch_type: None,
+                issue: None,
+            },
+            None,
+        )
+        .unwrap();
+    fs::write(Path::new(&multi_dirty.path).join("extra.txt"), "keep\n").unwrap();
+    assert_eq!(
+        svc.rollback_creation(&workspace.to_string_lossy(), &multi_dirty),
+        Err("conflict")
+    );
+    assert!(Path::new(&multi_dirty.path).is_dir());
+
+    // 5. Invalid, forged, main-repo, and unregistered targets are rejected without needs_host.
+    let bogus_main = CreatedWorktree {
+        path: frontend.to_string_lossy().into_owned(),
+        cwd: None,
+        branch: "kettu/bogus".to_owned(),
+        base: "main".to_owned(),
+        base_oid: f_oid.clone(),
+        repositories: Vec::new(),
+        agent_copies: Vec::new(),
+    };
+    assert_eq!(
+        svc.rollback_creation(&frontend.to_string_lossy(), &bogus_main),
+        Err("operation_restricted")
+    );
+
+    let unrelated = fx.root.join("unrelated-dir");
+    fs::create_dir_all(&unrelated).unwrap();
+    let bogus_unregistered = CreatedWorktree {
+        path: unrelated.to_string_lossy().into_owned(),
+        cwd: None,
+        branch: "kettu/unregistered".to_owned(),
+        base: "main".to_owned(),
+        base_oid: f_oid.clone(),
+        repositories: Vec::new(),
+        agent_copies: Vec::new(),
+    };
+    assert_eq!(
+        svc.rollback_creation(&frontend.to_string_lossy(), &bogus_unregistered),
+        Err("conflict")
+    );
+    assert!(unrelated.is_dir());
+
+    let bogus_remote = CreatedWorktree {
+        path: "kettu-host:0123456789abcdef0123456789abcdef:/wt".to_owned(),
+        cwd: None,
+        branch: "kettu/remote".to_owned(),
+        base: "main".to_owned(),
+        base_oid: f_oid,
+        repositories: Vec::new(),
+        agent_copies: Vec::new(),
+    };
+    assert_eq!(
+        svc.rollback_creation(&frontend.to_string_lossy(), &bogus_remote),
+        Err("invalid_request")
+    );
+
+    // Unsafe repo config must return request_failed (never needs_host) during rollback.
+    let (unsafe_repo, unsafe_oid) = fx.init_repo("unsafe-repo");
+    let unsafe_wt = fx.add_worktree(&unsafe_repo, "unsafe-repo-worktrees/wt", "kettu/unsafe");
+    let cfg_path = unsafe_repo.join(".git").join("config");
+    let mut cfg = fs::read_to_string(&cfg_path).unwrap();
+    cfg.push_str("\n[filter \"evil\"]\n\tclean = echo pwn\n");
+    fs::write(&cfg_path, cfg).unwrap();
+    let unsafe_created = CreatedWorktree {
+        path: unsafe_wt.to_string_lossy().into_owned(),
+        cwd: None,
+        branch: "kettu/unsafe".to_owned(),
+        base: "main".to_owned(),
+        base_oid: unsafe_oid,
+        repositories: Vec::new(),
+        agent_copies: Vec::new(),
+    };
+    assert_eq!(
+        svc.rollback_creation(&unsafe_repo.to_string_lossy(), &unsafe_created),
+        Err("request_failed")
+    );
+    assert!(unsafe_wt.is_dir());
+}
+
+#[test]
+fn setup_command_only_runs_from_active_trusted_project_and_never_untrusted_input() {
+    let fx = Fixture::new();
+    let (repo, base_oid) = fx.init_repo("repo");
+    let wt = fx.add_worktree(&repo, "repo-worktrees/trusted", "kettu/trusted");
+    let marker = wt.join("should-not-run.txt");
+
+    #[cfg(windows)]
+    let cmd = "echo bad > should-not-run.txt";
+    #[cfg(not(windows))]
+    let cmd = "printf bad > should-not-run.txt";
+
+    // Archived project's setup command must not execute.
+    let mut archived_proj = make_project(&repo, "Repo");
+    archived_proj["archivedAt"] = json!(1_700_000_099_000u64);
+    archived_proj["worktree"] = json!({ "setup": cmd, "setupMinutes": 10 });
+    fx.write_profile_json(
+        "state/projects.json",
+        &json!({ "version": 1, "projects": [archived_proj] }),
+    );
+    fx.write_profile_json(
+        "state/sessions.json",
+        &json!({
+            "version": 1,
+            "sessions": [make_session("s-trust", &repo, Some("Trust"), Some(json!({
+                "path": wt.to_string_lossy(),
+                "branch": "kettu/trusted",
+                "base": "main",
+                "baseOid": base_oid,
+                "pending": true,
+            })))]
+        }),
+    );
+
+    let mut svc = Worktrees::default();
+    let insp = svc
+        .service(
+            &fx.profile,
+            1,
+            Some("s-trust"),
+            &json!({ "action": "inspect" }),
+        )
+        .unwrap();
+
+    // Free-form untrusted command fields are rejected before execution.
+    for payload in [
+        json!({ "action": "retrySetup", "version": insp["version"], "command": "echo hi" }),
+        json!({ "action": "retrySetup", "version": insp["version"], "setup": "echo hi" }),
+        json!({ "action": "skipSetup", "version": insp["version"], "command": "echo hi" }),
+    ] {
+        assert_eq!(
+            svc.service(&fx.profile, 1, Some("s-trust"), &payload),
+            Err("unexpected_field")
+        );
+    }
+
+    // Archived project falls back to default (no setup command) and clears pending without running cmd.
+    let retried = svc
+        .service(
+            &fx.profile,
+            1,
+            Some("s-trust"),
+            &json!({ "action": "retrySetup", "version": insp["version"] }),
+        )
+        .unwrap();
+    assert_eq!(retried["worktree"]["state"], "ready");
+    assert!(
+        !marker.exists(),
+        "archived project setup command must not run"
+    );
 }
