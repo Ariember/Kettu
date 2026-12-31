@@ -1,0 +1,395 @@
+use super::*;
+use crate::composer::{Submission, worktree::CreateWorktree};
+use kettu_host_core::desktop::worktrees::CreateWorktreeRequest;
+
+fn choice(selection: &Value, field: &str, requested: Option<&str>) -> ResultOf<Option<String>> {
+    let choices = if field == "mode" { "modes" } else { "models" };
+    let Some(value) = requested.or_else(|| selection[field].as_str()) else {
+        return Ok(None);
+    };
+    let listed = selection[choices]
+        .as_array()
+        .is_some_and(|list| list.iter().any(|option| option["id"] == value));
+    if !listed {
+        return Err("needs_host");
+    }
+    Ok(Some(value.to_owned()))
+}
+
+fn checked_prompt(submission: &Submission) -> ResultOf<&str> {
+    if submission.reply_card.is_some() || submission.text.trim_start().starts_with('/') {
+        return Err("needs_host");
+    }
+    let text = &submission.text;
+    if (submission.is_plain() && text.trim().is_empty())
+        || text.contains('\0')
+        || text.encode_utf16().count() > 256 * 1024
+    {
+        return Err("invalid_request");
+    }
+    Ok(text)
+}
+
+impl Local {
+    fn plan_turn(
+        &self,
+        profile: &Path,
+        agent: &str,
+        cwd: PathBuf,
+        upstream: Option<String>,
+        model: Option<String>,
+        mode: Option<String>,
+        effort: Option<String>,
+        submission: &Submission,
+    ) -> ResultOf<PlannedTurn> {
+        let text = checked_prompt(submission)?;
+        // Per-session Oinas tools require the authenticated MCP grant. Never
+        // silently omit them or replace a configured provider with a CLI default.
+        if !self
+            .raw
+            .pointer("/desktopPreferences/builtin/off")
+            .and_then(Value::as_array)
+            .is_some_and(|off| off.iter().any(|id| id == agent))
+            || self.raw["managedSkills"]["skills"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        {
+            return Err("needs_host");
+        }
+        let (program, args) = agents::launch_local(
+            profile,
+            &self.registered_agents(),
+            agent,
+            mode.as_deref(),
+            upstream.as_deref(),
+        )?;
+        let mcp_servers = runtime::mcp::servers(profile, &self.raw, agent, &cwd)?;
+        let (submission, mut media) = if submission.is_plain() {
+            (None, runtime::attachments::Attachments::default())
+        } else {
+            let input = serde_json::to_value(submission).map_err(|_| "invalid_request")?;
+            let content = kettu_host_core::desktop::management::turn::user_content(&input)?;
+            let media = runtime::attachments::prepare(profile, &cwd, &input)?;
+            if agent != "codex"
+                && (media.images.len() > 16 || media.files.iter().any(|path| path.is_dir()))
+            {
+                return Err("needs_host");
+            }
+            (Some(content), media)
+        };
+        let turn = Turn {
+            agent: agent.to_owned(),
+            program,
+            args,
+            cwd,
+            resume: upstream,
+            model,
+            mode,
+            effort,
+            text: text.to_owned(),
+            files: std::mem::take(&mut media.files),
+            images: std::mem::take(&mut media.images),
+            mcp_servers,
+        };
+        if !turn.supports() {
+            return Err("needs_host");
+        }
+        Ok(PlannedTurn {
+            turn,
+            submission,
+            media,
+        })
+    }
+
+    pub(super) fn prompt(
+        &mut self,
+        profile: &Path,
+        resume: &Resume,
+        command: &CommandLine,
+        responses: &Sender<Event>,
+    ) -> ResultOf<()> {
+        let Request::Prompt { text } = &command.request else {
+            return Err("invalid_request");
+        };
+        let id = command.id;
+        let session = resume.bound(id).ok_or("needs_host")?;
+        let epoch = resume.rows[&id.to_string()]["epoch"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or("invalid_session_id")?;
+        let writer = Writer::open(profile, session)?;
+        let turn = self.plan_turn(
+            profile,
+            &writer.agent,
+            writer.cwd.clone(),
+            writer.resume.clone(),
+            writer.model.clone(),
+            writer.mode.clone(),
+            writer.effort.clone(),
+            text,
+        )?;
+        let base = if let Some(&count) = self.lengths.get(&id) {
+            count
+        } else {
+            let page = history::open_with_cursor(profile, id, u64::from(epoch), session)?;
+            for response in self.replay(id, page).ok_or("needs_host")? {
+                emit(responses, response)?;
+            }
+            *self.lengths.get(&id).ok_or("snapshot_failed")?
+        };
+        self.turns
+            .start(
+                writer,
+                turn,
+                id,
+                epoch,
+                session,
+                base,
+                self.older.contains_key(&id),
+                None,
+                resume,
+                responses,
+            )
+            .map_err(committed)?;
+        emit(
+            responses,
+            Response {
+                v: VERSION,
+                update: Update::Accepted { id },
+            },
+        )
+    }
+
+    pub(super) fn create(
+        &mut self,
+        profile: &Path,
+        resume: &mut Resume,
+        command: &CommandLine,
+        workspace: &mut Workspace,
+        inbox: &mut Inbox,
+    ) -> ResultOf<()> {
+        let Request::Create {
+            epoch,
+            project,
+            agent,
+            model,
+            mode,
+            worktree,
+            text,
+        } = &command.request
+        else {
+            return Err("invalid_request");
+        };
+        let id = command.id;
+        let key = id.to_string();
+        if *epoch == 0 {
+            return Err("invalid_session_id");
+        }
+        let row = resume.rows.get(&key).ok_or("needs_host")?;
+        if row["op"] != "checkagent" || row["agent"] != *agent || row["project"] != *project {
+            return Err("agent_unavailable");
+        }
+        let selection = self.draft_agents.get(&id).ok_or("needs_host")?;
+        if !project.is_empty()
+            && !workspace
+                .directory
+                .available_projects(resume)
+                .iter()
+                .any(|(p, _)| p == project)
+        {
+            return Err("project_unavailable");
+        }
+        let model = choice(selection, "model", model.as_deref())?;
+        let mode = choice(selection, "mode", mode.as_deref())?;
+        let base = if project.is_empty() {
+            profile.to_owned()
+        } else {
+            PathBuf::from(project)
+        };
+        let mut plan = self.plan_turn(profile, agent, base, None, model, mode, None, text)?;
+        let turn = &mut plan.turn;
+        let mut options = json!({});
+        if let Some(value) = &turn.model {
+            options["model"] = json!(value);
+        }
+        if let Some(value) = &turn.mode {
+            options["mode"] = json!(value);
+        }
+        let data = json!({
+            "action":"createLocal", "agentId":agent, "options":options,
+            "projectPath": (!project.is_empty()).then_some(project),
+        });
+        if self.prepared["prepared"]["provider"].is_object() {
+            return Err("needs_host");
+        }
+        let checkout = match worktree {
+            None => None,
+            Some(CreateWorktree::Existing { .. }) => return Err("needs_host"),
+            Some(CreateWorktree::New {
+                base,
+                branch,
+                repositories,
+            }) => {
+                if project.is_empty() {
+                    return Err("invalid_request");
+                }
+                let request = CreateWorktreeRequest {
+                    project_path: project.clone(),
+                    project_root: None,
+                    base: Some(base.clone()),
+                    branch: branch.clone(),
+                    repositories: repositories.clone(),
+                    single_repository: false,
+                    text: turn.text.clone(),
+                    branch_type: None,
+                    issue: None,
+                };
+                Some(inbox.create_checkout(&self.worktrees, profile, &request, id)?)
+            }
+        };
+        let now = now_ms() as u64;
+        let mut reply = if let Some(owned) = &checkout {
+            match resume.archives.create_in_worktree(
+                profile,
+                &data,
+                &resume.projects,
+                &resume.sessions,
+                owned,
+                now,
+            ) {
+                Ok(reply) => reply,
+                Err(reason) => {
+                    self.worktrees
+                        .rollback_creation(project, owned)
+                        .map_err(committed)?;
+                    return Err(committed(reason));
+                }
+            }
+        } else {
+            resume.archives.sessions_with_state(
+                profile,
+                &data,
+                &resume.projects,
+                &resume.sessions,
+                Some(&mut self.prepared),
+                now,
+            )?
+        };
+        // From this point a durable session exists. Report it before doing
+        // any work that can fail, and never resend this command to a worker.
+        resume
+            .update_directory("sessions", &reply)
+            .map_err(committed)?;
+        let mut summary = reply["session"].take();
+        let session = summary["id"].as_str().ok_or("request_failed")?.to_owned();
+        if checkout.is_some() {
+            summary["worktree"]["state"] = json!("setup");
+        }
+        let binding = CommandLine {
+            v: VERSION,
+            id,
+            request: Request::Open {
+                session: session.clone(),
+                epoch: *epoch,
+            },
+        };
+        resume.rows.insert(
+            key,
+            serde_json::to_value(binding).map_err(|_| "request_failed")?,
+        );
+        self.draft_agents.remove(&id);
+        if resume.preview.as_ref().is_some_and(|p| p["id"] == id) {
+            resume.preview = None;
+            self.preview = None;
+        }
+        self.worktrees.detach(id);
+        self.refresh_directory(profile, resume, workspace, false);
+        workspace.bind(id, Some(&session));
+        self.older.remove(&id);
+        self.lengths.insert(id, 0);
+        emit(
+            inbox.responses,
+            Response {
+                v: VERSION,
+                update: Update::Created {
+                    id,
+                    session: serde_json::from_value(summary).map_err(|_| "snapshot_failed")?,
+                },
+            },
+        )?;
+        let writer = Writer::open(profile, &session).map_err(committed)?;
+        turn.cwd = writer.cwd.clone();
+        turn.effort = writer.effort.clone();
+        if !turn.supports() {
+            return Err("agent_unavailable");
+        }
+        let waiting = if let Some(owned) = checkout {
+            let ready = self
+                .worktrees
+                .prepare_worktree(profile, &session)
+                .map_err(committed)?;
+            (!ready).then_some(owned.path)
+        } else {
+            None
+        };
+        self.turns
+            .start(
+                writer,
+                plan,
+                id,
+                *epoch,
+                &session,
+                0,
+                false,
+                waiting,
+                resume,
+                inbox.responses,
+            )
+            .map_err(committed)
+    }
+}
+
+impl Inbox<'_> {
+    fn create_checkout(
+        &mut self,
+        manager: &Worktrees,
+        profile: &Path,
+        request: &CreateWorktreeRequest,
+        id: usize,
+    ) -> ResultOf<kettu_host_core::desktop::worktrees::CreatedWorktree> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let cancel = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let (send, done) = bounded(1);
+            let flag = &cancel;
+            scope.spawn(move || {
+                let _ = send.send_blocking(manager.create_worktree(profile, request, Some(flag)));
+            });
+            let limit = self.requests.capacity().unwrap_or(1);
+            while self.queued.len() < limit {
+                let next = smol::block_on(smol::future::race(
+                    async { Ok(done.recv().await.unwrap_or(Err("request_failed"))) },
+                    async { Err(self.requests.recv().await) },
+                ));
+                match next {
+                    Ok(result) => return result,
+                    Err(Ok(cmd)) if cmd.id == id && matches!(cmd.request, Request::Cancel) => {
+                        cancel.store(true, Ordering::Release);
+                        break;
+                    }
+                    Err(Ok(cmd)) => self.queued.push_back(cmd),
+                    Err(Err(_)) => {
+                        cancel.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+            }
+            let created = done.recv_blocking().map_err(|_| "request_failed")??;
+            if cancel.load(Ordering::Acquire) {
+                manager.rollback_creation(&request.project_path, &created)?;
+                return Err("cancelled");
+            }
+            Ok(created)
+        })
+    }
+}

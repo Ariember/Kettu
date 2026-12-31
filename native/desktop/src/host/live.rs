@@ -219,6 +219,11 @@ pub(super) struct Failure {
 }
 
 impl Failure {
+    #[cfg(test)]
+    pub(super) fn code(&self) -> &str {
+        &self.error
+    }
+
     pub(super) fn add_project(id: usize, error: &str) -> Self {
         Self {
             id,

@@ -1,17 +1,23 @@
 //! Local desktop services. All disk and database work runs on a host thread.
 
+pub mod account;
 pub mod agents;
 pub mod artifacts;
 pub mod background;
 pub mod bots;
 pub mod catalog;
+pub mod commands;
 pub mod drafts;
 mod entries;
 pub mod files;
 pub mod git;
 pub mod history;
+pub mod hosting;
+pub mod jobs;
+pub mod market;
 pub use catalog::management;
 pub mod profile;
+pub mod runtime;
 pub mod schedules;
 pub mod search;
 pub mod settings;
@@ -22,6 +28,7 @@ mod terminal_metadata;
 mod terminal_view;
 mod threads;
 pub mod usage;
+pub mod workflows;
 pub mod worktrees;
 
 use rusqlite::{Connection, OpenFlags};

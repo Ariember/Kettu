@@ -42,7 +42,30 @@ pub(super) fn ask(
     }
 }
 
-fn fixture(parent: &Path, repo: &Path) {
+#[test]
+fn window_presence_does_not_wake_the_worker() {
+    let parent = tempfile::tempdir().unwrap();
+    let connection = cold(parent.path());
+    for (i, present) in [false, true, false].into_iter().enumerate() {
+        let reply = ask(
+            &connection,
+            "hosting",
+            i as u32 + 3,
+            json!({"action":"presence","present":present}),
+            false,
+        );
+        assert_eq!(reply, Ok(json!({"ok":true,"present":present})));
+    }
+    for (data, error) in [
+        (json!({"action":"presence","present":0}), "invalid_request"),
+        (json!({"action":"presence","present":false,"other":true}), "unexpected_field"),
+    ] {
+        assert_eq!(ask(&connection, "hosting", 8, data, false), Err(error.into()));
+    }
+    finish(connection);
+}
+
+pub(super) fn fixture(parent: &Path, repo: &Path) {
     fs::create_dir_all(repo).unwrap();
     fs::write(repo.join("story.txt"), "one\n").unwrap();
     for args in [
@@ -297,7 +320,7 @@ fn git_and_pty_stay_native_until_an_explicit_wake() {
         &connection,
         "settings",
         16,
-        json!({"action":"workflowSettings"}),
+        json!({"action":"agentAddSources"}),
         true,
     )
     .unwrap();
@@ -776,7 +799,7 @@ fn history_and_subrepo_diffs_survive_the_handoff_to_node() {
         &connection,
         "settings",
         8,
-        json!({"action":"workflowSettings"}),
+        json!({"action":"agentAddSources"}),
         true,
     )
     .unwrap();
@@ -925,7 +948,7 @@ fn worktree_version_and_scope_survive_the_handoff() {
         &connection,
         "settings",
         6,
-        json!({"action":"workflowSettings"}),
+        json!({"action":"agentAddSources"}),
         true,
     )
     .unwrap();
@@ -1019,7 +1042,7 @@ fn archive_search_preserves_only_read_access_after_waking_node() {
         &connection,
         "settings",
         4,
-        json!({"action":"workflowSettings"}),
+        json!({"action":"agentAddSources"}),
         true,
     )
     .unwrap();
@@ -1310,7 +1333,7 @@ impl crate::host::Host {
                 };
                 assert!(sent.len() < 100, "repeated request: {action}");
                 let Some(replies) =
-                    local.answer(&path, &mut resume, &command, &mut workspace, &mut inbox)
+                    local.answer(&lock, &mut resume, &command, &mut workspace, &mut inbox)
                 else {
                     delegated.push(action);
                     continue;

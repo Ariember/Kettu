@@ -6,6 +6,12 @@ import { parseLiveRequest } from './live-protocol'
 import { validateSearchArchives } from './live-admin-archives'
 import { validateWorktreesResume } from './live-worktrees'
 import { parseViewerResume, type ViewerResume } from './live-viewer-resume'
+import type { BrokerPorts } from '../../../src/agent-host/artifacts/service'
+import { validateDirect, validateLoopback, type DirectResume } from './live-loopback'
+import type { DesktopRoutineClaim } from '../../../src/agent-host/host/options'
+import type { NativePreparation } from './live-session-controls-lifecycle'
+import { parseAccountDesktopResume, type AccountDesktopResume } from './live-account'
+import { PreviewError } from './protocol'
 
 export type { ViewerResume }
 
@@ -59,7 +65,95 @@ export interface ArchiveResume {
   cursors?: string[]
 }
 
+export interface HostsDesktopResume {
+  revision: number
+  shown: string[]
+  disconnected: string[]
+  generation: number
+}
+
+const MAX_HOSTS_RESUME_ENTRIES = 200
+const MAX_HOSTS_RESUME_ID_CHARS = 128
+const HOSTS_RESUME_KEYS: ReadonlySet<string> = new Set([
+  'revision',
+  'shown',
+  'disconnected',
+  'generation',
+])
+const HOST_RESUME_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
+function parseNonNegativeSafeInt(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new PreviewError('invalid_request')
+  }
+  return value
+}
+
+function parseBoundedHostIds(raw: unknown): string[] {
+  if (!Array.isArray(raw) || raw.length > MAX_HOSTS_RESUME_ENTRIES) {
+    throw new PreviewError('invalid_request')
+  }
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of raw) {
+    if (
+      typeof item !== 'string' ||
+      item.length === 0 ||
+      item.length > MAX_HOSTS_RESUME_ID_CHARS ||
+      item.trim() !== item ||
+      /\s/.test(item) ||
+      /[\p{Cc}\ud800-\udfff]/u.test(item) ||
+      item === '*' ||
+      item.includes('*') ||
+      item.toLowerCase() === 'all' ||
+      !HOST_RESUME_ID_RE.test(item) ||
+      seen.has(item)
+    ) {
+      throw new PreviewError('invalid_request')
+    }
+    seen.add(item)
+    out.push(item)
+  }
+  return out
+}
+
+export function parseHostsDesktopResume(raw: unknown): HostsDesktopResume {
+  if (!isPlainRecord(raw)) throw new PreviewError('invalid_request')
+  const keys = Object.keys(raw)
+  if (keys.length !== HOSTS_RESUME_KEYS.size) throw new PreviewError('invalid_request')
+  for (const key of keys) {
+    if (!HOSTS_RESUME_KEYS.has(key)) throw new PreviewError('invalid_request')
+  }
+  const revision = parseNonNegativeSafeInt(raw.revision)
+  const generation = parseNonNegativeSafeInt(raw.generation)
+  const shown = parseBoundedHostIds(raw.shown)
+  const disconnected = parseBoundedHostIds(raw.disconnected)
+  if (revision === 0 && shown.length > 0) throw new PreviewError('invalid_request')
+  return { revision, shown, disconnected, generation }
+}
+
+export interface BrowserFocus {
+  rowId: number
+  session: string
+  title: string | null
+  agentName: string | null
+  readOnly: boolean
+}
+
 export interface Resume {
+  browserFocus?: BrowserFocus
+  routineRuns?: readonly DesktopRoutineClaim[]
+  prepared?: NativePreparation
+  account?: AccountDesktopResume
+  hosts?: HostsDesktopResume
+  loopback?: BrokerPorts
+  direct?: DirectResume
   archives?: ArchiveResume
   searchArchives?: unknown
   nativeThemeIcons?: string[]
@@ -70,11 +164,36 @@ export interface Resume {
   projects: [string, string][]
   sessions: [string, string][]
   rows: Record<string, Extract<LiveRequest, { op: 'open' | 'checkagent' }>>
+  preview?: Extract<LiveRequest, { op: 'checkagent' }>
   visible: boolean
+  present?: boolean
 }
 
 export function parseResume(line: string): Resume {
   const value = JSON.parse(line) as Resume
+  if (value.account !== undefined) value.account = parseAccountDesktopResume(value.account)
+  if (value.hosts !== undefined) value.hosts = parseHostsDesktopResume(value.hosts)
+  if (value.loopback !== undefined) validateLoopback(value.loopback)
+  if (value.direct !== undefined) validateDirect(value.direct)
+  if (value.routineRuns !== undefined) {
+    const runs = new Set<string>()
+    const routines = new Set<string>()
+    if (!Array.isArray(value.routineRuns)) throw new Error('Invalid routine handoff')
+    for (const run of value.routineRuns) {
+      if (
+        typeof run?.runId !== 'string' ||
+        typeof run.routineId !== 'string' ||
+        !/^run-[a-f0-9]{12}$/.test(run.runId) ||
+        !/^r-[a-f0-9]{12}$/.test(run.routineId) ||
+        runs.has(run.runId) ||
+        routines.has(run.routineId)
+      ) {
+        throw new Error('Invalid routine handoff')
+      }
+      runs.add(run.runId)
+      routines.add(run.routineId)
+    }
+  }
   const seen = new Set<string>()
   const validHandle = (handle: unknown): handle is string =>
     typeof handle === 'string' &&
@@ -145,6 +264,14 @@ export function parseResume(line: string): Resume {
     )
       throw new Error('Invalid archive cursor')
   }
+  if (value.present !== undefined && typeof value.present !== 'boolean')
+    throw new Error('Invalid desktop presence')
+  if (value.preview !== undefined) {
+    const req = parseLiveRequest(JSON.stringify({ ...value.preview, v: 1 }))
+    if (req.op !== 'checkagent' || !req.preview || req.accept !== undefined)
+      throw new Error('Invalid desktop preview')
+    value.preview = req
+  }
   if (typeof value.visible !== 'boolean' || !value.rows || typeof value.rows !== 'object')
     throw new Error('Invalid desktop state')
   for (const [key, row] of Object.entries(value.rows)) {
@@ -156,6 +283,22 @@ export function parseResume(line: string): Resume {
     )
       throw new Error('Invalid desktop row')
     value.rows[key] = req
+  }
+  if (value.browserFocus !== undefined) {
+    const focus = value.browserFocus
+    const row = value.rows[String(focus?.rowId)]
+    if (
+      !focus ||
+      !Number.isSafeInteger(focus.rowId) ||
+      row?.op !== 'open' ||
+      row.session !== focus.session ||
+      (focus.title !== null &&
+        (typeof focus.title !== 'string' || [...focus.title].length > 200)) ||
+      (focus.agentName !== null &&
+        (typeof focus.agentName !== 'string' || [...focus.agentName].length > 80)) ||
+      typeof focus.readOnly !== 'boolean'
+    )
+      throw new Error('Invalid desktop browser focus')
   }
   if (value.viewer !== undefined) {
     const viewer = parseViewerResume(value.viewer)

@@ -18,6 +18,9 @@ import { version } from '../../../package.json'
 import { configureAgyWorker } from '../../../src/agent-host/acp/agy-worker-client'
 import { createGitService } from '../../../src/agent-host/git'
 import { AgentHost } from '../../../src/agent-host/host'
+import type { BrokerPorts } from '../../../src/agent-host/artifacts/service'
+import type { DesktopRoutineClaim } from '../../../src/agent-host/host/options'
+import type { Socket } from 'node:net'
 import { hostKernel } from '../../../src/agent-host/native-kernel'
 import { isAbsolutePath, isInside, samePath } from '../../../src/agent-host/paths'
 import { settingsTargets } from '../../../src/agent-host/prepared'
@@ -70,6 +73,7 @@ import {
   type TerminalCallHost,
 } from './live-terminal-binding'
 import type { DesktopRuntime } from './live-services'
+import type { HostsDesktopResume } from './live-sidecar'
 import { LiveMediaGrantStore } from './live-thread-media'
 import { PreviewError } from './protocol'
 import { AdapterPort } from './adapter-port'
@@ -201,9 +205,13 @@ export async function startLiveService(
   onEvent: (event: HostEvent) => void,
   locale: Locale = matchLocale([Intl.DateTimeFormat().resolvedOptions().locale]),
   launchLocale?: Locale,
+  desktopListeners?: BrokerPorts,
+  routineRuns?: readonly DesktopRoutineClaim[],
+  hostsResume?: HostsDesktopResume,
 ): Promise<{
   port: HostRequester
   runtime: DesktopRuntime
+  acceptSocket(socket: Socket, external: boolean): void
   canSleep(): boolean
   close(): Promise<void>
 }> {
@@ -418,6 +426,7 @@ export async function startLiveService(
     // RemoteHub and LiveNative perform no I/O on construction and start only on explicit actions.
     remoteHub = new RemoteHub(profile.dir, {
       relayPreference: () => settings.snapshot().remote.relayPreference,
+      ...(hostsResume ? { desktopResume: hostsResume } : {}),
     })
     remoteCalls = new LiveRemoteCalls(remoteHub, { settings })
     marketCalls = new LiveMarketCalls()
@@ -606,8 +615,14 @@ export async function startLiveService(
       })
     }
     const bootHost = async (): Promise<AgentHost> => {
+      // Only the first owner may adopt the broker's committed starts. A later
+      // restart must reconcile interrupted runs without sending them again.
+      const claims = routineRuns
+      routineRuns = undefined
       const started = await AgentHost.start({
         userDataPath: profile.dir,
+        ...(desktopListeners ? { desktopListeners } : {}),
+        ...(claims?.length ? { desktopRoutineRuns: claims } : {}),
         harnessesDir: join(profile.dir, 'harnesses'),
         appVersion: version,
         isDesktopApp: true,
@@ -898,6 +913,10 @@ export async function startLiveService(
         },
       },
       runtime,
+      acceptSocket(socket, external) {
+        if (!host || !hostAlive || closing || renewing) socket.destroy()
+        else host.artifactService.acceptDesktopSocket(socket, external)
+      },
       canSleep(): boolean {
         if (
           closing !== undefined ||
@@ -912,7 +931,7 @@ export async function startLiveService(
         if (busyRequests.size > 0 || updateResumeRequests.size > 0) return false
         if (host.hasActiveWork) return false
         if (terminalBinding?.hasActiveTerminals()) return false
-        if (remoteHub && remoteHub.deviceId() !== null) return false
+        if (remoteHub && !remoteHub.canSleep()) return false
         return true
       },
       close: () => (closing ??= shutdown()),

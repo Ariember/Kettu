@@ -337,7 +337,7 @@ fn read_frame(input: &mut impl BufRead, line: &mut Vec<u8>, allow_binary: bool) 
     Ok(frame)
 }
 
-fn write_frame(output: &mut impl Write, request: &CommandLine) -> io::Result<()> {
+fn write_frame(output: &mut impl Write, request: &impl serde::Serialize) -> io::Result<()> {
     serde_json::to_writer(&mut *output, request)?;
     output.write_all(b"\n")?;
     output.flush()

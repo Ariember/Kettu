@@ -478,12 +478,18 @@ export class LiveClient {
     }
     return {
       git: this.services.sleepGit(),
+      account: this.services.sleepAccount(),
+      hosts: this.services.sleepHosts(),
+      browserFocus: this.services.sleepBrowserFocus(),
+      prepared: this.sessions.preparedSource()?.sleepNative(),
       worktrees: this.services.sleepWorktrees(),
       sshRevision: this.services.sleepSshRevision(),
       archives: this.sessions.archiveState(this.projects.archivedHandles()),
       projects: this.projects.desktopHandles(),
       sessions: this.sessions.desktopHandles(),
       visible: this.visible,
+      present: this.services.sleepPresence(),
+      preview: this.preview?.req,
       rows,
     }
   }
@@ -493,6 +499,7 @@ export class LiveClient {
     for (const row of Object.values(resume.rows)) {
       this.processLine(JSON.stringify({ ...row, v: 1 }))
     }
+    if (resume.preview) this.processLine(JSON.stringify({ ...resume.preview, v: 1 }))
     // A first prompt must see its original binding and a freshly validated model.
     await Promise.all([...this.pending.values(), ...this.checkTasks])
     await this.services.restoreDesktop(resume)
@@ -531,8 +538,10 @@ export class LiveClient {
       this.syncAgentOrder(this.settingsRef.snapshot().agentOrder)
     }
     this.emitAgents()
+    this.services.restoreAccount(resume?.account)
+    this.services.restoreHosts(resume?.hosts)
     this.services.resumeSync()
-    this.services.resumeHosting()
+    this.services.resumeHosting(resume?.present, resume?.direct)
   }
 
   private recordAgentAccount(status: AgentStatus): void {
@@ -1034,6 +1043,16 @@ export class LiveClient {
           projectPath: options.projectPath,
           worktree: req.worktree,
         }
+        const native = this.sessions.preparedSource()?.nativeOptions(preparedTarget)
+        const creationOptions = native
+          ? {
+              ...options,
+              options: { ...native.optionOverrides, ...options.options },
+              ...(native.explicitOfficial
+                ? { provider: null }
+                : native.provider && { provider: native.provider }),
+            }
+          : options
         let claimedPreparedId: string | null = null
         let finishCreation: (() => void) | undefined
         const creation = this.sends.send(
@@ -1041,7 +1060,7 @@ export class LiveClient {
           req,
           () => this.project(req.project),
           SESSION_CREATE_SCOPE,
-          [options, req.worktree],
+          [creationOptions, req.worktree],
           () =>
             !this.closing &&
             this.drafts.get(id)?.draft === draft &&
@@ -1052,6 +1071,8 @@ export class LiveClient {
             if (this.drafts.get(id)?.draft !== draft || this.activeDraftChecks.has(id))
               throw new PreviewError('agent_unavailable')
             this.agentCatalog.assertUsable(options.agentId)
+            if (this.sessions.preparedSource()?.nativeOptions(preparedTarget) !== native)
+              throw new PreviewError('conflict')
             finishCreation = this.sessions.beginCreation()
             claimedPreparedId = claimPreparedIdForCreate(
               this.sessions.preparedSource(),
@@ -1059,7 +1080,7 @@ export class LiveClient {
             )
             return attachPreparedId(
               {
-                ...options,
+                ...creationOptions,
                 prompt,
                 ...(req.worktree ? { worktree: req.worktree } : {}),
               },

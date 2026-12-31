@@ -1,10 +1,12 @@
 //! Routes that operate on a locked local profile. Only an explicit
 //! needs_host result may transfer a request to the sidecar.
 use super::*;
-use kettu_host_core::desktop::{artifacts, bots, drafts, ssh};
+use kettu_host_core::desktop::{
+    account, artifacts, bots, commands, drafts, jobs, market, workflows,
+};
 
 impl Resume {
-    fn bound(&self, id: usize) -> Option<&str> {
+    pub(super) fn bound(&self, id: usize) -> Option<&str> {
         let row = self.rows.get(&id.to_string())?;
         if row["op"] != "open" {
             return None;
@@ -40,24 +42,48 @@ impl Resume {
         Ok(())
     }
 
-    fn update_directory(&mut self, service: &str, reply: &Value) -> ResultOf<bool> {
+    pub(super) fn update_directory(&mut self, service: &str, reply: &Value) -> ResultOf<bool> {
         let action = reply["action"].as_str().ok_or("request_failed")?;
         let (handles, field, key) = match (service, action) {
             ("projects", "addProject" | "unarchive") => (&mut self.projects, "project", "path"),
-            ("sessions", "restore") => (&mut self.sessions, "session", "id"),
+            ("sessions", "restore" | "fork" | "openLinked" | "createLocal") => {
+                (&mut self.sessions, "session", "id")
+            }
             ("projects", "update" | "rescan") => return Ok(true),
-            ("projects", "archive") => {
-                let removed = reply["archivedPath"].as_str().ok_or("request_failed")?;
+            ("projects", "changeFolder") if reply["refused"] == true => return Ok(false),
+            ("projects", "changeFolder") => {
+                let change = &reply["change"]["last"];
+                let from = change["path"].as_str().ok_or("request_failed")?;
+                let to = change["to"].as_str().ok_or("request_failed")?;
+                for (path, _) in &mut self.projects {
+                    if let Some(new) = Management::rewrite_moved_path(path, from, to) {
+                        *path = new;
+                    }
+                }
+                for row in self.rows.values_mut() {
+                    if let Some(path) = row["project"].as_str()
+                        && let Some(new) = Management::rewrite_moved_path(path, from, to)
+                    {
+                        row["project"] = Value::String(new);
+                    }
+                }
+                return Ok(true);
+            }
+            ("projects", "archive" | "remove") => {
+                let field = if action == "archive" {
+                    "archivedPath"
+                } else {
+                    "removedPath"
+                };
+                let removed = reply[field].as_str().ok_or("request_failed")?;
                 self.projects
                     .retain(|(p, _)| !workspace::same_workspace_path(removed, p));
                 return Ok(true);
             }
-            ("sessions", "archive") => {
-                let key = &reply["session"]["id"];
-                self.sessions.retain(|(s, _)| key != s);
-                self.rows.retain(|_, row| row["session"] != *key);
-                return Ok(true);
-            }
+            (
+                "sessions",
+                "archive" | "archiveCompletedSubsessions" | "removeEmpty" | "delete" | "linkChild",
+            ) => return Ok(true),
             _ => return Ok(false),
         };
         let row = &reply[field];
@@ -75,7 +101,7 @@ impl Resume {
     }
 }
 
-fn notify(responses: &Sender<Event>, service: &str, events: Vec<Value>) -> ResultOf<()> {
+pub(super) fn notify(responses: &Sender<Event>, service: &str, events: Vec<Value>) -> ResultOf<()> {
     for data in events {
         let frame = serde_json::from_value(json!({
             "v":VERSION,"op":"service","id":0,"service":service,"token":0,"data":data
@@ -87,11 +113,151 @@ fn notify(responses: &Sender<Event>, service: &str, events: Vec<Value>) -> Resul
 }
 
 impl Local {
+    pub(super) fn export_preparation(
+        &mut self,
+        resume: &Resume,
+        responses: &Sender<Event>,
+    ) -> ResultOf<Option<prepared::PreparedResume>> {
+        match prepared::export_resume(&self.prepared, &resume.preparation_scope(&self.raw)) {
+            Ok(prepared) => Ok(prepared),
+            Err(
+                "conflict"
+                | "not_found"
+                | "agent_unavailable"
+                | "project_unavailable"
+                | "operation_restricted",
+            ) => {
+                self.prepared = json!({});
+                notify(
+                    responses,
+                    "sessions",
+                    vec![json!({"event":"preparedChanged","prepared":null,"exited":true})],
+                )?;
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn locale(&self) -> &'static str {
+        let zh = self.launch_zh.unwrap_or_else(|| {
+            match self
+                .raw
+                .pointer("/general/language")
+                .and_then(Value::as_str)
+            {
+                Some("zh-CN") => true,
+                Some("en") => false,
+                _ => self.system_zh,
+            }
+        });
+        if zh { "zh-CN" } else { "en" }
+    }
+
+    pub(super) fn reload_settings(&mut self, path: &Path) {
+        match settings::load_settings(path, self.system_zh, self.launch_zh) {
+            Ok((raw, settings)) => {
+                self.raw = raw;
+                self.settings = settings;
+                self.reschedule(path);
+            }
+            Err(_) => self.wake = background::Deadlines::host_now(now_ms()),
+        }
+    }
+
+    pub(super) fn refresh_directory(
+        &mut self,
+        path: &Path,
+        resume: &mut Resume,
+        workspace: &mut Workspace,
+        revoke: bool,
+    ) -> Value {
+        // Minted handles stay valid across catalog refreshes. A project removal
+        // or cascading archive can revoke several open rows at once.
+        workspace.directory = Directory::default();
+        workspace.files.clear();
+        self.search.invalidate();
+        self.reschedule(path);
+        let Ok(catalog) = catalog::catalog(path) else {
+            self.wake = background::Deadlines::host_now(now_ms());
+            return Value::Null;
+        };
+        if revoke {
+            let current: std::collections::HashSet<&str> = catalog["sessions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|row| row["id"].as_str())
+                .collect();
+            resume
+                .sessions
+                .retain(|(key, _)| current.contains(key.as_str()));
+            resume.rows.retain(|row, binding| {
+                if let Some(key) = binding["session"].as_str()
+                    && !current.contains(key)
+                {
+                    if let Ok(id) = row.parse() {
+                        workspace.detach(id);
+                        self.worktrees.detach(id);
+                        self.older.remove(&id);
+                    }
+                    return false;
+                }
+                true
+            });
+        }
+        workspace.directory = Directory::from_catalog(&catalog, resume);
+        catalog
+    }
+
+    pub(super) fn worktree_changed(
+        &mut self,
+        path: &Path,
+        resume: &mut Resume,
+        workspace: &mut Workspace,
+        worktree: &str,
+        responses: &Sender<Event>,
+    ) -> ResultOf<()> {
+        let mut catalog = self.refresh_directory(path, resume, workspace, false);
+        let Some(sessions) = catalog["sessions"].as_array_mut() else {
+            return self.resume_setup(worktree, false, path, resume, workspace, responses);
+        };
+        let mut ready = false;
+        for session in sessions {
+            if session["worktree"]["path"]
+                .as_str()
+                .is_some_and(|folder| workspace::same_workspace_path(folder, worktree))
+                && let Some((_, handle)) =
+                    resume.sessions.iter().find(|(id, _)| session["id"] == *id)
+            {
+                ready |= session["worktree"]["state"] == "ready";
+                session["handle"] = json!(handle);
+                let session =
+                    serde_json::from_value(session.take()).map_err(|_| "request_failed")?;
+                emit(
+                    responses,
+                    Response {
+                        v: VERSION,
+                        update: Update::Summary { session },
+                    },
+                )?;
+            }
+        }
+        self.resume_setup(worktree, ready, path, resume, workspace, responses)
+    }
+
     pub(super) fn reschedule(&mut self, path: &Path) {
         let now = now_ms();
+        // A settings mutation can enable hosting after the initial bind.
+        // Let the incoming owner see undelivered notifications until the
+        // listener matches those settings.
+        if Direct::enabled(&self.raw) != self.direct.is_some() {
+            self.wake = background::Deadlines::host_now(now);
+            return;
+        }
         // A changed profile may now need recovery or a live listener. Wake
         // separately, after delivering the result of the completed mutation.
-        self.wake = background::deadlines(path, &self.raw, now)
+        self.wake = background::broker_deadlines(path, &self.raw, now)
             .unwrap_or_else(|_| background::Deadlines::host_now(now));
     }
 
@@ -100,6 +266,9 @@ impl Local {
         path: &Path,
         responses: &Sender<Event>,
     ) -> ResultOf<bool> {
+        if !self.routine_runs.is_empty() {
+            return Ok(false);
+        }
         let Some(at) = self.wake.next() else {
             return Ok(true);
         };
@@ -128,15 +297,57 @@ impl Local {
         if self.wake.host_due(now) {
             return Ok(false);
         }
-        let Ok(events) = schedules::due(path, now) else {
-            return Ok(false);
+        if self.wake.recover_routines {
+            let recovered = match schedules::reconcile_startup(path, now) {
+                Ok(recovered) => recovered,
+                Err("needs_host") => return Ok(false),
+                Err(error) => return Err(error),
+            };
+            notify(responses, "routines", recovered.notifications)?;
+        }
+        if self.wake.routines_due(now) {
+            let tick = match schedules::dispatch_broker_routines(path, now) {
+                Ok(tick) => tick,
+                Err("needs_host") => return Ok(false),
+                Err(error) => return Err(error),
+            };
+            notify(responses, "routines", tick.notifications)?;
+            self.routine_runs = tick.claims;
+            if !self.routine_runs.is_empty() || !tick.host_commands.is_empty() {
+                return Ok(false);
+            }
+        }
+        let events = match schedules::due(path, now) {
+            Ok(events) => events,
+            Err("needs_host") => return Ok(false),
+            Err(error) => return Err(error),
         };
         notify(responses, "reminders", events)?;
         // Use the same clock sample for both sides. A listener or an overdue
         // routine is reported as "now", even if the disk read took a while.
-        self.wake = background::deadlines(path, &self.raw, now)
+        self.wake = background::broker_deadlines(path, &self.raw, now)
             .unwrap_or_else(|_| background::Deadlines::host_now(now));
         Ok(self.wake.next().is_none_or(|at| at > now))
+    }
+
+    pub(super) fn star_changed(
+        &mut self,
+        path: &Path,
+        responses: &Sender<Event>,
+        turn: bool,
+    ) -> ResultOf<()> {
+        let events = if turn {
+            self.star.turn_completed(path)
+        } else {
+            self.star.poll_notifications(path)
+        };
+        match events {
+            Ok(events) => notify(responses, "settings", events),
+            Err(code) => {
+                eprintln!("Repository status update failed ({code})");
+                Ok(())
+            }
+        }
     }
 
     pub(super) fn service(
@@ -151,11 +362,54 @@ impl Local {
     ) -> ResultOf<Value> {
         let action = data["action"].as_str().ok_or("needs_host")?;
         match service {
+            "hosting" => {
+                if id != 0 {
+                    return Err("invalid_session_id");
+                }
+                if action == "listenChoices" {
+                    if data.as_object().is_none_or(|body| body.len() != 1) {
+                        return Err("unexpected_field");
+                    }
+                    return Ok(kettu_host_core::desktop::hosting::direct::listen_choices(
+                        &listeners::direct::interfaces()?,
+                    ));
+                }
+                let status = self.direct.as_ref().and_then(|l| l.status.as_ref());
+                let result = self.hosting.service(path, &self.raw, data, status)?;
+                if let Some(present) = self.hosting.present() {
+                    resume.present = Some(present);
+                }
+                if matches!(action, "configure" | "directWeb") {
+                    self.reload_settings(path);
+                }
+                Ok(result)
+            }
+            "settings" if action == "repositoryStar" => {
+                let (reply, events) = self.star.service(path, data)?;
+                notify(responses, "settings", events)?;
+                Ok(reply)
+            }
+            "settings" if action == "sessionBrowser" => resume.session_browser(id, &self.raw, data),
+            "settings" if workflows::is_settings_action(action) => {
+                let result = workflows::service(path, &self.raw, service, data)?;
+                if action == "updateWorkflowSettings" {
+                    self.reload_settings(path);
+                }
+                Ok(result)
+            }
+            "settings" if matches!(action, "today" | "sync" | "clearRecord" | "reimport") => {
+                usage::settings_action(path, &self.raw, data)
+            }
+            "workflows" => {
+                let (reply, events) =
+                    workflows::service_with_events(path, &self.raw, service, data)?;
+                notify(responses, service, events)?;
+                Ok(reply)
+            }
             "settings" => {
                 if data.as_object().is_some_and(|o| o.len() == 1) {
                     match action {
                         "get" => return Ok(self.settings.clone()),
-                        "today" => return usage::today(path, &self.raw),
                         "agentsOverview" => {
                             return agents::overview(path, &self.registered_agents())
                                 .ok_or("needs_host");
@@ -195,6 +449,41 @@ impl Local {
                 Ok(result)
             }
             "bots" => bots::service(path, data),
+            "commands" => commands::service(
+                path,
+                &self.raw,
+                data,
+                resume.bound(id),
+                &self.prepared,
+                &workspace.directory.available_projects(resume),
+            ),
+            "account" => account::service(path, &self.raw, data),
+            "market" => {
+                let (reply, updated) = market::service_with_context(path, &self.raw, data, || {
+                    self.listener_status.clone()
+                })?;
+                if updated.is_some() {
+                    self.reload_settings(path);
+                }
+                Ok(reply)
+            }
+            "tasks" if action == "checkRoles" => {
+                workflows::execution::check_roles(path, &self.raw, data)
+            }
+            "tasks" | "inbox" => {
+                let (reply, events) = jobs::service_with_events(
+                    path,
+                    service,
+                    data,
+                    Some(&resume.projects),
+                    self.locale(),
+                    now_ms(),
+                )?;
+                for (target, event) in events {
+                    notify(responses, target, vec![event])?;
+                }
+                Ok(reply)
+            }
             "drafts" => drafts::service(path, &self.settings, resume.bound(id), data),
             "recovery" => {
                 let bound = resume.bound(id);
@@ -209,57 +498,142 @@ impl Local {
                 drafts::returned_preview(path, bound, data, &mut self.recovery_revision)
             }
             "usage" => usage::service(path, &self.raw, data),
-            "search" => self.search.service(
-                path,
-                data,
-                resume.bound(id),
-                &resume.sessions,
-                now_ms() as u64,
-            ),
             "sessions" if action == "archives" => {
                 self.search.archive_request(path, data, now_ms() as u64)
             }
-            "worktrees" => self.worktrees.service(path, id, resume.bound(id), data),
+            "worktrees" => {
+                let reply = self.worktrees.service(path, id, resume.bound(id), data)?;
+                if action == "skipSetup" {
+                    if let Some(folder) = reply["worktree"]["path"].as_str() {
+                        self.worktree_changed(path, resume, workspace, folder, responses)
+                            .map_err(|_| "request_failed")?;
+                    }
+                }
+                if matches!(
+                    action,
+                    "remove" | "addRepository" | "skipSetup" | "retrySetup"
+                ) {
+                    self.refresh_directory(path, resume, workspace, false);
+                }
+                Ok(reply)
+            }
             "projects" | "sessions" => {
+                if self.turns.busy()
+                    && matches!(
+                        action,
+                        "archive"
+                            | "archiveCompletedSubsessions"
+                            | "removeEmpty"
+                            | "remove"
+                            | "delete"
+                            | "changeFolder"
+                            | "linkChild"
+                            | "closeSession"
+                            | "fork"
+                    )
+                {
+                    return Err("session_busy");
+                }
                 let now = now_ms() as u64;
-                let reply = if service == "projects" {
+                let mut reply = if service == "projects" {
                     if id != 0 {
                         return Err("invalid_request");
                     }
-                    resume
-                        .archives
-                        .projects(path, data, &resume.projects, now)?
+                    let (reply, events) =
+                        resume
+                            .archives
+                            .projects_with_events(path, data, &resume.projects, now)?;
+                    notify(responses, service, events)?;
+                    reply
                 } else {
                     if matches!(
                         action,
-                        "rename" | "markUnread" | "pin" | "archive" | "restore"
-                    ) {
+                        "rename"
+                            | "markUnread"
+                            | "pin"
+                            | "archive"
+                            | "restore"
+                            | "fork"
+                            | "delete"
+                            | "linkChild"
+                    ) && !(action == "delete" && id == 0)
+                    {
                         resume.check_session_row(id, data)?;
                     }
-                    resume
-                        .archives
-                        .sessions(path, data, &resume.projects, &resume.sessions, now)?
+                    if matches!(action, "prepare" | "setPreparedOption") {
+                        // Check that the private handoff can represent this
+                        // draft before publishing any of its handles.
+                        let mut candidate = self.prepared.clone();
+                        let result = resume.archives.sessions_with_state(
+                            path,
+                            data,
+                            &resume.projects,
+                            &resume.sessions,
+                            Some(&mut candidate),
+                            now,
+                        )?;
+                        prepared::export_resume(&candidate, &resume.preparation_scope(&self.raw))?;
+                        self.prepared = candidate;
+                        result
+                    } else {
+                        resume.archives.sessions_with_state(
+                            path,
+                            data,
+                            &resume.projects,
+                            &resume.sessions,
+                            Some(&mut self.prepared),
+                            now,
+                        )?
+                    }
                 };
-                if service == "sessions" && action == "archive" {
-                    workspace.bind(id, None);
-                    self.older.remove(&id);
-                }
                 if resume.update_directory(service, &reply)? {
-                    // Discard revoked file/terminal scopes even if the new
-                    // catalog cannot be read. Do not repeat a committed write.
-                    workspace.directory = Directory::default();
-                    workspace.files.clear();
                     self.worktrees.clear_views();
-                    self.search.invalidate();
-                    self.reschedule(path);
-                    match catalog::catalog(path) {
-                        Ok(catalog) => {
-                            workspace.directory = Directory::from_catalog(&catalog, resume)
+                    if service == "sessions"
+                        && action == "fork"
+                        && reply["session"]["worktree"]["state"] == "setup"
+                    {
+                        let fork = reply["session"]["id"].as_str().ok_or("request_failed")?;
+                        match self.worktrees.prepare_worktree(path, fork) {
+                            Ok(true) => reply["session"]["worktree"]["state"] = json!("ready"),
+                            Ok(false) => {}
+                            Err(reason) => {
+                                self.refresh_directory(path, resume, workspace, false);
+                                return Err(if reason == "needs_host" {
+                                    "request_failed"
+                                } else {
+                                    reason
+                                });
+                            }
                         }
-                        Err(_) => self.wake = background::Deadlines::host_now(now_ms()),
+                    }
+                    let revoke = matches!(
+                        action,
+                        "archive"
+                            | "archiveCompletedSubsessions"
+                            | "removeEmpty"
+                            | "remove"
+                            | "delete"
+                    );
+                    self.refresh_directory(path, resume, workspace, revoke);
+                    if action == "changeFolder" {
+                        self.reload_settings(path);
                     }
                 }
                 Ok(reply)
+            }
+            "routines" if action == "runNow" => {
+                let started =
+                    schedules::service_with_host(path, service, data, &resume.sessions, now_ms())?;
+                let run = &started.response["run"];
+                self.routine_runs.push(schedules::RoutineClaim {
+                    run_id: run["id"].as_str().ok_or("request_failed")?.to_owned(),
+                    routine_id: run["routineId"]
+                        .as_str()
+                        .ok_or("request_failed")?
+                        .to_owned(),
+                });
+                notify(responses, service, started.notifications)?;
+                Ok(started.response)
             }
             "reminders" | "routines" => {
                 let (result, events) =
@@ -282,9 +656,7 @@ impl Local {
                 notify(responses, "artifacts", events)?;
                 Ok(result)
             }
-            "ssh" | "remote" | "tunnels" | "hosts" => {
-                ssh::service(path, service, data, resume.ssh_revision.unwrap_or(1))
-            }
+            "ssh" | "remote" | "tunnels" | "hosts" => self.remote(path, resume, id, service, data),
             _ => Err("needs_host"),
         }
     }

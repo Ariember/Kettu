@@ -1,18 +1,26 @@
 //! One desktop connection survives any number of local sidecar lifetimes.
 //! Only the host thread touches the profile, SQLite, or the child pipes.
+mod browser;
+mod listeners;
+mod remote;
+mod selection;
 mod services;
+mod turns;
 mod workspace;
 use super::super::Request;
 use super::*;
 use kettu_host_core::desktop::{
-    agents, background, catalog, files, history,
-    management::Management,
+    account, agents, background, catalog, files, history,
+    management::{Management, prepared},
     profile::{BrokerLock, ProfileLock, resolve_profile},
     schedules,
     search::Search,
-    settings, usage,
+    settings,
+    ssh::Ssh,
+    usage,
     worktrees::Worktrees,
 };
+use listeners::{Listeners, direct::Direct};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -22,9 +30,20 @@ use workspace::{Bridge, Directory, Workspace};
 
 type ResultOf<T> = Result<T, &'static str>;
 const DISCONNECTED: &str = "Agent host disconnected";
+const OUTPUT_CLOSED: &str = "Desktop event channel closed";
 
 #[derive(Deserialize, Serialize)]
 struct Resume {
+    #[serde(
+        skip_deserializing,
+        rename = "routineRuns",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    routine_runs: Vec<schedules::RoutineClaim>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account: Option<account::DesktopResume>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prepared: Option<prepared::PreparedResume>,
     projects: Vec<(String, String)>,
     sessions: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Management::is_empty")]
@@ -44,7 +63,15 @@ struct Resume {
     )]
     native_theme_icons: Option<Vec<String>>,
     rows: HashMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preview: Option<Value>,
     visible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    present: Option<bool>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    loopback: Option<listeners::Ports>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    direct: Option<listeners::direct::Handoff>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     git: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -55,9 +82,26 @@ struct Resume {
         skip_serializing_if = "Option::is_none"
     )]
     ssh_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hosts: Option<remote::State>,
+    #[serde(
+        default,
+        rename = "browserFocus",
+        skip_serializing_if = "Option::is_none"
+    )]
+    browser_focus: Option<browser::Focus>,
 }
 
 impl Resume {
+    fn preparation_scope<'a>(&'a self, raw: &'a Value) -> prepared::Restrictions<'a> {
+        prepared::Restrictions {
+            projects: &self.projects,
+            sessions: &self.sessions,
+            management: Some(&self.archives),
+            settings: Some(raw),
+        }
+    }
+
     fn new(catalog: Option<&Value>) -> Self {
         let handles = |kind: &str, key: &str| {
             catalog
@@ -73,6 +117,9 @@ impl Resume {
                 .collect()
         };
         Self {
+            account: None,
+            prepared: None,
+            routine_runs: Vec::new(),
             projects: handles("projects", "path"),
             sessions: handles("sessions", "id"),
             archives: Management::default(),
@@ -80,10 +127,16 @@ impl Resume {
             viewer: None,
             native_theme_icons: None,
             rows: HashMap::new(),
+            preview: None,
             visible: true,
+            present: None,
+            loopback: None,
+            direct: None,
             git: None,
             worktrees: None,
             ssh_revision: None,
+            hosts: None,
+            browser_focus: None,
         }
     }
 
@@ -103,14 +156,27 @@ struct Local {
     raw: Value,
     settings: Value,
     wake: background::Deadlines,
+    routine_runs: Vec<schedules::RoutineClaim>,
     last_zone_check: Instant,
     agents: Option<Value>,
+    preview: Option<selection::Preview>,
+    draft_agents: HashMap<usize, Value>,
+    lengths: HashMap<usize, usize>,
+    turns: turns::Turns,
+    star: settings::star::Star,
     recovery_revision: u64,
     older: HashMap<usize, u64>,
     system_zh: bool,
     launch_zh: Option<bool>,
     worktrees: Worktrees,
     search: Search,
+    hosting: kettu_host_core::desktop::hosting::Hosting,
+    direct: Option<Direct>,
+    listener_status: Option<kettu_host_core::desktop::market::MarketListenerStatus>,
+    ssh: Ssh,
+    hosts: Option<remote::Hosts>,
+    remote_ports: remote::Ports,
+    prepared: Value,
 }
 
 impl Local {
@@ -126,11 +192,27 @@ impl Local {
         let (raw, settings) = settings::load_settings(path, system, launch)?;
         serde_json::from_value::<crate::settings_live::Snapshot>(settings.clone())
             .map_err(|_| "needs_host")?;
-        if raw.pointer("/hosting/enabled").and_then(Value::as_bool) == Some(true) {
-            return Err("needs_host");
+        let mut direct = Direct::plan(path, &raw)?;
+        let mut hosting = kettu_host_core::desktop::hosting::Hosting::default();
+        let web_root = if cfg!(feature = "bundled-host") {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| bundled_runtime_dir(exe.parent()?).map(|dir| dir.join("web")))
+        } else {
+            let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out");
+            let root = out.join("web");
+            Some(if root.is_dir() {
+                root
+            } else {
+                out.join("desktop-web")
+            })
+        };
+        if let Some(listener) = &mut direct {
+            listener.set_web_root(web_root.clone());
         }
+        hosting.set_web_root(web_root);
         let now = now_ms();
-        let wake = background::deadlines(path, &raw, now)?;
+        let wake = background::broker_deadlines(path, &raw, now)?;
         if wake.host_due(now) {
             return Err("needs_host");
         }
@@ -140,12 +222,25 @@ impl Local {
             wake,
             last_zone_check: Instant::now(),
             agents: None,
+            preview: None,
+            draft_agents: HashMap::new(),
+            lengths: HashMap::new(),
+            turns: turns::Turns::default(),
+            star: settings::star::Star::default(),
             recovery_revision: 0,
             older: HashMap::new(),
             system_zh: system,
             launch_zh: launch,
             worktrees: Worktrees::default(),
             search: Search::new(),
+            hosting,
+            direct,
+            listener_status: None,
+            ssh: Ssh::default(),
+            hosts: None,
+            remote_ports: remote::Ports::default(),
+            prepared: json!({}),
+            routine_runs: Vec::new(),
         })
     }
 
@@ -186,6 +281,12 @@ impl Local {
             .map(|v| serde_json::from_value(v).ok())
             .collect::<Option<Vec<Response>>>()?;
         self.older.remove(&id);
+        if let Some(count) = replies.iter().find_map(|response| match &response.update {
+            Update::Thread { messages, from, .. } => Some(*from + messages.len()),
+            _ => None,
+        }) {
+            self.lengths.insert(id, count);
+        }
         if let Some(before) = page.older {
             self.older.insert(id, before);
         }
@@ -194,12 +295,13 @@ impl Local {
 
     fn answer(
         &mut self,
-        path: &Path,
+        lock: &ProfileLock,
         resume: &mut Resume,
         command: &CommandLine,
         workspace: &mut Workspace,
         inbox: &mut Inbox,
     ) -> Option<Vec<Response>> {
+        let path = lock.profile_dir();
         let id = command.id;
         let key = id.to_string();
         let response = match &command.request {
@@ -217,6 +319,14 @@ impl Local {
                         "git" | "terminal" | "files" => {
                             workspace.service(path, &self.raw, id, service, *token, data, inbox)
                         }
+                        "search" => self.search.service_owned(
+                            lock,
+                            data,
+                            resume.bound(id),
+                            &resume.sessions,
+                            now_ms() as u64,
+                            None,
+                        ),
                         _ => self.service(
                             path,
                             resume,
@@ -259,6 +369,11 @@ impl Local {
                 return Some(vec![Response { v: VERSION, update }]);
             }
             Request::Detach { epoch } => {
+                self.draft_agents.remove(&id);
+                if resume.preview.as_ref().is_some_and(|req| req["id"] == id) {
+                    resume.preview = None;
+                    self.preview = None;
+                }
                 if resume
                     .rows
                     .get(&key)
@@ -268,18 +383,29 @@ impl Local {
                     self.worktrees.detach(id);
                     resume.rows.remove(&key);
                     self.older.remove(&id);
+                    self.lengths.remove(&id);
                 }
                 return Some(vec![]);
             }
             Request::Open { session, epoch } if resume.has_session(session) => {
+                if self.turns.owns(session) {
+                    return self.turn_command(path, resume, command, workspace, inbox);
+                }
                 let page = history::open_with_cursor(path, id, u64::from(*epoch), session).ok()?;
                 let replies = self.replay(id, page)?;
+                self.draft_agents.remove(&id);
                 self.worktrees.detach(id);
                 workspace.bind(id, Some(session));
                 resume.rows.insert(key, serde_json::to_value(command).ok()?);
                 return Some(replies);
             }
             Request::Page => {
+                if resume
+                    .bound(id)
+                    .is_some_and(|session| self.turns.owns(session))
+                {
+                    return self.turn_command(path, resume, command, workspace, inbox);
+                }
                 let row = resume.rows.get(&key)?;
                 let before = *self.older.get(&id)?;
                 let page = history::page_with_cursor(
@@ -292,28 +418,20 @@ impl Local {
                 .ok()?;
                 return self.replay(id, page);
             }
-            Request::CheckAgent {
-                agent,
-                token,
-                preview: false,
-                accept: None,
-                ..
-            } => {
-                let found = self
-                    .agents
-                    .as_ref()?
-                    .get("agents")?
-                    .as_array()?
-                    .iter()
-                    .find(|row| {
-                        row["id"] == *agent
-                            && (row["state"] == "available" || row["state"] == "unchecked")
-                    })?;
-                self.worktrees.detach(id);
-                workspace.bind(id, None);
-                let reply = json!({"v":VERSION,"op":"agent","id":id,"token":token,"agent":found});
-                resume.rows.insert(key, serde_json::to_value(command).ok()?);
-                reply
+            Request::Create { .. }
+            | Request::Prompt { .. }
+            | Request::Cancel
+            | Request::Choose { .. } => {
+                return self.turn_command(path, resume, command, workspace, inbox);
+            }
+            Request::CheckAgent { token, .. } => {
+                match self.select_agent(path, resume, workspace, command) {
+                    Ok(agent) => agent,
+                    Err("needs_host") => return None,
+                    Err(error) => {
+                        json!({"v":VERSION,"op":"failure","action":"checkagent","id":id,"token":token,"error":error})
+                    }
+                }
             }
             _ => return None,
         };
@@ -323,27 +441,66 @@ impl Local {
 
 // No periodic polling when there is no scheduled work. Recheck wall time
 // after sleep/resume or a clock change while a deadline is outstanding.
+enum Next {
+    Command(CommandLine),
+    Worktree(String),
+    Hosts(remote::Message),
+    Star,
+    Turn(u64),
+    Tick,
+    Activate,
+}
+
 fn next_command(
     requests: &Receiver<CommandLine>,
+    changes: &Receiver<Next>,
+    hosts: Option<&remote::Hosts>,
     wake: Option<i64>,
     viewer: Option<Instant>,
-) -> Option<CommandLine> {
+    listeners: Option<&mut Listeners>,
+) -> ResultOf<Next> {
     let clock = wake
         .map(|when| Duration::from_millis(when.saturating_sub(now_ms()).clamp(0, 30_000) as u64));
     let expiry = viewer.map(|when| when.saturating_duration_since(Instant::now()));
-    let Some(wait) = clock.into_iter().chain(expiry).min() else {
-        return requests.recv_blocking().ok();
-    };
-    if wait.is_zero() {
-        return None;
+    let wait = clock.into_iter().chain(expiry).min();
+    if wait.is_some_and(|w| w.is_zero()) {
+        return Ok(Next::Tick);
     }
     // Return to the broker even for an early timeout so it can detect a
     // change to the system time zone while a wall-clock alarm is pending.
     smol::block_on(smol::future::race(
-        async { requests.recv().await.ok() },
+        smol::future::race(
+            async {
+                Ok(requests
+                    .recv()
+                    .await
+                    .map(Next::Command)
+                    .unwrap_or(Next::Tick))
+            },
+            smol::future::race(
+                async { changes.recv().await.map_err(|_| DISCONNECTED) },
+                async { remote::next(hosts).await.map(Next::Hosts) },
+            ),
+        ),
         async {
-            smol::Timer::after(wait).await;
-            None
+            let tick = async {
+                if let Some(wait) = wait {
+                    smol::Timer::after(wait).await;
+                    Ok(Next::Tick)
+                } else {
+                    std::future::pending().await
+                }
+            };
+            match listeners {
+                Some(ports) => {
+                    smol::future::race(tick, async {
+                        ports.wake().await?;
+                        Ok(Next::Activate)
+                    })
+                    .await
+                }
+                None => tick.await,
+            }
         },
     ))
 }
@@ -351,7 +508,7 @@ fn next_command(
 fn emit(responses: &Sender<Event>, response: Response) -> ResultOf<()> {
     responses
         .send_blocking(Ok(response))
-        .map_err(|_| DISCONNECTED)
+        .map_err(|_| OUTPUT_CLOSED)
 }
 
 fn native(responses: &Sender<Event>) -> ResultOf<()> {
@@ -372,18 +529,41 @@ pub(super) fn run(
 ) -> ResultOf<()> {
     let path = resolve_profile(profile.as_deref(), cfg!(feature = "bundled-host"))?;
     let _broker = BrokerLock::acquire(&path)?;
+    let result = serve_profile(target, profile, &path, requests, responses);
+    schedules::clear_runtime_state(&path);
+    kettu_host_core::desktop::jobs::clear_profile_state(&path);
+    account::take_resume(&path);
+    // close() shuts the command channel first and releases blocked event senders.
+    // A final summary can race that close after the turn was durably committed.
+    match result {
+        Err(OUTPUT_CLOSED) if requests.is_closed() => Ok(()),
+        result => result,
+    }
+}
+
+fn serve_profile(
+    target: Target,
+    profile: Option<PathBuf>,
+    path: &Path,
+    requests: &Receiver<CommandLine>,
+    responses: &Sender<Event>,
+) -> ResultOf<()> {
     let mut resume = Resume::new(None);
     let mut initial = true;
+    let mut listeners = None;
+    let mut resident: Option<remote::Hosts> = None;
+    let ports = remote::Ports::default();
     let terminals = Workspace::terminals(responses);
     while !requests.is_closed() {
-        let lock = ProfileLock::acquire(&path)?;
+        let lock = ProfileLock::acquire(path)?;
         let mut inbox = Inbox {
             requests,
             responses,
             queued: VecDeque::new(),
         };
         let mut workspace = Workspace::new(responses, terminals.clone());
-        let mut local = Local::load(target, &path).ok();
+        let mut direct_relays = Vec::new();
+        let mut local = Local::load(target, path).ok();
         let mut raw = local
             .as_ref()
             .map(|l| l.raw.clone())
@@ -392,7 +572,7 @@ pub(super) fn run(
             local = None;
         }
         if initial && local.is_some() {
-            let initial_data = catalog::catalog(&path).ok().and_then(|data| {
+            let initial_data = catalog::catalog(path).ok().and_then(|data| {
                 let resume = Resume::new(Some(&data));
                 workspace.directory = Directory::from_catalog(&data, &resume);
                 let response = serde_json::from_value::<Response>(data).ok()?;
@@ -406,7 +586,7 @@ pub(super) fn run(
                 local = None;
             }
         } else if local.is_some() {
-            if let Ok(data) = catalog::catalog(&path) {
+            if let Ok(data) = catalog::catalog(path) {
                 workspace.directory = Directory::from_catalog(&data, &resume);
                 native(responses)?;
                 if let Some(seed) = resume.git.take() {
@@ -417,48 +597,211 @@ pub(super) fn run(
             }
         }
         if let Some(mut services) = local {
+            services.remote_ports = ports.clone();
+            if let Some(hosts) = resident.take() {
+                services.hosts = Some(hosts);
+                resume.hosts = None;
+            }
+            if let Some(held) = resume.prepared.take() {
+                services.prepared =
+                    prepared::restore_local_state(held, &resume.preparation_scope(&services.raw))?;
+            }
+            if let Some(state) = resume.account.take() {
+                account::restore_resume(path, state)?;
+            }
+            let star_events = services.turns.wake.clone();
+            services.star.on_changed(move || {
+                let _ = star_events.try_send(Next::Star);
+            });
+            let changes = services.turns.wake.clone();
+            let pending = services.turns.pending.clone();
+            services.worktrees.on_setup_changed(move |worktree| {
+                let _ = changes.try_send(Next::Worktree(worktree));
+            });
             if let Some(state) = resume.worktrees.take() {
                 services.worktrees.restore(state)?;
             }
-            services.agents = agents::agents(&path, &services.registered_agents()).ok();
-            let mut ready = !initial;
-            if initial
-                && let Some(data) = &services.agents
-                && let Ok(response) = serde_json::from_value(data.clone())
-            {
-                emit(responses, response)?;
-                ready = true;
+            services.agents = agents::agents(path, &services.registered_agents()).ok();
+            let mut publish_agents = initial;
+            let mut handoff = false;
+            if let Some(direct) = &mut services.direct {
+                match direct.start(services.turns.wake.clone()) {
+                    Ok(()) => {
+                        if direct.persist_port(path, &services.raw)? {
+                            services.reload_settings(path);
+                        }
+                    }
+                    Err("listener_bind_failed" | "needs_host") => handoff = true,
+                    Err(error) => return Err(error),
+                }
             }
-            while ready && !requests.is_closed() {
-                if !services.poll_deadlines(&path, responses)? {
+            let mut deferred = VecDeque::new();
+            while !requests.is_closed() {
+                let config = background::Loopback::from_profile(&services.raw)?;
+                if !handoff {
+                    match Listeners::reconcile(&mut listeners, path, config) {
+                        Ok(()) => {}
+                        // Let the service report a port conflict and perform its
+                        // bounded bind retries. No request has been dispatched.
+                        Err("listener_bind_failed") => handoff = true,
+                        Err(error) => return Err(error),
+                    }
+                }
+                if let Some(ports) = &listeners {
+                    ports.set_hot(false);
+                }
+                services.listener_status = listeners.as_ref().map(Listeners::market_status);
+                services.remote_ports.set([
+                    listeners.as_ref().map_or(0, Listeners::bound_port),
+                    services
+                        .listener_status
+                        .as_ref()
+                        .and_then(|s| s.external_http_port)
+                        .unwrap_or(0),
+                    services.direct.as_ref().map_or(0, Direct::bound_port),
+                ]);
+                if publish_agents {
+                    let Some(response) = services
+                        .agents
+                        .clone()
+                        .and_then(|v| serde_json::from_value(v).ok())
+                    else {
+                        break;
+                    };
+                    emit(responses, response)?;
+                    publish_agents = false;
+                }
+                if !handoff && !services.poll_deadlines(path, responses)? {
+                    handoff = true;
+                }
+                if handoff && !services.worktrees.has_active_setup() && !services.turns.busy() {
                     break;
                 }
                 let viewer_deadline = workspace.files.viewer_deadline(Instant::now());
-                let Some(command) = inbox
-                    .queued
-                    .pop_front()
-                    .or_else(|| next_command(requests, services.wake.next(), viewer_deadline))
-                else {
-                    // The clock expired or the sender closed. Recheck both
-                    // before deciding whether the sidecar is needed.
-                    continue;
+                let command = if let Some(command) = inbox.queued.pop_front() {
+                    command
+                } else {
+                    let wake = if handoff { None } else { services.wake.next() };
+                    let ports = if handoff { None } else { listeners.as_mut() };
+                    match next_command(
+                        requests,
+                        &pending,
+                        services.hosts.as_ref(),
+                        wake,
+                        viewer_deadline,
+                        ports,
+                    )? {
+                        Next::Command(command) => command,
+                        Next::Star => {
+                            services.star_changed(path, responses, false)?;
+                            continue;
+                        }
+                        Next::Hosts(event) => {
+                            if let Some(hosts) = &mut services.hosts {
+                                hosts.changed(event, responses)?;
+                            }
+                            continue;
+                        }
+                        Next::Turn(generation) => {
+                            services.turn_event(
+                                generation,
+                                path,
+                                &mut resume,
+                                &mut workspace,
+                                responses,
+                            )?;
+                            continue;
+                        }
+                        Next::Worktree(folder) => {
+                            services.worktree_changed(
+                                path,
+                                &mut resume,
+                                &mut workspace,
+                                &folder,
+                                responses,
+                            )?;
+                            continue;
+                        }
+                        Next::Activate => {
+                            handoff = true;
+                            continue;
+                        }
+                        Next::Tick => continue,
+                    }
                 };
                 if requests.is_closed() {
                     break;
                 }
-                match services.answer(&path, &mut resume, &command, &mut workspace, &mut inbox) {
+                if handoff
+                    && !matches!(
+                        command.request,
+                        Request::Service {
+                            service: "worktrees",
+                            ..
+                        } | Request::Cancel
+                            | Request::Choose { .. }
+                            | Request::Detach { .. }
+                            | Request::Open { .. }
+                            | Request::Page
+                    )
+                {
+                    deferred.push_back(command);
+                    continue;
+                }
+                match services.answer(&lock, &mut resume, &command, &mut workspace, &mut inbox) {
                     Some(replies) => {
                         for reply in replies {
                             emit(responses, reply)?;
                         }
+                        if let Some(hosts) = services.hosts.as_mut() {
+                            hosts.flush(responses)?;
+                        }
                     }
                     None => {
-                        inbox.queued.push_front(command);
-                        break;
+                        deferred.push_back(command);
+                        handoff = true;
                     }
                 }
             }
+            services.star.close();
+            services.turns.shutdown()?;
+            resume.validate_browser_focus();
+            if let Some(hosts) = services.hosts.take() {
+                if !requests.is_closed() && hosts.active() {
+                    resident = Some(hosts);
+                } else {
+                    resume.hosts = Some(hosts.handoff()?);
+                }
+            }
+            if !requests.is_closed() {
+                services.worktrees.wait_for_setup_idle()?;
+                while let Ok(signal) = pending.try_recv() {
+                    if let Next::Worktree(folder) = signal {
+                        services.worktree_changed(
+                            path,
+                            &mut resume,
+                            &mut workspace,
+                            &folder,
+                            responses,
+                        )?;
+                    }
+                }
+            }
+            deferred.append(&mut inbox.queued);
+            inbox.queued = deferred;
             resume.worktrees = services.worktrees.resume();
+            if !requests.is_closed() {
+                resume.prepared = services.export_preparation(&resume, responses)?;
+            }
+            if !requests.is_closed()
+                && let Some(direct) = services.direct.take()
+            {
+                resume.direct = Some(direct.handoff(&mut direct_relays)?);
+            }
+            resume.account = account::take_resume(path);
+            resume.routine_runs = services.routine_runs;
+            schedules::clear_runtime_state(path);
+            kettu_host_core::desktop::jobs::clear_profile_state(path);
             resume.search_archives = services.search.export_archives(now_ms() as u64);
             raw = services.raw;
         }
@@ -474,17 +817,20 @@ pub(super) fn run(
         let Some(state) = sidecar(
             target,
             profile.as_deref(),
-            &path,
+            path,
             requests,
             responses,
             resume,
             inbox.queued,
-            Arc::new(Bridge::new(&path, raw, terminals.clone())),
+            Arc::new(Bridge::new(path, raw, terminals.clone())),
+            resident.as_mut(),
+            listeners.as_mut(),
         )?
         else {
             break;
         };
         resume = state;
+        drop(direct_relays);
         initial = false;
     }
     Ok(())
@@ -564,6 +910,8 @@ impl Inbox<'_> {
 
 enum Input {
     Command(CommandLine),
+    Remote(remote::Message),
+    Socket(listeners::Invitation),
     Idle(u64, Value),
     Failed(&'static str),
     Closed,
@@ -573,13 +921,19 @@ fn write_requests(
     output: &mut impl Write,
     requests: &Receiver<CommandLine>,
     control: &Receiver<Input>,
-    resume: Resume,
+    mut resume: Resume,
     first: impl IntoIterator<Item = CommandLine>,
     target: Target,
     path: &Path,
     bridge: Option<&Bridge>,
+    mut resident: Option<(&mut remote::Hosts, &Sender<Event>)>,
+    mut listeners: Option<&mut Listeners>,
 ) -> ResultOf<Option<Resume>> {
     let mut seen = 0;
+    if let Some(ports) = listeners.as_ref() {
+        ports.set_hot(true);
+        resume.loopback = Some(ports.ports());
+    }
     let header = serde_json::to_vec(&resume).map_err(|_| "Invalid desktop state")?;
     if header.len() > 7 * 1024 * 1024 {
         return Err("Oversized desktop state");
@@ -604,14 +958,51 @@ fn write_requests(
                         .map(Input::Command)
                         .unwrap_or(Input::Closed)
                 },
-                async { control.recv().await.unwrap_or(Input::Failed(DISCONNECTED)) },
+                async {
+                    let message = smol::future::race(
+                        async { control.recv().await.unwrap_or(Input::Failed(DISCONNECTED)) },
+                        async {
+                            remote::next(resident.as_ref().map(|(hosts, _)| &**hosts))
+                                .await
+                                .map(Input::Remote)
+                                .unwrap_or_else(Input::Failed)
+                        },
+                    );
+                    match listeners.as_deref_mut() {
+                        Some(ports) => {
+                            smol::future::race(message, async {
+                                ports
+                                    .next()
+                                    .await
+                                    .map(Input::Socket)
+                                    .unwrap_or_else(Input::Failed)
+                            })
+                            .await
+                        }
+                        None => message.await,
+                    }
+                },
             ))
         };
         if requests.is_closed() {
             break;
         }
         match input {
+            Input::Remote(event) => {
+                if let Some((hosts, tx)) = &mut resident {
+                    hosts.changed(event, tx)?;
+                }
+            }
+            Input::Socket(invite) => {
+                write_frame(output, &invite).map_err(|_| "Agent host write failed")?;
+                seen += 1;
+            }
             Input::Command(command) => {
+                if let Some((hosts, tx)) = &mut resident
+                    && hosts.intercept(&command, tx)?
+                {
+                    continue;
+                }
                 if let Some(bridge) = bridge {
                     bridge.remember(&command)?;
                 }
@@ -623,6 +1014,7 @@ fn write_requests(
                 // or a profile which requires migrations before native access.
                 if ack == seen
                     && requests.is_empty()
+                    && !listeners.as_ref().is_some_and(|ports| ports.busy())
                     && Local::load(target, path)
                         .is_ok_and(|services| services.wake.next().is_none_or(|at| at > now_ms()))
                 {
@@ -647,6 +1039,8 @@ fn sidecar(
     resume: Resume,
     first: VecDeque<CommandLine>,
     bridge: Arc<Bridge>,
+    resident: Option<&mut remote::Hosts>,
+    listeners: Option<&mut Listeners>,
 ) -> ResultOf<Option<Resume>> {
     let mut child = spawn(target, profile, true)?;
     let mut input = BufReader::new(child.stdout.take().expect("piped stdout"));
@@ -692,6 +1086,8 @@ fn sidecar(
         target,
         path,
         Some(&bridge),
+        resident.map(|hosts| (hosts, responses)),
+        listeners,
     );
     control.close();
     drop(output.into_parts());
@@ -768,6 +1164,30 @@ mod tests {
     }
 
     #[test]
+    fn closing_while_the_catalog_is_blocked_is_an_orderly_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let (commands, requests) = bounded(1);
+        let (responses, events) = bounded(1);
+        let profile = dir.path().to_owned();
+        let worker = thread::spawn(move || {
+            run(
+                Target::Live { zh: false },
+                Some(profile),
+                &requests,
+                &responses,
+            )
+        });
+        let until = Instant::now() + Duration::from_secs(5);
+        while events.is_empty() {
+            assert!(Instant::now() < until && !worker.is_finished());
+            thread::sleep(Duration::from_millis(5));
+        }
+        commands.close();
+        events.close();
+        worker.join().unwrap().unwrap();
+    }
+
+    #[test]
     fn cold_and_reopened_profiles_read_locally_and_keep_exclusive_ownership() {
         let root = tempfile::tempdir().unwrap();
         finish(cold(root.path()));
@@ -798,6 +1218,8 @@ mod tests {
             Target::Live { zh: false },
             root.path(),
             None,
+            None,
+            None,
         )
         .unwrap();
         assert!(reply.is_none());
@@ -811,7 +1233,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let connection = cold(root.path());
         for cycle in 0..2 {
-            service(&connection, "workflowSettings", cycle + 3);
+            service(&connection, "agentAddSources", cycle + 3);
             loop {
                 match receive(&connection, 150) {
                     Update::Catalog { .. } => break,

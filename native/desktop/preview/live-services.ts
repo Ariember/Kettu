@@ -21,6 +21,7 @@ import type { LiveDeviceHost } from './live-device-host'
 import type { LiveDiagnostics } from './live-diagnostics'
 import type { LocalComputer } from './live-desktop-preferences'
 import { HostingService } from './live-hosting'
+import { acceptDirect, type DirectResume } from './live-loopback'
 import { parseHostingPresenceRequest } from './live-hosting-notifications'
 import { MigrationService } from './live-migration'
 import type { LiveMarketCalls } from './live-market-calls'
@@ -28,7 +29,12 @@ import type { LiveMcpInstall } from './live-mcp-install'
 import type { LiveNative } from './live-native'
 import { LiveProviderBridgeService } from './live-provider-bridge'
 import { ProjectsService, type ProjectDirectory } from './live-projects'
-import type { GitResume, Resume } from './live-sidecar'
+import {
+  parseHostsDesktopResume,
+  type GitResume,
+  type HostsDesktopResume,
+  type Resume,
+} from './live-sidecar'
 import { parseViewerResume, VIEWER_TTL_MS, type ViewerResume } from './live-viewer-resume'
 import type { LiveResponse, ServiceName, ServiceRequest } from './live-protocol'
 import { RecoveryService } from './live-recovery'
@@ -213,6 +219,9 @@ export class LiveServices {
   private gitInstance?: import('./live-git').GitService
   private worktreesInstance?: import('./live-worktrees').WorktreesService
   private filesInstance?: import('./live-files').FilesService
+  private hostsInstance?: import('./live-hosts').HostsService
+  private pendingHostsResume?: HostsDesktopResume
+  private hostsRestored = false
   private pendingViewer?: ViewerResume
   private closedPromise?: Promise<void>
 
@@ -303,6 +312,65 @@ export class LiveServices {
     return run
   }
 
+  restoreAccount(state: Resume['account']): void {
+    if (state && !this.remote) this.ensureAccount().restoreDesktopState(state)
+  }
+
+  sleepAccount(): Resume['account'] {
+    return this.peekLocalAccount()?.sleepDesktopState()
+  }
+
+  restoreHosts(state: Resume['hosts']): void {
+    if (!state || this.remote || this.closing) return
+    const parsed = parseHostsDesktopResume(state)
+    this.hostsRestored = true
+    const hub = this.runtime?.remoteHub ?? this.ownedRemoteHub
+    if (hub) {
+      hub.restoreDesktopState(parsed)
+    }
+    if (this.hostsInstance) {
+      this.pendingHostsResume = undefined
+      this.hostsInstance.restoreDesktopState(parsed)
+    } else {
+      this.pendingHostsResume = parsed
+    }
+  }
+
+  sleepBrowserFocus(): Resume['browserFocus'] {
+    return this.sessionBrowser?.sleepFocus()
+  }
+
+  sleepHosts(): HostsDesktopResume | undefined {
+    if (this.closing || this.remote) return undefined
+    const active = this.hostsInstance?.sleepDesktopState()
+    if (active) return active
+    const hub = this.runtime?.remoteHub ?? this.ownedRemoteHub
+    const pending = this.pendingHostsResume
+    if (!pending) {
+      if (!hub) return undefined
+      const disconnected = hub.disconnectedHosts()
+      const generation = hub.generation()
+      if (disconnected.length === 0 && generation === 0) return undefined
+      return { revision: 0, shown: [], disconnected, generation }
+    }
+    const disconnected = hub?.isStarted() ? hub.disconnectedHosts() : [...pending.disconnected]
+    const generation = hub ? Math.max(pending.generation, hub.generation()) : pending.generation
+    if (
+      pending.revision === 0 &&
+      pending.shown.length === 0 &&
+      disconnected.length === 0 &&
+      generation === 0
+    ) {
+      return undefined
+    }
+    return {
+      revision: pending.revision,
+      shown: [...pending.shown],
+      disconnected,
+      generation,
+    }
+  }
+
   resumeSync(): void {
     if (
       !this.closing &&
@@ -332,9 +400,17 @@ export class LiveServices {
     }
   }
 
-  resumeHosting(): void {
+  sleepPresence(): boolean | undefined {
+    return this.remote
+      ? undefined
+      : (this.runtime?.hostingNotifications?.currentPresent ?? undefined)
+  }
+
+  resumeHosting(present?: boolean, direct?: DirectResume): void {
     const runtime = this.runtime
-    if (this.hostingResumed || this.closing || this.remote || !runtime?.hostingHost) return
+    if (this.hostingResumed || this.closing || this.remote || !runtime) return
+    if (present !== undefined) runtime.hostingNotifications?.setPresent(present)
+    if (!runtime.hostingHost) return
     this.hostingResumed = true
     const key = 'hosting'
     const task: Promise<void> = (this.pending.get(key) ?? Promise.resolve())
@@ -346,7 +422,11 @@ export class LiveServices {
           instance = this.create(key)
           this.instances.set(key, instance)
         }
-        if (instance instanceof HostingService) await instance.resume()
+        if (instance instanceof HostingService) {
+          await instance.resume(direct?.port)
+          if (direct && !this.closing)
+            acceptDirect(direct, instance.acceptDesktopSocket.bind(instance))
+        }
       })
       .catch(() => undefined)
       .finally(() => {
@@ -433,6 +513,7 @@ export class LiveServices {
       runtime.remoteHub ??
       (this.ownedRemoteHub ??= new RemoteHub(runtime.profile, {
         relayPreference: () => runtime.settings.snapshot().remote.relayPreference,
+        ...(this.pendingHostsResume ? { desktopResume: this.pendingHostsResume } : {}),
       }))
     if (this.boundRelayHub !== hub) {
       this.unbindRelayAccount?.()
@@ -850,17 +931,20 @@ export class LiveServices {
       }
       case 'hosts':
         if (!runtime) throw new PreviewError('operation_restricted')
-        return lazy(
-          import('./live-hosts'),
-          ({ HostsService }) =>
-            new HostsService(
-              context,
-              this.ensureRemoteHub(),
-              (code, signal) => this.ensureAccount().redeemPairingCode(code, signal),
-              runtime.settings,
-              { shortCodes: () => this.ensureAccount() },
-            ),
-        )
+        return lazy(import('./live-hosts'), ({ HostsService }) => {
+          const hosts = new HostsService(
+            context,
+            this.ensureRemoteHub(),
+            (code, signal) => this.ensureAccount().redeemPairingCode(code, signal),
+            runtime.settings,
+            { shortCodes: () => this.ensureAccount() },
+          )
+          this.hostsInstance = hosts
+          const pending = this.pendingHostsResume
+          this.pendingHostsResume = undefined
+          if (pending) hosts.restoreDesktopState(pending)
+          return hosts
+        })
       case 'hosting':
         if (!runtime?.hostingHost) throw new PreviewError('operation_restricted')
         return new HostingService(context, runtime.hostingHost, {
@@ -1219,17 +1303,30 @@ export class LiveServices {
   }
 
   async restoreDesktop({
+    browserFocus,
     git,
+    hosts,
+    prepared,
     searchArchives,
     viewer,
     worktrees,
     sshRevision,
   }: Pick<
     Resume,
-    'git' | 'searchArchives' | 'viewer' | 'worktrees' | 'sshRevision'
+    | 'browserFocus'
+    | 'git'
+    | 'hosts'
+    | 'prepared'
+    | 'searchArchives'
+    | 'viewer'
+    | 'worktrees'
+    | 'sshRevision'
   >): Promise<void> {
     if (this.remote) return
     this.nativeDesktop = true
+    if (browserFocus) await this.sessionBrowser?.restoreFocus(browserFocus)
+    if (hosts !== undefined && !this.hostsRestored) this.restoreHosts(hosts)
+    if (prepared !== undefined) this.ensureSessions().restorePrepared(prepared)
     if (sshRevision !== undefined) this.runtime?.ssh?.restoreDesktopRevision(sshRevision)
     if (worktrees !== undefined) {
       if (!this.worktreesInstance) await this.loadService('worktrees')
@@ -1267,8 +1364,20 @@ export class LiveServices {
 
   canSleep(): boolean {
     const sessions = this.instances.get('sessions')
+    const hosting = this.instances.get('hosting')
+    const account = this.peekLocalAccount()
+    const hub = this.runtime?.remoteHub ?? this.ownedRemoteHub
     return (
       !this.closing &&
+      !this.loading.size &&
+      (!account || account.canSleep()) &&
+      (!this.sessionBrowser || this.sessionBrowser.canSleep()) &&
+      (!(hosting instanceof HostingService) || hosting.canSleep()) &&
+      (!this.hostsInstance || this.hostsInstance.canSleep()) &&
+      (!hub || hub.canSleep()) &&
+      !this.instances.has('remote') &&
+      !this.instances.has('rd') &&
+      !this.instances.has('tunnels') &&
       !this.pending.size &&
       !this.runtime?.ssh?.hasActiveImportBatch() &&
       !(sessions instanceof SessionsService && sessions.hasActiveArchiveState()) &&
@@ -1302,6 +1411,8 @@ export class LiveServices {
     this.closing = true
     this.pendingViewer = undefined
     this.filesInstance = undefined
+    this.hostsInstance = undefined
+    this.pendingHostsResume = undefined
     this.runtime?.hostingNotifications?.setPresent(false)
     this.sessionBrowser?.close()
     this.runtime?.decisionRenderer?.unbindEmitter()

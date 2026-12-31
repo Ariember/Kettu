@@ -746,7 +746,7 @@ mod tests {
             Err("invalid_path")
         );
 
-        // Host-dependent actions still delegate via `needs_host` before side effects.
+        // Reveal is a local shell action. Reject a forged root before launching it.
         assert_eq!(
             ws.service(
                 &profile,
@@ -754,10 +754,10 @@ mod tests {
                 0,
                 "files",
                 7,
-                &json!({"action": "reveal", "project": primary, "path": "a.txt"}),
+                &json!({"action": "reveal", "project": primary, "root": outside, "path": "c.txt"}),
                 &mut inbox,
             ),
-            Err("needs_host")
+            Err("operation_restricted")
         );
     }
 
