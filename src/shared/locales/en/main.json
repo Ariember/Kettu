@@ -73,8 +73,6 @@
     "chooseAgentProgram": "Choose Agent Program",
     "foundProgramChanged": "That program is no longer the one found on PATH. Check again, or choose the program.",
     "chooseShell": "Choose Shell",
-    "saveReport": "Save Problem Report",
-    "saveReportWarning": "Keep the report to yourself: anyone can download a file attached to a public GitHub issue.",
     "programs": "Programs",
     "allFiles": "All Files",
     "addFiles": "Add Files or Photos",
@@ -276,7 +274,6 @@
     "noComputerUse": "This host does not support computer use",
     "noDiagnostics": "This host does not expose diagnostics",
     "noStorage": "This host does not support storage cleanup",
-    "noRecording": "This host cannot record steps to reproduce",
     "noRestartNormally": "This host cannot be restarted from here",
     "verboseStillOn": "Turn detailed records off before deleting them",
     "updateNotAllowed": "This device no longer has permission to update this host",
@@ -286,8 +283,6 @@
     "noRender": "This host does not render pages",
     "noPrint": "This host does not print",
     "pdfTooLarge": "The PDF is too large to send to this device",
-    "noReports": "This host makes no reports",
-    "noSubmit": "This host submits no reports",
     "noReverseHost": "This computer could not keep the other one as a host",
     "pairHostOnly": "Only the host computer can pair new devices",
     "discoveryHostOnly": "Only the host computer or a paired phone or desktop app can approve device connection requests",
@@ -339,10 +334,6 @@
     "onlyPicture": "Only a picture can be copied",
     "formatNotCopied": "This picture’s format can’t be copied",
     "onHost": "The file is on another host; save a copy to open it here"
-  },
-  "report": {
-    "gone": "This report is no longer prepared",
-    "noFile": "The bundle has no such file"
   },
   "editors": {
     "notApp": "“{{path}}” is not an app that can be started",

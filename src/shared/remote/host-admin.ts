@@ -2,7 +2,6 @@
 // host-level actions of the Settings page. The remote host hands each call to its parent,
 // which runs it with the checks of the local page.
 
-import type { ThemeComponentSource } from '../theme-components/files'
 import type { ThumbnailPage, ThumbnailPart } from '../artifacts'
 import { DEFAULT_CLI_SETTINGS, resolveCliSettings, type CliSettings } from '../cli-agents'
 import {
@@ -16,10 +15,9 @@ import {
   type ComputerUseStatus,
 } from '../computer-use'
 import { PortRequestError } from '../port-rpc'
-import { DEFAULT_REMOTE_DESKTOP_SETTINGS, isRemoteDesktopQuality } from '../remote-desktop'
 import type { DebugStatus } from '../debug'
 import type { HostToMain } from '../host-control'
-import type { AppInfo, RemotePairingEvent, ReportRecording, RunningWork } from '../ipc'
+import type { AppInfo, RemotePairingEvent, RunningWork } from '../ipc'
 import type { MarketKeysPatch, MarketKeyState } from '../marketplace'
 import {
   DEFAULT_REMOTE_INBOX_SETTINGS,
@@ -45,7 +43,6 @@ import type {
   SharingStatus,
   SharingTarget,
 } from '../sharing'
-import type { ReportFileInfo, ReportRequest, ReportSubmitResult } from '../report'
 import type {
   ManagedSshServer,
   SshAuditQuery,
@@ -62,20 +59,6 @@ import type {
   SshVaultSnapshot,
 } from '../ssh-vault'
 import type { AgentId, HarnessId } from '../thread'
-import type {
-  ThemePackageExportMetadata,
-  ThemeTweak,
-  ThemeTweakAssetCategory,
-  ThemeTweakRecord,
-} from '../theme-tweaks'
-import type {
-  InstalledTheme,
-  ThemeFileError,
-  ThemeInstallResult,
-  ThemeLoadFailure,
-  ThemeMarketplaceInstallResult,
-  ThemeMarketplaceSource,
-} from '../themes'
 import type {
   ReleaseHighlightLang,
   ReleaseHighlightTheme,
@@ -159,7 +142,6 @@ export const HOST_SETTING_KEYS = {
   updates: 'all',
   diagnostics: 'all',
   computerUse: ['enabled', 'allowedApps', 'blockedApps', 'pauseOnUse', 'stopShortcut'],
-  remoteDesktop: 'all',
   notifications: ['subSessions', 'botWork'],
   usage: ['fromComputer', 'disabledLogAgents', 'customLogPaths'],
   remote: ['name', 'relayRegions', 'allowUserForwards', 'allowLanForwards', 'inbox'],
@@ -350,8 +332,6 @@ export interface HostSettingsPart {
    * 主机的 Computer use 设置；在旧版主机或不支持桌面控制的无头 daemon 上缺省为关闭。
    */
   computerUse?: SettingsFile['computerUse']
-  /** Remote desktop host settings; absent from older hosts or headless daemons without desktop support. */
-  remoteDesktop?: SettingsFile['remoteDesktop']
   /** Host-side notification filtering switches; absent from older hosts (defaults to false). */
   notifications?: Partial<Pick<SettingsFile['notifications'], 'subSessions' | 'botWork'>>
   /** Local CLI opt-in settings; read-only for paired devices, off by default. */
@@ -610,53 +590,14 @@ function computerUseOf(
   }
 }
 
-/** The host's remote desktop section as a client keeps it, from a host of any version. */
-function remoteDesktopOf(
-  part: HostSettingsPart['remoteDesktop'] | undefined,
-): SettingsFile['remoteDesktop'] {
-  if (!part || typeof part !== 'object') {
-    return structuredClone(DEFAULT_REMOTE_DESKTOP_SETTINGS)
-  }
-  return {
-    enabled:
-      typeof part.enabled === 'boolean' ? part.enabled : DEFAULT_REMOTE_DESKTOP_SETTINGS.enabled,
-    defaultQuality: isRemoteDesktopQuality(part.defaultQuality)
-      ? part.defaultQuality
-      : DEFAULT_REMOTE_DESKTOP_SETTINGS.defaultQuality,
-    autoLockOnDisconnect:
-      typeof part.autoLockOnDisconnect === 'boolean'
-        ? part.autoLockOnDisconnect
-        : DEFAULT_REMOTE_DESKTOP_SETTINGS.autoLockOnDisconnect,
-    smartModifierMap:
-      typeof part.smartModifierMap === 'boolean'
-        ? part.smartModifierMap
-        : DEFAULT_REMOTE_DESKTOP_SETTINGS.smartModifierMap,
-    shareClipboard:
-      typeof part.shareClipboard === 'boolean'
-        ? part.shareClipboard
-        : DEFAULT_REMOTE_DESKTOP_SETTINGS.shareClipboard,
-  }
-}
-
 /**
- * Security guard for remote `settings.update` patches: a paired remote device may disable
- * remote desktop or tune its quality, but may never transition `remoteDesktop.enabled` from
- * `false` to `true`. Only the local desktop host itself can enable remote desktop access.
+ * Security guard for remote `settings.update` patches: only the local desktop host itself can
+ * change remote agent automation access.
  */
 export function assertRemoteSettingsPatchAllowed(
   current: SettingsFile,
   patch: Record<string, unknown>,
 ): void {
-  const rd = patch.remoteDesktop
-  if (typeof rd === 'object' && rd !== null && !Array.isArray(rd)) {
-    const enabled = (rd as Record<string, unknown>).enabled
-    if (enabled === true && !current.remoteDesktop.enabled) {
-      throw new PortRequestError({
-        code: 'forbidden',
-        message: 'Remote desktop can only be enabled locally on the host computer',
-      })
-    }
-  }
   const cu = patch.computerUse
   if (typeof cu === 'object' && cu !== null && !Array.isArray(cu)) {
     const allowRemote = (cu as Record<string, unknown>).allowRemoteAgentAutomation
@@ -705,10 +646,6 @@ export function withHostSettings(file: SettingsFile, part: HostSettingsPart): Se
     }
     if (section === 'computerUse') {
       next.computerUse = computerUseOf(value as HostSettingsPart['computerUse'] | undefined)
-      continue
-    }
-    if (section === 'remoteDesktop') {
-      next.remoteDesktop = remoteDesktopOf(value as HostSettingsPart['remoteDesktop'] | undefined)
       continue
     }
     if (section === 'atLimit') {
@@ -887,40 +824,18 @@ export function splitSettingsPatch(
   }
 }
 
-/** A finished recording's time span in Unix milliseconds, matching a `span` report range. */
-export interface RecordedSpan {
-  from: number
-  to: number
-}
-
 /**
  * The host's live diagnostics state and which diagnostics actions this host supports. Turning
  * debug mode on stays strictly local on the host computer itself and is never exposed remotely.
  */
 export interface DiagnosticsStatus {
-  /** Active reproduction recording, or null when idle. */
-  recording: ReportRecording | null
   /** Current debug mode status and open local debugging ports of this host. */
   debug: DebugStatus
-  /** Whether this host supports starting and stopping a reproduction recording remotely. */
-  canRecord: boolean
   /** Whether this host can delete detailed records while verbose logging is off. */
   canClearVerbose: boolean
   /** Whether this host can restart normally (exiting debug mode; never enabling it). */
   canRestartNormally: boolean
 }
-
-/** Answer to `diagnostics.stopRecording`: updated diagnostics state and the recorded span, if any. */
-export interface DiagnosticsStopRecordingResult {
-  status: DiagnosticsStatus
-  span: RecordedSpan | null
-}
-
-/** A bundle built for an owner's device, or why there is none. */
-export type DeviceReport =
-  /** `ref`: the bundle as the host keeps it a while, for `host.submitReport`. */
-  | { ok: true; zip: string; files: ReportFileInfo[]; size: number; ref: string }
-  | { ok: false; reason: 'too_large' | 'failed' }
 
 /**
  * Why a host cannot perform automatic/remote updates (`updates: false`); absent from older hosts,
@@ -1015,12 +930,10 @@ export interface HostInfo extends AppInfo {
    * it.
    */
   computerUse?: boolean
-  /** Whether this host supports optional Remote Desktop streaming (`remoteDesktop.*`); false on headless daemons. */
-  remoteDesktop?: boolean
   /**
    * Reaching the host's diagnostics (`diagnostics.verboseUntil` in settings, `diagnostics.status`,
-   * `diagnostics.clearVerbose`, `diagnostics.startRecording`, `diagnostics.stopRecording`,
-   * `diagnostics.restartNormally` and `diagnostics.changed` events); absent from hosts before it.
+   * `diagnostics.clearVerbose`, `diagnostics.restartNormally` and `diagnostics.changed` events);
+   * absent from hosts before it.
    */
   diagnostics?: boolean
   /**
@@ -1067,31 +980,6 @@ export const ARTIFACT_RECORDS = [
   'officeFiles',
 ] as const
 export type ArtifactRecord = (typeof ARTIFACT_RECORDS)[number]
-
-/** The host's themes folder: the themes it holds, why others fail, and per-theme tweaks. */
-export interface HostThemes {
-  installed: InstalledTheme[]
-  failed: { id: string; failure: ThemeLoadFailure; marketplace?: ThemeMarketplaceSource }[]
-  /** Per-theme user tweaks keyed by theme id (including `kettu` for the built-in theme). */
-  tweaks?: Record<string, ThemeTweakRecord>
-}
-
-export type HostThemeTweakSaveResult =
-  { ok: true; themes: HostThemes } | { ok: false; error: ThemeFileError }
-
-export type HostThemeTweakAssetResult =
-  | { status: 'added'; asset: string; themes: HostThemes }
-  | { status: 'failed'; file: string; error: ThemeFileError | { code: 'unreadable' } }
-
-export type HostThemePackageExportResult =
-  | { status: 'exported'; fileName: string; zipBase64: string; fileCount: number }
-  | { status: 'failed'; error: ThemeFileError }
-
-/**
- * An install's answer to a device: whether the device now shows the theme, as a window does after
- * installing one, and not after updating it from the catalog.
- */
-export type DeviceThemeInstall<R> = R extends { status: 'installed' } ? R & { show: boolean } : R
 
 type AttentionMessage = Extract<HostToMain, { type: 'host:attention' }>
 
@@ -1280,12 +1168,8 @@ export interface HostAdminContract {
   }
   /** Read-only computer use status of the host (driver and system permissions). */
   'computer.status': { params: undefined; result: ComputerUseStatus }
-  /** Current diagnostics state (recording, debug mode status and supported diagnostics actions). */
+  /** Current diagnostics state (debug mode status and supported diagnostics actions). */
   'diagnostics.status': { params: undefined; result: DiagnosticsStatus }
-  /** Starts recording steps to reproduce on the host; desktop hosts only. */
-  'diagnostics.startRecording': { params: undefined; result: DiagnosticsStatus }
-  /** Stops recording steps to reproduce and returns the recorded span; desktop hosts only. */
-  'diagnostics.stopRecording': { params: undefined; result: DiagnosticsStopRecordingResult }
   /** Deletes detailed record log files on the host; refused while detailed records are on. */
   'diagnostics.clearVerbose': { params: undefined; result: null }
   /**
@@ -1293,54 +1177,6 @@ export interface HostAdminContract {
    * debug mode.
    */
   'diagnostics.restartNormally': { params: undefined; result: null }
-  'themes.get': { params: { force?: boolean } | undefined; result: HostThemes }
-  /** Installs a theme file or zip package the device read, named `file`, or names what it replaces. */
-  'themes.add': {
-    params: { file: string; text?: string; zipBase64?: string }
-    result: DeviceThemeInstall<ThemeInstallResult>
-  }
-  'themes.replace': { params: { token: string }; result: DeviceThemeInstall<ThemeInstallResult> }
-  'themes.remove': { params: { id: string }; result: null }
-  /** Where an installed theme's file is on the host. */
-  'themes.path': { params: { id: string }; result: string }
-  'themes.installMarketplace': {
-    params: { listingId: string; update?: boolean; use?: boolean }
-    result: DeviceThemeInstall<ThemeMarketplaceInstallResult>
-  }
-  /** Validated `theme.css` text (base + tweak) for an installed or tweaked theme on the host. */
-  'themes.css': { params: { id: string }; result: string | null }
-  'themes.components': { params: { id: string }; result: ThemeComponentSource[] }
-  /** User's tweak `theme.css` text for `id` on the host, or empty string when absent. */
-  'themes.readTweakCss': { params: { id: string }; result: string }
-  /** Validated package or tweak asset bytes (base64) and MIME type for a theme on the host. */
-  'themes.asset': {
-    params: { id: string; asset: string }
-    result: { mimeType: string; dataBase64: string } | null
-  }
-  /** Validates and persists per-theme tweaks on the host without mutating base theme files. */
-  'themes.setTweak': {
-    params: { id: string; tweak: ThemeTweak; cssText?: string | null }
-    result: HostThemeTweakSaveResult
-  }
-  /** Clears all per-theme tweaks, CSS, and tweak assets for `id` on the host. */
-  'themes.clearTweak': { params: { id: string }; result: HostThemes }
-  /** Validates and stores a user-picked tweak asset uploaded from a client. */
-  'themes.addTweakAsset': {
-    params: {
-      id: string
-      category: ThemeTweakAssetCategory
-      fileName: string
-      dataBase64: string
-    }
-    result: HostThemeTweakAssetResult
-  }
-  /** Removes a stored tweak asset under `assets/tweaks/` on the host. */
-  'themes.removeTweakAsset': { params: { id: string; asset: string }; result: HostThemes }
-  /** Exports a theme merged with its active tweaks as a validated format 2 `.zip` package. */
-  'themes.exportPackage': {
-    params: { id: string; metadata: ThemePackageExportMetadata }
-    result: HostThemePackageExportResult
-  }
   /** An artifact version's preview as a data URL; null when it cannot be captured. */
   'artifacts.thumbnail': {
     params: { id: string; version: number; layout: ThumbnailPage[] | null }
@@ -1363,10 +1199,6 @@ export interface HostAdminContract {
   }
   /** A typed version printed by its viewer, as a PDF in base64, which only a desktop app prints. */
   'artifacts.printPdf': { params: { id: string; version: number }; result: string }
-  /** A problem report's bundle, which the host builds with its own logs: the zip in base64. */
-  'host.report': { params: { request: ReportRequest }; result: DeviceReport }
-  /** Submits a bundle `host.report` gave, as the device reviewed it, with the host's sign-in. */
-  'host.submitReport': { params: { ref: string }; result: ReportSubmitResult }
   /** Attaches pre-issued account credentials to an unsigned-in daemon; desktop returns unsupported. */
   'account.attach': { params: AccountAttachParams; result: AccountAttachResult }
   /** Host-local Managed SSH Servers vault, credentials, import and audit log operations. */
@@ -1504,31 +1336,12 @@ const METHODS: Record<HostAdminMethod, true> = {
   'updates.releaseNotesHighlight': true,
   'computer.status': true,
   'diagnostics.status': true,
-  'diagnostics.startRecording': true,
-  'diagnostics.stopRecording': true,
   'diagnostics.clearVerbose': true,
   'diagnostics.restartNormally': true,
-  'themes.get': true,
-  'themes.add': true,
-  'themes.replace': true,
-  'themes.remove': true,
-  'themes.path': true,
-  'themes.installMarketplace': true,
-  'themes.css': true,
-  'themes.components': true,
-  'themes.readTweakCss': true,
-  'themes.asset': true,
-  'themes.setTweak': true,
-  'themes.clearTweak': true,
-  'themes.addTweakAsset': true,
-  'themes.removeTweakAsset': true,
-  'themes.exportPackage': true,
   'artifacts.thumbnail': true,
   'artifacts.partThumbnail': true,
   'artifacts.png': true,
   'artifacts.printPdf': true,
-  'host.report': true,
-  'host.submitReport': true,
   'account.attach': true,
   'sshVault.get': true,
   'sshVault.setEnabled': true,
@@ -1579,7 +1392,6 @@ export type HostAdminEvent =
   | { type: 'sharing.changed'; status: SharingStatus }
   | { type: 'updates.changed'; status: UpdateStatus }
   | { type: 'diagnostics.changed'; status: DiagnosticsStatus }
-  | { type: 'themes.changed'; themes: HostThemes }
   | { type: 'sshVault.changed'; snapshot: SshVaultSnapshot }
   | { type: 'forwards.changed'; status: UserForwardsStatus }
   | { type: 'inbox.changed'; status: HostInboxStatus }
@@ -1604,7 +1416,6 @@ const EVENTS: Record<HostAdminEvent['type'], true> = {
   'sharing.changed': true,
   'updates.changed': true,
   'diagnostics.changed': true,
-  'themes.changed': true,
   'sshVault.changed': true,
   'forwards.changed': true,
   'inbox.changed': true,

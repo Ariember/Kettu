@@ -273,7 +273,7 @@
     },
     "cloud": {
       "name": "Use Kettu cloud",
-      "note": "Includes relay, push notifications, web app, publishing, and problem reports with a free Kettu account.",
+      "note": "Includes relay, push notifications, web app and publishing with a free Kettu account.",
       "keywords": "kettu cloud account sign in relay anywhere push notifications web app sharing publish reports local self-hosted offline",
       "signedIn": "Signed in as {{email}}.",
       "signedOut": "Not signed in.",
@@ -1216,7 +1216,7 @@
       "paused": "Paused",
       "canceled": "Ended"
     },
-    "note": "Local sessions, agents, and LAN remote access need no account. Sign in for relay, publishing, and problem reports.",
+    "note": "Local sessions, agents, and LAN remote access need no account. Sign in for relay and publishing.",
     "clear": {
       "button": "Sign out and clear…",
       "title": "Sign out and clear this browser?",
@@ -1646,20 +1646,6 @@
           "generic": "connection failed"
         }
       }
-    },
-    "report": {
-      "name": "Report a problem",
-      "description": "Puts together the logs and settings in a zip, which you look through before saving it.",
-      "keywords": "bug report diagnostics logs feedback",
-      "open": "Report a problem…"
-    },
-    "record": {
-      "name": "Record steps to reproduce",
-      "description": "Turns on detailed records while you repeat the problem, for up to 30 minutes, then opens a report of just that time.",
-      "keywords": "reproduce verbose debug record",
-      "start": "Start recording",
-      "recording": "Recording…",
-      "stop": "Stop and report"
     },
     "logs": {
       "name": "Logs",
@@ -5412,7 +5398,7 @@
       "memory": "Memory entries"
     },
     "warning": {
-      "cloud": "Kettu’s account, relay, push, sharing to Kettu and problem reports go on or off with it.",
+      "cloud": "Kettu’s account, relay, push and sharing to Kettu go on or off with it.",
       "computer": "Agents will be able to read and operate the apps on this computer.",
       "passwords": "Agents will be able to type passwords and codes into terminals, pages and devices.",
       "strictPermissions": "Changes whether Oinas asks for confirmation before non-dangerous actions or lets them proceed directly.",
@@ -5524,7 +5510,7 @@
       "description": "What agents ran on each server.",
       "keywords": "ssh audit log history security",
       "title": "Audit log",
-      "subtitle": "Stored locally on this host for 30 days. Never included in problem reports or diagnostics bundles.",
+      "subtitle": "Stored locally on this host for 30 days. Never included in diagnostics bundles.",
       "refresh": "Refresh",
       "export": "Export JSONL",
       "exported": "Exported SSH audit log.",

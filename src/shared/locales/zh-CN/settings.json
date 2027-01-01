@@ -272,7 +272,7 @@
     },
     "cloud": {
       "name": "使用 Kettu 云服务",
-      "note": "包含中继、远程通知、网页版、产物发布和问题报告，需要免费 Kettu 账号。",
+      "note": "包含中继、远程通知、网页版和产物发布，需要免费 Kettu 账号。",
       "keywords": "Kettu 云服务 账号 登录 中继 推送 通知 网页版 分享 发布 问题报告 本地 自建 kettu cloud account relay push web sharing local self-hosted",
       "signedIn": "已登录 {{email}}。",
       "signedOut": "还没登录。",
@@ -1213,7 +1213,7 @@
       "paused": "已暂停",
       "canceled": "已结束"
     },
-    "note": "本地会话、智能体和内网远程无需账号；登录后可用中继、产物发布和问题报告。",
+    "note": "本地会话、智能体和内网远程无需账号；登录后可用中继和产物发布。",
     "clear": {
       "button": "退出并清除…",
       "title": "退出并清除这个浏览器？",
@@ -1643,20 +1643,6 @@
           "generic": "连接失败"
         }
       }
-    },
-    "report": {
-      "name": "报告问题",
-      "description": "把日志和设置打包成 zip，保存前可以逐个文件查看。",
-      "keywords": "问题 反馈 报告 诊断 日志 bug report diagnostics",
-      "open": "报告问题…"
-    },
-    "record": {
-      "name": "录制复现步骤",
-      "description": "重现问题时打开详细记录，最长 30 分钟，结束后只报告这段时间。",
-      "keywords": "复现 录制 详细记录 调试 reproduce verbose",
-      "start": "开始录制",
-      "recording": "录制中…",
-      "stop": "结束并报告"
     },
     "logs": {
       "name": "日志",
@@ -5321,7 +5307,7 @@
       "memory": "记忆条目"
     },
     "warning": {
-      "cloud": "Kettu 的账号、中继、推送、分享到 Kettu 和问题报告会跟着开或关。",
+      "cloud": "Kettu 的账号、中继、推送和分享到 Kettu 会跟着开或关。",
       "computer": "智能体将能读取并操作这台电脑上的应用。",
       "passwords": "智能体将可以在终端、网页和设备里输入密码和验证码。",
       "strictPermissions": "会改变 Oinas 是否对非危险操作放行或弹出确认卡片。",
@@ -5432,7 +5418,7 @@
       "description": "智能体在各台服务器上执行了什么。",
       "keywords": "ssh 审计 日志 历史 安全",
       "title": "审计日志",
-      "subtitle": "仅保存在本机并保留 30 天，绝不包含在问题报告或诊断包中。",
+      "subtitle": "仅保存在本机并保留 30 天，绝不包含在诊断包中。",
       "refresh": "刷新",
       "export": "导出 JSONL",
       "exported": "已导出 SSH 审计日志。",

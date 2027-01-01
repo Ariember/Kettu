@@ -11,7 +11,7 @@ import {
 
 describe('the order of the sidebar’s pages', () => {
   it('keeps a custom order of Kettu pages as it was', () => {
-    const order = ['usage', 'marketplace', 'overview', 'routines', 'artifacts', 'remoteDesktop']
+    const order = ['usage', 'marketplace', 'overview', 'routines', 'artifacts']
     expect(readSidebarOrder(order)).toEqual(order)
     expect(isSidebarOrder(order)).toBe(true)
   })
@@ -34,7 +34,6 @@ describe('the order of the sidebar’s pages', () => {
     ])
     expect(readSidebarOrder(stored)).toEqual([
       'usage',
-      'remoteDesktop',
       'overview',
       'artifacts',
       'routines',
@@ -50,7 +49,6 @@ describe('the order of the sidebar’s pages', () => {
       'artifacts',
       'routines',
       'marketplace',
-      'remoteDesktop',
     ])
   })
 

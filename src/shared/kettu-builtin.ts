@@ -19,7 +19,6 @@ export const KETTU_BUILTIN_GROUPS = [
   'marketplace',
   'computer',
   'ssh',
-  'reports',
 ] as const
 
 export type KettuBuiltinGroup = (typeof KETTU_BUILTIN_GROUPS)[number]
@@ -71,7 +70,6 @@ export const BUILTIN_MCP_PRESETS: Readonly<
     'marketplace',
     'settings',
     'mcp',
-    'reports',
     'genui',
     'sessions',
     'workflows',
@@ -91,7 +89,6 @@ export const BUILTIN_MCP_PRESETS: Readonly<
     'marketplace',
     'computer',
     'ssh',
-    'reports',
   ],
 }
 

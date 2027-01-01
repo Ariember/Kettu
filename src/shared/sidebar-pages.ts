@@ -7,7 +7,6 @@ export const SIDEBAR_PAGES = [
   'routines',
   'marketplace',
   'usage',
-  'remoteDesktop',
 ] as const
 export type OwnSidebarPage = (typeof SIDEBAR_PAGES)[number]
 export type SidebarPage = OwnSidebarPage

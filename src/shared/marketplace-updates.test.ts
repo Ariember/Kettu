@@ -4,7 +4,6 @@ import {
   deriveMarketplaceUpdateSummary,
   deriveSidebarMarketplaceSignal,
   executeBatchUpdates,
-  mapThemeMarketplaceUpdateOutcome,
   selectBatchUpdateSummaryToast,
   summarizeBatchUpdateOutcomes,
 } from './marketplace-updates'
@@ -151,7 +150,6 @@ describe('deriveMarketplaceUpdateSummary & deriveSidebarMarketplaceSignal', () =
   it('counts routine updates across kinds, holds workflow versions and skips deferred natives', () => {
     const summary = deriveMarketplaceUpdateSummary({
       includeLocalNative: true,
-      includeLocalThemes: true,
       nativePlugins: [
         makeNativePlugin({
           id: 'sh.kettu.remote-desktop',
@@ -202,33 +200,24 @@ describe('deriveMarketplaceUpdateSummary & deriveSidebarMarketplaceSignal', () =
         },
       ],
       workflows: [makeWorkflowEntry()],
-      installedThemes: [
-        {
-          id: 'theme-1',
-          name: 'Nord',
-          marketplace: { listingId: 'theme-listing-1', version: '1.0.0' },
-        },
-      ],
       standings: {
         abcdef2345: { state: 'listed', current: '1.1.0', versions: ['1.0.0', '1.1.0'] },
         'wf-listing-1': { state: 'listed', current: '1.3.0', versions: ['1.2.0', '1.3.0'] },
-        'theme-listing-1': { state: 'listed', current: '1.1.0', versions: ['1.0.0', '1.1.0'] },
       },
     })
 
     // A new workflow version is read before it runs, and the approved one works until then.
     expect(summary.attentionCount).toBe(0)
     expect(summary.deferredUpdateCount).toBe(1)
-    expect(summary.updateCount).toBe(5)
+    expect(summary.updateCount).toBe(4)
     expect(summary.workflowsHeld).toBe(1)
     expect(summary.byKind).toEqual({
       plugins: { attention: 0, updates: 1 },
       skills: { attention: 0, updates: 1 },
       mcp: { attention: 0, updates: 1 },
       workflows: { attention: 0, updates: 1 },
-      themes: { attention: 0, updates: 1 },
     })
-    expect(deriveSidebarMarketplaceSignal(summary)).toEqual({ kind: 'updates', count: 5 })
+    expect(deriveSidebarMarketplaceSignal(summary)).toEqual({ kind: 'updates', count: 4 })
   })
 
   it('prioritizes fox-orange attention count over routine updates when blocking items exist', () => {
@@ -260,22 +249,12 @@ describe('deriveMarketplaceUpdateSummary & deriveSidebarMarketplaceSignal', () =
 })
 
 describe('batch update outcome aggregation', () => {
-  it('maps Marketplace theme install results to batch update outcomes', () => {
-    expect(mapThemeMarketplaceUpdateOutcome('installed')).toBe('updated')
-    expect(mapThemeMarketplaceUpdateOutcome('conflict')).toBe('needs-review')
-    expect(mapThemeMarketplaceUpdateOutcome('failed')).toBe('failed')
-  })
-
   it('never emits a success summary toast when all updates fail or are skipped', async () => {
     const errors: string[] = []
     const result = await executeBatchUpdates(
       [
         { name: 'Skill A', run: async () => 'failed' },
         { name: 'Skill B', run: async () => 'skipped' },
-        {
-          name: 'Theme C',
-          run: async () => mapThemeMarketplaceUpdateOutcome('failed'),
-        },
         {
           name: 'Plugin D',
           run: async () => {
@@ -291,17 +270,17 @@ describe('batch update outcome aggregation', () => {
       updated: 0,
       deferred: 0,
       needsReview: 0,
-      failed: 3,
+      failed: 2,
       skipped: 1,
     })
     expect(result.toast).toBeNull()
   })
 
-  it('emits a warning review toast instead of success when only theme conflicts occur', async () => {
+  it('emits a warning review toast instead of success when only review items occur', async () => {
     const result = await executeBatchUpdates([
       {
-        name: 'Nord Theme',
-        run: async () => mapThemeMarketplaceUpdateOutcome('conflict'),
+        name: 'Workflow A',
+        run: async () => 'needs-review',
       },
       {
         name: 'Failed Skill',
@@ -322,10 +301,10 @@ describe('batch update outcome aggregation', () => {
   it('counts only truly updated items in mixed batches covering success, failure, skipped, and conflict', async () => {
     const result = await executeBatchUpdates([
       { name: 'Skill OK', run: async () => 'updated' },
-      { name: 'Theme OK', run: async () => mapThemeMarketplaceUpdateOutcome('installed') },
+      { name: 'MCP OK', run: async () => 'updated' },
       { name: 'Skill Busy', run: async () => 'skipped' },
       { name: 'MCP Failed', run: async () => 'failed' },
-      { name: 'Theme Conflict', run: async () => mapThemeMarketplaceUpdateOutcome('conflict') },
+      { name: 'Workflow Review', run: async () => 'needs-review' },
     ])
 
     expect(result.counts).toEqual({

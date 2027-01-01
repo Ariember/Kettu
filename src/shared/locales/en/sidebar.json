@@ -1111,7 +1111,7 @@
     "menuLabel": "Account",
     "signedOut": "Not signed in",
     "signedOutLine": "Kettu account",
-    "signedOutNote": "Sign in for the relay, publishing artifacts to Kettu and problem reports.",
+    "signedOutNote": "Sign in for the relay and publishing artifacts to Kettu.",
     "points": "{{points}}",
     "usedOf": "{{label}}, {{used}} of {{limit}}",
     "usedUnlimited": "{{label}}, {{used}}, unlimited",

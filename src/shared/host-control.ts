@@ -70,7 +70,6 @@ import type { InboxRecentItem } from './remote/inbox'
 import type { DaemonDelegationMode } from './account-api'
 import type { PairingState } from './remote/pairing'
 import type { DirectAddress, WelcomeDaemonClientInfo } from './remote/protocol'
-import type { ReportBuildResult, ReportRequest } from './report'
 import type { TerminalCall, TerminalCallAnswer } from './terminal-agent'
 import type { RelayConnection, RelayRegionStatus, RelayStatus } from './remote/relay-host'
 import type { RelayGroup, RelayRoutingMode } from './remote/relay'
@@ -83,12 +82,9 @@ import type {
   SettingsPatch,
   TerminalSettings,
 } from './settings'
-import type { ThemeGithubSource, ThemeInstallResult, ThemeMarketplaceInstallResult } from './themes'
 import type { FollowStepState, LiveQuickOptions } from './remote/push'
 import type { AgentId, HarnessId } from './thread'
 import type { UpdateResumeSession } from './update-resume'
-
-export type { ReportBuildResult }
 
 export interface BusySession {
   sessionId: string
@@ -230,17 +226,6 @@ export type MainToHost =
     }
   // User sessions currently interrupted by an immediate update restart; answered by host:update-resume.
   | { type: 'host:update-resume-request'; requestId: number }
-  // A problem report's bundle, answered by host:report. The parent adds its own part; the host
-  // reads the logs, its agents and sessions, and writes the zip under its data folder.
-  | {
-      type: 'host:report-request'
-      requestId: number
-      request: ReportRequest
-      parent: Record<string, unknown>
-      settings: SettingsFile | null
-      crashDir: string | null
-      screenshot: string | null // PNG in base64, as a forked host's messages are JSON
-    }
   | { type: 'host:grant'; requestId: number; grants: AttachmentGrant[] } // answered by host:granted
   // `artifact.content`: the files of a version, the latest when `version` is null.
   | { type: 'host:artifact-content-request'; requestId: number; id: string; version: number | null }
@@ -327,8 +312,6 @@ export type MainToHost =
     }
   // The answer to a host:settings-call.
   | { type: 'settings-result'; callId: number; answer: SettingsCallAnswer }
-  // The answer to a host:theme-call.
-  | { type: 'theme-result'; callId: number; answer: ThemeCallAnswer }
   // The answer to a host:bot-webhook-secret: null once the key store holds the change, else why not.
   | { type: 'bot-webhook-secret-result'; callId: number; error: string | null }
   // The answer to a host:bot-channel-secret: null once the key store holds the change, else why not.
@@ -433,54 +416,6 @@ export type SettingsCall =
 /** The snapshot after the call, or why the owner refused the change, which changed nothing. */
 export type SettingsCallAnswer =
   { result: SettingsSnapshot; addedAgentId?: AgentId } | { error: string }
-
-/** Summary of an installed theme returned by main/daemon to agent-host extension tools. */
-export interface HostThemeSummary {
-  id: string
-  name: string
-  active: boolean
-  source: 'builtin' | 'marketplace' | 'file' | 'github'
-  listingId?: string
-  handle?: string
-  official?: boolean
-  github?: ThemeGithubSource
-  /** Absolute disk path (`themes/<id>` or `themes/<id>.json`) for user-installed themes. */
-  path?: string
-  version?: string | null
-  format?: 1 | 2
-  optionsCount?: number
-  hasCss?: boolean
-  swatch?: { bg?: string; fg?: string }
-}
-
-/** One validated theme file passed from agent-host to ThemeStore for GitHub theme installation. */
-export interface HostThemeInstallFile {
-  path: string
-  dataBase64: string
-}
-
-export type ThemeCall =
-  | { kind: 'list'; force?: boolean }
-  | { kind: 'installMarketplace'; listingId: string; use: boolean }
-  | {
-      kind: 'installGithub'
-      files: HostThemeInstallFile[]
-      github: ThemeGithubSource
-      use: boolean
-    }
-  | { kind: 'installLocal'; path: string; use: boolean }
-  | { kind: 'path'; id: string; force?: boolean }
-  | { kind: 'remove'; id: string }
-
-export type ThemeCallResult =
-  | { kind: 'list'; chosen: string; themes: HostThemeSummary[] }
-  | { kind: 'installMarketplace'; result: ThemeMarketplaceInstallResult; chosen: string }
-  | { kind: 'installGithub'; result: ThemeInstallResult; chosen: string }
-  | { kind: 'installLocal'; result: ThemeInstallResult; chosen: string }
-  | { kind: 'path'; path: string | null }
-  | { kind: 'remove'; removed: boolean }
-
-export type ThemeCallAnswer = { result: ThemeCallResult } | { error: string }
 
 /** A file of an artifact's version: its path in the artifact, and where its bytes lie on disk. */
 export interface ArtifactContentFile {
@@ -833,7 +768,6 @@ export type HostToMain =
   // 回传对外开放 Kettu MCP 的最新实时状态给 daemon CLI。
   | { type: 'host:external-mcp-status'; requestId: number; status: ExternalMcpStatus }
   | { type: 'host:update-resume'; requestId: number; sessions: UpdateResumeSession[] }
-  | { type: 'host:report'; requestId: number; result: ReportBuildResult }
   | { type: 'host:granted'; requestId: number }
   | { type: 'host:artifact-content'; requestId: number; result: ArtifactContentResult }
   | { type: 'host:artifact-list'; requestId: number; result: ArtifactListResult }
@@ -935,9 +869,6 @@ export type HostToMain =
   // An agent's settings tool reads the settings, or changes them through the same checks as the
   // Settings page, from whoever keeps the file: main or the daemon. Answered by settings-result.
   | { type: 'host:settings-call'; callId: number; call: SettingsCall }
-  // An agent's extension tools list, install, or undo themes via main or daemon ThemeStore.
-  // Answered by theme-result.
-  | { type: 'host:theme-call'; callId: number; call: ThemeCall }
   // The artifacts service's port (and optional external HTTP MCP port), which browser pages must never reach.
   | { type: 'host:service-port'; port: number | null; externalPort?: number | null }
   // A session's card allowed an app always: main keeps it in the settings, which come back.
@@ -1677,22 +1608,6 @@ export type RemoteHostToMain =
   | { type: 'remote-host:open-terminal-port'; requestId: number; device: PortDevice }
   // Starts the device host on demand, answered by remote-host:device-socket.
   | { type: 'remote-host:open-device-port'; requestId: number; device: PortDevice }
-  // A port to the Remote Desktop host service in main; answered by remote-host:port.
-  | {
-      type: 'remote-host:open-remote-desktop-port'
-      requestId: number
-      device: PortDevice
-      via?: 'direct' | 'p2p' | 'relay'
-    }
-  // A binary Data Lane bridge port (`rd/control` or `rd/video`) to main; answered by remote-host:port.
-  | {
-      type: 'remote-host:open-remote-desktop-lane-port'
-      requestId: number
-      device: PortDevice
-      via: 'direct' | 'p2p' | 'relay'
-      channel: string
-      meta?: Record<string, unknown>
-    }
   | { type: 'remote-host:pairing'; codeId: number; pairing: PairingState }
   // A device of the account asks to be added, or that request ended.
   | { type: 'remote-host:discovery'; event: DiscoveryRequestEvent }

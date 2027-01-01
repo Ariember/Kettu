@@ -223,7 +223,6 @@ describe('beta verification helpers', () => {
           myVote: {
             verdict: 'approve',
             reason: null,
-            reportId: null,
             activeMinutes: 10,
             updatedAt: '2026-12-16T03:00:00Z',
             settlementStatus: 'pending',

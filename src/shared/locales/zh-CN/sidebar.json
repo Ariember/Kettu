@@ -991,7 +991,7 @@
     "menuLabel": "账号",
     "signedOut": "未登录",
     "signedOutLine": "Kettu 账号",
-    "signedOutNote": "登录后可以用中继、把产物发布到 Kettu、提交问题报告。",
+    "signedOutNote": "登录后可以用中继、把产物发布到 Kettu。",
     "points": "{{points}} 分",
     "usedOf": "{{label}}，已用 {{used}}，共 {{limit}}",
     "usedUnlimited": "{{label}}，已用 {{used}}，不限数量",

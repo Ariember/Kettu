@@ -71,7 +71,6 @@ function makeState(overrides: Partial<ConfigSyncState> = {}): ConfigSyncState {
     quotaBytes: 20 * 1024 * 1024 * 1024,
     coreDomains: {
       settings: true,
-      themes: true,
       skills: true,
       mcp: true,
       workflows: true,

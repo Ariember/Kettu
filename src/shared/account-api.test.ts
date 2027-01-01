@@ -412,7 +412,6 @@ describe('AccountApi client metadata and installation deviceId', () => {
       myVote: {
         verdict: 'block',
         reason: 'Window flickers',
-        reportId: 'KR-7F3K2Q',
         activeMinutes: 12,
         updatedAt: '2026-12-16T03:00:00Z',
         settlementStatus: 'pending',
@@ -451,7 +450,6 @@ describe('AccountApi client metadata and installation deviceId', () => {
       arch: 'arm64',
       activeMinutes: 12.8,
       reason: 'Window flickers',
-      reportId: 'KR-7F3K2Q',
     })
     expect(voted).toEqual(votedStatus)
     expect(calls[1]).toEqual({
@@ -465,7 +463,6 @@ describe('AccountApi client metadata and installation deviceId', () => {
         arch: 'arm64',
         activeMinutes: 12,
         reason: 'Window flickers',
-        reportId: 'KR-7F3K2Q',
       },
     })
 

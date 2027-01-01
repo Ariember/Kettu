@@ -43,7 +43,6 @@ export interface BetaVerificationRewards {
 export interface BetaVerificationMyVote {
   verdict: BetaVerdict
   reason: string | null
-  reportId: string | null
   activeMinutes: number
   updatedAt: string
   settlementStatus: BetaSettlementStatus
@@ -67,14 +66,12 @@ export interface BetaVoteInput {
   arch: string
   activeMinutes: number
   reason?: string | null
-  reportId?: string | null
 }
 
 /** Renderer IPC input for submitting or changing a beta verification vote. */
 export interface BetaVoteRequest {
   verdict: BetaVerdict
   reason?: string | null
-  attachReport?: boolean
 }
 
 /** Main-process beta verification state broadcast to renderers. */

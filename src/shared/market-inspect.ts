@@ -1,8 +1,7 @@
 // Shared types for smart local/GitHub asset inspection, multi-package discovery,
 // and publish staging (GitHub snapshots, local themes, and .zip archives).
 
-import type { MarketProblem, PublishableKind } from './market-publish'
-import type { ThemeGithubSource, ThemeMode } from './themes'
+import type { PublishableKind } from './market-publish'
 
 /** Structured facts attached to an inspected package so UI rows can show concise metadata. */
 export interface MarketInspectSummary {
@@ -10,18 +9,6 @@ export interface MarketInspectSummary {
   script?: boolean
   /** Skill: the tools it lets an agent use without asking, as it names them. */
   allowedTools?: string[]
-  /** Theme: manifest format version (1 or 2). */
-  format?: 1 | 2
-  /** Theme: supported color modes. */
-  modes?: ThemeMode[]
-  /** Theme: number of declarative theme options. */
-  options?: number
-  /** Theme: whether the package bundles custom font faces. */
-  hasFonts?: boolean
-  /** Theme: whether the package includes validated `theme.css`. */
-  hasCss?: boolean
-  /** Theme: preview accent/background colors for a compact swatch tile. */
-  swatch?: { bg?: string; fg?: string }
   /** Workflow: total number of steps. */
   steps?: number
   /** Workflow: number of steps waiting for user review or action. */
@@ -105,36 +92,6 @@ export interface PublishCandidate {
   subpath: string
   /** Absolute path on the host for local multi-package folders. */
   path?: string
-}
-
-/** Local user-installed theme that can be sent straight into Publish Wizard Step 2. */
-export interface LocalThemePublishCandidate {
-  id: string
-  name: string
-  version: string | null
-  format: 1 | 2
-  optionsCount: number
-  hasCss: boolean
-  /** Absolute path on the host (`themes/<id>` folder or `themes/<id>.json` file). */
-  path: string
-  /** Optional GitHub metadata if originally installed from GitHub. */
-  github?: ThemeGithubSource
-  /** Compact preview colors (background / text) for rendering the theme tile. */
-  swatch?: { bg?: string; fg?: string }
-}
-
-/** Rich theme pre-flight summary rendered in Publish Wizard Step 2. */
-export interface PublishThemeCheckSummary {
-  format: 1 | 2
-  optionsCount: number
-  fontCount: number
-  imageCount: number
-  hasCss: boolean
-  contrastIssues: number
-  /** Advice on the parts it draws, which never keeps it from being published. */
-  hints?: MarketProblem[]
-  modes: ThemeMode[]
-  swatch?: { bg?: string; fg?: string }
 }
 
 /**

@@ -26,7 +26,6 @@ import {
 } from './notification-sounds'
 import type { Platform } from './platform'
 import { modelLineEntries } from './settings-catalog-model-line'
-import { remoteDesktopEntries } from './settings-catalog-remote-desktop'
 import {
   hasCredentials,
   normalizeBrowserProxyCatalogValue,
@@ -985,15 +984,6 @@ const ENTRIES = {
   },
 
   // ---- Appearance
-  'appearance.theme': {
-    section: 'appearance',
-    row: 'theme',
-    group: 'appearance.groups.theme',
-    name: 'appearance.theme.name',
-    keywords: 'appearance.theme.keywords',
-    part: 'desktop',
-    kind: 'info',
-  },
   'appearance.color-mode': {
     section: 'appearance',
     row: 'color-mode',
@@ -1365,7 +1355,6 @@ const ENTRIES = {
   'appearance.sidebar-routines': sidebarPage('routines'),
   'appearance.sidebar-marketplace': sidebarPage('marketplace'),
   'appearance.sidebar-usage': sidebarPage('usage'),
-  'appearance.sidebar-remoteDesktop': sidebarPage('remoteDesktop'),
   'appearance.power-saving': {
     section: 'appearance',
     row: 'power-saving',
@@ -1417,17 +1406,6 @@ const ENTRIES = {
     part: 'desktop',
     access: 'change',
     ...flag('appearance', 'newSessionGlow', (file) => file.appearance.newSessionGlow),
-  },
-  'appearance.trust-in-kettu-look': {
-    section: 'appearance',
-    row: 'trust-in-kettu-look',
-    group: 'appearance.groups.theme',
-    name: 'appearance.trustInKettuLook.name',
-    description: 'appearance.trustInKettuLook.description',
-    keywords: 'appearance.trustInKettuLook.keywords',
-    part: 'desktop',
-    access: 'change',
-    ...flag('appearance', 'trustInKettuLook', (file) => file.appearance.trustInKettuLook),
   },
 
   // ---- Notifications
@@ -1719,17 +1697,6 @@ const ENTRIES = {
     group: 'sync.core.group',
     name: 'sync.core.settings.name',
     description: 'sync.core.settings.description',
-    keywords: 'sync.keywords',
-    part: 'desktop',
-    kind: 'action',
-    on: (ctx) => ctx.desktop,
-  },
-  'sync.domain-themes': {
-    section: 'sync',
-    row: 'domain-themes',
-    group: 'sync.core.group',
-    name: 'sync.core.themes.name',
-    description: 'sync.core.themes.description',
     keywords: 'sync.keywords',
     part: 'desktop',
     kind: 'action',
@@ -3421,7 +3388,6 @@ const ENTRIES = {
       choices(REMOTE_PREVENT_SLEEP_MODES, (mode) => `remote.preventSleep.${mode}`),
     ),
   },
-  ...remoteDesktopEntries(ON_OFF),
   'remote.devices': {
     section: 'remote',
     row: 'add-device',
@@ -3694,16 +3660,6 @@ const ENTRIES = {
       }
     },
   },
-  'advanced.report': {
-    section: 'advanced',
-    row: 'report',
-    group: 'advanced.groups.data',
-    name: 'advanced.report.name',
-    description: 'advanced.report.description',
-    keywords: 'advanced.report.keywords',
-    part: 'host',
-    kind: 'action',
-  },
   'advanced.logs': {
     section: 'advanced',
     row: 'logs',
@@ -3712,16 +3668,6 @@ const ENTRIES = {
     description: 'advanced.logs.description',
     keywords: 'advanced.logs.keywords',
     part: 'host',
-    kind: 'action',
-  },
-  'advanced.record-steps': {
-    section: 'advanced',
-    row: 'record-steps',
-    group: 'advanced.groups.data',
-    name: 'advanced.record.name',
-    description: 'advanced.record.description',
-    keywords: 'advanced.record.keywords',
-    part: 'desktop',
     kind: 'action',
   },
   'advanced.detailed-records': {

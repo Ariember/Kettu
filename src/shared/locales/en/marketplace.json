@@ -826,7 +826,6 @@
       "terminal": "Terminal",
       "memory": "Memory",
       "plan": "Plans",
-      "reports": "Problem reports",
       "workflows": "Workflows",
       "settings": "Settings",
       "routines": "Routines",
@@ -1219,7 +1218,6 @@
       "copy": "Copy",
       "copied": "Copied the log",
       "emptyLog": "This process has written nothing yet.",
-      "logsMasked": "Keys are masked when the log goes into a problem report.",
       "heldLock": "Changed since you accepted it; agents get it once you accept the change",
       "change": {
         "added": "New",
@@ -2594,8 +2592,7 @@
       "mcp": "MCP servers",
       "settings": "Settings",
       "computer": "Desktop apps",
-      "ssh": "SSH servers",
-      "reports": "Problem reports"
+      "ssh": "SSH servers"
     },
     "groupDescriptions": {
       "sessions": "Split the work with other sessions and agents",
@@ -2613,8 +2610,7 @@
       "mcp": "Look over your MCP servers and switch them",
       "settings": "Find and change Oinas’s settings, only when you ask",
       "computer": "Use the apps on this computer for you, only when you ask",
-      "ssh": "Run commands and read files on servers you saved",
-      "reports": "Write up what went wrong, for you to send"
+      "ssh": "Run commands and read files on servers you saved"
     },
     "presetLines": {
       "full": "Every part, for agents that do everything",

@@ -194,7 +194,6 @@
     "save_card": "Make a card",
     "request_file_access": "Request file access",
     "set_plan": "Update plan",
-    "report_problem": "Draft problem report",
     "browser_targets": "List browser targets",
     "browser_select_target": "Select browser target",
     "browser_navigate": "Open page",
@@ -599,24 +598,6 @@
       "skip": "Not run",
       "notAllowed": "Not allowed",
       "timeout": "Not answered"
-    }
-  },
-  "problemReport": {
-    "action": "send a problem report to Kettu",
-    "send": "Send to Kettu",
-    "save": "Save locally",
-    "skip": "Don’t send",
-    "edit": "Edit…",
-    "attached": {
-      "title": "Sent with it",
-      "about": "Oinas’s version and your system",
-      "logs": "Logs and steps of the last hour",
-      "ids": "This session and agent"
-    },
-    "answer": {
-      "sent": "Sent · report {{id}}",
-      "saved": "Saved locally",
-      "skipped": "Not sent"
     }
   },
   "memory": {

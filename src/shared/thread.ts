@@ -20,7 +20,6 @@ import { isAtLimitTakeoverDetails, type AtLimitTakeoverDetails } from './at-limi
 import { isBotToolReceipt, type BotToolReceipt } from './bot-tools'
 import { isAgentId, type AgentId } from './agents'
 import type { CommentBatchMessage } from './artifact-comments'
-import type { PublishThemeCheckSummary } from './market-inspect'
 import type { BackgroundTaskSchedule } from './scheduled-tasks'
 import { AGENT_INBOX_LIMITS, isAgentInboxKind, type AgentInboxKind } from './agent-inbox'
 import {
@@ -1422,7 +1421,6 @@ export type ThreadEntry =
   | FileAccessEntry // macOS file access request card (tool-initiated) or fallback hint card
   | ProjectMcpEntry // Kettu's own record of a folder's MCP servers held for the user, and the answer
   | ProjectHooksEntry // Kettu's own record of a folder's hooks held for the user, and the answer
-  | ProblemReportEntry // Kettu's own record of a problem report an agent drafted, and its outcome
   | MemoryWriteEntry // Kettu's own record of an agent's write to Kettu's memory, and its answer
   | MarketPublishEntry // Kettu's own record of a publish to the Kettu Marketplace, and its outcome
   | SettingsChangeEntry // Kettu's own record of an agent's change to Kettu's settings, and its answer
@@ -1896,29 +1894,6 @@ export interface ProjectHooksEntry {
   after: string | null
 }
 
-/** What became of a drafted problem report: submitted with its id, saved as a zip, or not sent. */
-export type ProblemReportOutcome =
-  { kind: 'sent'; reportId: string } | { kind: 'saved' } | { kind: 'skipped' }
-
-/**
- * A problem report the agent drafted for Kettu, which waits for the user to send it: nothing leaves
- * the computer before they do. `outcome` is null until they answer.
- */
-export interface ProblemReportEntry {
-  kind: 'problem_report'
-  id: string
-  title: string
-  details: string
-  error: string | null
-  /** When the agent drafted it, in Unix milliseconds, for the daily limit. */
-  at: number
-  outcome: ProblemReportOutcome | null
-  /** Set when a paired device gave the answer; the host's own windows give none. */
-  device?: FromDevice
-  /** The agent's entry before it, to put it back after a replay. */
-  after: string | null
-}
-
 /** A file of a new version against the current one; lines are null where they were not counted. */
 export interface MarketPublishChange {
   path: string
@@ -1999,8 +1974,6 @@ export interface MarketPublishEntry {
   workflow?: Workflow
   /** Minimum Kettu version required to read/run this version (e.g. `0.1.109`), when higher than baseline. */
   minKettuVersion?: string
-  /** Theme package verification metadata for the publish wizard; absent for non-theme kinds. */
-  theme?: PublishThemeCheckSummary
   /**
    * The task whose workflow this generalizes, when its agent says so: whether the steps and arrows
    * stayed, the agent's sentence on what it changed, and both files to compare.
@@ -4262,12 +4235,6 @@ function isMemoryDraft(value: unknown): value is MemoryDraft {
   )
 }
 
-function isProblemReportOutcome(value: unknown): value is ProblemReportOutcome {
-  if (!isRecord(value)) return false
-  if (value.kind === 'sent') return typeof value.reportId === 'string'
-  return value.kind === 'saved' || value.kind === 'skipped'
-}
-
 function isConfigWarningSource(value: unknown): value is ConfigWarningSource {
   return (
     isRecord(value) &&
@@ -4539,15 +4506,6 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
         isMemoryWriteStatus(value.status) &&
         (value.undo === null || typeof value.undo === 'string') &&
         (value.draft === null || isMemoryDraft(value.draft)) &&
-        (value.after === null || typeof value.after === 'string')
-      )
-    case 'problem_report':
-      return (
-        typeof value.title === 'string' &&
-        typeof value.details === 'string' &&
-        (value.error === null || typeof value.error === 'string') &&
-        typeof value.at === 'number' &&
-        (value.outcome === null || isProblemReportOutcome(value.outcome)) &&
         (value.after === null || typeof value.after === 'string')
       )
     case 'market_publish':

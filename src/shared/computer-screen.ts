@@ -1,19 +1,154 @@
 // Full-screen vision fallback call validation & input translation for `computer_screen_snapshot`
-// and `computer_screen_act`, shared cleanly between `agent-host` and `main`'s
-// `RemoteDesktopHostService` (`caller.kind = 'agent'`).
+// and `computer_screen_act`.
 
 import type { ComputerAct, ComputerScreenToolName } from './computer-use'
 import { isControlStep, type ControlStep } from './control'
 import type { Platform } from './platform'
-import {
-  REMOTE_DESKTOP_MAX_DISPLAY_INDEX,
-  REMOTE_DESKTOP_MAX_TEXT_BYTES,
-  REMOTE_DESKTOP_MOUSE_BUTTONS,
-  sanitizeRemoteDesktopInputEvent,
-  type RemoteDesktopInputEvent,
-  type RemoteDesktopModifier,
-  type RemoteDesktopMouseButton,
-} from './remote-desktop'
+
+export const COMPUTER_SCREEN_MAX_DISPLAY_INDEX = 15
+const REMOTE_DESKTOP_MAX_DISPLAY_INDEX = COMPUTER_SCREEN_MAX_DISPLAY_INDEX
+const REMOTE_DESKTOP_MAX_TEXT_BYTES = 4_096
+const REMOTE_DESKTOP_MODIFIERS = ['meta', 'ctrl', 'alt', 'shift'] as const
+export type RemoteDesktopModifier = (typeof REMOTE_DESKTOP_MODIFIERS)[number]
+const REMOTE_DESKTOP_MOUSE_BUTTONS = ['left', 'right', 'middle'] as const
+export type RemoteDesktopMouseButton = (typeof REMOTE_DESKTOP_MOUSE_BUTTONS)[number]
+const REMOTE_DESKTOP_MOUSE_ACTIONS = ['down', 'up', 'click', 'doubleClick'] as const
+type RemoteDesktopMouseAction = (typeof REMOTE_DESKTOP_MOUSE_ACTIONS)[number]
+const REMOTE_DESKTOP_KEY_ACTIONS = ['down', 'up', 'press'] as const
+type RemoteDesktopKeyAction = (typeof REMOTE_DESKTOP_KEY_ACTIONS)[number]
+
+export type RemoteDesktopInputEvent =
+  | { kind: 'mouseMove'; x: number; y: number }
+  | { kind: 'mouseMoveRel'; dx: number; dy: number }
+  | {
+      kind: 'mouseButton'
+      button: RemoteDesktopMouseButton
+      action: RemoteDesktopMouseAction
+      x?: number
+      y?: number
+      modifiers?: RemoteDesktopModifier[]
+    }
+  | { kind: 'wheel'; deltaX: number; deltaY: number; x?: number; y?: number }
+  | {
+      kind: 'key'
+      code: string
+      action: RemoteDesktopKeyAction
+      modifiers?: RemoteDesktopModifier[]
+    }
+  | { kind: 'text'; text: string }
+
+const KEY_CODE_RE = /^[A-Za-z][A-Za-z0-9]{0,31}$/
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isFiniteNum(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value)
+}
+
+function clampUnit(value: number): number {
+  if (value <= 0) return 0
+  if (value >= 1) return 1
+  return value
+}
+
+function parseModifiers(value: unknown): RemoteDesktopModifier[] | undefined | null {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value) || value.length > REMOTE_DESKTOP_MODIFIERS.length) return null
+  const out: RemoteDesktopModifier[] = []
+  for (const item of value) {
+    if (
+      typeof item !== 'string' ||
+      !(REMOTE_DESKTOP_MODIFIERS as readonly string[]).includes(item)
+    ) {
+      return null
+    }
+    const mod = item as RemoteDesktopModifier
+    if (!out.includes(mod)) out.push(mod)
+  }
+  return out
+}
+
+function sanitizeRemoteDesktopInputEvent(value: unknown): RemoteDesktopInputEvent | null {
+  if (!isRecord(value) || typeof value.kind !== 'string') return null
+  switch (value.kind) {
+    case 'mouseMove': {
+      if (!isFiniteNum(value.x) || !isFiniteNum(value.y)) return null
+      return { kind: 'mouseMove', x: clampUnit(value.x), y: clampUnit(value.y) }
+    }
+    case 'mouseMoveRel': {
+      if (!isFiniteNum(value.dx) || !isFiniteNum(value.dy)) return null
+      if (Math.abs(value.dx) > 10_000 || Math.abs(value.dy) > 10_000) return null
+      return { kind: 'mouseMoveRel', dx: value.dx, dy: value.dy }
+    }
+    case 'mouseButton': {
+      if (
+        typeof value.button !== 'string' ||
+        !(REMOTE_DESKTOP_MOUSE_BUTTONS as readonly string[]).includes(value.button)
+      ) {
+        return null
+      }
+      if (
+        typeof value.action !== 'string' ||
+        !(REMOTE_DESKTOP_MOUSE_ACTIONS as readonly string[]).includes(value.action)
+      ) {
+        return null
+      }
+      const hasX = value.x !== undefined
+      const hasY = value.y !== undefined
+      if (hasX !== hasY) return null
+      if (hasX && (!isFiniteNum(value.x) || !isFiniteNum(value.y))) return null
+      const modifiers = parseModifiers(value.modifiers)
+      if (modifiers === null) return null
+      return {
+        kind: 'mouseButton',
+        button: value.button as RemoteDesktopMouseButton,
+        action: value.action as RemoteDesktopMouseAction,
+        ...(hasX ? { x: clampUnit(value.x as number), y: clampUnit(value.y as number) } : {}),
+        ...(modifiers !== undefined ? { modifiers } : {}),
+      }
+    }
+    case 'wheel': {
+      if (!isFiniteNum(value.deltaX) || !isFiniteNum(value.deltaY)) return null
+      if (Math.abs(value.deltaX) > 10_000 || Math.abs(value.deltaY) > 10_000) return null
+      const hasX = value.x !== undefined
+      const hasY = value.y !== undefined
+      if (hasX !== hasY) return null
+      if (hasX && (!isFiniteNum(value.x) || !isFiniteNum(value.y))) return null
+      return {
+        kind: 'wheel',
+        deltaX: value.deltaX,
+        deltaY: value.deltaY,
+        ...(hasX ? { x: clampUnit(value.x as number), y: clampUnit(value.y as number) } : {}),
+      }
+    }
+    case 'key': {
+      if (typeof value.code !== 'string' || !KEY_CODE_RE.test(value.code)) return null
+      if (
+        typeof value.action !== 'string' ||
+        !(REMOTE_DESKTOP_KEY_ACTIONS as readonly string[]).includes(value.action)
+      ) {
+        return null
+      }
+      const modifiers = parseModifiers(value.modifiers)
+      if (modifiers === null) return null
+      return {
+        kind: 'key',
+        code: value.code,
+        action: value.action as RemoteDesktopKeyAction,
+        ...(modifiers !== undefined ? { modifiers } : {}),
+      }
+    }
+    case 'text': {
+      if (typeof value.text !== 'string' || value.text.length === 0) return null
+      if (textEncoder.encode(value.text).byteLength > REMOTE_DESKTOP_MAX_TEXT_BYTES) return null
+      return { kind: 'text', text: value.text }
+    }
+    default:
+      return null
+  }
+}
 
 export const COMPUTER_SCREEN_ACTIONS = [
   'move',

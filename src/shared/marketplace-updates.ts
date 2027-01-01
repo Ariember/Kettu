@@ -16,10 +16,9 @@ import type { McpCheck } from './mcp-discovery'
 import type { McpToolChanges } from './mcp-insight'
 import type { McpTerminalRow } from './mcp-terminal'
 import { nativePluginLocaleText, type NativePluginRecord } from './native-plugins'
-import type { ThemeMarketplaceInstallResult } from './themes'
 import { workflowText, type WireWorkflowEntry } from './workflow'
 
-export type MarketplaceUpdateKind = 'plugins' | 'skills' | 'mcp' | 'workflows' | 'themes'
+export type MarketplaceUpdateKind = 'plugins' | 'skills' | 'mcp' | 'workflows'
 
 export type BatchUpdateOutcome = 'updated' | 'deferred' | 'needs-review' | 'failed' | 'skipped'
 
@@ -57,12 +56,6 @@ export interface MarketplaceKindCounts {
   updates: number
 }
 
-export interface MarketplaceThemeUpdateItem {
-  id: string
-  name: string
-  marketplace?: { listingId: string; version: string } | null
-}
-
 export interface MarketplaceUpdateSummaryInput {
   locale?: string
   servers?: readonly MarketServer[]
@@ -76,9 +69,6 @@ export interface MarketplaceUpdateSummaryInput {
   includeLocalNative?: boolean
   workflows?: readonly WireWorkflowEntry[]
   standings?: Readonly<Record<string, CommunityStanding>> | null
-  installedThemes?: readonly MarketplaceThemeUpdateItem[]
-  themeFailed?: boolean
-  includeLocalThemes?: boolean
 }
 
 export interface MarketplaceUpdateSummary {
@@ -107,8 +97,6 @@ export interface MarketplaceUpdateSummary {
   nativePluginsError: number
   workflowsAttention: number
   workflowsHeld: number
-  themesFailed: number
-  themesUpdates: number
 }
 
 /**
@@ -153,7 +141,6 @@ export function deriveMarketplaceUpdateSummary(
   const skillUpdates = input.skillUpdates ?? {}
   const nativePlugins = input.includeLocalNative ? (input.nativePlugins ?? []) : []
   const workflows = input.workflows ?? []
-  const installedThemes = input.includeLocalThemes ? (input.installedThemes ?? []) : []
 
   const updateNames: string[] = []
   const attentionNames: string[] = []
@@ -254,18 +241,6 @@ export function deriveMarketplaceUpdateSummary(
     }
   }
 
-  const themesFailed = input.includeLocalThemes && input.themeFailed ? 1 : 0
-  let themesUpdates = 0
-  for (const theme of installedThemes) {
-    const listingId = theme.marketplace?.listingId
-    if (!listingId) continue
-    const nextVer = communityUpdateVersion(standings?.[listingId], theme.marketplace?.version)
-    if (nextVer) {
-      themesUpdates++
-      updateNames.push(theme.name)
-    }
-  }
-
   const byKind: Record<MarketplaceUpdateKind, MarketplaceKindCounts> = {
     plugins: {
       attention: nativePluginsError,
@@ -283,25 +258,19 @@ export function deriveMarketplaceUpdateSummary(
       attention: workflowsAttention,
       updates: workflowsHeld,
     },
-    themes: {
-      attention: themesFailed,
-      updates: themesUpdates,
-    },
   }
 
   const attentionCount =
     byKind.plugins.attention +
     byKind.skills.attention +
     byKind.mcp.attention +
-    byKind.workflows.attention +
-    byKind.themes.attention
+    byKind.workflows.attention
 
   const updateCount =
     byKind.plugins.updates +
     byKind.skills.updates +
     byKind.mcp.updates +
-    byKind.workflows.updates +
-    byKind.themes.updates
+    byKind.workflows.updates
 
   const readyUpdateCount = updateCount
 
@@ -323,8 +292,6 @@ export function deriveMarketplaceUpdateSummary(
     nativePluginsError,
     workflowsAttention,
     workflowsHeld,
-    themesFailed,
-    themesUpdates,
   }
 }
 
@@ -344,20 +311,6 @@ export function deriveSidebarMarketplaceSignal(
     return { kind: 'updates', count: summary.updateCount }
   }
   return null
-}
-
-/** Maps a Marketplace theme install/update result status to a batch update outcome. */
-export function mapThemeMarketplaceUpdateOutcome(
-  status: ThemeMarketplaceInstallResult['status'],
-): 'updated' | 'needs-review' | 'failed' {
-  switch (status) {
-    case 'installed':
-      return 'updated'
-    case 'conflict':
-      return 'needs-review'
-    case 'failed':
-      return 'failed'
-  }
 }
 
 /** Aggregates per-item batch update outcomes into category counts. */

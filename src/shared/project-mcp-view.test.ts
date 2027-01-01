@@ -203,7 +203,7 @@ describe('buildProjectMcpSummary', () => {
       }),
       makeServer({
         id: 'm-only',
-        name: 'kettu-admin-reports',
+        name: 'tickets-admin',
         projects: { mode: 'only', paths: [PROJECT_A] },
       }),
       makeServer({ id: 'm-global', name: 'github' }),
@@ -217,7 +217,7 @@ describe('buildProjectMcpSummary', () => {
 
     expect(summary.managed.map((item) => `${item.server.name}:${item.scope}`)).toEqual([
       'github:global',
-      'kettu-admin-reports:only-this',
+      'tickets-admin:only-this',
       'figma-dev:disabled-project',
       'zeta:disabled-global',
     ])
@@ -226,7 +226,7 @@ describe('buildProjectMcpSummary', () => {
       'pending-local:pending',
       'skipped-local:skipped',
     ])
-    // 2 active managed (github, kettu-admin-reports) + 1 allowed declared (playwright-local)
+    // 2 active managed (github, tickets-admin) + 1 allowed declared (playwright-local)
     expect(summary.activeCount).toBe(3)
     expect(summary.hasSkippedDeclared).toBe(true)
     expect(summary.hasPendingDeclared).toBe(true)

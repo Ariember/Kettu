@@ -13,12 +13,6 @@ export interface AppInfo {
   isPackaged: boolean
 }
 
-/** Steps to reproduce being recorded, in Unix milliseconds. */
-export interface ReportRecording {
-  startedAt: number
-  endsAt: number
-}
-
 /** What a restart would stop, as the update dialog shows it. */
 export interface RunningWork {
   sessions: BusySession[]

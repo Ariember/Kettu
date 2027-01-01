@@ -3,7 +3,6 @@
 
 import type { AccountPlan, AccountUsage, SignedOutReason, SignInFailure } from '@shared/account'
 import { parseAccountRelayGroups, relayTokenGroups, type RelayGroup } from '@shared/remote/relay'
-import { REPORT_ID, type ReportSubmitFailure } from '@shared/report'
 import {
   isBetaGateStatus,
   isBetaSettlementStatus,
@@ -43,8 +42,6 @@ export const REFRESH_RETRY_WINDOW_MS = 100_000
  * while the device is completely offline.
  */
 export const REFRESH_FAILURE_COOLDOWN_MS: readonly number[] = [15_000, 30_000, 60_000]
-/** A report's bundle on a slow connection. */
-const UPLOAD_TIMEOUT_MS = 5 * 60_000
 // An access token is treated as expired this long before the service says, for clock drift.
 const EXPIRY_MARGIN_MS = 60_000
 const MAX_NAME = 100
@@ -214,15 +211,6 @@ export interface DeviceCode {
   interval: number
 }
 
-/** A problem report as it is submitted: the bundle the user reviewed, and what it is about. */
-export interface ReportUpload {
-  bundle: Uint8Array<ArrayBuffer>
-  description: string
-  version: string
-  /** The system and its version, then the architecture. */
-  platform: string
-}
-
 /** An answer the service gave, by its stable code. */
 export class AccountServiceError extends Error {
   constructor(
@@ -327,7 +315,6 @@ function betaMyVoteOf(value: unknown): BetaVerificationMyVote | null | undefined
     !vote ||
     !isBetaVerdict(vote.verdict) ||
     (vote.reason !== null && typeof vote.reason !== 'string') ||
-    (vote.reportId !== null && typeof vote.reportId !== 'string') ||
     !isCount(vote.activeMinutes) ||
     !isText(vote.updatedAt) ||
     !isBetaSettlementStatus(vote.settlementStatus) ||
@@ -338,7 +325,6 @@ function betaMyVoteOf(value: unknown): BetaVerificationMyVote | null | undefined
   return {
     verdict: vote.verdict,
     reason: vote.reason,
-    reportId: vote.reportId,
     activeMinutes: vote.activeMinutes,
     updatedAt: vote.updatedAt,
     settlementStatus: vote.settlementStatus,
@@ -629,23 +615,6 @@ export class AccountApi {
     }
   }
 
-  /** Submits a problem report; the id it was given, such as KR-7F3K2Q. */
-  async submitReport(accessToken: string, upload: ReportUpload): Promise<string> {
-    const form = new FormData()
-    form.set('bundle', new Blob([upload.bundle], { type: 'application/zip' }), 'report.zip')
-    form.set('description', upload.description)
-    form.set('version', upload.version)
-    form.set('platform', upload.platform)
-    const body = await this.request(
-      '/api/v1/reports',
-      { method: 'POST', headers: { authorization: `Bearer ${accessToken}` }, body: form },
-      UPLOAD_TIMEOUT_MS,
-    )
-    const id = body?.id
-    if (typeof id !== 'string' || !REPORT_ID.test(id)) throw this.unexpected('/api/v1/reports')
-    return id
-  }
-
   /** Reads beta verification gate status and the signed-in user's vote for `version`. */
   async betaStatus(accessToken: string, version: string): Promise<BetaVerificationStatus> {
     const path = `/api/v1/beta/status?version=${encodeURIComponent(version)}`
@@ -668,7 +637,6 @@ export class AccountApi {
       activeMinutes: Math.max(0, Math.floor(input.activeMinutes)),
     }
     if (input.reason !== undefined) payload.reason = input.reason
-    if (input.reportId !== undefined) payload.reportId = input.reportId
     const body = await this.request('/api/v1/beta/vote', {
       method: 'POST',
       headers: {
@@ -813,25 +781,6 @@ export class AccountApi {
 
   private unexpected(path: string): AccountServiceError {
     return new AccountServiceError('server_error', `${path} gave an answer Oinas cannot read`, 200)
-  }
-}
-
-/** Why a report was not submitted, as the dialog and `kettu report` say it. */
-export function submitFailure(error: unknown): ReportSubmitFailure {
-  if (error instanceof AccountNetworkError) return 'network'
-  if (!(error instanceof AccountServiceError)) return 'failed'
-  switch (error.code) {
-    case 'report_too_large':
-      return 'too_large'
-    case 'rate_limited':
-      return 'rate_limited'
-    case 'unauthorized':
-    case 'invalid_token':
-    case 'invalid_grant':
-    case 'account_disabled':
-      return 'unauthorized'
-    default:
-      return 'failed'
   }
 }
 

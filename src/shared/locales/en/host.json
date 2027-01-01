@@ -157,10 +157,6 @@
     "noConfigOption": "No config option {{option}}",
     "notAChoice": "{{value}} is not a choice of {{option}}",
     "waiting": {
-      "report": {
-        "gone": "This problem report is no longer waiting for an answer",
-        "answered": "This problem report was already answered"
-      },
       "memoryProposal": {
         "gone": "This memory proposal is no longer waiting for an answer",
         "answered": "This memory proposal was already answered",
@@ -2482,14 +2478,13 @@
     "pluginListNotObject": "Claude Code's plugin list was not an object",
     "claudeFailed": "claude failed"
   },
-  "report": {
-    "draftNoAgent": "No agent is available to draft the description. Enable an agent or check Settings › General › Model for lightweight tasks.",
-    "draftSingleNoHidden": "{{agent}} cannot clean up temporary sessions without leaving history, so it cannot draft problem reports in the background. Enable a supported agent, update {{agent}}, or check Settings › General › Model for lightweight tasks.",
-    "draftNoHiddenAgent": "None of your enabled agents can clean up temporary sessions without leaving history, so Oinas cannot draft problem reports in the background. Enable a supported agent or check Settings › General › Model for lightweight tasks.",
-    "draftPinnedNoHidden": "Settings › General › Model for lightweight tasks is pinned to {{agent}}, which cannot clean up temporary sessions without leaving history, and no fallback agent is available. Choose another model there or update {{agent}}.",
-    "draftPinnedUnavailable": "Settings › General › Model for lightweight tasks is pinned to {{agent}}, which is turned off or unavailable, and no fallback agent is available. Turn it on or choose another model in Settings › General › Model for lightweight tasks.",
-    "draftPinnedUnavailableReason": "Settings › General › Model for lightweight tasks is pinned to {{agent}}, which is currently unavailable, and no fallback agent is available. Switch or fix it in Settings › General › Model for lightweight tasks: {{reason}}",
-    "draftFailed": "{{agent}} could not draft the description: {{reason}}"
+  "workflowPlan": {
+    "noAgent": "No agent is available to plan the workflow. Enable an agent or check Settings › General › Model for lightweight tasks.",
+    "singleNoHidden": "{{agent}} cannot clean up temporary sessions without leaving history, so it cannot plan workflows in the background. Enable a supported agent, update {{agent}}, or check Settings › General › Model for lightweight tasks.",
+    "noHiddenAgent": "None of your enabled agents can clean up temporary sessions without leaving history, so Oinas cannot plan workflows in the background. Enable a supported agent or check Settings › General › Model for lightweight tasks.",
+    "pinnedNoHidden": "Settings › General › Model for lightweight tasks is pinned to {{agent}}, which cannot clean up temporary sessions without leaving history, and no fallback agent is available. Choose another model there or update {{agent}}.",
+    "pinnedUnavailable": "Settings › General › Model for lightweight tasks is pinned to {{agent}}, which is turned off or unavailable, and no fallback agent is available. Turn it on or choose another model in Settings › General › Model for lightweight tasks.",
+    "pinnedUnavailableReason": "Settings › General › Model for lightweight tasks is pinned to {{agent}}, which is currently unavailable, and no fallback agent is available. Switch or fix it in Settings › General › Model for lightweight tasks: {{reason}}"
   },
   "thought": {
     "listingNoAgent": "No agent is available to translate this description. Turn on an agent, or choose another model for lightweight tasks in Settings.",

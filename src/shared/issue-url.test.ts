@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { bugIssueUrl, FEATURE_ISSUE_URL } from './report'
+import { bugIssueUrl, FEATURE_ISSUE_URL } from './issue-url'
 
 const form = (name: string) =>
   readFileSync(new URL(`../../.github/ISSUE_TEMPLATE/${name}`, import.meta.url), 'utf8')

@@ -71,8 +71,6 @@
     "chooseAgentProgram": "选择智能体程序",
     "foundProgramChanged": "在 PATH 中找到的已经不是这个程序了。请重新检查，或自己选择程序。",
     "chooseShell": "选择 Shell",
-    "saveReport": "保存问题报告",
-    "saveReportWarning": "报告请自己留着：贴进公开的 GitHub issue 的文件谁都能下载。",
     "programs": "程序",
     "allFiles": "所有文件",
     "addFiles": "添加文件或照片",
@@ -266,7 +264,6 @@
     "noComputerUse": "这台电脑不支持 Computer use",
     "noDiagnostics": "这台电脑不支持远程诊断",
     "noStorage": "这台电脑不支持存储空间清理",
-    "noRecording": "这台电脑不支持录制复现步骤",
     "noRestartNormally": "无法从这里重启这台电脑上的 Oinas",
     "verboseStillOn": "请先关闭详细记录，再删除它们",
     "updateNotAllowed": "这台设备已没有更新此主机的权限",
@@ -276,8 +273,6 @@
     "noRender": "这台电脑不渲染页面",
     "noPrint": "这台电脑不支持打印",
     "pdfTooLarge": "这个 PDF 太大，没法发送到这台设备",
-    "noReports": "这台电脑不生成问题报告",
-    "noSubmit": "这台电脑不提交问题报告",
     "noReverseHost": "这台电脑没能把另一台加为主机",
     "pairHostOnly": "只能在主机电脑上配对新设备",
     "discoveryHostOnly": "只能在主机电脑或已配对的手机、桌面端上批准设备的连接请求",
@@ -329,10 +324,6 @@
     "onlyPicture": "只能复制图片",
     "formatNotCopied": "这张图片的格式没法复制",
     "onHost": "这个文件在另一台电脑上，请先另存一份再在这里打开"
-  },
-  "report": {
-    "gone": "这份报告已经不在了，请重新生成",
-    "noFile": "报告里没有这个文件"
   },
   "editors": {
     "notApp": "“{{path}}”不是可以打开的应用",

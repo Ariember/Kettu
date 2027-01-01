@@ -1,12 +1,6 @@
 import type { AtLimitRule, AtLimitSettings } from './at-limit'
 import type { BrowserEngineMode, BrowserIdleDetachMode } from './browser'
 import type { ComputerUseSettings } from './computer-use'
-import {
-  DEFAULT_REMOTE_DESKTOP_SETTINGS,
-  REMOTE_DESKTOP_QUALITIES,
-  type RemoteDesktopQuality,
-  type RemoteDesktopSettings,
-} from './remote-desktop'
 import { DEFAULT_CLI_SETTINGS, type CliAgentsSettings, type CliSettings } from './cli-agents'
 import { DEFAULT_EXTERNAL_MCP_SETTINGS, type ExternalMcpSettings } from './external-mcp'
 import { AUTOFIX_MAX_FAILURES } from './autofix'
@@ -61,7 +55,6 @@ export { MAX_ENABLED_OWN_RELAYS, MAX_SAVED_OWN_RELAYS, type RelayRoutingMode }
 export type { HostWorkspace }
 import { SIDEBAR_PAGES, type SidebarPage } from './sidebar-pages'
 import { DEFAULT_STARTED_LIMITS, type StartedSessionLimits } from './started-sessions'
-import { BUILTIN_THEME_ID, THEME_MIX_PARTS, type ThemeMix, type ThemeMixPart } from './themes'
 import {
   DEFAULT_SIDEBAR_STYLE,
   isSidebarStyle,
@@ -144,15 +137,8 @@ export {
   isInAppToastDuration,
   type InAppToastDuration,
 }
-export {
-  DEFAULT_REMOTE_DESKTOP_SETTINGS,
-  REMOTE_DESKTOP_QUALITIES,
-  type RemoteDesktopQuality,
-  type RemoteDesktopSettings,
-}
 export { UPDATE_CHANNELS, type UpdateChannel }
 export { DEFAULT_WORKFLOW_STEP_AGENT, type WorkflowDefaultStepAgent }
-export { THEME_MIX_PARTS, type ThemeMix, type ThemeMixPart }
 export {
   DEFAULT_SIDEBAR_STYLE,
   isSidebarStyle,
@@ -224,7 +210,7 @@ export type ThoughtExpandMode = (typeof THOUGHT_EXPAND_MODES)[number]
 
 /**
  * The model the requests Kettu makes itself ask: session titles, branch names, outline titles,
- * commit messages and problem report drafts. `small`: a small model of the task's agent, else the
+ * commit messages and workflow plans. `small`: a small model of the task's agent, else the
  * session's; `session`: the session's agent and model; `pinned`: one agent and model for all.
  */
 export type LightModel =
@@ -426,13 +412,7 @@ export interface SettingsFile {
     proxy: BrowserProxySettings
   }
   appearance: {
-    theme: 'system' | 'light' | 'dark' // the color mode, which picks a theme's variant
-    colorTheme: string // an installed theme's id, or BUILTIN_THEME_ID
-    themeMix: ThemeMix // replaced whole; absent part follows the chosen theme
-    // By part of the interface: the installed theme it is drawn by, or BUILTIN_THEME_ID. Replaced whole.
-    themeComponents: Record<string, string>
-    /** Draws approvals, sign-in and the like in Kettu's own look, out of the reach of themes. */
-    trustInKettuLook: boolean
+    theme: 'system' | 'light' | 'dark' // the color mode
     appIcon: AppIcon // the app's icon in the Dock, taskbar, windows and in-app brand marks
     /** macOS opt-in: also write custom app icon metadata to the signed .app bundle (off by default). */
     macSyncAppBundleIcon: boolean
@@ -648,8 +628,6 @@ export interface SettingsFile {
   }
   // 本机桌面应用控制设置；本机窗口与已配对主人设备均可读写（系统级权限授权仍在本机完成）
   computerUse: ComputerUseSettings
-  // Local host settings for optional remote desktop access (enabling is restricted to the local host).
-  remoteDesktop: RemoteDesktopSettings
   // Local/client customizable shortcut overrides and the desktop's own shortcuts, empty for off.
   shortcuts: {
     overrides: CustomShortcutOverrides
@@ -663,7 +641,7 @@ export interface SettingsFile {
   }
   // Client-local saved multi-host workspaces for sidebar switching (not synced across devices).
   hostWorkspaces: HostWorkspace[]
-  // Kettu's own services: the account, relay, push, sharing to Kettu and problem reports. Off is
+  // Kettu's own services: the account, relay, push and sharing to Kettu. Off is
   // the self-hosted mode, in which no process of this computer reaches them unless
   // `marketplaceCatalog` opts in to anonymous read-only reads of the public Marketplace catalog.
   cloud: { enabled: boolean; marketplaceCatalog: boolean }
@@ -1520,10 +1498,6 @@ export const DEFAULT_SETTINGS: SettingsFile = {
   },
   appearance: {
     theme: 'system',
-    colorTheme: BUILTIN_THEME_ID,
-    themeMix: {},
-    themeComponents: {},
-    trustInKettuLook: false,
     appIcon: 'kettu',
     macSyncAppBundleIcon: false,
     trayIconStyle: null,
@@ -1666,7 +1640,6 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     pauseOnUse: true,
     stopShortcut: '',
   },
-  remoteDesktop: { ...DEFAULT_REMOTE_DESKTOP_SETTINGS },
   shortcuts: {
     overrides: {},
     toggleWindow: '',
@@ -1785,7 +1758,6 @@ export interface SettingsPatch {
   privacy?: Partial<SettingsFile['privacy']>
   diagnostics?: Partial<SettingsFile['diagnostics']>
   computerUse?: Partial<SettingsFile['computerUse']> // allowedApps and blockedApps are replaced whole
-  remoteDesktop?: Partial<SettingsFile['remoteDesktop']>
   shortcuts?: Partial<SettingsFile['shortcuts']> // overrides is replaced whole
   hostWorkspaces?: HostWorkspace[] // replaced whole; kept local to this client
   cloud?: Partial<SettingsFile['cloud']>

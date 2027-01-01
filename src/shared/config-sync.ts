@@ -8,7 +8,6 @@ import type { BotAvatar, BotLimits, BotSyncMode } from './bots'
 /** 默认与可选配置同步域的稳定枚举顺序（与 cloud#299 及 relay#38 全 13 域严格对齐）。 */
 export const CONFIG_SYNC_DOMAINS = [
   'settings',
-  'themes',
   'skills',
   'mcp',
   'workflows',
@@ -497,7 +496,6 @@ export interface SyncKeyHandoffEnvelope {
 /** 核心配置同步域枚举（含全量记忆、E2EE 凭据库、主机网络、任务项目元数据与跨端客户端偏好）。 */
 export const CONFIG_SYNC_CORE_DOMAINS = [
   'settings',
-  'themes',
   'skills',
   'mcp',
   'workflows',

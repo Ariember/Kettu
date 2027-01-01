@@ -813,7 +813,6 @@
       "terminal": "终端",
       "memory": "记忆",
       "plan": "任务计划",
-      "reports": "问题报告",
       "workflows": "工作流",
       "settings": "设置",
       "routines": "定时任务",
@@ -1194,7 +1193,6 @@
       "copy": "复制",
       "copied": "已复制日志",
       "emptyLog": "这个进程还没有输出。",
-      "logsMasked": "日志进问题报告时会遮住密钥。",
       "heldLock": "接受过以后变了，接受变化以后才交给智能体",
       "change": {
         "added": "新的",
@@ -2515,8 +2513,7 @@
       "mcp": "MCP 服务器",
       "settings": "设置",
       "computer": "桌面应用",
-      "ssh": "SSH 服务器",
-      "reports": "问题反馈"
+      "ssh": "SSH 服务器"
     },
     "groupDescriptions": {
       "sessions": "把活分给别的会话和智能体一起做",
@@ -2534,8 +2531,7 @@
       "mcp": "查看 MCP 服务器，帮你开关",
       "settings": "帮你找设置、改设置，你开口才会动",
       "computer": "帮你操作这台电脑上的应用，你开口才会动",
-      "ssh": "在你存好的服务器上跑命令、看文件",
-      "reports": "出了问题，帮你写好反馈，由你来发"
+      "ssh": "在你存好的服务器上跑命令、看文件"
     },
     "presetLines": {
       "full": "每一项都开，什么活都能干",
