@@ -603,10 +603,10 @@ describe('a watched folder that is deleted and created again', () => {
       onAgentsChanged: () => {},
     })
     const targets = new Map([['codex' as const, [dir]]])
-    usage.update(targets)
+    await usage.update(targets)
     await ended(await remove(dir))
     await mkdir(dir)
-    usage.update(targets)
+    await usage.update(targets)
     expect(open(dir)).toHaveLength(1)
     usage.close()
   })

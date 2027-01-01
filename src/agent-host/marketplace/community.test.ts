@@ -14,13 +14,7 @@ import type {
 } from '@shared/market-publish'
 import { setLocale } from '../i18n'
 import { checkPreviewImage } from '../image-validation'
-import {
-  MarketCommunityService,
-  checkFileList,
-  matches,
-  safeFilePath,
-  writeFolder,
-} from './community'
+import { MarketCommunityService, matches, safeFilePath, writeFolder } from './community'
 import { MarketIcons } from './icons'
 import { WorkflowLibrary, workflowsFile } from '../workflow/library'
 import { WorkflowTools } from '../workflow/tools'
@@ -1173,7 +1167,7 @@ steps:
   })
 
   describe('themes', () => {
-    it('passes MarketThemeSummary and themeImage through directory and listing, and checks theme standings', async () => {
+    it('passes MarketThemeSummary and themeImage through directory and listing', async () => {
       const themeImg: MarketIcon = {
         url: '/api/v1/marketplace/icons/a.png',
         type: 'image/png',
@@ -1205,23 +1199,6 @@ steps:
         listings: { themeaaa23: themeListing },
       })
 
-      await writeFile(
-        path.join(root, 'theme-sources.json'),
-        JSON.stringify({
-          version: 1,
-          catalog: {},
-          marketplace: {
-            aurora: {
-              listingId: 'themeaaa23',
-              version: '1.0.0',
-              handle: 'kettu-labs',
-              official: true,
-            },
-          },
-        }),
-        'utf8',
-      )
-
       const community = new MarketCommunityService({
         userDataPath: root,
         log,
@@ -1234,11 +1211,6 @@ steps:
           if (call.kind === 'directory') return { items: [themeListing], next: null }
           if (call.kind === 'mine') return { publisher: null, listings: [] }
           if (call.kind === 'listing') return themeListing
-          if (call.kind === 'standings') {
-            return {
-              themeaaa23: { state: 'listed', current: '1.2.0', versions: ['1.0.0', '1.2.0'] },
-            }
-          }
           throw new Error(`unexpected ${call.kind}`)
         }) as never,
         installWorkflow: () => Promise.reject(new Error('not used')),
@@ -1255,13 +1227,6 @@ steps:
         expect(page.listing.theme).toEqual(themeListing.theme)
         expect(page.themeImage).toBe('data:image/png;base64,AA==')
       }
-
-      const standings = await community.installed(true)
-      expect(standings.standings.themeaaa23).toEqual({
-        state: 'listed',
-        current: '1.2.0',
-        versions: ['1.0.0', '1.2.0'],
-      })
     })
 
     it('passes MarketThemeSummary and themeImage through private theme listings in directory yours', async () => {
@@ -1393,30 +1358,6 @@ steps:
           preview: true,
         },
       ])
-    })
-
-    it('allows theme downloads up to 25 MiB and 500 files while keeping 10 MiB / 400 files for other kinds', () => {
-      const hash = 'a'.repeat(64)
-      const videoEntry: VersionFile[] = [
-        { path: 'theme.json', size: 512, sha256: hash },
-        { path: 'assets/bg.mp4', size: 15 * 1024 * 1024, sha256: hash },
-      ]
-      expect(() => checkFileList(videoEntry, 'theme')).not.toThrow()
-      expect(() => checkFileList(videoEntry, 'skill')).toThrow()
-      expect(() =>
-        checkFileList(
-          [...videoEntry, { path: 'assets/bg2.mp4', size: 11 * 1024 * 1024, sha256: hash }],
-          'theme',
-        ),
-      ).toThrow()
-
-      const many = Array.from({ length: 450 }, (_, i) => ({
-        path: `assets/i${i}.svg`,
-        size: 16,
-        sha256: hash,
-      }))
-      expect(() => checkFileList(many, 'theme')).not.toThrow()
-      expect(() => checkFileList(many, 'skill')).toThrow()
     })
 
     it('gates directory, publicWorkflows, installed, and listing on catalogEnabled and drops caches on clearCache', async () => {

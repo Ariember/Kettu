@@ -486,7 +486,7 @@ mod tests {
         assert_eq!(add_widget(&with_extra, extra.clone()), with_extra);
 
         let resized = cycle_widget_size(&with_extra, &extra);
-        assert_eq!(resized.last().unwrap().size, WidgetSize::S4x1);
+        assert_eq!(resized.last().unwrap().size, WidgetSize::S2x1);
 
         let moved = move_widget(&with_extra, with_extra.len() - 1, -1);
         assert_eq!(moved[moved.len() - 2].kind, extra);

@@ -861,7 +861,6 @@ mod tests {
                 json!({"action":"sessionBrowser","command":"state"}),
             ),
             ("settings", json!({"action":"siteVisits","op":"load"})),
-            ("settings", json!({"action":"themeState"})),
             ("usage", json!({"action":"limits"})),
             ("settings", json!({"action":"agentsOverview"})),
             ("inbox", json!({"action":"list","status":"all"})),

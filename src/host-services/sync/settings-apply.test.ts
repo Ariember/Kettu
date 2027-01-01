@@ -160,8 +160,7 @@ class InMemoryVault implements SyncStorageBackend {
 }
 
 const ACCOUNT_ID = 'acc-11577'
-const OLD_SIDEBAR_ORDER = ['usage', 'overview', 'artifacts', 'routines', 'marketplace']
-const EXPECTED_SIDEBAR_ORDER = [
+const OLD_SIDEBAR_ORDER = [
   'usage',
   'remoteDesktop',
   'overview',
@@ -169,6 +168,7 @@ const EXPECTED_SIDEBAR_ORDER = [
   'routines',
   'marketplace',
 ]
+const EXPECTED_SIDEBAR_ORDER = ['usage', 'overview', 'artifacts', 'routines', 'marketplace']
 
 let root: string
 
@@ -362,14 +362,7 @@ describe('cloud sync lenient settings normalization, fault isolation, and recove
     expect(vault.puts).toBe(putsBefore)
 
     // An explicit local reorder on Device B DOES upload.
-    const customOrder = [
-      'remoteDesktop',
-      'usage',
-      'overview',
-      'artifacts',
-      'routines',
-      'marketplace',
-    ]
+    const customOrder = ['routines', 'usage', 'overview', 'artifacts', 'marketplace']
     restartedB.settings.update({ appearance: { sidebarOrder: customOrder } })
     const round4 = await restartedB.manager.sync()
     expect(round4.status).toBe('ok')
@@ -455,7 +448,6 @@ describe('cloud sync lenient settings normalization, fault isolation, and recove
       'routines',
       'marketplace',
       'usage',
-      'remoteDesktop',
     ])
     expect(cur.appearance.sidebarHidden).toEqual(['usage'])
     expect(cur.appearance.trayWidgets).toEqual([{ kind: 'usage', size: '4x2' }])

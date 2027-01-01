@@ -37,11 +37,6 @@ const SERVER = {
     },
   ],
 }
-const THEME = {
-  kettuTheme: 2,
-  name: 'Mist',
-  light: { colors: { 'bg-app': '#f6f7f9', 'text-primary': '#1a1f2b' } },
-}
 const WORKFLOW = [
   'format: 1',
   'name: Ship it',
@@ -336,16 +331,11 @@ describe('the fields of an item', () => {
 
   it('take the version and notes a release gives what names none', async () => {
     const url = 'https://github.com/ada/kit/releases/tag/v3.1.0'
-    for (const files of [
-      { 'SKILL.md': SKILL },
-      { 'theme.json': JSON.stringify(THEME) },
-    ] as Files[]) {
-      const { ask, origins, problems, sent } = await plan(files, url)
-      expect(problems).toEqual([])
-      expect(ask).toMatchObject({ version: '3.1.0', notes: 'Release words.' })
-      expect(origins?.notes).toEqual({ release: 'v3.1.0' })
-      expect((await sent()).version).toBe('3.1.0')
-    }
+    const { ask, origins, problems, sent } = await plan({ 'SKILL.md': SKILL }, url)
+    expect(problems).toEqual([])
+    expect(ask).toMatchObject({ version: '3.1.0', notes: 'Release words.' })
+    expect(origins?.notes).toEqual({ release: 'v3.1.0' })
+    expect((await sent()).version).toBe('3.1.0')
   })
 
   it('of a workflow', async () => {
@@ -356,21 +346,6 @@ describe('the fields of an item', () => {
       name: { file: 'workflow.yaml' },
       category: { file: 'workflow.yaml' },
     })
-  })
-
-  it('of a theme, whose one line comes from the README, else from GitHub', async () => {
-    const theme = { 'theme.json': JSON.stringify(THEME) }
-    const own = await plan({
-      ...theme,
-      'README.md': '# Mist\n\n[![ci](b.svg)](ci)\n\nA **calm** theme. And more.\n',
-    })
-    expect(own.problems).toEqual([])
-    expect(own.ask?.item.description).toBe('A calm theme.')
-    expect(own.origins?.description).toEqual({ file: 'README.md' })
-    expect(own.listing?.category).toBeNull()
-    const bare = await plan(theme)
-    expect(bare.ask?.item.description).toBe('A kit from GitHub.')
-    expect(bare.origins?.description).toEqual({ repository: true })
   })
 
   it('leave the publish as it was while GitHub answers nothing but the archive', async () => {

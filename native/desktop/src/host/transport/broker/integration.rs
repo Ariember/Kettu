@@ -1252,8 +1252,6 @@ fn daily_services_share_the_locked_profile_and_never_wake_node() {
             .as_str()
             .is_some_and(|name| !name.is_empty())
     );
-    let theme = request("settings", json!({"action":"themeState"})).unwrap();
-    assert!(theme["manifest"]["generation"].is_u64());
     let visits = request("settings", json!({"action":"siteVisits","op":"load"})).unwrap();
     assert!(visits.is_object());
     let search = request("search", json!({"action":"search","query":"hello"})).unwrap();

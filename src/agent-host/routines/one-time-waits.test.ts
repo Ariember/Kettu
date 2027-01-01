@@ -243,12 +243,12 @@ class Computer {
   }
 
   private answer(name: RoutineCallName, params: unknown): unknown {
-    const { routineId, run } = params as { routineId: string; run: RoutineRun }
+    const { routineId, run } = (params ?? {}) as { routineId?: string; run?: RoutineRun }
     const of = [...this.runs.values()].filter((each) => each.routineId === routineId)
     const active = (each: RoutineRun) => each.endedAt === null
     switch (name) {
       case 'put':
-        this.runs.set(run.id, { ...run })
+        this.runs.set(run!.id, { ...run! })
         return { seq: this.runs.size }
       case 'active':
         return [...this.runs.values()].filter(active)

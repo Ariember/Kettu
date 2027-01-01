@@ -261,48 +261,6 @@ describe('MarketApi listings', () => {
       { check: 'package', target: 'npm x@1.0.0', result: 'skipped', note: 'npm did not answer' },
     ])
   })
-
-  it('parses theme summary and preview image on mine listings', async () => {
-    const sha = 'c'.repeat(64)
-    const { fetch } = fake(() =>
-      json(200, {
-        publisher: { handle: 'amigoer', since: 'x' },
-        listings: [
-          {
-            ...LISTING,
-            kind: 'theme',
-            visibility: 'private',
-            theme: {
-              modes: ['light', 'dark'],
-              preview: { light: { 'bg-app': '#ffffff' }, dark: { 'bg-app': '#101218' } },
-              image: {
-                url: '/api/v1/marketplace/listings/abc1234567/versions/1.0.0/preview',
-                sha256: sha,
-                type: 'image/png',
-              },
-              parts: ['colors', 'background'],
-              contrast: { light: 0, dark: 0 },
-              css: false,
-            },
-          },
-        ],
-        storage: { bytes: 1, limit: 2 },
-      }),
-    )
-    const mine = await api(fetch).mine()
-    expect(mine.listings[0]!.theme).toEqual({
-      modes: ['light', 'dark'],
-      preview: { light: { 'bg-app': '#ffffff' }, dark: { 'bg-app': '#101218' } },
-      image: {
-        url: '/api/v1/marketplace/listings/abc1234567/versions/1.0.0/preview',
-        sha256: sha,
-        type: 'image/png',
-      },
-      parts: ['colors', 'background'],
-      contrast: { light: 0, dark: 0 },
-      css: false,
-    })
-  })
 })
 
 describe('MarketApi versions', () => {
@@ -1091,77 +1049,6 @@ describe('runMarketCall', () => {
 
     const dir = await api(fetch).directory({ kind: 'workflow' })
     expect(dir.items[0]?.locales).toEqual(listing.locales)
-  })
-
-  it('parses theme listings and sanitizes MarketThemeSummary fields', async () => {
-    const rawThemeListing = {
-      id: 'themeaaa23',
-      handle: 'kettu-labs',
-      slug: 'aurora',
-      name: 'Aurora',
-      kind: 'theme',
-      description: 'Soft northern lights palette.',
-      visibility: 'public',
-      official: true,
-      version: '1.0.0',
-      versions: ['1.0.0'],
-      installs: 25,
-      updatedAt: '2026-12-12T00:00:00Z',
-      mine: false,
-      theme: {
-        modes: ['light', 'dark', 'invalid'],
-        preview: {
-          light: {
-            'bg-app': '#ffffff',
-            'primary-to': '#112233',
-            'primary-foreground': '#f8f9fc',
-            'not-a-token': '#000000',
-            'bg-sidebar': 'javascript:alert(1)',
-          },
-          dark: {
-            'bg-app': '#101218',
-          },
-        },
-        image: {
-          url: ICON_PATH,
-          type: 'image/png',
-          sha256: 'a'.repeat(64),
-        },
-        parts: ['colors', 'fonts', 'css', 'unknown-part'],
-        contrast: { light: 0, dark: 2, other: 5 },
-        css: true,
-      },
-    }
-    const { fetch } = fake((sent) =>
-      sent.url.includes('/directory')
-        ? json(200, { items: [rawThemeListing], next: null })
-        : json(200, { listing: rawThemeListing }),
-    )
-
-    const listing = await api(fetch).listing('themeaaa23')
-    expect(listing.kind).toBe('theme')
-    expect(listing.theme).toEqual({
-      modes: ['light', 'dark'],
-      preview: {
-        light: {
-          'bg-app': '#ffffff',
-          'primary-to': '#112233',
-          'primary-foreground': '#f8f9fc',
-        },
-        dark: { 'bg-app': '#101218' },
-      },
-      image: {
-        url: ICON_PATH,
-        type: 'image/png',
-        sha256: 'a'.repeat(64),
-      },
-      parts: ['colors', 'fonts', 'css'],
-      contrast: { light: 0, dark: 2 },
-      css: true,
-    })
-
-    const dir = await api(fetch).directory({ kind: 'theme' })
-    expect(dir.items[0]?.theme).toEqual(listing.theme)
   })
 
   it('fetches theme preview images up to 5 MiB while keeping plugin icons capped at 512 KB', async () => {

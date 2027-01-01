@@ -276,13 +276,25 @@ describe('withFileLock', () => {
     const workerScript = `
       import { readFile, rename } from 'node:fs/promises'
       import { replaceFile, withFileLock } from ${JSON.stringify(atomicWriteUrl)}
+      const retryable = new Set(['EPERM', 'EACCES', 'EBUSY'])
+      async function renameWithRetry(from, to) {
+        for (let attempt = 0; ; attempt++) {
+          try {
+            await rename(from, to)
+            return
+          } catch (error) {
+            if (!retryable.has(error?.code) || attempt >= 5) throw error
+            await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)))
+          }
+        }
+      }
       const [file, id] = process.argv.slice(1)
       await withFileLock(file, async () => {
         const data = JSON.parse(await readFile(file, 'utf8'))
         await new Promise((resolve) => setTimeout(resolve, 10))
         data.count += 1
         data.writers.push(id)
-        await replaceFile(file, JSON.stringify(data), rename)
+        await replaceFile(file, JSON.stringify(data), renameWithRetry)
       })
     `
     const count = 8
