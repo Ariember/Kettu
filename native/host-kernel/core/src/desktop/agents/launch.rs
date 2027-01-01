@@ -656,6 +656,7 @@ mod tests {
             text: "hello".to_string(),
             images: Vec::new(),
             files: Vec::new(),
+            provider: None,
             mcp_servers: Vec::new(),
         }
     }

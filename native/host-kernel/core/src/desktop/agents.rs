@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
+pub(super) use cache::contains_secret_pattern;
 use cache::{load_profile_cache, project_live_models, project_live_modes, safe_text};
 use catalog::{
     AGENT_COLORS, AGENT_NAME_CHARS, CATALOG, find_harness, harness_of, is_agent_id,
@@ -94,7 +95,7 @@ pub fn overview(profile: &Path, settings: &Value) -> Option<Value> {
 /// object while retaining cached fallback semantics and bounded process cleanup.
 ///
 /// Never runs automatically during `agents()` or `overview()`, never runs a prompt,
-/// and delegates unsupported harnesses, custom providers, custom proxies, and
+/// and delegates unsupported harnesses, missing provider bindings, custom proxies, and
 /// ambiguous Windows script shims to `Err("needs_host")` before spawning any process.
 pub fn refresh(
     profile: &Path,
@@ -138,6 +139,26 @@ pub fn launch_local(
     launch(settings, agent, mode, resume)
 }
 
+/// Resolve an explicitly selected official-account turn. Background launches
+/// still need the stricter checks in launch_local.
+pub fn launch_official(
+    profile: &Path,
+    settings: &Value,
+    agent: &str,
+    mode: Option<&str>,
+    resume: Option<&str>,
+) -> Result<(PathBuf, Vec<String>), &'static str> {
+    let cache = load_profile_cache(profile)?;
+    if cache
+        .providers
+        .get(agent)
+        .is_some_and(|p| p.official_disabled)
+    {
+        return Err("agent_unavailable");
+    }
+    launch(settings, agent, mode, resume)
+}
+
 fn agents_with_env(
     profile: &Path,
     settings_val: &Value,
@@ -163,6 +184,7 @@ fn agents_with_env(
     let mut detector = Detector::new(env);
     let mut detections: HashMap<&'static str, HarnessDetection> = HashMap::new();
     let mut live_agents = Vec::with_capacity(visible_ids.len());
+    let mut provider_choices = super::providers::Choices::default();
     let mut discovering = !visible_ids.is_empty() && cache.cache_corrupt;
 
     for id in visible_ids {
@@ -181,13 +203,7 @@ fn agents_with_env(
         let official_disabled = provider_cfg.is_some_and(|p| p.official_disabled);
         let has_bindings = provider_cfg.is_some_and(|p| p.has_bindings);
 
-        // When official models are disabled and custom providers are bound, live provider
-        // reachability and credential checks belong to the host service.
-        if official_disabled && has_bindings {
-            return Err("needs_host");
-        }
-
-        let state = if official_disabled {
+        let state = if official_disabled && !has_bindings {
             "unavailable"
         } else if det.installed || (spec.id == "codex" && det.ambiguous_shim) {
             // Never invent signed-in or running state from disk alone.
@@ -229,7 +245,12 @@ fn agents_with_env(
         if let Some(mode) = modes.value {
             agent_obj.insert("mode".to_string(), Value::String(mode));
         }
-        live_agents.push(Value::Object(agent_obj));
+        let mut agent = Value::Object(agent_obj);
+        if has_bindings {
+            let id = agent["id"].as_str().ok_or("needs_host")?.to_owned();
+            provider_choices.append(profile, &id, &mut agent)?;
+        }
+        live_agents.push(agent);
     }
 
     let mut frame = Map::new();
@@ -853,7 +874,7 @@ mod tests {
         );
         assert!(overview::build_overview(tmp.path(), &settings, &env).is_none());
 
-        // Valid officialDisabled with bindings delegates `agents` to host.
+        // A binding that has no provider record must not enable the official account.
         write_file(
             &tmp.path().join("state/agent-providers.json"),
             &json!({

@@ -201,6 +201,95 @@ fn job_transcript_requires_the_exact_owner_and_never_becomes_a_user_session() {
 }
 
 #[test]
+fn turn_edits_scope_options_queue_and_rewind() {
+    let h = TurnHarness::new();
+    h.write_sessions(json!([h.user_row("s1", "codex", "")]));
+    let mut w = Writer::open(h.profile(), "s1").unwrap();
+    w.start("one", 101).unwrap();
+    w.apply(&Event::Session("upstream".into()), 102).unwrap();
+    w.apply(&Event::TurnRef("t1".into()), 103).unwrap();
+    assert_eq!(w.set_control("mode", "read-only", 104), Ok(true));
+    assert_eq!(w.mode.as_deref(), Some("workspace-write"));
+    w.finish(Ok(Outcome::Completed), 105).unwrap();
+    drop(w);
+    let item = json!({"id":"q1","at":106,"content":[{"type":"text","text":"two"}]});
+    edits::replace_queue(h.profile(), "s1", &[], &[item]).unwrap();
+    assert_eq!(
+        edits::replace_queue(h.profile(), "s1", &[], &[]),
+        Err("conflict")
+    );
+    let mut w = Writer::open_queued(h.profile(), "s1", "q1").unwrap();
+    assert_eq!(w.mode.as_deref(), Some("read-only"));
+    let sent = w.start("two", 107).unwrap();
+    w.apply(&Event::TurnRef("t2".into()), 108).unwrap();
+    w.finish(Ok(Outcome::Completed), 109).unwrap();
+    drop(w);
+    assert!(edits::read_queue(h.profile(), "s1").unwrap().1.is_empty());
+    let entries = h.db_entries("s1");
+    let anchor = history::message_anchor("s1", sent[0]["id"].as_str().unwrap());
+    let request = json!({"action":"rewind","confirmed":true,"draftText":"unsent","anchor":anchor});
+    let reply = edits::rewind(h.profile(), "s1", &request, false, 110).unwrap();
+    assert_eq!(reply["text"], "two");
+    assert_eq!(reply["rewoundTurns"], 1);
+    let w = Writer::open_prompt(h.profile(), "s1").unwrap();
+    assert_eq!(w.previous_turn.as_deref(), Some("t1"));
+    drop(w);
+    history::open_with_cursor(h.profile(), 1, 1, "s1").unwrap();
+    let restore = json!({"action":"putBack","confirmed":true,"expectedTurns":1});
+    let reply = edits::rewind(h.profile(), "s1", &restore, false, 111).unwrap();
+    assert_eq!(reply["draftText"], "unsent");
+    assert_eq!(h.db_entries("s1"), entries);
+}
+
+#[test]
+fn turn_edits_reject_stale_preview_and_prevent_replay() {
+    let h = TurnHarness::new();
+    h.write_sessions(json!([h.user_row("s1", "codex", "")]));
+    let mut w = Writer::open(h.profile(), "s1").unwrap();
+    w.start("write", 100).unwrap();
+    w.apply(&Event::Session("upstream".into()), 101).unwrap();
+    assert_eq!(h.read_sessions()["sessions"][0]["acpSessionId"], "upstream");
+    let file = h.project.join("example.txt");
+    fs::write(&file, "new").unwrap();
+    let edit = Event::Tool {
+        id: "edit".into(),
+        title: "Edit files".into(),
+        body: "example.txt".into(),
+        status: "completed".into(),
+    };
+    w.apply(&edit, 102).unwrap();
+    let changes = Event::FileChanges {
+        id: "edit".into(),
+        items: vec![json!({"type":"diff","path":"example.txt","oldText":null,"newText":"new"})],
+    };
+    w.apply(&changes, 103).unwrap();
+    let sent = w.apply(&Event::Text("done".into()), 104).unwrap();
+    w.finish(Ok(Outcome::Completed), 105).unwrap();
+    drop(w);
+    let anchor = history::message_anchor("s1", sent[0]["id"].as_str().unwrap());
+    let request = json!({"action":"preview","anchor":anchor});
+    let mut p = edits::undo::Previews::default();
+    let preview = p.service(h.profile(), 1, "s1", &request, 106).unwrap();
+    assert_eq!(preview["canApply"], true);
+    let mut apply =
+        json!({"action":"apply","anchor":anchor,"confirmed":true,"handle":preview["handle"]});
+    fs::write(&file, "manual edit").unwrap();
+    let stale = p.service(h.profile(), 1, "s1", &apply, 107).unwrap();
+    assert_eq!(stale["kind"], "stale");
+    assert_eq!(
+        p.service(h.profile(), 1, "s1", &apply, 108),
+        Err("conflict")
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "manual edit");
+    fs::write(&file, "new").unwrap();
+    apply["handle"] = p.service(h.profile(), 1, "s1", &request, 109).unwrap()["handle"].clone();
+    let applied = p.service(h.profile(), 1, "s1", &apply, 110).unwrap();
+    assert_eq!(applied["deletedCount"], 1);
+    assert!(!file.exists());
+    assert!(h.db_entries("s1").iter().any(|row| row.4["undone"] == true));
+}
+
+#[test]
 fn native_plan_is_persisted_and_cannot_have_two_current_steps() {
     let h = TurnHarness::new();
     h.write_sessions(json!([h.user_row("s1", "codex", "")]));
@@ -731,6 +820,87 @@ fn preflight_rejects_disabled_restricted_malformed_and_mismatched_headers() {
     );
     w.finish(Ok(Outcome::Completed), 1_050).unwrap();
     drop(conn);
+}
+
+#[test]
+fn turn_edits_queued_media_survives_removal_and_restore_until_delivery() {
+    use edits::queue::{enqueue, prepare, queued_text, release};
+    let h = TurnHarness::new();
+    h.write_sessions(json!([h.user_row("media", "codex", "")]));
+    let image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let input = json!({"text":"","attachments":[
+        {"kind":"picture","name":"shot.png","data":image},
+        {"kind":"copy","name":"notes.txt","data":"YWJj"}
+    ]});
+    let items = enqueue(h.profile(), "media", "key", &input, 101).unwrap();
+    assert!(!h.read_sessions().to_string().contains(image));
+    assert_eq!(queued_text(&items[0]), Some(""));
+    edits::replace_queue(h.profile(), "media", &items, &[]).unwrap();
+    edits::replace_queue(h.profile(), "media", &[], &items).unwrap();
+    let item = edits::read_queue(h.profile(), "media").unwrap().1.remove(0);
+    assert_eq!(item, items[0]);
+    let mut writer = Writer::open_queued(h.profile(), "media", "key").unwrap();
+    let prepared = prepare(h.profile(), &writer.cwd, &item, 102).unwrap();
+    let committed = writer
+        .start_with_content(&prepared.text, 103, prepared.content)
+        .unwrap();
+    assert_eq!(
+        committed[0]["content"][0]["ref"]["attachment"]["name"],
+        "shot.png"
+    );
+    assert_eq!(
+        committed[0]["content"][1]["ref"]["attachment"]["name"],
+        "notes.txt"
+    );
+    assert!(
+        edits::read_queue(h.profile(), "media")
+            .unwrap()
+            .1
+            .is_empty()
+    );
+    release(h.profile(), &item, 104).unwrap();
+    assert_eq!(
+        fs::read(&prepared.images[0]).unwrap(),
+        BASE64.decode(image).unwrap()
+    );
+    assert_eq!(fs::read_to_string(&prepared.files[0]).unwrap(), "abc");
+    writer.finish(Ok(Outcome::Completed), 105).unwrap();
+    drop(writer);
+    assert!(!prepared.images[0].exists() && !prepared.files[0].exists());
+    let page = history::open_with_cursor(h.profile(), 1, 2, "media").unwrap();
+    assert!(
+        page.frames[0]["messages"][0]
+            .to_string()
+            .contains("shot.png")
+    );
+}
+
+#[test]
+fn turn_edits_changed_media_keeps_the_queue_intact() {
+    use edits::queue::{enqueue, prepare};
+    let h = TurnHarness::new();
+    h.write_sessions(json!([h.user_row("media", "codex", "")]));
+    let file = h.project.join("source.txt");
+    fs::write(&file, "abc").unwrap();
+    let modified = fs::metadata(&file)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let input = json!({"text":"edit","attachments":[
+        {"kind":"local","localPath":file,"size":3,"modified":modified}
+    ]});
+    let items = enqueue(h.profile(), "media", "key", &input, 101).unwrap();
+    assert!(
+        items[0]["content"][1]["ref"]["attachment"]
+            .get("path")
+            .is_none()
+    );
+    fs::write(&file, "changed").unwrap();
+    assert!(prepare(h.profile(), &h.project, &items[0], 102).is_err());
+    assert_eq!(edits::read_queue(h.profile(), "media").unwrap().1, items);
 }
 
 #[test]

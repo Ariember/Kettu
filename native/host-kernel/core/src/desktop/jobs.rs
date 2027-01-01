@@ -19,7 +19,7 @@
 
 mod inbox;
 mod locale;
-mod storage;
+pub(super) mod storage;
 mod tasks;
 mod tasks_project;
 

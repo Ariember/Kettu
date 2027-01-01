@@ -33,7 +33,7 @@ pub(super) fn drive(
     turn: &Turn,
     controls: Receiver<Input>,
     events: &mut dyn FnMut(Event) -> DriverResult<()>,
-    run: fn(&Turn, &mut dyn Channel) -> DriverResult<Outcome>,
+    run: impl FnOnce(&Turn, &mut dyn Channel) -> DriverResult<Outcome>,
 ) -> DriverResult<Outcome> {
     drive_with_config(
         turn,
@@ -49,7 +49,7 @@ fn drive_with_config(
     turn: &Turn,
     controls: Receiver<Input>,
     events: &mut (dyn FnMut(Event) -> DriverResult<()> + '_),
-    run: fn(&Turn, &mut dyn Channel) -> DriverResult<Outcome>,
+    run: impl FnOnce(&Turn, &mut dyn Channel) -> DriverResult<Outcome>,
     max_line_bytes: usize,
     close_grace: Duration,
 ) -> DriverResult<Outcome> {

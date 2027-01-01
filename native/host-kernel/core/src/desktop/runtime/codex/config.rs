@@ -6,7 +6,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
@@ -466,15 +466,19 @@ pub(super) fn build_thread_config(cwd: &str, mcp: &TranslatedMcp) -> Value {
 /// Builds `TurnStartParams.input` (`UserInput[]`) from `Turn`'s text, images,
 /// and files using Codex's native `text`, `localImage`, and `mention` items.
 pub(super) fn build_user_inputs(turn: &Turn) -> Vec<Value> {
-    let mut inputs = Vec::with_capacity(1 + turn.images.len() + turn.files.len());
-    if !turn.text.is_empty() {
+    user_inputs(&turn.text, &turn.images, &turn.files)
+}
+
+pub(super) fn user_inputs(text: &str, images: &[PathBuf], files: &[PathBuf]) -> Vec<Value> {
+    let mut inputs = Vec::with_capacity(1 + images.len() + files.len());
+    if !text.is_empty() {
         inputs.push(json!({
             "type": "text",
-            "text": turn.text,
+            "text": text,
             "text_elements": [],
         }));
     }
-    for image in &turn.images {
+    for image in images {
         if let Some(path) = image.to_str() {
             inputs.push(json!({
                 "type": "localImage",
@@ -482,7 +486,7 @@ pub(super) fn build_user_inputs(turn: &Turn) -> Vec<Value> {
             }));
         }
     }
-    for file in &turn.files {
+    for file in files {
         if let Some(path) = file.to_str() {
             let name = file
                 .file_name()

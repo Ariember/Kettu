@@ -130,7 +130,7 @@ impl RpcClient {
                 }
                 Input::Closed => return Err("connection_closed"),
                 Input::Timeout => return Err("timeout"),
-                Input::Choice { .. } => {
+                Input::Choice { .. } | Input::Steer(_) | Input::SteerMedia { .. } => {
                     // No interactive permission prompt is active during setup; ignore stale choice.
                 }
                 Input::Message(msg) => {
@@ -320,7 +320,14 @@ pub(super) fn run(turn: &Turn, channel: &mut dyn Channel) -> DriverResult<Outcom
     }
 
     // 5. Execute the prompt turn (no retries and no `needs_host` once `session/prompt` is sent).
-    run_prompt_turn(&mut client, &init, &session_id, prompt_blocks, channel)
+    run_prompt_turn(
+        &mut client,
+        &init,
+        &session_id,
+        prompt_blocks,
+        crate::desktop::board::live::is_acp_agy_agent(&turn.agent),
+        channel,
+    )
 }
 
 fn negotiate_initialize(
@@ -742,6 +749,7 @@ fn run_prompt_turn(
     init: &InitInfo,
     session_id: &str,
     prompt_blocks: Vec<Value>,
+    observe_board: bool,
     channel: &mut dyn Channel,
 ) -> DriverResult<Outcome> {
     let prompt_params = if init.protocol_version == 2 {
@@ -792,6 +800,7 @@ fn run_prompt_turn(
                 }
                 return Err("connection_closed");
             }
+            Input::Steer(_) | Input::SteerMedia { .. } => return Err("operation_restricted"),
             Input::Choice { request, option } => {
                 if cancelling {
                     continue;
@@ -883,6 +892,19 @@ fn run_prompt_turn(
                             )
                             && let Some(update) = params.get("update")
                         {
+                            if observe_board
+                                && matches!(
+                                    update["sessionUpdate"].as_str(),
+                                    Some(
+                                        "session_message"
+                                            | "session_message_chunk"
+                                            | "tool_call"
+                                            | "tool_call_update"
+                                    )
+                                )
+                            {
+                                channel.emit(Event::BoardUpdate(update.clone()))?;
+                            }
                             let (events, idle) = map_session_update(
                                 update,
                                 &mut client.config,

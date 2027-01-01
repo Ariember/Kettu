@@ -4,6 +4,8 @@
 //! while the broker holds `ProfileLock`. Returns full shared `ThreadEntry` objects
 //! matching `src/shared/thread.ts` with no GPUI wire projection.
 
+pub mod edits;
+mod handoff;
 mod helpers;
 mod memory;
 pub use memory::{open_memory, review_memory};
@@ -114,6 +116,8 @@ pub struct Writer {
     conn: Option<Connection>,
     has_json_zstd: bool,
     acp_session_id: String,
+    handoff_from: Option<String>,
+    takeover: Option<Value>,
     stored_session: Value,
     next_pos: i64,
     thread_updated_at: i64,
@@ -134,18 +138,32 @@ pub struct Writer {
     permissions: HashMap<String, TrackedPermission>,
     dirty_entries: BTreeMap<i64, Value>,
     pending_blobs: Vec<PendingBlob>,
+    queued_media: Vec<crate::desktop::runtime::attachments::Attachments>,
     dirty_header: bool,
     last_flush_at: u64,
     dirty_bytes: usize,
     session_usage: Option<SessionUsageState>,
     turn_usage_models: BTreeMap<String, TurnModelUsageState>,
     waiting_for_user: bool,
+    pending_options: HashMap<String, String>,
+    user_entry: Option<TrackedEntry>,
+    queued_entry: Option<String>,
+    pub previous_turn: Option<String>,
+    rewinding: bool,
 }
 
 impl Writer {
     /// Preflights an existing local desktop user session without mutating disk.
     pub fn open(profile: &Path, session: &str) -> Result<Writer, &'static str> {
-        Self::open_scoped(profile, session, None)
+        Self::open_scoped(profile, session, None, None, false)
+    }
+
+    pub fn open_prompt(profile: &Path, session: &str) -> ResultOf<Self> {
+        Self::open_scoped(profile, session, None, None, true)
+    }
+
+    pub fn open_queued(profile: &Path, session: &str, entry: &str) -> ResultOf<Self> {
+        Self::open_scoped(profile, session, None, Some(entry), false)
     }
 
     pub fn open_job(
@@ -154,10 +172,16 @@ impl Writer {
         job: JobOrigin<'_>,
     ) -> Result<Writer, &'static str> {
         job.validate()?;
-        Self::open_scoped(profile, session, Some(job))
+        Self::open_scoped(profile, session, Some(job), None, false)
     }
 
-    fn open_scoped(profile: &Path, session: &str, job: Option<JobOrigin<'_>>) -> ResultOf<Self> {
+    fn open_scoped(
+        profile: &Path,
+        session: &str,
+        job: Option<JobOrigin<'_>>,
+        queued: Option<&str>,
+        prompt: bool,
+    ) -> ResultOf<Self> {
         let session_id = parse_entry_id(session).ok_or(INVALID)?;
         if !validate_profile_root(profile)? {
             return Err("not_found");
@@ -217,13 +241,11 @@ impl Writer {
 
         // Host-managed session features require the live Node host before any side effects.
         for key in [
-            "provider",
             "carry",
             "remoteStartedBy",
             "startedBy",
             "authorizedRoots",
             "allowedPaths",
-            "rewound",
             "promptPrefix",
             "promptPrefixSnapshot",
         ] {
@@ -248,6 +270,17 @@ impl Writer {
             return Err(HOST);
         }
         for busy_key in ["queue", "pendingInterSession"] {
+            if busy_key == "queue"
+                && let Some(entry) = queued
+            {
+                if !row["queue"]
+                    .as_array()
+                    .is_some_and(|q| q.iter().any(|v| v["id"] == entry && v["approval"] != true))
+                {
+                    return Err("not_found");
+                }
+                continue;
+            }
             if let Some(val) = row.get(busy_key)
                 && !val.is_null()
             {
@@ -301,6 +334,39 @@ impl Writer {
             return Err("project_unavailable");
         }
 
+        let rewinding = !row["rewound"].is_null();
+        let mut previous_turn =
+            if !rewinding && record.agent_id == "pi" && !row["branchLeafId"].is_null() {
+                Some(
+                    row["branchLeafId"]
+                        .as_str()
+                        .and_then(sanitize_id)
+                        .ok_or(INVALID)?
+                        .to_owned(),
+                )
+            } else {
+                None
+            };
+        if rewinding {
+            if !prompt
+                || row["rewound"]["native"] != true
+                || row["rewound"]["turns"].as_u64().is_none_or(|t| t == 0)
+            {
+                return Err(RESTRICTED);
+            }
+            if row["rewound"]["point"]["isFirst"] != true {
+                if record.agent_id != "codex" {
+                    return Err(RESTRICTED);
+                }
+                previous_turn = Some(
+                    row["rewound"]["point"]["previousForkPoint"]["ref"]
+                        .as_str()
+                        .and_then(sanitize_id)
+                        .ok_or(RESTRICTED)?
+                        .to_owned(),
+                );
+            }
+        }
         let conn = db::open_threads_read(profile)?;
         let mut stored_session: Value =
             serde_json::from_str(db::EMPTY_STORED_SESSION_JSON).map_err(|_| FAILED)?;
@@ -317,6 +383,9 @@ impl Writer {
         if let Some(ref db_conn) = conn {
             let has_set_aside = db::table_exists(db_conn, "set_aside")?;
             db::check_thread_row_idle(db_conn, session_id)?;
+            if rewinding && !has_set_aside {
+                return Err("conflict");
+            }
             if has_set_aside {
                 let has_aside: Option<i64> = db_conn
                     .query_row(
@@ -326,7 +395,7 @@ impl Writer {
                     )
                     .optional()
                     .map_err(|_| HOST)?;
-                if has_aside.is_some() {
+                if has_aside.is_some() != rewinding {
                     return Err(HOST);
                 }
             }
@@ -389,12 +458,28 @@ impl Writer {
         }
 
         let (model, mode, effort) = extract_control_values(&stored_session, row);
+        let model = if let Some(provider) = row.get("provider").filter(|v| !v.is_null()) {
+            if !matches!(record.agent_id.as_str(), "codex" | "opencode")
+                || job.is_some()
+                || (record.agent_id == "codex"
+                    && !provider["protocol"].is_null()
+                    && provider["protocol"] != "responses")
+            {
+                return Err(HOST);
+            }
+            Some(crate::desktop::providers::encode(provider)?)
+        } else {
+            model
+        };
         let session_usage = parse_existing_usage(stored_session.get("usage"));
 
         Ok(Writer {
             agent: record.agent_id.clone(),
             cwd,
-            resume: (!raw_acp.is_empty()).then(|| raw_acp.to_owned()),
+            resume: (!raw_acp.is_empty() && (!rewinding || previous_turn.is_some()))
+                .then(|| raw_acp.to_owned()),
+            previous_turn,
+            rewinding,
             model,
             mode,
             effort,
@@ -403,6 +488,8 @@ impl Writer {
             conn: None,
             has_json_zstd: false,
             acp_session_id: raw_acp.to_owned(),
+            handoff_from: None,
+            takeover: None,
             stored_session,
             next_pos,
             thread_updated_at,
@@ -425,12 +512,16 @@ impl Writer {
             permissions: HashMap::new(),
             dirty_entries: BTreeMap::new(),
             pending_blobs: Vec::new(),
+            queued_media: Vec::new(),
             dirty_header: false,
             last_flush_at: 0,
             dirty_bytes: 0,
             session_usage,
             turn_usage_models: BTreeMap::new(),
             waiting_for_user: false,
+            pending_options: HashMap::new(),
+            user_entry: None,
+            queued_entry: queued.map(str::to_owned),
         })
     }
 
@@ -457,7 +548,13 @@ impl Writer {
         if now > MAX_SAFE_INT || content.text != text {
             return Err(INVALID);
         }
-        let TurnContent { items, blobs, .. } = content;
+        let TurnContent {
+            items,
+            blobs,
+            queued_media,
+            ..
+        } = content;
+        self.queued_media = queued_media;
 
         if self.conn.is_none() {
             crate::desktop::threads::create_if_missing(&self.profile)?;
@@ -508,6 +605,11 @@ impl Writer {
             self.dirty_header = true;
         }
 
+        if let Some(takeover) = self.takeover.take() {
+            let pos = self.alloc_pos();
+            self.stage_entry(pos, takeover.clone());
+            changed.push(takeover);
+        }
         let id = self.alloc_entry_id();
         let pos = self.alloc_pos();
         let mut user = json!({
@@ -519,6 +621,10 @@ impl Writer {
             user["at"] = json!(now);
         }
         self.stage_entry(pos, user.clone());
+        self.user_entry = Some(TrackedEntry {
+            pos,
+            entry: user.clone(),
+        });
         self.pending_blobs = blobs;
         self.dirty_header = true;
         changed.push(user);
@@ -565,6 +671,27 @@ impl Writer {
         crate::desktop::history::live::task_plan(&entry)
     }
 
+    /// Keep task summaries with the turn. Process handles and output stay in the broker.
+    pub fn background_tasks(&mut self, mut live: Vec<Value>) {
+        if live.is_empty() {
+            return;
+        }
+        if let Some(old) = self.stored_session["background"].as_array() {
+            let ids = live
+                .iter()
+                .filter_map(|v| v["id"].as_str().map(str::to_owned))
+                .collect::<std::collections::HashSet<_>>();
+            live.extend(
+                old.iter()
+                    .filter(|v| v["id"].as_str().is_some_and(|id| !ids.contains(id)))
+                    .cloned(),
+            );
+        }
+        live.truncate(crate::desktop::board::MAX_TASKS);
+        self.stored_session["background"] = Value::Array(live);
+        self.dirty_header = true;
+    }
+
     /// Applies one runtime event, coalescing streaming deltas and flushing at checkpoints.
     pub fn apply(&mut self, event: &Event, now: u64) -> Result<Vec<Value>, &'static str> {
         if self.phase != TurnPhase::Running {
@@ -575,14 +702,49 @@ impl Writer {
         }
 
         match event {
+            Event::BoardUpdate(_) => Ok(Vec::new()),
+            Event::SteerResult(_) => Err(INVALID),
+            Event::FileChanges { id, items } => {
+                let Some(tool) = self.tools.get_mut(id) else {
+                    return Err("invalid_entry");
+                };
+                tool.entry["content"] = json!(items);
+                tool.entry["toolKind"] = json!("edit");
+                let (pos, entry) = (tool.pos, tool.entry.clone());
+                self.stage_entry(pos, entry.clone());
+                self.flush_db(now)?;
+                Ok(vec![entry])
+            }
+            Event::TurnRef(reference) => {
+                let user = self.user_entry.as_mut().ok_or("conflict")?;
+                user.entry["agentRef"] = json!(sanitize_id(reference).ok_or(INVALID)?);
+                let (pos, entry) = (user.pos, user.entry.clone());
+                self.stage_entry(pos, entry);
+                self.flush_db(now)?;
+                Ok(Vec::new())
+            }
             Event::Session(session_id) => {
                 let clean = sanitize_id(session_id).ok_or(INVALID)?;
+                if self.rewinding && self.acp_session_id == clean {
+                    return Err("conflict");
+                }
                 if self.acp_session_id != clean {
                     self.acp_session_id = clean.to_owned();
                     self.resume = Some(clean.to_owned());
                     self.dirty_header = true;
                     self.flush_db(now)?;
                     self.save_session_index(now, IndexUpdate::MetadataOnly)?;
+                    if self.rewinding {
+                        self.conn
+                            .as_ref()
+                            .ok_or(FAILED)?
+                            .execute(
+                                "DELETE FROM set_aside WHERE session_id=?1",
+                                [&self.session_id],
+                            )
+                            .map_err(|_| FAILED)?;
+                        self.rewinding = false;
+                    }
                 }
                 Ok(Vec::new())
             }
@@ -995,14 +1157,7 @@ impl Writer {
             }
         };
 
-        if sync_config_controls(
-            &mut self.stored_session,
-            self.model.as_deref(),
-            self.mode.as_deref(),
-            self.effort.as_deref(),
-        ) {
-            self.dirty_header = true;
-        }
+        self.commit_pending_options();
         self.dirty_header = true;
         self.flush_db(now)?;
         self.save_session_index(now, index_update)?;
@@ -1200,6 +1355,29 @@ impl Writer {
             .find(|r| r["id"] == self.session_id)
             .ok_or("conflict")?;
 
+        if row["agentId"] != self.agent {
+            if !matches!(update, IndexUpdate::TurnStart)
+                || self
+                    .handoff_from
+                    .as_ref()
+                    .is_none_or(|from| row["agentId"] != *from)
+            {
+                return Err("conflict");
+            }
+            row["agentId"] = json!(&self.agent);
+            for key in [
+                "model",
+                "config",
+                "provider",
+                "explicitOfficial",
+                "branchLeafId",
+                "lastTurn",
+                "memorySentTo",
+                "memorySentAt",
+            ] {
+                forget(row, key);
+            }
+        }
         row["acpSessionId"] = json!(&self.acp_session_id);
         let prev_updated = row
             .get("updatedAt")
@@ -1224,6 +1402,13 @@ impl Writer {
         }
 
         if let Some(model) = self.model.as_deref() {
+            if let Some(encoded) = model.strip_prefix("kettu-provider:") {
+                let (provider, selected) = encoded.split_once('/').ok_or(RESTRICTED)?;
+                if row["provider"]["providerId"] != provider {
+                    return Err("conflict");
+                }
+                row["provider"]["model"] = json!(selected);
+            }
             row["model"] = json!(model);
         }
         sync_row_config_overrides(
@@ -1235,12 +1420,30 @@ impl Writer {
 
         match update {
             IndexUpdate::TurnStart => {
+                if let Some(entry) = &self.queued_entry {
+                    let queue = row["queue"].as_array_mut().ok_or("conflict")?;
+                    let pos = queue
+                        .iter()
+                        .position(|v| v["id"] == *entry)
+                        .ok_or("conflict")?;
+                    queue.remove(pos);
+                    if queue.is_empty() {
+                        forget(row, "queue")
+                    }
+                }
                 if self.had_interrupted {
                     forget(row, "interrupted");
                 }
             }
-            IndexUpdate::MetadataOnly => {}
+            IndexUpdate::MetadataOnly => {
+                if self.rewinding {
+                    forget(row, "rewound")
+                }
+            }
             IndexUpdate::Finished { last_turn } => {
+                if self.agent == "pi" {
+                    forget(row, "branchLeafId")
+                }
                 forget(row, "interrupted");
                 row["lastTurn"] = last_turn;
             }
@@ -1270,6 +1473,11 @@ impl Writer {
             .and_then(Value::as_str)
             .and_then(sanitize_id)
             && self.model.as_deref() != Some(model)
+            && !self
+                .model
+                .as_deref()
+                .is_some_and(|id| id.starts_with("kettu-provider:"))
+            && !model.starts_with("kettu-provider:")
         {
             self.model = Some(model.to_owned());
             sync_config_controls(
@@ -1437,13 +1645,19 @@ pub struct TurnContent {
     text: String,
     items: Vec<Value>,
     blobs: Vec<PendingBlob>,
+    queued_media: Vec<crate::desktop::runtime::attachments::Attachments>,
 }
 
 /// Keep the validated history entries until the writer can commit them with the blobs.
 pub fn user_content(submission: &Value) -> Result<TurnContent, &'static str> {
     let (items, blobs) = build_user_content(submission)?;
     let text = submission["text"].as_str().ok_or(INVALID)?.to_owned();
-    Ok(TurnContent { text, items, blobs })
+    Ok(TurnContent {
+        text,
+        items,
+        blobs,
+        queued_media: Vec::new(),
+    })
 }
 
 fn build_user_content(sub: &Value) -> ResultOf<(Vec<Value>, Vec<PendingBlob>)> {

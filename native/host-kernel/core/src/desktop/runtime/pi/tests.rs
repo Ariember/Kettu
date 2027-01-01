@@ -88,6 +88,7 @@ fn base_turn() -> Turn {
         text: "Reply with pong".to_owned(),
         images: Vec::new(),
         files: Vec::new(),
+        provider: None,
         mcp_servers: Vec::new(),
     }
 }
@@ -993,6 +994,7 @@ impl TurnCloneForTest for Turn {
             text: self.text.clone(),
             images: self.images.clone(),
             files: self.files.clone(),
+            provider: None,
             mcp_servers: self.mcp_servers.clone(),
         }
     }

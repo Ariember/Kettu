@@ -31,6 +31,7 @@ pub struct Projection {
     base: usize,
     more: bool,
     task_plan: Option<Value>,
+    queue: Vec<Value>,
     index_by_id: HashMap<String, usize>,
     entries: Vec<EntrySlot>,
     painted: Vec<usize>,
@@ -125,6 +126,11 @@ pub(crate) fn task_plan(entry: &Value) -> Result<Value, &'static str> {
 }
 
 impl Projection {
+    pub fn set_queue(&mut self, queue: &[Value], from: usize) -> Result<Value, &'static str> {
+        self.queue = super::metadata::map_session_queue(queue)?.0;
+        self.build_frame(from, Vec::new(), None, self.compute_status(true), true)
+    }
+
     pub fn set_task_plan(&mut self, plan: Value, from: usize) -> Result<Value, &'static str> {
         self.task_plan = Some(plan);
         self.build_frame(from, Vec::new(), None, self.compute_status(true), true)
@@ -138,6 +144,7 @@ impl Projection {
             base,
             more,
             task_plan: None,
+            queue: Vec::new(),
             index_by_id: HashMap::new(),
             entries: Vec::new(),
             painted: Vec::new(),
@@ -827,11 +834,20 @@ impl Projection {
         let Some(&idx) = self.index_by_id.get(entry) else {
             return false;
         };
-        let EntryState::Tool { pending_permission: true, wire, .. } = &self.entries[idx].state else {
+        let EntryState::Tool {
+            pending_permission: true,
+            wire,
+            ..
+        } = &self.entries[idx].state
+        else {
             return false;
         };
-        wire["entry"] == entry && wire["request"] == request && wire["binding"] == binding
-            && wire["options"].as_array().is_some_and(|list| list.iter().any(|item| item["id"] == option))
+        wire["entry"] == entry
+            && wire["request"] == request
+            && wire["binding"] == binding
+            && wire["options"]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|item| item["id"] == option))
     }
 
     /// Rebuild the settled prefix only. The active suffix can be ahead of
@@ -844,11 +860,21 @@ impl Projection {
         live_start: i64,
         before: Option<u64>,
     ) -> Result<super::HistoryReplay, &'static str> {
-        let before = before.map(i64::try_from).transpose().map_err(|_| ERR_INVALID)?;
+        let before = before
+            .map(i64::try_from)
+            .transpose()
+            .map_err(|_| ERR_INVALID)?;
         if before.is_some_and(|n| n <= 0 || n > live_start) {
             return Err(ERR_INVALID);
         }
-        let mut page = super::replay_impl(profile, id, epoch.into(), &self.session, before, Some(live_start))?;
+        let mut page = super::replay_impl(
+            profile,
+            id,
+            epoch.into(),
+            &self.session,
+            before,
+            Some(live_start),
+        )?;
         let frame = page.frames.first_mut().ok_or(ERR_SNAPSHOT)?;
         let rows = frame["messages"].as_array_mut().ok_or(ERR_SNAPSHOT)?;
         let base = rows.len();
@@ -924,8 +950,11 @@ impl Projection {
         frame.insert("info".to_owned(), info);
         frame.insert("running".to_owned(), Value::Bool(running));
         frame.insert("more".to_owned(), Value::Bool(self.more));
-        frame.insert("queue".to_owned(), Value::Array(Vec::new()));
-        frame.insert("paused".to_owned(), Value::Bool(false));
+        frame.insert("queue".to_owned(), Value::Array(self.queue.clone()));
+        frame.insert(
+            "paused".to_owned(),
+            Value::Bool(!running && !self.queue.is_empty()),
+        );
 
         let value = Value::Object(frame);
         let bytes = serde_json::to_vec(&value).map_err(|_| ERR_SNAPSHOT)?;

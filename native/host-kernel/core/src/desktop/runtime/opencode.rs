@@ -50,7 +50,7 @@ const MAX_EVENTS_PER_TURN: usize = 200_000;
 
 /// Strict preflight determining whether this native OpenCode localhost serve driver
 /// may handle `turn`. Returns `false` for explicit ACP fallback (`acp`), non-OpenCode
-/// agents, host-managed `kettu_*` providers, unsupported MCP transports, Windows batch
+/// agents, unverified `kettu_*` providers, unsupported MCP transports, Windows batch
 /// shims, or non-loopback serve arguments.
 pub(super) fn supports(turn: &Turn) -> bool {
     preflight::supports(turn)
@@ -77,13 +77,26 @@ pub(super) fn drive(
         return Ok(Outcome::Cancelled);
     }
 
-    let mut server = match ServerProcess::spawn(
-        &turn.program,
-        &validated.spawn_args,
-        &turn.cwd,
-        START_TIMEOUT,
-        &mut || inbox.has_cancel(),
-    )? {
+    let started = if let Some(provider) = &turn.provider {
+        let config = provider.opencode_config()?;
+        ServerProcess::spawn_with_env(
+            &turn.program,
+            &validated.spawn_args,
+            &turn.cwd,
+            &[("OPENCODE_CONFIG_CONTENT", &config)],
+            START_TIMEOUT,
+            &mut || inbox.has_cancel(),
+        )
+    } else {
+        ServerProcess::spawn(
+            &turn.program,
+            &validated.spawn_args,
+            &turn.cwd,
+            START_TIMEOUT,
+            &mut || inbox.has_cancel(),
+        )
+    };
+    let mut server = match started? {
         StartupOutcome::Ready(proc) => proc,
         StartupOutcome::Cancelled => return Ok(Outcome::Cancelled),
     };
@@ -976,11 +989,7 @@ fn stream_turn(
                 Err("stream_timeout")
             };
         }
-        wait = wait.min(
-            config
-                .quiet_stream_timeout
-                .saturating_sub(quiet_elapsed),
-        );
+        wait = wait.min(config.quiet_stream_timeout.saturating_sub(quiet_elapsed));
 
         match inbox.recv(wait) {
             InboxItem::Cancel => {

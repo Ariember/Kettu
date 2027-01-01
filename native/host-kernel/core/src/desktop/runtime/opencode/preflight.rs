@@ -119,7 +119,7 @@ pub(super) struct ValidatedTurn {
 
 /// Strict preflight determining whether the native OpenCode localhost serve driver
 /// may handle `turn`. Returns `false` for explicit ACP fallback (`acp`), non-OpenCode
-/// agents, Kettu-managed `kettu_*` providers, unsupported MCP transports, Windows
+/// agents, unverified `kettu_*` providers, unsupported MCP transports, Windows
 /// batch shims, or non-loopback serve arguments.
 pub(super) fn supports(turn: &Turn) -> bool {
     supports_for_platform(turn, cfg!(windows))
@@ -161,8 +161,13 @@ pub(super) fn validate_turn_for_platform(
         None => None,
     };
 
-    let model = match turn.model.as_deref() {
-        Some(raw) => {
+    let model = match (turn.model.as_deref(), turn.provider.as_ref()) {
+        (Some(raw), Some(provider)) => {
+            let model = provider.opencode_model(raw)?;
+            Some(parse_model_ref(&model).ok_or("invalid_model")?)
+        }
+        (None, Some(_)) => return Err("invalid_model"),
+        (Some(raw), None) => {
             let parsed = parse_model_ref(raw).ok_or("invalid_model")?;
             // Kettu-managed `kettu_*` providers are injected via host config.
             if parsed.provider_id.starts_with("kettu_") {
@@ -170,7 +175,7 @@ pub(super) fn validate_turn_for_platform(
             }
             Some(parsed)
         }
-        None => None,
+        (None, None) => None,
     };
 
     let mode = match turn.mode.as_deref() {

@@ -49,6 +49,14 @@ pub(super) fn supports(turn: &Turn) -> bool {
 ///
 /// Expected supervised process args: `["app-server"]` (validated by `supports`).
 pub(super) fn run(turn: &Turn, channel: &mut dyn Channel) -> DriverResult<Outcome> {
+    run_after(turn, channel, None)
+}
+
+pub(super) fn run_after(
+    turn: &Turn,
+    channel: &mut dyn Channel,
+    previous: Option<&str>,
+) -> DriverResult<Outcome> {
     if !supports(turn) {
         return Err("needs_host");
     }
@@ -98,32 +106,34 @@ pub(super) fn run(turn: &Turn, channel: &mut dyn Channel) -> DriverResult<Outcom
 
     state.send_notification(channel, "initialized", None)?;
 
-    // 2. Agent-mandated authentication verification (`account/read`, read-only).
-    let account_id = state.send_request(
-        channel,
-        "account/read",
-        Some(json!({ "refreshToken": false })),
-    )?;
-    match state.await_handshake_response(channel, account_id)? {
-        HandshakeReply::Result(val) => {
-            let requires_auth = val
-                .get("requiresOpenaiAuth")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let has_account = val.get("account").is_some_and(|a| !a.is_null());
-            if requires_auth && !has_account {
-                return Err("auth_required");
+    // An explicitly bound route uses only its own credentials.
+    if turn.provider.is_none() {
+        let account_id = state.send_request(
+            channel,
+            "account/read",
+            Some(json!({ "refreshToken": false })),
+        )?;
+        match state.await_handshake_response(channel, account_id)? {
+            HandshakeReply::Result(val) => {
+                let requires_auth = val
+                    .get("requiresOpenaiAuth")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let has_account = val.get("account").is_some_and(|a| !a.is_null());
+                if requires_auth && !has_account {
+                    return Err("auth_required");
+                }
             }
+            HandshakeReply::Error(err) => {
+                if err.is_auth() {
+                    return Err("auth_required");
+                }
+                if err.code != ERR_METHOD_NOT_FOUND {
+                    return Err("rpc_error");
+                }
+            }
+            HandshakeReply::Cancelled => return Ok(Outcome::Cancelled),
         }
-        HandshakeReply::Error(err) => {
-            if err.is_auth() {
-                return Err("auth_required");
-            }
-            if err.code != ERR_METHOD_NOT_FOUND {
-                return Err("rpc_error");
-            }
-        }
-        HandshakeReply::Cancelled => return Ok(Outcome::Cancelled),
     }
 
     // 3. Open or resume the Codex thread and publish its id for persistence.
@@ -139,8 +149,22 @@ pub(super) fn run(turn: &Turn, channel: &mut dyn Channel) -> DriverResult<Outcom
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let (thread_method, thread_params) =
+    let (thread_method, mut thread_params) =
         build_thread_open_params(turn.resume.as_deref(), cwd, mode, model, thread_config);
+    let _lease = turn
+        .provider
+        .as_ref()
+        .map(|provider| provider.configure(&mut thread_params))
+        .transpose()?;
+    let (thread_method, thread_params) = if let Some(previous) = previous {
+        let mut fork = thread_params;
+        fork["lastTurnId"] = json!(previous);
+        fork["ephemeral"] = json!(false);
+        ("thread/fork", fork)
+    } else {
+        (thread_method, thread_params)
+    };
+    let expected_provider = thread_params["modelProvider"].as_str().map(str::to_owned);
     let thread_req_id = state.send_request(channel, thread_method, Some(thread_params))?;
     let thread_result = match state.await_handshake_response(channel, thread_req_id)? {
         HandshakeReply::Result(val) => val,
@@ -148,6 +172,21 @@ pub(super) fn run(turn: &Turn, channel: &mut dyn Channel) -> DriverResult<Outcom
         HandshakeReply::Cancelled => return Ok(Outcome::Cancelled),
     };
 
+    // A server may ignore a provider override, especially when resuming a
+    // thread. Verify the route before publishing the thread or sending input.
+    if let Some(expected) = expected_provider {
+        let reported = [
+            &thread_result["modelProvider"],
+            &thread_result["thread"]["modelProvider"],
+        ];
+        if reported.iter().all(|v| v.is_null())
+            || reported
+                .iter()
+                .any(|v| !v.is_null() && v.as_str().map(str::trim) != Some(expected.as_str()))
+        {
+            return Err("invalid_response");
+        }
+    }
     let thread_id = thread_result
         .get("thread")
         .and_then(|t| t.get("id"))
@@ -157,6 +196,9 @@ pub(super) fn run(turn: &Turn, channel: &mut dyn Channel) -> DriverResult<Outcom
         .ok_or("invalid_response")?
         .to_owned();
 
+    if previous.is_some() && turn.resume.as_ref() == Some(&thread_id) {
+        return Err("invalid_response");
+    }
     let sandbox_constrained = is_sandbox_constrained(mode, &thread_result);
     state.thread_id = Some(thread_id.clone());
     channel.emit(Event::Session(thread_id.clone()))?;
@@ -478,6 +520,9 @@ impl DriverState {
                 Input::Timeout => return Err("rpc_timeout"),
                 Input::Closed => return Err("connection_closed"),
                 Input::Choice { .. } => {}
+                Input::Steer(_) | Input::SteerMedia { .. } => {
+                    channel.emit(Event::SteerResult(false))?
+                }
                 Input::Message(msg) => {
                     let Some(obj) = msg.as_object() else {
                         continue;
@@ -507,6 +552,7 @@ impl DriverState {
         turn_start_req_id: u64,
     ) -> DriverResult<Outcome> {
         let mut turn_start_pending = true;
+        let mut steering = None;
 
         while self.turn_done.is_none() {
             if self.turn_frames >= MAX_TURN_FRAMES {
@@ -550,7 +596,12 @@ impl DriverState {
                     let Some(resp_id) = obj.get("id").and_then(Value::as_u64) else {
                         continue;
                     };
-                    if turn_start_pending && resp_id == turn_start_req_id {
+                    if steering == Some(resp_id) {
+                        steering = None;
+                        channel.emit(Event::SteerResult(
+                            msg["error"].is_null() && msg["result"].is_object(),
+                        ))?;
+                    } else if turn_start_pending && resp_id == turn_start_req_id {
                         turn_start_pending = false;
                         if let Some(err) = obj.get("error").filter(|v| !v.is_null()) {
                             if self.cancel_requested {
@@ -571,6 +622,9 @@ impl DriverState {
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .map(ToOwned::to_owned);
+                        if let Some(reference) = &started_id {
+                            channel.emit(Event::TurnRef(reference.clone()))?;
+                        }
                         if self.turn_id.is_none() {
                             if let Some(tid) = started_id {
                                 self.turn_id = Some(tid);
@@ -583,6 +637,24 @@ impl DriverState {
                         }
                     } else if self.interrupt_req_id == Some(resp_id) {
                         self.interrupt_req_id = None;
+                    }
+                }
+                command @ (Input::Steer(_) | Input::SteerMedia { .. }) => {
+                    if self.cancel_requested || self.turn_id.is_none() || steering.is_some() {
+                        channel.emit(Event::SteerResult(false))?;
+                    } else {
+                        let input = match command {
+                            Input::Steer(text) => config::user_inputs(&text, &[], &[]),
+                            Input::SteerMedia {
+                                text,
+                                images,
+                                files,
+                            } => config::user_inputs(&text, &images, &files),
+                            _ => unreachable!(),
+                        };
+                        let params = json!({"threadId":self.thread_id,"expectedTurnId":self.turn_id,
+                            "input":input});
+                        steering = Some(self.send_request(channel, "turn/steer", Some(params))?);
                     }
                 }
                 Input::Choice { request, option } => {
@@ -976,6 +1048,7 @@ mod tests {
             text: "Explain main.rs".to_owned(),
             images: Vec::new(),
             files: Vec::new(),
+            provider: None,
             mcp_servers: Vec::new(),
         }
     }
@@ -1304,6 +1377,121 @@ mod tests {
             .filter_map(|v| v.get("method").and_then(Value::as_str))
             .collect();
         assert_eq!(methods, vec!["initialize", "initialized", "account/read"]);
+    }
+
+    #[test]
+    fn custom_provider_must_be_confirmed_before_sending_a_prompt() {
+        use crate::desktop::providers;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let raw = json!({"agents":{"codex":{"enabled":true}}});
+        let mut library = providers::State::default();
+        let created = library
+            .service(
+                tmp.path(),
+                &raw,
+                &json!({
+                    "action":"createProvider","name":"Local","authKind":"none",
+                    "endpoints":{"responses":"http://127.0.0.1:8000/v1"},
+                    "models":[{"id":"gpt-6-sol"}]
+                }),
+            )
+            .unwrap();
+        let id = created["providers"][0]["id"].as_str().unwrap();
+        library
+            .service(
+                tmp.path(),
+                &raw,
+                &json!({"action":"bind","providerId":id,"agentId":"codex"}),
+            )
+            .unwrap();
+        let encoded = format!("kettu-provider:{id}/gpt-6-sol");
+        let expected = format!("kettu_{id}");
+        let mut turn = base_turn();
+        turn.provider = providers::resolve_launch(tmp.path(), "codex", Some(&encoded)).unwrap();
+        for (method, resume, previous) in [
+            ("thread/start", None, None),
+            ("thread/resume", Some("original"), None),
+            ("thread/fork", Some("original"), Some("previous")),
+        ] {
+            turn.resume = resume.map(str::to_owned);
+            for result in [
+                json!({"thread":{"id":"opened"},"modelProvider":"openai"}),
+                json!({"thread":{"id":"opened","modelProvider":"kettu_other"}}),
+                json!({"thread":{"id":"opened","modelProvider":"openai"},"modelProvider":expected}),
+                json!({"thread":{"id":"opened"}}),
+            ] {
+                let mut ch = ScriptedChannel::new(vec![
+                    init_ok(1, "0.177.1"),
+                    Input::Message(json!({"id":2,"result":result})),
+                ]);
+                assert_eq!(run_after(&turn, &mut ch, previous), Err("invalid_response"));
+                assert_eq!(ch.sent.len(), 3);
+                assert_eq!(ch.sent[2]["method"], method);
+                assert_eq!(ch.sent[2]["params"]["modelProvider"], expected);
+                assert!(ch.events.is_empty());
+            }
+        }
+        turn.resume = None;
+        for result in [
+            json!({"thread":{"id":"opened"},"modelProvider":expected}),
+            json!({"thread":{"id":"opened","modelProvider":expected}}),
+        ] {
+            let mut ch = ScriptedChannel::new(vec![
+                init_ok(1, "0.177.1"),
+                Input::Message(json!({"id":2,"result":result})),
+                turn_started_ok(3, "current"),
+                Input::Message(json!({
+                    "method":"turn/completed",
+                    "params":{"threadId":"opened","turn":{"id":"current","status":"completed"}}
+                })),
+            ]);
+            assert_eq!(run(&turn, &mut ch), Ok(Outcome::Completed));
+            assert_eq!(ch.sent[3]["method"], "turn/start");
+        }
+    }
+
+    #[test]
+    fn turn_edits_fork_at_previous_turn_and_steer_only_the_live_turn() {
+        let mut turn = base_turn();
+        turn.resume = Some("original".into());
+        let mut ch = ScriptedChannel::new(vec![
+            init_ok(1, "0.177.1"),
+            account_ok(2),
+            thread_ok(3, "forked"),
+            turn_started_ok(4, "current"),
+            Input::SteerMedia {
+                text: "follow".into(),
+                images: vec![PathBuf::from("/workspace/image.png")],
+                files: vec![PathBuf::from("/workspace/message.txt")],
+            },
+            Input::Message(json!({"id":5,"result":{"turnId":"current"}})),
+            Input::Message(json!({
+                "method":"turn/completed",
+                "params":{"threadId":"forked","turn":{"id":"current","status":"completed"}}
+            })),
+        ]);
+        assert_eq!(
+            run_after(&turn, &mut ch, Some("previous")),
+            Ok(Outcome::Completed)
+        );
+        assert_eq!(ch.sent[3]["method"], "thread/fork");
+        assert_eq!(ch.sent[3]["params"]["lastTurnId"], "previous");
+        assert_eq!(ch.sent[5]["method"], "turn/steer");
+        assert_eq!(ch.sent[5]["params"]["expectedTurnId"], "current");
+        assert_eq!(ch.sent[5]["params"]["input"][0]["text"], "follow");
+        assert_eq!(ch.sent[5]["params"]["input"][1]["type"], "localImage");
+        assert_eq!(ch.sent[5]["params"]["input"][2]["name"], "message.txt");
+        assert!(
+            ch.events
+                .iter()
+                .any(|e| matches!(e, Event::TurnRef(id) if id == "current"))
+        );
+        assert!(
+            ch.events
+                .iter()
+                .any(|e| matches!(e, Event::SteerResult(true)))
+        );
     }
 
     #[test]

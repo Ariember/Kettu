@@ -261,6 +261,7 @@ impl PiDriver {
                             .handle_request(&frame, channel, Instant::now())?;
                     }
                 }
+                Input::Steer(_) | Input::SteerMedia { .. } => return Err("operation_restricted"),
                 Input::Choice { request, option } => {
                     self.dialogs.handle_choice(&request, &option, channel)?;
                 }
@@ -321,6 +322,7 @@ impl PiDriver {
                         return Ok(PromptAck::Cancelled);
                     }
                 }
+                Input::Steer(_) | Input::SteerMedia { .. } => return Err("operation_restricted"),
                 Input::Choice { request, option } => {
                     self.dialogs.handle_choice(&request, &option, channel)?;
                 }
@@ -388,6 +390,7 @@ impl PiDriver {
                         return Ok(PromptAck::Cancelled);
                     }
                 }
+                Input::Steer(_) | Input::SteerMedia { .. } => return Err("operation_restricted"),
                 Input::Choice { request, option } => {
                     self.dialogs.handle_choice(&request, &option, channel)?;
                 }
@@ -440,6 +443,7 @@ impl PiDriver {
                     }
                     self.handle_runtime_frame(&frame, channel)?;
                 }
+                Input::Steer(_) | Input::SteerMedia { .. } => return Err("operation_restricted"),
                 Input::Choice { request, option } => {
                     self.dialogs.handle_choice(&request, &option, channel)?;
                 }
@@ -540,7 +544,7 @@ impl PiDriver {
                         continue;
                     }
                 }
-                Ok(Input::Choice { .. }) => continue,
+                Ok(Input::Choice { .. } | Input::Steer(_) | Input::SteerMedia { .. }) => continue,
                 Ok(Input::Cancel | Input::Timeout | Input::Closed) | Err(_) => return,
             }
         }

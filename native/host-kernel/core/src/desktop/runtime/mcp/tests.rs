@@ -182,6 +182,7 @@ fn reads_disk_settings_and_emits_valid_turn_schema_for_codex_acp_and_opencode() 
         text: "hello".to_owned(),
         images: Vec::new(),
         files: Vec::new(),
+        provider: None,
         mcp_servers: plan.clone(),
     };
     assert!(
@@ -202,6 +203,7 @@ fn reads_disk_settings_and_emits_valid_turn_schema_for_codex_acp_and_opencode() 
         text: "hello".to_owned(),
         images: Vec::new(),
         files: Vec::new(),
+        provider: None,
         mcp_servers: agy_plan,
     };
     assert!(agy_turn.supports(), "acp Turn::supports must accept plan");
@@ -226,6 +228,7 @@ fn reads_disk_settings_and_emits_valid_turn_schema_for_codex_acp_and_opencode() 
         text: "hello".to_owned(),
         images: Vec::new(),
         files: Vec::new(),
+        provider: None,
         mcp_servers: oc_plan,
     };
     assert!(

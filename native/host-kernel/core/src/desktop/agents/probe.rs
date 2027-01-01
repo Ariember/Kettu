@@ -78,6 +78,7 @@ pub(crate) struct DiscoveredAccount {
 /// Successful read-only CLI discovery snapshot before `LiveAgent` projection.
 #[derive(Clone, Debug)]
 pub(crate) struct ProbedDiscovery {
+    levels: Map<String, Value>,
     #[allow(dead_code)]
     pub(crate) version: Option<String>,
     #[allow(dead_code)]
@@ -168,9 +169,18 @@ pub(super) fn refresh_with_env(
     let official_disabled = provider_cfg.is_some_and(|p| p.official_disabled);
     let has_bindings = provider_cfg.is_some_and(|p| p.has_bindings);
 
-    // Custom model provider bindings require host provider catalog/bridge routing.
+    // Provider choices are defined by the profile. An official sign-in probe
+    // must not hide them or run when the user disabled that account.
     if has_bindings {
-        return Err("needs_host");
+        let mut frame = super::agents_with_env(profile, settings_val, env)?;
+        let row = frame["agents"]
+            .as_array_mut()
+            .and_then(|rows| rows.iter_mut().find(|row| row["id"] == agent))
+            .ok_or("agent_unavailable")?;
+        if !matches!(row["state"].as_str(), Some("unchecked" | "available")) {
+            return Err("agent_unavailable");
+        }
+        return Ok(row.take());
     }
     if official_disabled {
         return Err("agent_unavailable");
@@ -520,7 +530,11 @@ pub(crate) fn resolve_live_agent(
             } else {
                 "unchecked"
             };
-            Ok(build_live_agent_value(agent_id, name, state, models, modes))
+            let mut agent = build_live_agent_value(agent_id, name, state, models, modes);
+            if !probed.levels.is_empty() {
+                agent["levels"] = Value::Object(probed.levels);
+            }
+            Ok(agent)
         }
     }
 }
@@ -701,6 +715,10 @@ pub(crate) fn probe_codex(
 
     let config = build_codex_config_options(&models, configured_model.as_deref(), resolved_mode);
     ProbeOutcome::Ok(ProbedDiscovery {
+        levels: models
+            .into_iter()
+            .filter_map(|m| Some((m.id, m.effort?)))
+            .collect(),
         version,
         account,
         config,
@@ -710,6 +728,7 @@ pub(crate) fn probe_codex(
 
 #[derive(Clone, Debug)]
 struct CodexModelEntry {
+    effort: Option<Value>,
     id: String,
     model_slug: Option<String>,
     display_name: String,
@@ -786,7 +805,24 @@ fn fetch_codex_models_pages(
                     .get("isDefault")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let choices: Vec<_> = item["supportedReasoningEfforts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v["reasoningEffort"].as_str())
+                    .filter(|v| {
+                        matches!(
+                            *v,
+                            "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+                        )
+                    })
+                    .map(|v| json!({"value":v,"name":v}))
+                    .collect();
                 out.push(CodexModelEntry {
+                    effort: (!choices.is_empty()).then(|| json!({
+                        "value":item["defaultReasoningEffort"].as_str().filter(|val| choices.iter().any(|v| v["value"] == *val)),
+                        "choices":choices
+                    })),
                     id: id.to_string(),
                     model_slug,
                     display_name: display_name.to_string(),
@@ -1411,6 +1447,7 @@ pub(crate) fn probe_agy(
         account,
         config,
         // A successful `session/new` confirms the agent is signed in.
+        levels: Map::new(),
         auth_confirmed: true,
     })
 }
@@ -3092,7 +3129,7 @@ mod tests {
             Err("needs_host")
         );
 
-        // Provider bindings delegate before spawn.
+        // Missing provider records delegate before spawn.
         write_file(
             &tmp.path().join("state/agent-providers.json"),
             &json!({

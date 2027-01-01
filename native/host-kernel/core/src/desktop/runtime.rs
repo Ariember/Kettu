@@ -2,6 +2,7 @@
 //! transcript, the command channel and the lifetime of the child process.
 mod acp;
 pub mod attachments;
+pub mod branches;
 pub mod builtin;
 mod codex;
 pub mod mcp;
@@ -15,6 +16,7 @@ use std::{path::PathBuf, sync::mpsc::Receiver, time::Duration};
 pub type DriverResult<T> = Result<T, &'static str>;
 
 pub struct Turn {
+    pub provider: Option<crate::desktop::providers::Launch>,
     pub agent: String,
     pub program: PathBuf,
     pub args: Vec<String>,
@@ -31,15 +33,31 @@ pub struct Turn {
 
 #[derive(Debug, PartialEq)]
 pub enum Input {
+    Steer(String),
+    SteerMedia {
+        text: String,
+        images: Vec<PathBuf>,
+        files: Vec<PathBuf>,
+    },
     Message(Value),
     Cancel,
-    Choice { request: String, option: String },
+    Choice {
+        request: String,
+        option: String,
+    },
     Timeout,
     Closed,
 }
 
 #[derive(Debug, Clone)]
 pub enum Event {
+    BoardUpdate(Value),
+    SteerResult(bool),
+    FileChanges {
+        id: String,
+        items: Vec<Value>,
+    },
+    TurnRef(String),
     Session(String),
     Text(String),
     Reasoning(String),
@@ -87,12 +105,22 @@ impl Turn {
 
     /// Decide ownership before persisting a prompt or launching the agent.
     pub fn supports(&self) -> bool {
-        self.program.is_absolute() && self.cwd.is_absolute()
+        self.program.is_absolute()
+            && self.cwd.is_absolute()
             && (opencode::supports(self) || self.driver().is_some())
     }
 
     pub fn drive(
         &self,
+        controls: Receiver<Input>,
+        events: impl FnMut(Event) -> DriverResult<()>,
+    ) -> DriverResult<Outcome> {
+        self.drive_after(None, controls, events)
+    }
+
+    pub fn drive_after(
+        &self,
+        previous: Option<&str>,
         controls: Receiver<Input>,
         mut events: impl FnMut(Event) -> DriverResult<()>,
     ) -> DriverResult<Outcome> {
@@ -101,7 +129,21 @@ impl Turn {
         }
         // All errors after ownership transfer belong to this turn, even if
         // the child fails before reporting its session identifier.
-        let result = if opencode::supports(self) {
+        let result = if let Some(reference) = previous
+            && pi::supports(self)
+        {
+            stdio::drive(self, controls, &mut events, |turn, channel| {
+                branches::navigate(turn, channel, reference)?;
+                pi::run(turn, channel)
+            })
+        } else if let Some(reference) = previous {
+            if !codex::supports(self) || self.resume.is_none() {
+                return Err("operation_restricted");
+            }
+            stdio::drive(self, controls, &mut events, |turn, channel| {
+                codex::run_after(turn, channel, Some(reference))
+            })
+        } else if opencode::supports(self) {
             opencode::drive(self, controls, &mut events)
         } else {
             let run = self.driver().ok_or("unsupported_agent")?;

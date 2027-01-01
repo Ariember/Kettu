@@ -1035,6 +1035,13 @@ fn parse_and_check_session_record(
     let imported = raw.get("imported") == Some(&Value::Bool(true));
     let instructions_ahead = raw.get("instructionsAhead") == Some(&Value::Bool(true));
     let rewound = raw.get("rewound").is_some_and(|v| !v.is_null());
+    if rewound
+        && !raw
+            .get("rewound")
+            .is_some_and(|r| r["native"] == true && r["turns"].as_u64().is_some_and(|v| v > 0))
+    {
+        return Err(ERR_NEEDS_HOST);
+    }
     let worktree_obj = raw.get("worktree").and_then(Value::as_object);
     let worktree_present = raw.get("worktree").is_some_and(|v| !v.is_null());
     let worktree_removed_branch = worktree_obj
@@ -1935,10 +1942,6 @@ fn check_stored_session_supported(
     record: &SessionRecordInfo,
     stored: &ParsedStoredSession,
 ) -> Result<(), &'static str> {
-    // A rewind needs the live restore/put-back controls at first render.
-    if record.rewound {
-        return Err(ERR_NEEDS_HOST);
-    }
     // Historical subagents missing effort trigger external subagentRecord lookup on Node.
     if record.origin == "subagent" {
         if let Some(sub) = &stored.subagent {
@@ -3207,7 +3210,7 @@ fn append_patch_line(out: &mut Vec<String>, prefix: char, line_with_eol: &str) {
     }
 }
 
-fn structured_diff_body_lines(item: &Map<String, Value>) -> Option<Vec<String>> {
+pub(super) fn structured_diff_body_lines(item: &Map<String, Value>) -> Option<Vec<String>> {
     let mut hunks: Vec<DiffHunkRef<'_>> = Vec::new();
     if let Some(arr) = item.get("hunks").and_then(Value::as_array) {
         if !arr.is_empty() {
@@ -3330,7 +3333,7 @@ pub(super) fn slice_utf16_safe(text: &str, max_units: usize) -> &str {
     &text[..end]
 }
 
-fn patch_preview(body: &[String]) -> String {
+pub(super) fn patch_preview(body: &[String]) -> String {
     let mut remaining: isize = PATCH_PREVIEW_MAX_UNITS;
     let mut truncated = false;
     let mut lines: Vec<String> = Vec::new();

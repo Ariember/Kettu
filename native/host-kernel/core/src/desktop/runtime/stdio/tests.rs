@@ -40,6 +40,7 @@ fn turn_for_helper(helper_name: &str, extra_args: &[&str]) -> Turn {
         text: String::new(),
         images: Vec::new(),
         files: Vec::new(),
+        provider: None,
         mcp_servers: Vec::new(),
     }
 }
@@ -57,6 +58,7 @@ fn helper_turn_raw(program: PathBuf, args: Vec<String>, cwd: PathBuf) -> Turn {
         text: String::new(),
         images: Vec::new(),
         files: Vec::new(),
+        provider: None,
         mcp_servers: Vec::new(),
     }
 }

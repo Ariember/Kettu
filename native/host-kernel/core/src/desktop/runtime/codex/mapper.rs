@@ -338,12 +338,21 @@ impl Mapper {
                     "in_progress"
                 };
                 let body = format_file_changes(item.get("changes"));
+                let edits = if done && status == "completed" {
+                    file_edits(&item["changes"])
+                } else {
+                    None
+                };
+                let key = id.clone();
                 events.push(Event::Tool {
                     id,
                     title,
                     body,
                     status: status.to_owned(),
                 });
+                if let Some(items) = edits {
+                    events.push(Event::FileChanges { id: key, items })
+                }
             }
             "mcpToolCall" => {
                 let server = item.get("server").and_then(Value::as_str).unwrap_or("mcp");
@@ -703,6 +712,78 @@ fn join_reasoning_parts(item: &Value) -> String {
         })
         .unwrap_or_default();
     content.join("\n\n")
+}
+
+// Keep machine-readable edits separate from the clipped tool transcript.
+fn file_edits(changes: &Value) -> Option<Vec<Value>> {
+    fn range(raw: &str) -> Option<(usize, usize)> {
+        let (start, count) = raw.split_once(',').unwrap_or((raw, "1"));
+        let count = count.parse().ok()?;
+        let at = start
+            .parse::<usize>()
+            .ok()?
+            .checked_add(usize::from(count == 0))?;
+        (at > 0).then_some((at, count))
+    }
+    let mut out = Vec::new();
+    let mut bytes = 0usize;
+    for change in changes.as_array()? {
+        let path = change["path"].as_str()?;
+        let diff = change["diff"].as_str()?;
+        bytes = bytes.checked_add(diff.len() + path.len())?;
+        if bytes > 2 * 1024 * 1024 || path.len() > 4096 {
+            return None;
+        }
+        let kind = &change["kind"];
+        match kind["type"].as_str()? {
+            "add" => out.push(json!({"type":"diff","path":path,"oldText":null,"newText":diff})),
+            "delete" => out.push(
+                json!({"type":"diff","path":path,"oldText":diff,"newText":"","deleted":true}),
+            ),
+            "update" if kind["move_path"].is_null() && kind["movePath"].is_null() => {
+                let mut lines = diff.lines().peekable();
+                let mut hunks = Vec::new();
+                while let Some(header) = lines.next() {
+                    let Some(rest) = header.strip_prefix("@@ -") else {
+                        continue;
+                    };
+                    let (before, rest) = rest.split_once(" +")?;
+                    let (after, _) = rest.split_once(" @@")?;
+                    let (old_start, old_count) = range(before)?;
+                    let (new_start, new_count) = range(after)?;
+                    let mut old = Vec::new();
+                    let mut new = Vec::new();
+                    while let Some(&line) = lines.peek() {
+                        if line.starts_with("@@") {
+                            break;
+                        }
+                        lines.next();
+                        match line.as_bytes().first() {
+                            Some(b'-') => old.push(&line[1..]),
+                            Some(b'+') => new.push(&line[1..]),
+                            Some(b' ') => {
+                                old.push(&line[1..]);
+                                new.push(&line[1..]);
+                            }
+                            Some(b'\\') => {}
+                            _ => return None,
+                        }
+                    }
+                    if old.len() != old_count || new.len() != new_count || hunks.len() >= 500 {
+                        return None;
+                    }
+                    hunks.push(json!({"oldText":old.join("\n"),"newText":new.join("\n"),
+                        "oldStart":old_start,"newStart":new_start,"oldCount":old_count,"newCount":new_count}));
+                }
+                if hunks.is_empty() {
+                    return None;
+                }
+                out.push(json!({"type":"diff","path":path,"oldText":"","newText":"","hunks":hunks}))
+            }
+            _ => return None,
+        }
+    }
+    (!out.is_empty() && out.len() <= 200).then_some(out)
 }
 
 fn format_file_changes(changes: Option<&Value>) -> String {

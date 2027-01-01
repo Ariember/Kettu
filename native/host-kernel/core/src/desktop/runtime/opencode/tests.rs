@@ -38,6 +38,7 @@ fn base_turn(cwd: PathBuf) -> Turn {
         text: "Say hello".to_owned(),
         images: Vec::new(),
         files: Vec::new(),
+        provider: None,
         mcp_servers: Vec::new(),
     }
 }
