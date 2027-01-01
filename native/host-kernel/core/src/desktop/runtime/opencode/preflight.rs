@@ -130,8 +130,7 @@ pub(super) fn supports_for_platform(turn: &Turn, is_windows: bool) -> bool {
 }
 
 /// Validates all turn fields before spawning or creating any session side effects.
-/// Returns `Err("needs_host")` for unsupported host-managed features or Windows
-/// shell-backed batch shims, and `Err("invalid_request")` for malformed inputs.
+/// Reject forged managed models and unsafe shell shims before spawning.
 pub(super) fn validate_turn_preflight(turn: &Turn) -> DriverResult<ValidatedTurn> {
     validate_turn_for_platform(turn, cfg!(windows))
 }
@@ -171,7 +170,7 @@ pub(super) fn validate_turn_for_platform(
             let parsed = parse_model_ref(raw).ok_or("invalid_model")?;
             // Kettu-managed `kettu_*` providers are injected via host config.
             if parsed.provider_id.starts_with("kettu_") {
-                return Err("needs_host");
+                return Err("provider_selection_required");
             }
             Some(parsed)
         }
@@ -507,11 +506,11 @@ fn normalize_mcp_servers(servers: &[Value]) -> DriverResult<Vec<NormalizedMcp>> 
             return Err("invalid_mcp_server");
         }
 
-        // Prompt-bearing MCP servers need host instruction injection; delegate cleanly.
+        // Never silently discard instructions attached to a configured server.
         if let Some(prompt) = obj.get("prompt").and_then(Value::as_array)
             && !prompt.is_empty()
         {
-            return Err("needs_host");
+            return Err("unsupported_mcp_prompt");
         }
 
         let transport =
@@ -884,7 +883,7 @@ fn is_safe_program(program: &Path, is_windows: bool) -> DriverResult<bool> {
         }
         // Refuse shell-backed .bat/.cmd shims before spawning anything.
         if is_windows_batch_shim_str(raw) {
-            return Err("needs_host");
+            return Err("unsafe_executable");
         }
     }
     Ok(true)

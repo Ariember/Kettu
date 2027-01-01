@@ -3,13 +3,13 @@
 //! Mirrors `src/agent-host/commands/service.ts`, `src/agent-host/commands/format.ts`,
 //! and `parseKettuCommands` in `native/desktop/preview/live-commands.ts`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::path::Path;
 
 use super::wire::{
-    MAX_COMMANDS, MAX_DESC_CHARS, MAX_HINT_CHARS, NEEDS_HOST, UserCommand, has_forbidden_control,
+    MAX_COMMANDS, MAX_DESC_CHARS, MAX_HINT_CHARS, UserCommand, has_forbidden_control,
     is_regular_single_link_file, is_symlink_or_reparse, normalize_single_line, parse_command_name,
     probe_rel_entry, utf16_len,
 };
@@ -19,6 +19,7 @@ const MAX_ARGUMENTS: usize = 10;
 const MAX_NEEDS: usize = 20;
 const MAX_DESC_RAW_CHARS: usize = 500;
 const MAX_FLOW_CONTINUATION_LINES: usize = 64;
+const MAX_ALIAS_EXPANSIONS: usize = 256;
 
 /// Loads sorted valid user slash commands from `<profile>/marketplace/commands/*.md`.
 pub(crate) fn load_user_commands(profile: &Path) -> Result<Vec<UserCommand>, &'static str> {
@@ -26,13 +27,13 @@ pub(crate) fn load_user_commands(profile: &Path) -> Result<Vec<UserCommand>, &'s
         return Ok(Vec::new());
     };
     if !meta.is_dir() {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
 
-    let read_dir = fs::read_dir(&dir).map_err(|_| NEEDS_HOST)?;
+    let read_dir = fs::read_dir(&dir).map_err(|_| "request_failed")?;
     let mut file_names = Vec::new();
     for entry in read_dir {
-        let entry = entry.map_err(|_| NEEDS_HOST)?;
+        let entry = entry.map_err(|_| "request_failed")?;
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
@@ -53,31 +54,37 @@ pub(crate) fn load_user_commands(profile: &Path) -> Result<Vec<UserCommand>, &'s
         let file_meta = match fs::symlink_metadata(&file_path) {
             Ok(meta) => meta,
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            Err(_) => return Err(NEEDS_HOST),
+            Err(_) => return Err("request_failed"),
         };
         if is_symlink_or_reparse(&file_meta) {
-            return Err(NEEDS_HOST);
+            return Err("operation_restricted");
         }
         if !file_meta.is_file() {
             continue;
         }
         if !is_regular_single_link_file(&file_meta) {
-            return Err(NEEDS_HOST);
+            return Err("operation_restricted");
         }
         if file_meta.len() > COMMAND_FILE_BYTES {
             continue;
         }
 
-        let file = File::open(&file_path).map_err(|_| NEEDS_HOST)?;
+        let Ok(file) = File::open(&file_path) else {
+            continue;
+        };
         let mut buf = Vec::with_capacity(file_meta.len() as usize);
         let mut limited = file.take(COMMAND_FILE_BYTES.saturating_add(1));
-        limited.read_to_end(&mut buf).map_err(|_| NEEDS_HOST)?;
+        if limited.read_to_end(&mut buf).is_err() {
+            continue;
+        }
         if buf.len() as u64 > COMMAND_FILE_BYTES {
             continue;
         }
-        let text = String::from_utf8(buf).map_err(|_| NEEDS_HOST)?;
+        let Ok(text) = String::from_utf8(buf) else {
+            continue;
+        };
 
-        let Some(parsed) = parse_command_file(&text)? else {
+        let Some(parsed) = parse_command_file(&text) else {
             continue;
         };
 
@@ -137,7 +144,7 @@ struct ParsedCommandMeta {
     input_hint: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum YamlVal {
     Null,
     Bool(bool),
@@ -150,7 +157,32 @@ enum YamlVal {
 #[derive(Debug, PartialEq, Eq)]
 enum YamlErr {
     Invalid,
-    NeedsHost,
+}
+
+#[derive(Default)]
+struct YamlState {
+    anchors: HashMap<String, YamlVal>,
+    alias_expansions: usize,
+}
+
+impl YamlState {
+    fn resolve_alias(&mut self, name: &str) -> Result<YamlVal, YamlErr> {
+        if self.alias_expansions >= MAX_ALIAS_EXPANSIONS {
+            return Err(YamlErr::Invalid);
+        }
+        self.alias_expansions += 1;
+        self.anchors.get(name).cloned().ok_or(YamlErr::Invalid)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum YamlTag {
+    Str,
+    Null,
+    Bool,
+    Number,
+    Seq,
+    Map,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -214,19 +246,18 @@ fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
     (None, stripped)
 }
 
-fn parse_command_file(text: &str) -> Result<Option<ParsedCommandMeta>, &'static str> {
+fn parse_command_file(text: &str) -> Option<ParsedCommandMeta> {
     let (front_yaml, body) = split_frontmatter(text);
     let fields = match front_yaml {
         None => Vec::new(),
         Some(yaml_text) => match parse_frontmatter_map(yaml_text) {
             Ok(Some(map)) => map,
-            Ok(None) | Err(YamlErr::Invalid) => return Ok(None),
-            Err(YamlErr::NeedsHost) => return Err(NEEDS_HOST),
+            Ok(None) | Err(YamlErr::Invalid) => return None,
         },
     };
 
     if body.trim().is_empty() {
-        return Ok(None);
+        return None;
     }
 
     let mut description = String::new();
@@ -236,7 +267,7 @@ fn parse_command_file(text: &str) -> Result<Option<ParsedCommandMeta>, &'static 
         match key.as_str() {
             "description" => match value {
                 YamlVal::Str(s) => description = one_line_chars(&s, MAX_DESC_RAW_CHARS),
-                _ => return Ok(None),
+                _ => return None,
             },
             "arguments" => match parse_arguments(&value) {
                 Some(args) => {
@@ -255,21 +286,21 @@ fn parse_command_file(text: &str) -> Result<Option<ParsedCommandMeta>, &'static 
                         );
                     }
                 }
-                None => return Ok(None),
+                None => return None,
             },
             "skills" | "mcp" => {
                 if !validate_needs_list(&value) {
-                    return Ok(None);
+                    return None;
                 }
             }
             _ => {}
         }
     }
 
-    Ok(Some(ParsedCommandMeta {
+    Some(ParsedCommandMeta {
         description,
         input_hint,
-    }))
+    })
 }
 
 fn parse_arguments(value: &YamlVal) -> Option<Vec<(String, bool)>> {
@@ -349,42 +380,60 @@ fn one_line_chars(value: &str, max_chars: usize) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Strict subset YAML 1.2 frontmatter parser matching `yaml` v2 Core Schema:
-// returns `YamlErr::Invalid` only for guaranteed invalid/non-map YAML (which
-// TS `CommandsService` skips), and fails closed with `YamlErr::NeedsHost` on
-// unsupported or ambiguous YAML constructs (anchors, aliases, tags, explicit
-// keys, merge keys, tabs, multiline quoted scalars, compact nested sequences).
+// YAML 1.2 Core Schema frontmatter parser matching `yaml` v2:
+// supports block/flow mappings & sequences, block scalars, multiline plain &
+// quoted scalars, directives (`%YAML`/`%TAG`), anchors (`&name`), aliases
+// (`*name`), merge keys (`<<:`), standard Core tags (`!!str`, `!!null`,
+// `!!bool`, `!!int`, `!!float`, `!!seq`, `!!map`), and compact nested
+// sequences. Returns `YamlErr::Invalid` on invalid YAML so callers skip
+// malformed command files like TS `CommandsService`.
 // ---------------------------------------------------------------------------
 
 fn parse_frontmatter_map(yaml: &str) -> Result<Option<Vec<(String, YamlVal)>>, YamlErr> {
     let lines: Vec<&str> = yaml.split('\n').map(|l| l.trim_end_matches('\r')).collect();
     let mut idx = 0usize;
+    let mut state = YamlState::default();
+
+    loop {
+        skip_blank_and_comments(&lines, &mut idx);
+        if idx >= lines.len() {
+            return Ok(Some(Vec::new()));
+        }
+        let trimmed = lines[idx].trim_start();
+        if trimmed.starts_with('%') {
+            if trimmed.starts_with("%YAML ") || trimmed.starts_with("%TAG ") {
+                idx += 1;
+                continue;
+            }
+            return Err(YamlErr::Invalid);
+        }
+        if trimmed == "---" || trimmed.starts_with("--- ") {
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+
     skip_blank_and_comments(&lines, &mut idx);
     if idx >= lines.len() {
         return Ok(Some(Vec::new()));
     }
 
     let first = lines[idx].trim_start();
-    if first.starts_with('%')
-        || first.starts_with('&')
-        || first.starts_with('*')
-        || first.starts_with('!')
-        || first == "?"
-        || first.starts_with("? ")
-        || first.starts_with("?\t")
-    {
-        return Err(YamlErr::NeedsHost);
+    if first == "?" || first.starts_with("? ") || first.starts_with("?\t") {
+        return Err(YamlErr::Invalid);
     }
+
     // Root flow map `{ ... }` (single-line or multiline).
     if first.starts_with('{') {
         leading_spaces(lines[idx])?;
         let first_trimmed = strip_inline_comment(first).trim();
         idx += 1;
         let collected = collect_flow_value(&lines, &mut idx, first_trimmed)?;
-        let val = parse_inline_value(&collected)?;
+        let val = parse_inline_value(&collected, &mut state)?;
         skip_blank_and_comments(&lines, &mut idx);
         if idx < lines.len() {
-            return Err(YamlErr::NeedsHost);
+            return Err(YamlErr::Invalid);
         }
         return match val {
             YamlVal::Map(entries) => Ok(Some(entries)),
@@ -407,20 +456,137 @@ fn parse_frontmatter_map(yaml: &str) -> Result<Option<Vec<(String, YamlVal)>>, Y
         let mut rest_idx = idx + 1;
         skip_blank_and_comments(&lines, &mut rest_idx);
         if rest_idx >= lines.len() {
-            return match parse_inline_value(trimmed)? {
+            return match parse_inline_value(trimmed, &mut state)? {
                 YamlVal::Null => Ok(Some(Vec::new())),
+                YamlVal::Map(entries) => Ok(Some(entries)),
                 _ => Ok(None),
             };
         }
-        return Err(YamlErr::NeedsHost);
+        return Err(YamlErr::Invalid);
     }
 
-    let map = parse_block_map(&lines, &mut idx, base_indent)?;
+    let map = parse_block_map(&lines, &mut idx, base_indent, &mut state)?;
     skip_blank_and_comments(&lines, &mut idx);
     if idx < lines.len() {
-        return Err(YamlErr::NeedsHost);
+        return Err(YamlErr::Invalid);
     }
     Ok(Some(map))
+}
+
+fn parse_node_props(mut text: &str) -> Result<(Option<String>, Option<YamlTag>, &str), YamlErr> {
+    let mut anchor: Option<String> = None;
+    let mut tag: Option<YamlTag> = None;
+    loop {
+        text = text.trim_start_matches([' ', '\t']);
+        if let Some(rest) = text.strip_prefix('&') {
+            if anchor.is_some() {
+                return Err(YamlErr::Invalid);
+            }
+            let end = rest
+                .find(|ch: char| ch.is_whitespace() || matches!(ch, ',' | '[' | ']' | '{' | '}'))
+                .unwrap_or(rest.len());
+            if end == 0 {
+                return Err(YamlErr::Invalid);
+            }
+            anchor = Some(rest[..end].to_owned());
+            text = &rest[end..];
+            continue;
+        }
+        if text.starts_with('!') {
+            if tag.is_some() {
+                return Err(YamlErr::Invalid);
+            }
+            let end = text
+                .find(|ch: char| ch.is_whitespace() || matches!(ch, ',' | '[' | ']' | '{' | '}'))
+                .unwrap_or(text.len());
+            let raw_tag = &text[..end];
+            let parsed = match raw_tag {
+                "!!str" | "tag:yaml.org,2002:str" => YamlTag::Str,
+                "!!null" | "tag:yaml.org,2002:null" => YamlTag::Null,
+                "!!bool" | "tag:yaml.org,2002:bool" => YamlTag::Bool,
+                "!!int" | "!!float" | "tag:yaml.org,2002:int" | "tag:yaml.org,2002:float" => {
+                    YamlTag::Number
+                }
+                "!!seq" | "tag:yaml.org,2002:seq" => YamlTag::Seq,
+                "!!map" | "tag:yaml.org,2002:map" => YamlTag::Map,
+                _ => return Err(YamlErr::Invalid),
+            };
+            tag = Some(parsed);
+            text = &text[end..];
+            continue;
+        }
+        break;
+    }
+    Ok((anchor, tag, text.trim_start_matches([' ', '\t'])))
+}
+
+fn apply_yaml_tag(tag: Option<YamlTag>, raw_hint: &str, val: YamlVal) -> Result<YamlVal, YamlErr> {
+    let Some(tag) = tag else {
+        return Ok(val);
+    };
+    match tag {
+        YamlTag::Str => match val {
+            YamlVal::Str(s) => Ok(YamlVal::Str(s)),
+            YamlVal::Null => Ok(YamlVal::Str(raw_hint.to_owned())),
+            YamlVal::Bool(b) => Ok(YamlVal::Str(if b { "true" } else { "false" }.to_owned())),
+            YamlVal::Number => Ok(YamlVal::Str(raw_hint.to_owned())),
+            _ => Err(YamlErr::Invalid),
+        },
+        YamlTag::Null => Ok(YamlVal::Null),
+        YamlTag::Bool => match val {
+            YamlVal::Bool(b) => Ok(YamlVal::Bool(b)),
+            YamlVal::Str(ref s) if matches!(s.as_str(), "true" | "True" | "TRUE") => {
+                Ok(YamlVal::Bool(true))
+            }
+            YamlVal::Str(ref s) if matches!(s.as_str(), "false" | "False" | "FALSE") => {
+                Ok(YamlVal::Bool(false))
+            }
+            _ => Err(YamlErr::Invalid),
+        },
+        YamlTag::Number => match val {
+            YamlVal::Number => Ok(YamlVal::Number),
+            YamlVal::Str(ref s) if is_yaml_number(s) => Ok(YamlVal::Number),
+            _ => Err(YamlErr::Invalid),
+        },
+        YamlTag::Seq => match val {
+            YamlVal::Seq(s) => Ok(YamlVal::Seq(s)),
+            _ => Err(YamlErr::Invalid),
+        },
+        YamlTag::Map => match val {
+            YamlVal::Map(m) => Ok(YamlVal::Map(m)),
+            _ => Err(YamlErr::Invalid),
+        },
+    }
+}
+
+fn merge_map_entries(
+    entries: &mut Vec<(String, YamlVal)>,
+    merge_val: YamlVal,
+) -> Result<(), YamlErr> {
+    match merge_val {
+        YamlVal::Map(src) => {
+            for (k, v) in src {
+                if !entries.iter().any(|(ek, _)| ek == &k) {
+                    entries.push((k, v));
+                }
+            }
+            Ok(())
+        }
+        YamlVal::Seq(items) => {
+            for item in items {
+                let YamlVal::Map(src) = item else {
+                    return Err(YamlErr::Invalid);
+                };
+                for (k, v) in src {
+                    if !entries.iter().any(|(ek, _)| ek == &k) {
+                        entries.push((k, v));
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Err(YamlErr::Invalid),
+    }
 }
 
 fn skip_blank_and_comments(lines: &[&str], idx: &mut usize) {
@@ -440,7 +606,7 @@ fn leading_spaces(line: &str) -> Result<usize, YamlErr> {
         if b == b' ' {
             count += 1;
         } else if b == b'\t' {
-            return Err(YamlErr::NeedsHost);
+            return Err(YamlErr::Invalid);
         } else {
             break;
         }
@@ -452,8 +618,12 @@ fn parse_block_map(
     lines: &[&str],
     idx: &mut usize,
     indent: usize,
+    state: &mut YamlState,
 ) -> Result<Vec<(String, YamlVal)>, YamlErr> {
     let mut entries: Vec<(String, YamlVal)> = Vec::new();
+    let mut explicit_keys: HashSet<String> = HashSet::new();
+    let mut pending_merges: Vec<YamlVal> = Vec::new();
+
     while *idx < lines.len() {
         skip_blank_and_comments(lines, idx);
         if *idx >= lines.len() {
@@ -465,25 +635,30 @@ fn parse_block_map(
             break;
         }
         if cur_indent > indent {
-            return Err(YamlErr::NeedsHost);
+            return Err(YamlErr::Invalid);
         }
         let content = &line[cur_indent..];
         if content.starts_with("- ") || content == "-" || content.starts_with("-\t") {
             break;
         }
         if content.starts_with("? ") || content == "?" || content.starts_with("?\t") {
-            return Err(YamlErr::NeedsHost);
+            return Err(YamlErr::Invalid);
         }
         let (key, raw_val) = split_key_value(content)?;
-        if key == "<<" {
-            return Err(YamlErr::NeedsHost);
-        }
         *idx += 1;
-        let value = parse_value_after_colon(lines, idx, indent, raw_val)?;
-        if entries.iter().any(|(k, _)| k == &key) {
+        let value = parse_value_after_colon(lines, idx, indent, raw_val, state)?;
+        if key == "<<" {
+            pending_merges.push(value);
+            continue;
+        }
+        if !explicit_keys.insert(key.clone()) {
             return Err(YamlErr::Invalid);
         }
         entries.push((key, value));
+    }
+
+    for merge_val in pending_merges {
+        merge_map_entries(&mut entries, merge_val)?;
     }
     Ok(entries)
 }
@@ -493,7 +668,7 @@ fn split_key_value(content: &str) -> Result<(String, &str), YamlErr> {
         let (key, rest) = parse_quoted_prefix(content)?;
         let rest = rest.trim_start_matches(' ');
         let Some(after_colon) = rest.strip_prefix(':') else {
-            return Err(YamlErr::NeedsHost);
+            return Err(YamlErr::Invalid);
         };
         return Ok((key, after_colon.trim_start_matches([' ', '\t'])));
     }
@@ -508,14 +683,14 @@ fn split_key_value(content: &str) -> Result<(String, &str), YamlErr> {
                     || raw_key.starts_with('*')
                     || raw_key.starts_with('!')
                 {
-                    return Err(YamlErr::NeedsHost);
+                    return Err(YamlErr::Invalid);
                 }
                 let raw_val = content[i + 1..].trim_start_matches([' ', '\t']);
                 return Ok((raw_key.to_owned(), raw_val));
             }
         }
     }
-    Err(YamlErr::NeedsHost)
+    Err(YamlErr::Invalid)
 }
 
 fn parse_value_after_colon(
@@ -523,15 +698,46 @@ fn parse_value_after_colon(
     idx: &mut usize,
     parent_indent: usize,
     raw_val: &str,
+    state: &mut YamlState,
 ) -> Result<YamlVal, YamlErr> {
-    let trimmed = strip_inline_comment(raw_val).trim();
-    if trimmed.starts_with('&') || trimmed.starts_with('*') || trimmed.starts_with('!') {
-        return Err(YamlErr::NeedsHost);
+    let stripped = strip_inline_comment(raw_val).trim();
+    if let Some(alias_name) = stripped.strip_prefix('*') {
+        let name = alias_name.trim();
+        if name.is_empty() || name.chars().any(char::is_whitespace) {
+            return Err(YamlErr::Invalid);
+        }
+        return state.resolve_alias(name);
+    }
+
+    let (anchor, tag, trimmed) = parse_node_props(stripped)?;
+    let val = parse_value_after_colon_inner(lines, idx, parent_indent, trimmed, tag, state)?;
+    if let Some(name) = anchor {
+        state.anchors.insert(name, val.clone());
+    }
+    Ok(val)
+}
+
+fn parse_value_after_colon_inner(
+    lines: &[&str],
+    idx: &mut usize,
+    parent_indent: usize,
+    trimmed: &str,
+    tag: Option<YamlTag>,
+    state: &mut YamlState,
+) -> Result<YamlVal, YamlErr> {
+    if let Some(alias_name) = trimmed.strip_prefix('*') {
+        let name = alias_name.trim();
+        if name.is_empty() || name.chars().any(char::is_whitespace) {
+            return Err(YamlErr::Invalid);
+        }
+        let resolved = state.resolve_alias(name)?;
+        return apply_yaml_tag(tag, "", resolved);
     }
 
     if trimmed.starts_with('|') || trimmed.starts_with('>') {
         let header = parse_block_scalar_header(trimmed)?;
-        return parse_block_scalar(lines, idx, parent_indent, header);
+        let val = parse_block_scalar(lines, idx, parent_indent, header)?;
+        return apply_yaml_tag(tag, "", val);
     }
 
     if trimmed.is_empty() {
@@ -539,42 +745,54 @@ fn parse_value_after_colon(
         let mut probe = *idx;
         skip_blank_and_comments(lines, &mut probe);
         if probe >= lines.len() {
-            return Ok(YamlVal::Null);
+            return apply_yaml_tag(tag, "", YamlVal::Null);
         }
         let next_indent = leading_spaces(lines[probe])?;
         let next_content = &lines[probe][next_indent..];
         if next_content.starts_with("-\t") {
-            return Err(YamlErr::NeedsHost);
+            return Err(YamlErr::Invalid);
         }
         let is_seq = next_content == "-" || next_content.starts_with("- ");
         if next_indent > parent_indent || (next_indent == parent_indent && is_seq) {
             *idx = probe;
-            if is_seq {
-                let seq = parse_block_seq(lines, idx, next_indent)?;
-                return Ok(YamlVal::Seq(seq));
-            }
-            let map = parse_block_map(lines, idx, next_indent)?;
-            return Ok(YamlVal::Map(map));
+            let val = if is_seq {
+                YamlVal::Seq(parse_block_seq(lines, idx, next_indent, state)?)
+            } else {
+                YamlVal::Map(parse_block_map(lines, idx, next_indent, state)?)
+            };
+            return apply_yaml_tag(tag, "", val);
         }
-        return Ok(YamlVal::Null);
+        return apply_yaml_tag(tag, "", YamlVal::Null);
     }
 
-    // Flow collection (single-line or multiline) or quoted scalar.
+    // Flow collection (single-line or multiline) or quoted scalar (single-line or multiline).
     if trimmed.starts_with('[') || trimmed.starts_with('{') {
         let collected = collect_flow_value(lines, idx, trimmed)?;
-        return parse_inline_value(&collected);
+        let val = parse_inline_value(&collected, state)?;
+        return apply_yaml_tag(tag, "", val);
     }
     if trimmed.starts_with('"') || trimmed.starts_with('\'') {
-        let (s, rest) = parse_quoted_prefix(trimmed)?;
+        let (s, rest) = match parse_quoted_prefix(trimmed) {
+            Ok(pair) => pair,
+            Err(_) => {
+                let collected = collect_multiline_quoted(lines, idx, parent_indent, trimmed)?;
+                let (s, rest) = parse_quoted_prefix(&collected)?;
+                let trailing = strip_inline_comment(rest).trim();
+                if !trailing.is_empty() {
+                    return Err(YamlErr::Invalid);
+                }
+                return apply_yaml_tag(tag, "", YamlVal::Str(s));
+            }
+        };
         let trailing = strip_inline_comment(rest).trim();
         if !trailing.is_empty() {
-            return Err(YamlErr::NeedsHost);
+            return Err(YamlErr::Invalid);
         }
-        return Ok(YamlVal::Str(s));
+        return apply_yaml_tag(tag, "", YamlVal::Str(s));
     }
 
     if has_forbidden_plain_start(trimmed) || has_unquoted_mapping_colon(trimmed) {
-        return Err(YamlErr::NeedsHost);
+        return Err(YamlErr::Invalid);
     }
 
     let mut combined = trimmed.to_owned();
@@ -604,7 +822,7 @@ fn parse_value_after_colon(
             || looks_like_mapping_line(cont)
             || has_unquoted_mapping_colon(cont)
         {
-            return Err(YamlErr::NeedsHost);
+            return Err(YamlErr::Invalid);
         }
         if blanks > 0 {
             for _ in 0..blanks {
@@ -618,11 +836,56 @@ fn parse_value_after_colon(
         *idx = probe + 1;
     }
 
-    if had_continuation {
-        Ok(YamlVal::Str(combined))
+    let val = if had_continuation {
+        YamlVal::Str(combined.clone())
     } else {
-        parse_plain_scalar(&combined)
+        parse_plain_scalar(&combined)?
+    };
+    apply_yaml_tag(tag, &combined, val)
+}
+
+fn collect_multiline_quoted(
+    lines: &[&str],
+    idx: &mut usize,
+    parent_indent: usize,
+    first_trimmed: &str,
+) -> Result<String, YamlErr> {
+    let mut acc = first_trimmed.to_owned();
+    let mut cont_lines = 0usize;
+    while *idx < lines.len() {
+        cont_lines += 1;
+        if cont_lines > MAX_FLOW_CONTINUATION_LINES {
+            return Err(YamlErr::Invalid);
+        }
+        let mut probe = *idx;
+        let mut blanks = 0usize;
+        while probe < lines.len() && lines[probe].trim().is_empty() {
+            probe += 1;
+            blanks += 1;
+        }
+        if probe >= lines.len() {
+            return Err(YamlErr::Invalid);
+        }
+        let line = lines[probe];
+        let next_indent = leading_spaces(line)?;
+        if next_indent <= parent_indent {
+            return Err(YamlErr::Invalid);
+        }
+        let piece = line[next_indent..].trim_end();
+        *idx = probe + 1;
+        if blanks > 0 {
+            for _ in 0..blanks {
+                acc.push('\n');
+            }
+        } else {
+            acc.push(' ');
+        }
+        acc.push_str(piece);
+        if parse_quoted_prefix(&acc).is_ok() {
+            return Ok(acc);
+        }
     }
+    Err(YamlErr::Invalid)
 }
 
 fn has_forbidden_plain_start(text: &str) -> bool {
@@ -659,6 +922,7 @@ fn parse_block_seq(
     lines: &[&str],
     idx: &mut usize,
     indent: usize,
+    state: &mut YamlState,
 ) -> Result<Vec<YamlVal>, YamlErr> {
     let mut items = Vec::new();
     while *idx < lines.len() {
@@ -672,11 +936,11 @@ fn parse_block_seq(
             break;
         }
         if cur_indent > indent {
-            return Err(YamlErr::NeedsHost);
+            return Err(YamlErr::Invalid);
         }
         let content = &line[cur_indent..];
         if content.starts_with("-\t") {
-            return Err(YamlErr::NeedsHost);
+            return Err(YamlErr::Invalid);
         }
         let after_dash = if content == "-" {
             ""
@@ -699,12 +963,22 @@ fn parse_block_seq(
                     *idx = probe;
                     let next_content = &lines[*idx][next_indent..];
                     if next_content.starts_with("-\t") {
-                        return Err(YamlErr::NeedsHost);
+                        return Err(YamlErr::Invalid);
                     }
                     if next_content == "-" || next_content.starts_with("- ") {
-                        items.push(YamlVal::Seq(parse_block_seq(lines, idx, next_indent)?));
+                        items.push(YamlVal::Seq(parse_block_seq(
+                            lines,
+                            idx,
+                            next_indent,
+                            state,
+                        )?));
                     } else {
-                        items.push(YamlVal::Map(parse_block_map(lines, idx, next_indent)?));
+                        items.push(YamlVal::Map(parse_block_map(
+                            lines,
+                            idx,
+                            next_indent,
+                            state,
+                        )?));
                     }
                     continue;
                 }
@@ -713,30 +987,92 @@ fn parse_block_seq(
             continue;
         }
 
-        if item_text == "-" || item_text.starts_with("- ") || item_text.starts_with("-\t") {
-            return Err(YamlErr::NeedsHost);
+        if item_text.starts_with("-\t") {
+            return Err(YamlErr::Invalid);
+        }
+
+        if item_text == "-" || item_text.starts_with("- ") {
+            // Compact nested sequence (`- - item`): parse first nested item inline, then
+            // continue reading any sibling items at `item_indent`.
+            let inner = parse_compact_nested_seq(lines, idx, item_indent, item_text, state)?;
+            items.push(YamlVal::Seq(inner));
+            continue;
         }
 
         if looks_like_mapping_line(item_text) {
             let (first_key, first_raw) = split_key_value(item_text)?;
+            let first_val = parse_value_after_colon(lines, idx, item_indent, first_raw, state)?;
+            let mut map = Vec::new();
+            let mut explicit_keys = HashSet::new();
+            let mut pending_merges = Vec::new();
             if first_key == "<<" {
-                return Err(YamlErr::NeedsHost);
+                pending_merges.push(first_val);
+            } else {
+                explicit_keys.insert(first_key.clone());
+                map.push((first_key, first_val));
             }
-            let first_val = parse_value_after_colon(lines, idx, item_indent, first_raw)?;
-            let mut map = vec![(first_key, first_val)];
-            let rest = parse_block_map(lines, idx, item_indent)?;
+            let rest = parse_block_map(lines, idx, item_indent, state)?;
             for (k, v) in rest {
-                if map.iter().any(|(ek, _)| ek == &k) {
+                if !explicit_keys.insert(k.clone()) {
                     return Err(YamlErr::Invalid);
                 }
                 map.push((k, v));
             }
+            for merge_val in pending_merges {
+                merge_map_entries(&mut map, merge_val)?;
+            }
             items.push(YamlVal::Map(map));
         } else {
-            items.push(parse_value_after_colon(lines, idx, indent, item_text)?);
+            items.push(parse_value_after_colon(
+                lines, idx, indent, item_text, state,
+            )?);
         }
     }
     Ok(items)
+}
+
+fn parse_compact_nested_seq(
+    lines: &[&str],
+    idx: &mut usize,
+    indent: usize,
+    first_item_line: &str,
+    state: &mut YamlState,
+) -> Result<Vec<YamlVal>, YamlErr> {
+    let mut inner = Vec::new();
+    let after_dash = if first_item_line == "-" {
+        ""
+    } else if let Some(rest) = first_item_line.strip_prefix("- ") {
+        rest
+    } else {
+        return Err(YamlErr::Invalid);
+    };
+    let extra = after_dash.bytes().take_while(|&b| b == b' ').count();
+    let sub_indent = indent + 2 + extra;
+    let sub_text = &after_dash[extra..];
+    if sub_text.trim().is_empty() || sub_text.trim_start().starts_with('#') {
+        inner.push(YamlVal::Null);
+    } else if sub_text == "-" || sub_text.starts_with("- ") {
+        inner.push(YamlVal::Seq(parse_compact_nested_seq(
+            lines, idx, sub_indent, sub_text, state,
+        )?));
+    } else if looks_like_mapping_line(sub_text) {
+        let (k, raw_v) = split_key_value(sub_text)?;
+        let v = parse_value_after_colon(lines, idx, sub_indent, raw_v, state)?;
+        let mut map = vec![(k, v)];
+        for (rk, rv) in parse_block_map(lines, idx, sub_indent, state)? {
+            if map.iter().any(|(ek, _)| ek == &rk) {
+                return Err(YamlErr::Invalid);
+            }
+            map.push((rk, rv));
+        }
+        inner.push(YamlVal::Map(map));
+    } else {
+        inner.push(parse_value_after_colon(
+            lines, idx, indent, sub_text, state,
+        )?);
+    }
+    inner.extend(parse_block_seq(lines, idx, indent, state)?);
+    Ok(inner)
 }
 
 fn looks_like_mapping_line(text: &str) -> bool {
@@ -807,7 +1143,7 @@ fn parse_block_scalar(
         let min_indent = block_indent.unwrap_or(parent_indent + 1);
         if spaces < min_indent {
             if line.as_bytes()[spaces] == b'\t' {
-                return Err(YamlErr::NeedsHost);
+                return Err(YamlErr::Invalid);
             }
             break;
         }
@@ -939,7 +1275,7 @@ fn scan_flow_balance(text: &str) -> Result<(usize, usize, bool), YamlErr> {
         }
     }
     if quote.is_some() {
-        return Err(YamlErr::NeedsHost);
+        return Err(YamlErr::Invalid);
     }
     Ok((depth_bracket, depth_brace, false))
 }
@@ -961,7 +1297,7 @@ fn collect_flow_value(
         }
         cont_lines += 1;
         if cont_lines > MAX_FLOW_CONTINUATION_LINES {
-            return Err(YamlErr::NeedsHost);
+            return Err(YamlErr::Invalid);
         }
         let line = lines[*idx];
         leading_spaces(line)?;
@@ -982,67 +1318,93 @@ fn collect_flow_value(
     Ok(acc)
 }
 
-fn parse_inline_value(raw: &str) -> Result<YamlVal, YamlErr> {
+fn parse_inline_value(raw: &str, state: &mut YamlState) -> Result<YamlVal, YamlErr> {
     let text = raw.trim();
     if text.is_empty() {
         return Ok(YamlVal::Null);
     }
-    if text.starts_with('&') || text.starts_with('*') || text.starts_with('!') {
-        return Err(YamlErr::NeedsHost);
+    if let Some(alias_name) = text.strip_prefix('*') {
+        let name = alias_name.trim();
+        if name.is_empty() || name.chars().any(char::is_whitespace) {
+            return Err(YamlErr::Invalid);
+        }
+        return state.resolve_alias(name);
     }
-    if text.starts_with('[') {
+    let (anchor, tag, text) = parse_node_props(text)?;
+    let val = if text.is_empty() {
+        YamlVal::Null
+    } else if let Some(alias_name) = text.strip_prefix('*') {
+        let name = alias_name.trim();
+        if name.is_empty() || name.chars().any(char::is_whitespace) {
+            return Err(YamlErr::Invalid);
+        }
+        state.resolve_alias(name)?
+    } else if text.starts_with('[') {
         let inner = text
             .strip_prefix('[')
             .and_then(|s| s.strip_suffix(']'))
             .ok_or(YamlErr::Invalid)?;
         if inner.trim().is_empty() {
-            return Ok(YamlVal::Seq(Vec::new()));
-        }
-        let parts = split_flow_items(inner)?;
-        let mut out = Vec::with_capacity(parts.len());
-        for part in parts {
-            let trimmed = part.trim();
-            if trimmed.is_empty() {
-                return Err(YamlErr::NeedsHost);
+            YamlVal::Seq(Vec::new())
+        } else {
+            let parts = split_flow_items(inner)?;
+            let mut out = Vec::with_capacity(parts.len());
+            for part in parts {
+                let trimmed = part.trim();
+                if trimmed.is_empty() {
+                    return Err(YamlErr::Invalid);
+                }
+                out.push(parse_inline_value(trimmed, state)?);
             }
-            out.push(parse_inline_value(trimmed)?);
+            YamlVal::Seq(out)
         }
-        return Ok(YamlVal::Seq(out));
-    }
-    if text.starts_with('{') {
+    } else if text.starts_with('{') {
         let inner = text
             .strip_prefix('{')
             .and_then(|s| s.strip_suffix('}'))
             .ok_or(YamlErr::Invalid)?;
         if inner.trim().is_empty() {
-            return Ok(YamlVal::Map(Vec::new()));
+            YamlVal::Map(Vec::new())
+        } else {
+            let parts = split_flow_items(inner)?;
+            let mut out: Vec<(String, YamlVal)> = Vec::with_capacity(parts.len());
+            let mut explicit_keys = HashSet::new();
+            let mut pending_merges = Vec::new();
+            for part in parts {
+                let trimmed = part.trim();
+                if trimmed.is_empty() {
+                    return Err(YamlErr::Invalid);
+                }
+                let (key, val_str) = split_key_value(trimmed)?;
+                let val = parse_inline_value(val_str, state)?;
+                if key == "<<" {
+                    pending_merges.push(val);
+                    continue;
+                }
+                if !explicit_keys.insert(key.clone()) {
+                    return Err(YamlErr::Invalid);
+                }
+                out.push((key, val));
+            }
+            for merge_val in pending_merges {
+                merge_map_entries(&mut out, merge_val)?;
+            }
+            YamlVal::Map(out)
         }
-        let parts = split_flow_items(inner)?;
-        let mut out: Vec<(String, YamlVal)> = Vec::with_capacity(parts.len());
-        for part in parts {
-            let trimmed = part.trim();
-            if trimmed.is_empty() {
-                return Err(YamlErr::NeedsHost);
-            }
-            let (key, val_str) = split_key_value(trimmed)?;
-            if key == "<<" {
-                return Err(YamlErr::NeedsHost);
-            }
-            if out.iter().any(|(ek, _)| ek == &key) {
-                return Err(YamlErr::Invalid);
-            }
-            out.push((key, parse_inline_value(val_str)?));
-        }
-        return Ok(YamlVal::Map(out));
-    }
-    if text.starts_with('"') || text.starts_with('\'') {
+    } else if text.starts_with('"') || text.starts_with('\'') {
         let (s, rest) = parse_quoted_prefix(text)?;
         if !rest.trim().is_empty() {
-            return Err(YamlErr::NeedsHost);
+            return Err(YamlErr::Invalid);
         }
-        return Ok(YamlVal::Str(s));
+        YamlVal::Str(s)
+    } else {
+        parse_plain_scalar(text)?
+    };
+    let tagged = apply_yaml_tag(tag, text, val)?;
+    if let Some(name) = anchor {
+        state.anchors.insert(name, tagged.clone());
     }
-    parse_plain_scalar(text)
+    Ok(tagged)
 }
 
 fn split_flow_items(inner: &str) -> Result<Vec<&str>, YamlErr> {
@@ -1086,7 +1448,7 @@ fn split_flow_items(inner: &str) -> Result<Vec<&str>, YamlErr> {
         }
     }
     if quote.is_some() {
-        return Err(YamlErr::NeedsHost);
+        return Err(YamlErr::Invalid);
     }
     if depth_bracket != 0 || depth_brace != 0 {
         return Err(YamlErr::Invalid);
@@ -1100,7 +1462,7 @@ fn split_flow_items(inner: &str) -> Result<Vec<&str>, YamlErr> {
 
 fn parse_plain_scalar(text: &str) -> Result<YamlVal, YamlErr> {
     if has_forbidden_plain_start(text) || has_unquoted_mapping_colon(text) {
-        return Err(YamlErr::NeedsHost);
+        return Err(YamlErr::Invalid);
     }
     match text {
         "null" | "Null" | "NULL" | "~" => Ok(YamlVal::Null),
@@ -1181,7 +1543,7 @@ fn is_yaml_number(text: &str) -> bool {
 fn parse_quoted_prefix(text: &str) -> Result<(String, &str), YamlErr> {
     let mut chars = text.char_indices();
     let Some((_, quote)) = chars.next() else {
-        return Err(YamlErr::NeedsHost);
+        return Err(YamlErr::Invalid);
     };
     let mut out = String::new();
     if quote == '\'' {
@@ -1197,7 +1559,7 @@ fn parse_quoted_prefix(text: &str) -> Result<(String, &str), YamlErr> {
                 out.push(ch);
             }
         }
-        return Err(YamlErr::NeedsHost);
+        return Err(YamlErr::Invalid);
     }
     if quote == '"' {
         while let Some((idx, ch)) = chars.next() {
@@ -1206,7 +1568,7 @@ fn parse_quoted_prefix(text: &str) -> Result<(String, &str), YamlErr> {
             }
             if ch == '\\' {
                 let Some((_, esc)) = chars.next() else {
-                    return Err(YamlErr::NeedsHost);
+                    return Err(YamlErr::Invalid);
                 };
                 match esc {
                     'n' => out.push('\n'),
@@ -1222,27 +1584,27 @@ fn parse_quoted_prefix(text: &str) -> Result<(String, &str), YamlErr> {
                     'x' => out.push(parse_hex_escape(&mut chars, 2)?),
                     'u' => out.push(parse_hex_escape(&mut chars, 4)?),
                     'U' => out.push(parse_hex_escape(&mut chars, 8)?),
-                    _ => return Err(YamlErr::NeedsHost),
+                    _ => return Err(YamlErr::Invalid),
                 }
             } else {
                 out.push(ch);
             }
         }
-        return Err(YamlErr::NeedsHost);
+        return Err(YamlErr::Invalid);
     }
-    Err(YamlErr::NeedsHost)
+    Err(YamlErr::Invalid)
 }
 
 fn parse_hex_escape(chars: &mut std::str::CharIndices<'_>, digits: usize) -> Result<char, YamlErr> {
     let mut code = 0u32;
     for _ in 0..digits {
         let Some((_, ch)) = chars.next() else {
-            return Err(YamlErr::NeedsHost);
+            return Err(YamlErr::Invalid);
         };
-        let val = ch.to_digit(16).ok_or(YamlErr::NeedsHost)?;
+        let val = ch.to_digit(16).ok_or(YamlErr::Invalid)?;
         code = (code << 4) | val;
     }
-    char::from_u32(code).ok_or(YamlErr::NeedsHost)
+    char::from_u32(code).ok_or(YamlErr::Invalid)
 }
 
 fn strip_inline_comment(value: &str) -> &str {

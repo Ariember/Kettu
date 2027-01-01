@@ -1,15 +1,16 @@
 //! Credential-free `settings.agentsOverview` projection matching
 //! `native/desktop/preview/live-settings-agents.ts` and `native/desktop/src/settings_live.rs`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 
 use super::cache::{
-    CachedLimit, ProfileCache, load_profile_cache, project_overview_choices,
-    project_overview_option_choices, safe_text, sanitize_agent_proxy,
+    CachedLimit, ProfileCache, is_custom_proxy_configured, load_profile_cache,
+    project_overview_choices, project_overview_option_choices, project_provider_models, safe_text,
+    sanitize_agent_proxy,
 };
 use super::catalog::{
     CATALOG, HarnessSpec, MAX_PINNED_MODELS, compare_harness_display, find_harness, harness_of,
@@ -162,7 +163,7 @@ pub(super) fn build_overview(
     env: &DetectEnv,
 ) -> Option<Value> {
     let settings = parse_settings(settings_val).ok()?;
-    if settings.needs_host_for_default {
+    if settings.invalid_default {
         return None;
     }
     if has_legacy_unmigrated_state(profile, &settings) {
@@ -235,8 +236,15 @@ pub(super) fn build_overview(
         let provider_cfg = cache.providers.get(&id);
         let official_disabled = provider_cfg.is_some_and(|p| p.official_disabled);
 
-        // Validate and sanitize agent proxy; fail closed on invalid custom proxy config.
-        let proxy = sanitize_agent_proxy(settings.agent_proxies.get(&id))?;
+        // Validate and sanitize agent proxy and any inherited global proxy; fail closed if invalid.
+        let proxy = if !settings.agent_proxies.contains_key(&id)
+            && let Some(stored) = settings_val.get("agentNetworks").and_then(|m| m.get(&id))
+        {
+            crate::desktop::settings::agent_paths::agent_proxy_for_overview(stored).ok()?
+        } else {
+            sanitize_agent_proxy(settings.agent_proxies.get(&id))?
+        };
+        let _ = is_custom_proxy_configured(settings_val, settings.agent_proxies.get(&id)).ok()?;
 
         let disabled = settings.disabled_agents.contains(&id);
         let state = if det.installed {
@@ -264,7 +272,24 @@ pub(super) fn build_overview(
         let primary_limit = pick_primary_limit(raw_limits, now);
         let wire_limits: Vec<Value> = raw_limits.iter().map(to_wire_limit).collect();
 
-        let models = project_overview_choices(&id, cached_opts, "model", official_disabled);
+        let mut models = project_overview_choices(&id, cached_opts, "model", official_disabled);
+        if spec.supports_model_providers
+            && let Some(cfg) = provider_cfg
+            && cfg.has_bindings
+        {
+            let projected = project_provider_models(spec.id, cfg, &cache.provider_records, true);
+            let mut seen: HashSet<String> = models
+                .iter()
+                .filter_map(|m| m.get("id").and_then(Value::as_str).map(ToString::to_string))
+                .collect();
+            for choice in projected.choices {
+                if let Some(cid) = choice.get("id").and_then(Value::as_str)
+                    && seen.insert(cid.to_string())
+                {
+                    models.push(choice);
+                }
+            }
+        }
         let modes = project_overview_choices(&id, cached_opts, "mode", false);
         let mut role_efforts = Map::new();
         role_efforts.insert(
@@ -403,4 +428,205 @@ pub(super) fn build_overview(
         "piPermissionModes": settings.pi_permission_modes,
         "maxPinnedModels": MAX_PINNED_MODELS,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static OVERVIEW_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempProfile {
+        path: PathBuf,
+    }
+
+    impl TempProfile {
+        fn new(label: &str) -> Self {
+            let id = OVERVIEW_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "kettu-agents-overview-test-{}-{}-{}",
+                std::process::id(),
+                label,
+                id
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp overview dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+
+        fn write(&self, rel: &str, body: &str) {
+            let full = self.path.join(rel);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).expect("create parent dirs");
+            }
+            std::fs::write(full, body).expect("write test file");
+        }
+    }
+
+    impl Drop for TempProfile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn synthetic_env(root: &Path) -> DetectEnv {
+        DetectEnv {
+            is_windows: cfg!(windows),
+            arch: "x86_64".to_string(),
+            path_dirs: Vec::new(),
+            path_exts: if cfg!(windows) {
+                vec![
+                    ".COM".to_string(),
+                    ".EXE".to_string(),
+                    ".BAT".to_string(),
+                    ".CMD".to_string(),
+                ]
+            } else {
+                Vec::new()
+            },
+            user_profile: Some(root.join("user").to_string_lossy().to_string()),
+            local_app_data: Some(root.join("local").to_string_lossy().to_string()),
+            home: Some(root.join("user").to_string_lossy().to_string()),
+            codex_home: None,
+            claude_executable: None,
+            codex_path: None,
+            zcode_executable: None,
+            harnesses_dirs: vec![root.join("harnesses")],
+        }
+    }
+
+    #[test]
+    fn projects_custom_provider_models_and_hides_official_when_disabled() {
+        let dir = TempProfile::new("provider-models");
+        let env = synthetic_env(dir.path());
+
+        dir.write(
+            "state/agent-options.json",
+            &json!({
+                "version": 1,
+                "agents": {
+                    "codex": {
+                        "config": [
+                            {
+                                "id": "model",
+                                "name": "Model",
+                                "category": "model",
+                                "type": "select",
+                                "value": "gpt-6-sol",
+                                "choices": [
+                                    { "value": "gpt-6-sol", "name": "6 Sol" }
+                                ]
+                            }
+                        ],
+                        "remembered": {}
+                    }
+                }
+            })
+            .to_string(),
+        );
+        dir.write(
+            "state/providers.json",
+            &json!({
+                "version": 1,
+                "providers": [
+                    {
+                        "id": "relay",
+                        "name": "Relay",
+                        "disabled": false,
+                        "modelsPicked": true,
+                        "endpoints": { "responses": "https://relay.example.test/v1" },
+                        "models": [
+                            { "id": "api/model", "name": "API model", "enabled": true }
+                        ]
+                    }
+                ]
+            })
+            .to_string(),
+        );
+        dir.write(
+            "state/agent-providers.json",
+            &json!({
+                "version": 1,
+                "agents": {
+                    "codex": {
+                        "officialDisabled": true,
+                        "bindings": [
+                            { "providerId": "stale_gone" },
+                            { "providerId": "relay", "mainModel": "api/model" }
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        );
+
+        let settings = json!({
+            "version": 1,
+            "agentRegistrationVersion": 1,
+            "agents": { "codex": { "enabled": true } }
+        });
+        let ov = build_overview(dir.path(), &settings, &env).expect("overview succeeds");
+        let codex = &ov["agents"][0];
+        assert_eq!(
+            codex["models"],
+            json!([{
+                "id": "kettu-provider:relay/api/model",
+                "name": "API model",
+                "group": "Relay",
+                "provider": true
+            }])
+        );
+
+        // Enabling official again yields both official and provider models without duplicates.
+        dir.write(
+            "state/agent-providers.json",
+            &json!({
+                "version": 1,
+                "agents": {
+                    "codex": {
+                        "officialDisabled": false,
+                        "bindings": [{ "providerId": "relay", "mainModel": "api/model" }]
+                    }
+                }
+            })
+            .to_string(),
+        );
+        let ov_both = build_overview(dir.path(), &settings, &env).expect("overview both succeeds");
+        let models = ov_both["agents"][0]["models"].as_array().unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0]["id"], "gpt-6-sol");
+        assert_eq!(models[1]["id"], "kettu-provider:relay/api/model");
+    }
+
+    #[test]
+    fn rejects_invalid_default_and_malformed_global_proxy_in_overview() {
+        let dir = TempProfile::new("reject-bad");
+        let env = synthetic_env(dir.path());
+
+        let bad_default = json!({
+            "version": 1,
+            "agentRegistrationVersion": 1,
+            "general": { "defaultAgent": "external~muse-0123456789ab" },
+            "agents": { "codex": { "enabled": true } }
+        });
+        assert!(build_overview(dir.path(), &bad_default, &env).is_none());
+
+        let bad_global_proxy = json!({
+            "version": 1,
+            "agentRegistrationVersion": 1,
+            "proxy": {
+                "mode": "custom",
+                "url": "socks5://user:pass@127.0.0.1:1080",
+                "noProxy": ""
+            },
+            "agents": { "codex": { "enabled": true } }
+        });
+        assert!(build_overview(dir.path(), &bad_global_proxy, &env).is_none());
+    }
 }

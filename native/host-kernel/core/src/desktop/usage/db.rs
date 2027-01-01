@@ -6,7 +6,7 @@
 //! mirroring, cursor persistence, `remove_logs`, and `clear_record`.
 //!
 //! Outdated schemas (`1..10`), newer schemas (`> 11`), corrupt databases, and
-//! symlink/reparse/hardlink paths delegate to `Err("needs_host")` BEFORE any mutation.
+//! symlink/reparse/hardlink paths fail closed BEFORE any mutation.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use super::pricing::{KeepsNewerFields, canonical_model, is_unresolved_model, keeps_newer};
 use super::scan::stream::unknown::{Observation, SPIKE_MIN, detect};
 use super::{
-    NEEDS_HOST, QUARTER_MS, SCHEMA_VERSION, harness_of, has_real_table, is_symlink_or_reparse,
+    QUARTER_MS, SCHEMA_VERSION, harness_of, has_real_table, is_symlink_or_reparse,
     verify_buckets_schema,
 };
 
@@ -443,34 +443,40 @@ fn has_extra_hardlinks(meta: &fs::Metadata) -> bool {
 fn check_safe_dir_or_missing(path: &Path) -> Result<bool, &'static str> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
-            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-                return Err(NEEDS_HOST);
+            if is_symlink_or_reparse(&meta) {
+                return Err("operation_restricted");
+            }
+            if !meta.is_dir() {
+                return Err("request_failed");
             }
             Ok(true)
         }
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(NEEDS_HOST),
+        Err(_) => Err("request_failed"),
     }
 }
 
 fn check_safe_file_or_missing(path: &Path) -> Result<Option<u64>, &'static str> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
-            if is_symlink_or_reparse(&meta) || !meta.is_file() || has_extra_hardlinks(&meta) {
-                return Err(NEEDS_HOST);
+            if is_symlink_or_reparse(&meta) || has_extra_hardlinks(&meta) {
+                return Err("operation_restricted");
+            }
+            if !meta.is_file() {
+                return Err("request_failed");
             }
             Ok(Some(meta.len()))
         }
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(NEEDS_HOST),
+        Err(_) => Err("request_failed"),
     }
 }
 
 /// Validates `<profile>/state/usage.db` and its sidecars before any read-write mutation.
-/// Returns `Ok((db_path, exists))` when safe to open locally, or `Err(NEEDS_HOST)`.
+/// Returns `Ok((db_path, exists))` when safe to open locally.
 pub(super) fn preflight_rw_db_path(profile: &Path) -> Result<(PathBuf, bool), &'static str> {
     if profile.as_os_str().is_empty() || !profile.is_absolute() {
-        return Err(NEEDS_HOST);
+        return Err("invalid_request");
     }
     let profile_exists = check_safe_dir_or_missing(profile)?;
     let state_dir = profile.join("state");
@@ -492,17 +498,17 @@ pub(super) fn preflight_rw_db_path(profile: &Path) -> Result<(PathBuf, bool), &'
     match main_len {
         None => {
             if wal.is_some() || shm.is_some() || journal.is_some() {
-                return Err(NEEDS_HOST);
+                return Err("request_failed");
             }
             Ok((db_path, false))
         }
-        Some(0) => Err(NEEDS_HOST),
+        Some(0) => Err("request_failed"),
         Some(_) => {
             if journal.is_some_and(|n| n > 0) {
-                return Err(NEEDS_HOST);
+                return Err("request_failed");
             }
             // Verify schema version read-only BEFORE opening read-write so outdated/newer/corrupt
-            // databases always delegate to the host with zero local side effects.
+            // databases fail closed with zero local side effects.
             let ro = super::open_readonly_db(&db_path)?;
             drop(ro);
             Ok((db_path, true))
@@ -518,7 +524,7 @@ pub(super) struct UsageStore {
 impl UsageStore {
     /// Opens `<profile>/state/usage.db` read-write, creating a brand-new v11 schema if missing
     /// (when `create_if_missing` is true). Any outdated, newer, corrupt, or symlinked DB returns
-    /// `Err("needs_host")` BEFORE any filesystem or database mutation.
+    /// an explicit domain error BEFORE any filesystem or database mutation.
     pub(super) fn open(
         profile: &Path,
         create_if_missing: bool,
@@ -544,21 +550,21 @@ impl UsageStore {
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        let conn = Connection::open_with_flags(&db_path, flags).map_err(|_| NEEDS_HOST)?;
+        let conn = Connection::open_with_flags(&db_path, flags).map_err(|_| "request_failed")?;
         conn.execute_batch("PRAGMA busy_timeout = 1000; PRAGMA trusted_schema = OFF;")
-            .map_err(|_| NEEDS_HOST)?;
+            .map_err(|_| "request_failed")?;
 
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .map_err(|_| NEEDS_HOST)?;
+            .map_err(|_| "request_failed")?;
 
         if version == 0 {
             conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL;")
-                .map_err(|_| NEEDS_HOST)?;
+                .map_err(|_| "request_failed")?;
             conn.execute_batch(&format!(
                 "BEGIN IMMEDIATE; {SCHEMA_SQL} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
             ))
-            .map_err(|_| NEEDS_HOST)?;
+            .map_err(|_| "request_failed")?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -566,16 +572,17 @@ impl UsageStore {
             }
         } else if version == SCHEMA_VERSION {
             if !has_real_table(&conn, "usage")? || !has_real_table(&conn, "buckets")? {
-                return Err(NEEDS_HOST);
+                return Err("request_failed");
             }
             verify_buckets_schema(&conn)?;
-            conn.execute_batch(AUX_TABLES_SQL).map_err(|_| NEEDS_HOST)?;
+            conn.execute_batch(AUX_TABLES_SQL)
+                .map_err(|_| "request_failed")?;
         } else {
-            return Err(NEEDS_HOST);
+            return Err("unsupported_version");
         }
 
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")
-            .map_err(|_| NEEDS_HOST)?;
+            .map_err(|_| "request_failed")?;
 
         Ok(Some(Self {
             conn,

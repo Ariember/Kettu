@@ -9,6 +9,24 @@ use serde_json::{Value, json};
 use super::super::{Channel, DriverResult, Event, Input, Outcome, Turn};
 use super::{run, supports};
 
+#[test]
+fn gateway_effort_suffix_requires_an_offered_base_and_no_exact_model() {
+    let offers = |model: &str| model == "vendor/model";
+    assert_eq!(
+        super::grouped_gateway_model("vendor/model-high", offers),
+        Some(("vendor/model", "high"))
+    );
+    assert_eq!(
+        super::grouped_gateway_model("vendor/model-extra", offers),
+        None
+    );
+    assert_eq!(super::grouped_gateway_model("other-high", offers), None);
+    assert_eq!(
+        super::grouped_gateway_model("vendor/model-high", |_| true),
+        None
+    );
+}
+
 struct ScriptedChannel {
     inputs: VecDeque<Input>,
     sent: Vec<Value>,
@@ -58,6 +76,7 @@ fn base_agy_turn() -> Turn {
         text: "Hello agent".to_string(),
         images: Vec::new(),
         files: Vec::new(),
+        environment: Default::default(),
         provider: None,
         mcp_servers: Vec::new(),
     }
@@ -1038,7 +1057,7 @@ fn cancels_cross_session_permission_and_redacts_secrets_in_tool_detail() {
 }
 
 #[test]
-fn does_not_retry_or_return_needs_host_after_prompt_error() {
+fn does_not_retry_after_prompt_error() {
     let turn = base_agy_turn();
     let mut channel = ScriptedChannel::new(vec![
         v1_init_response(1, "1.6.1"),

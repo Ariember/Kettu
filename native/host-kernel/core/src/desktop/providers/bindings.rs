@@ -378,18 +378,18 @@ pub(super) fn edit(lib: &mut Library, agents: &Agents, data: &Value) -> ResultOf
         }
         _ => return Err(INVALID),
     }
+    // Multiple accounts require an explicit choice, never the first binding.
     if cfg["officialDisabled"] == true
         && cfg["defaultSelection"].is_null()
-        && let Some(b) = cfg["bindings"].as_array().into_iter().flatten().find(|b| {
-            b["providerId"]
-                .as_str()
-                .and_then(|pid| lib.find(pid).ok())
-                .is_some_and(|p| {
-                    p["disabled"] != true
-                        && preferred(p).is_some()
-                        && route(h, p, b["convert"] != false, None)["kind"] != "unavailable"
-                })
-        })
+        && let Some([b]) = cfg["bindings"].as_array().map(Vec::as_slice)
+        && b["providerId"]
+            .as_str()
+            .and_then(|pid| lib.find(pid).ok())
+            .is_some_and(|p| {
+                p["disabled"] != true
+                    && preferred(p).is_some()
+                    && route(h, p, b["convert"] != false, None)["kind"] != "unavailable"
+            })
     {
         cfg["defaultSelection"] = json!({"kind":"provider","providerId":b["providerId"]});
     }

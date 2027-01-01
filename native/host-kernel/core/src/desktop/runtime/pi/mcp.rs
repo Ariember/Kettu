@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, Metadata, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -297,11 +297,40 @@ fn translate_mcp_servers(servers: &[Value], by_extension: bool) -> DriverResult<
             return Err("invalid_mcp_server");
         }
 
-        // Prompt-bearing MCP servers need host instruction injection; delegate cleanly.
-        if let Some(prompt) = obj.get("prompt").and_then(Value::as_array)
-            && !prompt.is_empty()
-        {
-            return Err("needs_host");
+        // Pi does not inject per-server `prompt` instructions; validate shape and
+        // reject non-empty prompts with an explicit unsupported feature error.
+        if let Some(prompt_val) = obj.get("prompt").filter(|v| !v.is_null()) {
+            match prompt_val {
+                Value::String(text) => {
+                    if text.len() > MAX_ARG_BYTES || has_disallowed_prompt_control(text) {
+                        return Err("invalid_mcp_server");
+                    }
+                    if !text.trim().is_empty() {
+                        return Err("unsupported_mcp_feature");
+                    }
+                }
+                Value::Array(items) => {
+                    if items.len() > MAX_ARGS_COUNT {
+                        return Err("invalid_mcp_server");
+                    }
+                    let mut has_non_empty = false;
+                    for item in items {
+                        let Some(text) = item.as_str() else {
+                            return Err("invalid_mcp_server");
+                        };
+                        if text.len() > MAX_ARG_BYTES || has_disallowed_prompt_control(text) {
+                            return Err("invalid_mcp_server");
+                        }
+                        if !text.trim().is_empty() {
+                            has_non_empty = true;
+                        }
+                    }
+                    if has_non_empty {
+                        return Err("unsupported_mcp_feature");
+                    }
+                }
+                _ => return Err("invalid_mcp_server"),
+            }
         }
 
         if let Some(raw_replaces) = obj.get("replaces").filter(|v| !v.is_null()) {
@@ -493,6 +522,21 @@ fn mentions_pi_mcp_adapter(item: &str) -> bool {
     false
 }
 
+fn is_symlink_or_reparse(meta: &Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 fn detect_uses_mcp_extension() -> bool {
     let Some(agent_dir) = resolve_pi_agent_dir() else {
         return false;
@@ -501,7 +545,7 @@ fn detect_uses_mcp_extension() -> bool {
     let Ok(meta) = fs::symlink_metadata(&settings_path) else {
         return false;
     };
-    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > MAX_SETTINGS_BYTES {
+    if !meta.is_file() || is_symlink_or_reparse(&meta) || meta.len() > MAX_SETTINGS_BYTES {
         return false;
     }
     let Ok(text) = fs::read_to_string(&settings_path) else {
@@ -691,4 +735,129 @@ fn parse_kv_map(raw: Option<&Value>) -> DriverResult<Map<String, Value>> {
 
 fn has_any_control_chars(value: &str) -> bool {
     value.chars().any(char::is_control)
+}
+
+fn has_disallowed_prompt_control(value: &str) -> bool {
+    value
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_turn(mcp_servers: Vec<Value>, resume: Option<&str>) -> Turn {
+        Turn {
+            environment: Default::default(),
+            agent: "pi".to_owned(),
+            program: PathBuf::from("pi"),
+            args: vec!["--mode".to_owned(), "rpc".to_owned()],
+            cwd: PathBuf::from("/workspace/demo"),
+            resume: resume.map(str::to_owned),
+            model: None,
+            mode: None,
+            effort: None,
+            text: "hello".to_owned(),
+            images: Vec::new(),
+            files: Vec::new(),
+            provider: None,
+            mcp_servers,
+        }
+    }
+
+    #[test]
+    fn rejects_prompt_bearing_and_sse_servers_with_specific_errors() {
+        assert_eq!(
+            validate_mcp_servers(&[json!({
+                "name": "docs",
+                "type": "http",
+                "url": "https://docs.example/mcp",
+                "prompt": "Use docs before coding."
+            })]),
+            Err("unsupported_mcp_feature")
+        );
+        assert_eq!(
+            validate_mcp_servers(&[json!({
+                "name": "docs",
+                "type": "http",
+                "url": "https://docs.example/mcp",
+                "prompt": ["Use docs before coding."]
+            })]),
+            Err("unsupported_mcp_feature")
+        );
+        assert_eq!(
+            validate_mcp_servers(&[json!({
+                "name": "docs",
+                "type": "http",
+                "url": "https://docs.example/mcp",
+                "prompt": 42
+            })]),
+            Err("invalid_mcp_server")
+        );
+        assert_eq!(
+            validate_mcp_servers(&[json!({
+                "name": "docs",
+                "type": "http",
+                "url": "https://docs.example/mcp",
+                "prompt": ["   "]
+            })]),
+            Ok(())
+        );
+        assert_eq!(
+            validate_mcp_servers(&[json!({
+                "name": "stream",
+                "type": "sse",
+                "url": "https://stream.example/sse"
+            })]),
+            Err("unsupported_mcp_transport")
+        );
+    }
+
+    #[test]
+    fn prepares_replaces_resume_wait_and_extension_detection_without_leaking_secrets() {
+        let turn = sample_turn(
+            vec![
+                json!({
+                    "name": "kettu",
+                    "type": "http",
+                    "url": "http://127.0.0.1:9000/mcp",
+                    "headers": [{ "name": "Authorization", "value": "Bearer ephemeral-token" }],
+                    "directTools": ["set_plan", "browser_navigate"]
+                }),
+                json!({
+                    "name": "docs-api",
+                    "type": "http",
+                    "url": "https://docs.example/mcp",
+                    "replaces": ["legacy-docs"]
+                }),
+            ],
+            Some("pi-session-1"),
+        );
+
+        let launch = prepare_mcp_launch_with_mode(&turn, false).expect("pi launch");
+        assert_eq!(launch.extra_args[0], "-e");
+        assert_eq!(launch.extra_args[2], "--exclude-tools");
+        assert_eq!(launch.extra_args[3], "mcp__legacy_docs__*");
+        assert_eq!(launch.extra_env[0].0, SERVERS_VARIABLE);
+        assert_eq!(
+            launch.extra_env[1],
+            (MCP_RESUME_WAIT_VARIABLE, "1".to_owned())
+        );
+        assert!(!format!("{launch:?}").contains("ephemeral-token"));
+
+        let parsed: Value = serde_json::from_str(&launch.extra_env[0].1).unwrap();
+        assert_eq!(parsed[0]["config"]["exposure"], "deferred");
+        assert_eq!(
+            parsed[0]["config"]["toolExposure"],
+            json!({ "set_plan": "direct" })
+        );
+        assert_eq!(parsed[1]["name"], "docs-api");
+
+        assert!(mcp_by_extension(r#"{"extensions":["-builtin:mcp"]}"#));
+        assert!(mcp_by_extension(
+            r#"{"packages":[{"source":"npm:pi-mcp-adapter@1.0.0"}]}"#
+        ));
+        assert!(!mcp_by_extension(r#"{"packages":["npm:other-pkg"]}"#));
+    }
 }

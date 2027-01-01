@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::prefs::has_forbidden_chars;
-use super::{NEEDS_HOST, ParsedSettings, harness_of, is_real_agent, is_symlink_or_reparse};
+use super::{ParsedSettings, harness_of, is_real_agent, is_symlink_or_reparse};
 
 const HOST_IS_WINDOWS: bool = cfg!(windows);
 const MAX_PROJECTS_JSON_BYTES: u64 = 8 * 1024 * 1024;
@@ -558,34 +558,43 @@ fn read_safe_state_bytes(
     max_bytes: u64,
 ) -> Result<Option<Vec<u8>>, &'static str> {
     if profile.as_os_str().is_empty() {
-        return Err(NEEDS_HOST);
+        return Err("invalid_request");
     }
     match fs::symlink_metadata(profile) {
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(NEEDS_HOST),
+        Err(_) => return Err("request_failed"),
         Ok(meta) => {
-            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-                return Err(NEEDS_HOST);
+            if is_symlink_or_reparse(&meta) {
+                return Err("operation_restricted");
+            }
+            if !meta.is_dir() {
+                return Err("request_failed");
             }
         }
     }
     let state_dir = profile.join("state");
     match fs::symlink_metadata(&state_dir) {
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(NEEDS_HOST),
+        Err(_) => return Err("request_failed"),
         Ok(meta) => {
-            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-                return Err(NEEDS_HOST);
+            if is_symlink_or_reparse(&meta) {
+                return Err("operation_restricted");
+            }
+            if !meta.is_dir() {
+                return Err("request_failed");
             }
         }
     }
     let file_path: PathBuf = state_dir.join(filename);
     let meta = match fs::symlink_metadata(&file_path) {
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(NEEDS_HOST),
+        Err(_) => return Err("request_failed"),
         Ok(meta) => {
-            if is_symlink_or_reparse(&meta) || !meta.is_file() || meta.len() > max_bytes {
-                return Err(NEEDS_HOST);
+            if is_symlink_or_reparse(&meta) {
+                return Err("operation_restricted");
+            }
+            if !meta.is_file() || meta.len() > max_bytes {
+                return Err("request_failed");
             }
             meta
         }
@@ -598,17 +607,20 @@ fn read_safe_state_bytes(
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let file = opts.open(&file_path).map_err(|_| NEEDS_HOST)?;
-    let opened_meta = file.metadata().map_err(|_| NEEDS_HOST)?;
-    if is_symlink_or_reparse(&opened_meta) || !opened_meta.is_file() {
-        return Err(NEEDS_HOST);
+    let file = opts.open(&file_path).map_err(|_| "request_failed")?;
+    let opened_meta = file.metadata().map_err(|_| "request_failed")?;
+    if is_symlink_or_reparse(&opened_meta) {
+        return Err("operation_restricted");
+    }
+    if !opened_meta.is_file() {
+        return Err("request_failed");
     }
     let mut buf = Vec::with_capacity((meta.len() as usize).min(65_536));
     file.take(max_bytes + 1)
         .read_to_end(&mut buf)
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
     if buf.len() as u64 > max_bytes {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     Ok(Some(buf))
 }
@@ -736,9 +748,10 @@ impl ProfileMeta {
         if let Some(bytes) =
             read_safe_state_bytes(profile, "projects.json", MAX_PROJECTS_JSON_BYTES)?
         {
-            let file: RawProjectsFile = serde_json::from_slice(&bytes).map_err(|_| NEEDS_HOST)?;
+            let file: RawProjectsFile =
+                serde_json::from_slice(&bytes).map_err(|_| "request_failed")?;
             if file.version != 1 {
-                return Err(NEEDS_HOST);
+                return Err("request_failed");
             }
             for entry in file.projects {
                 if entry.path.is_empty() || has_forbidden_chars(&entry.path) {
@@ -764,9 +777,10 @@ impl ProfileMeta {
         if let Some(bytes) =
             read_safe_state_bytes(profile, "sessions.json", MAX_SESSIONS_JSON_BYTES)?
         {
-            let file: RawSessionsFile = serde_json::from_slice(&bytes).map_err(|_| NEEDS_HOST)?;
+            let file: RawSessionsFile =
+                serde_json::from_slice(&bytes).map_err(|_| "request_failed")?;
             if file.version != 1 {
-                return Err(NEEDS_HOST);
+                return Err("request_failed");
             }
             for s in file.sessions {
                 if s.scratch
@@ -821,9 +835,9 @@ impl ProfileMeta {
             read_safe_state_bytes(profile, "agent-providers.json", MAX_AGENTS_JSON_BYTES)?
         {
             let file: RawAgentProvidersFile =
-                serde_json::from_slice(&bytes).map_err(|_| NEEDS_HOST)?;
+                serde_json::from_slice(&bytes).map_err(|_| "request_failed")?;
             if file.version != 1 {
-                return Err(NEEDS_HOST);
+                return Err("request_failed");
             }
             for (id, entry) in file.agents {
                 if entry.official_disabled {
@@ -935,15 +949,15 @@ fn load_cached_agents(profile: &Path) -> Result<HashMap<String, CachedAgentInfo>
     let Some(bytes) = read_safe_state_bytes(profile, "agents.json", MAX_AGENTS_JSON_BYTES)? else {
         return Ok(HashMap::new());
     };
-    let root: Value = serde_json::from_slice(&bytes).map_err(|_| NEEDS_HOST)?;
+    let root: Value = serde_json::from_slice(&bytes).map_err(|_| "request_failed")?;
     let Some(obj) = root.as_object() else {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     };
     if obj.get("version").and_then(Value::as_u64) != Some(1) {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     let Some(agents_obj) = obj.get("agents").and_then(Value::as_object) else {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     };
     let mut out = HashMap::new();
     for (id, entry_val) in agents_obj {

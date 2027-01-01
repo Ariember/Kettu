@@ -18,7 +18,7 @@ use crate::desktop::agents::catalog::harness_of;
 
 use super::cache::HOST_IS_WINDOWS;
 use super::wire::{
-    MAX_DESC_CHARS, NEEDS_HOST, SlashCommand, has_forbidden_control, is_regular_single_link_file,
+    MAX_DESC_CHARS, SlashCommand, has_forbidden_control, is_regular_single_link_file,
     normalize_single_line, parse_command_name, path_key, probe_rel_entry,
 };
 
@@ -215,8 +215,9 @@ pub(crate) fn load_project_skills(project_root: &Path, agent_id: &str) -> Vec<Sl
     out
 }
 
-/// Loads enabled, on-disk Marketplace/user skills from `raw["skills"]` that apply
-/// to `(agent_id, tool_project)`, matching `carriesTool` and `servedInProject`.
+/// Loads enabled, on-disk Marketplace/user skills from `raw["marketplace"]["skills"]`
+/// (or top-level `raw["skills"]`) that apply to `(agent_id, tool_project)`, matching
+/// `carriesTool` and `servedInProject`.
 pub(crate) fn load_marketplace_skills(
     profile: &Path,
     raw: &Value,
@@ -226,7 +227,7 @@ pub(crate) fn load_marketplace_skills(
     if raw.is_null() {
         return Ok(Vec::new());
     }
-    let root = raw.as_object().ok_or(NEEDS_HOST)?;
+    let root = raw.as_object().ok_or("request_failed")?;
     let harness = harness_of(agent_id);
 
     // Tool-route agents receive Kettu skills through Kettu's MCP server; when Kettu
@@ -235,18 +236,18 @@ pub(crate) fn load_marketplace_skills(
         && let Some(mcp_val) = root.get("mcp")
         && !mcp_val.is_null()
     {
-        let mcp = mcp_val.as_object().ok_or(NEEDS_HOST)?;
+        let mcp = mcp_val.as_object().ok_or("request_failed")?;
         if let Some(kettu_val) = mcp.get("kettu")
             && !kettu_val.is_null()
         {
-            let kettu = kettu_val.as_object().ok_or(NEEDS_HOST)?;
+            let kettu = kettu_val.as_object().ok_or("request_failed")?;
             if let Some(off_val) = kettu.get("off")
                 && !off_val.is_null()
             {
-                let off = off_val.as_array().ok_or(NEEDS_HOST)?;
+                let off = off_val.as_array().ok_or("request_failed")?;
                 for item in off {
                     let Some(id) = item.as_str() else {
-                        return Err(NEEDS_HOST);
+                        return Err("request_failed");
                     };
                     if id == agent_id {
                         return Ok(Vec::new());
@@ -256,13 +257,20 @@ pub(crate) fn load_marketplace_skills(
         }
     }
 
-    let Some(skills_val) = root.get("skills") else {
+    let skills_val = match root.get("marketplace") {
+        Some(mp_val) if !mp_val.is_null() => {
+            let mp = mp_val.as_object().ok_or("request_failed")?;
+            mp.get("skills").or_else(|| root.get("skills"))
+        }
+        _ => root.get("skills"),
+    };
+    let Some(skills_val) = skills_val else {
         return Ok(Vec::new());
     };
     if skills_val.is_null() {
         return Ok(Vec::new());
     }
-    let skills = skills_val.as_array().ok_or(NEEDS_HOST)?;
+    let skills = skills_val.as_array().ok_or("request_failed")?;
     if skills.is_empty() {
         return Ok(Vec::new());
     }
@@ -271,7 +279,7 @@ pub(crate) fn load_marketplace_skills(
         return Ok(Vec::new());
     };
     if !skills_dir_meta.is_dir() {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
 
     let mut out = Vec::new();
@@ -326,7 +334,7 @@ pub(crate) fn load_marketplace_skills(
             continue;
         };
         if !is_regular_single_link_file(&file_meta) {
-            return Err(NEEDS_HOST);
+            return Err("operation_restricted");
         }
 
         let command_name = format_harness_skill_name(harness, name);

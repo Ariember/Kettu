@@ -144,6 +144,170 @@ fn opencode_only_uses_the_requested_scoped_model() {
 }
 
 #[test]
+fn pi_default_keeps_provider_config_out_of_argv_and_the_extension_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path();
+    let s = json!({"agents":{"pi":{"enabled":true}}});
+    let mut state = State::default();
+    let address = "https://pi.example/private/v1";
+    let id = create(&mut state, path, address);
+    state
+        .service(
+            path,
+            &s,
+            &json!({"action":"bind","agentId":"pi","providerId":id}),
+        )
+        .unwrap();
+    state
+        .service(
+            path,
+            &s,
+            &json!({
+                "action":"setDefault","agentId":"pi",
+                "target":{"kind":"provider","providerId":id,"model":"vendor/model"}
+            }),
+        )
+        .unwrap();
+    let provider = default_launch(path, "pi").unwrap().unwrap();
+    assert_eq!(
+        provider.encoded_model().unwrap(),
+        format!("kettu-provider:{id}/vendor/model")
+    );
+    let mut cmd = std::process::Command::new("pi");
+    let config = provider
+        .configure_process("pi", Some("vendor/model"), &mut cmd)
+        .unwrap();
+    assert_eq!(config.args[0], "-e");
+    let path = std::path::PathBuf::from(&config.args[1]);
+    let source = std::fs::read_to_string(&path).unwrap();
+    assert!(source.contains("delete process.env.KETTU_PI_PROVIDER"));
+    assert!(!source.contains(address));
+    assert!(!config.args.join(" ").contains(address));
+    let vars: HashMap<_, _> = cmd.get_envs().collect();
+    let raw = vars[std::ffi::OsStr::new("KETTU_PI_PROVIDER")].unwrap();
+    let payload: Value = serde_json::from_str(raw.to_str().unwrap()).unwrap();
+    assert_eq!(payload["api"], "openai-responses");
+    assert_eq!(payload["baseUrl"], address);
+    assert_eq!(payload["providerKey"], format!("kettu_{id}"));
+    assert_eq!(payload["models"][0]["id"], "vendor/model");
+    drop(config);
+    assert!(!path.exists());
+}
+
+#[test]
+fn process_adapters_keep_the_selected_protocol_and_remove_private_configs() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path();
+    let mut state = State::default();
+    let id = create(&mut state, path, "https://gateway.example/custom/v1");
+    let encoded = format!("kettu-provider:{id}/vendor/model");
+    for harness in ["goose", "fast-agent", "codewhale"] {
+        let s = json!({"agents":{(harness):{"enabled":true}}});
+        state
+            .service(
+                path,
+                &s,
+                &json!({"action":"bind","agentId":harness,"providerId":id}),
+            )
+            .unwrap();
+        let provider = resolve_launch(path, harness, Some(&encoded))
+            .unwrap()
+            .unwrap();
+        let mut cmd = std::process::Command::new(harness);
+        let config = provider
+            .configure_process(harness, Some("vendor/model"), &mut cmd)
+            .unwrap();
+        let env: HashMap<_, _> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?, v?.to_str()?)))
+            .collect();
+        if harness == "goose" {
+            assert_eq!(env["OPENAI_HOST"], "https://gateway.example");
+            assert_eq!(env["OPENAI_BASE_PATH"], "custom/v1/responses");
+            assert_eq!(env["GOOSE_MODEL"], "vendor/model");
+            continue;
+        }
+        let private = if harness == "fast-agent" {
+            assert_eq!(env["FAST_AGENT_MODEL"], "responses.vendor/model");
+            assert_eq!(config.args[0], "--config-path");
+            std::path::PathBuf::from(&config.args[1])
+        } else {
+            std::path::PathBuf::from(env["CODEWHALE_CONFIG_PATH"])
+        };
+        let file = std::fs::read_to_string(&private).unwrap();
+        assert!(file.contains("https://gateway.example/custom/v1"));
+        assert!(!file.contains("local-no-key"));
+        if harness == "codewhale" {
+            let doc: Value = toml::from_str(&file).unwrap();
+            assert_eq!(doc["providers"]["kettu"]["wire"], "responses");
+        }
+        drop(config);
+        assert!(!private.exists());
+    }
+}
+
+#[test]
+fn an_unpinned_job_refuses_to_pick_between_multiple_bound_accounts() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path();
+    let mut state = State::default();
+    let first = create(&mut state, path, "https://first.example/v1");
+    let s = settings();
+    let created = state
+        .service(
+            path,
+            &s,
+            &json!({
+                "action":"createProvider","name":"Second","authKind":"none",
+                "endpoints":{"responses":"https://second.example/v1"},
+                "models":[{"id":"vendor/model"}]
+            }),
+        )
+        .unwrap();
+    for row in created["providers"].as_array().unwrap() {
+        state
+            .service(
+                path,
+                &s,
+                &json!({"action":"bind","agentId":"codex","providerId":row["id"]}),
+            )
+            .unwrap();
+    }
+    state
+        .service(
+            path,
+            &s,
+            &json!({"action":"setOfficialDisabled","agentId":"codex","disabled":true}),
+        )
+        .unwrap();
+    assert!(matches!(
+        default_launch(path, "codex"),
+        Err("provider_selection_required")
+    ));
+    let mut choices = json!({"models":[]});
+    Choices::default()
+        .append(path, "codex", &mut choices)
+        .unwrap();
+    assert_eq!(choices["models"].as_array().unwrap().len(), 2);
+    assert!(choices["model"].is_null());
+    state.service(path, &s, &json!({
+        "action":"setDefault","agentId":"codex","target":{"kind":"provider","providerId":first}
+    })).unwrap();
+    let selected = default_launch(path, "codex").unwrap().unwrap();
+    assert_eq!(selected.selection["providerId"], first);
+    assert!(matches!(
+        resolve_launch(path, "codex~work", Some(&selected.encoded_model().unwrap())),
+        Err(RESTRICTED)
+    ));
+}
+
+#[test]
+fn unauthenticated_gemini_routes_do_not_forward_a_stored_key() {
+    let headers = network::headers(&json!({"authKind":"none"}), Some("unused"), "gemini").unwrap();
+    assert!(!headers.contains_key("x-goog-api-key"));
+}
+
+#[test]
 fn credentials_are_bound_to_the_full_address_and_never_projected() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path();

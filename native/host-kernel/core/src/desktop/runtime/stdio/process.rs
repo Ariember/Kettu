@@ -29,7 +29,7 @@ pub(super) fn validate_turn_for_platform(turn: &Turn, is_windows: bool) -> Drive
         // Rust's std::process::Command implicitly routes .bat/.cmd files through cmd.exe;
         // refuse shell-backed batch shims before spawning anything.
         if is_windows_batch_shim_str(&program_text) {
-            return Err("needs_host");
+            return Err("unsafe_executable");
         }
     }
 
@@ -135,6 +135,7 @@ pub(super) struct ChildGuard {
     cached_status: Option<ExitStatus>,
     reaped: bool,
     _pi_mcp: Option<PiMcpLaunch>,
+    _provider: Option<crate::desktop::providers::ProcessConfig>,
 }
 
 impl ChildGuard {
@@ -146,21 +147,28 @@ impl ChildGuard {
         };
 
         let mut cmd = Command::new(&turn.program);
-        if let Some(ref launch) = pi_mcp {
-            if let Some(sep_idx) = turn.args.iter().position(|arg| arg == "--") {
-                cmd.args(&turn.args[..sep_idx]);
-                cmd.args(&launch.extra_args);
-                cmd.args(&turn.args[sep_idx..]);
-            } else {
-                cmd.args(&turn.args);
-                cmd.args(&launch.extra_args);
-            }
+        super::super::apply_environment(&mut cmd, &turn.environment);
+        let provider = turn
+            .provider
+            .as_ref()
+            .map(|p| p.configure_process(&turn.agent, turn.model.as_deref(), &mut cmd))
+            .transpose()?;
+        let split = turn
+            .args
+            .iter()
+            .position(|a| a == "--")
+            .unwrap_or(turn.args.len());
+        cmd.args(&turn.args[..split]);
+        if let Some(config) = &provider {
+            cmd.args(&config.args);
+        }
+        if let Some(launch) = &pi_mcp {
+            cmd.args(&launch.extra_args);
             for (key, value) in &launch.extra_env {
                 cmd.env(key, value);
             }
-        } else {
-            cmd.args(&turn.args);
         }
+        cmd.args(&turn.args[split..]);
         cmd.current_dir(&turn.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -220,6 +228,7 @@ impl ChildGuard {
             cached_status,
             reaped,
             _pi_mcp: pi_mcp,
+            _provider: provider,
         })
     }
 

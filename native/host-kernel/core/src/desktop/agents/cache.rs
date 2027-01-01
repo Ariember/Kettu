@@ -2,13 +2,12 @@
 //! `state/agent-providers.json`, `state/agent-updates.json`) and credential/text sanitization.
 
 use std::collections::{HashMap, HashSet};
-use std::io::ErrorKind;
 use std::path::Path;
 
 use serde_json::{Map, Value, json};
 
 use super::catalog::{
-    MAX_PINNED_MODELS, harness_of, is_agent_id, is_full_access_mode, is_start_mode,
+    MAX_PINNED_MODELS, find_harness, harness_of, is_agent_id, is_full_access_mode, is_start_mode,
     is_unrestricted_sandbox_mode, is_valid_agy_model_id, mode_look,
 };
 
@@ -16,6 +15,10 @@ const MAX_STATE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ENTRY_ID_CHARS: usize = 256;
 const MAX_LEVELS: usize = 200;
 const MAX_PROXY_URL_CHARS: usize = 4096;
+const MAX_PROVIDERS: usize = 128;
+const MAX_PROVIDER_MODELS: usize = 500;
+const PROVIDER_MODEL_PREFIX: &str = "kettu-provider:";
+const PROVIDER_PROTOCOLS: [&str; 4] = ["anthropic", "chat", "responses", "gemini"];
 
 #[derive(Clone, Debug)]
 pub(crate) struct CachedAccount {
@@ -70,10 +73,48 @@ pub(crate) struct CachedAgentOptions {
     pub(crate) pinned: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CachedProviderBinding {
+    pub(crate) provider_id: String,
+    pub(crate) main_model: Option<String>,
+    pub(crate) convert: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CachedDefaultSelection {
+    Official,
+    Provider {
+        provider_id: String,
+        model: Option<String>,
+    },
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CachedAgentProviderConfig {
     pub(crate) official_disabled: bool,
     pub(crate) has_bindings: bool,
+    pub(crate) bindings: Vec<CachedProviderBinding>,
+    pub(crate) default_selection: Option<CachedDefaultSelection>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CachedProviderModel {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) enabled: bool,
+    pub(crate) recommended: bool,
+    pub(crate) missing_upstream: bool,
+    pub(crate) protocols: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CachedProviderRecord {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) disabled: bool,
+    pub(crate) models_picked: bool,
+    pub(crate) endpoints: HashMap<String, String>,
+    pub(crate) models: Vec<CachedProviderModel>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -91,6 +132,7 @@ pub(crate) struct ProfileCache {
     pub(crate) agents: HashMap<String, CachedAgentRecord>,
     pub(crate) options: HashMap<String, CachedAgentOptions>,
     pub(crate) providers: HashMap<String, CachedAgentProviderConfig>,
+    pub(crate) provider_records: HashMap<String, CachedProviderRecord>,
     pub(crate) updates: HashMap<String, CachedAgentUpdate>,
     /// True when `agents.json` or `agent-options.json` existed on disk but was corrupt/unreadable.
     pub(crate) cache_corrupt: bool,
@@ -103,34 +145,39 @@ enum ReadOutcome {
 }
 
 fn read_state_json(profile: &Path, filename: &str) -> ReadOutcome {
-    let path = profile.join("state").join(filename);
-    let meta = match std::fs::metadata(&path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => return ReadOutcome::Missing,
-        Err(_) => return ReadOutcome::Invalid,
-    };
-    if !meta.is_file() || meta.len() > MAX_STATE_FILE_BYTES {
-        return ReadOutcome::Invalid;
-    }
-    let Ok(bytes) = std::fs::read(&path) else {
-        return ReadOutcome::Invalid;
-    };
-    match serde_json::from_slice::<Value>(&bytes) {
-        Ok(value) => ReadOutcome::Loaded(value),
+    match crate::desktop::jobs::storage::read_safe_json(
+        profile,
+        &["state", filename],
+        MAX_STATE_FILE_BYTES,
+    ) {
+        Ok(Some(value)) => ReadOutcome::Loaded(value),
+        Ok(None) => ReadOutcome::Missing,
         Err(_) => ReadOutcome::Invalid,
     }
 }
 
-/// Loads profile state files with fail-closed behavior for `state/agent-providers.json`.
+/// Loads profile state files with fail-closed behavior for `state/agent-providers.json`
+/// and `state/providers.json`.
 pub(crate) fn load_profile_cache(profile: &Path) -> Result<ProfileCache, &'static str> {
     let mut cache = ProfileCache::default();
 
-    // `agent-providers.json` controls `officialDisabled`: never guess if corrupt/unreadable.
+    // `agent-providers.json` controls `officialDisabled` and custom provider defaults:
+    // fail closed rather than guessing when corrupt or unreadable.
     match read_state_json(profile, "agent-providers.json") {
         ReadOutcome::Missing => {}
-        ReadOutcome::Invalid => return Err("needs_host"),
+        ReadOutcome::Invalid => return Err("invalid_provider_state"),
         ReadOutcome::Loaded(val) => {
-            cache.providers = parse_agent_providers_file(&val).ok_or("needs_host")?;
+            cache.providers = parse_agent_providers_file(&val).ok_or("invalid_provider_state")?;
+        }
+    }
+
+    // `providers.json` defines credential-free provider metadata and offered models:
+    // fail closed if corrupt, unreadable, or marked partial.
+    match read_state_json(profile, "providers.json") {
+        ReadOutcome::Missing => {}
+        ReadOutcome::Invalid => return Err("invalid_provider_state"),
+        ReadOutcome::Loaded(val) => {
+            cache.provider_records = parse_providers_file(&val).ok_or("invalid_provider_state")?;
         }
     }
 
@@ -161,6 +208,45 @@ pub(crate) fn load_profile_cache(profile: &Path) -> Result<ProfileCache, &'stati
     Ok(cache)
 }
 
+fn is_valid_provider_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value.as_bytes()[0].is_ascii_alphanumeric()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
+fn is_valid_provider_model_id(value: &str) -> bool {
+    valid_id(value)
+        && !value.chars().any(char::is_whitespace)
+        && !value.starts_with(PROVIDER_MODEL_PREFIX)
+        && !value.contains("://")
+}
+
+fn is_valid_provider_endpoint(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.chars().any(char::is_control)
+        || trimmed.contains(['?', '#', '\\'])
+    {
+        return false;
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    true
+}
+
 fn parse_agent_providers_file(root: &Value) -> Option<HashMap<String, CachedAgentProviderConfig>> {
     let obj = root.as_object()?;
     if obj.get("version").and_then(Value::as_u64) != Some(1) {
@@ -172,25 +258,219 @@ fn parse_agent_providers_file(root: &Value) -> Option<HashMap<String, CachedAgen
         if !is_agent_id(id) {
             continue;
         }
-        let Some(entry) = raw.as_object() else {
-            return None;
+        let entry = raw.as_object()?;
+        let official_disabled = match entry.get("officialDisabled") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => return None,
         };
-        let bindings = entry.get("bindings")?.as_array()?;
-        let has_bindings = bindings.iter().any(|item| {
-            item.as_object()
-                .and_then(|o| o.get("providerId"))
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty())
-        });
-        let official_disabled = entry
-            .get("officialDisabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let raw_bindings = entry.get("bindings")?.as_array()?;
+        if raw_bindings.len() > MAX_PROVIDERS {
+            return None;
+        }
+        let mut bindings = Vec::new();
+        let mut seen_providers = HashSet::new();
+        for item in raw_bindings {
+            let bobj = item.as_object()?;
+            let provider_id = bobj.get("providerId")?.as_str()?;
+            if !is_valid_provider_id(provider_id) {
+                return None;
+            }
+            let convert = match bobj.get("convert") {
+                None | Some(Value::Null) => true,
+                Some(Value::Bool(flag)) => *flag,
+                Some(_) => return None,
+            };
+            let main_model = match bobj.get("mainModel") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(raw_model)) => {
+                    let trimmed = raw_model.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else if is_valid_provider_model_id(trimmed) {
+                        Some(trimmed.to_string())
+                    } else {
+                        None
+                    }
+                }
+                Some(_) => return None,
+            };
+            if seen_providers.insert(provider_id.to_string()) {
+                bindings.push(CachedProviderBinding {
+                    provider_id: provider_id.to_string(),
+                    main_model,
+                    convert,
+                });
+            }
+        }
+        let default_selection = match entry.get("defaultSelection") {
+            None | Some(Value::Null) => None,
+            Some(raw_default) => {
+                let dobj = raw_default.as_object()?;
+                match dobj.get("kind").and_then(Value::as_str)? {
+                    "official" => Some(CachedDefaultSelection::Official),
+                    "provider" => {
+                        let provider_id = dobj.get("providerId")?.as_str()?;
+                        if !is_valid_provider_id(provider_id) {
+                            return None;
+                        }
+                        let model = match dobj.get("model") {
+                            None | Some(Value::Null) => None,
+                            Some(Value::String(raw_model)) => {
+                                let trimmed = raw_model.trim();
+                                if trimmed.is_empty() {
+                                    None
+                                } else if is_valid_provider_model_id(trimmed) {
+                                    Some(trimmed.to_string())
+                                } else {
+                                    return None;
+                                }
+                            }
+                            Some(_) => return None,
+                        };
+                        Some(CachedDefaultSelection::Provider {
+                            provider_id: provider_id.to_string(),
+                            model,
+                        })
+                    }
+                    _ => return None,
+                }
+            }
+        };
+        let has_bindings = !bindings.is_empty();
         out.insert(
             id.clone(),
             CachedAgentProviderConfig {
                 official_disabled,
                 has_bindings,
+                bindings,
+                default_selection,
+            },
+        );
+    }
+    Some(out)
+}
+
+fn parse_providers_file(root: &Value) -> Option<HashMap<String, CachedProviderRecord>> {
+    let obj = root.as_object()?;
+    if obj.get("version").and_then(Value::as_u64) != Some(1) {
+        return None;
+    }
+    if obj.get("partial").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let list = obj.get("providers")?.as_array()?;
+    if list.len() > MAX_PROVIDERS {
+        return None;
+    }
+    let mut out = HashMap::new();
+    for raw in list {
+        let pobj = raw.as_object()?;
+        let id = pobj.get("id")?.as_str()?;
+        if !is_valid_provider_id(id) || out.contains_key(id) {
+            return None;
+        }
+        let disabled = match pobj.get("disabled") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => return None,
+        };
+        let models_picked = match pobj.get("modelsPicked") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => return None,
+        };
+        let raw_endpoints = pobj.get("endpoints")?.as_object()?;
+        let mut endpoints = HashMap::new();
+        for (proto, url_val) in raw_endpoints {
+            if !PROVIDER_PROTOCOLS.contains(&proto.as_str()) {
+                continue;
+            }
+            match url_val {
+                Value::Null => {}
+                Value::String(url) => {
+                    let trimmed = url.trim();
+                    if !trimmed.is_empty() {
+                        if !is_valid_provider_endpoint(trimmed) {
+                            return None;
+                        }
+                        endpoints.insert(proto.clone(), trimmed.to_string());
+                    }
+                }
+                _ => return None,
+            }
+        }
+        let raw_models = pobj.get("models")?.as_array()?;
+        let mut models = Vec::new();
+        let mut seen_models = HashSet::new();
+        for item in raw_models.iter().take(MAX_PROVIDER_MODELS) {
+            let Some(mobj) = item.as_object() else {
+                continue;
+            };
+            let Some(mid) = mobj
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| is_valid_provider_model_id(s))
+            else {
+                continue;
+            };
+            if !seen_models.insert(mid.to_string()) {
+                continue;
+            }
+            let name = mobj
+                .get("name")
+                .and_then(Value::as_str)
+                .and_then(|s| safe_text(s, 128))
+                .filter(|s| !s.contains("://"))
+                .unwrap_or_else(|| mid.to_string());
+            let enabled = mobj
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let recommended = mobj
+                .get("recommended")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let missing_upstream = mobj
+                .get("missingUpstream")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let protocols = mobj
+                .get("protocols")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .filter(|p| PROVIDER_PROTOCOLS.contains(p))
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            models.push(CachedProviderModel {
+                id: mid.to_string(),
+                name,
+                enabled,
+                recommended,
+                missing_upstream,
+                protocols,
+            });
+        }
+        let name = pobj
+            .get("name")
+            .and_then(Value::as_str)
+            .and_then(|s| safe_text(s, 128))
+            .filter(|s| !s.contains("://"))
+            .unwrap_or_else(|| id.to_string());
+        out.insert(
+            id.to_string(),
+            CachedProviderRecord {
+                id: id.to_string(),
+                name,
+                disabled,
+                models_picked,
+                endpoints,
+                models,
             },
         );
     }
@@ -766,17 +1046,17 @@ pub(crate) fn path_key(path: &Path, is_windows: bool) -> Option<String> {
     }
 }
 
-/// Returns `Ok(true)` when the agent requires a custom proxy managed by the host service,
-/// `Err("needs_host")` when proxy configuration is malformed, and `Ok(false)` otherwise.
+/// Returns `Ok(true)` when the agent uses a custom proxy, `Err("invalid_proxy")`
+/// when agent or inherited global proxy configuration is malformed, and `Ok(false)` otherwise.
 pub(crate) fn is_custom_proxy_configured(
     root: &Value,
     agent_proxy: Option<&Value>,
 ) -> Result<bool, &'static str> {
-    let sanitized = sanitize_agent_proxy(agent_proxy).ok_or("needs_host")?;
+    let sanitized = sanitize_agent_proxy(agent_proxy).ok_or("invalid_proxy")?;
     let mode = sanitized
         .get("mode")
         .and_then(Value::as_str)
-        .ok_or("needs_host")?;
+        .ok_or("invalid_proxy")?;
     if mode == "custom" {
         return Ok(true);
     }
@@ -784,12 +1064,239 @@ pub(crate) fn is_custom_proxy_configured(
         && let Some(global_proxy) = root.get("proxy")
         && !global_proxy.is_null()
     {
-        let global_obj = global_proxy.as_object().ok_or("needs_host")?;
-        if global_obj.get("mode").and_then(Value::as_str) == Some("custom") {
+        let sanitized_global = sanitize_agent_proxy(Some(global_proxy)).ok_or("invalid_proxy")?;
+        if sanitized_global.get("mode").and_then(Value::as_str) == Some("custom") {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ProjectedProviderModels {
+    pub(crate) choices: Vec<Value>,
+    pub(crate) default_model: Option<String>,
+    pub(crate) resolved_bindings: usize,
+    pub(crate) default_provider_missing: bool,
+}
+
+fn harness_supported_protocols(harness_id: &str) -> &'static [&'static str] {
+    match harness_id {
+        "claude-code" => &["anthropic"],
+        "codex" | "muse" => &["responses"],
+        "opencode" | "pi" | "kilo" => &["anthropic", "chat", "responses"],
+        "deepseek" | "fast-agent" | "codewhale" | "mistral-vibe" | "zcode" | "copilot" | "grok" => {
+            &["chat", "responses", "anthropic"]
+        }
+        "gemini" => &["gemini"],
+        "goose" | "junie" | "vtcode" | "qoder" | "qoder-cn" | "dimcode" | "kimchi" | "trae"
+        | "cline" | "qwen" => &["chat", "responses", "anthropic", "gemini"],
+        "deepagents" => &["anthropic", "responses"],
+        "poolside" | "dirac" | "sigit" | "glm" | "minion" | "crow-cli" => &["chat"],
+        "codebuddy" | "hermes" => &["chat", "responses"],
+        "omp" | "minimax" | "kimi" => &["anthropic", "chat", "responses", "gemini"],
+        "antigravity" => &["gemini", "chat"],
+        "stakpak" => &["anthropic", "chat"],
+        "droid" => &["anthropic", "responses", "chat"],
+        _ => &[],
+    }
+}
+
+fn provider_route_available(
+    harness_id: &str,
+    provider: &CachedProviderRecord,
+    convert: bool,
+    model_id: Option<&str>,
+    model_protocols: &[String],
+) -> bool {
+    let mut supported = harness_supported_protocols(harness_id);
+    if harness_id == "stakpak"
+        && let Some(id) = model_id
+    {
+        supported = if id.starts_with("anthropic/") || id.contains("claude") {
+            &["anthropic"]
+        } else if id.starts_with("openai/") || id.contains("gpt") {
+            &["chat"]
+        } else {
+            &[]
+        };
+    }
+    if supported.is_empty() {
+        return false;
+    }
+    let available = |proto: &str| {
+        provider.endpoints.contains_key(proto)
+            && (model_protocols.is_empty() || model_protocols.iter().any(|p| p == proto))
+    };
+    if supported.iter().any(|&proto| available(proto)) {
+        return true;
+    }
+    if !PROVIDER_PROTOCOLS.iter().any(|&proto| available(proto)) {
+        return false;
+    }
+    if matches!(harness_id, "opencode" | "pi" | "deepseek") {
+        return false;
+    }
+    convert
+}
+
+fn offered_provider_models(provider: &CachedProviderRecord) -> Vec<&CachedProviderModel> {
+    if provider.disabled {
+        return Vec::new();
+    }
+    let available: Vec<&CachedProviderModel> = provider
+        .models
+        .iter()
+        .filter(|m| !m.missing_upstream)
+        .collect();
+    let enabled: Vec<&CachedProviderModel> =
+        available.iter().copied().filter(|m| m.enabled).collect();
+    if !enabled.is_empty() || provider.models_picked {
+        enabled
+    } else {
+        available
+    }
+}
+
+fn preferred_provider_model_id<'a>(offered: &[&'a CachedProviderModel]) -> Option<&'a str> {
+    offered
+        .iter()
+        .find(|m| m.recommended)
+        .or_else(|| offered.first())
+        .map(|m| m.id.as_str())
+}
+
+/// Projects credential-free custom provider-bound model choices (`kettu-provider:<id>/<model>`)
+/// for either the `LiveAgent` wire frame or `settings.agentsOverview`, skipping stale/disabled
+/// provider records without ever re-enabling or switching to the official account.
+pub(crate) fn project_provider_models(
+    harness_id: &str,
+    config: &CachedAgentProviderConfig,
+    records: &HashMap<String, CachedProviderRecord>,
+    for_overview: bool,
+) -> ProjectedProviderModels {
+    let mut out = ProjectedProviderModels::default();
+    let supports_providers = find_harness(harness_id)
+        .is_some_and(|spec| spec.supports_model_providers)
+        && !harness_supported_protocols(harness_id).is_empty();
+    if !supports_providers {
+        if matches!(
+            config.default_selection,
+            Some(CachedDefaultSelection::Provider { .. })
+        ) {
+            out.default_provider_missing = true;
+        }
+        return out;
+    }
+
+    let mut seen = HashSet::new();
+    let mut fallback_default: Option<String> = None;
+
+    for binding in &config.bindings {
+        let Some(provider) = records.get(&binding.provider_id) else {
+            continue;
+        };
+        out.resolved_bindings += 1;
+        if provider.disabled
+            || !provider_route_available(harness_id, provider, binding.convert, None, &[])
+        {
+            continue;
+        }
+        let offered = offered_provider_models(provider);
+        let cleared = provider.models_picked && !provider.models.is_empty() && offered.is_empty();
+        if cleared {
+            continue;
+        }
+        let preferred_id = preferred_provider_model_id(&offered);
+        let source = provider.name.as_str();
+
+        let mut candidates: Vec<(String, String, &[String])> = Vec::new();
+        if !offered.is_empty() {
+            for model in &offered {
+                candidates.push((
+                    model.id.clone(),
+                    model.name.clone(),
+                    model.protocols.as_slice(),
+                ));
+            }
+        } else if let Some(main) = binding.main_model.as_deref() {
+            candidates.push((main.to_string(), main.to_string(), &[]));
+        }
+
+        for (model_id, display_name, protocols) in candidates {
+            if !provider_route_available(
+                harness_id,
+                provider,
+                binding.convert,
+                Some(&model_id),
+                protocols,
+            ) {
+                continue;
+            }
+            let encoded = format!("{PROVIDER_MODEL_PREFIX}{}/{model_id}", provider.id);
+            if !valid_id(&encoded) || !seen.insert(encoded.clone()) {
+                continue;
+            }
+
+            if let Some(CachedDefaultSelection::Provider {
+                provider_id: def_pid,
+                model: def_model,
+            }) = &config.default_selection
+                && def_pid == &provider.id
+            {
+                let wanted = def_model
+                    .as_deref()
+                    .or(binding.main_model.as_deref())
+                    .or(preferred_id);
+                if wanted == Some(model_id.as_str()) {
+                    out.default_model = Some(encoded.clone());
+                }
+            }
+
+            if fallback_default.is_none() {
+                let wanted = binding.main_model.as_deref().or(preferred_id);
+                if wanted == Some(model_id.as_str()) {
+                    fallback_default = Some(encoded.clone());
+                }
+            }
+
+            let choice = if for_overview {
+                json!({
+                    "id": encoded,
+                    "name": display_name,
+                    "group": source,
+                    "provider": true,
+                })
+            } else {
+                json!({
+                    "id": encoded,
+                    "name": display_name,
+                    "origin": {
+                        "source": source,
+                        "upstream": model_id,
+                    },
+                })
+            };
+            out.choices.push(choice);
+        }
+    }
+
+    if matches!(
+        config.default_selection,
+        Some(CachedDefaultSelection::Provider { .. })
+    ) && out.default_model.is_none()
+    {
+        out.default_provider_missing = true;
+    } else if config.official_disabled && out.default_model.is_none() {
+        out.default_model = fallback_default.or_else(|| {
+            out.choices
+                .first()
+                .and_then(|c| c.get("id").and_then(Value::as_str))
+                .map(ToString::to_string)
+        });
+    }
+
+    out
 }
 
 /// Projects safe `WireSettingsChoice` entries for `settings.agentsOverview`.
@@ -1207,5 +1714,267 @@ pub(crate) fn sanitize_agent_proxy(raw: Option<&Value>) -> Option<Value> {
             }))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static CACHE_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempProfile {
+        path: PathBuf,
+    }
+
+    impl TempProfile {
+        fn new(label: &str) -> Self {
+            let id = CACHE_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "kettu-agents-cache-test-{}-{}-{}",
+                std::process::id(),
+                label,
+                id
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp profile");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+
+        fn write(&self, rel: &str, body: &str) {
+            let full = self.path.join(rel);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).expect("create parent dirs");
+            }
+            std::fs::write(full, body).expect("write state file");
+        }
+    }
+
+    impl Drop for TempProfile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn corrupt_or_malformed_provider_state_files_fail_closed() {
+        let dir = TempProfile::new("bad-providers");
+
+        dir.write("state/agent-providers.json", "{not-json");
+        assert_eq!(
+            load_profile_cache(dir.path()).unwrap_err(),
+            "invalid_provider_state"
+        );
+
+        // Non-boolean officialDisabled must never silently enable the official account.
+        dir.write(
+            "state/agent-providers.json",
+            &json!({
+                "version": 1,
+                "agents": {
+                    "codex": {
+                        "officialDisabled": "true",
+                        "bindings": []
+                    }
+                }
+            })
+            .to_string(),
+        );
+        assert_eq!(
+            load_profile_cache(dir.path()).unwrap_err(),
+            "invalid_provider_state"
+        );
+
+        // Malformed defaultSelection must fail closed.
+        dir.write(
+            "state/agent-providers.json",
+            &json!({
+                "version": 1,
+                "agents": {
+                    "codex": {
+                        "officialDisabled": false,
+                        "defaultSelection": { "kind": "unknown" },
+                        "bindings": []
+                    }
+                }
+            })
+            .to_string(),
+        );
+        assert_eq!(
+            load_profile_cache(dir.path()).unwrap_err(),
+            "invalid_provider_state"
+        );
+
+        // Valid agent-providers.json paired with partial/corrupt providers.json fails closed.
+        dir.write(
+            "state/agent-providers.json",
+            &json!({ "version": 1, "agents": {} }).to_string(),
+        );
+        dir.write(
+            "state/providers.json",
+            &json!({ "version": 1, "partial": true, "providers": [] }).to_string(),
+        );
+        assert_eq!(
+            load_profile_cache(dir.path()).unwrap_err(),
+            "invalid_provider_state"
+        );
+    }
+
+    #[test]
+    fn projects_custom_provider_models_and_flags_missing_provider_default() {
+        let dir = TempProfile::new("provider-projection");
+        dir.write(
+            "state/providers.json",
+            &json!({
+                "version": 1,
+                "providers": [
+                    {
+                        "id": "relay",
+                        "name": "Relay Gateway",
+                        "disabled": false,
+                        "modelsPicked": true,
+                        "endpoints": {
+                            "responses": "https://relay.example.test/v1"
+                        },
+                        "models": [
+                            { "id": "m-off", "name": "Disabled Model", "enabled": false },
+                            { "id": "m-missing", "name": "Missing", "enabled": true, "missingUpstream": true },
+                            { "id": "m-main", "name": "Main Model", "enabled": true, "recommended": true },
+                            { "id": "sk-1234567890abcdef123456", "name": "Leaked", "enabled": true }
+                        ]
+                    },
+                    {
+                        "id": "disabled_p",
+                        "name": "Disabled Provider",
+                        "disabled": true,
+                        "endpoints": { "responses": "https://disabled.example.test/v1" },
+                        "models": [
+                            { "id": "m-disabled", "name": "Should Not Show", "enabled": true }
+                        ]
+                    }
+                ]
+            })
+            .to_string(),
+        );
+        dir.write(
+            "state/agent-providers.json",
+            &json!({
+                "version": 1,
+                "agents": {
+                    "codex": {
+                        "officialDisabled": true,
+                        "defaultSelection": {
+                            "kind": "provider",
+                            "providerId": "relay",
+                            "model": "m-main"
+                        },
+                        "bindings": [
+                            { "providerId": "stale_missing" },
+                            { "providerId": "disabled_p" },
+                            { "providerId": "relay", "mainModel": "m-main" }
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        );
+
+        let cache = load_profile_cache(dir.path()).expect("valid provider state loads");
+        let cfg = cache.providers.get("codex").expect("codex binding config");
+        let live = project_provider_models("codex", cfg, &cache.provider_records, false);
+        assert_eq!(live.resolved_bindings, 2);
+        assert!(!live.default_provider_missing);
+        assert_eq!(
+            live.default_model.as_deref(),
+            Some("kettu-provider:relay/m-main")
+        );
+        assert_eq!(live.choices.len(), 1);
+        assert_eq!(
+            live.choices[0],
+            json!({
+                "id": "kettu-provider:relay/m-main",
+                "name": "Main Model",
+                "origin": {
+                    "source": "Relay Gateway",
+                    "upstream": "m-main"
+                }
+            })
+        );
+
+        let ov = project_provider_models("codex", cfg, &cache.provider_records, true);
+        assert_eq!(
+            ov.choices,
+            vec![json!({
+                "id": "kettu-provider:relay/m-main",
+                "name": "Main Model",
+                "group": "Relay Gateway",
+                "provider": true
+            })]
+        );
+
+        // Selecting a disabled provider as default flags default_provider_missing.
+        let missing_def = CachedAgentProviderConfig {
+            official_disabled: false,
+            has_bindings: true,
+            bindings: vec![CachedProviderBinding {
+                provider_id: "disabled_p".to_string(),
+                main_model: None,
+                convert: true,
+            }],
+            default_selection: Some(CachedDefaultSelection::Provider {
+                provider_id: "disabled_p".to_string(),
+                model: None,
+            }),
+        };
+        let proj_missing =
+            project_provider_models("codex", &missing_def, &cache.provider_records, false);
+        assert!(proj_missing.default_provider_missing);
+        assert!(proj_missing.choices.is_empty());
+    }
+
+    #[test]
+    fn custom_proxy_check_validates_agent_and_inherited_global_proxy() {
+        let custom_agent = json!({
+            "mode": "custom",
+            "url": "http://proxy.example.test:8080",
+            "noProxy": "localhost"
+        });
+        assert_eq!(
+            is_custom_proxy_configured(&json!({}), Some(&custom_agent)),
+            Ok(true)
+        );
+
+        let follow_root = json!({
+            "proxy": {
+                "mode": "custom",
+                "url": "http://global.example.test:3128",
+                "noProxy": ""
+            }
+        });
+        assert_eq!(is_custom_proxy_configured(&follow_root, None), Ok(true));
+
+        let bad_global = json!({
+            "proxy": {
+                "mode": "custom",
+                "url": "socks5://user:pass@127.0.0.1:1080",
+                "noProxy": ""
+            }
+        });
+        assert_eq!(
+            is_custom_proxy_configured(&bad_global, None),
+            Err("invalid_proxy")
+        );
+
+        let bad_agent = json!({ "mode": "bogus" });
+        assert_eq!(
+            is_custom_proxy_configured(&json!({}), Some(&bad_agent)),
+            Err("invalid_proxy")
+        );
     }
 }

@@ -1,6 +1,6 @@
 //! Explicit live quota refresh for external HTTP providers (`GET /v1/kettu/quotas`) and
 //! installed CLIs (`codex app-server`, `agy usage --json`) with scoped vault reads, N-to-1
-//! reconciliation, backoff, and delegation before side effects.
+//! reconciliation, proxy support, and backoff.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use reqwest::blocking::Client;
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
-use reqwest::{Url, redirect::Policy};
+use reqwest::{NoProxy, Proxy, Url, redirect::Policy};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -25,16 +25,17 @@ use crate::desktop::account::vault::{
     CredentialCipher, SecretBytes, SystemCredentialCipher, zero_bytes,
 };
 use crate::desktop::agents::{
-    self, catalog::CODEX_MIN_VERSION, has_legacy_unmigrated_state,
-    parse_settings as parse_agent_settings, registered_agents as registered_agent_map,
+    self, catalog::CODEX_MIN_VERSION, parse_settings as parse_agent_settings,
+    registered_agents as registered_agent_map,
 };
+use crate::desktop::runtime::{Environment, apply_environment};
 
 use super::super::prefs::{has_forbidden_chars, is_valid_source_key, read_quota_prefs};
 use super::super::profile_meta::{
     ProfileMeta, WirePlanAmount, WirePlanBalance, WirePlanCard, WirePlanLimit,
     default_harness_name, safe_display_label,
 };
-use super::super::{NEEDS_HOST, harness_of, is_real_agent, is_symlink_or_reparse, parse_settings};
+use super::super::{harness_of, is_real_agent, is_symlink_or_reparse, parse_settings};
 
 const MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_KEYS_BYTES: u64 = 8 * 1024 * 1024;
@@ -60,28 +61,6 @@ fn f_at(v: &Value, k: &str) -> Option<f64> {
 }
 fn b_at(v: &Value, k: &str) -> bool {
     v.get(k).and_then(Value::as_bool) == Some(true)
-}
-fn is_host_limit_harness(h: &str) -> bool {
-    matches!(
-        h,
-        "claude-code"
-            | "opencode"
-            | "deepseek"
-            | "grok"
-            | "mistral-vibe"
-            | "copilot"
-            | "qoder"
-            | "qoder-cn"
-            | "kilo"
-            | "auggie"
-            | "cursor"
-            | "codebuddy"
-            | "kimi"
-            | "minimax"
-            | "glm"
-            | "zcode"
-            | "gemini"
-    )
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -254,7 +233,12 @@ fn refresh_external_quotas_with(
     cipher: &dyn CredentialCipher,
 ) -> Result<Value, &'static str> {
     let parsed = parse_settings(raw)?;
-    check_global_proxy(raw)?;
+    let global_proxy = resolve_global_proxy(raw, cipher)?;
+    if let Some((ref proxy_url, _)) = global_proxy
+        && proxy_url.as_str().ok().is_some_and(is_socks_proxy_url)
+    {
+        return Err("unsupported_op");
+    }
     let meta = ProfileMeta::load(profile, &parsed)?;
     let providers = load_quota_providers(profile)?;
     let targets = match source_key {
@@ -267,13 +251,21 @@ fn refresh_external_quotas_with(
                 .cloned()
                 .collect();
             if m.is_empty() {
-                return Err(NEEDS_HOST);
+                return Err("not_found");
             }
             m
         }
     };
     let secrets = load_scoped_secrets(profile, &targets, cipher)?;
-    refresh_external_targets(profile, &providers, &targets, &secrets, force, now);
+    refresh_external_targets(
+        profile,
+        &providers,
+        &targets,
+        &secrets,
+        global_proxy.as_ref(),
+        force,
+        now,
+    );
     let (limits, external_quotas) = cached_reconciled_quotas(profile, &meta);
     Ok(
         json!({ "action": "externalQuotas", "limits": limits, "externalQuotas": external_quotas, "quotaPrefs": read_quota_prefs(profile), "agentNames": meta.agent_names() }),
@@ -300,14 +292,8 @@ fn refresh_limits_with(
     cli_override: Option<CliProbeFn<'_>>,
 ) -> Result<Value, &'static str> {
     let parsed = parse_settings(raw)?;
-    let a_set = parse_agent_settings(raw).map_err(|_| NEEDS_HOST)?;
-    if !a_set.has_agents_key
-        || a_set.needs_host_for_default
-        || has_legacy_unmigrated_state(profile, &a_set)
-    {
-        return Err(NEEDS_HOST);
-    }
-    check_global_proxy(raw)?;
+    let a_set = parse_agent_settings(raw).map_err(|_| "request_failed")?;
+    let global_proxy = resolve_global_proxy(raw, cipher)?;
     let meta = ProfileMeta::load(profile, &parsed)?;
     let prov_flags = read_agent_provider_flags(profile)?;
     let (sign_in_req, _) = read_agents_state(profile)?;
@@ -318,52 +304,117 @@ fn refresh_limits_with(
     } else {
         (Vec::new(), HashMap::new())
     };
+    if agent_id.is_none()
+        && !ext_all.is_empty()
+        && let Some((ref proxy_url, _)) = global_proxy
+        && proxy_url.as_str().ok().is_some_and(is_socks_proxy_url)
+    {
+        return Err("unsupported_op");
+    }
 
-    let reg = registered_agent_map(&a_set);
+    let mut reg: HashMap<String, String> = HashMap::new();
+    if a_set.has_agents_key {
+        for (id, info) in registered_agent_map(&a_set) {
+            reg.insert(id, info.harness_id.to_owned());
+        }
+    } else {
+        for (id, entry) in &parsed.registered_agents {
+            if entry.hidden || entry.uninstalled {
+                continue;
+            }
+            reg.insert(id.clone(), harness_of(id).to_owned());
+        }
+    }
+
     let mut ids: Vec<String> =
         agent_id.map_or_else(|| reg.keys().cloned().collect(), |t| vec![t.into()]);
     ids.sort();
     let mut targets = Vec::new();
     for id in ids {
-        let Some(info) = reg.get(&id) else {
-            if agent_id.is_some() && !matches!(harness_of(&id), "codex" | "antigravity") {
-                return Err(NEEDS_HOST);
+        let Some(harness) = reg.get(&id) else {
+            if agent_id.is_some() {
+                return Err("not_found");
             }
             continue;
         };
         let (off, bound) = prov_flags.get(&id).copied().unwrap_or((false, false));
         if a_set.disabled_agents.contains(&id) || off || sign_in_req.contains(&id) {
+            if agent_id.is_some() {
+                return Err(if off {
+                    "official_account_disabled"
+                } else if sign_in_req.contains(&id) {
+                    "auth_required"
+                } else {
+                    "agent_unavailable"
+                });
+            }
             continue;
         }
-        if bound || agent_proxy_unsupported(raw, a_set.agent_proxies.get(&id)) {
-            return Err(NEEDS_HOST);
+        if bound {
+            if agent_id.is_some() {
+                return Err("provider_account_required");
+            }
+            continue;
         }
-        let h = info.harness_id;
+        let h = harness.as_str();
         if matches!(h, "codex" | "antigravity") {
-            if !info.is_default || info.config_dir.is_some() {
-                return Err(NEEDS_HOST);
-            }
-            if cli_override.is_some() {
-                targets.push((id, h, None));
-            } else {
-                match agents::launch_local(profile, raw, &id, None, None) {
-                    Ok((prog, _)) => targets.push((id, h, Some(prog))),
-                    Err("agent_unavailable") => continue,
-                    Err(_) => return Err(NEEDS_HOST),
+            let eff_proxy = resolve_agent_proxy(
+                raw,
+                a_set.agent_proxies.get(&id),
+                global_proxy.as_ref(),
+                cipher,
+            )?;
+            let launch = if cli_override.is_none() {
+                // Unseal only this CLI's effective proxy. Keep its URL out of persisted settings.
+                let mut adjusted;
+                let settings = if let Some((url, bypass)) = &eff_proxy {
+                    if !raw["agentProxies"].is_null() && !raw["agentProxies"].is_object() {
+                        return Err("invalid_proxy");
+                    }
+                    adjusted = raw.clone();
+                    adjusted["agentProxies"][id.as_str()] = json!({
+                        "mode":"custom","url":url.as_str().map_err(|_| "invalid_proxy")?,
+                        "noProxy":bypass
+                    });
+                    &adjusted
+                } else {
+                    raw
+                };
+                match agents::launch_turn(profile, settings, &id, None, None, None, true) {
+                    Ok(launch) if launch.provider.is_none() => Some(launch),
+                    Ok(_) => {
+                        if agent_id.is_some() {
+                            return Err("provider_account_required");
+                        }
+                        continue;
+                    }
+                    Err("agent_unavailable") if agent_id.is_none() => continue,
+                    Err(err) => return Err(err),
                 }
-            }
-        } else if agent_id.is_some() || is_host_limit_harness(h) {
-            return Err(NEEDS_HOST);
+            } else {
+                None
+            };
+            targets.push((id, h.to_owned(), launch));
+        } else if agent_id.is_some() {
+            return Err("unsupported_op");
         }
     }
 
     if agent_id.is_none() && !ext_all.is_empty() {
-        refresh_external_targets(profile, &ext_all, &ext_all, &ext_secrets, true, now);
+        refresh_external_targets(
+            profile,
+            &ext_all,
+            &ext_all,
+            &ext_secrets,
+            global_proxy.as_ref(),
+            true,
+            now,
+        );
     }
-    for (id, h, prog) in targets {
-        let out = match (cli_override, prog) {
-            (Some(f), _) => f(&id, h, now),
-            (None, Some(p)) => probe_installed_cli(profile, raw, &id, h, &p, now),
+    for (id, h, launch) in targets {
+        let out = match (cli_override, launch) {
+            (Some(f), _) => f(&id, &h, now),
+            (None, Some(launch)) => probe_installed_cli(&h, launch, now),
             _ => CliProbeResult::TransientFailure,
         };
         let mut g = lock_caches();
@@ -382,7 +433,7 @@ fn refresh_limits_with(
                         .agent_names()
                         .get(&id)
                         .cloned()
-                        .or_else(|| default_harness_name(h).map(str::to_owned))
+                        .or_else(|| default_harness_name(&h).map(str::to_owned))
                         .unwrap_or_else(|| id.clone());
                     let old_tier = meta
                         .limits()
@@ -392,7 +443,7 @@ fn refresh_limits_with(
                     WirePlanCard {
                         id: id.clone(),
                         agent_id: id.clone(),
-                        harness_id: h.into(),
+                        harness_id: h.clone(),
                         agent_name: Some(name.clone()),
                         name,
                         tier: tier.or(old_tier),
@@ -407,6 +458,7 @@ fn refresh_limits_with(
                 entry.cli.insert(id, (None, None));
                 entry.updated_at = entry.updated_at.max(now.max(0) as u64);
             }
+            CliProbeResult::TransientFailure if agent_id.is_some() => return Err("request_failed"),
             CliProbeResult::TransientFailure => {}
         }
     }
@@ -461,11 +513,14 @@ impl QuotaProvider {
 fn read_bounded_file(path: &Path, max: u64) -> Result<Option<Vec<u8>>, &'static str> {
     let meta = match fs::symlink_metadata(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(NEEDS_HOST),
+        Err(_) => return Err("request_failed"),
         Ok(m) => m,
     };
-    if is_symlink_or_reparse(&meta) || !meta.is_file() || meta.len() > max {
-        return Err(NEEDS_HOST);
+    if is_symlink_or_reparse(&meta) {
+        return Err("operation_restricted");
+    }
+    if !meta.is_file() || meta.len() > max {
+        return Err("request_failed");
     }
     let mut opts = OpenOptions::new();
     opts.read(true);
@@ -474,29 +529,33 @@ fn read_bounded_file(path: &Path, max: u64) -> Result<Option<Vec<u8>>, &'static 
         use std::os::windows::fs::OpenOptionsExt;
         opts.custom_flags(0x0020_0000);
     }
-    let file = opts.open(path).map_err(|_| NEEDS_HOST)?;
-    let opened = file.metadata().map_err(|_| NEEDS_HOST)?;
-    if is_symlink_or_reparse(&opened) || !opened.is_file() {
-        return Err(NEEDS_HOST);
+    let file = opts.open(path).map_err(|_| "request_failed")?;
+    let opened = file.metadata().map_err(|_| "request_failed")?;
+    if is_symlink_or_reparse(&opened) {
+        return Err("operation_restricted");
+    }
+    if !opened.is_file() {
+        return Err("request_failed");
     }
     let mut buf = Vec::with_capacity((meta.len() as usize).min(65_536));
     file.take(max + 1)
         .read_to_end(&mut buf)
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
     (buf.len() as u64 <= max)
         .then_some(Some(buf))
-        .ok_or(NEEDS_HOST)
+        .ok_or("request_failed")
 }
 
 fn read_state_json(profile: &Path, file: &str) -> Result<Option<Value>, &'static str> {
     if profile.as_os_str().is_empty() {
-        return Err(NEEDS_HOST);
+        return Err("invalid_request");
     }
     for dir in [profile.to_path_buf(), profile.join("state")] {
         match fs::symlink_metadata(&dir) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(NEEDS_HOST),
-            Ok(m) if is_symlink_or_reparse(&m) || !m.is_dir() => return Err(NEEDS_HOST),
+            Err(_) => return Err("request_failed"),
+            Ok(m) if is_symlink_or_reparse(&m) => return Err("operation_restricted"),
+            Ok(m) if !m.is_dir() => return Err("request_failed"),
             Ok(_) => {}
         }
     }
@@ -505,7 +564,7 @@ fn read_state_json(profile: &Path, file: &str) -> Result<Option<Value>, &'static
     };
     serde_json::from_slice(&bytes)
         .map(Some)
-        .map_err(|_| NEEDS_HOST)
+        .map_err(|_| "request_failed")
 }
 
 fn load_quota_providers(profile: &Path) -> Result<Vec<QuotaProvider>, &'static str> {
@@ -513,12 +572,12 @@ fn load_quota_providers(profile: &Path) -> Result<Vec<QuotaProvider>, &'static s
         return Ok(Vec::new());
     };
     if root.get("version").and_then(Value::as_u64) != Some(1) {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     let items = root
         .get("providers")
         .and_then(Value::as_array)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or("request_failed")?;
     let (mut out, mut seen) = (Vec::new(), HashSet::new());
     for p in items {
         let Some(id) = s_at(p, "id") else {
@@ -606,27 +665,27 @@ fn load_scoped_secrets(
     let Some(bytes) = read_bounded_file(&profile.join("market-keys.json"), MAX_KEYS_BYTES)? else {
         return Ok(HashMap::new());
     };
-    let root: Value = serde_json::from_slice(&bytes).map_err(|_| NEEDS_HOST)?;
+    let root: Value = serde_json::from_slice(&bytes).map_err(|_| "request_failed")?;
     if root.get("version").and_then(Value::as_u64) != Some(3) {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     let encrypted = root
         .get("encrypted")
         .and_then(Value::as_bool)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or("request_failed")?;
     let contents: Value = if encrypted {
         if !cipher.available() || cipher.plain_text() {
-            return Err(NEEDS_HOST);
+            return Err("operation_restricted");
         }
         let ct = B64
-            .decode(s_at(&root, "contents").ok_or(NEEDS_HOST)?)
-            .map_err(|_| NEEDS_HOST)?;
-        let mut plain = cipher.decrypt(&ct).map_err(|_| NEEDS_HOST)?;
+            .decode(s_at(&root, "contents").ok_or("request_failed")?)
+            .map_err(|_| "request_failed")?;
+        let mut plain = cipher.decrypt(&ct).map_err(|_| "request_failed")?;
         let parsed = serde_json::from_slice(&plain);
         zero_bytes(&mut plain);
-        parsed.map_err(|_| NEEDS_HOST)?
+        parsed.map_err(|_| "request_failed")?
     } else {
-        root.get("contents").cloned().ok_or(NEEDS_HOST)?
+        root.get("contents").cloned().ok_or("request_failed")?
     };
     let Some(pk) = contents.get("providerKeys").and_then(Value::as_object) else {
         return Ok(HashMap::new());
@@ -704,19 +763,93 @@ fn is_provider_held(p: &QuotaProvider, sec: Option<&ScopedSecret>) -> bool {
     })
 }
 
-fn check_global_proxy(raw: &Value) -> Result<(), &'static str> {
-    match raw.get("proxy").filter(|v| !v.is_null()) {
-        None => Ok(()),
-        Some(p) if s_at(p, "mode") == Some("environment") => Ok(()),
-        _ => Err(NEEDS_HOST),
-    }
+fn is_socks_proxy_url(url: &str) -> bool {
+    let low = url.trim().to_ascii_lowercase();
+    low.starts_with("socks://") || low.starts_with("socks4://") || low.starts_with("socks5://")
 }
-fn agent_proxy_unsupported(raw: &Value, ap: Option<&Value>) -> bool {
-    match ap.filter(|v| !v.is_null()).and_then(|v| s_at(v, "mode")) {
-        Some("environment") => false,
-        None | Some("follow") => check_global_proxy(raw).is_err(),
-        Some(_) => true,
+
+fn decode_proxy_object(
+    obj: &serde_json::Map<String, Value>,
+    cipher: &dyn CredentialCipher,
+) -> Result<Option<(SecretBytes, String)>, &'static str> {
+    if obj.is_empty() {
+        return Ok(None);
     }
+    if let Some(mode) = obj.get("mode").and_then(Value::as_str) {
+        match mode {
+            "environment" | "off" | "direct" | "follow" => return Ok(None),
+            "custom" => {}
+            _ => return Err("request_failed"),
+        }
+    }
+    let no_proxy = obj
+        .get("noProxy")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if let Some(sealed) = obj.get("sealedUrl").and_then(Value::as_str) {
+        if !cipher.available() || cipher.plain_text() {
+            return Err("operation_restricted");
+        }
+        let ct = B64.decode(sealed).map_err(|_| "request_failed")?;
+        let plain = cipher.decrypt(&ct).map_err(|_| "request_failed")?;
+        let secret = SecretBytes::new(plain);
+        let url_str = secret.as_str().map_err(|_| "request_failed")?.trim();
+        if url_str.is_empty() || Url::parse(url_str).is_err() {
+            return Err("request_failed");
+        }
+        return Ok(Some((secret, no_proxy)));
+    }
+    let Some(url_str) = obj.get("url").and_then(Value::as_str).map(str::trim) else {
+        return Err("request_failed");
+    };
+    if url_str.is_empty() || Url::parse(url_str).is_err() {
+        return Err("request_failed");
+    }
+    Ok(Some((
+        SecretBytes::new(url_str.as_bytes().to_vec()),
+        no_proxy,
+    )))
+}
+
+fn resolve_global_proxy(
+    raw: &Value,
+    cipher: &dyn CredentialCipher,
+) -> Result<Option<(SecretBytes, String)>, &'static str> {
+    if let Some(p) = raw.get("proxy").filter(|v| !v.is_null()) {
+        let obj = p.as_object().ok_or("request_failed")?;
+        if let Some(res) = decode_proxy_object(obj, cipher)? {
+            return Ok(Some(res));
+        }
+    }
+    if let Some(p) = raw.get("networkProxy").filter(|v| !v.is_null()) {
+        let obj = p.as_object().ok_or("request_failed")?;
+        return decode_proxy_object(obj, cipher);
+    }
+    Ok(None)
+}
+
+fn clone_proxy_pair(pair: &(SecretBytes, String)) -> (SecretBytes, String) {
+    (SecretBytes::new(pair.0.as_bytes().to_vec()), pair.1.clone())
+}
+
+fn resolve_agent_proxy(
+    raw: &Value,
+    ap: Option<&Value>,
+    global_proxy: Option<&(SecretBytes, String)>,
+    cipher: &dyn CredentialCipher,
+) -> Result<Option<(SecretBytes, String)>, &'static str> {
+    if let Some(val) = ap.filter(|v| !v.is_null()) {
+        let obj = val.as_object().ok_or("request_failed")?;
+        match obj.get("mode").and_then(Value::as_str) {
+            Some("environment" | "direct" | "off") => return Ok(None),
+            Some("follow") => return Ok(global_proxy.map(clone_proxy_pair)),
+            _ => return decode_proxy_object(obj, cipher),
+        }
+    }
+    let _ = raw;
+    Ok(global_proxy.map(clone_proxy_pair))
 }
 fn url_origin(u: &Url) -> Option<String> {
     let host = u.host_str()?;
@@ -798,6 +931,7 @@ fn refresh_external_targets(
     all: &[QuotaProvider],
     targets: &[QuotaProvider],
     secrets: &HashMap<String, ScopedSecret>,
+    proxy: Option<&(SecretBytes, String)>,
     force: bool,
     now: i64,
 ) {
@@ -819,7 +953,9 @@ fn refresh_external_targets(
             continue;
         }
         let res = (!is_provider_held(p, sec))
-            .then(|| resolve_quota_url(p).and_then(|u| fetch_provider_quota(p, sec, &u, now)))
+            .then(|| {
+                resolve_quota_url(p).and_then(|u| fetch_provider_quota(p, sec, proxy, &u, now))
+            })
             .flatten();
         let mut g = lock_caches();
         let cache = g.entry(key.clone()).or_default();
@@ -862,6 +998,7 @@ fn refresh_external_targets(
 fn fetch_provider_quota(
     p: &QuotaProvider,
     sec: Option<&ScopedSecret>,
+    proxy: Option<&(SecretBytes, String)>,
     url: &Url,
     now: i64,
 ) -> Option<(Vec<ExtCard>, Option<u64>)> {
@@ -877,6 +1014,14 @@ fn fetch_provider_quota(
         .timeout(TIMEOUT);
     if loopback {
         b = b.no_proxy();
+    } else if let Some((proxy_url, no_proxy)) = proxy
+        && let Ok(url_str) = proxy_url.as_str()
+    {
+        let mut req_proxy = Proxy::all(url_str).ok()?;
+        if !no_proxy.is_empty() {
+            req_proxy = req_proxy.no_proxy(NoProxy::from_string(no_proxy));
+        }
+        b = b.proxy(req_proxy);
     }
     let mut headers = HeaderMap::new();
     for (k, v) in &p.headers {
@@ -1355,35 +1500,46 @@ enum CliProbeResult {
     TransientFailure,
 }
 
-fn probe_installed_cli(
-    profile: &Path,
-    raw: &Value,
-    id: &str,
-    h: &str,
-    prog: &Path,
-    now: i64,
-) -> CliProbeResult {
+fn quota_args(harness: &str, mut args: Vec<String>) -> Option<Vec<String>> {
+    match harness {
+        "codex" if args.last().is_some_and(|a| a == "app-server") => Some(args),
+        "antigravity" => {
+            let pos = args.iter().position(|a| a == "acp")?;
+            args.splice(pos..=pos, ["usage".to_owned(), "--json".to_owned()]);
+            Some(args)
+        }
+        _ => None,
+    }
+}
+
+fn probe_installed_cli(harness: &str, launch: agents::TurnLaunch, now: i64) -> CliProbeResult {
     let Ok(neutral) = tempfile::Builder::new()
         .prefix("kettu-usage-probe-")
         .tempdir()
     else {
         return CliProbeResult::TransientFailure;
     };
+    let Some(args) = quota_args(harness, launch.args) else {
+        return CliProbeResult::TransientFailure;
+    };
     let dl = Instant::now() + TIMEOUT;
-    match h {
-        "codex" => probe_codex_limits(prog, &["app-server".into()], neutral.path(), &[], now, dl),
-        "antigravity" => match agents::refresh(profile, raw, id, None) {
-            Ok(_) => probe_agy_limits(
-                prog,
-                &["usage".into(), "--json".into()],
-                neutral.path(),
-                &[],
-                now,
-                dl,
-            ),
-            Err("auth_required") => CliProbeResult::SignedOut,
-            Err(_) => CliProbeResult::TransientFailure,
-        },
+    match harness {
+        "codex" => probe_codex_limits(
+            &launch.program,
+            &args,
+            neutral.path(),
+            &launch.environment,
+            now,
+            dl,
+        ),
+        "antigravity" => probe_agy_limits(
+            &launch.program,
+            &args,
+            neutral.path(),
+            &launch.environment,
+            now,
+            dl,
+        ),
         _ => CliProbeResult::TransientFailure,
     }
 }
@@ -1392,7 +1548,7 @@ fn probe_codex_limits(
     prog: &Path,
     args: &[String],
     cwd: &Path,
-    env: &[(String, String)],
+    env: &Environment,
     now: i64,
     dl: Instant,
 ) -> CliProbeResult {
@@ -1677,12 +1833,12 @@ fn probe_agy_limits(
     prog: &Path,
     args: &[String],
     cwd: &Path,
-    env: &[(String, String)],
+    env: &Environment,
     now: i64,
     dl: Instant,
 ) -> CliProbeResult {
-    let mut e = env.to_vec();
-    e.push(("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into()));
+    let mut e = env.clone();
+    e.insert("AGY_CLI_DISABLE_AUTO_UPDATE".into(), Some("true".into()));
     let Ok((stdout, stderr)) = run_bounded_cli(prog, args, cwd, &e, dl) else {
         return CliProbeResult::TransientFailure;
     };
@@ -1848,7 +2004,7 @@ impl GuardedChild {
         prog: &Path,
         args: &[String],
         cwd: &Path,
-        env: &[(String, String)],
+        env: &Environment,
         stdin: Stdio,
         stderr: Stdio,
     ) -> io::Result<Self> {
@@ -1858,9 +2014,7 @@ impl GuardedChild {
             .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(stderr);
-        for (k, v) in env {
-            cmd.env(k, v);
-        }
+        apply_environment(&mut cmd, env);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -1986,7 +2140,7 @@ fn run_bounded_cli(
     prog: &Path,
     args: &[String],
     cwd: &Path,
-    env: &[(String, String)],
+    env: &Environment,
     dl: Instant,
 ) -> io::Result<(String, String)> {
     let mut child = GuardedChild::spawn(prog, args, cwd, env, Stdio::null(), Stdio::piped())?;
@@ -2035,7 +2189,7 @@ fn read_agent_provider_flags(
         return Ok(HashMap::new());
     };
     if root.get("version").and_then(Value::as_u64) != Some(1) {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     Ok(root
         .get("agents")
@@ -2063,12 +2217,12 @@ fn read_agents_state(
         return Ok((HashSet::new(), HashMap::new()));
     };
     if root.get("version").and_then(Value::as_u64) != Some(1) {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     let agents = root
         .get("agents")
         .and_then(Value::as_object)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or("request_failed")?;
     let (mut req, mut hashes) = (HashSet::new(), HashMap::new());
     for (id, v) in agents.iter().filter(|(id, _)| is_real_agent(id)) {
         if s_at(v, "signIn") == Some("required") {
@@ -2610,7 +2764,7 @@ mod tests {
                 now,
                 &cipher_on
             ),
-            Err(NEEDS_HOST)
+            Err("not_found")
         );
         profile.write_json("state/providers.json", &json!({
             "version": 1,
@@ -2631,19 +2785,29 @@ mod tests {
                 now,
                 &cipher_off
             ),
-            Err(NEEDS_HOST)
+            Err("operation_restricted")
         );
         assert_eq!(
             refresh_external_quotas_with(
                 profile.path(),
-                &json!({ "version": 1, "proxy": { "mode": "custom", "url": "http://127.0.0.1:8080" } }),
+                &json!({ "version": 1, "proxy": { "mode": "custom", "url": "socks5://127.0.0.1:1080" } }),
                 Some("provider:p1"),
                 true,
                 now,
                 &cipher_on
             ),
-            Err(NEEDS_HOST)
+            Err("unsupported_op")
         );
+        let with_http_proxy = refresh_external_quotas_with(
+            profile.path(),
+            &json!({ "version": 1, "proxy": { "mode": "custom", "url": "http://127.0.0.1:8080" } }),
+            Some("provider:p1"),
+            true,
+            now,
+            &cipher_on,
+        )
+        .expect("custom http proxy runs natively");
+        assert_eq!(with_http_proxy["action"], "externalQuotas");
 
         let called = Arc::new(AtomicUsize::new(0));
         let called_c = Arc::clone(&called);
@@ -2656,25 +2820,38 @@ mod tests {
             refresh_limits_with(
                 profile.path(),
                 &settings,
-                None,
-                now,
-                &cipher_on,
-                Some(&stub)
-            ),
-            Err(NEEDS_HOST)
-        );
-        assert_eq!(
-            refresh_limits_with(
-                profile.path(),
-                &settings,
                 Some("claude-code"),
                 now,
                 &cipher_on,
                 Some(&stub)
             ),
-            Err(NEEDS_HOST)
+            Err("unsupported_op")
+        );
+        assert_eq!(
+            refresh_limits_with(
+                profile.path(),
+                &settings,
+                Some("gemini"),
+                now,
+                &cipher_on,
+                Some(&stub)
+            ),
+            Err("not_found")
         );
         assert_eq!(called.load(Ordering::SeqCst), 0);
+
+        // Full refresh probes supported CLIs and skips unsupported harnesses cleanly.
+        let all_reply = refresh_limits_with(
+            profile.path(),
+            &settings,
+            None,
+            now,
+            &cipher_on,
+            Some(&stub),
+        )
+        .expect("all refresh succeeds for supported CLIs");
+        assert_eq!(all_reply["action"], "limits");
+        assert_eq!(called.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -2735,6 +2912,16 @@ mod tests {
     }
 
     #[test]
+    fn quota_probe_preserves_the_config_dir_and_executable_prefix() {
+        let args = ["shim.js", "acp", "--gemini-dir", "isolated"].map(str::to_owned);
+        assert_eq!(
+            quota_args("antigravity", args.to_vec()).unwrap(),
+            ["shim.js", "usage", "--json", "--gemini-dir", "isolated"]
+        );
+        assert_eq!(quota_args("antigravity", Vec::new()), None);
+    }
+
+    #[test]
     fn subprocess_codex_and_agy_probes_parse_live_replies_and_enforce_deadlines() {
         let profile = TestProfile::new("subproc");
         let now = 1_800_000_000_000i64;
@@ -2750,7 +2937,7 @@ mod tests {
             &exe,
             &args,
             profile.path(),
-            &[("KETTU_USAGE_LIVE_STUB".into(), "codex_ok".into())],
+            &Environment::from([("KETTU_USAGE_LIVE_STUB".into(), Some("codex_ok".into()))]),
             now,
             Instant::now() + Duration::from_secs(5),
         ) {
@@ -2773,7 +2960,10 @@ mod tests {
                 &exe,
                 &args,
                 profile.path(),
-                &[("KETTU_USAGE_LIVE_STUB".into(), "codex_signed_out".into())],
+                &Environment::from([(
+                    "KETTU_USAGE_LIVE_STUB".into(),
+                    Some("codex_signed_out".into())
+                )]),
                 now,
                 Instant::now() + Duration::from_secs(5)
             ),
@@ -2812,7 +3002,7 @@ mod tests {
             &echo,
             &echo_args,
             profile.path(),
-            &[("KETTU_USAGE_LIVE_STUB".into(), usage.to_string())],
+            &Environment::from([("KETTU_USAGE_LIVE_STUB".into(), Some(usage.to_string()))]),
             now,
             Instant::now() + Duration::from_secs(5),
         ) {
@@ -2833,10 +3023,10 @@ mod tests {
                 &echo,
                 &echo_args,
                 profile.path(),
-                &[(
+                &Environment::from([(
                     "KETTU_USAGE_LIVE_STUB".into(),
-                    "Authentication required. Please sign in to view account usage.".into()
-                )],
+                    Some("Authentication required. Please sign in to view account usage.".into())
+                )]),
                 now,
                 Instant::now() + Duration::from_secs(5)
             ),
@@ -2849,7 +3039,7 @@ mod tests {
                 &exe,
                 &args,
                 profile.path(),
-                &[("KETTU_USAGE_LIVE_STUB".into(), "hang".into())],
+                &Environment::from([("KETTU_USAGE_LIVE_STUB".into(), Some("hang".into()))]),
                 now,
                 Instant::now() + Duration::from_millis(250)
             ),

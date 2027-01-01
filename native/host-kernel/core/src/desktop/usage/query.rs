@@ -30,8 +30,8 @@ use super::time_ranges::{
     hour_starts_with, is_one_local_day_with, local_offset, now_ms, range_of_with,
 };
 use super::{
-    LOG_READERS, NEEDS_HOST, ParsedSettings, QUARTER_MS, UsageStatsSummary, harness_of,
-    is_real_agent, locate_usage_db, open_readonly_db, parse_settings, query_stats, read_strict_i64,
+    LOG_READERS, ParsedSettings, QUARTER_MS, UsageStatsSummary, harness_of, is_real_agent,
+    locate_usage_db, open_readonly_db, parse_settings, query_stats, read_strict_i64,
     read_strict_non_neg_f64, read_strict_non_neg_u64, read_strict_text,
 };
 
@@ -118,35 +118,41 @@ impl WireTokenParts {
         row: &BucketMetrics,
         use_model_turns: bool,
     ) -> Result<(), &'static str> {
-        self.input = self.input.checked_add(row.input).ok_or(NEEDS_HOST)?;
-        self.output = self.output.checked_add(row.output).ok_or(NEEDS_HOST)?;
+        self.input = self.input.checked_add(row.input).ok_or("request_failed")?;
+        self.output = self
+            .output
+            .checked_add(row.output)
+            .ok_or("request_failed")?;
         self.reasoning = self
             .reasoning
             .checked_add(row.reasoning)
-            .ok_or(NEEDS_HOST)?;
+            .ok_or("request_failed")?;
         self.cache_read = self
             .cache_read
             .checked_add(row.cache_read)
-            .ok_or(NEEDS_HOST)?;
+            .ok_or("request_failed")?;
         self.cache_write = self
             .cache_write
             .checked_add(row.cache_write)
-            .ok_or(NEEDS_HOST)?;
-        self.requests = self.requests.checked_add(row.requests).ok_or(NEEDS_HOST)?;
+            .ok_or("request_failed")?;
+        self.requests = self
+            .requests
+            .checked_add(row.requests)
+            .ok_or("request_failed")?;
         self.unknown_requests = self
             .unknown_requests
             .checked_add(row.unknown_requests)
-            .ok_or(NEEDS_HOST)?;
+            .ok_or("request_failed")?;
         let turns_add = if use_model_turns {
             row.model_turns
         } else {
             row.turns
         };
-        self.turns = self.turns.checked_add(turns_add).ok_or(NEEDS_HOST)?;
+        self.turns = self.turns.checked_add(turns_add).ok_or("request_failed")?;
         self.unpriced_tokens = self
             .unpriced_tokens
             .checked_add(row.unpriced_tokens)
-            .ok_or(NEEDS_HOST)?;
+            .ok_or("request_failed")?;
         self.cache_saved += row.cache_saved;
         if let Some(c) = row.cost {
             self.cost = Some(self.cost.unwrap_or(0.0) + c);
@@ -158,7 +164,7 @@ impl WireTokenParts {
         if let Some(c) = self.cost
             && (!c.is_finite() || c < 0.0)
         {
-            return Err(NEEDS_HOST);
+            return Err("request_failed");
         }
         if !self.cache_saved.is_finite() || self.cache_saved < 0.0 {
             self.cache_saved = 0.0;
@@ -988,9 +994,9 @@ fn validate_project_filter(
     if let Some(conn) = conn {
         let mut stmt = conn
             .prepare("SELECT DISTINCT project FROM buckets WHERE project != ''")
-            .map_err(|_| NEEDS_HOST)?;
-        let mut rows = stmt.query([]).map_err(|_| NEEDS_HOST)?;
-        while let Some(row) = rows.next().map_err(|_| NEEDS_HOST)? {
+            .map_err(|_| "request_failed")?;
+        let mut rows = stmt.query([]).map_err(|_| "request_failed")?;
+        while let Some(row) = rows.next().map_err(|_| "request_failed")? {
             let stored = read_strict_text(row, 0)?;
             if !stored.starts_with("plugin:") && meta.is_scratch(stored) {
                 continue;
@@ -1410,17 +1416,17 @@ where
                  WHERE quarter >= ?1 AND quarter < ?2 \
                  ORDER BY quarter",
             )
-            .map_err(|_| NEEDS_HOST)?;
+            .map_err(|_| "request_failed")?;
         let mut rows = stmt
             .query(params![scan_from_q, scan_to_q])
-            .map_err(|_| NEEDS_HOST)?;
+            .map_err(|_| "request_failed")?;
 
         let mut day_cursor = 0usize;
         let mut hour_cursor = 0usize;
         let mut recent_cursor = 0usize;
         let mut clock_cursor = 0usize;
 
-        while let Some(row) = rows.next().map_err(|_| NEEDS_HOST)? {
+        while let Some(row) = rows.next().map_err(|_| "request_failed")? {
             let quarter = read_strict_i64(row, 0)?;
             let source = read_strict_text(row, 1)?;
             let agent_id = read_strict_text(row, 2)?;
@@ -1441,7 +1447,7 @@ where
             let project_raw = read_strict_text(row, 4)?;
             let reported = read_strict_i64(row, 5)?;
             if reported != 0 && reported != 1 {
-                return Err(NEEDS_HOST);
+                return Err("request_failed");
             }
             let row_count = read_strict_non_neg_u64(row, 6)?;
             let input = read_strict_non_neg_u64(row, 7)?;
@@ -1451,7 +1457,7 @@ where
             let cache_write = read_strict_non_neg_u64(row, 11)?;
             let cache_write_1h = read_strict_non_neg_u64(row, 12)?;
             if cache_write_1h > cache_write {
-                return Err(NEEDS_HOST);
+                return Err("request_failed");
             }
             let turns = read_strict_non_neg_u64(row, 13)?;
             let row_cost = read_strict_non_neg_f64(row, 14)?;
@@ -1471,7 +1477,7 @@ where
                 .and_then(|v| v.checked_add(reasoning))
                 .and_then(|v| v.checked_add(cache_read))
                 .and_then(|v| v.checked_add(cache_write))
-                .ok_or(NEEDS_HOST)?;
+                .ok_or("request_failed")?;
 
             let cost = if reported == 1 {
                 Some(row_cost)
@@ -1486,7 +1492,7 @@ where
                     + (write_5m as f64) * entry.cache_write
                     + (cache_write_1h as f64) * hour_price;
                 if !est.is_finite() || est < 0.0 {
-                    return Err(NEEDS_HOST);
+                    return Err("request_failed");
                 }
                 Some(est)
             } else {
@@ -1653,5 +1659,5 @@ where
         agent_names: meta.agent_names().clone(),
     };
 
-    serde_json::to_value(snapshot).map_err(|_| NEEDS_HOST)
+    serde_json::to_value(snapshot).map_err(|_| "request_failed")
 }

@@ -13,7 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -23,7 +23,9 @@ use crate::desktop::agents::catalog::harness_of;
 use crate::desktop::entries::read_column;
 use crate::desktop::files::redact_log_text;
 use crate::desktop::sideagents::{
-    self, BoundSession, answers_for_others, is_allowed_side_agent, is_valid_side_identifier,
+    self, BoundSession, answers_for_others, ensure_not_hidden_session, is_allowed_side_agent,
+    is_symlink_or_reparse, is_valid_side_identifier, is_valid_store_session_id, probe_profile_dir,
+    probe_rel_entry, resolve_bound_session_record,
 };
 use crate::desktop::threads::create_if_missing;
 
@@ -48,7 +50,6 @@ pub const SIDE_TIMEOUT_MS: u64 = 180_000;
 pub const SIDE_TEXT_THROTTLE_MS: u64 = 80;
 
 const MAX_SIDE_IMAGE_BASE64: usize = (IMAGE_BYTES * 4).div_ceil(3) + 4;
-const MAX_SESSIONS_JSON_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SESSION_JSON_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CARRIED_BYTES: usize = 64 * 1024;
 const MAX_CARRIED_MSG_BYTES: usize = 16 * 1024;
@@ -187,6 +188,7 @@ pub struct SessionSideMeta {
     pub config_effort: Option<String>,
     pub config_fast: Option<bool>,
     pub stored: StoredSideChat,
+    pub saved: StoredSideChat,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -373,6 +375,9 @@ pub fn resolve_side_images(
     question: &str,
     quote: Option<&str>,
 ) -> Result<(Vec<SideImage>, Vec<PendingBlob>), &'static str> {
+    if !is_valid_store_session_id(session_id) {
+        return Err("invalid_session_id");
+    }
     if inputs.is_empty() {
         let text_bytes = question.len().saturating_add(quote.map_or(0, str::len));
         if text_bytes > PROMPT_BYTES {
@@ -470,11 +475,15 @@ pub fn resolve_side_images(
                 if !is_valid_blob_hash(blob) {
                     return Err("invalid_request");
                 }
+                ensure_not_hidden_session(profile, session_id)?;
                 let Some((_, raw_bytes)) = read_stored_blob(profile, session_id, blob)? else {
                     return Err("not_found");
                 };
                 if raw_bytes.is_empty() || raw_bytes.len() > IMAGE_BYTES {
                     return Err("invalid_request");
+                }
+                if sha256_hex(&raw_bytes) != *blob {
+                    return Err("conflict");
                 }
                 let detected = detect_image_mime(&raw_bytes).ok_or("invalid_request")?;
                 total_bytes = total_bytes.saturating_add(sent_bytes(raw_bytes.len()));
@@ -506,28 +515,39 @@ pub fn materialize_side_images(
     images: &[SideImage],
     pending_blobs: &[PendingBlob],
 ) -> Result<(Vec<PathBuf>, Option<TempDir>), &'static str> {
+    if !is_valid_store_session_id(session_id) {
+        return Err("invalid_session_id");
+    }
     if images.is_empty() {
         return Ok((Vec::new(), None));
     }
     let dir = TempDir::new().map_err(|_| "request_failed")?;
     let mut paths = Vec::with_capacity(images.len());
+    let mut checked_hidden = false;
     for (idx, img) in images.iter().enumerate() {
         if !is_valid_blob_hash(&img.blob) {
             return Err("invalid_request");
         }
-        let (mime, bytes) = if let Some(pending) = pending_blobs.iter().find(|b| b.hash == img.blob)
-        {
-            (pending.mime.clone(), pending.data.clone())
-        } else {
-            let Some(found) = read_stored_blob(profile, session_id, &img.blob)? else {
-                return Err("not_found");
+        let (_mime, bytes) =
+            if let Some(pending) = pending_blobs.iter().find(|b| b.hash == img.blob) {
+                (pending.mime.clone(), pending.data.clone())
+            } else {
+                if !checked_hidden {
+                    ensure_not_hidden_session(profile, session_id)?;
+                    checked_hidden = true;
+                }
+                let Some(found) = read_stored_blob(profile, session_id, &img.blob)? else {
+                    return Err("not_found");
+                };
+                found
             };
-            found
-        };
         if bytes.is_empty() || bytes.len() > IMAGE_BYTES {
             return Err("invalid_request");
         }
-        let detected = detect_image_mime(&bytes).unwrap_or(mime.as_str());
+        if sha256_hex(&bytes) != img.blob {
+            return Err("conflict");
+        }
+        let detected = detect_image_mime(&bytes).ok_or("invalid_request")?;
         let ext = image_ext_for_mime(detected);
         let file_path = dir
             .path()
@@ -699,10 +719,10 @@ pub fn copy_saw(carried: &CarriedContext, fell_back_from: Option<&str>) -> SideS
 /// Ensures `<profile>/reports` exists as a safe non-symlink directory for hidden side runs.
 pub fn hidden_work_dir(profile: &Path) -> Result<PathBuf, &'static str> {
     let Some(meta) = probe_profile_dir(profile)? else {
-        return Err("request_failed");
+        return Err("not_found");
     };
     if !meta.is_dir() {
-        return Err("request_failed");
+        return Err("invalid_path");
     }
     let dir = profile.join("reports");
     match fs::symlink_metadata(&dir) {
@@ -711,8 +731,27 @@ pub fn hidden_work_dir(profile: &Path) -> Result<PathBuf, &'static str> {
                 return Err("operation_restricted");
             }
         }
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            fs::create_dir(&dir).map_err(|_| "request_failed")?;
+        Err(err) if err.kind() == ErrorKind::NotFound => match fs::create_dir(&dir) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+                }
+            }
+            Err(create_err) if create_err.kind() == ErrorKind::AlreadyExists => {
+                let m = fs::symlink_metadata(&dir).map_err(|_| "request_failed")?;
+                if is_symlink_or_reparse(&m) || !m.is_dir() {
+                    return Err("operation_restricted");
+                }
+            }
+            Err(create_err) if create_err.kind() == ErrorKind::PermissionDenied => {
+                return Err("operation_restricted");
+            }
+            Err(_) => return Err("request_failed"),
+        },
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            return Err("operation_restricted");
         }
         Err(_) => return Err("request_failed"),
     }
@@ -724,26 +763,10 @@ pub fn load_session_side_meta(
     profile: &Path,
     session_id: &str,
 ) -> Result<SessionSideMeta, &'static str> {
-    let bound = sideagents::resolve_bound_session(profile, Some(session_id))?;
+    let (bound, rec) = resolve_bound_session_record(profile, Some(session_id))?;
     if !bound.is_user_session() {
         return Err("operation_restricted");
     }
-
-    let raw_sessions = read_safe_json_rel(
-        profile,
-        &["state", "sessions.json"],
-        MAX_SESSIONS_JSON_BYTES,
-    )?
-    .ok_or("session_closed")?;
-    let rec = raw_sessions
-        .get("sessions")
-        .and_then(Value::as_array)
-        .and_then(|list| {
-            list.iter()
-                .find(|item| item.get("id").and_then(Value::as_str) == Some(session_id))
-        })
-        .and_then(Value::as_object)
-        .ok_or("session_closed")?;
 
     let acp_session_id = rec
         .get("acpSessionId")
@@ -763,23 +786,33 @@ pub fn load_session_side_meta(
         })
         .or_else(|| rec.get("projectPath").and_then(Value::as_str))
         .unwrap_or("");
-    let cwd = if cwd_raw.is_empty() || cwd_raw.contains('\0') {
-        profile.to_path_buf()
+    // A historical workspace may belong to a different OS. Keep the chat
+    // readable but force a hidden copy instead of running in the profile.
+    let candidate = PathBuf::from(cwd_raw);
+    let cwd = if !cwd_raw.contains('\0')
+        && candidate.is_absolute()
+        && !candidate
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        candidate
     } else {
-        let candidate = PathBuf::from(cwd_raw);
-        if candidate.is_absolute()
-            && !candidate
-                .components()
-                .any(|c| matches!(c, Component::ParentDir))
-        {
-            candidate
-        } else {
-            profile.to_path_buf()
-        }
+        PathBuf::new()
     };
 
-    let (stored, config_model, config_effort, config_fast) =
-        read_thread_side_and_config(profile, session_id)?;
+    let (saved, config_model, config_effort, config_fast) =
+        read_thread_side_and_config(profile, session_id, &bound.own_agent_id)?;
+    let mut stored = saved.clone();
+    for entry in &mut stored.entries {
+        if entry.status == "answering" {
+            entry.status = "stopped".into();
+        }
+    }
+    let config_model = if has_provider {
+        Some(crate::desktop::providers::encode(&rec["provider"])?)
+    } else {
+        config_model
+    };
 
     Ok(SessionSideMeta {
         bound,
@@ -791,11 +824,16 @@ pub fn load_session_side_meta(
         config_effort,
         config_fast,
         stored,
+        saved,
     })
 }
 
 /// Persists `stored` into `threads.session_json["sideChat"]` and inserts any new
 /// `pending_blobs` into `threads.db` inside one immediate SQLite transaction.
+///
+/// Preserves all main-session fields in `threads.session_json`, strictly advances
+/// `threads.updated_at` so concurrent main-session flushes merge `sideChat` instead
+/// of clobbering it, and rejects stale writes or ineligible sessions.
 pub fn persist_side_chat(
     profile: &Path,
     session_id: &str,
@@ -804,10 +842,161 @@ pub fn persist_side_chat(
     pending_blobs: &[PendingBlob],
     now_ms: i64,
 ) -> Result<(), &'static str> {
+    persist_side_chat_inner(
+        profile,
+        session_id,
+        own_agent_id,
+        None,
+        stored,
+        pending_blobs,
+        now_ms,
+    )
+}
+
+/// Atomically persists `stored` only when the currently stored `sideChat` matches
+/// `expected`, preventing concurrent side-chat writers from clobbering one another
+/// while still merging cleanly alongside concurrent main-session updates.
+pub fn persist_side_chat_cas(
+    profile: &Path,
+    session_id: &str,
+    own_agent_id: &str,
+    expected: &StoredSideChat,
+    stored: &StoredSideChat,
+    pending_blobs: &[PendingBlob],
+    now_ms: i64,
+) -> Result<(), &'static str> {
+    persist_side_chat_inner(
+        profile,
+        session_id,
+        own_agent_id,
+        Some(expected),
+        stored,
+        pending_blobs,
+        now_ms,
+    )
+}
+
+fn validate_stored_side_chat(stored: &StoredSideChat) -> Result<(), &'static str> {
+    if stored
+        .answer_agent
+        .as_deref()
+        .is_some_and(|a| !is_allowed_side_agent(a))
+    {
+        return Err("operation_restricted");
+    }
+    if stored.entries.len() > SIDE_ENTRIES {
+        return Err("invalid_request");
+    }
+    for entry in &stored.entries {
+        if !is_valid_side_identifier(&entry.id) {
+            return Err("invalid_entry");
+        }
+        if !is_allowed_side_agent(&entry.agent_id) {
+            return Err("operation_restricted");
+        }
+        if !matches!(entry.route.as_str(), "claude" | "codex" | "fork" | "hidden") {
+            return Err("invalid_request");
+        }
+        if !matches!(
+            entry.status.as_str(),
+            "answering" | "answered" | "failed" | "stopped"
+        ) {
+            return Err("invalid_request");
+        }
+    }
+    Ok(())
+}
+
+fn validate_pending_blobs(pending_blobs: &[PendingBlob]) -> Result<(), &'static str> {
+    for blob in pending_blobs {
+        if !is_valid_blob_hash(&blob.hash) || !is_model_image_type(&blob.mime) {
+            return Err("invalid_request");
+        }
+        if blob.data.is_empty() || blob.data.len() > IMAGE_BYTES {
+            return Err("text_too_long");
+        }
+        if detect_image_mime(&blob.data).is_none() {
+            return Err("invalid_request");
+        }
+        if sha256_hex(&blob.data) != blob.hash {
+            return Err("conflict");
+        }
+    }
+    Ok(())
+}
+
+fn max_side_chat_timestamp(side_val: Option<&Value>) -> Option<i64> {
+    let entries = side_val?.as_object()?.get("entries")?.as_array()?;
+    let mut latest: Option<i64> = None;
+    let mut consider = |ts: i64| {
+        if (0..=MAX_SAFE_INT).contains(&ts) {
+            latest = Some(latest.map_or(ts, |cur| cur.max(ts)));
+        }
+    };
+    for item in entries {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if let Some(asked) = obj.get("askedAt").and_then(Value::as_f64)
+            && asked.is_finite()
+        {
+            consider(asked as i64);
+        }
+        if let Some(answered) = obj.get("answeredAt").and_then(Value::as_f64)
+            && answered.is_finite()
+        {
+            consider(answered as i64);
+        }
+        if let Some(steers) = obj.get("steers").and_then(Value::as_array) {
+            for steer in steers {
+                if let Some(at) = steer.get("at").and_then(Value::as_f64)
+                    && at.is_finite()
+                {
+                    consider(at as i64);
+                }
+            }
+        }
+    }
+    latest
+}
+
+fn persist_side_chat_inner(
+    profile: &Path,
+    session_id: &str,
+    own_agent_id: &str,
+    expected: Option<&StoredSideChat>,
+    stored: &StoredSideChat,
+    pending_blobs: &[PendingBlob],
+    now_ms: i64,
+) -> Result<(), &'static str> {
     if !is_valid_store_session_id(session_id) {
         return Err("invalid_session_id");
     }
-    create_if_missing(profile)?;
+    if !is_allowed_side_agent(own_agent_id) {
+        return Err("operation_restricted");
+    }
+    if !(0..=MAX_SAFE_INT).contains(&now_ms) {
+        return Err("invalid_request");
+    }
+    validate_stored_side_chat(stored)?;
+    validate_pending_blobs(pending_blobs)?;
+
+    let (bound, rec) = resolve_bound_session_record(profile, Some(session_id))?;
+    if !bound.is_user_session() {
+        return Err("operation_restricted");
+    }
+    if bound.own_agent_id != own_agent_id {
+        return Err("conflict");
+    }
+    let expected_acp = rec
+        .get("acpSessionId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    let db_exists = precheck_threads_paths_for_write(profile)?;
+    if !db_exists {
+        create_if_missing(profile)?;
+    }
     let mut conn = open_threads_write(profile)?;
 
     let side_value = if stored.answer_agent.is_none() && stored.entries.is_empty() {
@@ -818,46 +1007,91 @@ pub fn persist_side_chat(
 
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|_| "request_failed")?;
+        .map_err(map_sqlite_err)?;
 
-    let existing: Option<(String, i64)> = tx
+    let existing: Option<(String, String, i64)> = tx
         .query_row(
-            "SELECT session_json, updated_at FROM threads WHERE session_id = ?1",
+            "SELECT agent_id, session_json, updated_at FROM threads WHERE session_id = ?1",
             [session_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
-        .map_err(|_| "request_failed")?;
+        .map_err(map_sqlite_err)?;
 
     match existing {
-        Some((raw_json, prev_updated)) => {
-            if raw_json.len() > MAX_SESSION_JSON_BYTES {
-                return Err("request_failed");
+        Some((existing_agent, raw_json, prev_updated)) => {
+            if existing_agent != own_agent_id {
+                return Err("conflict");
             }
-            let mut obj: Value = serde_json::from_str(&raw_json).map_err(|_| "request_failed")?;
-            let map = obj.as_object_mut().ok_or("request_failed")?;
+            if raw_json.len() > MAX_SESSION_JSON_BYTES {
+                return Err("invalid_json");
+            }
+            let mut obj: Value = serde_json::from_str(&raw_json).map_err(|_| "invalid_json")?;
+            let map = obj.as_object_mut().ok_or("invalid_json")?;
+            if let Some(existing_side) = map.get("sideChat")
+                && !existing_side.is_null()
+                && !existing_side.is_object()
+            {
+                return Err("invalid_json");
+            }
+            if let Some(expected_stored) = expected {
+                let current_raw = parse_stored_side_chat_raw(map.get("sideChat"));
+                if &current_raw != expected_stored {
+                    return Err("conflict");
+                }
+            }
+            if let Some(latest_ts) = max_side_chat_timestamp(map.get("sideChat"))
+                && now_ms < latest_ts
+            {
+                return Err("conflict");
+            }
+            if prev_updated == i64::MAX {
+                return Err("conflict");
+            }
             map.insert("sideChat".to_owned(), side_value);
             let serialized = serde_json::to_string(&obj).map_err(|_| "request_failed")?;
+            if serialized.len() > MAX_SESSION_JSON_BYTES {
+                return Err("text_too_long");
+            }
             let next_updated = now_ms.max(prev_updated.saturating_add(1));
-            tx.execute(
-                "UPDATE threads SET session_json = ?1, updated_at = ?2 WHERE session_id = ?3",
-                params![serialized, next_updated, session_id],
-            )
-            .map_err(|_| "request_failed")?;
+            let changed = tx
+                .execute(
+                    "UPDATE threads SET session_json = ?1, updated_at = ?2 \
+                     WHERE session_id = ?3 AND agent_id = ?4 AND updated_at = ?5",
+                    params![
+                        serialized,
+                        next_updated,
+                        session_id,
+                        own_agent_id,
+                        prev_updated
+                    ],
+                )
+                .map_err(map_sqlite_err)?;
+            if changed != 1 {
+                return Err("conflict");
+            }
         }
         None => {
+            if let Some(expected_stored) = expected
+                && (expected_stored.answer_agent.is_some() || !expected_stored.entries.is_empty())
+            {
+                return Err("conflict");
+            }
             let mut obj: Value =
                 serde_json::from_str(EMPTY_STORED_SESSION_JSON).map_err(|_| "request_failed")?;
             if let Some(map) = obj.as_object_mut() {
                 map.insert("sideChat".to_owned(), side_value);
             }
             let serialized = serde_json::to_string(&obj).map_err(|_| "request_failed")?;
+            if serialized.len() > MAX_SESSION_JSON_BYTES {
+                return Err("text_too_long");
+            }
             tx.execute(
                 "INSERT INTO threads (session_id, agent_id, acp_session_id, session_json, next_pos, updated_at) \
-                 VALUES (?1, ?2, '', ?3, 0, ?4)",
-                params![session_id, own_agent_id, serialized, now_ms],
+                 VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+                params![session_id, own_agent_id, expected_acp, serialized, now_ms],
             )
-            .map_err(|_| "request_failed")?;
+            .map_err(map_sqlite_err)?;
         }
     }
 
@@ -866,7 +1100,7 @@ pub fn persist_side_chat(
             .prepare(
                 "INSERT OR IGNORE INTO blobs (session_id, hash, mime, data) VALUES (?1, ?2, ?3, ?4)",
             )
-            .map_err(|_| "request_failed")?;
+            .map_err(map_sqlite_err)?;
         for blob in pending_blobs {
             stmt.execute(params![
                 session_id,
@@ -874,11 +1108,11 @@ pub fn persist_side_chat(
                 blob.mime.as_str(),
                 blob.data.as_slice()
             ])
-            .map_err(|_| "request_failed")?;
+            .map_err(map_sqlite_err)?;
         }
     }
 
-    tx.commit().map_err(|_| "request_failed")?;
+    tx.commit().map_err(map_sqlite_err)?;
     Ok(())
 }
 
@@ -888,6 +1122,10 @@ pub fn load_carried_context(
     profile: &Path,
     session_id: &str,
 ) -> Result<CarriedContext, &'static str> {
+    if !is_valid_store_session_id(session_id) {
+        return Err("invalid_session_id");
+    }
+    ensure_not_hidden_session(profile, session_id)?;
     let Some(conn) = open_threads_read(profile)? else {
         return Ok(CarriedContext::default());
     };
@@ -897,20 +1135,20 @@ pub fn load_carried_context(
     } else {
         "SELECT kind, json FROM entries WHERE session_id = ?1 ORDER BY pos ASC"
     };
-    let mut stmt = conn.prepare(sql).map_err(|_| "request_failed")?;
-    let mut rows = stmt.query([session_id]).map_err(|_| "request_failed")?;
+    let mut stmt = conn.prepare(sql).map_err(map_sqlite_err)?;
+    let mut rows = stmt.query([session_id]).map_err(map_sqlite_err)?;
 
     let mut turns: Vec<String> = Vec::new();
     let mut current_parts: Vec<String> = Vec::new();
     let mut compacted = 0usize;
     let mut scanned = 0usize;
 
-    while let Some(row) = rows.next().map_err(|_| "request_failed")? {
+    while let Some(row) = rows.next().map_err(map_sqlite_err)? {
         if scanned >= MAX_SCAN_ENTRIES {
             break;
         }
         scanned += 1;
-        let kind: String = row.get(0).map_err(|_| "request_failed")?;
+        let kind: String = row.get(0).map_err(map_sqlite_err)?;
         let Ok(raw) = read_column(row, 1, has_zstd) else {
             continue;
         };
@@ -1363,6 +1601,17 @@ fn extract_user_text(entry: &Value) -> String {
 // ---------------------------------------------------------------------------
 
 pub fn parse_stored_side_chat(value: Option<&Value>) -> StoredSideChat {
+    parse_stored_side_chat_with_settle(value, true)
+}
+
+fn parse_stored_side_chat_raw(value: Option<&Value>) -> StoredSideChat {
+    parse_stored_side_chat_with_settle(value, false)
+}
+
+fn parse_stored_side_chat_with_settle(
+    value: Option<&Value>,
+    settle_answering: bool,
+) -> StoredSideChat {
     let Some(obj) = value.and_then(Value::as_object) else {
         return StoredSideChat::default();
     };
@@ -1377,7 +1626,7 @@ pub fn parse_stored_side_chat(value: Option<&Value>) -> StoredSideChat {
 
     let mut entries = Vec::new();
     for raw in raw_entries {
-        if let Some(entry) = parse_stored_entry(raw) {
+        if let Some(entry) = parse_stored_entry(raw, settle_answering) {
             entries.push(entry);
         }
     }
@@ -1391,7 +1640,7 @@ pub fn parse_stored_side_chat(value: Option<&Value>) -> StoredSideChat {
     }
 }
 
-fn parse_stored_entry(value: &Value) -> Option<SideEntry> {
+fn parse_stored_entry(value: &Value, settle_answering: bool) -> Option<SideEntry> {
     let obj = value.as_object()?;
     let id = obj.get("id")?.as_str()?.to_owned();
     let question = obj.get("question")?.as_str()?.to_owned();
@@ -1409,7 +1658,7 @@ fn parse_stored_entry(value: &Value) -> Option<SideEntry> {
     if !matches!(raw_status, "answering" | "answered" | "failed" | "stopped") {
         return None;
     }
-    let status = if raw_status == "answering" {
+    let status = if settle_answering && raw_status == "answering" {
         "stopped".to_owned()
     } else {
         raw_status.to_owned()
@@ -1420,10 +1669,10 @@ fn parse_stored_entry(value: &Value) -> Option<SideEntry> {
         Value::String(s) => Some(s.clone()),
         _ => return None,
     };
-    let asked_at = obj.get("askedAt")?.as_f64()? as i64;
+    let asked_at = obj.get("askedAt")?.as_f64().filter(|n| n.is_finite())? as i64;
     let answered_at = match obj.get("answeredAt")? {
         Value::Null => None,
-        Value::Number(n) => Some(n.as_f64()? as i64),
+        Value::Number(n) => Some(n.as_f64().filter(|f| f.is_finite())? as i64),
         _ => return None,
     };
 
@@ -1599,27 +1848,38 @@ fn parse_stored_steps(value: Option<&Value>) -> Vec<SideStep> {
 fn read_thread_side_and_config(
     profile: &Path,
     session_id: &str,
+    expected_agent_id: &str,
 ) -> Result<(StoredSideChat, Option<String>, Option<String>, Option<bool>), &'static str> {
     let Some(conn) = open_threads_read(profile)? else {
         return Ok((StoredSideChat::default(), None, None, None));
     };
-    let raw: Option<String> = conn
+    let row: Option<(String, String)> = conn
         .query_row(
-            "SELECT session_json FROM threads WHERE session_id = ?1",
+            "SELECT agent_id, session_json FROM threads WHERE session_id = ?1",
             [session_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
-        .map_err(|_| "needs_host")?;
-    let Some(raw) = raw else {
+        .map_err(map_sqlite_err)?;
+    let Some((row_agent_id, raw)) = row else {
         return Ok((StoredSideChat::default(), None, None, None));
     };
-    if raw.len() > MAX_SESSION_JSON_BYTES {
-        return Err("needs_host");
+    if row_agent_id != expected_agent_id {
+        return Err("conflict");
     }
-    let val: Value = serde_json::from_str(&raw).map_err(|_| "needs_host")?;
-    let stored = parse_stored_side_chat(val.get("sideChat"));
-    let (model, effort, fast) = extract_config_defaults(val.get("config"));
+    if raw.len() > MAX_SESSION_JSON_BYTES {
+        return Err("invalid_json");
+    }
+    let val: Value = serde_json::from_str(&raw).map_err(|_| "invalid_json")?;
+    let obj = val.as_object().ok_or("invalid_json")?;
+    if let Some(side_val) = obj.get("sideChat")
+        && !side_val.is_null()
+        && !side_val.is_object()
+    {
+        return Err("invalid_json");
+    }
+    let stored = parse_stored_side_chat_raw(obj.get("sideChat"));
+    let (model, effort, fast) = extract_config_defaults(obj.get("config"));
     Ok((stored, model, effort, fast))
 }
 
@@ -1682,151 +1942,149 @@ fn extract_config_defaults(
 }
 
 // ---------------------------------------------------------------------------
-// Symlink-safe SQLite & profile helpers
+// Symlink-safe SQLite helpers
 // ---------------------------------------------------------------------------
 
-fn is_valid_store_session_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 256
-        && !value.chars().any(char::is_control)
-        && value != "."
-        && value != ".."
-        && !value.contains('/')
-        && !value.contains('\\')
-}
-
-fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
-    meta.file_type().is_symlink()
-}
-
-fn probe_profile_dir(profile: &Path) -> Result<Option<fs::Metadata>, &'static str> {
-    if profile.as_os_str().is_empty() || profile.to_str().is_some_and(|s| s.contains('\0')) {
-        return Err("needs_host");
-    }
-    match fs::symlink_metadata(profile) {
-        Ok(meta) => {
-            if is_symlink_or_reparse(&meta) {
-                return Err("needs_host");
-            }
-            Ok(Some(meta))
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(_) => Err("needs_host"),
+fn map_sqlite_err(err: rusqlite::Error) -> &'static str {
+    match err.sqlite_error_code() {
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => "session_busy",
+        Some(ErrorCode::ConstraintViolation) => "conflict",
+        Some(ErrorCode::ReadOnly) => "operation_restricted",
+        _ => "request_failed",
     }
 }
 
-fn probe_rel_entry(
-    profile: &Path,
-    segments: &[&str],
-) -> Result<Option<(PathBuf, fs::Metadata)>, &'static str> {
+fn precheck_threads_paths_for_write(profile: &Path) -> Result<bool, &'static str> {
     let Some(profile_meta) = probe_profile_dir(profile)? else {
-        return Ok(None);
+        return Err("not_found");
     };
     if !profile_meta.is_dir() {
-        return Err("needs_host");
+        return Err("invalid_path");
     }
-    let mut current = profile.to_path_buf();
-    let mut last_meta = None;
-    for (idx, seg) in segments.iter().enumerate() {
-        if seg.is_empty() || *seg == "." || *seg == ".." || seg.contains(['/', '\\', '\0']) {
-            return Err("needs_host");
+    if let Some((_, state_meta)) = probe_rel_entry(profile, &["state"])?
+        && !state_meta.is_dir()
+    {
+        return Err("invalid_path");
+    }
+    let db_entry = probe_rel_entry(profile, &["state", "threads.db"])?;
+    let wal_entry = probe_rel_entry(profile, &["state", "threads.db-wal"])?;
+    let shm_entry = probe_rel_entry(profile, &["state", "threads.db-shm"])?;
+    let journal_entry = probe_rel_entry(profile, &["state", "threads.db-journal"])?;
+    for sidecar in [&wal_entry, &shm_entry, &journal_entry] {
+        if let Some((_, m)) = sidecar
+            && !m.is_file()
+        {
+            return Err("invalid_path");
         }
-        current.push(seg);
-        match fs::symlink_metadata(&current) {
-            Ok(meta) => {
-                if is_symlink_or_reparse(&meta) {
-                    return Err("needs_host");
-                }
-                if idx + 1 < segments.len() && !meta.is_dir() {
-                    return Err("needs_host");
-                }
-                last_meta = Some(meta);
+    }
+    match db_entry {
+        Some((_, meta)) => {
+            if !meta.is_file() {
+                return Err("invalid_path");
             }
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err("needs_host"),
+            if journal_entry.is_some_and(|(_, m)| m.len() > 0) {
+                return Err("session_busy");
+            }
+            Ok(true)
+        }
+        None => {
+            if wal_entry.is_some() || shm_entry.is_some() || journal_entry.is_some() {
+                return Err("conflict");
+            }
+            Ok(false)
         }
     }
-    Ok(last_meta.map(|meta| (current, meta)))
-}
-
-fn read_safe_json_rel(
-    profile: &Path,
-    segments: &[&str],
-    max_bytes: usize,
-) -> Result<Option<Value>, &'static str> {
-    let Some((path, meta)) = probe_rel_entry(profile, segments)? else {
-        return Ok(None);
-    };
-    if !meta.is_file() || meta.len() > max_bytes as u64 {
-        return Err("needs_host");
-    }
-    let file = File::open(&path).map_err(|_| "needs_host")?;
-    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
-    file.take((max_bytes as u64).saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|_| "needs_host")?;
-    if buf.len() > max_bytes {
-        return Err("needs_host");
-    }
-    serde_json::from_slice::<Value>(&buf)
-        .map(Some)
-        .map_err(|_| "needs_host")
 }
 
 fn open_threads_read(profile: &Path) -> Result<Option<Connection>, &'static str> {
-    let Some((db_path, meta)) = probe_rel_entry(profile, &["state", "threads.db"])? else {
+    let db_entry = probe_rel_entry(profile, &["state", "threads.db"])?;
+    let wal_entry = probe_rel_entry(profile, &["state", "threads.db-wal"])?;
+    let shm_entry = probe_rel_entry(profile, &["state", "threads.db-shm"])?;
+    let journal_entry = probe_rel_entry(profile, &["state", "threads.db-journal"])?;
+
+    for sidecar in [&wal_entry, &shm_entry, &journal_entry] {
+        if let Some((_, m)) = sidecar
+            && !m.is_file()
+        {
+            return Err("invalid_path");
+        }
+    }
+
+    let Some((db_path, meta)) = db_entry else {
+        if wal_entry.is_some() || shm_entry.is_some() || journal_entry.is_some() {
+            return Err("conflict");
+        }
         return Ok(None);
     };
     if !meta.is_file() {
-        return Err("needs_host");
+        return Err("invalid_path");
     }
-    let conn = super::read_database(&db_path)?;
+    if let Some((_, jmeta)) = journal_entry
+        && jmeta.len() > 0
+    {
+        return Err("session_busy");
+    }
+    let has_wal = wal_entry.is_some_and(|(_, m)| m.len() > 0);
+
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn = if has_wal {
+        Connection::open_with_flags(&db_path, flags)
+    } else {
+        let escaped = db_path
+            .to_str()
+            .ok_or("invalid_path")?
+            .replace('%', "%25")
+            .replace('?', "%3f")
+            .replace('#', "%23");
+        #[cfg(windows)]
+        let escaped = escaped.replace('\\', "/");
+        let uri = format!("file:{escaped}?immutable=1");
+        Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)
+    }
+    .map_err(map_sqlite_err)?;
+
     conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))
-        .map_err(|_| "needs_host")?;
+        .map_err(map_sqlite_err)?;
+    conn.execute_batch("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;")
+        .map_err(map_sqlite_err)?;
     let version: i64 = conn
         .query_row("PRAGMA user_version", params![], |row| row.get(0))
-        .map_err(|_| "needs_host")?;
+        .map_err(map_sqlite_err)?;
     if version != THREAD_DB_SCHEMA_VERSION {
-        return Err("needs_host");
+        return Err("unsupported_version");
     }
     Ok(Some(conn))
 }
 
 fn open_threads_write(profile: &Path) -> Result<Connection, &'static str> {
     let Some((db_path, meta)) = probe_rel_entry(profile, &["state", "threads.db"])? else {
-        return Err("request_failed");
+        return Err("not_found");
     };
     if !meta.is_file() {
-        return Err("request_failed");
+        return Err("invalid_path");
     }
     for sidecar in ["threads.db-wal", "threads.db-shm", "threads.db-journal"] {
         if let Some((_, m)) = probe_rel_entry(profile, &["state", sidecar])?
             && !m.is_file()
         {
-            return Err("request_failed");
+            return Err("invalid_path");
         }
     }
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let conn = Connection::open_with_flags(&db_path, flags).map_err(|_| "request_failed")?;
+    let conn = Connection::open_with_flags(&db_path, flags).map_err(map_sqlite_err)?;
     conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))
-        .map_err(|_| "request_failed")?;
+        .map_err(map_sqlite_err)?;
     conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF;")
-        .map_err(|_| "request_failed")?;
+        .map_err(map_sqlite_err)?;
     let version: i64 = conn
         .query_row("PRAGMA user_version", params![], |row| row.get(0))
-        .map_err(|_| "request_failed")?;
+        .map_err(map_sqlite_err)?;
     if version != THREAD_DB_SCHEMA_VERSION {
-        return Err("needs_host");
+        return Err("unsupported_version");
     }
     Ok(conn)
 }
@@ -1834,10 +2092,10 @@ fn open_threads_write(profile: &Path) -> Result<Connection, &'static str> {
 fn entries_has_json_zstd(conn: &Connection) -> Result<bool, &'static str> {
     let mut stmt = conn
         .prepare("PRAGMA table_info(entries)")
-        .map_err(|_| "request_failed")?;
-    let mut rows = stmt.query(params![]).map_err(|_| "request_failed")?;
-    while let Some(row) = rows.next().map_err(|_| "request_failed")? {
-        let name: String = row.get(1).map_err(|_| "request_failed")?;
+        .map_err(map_sqlite_err)?;
+    let mut rows = stmt.query(params![]).map_err(map_sqlite_err)?;
+    while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+        let name: String = row.get(1).map_err(map_sqlite_err)?;
         if name == "json_zstd" {
             return Ok(true);
         }
@@ -1861,7 +2119,7 @@ fn read_stored_blob(
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
-            .map_err(|_| "request_failed")?;
+            .map_err(map_sqlite_err)?;
         if let Some(found) = inline {
             return Ok(Some(found));
         }
@@ -1872,7 +2130,7 @@ fn read_stored_blob(
                 |_| Ok(()),
             )
             .optional()
-            .map_err(|_| "request_failed")?
+            .map_err(map_sqlite_err)?
             .is_some();
         if has_refs
             && let Some(mime) = conn
@@ -1882,22 +2140,34 @@ fn read_stored_blob(
                     |row| row.get::<_, String>(0),
                 )
                 .optional()
-                .map_err(|_| "request_failed")?
+                .map_err(map_sqlite_err)?
         {
             let shard = &hash[..2];
             if let Some((blob_path, meta)) =
                 probe_rel_entry(profile, &["state", "blobs", shard, hash])?
-                && meta.is_file()
-                && meta.len() <= IMAGE_BYTES as u64
             {
-                let file = File::open(&blob_path).map_err(|_| "request_failed")?;
+                if !meta.is_file() {
+                    return Err("invalid_path");
+                }
+                if meta.len() > IMAGE_BYTES as u64 {
+                    return Err("invalid_request");
+                }
+                let file = match File::open(&blob_path) {
+                    Ok(file) => file,
+                    Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+                    Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                        return Err("operation_restricted");
+                    }
+                    Err(_) => return Err("request_failed"),
+                };
                 let mut data = Vec::with_capacity(meta.len() as usize);
-                file.take((IMAGE_BYTES as u64) + 1)
+                file.take((IMAGE_BYTES as u64).saturating_add(1))
                     .read_to_end(&mut data)
                     .map_err(|_| "request_failed")?;
-                if data.len() <= IMAGE_BYTES {
-                    return Ok(Some((mime, data)));
+                if data.len() > IMAGE_BYTES {
+                    return Err("invalid_request");
                 }
+                return Ok(Some((mime, data)));
             }
         }
     }
@@ -2180,5 +2450,452 @@ mod tests {
         assert_eq!(entry["steers"][0]["question"], "focus on tests");
         // Own agent id is omitted on queued item matching side.ts.
         assert!(wire["queue"][0].get("agentId").is_none());
+    }
+
+    fn sample_entry(id: &str, status: &str, asked_at: i64, answered_at: Option<i64>) -> SideEntry {
+        SideEntry {
+            id: id.to_owned(),
+            question: format!("question {id}"),
+            quote: None,
+            images: Vec::new(),
+            agent_id: "codex".to_owned(),
+            model: None,
+            answered_model: None,
+            effort: None,
+            fast: None,
+            route: "codex".to_owned(),
+            status: status.to_owned(),
+            answer: if status == "answered" {
+                "done".to_owned()
+            } else {
+                String::new()
+            },
+            steps: Vec::new(),
+            steers: Vec::new(),
+            saw: None,
+            error: None,
+            asked_at,
+            answered_at,
+        }
+    }
+
+    #[test]
+    fn protects_main_session_and_side_chat_from_clobbering_and_rejects_stale_writes() {
+        let (_dir, profile) = setup_profile(json!([user_session_row("sess-1", "codex")]));
+
+        // Seed a main session row with title, config, usage, next_pos, and updated_at = 2000.
+        let initial_main_json = json!({
+            "title": "Main task title",
+            "config": [{"id": "model", "category": "model", "type": "select", "value": "gpt-5"}],
+            "commands": ["/review"],
+            "usage": {"input": 42},
+            "subagent": null,
+            "context": {"tokens": 100},
+            "sideChat": null,
+            "speed": null,
+            "lastRequest": {"id": "req-1"},
+            "turnCache": {"k": "v"}
+        })
+        .to_string();
+        let conn = open_threads_write(&profile).unwrap();
+        conn.execute(
+            "INSERT INTO threads (session_id, agent_id, acp_session_id, session_json, next_pos, updated_at) \
+             VALUES ('sess-1', 'codex', 'acp-1', ?1, 7, 2000)",
+            [initial_main_json],
+        )
+        .unwrap();
+        drop(conn);
+
+        // Side chat write preserves all main fields and strictly advances updated_at > 2000.
+        let first_stored = StoredSideChat {
+            answer_agent: Some("opencode".to_owned()),
+            entries: vec![sample_entry("e-1", "answered", 1900, Some(2000))],
+        };
+        persist_side_chat(&profile, "sess-1", "codex", &first_stored, &[], 2000).unwrap();
+
+        let conn = open_threads_read(&profile).unwrap().unwrap();
+        let (acp, raw_after_side, updated_after_side, next_pos): (String, String, i64, i64) = conn
+            .query_row(
+                "SELECT acp_session_id, session_json, updated_at, next_pos FROM threads WHERE session_id = 'sess-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        drop(conn);
+        assert_eq!(acp, "acp-1");
+        assert_eq!(next_pos, 7);
+        assert!(updated_after_side > 2000);
+        let parsed_after_side: Value = serde_json::from_str(&raw_after_side).unwrap();
+        assert_eq!(parsed_after_side["title"], "Main task title");
+        assert_eq!(parsed_after_side["usage"]["input"], 42);
+        assert_eq!(parsed_after_side["lastRequest"]["id"], "req-1");
+        assert_eq!(parsed_after_side["sideChat"]["answerAgent"], "opencode");
+
+        // Simulate a concurrent main-session flush updating title + updated_at while merging sideChat.
+        let conn = open_threads_write(&profile).unwrap();
+        let (observed_updated, observed_raw): (i64, String) = conn
+            .query_row(
+                "SELECT updated_at, session_json FROM threads WHERE session_id = 'sess-1' AND updated_at <> 2000",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(observed_updated, updated_after_side);
+        let mut merged_main: Value = serde_json::from_str(&observed_raw).unwrap();
+        merged_main["title"] = json!("Updated by main turn");
+        let main_updated = observed_updated + 50;
+        conn.execute(
+            "UPDATE threads SET session_json = ?1, next_pos = 8, updated_at = ?2 WHERE session_id = 'sess-1'",
+            params![merged_main.to_string(), main_updated],
+        )
+        .unwrap();
+        drop(conn);
+
+        // CAS write expecting first_stored succeeds even though main updated title & updated_at,
+        // and keeps main's new title intact.
+        let second_stored = StoredSideChat {
+            answer_agent: Some("opencode".to_owned()),
+            entries: vec![
+                sample_entry("e-1", "answered", 1900, Some(2000)),
+                sample_entry("e-2", "answered", 2100, Some(2200)),
+            ],
+        };
+        persist_side_chat_cas(
+            &profile,
+            "sess-1",
+            "codex",
+            &first_stored,
+            &second_stored,
+            &[],
+            2200,
+        )
+        .unwrap();
+
+        let meta = load_session_side_meta(&profile, "sess-1").unwrap();
+        assert_eq!(meta.stored.entries.len(), 2);
+        assert_eq!(meta.config_model.as_deref(), Some("gpt-5"));
+        let conn = open_threads_read(&profile).unwrap().unwrap();
+        let raw_final: String = conn
+            .query_row(
+                "SELECT session_json FROM threads WHERE session_id = 'sess-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        drop(conn);
+        let final_json: Value = serde_json::from_str(&raw_final).unwrap();
+        assert_eq!(final_json["title"], "Updated by main turn");
+
+        // Stale CAS write (expecting first_stored after second_stored landed) fails with conflict.
+        assert_eq!(
+            persist_side_chat_cas(
+                &profile,
+                "sess-1",
+                "codex",
+                &first_stored,
+                &first_stored,
+                &[],
+                2300,
+            ),
+            Err("conflict")
+        );
+
+        // Stale timestamp write (now_ms < latest persisted sideChat timestamp 2200) fails with conflict.
+        assert_eq!(
+            persist_side_chat(&profile, "sess-1", "codex", &first_stored, &[], 2150),
+            Err("conflict")
+        );
+
+        // Stale agent mismatch fails with conflict.
+        assert_eq!(
+            persist_side_chat(&profile, "sess-1", "claude-code", &second_stored, &[], 2400),
+            Err("conflict")
+        );
+
+        // Invalid now_ms and disallowed agents fail with distinct errors.
+        assert_eq!(
+            persist_side_chat(&profile, "sess-1", "codex", &second_stored, &[], -1),
+            Err("invalid_request")
+        );
+        assert_eq!(
+            persist_side_chat(&profile, "sess-1", "fake-agent", &second_stored, &[], 2400),
+            Err("operation_restricted")
+        );
+
+        // Persisted state remains intact at second_stored after all rejected stale writes.
+        let still = load_session_side_meta(&profile, "sess-1").unwrap();
+        assert_eq!(still.stored.entries.len(), 2);
+        assert_eq!(still.stored.entries[1].id, "e-2");
+    }
+
+    #[test]
+    fn keeps_hidden_sessions_private_and_distinguishes_db_and_path_errors() {
+        let mut hidden = user_session_row("sess-hidden", "codex");
+        hidden["side"] = json!({"of": "sess-1"});
+        let mut task = user_session_row("sess-task", "codex");
+        task["task"] = json!({"taskId": "t1", "stepId": "s1", "roundId": "r1"});
+        let mut archived = user_session_row("sess-arch", "codex");
+        archived["archivedAt"] = json!(1_700_000_009_000i64);
+
+        let (_dir, profile) = setup_profile(json!([
+            user_session_row("sess-1", "codex"),
+            hidden,
+            task,
+            archived,
+        ]));
+
+        // Seed rows and a blob for sess-hidden to verify nothing leaks.
+        let blob_hash = sha256_hex(PNG_BYTES);
+        let conn = open_threads_write(&profile).unwrap();
+        conn.execute(
+            "INSERT INTO threads (session_id, agent_id, acp_session_id, session_json, next_pos, updated_at) \
+             VALUES ('sess-hidden', 'codex', 'acp-h', ?1, 1, 100)",
+            [EMPTY_STORED_SESSION_JSON],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json, json_zstd) \
+             VALUES ('sess-hidden', 0, 0, 'eh1', 'user', '{\"id\":\"eh1\",\"kind\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"private\"}]}', NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO blobs (session_id, hash, mime, data) VALUES ('sess-hidden', ?1, 'image/png', ?2)",
+            params![blob_hash, PNG_BYTES],
+        )
+        .unwrap();
+        drop(conn);
+
+        assert_eq!(
+            load_session_side_meta(&profile, "sess-hidden").unwrap_err(),
+            "session_not_started"
+        );
+        assert_eq!(
+            load_carried_context(&profile, "sess-hidden"),
+            Err("session_not_started")
+        );
+        assert_eq!(
+            persist_side_chat(
+                &profile,
+                "sess-hidden",
+                "codex",
+                &StoredSideChat::default(),
+                &[],
+                1000,
+            ),
+            Err("session_not_started")
+        );
+        let hidden_blob_ref = SideImageInput {
+            mime_type: "image/png".to_owned(),
+            data: None,
+            blob: Some(blob_hash.clone()),
+            name: None,
+            thumb: None,
+        };
+        assert_eq!(
+            resolve_side_images(&profile, "sess-hidden", &[hidden_blob_ref], "q", None),
+            Err("session_not_started")
+        );
+        let hidden_img = SideImage {
+            id: "img-1".to_owned(),
+            name: "p.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            size: PNG_BYTES.len() as u64,
+            thumb: None,
+            blob: blob_hash.clone(),
+        };
+        assert_eq!(
+            materialize_side_images(&profile, "sess-hidden", &[hidden_img], &[]).unwrap_err(),
+            "session_not_started"
+        );
+
+        // Non-user task session and archived session fail closed on persist_side_chat.
+        assert_eq!(
+            persist_side_chat(
+                &profile,
+                "sess-task",
+                "codex",
+                &StoredSideChat::default(),
+                &[],
+                1000,
+            ),
+            Err("operation_restricted")
+        );
+        assert_eq!(
+            persist_side_chat(
+                &profile,
+                "sess-arch",
+                "codex",
+                &StoredSideChat::default(),
+                &[],
+                1000,
+            ),
+            Err("session_closed")
+        );
+
+        // Tampered blob bytes fail hash verification with conflict.
+        let conn = open_threads_write(&profile).unwrap();
+        conn.execute(
+            "INSERT INTO threads (session_id, agent_id, acp_session_id, session_json, next_pos, updated_at) \
+             VALUES ('sess-1', 'codex', 'acp-1', ?1, 0, 100)",
+            [EMPTY_STORED_SESSION_JSON],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO blobs (session_id, hash, mime, data) VALUES ('sess-1', ?1, 'image/png', ?2)",
+            params![blob_hash, b"\x89PNG\r\n\x1a\nTAMPERED".as_slice()],
+        )
+        .unwrap();
+        drop(conn);
+        let tampered_ref = SideImageInput {
+            mime_type: "image/png".to_owned(),
+            data: None,
+            blob: Some(blob_hash.clone()),
+            name: None,
+            thumb: None,
+        };
+        assert_eq!(
+            resolve_side_images(&profile, "sess-1", &[tampered_ref], "q", None),
+            Err("conflict")
+        );
+
+        // Desynced threads.agent_id vs sessions.json returns conflict.
+        let conn = open_threads_write(&profile).unwrap();
+        conn.execute(
+            "UPDATE threads SET agent_id = 'claude-code' WHERE session_id = 'sess-1'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        assert_eq!(
+            load_session_side_meta(&profile, "sess-1").unwrap_err(),
+            "conflict"
+        );
+
+        // Corrupt session_json returns invalid_json.
+        let conn = open_threads_write(&profile).unwrap();
+        conn.execute(
+            "UPDATE threads SET agent_id = 'codex', session_json = '{bad' WHERE session_id = 'sess-1'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        assert_eq!(
+            load_session_side_meta(&profile, "sess-1").unwrap_err(),
+            "invalid_json"
+        );
+
+        // Non-empty rollback journal returns session_busy on read.
+        fs::write(profile.join("state/threads.db-journal"), b"rollback").unwrap();
+        assert_eq!(
+            load_session_side_meta(&profile, "sess-1").unwrap_err(),
+            "session_busy"
+        );
+        fs::remove_file(profile.join("state/threads.db-journal")).unwrap();
+
+        // Unsupported threads.db schema version returns unsupported_version.
+        let conn = open_threads_write(&profile).unwrap();
+        conn.execute_batch("PRAGMA user_version = 19;").unwrap();
+        drop(conn);
+        assert_eq!(
+            load_session_side_meta(&profile, "sess-1").unwrap_err(),
+            "unsupported_version"
+        );
+        assert_eq!(
+            load_carried_context(&profile, "sess-1"),
+            Err("unsupported_version")
+        );
+        assert_eq!(
+            persist_side_chat(
+                &profile,
+                "sess-1",
+                "codex",
+                &StoredSideChat::default(),
+                &[],
+                1000,
+            ),
+            Err("unsupported_version")
+        );
+
+        // Orphaned WAL without threads.db returns conflict.
+        fs::remove_file(profile.join("state/threads.db")).unwrap();
+        fs::write(profile.join("state/threads.db-wal"), b"orphan").unwrap();
+        assert_eq!(
+            load_session_side_meta(&profile, "sess-1").unwrap_err(),
+            "conflict"
+        );
+        assert_eq!(
+            persist_side_chat(
+                &profile,
+                "sess-1",
+                "codex",
+                &StoredSideChat::default(),
+                &[],
+                1000,
+            ),
+            Err("conflict")
+        );
+        fs::remove_file(profile.join("state/threads.db-wal")).unwrap();
+
+        // Directory at state/threads.db returns invalid_path on read and write.
+        fs::create_dir(profile.join("state/threads.db")).unwrap();
+        assert_eq!(
+            load_session_side_meta(&profile, "sess-1").unwrap_err(),
+            "invalid_path"
+        );
+        assert_eq!(
+            persist_side_chat(
+                &profile,
+                "sess-1",
+                "codex",
+                &StoredSideChat::default(),
+                &[],
+                1000,
+            ),
+            Err("invalid_path")
+        );
+        fs::remove_dir(profile.join("state/threads.db")).unwrap();
+
+        // hidden_work_dir validates profile and reports path cleanly.
+        let missing = profile.join("does-not-exist");
+        assert_eq!(hidden_work_dir(&missing), Err("not_found"));
+        let reports_file = profile.join("reports");
+        fs::write(&reports_file, b"file").unwrap();
+        assert_eq!(hidden_work_dir(&profile), Err("operation_restricted"));
+        fs::remove_file(&reports_file).unwrap();
+        let created = hidden_work_dir(&profile).unwrap();
+        assert_eq!(created, profile.join("reports"));
+        assert!(created.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_threads_db_and_reports_dir() {
+        use std::os::unix::fs::symlink;
+
+        let (_dir, profile) = setup_profile(json!([user_session_row("sess-1", "codex")]));
+        let decoy = profile.join("decoy");
+        fs::create_dir_all(&decoy).unwrap();
+        symlink(&decoy, profile.join("reports")).unwrap();
+        assert_eq!(hidden_work_dir(&profile), Err("operation_restricted"));
+
+        let real_db = profile.join("real.db");
+        fs::rename(profile.join("state/threads.db"), &real_db).unwrap();
+        symlink(&real_db, profile.join("state/threads.db")).unwrap();
+        assert_eq!(
+            load_session_side_meta(&profile, "sess-1").unwrap_err(),
+            "operation_restricted"
+        );
+        assert_eq!(
+            persist_side_chat(
+                &profile,
+                "sess-1",
+                "codex",
+                &StoredSideChat::default(),
+                &[],
+                1000,
+            ),
+            Err("operation_restricted")
+        );
     }
 }

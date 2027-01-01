@@ -6,8 +6,6 @@ use std::sync::OnceLock;
 
 use serde::Deserialize;
 
-use super::NEEDS_HOST;
-
 // Shared pricing catalog from the agent host; parsed lazily on first use.
 const PRICES_JSON: &str = include_str!("../../../../../../src/agent-host/usage/prices.json");
 
@@ -80,9 +78,9 @@ pub(super) struct PriceCatalog {
 static PRICE_CATALOG: OnceLock<Result<PriceCatalog, &'static str>> = OnceLock::new();
 
 pub(super) fn price_catalog() -> Result<&'static PriceCatalog, &'static str> {
-    match PRICE_CATALOG
-        .get_or_init(|| serde_json::from_str::<PriceCatalog>(PRICES_JSON).map_err(|_| NEEDS_HOST))
-    {
+    match PRICE_CATALOG.get_or_init(|| {
+        serde_json::from_str::<PriceCatalog>(PRICES_JSON).map_err(|_| "request_failed")
+    }) {
         Ok(catalog) => Ok(catalog),
         Err(err) => Err(*err),
     }

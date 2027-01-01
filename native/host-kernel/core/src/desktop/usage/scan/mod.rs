@@ -1,7 +1,7 @@
 //! Local external agent log scanner and transactional import orchestrator for desktop usage.
 //!
 //! Pre-flights database safety/schema and unsupported-harness presence on disk BEFORE any
-//! database creation or mutation so `Err("needs_host")` is never returned after side effects.
+//! database creation or mutation so failures never leave partial side effects.
 
 mod antigravity;
 mod claude;
@@ -23,7 +23,7 @@ use super::locations::{
     ReaderLocationEntry, ScanEnv, added_config_dir, deduplicate_reader_locations,
     exclude_paths_for, reader_locations, resolve_against_home,
 };
-use super::{LOG_READERS, NEEDS_HOST, ParsedSettings, harness_of, is_real_agent};
+use super::{LOG_READERS, ParsedSettings, harness_of, is_real_agent};
 
 #[derive(Debug, Default, Clone)]
 pub(super) struct LocalSyncReport {
@@ -315,14 +315,14 @@ fn scan_one_supported_agent(
         "minimax" => sqlite_readers::scan_minimax(store, agent_id, roots, env.is_windows, now_ms),
         "goose" => sqlite_readers::scan_goose(store, agent_id, roots, env.is_windows, now_ms),
         "hermes" => sqlite_readers::scan_hermes(store, agent_id, roots, env.is_windows, now_ms),
-        _ => Err(NEEDS_HOST),
+        _ => Err("unsupported_op"),
     }
 }
 
 /// Performs a full local external-log sync for all enabled, non-shared readers.
 ///
-/// Pre-flights DB schema/safety and checks whether any unsupported harness has real logs on
-/// disk BEFORE creating or mutating `<profile>/state/usage.db`.
+/// Pre-flights DB schema/safety and checks whether any unsupported harness or
+/// custom file format is configured BEFORE creating or mutating `<profile>/state/usage.db`.
 pub(super) fn sync_local_logs_with(
     profile: &Path,
     parsed: &ParsedSettings,
@@ -350,10 +350,10 @@ pub(super) fn sync_local_logs_with(
                 .map(|raw| resolve_against_home(&env.home, raw, env.is_windows))
                 .collect();
             if any_location_exists(&resolved) {
-                return Err(NEEDS_HOST);
+                return Err("unsupported_op");
             }
         } else if has_unsupported_custom_files(id, parsed, env) {
-            return Err(NEEDS_HOST);
+            return Err("unsupported_op");
         }
     }
 
@@ -370,7 +370,7 @@ pub(super) fn sync_local_logs_with(
         let locs = locs_by_agent.get(id).cloned().unwrap_or_default();
         if !is_supported_harness(harness_of(id)) {
             if any_location_exists(&locs) {
-                return Err(NEEDS_HOST);
+                return Err("unsupported_op");
             }
             continue;
         }
@@ -467,7 +467,7 @@ pub(super) fn reimport_local_agent_with(
     let (_db_path, _exists) = preflight_rw_db_path(profile)?;
     let harness = harness_of(agent_id);
     if !is_supported_harness(harness) || has_unsupported_custom_files(agent_id, parsed, env) {
-        return Err(NEEDS_HOST);
+        return Err("unsupported_op");
     }
 
     let locs = locs_by_agent.get(agent_id).cloned().unwrap_or_default();

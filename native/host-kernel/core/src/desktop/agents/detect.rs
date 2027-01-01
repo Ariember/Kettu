@@ -75,9 +75,11 @@ impl DetectEnv {
 
         let mut harnesses_dirs = Vec::new();
         if let Some(profile_dir) = profile {
-            let profile_harnesses = profile_dir.join("harnesses");
-            if profile_harnesses.is_dir() {
-                harnesses_dirs.push(profile_harnesses);
+            for folder in ["harnesses", "adapters"] {
+                let candidate = profile_dir.join(folder);
+                if candidate.is_dir() && !harnesses_dirs.contains(&candidate) {
+                    harnesses_dirs.push(candidate);
+                }
             }
         }
         let home_root = if is_windows {
@@ -86,7 +88,10 @@ impl DetectEnv {
             home.as_deref().or(user_profile.as_deref())
         };
         if let Some(root) = home_root {
-            harnesses_dirs.push(PathBuf::from(root).join(".kettu").join("harnesses"));
+            let candidate = PathBuf::from(root).join(".kettu").join("harnesses");
+            if !harnesses_dirs.contains(&candidate) {
+                harnesses_dirs.push(candidate);
+            }
         }
 
         Self {
@@ -133,12 +138,14 @@ pub(crate) struct HarnessDetection {
     pub(crate) missing_custom_program: bool,
     /// True when a fallback program was found even though the custom override is missing.
     pub(crate) has_found_program: bool,
-    /// True when a Windows script shim was seen for a native-binary harness (needs host check).
+    /// True when a Windows script shim was seen for a native-binary harness.
     pub(crate) ambiguous_shim: bool,
     /// Resolved executable path when a local CLI binary was found (internal only; never emitted).
     pub(crate) resolved_program: Option<String>,
     /// Resolved executable path from a Kettu-managed release archive (internal only; never emitted).
     pub(crate) release_program: Option<String>,
+    /// Resolved bin entry path from a Kettu-managed npm package install (internal only; never emitted).
+    pub(crate) package_entry: Option<String>,
     /// Package root of an official Windows npm `@openai/codex` install when resolved from `codex.cmd`.
     pub(crate) npm_codex_package_root: Option<String>,
     /// Version from `package.json` of an official Windows npm `@openai/codex` install, if present.
@@ -193,9 +200,10 @@ impl<'a> Detector<'a> {
         // Check Kettu-managed package or archive installs first.
         match spec.launch {
             LaunchKind::Package { package, .. } => {
-                if let Some(ver) = self.find_installed_package(spec.id, package) {
+                if let Some((ver, entry)) = self.find_installed_package(spec.id, package) {
                     out.package_installed = true;
                     out.managed_version = Some(ver);
+                    out.package_entry = entry;
                 }
             }
             LaunchKind::Binary { .. } => {
@@ -501,8 +509,12 @@ impl<'a> Detector<'a> {
         ok
     }
 
-    fn find_installed_package(&self, harness_id: &str, package_name: &str) -> Option<String> {
-        let mut best: Option<(String, f64)> = None;
+    fn find_installed_package(
+        &self,
+        harness_id: &str,
+        package_name: &str,
+    ) -> Option<(String, Option<String>)> {
+        let mut best: Option<(String, f64, Option<String>)> = None;
         for root in &self.env.harnesses_dirs {
             let base = root.join(harness_id);
             let Ok(entries) = std::fs::read_dir(&base) else {
@@ -515,12 +527,12 @@ impl<'a> Detector<'a> {
                     continue;
                 }
                 let dir = entry.path();
-                if let Some((version, installed_at)) =
+                if let Some((version, installed_at, bin_entry)) =
                     read_valid_package_install(&dir, package_name)
                 {
                     let replace = match &best {
                         None => true,
-                        Some((best_ver, best_at)) => compare_versions(&version, best_ver)
+                        Some((best_ver, best_at, _)) => compare_versions(&version, best_ver)
                             .then_with(|| {
                                 installed_at
                                     .partial_cmp(best_at)
@@ -529,12 +541,13 @@ impl<'a> Detector<'a> {
                             .is_gt(),
                     };
                     if replace {
-                        best = Some((version, installed_at));
+                        let entry_str = bin_entry.map(|p| p.to_string_lossy().to_string());
+                        best = Some((version, installed_at, entry_str));
                     }
                 }
             }
         }
-        best.map(|(ver, _)| ver)
+        best.map(|(ver, _, entry)| (ver, entry))
     }
 
     fn find_installed_archive(&self, harness_id: &str) -> Option<(String, Option<String>)> {
@@ -622,7 +635,10 @@ fn resolve_contained_file(base: &Path, relative: &str) -> Option<PathBuf> {
     }
 }
 
-fn read_valid_package_install(dir: &Path, package_name: &str) -> Option<(String, f64)> {
+fn read_valid_package_install(
+    dir: &Path,
+    package_name: &str,
+) -> Option<(String, f64, Option<PathBuf>)> {
     let record = read_bounded_json(&dir.join("installed.json"))?;
     let obj = record.as_object()?;
     if obj.get("package")?.as_str()? != package_name {
@@ -643,12 +659,21 @@ fn read_valid_package_install(dir: &Path, package_name: &str) -> Option<(String,
         }
         pkg_dir.push(segment);
     }
-    let manifest = read_bounded_json(&pkg_dir.join("package.json"))?;
+    let manifest_path = pkg_dir.join("package.json");
+    if !is_contained_in(&manifest_path, &pkg_dir) {
+        return None;
+    }
+    let manifest = read_bounded_json(&manifest_path)?;
     let mobj = manifest.as_object()?;
-    let rel_entry = match mobj.get("bin") {
-        Some(Value::String(s)) => Some(s.as_str()),
+    if let Some(declared_name) = mobj.get("name")
+        && declared_name.as_str() != Some(package_name)
+    {
+        return None;
+    }
+    let (rel_entry, is_bin) = match mobj.get("bin") {
+        Some(Value::String(s)) => (s.as_str(), true),
         Some(Value::Object(map)) => {
-            if map.len() == 1 {
+            let entry = if map.len() == 1 {
                 map.values().next().and_then(Value::as_str)
             } else {
                 let short = package_name
@@ -656,13 +681,17 @@ fn read_valid_package_install(dir: &Path, package_name: &str) -> Option<(String,
                     .map(|(_, tail)| tail)
                     .unwrap_or(package_name);
                 map.get(short).and_then(Value::as_str)
-            }
+            }?;
+            (entry, true)
         }
-        None => mobj.get("main").and_then(Value::as_str),
-        _ => None,
-    }?;
-    resolve_contained_file(&pkg_dir, rel_entry)?;
-    Some((version.to_string(), installed_at))
+        None => (mobj.get("main").and_then(Value::as_str)?, false),
+        _ => return None,
+    };
+    let entry = resolve_contained_file(&pkg_dir, rel_entry)?;
+    if !is_contained_in(&entry, &pkg_dir) {
+        return None;
+    }
+    Some((version.to_string(), installed_at, is_bin.then_some(entry)))
 }
 
 fn read_valid_archive_install(dir: &Path) -> Option<(String, f64, PathBuf)> {

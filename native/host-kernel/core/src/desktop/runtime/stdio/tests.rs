@@ -40,6 +40,7 @@ fn turn_for_helper(helper_name: &str, extra_args: &[&str]) -> Turn {
         text: String::new(),
         images: Vec::new(),
         files: Vec::new(),
+        environment: Default::default(),
         provider: None,
         mcp_servers: Vec::new(),
     }
@@ -58,6 +59,7 @@ fn helper_turn_raw(program: PathBuf, args: Vec<String>, cwd: PathBuf) -> Turn {
         text: String::new(),
         images: Vec::new(),
         files: Vec::new(),
+        environment: Default::default(),
         provider: None,
         mcp_servers: Vec::new(),
     }
@@ -158,7 +160,7 @@ fn validates_program_args_and_cwd_without_spawning() {
     let batch_shim = helper_turn_raw(PathBuf::from(r"C:\tools\agent.CMD. "), Vec::new(), cwd);
     assert_eq!(
         validate_turn_for_platform(&batch_shim, true),
-        Err("needs_host")
+        Err("unsafe_executable")
     );
 
     assert!(is_windows_batch_shim_str(r"C:\bin\codex.cmd"));
@@ -541,7 +543,7 @@ fn drive_rejects_windows_batch_shim_before_spawn() {
 
     assert_eq!(
         drive(&turn, rx, &mut |_| Ok(()), never_called),
-        Err("needs_host")
+        Err("unsafe_executable")
     );
 }
 

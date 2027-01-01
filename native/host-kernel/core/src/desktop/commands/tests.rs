@@ -256,23 +256,51 @@ Run security checklist.
 }
 
 #[test]
-fn unsupported_yaml_constructs_in_user_command_fail_closed_to_needs_host() {
+fn yaml_anchors_aliases_tags_directives_and_merges_parse_locally() {
     let tmp = tempfile::tempdir().unwrap();
     let profile = tmp.path();
+    let dir = profile.join("marketplace/commands");
+
     write_file(
-        &profile.join("marketplace/commands/anchored.md"),
-        "---\ndescription: &anchor anchored text\n---\nBody\n",
+        &dir.join("anchored.md"),
+        "---\n%YAML 1.2\nbase: &base\n  description: &d anchored text\n<<: *base\n---\nBody\n",
     );
+    write_file(
+        &dir.join("tagged.md"),
+        "---\ndescription: !!str 12345\n---\nBody\n",
+    );
+    write_file(
+        &dir.join("multiline-quote.md"),
+        "---\ndescription: \"Line one\n  line two\"\n---\nBody\n",
+    );
+
+    let reply = service(
+        profile,
+        &json!({}),
+        &json!({"action": "list"}),
+        None,
+        &json!({}),
+        &[],
+    )
+    .unwrap();
+    let summary: Vec<(&str, &str)> = reply["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                c["name"].as_str().unwrap(),
+                c["description"].as_str().unwrap(),
+            )
+        })
+        .collect();
     assert_eq!(
-        service(
-            profile,
-            &json!({}),
-            &json!({"action": "list"}),
-            None,
-            &json!({}),
-            &[]
-        ),
-        Err("needs_host")
+        summary,
+        vec![
+            ("anchored", "anchored text"),
+            ("multiline-quote", "Line one line two"),
+            ("tagged", "12345"),
+        ]
     );
 }
 
@@ -627,7 +655,7 @@ fn tool_route_agent_honors_kettu_mcp_off_switch() {
 }
 
 #[test]
-fn prepared_session_fails_closed_when_cache_missing_project_unauthorized_or_hooks_skipped() {
+fn prepared_session_uses_catalog_fallback_enforces_project_auth_and_respects_skipped_hooks() {
     let tmp = tempfile::tempdir().unwrap();
     let profile = tmp.path().join("profile");
     let project = tmp.path().join("repo");
@@ -635,6 +663,11 @@ fn prepared_session_fails_closed_when_cache_missing_project_unauthorized_or_hook
     fs::create_dir_all(&project).unwrap();
     let project_str = project.to_string_lossy().into_owned();
     let project_key = wire::path_key(&project, cache::HOST_IS_WINDOWS).unwrap();
+
+    write_file(
+        &project.join(".claude/skills/repo-skill/SKILL.md"),
+        "---\nname: repo-skill\ndescription: Project skill\n---\n# Skill\n",
+    );
 
     let prepared = json!({
         "prepared": {
@@ -645,19 +678,51 @@ fn prepared_session_fails_closed_when_cache_missing_project_unauthorized_or_hook
     });
     let projects = vec![(project_str.clone(), "p1".to_owned())];
 
-    // 1. No agent-options.json cache -> never invent builtin commands.
-    assert_eq!(
-        service(
-            &profile,
-            &json!({}),
-            &json!({"action": "list", "commandsHandle": "h1"}),
-            None,
-            &prepared,
-            &projects,
-        ),
-        Err("needs_host")
-    );
+    // 1. No agent-options.json cache -> serves project skills for claude-code without error.
+    let uncached = service(
+        &profile,
+        &json!({}),
+        &json!({"action": "list", "commandsHandle": "h1"}),
+        None,
+        &prepared,
+        &projects,
+    )
+    .unwrap();
+    assert_eq!(uncached["agentState"], "loaded");
+    assert_eq!(uncached["commands"][0]["name"], "repo-skill");
 
+    // 1b. Codex without cache falls back to its built-in catalog commands.
+    let codex_prepared = json!({
+        "prepared": {
+            "commandsHandle": "h-codex",
+            "agentId": "codex",
+            "projectPath": Value::Null,
+        }
+    });
+    let codex_uncached = service(
+        &profile,
+        &json!({}),
+        &json!({"action": "list", "commandsHandle": "h-codex"}),
+        None,
+        &codex_prepared,
+        &[],
+    )
+    .unwrap();
+    let codex_names: Vec<&str> = codex_uncached["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert!(codex_names.contains(&"plan"));
+    assert!(codex_names.contains(&"compact"));
+    assert!(codex_names.contains(&"review"));
+
+    let mut by_folder = Map::new();
+    by_folder.insert(
+        project_key.clone(),
+        json!([{"name": "folder-only", "description": "Folder command"}]),
+    );
     write_json(
         &profile.join("state/agent-options.json"),
         &json!({
@@ -665,13 +730,14 @@ fn prepared_session_fails_closed_when_cache_missing_project_unauthorized_or_hook
             "agents": {},
             "commands": {
                 "claude-code": {
-                    "latest": [{"name": "compact", "description": "Compact"}]
+                    "latest": [{"name": "compact", "description": "Compact"}],
+                    "byFolder": Value::Object(by_folder)
                 }
             }
         }),
     );
 
-    // 2. Unauthorized project path -> needs_host before scanning project dir.
+    // 2. Unauthorized project path -> operation_restricted before scanning project dir.
     assert_eq!(
         service(
             &profile,
@@ -681,10 +747,10 @@ fn prepared_session_fails_closed_when_cache_missing_project_unauthorized_or_hook
             &prepared,
             &[],
         ),
-        Err("needs_host")
+        Err("operation_restricted")
     );
 
-    // 3. Skipped project hooks gate -> needs_host.
+    // 3. Skipped project hooks gate -> omits byFolder and project skills, keeps global latest.
     let mut skipped_folders = Map::new();
     skipped_folders.insert(
         project_key,
@@ -699,17 +765,22 @@ fn prepared_session_fails_closed_when_cache_missing_project_unauthorized_or_hook
             "folders": Value::Object(skipped_folders)
         }),
     );
-    assert_eq!(
-        service(
-            &profile,
-            &json!({}),
-            &json!({"action": "list", "commandsHandle": "h1"}),
-            None,
-            &prepared,
-            &projects,
-        ),
-        Err("needs_host")
-    );
+    let skipped = service(
+        &profile,
+        &json!({}),
+        &json!({"action": "list", "commandsHandle": "h1"}),
+        None,
+        &prepared,
+        &projects,
+    )
+    .unwrap();
+    let skipped_names: Vec<&str> = skipped["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(skipped_names, vec!["compact"]);
 
     // 4. fake-agent prepared session is restricted.
     let fake_prepared = json!({
@@ -861,22 +932,24 @@ fn bound_sessions_handle_archived_stored_unstarted_and_running_safely() {
         Err("operation_restricted")
     );
 
-    // 5. Active running session in running-sessions.json forces needs_host.
+    // 5. Active running session in running-sessions.json reports session_busy with user commands.
     write_json(
         &profile.join("state/running-sessions.json"),
         &json!({"version": 1, "sessions": ["sess-stored"]}),
     );
-    assert_eq!(
-        service(
-            profile,
-            &json!({}),
-            &json!({"action": "list"}),
-            Some("sess-stored"),
-            &json!({}),
-            &[],
-        ),
-        Err("needs_host")
-    );
+    let busy = service(
+        profile,
+        &json!({}),
+        &json!({"action": "list"}),
+        Some("sess-stored"),
+        &json!({}),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(busy["agentState"], "failed");
+    assert_eq!(busy["agentError"], "session_busy");
+    assert_eq!(busy["commands"].as_array().unwrap().len(), 1);
+    assert_eq!(busy["commands"][0]["name"], "help");
 }
 
 #[test]
@@ -988,7 +1061,7 @@ fn prepared_child_session_inherits_authorized_parent_project_for_skills() {
         }
     });
 
-    // Without parent's project in authorized `projects`, fails closed.
+    // Without parent's project in authorized `projects`, rejects with operation_restricted.
     assert_eq!(
         service(
             &profile,
@@ -998,7 +1071,7 @@ fn prepared_child_session_inherits_authorized_parent_project_for_skills() {
             &prepared,
             &[],
         ),
-        Err("needs_host")
+        Err("operation_restricted")
     );
 
     // With parent's project authorized, inherits project skills cleanly.
@@ -1109,7 +1182,7 @@ Run on {{scope}}.
         "---\ndescription: -0x10\n---\nBody\n",
     );
 
-    // Invalid files that TS CommandsService skips locally (never needs_host):
+    // Invalid files that TS CommandsService skips locally:
     // - duplicate keys (yaml v2 uniqueKeys: true)
     write_file(
         &dir.join("dup-key.md"),
@@ -1220,28 +1293,33 @@ Run on {{scope}}.
 }
 
 #[test]
-fn unsupported_yaml_features_still_delegate_to_host() {
+fn invalid_yaml_features_are_skipped_without_failing_command_list() {
     for (name, content) in [
         ("alias.md", "---\ndescription: *ref\n---\nBody\n"),
-        ("tag.md", "---\ndescription: !!str tagged\n---\nBody\n"),
-        ("directive.md", "---\n%YAML 1.2\n---\nBody\n"),
-        ("merge.md", "---\n<<: {description: x}\n---\nBody\n"),
+        (
+            "unknown-tag.md",
+            "---\ndescription: !custom tagged\n---\nBody\n",
+        ),
+        ("bad-directive.md", "---\n%UNKNOWN 1.2\n---\nBody\n"),
+        ("bad-merge.md", "---\n<<: not-a-map\n---\nBody\n"),
         ("tab-indent.md", "---\narguments:\n\t- name: a\n---\nBody\n"),
         ("compact-seq.md", "---\nskills:\n  - - nested\n---\nBody\n"),
     ] {
         let tmp = tempfile::tempdir().unwrap();
         write_file(&tmp.path().join("marketplace/commands").join(name), content);
+        let reply = service(
+            tmp.path(),
+            &json!({}),
+            &json!({"action": "list"}),
+            None,
+            &json!({}),
+            &[],
+        )
+        .unwrap_or_else(|e| panic!("unexpected error for {name}: {e}"));
         assert_eq!(
-            service(
-                tmp.path(),
-                &json!({}),
-                &json!({"action": "list"}),
-                None,
-                &json!({}),
-                &[],
-            ),
-            Err("needs_host"),
-            "expected needs_host for {name}"
+            reply["commands"].as_array().unwrap().len(),
+            0,
+            "expected {name} to be skipped"
         );
     }
 }
@@ -1302,7 +1380,7 @@ fn bound_session_enforces_threads_head_binding_and_replica_rules() {
     assert_eq!(unstarted["agentState"], "loaded");
     assert_eq!(unstarted["commands"].as_array().unwrap().len(), 0);
 
-    // 2. Malformed archivedAt fails closed.
+    // 2. Malformed archivedAt rejects as corrupt state.
     assert_eq!(
         service(
             profile,
@@ -1312,7 +1390,7 @@ fn bound_session_enforces_threads_head_binding_and_replica_rules() {
             &json!({}),
             &[],
         ),
-        Err("needs_host")
+        Err("request_failed")
     );
 
     // Seed threads.db with a stale acp_session_id for sess-stale-acp and a valid replica row.
@@ -1334,18 +1412,19 @@ fn bound_session_enforces_threads_head_binding_and_replica_rules() {
         ],
     );
 
-    // 3. Mismatched acp_session_id head must fail closed instead of returning stale commands.
-    assert_eq!(
-        service(
-            profile,
-            &json!({}),
-            &json!({"action": "list"}),
-            Some("sess-stale-acp"),
-            &json!({}),
-            &[],
-        ),
-        Err("needs_host")
-    );
+    // 3. Mismatched acp_session_id head reports snapshot_failed instead of stale commands.
+    let stale = service(
+        profile,
+        &json!({}),
+        &json!({"action": "list"}),
+        Some("sess-stale-acp"),
+        &json!({}),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(stale["agentState"], "failed");
+    assert_eq!(stale["agentError"], "snapshot_failed");
+    assert_eq!(stale["commands"].as_array().unwrap().len(), 0);
 
     // 4. Replica-imported session with empty acpSessionId reads its persisted commands.
     let replica = service(
@@ -1491,7 +1570,13 @@ fn prepared_session_enforces_scratch_root_bot_parent_project_filters_and_desc_el
         .collect();
     assert_eq!(scratch_names, vec!["compact", "except-proj"]);
 
-    // 3. Parent with custom general.scratchRoot or Bot tools fails closed; explicit scratch:true succeeds.
+    // 3. Parent with custom general.scratchRoot resolves locally; Bot parent is restricted.
+    let custom_scratch = tmp.path().join("custom-scratch");
+    let scratch_child = custom_scratch.join("sess-dir");
+    fs::create_dir_all(&scratch_child).unwrap();
+    let custom_scratch_str = custom_scratch.to_string_lossy().into_owned();
+    let scratch_child_str = scratch_child.to_string_lossy().into_owned();
+
     write_json(
         &profile.join("state/sessions.json"),
         &json!({
@@ -1502,6 +1587,13 @@ fn prepared_session_enforces_scratch_root_bot_parent_project_filters_and_desc_el
                     "agentId": "claude-code",
                     "acpSessionId": "acp-1",
                     "projectPath": &project_str,
+                    "archivedAt": Value::Null
+                },
+                {
+                    "id": "parent-in-custom-scratch",
+                    "agentId": "claude-code",
+                    "acpSessionId": "acp-1b",
+                    "projectPath": &scratch_child_str,
                     "archivedAt": Value::Null
                 },
                 {
@@ -1524,18 +1616,35 @@ fn prepared_session_enforces_scratch_root_bot_parent_project_filters_and_desc_el
         }),
     );
 
-    let custom_scratch_raw = json!({"general": {"scratchRoot": "/custom/scratch"}});
-    assert_eq!(
-        service(
-            &profile,
-            &custom_scratch_raw,
-            &json!({"action": "list", "commandsHandle": "p-plain"}),
-            None,
-            &json!({"prepared": {"commandsHandle": "p-plain", "agentId": "claude-code", "parentId": "parent-plain"}}),
-            &[(project_str.clone(), "p1".to_owned())],
-        ),
-        Err("needs_host")
+    let custom_scratch_raw = json!({"general": {"scratchRoot": &custom_scratch_str}});
+    // Parent outside custom scratchRoot resolves as authorized project.
+    let plain_res = service(
+        &profile,
+        &custom_scratch_raw,
+        &json!({"action": "list", "commandsHandle": "p-plain"}),
+        None,
+        &json!({"prepared": {"commandsHandle": "p-plain", "agentId": "claude-code", "parentId": "parent-plain"}}),
+        &[(project_str.clone(), "p1".to_owned())],
+    )
+    .unwrap();
+    assert!(
+        plain_res["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "long-doc")
     );
+    // Parent inside custom scratchRoot resolves as Scratch (no unauthorized error).
+    let in_custom = service(
+        &profile,
+        &custom_scratch_raw,
+        &json!({"action": "list", "commandsHandle": "p-custom"}),
+        None,
+        &json!({"prepared": {"commandsHandle": "p-custom", "agentId": "claude-code", "parentId": "parent-in-custom-scratch"}}),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(in_custom["agentState"], "loaded");
     assert!(
         service(
             &profile,
@@ -1556,6 +1665,105 @@ fn prepared_session_enforces_scratch_root_bot_parent_project_filters_and_desc_el
             &json!({"prepared": {"commandsHandle": "p-bot", "agentId": "claude-code", "parentId": "parent-bot"}}),
             &[(project_str, "p1".to_owned())],
         ),
-        Err("needs_host")
+        Err("operation_restricted")
     );
+}
+
+#[test]
+fn marketplace_skills_schema_archived_ancestor_and_catalog_harnesses() {
+    let tmp = tempfile::tempdir().unwrap();
+    let profile = tmp.path();
+
+    // Real settings.json places managed skills under `marketplace.skills`.
+    let skill_id = "local:fmt-check";
+    write_file(
+        &profile
+            .join("marketplace/skills")
+            .join(kept_skill_folder(skill_id, None))
+            .join("fmt-check/SKILL.md"),
+        "---\nname: fmt-check\ndescription: Format check\n---\n",
+    );
+    let raw = json!({
+        "version": 1,
+        "marketplace": {
+            "skills": [{
+                "id": skill_id,
+                "name": "fmt-check",
+                "description": "Format check",
+                "source": "local",
+                "on": true,
+                "agents": "all"
+            }]
+        }
+    });
+
+    // DeepSeek and Pi get built-in catalog commands + marketplace.skills even without agent-options.json.
+    for (agent_id, expected_cmd) in [("deepseek", "permission"), ("pi", "autocompact")] {
+        let prepared = json!({
+            "prepared": {
+                "commandsHandle": format!("h-{agent_id}"),
+                "agentId": agent_id,
+                "projectPath": Value::Null,
+            }
+        });
+        let reply = service(
+            profile,
+            &raw,
+            &json!({"action": "list", "commandsHandle": format!("h-{agent_id}")}),
+            None,
+            &prepared,
+            &[],
+        )
+        .unwrap();
+        let names: Vec<&str> = reply["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
+        assert!(
+            names.contains(&expected_cmd),
+            "missing {expected_cmd} for {agent_id}"
+        );
+        assert!(
+            names.contains(&"fmt-check"),
+            "missing marketplace skill for {agent_id}"
+        );
+    }
+
+    // Bound child session whose ancestor is archived inherits archived state.
+    write_json(
+        &profile.join("state/sessions.json"),
+        &json!({
+            "version": 1,
+            "sessions": [
+                {
+                    "id": "anc-archived",
+                    "agentId": "codex",
+                    "acpSessionId": "acp-anc",
+                    "projectPath": "/repo",
+                    "archivedAt": 1700000000000i64
+                },
+                {
+                    "id": "child-of-archived",
+                    "agentId": "codex",
+                    "acpSessionId": "acp-ch",
+                    "parentId": "anc-archived",
+                    "projectPath": "/repo",
+                    "archivedAt": Value::Null
+                }
+            ]
+        }),
+    );
+    let child_reply = service(
+        profile,
+        &json!({}),
+        &json!({"action": "list"}),
+        Some("child-of-archived"),
+        &json!({}),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(child_reply["agentState"], "archived");
+    assert_eq!(child_reply["sessionBound"], true);
 }

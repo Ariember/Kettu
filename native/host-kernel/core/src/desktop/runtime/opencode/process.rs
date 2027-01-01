@@ -68,7 +68,7 @@ impl ChildGuard {
         args: &[String],
         cwd: &Path,
         password: &str,
-        extra_env: &[(&str, &str)],
+        extra_env: &super::super::Environment,
     ) -> DriverResult<Self> {
         let cwd_meta = std::fs::metadata(cwd).map_err(|_| "invalid_request")?;
         if !cwd_meta.is_dir() {
@@ -90,9 +90,7 @@ impl ChildGuard {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
 
-        for &(k, v) in extra_env {
-            cmd.env(k, v);
-        }
+        super::super::apply_environment(&mut cmd, extra_env);
 
         #[cfg(windows)]
         let job = {
@@ -269,8 +267,7 @@ pub(super) struct ServerProcess {
 
 impl ServerProcess {
     /// Spawns `opencode serve --stdio` directly and waits for its loopback URL JSON line.
-    /// Returns `Err("needs_host")` if the binary cannot start a serve endpoint (e.g. older
-    /// OpenCode versions that lack `serve --stdio`), before any session side effects occur.
+    #[cfg(test)]
     pub(super) fn spawn(
         program: &Path,
         args: &[String],
@@ -278,14 +275,21 @@ impl ServerProcess {
         timeout: Duration,
         is_cancelled: &mut dyn FnMut() -> bool,
     ) -> DriverResult<StartupOutcome> {
-        Self::spawn_with_env(program, args, cwd, &[], timeout, is_cancelled)
+        Self::spawn_with_env(
+            program,
+            args,
+            cwd,
+            &Default::default(),
+            timeout,
+            is_cancelled,
+        )
     }
 
     pub(super) fn spawn_with_env(
         program: &Path,
         args: &[String],
         cwd: &Path,
-        extra_env: &[(&str, &str)],
+        extra_env: &super::super::Environment,
         timeout: Duration,
         is_cancelled: &mut dyn FnMut() -> bool,
     ) -> DriverResult<StartupOutcome> {
@@ -327,13 +331,13 @@ impl ServerProcess {
                 drop(guard);
                 proc.shutdown(false);
                 // Child exited before printing a listening URL (e.g. older CLI without `serve --stdio`).
-                return Err("needs_host");
+                return Err("agent_exited");
             }
             let now = Instant::now();
             if now >= deadline {
                 drop(guard);
                 proc.shutdown(false);
-                return Err("needs_host");
+                return Err("startup_timeout");
             }
             let step = deadline
                 .saturating_duration_since(now)

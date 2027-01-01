@@ -517,7 +517,7 @@ pub(super) fn validate_turn_preflight(turn: &Turn) -> DriverResult<()> {
         && is_full_access_mode(mode, &turn.agent)
         && !has_agy_full_access_flag(&turn.args)
     {
-        return Err("needs_host");
+        return Err("permission_mode_flag_required");
     }
 
     if let Some(resume) = turn.resume.as_deref() {

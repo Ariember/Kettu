@@ -331,7 +331,7 @@ pub(super) fn headers(p: &Value, key: Option<&str>, protocol: &str) -> ResultOf<
         out.entry("anthropic-version")
             .or_insert(HeaderValue::from_static("2023-06-01"));
     }
-    if let Some(key) = key {
+    if let Some(key) = key.filter(|_| p["authKind"] != "none") {
         let (name, raw) = if protocol == "gemini" {
             ("x-goog-api-key", key.to_string())
         } else if p["authKind"] == "x-api-key" {

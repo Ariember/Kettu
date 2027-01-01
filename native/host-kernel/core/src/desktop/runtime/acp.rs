@@ -277,6 +277,10 @@ pub(super) fn supports(turn: &Turn) -> bool {
     preflight::supports(turn)
 }
 
+pub(super) fn validate(turn: &Turn) -> DriverResult<()> {
+    validate_turn_preflight(turn)
+}
+
 /// Executes one ACP turn over a caller-managed JSON-RPC [`Channel`].
 pub(super) fn run(turn: &Turn, channel: &mut dyn Channel) -> DriverResult<Outcome> {
     validate_turn_preflight(turn)?;
@@ -312,14 +316,49 @@ pub(super) fn run(turn: &Turn, channel: &mut dyn Channel) -> DriverResult<Outcom
     if !apply_requested_mode(&mut client, turn, &init, &session_id, channel)? {
         return Ok(Outcome::Cancelled);
     }
-    if !apply_requested_model(&mut client, turn, &session_id, channel)? {
+    let mut model = turn.model.as_deref();
+    let mut effort = turn.effort.as_deref();
+    if turn.provider.is_some()
+        && harness_of(&turn.agent) == "antigravity"
+        && let (Some(requested), Some(opt)) = (model, client.config.model_option())
+        && let Some((base, level)) = grouped_gateway_model(requested, |name| {
+            opt.choices
+                .iter()
+                .any(|c| c.value == name || c.model_id.as_deref() == Some(name))
+        })
+    {
+        if effort.is_some_and(|e| e != level) {
+            return Err("unsupported_effort");
+        }
+        model = Some(base);
+        effort = Some(level);
+    }
+    if !apply_requested_model(&mut client, turn, model, &session_id, channel)?
+        || !apply_requested_effort(&mut client, effort, &session_id, channel)?
+    {
         return Ok(Outcome::Cancelled);
     }
-    if !apply_requested_effort(&mut client, turn, &session_id, channel)? {
-        return Ok(Outcome::Cancelled);
+    if turn.provider.is_some() {
+        if let (Some(opt), Some(model)) = (client.config.model_option(), model)
+            && opt.current_value != model
+            && !opt
+                .choices
+                .iter()
+                .any(|c| c.value == opt.current_value && c.model_id.as_deref() == Some(model))
+        {
+            return Err("model_change_rejected");
+        }
+        if let Some(level) = effort
+            && client
+                .config
+                .effort_option()
+                .is_none_or(|o| o.current_value != level)
+        {
+            return Err("effort_change_rejected");
+        }
     }
 
-    // 5. Execute the prompt turn (no retries and no `needs_host` once `session/prompt` is sent).
+    // 5. Execute the prompt turn (no retries once `session/prompt` is sent).
     run_prompt_turn(
         &mut client,
         &init,
@@ -596,17 +635,43 @@ fn apply_requested_mode(
     Ok(true)
 }
 
+// Some gateway versions expose a suffixed model as a base model and a
+// separate thought_level. Never strip a suffix from an exact offered ID.
+fn grouped_gateway_model(model: &str, offers: impl Fn(&str) -> bool) -> Option<(&str, &str)> {
+    let (base, level) = model.rsplit_once('-')?;
+    if base.is_empty()
+        || offers(model)
+        || !offers(base)
+        || !matches!(
+            level,
+            "none" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+        )
+    {
+        return None;
+    }
+    Some((base, level))
+}
+
 fn apply_requested_model(
     client: &mut RpcClient,
     turn: &Turn,
+    model: Option<&str>,
     session_id: &str,
     channel: &mut dyn Channel,
 ) -> DriverResult<bool> {
-    let Some(requested) = turn.model.as_deref().map(str::trim) else {
+    let Some(requested) = model.map(str::trim) else {
         return Ok(true);
     };
 
     let model_opt = client.config.model_option().cloned();
+    if turn.provider.is_some() && model_opt.is_none() {
+        // These adapters take their model only from the process configuration.
+        return match harness_of(&turn.agent) {
+            "poolside" | "dirac" | "sigit" | "glm" | "deepagents" | "gemini" | "goose"
+            | "codewhale" | "fast-agent" => Ok(true),
+            _ => Err("provider_unavailable"),
+        };
+    }
     let target_value = if let Some(ref opt) = model_opt {
         if !opt.choices.is_empty() {
             let matched = opt
@@ -687,11 +752,11 @@ fn apply_requested_model(
 
 fn apply_requested_effort(
     client: &mut RpcClient,
-    turn: &Turn,
+    effort: Option<&str>,
     session_id: &str,
     channel: &mut dyn Channel,
 ) -> DriverResult<bool> {
-    let Some(requested) = turn.effort.as_deref().map(str::trim) else {
+    let Some(requested) = effort.map(str::trim) else {
         return Ok(true);
     };
 

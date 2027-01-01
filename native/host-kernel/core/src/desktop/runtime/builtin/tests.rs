@@ -1117,8 +1117,8 @@ fn auth_mode_and_turn_entry_match_native_mcp_cli_support() {
         Ok(AuthMode::BearerHeader)
     );
     assert_eq!(AuthMode::for_agent("pi"), Ok(AuthMode::BearerHeader));
-    assert_eq!(AuthMode::for_agent("claude-code"), Err("needs_host"));
-    assert_eq!(AuthMode::for_agent("external"), Err("needs_host"));
+    assert_eq!(AuthMode::for_agent("claude-code"), Err("unsupported_agent"));
+    assert_eq!(AuthMode::for_agent("external"), Err("unsupported_agent"));
     assert_eq!(AuthMode::for_agent("fake-agent"), Err("agent_unavailable"));
     assert_eq!(AuthMode::for_agent("not valid!"), Err("invalid_request"));
 

@@ -1,27 +1,37 @@
-//! Explicit, read-only local CLI discovery for Codex (`codex app-server`) and
-//! Google Antigravity (`agy acp`), enforcing bounded deadlines, process-tree
-//! cleanup, CLI version floors, credential-free sanitization, and cached fallback.
+//! Explicit, read-only local CLI discovery for Codex (`codex app-server`),
+//! Google Antigravity (`agy acp`), Pi (`pi --mode rpc`), OpenCode (`opencode serve`),
+//! and installed ACP CLIs, enforcing bounded deadlines, process-tree cleanup,
+//! CLI version floors, credential-free sanitization, isolated config/proxy environment
+//! propagation, custom provider-bound model projection, and cached fallback.
 
-use std::collections::HashSet;
-use std::io::{self, BufRead, BufReader, ErrorKind, Write};
+use std::collections::{BTreeMap, HashSet};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
+use reqwest::blocking::Client;
+use reqwest::header::AUTHORIZATION;
+use reqwest::redirect::Policy;
 use serde_json::{Map, Value, json};
 
 use super::cache::{
-    CachedAgentOptions, ConfigOption, OptionChoice, ProjectedSelection, is_custom_proxy_configured,
-    load_profile_cache, path_key, project_live_models_for_project, project_live_modes,
-    project_models_from_config, project_modes_from_config, safe_text, safe_version, valid_id,
+    CachedAgentOptions, CachedDefaultSelection, ConfigOption, OptionChoice,
+    ProjectedProviderModels, ProjectedSelection, is_custom_proxy_configured, load_profile_cache,
+    path_key, project_live_models_for_project, project_live_modes, project_models_from_config,
+    project_modes_from_config, project_provider_models, safe_text, safe_version, valid_id,
 };
 use super::catalog::{
-    AGY_ISOLATION_MIN_VERSION, AGY_MIN_VERSION, CODEX_MIN_VERSION, find_harness, harness_of,
-    is_agent_id, is_default_agent, is_valid_agy_model_id,
+    AGY_ISOLATION_MIN_VERSION, AGY_MIN_VERSION, CODEX_MIN_VERSION, LaunchKind, find_harness,
+    harness_of, is_agent_id, is_default_agent, is_valid_agy_model_id,
 };
-use super::detect::{DetectEnv, Detector, compare_versions, is_absolute_path};
+use super::detect::{
+    DetectEnv, Detector, compare_versions, is_absolute_path, is_windows_device_path,
+};
 use super::{has_legacy_unmigrated_state, parse_settings, registered_agents};
 
 /// Default end-to-end deadline for a single explicit CLI refresh probe.
@@ -32,8 +42,15 @@ const SESSION_CLOSE_TIMEOUT_MS: u64 = 1_000;
 const MAX_RPC_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RPC_MESSAGES_PER_CALL: usize = 256;
 const MAX_MODEL_LIST_PAGES: usize = 16;
+const MAX_HTTP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PI_MODELS: usize = 10_000;
+const OPENCODE_LOADING_RETRY_MS: u64 = 100;
+const PI_MIN_VERSION: &str = "0.81.0";
+const OPENCODE_SERVER_MIN_VERSION: &str = "2.3.2";
+const OPENCODE_SERVER_MAX_EXCLUSIVE_VERSION: &str = "3.0.0";
 
 const ERR_AUTH_REQUIRED: i64 = -32000;
+const ERR_UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 const ERR_INVALID_REQUEST: i64 = -32600;
 const ERR_METHOD_NOT_FOUND: i64 = -32601;
 const ERR_INVALID_PARAMS: i64 = -32602;
@@ -126,6 +143,65 @@ pub(super) fn refresh(
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeKind {
+    Codex,
+    Antigravity,
+    Pi,
+    OpenCode,
+    Acp(&'static [&'static str]),
+}
+
+fn probe_kind(harness_id: &str) -> Option<ProbeKind> {
+    match harness_id {
+        "codex" => Some(ProbeKind::Codex),
+        "antigravity" => Some(ProbeKind::Antigravity),
+        "pi" => Some(ProbeKind::Pi),
+        "opencode" => Some(ProbeKind::OpenCode),
+        "amp" | "corust-agent" | "deepagents" | "glm" | "mistral-vibe" | "sigit" => {
+            Some(ProbeKind::Acp(&[]))
+        }
+        "auggie" | "autohand" | "cline" | "codebuddy" | "copilot" | "dirac" | "gemini"
+        | "qoder" | "qoder-cn" | "qwen" => Some(ProbeKind::Acp(&["--acp"])),
+        "bob" | "crow-cli" | "cursor" | "deveco" | "devin" | "dimcode" | "gitlab-duo" | "goose"
+        | "hermes" | "kilo" | "kimi" | "kiro" | "minimax" | "minion" | "muse" | "nova" | "omp"
+        | "poolside" | "stakpak" | "vtcode" => Some(ProbeKind::Acp(&["acp"])),
+        "codewhale" => Some(ProbeKind::Acp(&["serve", "--acp"])),
+        "cortex-code" | "doubao" | "trae" => Some(ProbeKind::Acp(&["acp", "serve"])),
+        "droid" => Some(ProbeKind::Acp(&["exec", "--output-format", "acp-daemon"])),
+        "fast-agent" => Some(ProbeKind::Acp(&["-x"])),
+        "grok" => Some(ProbeKind::Acp(&["agent", "stdio"])),
+        "junie" => Some(ProbeKind::Acp(&["--acp=true"])),
+        "kimchi" => Some(ProbeKind::Acp(&["--mode", "acp"])),
+        // SDK/custom-protocol harnesses (`claude-code`, `deepseek`, `zcode`) have no native CLI probe.
+        _ => None,
+    }
+}
+
+/// Applies isolated agent config and proxy environment overrides from `launch::environment`
+/// onto `spec` (`Some` sets the variable, `None` removes it).
+pub(crate) fn apply_env_map(
+    spec: &mut CommandSpec,
+    env_map: &BTreeMap<String, Option<String>>,
+    is_windows: bool,
+) {
+    let key_eq = |a: &str, b: &str| {
+        if is_windows {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+    for (key, value) in env_map {
+        spec.env_set.retain(|(existing, _)| !key_eq(existing, key));
+        spec.env_remove.retain(|existing| !key_eq(existing, key));
+        match value {
+            Some(val) => spec.env_set.push((key.clone(), val.clone())),
+            None => spec.env_remove.push(key.clone()),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn refresh_with_env(
     profile: &Path,
@@ -137,15 +213,18 @@ pub(super) fn refresh_with_env(
     spec_override: Option<&CommandSpec>,
 ) -> Result<Value, &'static str> {
     let settings = parse_settings(settings_val)?;
-    if settings.needs_host_for_default || has_legacy_unmigrated_state(profile, &settings) {
-        return Err("needs_host");
+    if settings.invalid_default {
+        return Err("invalid_settings");
+    }
+    if has_legacy_unmigrated_state(profile, &settings) {
+        return Err("migration_required");
     }
 
     if !is_agent_id(agent) {
         return Err("invalid_request");
     }
     if harness_of(agent) == "external" {
-        return Err("needs_host");
+        return Err("unsupported_agent");
     }
 
     let validated_project = match project {
@@ -164,43 +243,116 @@ pub(super) fn refresh_with_env(
         return Err("agent_unavailable");
     };
 
+    // Validate agent and inherited global proxy configuration before any child spawn.
+    let _ = is_custom_proxy_configured(settings_val, settings.agent_proxies.get(agent))?;
+
     let cache = load_profile_cache(profile)?;
     let provider_cfg = cache.providers.get(agent);
     let official_disabled = provider_cfg.is_some_and(|p| p.official_disabled);
     let has_bindings = provider_cfg.is_some_and(|p| p.has_bindings);
 
-    // Provider choices are defined by the profile. An official sign-in probe
-    // must not hide them or run when the user disabled that account.
-    if has_bindings {
-        let mut frame = super::agents_with_env(profile, settings_val, env)?;
-        let row = frame["agents"]
-            .as_array_mut()
-            .and_then(|rows| rows.iter_mut().find(|row| row["id"] == agent))
-            .ok_or("agent_unavailable")?;
-        if !matches!(row["state"].as_str(), Some("unchecked" | "available")) {
-            return Err("agent_unavailable");
-        }
-        return Ok(row.take());
-    }
-    if official_disabled {
+    if official_disabled && !has_bindings {
         return Err("agent_unavailable");
     }
 
-    // Custom proxy configurations require host proxy routing/credential handling.
-    if is_custom_proxy_configured(settings_val, settings.agent_proxies.get(agent))? {
-        return Err("needs_host");
+    let projected_providers = if has_bindings {
+        let cfg = provider_cfg.expect("has_bindings implies provider_cfg");
+        let projected = project_provider_models(spec.id, cfg, &cache.provider_records, false);
+        if projected.resolved_bindings == 0 || projected.default_provider_missing {
+            // Never ignore dangling/unavailable custom provider bindings or implicitly switch
+            // back to the official account.
+            return Err("provider_unavailable");
+        }
+        Some(projected)
+    } else {
+        None
+    };
+
+    let cached_opts = cache.options.get(agent);
+    let custom_models = settings
+        .custom_models
+        .get(agent)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let start_mode = settings.start_modes.get(agent).map(String::as_str);
+    let project_key = validated_project
+        .as_deref()
+        .and_then(|p| path_key(p, env.is_windows));
+    let display_name = safe_text(&info.name, 80).unwrap_or_else(|| agent.to_string());
+    let explicit_provider_default = matches!(
+        provider_cfg.and_then(|p| p.default_selection.as_ref()),
+        Some(CachedDefaultSelection::Provider { .. })
+    );
+    if explicit_provider_default && !has_bindings {
+        return Err("provider_unavailable");
     }
 
-    // Only Codex app-server and Google Antigravity (`agy`) have native Rust probes today;
-    // delegate every other harness to the host before touching any child process.
-    if !matches!(spec.id, "codex" | "antigravity") {
-        return Err("needs_host");
+    // Provider-only agents (`officialDisabled: true`) are defined by profile bindings; never run
+    // an official sign-in probe or expose official choices.
+    if official_disabled {
+        if spec_override.is_none() {
+            let mut detector = Detector::new(env);
+            let entry = settings.agents.get(spec.id);
+            let uninstalled = entry.is_some_and(|e| e.uninstalled);
+            let binary_override = entry.and_then(|e| e.binary_path.as_deref());
+            let det = detector.detect(spec, binary_override, uninstalled);
+            if !det.installed {
+                if det.ambiguous_shim {
+                    return Err("unsupported_executable");
+                }
+                return Err("agent_unavailable");
+            }
+        }
+        let proj = projected_providers.ok_or("provider_unavailable")?;
+        if proj.choices.is_empty() {
+            return Err("provider_unavailable");
+        }
+        let cached_modes =
+            project_live_modes(agent, cached_opts, start_mode, settings.pi_permission_modes);
+        return Ok(build_provider_only_live_agent(
+            agent,
+            &display_name,
+            proj,
+            cached_modes,
+        ));
     }
+
+    let Some(kind) = probe_kind(spec.id) else {
+        if explicit_provider_default {
+            if spec_override.is_none() {
+                let mut detector = Detector::new(env);
+                let entry = settings.agents.get(spec.id);
+                let uninstalled = entry.is_some_and(|e| e.uninstalled);
+                let binary_override = entry.and_then(|e| e.binary_path.as_deref());
+                let det = detector.detect(spec, binary_override, uninstalled);
+                if !det.installed {
+                    if det.ambiguous_shim {
+                        return Err("unsupported_executable");
+                    }
+                    return Err("agent_unavailable");
+                }
+            }
+            let proj = projected_providers.ok_or("provider_unavailable")?;
+            if proj.choices.is_empty() {
+                return Err("provider_unavailable");
+            }
+            let cached_modes =
+                project_live_modes(agent, cached_opts, start_mode, settings.pi_permission_modes);
+            return Ok(build_provider_only_live_agent(
+                agent,
+                &display_name,
+                proj,
+                cached_modes,
+            ));
+        }
+        return Err("unsupported_agent");
+    };
 
     let is_added = !is_default_agent(agent);
     if spec.id == "antigravity" && is_added && info.shared_config {
-        // Shared-config isolated Antigravity agents rely on host symlink/file sync before launch.
-        return Err("needs_host");
+        // Shared-config isolated Antigravity agents rely on config sync before launch;
+        // read-only probes never mutate or bypass shared config isolation.
+        return Err("unsupported_agent_config");
     }
     let config_dir =
         resolve_agent_config_dir(info.config_dir.as_deref(), is_added, env.is_windows)?;
@@ -212,11 +364,15 @@ pub(super) fn refresh_with_env(
             .is_none_or(|dir| !dir.join(".gemini").join("antigravity-cli").is_dir())
     {
         // Never mutate or create missing isolated config directories during a read-only probe.
-        return Err("needs_host");
+        return Err("invalid_agent_config");
     }
 
-    let (resolved_program, npm_codex_root) = if let Some(override_spec) = spec_override {
-        (override_spec.program.clone(), None)
+    // Resolve isolated config and proxy environment variables; never bypass proxy/isolation.
+    let launch_env = crate::desktop::agents::launch::environment(settings_val, agent)?;
+
+    let (resolved_program, prefix_args, npm_codex_root) = if let Some(override_spec) = spec_override
+    {
+        (override_spec.program.clone(), Vec::new(), None)
     } else {
         let mut detector = Detector::new(env);
         let entry = settings.agents.get(spec.id);
@@ -225,36 +381,72 @@ pub(super) fn refresh_with_env(
         let det = detector.detect(spec, binary_override, uninstalled);
         if !det.installed {
             if det.ambiguous_shim {
-                return Err("needs_host");
+                return Err("unsupported_executable");
             }
             return Err("agent_unavailable");
         }
-        if spec.id == "codex"
-            && let Some(ver) = det.npm_codex_version.as_deref()
-            && compare_versions(ver, CODEX_MIN_VERSION).is_lt()
-        {
-            return Err("agent_unavailable");
+        match spec.id {
+            "codex" => {
+                if let Some(ver) = det
+                    .npm_codex_version
+                    .as_deref()
+                    .or(det.managed_version.as_deref())
+                    && compare_versions(ver, CODEX_MIN_VERSION).is_lt()
+                {
+                    return Err("agent_unavailable");
+                }
+            }
+            "antigravity" => {
+                let min_ver = if is_added {
+                    AGY_ISOLATION_MIN_VERSION
+                } else {
+                    AGY_MIN_VERSION
+                };
+                if let Some(ver) = det.managed_version.as_deref()
+                    && compare_versions(ver, min_ver).is_lt()
+                {
+                    return Err("agent_unavailable");
+                }
+            }
+            "pi" => {
+                if let Some(ver) = det.managed_version.as_deref()
+                    && compare_versions(ver, PI_MIN_VERSION).is_lt()
+                {
+                    return Err("agent_unavailable");
+                }
+            }
+            "opencode" => {
+                if let Some(ver) = det.managed_version.as_deref()
+                    && (compare_versions(ver, OPENCODE_SERVER_MIN_VERSION).is_lt()
+                        || !compare_versions(ver, OPENCODE_SERVER_MAX_EXCLUSIVE_VERSION).is_lt())
+                {
+                    return Err("agent_unavailable");
+                }
+            }
+            _ => {}
         }
-        let Some(prog) = det.resolved_program else {
-            return Err("needs_host");
-        };
-        (
-            PathBuf::from(prog),
-            det.npm_codex_package_root.map(PathBuf::from),
-        )
+        if matches!(spec.launch, LaunchKind::Uvx { .. }) && !det.custom_program {
+            return Err("unsupported_agent");
+        }
+        let (program, args) = super::launch::resolve_program(spec.id, &det, env, Vec::new())
+            .map_err(|err| match err {
+                "unsupported_shim" => "unsupported_executable",
+                other => other,
+            })?;
+        (program, args, det.npm_codex_package_root.map(PathBuf::from))
     };
 
-    // Keep Codex's process cwd in a neutral empty directory so user home config is never
-    // treated as project-local config; agy also uses it when no project directory is selected.
+    // Keep Codex, Pi, and OpenCode cwd in a neutral empty directory so untrusted project
+    // configs or extensions are never loaded; ACP CLIs use the validated project when given.
     let neutral_dir = tempfile::Builder::new()
         .prefix("kettu-agent-probe-")
         .tempdir()
         .map_err(|_| "agent_unavailable")?;
     let deadline = Instant::now() + timeout;
 
-    let outcome = match spec.id {
-        "codex" => {
-            let cmd_spec = match spec_override {
+    let outcome = match kind {
+        ProbeKind::Codex => {
+            let mut cmd_spec = match spec_override {
                 Some(over) => over.clone(),
                 None => {
                     let mut cmd = build_codex_command(
@@ -274,12 +466,13 @@ pub(super) fn refresh_with_env(
                     cmd
                 }
             };
+            apply_env_map(&mut cmd_spec, &launch_env, env.is_windows);
             let config_cwd = validated_project.as_deref().unwrap_or(neutral_dir.path());
             probe_codex(&cmd_spec, config_cwd, deadline)
         }
-        "antigravity" => {
+        ProbeKind::Antigravity => {
             let session_cwd = validated_project.as_deref().unwrap_or(neutral_dir.path());
-            let cmd_spec = match spec_override {
+            let mut cmd_spec = match spec_override {
                 Some(over) => over.clone(),
                 None => build_agy_command(
                     &resolved_program,
@@ -289,24 +482,54 @@ pub(super) fn refresh_with_env(
                     env.is_windows,
                 ),
             };
+            apply_env_map(&mut cmd_spec, &launch_env, env.is_windows);
             probe_agy(&cmd_spec, session_cwd, is_added, deadline)
         }
-        _ => return Err("needs_host"),
+        ProbeKind::Pi => {
+            let mut cmd_spec = match spec_override {
+                Some(over) => over.clone(),
+                None => build_pi_command(
+                    &resolved_program,
+                    &prefix_args,
+                    neutral_dir.path(),
+                    env.is_windows,
+                ),
+            };
+            apply_env_map(&mut cmd_spec, &launch_env, env.is_windows);
+            probe_pi(&cmd_spec, settings.pi_permission_modes, deadline)
+        }
+        ProbeKind::OpenCode => {
+            let mut cmd_spec = match spec_override {
+                Some(over) => over.clone(),
+                None => build_opencode_command(
+                    &resolved_program,
+                    &prefix_args,
+                    neutral_dir.path(),
+                    env.is_windows,
+                ),
+            };
+            apply_env_map(&mut cmd_spec, &launch_env, env.is_windows);
+            let config_cwd = validated_project.as_deref().unwrap_or(neutral_dir.path());
+            probe_opencode(&cmd_spec, config_cwd, deadline)
+        }
+        ProbeKind::Acp(acp_args) => {
+            let session_cwd = validated_project.as_deref().unwrap_or(neutral_dir.path());
+            let mut cmd_spec = match spec_override {
+                Some(over) => over.clone(),
+                None => build_acp_command(
+                    &resolved_program,
+                    &prefix_args,
+                    acp_args,
+                    session_cwd,
+                    env.is_windows,
+                ),
+            };
+            apply_env_map(&mut cmd_spec, &launch_env, env.is_windows);
+            probe_acp(&cmd_spec, session_cwd, deadline)
+        }
     };
 
-    let cached_opts = cache.options.get(agent);
-    let custom_models = settings
-        .custom_models
-        .get(agent)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let start_mode = settings.start_modes.get(agent).map(String::as_str);
-    let project_key = validated_project
-        .as_deref()
-        .and_then(|p| path_key(p, env.is_windows));
-    let display_name = safe_text(&info.name, 80).unwrap_or_else(|| agent.to_string());
-
-    resolve_live_agent(
+    resolve_live_agent_with_providers(
         agent,
         &display_name,
         cached_opts,
@@ -315,6 +538,8 @@ pub(super) fn refresh_with_env(
         settings.pi_permission_modes,
         project_key.as_deref(),
         outcome,
+        projected_providers,
+        explicit_provider_default,
     )
 }
 
@@ -356,17 +581,23 @@ fn resolve_agent_config_dir(
 ) -> Result<Option<PathBuf>, &'static str> {
     let Some(dir) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return if is_added {
-            Err("needs_host")
+            Err("invalid_agent_config")
         } else {
             Ok(None)
         };
     };
-    if dir.chars().any(char::is_control) || !is_absolute_path(dir, is_windows) {
-        return Err("needs_host");
+    if dir.chars().any(char::is_control)
+        || !is_absolute_path(dir, is_windows)
+        || dir.split(['/', '\\']).any(|seg| seg == "..")
+    {
+        return Err("invalid_agent_config");
+    }
+    if is_windows && is_windows_device_path(dir) {
+        return Err("invalid_agent_config");
     }
     let path = PathBuf::from(dir);
     if !path.is_dir() {
-        return Err("needs_host");
+        return Err("invalid_agent_config");
     }
     Ok(Some(path))
 }
@@ -447,9 +678,139 @@ pub(crate) fn build_agy_command(
     }
 }
 
+pub(crate) fn build_pi_command(
+    program: &Path,
+    prefix_args: &[String],
+    neutral_cwd: &Path,
+    is_windows: bool,
+) -> CommandSpec {
+    let mut args = prefix_args.to_vec();
+    args.push("--mode".to_string());
+    args.push("rpc".to_string());
+    args.push("--no-themes".to_string());
+    let mut env_set = Vec::new();
+    if is_windows {
+        env_set.push((
+            "NoDefaultCurrentDirectoryInExePath".to_string(),
+            "1".to_string(),
+        ));
+    }
+    CommandSpec {
+        program: program.to_path_buf(),
+        args,
+        cwd: neutral_cwd.to_path_buf(),
+        env_set,
+        env_remove: Vec::new(),
+    }
+}
+
+pub(crate) fn build_opencode_command(
+    program: &Path,
+    prefix_args: &[String],
+    neutral_cwd: &Path,
+    is_windows: bool,
+) -> CommandSpec {
+    let mut args = prefix_args.to_vec();
+    args.extend([
+        "serve".to_string(),
+        "--stdio".to_string(),
+        "--hostname".to_string(),
+        "127.0.0.1".to_string(),
+        "--port".to_string(),
+        "0".to_string(),
+    ]);
+    let mut env_set = vec![(
+        "OPENCODE_DISABLE_PROJECT_CONFIG".to_string(),
+        "1".to_string(),
+    )];
+    if is_windows {
+        env_set.push((
+            "NoDefaultCurrentDirectoryInExePath".to_string(),
+            "1".to_string(),
+        ));
+    }
+    CommandSpec {
+        program: program.to_path_buf(),
+        args,
+        cwd: neutral_cwd.to_path_buf(),
+        env_set,
+        env_remove: Vec::new(),
+    }
+}
+
+pub(crate) fn build_acp_command(
+    program: &Path,
+    prefix_args: &[String],
+    acp_args: &[&str],
+    cwd: &Path,
+    is_windows: bool,
+) -> CommandSpec {
+    let mut args = prefix_args.to_vec();
+    args.extend(acp_args.iter().map(|a| (*a).to_string()));
+    let mut env_set = Vec::new();
+    if is_windows {
+        env_set.push((
+            "NoDefaultCurrentDirectoryInExePath".to_string(),
+            "1".to_string(),
+        ));
+    }
+    CommandSpec {
+        program: program.to_path_buf(),
+        args,
+        cwd: cwd.to_path_buf(),
+        env_set,
+        env_remove: Vec::new(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // LiveAgent merge & cached fallback semantics
 // ---------------------------------------------------------------------------
+
+fn build_provider_only_live_agent(
+    agent_id: &str,
+    name: &str,
+    projected: ProjectedProviderModels,
+    modes: ProjectedSelection,
+) -> Value {
+    let models = ProjectedSelection {
+        choices: projected.choices,
+        value: projected.default_model,
+        custom_model_start: None,
+    };
+    build_live_agent_value(agent_id, name, "unchecked", models, modes)
+}
+
+fn merge_provider_models(
+    mut models: ProjectedSelection,
+    projected: ProjectedProviderModels,
+) -> ProjectedSelection {
+    if projected.choices.is_empty() {
+        return models;
+    }
+    let mut seen: HashSet<String> = models
+        .choices
+        .iter()
+        .filter_map(|c| c.get("id").and_then(Value::as_str).map(ToString::to_string))
+        .collect();
+    for choice in projected.choices {
+        if let Some(cid) = choice.get("id").and_then(Value::as_str)
+            && seen.insert(cid.to_string())
+        {
+            models.choices.push(choice);
+        }
+    }
+    if let Some(def_val) = projected.default_model {
+        models.value = Some(def_val);
+    } else if models.value.is_none() {
+        models.value = models
+            .choices
+            .first()
+            .and_then(|c| c.get("id").and_then(Value::as_str))
+            .map(ToString::to_string);
+    }
+    models
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_live_agent(
@@ -462,20 +823,74 @@ pub(crate) fn resolve_live_agent(
     project_key: Option<&str>,
     outcome: ProbeOutcome,
 ) -> Result<Value, &'static str> {
+    resolve_live_agent_with_providers(
+        agent_id,
+        name,
+        cached_opts,
+        custom_models,
+        start_mode,
+        pi_permission_modes,
+        project_key,
+        outcome,
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_live_agent_with_providers(
+    agent_id: &str,
+    name: &str,
+    cached_opts: Option<&CachedAgentOptions>,
+    custom_models: &[String],
+    start_mode: Option<&str>,
+    pi_permission_modes: bool,
+    project_key: Option<&str>,
+    outcome: ProbeOutcome,
+    projected_providers: Option<ProjectedProviderModels>,
+    explicit_provider_default: bool,
+) -> Result<Value, &'static str> {
     let cached_models =
         project_live_models_for_project(agent_id, cached_opts, false, custom_models, project_key);
     let cached_modes = project_live_modes(agent_id, cached_opts, start_mode, pi_permission_modes);
 
     match outcome {
-        ProbeOutcome::AuthRequired => Err("auth_required"),
+        ProbeOutcome::AuthRequired => {
+            if explicit_provider_default
+                && let Some(proj) = projected_providers
+                && !proj.choices.is_empty()
+            {
+                return Ok(build_provider_only_live_agent(
+                    agent_id,
+                    name,
+                    proj,
+                    cached_modes,
+                ));
+            }
+            Err("auth_required")
+        }
         ProbeOutcome::UnsupportedVersion => Err("agent_unavailable"),
         ProbeOutcome::TransientFailure => {
             if cached_opts.is_some_and(|c| !c.provisional) && !cached_models.choices.is_empty() {
+                let models = match projected_providers {
+                    Some(proj) => merge_provider_models(cached_models, proj),
+                    None => cached_models,
+                };
                 Ok(build_live_agent_value(
                     agent_id,
                     name,
                     "unchecked",
-                    cached_models,
+                    models,
+                    cached_modes,
+                ))
+            } else if explicit_provider_default
+                && let Some(proj) = projected_providers
+                && !proj.choices.is_empty()
+            {
+                Ok(build_provider_only_live_agent(
+                    agent_id,
+                    name,
+                    proj,
                     cached_modes,
                 ))
             } else {
@@ -509,15 +924,27 @@ pub(crate) fn resolve_live_agent(
                     .is_some_and(|c| is_suspicious_agy_model_shrink(&c.config, &probed.config));
             let use_cached_models = live_models.choices.is_empty() || degraded_agy;
 
-            let models = if use_cached_models {
+            let base_models = if use_cached_models {
                 if !cached_models.choices.is_empty() {
                     cached_models
                 } else {
-                    return Err("agent_unavailable");
+                    ProjectedSelection {
+                        choices: Vec::new(),
+                        value: None,
+                        custom_model_start: None,
+                    }
                 }
             } else {
                 live_models
             };
+
+            let models = match projected_providers {
+                Some(proj) => merge_provider_models(base_models, proj),
+                None => base_models,
+            };
+            if models.choices.is_empty() {
+                return Err("agent_unavailable");
+            }
 
             let modes = if !live_modes.choices.is_empty() {
                 live_modes
@@ -1553,11 +1980,18 @@ fn has_word_token(haystack: &str, token: &str) -> bool {
         .any(|part| part.eq_ignore_ascii_case(token))
 }
 
-/// Maps ACP `configOptions` and legacy `modes` into Kettu `ConfigOption`s
-/// matching `mapConfig()` in `src/agent-host/acp/mapper.ts`.
+/// Maps ACP `configOptions`, legacy `modes`, and legacy `models` into Kettu `ConfigOption`s.
 pub(crate) fn map_acp_config(
     raw_options: Option<&Value>,
     raw_modes: Option<&Value>,
+) -> Vec<ConfigOption> {
+    map_acp_config_with_models(raw_options, raw_modes, None)
+}
+
+pub(crate) fn map_acp_config_with_models(
+    raw_options: Option<&Value>,
+    raw_modes: Option<&Value>,
+    raw_models: Option<&Value>,
 ) -> Vec<ConfigOption> {
     let mut mapped = Vec::new();
     if let Some(items) = raw_options.and_then(Value::as_array) {
@@ -1616,6 +2050,55 @@ pub(crate) fn map_acp_config(
                 category: category.to_string(),
                 value,
                 choices,
+            });
+        }
+    }
+
+    if !mapped.iter().any(|o| o.category == "model")
+        && let Some(models_obj) = raw_models.and_then(Value::as_object)
+        && let Some(avail) = models_obj.get("availableModels").and_then(Value::as_array)
+        && !avail.is_empty()
+    {
+        let mut model_choices = Vec::new();
+        for item in avail {
+            let Some(mobj) = item.as_object() else {
+                continue;
+            };
+            let Some(id) = mobj
+                .get("modelId")
+                .or_else(|| mobj.get("id"))
+                .or_else(|| mobj.get("value"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let name = mobj
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id);
+            model_choices.push(OptionChoice {
+                value: id.to_string(),
+                name: name.to_string(),
+                shown_as: None,
+            });
+        }
+        if !model_choices.is_empty() {
+            let current = models_obj
+                .get("currentModelId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| model_choices[0].value.clone());
+            mapped.push(ConfigOption {
+                id: "__model".to_string(),
+                category: "model".to_string(),
+                value: current,
+                choices: model_choices,
             });
         }
     }
@@ -1769,6 +2252,782 @@ pub(crate) fn is_suspicious_agy_model_shrink(
     cached_models.iter().any(|c| {
         c.value.trim().eq_ignore_ascii_case(&single_val)
             || (!single_name.is_empty() && c.name.trim().eq_ignore_ascii_case(&single_name))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Generic ACP (`--acp` / `acp`) read-only probe
+// ---------------------------------------------------------------------------
+
+pub(crate) fn probe_acp(spec: &CommandSpec, session_cwd: &Path, deadline: Instant) -> ProbeOutcome {
+    let Ok(mut rpc) = JsonRpcSession::spawn(spec) else {
+        return ProbeOutcome::TransientFailure;
+    };
+
+    let client_info = json!({
+        "name": "Oinas",
+        "title": "Oinas",
+        "version": APP_VERSION,
+    });
+    let dual_params = json!({
+        "protocolVersion": 2,
+        "info": client_info,
+        "capabilities": {},
+        "clientInfo": {
+            "name": "Oinas",
+            "title": "Oinas",
+            "version": APP_VERSION,
+        },
+        "clientCapabilities": {},
+    });
+    let init = match rpc.request("initialize", Some(dual_params), deadline) {
+        Ok(val) => val,
+        Err(RpcCallError::Rpc {
+            code: ERR_AUTH_REQUIRED,
+            ..
+        }) => {
+            rpc.shutdown();
+            return ProbeOutcome::AuthRequired;
+        }
+        Err(RpcCallError::Rpc { code, .. })
+            if matches!(
+                code,
+                ERR_UNSUPPORTED_PROTOCOL_VERSION | ERR_INVALID_PARAMS | ERR_INVALID_REQUEST
+            ) =>
+        {
+            match rpc.request(
+                "initialize",
+                Some(json!({
+                    "protocolVersion": 1,
+                    "clientInfo": {
+                        "name": "Oinas",
+                        "title": "Oinas",
+                        "version": APP_VERSION,
+                    },
+                    "clientCapabilities": {},
+                })),
+                deadline,
+            ) {
+                Ok(val) => val,
+                Err(RpcCallError::Rpc {
+                    code: ERR_AUTH_REQUIRED,
+                    ..
+                }) => {
+                    rpc.shutdown();
+                    return ProbeOutcome::AuthRequired;
+                }
+                Err(_) => {
+                    rpc.shutdown();
+                    return ProbeOutcome::TransientFailure;
+                }
+            }
+        }
+        Err(_) => {
+            rpc.shutdown();
+            return ProbeOutcome::TransientFailure;
+        }
+    };
+
+    let proto = init.get("protocolVersion").and_then(Value::as_u64);
+    if !matches!(proto, Some(1 | 2)) {
+        rpc.shutdown();
+        return ProbeOutcome::TransientFailure;
+    }
+
+    let version = init
+        .get("agentInfo")
+        .or_else(|| init.get("info"))
+        .and_then(Value::as_object)
+        .and_then(|info| info.get("version"))
+        .and_then(Value::as_str)
+        .and_then(safe_version);
+
+    let caps = init
+        .get("agentCapabilities")
+        .or_else(|| init.get("capabilities"))
+        .and_then(Value::as_object);
+    let has_auth_status = caps
+        .and_then(|c| c.get("auth"))
+        .and_then(Value::as_object)
+        .and_then(|a| a.get("status"))
+        .is_some_and(|v| !v.is_null());
+
+    let mut account = None;
+    if has_auth_status {
+        match rpc.request("auth/status", Some(json!({})), deadline) {
+            Ok(status_val) => {
+                if let Some((state, status_account)) = map_reported_auth_status(&status_val) {
+                    if state == "unauthenticated" {
+                        rpc.shutdown();
+                        return ProbeOutcome::AuthRequired;
+                    }
+                    account = status_account;
+                }
+            }
+            Err(RpcCallError::Rpc {
+                code: ERR_AUTH_REQUIRED,
+                ..
+            }) => {
+                rpc.shutdown();
+                return ProbeOutcome::AuthRequired;
+            }
+            Err(RpcCallError::Rpc {
+                code: ERR_METHOD_NOT_FOUND,
+                ..
+            }) => {}
+            Err(_) => {
+                rpc.shutdown();
+                return ProbeOutcome::TransientFailure;
+            }
+        }
+    }
+
+    let session = match rpc.request(
+        "session/new",
+        Some(json!({
+            "cwd": session_cwd.to_string_lossy(),
+            "mcpServers": [],
+        })),
+        deadline,
+    ) {
+        Ok(val) => val,
+        Err(RpcCallError::Rpc {
+            code: ERR_AUTH_REQUIRED,
+            ..
+        }) => {
+            rpc.shutdown();
+            return ProbeOutcome::AuthRequired;
+        }
+        Err(_) => {
+            rpc.shutdown();
+            return ProbeOutcome::TransientFailure;
+        }
+    };
+
+    let session_id = session
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let config = map_acp_config_with_models(
+        session.get("configOptions"),
+        session.get("modes"),
+        session.get("models"),
+    );
+
+    if let Some(sid) = session_id {
+        let close_deadline =
+            deadline.min(Instant::now() + Duration::from_millis(SESSION_CLOSE_TIMEOUT_MS));
+        let _ = rpc.request(
+            "session/close",
+            Some(json!({ "sessionId": sid })),
+            close_deadline,
+        );
+    }
+
+    rpc.shutdown();
+
+    ProbeOutcome::Ok(ProbedDiscovery {
+        levels: Map::new(),
+        version,
+        account,
+        config,
+        auth_confirmed: true,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Pi (`pi --mode rpc`) read-only probe
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct PiProbeModel {
+    provider: String,
+    id: String,
+    name: String,
+    reasoning: Option<bool>,
+}
+
+enum PiRpcError {
+    AuthRequired,
+    Transient,
+}
+
+fn pi_needs_sign_in(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("api key")
+        || lower.contains("not configured")
+        || lower.contains("unauthorized")
+        || lower.contains("authentication")
+        || lower.contains("/login")
+}
+
+fn parse_pi_probe_model(raw: &Value) -> Option<PiProbeModel> {
+    let obj = raw.as_object()?;
+    let provider = obj.get("provider").and_then(Value::as_str)?.trim();
+    let id = obj.get("id").and_then(Value::as_str)?.trim();
+    if provider.is_empty()
+        || id.is_empty()
+        || provider.starts_with("kettu_")
+        || (provider.eq_ignore_ascii_case("unknown") && id.eq_ignore_ascii_case("unknown"))
+    {
+        return None;
+    }
+    let full = format!("{provider}/{id}");
+    if !valid_id(&full) {
+        return None;
+    }
+    let name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(id);
+    let reasoning = obj.get("reasoning").and_then(Value::as_bool);
+    Some(PiProbeModel {
+        provider: provider.to_string(),
+        id: id.to_string(),
+        name: name.to_string(),
+        reasoning,
+    })
+}
+
+pub(crate) fn probe_pi(
+    spec: &CommandSpec,
+    pi_permission_modes: bool,
+    deadline: Instant,
+) -> ProbeOutcome {
+    let Ok(mut rpc) = JsonRpcSession::spawn(spec) else {
+        return ProbeOutcome::TransientFailure;
+    };
+
+    let state_data = match rpc.request_pi("get_state", deadline) {
+        Ok(data) => data,
+        Err(PiRpcError::AuthRequired) => {
+            rpc.shutdown();
+            return ProbeOutcome::AuthRequired;
+        }
+        Err(PiRpcError::Transient) => {
+            rpc.shutdown();
+            return ProbeOutcome::TransientFailure;
+        }
+    };
+
+    let active_model = state_data
+        .as_ref()
+        .and_then(|d| d.get("model"))
+        .and_then(parse_pi_probe_model);
+
+    let models_data = match rpc.request_pi("get_available_models", deadline) {
+        Ok(data) => data,
+        Err(PiRpcError::AuthRequired) => {
+            rpc.shutdown();
+            return ProbeOutcome::AuthRequired;
+        }
+        Err(PiRpcError::Transient) => {
+            rpc.shutdown();
+            return ProbeOutcome::TransientFailure;
+        }
+    };
+
+    rpc.shutdown();
+
+    let mut raw_models: Vec<PiProbeModel> = models_data
+        .as_ref()
+        .and_then(|d| d.get("models"))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .take(MAX_PI_MODELS)
+                .filter_map(parse_pi_probe_model)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if raw_models.is_empty() && active_model.is_none() {
+        return ProbeOutcome::AuthRequired;
+    }
+
+    if let Some(active) = active_model.as_ref()
+        && !raw_models
+            .iter()
+            .any(|m| m.provider == active.provider && m.id == active.id)
+    {
+        raw_models.insert(0, active.clone());
+    }
+
+    // Group models by provider while preserving first-seen order.
+    let mut provider_order: Vec<String> = Vec::new();
+    for m in &raw_models {
+        if !provider_order.contains(&m.provider) {
+            provider_order.push(m.provider.clone());
+        }
+    }
+
+    let mut model_choices = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut levels = Map::new();
+    for prov in &provider_order {
+        for m in raw_models.iter().filter(|item| &item.provider == prov) {
+            let value = format!("{}/{}", m.provider, m.id);
+            if !seen_ids.insert(value.clone()) {
+                continue;
+            }
+            if m.reasoning == Some(true) {
+                levels.insert(
+                    value.clone(),
+                    json!({
+                        "value": "medium",
+                        "choices": [
+                            { "value": "low", "name": "low" },
+                            { "value": "medium", "name": "medium" },
+                            { "value": "high", "name": "high" }
+                        ]
+                    }),
+                );
+            }
+            model_choices.push(OptionChoice {
+                value,
+                name: format!("{}/{}", m.provider, m.name),
+                shown_as: None,
+            });
+        }
+    }
+
+    let mut config = Vec::new();
+    if pi_permission_modes {
+        config.push(ConfigOption {
+            id: "mode".to_string(),
+            category: "mode".to_string(),
+            value: "auto".to_string(),
+            choices: vec![
+                OptionChoice {
+                    value: "default".to_string(),
+                    name: "Ask".to_string(),
+                    shown_as: None,
+                },
+                OptionChoice {
+                    value: "accept-edits".to_string(),
+                    name: "Accept edits".to_string(),
+                    shown_as: None,
+                },
+                OptionChoice {
+                    value: "auto".to_string(),
+                    name: "Auto".to_string(),
+                    shown_as: None,
+                },
+                OptionChoice {
+                    value: "plan".to_string(),
+                    name: "Plan".to_string(),
+                    shown_as: None,
+                },
+                OptionChoice {
+                    value: "full-access".to_string(),
+                    name: "Full access".to_string(),
+                    shown_as: None,
+                },
+            ],
+        });
+    }
+
+    if !model_choices.is_empty() {
+        let default_model = active_model
+            .map(|m| format!("{}/{}", m.provider, m.id))
+            .unwrap_or_else(|| model_choices[0].value.clone());
+        config.push(ConfigOption {
+            id: "model".to_string(),
+            category: "model".to_string(),
+            value: default_model,
+            choices: model_choices,
+        });
+    }
+
+    ProbeOutcome::Ok(ProbedDiscovery {
+        levels,
+        version: None,
+        account: None,
+        config,
+        auth_confirmed: true,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// OpenCode (`opencode serve --stdio`) read-only loopback HTTP probe
+// ---------------------------------------------------------------------------
+
+enum OpenCodeHttpErr {
+    AuthRequired,
+    Transient,
+}
+
+fn validate_loopback_base_url(url: &str) -> Option<&str> {
+    let port_str = url.strip_prefix("http://127.0.0.1:")?;
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some(url)
+}
+
+fn opencode_listening_url(line: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(line.trim()).ok()?;
+    let url = value.get("url").and_then(Value::as_str)?;
+    validate_loopback_base_url(url).map(ToString::to_string)
+}
+
+pub(crate) fn probe_opencode(
+    spec: &CommandSpec,
+    config_cwd: &Path,
+    deadline: Instant,
+) -> ProbeOutcome {
+    let mut pass_bytes = [0u8; 32];
+    if getrandom::fill(&mut pass_bytes).is_err() {
+        return ProbeOutcome::TransientFailure;
+    }
+    let password = URL_SAFE_NO_PAD.encode(pass_bytes);
+
+    let mut oc_spec = spec.clone();
+    oc_spec
+        .env_set
+        .retain(|(k, _)| !k.eq_ignore_ascii_case("OPENCODE_PASSWORD"));
+    oc_spec
+        .env_remove
+        .retain(|k| !k.eq_ignore_ascii_case("OPENCODE_PASSWORD"));
+    oc_spec
+        .env_set
+        .push(("OPENCODE_PASSWORD".to_string(), password.clone()));
+
+    let Ok(mut rpc) = JsonRpcSession::spawn(&oc_spec) else {
+        return ProbeOutcome::TransientFailure;
+    };
+
+    let mut base_url = None;
+    for _ in 0..MAX_RPC_MESSAGES_PER_CALL {
+        match rpc.recv_line(deadline) {
+            Ok(line) => {
+                if let Some(url) = opencode_listening_url(&line) {
+                    base_url = Some(url);
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    let outcome = match base_url {
+        Some(url) => probe_opencode_http(&url, &password, config_cwd, deadline),
+        None => ProbeOutcome::TransientFailure,
+    };
+
+    rpc.shutdown();
+    outcome
+}
+
+fn opencode_http_get(
+    client: &Client,
+    base_url: &str,
+    auth_header: &str,
+    path: &str,
+    deadline: Instant,
+) -> Result<Option<Value>, OpenCodeHttpErr> {
+    let url = format!("{base_url}{path}");
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(OpenCodeHttpErr::Transient);
+        }
+        let resp = client
+            .get(&url)
+            .header(AUTHORIZATION, auth_header)
+            .timeout(remaining)
+            .send()
+            .map_err(|_| OpenCodeHttpErr::Transient)?;
+        let status = resp.status();
+        if status.is_redirection() {
+            return Err(OpenCodeHttpErr::Transient);
+        }
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            return Err(OpenCodeHttpErr::AuthRequired);
+        }
+        if status.as_u16() == 503 {
+            let sleep_for = remaining.min(Duration::from_millis(OPENCODE_LOADING_RETRY_MS));
+            if sleep_for.is_zero() {
+                return Err(OpenCodeHttpErr::Transient);
+            }
+            thread::sleep(sleep_for);
+            continue;
+        }
+        if !status.is_success() {
+            return Err(OpenCodeHttpErr::Transient);
+        }
+        let mut raw = Vec::new();
+        resp.take((MAX_HTTP_RESPONSE_BYTES + 1) as u64)
+            .read_to_end(&mut raw)
+            .map_err(|_| OpenCodeHttpErr::Transient)?;
+        if raw.len() > MAX_HTTP_RESPONSE_BYTES {
+            return Err(OpenCodeHttpErr::Transient);
+        }
+        if raw.iter().all(u8::is_ascii_whitespace) {
+            return Ok(None);
+        }
+        let parsed =
+            serde_json::from_slice::<Value>(&raw).map_err(|_| OpenCodeHttpErr::Transient)?;
+        return Ok(Some(parsed));
+    }
+}
+
+pub(crate) fn probe_opencode_http(
+    base_url: &str,
+    password: &str,
+    config_cwd: &Path,
+    deadline: Instant,
+) -> ProbeOutcome {
+    if validate_loopback_base_url(base_url).is_none() || password.is_empty() {
+        return ProbeOutcome::TransientFailure;
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return ProbeOutcome::TransientFailure;
+    }
+    let Ok(client) = Client::builder()
+        .no_proxy()
+        .redirect(Policy::none())
+        .connect_timeout(remaining.min(Duration::from_secs(5)))
+        .timeout(remaining)
+        .build()
+    else {
+        return ProbeOutcome::TransientFailure;
+    };
+    let auth_header = format!(
+        "Basic {}",
+        BASE64_STANDARD.encode(format!("opencode:{password}").as_bytes())
+    );
+
+    let info = match opencode_http_get(&client, base_url, &auth_header, "/api/info", deadline) {
+        Ok(Some(val)) => val,
+        Ok(None) => return ProbeOutcome::TransientFailure,
+        Err(OpenCodeHttpErr::AuthRequired) => return ProbeOutcome::AuthRequired,
+        Err(OpenCodeHttpErr::Transient) => return ProbeOutcome::TransientFailure,
+    };
+    let version = info
+        .get("version")
+        .and_then(Value::as_str)
+        .and_then(safe_version);
+    let Some(ver) = version.as_deref() else {
+        return ProbeOutcome::UnsupportedVersion;
+    };
+    if compare_versions(ver, OPENCODE_SERVER_MIN_VERSION).is_lt()
+        || !compare_versions(ver, OPENCODE_SERVER_MAX_EXCLUSIVE_VERSION).is_lt()
+    {
+        return ProbeOutcome::UnsupportedVersion;
+    }
+
+    let query = form_urlencoded::Serializer::new(String::new())
+        .append_pair("directory", &config_cwd.to_string_lossy())
+        .finish();
+    let models_val = match opencode_http_get(
+        &client,
+        base_url,
+        &auth_header,
+        &format!("/api/model?{query}"),
+        deadline,
+    ) {
+        Ok(val) => val,
+        Err(OpenCodeHttpErr::AuthRequired) => return ProbeOutcome::AuthRequired,
+        Err(OpenCodeHttpErr::Transient) => return ProbeOutcome::TransientFailure,
+    };
+    let agents_val = match opencode_http_get(
+        &client,
+        base_url,
+        &auth_header,
+        &format!("/api/agent?{query}"),
+        deadline,
+    ) {
+        Ok(val) => val,
+        Err(OpenCodeHttpErr::AuthRequired) => return ProbeOutcome::AuthRequired,
+        Err(OpenCodeHttpErr::Transient) => return ProbeOutcome::TransientFailure,
+    };
+    let default_val = opencode_http_get(
+        &client,
+        base_url,
+        &auth_header,
+        &format!("/api/model/default?{query}"),
+        deadline,
+    )
+    .ok()
+    .flatten();
+
+    let mut raw_models: Vec<(String, String, String, Vec<String>)> = Vec::new();
+    if let Some(items) = models_val
+        .as_ref()
+        .and_then(|v| v.get("data"))
+        .and_then(Value::as_array)
+    {
+        for item in items.iter().take(2048) {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            if obj.get("enabled").and_then(Value::as_bool) == Some(false) {
+                continue;
+            }
+            let (Some(provider_id), Some(id)) = (
+                obj.get("providerID")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.starts_with("kettu_")),
+                obj.get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            ) else {
+                continue;
+            };
+            let display = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id);
+            let variants: Vec<String> = obj
+                .get("variants")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.get("id").and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && valid_id(s))
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            raw_models.push((
+                provider_id.to_string(),
+                id.to_string(),
+                display.to_string(),
+                variants,
+            ));
+        }
+    }
+    raw_models.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+
+    let mut model_choices = Vec::new();
+    let mut seen_models = HashSet::new();
+    let mut levels = Map::new();
+    for (provider_id, id, display, variants) in &raw_models {
+        let value = format!("{provider_id}/{id}");
+        if !valid_id(&value) || !seen_models.insert(value.clone()) {
+            continue;
+        }
+        if !variants.is_empty() {
+            let mut effort_choices: Vec<Value> = variants
+                .iter()
+                .map(|v| json!({ "value": v, "name": capitalize_first(v) }))
+                .collect();
+            effort_choices.push(json!({ "value": "default", "name": "Default" }));
+            levels.insert(
+                value.clone(),
+                json!({ "value": "default", "choices": effort_choices }),
+            );
+        }
+        model_choices.push(OptionChoice {
+            value,
+            name: format!("{provider_id}/{display}"),
+            shown_as: None,
+        });
+    }
+
+    let default_model = default_val
+        .as_ref()
+        .and_then(|v| v.get("data"))
+        .and_then(Value::as_object)
+        .and_then(|d| {
+            let pid = d.get("providerID").and_then(Value::as_str)?.trim();
+            let mid = d.get("id").and_then(Value::as_str)?.trim();
+            if pid.is_empty() || mid.is_empty() || pid.starts_with("kettu_") {
+                return None;
+            }
+            Some(format!("{pid}/{mid}"))
+        });
+
+    let mut mode_choices = Vec::new();
+    if let Some(items) = agents_val
+        .as_ref()
+        .and_then(|v| v.get("data"))
+        .and_then(Value::as_array)
+    {
+        let mut seen_modes = HashSet::new();
+        for item in items.iter().take(256) {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            if obj.get("mode").and_then(Value::as_str) != Some("primary")
+                || obj.get("hidden").and_then(Value::as_bool) == Some(true)
+            {
+                continue;
+            }
+            let Some(id) = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if !seen_modes.insert(id.to_string()) {
+                continue;
+            }
+            let name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id);
+            mode_choices.push(OptionChoice {
+                value: id.to_string(),
+                name: name.to_string(),
+                shown_as: None,
+            });
+        }
+    }
+
+    let mut config = Vec::new();
+    if !model_choices.is_empty() {
+        let value = default_model
+            .filter(|v| model_choices.iter().any(|c| c.value == *v))
+            .unwrap_or_else(|| model_choices[0].value.clone());
+        config.push(ConfigOption {
+            id: "model".to_string(),
+            category: "model".to_string(),
+            value,
+            choices: model_choices,
+        });
+    }
+    if !mode_choices.is_empty() {
+        let value = if mode_choices.iter().any(|c| c.value == "build") {
+            "build".to_string()
+        } else {
+            mode_choices[0].value.clone()
+        };
+        config.push(ConfigOption {
+            id: "mode".to_string(),
+            category: "mode".to_string(),
+            value,
+            choices: mode_choices,
+        });
+    }
+
+    ProbeOutcome::Ok(ProbedDiscovery {
+        levels,
+        version,
+        account: None,
+        config,
+        auth_confirmed: true,
     })
 }
 
@@ -2042,6 +3301,69 @@ impl JsonRpcSession {
             msg.insert("params".to_string(), p);
         }
         self.write_json(&Value::Object(msg))
+    }
+
+    fn recv_line(&mut self, deadline: Instant) -> Result<String, RpcCallError> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(RpcCallError::Timeout);
+        }
+        let Some(rx) = self.rx.as_ref() else {
+            return Err(RpcCallError::Closed);
+        };
+        match rx.recv_timeout(remaining) {
+            Ok(LineEvent::Line(text)) => Ok(text),
+            Ok(LineEvent::TooLarge) => Err(RpcCallError::Io),
+            Ok(LineEvent::Eof) => Err(RpcCallError::Closed),
+            Err(RecvTimeoutError::Timeout) => Err(RpcCallError::Timeout),
+            Err(RecvTimeoutError::Disconnected) => Err(RpcCallError::Closed),
+        }
+    }
+
+    fn request_pi(
+        &mut self,
+        cmd_type: &str,
+        deadline: Instant,
+    ) -> Result<Option<Value>, PiRpcError> {
+        if Instant::now() >= deadline {
+            return Err(PiRpcError::Transient);
+        }
+        let req_id = format!("p{}", self.next_id);
+        self.next_id += 1;
+        self.write_json(&json!({ "id": req_id, "type": cmd_type }))
+            .map_err(|_| PiRpcError::Transient)?;
+
+        for _ in 0..MAX_RPC_MESSAGES_PER_CALL {
+            let line = self
+                .recv_line(deadline)
+                .map_err(|_| PiRpcError::Transient)?;
+            let trimmed = line.trim();
+            if !trimmed.starts_with('{') {
+                continue;
+            }
+            let Ok(parsed) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            let Some(obj) = parsed.as_object() else {
+                continue;
+            };
+            if obj.get("type").and_then(Value::as_str) != Some("response") {
+                continue;
+            }
+            if obj.get("id").and_then(Value::as_str) != Some(req_id.as_str()) {
+                continue;
+            }
+            if obj.get("success").and_then(Value::as_bool) == Some(true) {
+                return Ok(obj.get("data").cloned());
+            }
+            let err_msg = obj.get("error").and_then(Value::as_str).unwrap_or("");
+            return if pi_needs_sign_in(err_msg) {
+                Err(PiRpcError::AuthRequired)
+            } else {
+                Err(PiRpcError::Transient)
+            };
+        }
+        Err(PiRpcError::Transient)
     }
 
     fn request(
@@ -2351,9 +3673,12 @@ mod tests {
                 .get("method")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
+            let msg_type = msg.get("type").and_then(Value::as_str).unwrap_or_default();
             let id = msg.get("id").cloned();
 
-            if matches!(method, "turn/start" | "thread/start" | "session/prompt") {
+            if matches!(method, "turn/start" | "thread/start" | "session/prompt")
+                || msg_type == "prompt"
+            {
                 saw_prompt = true;
             }
 
@@ -2660,17 +3985,171 @@ mod tests {
                     }
                     _ => {}
                 },
+                "pi_ok" => match msg_type {
+                    "get_state" => send(json!({
+                        "type": "response",
+                        "id": id,
+                        "success": true,
+                        "data": {
+                            "sessionId": "pi-probe-1",
+                            "model": {
+                                "provider": "anthropic",
+                                "id": "claude-sonnet-4",
+                                "name": "Claude Sonnet 4",
+                                "reasoning": true
+                            },
+                            "thinkingLevel": "medium",
+                            "isStreaming": false
+                        }
+                    })),
+                    "get_available_models" => send(json!({
+                        "type": "response",
+                        "id": id,
+                        "success": true,
+                        "data": {
+                            "models": [
+                                {
+                                    "provider": "anthropic",
+                                    "id": "claude-sonnet-4",
+                                    "name": "Claude Sonnet 4",
+                                    "reasoning": true
+                                },
+                                {
+                                    "provider": "openai",
+                                    "id": "gpt-6-sol",
+                                    "name": "GPT-6 Sol",
+                                    "reasoning": false
+                                },
+                                {
+                                    "provider": "kettu_relay",
+                                    "id": "hidden-managed",
+                                    "name": "Managed"
+                                }
+                            ]
+                        }
+                    })),
+                    _ => {}
+                },
+                "pi_auth_required" => match msg_type {
+                    "get_state" => send(json!({
+                        "type": "response",
+                        "id": id,
+                        "success": true,
+                        "data": {
+                            "sessionId": "pi-probe-empty",
+                            "model": null,
+                            "thinkingLevel": "off",
+                            "isStreaming": false
+                        }
+                    })),
+                    "get_available_models" => send(json!({
+                        "type": "response",
+                        "id": id,
+                        "success": true,
+                        "data": { "models": [] }
+                    })),
+                    _ => {}
+                },
+                "acp_v1_fallback_ok" => match method {
+                    "initialize" => {
+                        let req_ver = msg
+                            .get("params")
+                            .and_then(|p| p.get("protocolVersion"))
+                            .and_then(Value::as_u64);
+                        if req_ver == Some(2) {
+                            send(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {
+                                    "code": -32022,
+                                    "message": "Unsupported protocol version"
+                                }
+                            }));
+                        } else {
+                            send(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocolVersion": 1,
+                                    "agentInfo": { "name": "gemini", "version": "0.5.0" },
+                                    "agentCapabilities": {}
+                                }
+                            }));
+                        }
+                    }
+                    "session/new" => send(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "sessionId": "acp-probe-1",
+                            "models": {
+                                "currentModelId": "gemini-2.5-pro",
+                                "availableModels": [
+                                    { "modelId": "gemini-2.5-pro", "name": "Gemini 2.5 Pro" },
+                                    { "modelId": "gemini-2.5-flash", "name": "Gemini 2.5 Flash" }
+                                ]
+                            },
+                            "modes": {
+                                "currentModeId": "default",
+                                "availableModes": [
+                                    { "id": "default", "name": "Default" },
+                                    { "id": "auto", "name": "Auto" }
+                                ]
+                            }
+                        }
+                    })),
+                    "session/close" => {
+                        saw_session_close = true;
+                        send(json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
+                    }
+                    _ => {}
+                },
+                "codex_proxy_env" => match method {
+                    "initialize" => send(json!({
+                        "id": id,
+                        "result": {
+                            "userAgent": "codex-cli/0.175.0",
+                            "codexHome": "/unused"
+                        }
+                    })),
+                    "initialized" => {}
+                    "account/read" => send(json!({
+                        "id": id,
+                        "result": {
+                            "requiresOpenaiAuth": true,
+                            "account": { "type": "apiKey" }
+                        }
+                    })),
+                    "model/list" => send(json!({
+                        "id": id,
+                        "result": {
+                            "data": [
+                                { "id": "gpt-6-sol", "displayName": "gpt-6-sol", "isDefault": true }
+                            ],
+                            "nextCursor": null
+                        }
+                    })),
+                    "config/read" => send(json!({
+                        "id": id,
+                        "result": { "config": {}, "layers": [] }
+                    })),
+                    _ => {}
+                },
                 _ => break,
             }
         }
 
         if let Some(marker_path) = marker {
+            let http_proxy = std::env::var("HTTP_PROXY")
+                .ok()
+                .or_else(|| std::env::var("http_proxy").ok());
             let _ = std::fs::write(
                 marker_path,
                 json!({
                     "sawPrompt": saw_prompt,
                     "sawSessionClose": saw_session_close,
                     "sawIncludeHiddenRetry": saw_include_hidden_retry,
+                    "httpProxy": http_proxy,
                 })
                 .to_string(),
             );
@@ -3082,8 +4561,8 @@ mod tests {
     }
 
     #[test]
-    fn delegates_unsupported_harnesses_providers_and_custom_proxies_before_spawn() {
-        let tmp = TestDir::new("delegate");
+    fn rejects_unsupported_harnesses_missing_providers_and_malformed_inputs_before_spawn() {
+        let tmp = TestDir::new("reject-boundaries");
         let env = synthetic_env(tmp.path());
 
         let claude_settings = json!({
@@ -3101,17 +4580,36 @@ mod tests {
                 Duration::from_secs(1),
                 None,
             ),
-            Err("needs_host")
+            Err("unsupported_agent")
         );
 
-        let codex_settings = json!({
+        let external_default = json!({
+            "version": 1,
+            "agentRegistrationVersion": 1,
+            "general": { "defaultAgent": "external~muse-0123456789ab" },
+            "agents": { "codex": { "enabled": true } }
+        });
+        assert_eq!(
+            refresh_with_env(
+                tmp.path(),
+                &external_default,
+                "codex",
+                None,
+                &env,
+                Duration::from_secs(1),
+                None,
+            ),
+            Err("invalid_settings")
+        );
+
+        let bad_proxy_settings = json!({
             "version": 1,
             "agentRegistrationVersion": 1,
             "agents": { "codex": { "enabled": true } },
             "agentProxies": {
                 "codex": {
                     "mode": "custom",
-                    "url": "http://proxy.example.test:8080",
+                    "url": "socks5://user:pass@127.0.0.1:1080",
                     "noProxy": ""
                 }
             }
@@ -3119,17 +4617,36 @@ mod tests {
         assert_eq!(
             refresh_with_env(
                 tmp.path(),
-                &codex_settings,
+                &bad_proxy_settings,
                 "codex",
                 None,
                 &env,
                 Duration::from_secs(1),
                 None,
             ),
-            Err("needs_host")
+            Err("invalid_proxy")
         );
 
-        // Missing provider records delegate before spawn.
+        // External agent id is explicitly unsupported by local CLI refresh.
+        let plain_codex = json!({
+            "version": 1,
+            "agentRegistrationVersion": 1,
+            "agents": { "codex": { "enabled": true } }
+        });
+        assert_eq!(
+            refresh_with_env(
+                tmp.path(),
+                &plain_codex,
+                "external~muse-0123456789ab",
+                None,
+                &env,
+                Duration::from_secs(1),
+                None,
+            ),
+            Err("unsupported_agent")
+        );
+
+        // Missing provider records fail closed before spawn without switching to official.
         write_file(
             &tmp.path().join("state/agent-providers.json"),
             &json!({
@@ -3143,11 +4660,6 @@ mod tests {
             })
             .to_string(),
         );
-        let plain_codex = json!({
-            "version": 1,
-            "agentRegistrationVersion": 1,
-            "agents": { "codex": { "enabled": true } }
-        });
         assert_eq!(
             refresh_with_env(
                 tmp.path(),
@@ -3158,8 +4670,24 @@ mod tests {
                 Duration::from_secs(1),
                 None,
             ),
-            Err("needs_host")
+            Err("provider_unavailable")
         );
+
+        // Corrupt agent-providers.json fails closed before spawn.
+        write_file(&tmp.path().join("state/agent-providers.json"), "{broken");
+        assert_eq!(
+            refresh_with_env(
+                tmp.path(),
+                &plain_codex,
+                "codex",
+                None,
+                &env,
+                Duration::from_secs(1),
+                None,
+            ),
+            Err("invalid_provider_state")
+        );
+        let _ = std::fs::remove_file(tmp.path().join("state/agent-providers.json"));
 
         // Invalid agent id and missing project directory reject cleanly before spawn.
         assert_eq!(
@@ -3186,6 +4714,25 @@ mod tests {
             ),
             Err("project_unavailable")
         );
+
+        // Legacy unmigrated profile state returns migration_required before spawn.
+        let legacy_dir = TestDir::new("legacy-migration");
+        write_file(
+            &legacy_dir.path().join("state/sessions.json"),
+            r#"{"version":1,"sessions":[]}"#,
+        );
+        assert_eq!(
+            refresh_with_env(
+                legacy_dir.path(),
+                &json!({ "version": 1 }),
+                "codex",
+                None,
+                &env,
+                Duration::from_secs(1),
+                None,
+            ),
+            Err("migration_required")
+        );
     }
 
     #[test]
@@ -3197,7 +4744,7 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         let env = synthetic_env(tmp.path());
 
-        // Shared-config added Antigravity must delegate before spawning.
+        // Shared-config added Antigravity fails closed before spawning.
         let shared_settings = json!({
             "version": 1,
             "agentRegistrationVersion": 1,
@@ -3221,7 +4768,33 @@ mod tests {
                 Duration::from_secs(2),
                 None,
             ),
-            Err("needs_host")
+            Err("unsupported_agent_config")
+        );
+
+        // Missing or traversal configDir on an added agent fails closed with invalid_agent_config.
+        let bad_dir_settings = json!({
+            "version": 1,
+            "agentRegistrationVersion": 1,
+            "agents": { "codex": { "enabled": true } },
+            "addedAgents": [
+                {
+                    "id": "codex~bad",
+                    "name": "Bad Codex",
+                    "configDir": tmp.path().join("does-not-exist").to_string_lossy()
+                }
+            ]
+        });
+        assert_eq!(
+            refresh_with_env(
+                tmp.path(),
+                &bad_dir_settings,
+                "codex~bad",
+                Some(&project),
+                &env,
+                Duration::from_secs(2),
+                None,
+            ),
+            Err("invalid_agent_config")
         );
 
         // agy 1.5.10 meets default floor (1.5.9) but fails added-agent isolation floor (1.5.16).
@@ -3394,5 +4967,428 @@ mod tests {
             ),
             Err("agent_unavailable")
         );
+    }
+
+    #[test]
+    fn pi_and_acp_subprocess_probes_discover_models_modes_and_auth() {
+        let tmp = TestDir::new("pi-acp-probes");
+        let project = tmp.path().join("repo");
+        std::fs::create_dir_all(&project).unwrap();
+        let pi_marker = tmp.path().join("pi-marker.json");
+        let acp_marker = tmp.path().join("acp-marker.json");
+        let env = synthetic_env(tmp.path());
+
+        let pi_settings = json!({
+            "version": 1,
+            "agentRegistrationVersion": 1,
+            "agents": { "pi": { "enabled": true, "permissionModes": true } }
+        });
+        let pi_spec = stub_spec(tmp.path(), "pi_ok", Some(&pi_marker));
+        let pi_live = refresh_with_env(
+            tmp.path(),
+            &pi_settings,
+            "pi",
+            Some(&project),
+            &env,
+            Duration::from_secs(5),
+            Some(&pi_spec),
+        )
+        .expect("pi refresh succeeds");
+        assert_eq!(pi_live["id"], "pi");
+        assert_eq!(pi_live["state"], "available");
+        assert_eq!(pi_live["model"], "anthropic/claude-sonnet-4");
+        assert_eq!(pi_live["mode"], "auto");
+        let pi_models = pi_live["models"].as_array().unwrap();
+        assert_eq!(pi_models.len(), 2);
+        assert_eq!(pi_models[0]["id"], "anthropic/claude-sonnet-4");
+        assert_eq!(pi_models[1]["id"], "openai/gpt-6-sol");
+        assert!(pi_live["levels"]["anthropic/claude-sonnet-4"].is_object());
+        let pi_trace: Value =
+            serde_json::from_str(&std::fs::read_to_string(&pi_marker).unwrap()).unwrap();
+        assert_eq!(pi_trace["sawPrompt"], false);
+
+        let pi_auth_spec = stub_spec(tmp.path(), "pi_auth_required", None);
+        assert_eq!(
+            refresh_with_env(
+                tmp.path(),
+                &pi_settings,
+                "pi",
+                None,
+                &env,
+                Duration::from_secs(5),
+                Some(&pi_auth_spec),
+            ),
+            Err("auth_required")
+        );
+
+        let gemini_settings = json!({
+            "version": 1,
+            "agentRegistrationVersion": 1,
+            "agents": { "gemini": { "enabled": true } }
+        });
+        let acp_spec = stub_spec(tmp.path(), "acp_v1_fallback_ok", Some(&acp_marker));
+        let acp_live = refresh_with_env(
+            tmp.path(),
+            &gemini_settings,
+            "gemini",
+            Some(&project),
+            &env,
+            Duration::from_secs(5),
+            Some(&acp_spec),
+        )
+        .expect("acp v1 fallback refresh succeeds");
+        assert_eq!(acp_live["id"], "gemini");
+        assert_eq!(acp_live["state"], "available");
+        assert_eq!(acp_live["model"], "gemini-2.5-pro");
+        assert_eq!(acp_live["mode"], "default");
+        assert_eq!(acp_live["models"].as_array().unwrap().len(), 2);
+        let acp_trace: Value =
+            serde_json::from_str(&std::fs::read_to_string(&acp_marker).unwrap()).unwrap();
+        assert_eq!(acp_trace["sawPrompt"], false);
+        assert_eq!(acp_trace["sawSessionClose"], true);
+    }
+
+    #[test]
+    fn opencode_loopback_http_probe_discovers_models_and_enforces_version_and_auth() {
+        use std::io::{BufRead as _, BufReader as StdBufReader, Write as _};
+        use std::net::TcpListener;
+
+        let tmp = TestDir::new("opencode-http");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let expected_auth = format!(
+            "Basic {}",
+            BASE64_STANDARD.encode(b"opencode:test-secret-pass")
+        );
+
+        let server = thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = StdBufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                let _ = reader.read_line(&mut request_line);
+                let mut auth_ok = false;
+                loop {
+                    let mut hdr = String::new();
+                    if reader.read_line(&mut hdr).unwrap_or(0) == 0 || hdr == "\r\n" || hdr == "\n"
+                    {
+                        break;
+                    }
+                    if let Some((k, v)) = hdr.split_once(':')
+                        && k.eq_ignore_ascii_case("authorization")
+                        && v.trim() == expected_auth
+                    {
+                        auth_ok = true;
+                    }
+                }
+                let path = request_line.split_whitespace().nth(1).unwrap_or("/");
+                let (status, body) = if !auth_ok {
+                    ("401 Unauthorized", json!({ "error": "unauthorized" }))
+                } else if path == "/api/info" {
+                    ("200 OK", json!({ "version": "2.4.0" }))
+                } else if path.starts_with("/api/model/default") {
+                    (
+                        "200 OK",
+                        json!({ "data": { "providerID": "openai", "id": "gpt-6-sol" } }),
+                    )
+                } else if path.starts_with("/api/model") {
+                    (
+                        "200 OK",
+                        json!({
+                            "data": [
+                                {
+                                    "providerID": "openai",
+                                    "id": "gpt-6-sol",
+                                    "name": "GPT-6 Sol",
+                                    "enabled": true,
+                                    "variants": [{ "id": "high" }]
+                                },
+                                {
+                                    "providerID": "kettu_relay",
+                                    "id": "internal-model",
+                                    "name": "Managed",
+                                    "enabled": true
+                                }
+                            ]
+                        }),
+                    )
+                } else if path.starts_with("/api/agent") {
+                    (
+                        "200 OK",
+                        json!({
+                            "data": [
+                                { "id": "build", "name": "Build", "mode": "primary", "hidden": false },
+                                { "id": "plan", "name": "Plan", "mode": "primary", "hidden": false },
+                                { "id": "sub", "name": "Subagent", "mode": "subagent", "hidden": false }
+                            ]
+                        }),
+                    )
+                } else {
+                    ("404 Not Found", json!({}))
+                };
+                let body_str = body.to_string();
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+                    body_str.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let base_url = format!("http://127.0.0.1:{port}");
+        let outcome = probe_opencode_http(
+            &base_url,
+            "test-secret-pass",
+            tmp.path(),
+            Instant::now() + Duration::from_secs(5),
+        );
+        let _ = server.join();
+
+        match outcome {
+            ProbeOutcome::Ok(disc) => {
+                assert_eq!(disc.version.as_deref(), Some("2.4.0"));
+                let model_opt = disc.config.iter().find(|o| o.category == "model").unwrap();
+                assert_eq!(model_opt.value, "openai/gpt-6-sol");
+                assert_eq!(model_opt.choices.len(), 1);
+                assert!(disc.levels.contains_key("openai/gpt-6-sol"));
+                let mode_opt = disc.config.iter().find(|o| o.category == "mode").unwrap();
+                assert_eq!(mode_opt.value, "build");
+                assert_eq!(mode_opt.choices.len(), 2);
+            }
+            other => panic!("expected Ok opencode discovery, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn custom_provider_projection_and_no_implicit_account_switch() {
+        let tmp = TestDir::new("provider-refresh");
+        let env = synthetic_env(tmp.path());
+
+        write_file(
+            &tmp.path().join("state/providers.json"),
+            &json!({
+                "version": 1,
+                "providers": [
+                    {
+                        "id": "relay",
+                        "name": "Relay",
+                        "disabled": false,
+                        "modelsPicked": true,
+                        "endpoints": { "responses": "https://relay.example.test/v1" },
+                        "models": [
+                            { "id": "m1", "name": "Relay M1", "enabled": true, "recommended": true }
+                        ]
+                    },
+                    {
+                        "id": "disabled_relay",
+                        "name": "Disabled",
+                        "disabled": true,
+                        "endpoints": { "responses": "https://disabled.example.test/v1" },
+                        "models": [
+                            { "id": "m2", "name": "M2", "enabled": true }
+                        ]
+                    }
+                ]
+            })
+            .to_string(),
+        );
+
+        let settings = json!({
+            "version": 1,
+            "agentRegistrationVersion": 1,
+            "agents": { "codex": { "enabled": true, "name": "Codex" } },
+            "workflow": {
+                "customModels": { "codex": ["local/custom-1"] }
+            }
+        });
+
+        // 1. officialDisabled: true projects only custom provider models without spawning CLI.
+        write_file(
+            &tmp.path().join("state/agent-providers.json"),
+            &json!({
+                "version": 1,
+                "agents": {
+                    "codex": {
+                        "officialDisabled": true,
+                        "bindings": [{ "providerId": "relay", "mainModel": "m1" }]
+                    }
+                }
+            })
+            .to_string(),
+        );
+        let hang_spec = stub_spec(tmp.path(), "hang_forever", None);
+        let provider_only = refresh_with_env(
+            tmp.path(),
+            &settings,
+            "codex",
+            None,
+            &env,
+            Duration::from_millis(200),
+            Some(&hang_spec),
+        )
+        .expect("provider-only refresh succeeds without official probe");
+        assert_eq!(provider_only["state"], "unchecked");
+        assert_eq!(provider_only["model"], "kettu-provider:relay/m1");
+        assert!(provider_only.get("customModelStart").is_none());
+        assert_eq!(provider_only["models"].as_array().unwrap().len(), 1);
+
+        // 2. officialDisabled: false with provider default merges official + provider + custom models.
+        write_file(
+            &tmp.path().join("state/agent-providers.json"),
+            &json!({
+                "version": 1,
+                "agents": {
+                    "codex": {
+                        "officialDisabled": false,
+                        "defaultSelection": {
+                            "kind": "provider",
+                            "providerId": "relay",
+                            "model": "m1"
+                        },
+                        "bindings": [{ "providerId": "relay", "mainModel": "m1" }]
+                    }
+                }
+            })
+            .to_string(),
+        );
+        let ok_spec = stub_spec(tmp.path(), "codex_ok", None);
+        let merged = refresh_with_env(
+            tmp.path(),
+            &settings,
+            "codex",
+            None,
+            &env,
+            Duration::from_secs(5),
+            Some(&ok_spec),
+        )
+        .expect("merged official + provider refresh succeeds");
+        assert_eq!(merged["state"], "available");
+        assert_eq!(merged["model"], "kettu-provider:relay/m1");
+        assert_eq!(merged["customModelStart"], 2);
+        let models = merged["models"].as_array().unwrap();
+        assert_eq!(models.len(), 4);
+        assert_eq!(models[2]["id"], "local/custom-1");
+        assert_eq!(models[3]["id"], "kettu-provider:relay/m1");
+
+        // 3. Explicit provider default that is disabled must fail closed (no switch to official).
+        write_file(
+            &tmp.path().join("state/agent-providers.json"),
+            &json!({
+                "version": 1,
+                "agents": {
+                    "codex": {
+                        "officialDisabled": false,
+                        "defaultSelection": {
+                            "kind": "provider",
+                            "providerId": "disabled_relay",
+                            "model": "m2"
+                        },
+                        "bindings": [{ "providerId": "disabled_relay", "mainModel": "m2" }]
+                    }
+                }
+            })
+            .to_string(),
+        );
+        assert_eq!(
+            refresh_with_env(
+                tmp.path(),
+                &settings,
+                "codex",
+                None,
+                &env,
+                Duration::from_secs(5),
+                Some(&ok_spec),
+            ),
+            Err("provider_unavailable")
+        );
+
+        // 4. Explicit official default with signed-out CLI must fail with auth_required
+        // (no implicit switch to bound custom provider).
+        write_file(
+            &tmp.path().join("state/agent-providers.json"),
+            &json!({
+                "version": 1,
+                "agents": {
+                    "codex": {
+                        "officialDisabled": false,
+                        "defaultSelection": { "kind": "official" },
+                        "bindings": [{ "providerId": "relay", "mainModel": "m1" }]
+                    }
+                }
+            })
+            .to_string(),
+        );
+        let auth_spec = stub_spec(tmp.path(), "codex_auth_required", None);
+        assert_eq!(
+            refresh_with_env(
+                tmp.path(),
+                &settings,
+                "codex",
+                None,
+                &env,
+                Duration::from_secs(5),
+                Some(&auth_spec),
+            ),
+            Err("auth_required")
+        );
+    }
+
+    #[test]
+    fn apply_env_map_sets_and_removes_variables_and_custom_proxy_runs_natively() {
+        let mut spec = CommandSpec {
+            program: PathBuf::from("/bin/codex"),
+            args: vec!["app-server".to_string()],
+            cwd: PathBuf::from("/tmp"),
+            env_set: vec![("GEMINI_API_KEY".to_string(), "stale".to_string())],
+            env_remove: vec!["HTTP_PROXY".to_string()],
+        };
+        let mut env_map = BTreeMap::new();
+        env_map.insert(
+            "HTTP_PROXY".to_string(),
+            Some("http://proxy.example.test:8080".to_string()),
+        );
+        env_map.insert("GEMINI_API_KEY".to_string(), None);
+        apply_env_map(&mut spec, &env_map, false);
+        assert!(spec.env_set.contains(&(
+            "HTTP_PROXY".to_string(),
+            "http://proxy.example.test:8080".to_string()
+        )));
+        assert!(!spec.env_remove.contains(&"HTTP_PROXY".to_string()));
+        assert!(!spec.env_set.iter().any(|(k, _)| k == "GEMINI_API_KEY"));
+        assert!(spec.env_remove.contains(&"GEMINI_API_KEY".to_string()));
+
+        // Custom proxy configuration runs natively through launch::environment without rejection.
+        let tmp = TestDir::new("custom-proxy");
+        let marker = tmp.path().join("proxy-marker.json");
+        let env = synthetic_env(tmp.path());
+        let proxy_settings = json!({
+            "version": 1,
+            "agentRegistrationVersion": 1,
+            "agents": { "codex": { "enabled": true } },
+            "agentProxies": {
+                "codex": {
+                    "mode": "custom",
+                    "url": "http://proxy.example.test:8080",
+                    "noProxy": "localhost"
+                }
+            }
+        });
+        let proxy_spec = stub_spec(tmp.path(), "codex_proxy_env", Some(&marker));
+        let live = refresh_with_env(
+            tmp.path(),
+            &proxy_settings,
+            "codex",
+            None,
+            &env,
+            Duration::from_secs(5),
+            Some(&proxy_spec),
+        )
+        .expect("custom proxy refresh succeeds natively");
+        assert_eq!(live["state"], "available");
+        let trace: Value =
+            serde_json::from_str(&std::fs::read_to_string(&marker).unwrap()).unwrap();
+        assert_eq!(trace["httpProxy"], "http://proxy.example.test:8080");
     }
 }

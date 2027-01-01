@@ -12,7 +12,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
@@ -34,6 +34,10 @@ const MAX_SESSIONS: usize = 20_000;
 const SESSIONS_VERSION: u64 = 1;
 const RUNNING_SESSIONS_VERSION: u64 = 1;
 const AGENTS_CACHE_VERSION: u64 = 1;
+const AGENT_PROVIDERS_VERSION: u64 = 1;
+const PROVIDERS_VERSION: u64 = 1;
+const SETTINGS_VERSION: u64 = 1;
+const AGENT_REGISTRATION_VERSION: u64 = 1;
 const MAX_INIT_VERSION_CHARS: usize = 128;
 
 // Keep in sync with `AGY_CLEAN_MIN_VERSION` and `JUNIE_USAGE_VERSION`.
@@ -198,31 +202,40 @@ pub fn resolve_bound_session(
     profile: &Path,
     bound_session: Option<&str>,
 ) -> Result<BoundSession, &'static str> {
+    resolve_bound_session_record(profile, bound_session).map(|(bound, _)| bound)
+}
+
+/// Resolves `bound_session` and returns both the verified `BoundSession` and its
+/// parsed `sessions.json` record in a single safe read.
+pub(crate) fn resolve_bound_session_record(
+    profile: &Path,
+    bound_session: Option<&str>,
+) -> Result<(BoundSession, Map<String, Value>), &'static str> {
     let Some(session_id) = bound_session.filter(|s| !s.is_empty()) else {
         return Err("session_not_started");
     };
     if !is_valid_store_session_id(session_id) {
-        return Err("needs_host");
+        return Err("invalid_session_id");
     }
 
     let Some(profile_meta) = probe_profile_dir(profile)? else {
         return Err("session_closed");
     };
     if !profile_meta.is_dir() {
-        return Err("needs_host");
+        return Err("invalid_path");
     }
 
     let Some((_, state_meta)) = probe_rel_entry(profile, &["state"])? else {
         return Err("session_closed");
     };
     if !state_meta.is_dir() {
-        return Err("needs_host");
+        return Err("invalid_path");
     }
 
     if probe_rel_entry(profile, &["state", "sessions-unreadable.json"])?.is_some() {
-        return Err("needs_host");
+        return Err("invalid_json");
     }
-    check_running_sessions_idle(profile)?;
+    check_running_sessions_for(profile, session_id)?;
 
     let Some(raw_sessions) = read_safe_json_rel(
         profile,
@@ -233,25 +246,29 @@ pub fn resolve_bound_session(
         return Err("session_closed");
     };
 
-    let obj = raw_sessions.as_object().ok_or("needs_host")?;
+    let obj = raw_sessions.as_object().ok_or("invalid_json")?;
     if obj.get("version").and_then(Value::as_u64) != Some(SESSIONS_VERSION) {
-        return Err("needs_host");
+        return Err("unsupported_version");
     }
     let list = obj
         .get("sessions")
         .and_then(Value::as_array)
-        .ok_or("needs_host")?;
+        .ok_or("invalid_json")?;
     if list.len() > MAX_SESSIONS {
-        return Err("needs_host");
+        return Err("invalid_json");
     }
 
     let mut seen_ids = HashSet::with_capacity(list.len());
     let mut matched: Option<&Map<String, Value>> = None;
     for item in list {
-        let rec = item.as_object().ok_or("needs_host")?;
-        let id = rec.get("id").and_then(Value::as_str).ok_or("needs_host")?;
-        if id.is_empty() || !seen_ids.insert(id) {
-            return Err("needs_host");
+        let rec = item.as_object().ok_or("invalid_json")?;
+        let id = rec
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or("invalid_json")?;
+        if !seen_ids.insert(id) {
+            return Err("conflict");
         }
         if id == session_id {
             matched = Some(rec);
@@ -260,16 +277,8 @@ pub fn resolve_bound_session(
 
     let rec = matched.ok_or("session_closed")?;
 
-    // Internal side sessions are never listed in the desktop session directory.
-    if rec
-        .get("side")
-        .and_then(Value::as_object)
-        .and_then(|s| s.get("of"))
-        .and_then(Value::as_str)
-        .is_some_and(|of| !of.is_empty())
-    {
-        return Err("session_not_started");
-    }
+    // Internal side sessions are kept private and never exposed as active desktop sessions.
+    check_record_not_hidden_side(rec)?;
 
     if rec.get("archivedAt").is_some_and(|v| !v.is_null()) {
         return Err("session_closed");
@@ -278,18 +287,18 @@ pub fn resolve_bound_session(
     match rec.get("parentId") {
         None | Some(Value::Null) => {}
         Some(Value::String(_)) => return Err("operation_restricted"),
-        Some(_) => return Err("needs_host"),
+        Some(_) => return Err("invalid_json"),
     }
 
     let raw_origin = rec
         .get("origin")
         .and_then(Value::as_str)
-        .ok_or("needs_host")?;
+        .ok_or("invalid_json")?;
     if !matches!(
         raw_origin,
         "user" | "subagent" | "routine" | "task" | "bot_main" | "bot_work"
     ) {
-        return Err("needs_host");
+        return Err("invalid_json");
     }
     if raw_origin == "subagent" {
         return Err("operation_restricted");
@@ -298,21 +307,27 @@ pub fn resolve_bound_session(
     let agent_id = rec
         .get("agentId")
         .and_then(Value::as_str)
-        .ok_or("needs_host")?;
+        .ok_or("invalid_json")?;
     if !is_allowed_side_agent(agent_id) {
         return Err("operation_restricted");
     }
 
-    if rec
-        .get("carry")
-        .and_then(Value::as_object)
-        .and_then(|c| c.get("entryId"))
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.is_empty())
-    {
-        return Err("needs_host");
+    match rec.get("carry") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(carry)) => match carry.get("entryId") {
+            Some(Value::String(s)) if !s.is_empty() => return Err("conflict"),
+            None | Some(Value::Null) => {}
+            _ => return Err("invalid_json"),
+        },
+        Some(_) => return Err("invalid_json"),
     }
 
+    if rec
+        .get("task")
+        .is_some_and(|v| !v.is_null() && !v.is_object())
+    {
+        return Err("invalid_json");
+    }
     let has_task_ref = rec.get("task").and_then(Value::as_object).is_some_and(|t| {
         t.get("taskId").and_then(Value::as_str).is_some()
             && t.get("stepId").and_then(Value::as_str).is_some()
@@ -324,11 +339,68 @@ pub fn resolve_bound_session(
         raw_origin
     };
 
-    Ok(BoundSession {
-        session_id: session_id.to_owned(),
-        own_agent_id: agent_id.to_owned(),
-        effective_origin: effective_origin.to_owned(),
-    })
+    Ok((
+        BoundSession {
+            session_id: session_id.to_owned(),
+            own_agent_id: agent_id.to_owned(),
+            effective_origin: effective_origin.to_owned(),
+        },
+        rec.clone(),
+    ))
+}
+
+/// Ensures `session_id` does not refer to a private internal side session in `sessions.json`.
+pub(crate) fn ensure_not_hidden_session(
+    profile: &Path,
+    session_id: &str,
+) -> Result<(), &'static str> {
+    if !is_valid_store_session_id(session_id) {
+        return Err("invalid_session_id");
+    }
+    let Some(raw_sessions) = read_safe_json_rel(
+        profile,
+        &["state", "sessions.json"],
+        MAX_SESSIONS_JSON_BYTES,
+    )?
+    else {
+        return Ok(());
+    };
+    let obj = raw_sessions.as_object().ok_or("invalid_json")?;
+    if obj.get("version").and_then(Value::as_u64) != Some(SESSIONS_VERSION) {
+        return Err("unsupported_version");
+    }
+    let list = obj
+        .get("sessions")
+        .and_then(Value::as_array)
+        .ok_or("invalid_json")?;
+    if list.len() > MAX_SESSIONS {
+        return Err("invalid_json");
+    }
+    for item in list {
+        let rec = item.as_object().ok_or("invalid_json")?;
+        if rec.get("id").and_then(Value::as_str) == Some(session_id) {
+            check_record_not_hidden_side(rec)?;
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn check_record_not_hidden_side(rec: &Map<String, Value>) -> Result<(), &'static str> {
+    match rec.get("side") {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::Object(side)) => {
+            if side
+                .get("of")
+                .and_then(Value::as_str)
+                .is_some_and(|of| !of.is_empty())
+            {
+                return Err("session_not_started");
+            }
+            Err("invalid_json")
+        }
+        Some(_) => Err("invalid_json"),
+    }
 }
 
 /// Builds the wire `{ action: "list", ownAgentId, agents }` reply for an already
@@ -338,7 +410,19 @@ pub fn list_agents_for_bound(
     registered_settings: &Value,
     bound: &BoundSession,
 ) -> Result<Value, &'static str> {
-    let frame = agents::agents(profile, registered_settings)?;
+    if !is_valid_store_session_id(&bound.session_id) {
+        return Err("invalid_session_id");
+    }
+    if !is_allowed_side_agent(&bound.own_agent_id) {
+        return Err("operation_restricted");
+    }
+    let settings_obj = registered_settings.as_object().ok_or("invalid_request")?;
+    validate_settings_for_sideagents(profile, settings_obj)?;
+    validate_provider_state(profile, settings_obj)?;
+
+    let sanitized_settings = strip_external_default_agent(registered_settings);
+    let effective_settings = sanitized_settings.as_ref().unwrap_or(registered_settings);
+    let frame = agents::agents(profile, effective_settings)?;
     let raw_agents = frame
         .get("agents")
         .and_then(Value::as_array)
@@ -356,7 +440,7 @@ pub fn list_agents_for_bound(
         HashMap::new()
     };
     let overview_versions = if needs_versions {
-        read_overview_versions(profile, registered_settings)
+        read_overview_versions(profile, effective_settings)
     } else {
         HashMap::new()
     };
@@ -396,6 +480,206 @@ pub fn list_agents_for_bound(
         "ownAgentId": bound.own_agent_id,
         "agents": projected,
     }))
+}
+
+fn validate_settings_for_sideagents(
+    profile: &Path,
+    settings_obj: &Map<String, Value>,
+) -> Result<(), &'static str> {
+    if let Some(ver) = settings_obj.get("version")
+        && ver.as_u64() != Some(SETTINGS_VERSION)
+    {
+        return Err("unsupported_version");
+    }
+    let has_reg_v1 = match settings_obj.get("agentRegistrationVersion") {
+        None => false,
+        Some(v) if v.as_u64() == Some(AGENT_REGISTRATION_VERSION) => true,
+        Some(_) => return Err("unsupported_version"),
+    };
+    let has_agents_obj = settings_obj
+        .get("agents")
+        .and_then(Value::as_object)
+        .is_some();
+    if !has_reg_v1 && !has_agents_obj {
+        let has_legacy = probe_rel_entry(profile, &["state", "sessions.json"])?
+            .is_some_and(|(_, m)| m.is_file())
+            || probe_rel_entry(profile, &["state", "routines.json"])?
+                .is_some_and(|(_, m)| m.is_file());
+        if has_legacy {
+            return Err("unsupported_version");
+        }
+    }
+    Ok(())
+}
+
+fn strip_external_default_agent(settings: &Value) -> Option<Value> {
+    let general = settings.get("general")?.as_object()?;
+    let has_external = ["defaultAgent", "lastUsedAgent"].iter().any(|key| {
+        general
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|id| is_agent_id(id) && harness_of(id) == "external")
+    });
+    if !has_external {
+        return None;
+    }
+    let mut cloned = settings.clone();
+    if let Some(general_mut) = cloned.get_mut("general").and_then(Value::as_object_mut) {
+        for key in ["defaultAgent", "lastUsedAgent"] {
+            if general_mut
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|id| is_agent_id(id) && harness_of(id) == "external")
+            {
+                general_mut.remove(key);
+            }
+        }
+    }
+    Some(cloned)
+}
+
+fn validate_provider_state(
+    profile: &Path,
+    settings_obj: &Map<String, Value>,
+) -> Result<(), &'static str> {
+    let Some(raw) = read_safe_json_rel(
+        profile,
+        &["state", "agent-providers.json"],
+        MAX_AGENTS_CACHE_BYTES,
+    )?
+    else {
+        return Ok(());
+    };
+    let obj = raw.as_object().ok_or("invalid_json")?;
+    if obj.get("version").and_then(Value::as_u64) != Some(AGENT_PROVIDERS_VERSION) {
+        return Err("unsupported_version");
+    }
+    let agents_map = obj
+        .get("agents")
+        .and_then(Value::as_object)
+        .ok_or("invalid_json")?;
+
+    let mut disabled: HashSet<&str> = HashSet::new();
+    if let Some(arr) = settings_obj.get("disabledAgents").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(id) = item.as_str() {
+                disabled.insert(id);
+            }
+        }
+    }
+    let mut uninstalled_harnesses: HashSet<&str> = HashSet::new();
+    let mut registered: HashSet<&str> = HashSet::new();
+    if let Some(map) = settings_obj.get("agents").and_then(Value::as_object) {
+        for (id, val) in map {
+            let Some(entry) = val.as_object() else {
+                continue;
+            };
+            let uninstalled = entry
+                .get("uninstalled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if uninstalled {
+                uninstalled_harnesses.insert(id.as_str());
+                continue;
+            }
+            let enabled = entry.get("enabled").and_then(Value::as_bool) == Some(true);
+            let hidden = entry
+                .get("hidden")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if enabled && !hidden {
+                registered.insert(id.as_str());
+            }
+        }
+    }
+    if let Some(arr) = settings_obj.get("addedAgents").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(id) = item.get("id").and_then(Value::as_str)
+                && !uninstalled_harnesses.contains(harness_of(id))
+            {
+                registered.insert(id);
+            }
+        }
+    }
+
+    let mut bound_agents: Vec<Vec<&str>> = Vec::new();
+    for (id, entry_val) in agents_map {
+        if !is_agent_id(id) {
+            continue;
+        }
+        let entry = entry_val.as_object().ok_or("invalid_json")?;
+        if entry
+            .get("officialDisabled")
+            .is_some_and(|v| !v.is_boolean())
+        {
+            return Err("invalid_json");
+        }
+        let bindings = entry
+            .get("bindings")
+            .and_then(Value::as_array)
+            .ok_or("invalid_json")?;
+        let mut provider_ids = Vec::new();
+        for item in bindings {
+            let b_obj = item.as_object().ok_or("invalid_json")?;
+            let pid = b_obj
+                .get("providerId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or("invalid_json")?;
+            provider_ids.push(pid);
+        }
+        if !provider_ids.is_empty()
+            && registered.contains(id.as_str())
+            && !disabled.contains(id.as_str())
+        {
+            bound_agents.push(provider_ids);
+        }
+    }
+
+    if bound_agents.is_empty() {
+        return Ok(());
+    }
+
+    let known_providers = match read_safe_json_rel(
+        profile,
+        &["state", "providers.json"],
+        MAX_AGENTS_CACHE_BYTES,
+    )? {
+        None => HashSet::new(),
+        Some(praw) => {
+            let pobj = praw.as_object().ok_or("invalid_json")?;
+            if pobj.get("version").and_then(Value::as_u64) != Some(PROVIDERS_VERSION) {
+                return Err("unsupported_version");
+            }
+            if pobj.get("partial") == Some(&Value::Bool(true)) {
+                return Err("conflict");
+            }
+            let list = pobj
+                .get("providers")
+                .and_then(Value::as_array)
+                .ok_or("invalid_json")?;
+            let mut ids = HashSet::with_capacity(list.len());
+            for item in list {
+                let rec = item.as_object().ok_or("invalid_json")?;
+                let id = rec
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("invalid_json")?;
+                ids.insert(id.to_owned());
+            }
+            ids
+        }
+    };
+
+    for pids in bound_agents {
+        if !pids.iter().any(|pid| known_providers.contains(*pid)) {
+            return Err("not_found");
+        }
+    }
+    Ok(())
 }
 
 /// Resolves `bound_session` and lists its allowed side-chat agents.
@@ -540,7 +824,7 @@ fn compare_prerelease(a: &[PrereleasePart<'_>], b: &[PrereleasePart<'_>]) -> Ord
 // Symlink/junction-safe profile file helpers
 // ---------------------------------------------------------------------------
 
-fn is_valid_store_session_id(value: &str) -> bool {
+pub(crate) fn is_valid_store_session_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_SIDE_ID_BYTES
         && !value.chars().any(char::is_control)
@@ -550,7 +834,7 @@ fn is_valid_store_session_id(value: &str) -> bool {
         && !value.contains('\\')
 }
 
-fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -562,57 +846,64 @@ fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
-fn probe_profile_dir(profile: &Path) -> Result<Option<fs::Metadata>, &'static str> {
+pub(crate) fn probe_profile_dir(profile: &Path) -> Result<Option<fs::Metadata>, &'static str> {
     if profile.as_os_str().is_empty() || profile.to_str().is_some_and(|s| s.contains('\0')) {
-        return Err("needs_host");
+        return Err("invalid_path");
     }
     match fs::symlink_metadata(profile) {
         Ok(meta) => {
             if is_symlink_or_reparse(&meta) {
-                return Err("needs_host");
+                return Err("operation_restricted");
             }
             Ok(Some(meta))
         }
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(_) => Err("needs_host"),
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => Err("operation_restricted"),
+        Err(_) => Err("request_failed"),
     }
 }
 
-fn probe_rel_entry(
+pub(crate) fn probe_rel_entry(
     profile: &Path,
     segments: &[&str],
-) -> Result<Option<(std::path::PathBuf, fs::Metadata)>, &'static str> {
+) -> Result<Option<(PathBuf, fs::Metadata)>, &'static str> {
+    if segments.is_empty() {
+        return Err("invalid_path");
+    }
     let Some(profile_meta) = probe_profile_dir(profile)? else {
         return Ok(None);
     };
     if !profile_meta.is_dir() {
-        return Err("needs_host");
+        return Err("invalid_path");
     }
     let mut current = profile.to_path_buf();
     let mut last_meta = None;
     for (idx, seg) in segments.iter().enumerate() {
         if seg.is_empty() || *seg == "." || *seg == ".." || seg.contains(['/', '\\', '\0']) {
-            return Err("needs_host");
+            return Err("invalid_path");
         }
         current.push(seg);
         match fs::symlink_metadata(&current) {
             Ok(meta) => {
                 if is_symlink_or_reparse(&meta) {
-                    return Err("needs_host");
+                    return Err("operation_restricted");
                 }
                 if idx + 1 < segments.len() && !meta.is_dir() {
-                    return Err("needs_host");
+                    return Err("invalid_path");
                 }
                 last_meta = Some(meta);
             }
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err("needs_host"),
+            Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                return Err("operation_restricted");
+            }
+            Err(_) => return Err("request_failed"),
         }
     }
     Ok(last_meta.map(|meta| (current, meta)))
 }
 
-fn read_safe_json_rel(
+pub(crate) fn read_safe_json_rel(
     profile: &Path,
     segments: &[&str],
     max_bytes: usize,
@@ -620,23 +911,37 @@ fn read_safe_json_rel(
     let Some((path, meta)) = probe_rel_entry(profile, segments)? else {
         return Ok(None);
     };
-    if !meta.is_file() || meta.len() > max_bytes as u64 {
-        return Err("needs_host");
+    if !meta.is_file() {
+        return Err("invalid_path");
     }
-    let file = File::open(&path).map_err(|_| "needs_host")?;
+    if meta.len() > max_bytes as u64 {
+        return Err("invalid_json");
+    }
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            return Err("operation_restricted");
+        }
+        Err(_) => return Err("request_failed"),
+    };
+    let handle_meta = file.metadata().map_err(|_| "request_failed")?;
+    if !handle_meta.is_file() {
+        return Err("invalid_path");
+    }
     let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
     file.take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut buf)
-        .map_err(|_| "needs_host")?;
+        .map_err(|_| "request_failed")?;
     if buf.len() > max_bytes {
-        return Err("needs_host");
+        return Err("invalid_json");
     }
     serde_json::from_slice::<Value>(&buf)
         .map(Some)
-        .map_err(|_| "needs_host")
+        .map_err(|_| "invalid_json")
 }
 
-fn check_running_sessions_idle(profile: &Path) -> Result<(), &'static str> {
+fn check_running_sessions_for(profile: &Path, session_id: &str) -> Result<(), &'static str> {
     let Some(raw) = read_safe_json_rel(
         profile,
         &["state", "running-sessions.json"],
@@ -645,16 +950,34 @@ fn check_running_sessions_idle(profile: &Path) -> Result<(), &'static str> {
     else {
         return Ok(());
     };
-    let obj = raw.as_object().ok_or("needs_host")?;
+    let obj = raw.as_object().ok_or("invalid_json")?;
     if obj.get("version").and_then(Value::as_u64) != Some(RUNNING_SESSIONS_VERSION) {
-        return Err("needs_host");
+        return Err("unsupported_version");
     }
     let sessions = obj
         .get("sessions")
         .and_then(Value::as_array)
-        .ok_or("needs_host")?;
-    if !sessions.is_empty() {
-        return Err("needs_host");
+        .ok_or("invalid_json")?;
+    if sessions.len() > MAX_SESSIONS {
+        return Err("invalid_json");
+    }
+    let mut target_running = false;
+    for entry in sessions {
+        let running_id = match entry {
+            Value::String(id) if !id.is_empty() => id.as_str(),
+            Value::Object(map) => map
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or("invalid_json")?,
+            _ => return Err("invalid_json"),
+        };
+        if running_id == session_id {
+            target_running = true;
+        }
+    }
+    if target_running {
+        return Err("session_busy");
     }
     Ok(())
 }
@@ -954,7 +1277,7 @@ mod tests {
         );
         assert_eq!(
             resolve_bound_session(profile, Some("sess-carry")),
-            Err("needs_host")
+            Err("conflict")
         );
 
         let user = resolve_bound_session(profile, Some("sess-user")).expect("user session");
@@ -964,13 +1287,196 @@ mod tests {
         let task = resolve_bound_session(profile, Some("sess-task")).expect("task session");
         assert!(!task.is_user_session());
 
+        // An unrelated running session does not block an idle bound session.
+        write_json(
+            &profile.join("state/running-sessions.json"),
+            &json!({
+                "version": 1,
+                "sessions": [{ "sessionId": "sess-other", "waitingForUser": false }]
+            }),
+        );
+        assert!(resolve_bound_session(profile, Some("sess-user")).is_ok());
+
+        // Target session recorded as running fails with session_busy (string or object form).
         write_json(
             &profile.join("state/running-sessions.json"),
             &json!({"version": 1, "sessions": ["sess-user"]}),
         );
         assert_eq!(
             resolve_bound_session(profile, Some("sess-user")),
-            Err("needs_host")
+            Err("session_busy")
+        );
+        write_json(
+            &profile.join("state/running-sessions.json"),
+            &json!({
+                "version": 1,
+                "sessions": [{ "sessionId": "sess-user", "waitingForUser": true }]
+            }),
+        );
+        assert_eq!(
+            resolve_bound_session(profile, Some("sess-user")),
+            Err("session_busy")
+        );
+    }
+
+    #[test]
+    fn distinguishes_invalid_arguments_local_data_paths_and_hidden_session_privacy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let profile = dir.path().join("profile");
+
+        // Invalid session ids fail with invalid_session_id before touching disk.
+        for bad_id in ["../escape", "a/b", "a\\b", ".", "..", "bad\x07id"] {
+            assert_eq!(
+                resolve_bound_session(&profile, Some(bad_id)),
+                Err("invalid_session_id")
+            );
+        }
+        assert_eq!(
+            resolve_bound_session(Path::new(""), Some("sess-1")),
+            Err("invalid_path")
+        );
+
+        // Non-directory profile or state path fails with invalid_path.
+        let file_profile = dir.path().join("not-a-dir");
+        fs::write(&file_profile, b"x").expect("write file");
+        assert_eq!(
+            resolve_bound_session(&file_profile, Some("sess-1")),
+            Err("invalid_path")
+        );
+        fs::create_dir_all(&profile).expect("profile dir");
+        fs::write(profile.join("state"), b"not-dir").expect("write state file");
+        assert_eq!(
+            resolve_bound_session(&profile, Some("sess-1")),
+            Err("invalid_path")
+        );
+        fs::remove_file(profile.join("state")).expect("remove state file");
+
+        // Hidden side session stays private even when archived or marked with a parent.
+        let mut hidden_archived = session_record("sess-hidden", "codex", "user");
+        hidden_archived["side"] = json!({"of": "sess-user"});
+        hidden_archived["archivedAt"] = json!(1_700_000_009_000i64);
+        hidden_archived["parentId"] = json!("sess-user");
+
+        let mut bad_side = session_record("sess-bad-side", "codex", "user");
+        bad_side["side"] = json!({});
+
+        let mut bad_carry = session_record("sess-bad-carry", "codex", "user");
+        bad_carry["carry"] = json!(42);
+
+        write_json(
+            &profile.join("state/sessions.json"),
+            &json!({
+                "version": 1,
+                "sessions": [
+                    session_record("sess-user", "codex", "user"),
+                    hidden_archived,
+                    bad_side,
+                    bad_carry,
+                ]
+            }),
+        );
+        assert_eq!(
+            resolve_bound_session(&profile, Some("sess-hidden")),
+            Err("session_not_started")
+        );
+        assert_eq!(
+            ensure_not_hidden_session(&profile, "sess-hidden"),
+            Err("session_not_started")
+        );
+        assert_eq!(
+            resolve_bound_session(&profile, Some("sess-bad-side")),
+            Err("invalid_json")
+        );
+        assert_eq!(
+            resolve_bound_session(&profile, Some("sess-bad-carry")),
+            Err("invalid_json")
+        );
+
+        // Quarantined sessions-unreadable.json fails closed with invalid_json.
+        write_json(&profile.join("state/sessions-unreadable.json"), &json!({}));
+        assert_eq!(
+            resolve_bound_session(&profile, Some("sess-user")),
+            Err("invalid_json")
+        );
+        fs::remove_file(profile.join("state/sessions-unreadable.json")).expect("remove");
+
+        // Unsupported running-sessions.json version vs malformed entry.
+        write_json(
+            &profile.join("state/running-sessions.json"),
+            &json!({"version": 99, "sessions": []}),
+        );
+        assert_eq!(
+            resolve_bound_session(&profile, Some("sess-user")),
+            Err("unsupported_version")
+        );
+        write_json(
+            &profile.join("state/running-sessions.json"),
+            &json!({"version": 1, "sessions": [123]}),
+        );
+        assert_eq!(
+            resolve_bound_session(&profile, Some("sess-user")),
+            Err("invalid_json")
+        );
+        fs::remove_file(profile.join("state/running-sessions.json")).expect("remove");
+
+        // Duplicate ids return conflict; unsupported sessions.json version returns unsupported_version.
+        write_json(
+            &profile.join("state/sessions.json"),
+            &json!({
+                "version": 1,
+                "sessions": [
+                    session_record("sess-user", "codex", "user"),
+                    session_record("sess-user", "codex", "user"),
+                ]
+            }),
+        );
+        assert_eq!(
+            resolve_bound_session(&profile, Some("sess-user")),
+            Err("conflict")
+        );
+        write_json(
+            &profile.join("state/sessions.json"),
+            &json!({"version": 2, "sessions": []}),
+        );
+        assert_eq!(
+            resolve_bound_session(&profile, Some("sess-user")),
+            Err("unsupported_version")
+        );
+        fs::write(profile.join("state/sessions.json"), b"{bad json").expect("corrupt");
+        assert_eq!(
+            resolve_bound_session(&profile, Some("sess-user")),
+            Err("invalid_json")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_profile_state_and_session_files() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("real");
+        write_json(
+            &real.join("state/sessions.json"),
+            &json!({"version": 1, "sessions": [session_record("sess-1", "codex", "user")]}),
+        );
+        let linked_profile = dir.path().join("linked-profile");
+        symlink(&real, &linked_profile).expect("symlink profile");
+        assert_eq!(
+            resolve_bound_session(&linked_profile, Some("sess-1")),
+            Err("operation_restricted")
+        );
+
+        let prof2 = dir.path().join("prof2");
+        fs::create_dir_all(prof2.join("state")).expect("state dir");
+        symlink(
+            real.join("state/sessions.json"),
+            prof2.join("state/sessions.json"),
+        )
+        .expect("symlink sessions.json");
+        assert_eq!(
+            resolve_bound_session(&prof2, Some("sess-1")),
+            Err("operation_restricted")
         );
     }
 
@@ -1042,7 +1548,26 @@ mod tests {
             .collect();
         assert_eq!(ids, vec!["opencode", "antigravity"]);
 
-        // Official disabled with custom bindings must fail closed with needs_host, never empty list.
+        // External defaultAgent does not block native side-agent listing.
+        let mut settings_with_ext_default = settings.clone();
+        settings_with_ext_default["general"] = json!({
+            "defaultAgent": "external~custom-0123456789ab"
+        });
+        let with_ext_default = list_agents(&profile, &settings_with_ext_default, Some("sess-1"))
+            .expect("external default should not block listing");
+        assert_eq!(with_ext_default["ownAgentId"], "codex");
+
+        // Invalid or unsupported settings fail with distinct errors.
+        assert_eq!(
+            list_agents(&profile, &json!(null), Some("sess-1")),
+            Err("invalid_request")
+        );
+        assert_eq!(
+            list_agents(&profile, &json!({"version": 2}), Some("sess-1")),
+            Err("unsupported_version")
+        );
+
+        // Official disabled with dangling custom binding must fail closed with not_found, never empty list.
         write_json(
             &profile.join("state/agent-providers.json"),
             &json!({
@@ -1057,7 +1582,32 @@ mod tests {
         );
         assert_eq!(
             list_agents(&profile, &settings, Some("sess-1")),
-            Err("needs_host")
+            Err("not_found")
+        );
+
+        // Partial providers store returns conflict; invalid version returns unsupported_version.
+        write_json(
+            &profile.join("state/providers.json"),
+            &json!({ "version": 1, "partial": true, "providers": [] }),
+        );
+        assert_eq!(
+            list_agents(&profile, &settings, Some("sess-1")),
+            Err("conflict")
+        );
+        write_json(
+            &profile.join("state/providers.json"),
+            &json!({ "version": 2, "providers": [] }),
+        );
+        assert_eq!(
+            list_agents(&profile, &settings, Some("sess-1")),
+            Err("unsupported_version")
+        );
+
+        // Corrupt agent-providers.json returns invalid_json.
+        fs::write(profile.join("state/agent-providers.json"), b"{bad").expect("corrupt");
+        assert_eq!(
+            list_agents(&profile, &settings, Some("sess-1")),
+            Err("invalid_json")
         );
     }
 }

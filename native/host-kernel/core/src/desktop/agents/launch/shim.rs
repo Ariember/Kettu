@@ -6,12 +6,14 @@
 //! verified `package.json` `bin` mappings, canonical containment inside the
 //! package directory, and a real `node.exe` binary.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
 use super::super::detect::{
     DetectEnv, is_executable_file, is_strict_windows_absolute_path, is_windows_device_path,
+    is_windows_native_program,
 };
 
 const MAX_SHIM_BYTES: u64 = 64 * 1024;
@@ -158,17 +160,23 @@ pub(super) fn npm_cli_shim_spec(harness_id: &str) -> Option<&'static NpmCliShimS
 
 /// Resolves a Windows npm package-local `<bin>.cmd` shim or verified package-local JS bin
 /// into a direct `(node.exe, script_path)` launch without parsing batch scripts or using `cmd.exe`.
+///
+/// Returns `Err("node_unavailable")` when the package shim is verified but no trusted `node.exe`
+/// can be resolved, and `Err("unsupported_shim")` for any unverified or disallowed shim/script.
 pub(super) fn resolve_windows_npm_cli_shim(
     harness_id: &str,
     raw_program: &str,
     env: &DetectEnv,
-) -> Option<ResolvedNpmCliShim> {
+) -> Result<ResolvedNpmCliShim, &'static str> {
     if !env.is_windows || !is_safe_windows_path(raw_program) {
-        return None;
+        return Err("unsupported_shim");
     }
-    let spec = npm_cli_shim_spec(harness_id)?;
+    let spec = npm_cli_shim_spec(harness_id).ok_or("unsupported_shim")?;
     let path = Path::new(raw_program);
-    let file_name = path.file_name()?.to_str()?;
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("unsupported_shim")?;
 
     let expected_cmd = format!("{}.cmd", spec.bin_name);
     if file_name.eq_ignore_ascii_case(&expected_cmd) {
@@ -177,6 +185,72 @@ pub(super) fn resolve_windows_npm_cli_shim(
     if is_node_script_ext(raw_program) {
         return resolve_from_package_script(spec, path, env);
     }
+    Err("unsupported_shim")
+}
+
+/// Resolves a verified profile-installed managed package entry into `(program, optional_script_arg)`.
+///
+/// Enforces canonical containment inside one of `env.harnesses_dirs/<harness_id>/` and launches
+/// Node.js entries via a verified `node` binary without executing batch or shell shims.
+pub(super) fn resolve_managed_package_entry(
+    harness_id: &str,
+    entry_path: &str,
+    env: &DetectEnv,
+) -> Result<(PathBuf, Option<String>), &'static str> {
+    if !is_safe_platform_path(entry_path, env.is_windows) {
+        return Err("invalid_request");
+    }
+    let path = Path::new(entry_path);
+    let meta = std::fs::metadata(path).map_err(|_| "agent_unavailable")?;
+    if !meta.is_file() {
+        return Err("agent_unavailable");
+    }
+
+    let contained = env
+        .harnesses_dirs
+        .iter()
+        .any(|root| is_contained_in(path, &root.join(harness_id)));
+    if !contained {
+        return Err("unsupported_shim");
+    }
+
+    if is_node_script_ext(entry_path) || (!env.is_windows && has_node_shebang(path)) {
+        let node = find_node_program(env).ok_or("node_unavailable")?;
+        let script = path.to_str().ok_or("invalid_request")?.to_string();
+        return Ok((node, Some(script)));
+    }
+
+    if env.is_windows {
+        if is_windows_native_program(entry_path) && is_executable_file(path) {
+            return Ok((path.to_path_buf(), None));
+        }
+        return Err("unsupported_shim");
+    }
+
+    if is_executable_file(path) {
+        Ok((path.to_path_buf(), None))
+    } else {
+        Err("unsupported_shim")
+    }
+}
+
+/// Locates a verified `node` executable (`node.exe` on Windows, executable `node` on POSIX).
+pub(super) fn find_node_program(env: &DetectEnv) -> Option<PathBuf> {
+    if env.is_windows {
+        return find_node_exe(&[], env);
+    }
+    for dir_str in &env.path_dirs {
+        if !is_safe_platform_path(dir_str, false) {
+            continue;
+        }
+        let candidate = Path::new(dir_str).join("node");
+        if let Some(raw) = candidate.to_str()
+            && is_safe_platform_path(raw, false)
+            && is_executable_file(&candidate)
+        {
+            return Some(candidate);
+        }
+    }
     None
 }
 
@@ -184,12 +258,12 @@ fn resolve_from_cmd_shim(
     spec: &NpmCliShimSpec,
     shim_path: &Path,
     env: &DetectEnv,
-) -> Option<ResolvedNpmCliShim> {
-    let shim_meta = std::fs::metadata(shim_path).ok()?;
+) -> Result<ResolvedNpmCliShim, &'static str> {
+    let shim_meta = std::fs::metadata(shim_path).map_err(|_| "unsupported_shim")?;
     if !shim_meta.is_file() || shim_meta.len() > MAX_SHIM_BYTES {
-        return None;
+        return Err("unsupported_shim");
     }
-    let shim_dir = shim_path.parent()?;
+    let shim_dir = shim_path.parent().ok_or("unsupported_shim")?;
 
     let mut node_modules_roots = Vec::with_capacity(2);
     node_modules_roots.push(shim_dir.join("node_modules"));
@@ -207,28 +281,28 @@ fn resolve_from_cmd_shim(
             else {
                 continue;
             };
-            let node_exe = find_node_exe(&[shim_dir], env)?;
-            return Some(ResolvedNpmCliShim {
+            let node_exe = find_node_exe(&[shim_dir], env).ok_or("node_unavailable")?;
+            return Ok(ResolvedNpmCliShim {
                 node_exe,
                 script_path,
                 version,
             });
         }
     }
-    None
+    Err("unsupported_shim")
 }
 
 fn resolve_from_package_script(
     spec: &NpmCliShimSpec,
     script_path: &Path,
     env: &DetectEnv,
-) -> Option<ResolvedNpmCliShim> {
-    let meta = std::fs::metadata(script_path).ok()?;
+) -> Result<ResolvedNpmCliShim, &'static str> {
+    let meta = std::fs::metadata(script_path).map_err(|_| "unsupported_shim")?;
     if !meta.is_file() {
-        return None;
+        return Err("unsupported_shim");
     }
-    let canon_script = std::fs::canonicalize(script_path).ok()?;
-    let mut current = script_path.parent()?;
+    let canon_script = std::fs::canonicalize(script_path).map_err(|_| "unsupported_shim")?;
+    let mut current = script_path.parent().ok_or("unsupported_shim")?;
 
     for _ in 0..MAX_DIRECT_SCRIPT_ASCENT {
         let manifest_path = current.join("package.json");
@@ -238,28 +312,30 @@ fn resolve_from_package_script(
                     continue;
                 };
                 let (verified_script, version) =
-                    verify_package_bin(current, package_name, spec.bin_name)?;
-                let canon_verified = std::fs::canonicalize(&verified_script).ok()?;
+                    verify_package_bin(current, package_name, spec.bin_name)
+                        .ok_or("unsupported_shim")?;
+                let canon_verified =
+                    std::fs::canonicalize(&verified_script).map_err(|_| "unsupported_shim")?;
                 if canon_verified != canon_script {
-                    return None;
+                    return Err("unsupported_shim");
                 }
                 let mut preferred_dirs = Vec::with_capacity(2);
                 preferred_dirs.push(npm_prefix);
                 if let Some(script_dir) = script_path.parent() {
                     preferred_dirs.push(script_dir);
                 }
-                let node_exe = find_node_exe(&preferred_dirs, env)?;
-                return Some(ResolvedNpmCliShim {
+                let node_exe = find_node_exe(&preferred_dirs, env).ok_or("node_unavailable")?;
+                return Ok(ResolvedNpmCliShim {
                     node_exe,
                     script_path: verified_script,
                     version,
                 });
             }
-            return None;
+            return Err("unsupported_shim");
         }
-        current = current.parent()?;
+        current = current.parent().ok_or("unsupported_shim")?;
     }
-    None
+    Err("unsupported_shim")
 }
 
 fn local_bin_node_modules_root(shim_dir: &Path) -> Option<PathBuf> {
@@ -519,6 +595,45 @@ fn is_safe_windows_path(raw: &str) -> bool {
         && is_strict_windows_absolute_path(raw)
         && !is_windows_device_path(raw)
         && !raw.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+fn is_safe_platform_path(raw: &str, is_windows: bool) -> bool {
+    if is_windows {
+        is_safe_windows_path(raw)
+    } else {
+        !raw.is_empty()
+            && raw.len() <= MAX_PATH_CHARS
+            && !raw.chars().any(char::is_control)
+            && raw.starts_with('/')
+            && !raw.split('/').any(|seg| seg == "..")
+    }
+}
+
+fn has_node_shebang(path: &Path) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = Vec::with_capacity(128);
+    if file.take(128).read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    let Ok(head) = std::str::from_utf8(&buf) else {
+        return false;
+    };
+    let Some(first_line) = head.lines().next() else {
+        return false;
+    };
+    let Some(rest) = first_line.strip_prefix("#!") else {
+        return false;
+    };
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    match tokens.as_slice() {
+        [interp, ..] if interp.rsplit('/').next() == Some("node") => true,
+        [env_bin, target, ..] if env_bin.rsplit('/').next() == Some("env") => {
+            *target == "node" || (*target == "-S" && tokens.get(2).copied() == Some("node"))
+        }
+        _ => false,
+    }
 }
 
 pub(super) fn is_node_script_ext(path: &str) -> bool {
@@ -799,7 +914,10 @@ mod tests {
                 &pi_pkg.join("package.json"),
                 r#"{"name":"@earendil-works/pi-coding-agent","version":"1.9.1","bin":{"pi":"../evil.js"}}"#,
             );
-            assert!(resolve_windows_npm_cli_shim("pi", pi_cmd.to_str().unwrap(), &env).is_none());
+            assert_eq!(
+                resolve_windows_npm_cli_shim("pi", pi_cmd.to_str().unwrap(), &env),
+                Err("unsupported_shim")
+            );
 
             // 2. Non-JS bin target (.cmd / .exe) is rejected.
             write_file(&pi_pkg.join("dist").join("cli.cmd"), "@echo off");
@@ -807,14 +925,20 @@ mod tests {
                 &pi_pkg.join("package.json"),
                 r#"{"name":"@earendil-works/pi-coding-agent","version":"1.9.1","bin":{"pi":"./dist/cli.cmd"}}"#,
             );
-            assert!(resolve_windows_npm_cli_shim("pi", pi_cmd.to_str().unwrap(), &env).is_none());
+            assert_eq!(
+                resolve_windows_npm_cli_shim("pi", pi_cmd.to_str().unwrap(), &env),
+                Err("unsupported_shim")
+            );
 
             // 3. Tampered package name is rejected.
             write_file(
                 &pi_pkg.join("package.json"),
                 r#"{"name":"@evil/pi-coding-agent","version":"1.9.1","bin":{"pi":"./dist/cli.js"}}"#,
             );
-            assert!(resolve_windows_npm_cli_shim("pi", pi_cmd.to_str().unwrap(), &env).is_none());
+            assert_eq!(
+                resolve_windows_npm_cli_shim("pi", pi_cmd.to_str().unwrap(), &env),
+                Err("unsupported_shim")
+            );
 
             // Restore valid manifest for subsequent checks.
             write_file(
@@ -827,36 +951,48 @@ mod tests {
             let pi_bat = npm.join("pi.bat");
             write_file(&evil_cmd, "@echo off");
             write_file(&pi_bat, "@echo off");
-            assert!(resolve_windows_npm_cli_shim("pi", evil_cmd.to_str().unwrap(), &env).is_none());
-            assert!(resolve_windows_npm_cli_shim("pi", pi_bat.to_str().unwrap(), &env).is_none());
-
-            // 5. Missing node.exe fails closed.
-            let empty_env = win_env(tmp.path(), vec![]);
-            assert!(
-                resolve_windows_npm_cli_shim("pi", pi_cmd.to_str().unwrap(), &empty_env).is_none()
+            assert_eq!(
+                resolve_windows_npm_cli_shim("pi", evil_cmd.to_str().unwrap(), &env),
+                Err("unsupported_shim")
+            );
+            assert_eq!(
+                resolve_windows_npm_cli_shim("pi", pi_bat.to_str().unwrap(), &env),
+                Err("unsupported_shim")
             );
 
-            // 6. node.cmd earlier on PATH shadows node.exe and fails closed.
+            // 5. Missing node.exe fails closed with node_unavailable.
+            let empty_env = win_env(tmp.path(), vec![]);
+            assert_eq!(
+                resolve_windows_npm_cli_shim("pi", pi_cmd.to_str().unwrap(), &empty_env),
+                Err("node_unavailable")
+            );
+
+            // 6. node.cmd earlier on PATH shadows node.exe and fails closed with node_unavailable.
             write_file(&shadow.join("node.cmd"), "@echo off");
             let shadowed_env = win_env(tmp.path(), vec![shadow, nodejs.clone()]);
-            assert!(
-                resolve_windows_npm_cli_shim("pi", pi_cmd.to_str().unwrap(), &shadowed_env)
-                    .is_none()
+            assert_eq!(
+                resolve_windows_npm_cli_shim("pi", pi_cmd.to_str().unwrap(), &shadowed_env),
+                Err("node_unavailable")
             );
 
             // 7. Arbitrary JS file outside package or non-bin JS file inside package is rejected.
             let helper_js = pi_pkg.join("dist").join("helper.js");
             write_file(&helper_js, "// helper");
-            assert!(
-                resolve_windows_npm_cli_shim("pi", outside_js.to_str().unwrap(), &env).is_none()
+            assert_eq!(
+                resolve_windows_npm_cli_shim("pi", outside_js.to_str().unwrap(), &env),
+                Err("unsupported_shim")
             );
-            assert!(
-                resolve_windows_npm_cli_shim("pi", helper_js.to_str().unwrap(), &env).is_none()
+            assert_eq!(
+                resolve_windows_npm_cli_shim("pi", helper_js.to_str().unwrap(), &env),
+                Err("unsupported_shim")
             );
 
             // 8. Oversized shim (> 64 KiB) is rejected.
             write_file(&pi_cmd, &"a".repeat((MAX_SHIM_BYTES + 1) as usize));
-            assert!(resolve_windows_npm_cli_shim("pi", pi_cmd.to_str().unwrap(), &env).is_none());
+            assert_eq!(
+                resolve_windows_npm_cli_shim("pi", pi_cmd.to_str().unwrap(), &env),
+                Err("unsupported_shim")
+            );
         }
     }
 }

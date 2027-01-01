@@ -106,7 +106,7 @@ impl AuthMode {
 
 /// Cooperative cancellation signal passed to forwarded tool calls.
 /// Fires on `notifications/cancelled`, `BuiltinMcpServer::cancel()`, or server drop.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct CancelToken {
     request: Arc<AtomicBool>,
     server_shutdown: Arc<AtomicBool>,
@@ -664,7 +664,7 @@ fn validate_native_mcp_agent(agent: &str) -> Result<&'static str, &'static str> 
     }
     let harness = harness_of(agent);
     if harness == "external" {
-        return Err("needs_host");
+        return Err("unsupported_agent");
     }
     if harness == "fake-agent" || is_retired_harness(agent) {
         return Err("agent_unavailable");
@@ -674,7 +674,7 @@ fn validate_native_mcp_agent(agent: &str) -> Result<&'static str, &'static str> 
         spec.id,
         "claude-code" | "deepseek" | "zcode" | "external" | "fake-agent"
     ) {
-        return Err("needs_host");
+        return Err("unsupported_agent");
     }
     Ok(spec.id)
 }

@@ -38,6 +38,7 @@ fn base_turn(cwd: PathBuf) -> Turn {
         text: "Say hello".to_owned(),
         images: Vec::new(),
         files: Vec::new(),
+        environment: Default::default(),
         provider: None,
         mcp_servers: Vec::new(),
     }
@@ -397,20 +398,23 @@ fn preflight_supports_and_preserves_acp_fallback() {
     assert!(!supports(&turn));
     turn.agent = "opencode".to_owned();
 
-    // Kettu-managed `kettu_*` provider delegates to host (`needs_host`).
+    // Reject a forged managed model without a matching provider.
     turn.model = Some("kettu_custom/my-model".to_owned());
     assert!(!supports(&turn));
-    assert_eq!(validate_turn_preflight(&turn).unwrap_err(), "needs_host");
+    assert_eq!(
+        validate_turn_preflight(&turn).unwrap_err(),
+        "provider_selection_required"
+    );
     turn.model = Some("deepseek/deepseek-flash".to_owned());
     assert!(supports(&turn));
 
-    // Windows batch shims return `needs_host` so cmd.exe is never invoked.
+    // Reject Windows batch shims before invoking cmd.exe.
     let mut win_turn = base_turn(PathBuf::from(r"C:\work\app"));
     win_turn.program = PathBuf::from(r"C:\tools\opencode.cmd");
     assert!(!supports_for_platform(&win_turn, true));
     assert_eq!(
         validate_turn_for_platform(&win_turn, true).unwrap_err(),
-        "needs_host"
+        "unsafe_executable"
     );
 
     // SSE MCP transport is rejected; http and stdio are normalized.
@@ -507,11 +511,11 @@ fn saved_pattern_safety_matches_ts_rules() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Version validation, redirects, and pre-side-effect `needs_host` boundary
+// 2. Version validation, redirects, and preflight validation
 // ---------------------------------------------------------------------------
 
 #[test]
-fn unsupported_version_returns_needs_host_before_session_effects() {
+fn unsupported_version_is_rejected_before_session_effects() {
     let dir = tempfile::tempdir().expect("tempdir");
     let turn = base_turn(dir.path().to_path_buf());
 
@@ -528,7 +532,7 @@ fn unsupported_version_returns_needs_host_before_session_effects() {
         );
         let (_tx, rx) = mpsc::channel();
         let (outcome, events) = run_against_mock(&server, &turn, rx, fast_config());
-        assert_eq!(outcome, Err("needs_host"), "version {bad_version}");
+        assert_eq!(outcome, Err("unsupported_version"), "version {bad_version}");
         assert!(events.is_empty());
         let recorded = server.recorded();
         assert_eq!(recorded.len(), 1);
@@ -557,7 +561,7 @@ fn rejects_redirect_without_following_to_other_host() {
 }
 
 #[test]
-fn never_returns_needs_host_after_session_side_effects() {
+fn reports_failure_after_session_side_effects() {
     let dir = tempfile::tempdir().expect("tempdir");
     let turn = base_turn(dir.path().to_path_buf());
 
@@ -1359,7 +1363,11 @@ fn child_process_sets_env_handshake_and_cleans_up_process_tree() {
         &exe,
         &args,
         dir.path(),
-        &[("KETTU_TEST_GRANDCHILD_PID_FILE", &pid_path_str)],
+        &[(
+            "KETTU_TEST_GRANDCHILD_PID_FILE".to_owned(),
+            Some(pid_path_str),
+        )]
+        .into(),
         Duration::from_secs(10),
         &mut never_cancel,
     )

@@ -31,10 +31,7 @@ pub(super) struct PromptPayload {
 /// Strict preflight check before spawning or speaking Pi RPC.
 ///
 /// Validates MCP servers (delivered via ephemeral `-e` extension + `KETTU_MCP_SERVERS`
-/// env var) and rejects configurations that require the Node.js host (managed
-/// permission modes other than native/full-access, custom `kettu_*` providers,
-/// host-intercepted slash commands, SSE/prompt MCP servers) or lack proper
-/// RPC/resume CLI args.
+/// env var), registered provider identity, permission modes and resume arguments.
 pub(super) fn supports(turn: &Turn) -> bool {
     supports_for_platform(turn, cfg!(windows))
 }
@@ -63,11 +60,19 @@ pub(super) fn supports_for_platform(turn: &Turn, is_windows: bool) -> bool {
     if !resume_args_valid(turn.resume.as_deref(), pi_args) {
         return false;
     }
-    if let Some(model) = turn.model.as_deref() {
+    if let Some(provider) = turn.provider.as_ref() {
+        if provider.pi_key().is_err()
+            || turn
+                .model
+                .as_deref()
+                .is_none_or(|m| provider.selection["model"] != m)
+        {
+            return false;
+        }
+    } else if let Some(model) = turn.model.as_deref() {
         let Some(spec) = parse_model_value(model) else {
             return false;
         };
-        // Custom `kettu_*` providers are registered at launch by Kettu's JS extension.
         if spec.provider.starts_with("kettu_") {
             return false;
         }

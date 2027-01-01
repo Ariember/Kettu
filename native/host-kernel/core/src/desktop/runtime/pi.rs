@@ -33,11 +33,20 @@ pub(super) fn supports(turn: &Turn) -> bool {
     preflight::supports(turn)
 }
 
+pub(super) fn validate(turn: &Turn) -> DriverResult<()> {
+    if !preflight::is_supported_mode(turn.mode.as_deref()) {
+        return Err("unsupported_mode");
+    }
+    if preflight::is_host_slash_command(&turn.text) {
+        return Err("unsupported_command");
+    }
+    mcp::validate_mcp_servers(&turn.mcp_servers)?;
+    supports(turn).then_some(()).ok_or("invalid_turn")
+}
+
 pub(super) fn run(turn: &Turn, channel: &mut dyn Channel) -> DriverResult<Outcome> {
     // Strict preflight before any RPC frame is sent or side effect occurs.
-    if !supports(turn) {
-        return Err("needs_host");
-    }
+    validate(turn)?;
     let prompt = build_prompt_payload(turn)?;
 
     let mut driver = PiDriver::new();
@@ -64,6 +73,14 @@ pub(super) fn run(turn: &Turn, channel: &mut dyn Channel) -> DriverResult<Outcom
         return Err("auth_required");
     }
 
+    if turn.model.is_none()
+        && state
+            .model
+            .as_ref()
+            .is_some_and(|m| m.provider.starts_with("kettu_"))
+    {
+        return Err("provider_mismatch");
+    }
     let mut active_state = state;
     driver
         .mapper
@@ -74,7 +91,21 @@ pub(super) fn run(turn: &Turn, channel: &mut dyn Channel) -> DriverResult<Outcom
 
     // 2. Apply requested model and thinking level before prompting.
     if let Some(raw_model) = turn.model.as_deref() {
-        let wanted = parse_model_value(raw_model).ok_or("pi_invalid_model")?;
+        let wanted = if let Some(provider) = &turn.provider {
+            let key = provider.pi_key()?;
+            if !models
+                .iter()
+                .any(|m| m.provider == key && m.id == raw_model)
+            {
+                return Err("provider_unavailable");
+            }
+            preflight::ModelSpec {
+                provider: key,
+                model_id: raw_model,
+            }
+        } else {
+            parse_model_value(raw_model).ok_or("pi_invalid_model")?
+        };
         let already_active = active_state
             .model
             .as_ref()
@@ -88,8 +119,9 @@ pub(super) fn run(turn: &Turn, channel: &mut dyn Channel) -> DriverResult<Outcom
                 Step::Value(refreshed) => refreshed,
                 Step::Cancelled => return Ok(Outcome::Cancelled),
             };
-            if active_state.model.is_none() {
-                return Err("auth_required");
+            let actual = active_state.model.as_ref().ok_or("auth_required")?;
+            if actual.provider != wanted.provider || actual.id != wanted.model_id {
+                return Err("model_change_rejected");
             }
             driver
                 .mapper

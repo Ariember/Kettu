@@ -28,13 +28,20 @@ impl Drop for Lease {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Route {
     config: InstallConfig,
     request: Value,
 }
 
 impl Route {
-    pub fn new(profile: &Path, upstream: &str, p: &Value, key: Option<&str>) -> ResultOf<Self> {
+    pub fn new(
+        profile: &Path,
+        agent_protocol: &str,
+        upstream: &str,
+        p: &Value,
+        key: Option<&str>,
+    ) -> ResultOf<Self> {
         let config = InstallConfig::for_local(
             profile,
             env!("CARGO_PKG_VERSION"),
@@ -42,20 +49,24 @@ impl Route {
             &Value::Null,
         );
         let url = endpoint(&p["endpoints"][upstream])?;
-        let protocol = match upstream {
-            "chat" => "openai",
-            "anthropic" => "claude",
-            "gemini" => "gemini",
-            _ => return Err(ERROR),
+        let wire = |protocol: &str| match protocol {
+            "chat" => Ok("openai"),
+            "anthropic" => Ok("claude"),
+            "gemini" => Ok("gemini"),
+            "responses" => Ok("openai-response"),
+            _ => Err(ERROR),
         };
-        let request = json!({"type":"lease_set","upstreamUrl":url.as_str().trim_end_matches('/'),"agentProtocol":"openai-response",
-            "upstreamProtocol":protocol,"authKind":p["authKind"],"apiKey":key,"headers":p["headers"]});
+        let request = json!({
+            "type":"lease_set", "upstreamUrl":url.as_str().trim_end_matches('/'),
+            "agentProtocol":wire(agent_protocol)?, "upstreamProtocol":wire(upstream)?,
+            "authKind":p["authKind"], "apiKey":key, "headers":p["headers"]
+        });
         Ok(Self { config, request })
     }
 
     pub fn acquire(&self, entry: &mut Value) -> ResultOf<Lease> {
         let DiskInspection::Ok(binary) = inspect_installed_bridge(&self.config) else {
-            return Err(ERROR);
+            return Err("provider_bridge_unavailable");
         };
         let mut cmd = Command::new(&binary.binary_path);
         cmd.current_dir(binary.binary_path.parent().ok_or(ERROR)?)

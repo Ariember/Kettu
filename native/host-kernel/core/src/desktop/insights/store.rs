@@ -138,7 +138,7 @@ fn open_safe_regular_file(path: &Path, lstat_meta: &fs::Metadata) -> Result<File
     Ok(file)
 }
 
-fn read_safe_json(
+pub(crate) fn read_safe_json(
     profile: &Path,
     segments: &[&str],
     max_bytes: usize,
@@ -162,6 +162,12 @@ fn read_safe_json(
         .map_err(|_| "request_failed")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SessionProviderRef {
+    pub(crate) provider_id: String,
+    pub(crate) model: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct SessionRecord {
     pub(crate) agent_id: String,
@@ -177,7 +183,7 @@ pub(crate) struct SessionRecord {
     pub(crate) import_replica: bool,
     pub(crate) dismissed_references: Vec<String>,
     pub(crate) model_override: Option<String>,
-    pub(crate) has_provider: bool,
+    pub(crate) provider: Option<SessionProviderRef>,
 }
 
 impl SessionRecord {
@@ -225,107 +231,142 @@ impl SessionCatalog {
             profile,
             &["state", "sessions.json"],
             MAX_SESSIONS_JSON_BYTES,
-        )? && let Some(arr) = raw.get("sessions").and_then(Value::as_array)
-        {
-            for item in arr {
-                let Some(obj) = item.as_object() else {
-                    continue;
-                };
-                let Some(id) = obj
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .and_then(parse_session_id)
-                else {
-                    continue;
-                };
-                let agent_id = obj
-                    .get("agentId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let acp_session_id = obj
-                    .get("acpSessionId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let project_path = obj
-                    .get("projectPath")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let project_owner = obj
-                    .get("projectOwner")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                let worktree_cwd = obj
-                    .get("worktree")
-                    .and_then(Value::as_object)
-                    .and_then(|wt| {
-                        wt.get("cwd")
-                            .and_then(Value::as_str)
-                            .or_else(|| wt.get("path").and_then(Value::as_str))
-                    })
-                    .map(str::to_owned);
-                let config_dir = obj
-                    .get("configDir")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                let parent_id = obj
-                    .get("parentId")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                let origin = obj
-                    .get("origin")
-                    .and_then(Value::as_str)
-                    .unwrap_or("user")
-                    .to_owned();
-                let scratch = obj.get("scratch").and_then(Value::as_bool).unwrap_or(false);
-                let archived_at = obj
-                    .get("archivedAt")
-                    .and_then(json_safe_nonneg_i64)
-                    .map(|v| v as u64);
-                let import_replica = obj
-                    .get("importReplica")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let dismissed_references = obj
-                    .get("dismissedReferences")
-                    .and_then(Value::as_array)
-                    .map(|list| {
-                        list.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let model_override = obj
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                let has_provider = obj.get("provider").is_some_and(|v| !v.is_null());
+        )? {
+            let root = raw.as_object().ok_or("request_failed")?;
+            if let Some(ver) = root.get("version")
+                && ver.as_u64() != Some(1)
+            {
+                return Err("request_failed");
+            }
+            if let Some(raw_sessions) = root.get("sessions") {
+                let arr = raw_sessions.as_array().ok_or("request_failed")?;
+                for item in arr {
+                    let Some(obj) = item.as_object() else {
+                        continue;
+                    };
+                    let Some(id) = obj
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .and_then(parse_session_id)
+                    else {
+                        continue;
+                    };
+                    let agent_id = obj
+                        .get("agentId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let acp_session_id = obj
+                        .get("acpSessionId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let project_path = obj
+                        .get("projectPath")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let project_owner = obj
+                        .get("projectOwner")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let worktree_cwd = obj
+                        .get("worktree")
+                        .and_then(Value::as_object)
+                        .and_then(|wt| {
+                            wt.get("cwd")
+                                .and_then(Value::as_str)
+                                .or_else(|| wt.get("path").and_then(Value::as_str))
+                        })
+                        .map(str::to_owned);
+                    let config_dir = obj
+                        .get("configDir")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let parent_id = obj
+                        .get("parentId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let origin = obj
+                        .get("origin")
+                        .and_then(Value::as_str)
+                        .unwrap_or("user")
+                        .to_owned();
+                    let scratch = obj.get("scratch").and_then(Value::as_bool).unwrap_or(false);
+                    let archived_at = obj
+                        .get("archivedAt")
+                        .and_then(json_safe_nonneg_i64)
+                        .map(|v| v as u64);
+                    let import_replica = obj
+                        .get("importReplica")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let dismissed_references = obj
+                        .get("dismissedReferences")
+                        .and_then(Value::as_array)
+                        .map(|list| {
+                            list.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let model_override = obj
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let provider = obj
+                        .get("provider")
+                        .and_then(Value::as_object)
+                        .and_then(|p| {
+                            let provider_id = p
+                                .get("providerId")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| {
+                                    !s.is_empty()
+                                        && s.len() <= 64
+                                        && !s.chars().any(char::is_control)
+                                })?;
+                            let model = p
+                                .get("model")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| {
+                                    !s.is_empty()
+                                        && s.len() <= 256
+                                        && !s.chars().any(char::is_control)
+                                })
+                                .map(str::to_owned);
+                            Some(SessionProviderRef {
+                                provider_id: provider_id.to_owned(),
+                                model,
+                            })
+                        });
 
-                sessions.insert(
-                    id.to_owned(),
-                    SessionRecord {
-                        agent_id,
-                        acp_session_id,
-                        project_path,
-                        project_owner,
-                        worktree_cwd,
-                        config_dir,
-                        parent_id,
-                        origin,
-                        scratch,
-                        archived_at,
-                        import_replica,
-                        dismissed_references,
-                        model_override,
-                        has_provider,
-                    },
-                );
+                    sessions.insert(
+                        id.to_owned(),
+                        SessionRecord {
+                            agent_id,
+                            acp_session_id,
+                            project_path,
+                            project_owner,
+                            worktree_cwd,
+                            config_dir,
+                            parent_id,
+                            origin,
+                            scratch,
+                            archived_at,
+                            import_replica,
+                            dismissed_references,
+                            model_override,
+                            provider,
+                        },
+                    );
+                }
             }
         }
 
@@ -334,16 +375,24 @@ impl SessionCatalog {
             profile,
             &["state", "projects.json"],
             MAX_PROJECTS_JSON_BYTES,
-        )? && let Some(arr) = raw.get("projects").and_then(Value::as_array)
-        {
-            for item in arr {
-                let Some(obj) = item.as_object() else {
-                    continue;
-                };
-                if obj.get("archivedAt").is_some_and(|v| !v.is_null())
-                    && let Some(pp) = obj.get("path").and_then(Value::as_str)
-                {
-                    archived_projects.insert(normalize_path_key(pp));
+        )? {
+            let root = raw.as_object().ok_or("request_failed")?;
+            if let Some(ver) = root.get("version")
+                && ver.as_u64() != Some(1)
+            {
+                return Err("request_failed");
+            }
+            if let Some(raw_projects) = root.get("projects") {
+                let arr = raw_projects.as_array().ok_or("request_failed")?;
+                for item in arr {
+                    let Some(obj) = item.as_object() else {
+                        continue;
+                    };
+                    if obj.get("archivedAt").is_some_and(|v| !v.is_null())
+                        && let Some(pp) = obj.get("path").and_then(Value::as_str)
+                    {
+                        archived_projects.insert(normalize_path_key(pp));
+                    }
                 }
             }
         }
@@ -1016,6 +1065,32 @@ fn extract_outline_text(entry: &Map<String, Value>) -> String {
     ref_names.join(", ")
 }
 
+fn session_model_from_json(session_json: &str) -> Option<String> {
+    serde_json::from_str::<Value>(session_json)
+        .ok()
+        .and_then(|v| {
+            v.get("config")?.as_array()?.iter().find_map(|opt| {
+                (opt.get("category").and_then(Value::as_str) == Some("model"))
+                    .then(|| opt.get("value").and_then(Value::as_str).map(str::to_owned))
+                    .flatten()
+            })
+        })
+}
+
+pub(crate) fn read_session_model(
+    conn: &Connection,
+    session_id: &str,
+    record: Option<&SessionRecord>,
+) -> Result<Option<String>, &'static str> {
+    let Some(header) = read_thread_header(conn, session_id)? else {
+        return Ok(None);
+    };
+    if !head_matches_record(&header, record) {
+        return Ok(None);
+    }
+    Ok(session_model_from_json(&header.session_json))
+}
+
 pub(crate) fn read_outline(
     conn: &Connection,
     schema: ThreadsSchema,
@@ -1028,15 +1103,7 @@ pub(crate) fn read_outline(
     if !head_matches_record(&header, record) {
         return Ok((Vec::new(), None));
     }
-    let session_model = serde_json::from_str::<Value>(&header.session_json)
-        .ok()
-        .and_then(|v| {
-            v.get("config")?.as_array()?.iter().find_map(|opt| {
-                (opt.get("category").and_then(Value::as_str) == Some("model"))
-                    .then(|| opt.get("value").and_then(Value::as_str).map(str::to_owned))
-                    .flatten()
-            })
-        });
+    let session_model = session_model_from_json(&header.session_json);
 
     let sql = match (schema.has_json_zstd, schema.has_outline_titles) {
         (true, true) => {
@@ -1483,4 +1550,75 @@ pub(crate) fn read_usages(
         );
     }
     Ok(out)
+}
+
+/// Persisted-stats fallback for `modelRequestsOverview` when no harness-specific
+/// disk transcript exists. Returns `Ok(None)` when no real turns or usage exist.
+pub(crate) fn read_thread_stats_overview(
+    conn: &Connection,
+    schema: ThreadsSchema,
+    session_id: &str,
+    record: Option<&SessionRecord>,
+) -> Result<Option<Value>, &'static str> {
+    let Some(header) = read_thread_header(conn, session_id)? else {
+        return Ok(None);
+    };
+    if !head_matches_record(&header, record) {
+        return Ok(None);
+    }
+
+    let turn_count_i64: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM entries WHERE session_id = ?1 AND kind = 'turn_end'",
+            [session_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| "request_failed")?;
+    let turn_count = u64::try_from(turn_count_i64).unwrap_or(0);
+
+    let usage_rows = read_usages(conn, schema, &[session_id.to_owned()])?;
+    let usage = super::project::project_session_usage_row(usage_rows.get(session_id));
+
+    let cost_usd = usage
+        .as_ref()
+        .and_then(|u| u.cost.as_ref())
+        .filter(|c| c.currency == "USD")
+        .map(|c| c.amount);
+    let tokens = usage.as_ref().and_then(|u| u.tokens.as_ref()).map(|t| {
+        json!({
+            "input": t.input,
+            "cacheRead": t.cache_read,
+            "cacheWrite": t.cache_write,
+            "cacheWrite1h": Value::Null,
+            "output": t.output,
+            "reasoning": t.thought,
+        })
+    });
+
+    if turn_count == 0 && tokens.is_none() && cost_usd.is_none() {
+        return Ok(None);
+    }
+
+    let agent_id = record
+        .map(|r| r.agent_id.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(header.agent_id.as_str());
+    let source = match harness_of(agent_id) {
+        "claude-code" => "claude",
+        "codex" => "codex",
+        "opencode" => "opencode",
+        "cline" => "cline",
+        "antigravity" => "antigravity",
+        "pi" | "omp" => "pi",
+        _ => "acp",
+    };
+
+    Ok(Some(json!({
+        "source": source,
+        "requests": (turn_count > 0).then_some(turn_count),
+        "costUsd": cost_usd,
+        "tokens": tokens,
+        "system": Value::Null,
+        "turnCount": (turn_count > 0).then_some(turn_count),
+    })))
 }

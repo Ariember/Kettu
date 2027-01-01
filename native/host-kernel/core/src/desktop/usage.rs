@@ -3,9 +3,9 @@
 //! - `service`: local usage snapshots, local external log sync, cached plan limits and quota preferences.
 //! - `sync`, `clear_record`, `reimport`, `settings_action`: usage actions routed from desktop settings.
 //!
-//! Any condition requiring database migration/recovery, live network plan-limit
-//! fetching, unsupported external log formats present on disk, or unsafe symlink/reparse
-//! traversal returns `Err("needs_host")` BEFORE any mutation so the caller delegates to the Node.js host.
+//! Invalid settings, unsupported schema versions, corrupt databases, or unsafe
+//! symlink/reparse paths fail closed with explicit domain error codes BEFORE
+//! any mutation.
 
 mod db;
 mod locations;
@@ -28,14 +28,13 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, params};
 use serde::Serialize;
 use serde_json::{Value, json};
-use time::{OffsetDateTime, UtcOffset};
+use time::OffsetDateTime;
 
 use locations::ScanEnv;
 use pricing::{PriceEntry, price_for};
 use profile_meta::default_harness_name;
-use time_ranges::{local_day_bounds_with, now_ms};
+use time_ranges::{local_day_bounds_with, local_offset, now_ms};
 
-const NEEDS_HOST: &str = "needs_host";
 const SCHEMA_VERSION: i64 = 11;
 const QUARTER_MS: i64 = 900_000;
 
@@ -167,14 +166,12 @@ struct DayTotals {
 }
 
 /// Handles desktop `usage` service requests (`load`, `sync`, `status`, `limits`,
-/// `externalQuotas`, `saveQuotaPrefs`).
+/// `externalQuotas`, `refreshExternalQuotas`, `saveQuotaPrefs`).
 ///
 /// Accepts raw profile `settings.json` JSON (`raw`) and the untrusted request payload
-/// (`data`). Invalid requests return safe error codes directly (`invalid_request`,
-/// `unexpected_field`, `unsupported_op`, `project_unavailable`, `operation_restricted`)
-/// without waking Node. Actions that require live network quota fetches (explicit plan
-/// and external quota refreshes), unsupported external log formats present on disk, or
-/// corrupt/unmigrated database states return `Err("needs_host")` before any mutation.
+/// (`data`), returning explicit safe error codes (`invalid_request`, `unexpected_field`,
+/// `unsupported_op`, `unsupported_version`, `not_found`, `project_unavailable`,
+/// `operation_restricted`, `request_failed`) on invalid or restricted requests.
 pub fn service(profile: &Path, raw: &Value, data: &Value) -> Result<Value, &'static str> {
     query::service(profile, raw, data)
 }
@@ -247,7 +244,7 @@ fn reimport_with(
 }
 
 /// Convenience dispatcher for usage-owned actions routed through the desktop `settings` service:
-/// `today`, `sync`, `clearRecord`, and `reimport`. Unrecognized actions return `Err("needs_host")`.
+/// `today`, `sync`, `clearRecord`, and `reimport`. Unrecognized actions return `Err("unsupported_op")`.
 pub fn settings_action(
     profile: &Path,
     settings: &Value,
@@ -271,16 +268,15 @@ pub fn settings_action(
         }
         Some("clearRecord") => clear_record(profile, data),
         Some("reimport") => reimport(profile, settings, data),
-        _ => Err(NEEDS_HOST),
+        _ => Err("unsupported_op"),
     }
 }
 
 /// Returns the service DATA value for desktop `settings` action `today`.
 ///
-/// Accepts raw profile `settings.json` JSON or `{}`. Returns `Err("needs_host")`
-/// when settings or database state are invalid,
-/// schema migration or recovery is required, a symlink/reparse point is encountered,
-/// or local timezone offsets cannot be determined.
+/// Accepts raw profile `settings.json` JSON or `{}`. Returns explicit domain
+/// errors when settings or database state are invalid, unsupported, symlinked,
+/// or unreadable.
 pub fn today(profile: &Path, settings: &Value) -> Result<Value, &'static str> {
     let parsed = parse_settings(settings)?;
     let Some(db_path) = locate_usage_db(profile)? else {
@@ -311,12 +307,12 @@ fn read_today_from_db(
     to_ms: i64,
 ) -> Result<Value, &'static str> {
     if to_ms <= from_ms {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     let from_quarter = from_ms.div_euclid(QUARTER_MS);
     let to_quarter = to_ms.div_euclid(QUARTER_MS);
     if to_quarter <= from_quarter {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     let conn = open_readonly_db(db_path)?;
     let stats = query_stats(&conn)?;
@@ -332,7 +328,7 @@ fn serialize_today(
     if let Some(cost) = totals.cost
         && (!cost.is_finite() || cost < 0.0)
     {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     let logs = parsed
         .readers
@@ -364,17 +360,17 @@ fn serialize_today(
         recorded: stats.recorded,
         logs,
     };
-    serde_json::to_value(out).map_err(|_| NEEDS_HOST)
+    serde_json::to_value(out).map_err(|_| "request_failed")
 }
 
 fn parse_settings(settings: &Value) -> Result<ParsedSettings, &'static str> {
     let Some(root) = settings.as_object() else {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     };
     if let Some(version) = root.get("version")
         && version.as_u64() != Some(1)
     {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
 
     // Desktop defaults `usage.fromComputer` to false (`live-settings.ts`).
@@ -383,11 +379,11 @@ fn parse_settings(settings: &Value) -> Result<ParsedSettings, &'static str> {
     let mut custom_log_paths: HashMap<String, Vec<String>> = HashMap::new();
     if let Some(usage_val) = root.get("usage") {
         let Some(usage_obj) = usage_val.as_object() else {
-            return Err(NEEDS_HOST);
+            return Err("request_failed");
         };
         if let Some(fc_val) = usage_obj.get("fromComputer") {
             let Some(fc) = fc_val.as_bool() else {
-                return Err(NEEDS_HOST);
+                return Err("request_failed");
             };
             from_computer = fc;
         }
@@ -395,7 +391,7 @@ fn parse_settings(settings: &Value) -> Result<ParsedSettings, &'static str> {
             && !disabled_val.is_null()
         {
             let Some(items) = disabled_val.as_array() else {
-                return Err(NEEDS_HOST);
+                return Err("request_failed");
             };
             for item in items {
                 if let Some(id) = item.as_str()
@@ -409,7 +405,7 @@ fn parse_settings(settings: &Value) -> Result<ParsedSettings, &'static str> {
             && !custom_val.is_null()
         {
             let Some(map) = custom_val.as_object() else {
-                return Err(NEEDS_HOST);
+                return Err("request_failed");
             };
             for (agent_id, list_val) in map {
                 if !is_valid_agent_id(agent_id) {
@@ -438,31 +434,31 @@ fn parse_settings(settings: &Value) -> Result<ParsedSettings, &'static str> {
     let mut added_agents = Vec::new();
     if let Some(added_val) = root.get("addedAgents") {
         let Some(items) = added_val.as_array() else {
-            return Err(NEEDS_HOST);
+            return Err("request_failed");
         };
         for item in items {
             let Some(obj) = item.as_object() else {
-                return Err(NEEDS_HOST);
+                return Err("request_failed");
             };
             let Some(id) = obj.get("id").and_then(Value::as_str) else {
-                return Err(NEEDS_HOST);
+                return Err("request_failed");
             };
             if !is_valid_agent_id(id) {
-                return Err(NEEDS_HOST);
+                return Err("request_failed");
             }
             let Some(name) = obj.get("name").and_then(Value::as_str) else {
-                return Err(NEEDS_HOST);
+                return Err("request_failed");
             };
             let Some(config_dir) = obj.get("configDir").and_then(Value::as_str) else {
-                return Err(NEEDS_HOST);
+                return Err("request_failed");
             };
             if !obj.get("created").is_some_and(Value::is_boolean) {
-                return Err(NEEDS_HOST);
+                return Err("request_failed");
             }
             let shared_config = match obj.get("sharedConfig") {
                 None => false,
                 Some(Value::Bool(flag)) => *flag,
-                Some(_) => return Err(NEEDS_HOST),
+                Some(_) => return Err("request_failed"),
             };
             added_agents.push(AddedAgentEntry {
                 id: id.to_owned(),
@@ -478,7 +474,7 @@ fn parse_settings(settings: &Value) -> Result<ParsedSettings, &'static str> {
         && !raw_disabled.is_null()
     {
         let Some(items) = raw_disabled.as_array() else {
-            return Err(NEEDS_HOST);
+            return Err("request_failed");
         };
         for item in items {
             if let Some(id) = item.as_str()
@@ -494,7 +490,7 @@ fn parse_settings(settings: &Value) -> Result<ParsedSettings, &'static str> {
         && !raw_order.is_null()
     {
         let Some(items) = raw_order.as_array() else {
-            return Err(NEEDS_HOST);
+            return Err("request_failed");
         };
         for item in items {
             if let Some(id) = item.as_str()
@@ -760,10 +756,13 @@ enum SidecarState {
 fn inspect_sidecar(path: &Path) -> Result<SidecarState, &'static str> {
     match fs::symlink_metadata(path) {
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(SidecarState::Missing),
-        Err(_) => Err(NEEDS_HOST),
+        Err(_) => Err("request_failed"),
         Ok(meta) => {
-            if is_symlink_or_reparse(&meta) || !meta.is_file() {
-                return Err(NEEDS_HOST);
+            if is_symlink_or_reparse(&meta) {
+                return Err("operation_restricted");
+            }
+            if !meta.is_file() {
+                return Err("request_failed");
             }
             Ok(SidecarState::File(meta.len()))
         }
@@ -772,14 +771,17 @@ fn inspect_sidecar(path: &Path) -> Result<SidecarState, &'static str> {
 
 fn locate_usage_db(profile: &Path) -> Result<Option<PathBuf>, &'static str> {
     if profile.as_os_str().is_empty() {
-        return Err(NEEDS_HOST);
+        return Err("invalid_request");
     }
     match fs::symlink_metadata(profile) {
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(NEEDS_HOST),
+        Err(_) => return Err("request_failed"),
         Ok(meta) => {
-            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-                return Err(NEEDS_HOST);
+            if is_symlink_or_reparse(&meta) {
+                return Err("operation_restricted");
+            }
+            if !meta.is_dir() {
+                return Err("request_failed");
             }
         }
     }
@@ -787,10 +789,13 @@ fn locate_usage_db(profile: &Path) -> Result<Option<PathBuf>, &'static str> {
     let state_dir = profile.join("state");
     match fs::symlink_metadata(&state_dir) {
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(NEEDS_HOST),
+        Err(_) => return Err("request_failed"),
         Ok(meta) => {
-            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-                return Err(NEEDS_HOST);
+            if is_symlink_or_reparse(&meta) {
+                return Err("operation_restricted");
+            }
+            if !meta.is_dir() {
+                return Err("request_failed");
             }
         }
     }
@@ -810,26 +815,29 @@ fn locate_usage_db(profile: &Path) -> Result<Option<PathBuf>, &'static str> {
                 || !matches!(shm, SidecarState::Missing)
                 || !matches!(journal, SidecarState::Missing)
             {
-                return Err(NEEDS_HOST);
+                return Err("request_failed");
             }
             Ok(None)
         }
-        Err(_) => Err(NEEDS_HOST),
+        Err(_) => Err("request_failed"),
         Ok(meta) => {
-            if is_symlink_or_reparse(&meta) || !meta.is_file() || meta.len() == 0 {
-                return Err(NEEDS_HOST);
+            if is_symlink_or_reparse(&meta) {
+                return Err("operation_restricted");
+            }
+            if !meta.is_file() || meta.len() == 0 {
+                return Err("request_failed");
             }
             // Non-empty WAL without SHM or non-empty rollback journal requires write recovery.
             if let SidecarState::File(wal_len) = wal
                 && wal_len > 0
                 && matches!(shm, SidecarState::Missing)
             {
-                return Err(NEEDS_HOST);
+                return Err("request_failed");
             }
             if let SidecarState::File(journal_len) = journal
                 && journal_len > 0
             {
-                return Err(NEEDS_HOST);
+                return Err("request_failed");
             }
             Ok(Some(db_path))
         }
@@ -841,9 +849,7 @@ fn locate_usage_db(profile: &Path) -> Result<Option<PathBuf>, &'static str> {
 // ---------------------------------------------------------------------------
 
 fn local_day_bounds_now() -> Result<(i64, i64), &'static str> {
-    local_day_bounds_with(OffsetDateTime::now_utc(), |dt| {
-        UtcOffset::local_offset_at(dt).map_err(|_| NEEDS_HOST)
-    })
+    local_day_bounds_with(OffsetDateTime::now_utc(), local_offset)
 }
 
 // ---------------------------------------------------------------------------
@@ -851,19 +857,19 @@ fn local_day_bounds_now() -> Result<(i64, i64), &'static str> {
 // ---------------------------------------------------------------------------
 
 fn open_readonly_db(db_path: &Path) -> Result<Connection, &'static str> {
-    let conn = super::read_database(db_path)?;
+    let conn = super::read_database(db_path).map_err(|_| "request_failed")?;
     conn.execute_batch("PRAGMA busy_timeout = 250; PRAGMA query_only = ON;")
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
 
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
     if version != SCHEMA_VERSION {
-        return Err(NEEDS_HOST);
+        return Err("unsupported_version");
     }
 
     if !has_real_table(&conn, "usage")? || !has_real_table(&conn, "buckets")? {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     verify_buckets_schema(&conn)?;
     Ok(conn)
@@ -872,58 +878,58 @@ fn open_readonly_db(db_path: &Path) -> Result<Connection, &'static str> {
 fn has_real_table(conn: &Connection, name: &str) -> Result<bool, &'static str> {
     let mut stmt = conn
         .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")
-        .map_err(|_| NEEDS_HOST)?;
-    let mut rows = stmt.query(params![name]).map_err(|_| NEEDS_HOST)?;
-    Ok(rows.next().map_err(|_| NEEDS_HOST)?.is_some())
+        .map_err(|_| "request_failed")?;
+    let mut rows = stmt.query(params![name]).map_err(|_| "request_failed")?;
+    Ok(rows.next().map_err(|_| "request_failed")?.is_some())
 }
 
 fn verify_buckets_schema(conn: &Connection) -> Result<(), &'static str> {
     let mut stmt = conn
         .prepare("PRAGMA table_info(buckets)")
-        .map_err(|_| NEEDS_HOST)?;
-    let mut rows = stmt.query([]).map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
+    let mut rows = stmt.query([]).map_err(|_| "request_failed")?;
     let mut cols: HashSet<String> = HashSet::new();
-    while let Some(row) = rows.next().map_err(|_| NEEDS_HOST)? {
+    while let Some(row) = rows.next().map_err(|_| "request_failed")? {
         let name = read_strict_text(row, 1)?;
         cols.insert(name.to_owned());
     }
     for &required in REQUIRED_BUCKET_COLUMNS {
         if !cols.contains(required) {
-            return Err(NEEDS_HOST);
+            return Err("request_failed");
         }
     }
     Ok(())
 }
 
 fn read_strict_text<'a>(row: &'a rusqlite::Row<'_>, idx: usize) -> Result<&'a str, &'static str> {
-    match row.get_ref(idx).map_err(|_| NEEDS_HOST)? {
-        ValueRef::Text(bytes) => std::str::from_utf8(bytes).map_err(|_| NEEDS_HOST),
-        _ => Err(NEEDS_HOST),
+    match row.get_ref(idx).map_err(|_| "request_failed")? {
+        ValueRef::Text(bytes) => std::str::from_utf8(bytes).map_err(|_| "request_failed"),
+        _ => Err("request_failed"),
     }
 }
 
 fn read_strict_i64(row: &rusqlite::Row<'_>, idx: usize) -> Result<i64, &'static str> {
-    match row.get_ref(idx).map_err(|_| NEEDS_HOST)? {
+    match row.get_ref(idx).map_err(|_| "request_failed")? {
         ValueRef::Integer(v) => Ok(v),
-        _ => Err(NEEDS_HOST),
+        _ => Err("request_failed"),
     }
 }
 
 fn read_strict_non_neg_u64(row: &rusqlite::Row<'_>, idx: usize) -> Result<u64, &'static str> {
     let v = read_strict_i64(row, idx)?;
-    u64::try_from(v).map_err(|_| NEEDS_HOST)
+    u64::try_from(v).map_err(|_| "request_failed")
 }
 
 fn read_strict_non_neg_f64(row: &rusqlite::Row<'_>, idx: usize) -> Result<f64, &'static str> {
-    let v = match row.get_ref(idx).map_err(|_| NEEDS_HOST)? {
+    let v = match row.get_ref(idx).map_err(|_| "request_failed")? {
         ValueRef::Real(f) => f,
         ValueRef::Integer(i) => i as f64,
-        _ => return Err(NEEDS_HOST),
+        _ => return Err("request_failed"),
     };
     if v.is_finite() && v >= 0.0 {
         Ok(v)
     } else {
-        Err(NEEDS_HOST)
+        Err("request_failed")
     }
 }
 
@@ -934,17 +940,19 @@ fn query_stats(conn: &Connection) -> Result<UsageStatsSummary, &'static str> {
                     MIN(rows), MIN(unknown_requests) \
              FROM buckets GROUP BY agent_id, source",
         )
-        .map_err(|_| NEEDS_HOST)?;
-    let mut rows = stmt.query([]).map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
+    let mut rows = stmt.query([]).map_err(|_| "request_failed")?;
     let mut summary = UsageStatsSummary::default();
-    while let Some(row) = rows.next().map_err(|_| NEEDS_HOST)? {
+    while let Some(row) = rows.next().map_err(|_| "request_failed")? {
         let agent_id = read_strict_text(row, 0)?;
         let source = read_strict_text(row, 1)?;
         let count = read_strict_non_neg_u64(row, 2)?;
         let first_quarter = read_strict_i64(row, 3)?;
         let _min_rows = read_strict_non_neg_u64(row, 4)?;
         let _min_unknown = read_strict_non_neg_u64(row, 5)?;
-        let first_ms = first_quarter.checked_mul(QUARTER_MS).ok_or(NEEDS_HOST)?;
+        let first_ms = first_quarter
+            .checked_mul(QUARTER_MS)
+            .ok_or("request_failed")?;
         match source {
             "kettu" => {
                 summary.recorded = true;
@@ -970,7 +978,7 @@ fn query_stats(conn: &Connection) -> Result<UsageStatsSummary, &'static str> {
                     },
                 );
             }
-            _ => return Err(NEEDS_HOST),
+            _ => return Err("request_failed"),
         }
     }
     Ok(summary)
@@ -988,19 +996,19 @@ fn query_today_totals(
              FROM buckets \
              WHERE quarter >= ?1 AND quarter < ?2 AND source = 'kettu'",
         )
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
     let mut rows = stmt
         .query(params![from_quarter, to_quarter])
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
 
     let mut totals = DayTotals::default();
     let mut price_cache: HashMap<String, Option<&'static PriceEntry>> = HashMap::new();
 
-    while let Some(row) = rows.next().map_err(|_| NEEDS_HOST)? {
+    while let Some(row) = rows.next().map_err(|_| "request_failed")? {
         let model = read_strict_text(row, 0)?;
         let reported = read_strict_i64(row, 1)?;
         if reported != 0 && reported != 1 {
-            return Err(NEEDS_HOST);
+            return Err("request_failed");
         }
         let row_count = read_strict_non_neg_u64(row, 2)?;
         let input = read_strict_non_neg_u64(row, 3)?;
@@ -1010,7 +1018,7 @@ fn query_today_totals(
         let cache_write = read_strict_non_neg_u64(row, 7)?;
         let cache_write_1h = read_strict_non_neg_u64(row, 8)?;
         if cache_write_1h > cache_write {
-            return Err(NEEDS_HOST);
+            return Err("request_failed");
         }
         let row_cost = read_strict_non_neg_f64(row, 9)?;
 
@@ -1019,8 +1027,11 @@ fn query_today_totals(
             .and_then(|v| v.checked_add(reasoning))
             .and_then(|v| v.checked_add(cache_read))
             .and_then(|v| v.checked_add(cache_write))
-            .ok_or(NEEDS_HOST)?;
-        totals.total = totals.total.checked_add(row_tokens).ok_or(NEEDS_HOST)?;
+            .ok_or("request_failed")?;
+        totals.total = totals
+            .total
+            .checked_add(row_tokens)
+            .ok_or("request_failed")?;
 
         if reported == 1 {
             totals.cost = Some(totals.cost.unwrap_or(0.0) + row_cost);
@@ -1049,19 +1060,22 @@ fn query_today_totals(
                     + (write_5m as f64) * entry.cache_write
                     + (cache_write_1h as f64) * hour_price;
                 if !est.is_finite() || est < 0.0 {
-                    return Err(NEEDS_HOST);
+                    return Err("request_failed");
                 }
                 totals.cost = Some(totals.cost.unwrap_or(0.0) + est);
             }
         } else {
-            totals.unpriced = totals.unpriced.checked_add(row_tokens).ok_or(NEEDS_HOST)?;
+            totals.unpriced = totals
+                .unpriced
+                .checked_add(row_tokens)
+                .ok_or("request_failed")?;
         }
     }
 
     if let Some(c) = totals.cost
         && (!c.is_finite() || c < 0.0)
     {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     Ok(totals)
 }

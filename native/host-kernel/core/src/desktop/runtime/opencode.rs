@@ -56,12 +56,13 @@ pub(super) fn supports(turn: &Turn) -> bool {
     preflight::supports(turn)
 }
 
+pub(super) fn validate(turn: &Turn) -> DriverResult<()> {
+    validate_turn_preflight(turn).map(|_| ())
+}
+
 /// Drives one OpenCode turn over localhost `opencode serve` HTTP + SSE.
 ///
-/// Returns `Err("needs_host")` ONLY before any session side effects (preflight,
-/// unsupported OpenCode version `<2.3.2` / `>=3.0.0`, or inability to open the
-/// loopback serve API / SSE stream). Once a session is opened or mutated, all
-/// failures remain owned by this turn and never return `"needs_host"`.
+/// Validate the loopback API and its version before opening a session.
 pub(super) fn drive(
     turn: &Turn,
     controls: Receiver<Input>,
@@ -77,25 +78,21 @@ pub(super) fn drive(
         return Ok(Outcome::Cancelled);
     }
 
-    let started = if let Some(provider) = &turn.provider {
-        let config = provider.opencode_config()?;
-        ServerProcess::spawn_with_env(
-            &turn.program,
-            &validated.spawn_args,
-            &turn.cwd,
-            &[("OPENCODE_CONFIG_CONTENT", &config)],
-            START_TIMEOUT,
-            &mut || inbox.has_cancel(),
-        )
-    } else {
-        ServerProcess::spawn(
-            &turn.program,
-            &validated.spawn_args,
-            &turn.cwd,
-            START_TIMEOUT,
-            &mut || inbox.has_cancel(),
-        )
-    };
+    let mut environment = turn.environment.clone();
+    if let Some(provider) = &turn.provider {
+        environment.insert(
+            "OPENCODE_CONFIG_CONTENT".into(),
+            Some(provider.opencode_config()?),
+        );
+    }
+    let started = ServerProcess::spawn_with_env(
+        &turn.program,
+        &validated.spawn_args,
+        &turn.cwd,
+        &environment,
+        START_TIMEOUT,
+        &mut || inbox.has_cancel(),
+    );
     let mut server = match started? {
         StartupOutcome::Ready(proc) => proc,
         StartupOutcome::Cancelled => return Ok(Outcome::Cancelled),
@@ -248,7 +245,7 @@ fn drive_connected(
     server: Option<&ServerProcess>,
 ) -> (DriverResult<Outcome>, Option<JoinHandle<()>>) {
     // -----------------------------------------------------------------------
-    // Phase 1: Pre-side-effect validation (`needs_host` allowed ONLY here)
+    // Phase 1: Validate the loopback server before creating a session.
     // -----------------------------------------------------------------------
 
     if inbox.has_cancel() {
@@ -258,22 +255,22 @@ fn drive_connected(
     // 1. Verify server version is within `>=2.3.2 <3.0.0`.
     let info = match http.request(Method::GET, "/api/info", None) {
         Ok(Some(val)) => val,
-        Ok(None) => return (Err("needs_host"), None),
+        Ok(None) => return (Err("invalid_response"), None),
         Err(HttpError::RedirectRejected) => return (Err("redirect_rejected"), None),
         Err(err) if err.is_auth() => return (Err("auth_required"), None),
-        Err(_) => return (Err("needs_host"), None),
+        Err(_) => return (Err("connection_failed"), None),
     };
     let Some(version) = info.get("version").and_then(Value::as_str) else {
-        return (Err("needs_host"), None);
+        return (Err("invalid_response"), None);
     };
     if !version_supported(version) {
-        return (Err("needs_host"), None);
+        return (Err("unsupported_version"), None);
     }
 
     // 2. Open the live SSE stream and wait for `server.connected` before any mutation.
     let sse_handle = match http.start_sse(Arc::clone(inbox), config.max_sse_event_bytes) {
         Ok(handle) => handle,
-        Err(_) => return (Err("needs_host"), None),
+        Err(_) => return (Err("stream_failed"), None),
     };
 
     match wait_for_server_connected(inbox, config.stream_connect_timeout, server) {
@@ -331,7 +328,7 @@ fn drive_connected(
     }
 
     // -----------------------------------------------------------------------
-    // Phase 2: Session side effects begin. NEVER return `needs_host` below.
+    // Phase 2: Session side effects begin. Never retry this turn.
     // -----------------------------------------------------------------------
 
     // 6. Mount caller-provided MCP servers for the folder.
@@ -372,6 +369,15 @@ fn drive_connected(
         (sid, snap)
     };
 
+    if validated.model.is_none()
+        && current_session
+            .model
+            .as_ref()
+            .is_some_and(|m| m.provider_id.starts_with("kettu_"))
+    {
+        return (Err("provider_mismatch"), Some(sse_handle));
+    }
+
     if let Err(err) = events(Event::Session(session_id.clone())) {
         return (Err(err), Some(sse_handle));
     }
@@ -400,6 +406,25 @@ fn drive_connected(
 
     if inbox.has_cancel() {
         return (Ok(Outcome::Cancelled), Some(sse_handle));
+    }
+
+    if let Some(expected) = validated
+        .model
+        .as_ref()
+        .filter(|m| m.provider_id.starts_with("kettu_"))
+    {
+        let route = format!("/api/session/{session_id}");
+        let actual = match http.request_loaded(Method::GET, &route, None, inbox) {
+            Ok(Some(value)) => parse_session_snapshot(&value),
+            Ok(None) => return (Err("invalid_response"), Some(sse_handle)),
+            Err(err) => return (Err(err.to_driver_err()), Some(sse_handle)),
+        };
+        if actual
+            .model
+            .is_none_or(|m| m.provider_id != expected.provider_id || m.id != expected.id)
+        {
+            return (Err("provider_mismatch"), Some(sse_handle));
+        }
     }
 
     // 9. Submit the prompt or slash command.
@@ -456,7 +481,7 @@ fn wait_for_server_connected(
     loop {
         let now = Instant::now();
         if now >= deadline {
-            return Err("needs_host");
+            return Err("startup_timeout");
         }
         let step = deadline
             .saturating_duration_since(now)
@@ -471,10 +496,10 @@ fn wait_for_server_connected(
             }
             InboxItem::StreamError("redirect_rejected") => return Err("redirect_rejected"),
             InboxItem::StreamError("auth_required") => return Err("auth_required"),
-            InboxItem::StreamError(_) | InboxItem::StreamClosed => return Err("needs_host"),
+            InboxItem::StreamError(_) | InboxItem::StreamClosed => return Err("stream_failed"),
             InboxItem::Timeout => {
                 if server.is_some_and(ServerProcess::has_exited) {
-                    return Err("needs_host");
+                    return Err("agent_exited");
                 }
             }
         }

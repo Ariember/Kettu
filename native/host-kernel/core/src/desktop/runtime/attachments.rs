@@ -110,9 +110,8 @@ enum ResolvedItem {
 
 /// Validates a serialized GPUI `Submission` without filesystem IO or temporary
 /// writes. Returns `Ok(false)` for plain text submissions, `Ok(true)` when
-/// supported attachment media fields are present, `Err("needs_host")` for
-/// host-only submission metadata, or a static error code for invalid/restricted
-/// payloads.
+/// supported attachment media fields are present, or a concrete error if
+/// the submission still contains unresolved references or session actions.
 pub fn eligible(data: &Value) -> Result<bool, &'static str> {
     Ok(!parse_submission(data)?.items.is_empty())
 }
@@ -144,27 +143,30 @@ fn parse_submission(data: &Value) -> Result<ParsedSubmission, &'static str> {
         return Err("invalid_request");
     }
 
-    // Validate host-only submission metadata before any attachment or disk work
-    // so fallback to `needs_host` never happens after side effects.
-    let mut needs_host = false;
+    // Validate the whole envelope before reading media. Context references
+    // and lifecycle actions must be resolved before a plain turn can use it.
+    let mut unresolved = None;
     for key in ["terminalRefs", "hostMentions"] {
         if let Some(val) = obj.get(key) {
             if val.as_array().is_none_or(Vec::is_empty) {
                 return Err("invalid_request");
             }
-            needs_host = true;
+            unresolved = Some("unresolved_reference");
         }
     }
-    for key in ["quickReply", "unarchive"] {
+    for (key, reason) in [
+        ("quickReply", "invalid_entry"),
+        ("unarchive", "session_closed"),
+    ] {
         if let Some(val) = obj.get(key) {
             if val.as_bool() != Some(true) {
                 return Err("invalid_request");
             }
-            needs_host = true;
+            unresolved = Some(reason);
         }
     }
-    if needs_host {
-        return Err("needs_host");
+    if let Some(reason) = unresolved {
+        return Err(reason);
     }
 
     let Some(raw_attachments) = obj.get("attachments") else {
@@ -1712,7 +1714,7 @@ mod tests {
     }
 
     #[test]
-    fn host_only_submission_fields_delegate_before_side_effects() {
+    fn reports_unresolved_submission_fields_before_side_effects() {
         let (_dir, profile, project, _) = make_workspace();
         let pic = json!({
             "kind": "picture",
@@ -1727,7 +1729,13 @@ mod tests {
         ] {
             assert_eq!(
                 prepare(&profile, &project, &payload).unwrap_err(),
-                "needs_host"
+                if payload["quickReply"] == true {
+                    "invalid_entry"
+                } else if payload["unarchive"] == true {
+                    "session_closed"
+                } else {
+                    "unresolved_reference"
+                }
             );
         }
         assert!(!profile.join("attachments").exists());
@@ -2169,7 +2177,13 @@ mod tests {
         ] {
             assert_eq!(
                 eligible(&host_only),
-                Err("needs_host"),
+                Err(if host_only["quickReply"] == true {
+                    "invalid_entry"
+                } else if host_only["unarchive"] == true {
+                    "session_closed"
+                } else {
+                    "unresolved_reference"
+                }),
                 "payload={host_only}"
             );
         }

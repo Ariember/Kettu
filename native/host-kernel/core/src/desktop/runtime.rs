@@ -15,7 +15,20 @@ use std::{path::PathBuf, sync::mpsc::Receiver, time::Duration};
 
 pub type DriverResult<T> = Result<T, &'static str>;
 
+pub type Environment = std::collections::BTreeMap<String, Option<String>>;
+
+pub(crate) fn apply_environment(command: &mut std::process::Command, environment: &Environment) {
+    for (name, value) in environment {
+        if let Some(value) = value {
+            command.env(name, value);
+        } else {
+            command.env_remove(name);
+        }
+    }
+}
+
 pub struct Turn {
+    pub environment: Environment,
     pub provider: Option<crate::desktop::providers::Launch>,
     pub agent: String,
     pub program: PathBuf,
@@ -103,6 +116,27 @@ impl Turn {
         }
     }
 
+    /// Preserve the driver's rejection reason before saving a user entry.
+    pub fn validate(&self) -> DriverResult<()> {
+        if !self.program.is_absolute() || !self.cwd.is_absolute() {
+            return Err("invalid_project_path");
+        }
+        if let Some(route) = &self.provider
+            && self
+                .model
+                .as_deref()
+                .is_none_or(|model| route.selection["model"] != model)
+        {
+            return Err("provider_mismatch");
+        }
+        match crate::desktop::agents::catalog::harness_of(&self.agent) {
+            "codex" => codex::validate(self),
+            "pi" => pi::validate(self),
+            "opencode" if !acp::supports(self) => opencode::validate(self),
+            _ => acp::validate(self),
+        }
+    }
+
     /// Decide ownership before persisting a prompt or launching the agent.
     pub fn supports(&self) -> bool {
         self.program.is_absolute()
@@ -124,12 +158,10 @@ impl Turn {
         controls: Receiver<Input>,
         mut events: impl FnMut(Event) -> DriverResult<()>,
     ) -> DriverResult<Outcome> {
-        if !self.program.is_absolute() || !self.cwd.is_absolute() {
-            return Err("invalid_request");
-        }
+        self.validate()?;
         // All errors after ownership transfer belong to this turn, even if
         // the child fails before reporting its session identifier.
-        let result = if let Some(reference) = previous
+        if let Some(reference) = previous
             && pi::supports(self)
         {
             stdio::drive(self, controls, &mut events, |turn, channel| {
@@ -148,10 +180,6 @@ impl Turn {
         } else {
             let run = self.driver().ok_or("unsupported_agent")?;
             stdio::drive(self, controls, &mut events, run)
-        };
-        result.map_err(|error| match error {
-            "needs_host" => "agent_unavailable",
-            other => other,
-        })
+        }
     }
 }

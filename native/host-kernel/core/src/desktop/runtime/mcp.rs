@@ -1,12 +1,15 @@
 //! Explicit external MCP launch plan resolution for native Rust `runtime::Turn`.
 //!
 //! Reads existing profile settings (`manualMcp`, unsealed `marketServers`,
-//! `serverOrder`, and `marketplace.mcp`) for locally installed manual stdio and
-//! streamable-HTTP MCP servers matching `src/agent-host/marketplace/servers.ts`.
-//! Represents EXTERNAL configured entries only (Oinas builtin service/grants are
-//! handled separately by the caller). Fails closed with `Err("needs_host")`
-//! before any side effects for sealed, credential-bearing, OAuth, SSE,
-//! router-managed, tool-guarded, terminal-takeover, or project-declared configs.
+//! `serverOrder`, and `marketplace.mcp`) as well as user-approved project-local
+//! MCP configs (`state/project-mcp.json`) for locally supported stdio and
+//! streamable-HTTP MCP servers matching `src/agent-host/marketplace/servers.ts`
+//! and `src/agent-host/project-settings.ts`. Represents EXTERNAL configured
+//! entries only (Oinas builtin service/grants are handled separately by the
+//! caller). Fails closed with specific error codes before any side effects for
+//! sealed stores, credential-bearing specs, OAuth, SSE, router-managed features,
+//! tool-change holds, terminal takeovers, unapproved project MCP configs, or
+//! malformed configurations.
 
 mod project;
 #[cfg(test)]
@@ -20,13 +23,17 @@ use serde_json::{Map, Value, json};
 use crate::desktop::agents::catalog::{find_harness, harness_of, is_agent_id, is_retired_harness};
 
 use project::{
-    INVALID_REQUEST, MAX_SETTINGS_BYTES, McpProjects, NEEDS_HOST, has_active_terminal_takeover,
-    has_project_declared_mcp, load_held_tool_servers, market_keys_exists, parse_mcp_projects,
-    read_checked_json, served_in_project, validate_profile_dir, validate_project_path,
+    ApprovedProjectServer, INVALID_MCP_CONFIG, INVALID_REQUEST, MAX_SETTINGS_BYTES,
+    MCP_CREDENTIALS_REQUIRED, McpProjects, OPERATION_RESTRICTED, ProjectServerSpec,
+    UNSUPPORTED_AGENT, UNSUPPORTED_MCP_FEATURE, UNSUPPORTED_MCP_TRANSPORT,
+    has_active_terminal_takeover, is_symlink_or_reparse, load_held_tool_servers,
+    market_keys_exists, parse_mcp_projects, read_checked_json, resolve_project_mcp,
+    served_in_project, validate_profile_dir, validate_project_path,
 };
 
 const MAX_MARKET_SERVERS: usize = 200;
 const MAX_SERVER_ID_CHARS: usize = 200;
+const MAX_PROJECT_SERVER_NAME_CHARS: usize = 128;
 const MAX_SPEC_ARGS: usize = 200;
 const MAX_OPENCODE_STDIO_ARGS: usize = 128;
 const MAX_SPEC_VALUES: usize = 64;
@@ -264,11 +271,13 @@ struct ConfiguredServer {
 
 /// Resolves the explicit external MCP server launch plan for a native Rust `runtime::Turn`.
 ///
-/// Returns `Turn.mcp_servers` JSON entries for locally supported manual stdio and
-/// streamable-HTTP servers enabled for `(agent, project)`. Never emits Oinas's builtin
-/// `kettu` server, never reads secrets or user home profiles, and returns `Err("needs_host")`
-/// before any side effects when host-side credentials, OAuth, SSE, router filtering/sharing,
-/// tool-change guards, terminal takeovers, or project-declared MCP configs are active.
+/// Returns `Turn.mcp_servers` JSON entries for locally supported stdio and
+/// streamable-HTTP servers enabled for `(agent, project)`, including project-local
+/// MCP servers explicitly approved in `<profile>/state/project-mcp.json`. Never
+/// emits Oinas's builtin `kettu` server, never reads secrets or user home profiles,
+/// and fails closed with specific error codes before any side effects when credentials,
+/// OAuth, SSE, router filtering/sharing, tool-change holds, terminal takeovers, or
+/// unapproved project-declared MCP configs are encountered.
 pub fn servers(
     profile: &Path,
     raw: &Value,
@@ -314,13 +323,9 @@ fn select_servers(
 
     check_agent_enabled(&root, agent, harness)?;
 
-    if has_project_declared_mcp(project)? {
-        return Err(NEEDS_HOST);
-    }
-
     let (has_market_keys, held_servers) = if profile_exists {
         if has_active_terminal_takeover(profile, agent, harness)? {
-            return Err(NEEDS_HOST);
+            return Err(UNSUPPORTED_MCP_FEATURE);
         }
         (
             market_keys_exists(profile)?,
@@ -329,6 +334,18 @@ fn select_servers(
     } else {
         (false, HashSet::new())
     };
+
+    // Always enforce project-local MCP folder consent before launching a turn,
+    // even for background jobs, so unapproved or skipped harness-loaded configs
+    // fail closed.
+    let approved_project = resolve_project_mcp(
+        profile,
+        profile_exists,
+        project,
+        &project_path,
+        harness,
+        is_windows,
+    )?;
 
     let configured = extract_configured_servers(&root, is_windows)?;
     let mut active = Vec::new();
@@ -356,13 +373,16 @@ fn select_servers(
             ids.insert(server.id.clone());
         }
         active.retain(|s| ids.contains(&s.id));
+    } else if !approved_project.is_empty() {
+        append_approved_project_servers(&mut active, approved_project, harness)?;
     }
+
     if active.is_empty() {
         return Ok(Vec::new());
     }
 
     if !harness_supports_native_mcp(harness) {
-        return Err(NEEDS_HOST);
+        return Err(UNSUPPORTED_AGENT);
     }
 
     let max_servers = if harness == "codex" {
@@ -371,7 +391,7 @@ fn select_servers(
         MAX_NATIVE_MCP_SERVERS
     };
     if active.len() > max_servers {
-        return Err(NEEDS_HOST);
+        return Err(INVALID_MCP_CONFIG);
     }
 
     let mut out = Vec::with_capacity(active.len());
@@ -387,13 +407,198 @@ fn select_servers(
     Ok(out)
 }
 
+fn append_approved_project_servers(
+    active: &mut Vec<ConfiguredServer>,
+    approved: Vec<ApprovedProjectServer>,
+    harness: &str,
+) -> Result<(), &'static str> {
+    let mut taken_names: HashSet<String> =
+        HashSet::with_capacity(active.len() + approved.len() + 1);
+    taken_names.insert(name_collision_key("kettu", harness));
+    for server in active.iter() {
+        taken_names.insert(name_collision_key(&server.name, harness));
+    }
+
+    for item in approved {
+        let raw_name = item.name.trim();
+        if raw_name.is_empty()
+            || raw_name.len() > MAX_PROJECT_SERVER_NAME_CHARS
+            || raw_name.chars().any(char::is_control)
+            || raw_name.eq_ignore_ascii_case("kettu")
+        {
+            return Err(INVALID_MCP_CONFIG);
+        }
+
+        let spec = convert_project_server_spec(item.spec)?;
+        if active
+            .iter()
+            .any(|existing| same_endpoint(&existing.spec, &spec))
+        {
+            continue;
+        }
+
+        let mut candidate = raw_name.to_owned();
+        let mut suffix = 2usize;
+        while !taken_names.insert(name_collision_key(&candidate, harness)) {
+            candidate = format!("{raw_name}-{suffix}");
+            suffix += 1;
+        }
+        if candidate.len() > MAX_PROJECT_SERVER_NAME_CHARS {
+            return Err(INVALID_MCP_CONFIG);
+        }
+
+        active.push(ConfiguredServer {
+            id: format!("project:{candidate}"),
+            name: candidate,
+            source: ServerSource::Manual,
+            spec,
+            agents: ServedAgents::All,
+            on: true,
+            run_mode: None,
+            tools_off: Vec::new(),
+            projects: None,
+        });
+    }
+
+    Ok(())
+}
+
+fn name_collision_key(name: &str, harness: &str) -> String {
+    if harness == "pi" {
+        name.replace('-', "_").to_ascii_lowercase()
+    } else if harness == "codex" {
+        let mut out = String::with_capacity(name.len());
+        let mut prev_ws = false;
+        for ch in name.trim().chars() {
+            if ch.is_whitespace() {
+                if !prev_ws {
+                    out.push('_');
+                    prev_ws = true;
+                }
+            } else {
+                out.push(ch);
+                prev_ws = false;
+            }
+        }
+        out
+    } else {
+        name.trim().to_owned()
+    }
+}
+
+fn same_endpoint(a: &McpSpec, b: &McpSpec) -> bool {
+    match (a, b) {
+        (
+            McpSpec::Http {
+                transport: ta,
+                url: ua,
+                ..
+            },
+            McpSpec::Http {
+                transport: tb,
+                url: ub,
+                ..
+            },
+        ) => ta == tb && ua == ub,
+        (
+            McpSpec::Stdio {
+                command: ca,
+                args: aa,
+                ..
+            },
+            McpSpec::Stdio {
+                command: cb,
+                args: ab,
+                ..
+            },
+        ) => ca == cb && aa == ab,
+        _ => false,
+    }
+}
+
+fn convert_project_server_spec(spec: ProjectServerSpec) -> Result<McpSpec, &'static str> {
+    match spec {
+        ProjectServerSpec::Http {
+            transport,
+            url,
+            headers,
+        } => {
+            if !matches!(transport.as_str(), "streamable-http" | "sse") {
+                return Err(INVALID_MCP_CONFIG);
+            }
+            if url.is_empty() || url.len() > MAX_URL_CHARS || url.chars().any(char::is_control) {
+                return Err(INVALID_MCP_CONFIG);
+            }
+            if headers.len() > MAX_SPEC_VALUES {
+                return Err(INVALID_MCP_CONFIG);
+            }
+            let mut entries = Vec::with_capacity(headers.len());
+            let mut seen = HashSet::with_capacity(headers.len());
+            for (name, value) in headers {
+                if !is_valid_header_name(&name) || !seen.insert(name.to_ascii_lowercase()) {
+                    return Err(INVALID_MCP_CONFIG);
+                }
+                if value.len() > MAX_SPEC_TEXT_CHARS
+                    || value.contains('\0')
+                    || value.contains(['\r', '\n'])
+                {
+                    return Err(INVALID_MCP_CONFIG);
+                }
+                entries.push(McpValueEntry::Literal { name, value });
+            }
+            Ok(McpSpec::Http {
+                transport,
+                url,
+                headers: entries,
+                has_oauth: false,
+            })
+        }
+        ProjectServerSpec::Stdio { command, args, env } => {
+            if command.trim().is_empty()
+                || command.len() > MAX_SPEC_TEXT_CHARS
+                || command.chars().any(char::is_control)
+            {
+                return Err(INVALID_MCP_CONFIG);
+            }
+            if args.len() > MAX_SPEC_ARGS {
+                return Err(INVALID_MCP_CONFIG);
+            }
+            for arg in &args {
+                if arg.len() > MAX_SPEC_TEXT_CHARS || arg.contains('\0') {
+                    return Err(INVALID_MCP_CONFIG);
+                }
+            }
+            if env.len() > MAX_SPEC_VALUES {
+                return Err(INVALID_MCP_CONFIG);
+            }
+            let mut entries = Vec::with_capacity(env.len());
+            let mut seen = HashSet::with_capacity(env.len());
+            for (name, value) in env {
+                if !is_valid_env_name(&name) || !seen.insert(name.to_ascii_uppercase()) {
+                    return Err(INVALID_MCP_CONFIG);
+                }
+                if value.len() > MAX_SPEC_TEXT_CHARS || value.contains('\0') {
+                    return Err(INVALID_MCP_CONFIG);
+                }
+                entries.push(McpValueEntry::Literal { name, value });
+            }
+            Ok(McpSpec::Stdio {
+                command,
+                args,
+                env: entries,
+                runtime: None,
+            })
+        }
+    }
+}
+
 fn validate_agent(agent: &str) -> Result<&'static str, &'static str> {
     if !is_agent_id(agent) {
         return Err(INVALID_REQUEST);
     }
     let harness = harness_of(agent);
     if harness == "external" {
-        return Err(NEEDS_HOST);
+        return Err(UNSUPPORTED_AGENT);
     }
     if harness == "fake-agent" || is_retired_harness(agent) {
         return Err("agent_unavailable");
@@ -425,12 +630,12 @@ fn load_effective_settings(
         caller_raw.clone()
     };
 
-    let obj = effective.as_object().ok_or(NEEDS_HOST)?;
+    let obj = effective.as_object().ok_or(INVALID_MCP_CONFIG)?;
     if obj.get("unread").and_then(Value::as_bool) == Some(true) {
-        return Err(NEEDS_HOST);
+        return Err(INVALID_MCP_CONFIG);
     }
     if !obj.is_empty() && obj.get("version").and_then(Value::as_i64) != Some(1) {
-        return Err(NEEDS_HOST);
+        return Err(INVALID_MCP_CONFIG);
     }
     Ok((profile_exists, obj.clone()))
 }
@@ -441,9 +646,9 @@ fn check_agent_enabled(
     harness: &str,
 ) -> Result<(), &'static str> {
     if let Some(raw_disabled) = root.get("disabledAgents").filter(|v| !v.is_null()) {
-        let arr = raw_disabled.as_array().ok_or(NEEDS_HOST)?;
+        let arr = raw_disabled.as_array().ok_or(INVALID_MCP_CONFIG)?;
         for entry in arr {
-            let id = entry.as_str().ok_or(NEEDS_HOST)?;
+            let id = entry.as_str().ok_or(INVALID_MCP_CONFIG)?;
             if id == agent {
                 return Err("agent_unavailable");
             }
@@ -472,14 +677,14 @@ fn extract_configured_servers(
     let has_plugin_marketplace = root.contains_key("pluginMarketplace");
 
     if let Some(raw_manual) = root.get("manualMcp").filter(|v| !v.is_null()) {
-        let arr = raw_manual.as_array().ok_or(NEEDS_HOST)?;
+        let arr = raw_manual.as_array().ok_or(INVALID_MCP_CONFIG)?;
         if arr.len() > MAX_MARKET_SERVERS {
-            return Err(NEEDS_HOST);
+            return Err(INVALID_MCP_CONFIG);
         }
         for item in arr {
-            let server = parse_market_server(item, false, is_windows)?.ok_or(NEEDS_HOST)?;
+            let server = parse_market_server(item, false, is_windows)?.ok_or(INVALID_MCP_CONFIG)?;
             if server.source != ServerSource::Manual {
-                return Err(NEEDS_HOST);
+                return Err(INVALID_MCP_CONFIG);
             }
             gpui_servers.push(server);
         }
@@ -488,37 +693,37 @@ fn extract_configured_servers(
     if let Some(raw_market) = root.get("marketServers").filter(|v| !v.is_null()) {
         if let Some(obj) = raw_market.as_object() {
             if obj.len() == 1 && obj.get("sealed").is_some_and(Value::is_string) {
-                // Sealed market servers are encrypted and cannot be inspected without host cipher.
-                return Err(NEEDS_HOST);
+                // Sealed market servers are encrypted and cannot be decrypted here.
+                return Err(MCP_CREDENTIALS_REQUIRED);
             }
-            return Err(NEEDS_HOST);
+            return Err(INVALID_MCP_CONFIG);
         }
-        let arr = raw_market.as_array().ok_or(NEEDS_HOST)?;
+        let arr = raw_market.as_array().ok_or(INVALID_MCP_CONFIG)?;
         if arr.len() > MAX_MARKET_SERVERS {
-            return Err(NEEDS_HOST);
+            return Err(INVALID_MCP_CONFIG);
         }
         for item in arr {
-            let server = parse_market_server(item, false, is_windows)?.ok_or(NEEDS_HOST)?;
+            let server = parse_market_server(item, false, is_windows)?.ok_or(INVALID_MCP_CONFIG)?;
             gpui_servers.push(server);
         }
     }
 
     if let Some(raw_order) = root.get("serverOrder").filter(|v| !v.is_null()) {
-        let arr = raw_order.as_array().ok_or(NEEDS_HOST)?;
+        let arr = raw_order.as_array().ok_or(INVALID_MCP_CONFIG)?;
         let mut order = Vec::with_capacity(arr.len());
         let mut seen_order = HashSet::with_capacity(arr.len());
         for entry in arr {
-            let id = entry.as_str().ok_or(NEEDS_HOST)?;
+            let id = entry.as_str().ok_or(INVALID_MCP_CONFIG)?;
             if has_plugin_marketplace && id.starts_with("plugin:") {
                 continue;
             }
             if !seen_order.insert(id) {
-                return Err(NEEDS_HOST);
+                return Err(INVALID_MCP_CONFIG);
             }
             order.push(id);
         }
         if order.len() != gpui_servers.len() {
-            return Err(NEEDS_HOST);
+            return Err(INVALID_MCP_CONFIG);
         }
         let mut by_id: HashMap<String, ConfiguredServer> = gpui_servers
             .into_iter()
@@ -526,7 +731,7 @@ fn extract_configured_servers(
             .collect();
         let mut ordered = Vec::with_capacity(order.len());
         for id in order {
-            let server = by_id.remove(id).ok_or(NEEDS_HOST)?;
+            let server = by_id.remove(id).ok_or(INVALID_MCP_CONFIG)?;
             ordered.push(server);
         }
         gpui_servers = ordered;
@@ -534,11 +739,11 @@ fn extract_configured_servers(
 
     let mut standard_servers = Vec::new();
     if let Some(raw_mp) = root.get("marketplace").filter(|v| !v.is_null()) {
-        let mp = raw_mp.as_object().ok_or(NEEDS_HOST)?;
+        let mp = raw_mp.as_object().ok_or(INVALID_MCP_CONFIG)?;
         if let Some(raw_mcp) = mp.get("mcp").filter(|v| !v.is_null()) {
-            let arr = raw_mcp.as_array().ok_or(NEEDS_HOST)?;
+            let arr = raw_mcp.as_array().ok_or(INVALID_MCP_CONFIG)?;
             if arr.len() > MAX_MARKET_SERVERS {
-                return Err(NEEDS_HOST);
+                return Err(INVALID_MCP_CONFIG);
             }
             for item in arr {
                 if let Some(server) = parse_market_server(item, true, is_windows)? {
@@ -553,14 +758,14 @@ fn extract_configured_servers(
     combined.extend(standard_servers);
 
     if combined.len() > MAX_MARKET_SERVERS {
-        return Err(NEEDS_HOST);
+        return Err(INVALID_MCP_CONFIG);
     }
 
     let mut seen_ids = HashSet::with_capacity(combined.len());
     let mut seen_names = HashSet::with_capacity(combined.len());
     for server in &combined {
         if !seen_ids.insert(server.id.as_str()) || !seen_names.insert(server.name.as_str()) {
-            return Err(NEEDS_HOST);
+            return Err(INVALID_MCP_CONFIG);
         }
     }
 
@@ -572,18 +777,21 @@ fn parse_market_server(
     allow_plugin_skip: bool,
     is_windows: bool,
 ) -> Result<Option<ConfiguredServer>, &'static str> {
-    let obj = raw.as_object().ok_or(NEEDS_HOST)?;
+    let obj = raw.as_object().ok_or(INVALID_MCP_CONFIG)?;
     let source_str = obj
         .get("source")
         .and_then(Value::as_str)
-        .ok_or(NEEDS_HOST)?;
-    let id = obj.get("id").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
+        .ok_or(INVALID_MCP_CONFIG)?;
+    let id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or(INVALID_MCP_CONFIG)?;
 
     if source_str == "plugin" || id.starts_with("plugin:") {
         return if allow_plugin_skip {
             Ok(None)
         } else {
-            Err(NEEDS_HOST)
+            Err(INVALID_MCP_CONFIG)
         };
     }
 
@@ -591,31 +799,37 @@ fn parse_market_server(
         "manual" => ServerSource::Manual,
         "registry" => ServerSource::Registry,
         "kettu" => ServerSource::Kettu,
-        _ => return Err(NEEDS_HOST),
+        _ => return Err(INVALID_MCP_CONFIG),
     };
 
     if id.is_empty()
         || id.len() > MAX_SERVER_ID_CHARS
         || id.chars().any(|c| c.is_control() || c.is_whitespace())
     {
-        return Err(NEEDS_HOST);
+        return Err(INVALID_MCP_CONFIG);
     }
     if source == ServerSource::Manual
         && !id
             .strip_prefix("manual:")
             .is_some_and(|rest| !rest.is_empty())
     {
-        return Err(NEEDS_HOST);
+        return Err(INVALID_MCP_CONFIG);
     }
 
-    let name = obj.get("name").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
+    let name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or(INVALID_MCP_CONFIG)?;
     if !is_market_name(name) || name == "kettu" {
-        return Err(NEEDS_HOST);
+        return Err(INVALID_MCP_CONFIG);
     }
 
-    let on = obj.get("on").and_then(Value::as_bool).ok_or(NEEDS_HOST)?;
-    let agents = parse_served_agents(obj.get("agents").ok_or(NEEDS_HOST)?)?;
-    let spec = parse_mcp_spec(obj.get("spec").ok_or(NEEDS_HOST)?)?;
+    let on = obj
+        .get("on")
+        .and_then(Value::as_bool)
+        .ok_or(INVALID_MCP_CONFIG)?;
+    let agents = parse_served_agents(obj.get("agents").ok_or(INVALID_MCP_CONFIG)?)?;
+    let spec = parse_mcp_spec(obj.get("spec").ok_or(INVALID_MCP_CONFIG)?)?;
     let run_mode = parse_run_mode(obj.get("run"))?;
     let tools_off = parse_tools_off(obj.get("toolsOff"))?;
     let projects = parse_mcp_projects(obj.get("projects"), is_windows)?;
@@ -652,50 +866,50 @@ fn parse_served_agents(val: &Value) -> Result<ServedAgents, &'static str> {
         Value::Array(items) => {
             let mut list = Vec::with_capacity(items.len());
             for item in items {
-                let id = item.as_str().ok_or(NEEDS_HOST)?;
+                let id = item.as_str().ok_or(INVALID_MCP_CONFIG)?;
                 if id.is_empty() || id.chars().any(char::is_control) {
-                    return Err(NEEDS_HOST);
+                    return Err(INVALID_MCP_CONFIG);
                 }
                 list.push(id.to_owned());
             }
             Ok(ServedAgents::List(list))
         }
-        _ => Err(NEEDS_HOST),
+        _ => Err(INVALID_MCP_CONFIG),
     }
 }
 
 fn parse_run_mode(val: Option<&Value>) -> Result<Option<String>, &'static str> {
-    let Some(raw) = val else {
+    let Some(raw) = val.filter(|v| !v.is_null()) else {
         return Ok(None);
     };
-    let obj = raw.as_object().ok_or(NEEDS_HOST)?;
+    let obj = raw.as_object().ok_or(INVALID_MCP_CONFIG)?;
     for key in obj.keys() {
         if !matches!(key.as_str(), "mode" | "idleMinutes" | "startSeconds") {
-            return Err(NEEDS_HOST);
+            return Err(INVALID_MCP_CONFIG);
         }
     }
     match obj.get("mode") {
-        None => Ok(None),
+        None | Some(Value::Null) => Ok(None),
         Some(Value::String(m)) if matches!(m.as_str(), "session" | "folder" | "all" | "agent") => {
             Ok(Some(m.clone()))
         }
-        Some(_) => Err(NEEDS_HOST),
+        Some(_) => Err(INVALID_MCP_CONFIG),
     }
 }
 
 fn parse_tools_off(val: Option<&Value>) -> Result<Vec<String>, &'static str> {
-    let Some(raw) = val else {
+    let Some(raw) = val.filter(|v| !v.is_null()) else {
         return Ok(Vec::new());
     };
-    let arr = raw.as_array().ok_or(NEEDS_HOST)?;
+    let arr = raw.as_array().ok_or(INVALID_MCP_CONFIG)?;
     if arr.len() > MAX_TOOLS_OFF {
-        return Err(NEEDS_HOST);
+        return Err(INVALID_MCP_CONFIG);
     }
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
-        let name = item.as_str().ok_or(NEEDS_HOST)?;
+        let name = item.as_str().ok_or(INVALID_MCP_CONFIG)?;
         if name.is_empty() || name.chars().any(char::is_control) {
-            return Err(NEEDS_HOST);
+            return Err(INVALID_MCP_CONFIG);
         }
         out.push(name.to_owned());
     }
@@ -703,30 +917,33 @@ fn parse_tools_off(val: Option<&Value>) -> Result<Vec<String>, &'static str> {
 }
 
 fn parse_mcp_spec(raw: &Value) -> Result<McpSpec, &'static str> {
-    let obj = raw.as_object().ok_or(NEEDS_HOST)?;
+    let obj = raw.as_object().ok_or(INVALID_MCP_CONFIG)?;
     match obj.get("type").and_then(Value::as_str) {
         Some("http") => {
             let transport = obj
                 .get("transport")
                 .and_then(Value::as_str)
-                .ok_or(NEEDS_HOST)?;
+                .ok_or(INVALID_MCP_CONFIG)?;
             if !matches!(transport, "streamable-http" | "sse") {
-                return Err(NEEDS_HOST);
+                return Err(INVALID_MCP_CONFIG);
             }
-            let url = obj.get("url").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
+            let url = obj
+                .get("url")
+                .and_then(Value::as_str)
+                .ok_or(INVALID_MCP_CONFIG)?;
             if url.is_empty() || url.len() > MAX_URL_CHARS || url.chars().any(char::is_control) {
-                return Err(NEEDS_HOST);
+                return Err(INVALID_MCP_CONFIG);
             }
-            let headers = parse_mcp_values(obj.get("headers").ok_or(NEEDS_HOST)?, true)?;
-            let has_oauth = match obj.get("oauth") {
+            let headers = parse_mcp_values(obj.get("headers").ok_or(INVALID_MCP_CONFIG)?, true)?;
+            let has_oauth = match obj.get("oauth").filter(|v| !v.is_null()) {
                 None => false,
                 Some(v) => {
-                    let oauth = v.as_object().ok_or(NEEDS_HOST)?;
+                    let oauth = v.as_object().ok_or(INVALID_MCP_CONFIG)?;
                     if !matches!(
                         oauth.get("flow").and_then(Value::as_str),
                         Some("browser" | "device")
                     ) {
-                        return Err(NEEDS_HOST);
+                        return Err(INVALID_MCP_CONFIG);
                     }
                     true
                 }
@@ -742,33 +959,33 @@ fn parse_mcp_spec(raw: &Value) -> Result<McpSpec, &'static str> {
             let command = obj
                 .get("command")
                 .and_then(Value::as_str)
-                .ok_or(NEEDS_HOST)?;
+                .ok_or(INVALID_MCP_CONFIG)?;
             if command.trim().is_empty()
                 || command.len() > MAX_SPEC_TEXT_CHARS
                 || command.chars().any(char::is_control)
             {
-                return Err(NEEDS_HOST);
+                return Err(INVALID_MCP_CONFIG);
             }
             let raw_args = obj
                 .get("args")
                 .and_then(Value::as_array)
-                .ok_or(NEEDS_HOST)?;
+                .ok_or(INVALID_MCP_CONFIG)?;
             if raw_args.len() > MAX_SPEC_ARGS {
-                return Err(NEEDS_HOST);
+                return Err(INVALID_MCP_CONFIG);
             }
             let mut args = Vec::with_capacity(raw_args.len());
             for item in raw_args {
-                let s = item.as_str().ok_or(NEEDS_HOST)?;
+                let s = item.as_str().ok_or(INVALID_MCP_CONFIG)?;
                 if s.len() > MAX_SPEC_TEXT_CHARS || s.contains('\0') {
-                    return Err(NEEDS_HOST);
+                    return Err(INVALID_MCP_CONFIG);
                 }
                 args.push(s.to_owned());
             }
-            let env = parse_mcp_values(obj.get("env").ok_or(NEEDS_HOST)?, false)?;
-            let runtime = match obj.get("runtime") {
+            let env = parse_mcp_values(obj.get("env").ok_or(INVALID_MCP_CONFIG)?, false)?;
+            let runtime = match obj.get("runtime").filter(|v| !v.is_null()) {
                 None => None,
                 Some(Value::String(rt)) if rt == "node" => Some(rt.clone()),
-                Some(_) => return Err(NEEDS_HOST),
+                Some(_) => return Err(INVALID_MCP_CONFIG),
             };
             Ok(McpSpec::Stdio {
                 command: command.to_owned(),
@@ -777,33 +994,36 @@ fn parse_mcp_spec(raw: &Value) -> Result<McpSpec, &'static str> {
                 runtime,
             })
         }
-        _ => Err(NEEDS_HOST),
+        _ => Err(INVALID_MCP_CONFIG),
     }
 }
 
 fn parse_mcp_values(raw: &Value, is_header: bool) -> Result<Vec<McpValueEntry>, &'static str> {
-    let arr = raw.as_array().ok_or(NEEDS_HOST)?;
+    let arr = raw.as_array().ok_or(INVALID_MCP_CONFIG)?;
     if arr.len() > MAX_SPEC_VALUES {
-        return Err(NEEDS_HOST);
+        return Err(INVALID_MCP_CONFIG);
     }
     let mut out = Vec::with_capacity(arr.len());
     let mut seen = HashSet::with_capacity(arr.len());
     for item in arr {
-        let obj = item.as_object().ok_or(NEEDS_HOST)?;
-        let name = obj.get("name").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
+        let obj = item.as_object().ok_or(INVALID_MCP_CONFIG)?;
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or(INVALID_MCP_CONFIG)?;
         if is_header {
             if !is_valid_header_name(name) {
-                return Err(NEEDS_HOST);
+                return Err(INVALID_MCP_CONFIG);
             }
             if !seen.insert(name.to_ascii_lowercase()) {
-                return Err(NEEDS_HOST);
+                return Err(INVALID_MCP_CONFIG);
             }
         } else {
             if !is_valid_env_name(name) {
-                return Err(NEEDS_HOST);
+                return Err(INVALID_MCP_CONFIG);
             }
             if !seen.insert(name.to_ascii_uppercase()) {
-                return Err(NEEDS_HOST);
+                return Err(INVALID_MCP_CONFIG);
             }
         }
 
@@ -811,12 +1031,12 @@ fn parse_mcp_values(raw: &Value, is_header: bool) -> Result<Vec<McpValueEntry>, 
             if obj.get("input").and_then(Value::as_bool) != Some(true)
                 || !obj.get("secret").is_some_and(Value::is_boolean)
             {
-                return Err(NEEDS_HOST);
+                return Err(INVALID_MCP_CONFIG);
             }
             let required = obj
                 .get("required")
                 .and_then(Value::as_bool)
-                .ok_or(NEEDS_HOST)?;
+                .ok_or(INVALID_MCP_CONFIG)?;
             out.push(McpValueEntry::Input {
                 name: name.to_owned(),
                 required,
@@ -824,12 +1044,15 @@ fn parse_mcp_values(raw: &Value, is_header: bool) -> Result<Vec<McpValueEntry>, 
             continue;
         }
 
-        let value = obj.get("value").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
+        let value = obj
+            .get("value")
+            .and_then(Value::as_str)
+            .ok_or(INVALID_MCP_CONFIG)?;
         if value.len() > MAX_SPEC_TEXT_CHARS
             || value.contains('\0')
             || (is_header && value.contains(['\r', '\n']))
         {
-            return Err(NEEDS_HOST);
+            return Err(INVALID_MCP_CONFIG);
         }
         out.push(McpValueEntry::Literal {
             name: name.to_owned(),
@@ -853,20 +1076,17 @@ fn build_turn_entry(
     held_servers: &HashSet<String>,
     is_windows: bool,
 ) -> Result<Value, &'static str> {
-    if server.source != ServerSource::Manual {
-        return Err(NEEDS_HOST);
-    }
     if !server.tools_off.is_empty() {
-        return Err(NEEDS_HOST);
+        return Err(UNSUPPORTED_MCP_FEATURE);
     }
     if matches!(server.run_mode.as_deref(), Some("folder" | "all")) {
-        return Err(NEEDS_HOST);
+        return Err(UNSUPPORTED_MCP_FEATURE);
     }
 
     let is_by_agent_stdio =
         matches!(server.spec, McpSpec::Stdio { .. }) && server.run_mode.as_deref() == Some("agent");
     if !is_by_agent_stdio && held_servers.contains(&server.id) {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
 
     match &server.spec {
@@ -876,8 +1096,11 @@ fn build_turn_entry(
             headers,
             has_oauth,
         } => {
-            if *has_oauth || transport != "streamable-http" {
-                return Err(NEEDS_HOST);
+            if *has_oauth {
+                return Err(UNSUPPORTED_MCP_FEATURE);
+            }
+            if transport != "streamable-http" {
+                return Err(UNSUPPORTED_MCP_TRANSPORT);
             }
             validate_safe_http_url(url)?;
             let resolved_headers = resolve_http_headers(headers, has_market_keys)?;
@@ -897,16 +1120,22 @@ fn build_turn_entry(
             // A package-local MCP script belongs to the external server. Its
             // interpreter must never be taken from the desktop installation.
             let command = if runtime.is_some() {
-                let script = Path::new(args.first().ok_or(NEEDS_HOST)?);
+                let script = Path::new(args.first().ok_or(INVALID_MCP_CONFIG)?);
                 if !script.is_absolute()
-                    || !script.is_file()
                     || !matches!(
                         script.extension().and_then(|s| s.to_str()),
                         Some("js" | "mjs" | "cjs")
                     )
                     || !matches!(command.as_str(), "node" | "node.exe")
                 {
-                    return Err(NEEDS_HOST);
+                    return Err(INVALID_MCP_CONFIG);
+                }
+                let meta = std::fs::symlink_metadata(script).map_err(|_| INVALID_MCP_CONFIG)?;
+                if is_symlink_or_reparse(&meta) {
+                    return Err(OPERATION_RESTRICTED);
+                }
+                if !meta.is_file() {
+                    return Err(INVALID_MCP_CONFIG);
                 }
                 "node"
             } else {
@@ -935,23 +1164,26 @@ fn resolve_http_headers(
         match entry {
             McpValueEntry::Input { required, .. } => {
                 if *required || has_market_keys {
-                    return Err(NEEDS_HOST);
+                    return Err(MCP_CREDENTIALS_REQUIRED);
                 }
             }
             McpValueEntry::Literal { name, value } => {
                 let lower = name.to_ascii_lowercase();
                 if FORBIDDEN_HTTP_HEADERS.contains(&lower.as_str()) {
-                    return Err(NEEDS_HOST);
+                    return Err(OPERATION_RESTRICTED);
                 }
-                if value.chars().any(char::is_control) || contains_env_ref(value) {
-                    return Err(NEEDS_HOST);
+                if value.chars().any(char::is_control) {
+                    return Err(INVALID_MCP_CONFIG);
+                }
+                if contains_env_ref(value) {
+                    return Err(MCP_CREDENTIALS_REQUIRED);
                 }
                 if !value.is_empty()
                     && (AUTH_HTTP_HEADERS.contains(&lower.as_str())
                         || is_sensitive_identifier(name)
                         || looks_like_secret(value))
                 {
-                    return Err(NEEDS_HOST);
+                    return Err(MCP_CREDENTIALS_REQUIRED);
                 }
                 out.push(json!({ "name": name, "value": value }));
             }
@@ -968,20 +1200,26 @@ fn resolve_stdio_env(
     for entry in env {
         match entry {
             McpValueEntry::Input { name, required } => {
-                if is_dangerous_env_name(name) || *required || has_market_keys {
-                    return Err(NEEDS_HOST);
+                if is_dangerous_env_name(name) {
+                    return Err(OPERATION_RESTRICTED);
+                }
+                if *required || has_market_keys {
+                    return Err(MCP_CREDENTIALS_REQUIRED);
                 }
             }
             McpValueEntry::Literal { name, value } => {
                 if is_dangerous_env_name(name) {
-                    return Err(NEEDS_HOST);
+                    return Err(OPERATION_RESTRICTED);
                 }
-                if value.chars().any(char::is_control) || contains_env_ref(value) {
-                    return Err(NEEDS_HOST);
+                if value.chars().any(char::is_control) {
+                    return Err(INVALID_MCP_CONFIG);
+                }
+                if contains_env_ref(value) {
+                    return Err(MCP_CREDENTIALS_REQUIRED);
                 }
                 if !value.is_empty() && (is_sensitive_identifier(name) || looks_like_secret(value))
                 {
-                    return Err(NEEDS_HOST);
+                    return Err(MCP_CREDENTIALS_REQUIRED);
                 }
                 out.push(json!({ "name": name, "value": value }));
             }
@@ -998,7 +1236,7 @@ fn resolve_stdio_command(
 ) -> Result<(String, Vec<String>), &'static str> {
     let cmd = command.trim();
     if cmd.is_empty() || cmd != command || cmd.chars().any(char::is_control) {
-        return Err(NEEDS_HOST);
+        return Err(INVALID_MCP_CONFIG);
     }
 
     let basename = cmd
@@ -1007,19 +1245,19 @@ fn resolve_stdio_command(
         .unwrap_or(cmd)
         .to_ascii_lowercase();
     if SHELL_INTERPRETERS.contains(&basename.as_str()) {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     if is_windows
         && WINDOWS_SCRIPT_EXTENSIONS
             .iter()
             .any(|ext| basename.ends_with(ext))
     {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
 
     for arg in args {
         if arg.chars().any(char::is_control) {
-            return Err(NEEDS_HOST);
+            return Err(INVALID_MCP_CONFIG);
         }
     }
 
@@ -1034,11 +1272,11 @@ fn resolve_stdio_command(
     // interpolation is impossible.
     if is_windows && cmd.eq_ignore_ascii_case("npx") {
         if args.len().saturating_add(2) > max_args {
-            return Err(NEEDS_HOST);
+            return Err(INVALID_MCP_CONFIG);
         }
         for arg in args {
             if arg.is_empty() || has_cmd_metachar_or_space(arg) {
-                return Err(NEEDS_HOST);
+                return Err(OPERATION_RESTRICTED);
             }
         }
         let mut wrapped = Vec::with_capacity(args.len() + 2);
@@ -1049,7 +1287,7 @@ fn resolve_stdio_command(
     }
 
     if args.len() > max_args {
-        return Err(NEEDS_HOST);
+        return Err(INVALID_MCP_CONFIG);
     }
     Ok((cmd.to_owned(), args.to_vec()))
 }
@@ -1088,7 +1326,7 @@ fn validate_safe_http_url(raw: &str) -> Result<(), &'static str> {
             .chars()
             .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
     {
-        return Err(NEEDS_HOST);
+        return Err(INVALID_MCP_CONFIG);
     }
     let lower = raw.to_ascii_lowercase();
     let after_scheme = if lower.starts_with("https://") {
@@ -1096,28 +1334,31 @@ fn validate_safe_http_url(raw: &str) -> Result<(), &'static str> {
     } else if lower.starts_with("http://") {
         &raw["http://".len()..]
     } else {
-        return Err(NEEDS_HOST);
+        return Err(INVALID_MCP_CONFIG);
     };
 
     let authority_end = after_scheme
         .find(['/', '?', '#'])
         .unwrap_or(after_scheme.len());
     let authority = &after_scheme[..authority_end];
-    if authority.is_empty() || authority.contains('@') {
-        return Err(NEEDS_HOST);
+    if authority.is_empty() {
+        return Err(INVALID_MCP_CONFIG);
+    }
+    if authority.contains('@') {
+        return Err(MCP_CREDENTIALS_REQUIRED);
     }
 
     let host = if let Some(bracketed) = authority.strip_prefix('[') {
-        let close = bracketed.find(']').ok_or(NEEDS_HOST)?;
+        let close = bracketed.find(']').ok_or(INVALID_MCP_CONFIG)?;
         let inner = &bracketed[..close];
         if inner.is_empty() {
-            return Err(NEEDS_HOST);
+            return Err(INVALID_MCP_CONFIG);
         }
         let after_bracket = &bracketed[close + 1..];
         if let Some(port) = after_bracket.strip_prefix(':') {
             validate_url_port(port)?;
         } else if !after_bracket.is_empty() {
-            return Err(NEEDS_HOST);
+            return Err(INVALID_MCP_CONFIG);
         }
         inner
     } else {
@@ -1130,12 +1371,15 @@ fn validate_safe_http_url(raw: &str) -> Result<(), &'static str> {
         }
     };
     if host.is_empty() {
-        return Err(NEEDS_HOST);
+        return Err(INVALID_MCP_CONFIG);
     }
 
     let rest = &after_scheme[authority_end..];
-    if rest.contains('#') || contains_env_ref(raw) || looks_like_secret(raw) {
-        return Err(NEEDS_HOST);
+    if rest.contains('#') {
+        return Err(INVALID_MCP_CONFIG);
+    }
+    if contains_env_ref(raw) || looks_like_secret(raw) {
+        return Err(MCP_CREDENTIALS_REQUIRED);
     }
 
     if let Some((_, query)) = rest.split_once('?') {
@@ -1145,7 +1389,7 @@ fn validate_safe_http_url(raw: &str) -> Result<(), &'static str> {
             }
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
             if is_sensitive_identifier(k) || looks_like_secret(v) {
-                return Err(NEEDS_HOST);
+                return Err(MCP_CREDENTIALS_REQUIRED);
             }
         }
     }
@@ -1155,11 +1399,11 @@ fn validate_safe_http_url(raw: &str) -> Result<(), &'static str> {
 
 fn validate_url_port(port: &str) -> Result<(), &'static str> {
     if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(NEEDS_HOST);
+        return Err(INVALID_MCP_CONFIG);
     }
-    let parsed: u16 = port.parse().map_err(|_| NEEDS_HOST)?;
+    let parsed: u16 = port.parse().map_err(|_| INVALID_MCP_CONFIG)?;
     if parsed == 0 {
-        return Err(NEEDS_HOST);
+        return Err(INVALID_MCP_CONFIG);
     }
     Ok(())
 }

@@ -23,8 +23,8 @@ use super::time_ranges::{
     local_day_bounds_with,
 };
 use super::{
-    LOG_READERS, NEEDS_HOST, QUARTER_MS, clear_record, local_day_bounds_now, reimport_with,
-    service, settings_action, sync_with, today, today_for_bounds,
+    LOG_READERS, QUARTER_MS, clear_record, local_day_bounds_now, reimport_with, service,
+    settings_action, sync_with, today, today_for_bounds,
 };
 
 static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(1);
@@ -430,37 +430,37 @@ fn today_uses_recorded_totals_without_starting_a_log_scan_and_rejects_invalid_se
     assert_eq!(totals["scanning"], false);
     assert_eq!(totals["recorded"], false);
     assert!(!profile.state_dir().exists());
-    assert_eq!(today(profile.path(), &json!(null)), Err(NEEDS_HOST));
-    assert_eq!(today(profile.path(), &json!([])), Err(NEEDS_HOST));
+    assert_eq!(today(profile.path(), &json!(null)), Err("request_failed"));
+    assert_eq!(today(profile.path(), &json!([])), Err("request_failed"));
     assert_eq!(
         today(profile.path(), &json!({ "version": 2 })),
-        Err(NEEDS_HOST)
+        Err("request_failed")
     );
     assert_eq!(
         today(profile.path(), &json!({ "version": "1" })),
-        Err(NEEDS_HOST)
+        Err("request_failed")
     );
     assert_eq!(
         today(profile.path(), &json!({ "usage": null })),
-        Err(NEEDS_HOST)
+        Err("request_failed")
     );
     assert_eq!(
         today(
             profile.path(),
             &json!({ "usage": { "fromComputer": "false" } })
         ),
-        Err(NEEDS_HOST)
+        Err("request_failed")
     );
     assert_eq!(
         today(profile.path(), &json!({ "addedAgents": "bad" })),
-        Err(NEEDS_HOST)
+        Err("request_failed")
     );
     assert_eq!(
         today(
             profile.path(),
             &json!({ "addedAgents": [{ "id": "BAD_ID", "name": "x", "configDir": "y", "created": true }] })
         ),
-        Err(NEEDS_HOST)
+        Err("request_failed")
     );
 }
 
@@ -789,7 +789,7 @@ fn unknown_only_and_yesterday_and_log_only_cases() {
 }
 
 #[test]
-fn corrupt_outdated_newer_and_invalid_dbs_delegate_to_host() {
+fn corrupt_outdated_newer_and_invalid_dbs_return_explicit_errors() {
     let day_start_q: i64 = 1_997_280;
     let from_ms = day_start_q * QUARTER_MS;
     let to_ms = (day_start_q + 96) * QUARTER_MS;
@@ -799,7 +799,7 @@ fn corrupt_outdated_newer_and_invalid_dbs_delegate_to_host() {
     fs::write(p_corrupt.db_path(), b"not a sqlite database at all").unwrap();
     assert_eq!(
         today_for_bounds(p_corrupt.path(), &json!({}), from_ms, to_ms),
-        Err(NEEDS_HOST)
+        Err("request_failed")
     );
 
     let p_zero = TempProfile::new("zero");
@@ -807,7 +807,7 @@ fn corrupt_outdated_newer_and_invalid_dbs_delegate_to_host() {
     fs::write(p_zero.db_path(), b"").unwrap();
     assert_eq!(
         today_for_bounds(p_zero.path(), &json!({}), from_ms, to_ms),
-        Err(NEEDS_HOST)
+        Err("request_failed")
     );
 
     let p_old = TempProfile::new("v10");
@@ -817,7 +817,7 @@ fn corrupt_outdated_newer_and_invalid_dbs_delegate_to_host() {
     }
     assert_eq!(
         today_for_bounds(p_old.path(), &json!({}), from_ms, to_ms),
-        Err(NEEDS_HOST)
+        Err("unsupported_version")
     );
 
     let p_new = TempProfile::new("v12");
@@ -827,7 +827,7 @@ fn corrupt_outdated_newer_and_invalid_dbs_delegate_to_host() {
     }
     assert_eq!(
         today_for_bounds(p_new.path(), &json!({}), from_ms, to_ms),
-        Err(NEEDS_HOST)
+        Err("unsupported_version")
     );
 
     let p_missing_tbl = TempProfile::new("missing-tbl");
@@ -839,7 +839,7 @@ fn corrupt_outdated_newer_and_invalid_dbs_delegate_to_host() {
     }
     assert_eq!(
         today_for_bounds(p_missing_tbl.path(), &json!({}), from_ms, to_ms),
-        Err(NEEDS_HOST)
+        Err("request_failed")
     );
 
     let p_bad_row = TempProfile::new("bad-row");
@@ -865,7 +865,7 @@ fn corrupt_outdated_newer_and_invalid_dbs_delegate_to_host() {
     }
     assert_eq!(
         today_for_bounds(p_bad_row.path(), &json!({}), from_ms, to_ms),
-        Err(NEEDS_HOST)
+        Err("request_failed")
     );
 
     let p_bad_cw = TempProfile::new("bad-cw");
@@ -891,7 +891,7 @@ fn corrupt_outdated_newer_and_invalid_dbs_delegate_to_host() {
     }
     assert_eq!(
         today_for_bounds(p_bad_cw.path(), &json!({}), from_ms, to_ms),
-        Err(NEEDS_HOST)
+        Err("request_failed")
     );
 
     let p_orphan_wal = TempProfile::new("orphan-wal");
@@ -899,7 +899,7 @@ fn corrupt_outdated_newer_and_invalid_dbs_delegate_to_host() {
     fs::write(p_orphan_wal.state_dir().join("usage.db-wal"), b"wal").unwrap();
     assert_eq!(
         today_for_bounds(p_orphan_wal.path(), &json!({}), from_ms, to_ms),
-        Err(NEEDS_HOST)
+        Err("request_failed")
     );
 
     let p_unrecovered = TempProfile::new("unrecovered-wal");
@@ -910,7 +910,7 @@ fn corrupt_outdated_newer_and_invalid_dbs_delegate_to_host() {
     let _ = fs::remove_file(p_unrecovered.state_dir().join("usage.db-shm"));
     assert_eq!(
         today_for_bounds(p_unrecovered.path(), &json!({}), from_ms, to_ms),
-        Err(NEEDS_HOST)
+        Err("request_failed")
     );
 
     let p_journal = TempProfile::new("hot-journal");
@@ -920,21 +920,21 @@ fn corrupt_outdated_newer_and_invalid_dbs_delegate_to_host() {
     fs::write(p_journal.state_dir().join("usage.db-journal"), b"journal").unwrap();
     assert_eq!(
         today_for_bounds(p_journal.path(), &json!({}), from_ms, to_ms),
-        Err(NEEDS_HOST)
+        Err("request_failed")
     );
 
     let p_state_file = TempProfile::new("state-file");
     fs::write(p_state_file.state_dir(), b"file").unwrap();
     assert_eq!(
         today_for_bounds(p_state_file.path(), &json!({}), from_ms, to_ms),
-        Err(NEEDS_HOST)
+        Err("request_failed")
     );
 
     let p_db_dir = TempProfile::new("db-dir");
     fs::create_dir_all(p_db_dir.db_path()).unwrap();
     assert_eq!(
         today_for_bounds(p_db_dir.path(), &json!({}), from_ms, to_ms),
-        Err(NEEDS_HOST)
+        Err("request_failed")
     );
 }
 
@@ -989,8 +989,8 @@ fn local_day_bounds_handle_timezones_and_dst_transitions() {
     assert_eq!(nz_from, expected_nz_from as i64);
 
     assert_eq!(
-        local_day_bounds_with(now_utc, |_| Err(NEEDS_HOST)),
-        Err(NEEDS_HOST)
+        local_day_bounds_with(now_utc, |_| Err("request_failed")),
+        Err("request_failed")
     );
 }
 
@@ -1011,10 +1011,13 @@ fn rejects_symlink_db() {
     let created = false;
 
     if created {
-        assert_eq!(today(linked.path(), &json!({})), Err(NEEDS_HOST));
+        assert_eq!(
+            today(linked.path(), &json!({})),
+            Err("operation_restricted")
+        );
         assert_eq!(
             service(linked.path(), &json!({}), &json!({ "action": "status" })),
-            Err(NEEDS_HOST)
+            Err("operation_restricted")
         );
     }
 }
@@ -1251,19 +1254,47 @@ fn service_strictly_validates_requests_and_delegates_live_network_or_sync_action
         );
     }
 
-    // Valid live network quota refresh actions must delegate to host and never fabricate results.
-    let delegate_cases = [
-        json!({ "action": "limits", "refresh": true }),
-        json!({ "action": "limits", "refresh": true, "agentId": "codex" }),
-        json!({ "action": "refreshExternalQuotas", "sourceKey": "provider:relay-1", "force": true }),
-    ];
-    for payload in &delegate_cases {
-        assert_eq!(
-            service_with(profile.path(), &json!({}), payload, now, &utc_offset),
-            Err(NEEDS_HOST),
-            "live action must delegate: {payload}"
-        );
-    }
+    // Targeted refresh for missing providers or unsupported/unregistered agents returns domain errors.
+    assert_eq!(
+        service_with(
+            profile.path(),
+            &json!({}),
+            &json!({ "action": "refreshExternalQuotas", "sourceKey": "provider:relay-1", "force": true }),
+            now,
+            &utc_offset
+        ),
+        Err("not_found")
+    );
+    assert_eq!(
+        service_with(
+            profile.path(),
+            &json!({ "version": 1, "agents": { "claude-code": { "enabled": true } } }),
+            &json!({ "action": "limits", "refresh": true, "agentId": "claude-code" }),
+            now,
+            &utc_offset
+        ),
+        Err("unsupported_op")
+    );
+    assert_eq!(
+        service_with(
+            profile.path(),
+            &json!({ "version": 1, "agents": {} }),
+            &json!({ "action": "limits", "refresh": true, "agentId": "codex" }),
+            now,
+            &utc_offset
+        ),
+        Err("not_found")
+    );
+    let empty_refresh = service_with(
+        profile.path(),
+        &json!({ "version": 1, "agents": {} }),
+        &json!({ "action": "limits", "refresh": true }),
+        now,
+        &utc_offset,
+    )
+    .expect("empty limits refresh");
+    assert_eq!(empty_refresh["action"], "limits");
+    assert_eq!(empty_refresh["limits"], json!([]));
 
     // `sync` with `fromComputer: false` is a local no-op returning `action: "sync"` with no DB created.
     let sync_off = service_with(
@@ -2179,7 +2210,7 @@ fn official_disabled_hides_cached_limits_and_corrupt_providers_delegates() {
     let snap: ClientUsageSnapshot = serde_json::from_value(res).unwrap();
     assert!(snap.limits.is_empty());
 
-    // Corrupt agent-providers.json fails closed -> NEEDS_HOST.
+    // Corrupt agent-providers.json fails closed -> request_failed.
     fs::write(
         profile.state_dir().join("agent-providers.json"),
         b"{corrupt",
@@ -2193,7 +2224,7 @@ fn official_disabled_hides_cached_limits_and_corrupt_providers_delegates() {
             now,
             &utc_offset,
         ),
-        Err(NEEDS_HOST)
+        Err("request_failed")
     );
 }
 
@@ -2504,7 +2535,7 @@ fn usage_store_v11_dedup_buckets_hidden_mirror_and_preflight_delegation() {
     let profile = TempProfile::new("store-rw");
     let now = 1_798_675_200_000i64; // 2026-12-31T00:00:00Z
 
-    // Outdated schema v10 must delegate BEFORE any mutation.
+    // Outdated schema v10 fails closed BEFORE any mutation.
     {
         fs::create_dir_all(profile.state_dir()).unwrap();
         let conn = Connection::open(profile.db_path()).unwrap();
@@ -2514,7 +2545,7 @@ fn usage_store_v11_dedup_buckets_hidden_mirror_and_preflight_delegation() {
     let v10_bytes = fs::read(profile.db_path()).unwrap();
     assert_eq!(
         UsageStore::open(profile.path(), true).err(),
-        Some(NEEDS_HOST)
+        Some("unsupported_version")
     );
     assert_eq!(fs::read(profile.db_path()).unwrap(), v10_bytes);
 
@@ -3110,7 +3141,7 @@ fn local_sync_delegates_before_mutation_when_unsupported_logs_exist() {
 
     let env = test_scan_env(home_dir.path(), &[]);
 
-    // Unsupported custom file format on a supported harness must delegate BEFORE creating usage.db.
+    // Unsupported custom file format on a supported harness fails BEFORE creating usage.db.
     let settings_unsupported_file = json!({
         "version": 1,
         "usage": {
@@ -3122,11 +3153,11 @@ fn local_sync_delegates_before_mutation_when_unsupported_logs_exist() {
     });
     assert_eq!(
         sync_with(profile.path(), &settings_unsupported_file, &env, now),
-        Err(NEEDS_HOST)
+        Err("unsupported_op")
     );
     assert!(!profile.db_path().exists());
 
-    // Unsupported harness with logs on disk must delegate BEFORE creating usage.db.
+    // Unsupported harness with logs on disk fails BEFORE creating usage.db.
     let settings_unsupported_harness = json!({
         "version": 1,
         "usage": {
@@ -3138,7 +3169,7 @@ fn local_sync_delegates_before_mutation_when_unsupported_logs_exist() {
     });
     assert_eq!(
         sync_with(profile.path(), &settings_unsupported_harness, &env, now),
-        Err(NEEDS_HOST)
+        Err("unsupported_op")
     );
     assert!(!profile.db_path().exists());
 
@@ -3264,7 +3295,7 @@ fn settings_actions_reimport_clear_record_and_cached_opencode_providers() {
             &json!({}),
             &json!({ "action": "unknownOp" })
         ),
-        Err(NEEDS_HOST)
+        Err("unsupported_op")
     );
 
     // 2. Seed Copilot log, sync, then modify log and reimport.
@@ -3350,7 +3381,7 @@ fn settings_actions_reimport_clear_record_and_cached_opencode_providers() {
     assert_eq!(agy_before.parts.input, 180.0);
     assert_eq!(agy_before.parts.output, 18.0);
 
-    // Reimport with an unsupported custom file format configured delegates BEFORE mutation.
+    // Reimport with an unsupported custom file format configured fails BEFORE mutation.
     let bad_agy_custom = home_dir.path().join("opaque.pb");
     fs::write(&bad_agy_custom, b"opaque-protobuf").unwrap();
     let settings_bad_agy = json!({
@@ -3368,7 +3399,7 @@ fn settings_actions_reimport_clear_record_and_cached_opencode_providers() {
             &env,
             now + 1500
         ),
-        Err(NEEDS_HOST)
+        Err("unsupported_op")
     );
 
     write_test_agy_conv_db(&agy_db, agy_sid, "claude-sonnet-4-6", 45, 5, agy_at_sec);

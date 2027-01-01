@@ -11,13 +11,14 @@
 //!   (frontmatter description, argument parameter hints, and prompt validation).
 //! - For locally prepared sessions held by `catalog/management/sessions/local.rs`,
 //!   reuses valid cached built-in agent commands from
-//!   `<profile>/state/agent-options.json` and merges authorized project skills
-//!   and enabled on-disk user/marketplace skills.
-//! - For cold bound sessions, returns archived state directly or reads persisted
-//!   `session_json.commands` from `<profile>/state/threads.db` when idle.
-//! - Read-only throughout: returns `Err("needs_host")` with zero side effects
-//!   whenever live JS agent state, missing caches, corrupt state files,
-//!   symlinks/reparse points, or skipped project-hook gates apply.
+//!   `<profile>/state/agent-options.json` (falling back to the built-in harness
+//!   command catalog when uncached) and merges authorized project skills and
+//!   enabled on-disk user/marketplace skills.
+//! - For bound sessions, returns archived state directly, reads persisted
+//!   `session_json.commands` from `<profile>/state/threads.db` when idle, or
+//!   reports `agentState: "failed"` with user commands preserved when a snapshot
+//!   cannot be loaded.
+//! - Read-only throughout with zero side effects and explicit domain errors.
 
 mod cache;
 mod skills;
@@ -35,14 +36,15 @@ use serde_json::{Map, Value, json};
 use crate::desktop::agents::catalog::{harness_of, is_agent_id, is_trackable_builtin_agent};
 
 use self::cache::{
-    HOST_IS_WINDOWS, PreparedProject, check_project_hooks_not_skipped, load_bound_session,
-    load_cached_agent_commands, load_stored_session_commands, resolve_prepared_project,
+    HOST_IS_WINDOWS, PreparedProject, builtin_agent_catalog_commands, is_project_hooks_skipped,
+    load_bound_session, load_cached_agent_commands, load_stored_session_commands,
+    resolve_prepared_project,
 };
 use self::skills::{load_marketplace_skills, load_project_skills};
 use self::user_commands::load_user_commands;
 use self::wire::{
-    NEEDS_HOST, SlashCommand, agent_display_name, merge_wire_commands, parse_agent_commands,
-    parse_request, path_key, validate_profile_dir,
+    agent_display_name, merge_wire_commands, parse_agent_commands, parse_request, path_key,
+    validate_profile_dir,
 };
 
 /// Handles one `"commands"` desktop service request synchronously on the host thread.
@@ -151,36 +153,46 @@ fn handle_prepared(
                     merged,
                 ))
             }
-            _ => Err(NEEDS_HOST),
+            _ => Err("snapshot_failed"),
         };
     }
 
-    if !profile_exists || !is_trackable_builtin_agent(agent_id) {
-        return Err(NEEDS_HOST);
-    }
-
     let project_ctx = resolve_prepared_project(profile, raw, held, projects)?;
-    let folder_key = match &project_ctx {
-        PreparedProject::Scratch => None,
+    let (folder_key, hooks_skipped) = match &project_ctx {
+        PreparedProject::Scratch => (None, false),
         PreparedProject::Authorized { project_path, .. } => {
-            let key = path_key(Path::new(project_path), HOST_IS_WINDOWS).ok_or(NEEDS_HOST)?;
-            check_project_hooks_not_skipped(profile, &key, harness_of(agent_id))?;
-            Some(key)
+            let key = path_key(Path::new(project_path), HOST_IS_WINDOWS).ok_or("invalid_path")?;
+            let skipped = if profile_exists {
+                is_project_hooks_skipped(profile, &key, harness_of(agent_id))?
+            } else {
+                false
+            };
+            (Some(key), skipped)
         }
     };
 
-    let Some(mut agent_commands) =
-        load_cached_agent_commands(profile, agent_id, folder_key.as_deref())?
-    else {
-        return Err(NEEDS_HOST);
+    let cached_commands = if profile_exists && is_trackable_builtin_agent(agent_id) {
+        load_cached_agent_commands(
+            profile,
+            agent_id,
+            if hooks_skipped {
+                None
+            } else {
+                folder_key.as_deref()
+            },
+        )?
+    } else {
+        None
     };
+    let mut agent_commands =
+        cached_commands.unwrap_or_else(|| builtin_agent_catalog_commands(agent_id));
 
     // Draft sessions have no active conversation yet; omit /btw like live-session-controls.
     agent_commands.retain(|cmd| cmd.name != "btw");
 
     let mut seen: HashSet<String> = agent_commands.iter().map(|c| c.name.clone()).collect();
 
-    if let PreparedProject::Authorized { project_path, .. } = &project_ctx {
+    if !hooks_skipped && let PreparedProject::Authorized { project_path, .. } = &project_ctx {
         for skill in load_project_skills(Path::new(project_path), agent_id) {
             if seen.insert(skill.name.clone()) {
                 agent_commands.push(skill);
@@ -195,13 +207,19 @@ fn handle_prepared(
             project_owner,
         } => Some(project_owner.as_deref().unwrap_or(project_path.as_str())),
     };
-    for skill in load_marketplace_skills(profile, raw, agent_id, tool_project)? {
-        if seen.insert(skill.name.clone()) {
-            agent_commands.push(skill);
+    if profile_exists {
+        for skill in load_marketplace_skills(profile, raw, agent_id, tool_project)? {
+            if seen.insert(skill.name.clone()) {
+                agent_commands.push(skill);
+            }
         }
     }
 
-    let kettu_commands = load_user_commands(profile)?;
+    let kettu_commands = if profile_exists {
+        load_user_commands(profile)?
+    } else {
+        Vec::new()
+    };
     let merged = merge_wire_commands(&kettu_commands, &agent_commands, Some(&agent_name));
     Ok(build_list_response(
         false,
@@ -219,7 +237,7 @@ fn handle_bound_session(
     session_id: &str,
 ) -> Result<Value, &'static str> {
     if !profile_exists {
-        return Err(NEEDS_HOST);
+        return Err("not_found");
     }
 
     let record = load_bound_session(profile, session_id)?;
@@ -227,9 +245,9 @@ fn handle_bound_session(
         return Err("operation_restricted");
     }
     let agent_name = agent_display_name(&record.agent_id);
+    let kettu_commands = load_user_commands(profile)?;
 
     if record.archived {
-        let kettu_commands = load_user_commands(profile)?;
         let merged = merge_wire_commands(&kettu_commands, &[], Some(&agent_name));
         return Ok(build_list_response(
             true,
@@ -241,18 +259,31 @@ fn handle_bound_session(
         ));
     }
 
-    let agent_commands: Vec<SlashCommand> =
-        load_stored_session_commands(profile, session_id, &record)?;
-    let kettu_commands = load_user_commands(profile)?;
-    let merged = merge_wire_commands(&kettu_commands, &agent_commands, Some(&agent_name));
-    Ok(build_list_response(
-        true,
-        Some(&record.agent_id),
-        Some(&agent_name),
-        "loaded",
-        None,
-        merged,
-    ))
+    match load_stored_session_commands(profile, session_id, &record) {
+        Ok(agent_commands) => {
+            let merged = merge_wire_commands(&kettu_commands, &agent_commands, Some(&agent_name));
+            Ok(build_list_response(
+                true,
+                Some(&record.agent_id),
+                Some(&agent_name),
+                "loaded",
+                None,
+                merged,
+            ))
+        }
+        Err("operation_restricted") => Err("operation_restricted"),
+        Err(err_code) => {
+            let merged = merge_wire_commands(&kettu_commands, &[], Some(&agent_name));
+            Ok(build_list_response(
+                true,
+                Some(&record.agent_id),
+                Some(&agent_name),
+                "failed",
+                Some(err_code),
+                merged,
+            ))
+        }
+    }
 }
 
 fn extract_held_prepared(prepared: &Value) -> Option<&Map<String, Value>> {

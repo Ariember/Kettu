@@ -11,7 +11,7 @@ mod store;
 mod tests;
 
 use super::{agents, jobs::storage};
-pub(crate) use launch::{Choices, encode};
+pub(crate) use launch::{Choices, ProcessConfig, default_launch, encode};
 pub use launch::{Launch, resolve_launch};
 pub use network::{Completed, Task};
 use records::{addresses, endpoint, hosts, key_held, local, models, project};

@@ -86,6 +86,20 @@ fn native_program(name: &str) -> PathBuf {
     }
 }
 
+fn write_project_mcp_consent(profile: &Path, project: &Path, entry: Value) {
+    let key = project::normalize_project_key(project.to_str().unwrap(), cfg!(windows));
+    write_file(
+        &profile.join("state").join("project-mcp.json"),
+        &serde_json::to_string(&json!({
+            "version": 3,
+            "folders": {
+                key: entry
+            }
+        }))
+        .unwrap(),
+    );
+}
+
 #[test]
 fn empty_profile_returns_empty_and_never_invents_builtin_kettu() {
     let tmp = TempDir::new("empty");
@@ -171,6 +185,7 @@ fn reads_disk_settings_and_emits_valid_turn_schema_for_codex_acp_and_opencode() 
 
     // Verify compatibility with real Turn::supports() across Codex, Antigravity (ACP), and OpenCode.
     let codex_turn = Turn {
+        environment: Default::default(),
         agent: "codex".to_owned(),
         program: native_program("codex"),
         args: vec!["app-server".to_owned()],
@@ -192,6 +207,7 @@ fn reads_disk_settings_and_emits_valid_turn_schema_for_codex_acp_and_opencode() 
 
     let agy_plan = servers(&profile, &json!({}), "antigravity", &project).expect("agy plan");
     let agy_turn = Turn {
+        environment: Default::default(),
         agent: "antigravity".to_owned(),
         program: native_program("agy"),
         args: vec!["acp".to_owned()],
@@ -210,6 +226,7 @@ fn reads_disk_settings_and_emits_valid_turn_schema_for_codex_acp_and_opencode() 
 
     let oc_plan = servers(&profile, &json!({}), "opencode", &project).expect("opencode plan");
     let oc_turn = Turn {
+        environment: Default::default(),
         agent: "opencode".to_owned(),
         program: native_program("opencode"),
         args: vec![
@@ -358,6 +375,12 @@ fn filters_by_enabled_harness_project_scope_and_skips_inactive_unsupported_serve
 
     assert_eq!(servers(&profile, &settings, "pi", &repo_a).unwrap(), agy_a);
     assert_eq!(servers(&profile, &settings, "pi", &repo_b), Ok(Vec::new()));
+
+    // Non-native SDK harness with active MCP servers returns unsupported_agent.
+    assert_eq!(
+        servers(&profile, &settings, "claude-code", &repo_a),
+        Err("unsupported_agent")
+    );
 }
 
 #[test]
@@ -393,7 +416,7 @@ fn respects_disabled_agents_and_invalid_inputs() {
     );
     assert_eq!(
         servers(&profile, &raw, "external~muse-0123456789ab", &project),
-        Err("needs_host")
+        Err("unsupported_agent")
     );
     assert_eq!(
         servers(&profile, &raw, "fake-agent", &project),
@@ -442,7 +465,7 @@ fn enforces_windows_and_posix_stdio_command_boundaries_without_shell_interpolati
         json!(["/c", "npx", "-y", "@modelcontextprotocol/server-memory"])
     );
 
-    // Windows npx with shell metacharacters or spaces must delegate to host.
+    // Windows npx with shell metacharacters or spaces must fail closed.
     let metachar_npx = json!({
         "version": 1,
         "manualMcp": [manual_stdio(
@@ -461,10 +484,10 @@ fn enforces_windows_and_posix_stdio_command_boundaries_without_shell_interpolati
             Path::new(r"C:\work\repo"),
             true,
         ),
-        Err("needs_host")
+        Err("operation_restricted")
     );
 
-    // Direct shell interpreters and Windows batch scripts must delegate.
+    // Direct shell interpreters and Windows batch scripts must fail closed.
     for (cmd, is_win, proj) in [
         ("sh", false, "/work/repo"),
         ("bash", false, "/work/repo"),
@@ -487,28 +510,28 @@ fn enforces_windows_and_posix_stdio_command_boundaries_without_shell_interpolati
         });
         assert_eq!(
             servers_for_platform(&profile, &raw, "codex", Path::new(proj), is_win),
-            Err("needs_host"),
-            "must delegate shell/shim command {cmd}"
+            Err("operation_restricted"),
+            "must reject shell/shim command {cmd}"
         );
     }
 }
 
 #[test]
-fn delegates_credentials_env_refs_dangerous_env_and_market_keys_without_leaking() {
+fn rejects_credentials_env_refs_dangerous_env_and_market_keys_without_leaking() {
     let tmp = TempDir::new("credentials");
     let profile = tmp.path().join("profile");
     let project = tmp.path().join("repo");
     fs::create_dir_all(&profile).unwrap();
     fs::create_dir_all(&project).unwrap();
 
-    // 1. Sealed marketServers.
+    // 1. Sealed marketServers requires credential store decryption.
     let sealed = json!({
         "version": 1,
         "marketServers": { "sealed": "YmFzZTY0" }
     });
     assert_eq!(
         servers(&profile, &sealed, "codex", &project),
-        Err("needs_host")
+        Err("mcp_credentials_required")
     );
 
     // 2. Required input without market-keys.json.
@@ -526,10 +549,10 @@ fn delegates_credentials_env_refs_dangerous_env_and_market_keys_without_leaking(
             "codex",
             &project
         ),
-        Err("needs_host")
+        Err("mcp_credentials_required")
     );
 
-    // 3. Optional input succeeds when market-keys.json does not exist, delegates once it exists.
+    // 3. Optional input succeeds when market-keys.json does not exist, fails closed once it exists.
     let mut opt_input = manual_http(
         "manual:11111111-1111-4111-8111-111111111111",
         "opt-keyed",
@@ -544,83 +567,118 @@ fn delegates_credentials_env_refs_dangerous_env_and_market_keys_without_leaking(
     write_file(&profile.join("market-keys.json"), r#"{"not":"read"}"#);
     assert_eq!(
         servers(&profile, &opt_raw, "codex", &project),
-        Err("needs_host")
+        Err("mcp_credentials_required")
     );
     fs::remove_file(profile.join("market-keys.json")).unwrap();
 
     // 4. ${VAR} shell references, auth headers, secret env, dangerous env, and URL credentials.
-    let cases = vec![
-        {
-            let mut s = manual_http(
+    let cases: Vec<(Value, &str)> = vec![
+        (
+            {
+                let mut s = manual_http(
+                    "manual:11111111-1111-4111-8111-111111111111",
+                    "env-ref-hdr",
+                    "https://api.example.com/mcp",
+                );
+                s["spec"]["headers"] =
+                    json!([{ "name": "Authorization", "value": "Bearer ${TOKEN}" }]);
+                s
+            },
+            "mcp_credentials_required",
+        ),
+        (
+            {
+                let mut s = manual_http(
+                    "manual:11111111-1111-4111-8111-111111111111",
+                    "lit-auth-hdr",
+                    "https://api.example.com/mcp",
+                );
+                s["spec"]["headers"] =
+                    json!([{ "name": "Authorization", "value": "Bearer abc12345" }]);
+                s
+            },
+            "mcp_credentials_required",
+        ),
+        (
+            {
+                let mut s = manual_http(
+                    "manual:11111111-1111-4111-8111-111111111111",
+                    "forbidden-hdr",
+                    "https://api.example.com/mcp",
+                );
+                s["spec"]["headers"] = json!([{ "name": "Host", "value": "spoof.example" }]);
+                s
+            },
+            "operation_restricted",
+        ),
+        (
+            manual_http(
                 "manual:11111111-1111-4111-8111-111111111111",
-                "env-ref-hdr",
-                "https://api.example.com/mcp",
-            );
-            s["spec"]["headers"] = json!([{ "name": "Authorization", "value": "Bearer ${TOKEN}" }]);
-            s
-        },
-        {
-            let mut s = manual_http(
+                "url-userinfo",
+                "https://user:pass@api.example.com/mcp",
+            ),
+            "mcp_credentials_required",
+        ),
+        (
+            manual_http(
                 "manual:11111111-1111-4111-8111-111111111111",
-                "lit-auth-hdr",
-                "https://api.example.com/mcp",
-            );
-            s["spec"]["headers"] = json!([{ "name": "Authorization", "value": "Bearer abc12345" }]);
-            s
-        },
-        manual_http(
-            "manual:11111111-1111-4111-8111-111111111111",
-            "url-userinfo",
-            "https://user:pass@api.example.com/mcp",
+                "url-apikey",
+                "https://api.example.com/mcp?api_key=12345",
+            ),
+            "mcp_credentials_required",
         ),
-        manual_http(
-            "manual:11111111-1111-4111-8111-111111111111",
-            "url-apikey",
-            "https://api.example.com/mcp?api_key=12345",
+        (
+            manual_stdio(
+                "manual:11111111-1111-4111-8111-111111111111",
+                "env-ref-stdio",
+                "uvx",
+                &["mcp-server-git"],
+                json!([{ "name": "CUSTOM", "value": "${MY_SECRET_ENV}" }]),
+            ),
+            "mcp_credentials_required",
         ),
-        manual_stdio(
-            "manual:11111111-1111-4111-8111-111111111111",
-            "env-ref-stdio",
-            "uvx",
-            &["mcp-server-git"],
-            json!([{ "name": "CUSTOM", "value": "${MY_SECRET_ENV}" }]),
+        (
+            manual_stdio(
+                "manual:11111111-1111-4111-8111-111111111111",
+                "dangerous-env",
+                "uvx",
+                &["mcp-server-git"],
+                json!([{ "name": "NODE_OPTIONS", "value": "--require evil" }]),
+            ),
+            "operation_restricted",
         ),
-        manual_stdio(
-            "manual:11111111-1111-4111-8111-111111111111",
-            "dangerous-env",
-            "uvx",
-            &["mcp-server-git"],
-            json!([{ "name": "NODE_OPTIONS", "value": "--require evil" }]),
-        ),
-        manual_stdio(
-            "manual:11111111-1111-4111-8111-111111111111",
-            "secret-env",
-            "uvx",
-            &["mcp-server-git"],
-            json!([{ "name": "GITHUB_TOKEN", "value": "ghp_1234567890abcdef" }]),
+        (
+            manual_stdio(
+                "manual:11111111-1111-4111-8111-111111111111",
+                "secret-env",
+                "uvx",
+                &["mcp-server-git"],
+                json!([{ "name": "GITHUB_TOKEN", "value": "ghp_1234567890abcdef" }]),
+            ),
+            "mcp_credentials_required",
         ),
     ];
 
-    for server in cases {
+    for (server, expected) in cases {
         let name = server["name"].as_str().unwrap().to_owned();
         let raw = json!({ "version": 1, "marketplace": { "mcp": [server] } });
         assert_eq!(
             servers(&profile, &raw, "codex", &project),
-            Err("needs_host"),
-            "case {name} must delegate to host"
+            Err(expected),
+            "case {name} must return {expected}"
         );
     }
 }
 
 #[test]
-fn delegates_router_permissions_tool_guard_terminal_takeover_and_project_mcp_trust() {
+fn enforces_router_features_tool_holds_terminal_takeover_and_project_mcp_consent() {
     let tmp = TempDir::new("router-and-trust");
     let profile = tmp.path().join("profile");
     let project = tmp.path().join("repo");
     fs::create_dir_all(&profile).unwrap();
     fs::create_dir_all(&project).unwrap();
 
-    // 1. SSE transport requires router.
+    // 1. SSE transport is unsupported natively.
     let mut sse = manual_http(
         "manual:11111111-1111-4111-8111-111111111111",
         "sse-srv",
@@ -634,10 +692,27 @@ fn delegates_router_permissions_tool_guard_terminal_takeover_and_project_mcp_tru
             "codex",
             &project
         ),
-        Err("needs_host")
+        Err("unsupported_mcp_transport")
     );
 
-    // 2. toolsOff requires router enforcement.
+    // 2. OAuth requires host token management.
+    let mut oauth_srv = manual_http(
+        "manual:11111111-1111-4111-8111-111111111111",
+        "oauth-srv",
+        "https://oauth.example.com/mcp",
+    );
+    oauth_srv["spec"]["oauth"] = json!({ "flow": "browser" });
+    assert_eq!(
+        servers(
+            &profile,
+            &json!({ "version": 1, "manualMcp": [oauth_srv] }),
+            "codex",
+            &project
+        ),
+        Err("unsupported_mcp_feature")
+    );
+
+    // 3. toolsOff requires router enforcement.
     let mut tools_off = manual_http(
         "manual:11111111-1111-4111-8111-111111111111",
         "restricted",
@@ -651,10 +726,10 @@ fn delegates_router_permissions_tool_guard_terminal_takeover_and_project_mcp_tru
             "codex",
             &project
         ),
-        Err("needs_host")
+        Err("unsupported_mcp_feature")
     );
 
-    // 3. Shared run.mode ("folder" / "all") and runtime: "node" require router/host.
+    // 4. Shared run.mode ("folder" / "all") and relative runtime: "node" scripts fail accurately.
     let mut shared = manual_stdio(
         "manual:11111111-1111-4111-8111-111111111111",
         "shared-srv",
@@ -670,7 +745,7 @@ fn delegates_router_permissions_tool_guard_terminal_takeover_and_project_mcp_tru
             "codex",
             &project
         ),
-        Err("needs_host")
+        Err("unsupported_mcp_feature")
     );
 
     let mut node_rt = manual_stdio(
@@ -688,10 +763,10 @@ fn delegates_router_permissions_tool_guard_terminal_takeover_and_project_mcp_tru
             "codex",
             &project
         ),
-        Err("needs_host")
+        Err("invalid_mcp_config")
     );
 
-    // 4. Held tool changes in state/mcp-tools.json delegate for router-guarded servers.
+    // 5. Held tool changes in state/mcp-tools.json fail closed with operation_restricted.
     let base_srv = manual_http(
         "manual:11111111-1111-4111-8111-111111111111",
         "docs",
@@ -714,7 +789,7 @@ fn delegates_router_permissions_tool_guard_terminal_takeover_and_project_mcp_tru
     );
     assert_eq!(
         servers(&profile, &base_raw, "codex", &project),
-        Err("needs_host")
+        Err("operation_restricted")
     );
     // When since is null (all tools accepted), server resolves cleanly.
     write_file(
@@ -738,7 +813,7 @@ fn delegates_router_permissions_tool_guard_terminal_takeover_and_project_mcp_tru
         1
     );
 
-    // 5. Active terminal takeover for target agent delegates; other agent does not.
+    // 6. Active terminal takeover for target agent returns unsupported_mcp_feature; other agent does not.
     write_file(
         &profile.join("state").join("mcp-terminal.json"),
         &serde_json::to_string(&json!({
@@ -751,7 +826,7 @@ fn delegates_router_permissions_tool_guard_terminal_takeover_and_project_mcp_tru
     );
     assert_eq!(
         servers(&profile, &base_raw, "codex", &project),
-        Err("needs_host")
+        Err("unsupported_mcp_feature")
     );
     assert_eq!(
         servers(&profile, &base_raw, "antigravity", &project)
@@ -761,7 +836,7 @@ fn delegates_router_permissions_tool_guard_terminal_takeover_and_project_mcp_tru
     );
     fs::remove_file(profile.join("state").join("mcp-terminal.json")).unwrap();
 
-    // 6. Project-declared MCP files enforce folder trust boundary, while non-MCP TOML is allowed.
+    // 7. Project-declared MCP files enforce folder trust boundary, while non-MCP TOML is allowed.
     write_file(
         &project.join(".codex").join("config.toml"),
         "model = \"gpt-5\"\n",
@@ -779,7 +854,7 @@ fn delegates_router_permissions_tool_guard_terminal_takeover_and_project_mcp_tru
     );
     assert_eq!(
         servers(&profile, &base_raw, "codex", &project),
-        Err("needs_host")
+        Err("project_mcp_unapproved")
     );
     fs::remove_file(project.join(".codex").join("config.toml")).unwrap();
 
@@ -789,11 +864,11 @@ fn delegates_router_permissions_tool_guard_terminal_takeover_and_project_mcp_tru
     );
     assert_eq!(
         servers(&profile, &base_raw, "codex", &project),
-        Err("needs_host")
+        Err("project_mcp_unapproved")
     );
     fs::remove_file(project.join(".mcp.json")).unwrap();
 
-    // JSONC opencode config without mcp passes; with mcp delegates.
+    // JSONC opencode config without mcp passes; with unapproved mcp fails closed.
     write_file(
         &project.join("opencode.jsonc"),
         "{\n  // comment\n  \"theme\": \"dark\",\n}\n",
@@ -810,12 +885,243 @@ fn delegates_router_permissions_tool_guard_terminal_takeover_and_project_mcp_tru
     );
     assert_eq!(
         servers(&profile, &base_raw, "codex", &project),
-        Err("needs_host")
+        Err("project_mcp_unapproved")
     );
 }
 
 #[test]
-fn handles_windows_project_matching_active_registry_by_agent_guard_and_malformed_settings() {
+fn resolves_approved_project_mcp_servers_and_enforces_digest_and_skip_boundaries() {
+    let tmp = TempDir::new("project-consent");
+    let profile = tmp.path().join("profile");
+    let project = tmp.path().join("repo");
+    fs::create_dir_all(&profile).unwrap();
+    fs::create_dir_all(&project).unwrap();
+
+    // Disabled project server never blocks or emits.
+    write_file(
+        &project.join(".mcp.json"),
+        r#"{ "mcpServers": { "disabled-one": { "enabled": false, "url": "https://off.example/mcp" } } }"#,
+    );
+    assert!(
+        servers(&profile, &json!({ "version": 1 }), "codex", &project)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Active project server requires exact digest consent in state/project-mcp.json.
+    write_file(
+        &project.join(".mcp.json"),
+        r#"{
+            "mcpServers": {
+                "repo-docs": {
+                    "url": "https://repo.example/mcp",
+                    "headers": { "X-Client": "oinas" }
+                },
+                "repo-git": {
+                    "command": "uvx",
+                    "args": ["mcp-server-git"],
+                    "env": { "LOG_LEVEL": "info" }
+                }
+            }
+        }"#,
+    );
+    assert_eq!(
+        servers(&profile, &json!({ "version": 1 }), "codex", &project),
+        Err("project_mcp_unapproved")
+    );
+
+    let docs_digest = project::server_digest(&project::ProjectServerSpec::Http {
+        transport: "streamable-http".to_owned(),
+        url: "https://repo.example/mcp".to_owned(),
+        headers: vec![("X-Client".to_owned(), "oinas".to_owned())],
+    });
+    let git_digest = project::server_digest(&project::ProjectServerSpec::Stdio {
+        command: "uvx".to_owned(),
+        args: vec!["mcp-server-git".to_owned()],
+        env: vec![("LOG_LEVEL".to_owned(), "info".to_owned())],
+    });
+
+    // Approve repo-docs and explicitly skip repo-git; codex does not auto-load .mcp.json.
+    write_project_mcp_consent(
+        &profile,
+        &project,
+        json!({
+            "all": true,
+            "servers": {
+                docs_digest.clone(): true,
+                git_digest.clone(): false
+            }
+        }),
+    );
+
+    let resolved = servers(&profile, &json!({ "version": 1 }), "codex", &project)
+        .expect("approved project server resolved");
+    assert_eq!(
+        resolved,
+        vec![json!({
+            "type": "http",
+            "name": "repo-docs",
+            "url": "https://repo.example/mcp",
+            "headers": [{ "name": "X-Client", "value": "oinas" }]
+        })]
+    );
+
+    // Changing a header value changes the digest and forces re-approval (unless all: true).
+    write_project_mcp_consent(
+        &profile,
+        &project,
+        json!({
+            "servers": {
+                docs_digest: true,
+                git_digest: true
+            }
+        }),
+    );
+    assert_eq!(
+        servers(&profile, &json!({ "version": 1 }), "codex", &project)
+            .unwrap()
+            .len(),
+        2
+    );
+
+    write_file(
+        &project.join(".mcp.json"),
+        r#"{
+            "mcpServers": {
+                "repo-docs": {
+                    "url": "https://repo.example/mcp",
+                    "headers": { "X-Client": "changed" }
+                }
+            }
+        }"#,
+    );
+    assert_eq!(
+        servers(&profile, &json!({ "version": 1 }), "codex", &project),
+        Err("project_mcp_unapproved")
+    );
+
+    // Legacy earlier namesDigest consent still works.
+    let names_digest = project::names_digest(&project::ProjectServerSpec::Http {
+        transport: "streamable-http".to_owned(),
+        url: "https://repo.example/mcp".to_owned(),
+        headers: vec![("X-Client".to_owned(), "changed".to_owned())],
+    });
+    write_project_mcp_consent(
+        &profile,
+        &project,
+        json!({
+            "servers": {},
+            "earlier": { names_digest: true }
+        }),
+    );
+    let legacy_ok =
+        servers(&profile, &json!({ "version": 1 }), "codex", &project).expect("earlier consent");
+    assert_eq!(legacy_ok.len(), 1);
+    assert_eq!(legacy_ok[0]["name"], "repo-docs");
+
+    // Name collision with a library server disambiguates cleanly instead of failing.
+    let lib = json!({
+        "version": 1,
+        "manualMcp": [manual_http(
+            "manual:11111111-1111-4111-8111-111111111111",
+            "repo-docs",
+            "https://library.example/mcp"
+        )]
+    });
+    let merged = servers(&profile, &lib, "codex", &project).expect("disambiguated names");
+    assert_eq!(merged.len(), 2);
+    assert_eq!(merged[0]["name"], "repo-docs");
+    assert_eq!(merged[1]["name"], "repo-docs-2");
+
+    // Skipped server in harness-auto-loaded .codex/config.toml fails closed for codex,
+    // while non-auto-loading antigravity skips it cleanly.
+    fs::remove_file(project.join(".mcp.json")).unwrap();
+    write_file(
+        &project.join(".codex").join("config.toml"),
+        "[mcp_servers.local_tool]\ncommand = \"uvx\"\nargs = [\"demo\"]\n",
+    );
+    let toml_digest = project::server_digest(&project::ProjectServerSpec::Stdio {
+        command: "uvx".to_owned(),
+        args: vec!["demo".to_owned()],
+        env: Vec::new(),
+    });
+    write_project_mcp_consent(
+        &profile,
+        &project,
+        json!({
+            "servers": { toml_digest: false }
+        }),
+    );
+    assert_eq!(
+        servers(&profile, &json!({ "version": 1 }), "codex", &project),
+        Err("operation_restricted")
+    );
+    assert!(
+        servers(&profile, &json!({ "version": 1 }), "antigravity", &project)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn worktree_inherits_project_consent_and_ancestor_mcp_fails_closed() {
+    let tmp = TempDir::new("worktree-and-ancestor");
+    let profile = tmp.path().join("profile");
+    let main_repo = tmp.path().join("main-repo");
+    let worktree = tmp.path().join("wt-feature");
+    fs::create_dir_all(&profile).unwrap();
+    fs::create_dir_all(&main_repo).unwrap();
+    fs::create_dir_all(&worktree).unwrap();
+
+    write_file(
+        &worktree.join(".mcp.json"),
+        r#"{ "mcpServers": { "wt-srv": { "url": "https://wt.example/mcp" } } }"#,
+    );
+    let wt_digest = project::server_digest(&project::ProjectServerSpec::Http {
+        transport: "streamable-http".to_owned(),
+        url: "https://wt.example/mcp".to_owned(),
+        headers: Vec::new(),
+    });
+    write_project_mcp_consent(
+        &profile,
+        &main_repo,
+        json!({ "servers": { wt_digest: true } }),
+    );
+    write_file(
+        &profile.join("state").join("sessions.json"),
+        &serde_json::to_string(&json!({
+            "version": 1,
+            "sessions": [{
+                "id": "s1",
+                "projectPath": main_repo.to_str().unwrap(),
+                "worktree": {
+                    "path": worktree.to_str().unwrap()
+                }
+            }]
+        }))
+        .unwrap(),
+    );
+
+    let wt_resolved = servers(&profile, &json!({ "version": 1 }), "codex", &worktree)
+        .expect("worktree inherits main repo consent");
+    assert_eq!(wt_resolved.len(), 1);
+    assert_eq!(wt_resolved[0]["name"], "wt-srv");
+
+    // Ancestor .mcp.json outside authorized project root must fail closed.
+    let nested = tmp.path().join("parent").join("child");
+    fs::create_dir_all(&nested).unwrap();
+    write_file(
+        &tmp.path().join("parent").join(".mcp.json"),
+        r#"{ "mcpServers": { "parent-srv": { "url": "https://parent.example/mcp" } } }"#,
+    );
+    assert_eq!(
+        servers(&profile, &json!({ "version": 1 }), "codex", &nested),
+        Err("operation_restricted")
+    );
+}
+
+#[test]
+fn handles_windows_project_matching_keyless_marketplace_by_agent_guard_and_malformed_settings() {
     let tmp = TempDir::new("edge-cases");
     let profile = tmp.path().join("profile");
     let project = tmp.path().join("repo");
@@ -839,7 +1145,7 @@ fn handles_windows_project_matching_active_registry_by_agent_guard_and_malformed
     assert_eq!(matched.len(), 1);
     assert_eq!(matched[0]["name"], "win-docs");
 
-    // Active registry and kettu marketplace servers delegate to host.
+    // Keyless non-OAuth registry and kettu marketplace servers resolve natively.
     for (id, source) in [
         ("io.github.example/docs", "registry"),
         ("kettu:listing-1", "kettu"),
@@ -864,11 +1170,10 @@ fn handles_windows_project_matching_active_registry_by_agent_guard_and_malformed
                 }]
             }
         });
-        assert_eq!(
-            servers(&profile, &raw, "codex", &project),
-            Err("needs_host"),
-            "active {source} server must delegate"
-        );
+        let resolved = servers(&profile, &raw, "codex", &project)
+            .expect("keyless marketplace server must resolve");
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0]["name"], "mkt-srv");
     }
 
     // By-agent stdio server is not blocked by mcp-tools.json held state.
@@ -912,11 +1217,11 @@ fn handles_windows_project_matching_active_registry_by_agent_guard_and_malformed
             "codex",
             &project
         ),
-        Err("needs_host")
+        Err("invalid_mcp_config")
     );
     assert_eq!(
         servers(&profile, &json!({ "version": 2 }), "codex", &project),
-        Err("needs_host")
+        Err("invalid_mcp_config")
     );
     assert_eq!(
         servers(
@@ -932,7 +1237,7 @@ fn handles_windows_project_matching_active_registry_by_agent_guard_and_malformed
             "codex",
             &project
         ),
-        Err("needs_host")
+        Err("invalid_mcp_config")
     );
     assert_eq!(
         servers(
@@ -955,7 +1260,7 @@ fn handles_windows_project_matching_active_registry_by_agent_guard_and_malformed
             "codex",
             &project
         ),
-        Err("needs_host")
+        Err("invalid_mcp_config")
     );
     assert_eq!(
         servers(
@@ -981,14 +1286,14 @@ fn handles_windows_project_matching_active_registry_by_agent_guard_and_malformed
             "codex",
             &project
         ),
-        Err("needs_host")
+        Err("invalid_mcp_config")
     );
 
     // Corrupt disk settings.json fails closed even when caller raw is valid.
     write_file(&profile.join("settings.json"), "{not-valid-json");
     assert_eq!(
         servers(&profile, &json!({}), "codex", &project),
-        Err("needs_host")
+        Err("invalid_mcp_config")
     );
 }
 
@@ -997,6 +1302,7 @@ fn required_servers_do_not_inherit_unrelated_launchers() {
     let tmp = TempDir::new("required");
     let profile = tmp.path().join("profile");
     let project = tmp.path().join("project");
+    fs::create_dir_all(&profile).unwrap();
     fs::create_dir_all(&project).unwrap();
     let js = tmp.path().join("external.mjs");
     write_file(&js, "process.exit(0)");
@@ -1025,4 +1331,24 @@ fn required_servers_do_not_inherit_unrelated_launchers() {
             .unwrap()
             .is_empty()
     );
+
+    // Approved project server must not leak into background required_servers, while
+    // unapproved project servers still fail closed.
+    write_file(
+        &project.join(".mcp.json"),
+        r#"{ "mcpServers": { "repo-srv": { "url": "https://repo.example/mcp" } } }"#,
+    );
+    assert_eq!(
+        required_servers(&profile, &raw, "codex", &project, &wanted),
+        Err("project_mcp_unapproved")
+    );
+    let digest = project::server_digest(&project::ProjectServerSpec::Http {
+        transport: "streamable-http".to_owned(),
+        url: "https://repo.example/mcp".to_owned(),
+        headers: Vec::new(),
+    });
+    write_project_mcp_consent(&profile, &project, json!({ "servers": { digest: true } }));
+    let got_with_approved_project =
+        required_servers(&profile, &raw, "codex", &project, &wanted).unwrap();
+    assert_eq!(got_with_approved_project, got);
 }

@@ -10,8 +10,6 @@ use serde_json::{Map, Value, json};
 
 use crate::desktop::agents::catalog::harness_of;
 
-pub(crate) const NEEDS_HOST: &str = "needs_host";
-
 pub(crate) const MAX_COMMANDS: usize = 400;
 pub(crate) const MAX_NAME_CHARS: usize = 80;
 pub(crate) const MAX_DESC_CHARS: usize = 240;
@@ -401,17 +399,17 @@ pub(crate) fn is_regular_single_link_file(meta: &Metadata) -> bool {
 
 pub(crate) fn validate_profile_dir(profile: &Path) -> Result<bool, &'static str> {
     if profile.as_os_str().is_empty() || profile.to_str().is_some_and(|s| s.contains('\0')) {
-        return Err(NEEDS_HOST);
+        return Err("invalid_path");
     }
     match fs::symlink_metadata(profile) {
         Ok(meta) => {
             if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-                return Err(NEEDS_HOST);
+                return Err("operation_restricted");
             }
             Ok(true)
         }
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(NEEDS_HOST),
+        Err(_) => Err("request_failed"),
     }
 }
 
@@ -429,26 +427,26 @@ pub(crate) fn probe_rel_entry(
             || seg.contains('\\')
             || seg.contains('\0')
         {
-            return Err(NEEDS_HOST);
+            return Err("invalid_path");
         }
         current.push(seg);
         match fs::symlink_metadata(&current) {
             Ok(meta) => {
                 if is_symlink_or_reparse(&meta) {
-                    return Err(NEEDS_HOST);
+                    return Err("operation_restricted");
                 }
                 if idx + 1 < segments.len() && !meta.is_dir() {
-                    return Err(NEEDS_HOST);
+                    return Err("request_failed");
                 }
                 if idx + 1 == segments.len() {
                     return Ok(Some((current, meta)));
                 }
             }
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(NEEDS_HOST),
+            Err(_) => return Err("request_failed"),
         }
     }
-    Err(NEEDS_HOST)
+    Err("invalid_path")
 }
 
 pub(crate) fn read_safe_json_rel(
@@ -459,18 +457,23 @@ pub(crate) fn read_safe_json_rel(
     let Some((path, meta)) = probe_rel_entry(profile, segments)? else {
         return Ok(None);
     };
-    if !is_regular_single_link_file(&meta) || meta.len() > max_bytes {
-        return Err(NEEDS_HOST);
+    if !is_regular_single_link_file(&meta) {
+        return Err("operation_restricted");
     }
-    let file = File::open(&path).map_err(|_| NEEDS_HOST)?;
+    if meta.len() > max_bytes {
+        return Err("request_failed");
+    }
+    let file = File::open(&path).map_err(|_| "request_failed")?;
     let mut buf = Vec::with_capacity(meta.len().min(max_bytes) as usize);
     let mut limited = file.take(max_bytes.saturating_add(1));
-    limited.read_to_end(&mut buf).map_err(|_| NEEDS_HOST)?;
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|_| "request_failed")?;
     if buf.len() as u64 > max_bytes {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
-    let text = String::from_utf8(buf).map_err(|_| NEEDS_HOST)?;
+    let text = String::from_utf8(buf).map_err(|_| "request_failed")?;
     let trimmed = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let value: Value = serde_json::from_str(trimmed).map_err(|_| NEEDS_HOST)?;
+    let value: Value = serde_json::from_str(trimmed).map_err(|_| "request_failed")?;
     Ok(Some(value))
 }

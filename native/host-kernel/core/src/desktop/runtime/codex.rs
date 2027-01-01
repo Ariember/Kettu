@@ -40,9 +40,26 @@ const ERR_RESOURCE_NOT_FOUND: i64 = -32002;
 const ERR_METHOD_NOT_FOUND: i64 = -32601;
 
 /// Strict safe preflight deciding whether `run` can handle `turn` natively.
-/// Unsupported cases return `false` so the caller delegates before spawning.
+/// The caller validates mode, payload and process arguments before spawning.
 pub(super) fn supports(turn: &Turn) -> bool {
     config::supports_turn(turn)
+}
+
+pub(super) fn validate(turn: &Turn) -> DriverResult<()> {
+    if config::is_codex_slash_command(&turn.text) {
+        return Err("unsupported_command");
+    }
+    if turn
+        .mode
+        .as_deref()
+        .is_some_and(|mode| config::mode_of(mode).is_none())
+    {
+        return Err("unsupported_mode");
+    }
+    if config::build_mcp_servers(&turn.mcp_servers).is_none() {
+        return Err("invalid_mcp_server");
+    }
+    supports(turn).then_some(()).ok_or("invalid_turn")
 }
 
 /// Drives one Codex `app-server` turn over `channel`.
@@ -57,16 +74,14 @@ pub(super) fn run_after(
     channel: &mut dyn Channel,
     previous: Option<&str>,
 ) -> DriverResult<Outcome> {
-    if !supports(turn) {
-        return Err("needs_host");
-    }
+    validate(turn)?;
 
-    let cwd = turn.cwd.to_str().ok_or("needs_host")?;
+    let cwd = turn.cwd.to_str().ok_or("invalid_project_path")?;
     let mode = match turn.mode.as_deref() {
-        Some(raw) => Some(config::mode_of(raw).ok_or("needs_host")?),
+        Some(raw) => Some(config::mode_of(raw).ok_or("unsupported_mode")?),
         None => None,
     };
-    let mcp = config::build_mcp_servers(&turn.mcp_servers).ok_or("needs_host")?;
+    let mcp = config::build_mcp_servers(&turn.mcp_servers).ok_or("invalid_mcp_server")?;
     let mut state = DriverState::new(mcp.dynamic_names.clone());
 
     // 1. Initialize handshake & minimum Codex CLI version floor check.
@@ -186,6 +201,16 @@ pub(super) fn run_after(
         {
             return Err("invalid_response");
         }
+    }
+    if turn.provider.is_none()
+        && [
+            &thread_result["modelProvider"],
+            &thread_result["thread"]["modelProvider"],
+        ]
+        .iter()
+        .any(|v| v.as_str().is_some_and(|id| id.trim().starts_with("kettu_")))
+    {
+        return Err("provider_mismatch");
     }
     let thread_id = thread_result
         .get("thread")
@@ -1048,6 +1073,7 @@ mod tests {
             text: "Explain main.rs".to_owned(),
             images: Vec::new(),
             files: Vec::new(),
+            environment: Default::default(),
             provider: None,
             mcp_servers: Vec::new(),
         }
@@ -1156,11 +1182,11 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_turn_returns_needs_host_without_sending_any_frame() {
+    fn unsupported_command_is_rejected_without_sending_any_frame() {
         let mut turn = base_turn();
         turn.text = "/status".to_owned();
         let mut ch = ScriptedChannel::new(Vec::new());
-        assert_eq!(run(&turn, &mut ch), Err("needs_host"));
+        assert_eq!(run(&turn, &mut ch), Err("unsupported_command"));
         assert!(ch.sent.is_empty());
         assert!(ch.events.is_empty());
     }

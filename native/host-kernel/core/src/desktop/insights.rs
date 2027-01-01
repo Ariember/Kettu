@@ -13,7 +13,7 @@
 //! - `contextEstimates` (live Codex / Antigravity skill & MCP definition token estimates)
 
 mod context_estimates;
-mod light;
+pub(crate) mod light;
 mod model_requests;
 mod project;
 mod store;
@@ -32,8 +32,9 @@ pub use light::ThoughtTranslationOutcome;
 
 use context_estimates::estimate_context;
 use light::{
-    PreparedLightPlan, SUMMARY_RETRY_MS, prepare_light_plan, run_prepared_outline_titles,
-    run_prepared_translate_thought, summary_prompt, thought_translation_prompt,
+    PreparedLightPlan, SUMMARY_CHARS, SUMMARY_RETRY_MS, prepare_light_plan,
+    run_prepared_outline_titles, run_prepared_translate_thought, summary_prompt,
+    thought_translation_prompt,
 };
 use model_requests::read_overview;
 use project::{
@@ -43,12 +44,13 @@ use project::{
 };
 use store::{
     SessionCatalog, find_entry_id_by_anchor, inspect_schema, is_fake_agent, open_threads_readonly,
-    read_entry, read_latest_page, read_outline, read_outputs, read_page_window, read_usages,
-    set_outline_titles, signed_in_account_id, validate_profile_root,
+    read_entry, read_latest_page, read_outline, read_outputs, read_page_window, read_session_model,
+    read_thread_stats_overview, read_usages, set_outline_titles, signed_in_account_id,
+    validate_profile_root,
 };
 use text::{
     THOUGHT_TRANSLATE_MAX_CHARS, message_anchor, parse_anchor, parse_entry_id, parse_handle,
-    parse_language, parse_session_id, safe_line,
+    parse_language, parse_session_id, safe_block, safe_line,
 };
 
 const MAX_USAGES_HANDLES: usize = 100;
@@ -190,39 +192,26 @@ pub struct SlowInsightWork {
 
 impl SlowInsightWork {
     /// Executes the prepared lightweight-model turn off the broker thread.
-    pub fn run(&self, cancel: &Arc<AtomicBool>) -> SlowInsightOutput {
-        match &self.kind {
+    pub fn run(self, cancel: &Arc<AtomicBool>) -> SlowInsightOutput {
+        match self.kind {
             SlowInsightWorkKind::OutlineTitles {
                 plan,
                 asked,
                 prompt,
             } => SlowInsightOutput::OutlineTitles(run_prepared_outline_titles(
-                plan, asked, prompt, cancel, false,
+                plan, &asked, &prompt, cancel,
             )),
             SlowInsightWorkKind::TranslateThought { plan, prompt } => {
                 SlowInsightOutput::TranslateThought(run_prepared_translate_thought(
-                    plan, prompt, cancel, false,
+                    plan, &prompt, cancel,
                 ))
             }
         }
     }
 
-    fn run_sync(&self) -> SlowInsightOutput {
+    fn run_sync(self) -> SlowInsightOutput {
         let cancel = Arc::new(AtomicBool::new(false));
-        match &self.kind {
-            SlowInsightWorkKind::OutlineTitles {
-                plan,
-                asked,
-                prompt,
-            } => SlowInsightOutput::OutlineTitles(run_prepared_outline_titles(
-                plan, asked, prompt, &cancel, true,
-            )),
-            SlowInsightWorkKind::TranslateThought { plan, prompt } => {
-                SlowInsightOutput::TranslateThought(run_prepared_translate_thought(
-                    plan, prompt, &cancel, true,
-                ))
-            }
-        }
+        self.run(&cancel)
     }
 }
 
@@ -662,13 +651,20 @@ impl InsightsState {
         handle: Option<&str>,
     ) -> Result<Value, &'static str> {
         let target = self.resolve_target(ctx, catalog, handle, true)?;
-        let raw = match catalog.sessions.get(&target.id) {
-            Some(record) => {
-                let parent_acp = catalog.root_parent_acp_id(record);
-                read_overview(record, parent_acp)?
+        let record = catalog.sessions.get(&target.id);
+        let mut raw = match record {
+            Some(rec) => {
+                let parent_acp = catalog.root_parent_acp_id(rec);
+                read_overview(rec, parent_acp)?
             }
             None => None,
         };
+        if raw.is_none()
+            && let Some(conn) = open_threads_readonly(ctx.profile)?
+        {
+            let schema = inspect_schema(&conn)?;
+            raw = read_thread_stats_overview(&conn, schema, &target.id, record)?;
+        }
         let overview = project_overview(raw.as_ref())?;
         Ok(json!({
             "action": "modelRequestsOverview",
@@ -909,14 +905,19 @@ impl InsightsState {
             }
         };
 
-        let _ = set_outline_titles(profile, session_id, &generated);
-
-        let mut wire_titles = Vec::with_capacity(generated.len().min(MAX_OUTLINE_ENTRIES));
+        let mut sanitized: Vec<(u64, String)> =
+            Vec::with_capacity(generated.len().min(MAX_OUTLINE_ENTRIES));
         for (pos, raw_title) in generated.into_iter().take(MAX_OUTLINE_ENTRIES) {
             let clean = safe_line(&raw_title, MAX_TITLE_CHARS);
-            if clean.is_empty() {
-                continue;
+            if !clean.is_empty() {
+                sanitized.push((pos, clean));
             }
+        }
+
+        let _ = set_outline_titles(profile, session_id, &sanitized);
+
+        let mut wire_titles = Vec::with_capacity(sanitized.len());
+        for (pos, clean) in sanitized {
             let anchor = pos_anchors
                 .get(&pos)
                 .cloned()
@@ -961,11 +962,6 @@ impl InsightsState {
                 Ok(outcome)
             }
             Err(err) => {
-                let err = if err == "needs_host" {
-                    "agent_unavailable"
-                } else {
-                    err
-                };
                 if record_auto_failure {
                     self.thought_auto_failed.insert_bounded(
                         cache_key.to_owned(),
@@ -1052,7 +1048,10 @@ impl InsightsState {
                 pos_anchors.insert(row.pos, anchor);
             }
             if row.title.is_none() && !row.body.trim().is_empty() {
-                untitled.push((row.pos, row.body.clone()));
+                let redacted = safe_block(&row.body, SUMMARY_CHARS).0;
+                if !redacted.trim().is_empty() {
+                    untitled.push((row.pos, redacted));
+                }
             }
         }
         if untitled.is_empty() {
@@ -1077,13 +1076,11 @@ impl InsightsState {
             ctx.raw_settings,
             agent_id,
             model,
-            record.is_some_and(|r| r.has_provider),
+            record.and_then(|r| r.provider.as_ref()),
             false,
-        );
+            &prompt,
+        )?;
         if plan.candidates.is_empty() {
-            if plan.saw_needs_host {
-                return Err("needs_host");
-            }
             self.summary_failed_at.insert(target.id.clone(), ctx.now_ms);
             return Ok(PreparedSlowInsight::Immediate(json!({
                 "action": "outlineTitles",
@@ -1125,9 +1122,6 @@ impl InsightsState {
                 let SlowInsightOutput::OutlineTitles(res) = work.run_sync() else {
                     return Err("request_failed");
                 };
-                if matches!(res, Err("needs_host")) {
-                    return Err("needs_host");
-                }
                 Ok(self.commit_outline_titles(
                     ctx.profile,
                     &meta.session_id,
@@ -1161,11 +1155,13 @@ impl InsightsState {
         let had_catalog_record = record.is_some();
         let is_live = (ctx.is_live_session)(&target.id);
 
+        let mut stored_session_model: Option<String> = None;
         let text = match provided_text {
             Some(t) => t.to_owned(),
             None => {
                 let conn = open_threads_readonly(ctx.profile)?.ok_or("not_found")?;
                 let schema = inspect_schema(&conn)?;
+                stored_session_model = read_session_model(&conn, &target.id, record)?;
                 let entry = read_entry(&conn, schema, &target.id, record, &resolved_id, is_live)?
                     .ok_or("not_found")?;
                 let obj = entry.as_object().ok_or("invalid_entry")?;
@@ -1217,32 +1213,42 @@ impl InsightsState {
             return Err(err);
         }
 
+        let redacted_text = safe_block(&text, THOUGHT_TRANSLATE_MAX_CHARS).0;
+        if redacted_text.trim().is_empty() {
+            return Err("empty_text");
+        }
+        let prompt = thought_translation_prompt(&redacted_text, &language);
+
+        if stored_session_model.is_none()
+            && record.and_then(|r| r.model_override.as_deref()).is_none()
+            && let Some(conn) = open_threads_readonly(ctx.profile)?
+        {
+            stored_session_model = read_session_model(&conn, &target.id, record)?;
+        }
+
         let agent_id = record.map(|r| r.agent_id.as_str());
-        let model = record.and_then(|r| r.model_override.as_deref());
+        let model = stored_session_model
+            .as_deref()
+            .or_else(|| record.and_then(|r| r.model_override.as_deref()));
         let plan = prepare_light_plan(
             ctx.profile,
             ctx.registered_settings,
             ctx.raw_settings,
             agent_id,
             model,
-            record.is_some_and(|r| r.has_provider),
+            record.and_then(|r| r.provider.as_ref()),
             true,
-        );
+            &prompt,
+        )?;
         if plan.candidates.is_empty() {
-            if plan.saw_needs_host {
-                return Err("needs_host");
-            }
+            let err = plan.unavailable_error;
             if auto {
-                self.thought_auto_failed.insert_bounded(
-                    cache_key,
-                    "agent_unavailable",
-                    MAX_THOUGHT_CACHE,
-                );
+                self.thought_auto_failed
+                    .insert_bounded(cache_key, err, MAX_THOUGHT_CACHE);
             }
-            return Err("agent_unavailable");
+            return Err(err);
         }
 
-        let prompt = thought_translation_prompt(&text, &language);
         Ok(PreparedSlowInsight::Run {
             meta: SlowInsightMeta {
                 session_id: target.id,
@@ -1301,9 +1307,6 @@ impl InsightsState {
                 let SlowInsightOutput::TranslateThought(res) = work.run_sync() else {
                     return Err("request_failed");
                 };
-                if matches!(res, Err("needs_host")) {
-                    return Err("needs_host");
-                }
                 let outcome = self.commit_translate_thought(&cache_key, auto, res)?;
                 Ok(Self::format_translate_thought_reply(
                     &meta.handle,
@@ -2346,6 +2349,225 @@ mod tests {
         assert_eq!(
             InsightsState::verify_session_catalog(dir.path(), "s-deleted", true),
             Err("conflict")
+        );
+    }
+
+    #[test]
+    fn model_requests_overview_falls_back_to_persisted_thread_stats_only_when_present() {
+        let dir = seed_profile();
+        let raw = json!({});
+        let active = vec![
+            ("s-1".to_owned(), "h-1".to_owned()),
+            ("s-oc".to_owned(), "h-oc".to_owned()),
+            ("s-empty".to_owned(), "h-empty".to_owned()),
+        ];
+        let archived = |_: &str| None;
+        let not_live = |_: &str| false;
+        let ctx = make_ctx(dir.path(), &raw, &active, &archived, &not_live);
+        let mut state = InsightsState::default();
+
+        // Codex session with no rollout file on disk falls back to persisted threads.db stats.
+        let codex_ov = state
+            .handle(
+                &ctx,
+                &json!({ "action": "modelRequestsOverview", "handle": "h-1" }),
+            )
+            .unwrap();
+        assert_eq!(codex_ov["available"], true);
+        assert_eq!(codex_ov["overview"]["source"], "codex");
+        assert_eq!(codex_ov["overview"]["requests"], 1);
+        assert_eq!(codex_ov["overview"]["turnCount"], 1);
+        assert_eq!(codex_ov["overview"]["costUsd"], 0.12);
+        assert_eq!(codex_ov["overview"]["tokens"]["input"], 700);
+        assert_eq!(codex_ov["overview"]["tokens"]["output"], 300);
+        assert_eq!(codex_ov["overview"]["tokens"]["reasoning"], 50);
+
+        // OpenCode session uses estimated USD cost from turn_end when reported cost is 0.
+        let oc_ov = state
+            .handle(
+                &ctx,
+                &json!({ "action": "modelRequestsOverview", "handle": "h-oc" }),
+            )
+            .unwrap();
+        assert_eq!(oc_ov["available"], true);
+        assert_eq!(oc_ov["overview"]["source"], "opencode");
+        assert_eq!(oc_ov["overview"]["costUsd"], 0.05);
+        assert_eq!(oc_ov["overview"]["turnCount"], 1);
+
+        // Session with no persisted thread rows stays unavailable rather than inventing stats.
+        let empty_ov = state
+            .handle(
+                &ctx,
+                &json!({ "action": "modelRequestsOverview", "handle": "h-empty" }),
+            )
+            .unwrap();
+        assert_eq!(empty_ov["available"], false);
+        assert_eq!(empty_ov["overview"], Value::Null);
+    }
+
+    #[test]
+    fn outline_title_commit_redacts_secrets_before_sqlite_persistence() {
+        let dir = seed_profile();
+        let mut state = InsightsState::default();
+        let mut pos_anchors = HashMap::new();
+        pos_anchors.insert(0, message_anchor("s-1", "u-1"));
+
+        let reply = state.commit_outline_titles(
+            dir.path(),
+            "s-1",
+            "h-1",
+            &pos_anchors,
+            Ok(vec![(0, "Rotate sk-abcdef1234567890abcd key".to_owned())]),
+            1_700_000_100_000,
+        );
+        let wire_title = reply["titles"][0]["title"].as_str().unwrap();
+        assert!(!wire_title.contains("sk-abcdef"));
+        assert!(wire_title.contains("<redacted>"));
+
+        let db = Connection::open(dir.path().join("state").join("threads.db")).unwrap();
+        let persisted: String = db
+            .query_row(
+                "SELECT title FROM outline_titles WHERE session_id = 's-1' AND pos = 0",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!persisted.contains("sk-abcdef"));
+        assert!(persisted.contains("<redacted>"));
+    }
+
+    #[test]
+    fn slow_light_analysis_surfaces_explicit_errors_and_prepares_configured_agents() {
+        let dir = seed_profile();
+        // Remove stored title so outlineTitles has an untitled entry to summarize.
+        let db = Connection::open(dir.path().join("state").join("threads.db")).unwrap();
+        db.execute("DELETE FROM outline_titles WHERE session_id = 's-1'", [])
+            .unwrap();
+        drop(db);
+
+        let no_agents = json!({ "version": 1, "agentRegistrationVersion": 1, "agents": {} });
+        let active = vec![("s-1".to_owned(), "h-1".to_owned())];
+        let archived = |_: &str| None;
+        let not_live = |_: &str| false;
+        let ctx_empty = make_ctx(dir.path(), &no_agents, &active, &archived, &not_live);
+        let mut state = InsightsState::default();
+
+        // No configured agents -> translateThought fails explicitly with agent_unavailable.
+        assert_eq!(
+            state
+                .prepare_slow(
+                    &ctx_empty,
+                    &json!({
+                        "action": "translateThought",
+                        "handle": "h-1",
+                        "entryId": "th-1",
+                        "text": "Checking cache state carefully",
+                        "language": "zh-CN",
+                        "auto": true
+                    }),
+                    &|_| false,
+                    &|_| false,
+                )
+                .err(),
+            Some("agent_unavailable")
+        );
+
+        // No configured agents -> outlineTitles sets 5m cooldown and returns empty titles.
+        let empty_titles = state
+            .prepare_slow(
+                &ctx_empty,
+                &json!({ "action": "outlineTitles", "handle": "h-1" }),
+                &|_| false,
+                &|_| false,
+            )
+            .unwrap();
+        match empty_titles {
+            PreparedSlowInsight::Immediate(val) => {
+                assert_eq!(val["action"], "outlineTitles");
+                assert_eq!(val["titles"], json!([]));
+            }
+            _ => panic!("expected immediate empty titles when no configured agent exists"),
+        }
+        assert!(state.summary_failed_at.contains_key("s-1"));
+        state.summary_failed_at.clear();
+
+        // Configured Codex binary prepares a real background Run task for both slow actions.
+        let ext = if cfg!(windows) { ".exe" } else { "" };
+        let codex_bin = dir.path().join("bin").join(format!("codex{ext}"));
+        fs::create_dir_all(codex_bin.parent().unwrap()).unwrap();
+        fs::write(&codex_bin, "stub").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&codex_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&codex_bin, perms).unwrap();
+        }
+        let configured = json!({
+            "version": 1,
+            "agentRegistrationVersion": 1,
+            "agents": {
+                "codex": { "enabled": true, "binaryPath": codex_bin.to_string_lossy() }
+            }
+        });
+        let ctx_configured = make_ctx(dir.path(), &configured, &active, &archived, &not_live);
+
+        let prepared_titles = state
+            .prepare_slow(
+                &ctx_configured,
+                &json!({ "action": "outlineTitles", "handle": "h-1" }),
+                &|_| false,
+                &|_| false,
+            )
+            .unwrap();
+        assert!(matches!(prepared_titles, PreparedSlowInsight::Run { .. }));
+
+        let prepared_thought = state
+            .prepare_slow(
+                &ctx_configured,
+                &json!({
+                    "action": "translateThought",
+                    "handle": "h-1",
+                    "entryId": "th-1",
+                    "text": "Checking cache state carefully",
+                    "language": "zh-CN"
+                }),
+                &|_| false,
+                &|_| false,
+            )
+            .unwrap();
+        assert!(matches!(prepared_thought, PreparedSlowInsight::Run { .. }));
+
+        // Corrupt agent-providers.json fails closed with request_failed.
+        fs::write(
+            dir.path().join("state").join("agent-providers.json"),
+            b"{corrupt",
+        )
+        .unwrap();
+        assert_eq!(
+            state
+                .prepare_slow(
+                    &ctx_configured,
+                    &json!({ "action": "outlineTitles", "handle": "h-1" }),
+                    &|_| false,
+                    &|_| false,
+                )
+                .err(),
+            Some("request_failed")
+        );
+
+        // Corrupt sessions.json fails closed with request_failed.
+        fs::write(
+            dir.path().join("state").join("sessions.json"),
+            serde_json::to_vec(&json!({ "version": 99, "sessions": [] })).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            state.handle(
+                &ctx_configured,
+                &json!({ "action": "outline", "handle": "h-1" }),
+            ),
+            Err("request_failed")
         );
     }
 }

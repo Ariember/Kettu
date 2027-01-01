@@ -3,7 +3,7 @@
 
 use time::{Date, Duration, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset};
 
-use super::{NEEDS_HOST, QUARTER_MS};
+use super::QUARTER_MS;
 
 pub(super) const DAY_MS: i64 = 86_400_000;
 pub(super) const HOUR_MS: i64 = 3_600_000;
@@ -99,17 +99,25 @@ pub(super) struct ClockZone {
 }
 
 pub(super) fn local_offset(dt: OffsetDateTime) -> Result<UtcOffset, &'static str> {
-    UtcOffset::local_offset_at(dt).map_err(|_| NEEDS_HOST)
+    if let Ok(offset) = UtcOffset::local_offset_at(dt) {
+        return Ok(offset);
+    }
+    let ts = jiff::Timestamp::from_second(dt.unix_timestamp()).map_err(|_| "request_failed")?;
+    let tz = jiff::tz::TimeZone::try_system().map_err(|_| "request_failed")?;
+    let secs = tz.to_offset(ts).seconds();
+    UtcOffset::from_whole_seconds(secs).map_err(|_| "request_failed")
 }
 
 pub(super) fn ms_to_utc(ms: i64) -> Result<OffsetDateTime, &'static str> {
-    let nanos = i128::from(ms).checked_mul(1_000_000).ok_or(NEEDS_HOST)?;
-    OffsetDateTime::from_unix_timestamp_nanos(nanos).map_err(|_| NEEDS_HOST)
+    let nanos = i128::from(ms)
+        .checked_mul(1_000_000)
+        .ok_or("request_failed")?;
+    OffsetDateTime::from_unix_timestamp_nanos(nanos).map_err(|_| "request_failed")
 }
 
 pub(super) fn utc_to_ms(dt: OffsetDateTime) -> Result<i64, &'static str> {
     let ms = dt.unix_timestamp_nanos().div_euclid(1_000_000);
-    i64::try_from(ms).map_err(|_| NEEDS_HOST)
+    i64::try_from(ms).map_err(|_| "request_failed")
 }
 
 pub(super) fn now_ms() -> Result<i64, &'static str> {
@@ -171,7 +179,9 @@ where
     F: Fn(OffsetDateTime) -> Result<UtcOffset, &'static str>,
 {
     let date = local_date_of_with(day_ms, offset_at)?;
-    let target = date.checked_add(Duration::days(n)).ok_or(NEEDS_HOST)?;
+    let target = date
+        .checked_add(Duration::days(n))
+        .ok_or("request_failed")?;
     local_midnight_ms_with(target, offset_at)
 }
 
@@ -184,11 +194,11 @@ where
 {
     let now_offset = offset_at(now_utc)?;
     let local_date = now_utc.to_offset(now_offset).date();
-    let next_date = local_date.next_day().ok_or(NEEDS_HOST)?;
+    let next_date = local_date.next_day().ok_or("request_failed")?;
     let from_ms = local_midnight_ms_with(local_date, &offset_at)?;
     let to_ms = local_midnight_ms_with(next_date, &offset_at)?;
     if to_ms <= from_ms {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     Ok((from_ms, to_ms))
 }
@@ -204,7 +214,9 @@ where
     let date = local_date_of_with(day_ms, offset_at)?;
     let dow = i64::from(date.weekday().number_days_from_sunday());
     let delta = (dow - i64::from(first_day)).rem_euclid(7);
-    let target = date.checked_sub(Duration::days(delta)).ok_or(NEEDS_HOST)?;
+    let target = date
+        .checked_sub(Duration::days(delta))
+        .ok_or("request_failed")?;
     local_midnight_ms_with(target, offset_at)
 }
 
@@ -252,7 +264,7 @@ where
             to,
         });
     }
-    let n = kind.fixed_days().ok_or(NEEDS_HOST)?;
+    let n = kind.fixed_days().ok_or("request_failed")?;
     let from = add_days_with(today_ms, 1 - n, offset_at)?;
     Ok(DayRange { from, to })
 }
@@ -300,7 +312,7 @@ where
             if o_start == o_mid && o_mid == o_end {
                 let next_date = cur_date
                     .checked_add(Duration::days(CHUNK_DAYS))
-                    .ok_or(NEEDS_HOST)?;
+                    .ok_or("request_failed")?;
                 let check_end = local_midnight_ms_with(next_date, offset_at)?;
                 if check_end == end_ms {
                     for k in 0..CHUNK_DAYS {
@@ -314,10 +326,10 @@ where
         }
 
         starts.push(cur_ms);
-        cur_date = cur_date.next_day().ok_or(NEEDS_HOST)?;
+        cur_date = cur_date.next_day().ok_or("request_failed")?;
         let next_ms = local_midnight_ms_with(cur_date, offset_at)?;
         if next_ms <= cur_ms {
-            return Err(NEEDS_HOST);
+            return Err("request_failed");
         }
         cur_ms = next_ms;
     }
@@ -344,8 +356,8 @@ where
         let h = hour.rem_euclid(24) as u8;
         let date = base_date
             .checked_add(Duration::days(extra_days))
-            .ok_or(NEEDS_HOST)?;
-        let time = Time::from_hms(h, 0, 0).map_err(|_| NEEDS_HOST)?;
+            .ok_or("request_failed")?;
+        let time = Time::from_hms(h, 0, 0).map_err(|_| "request_failed")?;
         let local = local_datetime_ms_with(PrimitiveDateTime::new(date, time), offset_at)?;
         let next = local.min(range.to);
         while next - last > HOUR_MS {
@@ -381,16 +393,16 @@ where
         let from = add_days_with(today_ms, -1, offset_at)?;
         let now_utc = ms_to_utc(now_ms)?;
         let now_local = now_utc.to_offset(offset_at(now_utc)?);
-        let yest_date = now_local.date().previous_day().ok_or(NEEDS_HOST)?;
-        let same_time =
-            Time::from_hms(now_local.hour(), now_local.minute(), 0).map_err(|_| NEEDS_HOST)?;
+        let yest_date = now_local.date().previous_day().ok_or("request_failed")?;
+        let same_time = Time::from_hms(now_local.hour(), now_local.minute(), 0)
+            .map_err(|_| "request_failed")?;
         let same = local_datetime_ms_with(PrimitiveDateTime::new(yest_date, same_time), offset_at)?;
-        let plus_one = same.checked_add(1).ok_or(NEEDS_HOST)?;
+        let plus_one = same.checked_add(1).ok_or("request_failed")?;
         let q_ceil =
             plus_one.div_euclid(QUARTER_MS) + i64::from(plus_one.rem_euclid(QUARTER_MS) > 0);
         let to = q_ceil
             .checked_mul(QUARTER_MS)
-            .ok_or(NEEDS_HOST)?
+            .ok_or("request_failed")?
             .max(from + QUARTER_MS)
             .min(today_ms);
         return Ok(Comparison {

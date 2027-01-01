@@ -88,6 +88,7 @@ fn base_turn() -> Turn {
         text: "Reply with pong".to_owned(),
         images: Vec::new(),
         files: Vec::new(),
+        environment: Default::default(),
         provider: None,
         mcp_servers: Vec::new(),
     }
@@ -147,7 +148,7 @@ fn supports_enforces_strict_authorization_and_support_boundaries() {
     let mut turn = base_turn();
     assert!(supports(&turn));
 
-    // Full-access mode is allowed natively; all restricted modes must delegate to TS host.
+    // Restricted modes require a tool gate and must never become full access.
     turn.mode = Some("full-access".to_owned());
     assert!(supports(&turn));
     for restricted in [
@@ -227,7 +228,7 @@ fn supports_enforces_strict_authorization_and_support_boundaries() {
     turn.resume = None;
     turn.args = vec!["--mode".to_owned(), "rpc".to_owned()];
 
-    // Host-intercepted Pi slash commands must delegate to TS host.
+    // Reject commands without a native RPC handler.
     for cmd in [
         "/compact",
         "/autocompact off",
@@ -239,7 +240,7 @@ fn supports_enforces_strict_authorization_and_support_boundaries() {
         "/changelog",
     ] {
         turn.text = cmd.to_owned();
-        assert!(!supports(&turn), "host command {cmd} must delegate");
+        assert!(!supports(&turn), "unsupported Pi command {cmd}");
     }
     // Skill / extension slash commands pass through to Pi RPC natively.
     turn.text = "/skill:review main.rs".to_owned();
@@ -261,7 +262,7 @@ fn run_rejects_unsupported_turn_before_any_side_effect() {
     let mut ch = ScriptedChannel::new(Vec::new());
 
     let err = run(&turn, &mut ch).unwrap_err();
-    assert_eq!(err, "needs_host");
+    assert_eq!(err, "unsupported_mode");
     assert!(ch.sent.is_empty());
     assert!(ch.events.is_empty());
 }
@@ -382,6 +383,31 @@ fn streams_reasoning_text_usage_and_session_without_duplication() {
     assert_eq!(usages[0]["contextWindow"], json!(128_000));
     assert_eq!(usages[0]["model"], json!("example/reasoning-model"));
     assert_eq!(usages[1]["contextTokens"], json!(6276));
+}
+
+#[test]
+fn rejects_an_acknowledged_model_change_to_another_provider_before_prompt() {
+    let mut turn = base_turn();
+    turn.model = Some("anthropic/claude-sonnet-4".to_owned());
+    let mut ch = ScriptedChannel::new(vec![
+        state_response("k1", "pi-sess-2", "example", "small-model"),
+        models_response(
+            "k2",
+            json!([{"provider":"anthropic","id":"claude-sonnet-4"}]),
+        ),
+        ok_response("k3", "set_model"),
+        state_response("k4", "pi-sess-2", "another-account", "claude-sonnet-4"),
+    ]);
+    assert_eq!(run(&turn, &mut ch), Err("model_change_rejected"));
+    assert_eq!(
+        ch.sent_types(),
+        vec![
+            "get_state",
+            "get_available_models",
+            "set_model",
+            "get_state"
+        ]
+    );
 }
 
 #[test]
@@ -994,6 +1020,7 @@ impl TurnCloneForTest for Turn {
             text: self.text.clone(),
             images: self.images.clone(),
             files: self.files.clone(),
+            environment: Default::default(),
             provider: None,
             mcp_servers: self.mcp_servers.clone(),
         }

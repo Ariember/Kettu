@@ -67,7 +67,7 @@ pub(crate) struct ParsedSettings {
     pub(crate) agent_proxies: HashMap<String, Value>,
     pub(crate) custom_models: HashMap<String, Vec<String>>,
     pub(crate) default_agent: Option<String>,
-    pub(crate) needs_host_for_default: bool,
+    pub(crate) invalid_default: bool,
     pub(crate) pi_permission_modes: bool,
 }
 
@@ -95,15 +95,36 @@ pub fn overview(profile: &Path, settings: &Value) -> Option<Value> {
 /// object while retaining cached fallback semantics and bounded process cleanup.
 ///
 /// Never runs automatically during `agents()` or `overview()`, never runs a prompt,
-/// and delegates unsupported harnesses, missing provider bindings, custom proxies, and
-/// ambiguous Windows script shims to `Err("needs_host")` before spawning any process.
+/// and validates agent isolation and provider settings before spawning any process.
 pub fn refresh(
     profile: &Path,
     settings: &Value,
     agent: &str,
     project: Option<&Path>,
 ) -> Result<Value, &'static str> {
-    probe::refresh(profile, settings, agent, project)
+    let mut row = probe::refresh(profile, settings, agent, project)?;
+    // A probe may report a cached binding. Re-project it against the current
+    // library so a held key or a disabled route cannot be selected.
+    let mut had_provider = false;
+    if let Some(models) = row["models"].as_array_mut() {
+        models.retain(|entry| {
+            let managed = entry["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("kettu-provider:"));
+            had_provider |= managed;
+            !managed
+        });
+    }
+    if had_provider {
+        if row["model"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("kettu-provider:"))
+        {
+            row["model"] = Value::Null;
+        }
+        super::providers::Choices::default().append(profile, agent, &mut row)?;
+    }
+    Ok(row)
 }
 
 /// Resolves a trusted absolute executable and launch arguments for native `runtime::Turn`
@@ -118,8 +139,67 @@ pub fn launch(
     launch::launch(settings, agent, mode, resume)
 }
 
-/// Resolve only sessions whose provider and environment can be reproduced
-/// by this broker. The persisted provider map is separate from settings.
+/// An agent program, private process environment and model choice resolved together.
+/// This object is deliberately neither serializable nor printable.
+pub struct TurnLaunch {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub environment: super::runtime::Environment,
+    pub provider: Option<super::providers::Launch>,
+    pub model: Option<String>,
+}
+
+/// Defaults apply only to new, unpinned requests. An existing session must
+/// keep its recorded account, even when the user has changed the default.
+pub fn launch_turn(
+    profile: &Path,
+    settings: &Value,
+    agent: &str,
+    model: Option<&str>,
+    mode: Option<&str>,
+    resume: Option<&str>,
+    use_default: bool,
+) -> Result<TurnLaunch, &'static str> {
+    let cache = load_profile_cache(profile)?;
+    let assignment = cache.providers.get(agent);
+    let provider = if model.is_none() && use_default && resume.is_none() && assignment.is_some() {
+        super::providers::default_launch(profile, agent)?
+    } else {
+        super::providers::resolve_launch(profile, agent, model)?
+    };
+    if provider.is_none() && assignment.is_some_and(|p| p.official_disabled) {
+        return Err("official_account_disabled");
+    }
+    let model = match &provider {
+        Some(route) => Some(
+            route.selection["model"]
+                .as_str()
+                .ok_or("invalid_model")?
+                .to_owned(),
+        ),
+        None => model.map(str::to_owned),
+    };
+    let env = DetectEnv::from_process(profile);
+    let (program, mut args) = launch::launch_with_env(settings, agent, mode, resume, &env)?;
+    if provider.is_some()
+        && harness_of(agent) == "antigravity"
+        && let Some(i) = args.iter().position(|arg| arg == "--gemini-dir")
+    {
+        // The gateway gets its own session directory rather than the signed-in account.
+        args.drain(i..i + 2);
+    }
+    let environment = launch::environment(settings, agent)?;
+    Ok(TurnLaunch {
+        program,
+        args,
+        environment,
+        provider,
+        model,
+    })
+}
+
+/// Account probes without a process environment channel cannot reproduce
+/// isolated CLI settings or a managed provider. Refuse to switch identities.
 pub fn launch_local(
     profile: &Path,
     settings: &Value,
@@ -127,36 +207,14 @@ pub fn launch_local(
     mode: Option<&str>,
     resume: Option<&str>,
 ) -> Result<(PathBuf, Vec<String>), &'static str> {
-    let cache = load_profile_cache(profile)?;
-    if let Some(provider) = cache.providers.get(agent) {
-        if provider.has_bindings {
-            return Err("needs_host");
-        }
-        if provider.official_disabled {
-            return Err("agent_unavailable");
-        }
+    let resolved = launch_turn(profile, settings, agent, None, mode, resume, true)?;
+    if resolved.provider.is_some() {
+        return Err("provider_account_required");
     }
-    launch(settings, agent, mode, resume)
-}
-
-/// Resolve an explicitly selected official-account turn. Background launches
-/// still need the stricter checks in launch_local.
-pub fn launch_official(
-    profile: &Path,
-    settings: &Value,
-    agent: &str,
-    mode: Option<&str>,
-    resume: Option<&str>,
-) -> Result<(PathBuf, Vec<String>), &'static str> {
-    let cache = load_profile_cache(profile)?;
-    if cache
-        .providers
-        .get(agent)
-        .is_some_and(|p| p.official_disabled)
-    {
-        return Err("agent_unavailable");
+    if !resolved.environment.is_empty() {
+        return Err("agent_environment_required");
     }
-    launch(settings, agent, mode, resume)
+    Ok((resolved.program, resolved.args))
 }
 
 fn agents_with_env(
@@ -165,11 +223,11 @@ fn agents_with_env(
     env: &DetectEnv,
 ) -> Result<Value, &'static str> {
     let settings = parse_settings(settings_val)?;
-    if settings.needs_host_for_default {
-        return Err("needs_host");
+    if settings.invalid_default {
+        return Err("unsupported_agent");
     }
     if has_legacy_unmigrated_state(profile, &settings) {
-        return Err("needs_host");
+        return Err("migration_required");
     }
     let cache = load_profile_cache(profile)?;
 
@@ -203,7 +261,13 @@ fn agents_with_env(
         let official_disabled = provider_cfg.is_some_and(|p| p.official_disabled);
         let has_bindings = provider_cfg.is_some_and(|p| p.has_bindings);
 
-        let state = if official_disabled && !has_bindings {
+        let pinned_provider = provider_cfg.is_some_and(|cfg| {
+            matches!(
+                cfg.default_selection.as_ref(),
+                Some(cache::CachedDefaultSelection::Provider { .. })
+            )
+        });
+        let state = if (official_disabled || pinned_provider) && !has_bindings {
             "unavailable"
         } else if det.installed || (spec.id == "codex" && det.ambiguous_shim) {
             // Never invent signed-in or running state from disk alone.
@@ -247,7 +311,7 @@ fn agents_with_env(
         }
         let mut agent = Value::Object(agent_obj);
         if has_bindings {
-            let id = agent["id"].as_str().ok_or("needs_host")?.to_owned();
+            let id = agent["id"].as_str().ok_or("invalid_settings")?.to_owned();
             provider_choices.append(profile, &id, &mut agent)?;
         }
         live_agents.push(agent);
@@ -281,13 +345,13 @@ pub(crate) fn parse_settings(raw: &Value) -> Result<ParsedSettings, &'static str
     if let Some(ver) = root.get("version")
         && ver.as_u64() != Some(1)
     {
-        return Err("needs_host");
+        return Err("unsupported_settings_version");
     }
 
     let mut out = ParsedSettings::default();
     if let Some(reg_ver) = root.get("agentRegistrationVersion") {
         if reg_ver.as_u64() != Some(1) {
-            return Err("needs_host");
+            return Err("unsupported_settings_version");
         }
         out.agent_registration_version = Some(1);
     }
@@ -484,7 +548,7 @@ pub(crate) fn parse_settings(raw: &Value) -> Result<ParsedSettings, &'static str
             && !is_retired_harness(id)
         {
             if harness_of(id) == "external" {
-                out.needs_host_for_default = true;
+                out.invalid_default = true;
             } else {
                 out.default_agent = Some(id.to_string());
             }
@@ -663,7 +727,7 @@ mod tests {
         assert!(overview::build_overview(tmp.path(), &json!([]), &env).is_none());
         assert_eq!(
             agents_with_env(tmp.path(), &json!({ "version": 2 }), &env),
-            Err("needs_host")
+            Err("unsupported_settings_version")
         );
 
         write_file(
@@ -672,7 +736,7 @@ mod tests {
         );
         assert_eq!(
             agents_with_env(tmp.path(), &json!({ "version": 1 }), &env),
-            Err("needs_host")
+            Err("migration_required")
         );
         assert!(overview::build_overview(tmp.path(), &json!({ "version": 1 }), &env).is_none());
     }
@@ -861,7 +925,7 @@ mod tests {
         make_exec(&bin.join(format!("codex{ext}")));
         let env = synthetic_env(tmp.path(), vec![bin], is_win);
 
-        // Corrupt agent-providers.json must fail closed -> needs_host / None.
+        // Corrupt agent-providers.json must fail closed.
         write_file(&tmp.path().join("state/agent-providers.json"), "{not-json");
         let settings = json!({
             "version": 1,
@@ -870,7 +934,7 @@ mod tests {
         });
         assert_eq!(
             agents_with_env(tmp.path(), &settings, &env),
-            Err("needs_host")
+            Err("invalid_provider_state")
         );
         assert!(overview::build_overview(tmp.path(), &settings, &env).is_none());
 
@@ -891,7 +955,7 @@ mod tests {
         );
         assert_eq!(
             agents_with_env(tmp.path(), &settings, &env),
-            Err("needs_host")
+            Err("provider_unavailable")
         );
 
         // Custom proxy credentials must be stripped in overview; invalid custom proxy returns None.
@@ -1120,7 +1184,7 @@ mod tests {
         });
         assert_eq!(
             agents_with_env(tmp.path(), &external_settings, &env),
-            Err("needs_host")
+            Err("unsupported_agent")
         );
         assert!(overview::build_overview(tmp.path(), &external_settings, &env).is_none());
     }
