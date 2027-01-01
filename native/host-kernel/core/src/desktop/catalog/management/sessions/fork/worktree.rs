@@ -37,6 +37,50 @@ fn is_remote_path(path: &str) -> bool {
     path.starts_with("kettu-host:")
 }
 
+// Checkout writes must not depend on config outside the repository. Read-only
+// inspection can neutralize filters without granting permission to fork.
+fn reject_checkout_includes(project: &Path) -> ResultOf<()> {
+    const LIMIT: u64 = 1024 * 1024;
+    for root in project.ancestors() {
+        let Some((_, git)) = probe_rel_entry(root, &[".git"]).map_err(|_| RESTRICTED)? else {
+            continue;
+        };
+        if !git.is_dir() {
+            return Err(RESTRICTED);
+        }
+        for name in ["config", "config.worktree"] {
+            let Some((path, meta)) =
+                probe_rel_entry(root, &[".git", name]).map_err(|_| RESTRICTED)?
+            else {
+                continue;
+            };
+            let mut text = String::new();
+            open_safe_regular_file(&path, &meta)
+                .map_err(|_| RESTRICTED)?
+                .take(LIMIT + 1)
+                .read_to_string(&mut text)
+                .map_err(|_| RESTRICTED)?;
+            if text.len() as u64 > LIMIT
+                || text.trim_start_matches('\u{feff}').lines().any(|line| {
+                    line.trim_start().strip_prefix('[').is_some_and(|header| {
+                        let section = header
+                            .trim_start()
+                            .split([' ', '\t', ']', '.'])
+                            .next()
+                            .unwrap_or("");
+                        section.eq_ignore_ascii_case("include")
+                            || section.eq_ignore_ascii_case("includeif")
+                    })
+                })
+            {
+                return Err(RESTRICTED);
+            }
+        }
+        break;
+    }
+    Ok(())
+}
+
 /// Validates and builds the worktree plan for a fork before any side effects occur,
 /// matching `SessionWorktrees.forkWorktree` in `src/agent-host/sessions/session-worktrees.ts`.
 pub(super) fn plan_fork_worktree(
@@ -51,19 +95,25 @@ pub(super) fn plan_fork_worktree(
     if is_remote_path(&record.project_path)
         || record.project_owner.as_deref().is_some_and(is_remote_path)
     {
-        return Err(HOST);
+        return Err(RESTRICTED);
     }
 
     let Some(wt) = record.worktree.as_ref() else {
         return Ok(WorktreePlan::None);
     };
-    if wt.path.is_empty() || wt.branch.is_empty() || wt.pending {
-        return Err(HOST);
+    if wt.pending {
+        return Err("session_busy");
+    }
+    if wt.path.is_empty() || wt.branch.is_empty() {
+        return Err(FAILED);
     }
     if is_remote_path(&wt.path) || wt.cwd.as_deref().is_some_and(is_remote_path) {
-        return Err(HOST);
+        return Err(RESTRICTED);
     }
-    let raw_wt = raw.get("worktree").and_then(Value::as_object).ok_or(HOST)?;
+    let raw_wt = raw
+        .get("worktree")
+        .and_then(Value::as_object)
+        .ok_or(FAILED)?;
 
     if choice == WorktreeChoice::Same {
         return Ok(WorktreePlan::ShareExisting);
@@ -73,18 +123,18 @@ pub(super) fn plan_fork_worktree(
         return Err(RESTRICTED);
     }
     // External worktrees linked to a nested sub-repository rather than `projectPath`
-    // need host resolution to cut from the right repository.
+    // are restricted from local worktree cutting.
     if raw_wt.get("repo").is_some_and(|v| !v.is_null()) {
-        return Err(HOST);
+        return Err(RESTRICTED);
     }
 
     let base = Some(format!("refs/heads/{}", wt.branch));
     let text = source_title.unwrap_or_default().to_owned();
 
     if let Some(repos_val) = raw_wt.get("repositories") {
-        let repos_arr = repos_val.as_array().ok_or(HOST)?;
+        let repos_arr = repos_val.as_array().ok_or(FAILED)?;
         if repos_arr.is_empty() {
-            return Err(HOST);
+            return Err(FAILED);
         }
         let mut repos = Vec::with_capacity(repos_arr.len());
         for entry in repos_arr {
@@ -92,7 +142,7 @@ pub(super) fn plan_fork_worktree(
                 .get("repo")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty() && !is_remote_path(s))
-                .ok_or(HOST)?;
+                .ok_or(FAILED)?;
             repos.push(repo.to_owned());
         }
         return Ok(WorktreePlan::CreateNew(CreateWorktreeRequest {
@@ -131,9 +181,9 @@ pub(super) fn apply_fork_worktree_row(fork_row: &mut Value, created: Option<&Cre
     }
 }
 
-/// Once a worktree or database file has been created, never fall back to `needs_host`.
+/// Normalizes post-side-effect errors into terminal domain failures.
 pub(super) fn post_side_effect_err(err: &'static str) -> &'static str {
-    if err == HOST { FAILED } else { err }
+    err
 }
 
 /// Owns a freshly created linked worktree checkout until session persistence commits.
@@ -151,6 +201,13 @@ impl<'a> CheckoutRollbackGuard<'a> {
         project_path: &'a str,
         request: &CreateWorktreeRequest,
     ) -> ResultOf<Self> {
+        if let Some(repos) = &request.repositories {
+            for repo in repos {
+                reject_checkout_includes(Path::new(repo))?;
+            }
+        } else {
+            reject_checkout_includes(Path::new(project_path))?;
+        }
         let created = worktrees.create_worktree(profile, request, None)?;
         Ok(Self {
             worktrees,

@@ -97,18 +97,18 @@ pub(super) struct PathMove {
 }
 
 fn parse_last_move(raw: &Value) -> ResultOf<Value> {
-    let obj = raw.as_object().ok_or(HOST)?;
+    let obj = raw.as_object().ok_or(FAILED)?;
     if obj
         .keys()
         .any(|k| !matches!(k.as_str(), "id" | "from" | "to" | "at" | "ok" | "error"))
     {
-        return Err(HOST);
+        return Err(FAILED);
     }
     let id = obj
         .get("id")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty() && !has_control_char(s) && utf16_len(s) <= 200)
-        .ok_or(HOST)?;
+        .ok_or(FAILED)?;
     let from = obj
         .get("from")
         .and_then(Value::as_str)
@@ -117,7 +117,7 @@ fn parse_last_move(raw: &Value) -> ResultOf<Value> {
                 && utf16_len(s) <= MAX_PATH_UTF16
                 && is_absolute_path(s, HOST_IS_WINDOWS)
         })
-        .ok_or(HOST)?;
+        .ok_or(FAILED)?;
     let to = obj
         .get("to")
         .and_then(Value::as_str)
@@ -126,25 +126,40 @@ fn parse_last_move(raw: &Value) -> ResultOf<Value> {
                 && utf16_len(s) <= MAX_PATH_UTF16
                 && is_absolute_path(s, HOST_IS_WINDOWS)
         })
-        .ok_or(HOST)?;
+        .ok_or(FAILED)?;
     let _at = obj
         .get("at")
         .and_then(Value::as_f64)
         .filter(|n| n.is_finite() && *n >= 0.0)
-        .ok_or(HOST)?;
-    let ok = obj.get("ok").and_then(Value::as_bool).ok_or(HOST)?;
-    match obj.get("error") {
-        None | Some(Value::Null) => {}
-        Some(Value::String(s)) if s.trim().is_empty() && !has_control_char(s) => {}
-        // Non-empty error strings must pass through the Node redactor (`redactBrowseText`).
-        Some(_) => return Err(HOST),
-    }
-    Ok(json!({
+        .ok_or(FAILED)?;
+    let ok = obj.get("ok").and_then(Value::as_bool).ok_or(FAILED)?;
+    let error = match obj.get("error") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            if has_control_char(s) {
+                return Err(FAILED);
+            }
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let redacted = crate::desktop::files::redact_log_text(trimmed);
+                let final_err = redacted.trim();
+                (!final_err.is_empty()).then(|| final_err.to_owned())
+            }
+        }
+        Some(_) => return Err(FAILED),
+    };
+    let mut out = json!({
         "id": id,
         "path": from,
         "to": to,
         "ok": ok,
-    }))
+    });
+    if let Some(msg) = error {
+        out["error"] = Value::String(msg);
+    }
+    Ok(out)
 }
 
 pub(super) fn read(profile: &Path, data: &Value) -> ResultOf<Value> {
@@ -166,7 +181,7 @@ pub(super) fn read(profile: &Path, data: &Value) -> ResultOf<Value> {
         || probe_rel_entry(profile, &["state", "project-move"])?.is_some()
         || probe_rel_entry(profile, &["state", "project-move-request.json"])?.is_some()
     {
-        return Err(HOST);
+        return Err("conflict");
     }
     let last = match read_safe_json(
         profile,
@@ -861,14 +876,14 @@ fn rewrite_mcp_source(source: &mut Value, mv: &PathMove) -> bool {
 }
 
 fn marketplace_after(settings: &Value, move_id: &str, mv: &PathMove) -> ResultOf<Option<Value>> {
-    let obj = settings.as_object().ok_or(HOST)?;
+    let obj = settings.as_object().ok_or(FAILED)?;
     let mut followed: Vec<String> = match obj.get("projectMoves") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(arr)) => arr
             .iter()
-            .map(|v| v.as_str().map(str::to_owned).ok_or(HOST))
+            .map(|v| v.as_str().map(str::to_owned).ok_or(FAILED))
             .collect::<Result<Vec<_>, _>>()?,
-        Some(_) => return Err(HOST),
+        Some(_) => return Err(FAILED),
     };
     if followed.iter().any(|id| id == move_id) {
         return Ok(None);
@@ -1178,15 +1193,15 @@ fn sorted_dir_names(dir: &Path) -> ResultOf<Vec<String>> {
         Ok(entries) => {
             let mut names = Vec::new();
             for entry in entries {
-                let entry = entry.map_err(|_| HOST)?;
-                let name = entry.file_name().into_string().map_err(|_| HOST)?;
+                let entry = entry.map_err(|_| FAILED)?;
+                let name = entry.file_name().into_string().map_err(|_| FAILED)?;
                 names.push(name);
             }
             names.sort();
             Ok(names)
         }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
-        Err(_) => Err(HOST),
+        Err(_) => Err(FAILED),
     }
 }
 
@@ -1194,7 +1209,7 @@ fn collect_move_json_files(profile: &Path) -> ResultOf<Vec<(PathBuf, String)>> {
     let mut files = Vec::new();
     if let Some((state_dir, state_meta)) = probe_rel_entry(profile, &["state"])? {
         if !state_meta.is_dir() {
-            return Err(HOST);
+            return Err("host_start_failed");
         }
         for name in sorted_dir_names(&state_dir)? {
             if !is_state_move_json(&name) {
@@ -1265,7 +1280,7 @@ fn find_memory_folders(profile: &Path, mv: &PathMove) -> ResultOf<Vec<MemoryFold
         return Ok(Vec::new());
     };
     if !root_meta.is_dir() {
-        return Err(HOST);
+        return Err("host_start_failed");
     }
     let from_dir_name = project_memory_dir_name(&mv.from);
     let mut out = Vec::new();
@@ -1343,16 +1358,16 @@ fn is_safe_sql_ident(name: &str) -> bool {
 
 fn table_columns(conn: &Connection, table: &str) -> ResultOf<Vec<(String, i64)>> {
     if !is_safe_sql_ident(table) {
-        return Err(HOST);
+        return Err(FAILED);
     }
     let mut stmt = conn
         .prepare("SELECT name, pk FROM pragma_table_info(?1)")
-        .map_err(|_| HOST)?;
-    let mut rows = stmt.query(params![table]).map_err(|_| HOST)?;
+        .map_err(|_| FAILED)?;
+    let mut rows = stmt.query(params![table]).map_err(|_| FAILED)?;
     let mut cols = Vec::new();
-    while let Some(row) = rows.next().map_err(|_| HOST)? {
-        let col_name: String = row.get(0).map_err(|_| HOST)?;
-        let pk: i64 = row.get(1).map_err(|_| HOST)?;
+    while let Some(row) = rows.next().map_err(|_| FAILED)? {
+        let col_name: String = row.get(0).map_err(|_| FAILED)?;
+        let pk: i64 = row.get(1).map_err(|_| FAILED)?;
         cols.push((col_name, pk));
     }
     Ok(cols)
@@ -1375,9 +1390,9 @@ fn collect_db_path_moves(
             continue;
         }
         let sql = format!("SELECT DISTINCT {col} FROM {table}");
-        let mut stmt = conn.prepare(&sql).map_err(|_| HOST)?;
-        let mut rows = stmt.query([]).map_err(|_| HOST)?;
-        while let Some(row) = rows.next().map_err(|_| HOST)? {
+        let mut stmt = conn.prepare(&sql).map_err(|_| FAILED)?;
+        let mut rows = stmt.query([]).map_err(|_| FAILED)?;
+        while let Some(row) = rows.next().map_err(|_| FAILED)? {
             let Ok(val) = row.get::<_, String>(0) else {
                 continue;
             };
@@ -1413,12 +1428,12 @@ fn count_rows_that_move(
         None => "COUNT(*)".to_owned(),
     };
     let sql = format!("SELECT {agg} FROM {table} WHERE {col} = ?1");
-    let mut stmt = conn.prepare(&sql).map_err(|_| HOST)?;
+    let mut stmt = conn.prepare(&sql).map_err(|_| FAILED)?;
     let mut total = 0u64;
     for was in moves.keys() {
         let count: f64 = stmt
             .query_row(params![was], |r| r.get(0))
-            .map_err(|_| HOST)?;
+            .map_err(|_| FAILED)?;
         if count.is_finite() && count > 0.0 {
             total = total.saturating_add(count as u64);
         }
@@ -1456,7 +1471,7 @@ fn estimate_db_bytes(conn: &Connection, db_name: &str, mv: &PathMove) -> ResultO
         let sql = format!("SELECT COUNT(*), TOTAL(octet_length({col})) FROM {table}");
         let (n, sz): (i64, f64) = conn
             .query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
-            .map_err(|_| HOST)?;
+            .map_err(|_| FAILED)?;
         if n > 0 {
             rows = rows.saturating_add(n as u64);
         }
@@ -1475,11 +1490,11 @@ fn open_state_db_ro(profile: &Path, db_name: &str) -> ResultOf<Option<(PathBuf, 
         return Ok(None);
     };
     if !meta.is_file() {
-        return Err(HOST);
+        return Err("host_start_failed");
     }
-    let conn = crate::desktop::read_database(&db_path)?;
+    let conn = open_db_readonly(&db_path)?;
     conn.busy_timeout(Duration::from_millis(2_000))
-        .map_err(|_| HOST)?;
+        .map_err(|_| FAILED)?;
     Ok(Some((db_path, conn)))
 }
 
@@ -1488,16 +1503,16 @@ fn open_state_db_rw(profile: &Path, db_name: &str) -> ResultOf<Option<Connection
         return Ok(None);
     };
     if !meta.is_file() {
-        return Err(HOST);
+        return Err("host_start_failed");
     }
     for suffix in ["-wal", "-shm", "-journal"] {
         let side_name = format!("{db_name}{suffix}");
         if let Some((_, side_meta)) = probe_rel_entry(profile, &["state", &side_name])? {
             if !side_meta.is_file() {
-                return Err(HOST);
+                return Err("host_start_failed");
             }
             if suffix == "-journal" && side_meta.len() > 0 {
-                return Err(HOST);
+                return Err("host_start_failed");
             }
         }
     }
@@ -1506,11 +1521,11 @@ fn open_state_db_rw(profile: &Path, db_name: &str) -> ResultOf<Option<Connection
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let conn = Connection::open_with_flags(&db_path, flags).map_err(|_| HOST)?;
+    let conn = Connection::open_with_flags(&db_path, flags).map_err(|_| FAILED)?;
     conn.busy_timeout(Duration::from_millis(DB_BUSY_MS))
-        .map_err(|_| HOST)?;
+        .map_err(|_| FAILED)?;
     conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA trusted_schema = OFF;")
-        .map_err(|_| HOST)?;
+        .map_err(|_| FAILED)?;
     Ok(Some(conn))
 }
 
@@ -1721,7 +1736,7 @@ fn validate_target_path(value: &Value) -> ResultOf<&str> {
         return Err(INVALID);
     }
     if raw.starts_with(r"\\") || raw.starts_with("//") {
-        return Err(HOST);
+        return Err(RESTRICTED);
     }
     Ok(raw)
 }
@@ -1803,13 +1818,13 @@ fn apply_db_move(conn: &Connection, db_name: &str, move_id: &str, mv: &PathMove)
         conn.execute_batch(
             "CREATE TEMP TABLE path_moves (was TEXT PRIMARY KEY, now TEXT NOT NULL) WITHOUT ROWID",
         )
-        .map_err(|_| HOST)?;
+        .map_err(|_| FAILED)?;
         {
             let mut ins = conn
                 .prepare("INSERT INTO temp.path_moves (was, now) VALUES (?1, ?2)")
-                .map_err(|_| HOST)?;
+                .map_err(|_| FAILED)?;
             for (was, now) in &moves {
-                ins.execute(params![was, now]).map_err(|_| HOST)?;
+                ins.execute(params![was, now]).map_err(|_| FAILED)?;
             }
         }
         for &(table, col) in &updated {
@@ -1817,12 +1832,12 @@ fn apply_db_move(conn: &Connection, db_name: &str, move_id: &str, mv: &PathMove)
                 "UPDATE {table} SET {col} = (SELECT now FROM temp.path_moves WHERE was = {table}.{col}) \
                  WHERE {col} IN (SELECT was FROM temp.path_moves)"
             );
-            conn.execute_batch(&sql).map_err(|_| HOST)?;
+            conn.execute_batch(&sql).map_err(|_| FAILED)?;
         }
         for &(table, col) in &merged {
             let info = table_columns(conn, table)?;
             if info.iter().any(|(n, _)| !is_safe_sql_ident(n)) {
-                return Err(HOST);
+                return Err(FAILED);
             }
             let all_names: Vec<&str> = info.iter().map(|(n, _)| n.as_str()).collect();
             let pk_names: Vec<&str> = info
@@ -1836,7 +1851,7 @@ fn apply_db_move(conn: &Connection, db_name: &str, move_id: &str, mv: &PathMove)
                 .map(|(n, _)| n.as_str())
                 .collect();
             if pk_names.is_empty() {
-                return Err(HOST);
+                return Err(FAILED);
             }
             let select_cols = all_names
                 .iter()
@@ -1868,10 +1883,10 @@ fn apply_db_move(conn: &Connection, db_name: &str, move_id: &str, mv: &PathMove)
                  INSERT INTO {table} ({all_joined}) SELECT {all_joined} FROM temp.merged_rows WHERE true {conflict_clause}; \
                  DROP TABLE temp.merged_rows;"
             );
-            conn.execute_batch(&sql).map_err(|_| HOST)?;
+            conn.execute_batch(&sql).map_err(|_| FAILED)?;
         }
         conn.execute_batch("DROP TABLE temp.path_moves")
-            .map_err(|_| HOST)?;
+            .map_err(|_| FAILED)?;
     }
 
     for &(table, key_col, json_col) in db_record_columns(db_name) {
@@ -1881,9 +1896,9 @@ fn apply_db_move(conn: &Connection, db_name: &str, move_id: &str, mv: &PathMove)
         let select_sql = format!("SELECT {key_col}, {json_col} FROM {table}");
         let mut updates: Vec<(String, String)> = Vec::new();
         {
-            let mut stmt = conn.prepare(&select_sql).map_err(|_| HOST)?;
-            let mut rows = stmt.query([]).map_err(|_| HOST)?;
-            while let Some(row) = rows.next().map_err(|_| HOST)? {
+            let mut stmt = conn.prepare(&select_sql).map_err(|_| FAILED)?;
+            let mut rows = stmt.query([]).map_err(|_| FAILED)?;
+            while let Some(row) = rows.next().map_err(|_| FAILED)? {
                 let Ok(id) = row.get::<_, String>(0) else {
                     continue;
                 };
@@ -1894,53 +1909,53 @@ fn apply_db_move(conn: &Connection, db_name: &str, move_id: &str, mv: &PathMove)
                     continue;
                 };
                 if let Some(moved) = move_json(&parsed, mv) {
-                    let encoded = serde_json::to_string(&moved).map_err(|_| HOST)?;
+                    let encoded = serde_json::to_string(&moved).map_err(|_| FAILED)?;
                     updates.push((id, encoded));
                 }
             }
         }
         if !updates.is_empty() {
             let update_sql = format!("UPDATE {table} SET {json_col} = ?1 WHERE {key_col} = ?2");
-            let mut stmt = conn.prepare(&update_sql).map_err(|_| HOST)?;
+            let mut stmt = conn.prepare(&update_sql).map_err(|_| FAILED)?;
             for (id, encoded) in updates {
-                stmt.execute(params![encoded, id]).map_err(|_| HOST)?;
+                stmt.execute(params![encoded, id]).map_err(|_| FAILED)?;
             }
         }
     }
 
     conn.execute_batch("CREATE TABLE IF NOT EXISTS project_moves (id TEXT PRIMARY KEY NOT NULL)")
-        .map_err(|_| HOST)?;
+        .map_err(|_| FAILED)?;
     conn.execute(
         "INSERT INTO project_moves (id) VALUES (?1)",
         params![move_id],
     )
-    .map_err(|_| HOST)?;
+    .map_err(|_| FAILED)?;
     Ok(())
 }
 
 fn read_json_file_bounded(path: &Path, limit: usize) -> ResultOf<(Value, bool)> {
-    let meta = fs::symlink_metadata(path).map_err(|_| HOST)?;
+    let meta = fs::symlink_metadata(path).map_err(|_| FAILED)?;
     if is_symlink_or_reparse(&meta) || !meta.is_file() || meta.len() > limit as u64 {
-        return Err(HOST);
+        return Err(FAILED);
     }
     let file = open_safe_regular_file(path, &meta)?;
     let mut text = String::with_capacity(meta.len() as usize);
     file.take(limit as u64 + 1)
         .read_to_string(&mut text)
-        .map_err(|_| HOST)?;
+        .map_err(|_| FAILED)?;
     if text.len() > limit {
-        return Err(HOST);
+        return Err(FAILED);
     }
     let pretty = text.trim_start().starts_with("{\n") || text.trim_start().starts_with("{\r\n");
-    let value: Value = serde_json::from_str(&text).map_err(|_| HOST)?;
+    let value: Value = serde_json::from_str(&text).map_err(|_| FAILED)?;
     Ok((value, pretty))
 }
 
 fn serialize_json_like(value: &Value, pretty: bool) -> ResultOf<Vec<u8>> {
     let mut bytes = if pretty {
-        serde_json::to_vec_pretty(value).map_err(|_| HOST)?
+        serde_json::to_vec_pretty(value).map_err(|_| FAILED)?
     } else {
-        serde_json::to_vec(value).map_err(|_| HOST)?
+        serde_json::to_vec(value).map_err(|_| FAILED)?
     };
     bytes.push(b'\n');
     Ok(bytes)
@@ -1969,12 +1984,12 @@ fn prepare_memory_moves(profile: &Path, mv: &PathMove) -> ResultOf<Vec<PreparedM
         if key(&target_name) == key(&folder.dir_name) {
             continue;
         }
-        // Defer colliding or multi-source memory merges to Node's full journaled merger.
+        // Refuse colliding or multi-source memory merges to avoid clobbering target files.
         if !seen_targets.insert(key(&target_name)) {
-            return Err(HOST);
+            return Err("conflict");
         }
         if probe_rel_entry(profile, &["memory", "projects", &target_name])?.is_some() {
-            return Err(HOST);
+            return Err("conflict");
         }
         let target_dir = profile.join("memory").join("projects").join(&target_name);
         let mut project_json = None;
@@ -1982,9 +1997,9 @@ fn prepare_memory_moves(profile: &Path, mv: &PathMove) -> ResultOf<Vec<PreparedM
         let mut index_text = None;
         for name_in_dir in sorted_dir_names(&folder.dir)? {
             let entry_path = folder.dir.join(&name_in_dir);
-            let meta = fs::symlink_metadata(&entry_path).map_err(|_| HOST)?;
+            let meta = fs::symlink_metadata(&entry_path).map_err(|_| FAILED)?;
             if is_symlink_or_reparse(&meta) || !meta.is_file() {
-                return Err(HOST);
+                return Err(FAILED);
             }
             if name_in_dir == "project.json" {
                 let (val, pretty) = read_json_file_bounded(&entry_path, MAX_AUX_JSON_BYTES)?;
@@ -1995,9 +2010,9 @@ fn prepare_memory_moves(profile: &Path, mv: &PathMove) -> ResultOf<Vec<PreparedM
                 let mut text = String::new();
                 file.take(MAX_AUX_JSON_BYTES as u64 + 1)
                     .read_to_string(&mut text)
-                    .map_err(|_| HOST)?;
+                    .map_err(|_| FAILED)?;
                 if text.len() > MAX_AUX_JSON_BYTES {
-                    return Err(HOST);
+                    return Err(FAILED);
                 }
                 let head = format!("# Project memory: {}", name(&folder.project));
                 let updated = if let Some(rest) = text.strip_prefix(&head)
@@ -2072,7 +2087,7 @@ pub(super) fn change(
             require_version(obj, 1)?;
             obj.get("moves")
                 .and_then(Value::as_array)
-                .ok_or(HOST)?
+                .ok_or(FAILED)?
                 .clone()
         }
         None => Vec::new(),
@@ -2108,7 +2123,7 @@ pub(super) fn change(
     // 3. Prepare settings.json marketplace + projectMoves update if settings.json exists.
     if let Some((settings_path, settings_meta)) = probe_rel_entry(profile, &["settings.json"])? {
         if !settings_meta.is_file() {
-            return Err(HOST);
+            return Err("host_start_failed");
         }
         let (settings_val, pretty) =
             read_json_file_bounded(&settings_path, MAX_SETTINGS_JSON_BYTES)?;
@@ -2118,7 +2133,7 @@ pub(super) fn change(
         }
     }
 
-    // 4. Prepare non-colliding memory project folder moves (colliding merges defer to HOST).
+    // 4. Prepare non-colliding memory project folder moves (colliding merges return conflict).
     let memory_moves = prepare_memory_moves(profile, &mv)?;
 
     // 5. Prepare state/project-move-result.json.
@@ -2142,7 +2157,7 @@ pub(super) fn change(
     let mut open_dbs: Vec<Connection> = Vec::new();
     for &db_name in DB_NAMES {
         if let Some(conn) = open_state_db_rw(profile, db_name)? {
-            conn.execute_batch("BEGIN IMMEDIATE").map_err(|_| HOST)?;
+            conn.execute_batch("BEGIN IMMEDIATE").map_err(|_| FAILED)?;
             if let Err(e) = apply_db_move(&conn, db_name, &move_id, &mv) {
                 let _ = conn.execute_batch("ROLLBACK");
                 for prev in open_dbs {
@@ -2195,7 +2210,7 @@ pub(super) fn change(
         staged.push((tmp, dest));
     }
 
-    // 9. Commit point: NEVER return Err(HOST) from here onward; all errors are Err(FAILED).
+    // 9. Commit point: all errors from here onward are terminal Err(FAILED).
     for conn in open_dbs {
         conn.execute_batch("COMMIT").map_err(|_| FAILED)?;
     }

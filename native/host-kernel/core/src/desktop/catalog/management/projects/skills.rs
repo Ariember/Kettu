@@ -110,12 +110,12 @@ fn execute_with_home(
 
     let doc = load_settings_doc(profile)?;
     if write && doc.hosting_enabled {
-        return Err(HOST);
+        return Err(RESTRICTED);
     }
 
     let settings_val = if write {
         let mut next = doc.value.clone();
-        let next_obj = next.as_object_mut().ok_or(HOST)?;
+        let next_obj = next.as_object_mut().ok_or(FAILED)?;
         next_obj.insert("version".to_owned(), Value::from(1));
         let skills_arr = match next_obj
             .get_mut("marketplace")
@@ -123,7 +123,7 @@ fn execute_with_home(
             .and_then(|mp| mp.get_mut("skills"))
         {
             Some(Value::Array(arr)) => arr,
-            Some(_) => return Err(HOST),
+            Some(_) => return Err(FAILED),
             None => return Err("not_found"),
         };
 
@@ -153,7 +153,7 @@ fn execute_with_home(
             let next_projects =
                 projects_switched(skill.projects.as_ref(), project_path, toggle_enabled)?;
             if next_projects != skill.projects {
-                let row = skills_arr[idx].as_object_mut().ok_or(HOST)?;
+                let row = skills_arr[idx].as_object_mut().ok_or(FAILED)?;
                 write_projects_field(row, next_projects.as_ref());
                 mutated = true;
             }
@@ -265,7 +265,7 @@ fn build_managed_skills(settings: &Value, project_path: &str) -> ResultOf<Vec<Va
     else {
         return Ok(Vec::new());
     };
-    let arr = skills_val.as_array().ok_or(HOST)?;
+    let arr = skills_val.as_array().ok_or(FAILED)?;
 
     struct Projected {
         id: String,
@@ -720,25 +720,25 @@ fn read_settings_bytes(profile: &Path) -> ResultOf<Option<Vec<u8>>> {
         return Ok(None);
     };
     if !meta.is_file() {
-        return Err(HOST);
+        return Err("host_start_failed");
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if meta.nlink() > 1 {
-            return Err(HOST);
+            return Err(RESTRICTED);
         }
     }
     if meta.len() > MAX_SETTINGS_BYTES as u64 {
-        return Err(HOST);
+        return Err(FAILED);
     }
     let file = open_safe_regular_file(&path, &meta)?;
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     file.take(MAX_SETTINGS_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| HOST)?;
+        .map_err(|_| FAILED)?;
     if bytes.len() > MAX_SETTINGS_BYTES {
-        return Err(HOST);
+        return Err(FAILED);
     }
     Ok(Some(bytes))
 }
@@ -747,18 +747,18 @@ pub(super) fn load_settings_doc(profile: &Path) -> ResultOf<SettingsDoc> {
     let raw = read_settings_bytes(profile)?;
     let value = match &raw {
         Some(bytes) => {
-            let text = std::str::from_utf8(bytes).map_err(|_| HOST)?;
+            let text = std::str::from_utf8(bytes).map_err(|_| FAILED)?;
             let trimmed = text.strip_prefix('\u{feff}').unwrap_or(text);
-            serde_json::from_str::<Value>(trimmed).map_err(|_| HOST)?
+            serde_json::from_str::<Value>(trimmed).map_err(|_| FAILED)?
         }
         None => json!({ "version": 1 }),
     };
-    let obj = value.as_object().ok_or(HOST)?;
+    let obj = value.as_object().ok_or(FAILED)?;
     if !obj.is_empty()
         && let Some(ver) = obj.get("version")
         && json_safe_nonneg_u64(ver) != Some(1)
     {
-        return Err(HOST);
+        return Err(FAILED);
     }
     let hosting_enabled = obj
         .get("hosting")
@@ -775,7 +775,7 @@ pub(super) fn load_settings_doc(profile: &Path) -> ResultOf<SettingsDoc> {
 
 pub(super) fn save_settings_doc(profile: &Path, doc: &SettingsDoc, next: &Value) -> ResultOf<()> {
     if doc.hosting_enabled {
-        return Err(HOST);
+        return Err(RESTRICTED);
     }
     let current = read_settings_bytes(profile)?;
     if current != doc.raw {
@@ -807,29 +807,29 @@ pub(super) fn parse_mcp_projects(
         return Ok(None);
     };
     let Some(obj) = raw.as_object() else {
-        return if strict { Err(HOST) } else { Ok(None) };
+        return if strict { Err(FAILED) } else { Ok(None) };
     };
     let Some(mode) = obj
         .get("mode")
         .and_then(Value::as_str)
         .filter(|m| *m == "only" || *m == "except")
     else {
-        return if strict { Err(HOST) } else { Ok(None) };
+        return if strict { Err(FAILED) } else { Ok(None) };
     };
     let Some(paths_arr) = obj.get("paths").and_then(Value::as_array) else {
-        return if strict { Err(HOST) } else { Ok(None) };
+        return if strict { Err(FAILED) } else { Ok(None) };
     };
     if paths_arr.len() > MAX_MCP_PROJECTS {
-        return if strict { Err(HOST) } else { Ok(None) };
+        return if strict { Err(FAILED) } else { Ok(None) };
     }
     let mut paths = Vec::with_capacity(paths_arr.len());
     let mut seen = HashSet::with_capacity(paths_arr.len());
     for entry in paths_arr {
         let Some(p) = entry.as_str() else {
-            return if strict { Err(HOST) } else { Ok(None) };
+            return if strict { Err(FAILED) } else { Ok(None) };
         };
         if utf16_len(p) > MAX_SCOPE_PATH_CHARS || !is_absolute_path(p, HOST_IS_WINDOWS) {
-            return if strict { Err(HOST) } else { Ok(None) };
+            return if strict { Err(FAILED) } else { Ok(None) };
         }
         if seen.insert(p) {
             paths.push(p.to_owned());
@@ -1550,7 +1550,7 @@ mod tests {
         let home_str = canon_dir(&f.home);
         assert!(project_own_skills(&home_str, Some(&f.home)).is_empty());
 
-        // Hosting mode defers toggleSkills before any mutation.
+        // Hosting mode restricts toggleSkills before any mutation.
         seed_settings(
             &f.profile,
             json!({
@@ -1578,7 +1578,7 @@ mod tests {
                 "ids": ["kettu:buildxxxxx"],
                 "enabled": false
             })),
-            Err(HOST)
+            Err(RESTRICTED)
         );
         assert_eq!(fs::read(f.profile.join("settings.json")).unwrap(), before);
     }

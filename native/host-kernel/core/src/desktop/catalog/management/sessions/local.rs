@@ -273,19 +273,44 @@ fn wire_prepared_from_held(held: &Value) -> Value {
 
 fn allocate_default_scratch_dir(profile: &Path, now: u64) -> ResultOf<String> {
     let settings = load_scratch_settings(profile)?;
-    // Custom scratch roots require full realpath/home/project-ancestor validation; delegate to Node.
-    if settings.custom_root.is_some() {
-        return Err(HOST);
-    }
     validate_profile_root(profile)?;
-    let scratch_root = profile.join("scratch");
-    if let Some((_, meta)) = probe_rel_entry(profile, &["scratch"])? {
-        if !meta.is_dir() {
-            return Err("host_start_failed");
+    let (scratch_root, make_subdir) = if let Some(custom) = settings.custom_root.as_deref() {
+        if !is_absolute_path(custom, HOST_IS_WINDOWS)
+            || custom.starts_with(r"\\")
+            || custom.starts_with("//")
+        {
+            return Err(RESTRICTED);
         }
+        let meta = fs::symlink_metadata(custom).map_err(|_| "project_unavailable")?;
+        if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+            return Err(RESTRICTED);
+        }
+        let real = fs::canonicalize(custom).map_err(|_| "project_unavailable")?;
+        let real_str = real.to_str().ok_or(FAILED)?;
+        #[cfg(windows)]
+        let real_str = real_str.strip_prefix(r"\\?\").unwrap_or(real_str);
+        if resolve_root_variants(&profile.join("bots"), HOST_IS_WINDOWS)
+            .iter()
+            .any(|root| is_in_bots_root(real_str, root, HOST_IS_WINDOWS))
+        {
+            return Err(RESTRICTED);
+        }
+        if !settings.session_subdirs {
+            return Ok(real_str.to_owned());
+        }
+        (PathBuf::from(real_str), true)
     } else {
-        fs::create_dir(&scratch_root).map_err(|_| FAILED)?;
-    }
+        let root = profile.join("scratch");
+        if let Some((_, meta)) = probe_rel_entry(profile, &["scratch"])? {
+            if !meta.is_dir() {
+                return Err("host_start_failed");
+            }
+        } else {
+            fs::create_dir(&root).map_err(|_| FAILED)?;
+        }
+        (root, true)
+    };
+    let _ = make_subdir;
 
     let nanos = i128::from(now) * 1_000_000;
     let dt = OffsetDateTime::from_unix_timestamp_nanos(nanos).unwrap_or(OffsetDateTime::UNIX_EPOCH);
@@ -392,7 +417,7 @@ pub(super) fn prepare_local(
 
     let Some(state) = local_state else {
         // Without caller-owned state storage, do not mint an untracked prepared handle.
-        return Err(HOST);
+        return Err(FAILED);
     };
     if !state.is_object() {
         *state = json!({});
@@ -586,7 +611,7 @@ pub(super) fn create_local(
     active_projects: &Handles,
     active_sessions: &Handles,
     mut local_state: Option<&mut Value>,
-    checkout: Option<&crate::desktop::worktrees::CreatedWorktree>,
+    checkout: Option<&Value>,
     job: Option<turn::JobOrigin<'_>>,
     now: u64,
 ) -> ResultOf<Value> {
@@ -680,10 +705,9 @@ pub(super) fn create_local(
         }
     };
 
-    // Validate index array shape and open threads.db RW BEFORE any filesystem or state mutation
-    // so `needs_host` can never be returned after a side effect.
+    // Validate index array shape and open threads.db RW BEFORE any filesystem or state mutation.
     if !store.value["sessions"].is_array() {
-        return Err(HOST);
+        return Err(FAILED);
     }
     let mut threads_conn = db::open_threads_write(profile)?;
 
@@ -860,8 +884,11 @@ pub(super) fn create_local(
         row["scratch"] = json!(true);
     }
     if let Some(worktree) = checkout {
-        row["worktree"] = worktree.to_session_value(true);
-        row["branch"] = json!(worktree.branch);
+        row["worktree"] = worktree.clone();
+        row["branch"] = worktree["branch"].clone();
+        if worktree["externalWorktree"] == true {
+            row["externalWorktree"] = json!(true);
+        }
     }
     if let Some(owner) = project_owner {
         row["projectOwner"] = json!(owner);
@@ -883,16 +910,14 @@ pub(super) fn create_local(
         row["explicitOfficial"] = json!(true);
     }
 
-    let parsed = match parse_sessions_file(&json!({"version": 1, "sessions": [&row]}))
-        .and_then(|mut list| list.pop().ok_or(FAILED))
-    {
+    let parsed = match parse_single_session_strict(&row) {
         Ok(rec) => rec,
         Err(err) => {
             rollback_prepared(&mut local_state, &adopted);
             if let Some(dir) = created_scratch_dir {
                 let _ = fs::remove_dir(dir);
             }
-            return Err(if err == HOST { FAILED } else { err });
+            return Err(err);
         }
     };
     let projection = if job.is_some() {
@@ -1042,7 +1067,7 @@ pub(super) fn link_child(
 
     let row = store.value["sessions"]
         .as_array_mut()
-        .ok_or(HOST)?
+        .ok_or(FAILED)?
         .iter_mut()
         .find(|r| r["id"] == key)
         .ok_or("not_found")?;
@@ -1057,9 +1082,7 @@ pub(super) fn link_child(
         forget(row, "pinScope");
     }
 
-    let updated = parse_sessions_file(&json!({"version": 1, "sessions": [&*row]}))?
-        .pop()
-        .ok_or(HOST)?;
+    let updated = parse_single_session_strict(row)?;
     let projected = directory.project(&updated, handle)?;
     store.save()?;
 

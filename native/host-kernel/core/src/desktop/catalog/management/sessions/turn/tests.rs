@@ -242,6 +242,311 @@ fn turn_edits_scope_options_queue_and_rewind() {
 }
 
 #[test]
+fn cli_turns_only_persist_for_the_local_cli_starter() {
+    let h = TurnHarness::new();
+    let mut row = h.user_row("s1", "codex", "");
+    h.write_sessions(json!([row]));
+    assert_eq!(Writer::open_cli(h.profile(), "s1").err(), Some(RESTRICTED));
+    row["startedBy"] = json!("external:cli");
+    h.write_sessions(json!([row]));
+    assert_eq!(Writer::open(h.profile(), "s1").err(), Some(RESTRICTED));
+    assert_eq!(
+        Writer::open_prompt(h.profile(), "s1").err(),
+        Some(RESTRICTED)
+    );
+    let mut w = Writer::open_cli(h.profile(), "s1").unwrap();
+    w.start("CLI prompt", 101).unwrap();
+    w.apply(&Event::Session("upstream".into()), 102).unwrap();
+    w.finish(Ok(Outcome::Completed), 103).unwrap();
+    drop(w);
+    let mut row = h.read_sessions()["sessions"][0].clone();
+    assert_eq!(row["startedBy"], "external:cli");
+    assert_eq!(row["acpSessionId"], "upstream");
+    row["remoteStartedBy"] = json!("another-host");
+    h.write_sessions(json!([row]));
+    assert_eq!(Writer::open_cli(h.profile(), "s1").err(), Some(RESTRICTED));
+    row["remoteStartedBy"] = Value::Null;
+    row["startedBy"] = json!("external:other");
+    h.write_sessions(json!([row]));
+    assert_eq!(Writer::open_cli(h.profile(), "s1").err(), Some(RESTRICTED));
+}
+
+#[test]
+fn settled_settings_undo_revalidates_every_field_and_consumes_the_card() {
+    for stale in [false, true] {
+        let h = TurnHarness::new();
+        h.write_sessions(json!([h.user_row("s1", "codex", "upstream")]));
+        h.write_settings(
+            json!({"version":1, "appearance":{"theme":"dark","codeLigatures":!stale},
+            "general":{"sendKey":"mod-enter"}}),
+        );
+        let entry = json!({
+            "kind":"settings_change","id":"e:0","asked":true,"outcome":{"kind":"changed"},
+            "items":[
+                {"id":"appearance.color-mode","name":"Mode","place":"App",
+                    "from":{"text":"Light","value":"light"},"to":{"text":"Dark","value":"dark"}},
+                {"id":"appearance.code-ligatures","name":"Ligatures","place":"App",
+                    "from":{"text":"Off","value":false},"to":{"text":"On","value":true}}
+            ]
+        });
+        let conn = h.init_threads_db(20);
+        conn.execute(
+            "INSERT INTO threads VALUES ('s1','codex','upstream','{}',1,100)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entries VALUES ('s1',0,0,'e:0','settings_change',?1,NULL)",
+            [entry.to_string()],
+        )
+        .unwrap();
+        drop(conn);
+        let project = |v: &Value| {
+            history::review::project_review_entry(v.as_object().unwrap())
+                .unwrap()
+                .unwrap()["info"]["review"]
+                .clone()
+        };
+        let mut data = json!({"action":"decide","decision":"undo",
+            "anchor":history::message_anchor("s1","e:0"), "digest":"invalid"});
+        assert_eq!(
+            edits::undo_settings(h.profile(), "s1", &data, 42).err(),
+            Some("conflict")
+        );
+        data["digest"] = project(&entry)["digest"].clone();
+        let result = edits::undo_settings(h.profile(), "s1", &data, 42)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.stale, stale);
+        assert_eq!(
+            result.entry["outcome"][if stale { "stale" } else { "undone" }],
+            true
+        );
+        let raw = crate::desktop::settings::load_settings(h.profile(), false, None)
+            .unwrap()
+            .0;
+        assert_eq!(
+            raw["appearance"]["theme"],
+            if stale { "dark" } else { "light" }
+        );
+        assert_eq!(raw["appearance"]["codeLigatures"], false);
+        assert_eq!(raw["general"]["sendKey"], "mod-enter");
+        assert_eq!(project(&h.db_entries("s1")[0].4)["actions"], json!([]));
+        assert_eq!(
+            edits::undo_settings(h.profile(), "s1", &data, 43).err(),
+            Some("conflict")
+        );
+        let mut legacy = entry;
+        legacy["items"][0]["id"] = json!("general.strict-permissions");
+        assert_eq!(project(&legacy)["actions"], json!([]));
+    }
+}
+
+#[test]
+fn retry_reuses_an_unsent_message_and_continues_after_partial_output() {
+    let h = TurnHarness::new();
+    h.write_sessions(json!([h.user_row("s1", "codex", "")]));
+    assert_eq!(
+        Writer::open_retry(h.profile(), "s1").err(),
+        Some("retry_failed")
+    );
+    let mut w = Writer::open(h.profile(), "s1").unwrap();
+    let user = w.start("original", 100).unwrap()[0].clone();
+    w.apply(&Event::Session("upstream".into()), 101).unwrap();
+    w.finish(Err("auth_required"), 102).unwrap();
+    drop(w);
+    let replay = history::open_with_cursor(h.profile(), 1, 1, "s1").unwrap();
+    assert_eq!(replay.frames[0]["info"]["status"], "auth_required");
+    let (mut w, input) = Writer::open_retry(h.profile(), "s1").unwrap();
+    assert_eq!(input.text, "original");
+    let added = w
+        .start_with_content(&input.text, 103, input.content)
+        .unwrap();
+    assert!(!added.iter().any(|entry| entry["kind"] == "user"));
+    w.apply(&Event::Text("part".into()), 104).unwrap();
+    w.finish(Err("timeout"), 105).unwrap();
+    drop(w);
+    let entries = h.db_entries("s1");
+    assert_eq!(entries[0].4["id"], user["id"]);
+    assert_eq!(entries[1].4["dismissed"], true);
+    assert_eq!(entries.iter().filter(|e| e.3 == "user").count(), 1);
+    let (mut w, input) = Writer::open_retry(h.profile(), "s1").unwrap();
+    assert!(input.text.contains("without repeating completed work"));
+    let added = w
+        .start_with_content(&input.text, 106, input.content)
+        .unwrap();
+    assert_eq!(added[0]["from"]["event"]["kind"], "retried");
+    w.finish(Ok(Outcome::Completed), 107).unwrap();
+    drop(w);
+    assert_eq!(
+        Writer::open_retry(h.profile(), "s1").err(),
+        Some("retry_failed")
+    );
+    let replay = history::open_with_cursor(h.profile(), 1, 2, "s1").unwrap();
+    assert_eq!(replay.frames[0]["info"]["status"], "closed");
+}
+
+#[test]
+fn retry_rehydrates_only_an_unchanged_session_image() {
+    let h = TurnHarness::new();
+    h.write_sessions(json!([h.user_row("media", "codex", "")]));
+    let image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let input = json!({"text":"describe","attachments":[
+        {"kind":"picture","name":"shot.png","data":image}
+    ]});
+    let mut w = Writer::open(h.profile(), "media").unwrap();
+    w.start_with_content("describe", 101, user_content(&input).unwrap())
+        .unwrap();
+    w.finish(Err("agent_unavailable"), 102).unwrap();
+    drop(w);
+    let (retry, prepared) = Writer::open_retry(h.profile(), "media").unwrap();
+    assert_eq!(prepared.text, "describe");
+    assert_eq!(
+        fs::read(&prepared.images[0]).unwrap(),
+        BASE64.decode(image).unwrap()
+    );
+    let path = prepared.images[0].clone();
+    drop((retry, prepared));
+    assert!(!path.exists());
+    let conn = Connection::open(h.profile().join("state/threads.db")).unwrap();
+    assert_eq!(
+        conn.execute("UPDATE blobs SET data=x'00' WHERE session_id='media'", [])
+            .unwrap(),
+        1
+    );
+    drop(conn);
+    assert_eq!(
+        Writer::open_retry(h.profile(), "media").err(),
+        Some("invalid_blob")
+    );
+    assert_ne!(h.db_entries("media")[1].4["dismissed"], true);
+}
+
+#[test]
+fn quota_retry_requires_a_due_same_agent_turn_and_prefers_the_queue() {
+    let h = TurnHarness::new();
+    h.write_sessions(json!([h.user_row("s1", "codex", "")]));
+    let mut w = Writer::open(h.profile(), "s1").unwrap();
+    w.start("original", 100).unwrap();
+    w.apply(&Event::Session("upstream".into()), 101).unwrap();
+    w.finish(Err("turn_failed"), 102).unwrap();
+    drop(w);
+    let mut rows = h.read_sessions()["sessions"].clone();
+    rows[0]["lastTurn"] = json!({"reason":"limit","endedAt":102,"continuesAt":200});
+    h.write_sessions(rows.clone());
+    assert_eq!(
+        Writer::open_after_limit(h.profile(), "s1", 30199).err(),
+        Some("retry_failed")
+    );
+    let (w, input, queued) = Writer::open_after_limit(h.profile(), "s1", 30200).unwrap();
+    assert!(w.is_limit_continuation());
+    assert!(input.text.starts_with("The plan limit"));
+    assert!(queued.is_none());
+    drop(w);
+    rows[0]["lastTurn"]["continuesBy"] = json!("pi");
+    h.write_sessions(rows.clone());
+    assert_eq!(
+        Writer::open_after_limit(h.profile(), "s1", 30201).err(),
+        Some("handoff_required")
+    );
+    rows[0]["lastTurn"] =
+        json!({"reason":"failed","failureReason":"usage_limit","endedAt":102,"continuesAt":200});
+    rows[0]["queue"] =
+        json!([{"id":"q1","at":103,"content":[{"type":"text","text":"new request"}]}]);
+    h.write_sessions(rows);
+    let (mut w, input, queued) = Writer::open_after_limit(h.profile(), "s1", 30202).unwrap();
+    assert_eq!(queued.unwrap()["id"], "q1");
+    assert_eq!(input.text, "new request");
+    w.start_with_content(&input.text, 30203, input.content)
+        .unwrap();
+    assert!(h.read_sessions()["sessions"][0]["lastTurn"].is_null());
+    assert!(edits::read_queue(h.profile(), "s1").unwrap().1.is_empty());
+    w.finish(Ok(Outcome::Completed), 30204).unwrap();
+    assert_eq!(
+        Writer::open_after_limit(h.profile(), "s1", 30205).err(),
+        Some("retry_failed")
+    );
+}
+
+#[test]
+fn main_turn_preserves_side_chat_and_its_clear_while_streaming() {
+    use crate::desktop::sidechat::{StoredSideChat, load_session_side_meta, persist_side_chat};
+    let h = TurnHarness::new();
+    h.write_sessions(json!([h.user_row("s1", "codex", "")]));
+    let mut w = Writer::open(h.profile(), "s1").unwrap();
+    w.start("first", 100).unwrap();
+    let side = StoredSideChat {
+        answer_agent: Some("pi".into()),
+        entries: Vec::new(),
+    };
+    persist_side_chat(h.profile(), "s1", "codex", &side, &[], 101).unwrap();
+    w.apply(&Event::Session("upstream".into()), 102).unwrap();
+    w.finish(Ok(Outcome::Completed), 103).unwrap();
+    drop(w);
+    assert_eq!(
+        load_session_side_meta(h.profile(), "s1").unwrap().stored,
+        side
+    );
+    let mut w = Writer::open(h.profile(), "s1").unwrap();
+    w.start("second", 104).unwrap();
+    persist_side_chat(
+        h.profile(),
+        "s1",
+        "codex",
+        &StoredSideChat::default(),
+        &[],
+        105,
+    )
+    .unwrap();
+    w.finish(Ok(Outcome::Completed), 106).unwrap();
+    drop(w);
+    assert!(
+        load_session_side_meta(h.profile(), "s1")
+            .unwrap()
+            .stored
+            .answer_agent
+            .is_none()
+    );
+}
+
+#[test]
+fn failed_rewind_fork_reserves_old_ids_and_put_back_keeps_the_later_failure() {
+    let h = TurnHarness::new();
+    h.write_sessions(json!([h.user_row("s1", "codex", "")]));
+    let mut w = Writer::open(h.profile(), "s1").unwrap();
+    let first = w.start("original", 100).unwrap()[0].clone();
+    w.apply(&Event::Session("upstream".into()), 101).unwrap();
+    w.finish(Ok(Outcome::Completed), 102).unwrap();
+    drop(w);
+    let anchor = history::message_anchor("s1", first["id"].as_str().unwrap());
+    let cut = json!({"action":"rewind","anchor":anchor,"confirmed":true,"draftText":"draft"});
+    let put = json!({"action":"putBack","expectedTurns":1,"confirmed":true});
+    edits::rewind(h.profile(), "s1", &cut, false, 103).unwrap();
+    let mut w = Writer::open_prompt(h.profile(), "s1").unwrap();
+    let replacement = w.start("replacement", 104).unwrap()[0].clone();
+    assert_ne!(first["id"], replacement["id"]);
+    w.finish(Err("agent_unavailable"), 105).unwrap();
+    drop(w);
+    let restored = edits::rewind(h.profile(), "s1", &put, false, 106).unwrap();
+    assert_eq!(restored["draftText"], "draft");
+    let entries = h.db_entries("s1");
+    assert_eq!(entries[0].4["id"], first["id"]);
+    assert_eq!(entries[2].4["id"], replacement["id"]);
+    assert_eq!(entries[3].4["cause"], "turn_failed");
+    edits::rewind(h.profile(), "s1", &cut, false, 107).unwrap();
+    let mut w = Writer::open_prompt(h.profile(), "s1").unwrap();
+    w.start("new branch", 108).unwrap();
+    w.apply(&Event::Session("fresh".into()), 109).unwrap();
+    w.finish(Ok(Outcome::Completed), 110).unwrap();
+    drop(w);
+    assert!(h.read_sessions()["sessions"][0]["rewound"].is_null());
+    assert_eq!(
+        Writer::open(h.profile(), "s1").unwrap().resume.as_deref(),
+        Some("fresh")
+    );
+}
+
+#[test]
 fn turn_edits_reject_stale_preview_and_prevent_replay() {
     let h = TurnHarness::new();
     h.write_sessions(json!([h.user_row("s1", "codex", "")]));
@@ -268,6 +573,12 @@ fn turn_edits_reject_stale_preview_and_prevent_replay() {
     drop(w);
     let anchor = history::message_anchor("s1", sent[0]["id"].as_str().unwrap());
     let request = json!({"action":"preview","anchor":anchor});
+    // Local, confirmed undo stays available after an agent was disabled.
+    h.write_settings(json!({"version":1,"disabledAgents":["codex"]}));
+    assert_eq!(
+        Writer::open(h.profile(), "s1").err(),
+        Some("agent_unavailable")
+    );
     let mut p = edits::undo::Previews::default();
     let preview = p.service(h.profile(), 1, "s1", &request, 106).unwrap();
     assert_eq!(preview["canApply"], true);
@@ -755,11 +1066,14 @@ fn preflight_rejects_disabled_restricted_malformed_and_mismatched_headers() {
     h.write_sessions(json!([bot_row]));
     assert_eq!(Writer::open(h.profile(), "s-bot").err(), Some(RESTRICTED));
 
-    // Malformed interrupted object -> needs_host.
+    // A malformed interruption is not a resumable session.
     let mut bad_int = h.user_row("s-bad-int", "codex", "");
     bad_int["interrupted"] = json!({ "at": 100, "reason": "unknown_reason" });
     h.write_sessions(json!([bad_int]));
-    assert_eq!(Writer::open(h.profile(), "s-bad-int").err(), Some(HOST));
+    assert_eq!(
+        Writer::open(h.profile(), "s-bad-int").err(),
+        Some("invalid_interruption")
+    );
 
     // Busy queued session -> session_busy.
     let mut queued = h.user_row("s-queued", "codex", "");
@@ -770,7 +1084,7 @@ fn preflight_rejects_disabled_restricted_malformed_and_mismatched_headers() {
         Some("session_busy")
     );
 
-    // Header mismatch in threads.db -> needs_host.
+    // The stored agent session must still match the index.
     h.write_sessions(json!([h.user_row("s-mismatch", "codex", "up-a")]));
     conn.execute(
         "INSERT INTO threads (session_id, agent_id, acp_session_id, session_json, next_pos, updated_at) \
@@ -778,9 +1092,12 @@ fn preflight_rejects_disabled_restricted_malformed_and_mismatched_headers() {
         [db::EMPTY_STORED_SESSION_JSON],
     )
     .unwrap();
-    assert_eq!(Writer::open(h.profile(), "s-mismatch").err(), Some(HOST));
+    assert_eq!(
+        Writer::open(h.profile(), "s-mismatch").err(),
+        Some("conflict")
+    );
 
-    // Malformed entry row (entry_id mismatch) -> needs_host.
+    // An entry cannot claim another entry's id.
     h.write_sessions(json!([h.user_row("s-bad-entry", "codex", "up-ok")]));
     conn.execute(
         "INSERT INTO threads (session_id, agent_id, acp_session_id, session_json, next_pos, updated_at) \
@@ -794,7 +1111,10 @@ fn preflight_rejects_disabled_restricted_malformed_and_mismatched_headers() {
         [json!({ "kind": "user", "id": "e:WRONG", "content": [] }).to_string()],
     )
     .unwrap();
-    assert_eq!(Writer::open(h.profile(), "s-bad-entry").err(), Some(HOST));
+    assert_eq!(
+        Writer::open(h.profile(), "s-bad-entry").err(),
+        Some("invalid_entry")
+    );
 
     // Malformed permission options and malformed usage payloads are handled safely.
     h.write_sessions(json!([h.user_row("s-live", "codex", "")]));

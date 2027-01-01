@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
-use super::{ERR_NEEDS_HOST, json_safe_pos_i64, trim_js};
+use super::{ERR_INVALID_DATA, json_safe_pos_i64, trim_js};
 
 const SIMILARITY_FALLBACK_MIN: f64 = 0.35;
 
@@ -36,18 +36,18 @@ pub(super) fn format_plan_body(plan: &Map<String, Value>) -> Result<String, &'st
     let items = plan
         .get("items")
         .and_then(Value::as_array)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let mut lines = Vec::with_capacity(items.len());
     for item in items {
-        let obj = item.as_object().ok_or(ERR_NEEDS_HOST)?;
+        let obj = item.as_object().ok_or(ERR_INVALID_DATA)?;
         let status = obj
             .get("status")
             .and_then(Value::as_str)
-            .ok_or(ERR_NEEDS_HOST)?;
+            .ok_or(ERR_INVALID_DATA)?;
         let content = obj
             .get("content")
             .and_then(Value::as_str)
-            .ok_or(ERR_NEEDS_HOST)?;
+            .ok_or(ERR_INVALID_DATA)?;
         let mark = match status {
             "completed" => 'x',
             "in_progress" => '>',
@@ -191,7 +191,7 @@ fn resolve_plan_step_sessions(
     let items = plan
         .get("items")
         .and_then(Value::as_array)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let step_count = items.len();
     let mut resolved: Vec<Vec<String>> = vec![Vec::new(); step_count];
 

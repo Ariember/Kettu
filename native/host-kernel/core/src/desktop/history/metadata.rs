@@ -11,9 +11,10 @@ use serde_json::{Map, Value, json};
 use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset};
 
 use crate::desktop::agents::catalog::{harness_of, is_agent_id};
+use crate::desktop::files::redact_log_text;
 
 use super::{
-    ERR_NEEDS_HOST, SPEED_BASIS, is_js_whitespace, is_valid_sha256_hex, json_finite_nonneg_f64,
+    ERR_INVALID_DATA, SPEED_BASIS, is_js_whitespace, is_valid_sha256_hex, json_finite_nonneg_f64,
     json_finite_pos_f64, json_safe_nonneg_i64, json_safe_pos_i64, slice_utf16_safe,
     strip_legacy_bot_context, trim_js, utf16_len,
 };
@@ -71,6 +72,96 @@ const MAX_WIRE_THUMB_BUDGET: usize = 2 * 1024 * 1024;
 pub(super) fn is_bot_routine_title(raw: &str) -> bool {
     raw.trim_start_matches(is_js_whitespace)
         .starts_with("<kettu-bot-routine bot=\"")
+}
+
+/// Mirrors `isWorkflowStepSystemPromptTitle` in `src/shared/workflow-step-title.ts`.
+pub(super) fn is_workflow_step_system_prompt_title(title: &str) -> bool {
+    let trimmed = trim_js(title);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("you are doing one ") {
+        let rest = rest.strip_prefix("remote ").unwrap_or(rest);
+        if rest.starts_with("step of a task that kettu runs through")
+            || rest.starts_with("step of a task that oinas runs through")
+            || rest.starts_with("step on host ")
+        {
+            return true;
+        }
+    }
+    if let Some(rest) = lower.strip_prefix("the ") {
+        let rest = rest.strip_prefix("remote ").unwrap_or(rest);
+        if let Some(after_quote) = rest.strip_prefix("step \"") {
+            if let Some(close) = after_quote.find('"') {
+                if close > 0 {
+                    let after_name = &after_quote[close + 1..];
+                    if let Some(after_round) = after_name.strip_prefix(" starts again (round ") {
+                        let digits = after_round.bytes().take_while(u8::is_ascii_digit).count();
+                        if digits > 0 && after_round[digits..].starts_with(')') {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn strip_leading_step_number_prefix(prefix: &str) -> &str {
+    let digits = prefix.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0 {
+        let after = &prefix[digits..];
+        let trimmed = after.trim_start_matches(is_js_whitespace);
+        if trimmed.len() < after.len() {
+            return trim_js(trimmed);
+        }
+    }
+    trim_js(prefix)
+}
+
+/// Mirrors `workflowStepFallbackTitle` in `src/shared/workflow-step-title.ts`.
+pub(super) fn workflow_step_fallback_title(task: &Map<String, Value>) -> Option<String> {
+    let field = |key: &str| {
+        task.get(key)
+            .and_then(Value::as_str)
+            .map(trim_js)
+            .filter(|s| !s.is_empty())
+    };
+    let scope = field("taskTitle")
+        .or_else(|| field("workflowName"))
+        .or_else(|| field("workflowShortName"))
+        .unwrap_or("");
+    let prefix = field("stepPrefix").unwrap_or("");
+    let step = field("stepName")
+        .or_else(|| {
+            if prefix.is_empty() {
+                None
+            } else {
+                let stripped = strip_leading_step_number_prefix(prefix);
+                Some(if stripped.is_empty() {
+                    prefix
+                } else {
+                    stripped
+                })
+            }
+        })
+        .or_else(|| field("stepId"))
+        .unwrap_or("");
+    if !scope.is_empty() && !step.is_empty() {
+        if scope == step {
+            Some(step.to_owned())
+        } else {
+            Some(format!("{scope} \u{00b7} {step}"))
+        }
+    } else if !step.is_empty() {
+        Some(step.to_owned())
+    } else if !scope.is_empty() {
+        Some(scope.to_owned())
+    } else {
+        None
+    }
 }
 
 fn starts_with_prompt_header(text: &str) -> bool {
@@ -339,26 +430,24 @@ fn fallback_title_from_content(content: &[Value]) -> Option<String> {
     None
 }
 
-/// Checks whether Node's `storedSnapshot` would recover and persist a Codex fallback title
-/// from `entries`, in which case we must delegate to Node rather than skip the persistence.
-pub(super) fn has_recoverable_codex_fallback_title(agent_id: &str, entries: &[Value]) -> bool {
+/// Recovers a readable fallback title for a Codex session whose stale reserved title
+/// was cleared, matching `SessionManager::storedSnapshot`.
+pub(super) fn recoverable_codex_fallback_title(
+    agent_id: &str,
+    entries: &[Value],
+) -> Option<String> {
     if harness_of(agent_id) != "codex" {
-        return false;
+        return None;
     }
     let first_user = entries.iter().find(|entry| {
         entry.get("kind").and_then(Value::as_str) == Some("user")
             && entry.get("kettu") != Some(&Value::Bool(true))
     });
-    let Some(content) = first_user
+    let content = first_user
         .and_then(|e| e.get("content"))
-        .and_then(Value::as_array)
-    else {
-        return false;
-    };
-    let Some(recovered) = fallback_title_from_content(content) else {
-        return false;
-    };
-    !is_reserved_codex_title(&recovered)
+        .and_then(Value::as_array)?;
+    let recovered = fallback_title_from_content(content)?;
+    (!is_reserved_codex_title(&recovered)).then_some(recovered)
 }
 
 // ---------------------------------------------------------------------------
@@ -464,18 +553,18 @@ pub(super) fn map_session_queue(queue: &[Value]) -> Result<(Vec<Value>, bool), &
 
     let mut items = Vec::with_capacity(queue.len());
     for raw in queue {
-        let obj = raw.as_object().ok_or(ERR_NEEDS_HOST)?;
+        let obj = raw.as_object().ok_or(ERR_INVALID_DATA)?;
         if obj.get("approval") == Some(&Value::Bool(true)) {
             continue;
         }
         let id = obj
             .get("id")
             .and_then(Value::as_str)
-            .ok_or(ERR_NEEDS_HOST)?;
+            .ok_or(ERR_INVALID_DATA)?;
         let content = obj
             .get("content")
             .and_then(Value::as_array)
-            .ok_or(ERR_NEEDS_HOST)?;
+            .ok_or(ERR_INVALID_DATA)?;
         let mut text = queue_item_text(content);
         if text.is_empty() {
             if let Some(ct) = obj
@@ -649,6 +738,38 @@ fn summarize_pending_inter_session_content(content: &[Value]) -> String {
     format!("{}\u{2026}", cut.trim_end_matches(is_js_whitespace))
 }
 
+fn is_legacy_bot_work_report(content: &[Value]) -> bool {
+    let mut parts = Vec::new();
+    for item in content {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if obj.get("type").and_then(Value::as_str) == Some("text") {
+            if let Some(t) = obj.get("text").and_then(Value::as_str) {
+                parts.push(t);
+            }
+        }
+    }
+    let joined = parts.join("\n");
+    let text = trim_js(&joined);
+    const PREFIX: &str = "[Bot work report \u{2014} ";
+    if !text.starts_with(PREFIX) {
+        return false;
+    }
+    let first_line = text
+        .split('\n')
+        .next()
+        .map(|l| trim_js(l.strip_suffix('\r').unwrap_or(l)))
+        .unwrap_or("");
+    let Some(rest) = first_line.strip_prefix(PREFIX) else {
+        return false;
+    };
+    let Some(body) = rest.strip_suffix(']') else {
+        return false;
+    };
+    !body.is_empty() && !body.contains(']')
+}
+
 /// Mirrors `toPendingInterSessionTasks` + `mapPendingInterSession`.
 pub(super) fn map_pending_inter_session(
     items: &[Value],
@@ -656,7 +777,7 @@ pub(super) fn map_pending_inter_session(
 ) -> Result<Vec<Value>, &'static str> {
     let mut projected = Vec::new();
     for raw in items {
-        let obj = raw.as_object().ok_or(ERR_NEEDS_HOST)?;
+        let obj = raw.as_object().ok_or(ERR_INVALID_DATA)?;
         if obj.get("interSessionKind").and_then(Value::as_str) == Some("notification") {
             continue;
         }
@@ -669,8 +790,13 @@ pub(super) fn map_pending_inter_session(
             continue;
         }
         if obj.get("kettu") == Some(&Value::Bool(true)) {
-            // Legacy kettu bot work reports may be excluded by sessionReportFrom; delegate.
-            return Err(ERR_NEEDS_HOST);
+            let content = obj
+                .get("content")
+                .and_then(Value::as_array)
+                .ok_or(ERR_INVALID_DATA)?;
+            if is_legacy_bot_work_report(content) {
+                continue;
+            }
         }
         let Some(id) = obj
             .get("id")
@@ -682,7 +808,7 @@ pub(super) fn map_pending_inter_session(
         let content = obj
             .get("content")
             .and_then(Value::as_array)
-            .ok_or(ERR_NEEDS_HOST)?;
+            .ok_or(ERR_INVALID_DATA)?;
         let source_session_id = from
             .and_then(|f| f.get("sessionId"))
             .and_then(Value::as_str)
@@ -1383,28 +1509,12 @@ pub(super) fn display_swarm(
 // Persisted side-chat projection (matching threads/side-chat.ts & preview/side.ts)
 // ---------------------------------------------------------------------------
 
-fn might_trigger_log_redaction(text: &str) -> bool {
-    text.contains("Bearer ")
-        || text.contains("sk-")
-        || text.contains("ghp_")
-        || text.contains("gho_")
-        || text.contains("ghu_")
-        || text.contains("ghs_")
-        || text.contains("ghr_")
-        || text.contains("github_pat_")
-        || text.contains("AKIA")
-        || text.contains("ASIA")
-        || text.contains("eyJ")
-        || text.contains("PRIVATE KEY")
-        || text.contains("://")
-}
-
 fn is_valid_side_id(s: &str) -> bool {
     !s.is_empty()
         && utf16_len(s) <= 256
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-        && !might_trigger_log_redaction(s)
+        && redact_log_text(s) == s
 }
 
 fn is_allowed_side_agent(agent_id: &str) -> bool {
@@ -1440,24 +1550,17 @@ fn is_valid_side_thumb(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
 }
 
-fn side_display_text(raw: &str, max_units: usize) -> Result<String, &'static str> {
-    if might_trigger_log_redaction(raw) {
-        return Err(ERR_NEEDS_HOST);
+fn side_display_text(raw: &str, max_units: usize) -> String {
+    let safe = redact_log_text(raw);
+    if utf16_len(&safe) <= max_units {
+        return safe;
     }
-    if utf16_len(raw) <= max_units {
-        return Ok(raw.to_owned());
-    }
-    let cut = slice_utf16_safe(raw, max_units.saturating_sub(1));
-    Ok(format!("{cut}\u{2026}"))
+    let cut = slice_utf16_safe(&safe, max_units.saturating_sub(1));
+    format!("{cut}\u{2026}")
 }
 
-fn project_side_images(
-    raw: Option<&Value>,
-    thumb_budget: &mut usize,
-) -> Result<Option<Vec<Value>>, &'static str> {
-    let Some(arr) = raw.and_then(Value::as_array) else {
-        return Ok(None);
-    };
+fn project_side_images(raw: Option<&Value>, thumb_budget: &mut usize) -> Option<Vec<Value>> {
+    let arr = raw.and_then(Value::as_array)?;
     let mut out = Vec::new();
     for item in arr {
         if out.len() >= SIDE_IMAGE_LIMIT {
@@ -1501,7 +1604,7 @@ fn project_side_images(
                 thumb = Value::String(t.to_owned());
             }
         }
-        let name = side_display_text(name_raw, MAX_SIDE_IMAGE_NAME_UNITS)?;
+        let name = side_display_text(name_raw, MAX_SIDE_IMAGE_NAME_UNITS);
         let display_name = if name.is_empty() {
             "Image".to_owned()
         } else {
@@ -1516,16 +1619,11 @@ fn project_side_images(
             "blob": blob,
         }));
     }
-    Ok((!out.is_empty()).then_some(out))
+    (!out.is_empty()).then_some(out)
 }
 
-fn project_side_steers(
-    raw: Option<&Value>,
-    thumb_budget: &mut usize,
-) -> Result<Option<Vec<Value>>, &'static str> {
-    let Some(arr) = raw.and_then(Value::as_array) else {
-        return Ok(None);
-    };
+fn project_side_steers(raw: Option<&Value>, thumb_budget: &mut usize) -> Option<Vec<Value>> {
+    let arr = raw.and_then(Value::as_array)?;
     let mut out = Vec::new();
     for steer in arr.iter().take(SIDE_QUEUE_CAP) {
         let Some(obj) = steer.as_object() else {
@@ -1552,15 +1650,15 @@ fn project_side_steers(
             continue;
         }
         let quote = match obj.get("quote").and_then(Value::as_str) {
-            Some(q) => Value::String(side_display_text(q, SIDE_TEXT_UNITS)?),
+            Some(q) => Value::String(side_display_text(q, SIDE_TEXT_UNITS)),
             None => Value::Null,
         };
-        let images = project_side_images(obj.get("images"), thumb_budget)?;
+        let images = project_side_images(obj.get("images"), thumb_budget);
         let mut s = Map::new();
         s.insert("id".to_owned(), Value::String(id.to_owned()));
         s.insert(
             "question".to_owned(),
-            Value::String(side_display_text(q_raw, SIDE_TEXT_UNITS)?),
+            Value::String(side_display_text(q_raw, SIDE_TEXT_UNITS)),
         );
         s.insert("quote".to_owned(), quote);
         if let Some(imgs) = images {
@@ -1568,30 +1666,37 @@ fn project_side_steers(
         }
         out.push(Value::Object(s));
     }
-    Ok((!out.is_empty()).then_some(out))
+    (!out.is_empty()).then_some(out)
+}
+
+pub(super) fn has_persisted_side_chat(chat: &Value) -> bool {
+    chat.get("entries")
+        .and_then(Value::as_array)
+        .is_some_and(|entries| !entries.is_empty())
+        || chat
+            .get("answerAgent")
+            .and_then(Value::as_str)
+            .is_some_and(|a| !a.is_empty())
 }
 
 /// Projects `StoredSession.sideChat` into the GPUI `op: "side"` `chat` object,
 /// settling interrupted `answering` entries to `stopped`.
-pub(super) fn project_side_chat(
-    raw_side_chat: Option<&Value>,
-    own_agent_id: &str,
-) -> Result<Value, &'static str> {
+pub(super) fn project_side_chat(raw_side_chat: Option<&Value>, own_agent_id: &str) -> Value {
     let Some(sc) = raw_side_chat.and_then(Value::as_object) else {
-        return Ok(json!({
+        return json!({
             "route": "none",
             "entries": [],
             "queue": [],
             "omitted": 0usize,
-        }));
+        });
     };
     let Some(raw_entries) = sc.get("entries").and_then(Value::as_array) else {
-        return Ok(json!({
+        return json!({
             "route": "none",
             "entries": [],
             "queue": [],
             "omitted": 0usize,
-        }));
+        });
     };
 
     // Parse stored entries per `parseSideChat` (dropping malformed rows, capping to last 50).
@@ -1656,12 +1761,12 @@ pub(super) fn project_side_chat(
         let q_raw = obj.get("question").and_then(Value::as_str).unwrap_or("");
         let a_raw = obj.get("answer").and_then(Value::as_str).unwrap_or("");
 
-        let q_text = side_display_text(q_raw, SIDE_TEXT_UNITS)?;
-        let quote_val = match obj.get("quote").and_then(Value::as_str) {
-            Some(q) => Some(side_display_text(q, SIDE_TEXT_UNITS)?),
-            None => None,
-        };
-        let a_text = side_display_text(a_raw, SIDE_ANSWER_UNITS)?;
+        let q_text = side_display_text(q_raw, SIDE_TEXT_UNITS);
+        let quote_val = obj
+            .get("quote")
+            .and_then(Value::as_str)
+            .map(|q| side_display_text(q, SIDE_TEXT_UNITS));
+        let a_text = side_display_text(a_raw, SIDE_ANSWER_UNITS);
 
         let cost = utf16_len(id)
             + utf16_len(&q_text)
@@ -1672,8 +1777,8 @@ pub(super) fn project_side_chat(
             break;
         }
 
-        let images = project_side_images(obj.get("images"), &mut thumb_budget)?;
-        let steers = project_side_steers(obj.get("steers"), &mut thumb_budget)?;
+        let images = project_side_images(obj.get("images"), &mut thumb_budget);
+        let steers = project_side_steers(obj.get("steers"), &mut thumb_budget);
 
         let mut entry = Map::new();
         entry.insert("id".to_owned(), Value::String(id.to_owned()));
@@ -1696,7 +1801,7 @@ pub(super) fn project_side_chat(
         {
             entry.insert(
                 "model".to_owned(),
-                Value::String(side_display_text(m, MAX_SIDE_MODEL_UNITS)?),
+                Value::String(side_display_text(m, MAX_SIDE_MODEL_UNITS)),
             );
         }
         if let Some(e) = obj
@@ -1707,7 +1812,7 @@ pub(super) fn project_side_chat(
         {
             entry.insert(
                 "effort".to_owned(),
-                Value::String(side_display_text(e, MAX_SIDE_EFFORT_UNITS)?),
+                Value::String(side_display_text(e, MAX_SIDE_EFFORT_UNITS)),
             );
         }
         if let Some(fast) = obj.get("fast").and_then(Value::as_bool) {
@@ -1757,5 +1862,5 @@ pub(super) fn project_side_chat(
     chat.insert("entries".to_owned(), Value::Array(projected_rev));
     chat.insert("queue".to_owned(), Value::Array(Vec::new()));
     chat.insert("omitted".to_owned(), Value::from(omitted));
-    Ok(Value::Object(chat))
+    Value::Object(chat)
 }

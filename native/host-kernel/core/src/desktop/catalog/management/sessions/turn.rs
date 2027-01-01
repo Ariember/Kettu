@@ -17,11 +17,11 @@ use super::*;
 use crate::desktop::runtime::{Event, Outcome};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use helpers::{
-    SessionUsageState, TurnModelUsageState, build_turn_usage, derive_fallback_title,
-    extract_control_values, id_number, infer_tool_kind, is_valid_interrupted,
-    normalize_permission_options, normalize_tool_status, parse_existing_usage, sanitize_id,
-    sanitize_short_text, settle_entry_in_place, sync_config_controls, truncate_utf8,
-    validate_settings_agent_enabled, validate_stored_session,
+    SessionUsageState, TurnModelUsageState, build_turn_usage, check_turn_state,
+    derive_fallback_title, extract_control_values, id_number, infer_tool_kind,
+    is_valid_interrupted, normalize_permission_options, normalize_tool_status,
+    parse_existing_usage, sanitize_id, sanitize_short_text, settle_entry_in_place,
+    sync_config_controls, truncate_utf8, validate_settings_agent_enabled, validate_stored_session,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
@@ -44,6 +44,14 @@ enum TurnPhase {
     Ready,
     Running,
     Finished,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Start {
+    Regular,
+    Cli,
+    Prompt,
+    Retry,
 }
 
 struct TrackedEntry {
@@ -150,20 +158,26 @@ pub struct Writer {
     queued_entry: Option<String>,
     pub previous_turn: Option<String>,
     rewinding: bool,
+    retrying: bool,
+    limit_turn: Option<Value>,
 }
 
 impl Writer {
     /// Preflights an existing local desktop user session without mutating disk.
     pub fn open(profile: &Path, session: &str) -> Result<Writer, &'static str> {
-        Self::open_scoped(profile, session, None, None, false)
+        Self::open_scoped(profile, session, None, None, Start::Regular)
+    }
+
+    pub fn open_cli(profile: &Path, session: &str) -> ResultOf<Self> {
+        Self::open_scoped(profile, session, None, None, Start::Cli)
     }
 
     pub fn open_prompt(profile: &Path, session: &str) -> ResultOf<Self> {
-        Self::open_scoped(profile, session, None, None, true)
+        Self::open_scoped(profile, session, None, None, Start::Prompt)
     }
 
     pub fn open_queued(profile: &Path, session: &str, entry: &str) -> ResultOf<Self> {
-        Self::open_scoped(profile, session, None, Some(entry), false)
+        Self::open_scoped(profile, session, None, Some(entry), Start::Regular)
     }
 
     pub fn open_job(
@@ -172,7 +186,7 @@ impl Writer {
         job: JobOrigin<'_>,
     ) -> Result<Writer, &'static str> {
         job.validate()?;
-        Self::open_scoped(profile, session, Some(job), None, false)
+        Self::open_scoped(profile, session, Some(job), None, Start::Regular)
     }
 
     fn open_scoped(
@@ -180,7 +194,7 @@ impl Writer {
         session: &str,
         job: Option<JobOrigin<'_>>,
         queued: Option<&str>,
-        prompt: bool,
+        start: Start,
     ) -> ResultOf<Self> {
         let session_id = parse_entry_id(session).ok_or(INVALID)?;
         if !validate_profile_root(profile)? {
@@ -188,7 +202,7 @@ impl Writer {
         }
         check_host_pending_state(profile)?;
         if has_folder_question(profile, session_id)? {
-            return Err(HOST);
+            return Err("session_busy");
         }
 
         let settings = read_safe_json(profile, &["settings.json"], MAX_SETTINGS_JSON_BYTES)?;
@@ -201,7 +215,7 @@ impl Writer {
         let &record = directory.records.get(session_id).ok_or("not_found")?;
         let row = store.value["sessions"]
             .as_array()
-            .ok_or(HOST)?
+            .ok_or("invalid_session_index")?
             .iter()
             .find(|r| r["id"] == session_id)
             .ok_or("not_found")?;
@@ -239,26 +253,34 @@ impl Writer {
         }
         validate_settings_agent_enabled(settings.as_ref(), &record.agent_id)?;
 
-        // Host-managed session features require the live Node host before any side effects.
-        for key in [
-            "carry",
-            "remoteStartedBy",
-            "startedBy",
-            "authorizedRoots",
-            "allowedPaths",
-            "promptPrefix",
-            "promptPrefixSnapshot",
-        ] {
-            if row.get(key).is_some_and(|v| !v.is_null()) {
-                return Err(HOST);
+        // An empty allow-list is harmless. Never drop a nonempty grant or
+        // substitute a local identity for a remote-initiated session.
+        let starter_matches = match start {
+            Start::Cli => row["startedBy"] == "external:cli",
+            _ => row["startedBy"].is_null(),
+        };
+        if !row["remoteStartedBy"].is_null() || !starter_matches {
+            return Err(RESTRICTED);
+        }
+        for key in ["authorizedRoots", "allowedPaths"] {
+            if !row[key].is_null() && !row[key].as_array().is_some_and(Vec::is_empty) {
+                return Err("workspace_scope_required");
             }
         }
-        if row
-            .get("waitingDecisions")
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty())
+        for key in ["carry", "promptPrefix", "promptPrefixSnapshot"] {
+            if !row[key].is_null() && row[key] != "" {
+                return Err("session_context_required");
+            }
+        }
+        if (!row["waitingDecisions"].is_null()
+            && !row["waitingDecisions"]
+                .as_array()
+                .is_some_and(Vec::is_empty))
+            || row["heldOutside"] == true
+            || !row["stillRunning"].is_null()
+            || row["waitingBackground"] == true
         {
-            return Err(HOST);
+            return Err("session_busy");
         }
         if row
             .get("importInfo")
@@ -267,7 +289,7 @@ impl Writer {
             .and_then(Value::as_str)
             == Some("replica")
         {
-            return Err(HOST);
+            return Err(RESTRICTED);
         }
         for busy_key in ["queue", "pendingInterSession"] {
             if busy_key == "queue"
@@ -284,8 +306,8 @@ impl Writer {
             if let Some(val) = row.get(busy_key)
                 && !val.is_null()
             {
-                let arr = val.as_array().ok_or(HOST)?;
-                if !arr.is_empty() {
+                let arr = val.as_array().ok_or("invalid_queue")?;
+                if !arr.is_empty() && !(busy_key == "queue" && start == Start::Retry) {
                     return Err("session_busy");
                 }
             }
@@ -295,14 +317,14 @@ impl Writer {
             .as_ref()
             .is_some_and(|wt| wt.removed.as_deref() == Some("branch"))
         {
-            return Err(HOST);
+            return Err("project_unavailable");
         }
 
         let had_interrupted = match row.get("interrupted") {
             None | Some(Value::Null) => false,
             Some(val) => {
                 if !is_valid_interrupted(val) {
-                    return Err(HOST);
+                    return Err("invalid_interruption");
                 }
                 true
             }
@@ -311,11 +333,11 @@ impl Writer {
         let raw_acp = row
             .get("acpSessionId")
             .and_then(Value::as_str)
-            .ok_or(HOST)?;
+            .ok_or("invalid_session_id")?;
         if !raw_acp.is_empty()
             && (has_control_char(raw_acp) || utf16_len(raw_acp) > MAX_ENTRY_ID_UTF16)
         {
-            return Err(HOST);
+            return Err("invalid_session_id");
         }
 
         let cwd_str = match &record.worktree {
@@ -328,7 +350,7 @@ impl Writer {
             || !cwd.is_absolute()
             || cwd.components().any(|c| matches!(c, Component::ParentDir))
         {
-            return Err(HOST);
+            return Err("project_unavailable");
         }
         if !is_existing_dir(cwd_str) {
             return Err("project_unavailable");
@@ -348,14 +370,14 @@ impl Writer {
                 None
             };
         if rewinding {
-            if !prompt
+            if matches!(start, Start::Regular | Start::Cli)
                 || row["rewound"]["native"] != true
                 || row["rewound"]["turns"].as_u64().is_none_or(|t| t == 0)
             {
                 return Err(RESTRICTED);
             }
             if row["rewound"]["point"]["isFirst"] != true {
-                if record.agent_id != "codex" {
+                if harness_of(&record.agent_id) != "codex" || raw_acp.is_empty() {
                     return Err(RESTRICTED);
                 }
                 previous_turn = Some(
@@ -382,37 +404,54 @@ impl Writer {
 
         if let Some(ref db_conn) = conn {
             let has_set_aside = db::table_exists(db_conn, "set_aside")?;
-            db::check_thread_row_idle(db_conn, session_id)?;
             if rewinding && !has_set_aside {
                 return Err("conflict");
             }
+            let mut last_aside = -1;
             if has_set_aside {
-                let has_aside: Option<i64> = db_conn
-                    .query_row(
-                        "SELECT 1 FROM set_aside WHERE session_id = ?1 LIMIT 1",
-                        [session_id],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|_| HOST)?;
-                if has_aside.is_some() != rewinding {
-                    return Err(HOST);
+                let mut stmt = db_conn
+                    .prepare("SELECT pos, entry_id FROM set_aside WHERE session_id=?1 ORDER BY pos")
+                    .map_err(|_| FAILED)?;
+                let mut rows = stmt.query([session_id]).map_err(|_| FAILED)?;
+                while let Some(set_aside) = rows.next().map_err(|_| FAILED)? {
+                    let pos: i64 = set_aside.get(0).map_err(|_| FAILED)?;
+                    let id: String = set_aside.get(1).map_err(|_| FAILED)?;
+                    if !rewinding
+                        || pos <= last_aside
+                        || parse_entry_id(&id).is_none()
+                        || (last_aside < 0 && row["rewound"]["entryId"] != id)
+                        || existing_ids.len() >= 1_000_000
+                    {
+                        return Err("conflict");
+                    }
+                    // A failed upstream fork can still be put back. Keep the
+                    // original suffix's entry ids reserved until it succeeds.
+                    last_aside = pos;
+                    next_entry_num = next_entry_num.max(id_number(&id));
+                    if !existing_ids.insert(id) {
+                        return Err("conflict");
+                    }
+                }
+                if rewinding && last_aside < 0 {
+                    return Err("conflict");
                 }
             }
             let head = db::visit_thread(db_conn, session_id, |item, next_pos| {
                 if item.pos < 0 || item.pos >= next_pos {
-                    return Err(HOST);
+                    return Err("invalid_entry");
                 }
                 if parse_entry_id(&item.entry_id).is_none() {
-                    return Err(HOST);
+                    return Err("invalid_entry");
                 }
                 if item.value.get("id").and_then(Value::as_str) != Some(item.entry_id.as_str())
                     || item.value.get("kind").and_then(Value::as_str) != Some(item.kind.as_str())
                 {
-                    return Err(HOST);
+                    return Err("invalid_entry");
                 }
                 next_entry_num = next_entry_num.max(id_number(&item.entry_id));
-                existing_ids.insert(item.entry_id.clone());
+                if !existing_ids.insert(item.entry_id.clone()) {
+                    return Err("conflict");
+                }
                 if matches!(item.kind.as_str(), "agent" | "thought" | "tool") {
                     last_agent_entry_id = Some(item.entry_id.clone());
                 }
@@ -428,18 +467,19 @@ impl Writer {
             if let Some(stored) = head {
                 if stored.agent_id != record.agent_id
                     || stored.acp_session_id != raw_acp
-                    || stored.next_pos < 0
+                    || stored.next_pos <= last_aside
                     || stored.updated_at < 0
                 {
-                    return Err(HOST);
+                    return Err("conflict");
                 }
                 validate_stored_session(&stored.session_json)?;
+                check_turn_state(&stored.session_json)?;
                 stored_session = stored.session_json;
                 next_pos = stored.next_pos;
                 thread_updated_at = stored.updated_at;
             } else {
-                if !raw_acp.is_empty() {
-                    return Err(HOST);
+                if !raw_acp.is_empty() || rewinding {
+                    return Err("thread_missing");
                 }
                 let orphan: Option<i64> = db_conn
                     .query_row(
@@ -448,24 +488,23 @@ impl Writer {
                         |r| r.get(0),
                     )
                     .optional()
-                    .map_err(|_| HOST)?;
+                    .map_err(|_| FAILED)?;
                 if orphan.is_some() {
-                    return Err(HOST);
+                    return Err("invalid_entry");
                 }
             }
-        } else if !raw_acp.is_empty() {
-            return Err(HOST);
+        } else if !raw_acp.is_empty() || rewinding {
+            return Err("thread_missing");
         }
 
         let (model, mode, effort) = extract_control_values(&stored_session, row);
         let model = if let Some(provider) = row.get("provider").filter(|v| !v.is_null()) {
-            if !matches!(record.agent_id.as_str(), "codex" | "opencode")
-                || job.is_some()
-                || (record.agent_id == "codex"
-                    && !provider["protocol"].is_null()
-                    && provider["protocol"] != "responses")
+            let harness = crate::desktop::agents::catalog::harness_of(&record.agent_id);
+            if harness == "codex"
+                && !provider["protocol"].is_null()
+                && provider["protocol"] != "responses"
             {
-                return Err(HOST);
+                return Err("unsupported_provider_protocol");
             }
             Some(crate::desktop::providers::encode(provider)?)
         } else {
@@ -480,6 +519,8 @@ impl Writer {
                 .then(|| raw_acp.to_owned()),
             previous_turn,
             rewinding,
+            retrying: start == Start::Retry,
+            limit_turn: None,
             model,
             mode,
             effort,
@@ -561,7 +602,6 @@ impl Writer {
             let conn = db::open_threads_write(&self.profile)
                 .map_err(|_| FAILED)?
                 .ok_or(FAILED)?;
-            db::check_thread_row_idle(&conn, &self.session_id).map_err(|_| "session_busy")?;
             let current: Option<(i64, i64)> = conn
                 .query_row(
                     "SELECT next_pos, updated_at FROM threads WHERE session_id=?1",
@@ -574,7 +614,7 @@ impl Writer {
                 return Err("conflict");
             }
             if !blobs.is_empty() && !db::table_exists(&conn, "blobs").map_err(|_| FAILED)? {
-                return Err(HOST);
+                return Err("attachment_store_unavailable");
             }
             self.has_json_zstd = db::entries_has_json_zstd(&conn).map_err(|_| FAILED)?;
             self.conn = Some(conn);
@@ -610,24 +650,26 @@ impl Writer {
             self.stage_entry(pos, takeover.clone());
             changed.push(takeover);
         }
-        let id = self.alloc_entry_id();
-        let pos = self.alloc_pos();
-        let mut user = json!({
-            "kind": "user",
-            "id": id,
-            "content": items,
-        });
-        if now > 0 {
-            user["at"] = json!(now);
+        if self.user_entry.is_none() {
+            let id = self.alloc_entry_id();
+            let pos = self.alloc_pos();
+            let mut user = json!({"kind":"user","id":id,"content":items});
+            if now > 0 {
+                user["at"] = json!(now);
+            }
+            if self.retrying || (self.limit_turn.is_some() && self.queued_entry.is_none()) {
+                user["from"] =
+                    json!({"sessionId":"","title":"","report":false,"event":{"kind":"retried"}});
+            }
+            self.stage_entry(pos, user.clone());
+            self.user_entry = Some(TrackedEntry {
+                pos,
+                entry: user.clone(),
+            });
+            changed.push(user);
         }
-        self.stage_entry(pos, user.clone());
-        self.user_entry = Some(TrackedEntry {
-            pos,
-            entry: user.clone(),
-        });
         self.pending_blobs = blobs;
         self.dirty_header = true;
-        changed.push(user);
 
         self.flush_db(now)
             .inspect_err(|_| self.pending_blobs.clear())?;
@@ -725,8 +767,9 @@ impl Writer {
             }
             Event::Session(session_id) => {
                 let clean = sanitize_id(session_id).ok_or(INVALID)?;
-                if self.rewinding && self.acp_session_id == clean {
-                    return Err("conflict");
+                if self.rewinding {
+                    self.accept_rewind(clean, now)?;
+                    return Ok(Vec::new());
                 }
                 if self.acp_session_id != clean {
                     self.acp_session_id = clean.to_owned();
@@ -734,17 +777,6 @@ impl Writer {
                     self.dirty_header = true;
                     self.flush_db(now)?;
                     self.save_session_index(now, IndexUpdate::MetadataOnly)?;
-                    if self.rewinding {
-                        self.conn
-                            .as_ref()
-                            .ok_or(FAILED)?
-                            .execute(
-                                "DELETE FROM set_aside WHERE session_id=?1",
-                                [&self.session_id],
-                            )
-                            .map_err(|_| FAILED)?;
-                        self.rewinding = false;
-                    }
                 }
                 Ok(Vec::new())
             }
@@ -1233,8 +1265,6 @@ impl Writer {
             return Ok(());
         }
         let conn = self.conn.as_mut().ok_or(FAILED)?;
-        let session_json = serde_json::to_string(&self.stored_session).map_err(|_| FAILED)?;
-        let next_updated_at = (now as i64).max(self.thread_updated_at.saturating_add(1));
         let mut next_pos = self.next_pos;
         if let Some((&max_pos, _)) = self.dirty_entries.last_key_value() {
             next_pos = next_pos.max(max_pos.saturating_add(1));
@@ -1243,6 +1273,31 @@ impl Writer {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| FAILED)?;
+        // Side questions commit independently while this writer streams. Merge
+        // their field under the write lock, including an explicit clear.
+        let changed: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT updated_at, session_json FROM threads WHERE session_id=?1 AND updated_at<>?2",
+                params![self.session_id, self.thread_updated_at],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| FAILED)?;
+        let mut version = self.thread_updated_at;
+        if let Some((updated, raw)) = changed {
+            if raw.len() > 4 * 1024 * 1024 || updated < version {
+                return Err("conflict");
+            }
+            let saved: Value = serde_json::from_str(&raw).map_err(|_| "invalid_thread")?;
+            check_turn_state(&saved)?;
+            self.stored_session["sideChat"] = saved["sideChat"].clone();
+            version = updated;
+        }
+        let session_json = serde_json::to_string(&self.stored_session).map_err(|_| FAILED)?;
+        if session_json.len() > 4 * 1024 * 1024 {
+            return Err("thread_too_large");
+        }
+        let next_updated_at = (now as i64).max(version.saturating_add(1));
         tx.execute(
             "INSERT INTO threads (session_id, agent_id, acp_session_id, session_json, next_pos, updated_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
@@ -1377,6 +1432,19 @@ impl Writer {
             ] {
                 forget(row, key);
             }
+            if let Some(model) = self
+                .model
+                .as_deref()
+                .filter(|m| m.starts_with("kettu-provider:"))
+            {
+                let launch = crate::desktop::providers::resolve_launch(
+                    &self.profile,
+                    &self.agent,
+                    Some(model),
+                )?
+                .ok_or(RESTRICTED)?;
+                row["provider"] = launch.selection;
+            }
         }
         row["acpSessionId"] = json!(&self.acp_session_id);
         let prev_updated = row
@@ -1420,6 +1488,13 @@ impl Writer {
 
         match update {
             IndexUpdate::TurnStart => {
+                if let Some(expected) = &self.limit_turn {
+                    if row["lastTurn"] != *expected {
+                        return Err("conflict");
+                    }
+                    forget(row, "manualContinue");
+                    forget(row, "lastTurn");
+                }
                 if let Some(entry) = &self.queued_entry {
                     let queue = row["queue"].as_array_mut().ok_or("conflict")?;
                     let pos = queue
@@ -1435,11 +1510,7 @@ impl Writer {
                     forget(row, "interrupted");
                 }
             }
-            IndexUpdate::MetadataOnly => {
-                if self.rewinding {
-                    forget(row, "rewound")
-                }
-            }
+            IndexUpdate::MetadataOnly => {}
             IndexUpdate::Finished { last_turn } => {
                 if self.agent == "pi" {
                     forget(row, "branchLeafId")
@@ -1669,10 +1740,14 @@ fn build_user_content(sub: &Value) -> ResultOf<(Vec<Value>, Vec<PendingBlob>)> {
     for (k, v) in obj {
         match k.as_str() {
             "text" | "attachments" => {}
-            "terminalRefs" | "hostMentions" if v.as_array().is_some_and(|a| !a.is_empty()) => {
-                return Err(HOST);
+            "terminalRefs" | "hostMentions" if v.is_array() => {
+                if !v.as_array().is_some_and(Vec::is_empty) {
+                    return Err("unresolved_reference");
+                }
             }
-            "quickReply" | "unarchive" if v.as_bool() == Some(true) => return Err(HOST),
+            "quickReply" | "unarchive" if v == false => {}
+            "quickReply" if v == true => return Err("invalid_entry"),
+            "unarchive" if v == true => return Err("session_closed"),
             _ => return Err(INVALID),
         }
     }
@@ -1753,10 +1828,8 @@ fn translate_att(
                 if sz > IMAGE_BYTES || b[2] > ATTACHMENT_BYTES || b[0] > ATTACHMENT_BYTES {
                     return Err("text_too_long");
                 }
-                // Never persist private localPath; delegate when no projectable thumb exists.
-                if loc && th.is_none() {
-                    return Err(HOST);
-                }
+                // Local paths are private. The transcript keeps optional thumbnail
+                // metadata only, while the runtime independently resolves the image.
                 (
                     "image",
                     name,

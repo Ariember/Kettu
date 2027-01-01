@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{
-    INVALID_REQUEST, MAX_STORE_FILE_BYTES, NEEDS_HOST, OPERATION_RESTRICTED, REQUEST_FAILED,
+    INVALID_REQUEST, MAX_STORE_FILE_BYTES, OPERATION_RESTRICTED, REQUEST_FAILED,
     assert_allowed_keys, session, storage, trim_js,
 };
 
@@ -70,11 +70,11 @@ struct RowPreviewSnapshot {
     blocked_handles: HashSet<String>,
 }
 
-struct StoredReturnedMessage {
-    raw: Value,
-    session_id: Option<String>,
-    at: u64,
-    content_hash: String,
+pub(crate) struct StoredReturnedMessage {
+    pub(crate) raw: Value,
+    pub(crate) session_id: Option<String>,
+    pub(crate) at: u64,
+    pub(crate) content_hash: String,
 }
 
 /// Stateful per-row controller for `recovery` (`returnedPreview` and
@@ -217,7 +217,7 @@ impl ReturnedDrafts {
             }
         }
 
-        self.next_revision = self.next_revision.checked_add(1).ok_or(NEEDS_HOST)?;
+        self.next_revision = self.next_revision.checked_add(1).ok_or(REQUEST_FAILED)?;
         let revision = self.next_revision;
         self.snapshots.insert(
             row_id,
@@ -301,15 +301,14 @@ impl ReturnedDrafts {
             }));
         };
 
-        // Verify safe profile/state/returned.json paths BEFORE mutating disk.
         if storage::probe_profile_dir(profile)?.is_none() {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         }
         let Some((_, state_meta)) = storage::probe_rel_entry(profile, &["state"])? else {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         };
         if !state_meta.is_dir() {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         }
         let returned_path = profile.join("state").join("returned.json");
         storage::assert_safe_regular_or_missing(&returned_path)?;
@@ -424,7 +423,9 @@ fn resolve_target(
     }
 }
 
-fn read_returned_messages(profile: &Path) -> Result<Vec<StoredReturnedMessage>, &'static str> {
+pub(crate) fn read_returned_messages(
+    profile: &Path,
+) -> Result<Vec<StoredReturnedMessage>, &'static str> {
     if storage::probe_profile_dir(profile)?.is_none() {
         return Ok(Vec::new());
     }
@@ -433,32 +434,32 @@ fn read_returned_messages(profile: &Path) -> Result<Vec<StoredReturnedMessage>, 
     else {
         return Ok(Vec::new());
     };
-    let obj = raw.as_object().ok_or(NEEDS_HOST)?;
+    let obj = raw.as_object().ok_or(REQUEST_FAILED)?;
     if obj.get("version").and_then(Value::as_u64) != Some(1) {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
     let list = obj
         .get("messages")
         .and_then(Value::as_array)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(REQUEST_FAILED)?;
 
     let mut out = Vec::with_capacity(list.len());
     for item in list {
-        let rec = item.as_object().ok_or(NEEDS_HOST)?;
+        let rec = item.as_object().ok_or(REQUEST_FAILED)?;
         let session_id = match rec.get("sessionId") {
             Some(Value::Null) => None,
             Some(Value::String(s)) => Some(s.clone()),
-            _ => return Err(NEEDS_HOST),
+            _ => return Err(REQUEST_FAILED),
         };
         let at = rec
             .get("at")
             .and_then(storage::json_safe_nonneg_u64)
-            .ok_or(NEEDS_HOST)?;
+            .ok_or(REQUEST_FAILED)?;
         let content = rec
             .get("content")
             .and_then(Value::as_array)
-            .ok_or(NEEDS_HOST)?;
-        let content_bytes = serde_json::to_vec(content).map_err(|_| NEEDS_HOST)?;
+            .ok_or(REQUEST_FAILED)?;
+        let content_bytes = serde_json::to_vec(content).map_err(|_| REQUEST_FAILED)?;
         let content_hash = sha256_hex(&content_bytes);
         out.push(StoredReturnedMessage {
             raw: item.clone(),
@@ -498,7 +499,7 @@ pub(crate) fn restorable_returned_text(content: &[Value]) -> Option<&str> {
     Some(text)
 }
 
-fn is_sensitive_returned_text(text: &str) -> bool {
+pub(crate) fn is_sensitive_returned_text(text: &str) -> bool {
     crate::desktop::files::redact_log_text(text) != text || text.contains(REDACTED)
 }
 

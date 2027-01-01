@@ -3,8 +3,9 @@
 //!
 //! Matches the wire contract produced by `native/desktop/preview/live-client.ts`,
 //! `replica.ts`, and `protocol.ts` and consumed by `native/desktop/src/host.rs`.
-//! Fails closed with `Err("needs_host")` whenever exact fidelity or safety cannot
-//! be guaranteed without the live Node agent host.
+//! Returns distinct static error codes for invalid arguments, restricted paths,
+//! missing or invalid local data, stale unreconciled state, restricted sessions,
+//! unsupported history entries, and oversized snapshots.
 
 pub mod live;
 mod metadata;
@@ -14,6 +15,7 @@ pub(super) mod review;
 mod tests;
 
 use crate::desktop::agents::catalog::{harness_of, is_agent_id};
+use crate::desktop::files::redact_log_text;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
@@ -25,8 +27,14 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-/// Static error code indicating the request must be delegated to the Node host.
-pub const ERR_NEEDS_HOST: &str = "needs_host";
+pub(super) const ERR_INVALID_REQUEST: &str = "invalid_request";
+pub(super) const ERR_RESTRICTED_PATH: &str = "restricted_path";
+pub(super) const ERR_NOT_FOUND: &str = "not_found";
+pub(super) const ERR_INVALID_DATA: &str = "invalid_data";
+pub(super) const ERR_STALE_STATE: &str = "stale_state";
+pub(super) const ERR_OPERATION_RESTRICTED: &str = "operation_restricted";
+pub(super) const ERR_UNSUPPORTED: &str = "unsupported_history";
+pub(super) const ERR_SNAPSHOT_FAILED: &str = "snapshot_failed";
 
 const WIRE_VERSION: u8 = 1;
 const MAX_SESSION_INDEX: usize = 10_000;
@@ -108,8 +116,8 @@ pub struct HistoryReplay {
 /// Replays the initial read-only history page for a saved idle session.
 ///
 /// Returns complete wire frame(s) (`op: "thread"`, plus `op: "side"` when applicable)
-/// including the validated nonzero `epoch` and `from: 0`. Fails closed with
-/// `Err("needs_host")` whenever exact fidelity or safety requires the live Node host.
+/// including the validated nonzero `epoch` and `from: 0`. Returns distinct static error
+/// codes when arguments, paths, local data, state freshness, or history support fail checks.
 pub fn open(
     profile: &Path,
     id: usize,
@@ -153,7 +161,7 @@ pub fn page_with_cursor(
     before: u64,
 ) -> Result<HistoryReplay, &'static str> {
     if before == 0 || before > i64::MAX as u64 {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_INVALID_REQUEST);
     }
     replay_impl(profile, id, epoch, session, Some(before as i64), None)
 }
@@ -175,22 +183,21 @@ fn replay_impl(
     let threads_path = state_dir.join("threads.db");
     let blobs_dir = state_dir.join("blobs");
 
-    let index = read_session_index(profile, &sessions_path, session, live_start.is_some())?;
-    let record = &index.record;
+    let mut index = read_session_index(profile, &sessions_path, session, live_start.is_some())?;
 
     // Truly empty unstarted local sessions (`acpSessionId == ""`, no replica import)
     // can open directly without booting an agent once verified empty on disk.
-    if record.is_unstarted_local
+    if index.record.is_unstarted_local
         && live_start.is_none()
-        && let Some(stored_session) = empty_local_thread(&threads_path, session, record)?
+        && let Some(stored_session) = empty_local_thread(&threads_path, session, &index.record)?
     {
         if page_before.is_some() {
-            return Err(ERR_NEEDS_HOST);
+            return Err(ERR_INVALID_REQUEST);
         }
         if has_waiting_workflow_suggestions(profile, session)? {
-            return Err(ERR_NEEDS_HOST);
+            return Err(ERR_STALE_STATE);
         }
-        check_stored_session_supported(record, &stored_session)?;
+        let record = &index.record;
         let info = build_host_info(
             record,
             &stored_session,
@@ -199,22 +206,50 @@ fn replay_impl(
             &[],
             &index.plan_children,
         )?;
-        let thread_frame = json!({
-            "v": WIRE_VERSION,
-            "op": "thread",
-            "id": id,
-            "epoch": epoch_u32,
-            "from": 0usize,
-            "messages": [],
-            "info": info,
-            "running": false,
-            "more": false,
-            "queue": [],
-            "paused": false,
-        });
+        let (wire_queue, queue_paused) = metadata::map_session_queue(&record.queue)?;
+        let wire_pending_inter_session = metadata::map_pending_inter_session(
+            &record.pending_inter_session,
+            &index.session_titles,
+        )?;
+        let mut thread_obj = Map::new();
+        thread_obj.insert("v".to_owned(), Value::from(WIRE_VERSION));
+        thread_obj.insert("op".to_owned(), Value::String("thread".to_owned()));
+        thread_obj.insert("id".to_owned(), Value::from(id));
+        thread_obj.insert("epoch".to_owned(), Value::from(epoch_u32));
+        thread_obj.insert("from".to_owned(), Value::from(0usize));
+        thread_obj.insert("messages".to_owned(), Value::Array(Vec::new()));
+        thread_obj.insert("info".to_owned(), info);
+        thread_obj.insert("running".to_owned(), Value::Bool(false));
+        thread_obj.insert("more".to_owned(), Value::Bool(false));
+        thread_obj.insert("queue".to_owned(), Value::Array(wire_queue));
+        thread_obj.insert("paused".to_owned(), Value::Bool(queue_paused));
+        if !wire_pending_inter_session.is_empty() {
+            thread_obj.insert(
+                "pendingInterSession".to_owned(),
+                Value::Array(wire_pending_inter_session),
+            );
+        }
+        let thread_frame = Value::Object(thread_obj);
         verify_frame_size(&thread_frame)?;
+        let mut frames = Vec::with_capacity(2);
+        frames.push(thread_frame);
+        if record.origin == "user" {
+            let chat =
+                metadata::project_side_chat(stored_session.side_chat.as_ref(), &record.agent_id);
+            if metadata::has_persisted_side_chat(&chat) {
+                let side_frame = json!({
+                    "v": WIRE_VERSION,
+                    "op": "side",
+                    "id": id,
+                    "epoch": epoch_u32,
+                    "chat": chat,
+                });
+                verify_frame_size(&side_frame)?;
+                frames.push(side_frame);
+            }
+        }
         return Ok(HistoryReplay {
-            frames: vec![thread_frame],
+            frames,
             older: None,
         });
     }
@@ -224,15 +259,16 @@ fn replay_impl(
     let header = read_thread_header(&conn, session)?;
 
     // Head must exactly match the current session record.
-    if header.agent_id != record.agent_id || header.acp_session_id != record.acp_session_id {
-        return Err(ERR_NEEDS_HOST);
+    if header.agent_id != index.record.agent_id
+        || header.acp_session_id != index.record.acp_session_id
+    {
+        return Err(ERR_STALE_STATE);
     }
 
     let stored_session = parse_stored_session(&header.session_json)?;
-    check_stored_session_supported(record, &stored_session)?;
 
     if live_start.is_some_and(|end| end < 0 || end > header.next_pos) {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_INVALID_REQUEST);
     }
     let loaded = read_entries_window(
         &conn,
@@ -245,25 +281,27 @@ fn replay_impl(
     )?;
 
     if live_start.is_none()
-        && !record.worktree_removed_branch
+        && !index.record.worktree_removed_branch
         && page_before.is_none()
         && is_empty_stored_thread(
-            record,
+            &index.record,
             &loaded.entries,
             loaded.from,
             loaded.older,
             loaded.set_aside_count,
         )
     {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_STALE_STATE);
     }
 
     if live_start.is_none()
-        && record.needs_codex_title_check
-        && metadata::has_recoverable_codex_fallback_title(&record.agent_id, &loaded.entries)
+        && index.record.needs_codex_title_check
+        && let Some(recovered) =
+            metadata::recoverable_codex_fallback_title(&index.record.agent_id, &loaded.entries)
     {
-        return Err(ERR_NEEDS_HOST);
+        index.record.effective_title = Some(recovered);
     }
+    let record = &index.record;
 
     // Expand legacy #156 inline tool artifact links into tool + artifact entries.
     let mut expanded_entries = Vec::with_capacity(loaded.entries.len());
@@ -322,24 +360,25 @@ fn replay_impl(
     frames.push(thread_frame);
 
     // Match ReplicaManager::flushSlot + SideChannel::changed: emit an initial `side`
-    // frame on Open (never on Page) for non-empty user sessions.
-    if page_before.is_none() && record.origin == "user" && has_messages {
-        let chat =
-            metadata::project_side_chat(stored_session.side_chat.as_ref(), &record.agent_id)?;
-        let side_frame = json!({
-            "v": WIRE_VERSION,
-            "op": "side",
-            "id": id,
-            "epoch": epoch_u32,
-            "chat": chat,
-        });
-        verify_frame_size(&side_frame)?;
-        frames.push(side_frame);
+    // frame on Open (never on Page) for non-empty user sessions or sessions with saved side chat.
+    if page_before.is_none() && record.origin == "user" {
+        let chat = metadata::project_side_chat(stored_session.side_chat.as_ref(), &record.agent_id);
+        if has_messages || metadata::has_persisted_side_chat(&chat) {
+            let side_frame = json!({
+                "v": WIRE_VERSION,
+                "op": "side",
+                "id": id,
+                "epoch": epoch_u32,
+                "chat": chat,
+            });
+            verify_frame_size(&side_frame)?;
+            frames.push(side_frame);
+        }
     }
 
     let older = match loaded.older {
         Some(pos) if pos >= 0 => Some(pos as u64),
-        Some(_) => return Err(ERR_NEEDS_HOST),
+        Some(_) => return Err(ERR_INVALID_DATA),
         None => None,
     };
 
@@ -359,9 +398,13 @@ fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
 }
 
 fn ensure_safe_dir(path: &Path) -> Result<(), &'static str> {
-    let meta = fs::symlink_metadata(path).map_err(|_| ERR_NEEDS_HOST)?;
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Err(ERR_NOT_FOUND),
+        Err(_) => return Err(ERR_RESTRICTED_PATH),
+    };
     if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_RESTRICTED_PATH);
     }
     Ok(())
 }
@@ -369,28 +412,31 @@ fn ensure_safe_dir(path: &Path) -> Result<(), &'static str> {
 fn probe_optional_regular_json(path: &Path, max_bytes: u64) -> Result<Option<Value>, &'static str> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
-            if is_symlink_or_reparse(&meta) || !meta.is_file() || meta.len() > max_bytes {
-                return Err(ERR_NEEDS_HOST);
+            if is_symlink_or_reparse(&meta) || !meta.is_file() {
+                return Err(ERR_RESTRICTED_PATH);
             }
-            let bytes = fs::read(path).map_err(|_| ERR_NEEDS_HOST)?;
-            let parsed = serde_json::from_slice(&bytes).map_err(|_| ERR_NEEDS_HOST)?;
+            if meta.len() > max_bytes {
+                return Err(ERR_INVALID_DATA);
+            }
+            let bytes = fs::read(path).map_err(|_| ERR_INVALID_DATA)?;
+            let parsed = serde_json::from_slice(&bytes).map_err(|_| ERR_INVALID_DATA)?;
             Ok(Some(parsed))
         }
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(ERR_NEEDS_HOST),
+        Err(_) => Err(ERR_RESTRICTED_PATH),
     }
 }
 
 fn check_absent_path(path: &Path) -> Result<(), &'static str> {
     match fs::symlink_metadata(path) {
-        Ok(_) => Err(ERR_NEEDS_HOST),
+        Ok(_) => Err(ERR_STALE_STATE),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(_) => Err(ERR_NEEDS_HOST),
+        Err(_) => Err(ERR_RESTRICTED_PATH),
     }
 }
 
 fn check_host_pending_state(profile: &Path, session: &str) -> Result<(), &'static str> {
-    // Pending update-resume or project move / unreadable sidecars require Node reconciliation.
+    // Pending update-resume, project move, or unreadable sidecars require reconciliation first.
     check_absent_path(&profile.join("update-resume.json"))?;
     let state = profile.join("state");
     check_absent_path(&state.join("project-move"))?;
@@ -400,32 +446,32 @@ fn check_host_pending_state(profile: &Path, session: &str) -> Result<(), &'stati
     if let Some(running) =
         probe_optional_regular_json(&state.join("running-sessions.json"), MAX_AUX_JSON_BYTES)?
     {
-        let obj = running.as_object().ok_or(ERR_NEEDS_HOST)?;
+        let obj = running.as_object().ok_or(ERR_INVALID_DATA)?;
         if json_safe_nonneg_i64(obj.get("version").unwrap_or(&Value::Null)) != Some(1) {
-            return Err(ERR_NEEDS_HOST);
+            return Err(ERR_INVALID_DATA);
         }
         let sessions = obj
             .get("sessions")
             .and_then(Value::as_array)
-            .ok_or(ERR_NEEDS_HOST)?;
+            .ok_or(ERR_INVALID_DATA)?;
         if !sessions.is_empty() {
-            return Err(ERR_NEEDS_HOST);
+            return Err(ERR_STALE_STATE);
         }
     }
 
     if let Some(fq) =
         probe_optional_regular_json(&state.join("folder-questions.json"), MAX_AUX_JSON_BYTES)?
     {
-        let obj = fq.as_object().ok_or(ERR_NEEDS_HOST)?;
+        let obj = fq.as_object().ok_or(ERR_INVALID_DATA)?;
         if json_safe_nonneg_i64(obj.get("version").unwrap_or(&Value::Null)) != Some(1) {
-            return Err(ERR_NEEDS_HOST);
+            return Err(ERR_INVALID_DATA);
         }
         let sessions = obj
             .get("sessions")
             .and_then(Value::as_object)
-            .ok_or(ERR_NEEDS_HOST)?;
+            .ok_or(ERR_INVALID_DATA)?;
         if sessions.contains_key(session) {
-            return Err(ERR_NEEDS_HOST);
+            return Err(ERR_STALE_STATE);
         }
     }
 
@@ -437,14 +483,14 @@ fn has_waiting_workflow_suggestions(profile: &Path, session: &str) -> Result<boo
     let Some(raw) = probe_optional_regular_json(&path, MAX_AUX_JSON_BYTES)? else {
         return Ok(false);
     };
-    let obj = raw.as_object().ok_or(ERR_NEEDS_HOST)?;
+    let obj = raw.as_object().ok_or(ERR_INVALID_DATA)?;
     if json_safe_nonneg_i64(obj.get("version").unwrap_or(&Value::Null)) != Some(1) {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_INVALID_DATA);
     }
     let suggestions = obj
         .get("suggestions")
         .and_then(Value::as_array)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let waiting = suggestions.iter().any(|item| {
         item.as_object().is_some_and(|so| {
             so.get("sessionId").and_then(Value::as_str) == Some(session)
@@ -452,6 +498,36 @@ fn has_waiting_workflow_suggestions(profile: &Path, session: &str) -> Result<boo
         })
     });
     Ok(waiting)
+}
+
+fn lookup_routine_name(profile: &Path, routine_id: &str) -> Result<Option<String>, &'static str> {
+    let path = profile.join("state").join("routines.json");
+    let Some(raw) = probe_optional_regular_json(&path, MAX_AUX_JSON_BYTES)? else {
+        return Ok(None);
+    };
+    let obj = raw.as_object().ok_or(ERR_INVALID_DATA)?;
+    if json_safe_nonneg_i64(obj.get("version").unwrap_or(&Value::Null)) != Some(1) {
+        return Err(ERR_INVALID_DATA);
+    }
+    let routines = obj
+        .get("routines")
+        .and_then(Value::as_array)
+        .ok_or(ERR_INVALID_DATA)?;
+    for item in routines {
+        let Some(ro) = item.as_object() else {
+            continue;
+        };
+        if ro.get("id").and_then(Value::as_str) == Some(routine_id) {
+            let name = ro
+                .get("name")
+                .and_then(Value::as_str)
+                .map(trim_js)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            return Ok(name);
+        }
+    }
+    Ok(None)
 }
 
 fn is_owning_project_archived(
@@ -467,14 +543,14 @@ fn is_owning_project_archived(
     let Some(raw) = probe_optional_regular_json(&path, MAX_AUX_JSON_BYTES)? else {
         return Ok(false);
     };
-    let obj = raw.as_object().ok_or(ERR_NEEDS_HOST)?;
+    let obj = raw.as_object().ok_or(ERR_INVALID_DATA)?;
     if json_safe_nonneg_i64(obj.get("version").unwrap_or(&Value::Null)) != Some(1) {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_INVALID_DATA);
     }
     let projects = obj
         .get("projects")
         .and_then(Value::as_array)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let target = project_owner.unwrap_or(project_path);
     let target_key = normalize_path_key_null_project(target);
     for proj in projects {
@@ -501,13 +577,13 @@ fn empty_local_thread(
         Err(err) if err.kind() == ErrorKind::NotFound => {
             return Ok(Some(ParsedStoredSession::empty()));
         }
-        Err(_) => return Err(ERR_NEEDS_HOST),
+        Err(_) => return Err(ERR_RESTRICTED_PATH),
     }
 
     let conn = open_threads_readonly(threads_path)?;
     let schema = inspect_threads_schema(&conn)?;
 
-    // The first turn can be cancelled before the agent supplies an upstream id.
+    // The first turn can be cancelled or rewound before the agent supplies an upstream id.
     // In that case replay the persisted messages, including their attachments.
     let mut stored = ParsedStoredSession::empty();
     let header_row: Option<(String, String, String, i64)> = conn
@@ -518,10 +594,13 @@ fn empty_local_thread(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()
-        .map_err(|_| ERR_NEEDS_HOST)?;
+        .map_err(|_| ERR_INVALID_DATA)?;
     if let Some((agent_id, acp_session_id, session_json, next_pos)) = header_row {
-        if agent_id != record.agent_id || !acp_session_id.is_empty() || next_pos < 0 {
-            return Err(ERR_NEEDS_HOST);
+        if agent_id != record.agent_id || !acp_session_id.is_empty() {
+            return Err(ERR_STALE_STATE);
+        }
+        if next_pos < 0 {
+            return Err(ERR_INVALID_DATA);
         }
         if next_pos > 0 {
             let last: Option<i64> = conn
@@ -530,12 +609,27 @@ fn empty_local_thread(
                     [session_id],
                     |row| row.get(0),
                 )
-                .map_err(|_| ERR_NEEDS_HOST)?;
-            return if last == Some(next_pos - 1) {
-                Ok(None)
-            } else {
-                Err(ERR_NEEDS_HOST)
-            };
+                .map_err(|_| ERR_INVALID_DATA)?;
+            if last == Some(next_pos - 1) {
+                return Ok(None);
+            }
+            if record.rewound && schema.has_set_aside {
+                let last_aside: Option<i64> = conn
+                    .query_row(
+                        "SELECT max(pos) FROM set_aside WHERE session_id = ?1",
+                        [session_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(|_| ERR_INVALID_DATA)?;
+                let highest = match (last, last_aside) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                if highest == Some(next_pos - 1) {
+                    return Ok(None);
+                }
+            }
+            return Err(ERR_INVALID_DATA);
         }
         stored = parse_stored_session(&session_json)?;
     }
@@ -548,9 +642,9 @@ fn empty_local_thread(
             |row| row.get(0),
         )
         .optional()
-        .map_err(|_| ERR_NEEDS_HOST)?;
+        .map_err(|_| ERR_INVALID_DATA)?;
     if has_entry.is_some() {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_INVALID_DATA);
     }
     if schema.has_set_aside {
         let has_aside: Option<i64> = conn
@@ -560,9 +654,9 @@ fn empty_local_thread(
                 |row| row.get(0),
             )
             .optional()
-            .map_err(|_| ERR_NEEDS_HOST)?;
+            .map_err(|_| ERR_INVALID_DATA)?;
         if has_aside.is_some() {
-            return Err(ERR_NEEDS_HOST);
+            return Err(ERR_INVALID_DATA);
         }
     }
 
@@ -576,30 +670,27 @@ fn validate_request_args(
     session: &str,
 ) -> Result<u32, &'static str> {
     if id > MAX_SESSION_INDEX || epoch == 0 || epoch > u32::MAX as u64 {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_INVALID_REQUEST);
     }
     if parse_entry_id(session).is_none() {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_INVALID_REQUEST);
     }
-    if profile.as_os_str().is_empty() {
-        return Err(ERR_NEEDS_HOST);
+    if profile.as_os_str().is_empty() || profile.to_string_lossy().contains('\0') {
+        return Err(ERR_INVALID_REQUEST);
     }
     for comp in profile.components() {
         if matches!(comp, Component::ParentDir) {
-            return Err(ERR_NEEDS_HOST);
+            return Err(ERR_RESTRICTED_PATH);
         }
-    }
-    if profile.to_string_lossy().contains('\0') {
-        return Err(ERR_NEEDS_HOST);
     }
     ensure_safe_dir(profile)?;
     Ok(epoch as u32)
 }
 
 fn verify_frame_size(frame: &Value) -> Result<(), &'static str> {
-    let serialized = serde_json::to_vec(frame).map_err(|_| ERR_NEEDS_HOST)?;
+    let serialized = serde_json::to_vec(frame).map_err(|_| ERR_SNAPSHOT_FAILED)?;
     if serialized.len() + 1 > MAX_WIRE_FRAME_BYTES {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_SNAPSHOT_FAILED);
     }
     Ok(())
 }
@@ -740,6 +831,7 @@ struct SessionRecordInfo {
     cache_last_request_at: Option<i64>,
     cache_ttl: Option<i64>,
     last_turn_ended_at: Option<i64>,
+    last_turn_failed: bool,
     interrupted: Option<WireInterruption>,
     queue: Vec<Value>,
     pending_inter_session: Vec<Value>,
@@ -761,13 +853,17 @@ struct WireInterruption {
 }
 
 fn ensure_regular_file(path: &Path, max_bytes: Option<u64>) -> Result<(), &'static str> {
-    let meta = fs::symlink_metadata(path).map_err(|_| ERR_NEEDS_HOST)?;
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Err(ERR_NOT_FOUND),
+        Err(_) => return Err(ERR_RESTRICTED_PATH),
+    };
     if is_symlink_or_reparse(&meta) || !meta.is_file() {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_RESTRICTED_PATH);
     }
     if let Some(limit) = max_bytes {
         if meta.len() > limit {
-            return Err(ERR_NEEDS_HOST);
+            return Err(ERR_INVALID_DATA);
         }
     }
     Ok(())
@@ -833,16 +929,16 @@ fn read_session_index(
     live: bool,
 ) -> Result<SessionIndexMatch, &'static str> {
     ensure_regular_file(sessions_path, Some(MAX_SESSIONS_JSON_BYTES))?;
-    let bytes = fs::read(sessions_path).map_err(|_| ERR_NEEDS_HOST)?;
-    let root: Value = serde_json::from_slice(&bytes).map_err(|_| ERR_NEEDS_HOST)?;
-    let root_obj = root.as_object().ok_or(ERR_NEEDS_HOST)?;
+    let bytes = fs::read(sessions_path).map_err(|_| ERR_INVALID_DATA)?;
+    let root: Value = serde_json::from_slice(&bytes).map_err(|_| ERR_INVALID_DATA)?;
+    let root_obj = root.as_object().ok_or(ERR_INVALID_DATA)?;
     if json_safe_nonneg_i64(root_obj.get("version").unwrap_or(&Value::Null)) != Some(1) {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_INVALID_DATA);
     }
     let sessions = root_obj
         .get("sessions")
         .and_then(Value::as_array)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
 
     let mut by_id: HashMap<&str, &Map<String, Value>> = HashMap::with_capacity(sessions.len());
     let mut session_titles: HashMap<String, Option<String>> = HashMap::new();
@@ -854,7 +950,7 @@ fn read_session_index(
             continue;
         };
         if by_id.insert(item_id, obj).is_some() {
-            return Err(ERR_NEEDS_HOST);
+            return Err(ERR_INVALID_DATA);
         }
         let cleaned = obj
             .get("title")
@@ -863,18 +959,18 @@ fn read_session_index(
         session_titles.insert(item_id.to_owned(), cleaned);
     }
 
-    let raw = by_id.get(target_session).copied().ok_or(ERR_NEEDS_HOST)?;
+    let raw = by_id.get(target_session).copied().ok_or(ERR_NOT_FOUND)?;
     if has_archived_ancestor(target_session, &by_id) {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_OPERATION_RESTRICTED);
     }
-    let record = parse_and_check_session_record(raw, live)?;
+    let record = parse_and_check_session_record(profile, raw, live)?;
     if is_owning_project_archived(
         profile,
         &record.project_path,
         record.project_owner.as_deref(),
         record.scratch,
     )? {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_OPERATION_RESTRICTED);
     }
 
     let target_ancestors = ancestor_ids(target_session, &by_id);
@@ -930,30 +1026,62 @@ fn read_session_index(
     })
 }
 
+fn is_valid_rewound_record(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    if obj.get("turns").and_then(json_safe_pos_i64).is_none() {
+        return false;
+    }
+    if obj.get("native") == Some(&Value::Bool(true)) {
+        return true;
+    }
+    let ok_entry_id = obj
+        .get("entryId")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    let ok_draft = obj.get("draft").is_some_and(Value::is_array);
+    let ok_used = match obj.get("used") {
+        Some(Value::Null) => true,
+        Some(v) => v.as_f64().is_some_and(f64::is_finite),
+        None => false,
+    };
+    let ok_point = obj
+        .get("point")
+        .and_then(Value::as_object)
+        .is_some_and(|p| {
+            matches!(p.get("ref"), Some(Value::Null | Value::String(_)))
+                && p.get("text").is_some_and(Value::is_string)
+                && p.get("occurrence").and_then(json_safe_pos_i64).is_some()
+        });
+    ok_entry_id && ok_draft && ok_used && ok_point
+}
+
 fn parse_and_check_session_record(
+    profile: &Path,
     raw: &Map<String, Value>,
     live: bool,
 ) -> Result<SessionRecordInfo, &'static str> {
     let _id = raw
         .get("id")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let agent_id = raw
         .get("agentId")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     if !is_agent_id(agent_id) || harness_of(agent_id) == "fake-agent" {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_OPERATION_RESTRICTED);
     }
     let acp_session_id = raw
         .get("acpSessionId")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?
+        .ok_or(ERR_INVALID_DATA)?
         .to_owned();
     let project_path = raw
         .get("projectPath")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?
+        .ok_or(ERR_INVALID_DATA)?
         .to_owned();
     let project_owner = raw
         .get("projectOwner")
@@ -963,27 +1091,27 @@ fn parse_and_check_session_record(
     let created_at = raw
         .get("createdAt")
         .and_then(json_safe_nonneg_i64)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let updated_at = raw
         .get("updatedAt")
         .and_then(json_safe_nonneg_i64)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
 
     let parent_id = match raw.get("parentId") {
         Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.clone()),
-        _ => return Err(ERR_NEEDS_HOST),
+        _ => return Err(ERR_INVALID_DATA),
     };
 
     let raw_origin = raw
         .get("origin")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     if !matches!(
         raw_origin,
         "user" | "subagent" | "routine" | "task" | "bot_main" | "bot_work"
     ) {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_INVALID_DATA);
     }
     let has_task = raw
         .get("task")
@@ -995,55 +1123,55 @@ fn parse_and_check_session_record(
         raw_origin.to_owned()
     };
 
-    // Prepared, hidden side, and archived sessions delegate to the live host.
+    // Prepared, hidden side, and archived sessions cannot be opened in normal thread replay.
     if raw.get("prepared") == Some(&Value::Bool(true)) {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_OPERATION_RESTRICTED);
     }
     if raw.get("side").is_some_and(|v| !v.is_null()) {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_OPERATION_RESTRICTED);
     }
     if raw.get("archivedAt").is_some_and(|v| !v.is_null()) {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_OPERATION_RESTRICTED);
     }
 
-    // Sessions with pending takeover or active waiting decisions require the host.
+    // Sessions with pending takeover or active waiting decisions require reconciliation first.
     if raw.get("carry").is_some_and(|v| !v.is_null()) {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_STALE_STATE);
     }
     if raw
         .get("waitingDecisions")
         .and_then(Value::as_array)
         .is_some_and(|d| !d.is_empty())
     {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_STALE_STATE);
     }
 
     let queue = match raw.get("queue") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(arr)) => arr.clone(),
-        _ => return Err(ERR_NEEDS_HOST),
+        _ => return Err(ERR_INVALID_DATA),
     };
     let pending_inter_session = match raw.get("pendingInterSession") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(arr)) => arr.clone(),
-        _ => return Err(ERR_NEEDS_HOST),
+        _ => return Err(ERR_INVALID_DATA),
     };
     if metadata::pending_inter_session_takes_back(&pending_inter_session) {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_STALE_STATE);
     }
 
     let imported = raw.get("imported") == Some(&Value::Bool(true));
     let instructions_ahead = raw.get("instructionsAhead") == Some(&Value::Bool(true));
-    let rewound = raw.get("rewound").is_some_and(|v| !v.is_null());
-    if rewound
-        && !raw
-            .get("rewound")
-            .is_some_and(|r| r["native"] == true && r["turns"].as_u64().is_some_and(|v| v > 0))
-    {
-        return Err(ERR_NEEDS_HOST);
-    }
+    let rewound = match raw.get("rewound") {
+        None | Some(Value::Null) => false,
+        Some(val) => {
+            if !is_valid_rewound_record(val) {
+                return Err(ERR_INVALID_DATA);
+            }
+            true
+        }
+    };
     let worktree_obj = raw.get("worktree").and_then(Value::as_object);
-    let worktree_present = raw.get("worktree").is_some_and(|v| !v.is_null());
     let worktree_removed_branch = worktree_obj
         .and_then(|w| w.get("removed"))
         .and_then(Value::as_str)
@@ -1058,23 +1186,17 @@ fn parse_and_check_session_record(
 
     let interrupted =
         parse_wire_interruption(&origin, parent_id.as_deref(), raw.get("interrupted"));
-    let has_raw_interrupted = raw.get("interrupted").is_some_and(|v| !v.is_null());
 
-    // Distinguish truly empty unstarted local sessions (`acpSessionId == ""` with clean local state)
-    // from sessions that require an agent start or stored replica replay.
+    // Distinguish local sessions without an upstream id yet (`acpSessionId == ""` and no
+    // replica import) from sessions that require stored replica replay.
     let is_unstarted_local = if acp_session_id.is_empty() && !is_replica_import {
         // A scheduler-owned session can be opened before the adapter emits its upstream id.
         let launching_job = live && matches!(origin.as_str(), "task" | "routine");
-        if (origin != "user" && !launching_job)
-            || imported
-            || instructions_ahead
-            || rewound
-            || has_raw_interrupted
-            || worktree_present
-            || !queue.is_empty()
-            || !pending_inter_session.is_empty()
-        {
-            return Err(ERR_NEEDS_HOST);
+        if origin != "user" && !launching_job {
+            return Err(ERR_UNSUPPORTED);
+        }
+        if imported || instructions_ahead {
+            return Err(ERR_STALE_STATE);
         }
         true
     } else {
@@ -1086,7 +1208,7 @@ fn parse_and_check_session_record(
     let raw_title = match raw.get("title") {
         Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.clone()),
-        _ => return Err(ERR_NEEDS_HOST),
+        _ => return Err(ERR_INVALID_DATA),
     };
     let custom_title = raw
         .get("customTitle")
@@ -1106,43 +1228,62 @@ fn parse_and_check_session_record(
     let effective_title = if let Some(custom) = custom_title {
         Some(custom)
     } else {
-        if origin == "routine"
-            && raw.get("routine").is_some_and(|v| !v.is_null())
+        let routine_title = if origin == "routine"
             && raw_title
                 .as_deref()
                 .is_some_and(metadata::is_bot_routine_title)
-        {
-            // Needs routine name lookup from routines.json.
-            return Err(ERR_NEEDS_HOST);
-        }
-        let cleaned = raw_title.as_deref().and_then(metadata::sanitized_title);
-        if origin == "task" {
-            let task_locked = raw
-                .get("task")
+            && let Some(routine_id) = raw
+                .get("routine")
                 .and_then(Value::as_object)
-                .and_then(|t| t.get("titleLocked"))
-                == Some(&Value::Bool(true));
-            if !task_locked {
-                // Task titles may need workflowStepFallbackTitle or system-prompt detection.
-                return Err(ERR_NEEDS_HOST);
-            }
-            cleaned
-        } else if origin == "subagent" {
-            cleaned.filter(|t| !trim_js(t).is_empty()).or_else(|| {
-                description
-                    .as_deref()
-                    .and_then(|d| metadata::sanitize_label(d, 160))
-            })
+                .and_then(|r| r.get("routineId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        {
+            lookup_routine_name(profile, routine_id)?
         } else {
-            if cleaned.is_none()
-                && harness_of(agent_id) == "codex"
-                && title_source.is_none()
-                && !is_unstarted_local
-            {
-                // Defer to post-load check: only delegate if a recoverable Codex fallback title exists.
-                needs_codex_title_check = true;
+            None
+        };
+        if let Some(name) = routine_title {
+            Some(name)
+        } else {
+            let cleaned = raw_title.as_deref().and_then(metadata::sanitized_title);
+            if origin == "task" {
+                if let Some(task) = raw.get("task").and_then(Value::as_object) {
+                    let task_locked = task.get("titleLocked") == Some(&Value::Bool(true));
+                    if !task_locked
+                        && cleaned
+                            .as_deref()
+                            .is_none_or(metadata::is_workflow_step_system_prompt_title)
+                    {
+                        task.get("generatedTitle")
+                            .and_then(Value::as_str)
+                            .map(trim_js)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .or_else(|| metadata::workflow_step_fallback_title(task))
+                    } else {
+                        cleaned
+                    }
+                } else {
+                    cleaned
+                }
+            } else if origin == "subagent" {
+                cleaned.filter(|t| !trim_js(t).is_empty()).or_else(|| {
+                    description
+                        .as_deref()
+                        .and_then(|d| metadata::sanitize_label(d, 160))
+                })
+            } else {
+                if cleaned.is_none()
+                    && harness_of(agent_id) == "codex"
+                    && title_source.is_none()
+                    && !is_unstarted_local
+                {
+                    // Defer to post-load check to recover a readable Codex fallback title natively.
+                    needs_codex_title_check = true;
+                }
+                cleaned
             }
-            cleaned
         }
     };
 
@@ -1159,6 +1300,9 @@ fn parse_and_check_session_record(
         .and_then(Value::as_object)
         .and_then(|lt| lt.get("endedAt"))
         .and_then(json_safe_pos_i64);
+    let last_turn_failed = raw
+        .get("lastTurn")
+        .is_some_and(|last| last["reason"] == "failed");
 
     Ok(SessionRecordInfo {
         agent_id: agent_id.to_owned(),
@@ -1181,6 +1325,7 @@ fn parse_and_check_session_record(
         cache_last_request_at,
         cache_ttl,
         last_turn_ended_at,
+        last_turn_failed,
         interrupted,
         queue,
         pending_inter_session,
@@ -1250,11 +1395,30 @@ struct LoadedWindow {
 
 fn open_threads_readonly(threads_path: &Path) -> Result<Connection, &'static str> {
     ensure_regular_file(threads_path, None)?;
-    let conn = super::read_database(threads_path)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut name = threads_path.as_os_str().to_owned();
+        name.push(suffix);
+        match fs::symlink_metadata(&name) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) || !meta.is_file() {
+                    return Err(ERR_RESTRICTED_PATH);
+                }
+                if suffix == "-journal" && meta.len() > 0 {
+                    return Err(ERR_STALE_STATE);
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(_) => return Err(ERR_RESTRICTED_PATH),
+        }
+    }
+    if threads_path.to_str().is_none() {
+        return Err(ERR_RESTRICTED_PATH);
+    }
+    let conn = super::read_database(threads_path).map_err(|_| ERR_INVALID_DATA)?;
     conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))
-        .map_err(|_| ERR_NEEDS_HOST)?;
+        .map_err(|_| ERR_INVALID_DATA)?;
     conn.pragma_update(None, "query_only", true)
-        .map_err(|_| ERR_NEEDS_HOST)?;
+        .map_err(|_| ERR_INVALID_DATA)?;
     Ok(conn)
 }
 
@@ -1268,10 +1432,10 @@ fn inspect_threads_schema(conn: &Connection) -> Result<ThreadsSchema, &'static s
     {
         let mut stmt = conn
             .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-            .map_err(|_| ERR_NEEDS_HOST)?;
-        let mut rows = stmt.query(params![]).map_err(|_| ERR_NEEDS_HOST)?;
-        while let Some(row) = rows.next().map_err(|_| ERR_NEEDS_HOST)? {
-            let name: String = row.get(0).map_err(|_| ERR_NEEDS_HOST)?;
+            .map_err(|_| ERR_INVALID_DATA)?;
+        let mut rows = stmt.query(params![]).map_err(|_| ERR_INVALID_DATA)?;
+        while let Some(row) = rows.next().map_err(|_| ERR_INVALID_DATA)? {
+            let name: String = row.get(0).map_err(|_| ERR_INVALID_DATA)?;
             match name.as_str() {
                 "threads" => has_threads = true,
                 "entries" => has_entries = true,
@@ -1284,17 +1448,17 @@ fn inspect_threads_schema(conn: &Connection) -> Result<ThreadsSchema, &'static s
     }
 
     if !has_threads || !has_entries {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_INVALID_DATA);
     }
 
     let mut has_json_zstd = false;
     {
         let mut stmt = conn
             .prepare("PRAGMA table_info(entries)")
-            .map_err(|_| ERR_NEEDS_HOST)?;
-        let mut rows = stmt.query(params![]).map_err(|_| ERR_NEEDS_HOST)?;
-        while let Some(row) = rows.next().map_err(|_| ERR_NEEDS_HOST)? {
-            let col_name: String = row.get(1).map_err(|_| ERR_NEEDS_HOST)?;
+            .map_err(|_| ERR_INVALID_DATA)?;
+        let mut rows = stmt.query(params![]).map_err(|_| ERR_INVALID_DATA)?;
+        while let Some(row) = rows.next().map_err(|_| ERR_INVALID_DATA)? {
+            let col_name: String = row.get(1).map_err(|_| ERR_INVALID_DATA)?;
             if col_name == "json_zstd" {
                 has_json_zstd = true;
             }
@@ -1315,16 +1479,16 @@ fn read_thread_header(conn: &Connection, session_id: &str) -> Result<ThreadHeade
             "SELECT agent_id, acp_session_id, session_json, next_pos \
              FROM threads WHERE session_id = ?1",
         )
-        .map_err(|_| ERR_NEEDS_HOST)?;
-    let mut rows = stmt.query([session_id]).map_err(|_| ERR_NEEDS_HOST)?;
-    let Some(row) = rows.next().map_err(|_| ERR_NEEDS_HOST)? else {
-        return Err(ERR_NEEDS_HOST);
+        .map_err(|_| ERR_INVALID_DATA)?;
+    let mut rows = stmt.query([session_id]).map_err(|_| ERR_INVALID_DATA)?;
+    let Some(row) = rows.next().map_err(|_| ERR_INVALID_DATA)? else {
+        return Err(ERR_NOT_FOUND);
     };
     Ok(ThreadHeader {
-        agent_id: row.get(0).map_err(|_| ERR_NEEDS_HOST)?,
-        acp_session_id: row.get(1).map_err(|_| ERR_NEEDS_HOST)?,
-        session_json: row.get(2).map_err(|_| ERR_NEEDS_HOST)?,
-        next_pos: row.get(3).map_err(|_| ERR_NEEDS_HOST)?,
+        agent_id: row.get(0).map_err(|_| ERR_INVALID_DATA)?,
+        acp_session_id: row.get(1).map_err(|_| ERR_INVALID_DATA)?,
+        session_json: row.get(2).map_err(|_| ERR_INVALID_DATA)?,
+        next_pos: row.get(3).map_err(|_| ERR_INVALID_DATA)?,
     })
 }
 
@@ -1340,12 +1504,12 @@ fn query_page_floor(
              WHERE session_id = ?1 AND pos < ?2 \
              ORDER BY pos DESC LIMIT 1 OFFSET ?3",
         )
-        .map_err(|_| ERR_NEEDS_HOST)?;
+        .map_err(|_| ERR_INVALID_DATA)?;
     let mut rows = stmt
         .query(params![session_id, bound, offset])
-        .map_err(|_| ERR_NEEDS_HOST)?;
-    match rows.next().map_err(|_| ERR_NEEDS_HOST)? {
-        Some(row) => row.get(0).map_err(|_| ERR_NEEDS_HOST),
+        .map_err(|_| ERR_INVALID_DATA)?;
+    match rows.next().map_err(|_| ERR_INVALID_DATA)? {
+        Some(row) => row.get(0).map_err(|_| ERR_INVALID_DATA),
         None => Ok(None),
     }
 }
@@ -1365,11 +1529,11 @@ fn compute_page_start(
                    ORDER BY pos DESC LIMIT ?3 \
                  )",
             )
-            .map_err(|_| ERR_NEEDS_HOST)?;
+            .map_err(|_| ERR_INVALID_DATA)?;
         stmt.query_row(params![session_id, bound, PAGE_ENTRIES], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })
-        .map_err(|_| ERR_NEEDS_HOST)?
+        .map_err(|_| ERR_INVALID_DATA)?
     };
     let (Some(mut from), Some(last)) = (min_turn, max_pos) else {
         return Ok(None);
@@ -1391,11 +1555,11 @@ fn has_entries_before(
 ) -> Result<bool, &'static str> {
     let mut stmt = conn
         .prepare("SELECT 1 FROM entries WHERE session_id = ?1 AND pos < ?2 LIMIT 1")
-        .map_err(|_| ERR_NEEDS_HOST)?;
+        .map_err(|_| ERR_INVALID_DATA)?;
     let mut rows = stmt
         .query(params![session_id, before_pos])
-        .map_err(|_| ERR_NEEDS_HOST)?;
-    Ok(rows.next().map_err(|_| ERR_NEEDS_HOST)?.is_some())
+        .map_err(|_| ERR_INVALID_DATA)?;
+    Ok(rows.next().map_err(|_| ERR_INVALID_DATA)?.is_some())
 }
 
 fn read_entries_window(
@@ -1409,7 +1573,7 @@ fn read_entries_window(
 ) -> Result<LoadedWindow, &'static str> {
     if let Some(before) = page_before {
         if before > next_pos {
-            return Err(ERR_NEEDS_HOST);
+            return Err(ERR_INVALID_REQUEST);
         }
     }
     let upper = live_start.unwrap_or(i64::MAX);
@@ -1440,9 +1604,9 @@ fn read_entries_window(
     let set_aside_count = if schema.has_set_aside && entries.is_empty() && older.is_none() {
         let mut stmt = conn
             .prepare("SELECT COUNT(*) FROM set_aside WHERE session_id = ?1")
-            .map_err(|_| ERR_NEEDS_HOST)?;
+            .map_err(|_| ERR_INVALID_DATA)?;
         stmt.query_row([session_id], |row| row.get::<_, i64>(0))
-            .map_err(|_| ERR_NEEDS_HOST)?
+            .map_err(|_| ERR_INVALID_DATA)?
     } else {
         0
     };
@@ -1471,23 +1635,23 @@ fn read_decoded_entries(
         "SELECT json FROM entries \
          WHERE session_id = ?1 AND pos >= ?2 AND pos < ?3 ORDER BY pos ASC"
     };
-    let mut stmt = conn.prepare(sql).map_err(|_| ERR_NEEDS_HOST)?;
+    let mut stmt = conn.prepare(sql).map_err(|_| ERR_INVALID_DATA)?;
     let mut rows = stmt
         .query(params![session_id, from, before])
-        .map_err(|_| ERR_NEEDS_HOST)?;
+        .map_err(|_| ERR_INVALID_DATA)?;
     let mut entries = Vec::new();
     let mut decoded_bytes = 0usize;
 
-    while let Some(row) = rows.next().map_err(|_| ERR_NEEDS_HOST)? {
+    while let Some(row) = rows.next().map_err(|_| ERR_INVALID_DATA)? {
         if entries.len() >= MAX_REPLAY_ROWS {
-            return Err(ERR_NEEDS_HOST);
+            return Err(ERR_SNAPSHOT_FAILED);
         }
-        let decoded = read_column(row, 0, schema.has_json_zstd)?;
+        let decoded = read_column(row, 0, schema.has_json_zstd).map_err(|_| ERR_INVALID_DATA)?;
         decoded_bytes = decoded_bytes.saturating_add(decoded.len());
         if decoded_bytes > MAX_WIRE_FRAME_BYTES * 2 {
-            return Err(ERR_NEEDS_HOST);
+            return Err(ERR_SNAPSHOT_FAILED);
         }
-        let mut parsed: Value = serde_json::from_str(&decoded).map_err(|_| ERR_NEEDS_HOST)?;
+        let mut parsed: Value = serde_json::from_str(&decoded).map_err(|_| ERR_INVALID_DATA)?;
         if decoded.contains("\"blob\"") {
             resolve_entry_image_blob_refs(conn, schema, blobs_dir, session_id, &mut parsed)?;
         }
@@ -1511,22 +1675,22 @@ fn read_earlier_plan(
         "SELECT pos, json FROM entries \
          WHERE session_id = ?1 AND kind = 'plan' ORDER BY pos DESC LIMIT 1"
     };
-    let mut stmt = conn.prepare(sql).map_err(|_| ERR_NEEDS_HOST)?;
-    let mut rows = stmt.query([session_id]).map_err(|_| ERR_NEEDS_HOST)?;
-    let Some(row) = rows.next().map_err(|_| ERR_NEEDS_HOST)? else {
+    let mut stmt = conn.prepare(sql).map_err(|_| ERR_INVALID_DATA)?;
+    let mut rows = stmt.query([session_id]).map_err(|_| ERR_INVALID_DATA)?;
+    let Some(row) = rows.next().map_err(|_| ERR_INVALID_DATA)? else {
         return Ok(None);
     };
-    let pos: i64 = row.get(0).map_err(|_| ERR_NEEDS_HOST)?;
+    let pos: i64 = row.get(0).map_err(|_| ERR_INVALID_DATA)?;
     if pos >= from {
         return Ok(None);
     }
-    let decoded = read_column(row, 1, schema.has_json_zstd)?;
-    let mut parsed: Value = serde_json::from_str(&decoded).map_err(|_| ERR_NEEDS_HOST)?;
+    let decoded = read_column(row, 1, schema.has_json_zstd).map_err(|_| ERR_INVALID_DATA)?;
+    let mut parsed: Value = serde_json::from_str(&decoded).map_err(|_| ERR_INVALID_DATA)?;
     if decoded.contains("\"blob\"") {
         resolve_entry_image_blob_refs(conn, schema, blobs_dir, session_id, &mut parsed)?;
     }
     if parsed.get("kind").and_then(Value::as_str) != Some("plan") {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_INVALID_DATA);
     }
     Ok(Some(parsed))
 }
@@ -1542,14 +1706,14 @@ fn external_blob_exists(blobs_dir: &Path, hash: &str, expected_size: i64) -> boo
     let Ok(shard_meta) = fs::symlink_metadata(&shard) else {
         return false;
     };
-    if shard_meta.file_type().is_symlink() || !shard_meta.is_dir() {
+    if is_symlink_or_reparse(&shard_meta) || !shard_meta.is_dir() {
         return false;
     }
     let file_path = shard.join(hash);
     let Ok(meta) = fs::symlink_metadata(&file_path) else {
         return false;
     };
-    !meta.file_type().is_symlink() && meta.is_file() && meta.len() == size_u64
+    !is_symlink_or_reparse(&meta) && meta.is_file() && meta.len() == size_u64
 }
 
 fn has_stored_blob(
@@ -1562,12 +1726,12 @@ fn has_stored_blob(
     if schema.has_blob_refs {
         let mut stmt = conn
             .prepare("SELECT size FROM blob_refs WHERE session_id = ?1 AND hash = ?2")
-            .map_err(|_| ERR_NEEDS_HOST)?;
+            .map_err(|_| ERR_INVALID_DATA)?;
         let mut rows = stmt
             .query(params![session_id, hash])
-            .map_err(|_| ERR_NEEDS_HOST)?;
-        if let Some(row) = rows.next().map_err(|_| ERR_NEEDS_HOST)? {
-            let size: i64 = row.get(0).map_err(|_| ERR_NEEDS_HOST)?;
+            .map_err(|_| ERR_INVALID_DATA)?;
+        if let Some(row) = rows.next().map_err(|_| ERR_INVALID_DATA)? {
+            let size: i64 = row.get(0).map_err(|_| ERR_INVALID_DATA)?;
             if external_blob_exists(blobs_dir, hash, size) {
                 return Ok(true);
             }
@@ -1576,11 +1740,11 @@ fn has_stored_blob(
     if schema.has_blobs {
         let mut stmt = conn
             .prepare("SELECT 1 FROM blobs WHERE session_id = ?1 AND hash = ?2 LIMIT 1")
-            .map_err(|_| ERR_NEEDS_HOST)?;
+            .map_err(|_| ERR_INVALID_DATA)?;
         let mut rows = stmt
             .query(params![session_id, hash])
-            .map_err(|_| ERR_NEEDS_HOST)?;
-        if rows.next().map_err(|_| ERR_NEEDS_HOST)?.is_some() {
+            .map_err(|_| ERR_INVALID_DATA)?;
+        if rows.next().map_err(|_| ERR_INVALID_DATA)?.is_some() {
             return Ok(true);
         }
     }
@@ -1867,40 +2031,40 @@ fn is_valid_completed_last_request(val: &Value) -> bool {
 }
 
 fn parse_stored_session(raw_json: &str) -> Result<ParsedStoredSession, &'static str> {
-    let val: Value = serde_json::from_str(raw_json).map_err(|_| ERR_NEEDS_HOST)?;
-    let obj = val.as_object().ok_or(ERR_NEEDS_HOST)?;
+    let val: Value = serde_json::from_str(raw_json).map_err(|_| ERR_INVALID_DATA)?;
+    let obj = val.as_object().ok_or(ERR_INVALID_DATA)?;
 
     match obj.get("title") {
         Some(Value::Null | Value::String(_)) => {}
-        _ => return Err(ERR_NEEDS_HOST),
+        _ => return Err(ERR_INVALID_DATA),
     }
 
     let config = obj
         .get("config")
         .and_then(Value::as_array)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     if !config.iter().all(is_valid_config_option) {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_INVALID_DATA);
     }
 
     let commands = obj
         .get("commands")
         .and_then(Value::as_array)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     if !commands.iter().all(is_valid_slash_command) {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_INVALID_DATA);
     }
 
     let usage = match obj.get("usage") {
         Some(Value::Null) => None,
         Some(Value::Object(m)) => Some(m.clone()),
-        _ => return Err(ERR_NEEDS_HOST),
+        _ => return Err(ERR_INVALID_DATA),
     };
 
     let subagent = match obj.get("subagent") {
         Some(Value::Null) => None,
         Some(Value::Object(m)) => Some(m.clone()),
-        _ => return Err(ERR_NEEDS_HOST),
+        _ => return Err(ERR_INVALID_DATA),
     };
 
     let context = obj
@@ -1936,29 +2100,6 @@ fn parse_stored_session(raw_json: &str) -> Result<ParsedStoredSession, &'static 
         last_request,
         swarm,
     })
-}
-
-fn check_stored_session_supported(
-    record: &SessionRecordInfo,
-    stored: &ParsedStoredSession,
-) -> Result<(), &'static str> {
-    // Historical subagents missing effort trigger external subagentRecord lookup on Node.
-    if record.origin == "subagent" {
-        if let Some(sub) = &stored.subagent {
-            let has_model = sub
-                .get("model")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty());
-            let has_effort = sub
-                .get("effort")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty());
-            if has_model && !has_effort {
-                return Err(ERR_NEEDS_HOST);
-            }
-        }
-    }
-    Ok(())
 }
 
 fn is_empty_stored_thread(
@@ -2055,12 +2196,10 @@ pub(super) fn strip_legacy_bot_context(text: &str) -> &str {
     rest
 }
 
-fn clean_device_name(value: &Value) -> Result<Option<String>, &'static str> {
-    let Some(raw) = value.as_str() else {
-        return Ok(None);
-    };
+fn clean_device_name(value: &Value) -> Option<String> {
+    let raw = value.as_str()?;
     if utf16_len(raw) > 256 {
-        return Ok(None);
+        return None;
     }
     let mut out = String::with_capacity(raw.len());
     let mut in_space = false;
@@ -2081,30 +2220,7 @@ fn clean_device_name(value: &Value) -> Result<Option<String>, &'static str> {
     while out.ends_with(' ') {
         out.pop();
     }
-    if out.is_empty() {
-        return Ok(None);
-    }
-    // Fail closed if the device name could be altered by host log redaction.
-    if out.contains("://")
-        || out.contains('=')
-        || out.contains(':')
-        || out.contains('/')
-        || out.contains('\\')
-        || out.contains("sk-")
-        || out.contains("ghp_")
-        || out.contains("gho_")
-        || out.contains("ghu_")
-        || out.contains("ghs_")
-        || out.contains("ghr_")
-        || out.contains("github_pat_")
-        || out.contains("AKIA")
-        || out.contains("ASIA")
-        || out.contains("eyJ")
-        || out.contains("PRIVATE KEY")
-    {
-        return Err(ERR_NEEDS_HOST);
-    }
-    Ok(Some(out))
+    (!out.is_empty() && redact_log_text(&out) == out).then_some(out)
 }
 
 fn user_text(content: &[Value]) -> String {
@@ -3610,8 +3726,8 @@ fn map_settled_permission_tool(
         .and_then(Value::as_str)
         == Some("url");
     if elicitation_obj.is_some() && !is_url_elicitation {
-        // Non-URL elicitation forms delegate to Node.
-        return Err(ERR_NEEDS_HOST);
+        // Non-URL elicitation forms are not projected by read-only history replay.
+        return Err(ERR_UNSUPPORTED);
     }
 
     let url_server = if is_url_elicitation {
@@ -3630,7 +3746,7 @@ fn map_settled_permission_tool(
         entry
             .get("title")
             .and_then(Value::as_str)
-            .ok_or(ERR_NEEDS_HOST)?
+            .ok_or(ERR_INVALID_DATA)?
             .to_owned()
     };
     let question = entry.get("question").and_then(Value::as_str);
@@ -3642,7 +3758,7 @@ fn map_settled_permission_tool(
         entry
             .get("permissionResult")
             .cloned()
-            .ok_or(ERR_NEEDS_HOST)?
+            .ok_or(ERR_INVALID_DATA)?
     };
 
     let answered_structured = settled_result.as_object().is_some_and(|r| {
@@ -3702,7 +3818,7 @@ fn map_settled_permission_tool(
                         "allow_once" | "allow_always" | "reject_once" | "reject_always"
                     )
                 })
-                .ok_or(ERR_NEEDS_HOST)?;
+                .ok_or(ERR_INVALID_DATA)?;
             let approved = matches!(kind, "allow_once" | "allow_always");
             out.insert("approved".to_owned(), Value::Bool(approved));
             out.insert("result".to_owned(), Value::String(kind.to_owned()));
@@ -3725,7 +3841,7 @@ fn map_settled_permission_tool(
                 }
             }
         }
-        _ => return Err(ERR_NEEDS_HOST),
+        _ => return Err(ERR_INVALID_DATA),
     }
 
     Ok(Value::Object(out))
@@ -3842,15 +3958,15 @@ fn map_thread_entries(
     let mut turn_ended = false;
 
     for raw_entry in entries {
-        let obj = raw_entry.as_object().ok_or(ERR_NEEDS_HOST)?;
+        let obj = raw_entry.as_object().ok_or(ERR_INVALID_DATA)?;
         let kind = obj
             .get("kind")
             .and_then(Value::as_str)
-            .ok_or(ERR_NEEDS_HOST)?;
+            .ok_or(ERR_INVALID_DATA)?;
         let entry_id = obj
             .get("id")
             .and_then(Value::as_str)
-            .ok_or(ERR_NEEDS_HOST)?;
+            .ok_or(ERR_INVALID_DATA)?;
 
         if kind == "turn_end" {
             if !turn_ended {
@@ -3919,28 +4035,22 @@ fn map_thread_entries(
                     .and_then(Value::as_object)
                 {
                     Some(review::project_bot_handoff_result(entry_id, handoff)?)
-                } else if obj.get("kettu") == Some(&Value::Bool(true)) {
-                    // Legacy kettu-originated bot work reports may parse into handoff cards; delegate.
-                    return Err(ERR_NEEDS_HOST);
                 } else {
                     let content = obj
                         .get("content")
                         .and_then(Value::as_array)
-                        .ok_or(ERR_NEEDS_HOST)?;
+                        .ok_or(ERR_INVALID_DATA)?;
                     let text = user_text(content);
                     let images = project_user_images(entry_id, content);
                     if text.is_empty() && images.is_empty() {
                         None
                     } else {
                         let at = obj.get("at").and_then(json_safe_pos_i64);
-                        let device_name = match obj
+                        let device_name = obj
                             .get("device")
                             .and_then(Value::as_object)
                             .and_then(|d| d.get("name"))
-                        {
-                            Some(val) => clean_device_name(val)?,
-                            None => None,
-                        };
+                            .and_then(clean_device_name);
                         let no_edit = obj.get("from").is_some_and(|v| !v.is_null())
                             || obj.get("kettu") == Some(&Value::Bool(true))
                             || obj.get("device").is_some_and(|v| !v.is_null())
@@ -3982,7 +4092,7 @@ fn map_thread_entries(
                 let raw_markdown = obj
                     .get("markdown")
                     .and_then(Value::as_str)
-                    .ok_or(ERR_NEEDS_HOST)?;
+                    .ok_or(ERR_INVALID_DATA)?;
                 let markdown = review::strip_suggestion_marker(raw_markdown);
                 // After `settled()`, streaming is false, so empty agent replies are omitted.
                 if markdown.is_empty() {
@@ -4001,7 +4111,7 @@ fn map_thread_entries(
                 let markdown = obj
                     .get("markdown")
                     .and_then(Value::as_str)
-                    .ok_or(ERR_NEEDS_HOST)?;
+                    .ok_or(ERR_INVALID_DATA)?;
                 if markdown.is_empty() {
                     None
                 } else {
@@ -4016,7 +4126,7 @@ fn map_thread_entries(
                 let child_id = obj
                     .get("sessionId")
                     .and_then(Value::as_str)
-                    .ok_or(ERR_NEEDS_HOST)?;
+                    .ok_or(ERR_INVALID_DATA)?;
                 if parse_entry_id(child_id).is_some()
                     && child_id != session_id
                     && children.contains(child_id)
@@ -4033,7 +4143,7 @@ fn map_thread_entries(
                 let raw_status = obj
                     .get("status")
                     .and_then(Value::as_str)
-                    .ok_or(ERR_NEEDS_HOST)?;
+                    .ok_or(ERR_INVALID_DATA)?;
                 let status = if raw_status == "pending" || raw_status == "in_progress" {
                     "cancelled"
                 } else {
@@ -4042,11 +4152,11 @@ fn map_thread_entries(
                 let tool_kind = obj
                     .get("toolKind")
                     .and_then(Value::as_str)
-                    .ok_or(ERR_NEEDS_HOST)?;
+                    .ok_or(ERR_INVALID_DATA)?;
                 let title = obj
                     .get("title")
                     .and_then(Value::as_str)
-                    .ok_or(ERR_NEEDS_HOST)?;
+                    .ok_or(ERR_INVALID_DATA)?;
                 let items = obj
                     .get("content")
                     .and_then(Value::as_array)
@@ -4196,7 +4306,7 @@ fn map_thread_entries(
                     let title = obj
                         .get("title")
                         .and_then(Value::as_str)
-                        .ok_or(ERR_NEEDS_HOST)?;
+                        .ok_or(ERR_INVALID_DATA)?;
                     let description = obj
                         .get("description")
                         .and_then(Value::as_str)
@@ -4234,7 +4344,7 @@ fn map_thread_entries(
                 let raw_status = obj
                     .get("status")
                     .and_then(Value::as_str)
-                    .ok_or(ERR_NEEDS_HOST)?;
+                    .ok_or(ERR_INVALID_DATA)?;
                 let status = if raw_status == "in_progress" {
                     "cancelled"
                 } else {
@@ -4760,7 +4870,28 @@ fn build_host_info(
     };
 
     let mut info = Map::new();
-    info.insert("status".to_owned(), Value::String("closed".to_owned()));
+    // A retry remains available after a rebind only if both stores still
+    // describe a failure. Never revive an old notice followed by a newer turn.
+    let status =
+        if record.last_turn_failed && record.interrupted.is_none() && record.origin == "user" {
+            let last = entries
+                .iter()
+                .rev()
+                .find(|e| e["kind"] != "git" && !(e["kind"] == "notice" && e["dismissed"] == true));
+            match last {
+                Some(e) if e["kind"] == "notice" && e["cause"] == "turn_failed" => {
+                    if e["description"] == "auth_required" {
+                        "auth_required"
+                    } else {
+                        "failed"
+                    }
+                }
+                _ => "closed",
+            }
+        } else {
+            "closed"
+        };
+    info.insert("status".to_owned(), Value::String(status.to_owned()));
     info.insert(
         "fullAccess".to_owned(),
         Value::Bool(mode_value.is_some_and(|v| is_full_access_mode(v, &record.agent_id))),

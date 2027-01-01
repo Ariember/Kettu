@@ -7,17 +7,17 @@ use std::io::Write;
 
 mod projects;
 mod sessions;
-pub use sessions::{prepared,turn};
+pub use sessions::{prepared, turn};
 
 const INVALID: &str = "invalid_request";
-const HOST: &str = "needs_host";
 const FAILED: &str = "request_failed";
 const RESTRICTED: &str = "operation_restricted";
+const UNSUPPORTED: &str = "unsupported_op";
 type ResultOf<T> = Result<T, &'static str>;
 type Handles = [(String, String)];
 
-// Only a local sidecar can exchange this header. The current catalog must
-// still authorize each saved handle at the same archive timestamp.
+// Saved handles remain valid only while the current catalog authorizes them
+// at the same archive timestamp.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Management {
@@ -46,6 +46,7 @@ struct Index<'a> {
     limit: usize,
     original: Option<Vec<u8>>,
     value: Value,
+    merged_duplicates: bool,
 }
 
 fn index_bytes(profile: &Path, name: &str, limit: usize) -> ResultOf<Option<Vec<u8>>> {
@@ -54,7 +55,7 @@ fn index_bytes(profile: &Path, name: &str, limit: usize) -> ResultOf<Option<Vec<
         return Ok(None);
     };
     if meta.len() > limit as u64 {
-        return Err(HOST);
+        return Err(FAILED);
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     open_safe_regular_file(&path, &meta)?
@@ -62,7 +63,7 @@ fn index_bytes(profile: &Path, name: &str, limit: usize) -> ResultOf<Option<Vec<
         .read_to_end(&mut bytes)
         .map_err(|_| FAILED)?;
     if bytes.len() > limit {
-        return Err(HOST);
+        return Err(FAILED);
     }
     Ok(Some(bytes))
 }
@@ -71,7 +72,7 @@ impl<'a> Index<'a> {
     fn read(profile: &'a Path, name: &'static str, limit: usize, empty: Value) -> ResultOf<Self> {
         let original = index_bytes(profile, name, limit)?;
         let value = match &original {
-            Some(bytes) => serde_json::from_slice(bytes).map_err(|_| HOST)?,
+            Some(bytes) => serde_json::from_slice(bytes).map_err(|_| FAILED)?,
             None => empty,
         };
         Ok(Self {
@@ -80,16 +81,20 @@ impl<'a> Index<'a> {
             limit,
             original,
             value,
+            merged_duplicates: false,
         })
     }
 
     fn projects(profile: &'a Path) -> ResultOf<Self> {
-        Self::read(
+        let mut index = Self::read(
             profile,
             "projects.json",
             MAX_PROJECTS_JSON_BYTES,
             json!({"version":1,"projects":[]}),
-        )
+        )?;
+        index.merged_duplicates =
+            normalize_projects_json_duplicates(&mut index.value, HOST_IS_WINDOWS)?;
+        Ok(index)
     }
 
     fn sessions(profile: &'a Path) -> ResultOf<Self> {
@@ -108,7 +113,9 @@ impl<'a> Index<'a> {
         }
         // An external edit or a redirected directory must not be replaced by
         // the copy read at the beginning of this request.
-        let _guard = (self.name == "sessions.json").then(session_write_guard).transpose()?;
+        let _guard = (self.name == "sessions.json")
+            .then(session_write_guard)
+            .transpose()?;
         if index_bytes(self.profile, self.name, self.limit)? != self.original {
             return Err("conflict");
         }
@@ -119,15 +126,48 @@ impl<'a> Index<'a> {
         if probe_rel_entry(self.profile, &["state"])?.is_none() {
             fs::create_dir(&dir).map_err(|_| FAILED)?;
         }
+        if self.merged_duplicates
+            && let Some(orig) = &self.original
+        {
+            keep_pre_merge_copy(&dir, self.name, orig)?;
+        }
         let mut temp = tempfile::NamedTempFile::new_in(&dir).map_err(|_| FAILED)?;
         temp.write_all(&bytes)
             .and_then(|_| temp.as_file().sync_all())
             .map_err(|_| FAILED)?;
-        // Everything after this point must be a terminal result. In particular,
-        // never ask the sidecar to repeat a mutation after the rename.
         temp.persist(dir.join(self.name)).map_err(|_| FAILED)?;
         Ok(())
     }
+}
+
+fn keep_pre_merge_copy(dir: &Path, name: &str, bytes: &[u8]) -> ResultOf<()> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    for attempt in 0u64..8 {
+        let suffix = if attempt == 0 {
+            format!("{stamp}")
+        } else {
+            format!("{stamp}-{attempt}")
+        };
+        let target = dir.join(format!("{name}.before-merge-{suffix}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+        {
+            Ok(mut file) => {
+                file.write_all(bytes)
+                    .and_then(|_| file.sync_all())
+                    .map_err(|_| FAILED)?;
+                return Ok(());
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err(FAILED),
+        }
+    }
+    Err(FAILED)
 }
 
 fn fields(data: &Value, allowed: &[&str]) -> ResultOf<()> {
@@ -174,14 +214,12 @@ fn lookup<'a>(handles: &'a Handles, handle: &Value) -> ResultOf<&'a str> {
 
 fn check_host_pending_state(profile: &Path) -> ResultOf<()> {
     validate_profile_root(profile)?;
-    if probe_rel_entry(profile, &["update-resume.json"])?.is_some()
-        || probe_rel_entry(profile, &["state", "project-move"])?.is_some()
+    if probe_rel_entry(profile, &["state", "project-move"])?.is_some()
         || probe_rel_entry(profile, &["state", "project-move-request.json"])?.is_some()
-        || probe_rel_entry(profile, &["state", "sessions-unreadable.json"])?.is_some()
     {
-        return Err(HOST);
+        return Err("conflict");
     }
-    check_running_sessions_file(profile)
+    check_running_sessions_idle(profile)
 }
 
 fn has_folder_question(profile: &Path, session_id: &str) -> ResultOf<bool> {
@@ -195,7 +233,10 @@ fn has_folder_question(profile: &Path, session_id: &str) -> ResultOf<bool> {
     };
     let obj = require_object(&raw)?;
     require_version(obj, FOLDER_QUESTIONS_VERSION)?;
-    let sessions = obj.get("sessions").and_then(Value::as_object).ok_or(HOST)?;
+    let sessions = obj
+        .get("sessions")
+        .and_then(Value::as_object)
+        .ok_or(FAILED)?;
     Ok(sessions.contains_key(session_id))
 }
 
@@ -221,7 +262,7 @@ fn mint_exclusive_handle(
             return Ok(candidate);
         }
     }
-    Err(HOST)
+    Err(FAILED)
 }
 
 fn archived_handle_exclusive(

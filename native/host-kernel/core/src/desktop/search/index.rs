@@ -4,9 +4,8 @@
 //!
 //! Mirrors `src/agent-host/search/index.ts`, `src/agent-host/search/indexer.ts`, and
 //! `native/host-kernel/src/search.rs`. Every write path requires an active [`ProfileLock`]
-//! proving exclusive profile ownership, validates symlink/reparse safety and `threads.db`
-//! compatibility BEFORE any disk mutation, and never returns `Err("needs_host")` after side
-//! effects.
+//! proving exclusive profile ownership and validates symlink/reparse safety and `threads.db`
+//! compatibility BEFORE any disk mutation.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -26,10 +25,10 @@ use crate::desktop::profile::ProfileLock;
 use super::extract::{ExtractedMessage, indexed_message_from_value, is_valid_searchable_entry};
 use super::fold::fold_bulk;
 use super::state::{
-    BuildProgress, ERR_CANCELLED, ERR_NEEDS_HOST, INDEX_FORMAT, ProfileCatalog, SEARCH_INDEX_FILE,
-    ThreadState, ThreadsSchema, check_cancelled, inspect_threads_schema, is_symlink_or_reparse,
-    open_threads_db, probe_rel_entry, read_column, read_thread_state, read_thread_states,
-    validate_profile_root,
+    BuildProgress, ERR_CANCELLED, ERR_FAILED, ERR_RESTRICTED, INDEX_FORMAT, ProfileCatalog,
+    SEARCH_INDEX_FILE, ThreadState, ThreadsSchema, check_cancelled, inspect_threads_schema,
+    is_symlink_or_reparse, open_threads_db, probe_rel_entry, read_column, read_thread_state,
+    read_thread_states, validate_profile_root,
 };
 
 const WINDOW: i64 = 100;
@@ -230,7 +229,7 @@ fn in_transaction<T>(
 fn validate_owned_profile(lock: &ProfileLock) -> Result<&Path, &'static str> {
     let profile = lock.profile_dir();
     if !validate_profile_root(profile)? {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_RESTRICTED);
     }
     Ok(profile)
 }
@@ -241,7 +240,7 @@ fn validate_state_dir_for_write(
 ) -> Result<Option<PathBuf>, &'static str> {
     if let Some((dir, meta)) = probe_rel_entry(profile, &["state"])? {
         if !meta.is_dir() {
-            return Err(ERR_NEEDS_HOST);
+            return Err(ERR_RESTRICTED);
         }
         return Ok(Some(dir));
     }
@@ -257,10 +256,10 @@ fn validate_state_dir_for_write(
         builder.mode(0o700);
         builder
     };
-    builder.create(&dir).map_err(|_| ERR_NEEDS_HOST)?;
-    let meta = fs::symlink_metadata(&dir).map_err(|_| "request_failed")?;
+    builder.create(&dir).map_err(|_| ERR_FAILED)?;
+    let meta = fs::symlink_metadata(&dir).map_err(|_| ERR_FAILED)?;
     if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-        return Err("request_failed");
+        return Err(ERR_RESTRICTED);
     }
     Ok(Some(dir))
 }
@@ -274,20 +273,16 @@ fn db_and_sidecar_paths(state_dir: &Path, filename: &str) -> [PathBuf; 4] {
     ]
 }
 
-fn validate_db_paths_safe(
-    state_dir: &Path,
-    filename: &str,
-    err_code: &'static str,
-) -> Result<(), &'static str> {
+fn validate_db_paths_safe(state_dir: &Path, filename: &str) -> Result<(), &'static str> {
     for path in db_and_sidecar_paths(state_dir, filename) {
         match fs::symlink_metadata(&path) {
             Ok(meta) => {
                 if is_symlink_or_reparse(&meta) || !meta.is_file() {
-                    return Err(err_code);
+                    return Err(ERR_RESTRICTED);
                 }
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(_) => return Err(err_code),
+            Err(_) => return Err(ERR_FAILED),
         }
     }
     Ok(())
@@ -297,10 +292,10 @@ fn prevalidate_all_index_paths(
     state_dir: &Path,
     include_obsolete: bool,
 ) -> Result<(), &'static str> {
-    validate_db_paths_safe(state_dir, SEARCH_INDEX_FILE, ERR_NEEDS_HOST)?;
+    validate_db_paths_safe(state_dir, SEARCH_INDEX_FILE)?;
     if include_obsolete {
         for name in OBSOLETE_INDEX_FILES {
-            validate_db_paths_safe(state_dir, name, ERR_NEEDS_HOST)?;
+            validate_db_paths_safe(state_dir, name)?;
         }
     }
     Ok(())
@@ -311,11 +306,11 @@ fn remove_regular_file_with_retry(path: &Path) -> Result<bool, &'static str> {
         match fs::symlink_metadata(path) {
             Ok(meta) => {
                 if is_symlink_or_reparse(&meta) || !meta.is_file() {
-                    return Err("request_failed");
+                    return Err(ERR_RESTRICTED);
                 }
             }
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
-            Err(_) => return Err("request_failed"),
+            Err(_) => return Err(ERR_FAILED),
         }
         match fs::remove_file(path) {
             Ok(()) => return Ok(true),
@@ -323,14 +318,14 @@ fn remove_regular_file_with_retry(path: &Path) -> Result<bool, &'static str> {
             Err(_) if attempt < FILE_REMOVE_RETRIES => {
                 thread::sleep(Duration::from_millis(FILE_REMOVE_RETRY_DELAY_MS));
             }
-            Err(_) => return Err("request_failed"),
+            Err(_) => return Err(ERR_FAILED),
         }
     }
-    Err("request_failed")
+    Err(ERR_FAILED)
 }
 
 fn safe_remove_db_files(state_dir: &Path, filename: &str) -> Result<usize, &'static str> {
-    validate_db_paths_safe(state_dir, filename, "request_failed")?;
+    validate_db_paths_safe(state_dir, filename)?;
     let mut removed = 0usize;
     for path in db_and_sidecar_paths(state_dir, filename) {
         if remove_regular_file_with_retry(&path)? {
@@ -1104,8 +1099,7 @@ fn run_reconcile_pass(
 /// `ProfileCatalog`. Called by both [`reconcile_index`] and `service_owned` global search.
 ///
 /// Precondition: caller has already validated profile ownership (`lock`), `catalog`, `threads.db`
-/// schema, and `search-5.db` path symlink safety. Never returns `Err("needs_host")` after any
-/// write side effect.
+/// schema, and `search-5.db` path symlink safety.
 pub(super) fn reconcile_with_open_threads(
     lock: &ProfileLock,
     catalog: &ProfileCatalog,
@@ -1209,7 +1203,7 @@ pub(super) fn reconcile_single_session_with_open_threads(
     check_cancelled(cancel)?;
     let profile = validate_owned_profile(lock)?;
     let Some(state_dir) = validate_state_dir_for_write(profile, true)? else {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_FAILED);
     };
     prevalidate_all_index_paths(&state_dir, true)?;
 
@@ -1305,7 +1299,7 @@ pub(super) fn recover_with_open_threads(
     check_cancelled(cancel)?;
     let profile = validate_owned_profile(lock)?;
     let Some(state_dir) = validate_state_dir_for_write(profile, true)? else {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_FAILED);
     };
     prevalidate_all_index_paths(&state_dir, true)?;
 
@@ -1366,7 +1360,7 @@ pub(super) fn recover_single_session_with_open_threads(
     check_cancelled(cancel)?;
     let profile = validate_owned_profile(lock)?;
     let Some(state_dir) = validate_state_dir_for_write(profile, true)? else {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_FAILED);
     };
     prevalidate_all_index_paths(&state_dir, true)?;
 
@@ -1539,7 +1533,7 @@ pub(in crate::desktop) fn rebuild_owned_profile(
     };
 
     let Some(state_dir) = validate_state_dir_for_write(profile, true)? else {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_FAILED);
     };
     prevalidate_all_index_paths(&state_dir, true)?;
     check_cancelled(cancel)?;
@@ -1547,7 +1541,7 @@ pub(in crate::desktop) fn rebuild_owned_profile(
     let before_bytes = measure_index_bytes(&state_dir);
     let excluded = catalog.excluded_session_ids();
 
-    // All pre-checks passed; from this point on never return `ERR_NEEDS_HOST`.
+    // All pre-checks passed; proceed with atomic recreate and reconcile.
     safe_remove_db_files(&state_dir, SEARCH_INDEX_FILE)?;
     let obsolete_removed = safe_remove_obsolete_indexes(&state_dir)?;
 

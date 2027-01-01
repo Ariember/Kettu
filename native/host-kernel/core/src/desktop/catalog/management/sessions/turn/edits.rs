@@ -2,8 +2,12 @@
 use super::*;
 
 pub mod queue;
+mod retry;
 mod rewind;
 pub use rewind::rewind;
+mod settings_undo;
+pub(crate) use settings_undo::setting_patches;
+pub use settings_undo::{SETTING_FIELDS, SettingsReview, undo_settings};
 pub mod undo;
 
 pub fn cached_options(profile: &Path, agent: &str) -> ResultOf<Value> {
@@ -24,6 +28,7 @@ pub fn cached_options(profile: &Path, agent: &str) -> ResultOf<Value> {
 struct SessionIndex<'a> {
     store: Index<'a>,
     position: usize,
+    workspace: Option<PathBuf>,
 }
 
 impl<'a> SessionIndex<'a> {
@@ -53,7 +58,34 @@ impl<'a> SessionIndex<'a> {
         {
             return Err(RESTRICTED);
         }
-        Ok(Self { store, position })
+        let owner = projects::owning_project(record, &owners.projects);
+        let registered =
+            directory
+                .scratch
+                .is_scratch_record(record, &directory.records, HOST_IS_WINDOWS)
+                || owner.is_some_and(|project| {
+                    let folder = path_key(&record.project_path, HOST_IS_WINDOWS);
+                    project.archived_at.is_none()
+                        && (path_key(&project.path, HOST_IS_WINDOWS) == folder
+                            || project
+                                .folders
+                                .iter()
+                                .any(|f| path_key(f, HOST_IS_WINDOWS) == folder))
+                });
+        let workspace = match &record.worktree {
+            _ if !registered => None,
+            Some(tree) if tree.pending || tree.removed.is_some() => None,
+            Some(tree) => {
+                let cwd = PathBuf::from(tree.cwd.as_deref().unwrap_or(&tree.path));
+                cwd.starts_with(&tree.path).then_some(cwd)
+            }
+            None => Some(PathBuf::from(&record.project_path)),
+        };
+        Ok(Self {
+            store,
+            position,
+            workspace,
+        })
     }
 
     fn row(&mut self) -> &mut Value {
@@ -64,6 +96,31 @@ impl<'a> SessionIndex<'a> {
         parse_sessions_file(&self.store.value)?;
         self.store.save()
     }
+}
+
+fn check_edit_thread(row: &Value, thread: &db::StoredThreadData) -> ResultOf<()> {
+    check_turn_state(&thread.session_json)?;
+    if thread.session_json["background"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|task| task["status"] == "running"))
+    {
+        return Err("session_busy");
+    }
+    if row["agentId"] != thread.agent_id
+        || row["acpSessionId"] != thread.acp_session_id
+        || thread.next_pos < 0
+        || thread.updated_at < 0
+        || thread.entries.iter().any(|e| {
+            e.pos < 0
+                || e.pos >= thread.next_pos
+                || parse_entry_id(&e.entry_id).is_none()
+                || e.value["id"] != e.entry_id
+                || e.value["kind"] != e.kind
+        })
+    {
+        return Err("conflict");
+    }
+    Ok(())
 }
 
 pub fn read_queue(profile: &Path, session: &str) -> ResultOf<(String, Vec<Value>)> {

@@ -87,15 +87,14 @@ pub(super) fn execute(
 
             let doc = load_settings_doc(profile)?;
             if doc.hosting_enabled {
-                return Err(HOST);
+                return Err(RESTRICTED);
             }
 
-            // Validate and inspect overview BEFORE mutating settings.json so
-            // unsupported live cases never defer after a write.
+            // Validate and inspect overview BEFORE mutating settings.json.
             let overview = inspect_project_mcp(profile, project_path)?;
 
             let mut next = doc.value.clone();
-            let next_obj = next.as_object_mut().ok_or(HOST)?;
+            let next_obj = next.as_object_mut().ok_or(FAILED)?;
             next_obj.insert("version".to_owned(), Value::from(1));
             let servers_arr = match next_obj
                 .get_mut("marketplace")
@@ -103,7 +102,7 @@ pub(super) fn execute(
                 .and_then(|mp| mp.get_mut("mcp"))
             {
                 Some(Value::Array(arr)) => arr,
-                Some(_) => return Err(HOST),
+                Some(_) => return Err(FAILED),
                 None => return Err("not_found"),
             };
 
@@ -122,7 +121,7 @@ pub(super) fn execute(
                 break;
             }
             let idx = target_idx.ok_or("not_found")?;
-            let existing = servers_arr[idx].as_object().ok_or(HOST)?;
+            let existing = servers_arr[idx].as_object().ok_or(FAILED)?;
             let on = existing.get("on").and_then(Value::as_bool).unwrap_or(false);
             if !on {
                 return Err(RESTRICTED);
@@ -132,11 +131,11 @@ pub(super) fn execute(
                 projects_switched(current_projects.as_ref(), project_path, enabled)?;
             let mutated = next_projects != current_projects;
             if mutated {
-                let row = servers_arr[idx].as_object_mut().ok_or(HOST)?;
+                let row = servers_arr[idx].as_object_mut().ok_or(FAILED)?;
                 write_projects_field(row, next_projects.as_ref());
             }
             // Validate and project all managed servers BEFORE writing settings.json
-            // so malformed sibling entries never return HOST after a side effect.
+            // so malformed sibling entries fail before any side effect.
             let managed = build_managed_mcp(&next, project_path)?;
             if mutated {
                 save_settings_doc(profile, &doc, &next)?;
@@ -155,7 +154,7 @@ pub(super) fn execute(
             let project_path = &records[index].path;
             let doc = load_settings_doc(profile)?;
             if doc.hosting_enabled {
-                return Err(HOST);
+                return Err(RESTRICTED);
             }
 
             // Validate managed servers, folder key, pending questions, project configs,
@@ -240,7 +239,7 @@ fn build_managed_mcp(settings: &Value, project_path: &str) -> ResultOf<Vec<Value
     else {
         return Ok(Vec::new());
     };
-    let arr = mcp_val.as_array().ok_or(HOST)?;
+    let arr = mcp_val.as_array().ok_or(FAILED)?;
 
     struct Projected {
         id: String,
@@ -357,25 +356,25 @@ fn read_state_file_bytes(profile: &Path, name: &str) -> ResultOf<Option<Vec<u8>>
         return Ok(None);
     };
     if !meta.is_file() {
-        return Err(HOST);
+        return Err("host_start_failed");
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if meta.nlink() > 1 {
-            return Err(HOST);
+            return Err(RESTRICTED);
         }
     }
     if meta.len() > MAX_AUX_JSON_BYTES as u64 {
-        return Err(HOST);
+        return Err(FAILED);
     }
     let file = open_safe_regular_file(&path, &meta)?;
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     file.take(MAX_AUX_JSON_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| HOST)?;
+        .map_err(|_| FAILED)?;
     if bytes.len() > MAX_AUX_JSON_BYTES {
-        return Err(HOST);
+        return Err(FAILED);
     }
     Ok(Some(bytes))
 }
@@ -385,13 +384,19 @@ impl<'a> ConsentFile<'a> {
         let original = read_state_file_bytes(profile, name)?;
         let value = match &original {
             Some(bytes) => {
-                let parsed: Value = serde_json::from_slice(bytes).map_err(|_| HOST)?;
-                let obj = require_object(&parsed)?;
-                require_version(obj, version)?;
-                if !obj.get("folders").is_some_and(Value::is_object) {
-                    return Err(HOST);
+                let parsed: Value = serde_json::from_slice(bytes).map_err(|_| FAILED)?;
+                match name {
+                    "project-mcp.json" => migrate_project_mcp(&parsed)?,
+                    "project-hooks.json" => migrate_project_hooks(&parsed)?,
+                    _ => {
+                        let obj = require_object(&parsed)?;
+                        require_version(obj, version)?;
+                        if !obj.get("folders").is_some_and(Value::is_object) {
+                            return Err(FAILED);
+                        }
+                        parsed
+                    }
                 }
-                parsed
             }
             None => json!({ "version": version, "folders": {} }),
         };
@@ -463,7 +468,7 @@ fn commit_consent_files(profile: &Path, writes: Vec<PendingConsentWrite>) -> Res
             .map_err(|_| FAILED)?;
         staged.push((tmp, state_dir.join(item.name)));
     }
-    // Commit point: never return HOST after staging/renaming.
+    // Commit point: persist staged consent files atomically.
     for (tmp, dest) in staged {
         tmp.persist(&dest).map_err(|_| FAILED)?;
     }
@@ -481,7 +486,10 @@ fn check_no_pending_folder_questions(profile: &Path, record: &ProjectRecord) -> 
     };
     let obj = require_object(&raw)?;
     require_version(obj, FOLDER_QUESTIONS_VERSION)?;
-    let sessions_map = obj.get("sessions").and_then(Value::as_object).ok_or(HOST)?;
+    let sessions_map = obj
+        .get("sessions")
+        .and_then(Value::as_object)
+        .ok_or(FAILED)?;
     if sessions_map.is_empty() {
         return Ok(());
     }
@@ -502,7 +510,7 @@ fn check_no_pending_folder_questions(profile: &Path, record: &ProjectRecord) -> 
                 .as_deref()
                 .is_some_and(|o| project_keys.contains(&key(o)))
         {
-            return Err(HOST);
+            return Err("session_busy");
         }
     }
     Ok(())
@@ -758,7 +766,7 @@ fn allow_skipped_mcp(mcp_value: &mut Value, folder_key: &str) -> ResultOf<bool> 
     let folders = mcp_value
         .get_mut("folders")
         .and_then(Value::as_object_mut)
-        .ok_or(HOST)?;
+        .ok_or(FAILED)?;
     let Some(entry_val) = folders.get(folder_key) else {
         return Ok(false);
     };
@@ -839,7 +847,7 @@ fn allow_skipped_hooks(hooks_value: &mut Value, folder_key: &str) -> ResultOf<bo
     let folders = hooks_value
         .get_mut("folders")
         .and_then(Value::as_object_mut)
-        .ok_or(HOST)?;
+        .ok_or(FAILED)?;
     let Some(entry_val) = folders.get(folder_key) else {
         return Ok(false);
     };
@@ -942,7 +950,7 @@ fn read_project_config_file(path: &Path, real_root: &Path) -> ResultOf<LocalConf
     };
     // Refuse reading any symlink target outside the authorized project root.
     if real == real_root || real.strip_prefix(real_root).is_err() {
-        return Err(HOST);
+        return Err(RESTRICTED);
     }
     let Ok(lmeta) = fs::symlink_metadata(&real) else {
         return Ok(LocalConfigRead::Unreadable);
@@ -1004,10 +1012,9 @@ fn folder_servers(project_path: &str) -> ResultOf<Vec<FolderServer>> {
     if !real_root.is_dir() {
         return Ok(Vec::new());
     }
-    // Claude Code inherits ancestor `.mcp.json` files outside the project handle;
-    // delegate to the live host rather than reading unauthorized parents or omitting servers.
+    // Refuse reading unauthorized ancestor `.mcp.json` files outside the project handle.
     if has_ancestor_mcp_json(root) || (real_root != root && has_ancestor_mcp_json(&real_root)) {
-        return Err(HOST);
+        return Err(RESTRICTED);
     }
 
     let mut out: Vec<FolderServer> = Vec::new();
@@ -2333,21 +2340,33 @@ mod tests {
     }
 
     #[test]
-    fn mcp_unsupported_versions_and_malformed_managed_defer_before_any_write() {
+    fn mcp_migrations_newer_versions_and_malformed_managed_enforce_safety() {
         let f = McpFixture::new();
         seed_managed_settings(&f.profile, "sk-keep-secret-1234567890");
         let before_settings = fs::read(f.profile.join("settings.json")).unwrap();
 
-        // Unsupported v2 project-mcp.json defers before writing settings.json or consent stores.
-        let v2_mcp = json!({"version": 2, "folders": {}}).to_string();
+        // Recoverable v2 project-mcp.json migrates natively to v3 in memory and on write.
+        let v2_mcp = json!({"version": 2, "folders": { f.folder_key.clone(): { "servers": { "d1": false } } }}).to_string();
         fs::write(f.profile.join("state").join("project-mcp.json"), &v2_mcp).unwrap();
+        let migrated_view = f
+            .call(json!({"action": "mcp", "handle": "h-alpha"}))
+            .unwrap();
+        assert_eq!(migrated_view["overview"]["consentStatus"], "skipped");
+        let allowed = f
+            .call(json!({"action": "allowMcpConfig", "handle": "h-alpha"}))
+            .unwrap();
+        assert_eq!(allowed["overview"]["consentStatus"], "allowed");
+
+        // Unsupported newer v4 project-mcp.json fails closed before writing settings.json or consent stores.
+        let v4_mcp = json!({"version": 4, "folders": {}}).to_string();
+        fs::write(f.profile.join("state").join("project-mcp.json"), &v4_mcp).unwrap();
         assert_eq!(
             f.call(json!({"action": "mcp", "handle": "h-alpha"})),
-            Err(HOST)
+            Err(FAILED)
         );
         assert_eq!(
             f.call(json!({"action": "allowMcpConfig", "handle": "h-alpha"})),
-            Err(HOST)
+            Err(FAILED)
         );
         assert_eq!(
             f.call(json!({
@@ -2356,7 +2375,7 @@ mod tests {
                 "serverId": "manual:11111111-1111-4111-8111-111111111111",
                 "enabled": false
             })),
-            Err(HOST)
+            Err(FAILED)
         );
         assert_eq!(
             fs::read(f.profile.join("settings.json")).unwrap(),
@@ -2364,10 +2383,10 @@ mod tests {
         );
         assert_eq!(
             fs::read_to_string(f.profile.join("state").join("project-mcp.json")).unwrap(),
-            v2_mcp
+            v4_mcp
         );
 
-        // Malformed sibling server in settings.json must NOT return HOST after mutating disk.
+        // Malformed sibling server in settings.json must fail cleanly before mutating disk.
         let v3_skipped = json!({
             "version": 3,
             "folders": { f.folder_key.clone(): { "servers": { "d1": false } } }
@@ -2416,7 +2435,7 @@ mod tests {
                 "serverId": "manual:11111111-1111-4111-8111-111111111111",
                 "enabled": false
             })),
-            Err(HOST)
+            Err(FAILED)
         );
         assert_eq!(
             fs::read_to_string(f.profile.join("settings.json")).unwrap(),
@@ -2425,7 +2444,7 @@ mod tests {
 
         assert_eq!(
             f.call(json!({"action": "allowMcpConfig", "handle": "h-alpha"})),
-            Err(HOST)
+            Err(FAILED)
         );
         assert_eq!(
             fs::read_to_string(f.profile.join("state").join("project-mcp.json")).unwrap(),
@@ -2601,7 +2620,7 @@ mod tests {
         if try_symlink_file(&outside_toml, &escaping_link) {
             assert_eq!(
                 f.call(json!({"action": "mcp", "handle": "h-alpha"})),
-                Err(HOST)
+                Err(RESTRICTED)
             );
             assert_eq!(
                 f.call(json!({
@@ -2610,11 +2629,11 @@ mod tests {
                     "serverId": "manual:11111111-1111-4111-8111-111111111111",
                     "enabled": false
                 })),
-                Err(HOST)
+                Err(RESTRICTED)
             );
             assert_eq!(
                 f.call(json!({"action": "allowMcpConfig", "handle": "h-alpha"})),
-                Err(HOST)
+                Err(RESTRICTED)
             );
             assert_eq!(
                 fs::read(f.profile.join("settings.json")).unwrap(),
@@ -2649,15 +2668,15 @@ mod tests {
         }
         fs::remove_dir_all(&codex_dir).unwrap();
 
-        // Escaping directory symlink `.codex -> outside` must also defer before any write.
+        // Escaping directory symlink `.codex -> outside` must fail closed before any write.
         if try_symlink_dir(&outside_dir, &codex_dir) {
             assert_eq!(
                 f.call(json!({"action": "mcp", "handle": "h-alpha"})),
-                Err(HOST)
+                Err(RESTRICTED)
             );
             assert_eq!(
                 f.call(json!({"action": "allowMcpConfig", "handle": "h-alpha"})),
-                Err(HOST)
+                Err(RESTRICTED)
             );
             #[cfg(windows)]
             let _ = fs::remove_dir(&codex_dir);
@@ -2682,7 +2701,7 @@ mod tests {
             fs::remove_file(&state_mcp).unwrap();
         }
 
-        // Unix hardlinked consent file defers without modifying the aliased inode.
+        // Unix hardlinked consent file fails closed without modifying the aliased inode.
         #[cfg(unix)]
         {
             fs::write(&state_mcp, &initial_mcp).unwrap();
@@ -2690,14 +2709,14 @@ mod tests {
             fs::hard_link(&state_mcp, &alias).unwrap();
             assert_eq!(
                 f.call(json!({"action": "allowMcpConfig", "handle": "h-alpha"})),
-                Err(HOST)
+                Err(RESTRICTED)
             );
             assert_eq!(fs::read_to_string(&alias).unwrap(), initial_mcp);
         }
     }
 
     #[test]
-    fn mcp_ancestor_config_defers_without_reading_outside_project() {
+    fn mcp_ancestor_config_refuses_reading_outside_project() {
         let f = McpFixture::new();
         let parent = Path::new(&f.project).parent().unwrap();
         fs::write(
@@ -2707,11 +2726,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             f.call(json!({"action": "mcp", "handle": "h-alpha"})),
-            Err(HOST)
+            Err(RESTRICTED)
         );
         assert_eq!(
             f.call(json!({"action": "allowMcpConfig", "handle": "h-alpha"})),
-            Err(HOST)
+            Err(RESTRICTED)
         );
     }
 }

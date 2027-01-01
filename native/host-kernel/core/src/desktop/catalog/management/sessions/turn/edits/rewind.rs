@@ -55,8 +55,11 @@ fn inspect(
         .take_while(|e| e.kind != "takeover")
         .find(|e| e.kind == "user" && e.value["steered"] != true);
     let reference = if let Some(previous) = previous {
-        if thread.agent_id != "codex" {
+        if harness_of(&thread.agent_id) != "codex" {
             return Err("agent_unsupported");
+        }
+        if thread.acp_session_id.is_empty() {
+            return Err("older_thread");
         }
         Some(
             previous.value["agentRef"]
@@ -78,26 +81,51 @@ fn blocking(row: &Value, running: bool) -> Option<&'static str> {
         Some("interrupted")
     } else if ["queue", "pendingInterSession"]
         .iter()
-        .any(|key| row[*key].as_array().is_some_and(|q| !q.is_empty()))
+        .any(|key| !row[*key].is_null() && !row[*key].as_array().is_some_and(Vec::is_empty))
     {
         Some("queue_pending")
-    } else if running || !row["stillRunning"].is_null() || row["waitingBackground"] == true {
+    } else if row["lastTurn"]["error"] == "auth_required" {
+        Some("auth_required")
+    } else if running
+        || !row["stillRunning"].is_null()
+        || row["waitingBackground"] == true
+        || (!row["waitingDecisions"].is_null()
+            && !row["waitingDecisions"]
+                .as_array()
+                .is_some_and(Vec::is_empty))
+    {
         Some("session_busy")
-    } else if matches!(row["worktree"]["state"].as_str(), Some("removed" | "gone")) {
+    } else if !row["worktree"]["removed"].is_null()
+        || matches!(row["worktree"]["state"].as_str(), Some("removed" | "gone"))
+    {
         Some("worktree_unavailable")
-    } else if !row["rewound"].is_null() && row["rewound"]["native"] != true {
+    } else if !row["rewound"].is_null()
+        && (row["rewound"]["turns"]
+            .as_u64()
+            .is_none_or(|v| v == 0 || v > u32::MAX as u64)
+            || row["rewound"]["entryId"]
+                .as_str()
+                .and_then(parse_entry_id)
+                .is_none())
+    {
         Some("older_thread")
     } else {
         None
     }
 }
 
-fn restore(tx: &rusqlite::Transaction<'_>, session: &str) -> ResultOf<()> {
+fn restore(
+    tx: &rusqlite::Transaction<'_>,
+    session: &str,
+    saved: &Value,
+    next_pos: i64,
+) -> ResultOf<()> {
     let mut stmt = tx
         .prepare("SELECT pos,entry_id,json FROM set_aside WHERE session_id=?1 ORDER BY pos")
         .map_err(|_| FAILED)?;
     let mut rows = stmt.query([session]).map_err(|_| FAILED)?;
     let mut turn = None;
+    let mut count = 0u64;
     let mut after_end = false;
     while let Some(row) = rows.next().map_err(|_| FAILED)? {
         let pos: i64 = row.get(0).map_err(|_| FAILED)?;
@@ -105,8 +133,16 @@ fn restore(tx: &rusqlite::Transaction<'_>, session: &str) -> ResultOf<()> {
         let raw: String = row.get(2).map_err(|_| FAILED)?;
         let value: Value = serde_json::from_str(&raw).map_err(|_| FAILED)?;
         let kind = value["kind"].as_str().ok_or(FAILED)?;
-        if value["id"] != id || pos < 0 {
+        if value["id"] != id
+            || parse_entry_id(&id).is_none()
+            || pos < 0
+            || pos >= next_pos
+            || (turn.is_none() && (kind != "user" || saved["entryId"] != id))
+        {
             return Err("conflict");
+        }
+        if kind == "user" && value["steered"] != true {
+            count += 1;
         }
         if (kind == "user" && value["steered"] != true) || (after_end && kind != "user") {
             turn = Some(pos)
@@ -118,7 +154,7 @@ fn restore(tx: &rusqlite::Transaction<'_>, session: &str) -> ResultOf<()> {
         )
         .map_err(|_| "conflict")?;
     }
-    if turn.is_none() {
+    if turn.is_none() || saved["turns"] != count {
         return Err("conflict");
     }
     drop(rows);
@@ -151,11 +187,14 @@ pub fn rewind(
             return Err(RESTRICTED);
         }
     }
+    if now > MAX_SAFE_INT {
+        return Err(INVALID);
+    }
     let mut index = SessionIndex::open(profile, session)?;
     let row = index.row();
     let previous = row["rewound"].clone();
     let turns = previous["turns"].as_u64().unwrap_or_default();
-    let block = blocking(row, running);
+    let block = blocking(row, running || has_folder_question(profile, session)?);
     if action == "status" {
         return Ok(
             json!({"kind":"status","rewound":(turns>0).then(||json!({"turns":turns})),
@@ -183,39 +222,38 @@ pub fn rewind(
         json!({"kind":"inspect","anchor":anchor,"eligible":reason.is_none(),
         "reason":reason,"filesBack":false,"alreadyRewoundTurns":turns})
     };
-    if let Some(reason) =
-        block.or_else(|| (action != "putBack" && row["noRewind"] == true).then_some("older_thread"))
-    {
+    if let Some(reason) = block.or_else(|| {
+        (action != "putBack"
+            && (row["noRewind"] == true || (turns > 0 && previous["native"] != true)))
+            .then_some("older_thread")
+    }) {
         if action == "inspect" {
             return Ok(inspect_reply(Some(reason)));
         }
-        return Err(
-            if matches!(reason, "session_busy" | "queue_pending" | "interrupted") {
-                "session_busy"
-            } else {
-                RESTRICTED
-            },
-        );
+        return Err(if reason == "auth_required" {
+            "auth_required"
+        } else if matches!(reason, "session_busy" | "queue_pending" | "interrupted") {
+            "session_busy"
+        } else {
+            RESTRICTED
+        });
     }
     if action == "putBack" && turns == 0 {
         return Ok(json!({"kind":"putBack","draftText":"","alreadyCleared":true}));
     }
+    check_host_pending_state(profile)?;
     let mut conn = if action == "inspect" {
         db::open_threads_read(profile)?
     } else {
         db::open_threads_write(profile)?
     }
     .ok_or("not_found")?;
-    db::check_thread_row_idle(&conn, session)?;
     let thread = db::read_stored_thread(&conn, session)?.ok_or("not_found")?;
-    if row["acpSessionId"] != thread.acp_session_id
-        || row["agentId"] != thread.agent_id
-        || thread
-            .entries
-            .iter()
-            .any(|e| e.value["id"] != e.entry_id || e.value["kind"] != e.kind)
-    {
-        return Err("conflict");
+    if let Err(error) = check_edit_thread(row, &thread) {
+        if action == "inspect" && error == "session_busy" {
+            return Ok(inspect_reply(Some(error)));
+        }
+        return Err(error);
     }
     if action == "inspect" {
         return Ok(inspect_reply(inspect(&thread, session, anchor).err()));
@@ -226,9 +264,23 @@ pub fn rewind(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| FAILED)?;
+    let mut header = thread.session_json.clone();
     let reply = if action == "putBack" {
-        let draft = plain_text(&previous["draft"]).map_err(|_| RESTRICTED)?;
-        restore(&tx, session)?;
+        let draft = match plain_text(&previous["draft"]) {
+            Ok(text) => text,
+            Err(error) => {
+                let reason = if error == "text_too_long" {
+                    "draft_too_long"
+                } else {
+                    "non_text_draft"
+                };
+                return Ok(json!({"kind":"putBackBlocked","reason":reason}));
+            }
+        };
+        restore(&tx, session, &previous, thread.next_pos)?;
+        if header["usage"].is_object() && previous["used"].as_u64().is_some() {
+            header["usage"]["used"] = previous["used"].clone();
+        }
         if !previous["lastTurn"].is_null() {
             row["lastTurn"] = previous["lastTurn"].clone()
         }
@@ -256,6 +308,7 @@ pub fn rewind(
                     .filter(|e| e.kind == "user" && e.value["steered"] != true)
                     .count() as u64,
             )
+            .filter(|value| *value <= u32::MAX as u64)
             .ok_or("conflict")?;
         let first = &suffix[0];
         let mut insert = tx
@@ -288,10 +341,48 @@ pub fn rewind(
         } else {
             json!([{"type":"text","text":draft}])
         };
+        let line: String = text
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or_default()
+            .chars()
+            .take(200)
+            .collect();
+        let occurrence = thread.entries[..at]
+            .iter()
+            .rev()
+            .take_while(|e| e.kind != "takeover")
+            .filter(|e| {
+                e.kind == "user"
+                    && e.value["content"].as_array().is_some_and(|parts| {
+                        parts.iter().any(|p| {
+                            p["text"]
+                                .as_str()
+                                .is_some_and(|s| s.contains(line.as_str()))
+                        })
+                    })
+            })
+            .count()
+            + 1;
+        let used = if turns > 0 {
+            &previous["used"]
+        } else {
+            &header["usage"]["used"]
+        };
         let mut saved = json!({"native":true,"turns":count,"entryId":first.entry_id,"draft":draft,
-            "used":thread.session_json["usage"]["used"],"point":{"ref":first.value["agentRef"],
-            "text":text.lines().next().unwrap_or_default(),"occurrence":1,"isFirst":reference.is_none(),
+            "used":used,"point":{"ref":first.value["agentRef"],
+            "text":line,"occurrence":occurrence,"isFirst":reference.is_none(),
             "previousForkPoint":reference.map(|r|json!({"ref":r}))}});
+        if header["usage"].is_object() {
+            let retained = thread.entries[..at]
+                .iter()
+                .rev()
+                .find(|e| e.kind == "turn_end");
+            if let Some(used) = retained.map_or(Some(0), |e| e.value["used"].as_u64()) {
+                header["usage"]["used"] = json!(used);
+            }
+        }
         if let Some(last) = previous.get("lastTurn").or_else(|| row.get("lastTurn")) {
             saved["lastTurn"] = last.clone();
             for key in ["continuesAt", "continuesBy", "continuePaused"] {
@@ -302,23 +393,32 @@ pub fn rewind(
         forget(row, "lastTurn");
         json!({"kind":"rewound","anchor":anchor,"text":text,"rewoundTurns":count,"turnsAuthoritative":true})
     };
+    header["context"] = Value::Null;
+    forget(&mut header, "suggestion");
+    forget(&mut header, "suggestionSkippedReason");
     row["updatedAt"] = json!(now);
     let changed = tx
         .execute(
-            "UPDATE threads SET updated_at=?1 WHERE session_id=?2 AND updated_at=?3",
+            "UPDATE threads SET updated_at=?1,session_json=?4 WHERE session_id=?2 AND updated_at=?3",
             params![
                 (now as i64).max(thread.updated_at.saturating_add(1)),
                 session,
-                thread.updated_at
+                thread.updated_at,
+                header.to_string(),
             ],
         )
         .map_err(|_| FAILED)?;
     if changed != 1 {
         return Err("conflict");
     }
+    commit(index, tx)?;
+    Ok(reply)
+}
+
+fn commit(index: SessionIndex<'_>, tx: rusqlite::Transaction<'_>) -> ResultOf<()> {
     index.save()?;
     if tx.commit().is_err() {
-        let mut rollback = Index::sessions(profile)?;
+        let mut rollback = Index::sessions(index.store.profile)?;
         if rollback.value == index.store.value {
             rollback.value = serde_json::from_slice(index.store.original.as_deref().ok_or(FAILED)?)
                 .map_err(|_| FAILED)?;
@@ -326,7 +426,62 @@ pub fn rewind(
         }
         return Err(FAILED);
     }
-    Ok(reply)
+    Ok(())
+}
+
+impl Writer {
+    pub(in super::super) fn accept_rewind(&mut self, upstream: &str, now: u64) -> ResultOf<()> {
+        if self.acp_session_id == upstream {
+            return Err("conflict");
+        }
+        let mut index = SessionIndex::open(&self.profile, &self.session_id)?;
+        let row = index.row();
+        if row["rewound"]["native"] != true
+            || row["agentId"] != self.agent
+            || row["acpSessionId"] != self.acp_session_id
+        {
+            return Err("conflict");
+        }
+        let conn = self.conn.as_mut().ok_or(FAILED)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| FAILED)?;
+        let updated = (now as i64).max(self.thread_updated_at.saturating_add(1));
+        let switched = tx
+            .execute(
+                "UPDATE threads SET acp_session_id=?1, updated_at=?2
+             WHERE session_id=?3 AND acp_session_id=?4 AND updated_at=?5 AND next_pos=?6",
+                params![
+                    upstream,
+                    updated,
+                    self.session_id,
+                    self.acp_session_id,
+                    self.thread_updated_at,
+                    self.next_pos
+                ],
+            )
+            .map_err(|_| FAILED)?;
+        if switched != 1
+            || tx
+                .execute(
+                    "DELETE FROM set_aside WHERE session_id=?1",
+                    [&self.session_id],
+                )
+                .map_err(|_| FAILED)?
+                == 0
+        {
+            return Err("conflict");
+        }
+        row["acpSessionId"] = json!(upstream);
+        row["updatedAt"] = json!(now);
+        forget(row, "rewound");
+        commit(index, tx)?;
+        self.acp_session_id = upstream.to_owned();
+        self.resume = Some(upstream.to_owned());
+        self.rewinding = false;
+        self.thread_updated_at = updated;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

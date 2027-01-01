@@ -11,14 +11,16 @@ use serde_json::{Map, Value, json};
 
 use super::redact::{folder_basename, safe_id, safe_line};
 use super::state::{
-    ERR_NEEDS_HOST, check_cancelled, inspect_threads_schema, is_fake_agent_id,
-    is_symlink_or_reparse, json_safe_nonneg_u64, open_threads_db, probe_rel_entry,
-    validate_profile_root,
+    ERR_CANCELLED, ERR_FAILED, ERR_RESTRICTED, MAX_SMALL_JSON_BYTES, check_cancelled,
+    inspect_threads_schema, is_fake_agent_id, is_symlink_or_reparse, json_safe_nonneg_u64,
+    open_threads_db, probe_rel_entry, read_safe_json, validate_profile_root,
 };
 
 const MAX_RESOURCE_ITEMS: usize = 200;
 const MAX_TITLE_UNITS: usize = 160;
+const MAX_DESC_UNITS: usize = 240;
 const MAX_META_UNITS: usize = 120;
+const MAX_WORKFLOW_STEPS: usize = 64;
 const WORKFLOW_ID_CHARS: usize = 64;
 
 pub(super) fn handle_resources(
@@ -42,12 +44,12 @@ pub(super) fn handle_resources(
 
     let workflows = if want_workflows {
         check_cancelled(cancel)?;
-        Some(fetch_workflows(profile)?)
+        Some(fetch_workflows_bucket(profile, cancel)?)
     } else {
         None
     };
     let tasks = if want_tasks {
-        Some(fetch_tasks(profile, cancel)?)
+        Some(fetch_tasks_bucket(profile, cancel)?)
     } else {
         None
     };
@@ -71,52 +73,228 @@ fn empty_bucket() -> Value {
     })
 }
 
-/// Supports empty workflow libraries (and folders containing only non-workflow helper files)
-/// locally without starting Node. Whenever any valid workflow `.yaml`/`.yml` file exists on disk,
-/// fails closed with `Err("needs_host")` because `kettu-host-core` has no YAML 1.2 parser crate
-/// yet and full workflow projection also requires tool/MCP/skill validation and UI locale lookup.
-fn fetch_workflows(profile: &Path) -> Result<Value, &'static str> {
+fn error_bucket(code: &'static str) -> Value {
+    json!({
+        "items": [],
+        "truncated": false,
+        "error": code,
+    })
+}
+
+fn sanitize_resource_error(code: &'static str) -> &'static str {
+    match code {
+        "unsupported_op"
+        | "not_found"
+        | "operation_restricted"
+        | "session_busy"
+        | "invalid_request"
+        | "auth_required"
+        | "agent_unavailable"
+        | "conflict"
+        | "request_failed" => code,
+        _ => ERR_FAILED,
+    }
+}
+
+fn fetch_workflows_bucket(
+    profile: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<Value, &'static str> {
+    match fetch_workflows(profile, cancel) {
+        Ok(bucket) => Ok(bucket),
+        Err(err) if err == ERR_CANCELLED => Err(ERR_CANCELLED),
+        Err(err) => Ok(error_bucket(sanitize_resource_error(err))),
+    }
+}
+
+fn fetch_tasks_bucket(profile: &Path, cancel: Option<&AtomicBool>) -> Result<Value, &'static str> {
+    match fetch_tasks(profile, cancel) {
+        Ok(bucket) => Ok(bucket),
+        Err(err) if err == ERR_CANCELLED => Err(ERR_CANCELLED),
+        Err(err) => Ok(error_bucket(sanitize_resource_error(err))),
+    }
+}
+
+/// Reads and projects the local workflow library natively via `desktop::workflows`,
+/// matching `fetchWorkflows` / `projectWorkflow` in `native/desktop/preview/live-search.ts`.
+fn fetch_workflows(profile: &Path, cancel: Option<&AtomicBool>) -> Result<Value, &'static str> {
+    check_cancelled(cancel)?;
     let Some((dir, meta)) = probe_rel_entry(profile, &["workflows"])? else {
         return Ok(empty_bucket());
     };
     if !meta.is_dir() {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_RESTRICTED);
     }
-    let entries = fs::read_dir(&dir).map_err(|_| ERR_NEEDS_HOST)?;
+    let entries = fs::read_dir(&dir).map_err(|_| ERR_FAILED)?;
+    let mut workflow_ids: HashSet<String> = HashSet::new();
     for entry in entries {
-        let entry = entry.map_err(|_| ERR_NEEDS_HOST)?;
-        let entry_meta = fs::symlink_metadata(entry.path()).map_err(|_| ERR_NEEDS_HOST)?;
+        check_cancelled(cancel)?;
+        let entry = entry.map_err(|_| ERR_FAILED)?;
+        let entry_meta = fs::symlink_metadata(entry.path()).map_err(|_| ERR_FAILED)?;
         if is_symlink_or_reparse(&entry_meta) {
-            return Err(ERR_NEEDS_HOST);
+            return Err(ERR_RESTRICTED);
         }
         if entry_meta.is_file()
             && let Some(name) = entry.file_name().to_str()
-            && is_workflow_yaml_filename(name)
+            && let Some(id) = workflow_yaml_stem_id(name)
         {
-            return Err(ERR_NEEDS_HOST);
+            workflow_ids.insert(id);
         }
     }
-    Ok(empty_bucket())
+    if workflow_ids.is_empty() {
+        return Ok(empty_bucket());
+    }
+    let over_library_cap = workflow_ids.len() > MAX_RESOURCE_ITEMS;
+
+    let raw_settings = match read_safe_json(profile, &["settings.json"], MAX_SMALL_JSON_BYTES)? {
+        Some(val) => {
+            if !val.is_object() {
+                return Err(ERR_FAILED);
+            }
+            val
+        }
+        None => json!({ "version": 1 }),
+    };
+
+    check_cancelled(cancel)?;
+    let list_reply = crate::desktop::workflows::service(
+        profile,
+        &raw_settings,
+        "workflows",
+        &json!({ "action": "list" }),
+    )
+    .map_err(sanitize_resource_error)?;
+
+    let raw_list = list_reply
+        .get("workflows")
+        .and_then(Value::as_array)
+        .ok_or(ERR_FAILED)?;
+
+    let mut items = Vec::with_capacity(raw_list.len().min(MAX_RESOURCE_ITEMS));
+    let mut seen = HashSet::with_capacity(raw_list.len().min(MAX_RESOURCE_ITEMS));
+    let mut truncated = over_library_cap;
+
+    for raw in raw_list {
+        let Some(obj) = raw.as_object() else {
+            continue;
+        };
+        let Some(projected) = project_workflow_entry(obj) else {
+            continue;
+        };
+        if !seen.insert(projected.id.clone()) {
+            continue;
+        }
+        if items.len() == MAX_RESOURCE_ITEMS {
+            truncated = true;
+            break;
+        }
+        items.push(json!({
+            "id": projected.id,
+            "name": projected.name,
+            "description": projected.description,
+            "stepCount": projected.step_count,
+            "approval": projected.approval,
+            "enabled": projected.enabled,
+            "usable": projected.usable,
+            "addedAt": projected.added_at,
+        }));
+    }
+
+    Ok(json!({
+        "items": items,
+        "truncated": truncated,
+        "error": null,
+    }))
 }
 
-/// Matches `fileStemId` in `src/agent-host/workflow/library.ts`: `.yaml`/`.yml` (case-insensitive)
-/// with a lowercased stem matching `^[a-z0-9][a-z0-9-]*$` and length `<= WORKFLOW_ID_CHARS`.
-fn is_workflow_yaml_filename(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    let stem = lower
-        .strip_suffix(".yaml")
-        .or_else(|| lower.strip_suffix(".yml"));
-    let Some(id) = stem else {
-        return false;
-    };
+struct ProjectedWorkflow {
+    id: String,
+    name: String,
+    description: Option<String>,
+    step_count: usize,
+    approval: &'static str,
+    enabled: bool,
+    usable: bool,
+    added_at: u64,
+}
+
+fn is_valid_workflow_id_str(id: &str) -> bool {
     if id.is_empty() || id.len() > WORKFLOW_ID_CHARS {
         return false;
     }
     let bytes = id.as_bytes();
-    bytes[0].is_ascii_alphanumeric()
+    (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
         && bytes[1..]
             .iter()
-            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+/// Matches `fileStemId` in `src/agent-host/workflow/library.ts`: `.yaml`/`.yml` (case-insensitive)
+/// with a lowercased stem matching `^[a-z0-9][a-z0-9-]*$` and length `<= WORKFLOW_ID_CHARS`.
+fn workflow_yaml_stem_id(name: &str) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    let stem = lower
+        .strip_suffix(".yaml")
+        .or_else(|| lower.strip_suffix(".yml"))?;
+    is_valid_workflow_id_str(stem).then(|| stem.to_owned())
+}
+
+fn project_workflow_entry(raw: &Map<String, Value>) -> Option<ProjectedWorkflow> {
+    let raw_id = raw.get("id").and_then(Value::as_str)?;
+    if !is_valid_workflow_id_str(raw_id) {
+        return None;
+    }
+    let source = raw.get("source").and_then(Value::as_str)?;
+    if !matches!(
+        source,
+        "github" | "file" | "agent" | "user" | "community" | "official"
+    ) {
+        return None;
+    }
+    let approval = match raw.get("approval").and_then(Value::as_str)? {
+        "approved" => "approved",
+        "pending" => "pending",
+        "changed" => "changed",
+        "official" => "official",
+        _ => return None,
+    };
+    let enabled = raw.get("enabled").and_then(Value::as_bool) != Some(false);
+    let usable = raw.get("usable").and_then(Value::as_bool) == Some(true)
+        && enabled
+        && matches!(approval, "approved" | "official");
+    let raw_name = raw.get("name").and_then(Value::as_str).unwrap_or("");
+    let cleaned_name = safe_line(raw_name, MAX_TITLE_UNITS);
+    let name = if cleaned_name.is_empty() {
+        raw_id.to_owned()
+    } else {
+        cleaned_name
+    };
+    let description = raw
+        .get("description")
+        .and_then(Value::as_str)
+        .map(|d| safe_line(d, MAX_DESC_UNITS))
+        .filter(|d| !d.is_empty());
+    let step_count = raw
+        .get("stepCount")
+        .and_then(json_safe_nonneg_u64)
+        .map(|n| usize::try_from(n).unwrap_or(MAX_WORKFLOW_STEPS))
+        .unwrap_or(0)
+        .min(MAX_WORKFLOW_STEPS);
+    let added_at = raw
+        .get("addedAt")
+        .and_then(json_safe_nonneg_u64)
+        .unwrap_or(0);
+
+    Some(ProjectedWorkflow {
+        id: raw_id.to_owned(),
+        name,
+        description,
+        step_count,
+        approval,
+        enabled,
+        usable,
+        added_at,
+    })
 }
 
 fn fetch_tasks(profile: &Path, cancel: Option<&AtomicBool>) -> Result<Value, &'static str> {
@@ -131,17 +309,17 @@ fn fetch_tasks(profile: &Path, cancel: Option<&AtomicBool>) -> Result<Value, &'s
 
     let mut stmt = conn
         .prepare("SELECT json FROM workflow_tasks ORDER BY updated_at DESC")
-        .map_err(|_| ERR_NEEDS_HOST)?;
-    let mut rows = stmt.query([]).map_err(|_| ERR_NEEDS_HOST)?;
+        .map_err(|_| ERR_FAILED)?;
+    let mut rows = stmt.query([]).map_err(|_| ERR_FAILED)?;
 
     let mut parsed_tasks: Vec<(u64, ProjectedTask)> = Vec::new();
     let mut seen_rows = 0usize;
-    while let Some(row) = rows.next().map_err(|_| ERR_NEEDS_HOST)? {
+    while let Some(row) = rows.next().map_err(|_| ERR_FAILED)? {
         if seen_rows & 63 == 0 {
             check_cancelled(cancel)?;
         }
         seen_rows += 1;
-        let raw_json: String = row.get(0).map_err(|_| ERR_NEEDS_HOST)?;
+        let raw_json: String = row.get(0).map_err(|_| ERR_FAILED)?;
         let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&raw_json) else {
             // Matches ThreadDb::taskAll: unreadable task JSON rows are skipped.
             continue;

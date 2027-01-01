@@ -1,5 +1,5 @@
 use super::*;
-use crate::desktop::{entries::read_column, read_database};
+use crate::desktop::entries::read_column;
 
 const PAGE_ENTRIES: i64 = 60;
 const PAGE_LIMIT: i64 = 500;
@@ -13,8 +13,6 @@ const MAX_DRAFT_HANDLES: usize = 10_000;
 const IDLE_DAY_MS: u64 = 24 * 60 * 60 * 1000;
 const RECENTLY_OPENED_MS: u64 = IDLE_DAY_MS;
 const LOCAL_DRAFTS: &str = "local";
-const PROJECT_MCP_VERSION: u64 = 3;
-const PROJECT_HOOKS_VERSION: u64 = 2;
 const AGENTS_VERSION: u64 = 1;
 const AGENT_PROVIDERS_VERSION: u64 = 1;
 
@@ -68,13 +66,18 @@ fn folder_variants(cwd: &str) -> HashSet<String> {
     keys
 }
 
-fn check_project_config_skipped(profile: &Path, cwd: &str) -> ResultOf<()> {
+fn project_config_skipped(profile: &Path, cwd: &str) -> ResultOf<Option<Value>> {
     let cwd_keys = folder_variants(cwd);
+    let mut mcp_count: usize = 0;
+    let mut hooks_skipped = false;
+
     if let Some(raw) = read_safe_json(profile, &["state", "project-mcp.json"], MAX_AUX_JSON_BYTES)?
     {
-        let obj = require_object(&raw)?;
-        require_version(obj, PROJECT_MCP_VERSION)?;
-        let folders = obj.get("folders").and_then(Value::as_object).ok_or(HOST)?;
+        let migrated = migrate_project_mcp(&raw)?;
+        let folders = migrated
+            .get("folders")
+            .and_then(Value::as_object)
+            .ok_or(FAILED)?;
         for (folder, entry) in folders {
             if !cwd_keys.contains(folder) && !cwd_keys.contains(&path_key(folder, HOST_IS_WINDOWS))
             {
@@ -83,22 +86,19 @@ fn check_project_config_skipped(profile: &Path, cwd: &str) -> ResultOf<()> {
             let Some(rec) = entry.as_object() else {
                 continue;
             };
-            let has_skipped_servers = rec
-                .get("servers")
-                .and_then(Value::as_object)
-                .is_some_and(|map| map.values().any(|v| v == &Value::Bool(false)));
-            let has_skipped_earlier = rec
-                .get("earlier")
-                .and_then(Value::as_object)
-                .is_some_and(|map| map.values().any(|v| v == &Value::Bool(false)));
-            let has_skipped_named = rec
+            if let Some(map) = rec.get("servers").and_then(Value::as_object) {
+                mcp_count += map.values().filter(|v| *v == &Value::Bool(false)).count();
+            }
+            if let Some(map) = rec.get("earlier").and_then(Value::as_object) {
+                mcp_count += map.values().filter(|v| *v == &Value::Bool(false)).count();
+            }
+            if let Some(arr) = rec
                 .get("named")
                 .and_then(Value::as_object)
                 .and_then(|n| n.get("skip"))
                 .and_then(Value::as_array)
-                .is_some_and(|arr| arr.iter().any(Value::is_string));
-            if has_skipped_servers || has_skipped_earlier || has_skipped_named {
-                return Err(HOST);
+            {
+                mcp_count += arr.iter().filter(|v| v.is_string()).count();
             }
         }
     }
@@ -108,9 +108,11 @@ fn check_project_config_skipped(profile: &Path, cwd: &str) -> ResultOf<()> {
         &["state", "project-hooks.json"],
         MAX_AUX_JSON_BYTES,
     )? {
-        let obj = require_object(&raw)?;
-        require_version(obj, PROJECT_HOOKS_VERSION)?;
-        let folders = obj.get("folders").and_then(Value::as_object).ok_or(HOST)?;
+        let migrated = migrate_project_hooks(&raw)?;
+        let folders = migrated
+            .get("folders")
+            .and_then(Value::as_object)
+            .ok_or(FAILED)?;
         for (folder, entry) in folders {
             if !cwd_keys.contains(folder) && !cwd_keys.contains(&path_key(folder, HOST_IS_WINDOWS))
             {
@@ -119,22 +121,29 @@ fn check_project_config_skipped(profile: &Path, cwd: &str) -> ResultOf<()> {
             let Some(harnesses) = entry.as_object() else {
                 continue;
             };
-            let has_skipped = harnesses.values().any(|val| {
+            if harnesses.values().any(|val| {
                 val.as_object()
                     .and_then(|o| o.get("decision"))
                     .and_then(Value::as_str)
                     == Some("skip")
-            });
-            if has_skipped {
-                return Err(HOST);
+            }) {
+                hooks_skipped = true;
             }
         }
     }
 
-    Ok(())
+    if mcp_count == 0 && !hooks_skipped {
+        Ok(None)
+    } else {
+        Ok(Some(json!({
+            "settings": hooks_skipped,
+            "mcpCount": mcp_count,
+            "instructions": false,
+        })))
+    }
 }
 
-fn check_agent_plan_limits(profile: &Path, agent_id: &str, now: u64) -> ResultOf<()> {
+fn check_agent_plan_limits(profile: &Path, agent_id: &str, now: u64) -> ResultOf<Option<Value>> {
     let official_disabled = match read_safe_json(
         profile,
         &["state", "agent-providers.json"],
@@ -143,7 +152,7 @@ fn check_agent_plan_limits(profile: &Path, agent_id: &str, now: u64) -> ResultOf
         Some(raw) => {
             let obj = require_object(&raw)?;
             require_version(obj, AGENT_PROVIDERS_VERSION)?;
-            let agents = obj.get("agents").and_then(Value::as_object).ok_or(HOST)?;
+            let agents = obj.get("agents").and_then(Value::as_object).ok_or(FAILED)?;
             agents
                 .get(agent_id)
                 .and_then(Value::as_object)
@@ -154,45 +163,64 @@ fn check_agent_plan_limits(profile: &Path, agent_id: &str, now: u64) -> ResultOf
         None => false,
     };
     if official_disabled {
-        return Ok(());
+        return Ok(None);
     }
     let Some(raw) = read_safe_json(profile, &["state", "agents.json"], MAX_AUX_JSON_BYTES)? else {
-        return Ok(());
+        return Ok(None);
     };
     let obj = require_object(&raw)?;
     require_version(obj, AGENTS_VERSION)?;
-    let agents = obj.get("agents").and_then(Value::as_object).ok_or(HOST)?;
+    let agents = obj.get("agents").and_then(Value::as_object).ok_or(FAILED)?;
     let Some(entry) = agents.get(agent_id) else {
-        return Ok(());
+        return Ok(None);
     };
-    let entry_obj = entry.as_object().ok_or(HOST)?;
+    let entry_obj = entry.as_object().ok_or(FAILED)?;
     let Some(limits) = entry_obj.get("limits").and_then(Value::as_array) else {
-        return Ok(());
+        return Ok(None);
     };
     for item in limits {
-        let limit = item.as_object().ok_or(HOST)?;
+        let limit = item.as_object().ok_or(FAILED)?;
         if limit.get("extraUsage").and_then(Value::as_bool) == Some(true) {
             continue;
         }
-        match limit.get("resetsAt") {
-            None | Some(Value::Null) => {}
+        let resets_at = match limit.get("resetsAt") {
+            None | Some(Value::Null) => None,
             Some(v) => {
-                let ts = v.as_f64().ok_or(HOST)?;
-                if !ts.is_finite() || ts <= now as f64 {
+                let ts = v.as_i64().ok_or(FAILED)?;
+                if ts <= now as i64 {
                     continue;
                 }
+                Some(ts)
             }
-        }
+        };
         let state_reached = limit.get("state").and_then(Value::as_str) == Some("reached");
         let pct_reached = limit
             .get("usedPercent")
             .and_then(Value::as_f64)
             .is_some_and(|p| p.is_finite() && p.round() >= 100.0);
         if state_reached || pct_reached {
-            return Err(HOST);
+            let window = limit
+                .get("window")
+                .and_then(Value::as_str)
+                .unwrap_or("plan");
+            let account = limit.get("account").and_then(Value::as_str).unwrap_or("");
+            let name = crate::desktop::agents::catalog::find_harness(harness_of(agent_id))
+                .map(|h| h.name)
+                .unwrap_or(agent_id);
+            return Ok(Some(json!({
+                "kind": "stopped",
+                "window": sanitize_control_text(window, 64),
+                "account": sanitize_control_text(account, 128),
+                "agent": sanitize_control_text(name, 64),
+                "agentId": agent_id,
+                "at": now,
+                "resetsAt": resets_at,
+                "continuesAt": Value::Null,
+                "canSwitch": false,
+            })));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 enum PageItem {
@@ -217,11 +245,11 @@ fn compute_page_start(conn: &rusqlite::Connection, session_id: &str) -> ResultOf
                    ORDER BY pos DESC LIMIT ?2 \
                  )",
             )
-            .map_err(|_| HOST)?;
+            .map_err(|_| FAILED)?;
         stmt.query_row(params![session_id, PAGE_ENTRIES], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })
-        .map_err(|_| HOST)?
+        .map_err(|_| FAILED)?
     };
     let (Some(mut from), Some(last)) = (min_turn, max_pos) else {
         return Ok(None);
@@ -233,12 +261,12 @@ fn compute_page_start(conn: &rusqlite::Connection, session_id: &str) -> ResultOf
                  WHERE session_id = ?1 \
                  ORDER BY pos DESC LIMIT 1 OFFSET ?2",
             )
-            .map_err(|_| HOST)?;
+            .map_err(|_| FAILED)?;
         let mut rows = stmt
             .query(params![session_id, floor_offset])
-            .map_err(|_| HOST)?;
-        if let Some(row) = rows.next().map_err(|_| HOST)? {
-            let floor: i64 = row.get(0).map_err(|_| HOST)?;
+            .map_err(|_| FAILED)?;
+        if let Some(row) = rows.next().map_err(|_| FAILED)? {
+            let floor: i64 = row.get(0).map_err(|_| FAILED)?;
             if floor > from {
                 from = floor;
             }
@@ -253,39 +281,10 @@ fn read_thread_controls(
     expected_agent: &str,
     expected_acp: &str,
     any_head_fallback: bool,
-) -> ResultOf<Vec<Value>> {
-    let db_entry = probe_rel_entry(profile, &["state", "threads.db"])?;
-    let wal_entry = probe_rel_entry(profile, &["state", "threads.db-wal"])?;
-    let shm_entry = probe_rel_entry(profile, &["state", "threads.db-shm"])?;
-    let journal_entry = probe_rel_entry(profile, &["state", "threads.db-journal"])?;
-    for sidecar in [&wal_entry, &shm_entry, &journal_entry] {
-        if let Some((_, meta)) = sidecar
-            && !meta.is_file()
-        {
-            return Err("host_start_failed");
-        }
-    }
-    let Some((db_path, db_meta)) = db_entry else {
-        if wal_entry.is_some() || shm_entry.is_some() || journal_entry.is_some() {
-            return Err(HOST);
-        }
-        return Ok(Vec::new());
+) -> ResultOf<(Vec<Value>, Vec<Value>)> {
+    let Some(conn) = db::open_threads_read(profile)? else {
+        return Ok((Vec::new(), Vec::new()));
     };
-    if !db_meta.is_file() {
-        return Err("host_start_failed");
-    }
-    let _guard = open_safe_regular_file(&db_path, &db_meta)?;
-    drop(_guard);
-
-    let conn = read_database(&db_path)?;
-    conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))
-        .map_err(|_| HOST)?;
-    let user_version: i64 = conn
-        .query_row("PRAGMA user_version", params![], |row| row.get(0))
-        .map_err(|_| HOST)?;
-    if user_version != THREAD_DB_SCHEMA_VERSION {
-        return Err(HOST);
-    }
 
     let head = match conn.query_row(
         "SELECT agent_id, acp_session_id FROM threads WHERE session_id = ?1",
@@ -293,32 +292,17 @@ fn read_thread_controls(
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
     ) {
         Ok(head) => head,
-        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(Vec::new()),
-        Err(_) => return Err(HOST),
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok((Vec::new(), Vec::new())),
+        Err(_) => return Err(FAILED),
     };
-    if head.0 != expected_agent || head.1 != expected_acp {
-        if any_head_fallback {
-            return Err(HOST);
-        }
-        return Ok(Vec::new());
+    if !any_head_fallback && (head.0 != expected_agent || head.1 != expected_acp) {
+        return Ok((Vec::new(), Vec::new()));
     }
 
-    let mut has_json_zstd = false;
-    {
-        let mut stmt = conn
-            .prepare("PRAGMA table_info(entries)")
-            .map_err(|_| HOST)?;
-        let mut rows = stmt.query(params![]).map_err(|_| HOST)?;
-        while let Some(row) = rows.next().map_err(|_| HOST)? {
-            let name: String = row.get(1).map_err(|_| HOST)?;
-            if name == "json_zstd" {
-                has_json_zstd = true;
-            }
-        }
-    }
+    let has_json_zstd = db::entries_has_json_zstd(&conn)?;
 
     let Some(from) = compute_page_start(&conn, session_id)? else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     };
 
     let sql = if has_json_zstd {
@@ -328,28 +312,29 @@ fn read_thread_controls(
         "SELECT kind, json FROM entries \
          WHERE session_id = ?1 AND pos >= ?2 ORDER BY pos ASC"
     };
-    let mut stmt = conn.prepare(sql).map_err(|_| HOST)?;
-    let mut rows = stmt.query(params![session_id, from]).map_err(|_| HOST)?;
+    let mut stmt = conn.prepare(sql).map_err(|_| FAILED)?;
+    let mut rows = stmt.query(params![session_id, from]).map_err(|_| FAILED)?;
     let mut items = Vec::new();
-    while let Some(row) = rows.next().map_err(|_| HOST)? {
+    let mut pending_hooks = Vec::new();
+    while let Some(row) = rows.next().map_err(|_| FAILED)? {
         if items.len() >= MAX_PAGE_SCAN_ROWS {
-            return Err(HOST);
+            return Err(FAILED);
         }
-        let kind: String = row.get(0).map_err(|_| HOST)?;
+        let kind: String = row.get(0).map_err(|_| FAILED)?;
         match kind.as_str() {
             "notice" => {
                 let raw = read_column(row, 1, has_json_zstd)?;
-                let parsed: Value = serde_json::from_str(&raw).map_err(|_| HOST)?;
-                let obj = parsed.as_object().ok_or(HOST)?;
+                let parsed: Value = serde_json::from_str(&raw).map_err(|_| FAILED)?;
+                let obj = parsed.as_object().ok_or(FAILED)?;
                 let id = obj
                     .get("id")
                     .and_then(Value::as_str)
-                    .ok_or(HOST)?
+                    .ok_or(FAILED)?
                     .to_owned();
                 let cause = match obj.get("cause") {
                     None | Some(Value::Null) => None,
                     Some(Value::String(s)) => Some(s.clone()),
-                    Some(_) => return Err(HOST),
+                    Some(_) => return Err(FAILED),
                 };
                 let dismissed = obj
                     .get("dismissed")
@@ -358,7 +343,7 @@ fn read_thread_controls(
                 let title = obj
                     .get("title")
                     .and_then(Value::as_str)
-                    .ok_or(HOST)?
+                    .ok_or(FAILED)?
                     .to_owned();
                 items.push(PageItem::Notice {
                     id,
@@ -369,18 +354,27 @@ fn read_thread_controls(
             }
             "project_hooks" => {
                 let raw = read_column(row, 1, has_json_zstd)?;
-                let parsed: Value = serde_json::from_str(&raw).map_err(|_| HOST)?;
-                let obj = parsed.as_object().ok_or(HOST)?;
+                let parsed: Value = serde_json::from_str(&raw).map_err(|_| FAILED)?;
+                let obj = parsed.as_object().ok_or(FAILED)?;
                 match obj.get("decision") {
                     Some(Value::String(s))
                         if matches!(s.as_str(), "use" | "all" | "skip" | "timeout") =>
                     {
                         items.push(PageItem::Other);
                     }
-                    // Unsettled (`decision: null`) or unrecognized `project_hooks`
-                    // entries must never silently project `pendingHooks: []`; let
-                    // Node's snapshot + live-session-controls decide authoritatively.
-                    _ => return Err(HOST),
+                    None | Some(Value::Null) => {
+                        let entry_id = obj.get("id").and_then(Value::as_str).ok_or(FAILED)?;
+                        let harness = obj
+                            .get("harness")
+                            .and_then(Value::as_str)
+                            .unwrap_or("claude-code");
+                        pending_hooks.push(json!({
+                            "entryId": sanitize_control_text(entry_id, MAX_ENTRY_ID_CHARS),
+                            "harness": sanitize_control_text(harness, 64),
+                        }));
+                        items.push(PageItem::Other);
+                    }
+                    _ => return Err(FAILED),
                 }
             }
             "git" => items.push(PageItem::Git),
@@ -451,7 +445,7 @@ fn read_thread_controls(
             }));
         }
     }
-    Ok(notices)
+    Ok((notices, pending_hooks))
 }
 
 fn build_references(record: &SessionRecord) -> Vec<Value> {
@@ -511,12 +505,12 @@ impl Management {
         let by_id: HashMap<&str, &SessionRecord> =
             records.iter().map(|s| (s.id.as_str(), s)).collect();
         if by_id.len() != records.len() {
-            return Err(HOST);
+            return Err(FAILED);
         }
         let record = *by_id.get(key).ok_or("not_found")?;
         let row = store.value["sessions"]
             .as_array()
-            .ok_or(HOST)?
+            .ok_or(FAILED)?
             .iter()
             .find(|r| r["id"] == key)
             .ok_or("not_found")?;
@@ -545,15 +539,12 @@ impl Management {
                 }
             }
         }
-        if record.has_pending_carry {
-            return Err(HOST);
-        }
 
         let cwd = match &record.worktree {
             Some(wt) => wt.cwd.as_deref().unwrap_or(wt.path.as_str()),
             None => record.project_path.as_str(),
         };
-        check_project_config_skipped(profile, cwd)?;
+        let config_skipped = project_config_skipped(profile, cwd)?;
 
         let provider = sanitize_provider_view(row.get("provider"));
         let raw_last_turn = row.get("lastTurn").and_then(Value::as_object);
@@ -582,22 +573,42 @@ impl Management {
             SessionOrigin::Subagent | SessionOrigin::BotWork
         ) && provider.is_none()
             && !unreadable_worktree;
-        if limit_possible {
-            if is_quota_limit {
-                return Err(HOST);
+        let limit_notice = if limit_possible {
+            let from_agents = check_agent_plan_limits(profile, &record.agent_id, now)?;
+            if from_agents.is_some() {
+                from_agents
+            } else if is_quota_limit {
+                let name =
+                    crate::desktop::agents::catalog::find_harness(harness_of(&record.agent_id))
+                        .map(|h| h.name)
+                        .unwrap_or(&record.agent_id);
+                Some(json!({
+                    "kind": "stopped",
+                    "window": "plan",
+                    "account": "",
+                    "agent": sanitize_control_text(name, 64),
+                    "agentId": record.agent_id,
+                    "at": record.updated_at,
+                    "resetsAt": Value::Null,
+                    "continuesAt": continue_at.map(|ts| json!(ts)).unwrap_or(Value::Null),
+                    "canSwitch": false,
+                }))
+            } else {
+                None
             }
-            check_agent_plan_limits(profile, &record.agent_id, now)?;
-        }
+        } else {
+            None
+        };
 
         let raw_acp = row
             .get("acpSessionId")
             .and_then(Value::as_str)
-            .ok_or(HOST)?;
+            .ok_or(FAILED)?;
         let any_head_fallback = record
             .worktree
             .as_ref()
             .is_some_and(|wt| wt.removed.as_deref() == Some("branch"));
-        let notices =
+        let (notices, pending_hooks) =
             read_thread_controls(profile, key, &record.agent_id, raw_acp, any_head_fallback)?;
         let references = build_references(record);
 
@@ -608,12 +619,12 @@ impl Management {
                 "restart": Value::Null,
                 "restartHint": false,
                 "mcpChanged": [],
-                "projectConfigSkipped": Value::Null,
+                "projectConfigSkipped": config_skipped.unwrap_or(Value::Null),
                 "provider": provider.unwrap_or(Value::Null),
                 "pendingProvider": Value::Null,
                 "continueAt": continue_at.map(|ts| json!(ts)).unwrap_or(Value::Null),
-                "limitNotice": Value::Null,
-                "pendingHooks": [],
+                "limitNotice": limit_notice.unwrap_or(Value::Null),
+                "pendingHooks": pending_hooks,
                 "notices": notices,
                 "references": references,
             }
@@ -641,7 +652,7 @@ impl Management {
             "takeReturned" => self.take_returned(profile, data, sessions),
             "inspectClose" | "closeSession" | "inspectRestart" | "dismissRestartHint"
             | "cancelContinue" => self.cold_session_control(profile, action, data, sessions),
-            _ => Err(HOST),
+            _ => Err(UNSUPPORTED),
         }
     }
 
@@ -713,7 +724,7 @@ impl Management {
         let by_id: HashMap<&str, &SessionRecord> =
             records.iter().map(|s| (s.id.as_str(), s)).collect();
         if by_id.len() != records.len() {
-            return Err(HOST);
+            return Err(FAILED);
         }
         let &record = by_id.get(key).ok_or("not_found")?;
         if is_archived_session(record, &by_id)
@@ -723,12 +734,12 @@ impl Management {
             return Err(RESTRICTED);
         }
         if record.origin != SessionOrigin::User {
-            return Err(HOST);
+            return Err(RESTRICTED);
         }
 
         let row = store.value["sessions"]
             .as_array_mut()
-            .ok_or(HOST)?
+            .ok_or(FAILED)?
             .iter_mut()
             .find(|r| r["id"] == key)
             .ok_or("not_found")?;
@@ -794,22 +805,24 @@ impl Management {
         check_host_pending_state(profile)?;
         let mut store = Index::sessions(profile)?;
         let _records = parse_sessions_file(&store.value)?;
-        let rows = store.value["sessions"].as_array_mut().ok_or(HOST)?;
+        let rows = store.value["sessions"].as_array_mut().ok_or(FAILED)?;
         let mut changed = false;
 
         for row in rows.iter_mut() {
-            let id = row["id"].as_str().ok_or(HOST)?;
+            let Some(id) = row["id"].as_str() else {
+                continue;
+            };
             let mut list: Vec<String> = match row.get("draftedOn") {
                 None | Some(Value::Null) => Vec::new(),
                 Some(Value::Array(arr)) => {
                     let mut out = Vec::with_capacity(arr.len());
                     for item in arr {
-                        let s = item.as_str().ok_or(HOST)?;
+                        let s = item.as_str().ok_or(FAILED)?;
                         out.push(s.to_owned());
                     }
                     out
                 }
-                Some(_) => return Err(HOST),
+                Some(_) => return Err(FAILED),
             };
             let had_local = list.iter().any(|s| s == LOCAL_DRAFTS);
             let want_local = drafted.contains(id);
@@ -849,7 +862,7 @@ impl Management {
         let directory = Directory::load(profile, &records, &owners.projects)?;
         let raw_by_id: HashMap<&str, &Value> = store.value["sessions"]
             .as_array()
-            .ok_or(HOST)?
+            .ok_or(FAILED)?
             .iter()
             .filter_map(|r| Some((r["id"].as_str()?, r)))
             .collect();
@@ -881,7 +894,6 @@ impl Management {
             }
 
             let mut held = false;
-            let mut has_live_wt = false;
             for &rec in &family {
                 let plain = matches!(rec.origin, SessionOrigin::User | SessionOrigin::Routine)
                     || (rec.origin == SessionOrigin::Subagent && rec.id != root.id);
@@ -889,7 +901,7 @@ impl Management {
                     held = true;
                     break;
                 }
-                let raw = raw_by_id.get(rec.id.as_str()).ok_or(HOST)?;
+                let raw = raw_by_id.get(rec.id.as_str()).ok_or(FAILED)?;
                 let opened = rec.last_viewed_at.unwrap_or(0);
                 let restored = raw
                     .get("unarchivedAt")
@@ -954,17 +966,16 @@ impl Management {
                     held = true;
                     break;
                 }
+                // Live worktrees hold uncommitted workspace state and are excluded from auto-archive.
                 if rec.worktree.as_ref().is_some_and(|wt| {
                     !wt.path.is_empty() && !wt.branch.is_empty() && wt.removed.is_none()
                 }) {
-                    has_live_wt = true;
+                    held = true;
+                    break;
                 }
             }
             if held {
                 continue;
-            }
-            if has_live_wt {
-                return Err(HOST);
             }
             count += 1;
         }
@@ -990,6 +1001,13 @@ impl Management {
 
         check_host_pending_state(profile)?;
         let mut store = Index::sessions(profile)?;
+        // Never sweep empty sessions when quarantined or unreadable session rows exist.
+        if has_quarantined_sessions(profile, &store.value)? {
+            return Ok(json!({
+                "action": "removeEmpty",
+                "kept": keep_ids.len(),
+            }));
+        }
         let records = parse_sessions_file(&store.value)?;
         if store
             .value
@@ -1011,7 +1029,7 @@ impl Management {
 
         let raw_by_id: HashMap<&str, &Value> = store.value["sessions"]
             .as_array()
-            .ok_or(HOST)?
+            .ok_or(FAILED)?
             .iter()
             .filter_map(|r| Some((r["id"].as_str()?, r)))
             .collect();
@@ -1035,8 +1053,8 @@ impl Management {
             {
                 continue;
             }
-            let raw = raw_by_id.get(rec.id.as_str()).ok_or(HOST)?;
-            let acp = raw["acpSessionId"].as_str().ok_or(HOST)?;
+            let raw = raw_by_id.get(rec.id.as_str()).ok_or(FAILED)?;
+            let acp = raw["acpSessionId"].as_str().ok_or(FAILED)?;
             if acp.is_empty() {
                 continue;
             }
@@ -1052,24 +1070,20 @@ impl Management {
         let mut removed: Vec<String> = Vec::new();
         for &id in &empty {
             if is_empty_removable(id, &empty, &keep_set, &children_by_parent, &mut decided) {
-                removed.push(id.to_owned());
-            }
-        }
-
-        for sid in &removed {
-            db::check_thread_row_idle(&threads_conn, sid)?;
-            if has_folder_question(profile, sid)?
-                || crate::desktop::drafts::has_session_draft(profile, sid)?
-            {
-                return Err(HOST);
+                let busy = db::check_thread_row_idle(&threads_conn, id).is_err()
+                    || has_folder_question(profile, id)?
+                    || crate::desktop::drafts::has_session_draft(profile, id)?;
+                if !busy {
+                    removed.push(id.to_owned());
+                }
             }
         }
         if db::has_sent_attachment_refs(profile, &threads_conn, &removed)? {
-            return Err(HOST);
+            removed.clear();
         }
 
         let removed_set: HashSet<&str> = removed.iter().map(String::as_str).collect();
-        let arr = store.value["sessions"].as_array_mut().ok_or(HOST)?;
+        let arr = store.value["sessions"].as_array_mut().ok_or(FAILED)?;
         arr.retain(|row| {
             row["id"]
                 .as_str()
@@ -1116,7 +1130,7 @@ impl Management {
         let by_id: HashMap<&str, &SessionRecord> =
             records.iter().map(|s| (s.id.as_str(), s)).collect();
         if by_id.len() != records.len() {
-            return Err(HOST);
+            return Err(FAILED);
         }
         let &record = by_id.get(key).ok_or("not_found")?;
         if is_archived_session(record, &by_id)
@@ -1127,11 +1141,11 @@ impl Management {
         }
         let row = store.value["sessions"]
             .as_array()
-            .ok_or(HOST)?
+            .ok_or(FAILED)?
             .iter()
             .find(|r| r["id"] == key)
             .ok_or("not_found")?;
-        let raw_acp = row["acpSessionId"].as_str().ok_or(HOST)?;
+        let raw_acp = row["acpSessionId"].as_str().ok_or(FAILED)?;
 
         let Some(mut conn) = db::open_threads_write(profile)? else {
             return Err("not_found");
@@ -1187,7 +1201,7 @@ impl Management {
 
         let raw_by_id: HashMap<&str, &Value> = store.value["sessions"]
             .as_array()
-            .ok_or(HOST)?
+            .ok_or(FAILED)?
             .iter()
             .filter_map(|r| Some((r["id"].as_str()?, r)))
             .collect();
@@ -1234,10 +1248,10 @@ impl Management {
             if !raw_root["pendingInterSession"].is_null()
                 || !raw_root["pendingIdleReports"].is_null()
             {
-                return Err(HOST);
+                return Err("session_busy");
             }
             let archive_set: HashSet<&str> = to_archive.iter().map(|(id, _)| id.as_str()).collect();
-            let rows = store.value["sessions"].as_array_mut().ok_or(HOST)?;
+            let rows = store.value["sessions"].as_array_mut().ok_or(FAILED)?;
             for row in rows.iter_mut() {
                 if row["id"]
                     .as_str()
@@ -1286,24 +1300,70 @@ impl Management {
                 _ => return Err(INVALID),
             },
         };
-        if scope == "session" {
-            let _ = self.resolve_active_control_handle(&data["handle"], sessions)?;
+        let target_session = if scope == "session" {
+            Some(
+                self.resolve_active_control_handle(&data["handle"], sessions)?
+                    .0
+                    .to_owned(),
+            )
         } else if data.get("handle").is_some() {
             return Err(INVALID);
-        }
+        } else {
+            None
+        };
 
         check_host_pending_state(profile)?;
-        if let Some(raw) = read_safe_json(profile, &["state", "returned.json"], MAX_AUX_JSON_BYTES)?
-        {
-            if raw["version"] != 1 || !raw["messages"].as_array().is_some_and(Vec::is_empty) {
-                return Err(HOST);
+        let Some(mut raw) =
+            read_safe_json(profile, &["state", "returned.json"], MAX_AUX_JSON_BYTES)?
+        else {
+            return Ok(json!({
+                "action": "takeReturned",
+                "scope": scope,
+                "messages": [],
+            }));
+        };
+        if raw["version"] != 1 {
+            return Err(FAILED);
+        }
+        let all_messages = raw["messages"].as_array().ok_or(FAILED)?;
+        if all_messages.is_empty() {
+            return Ok(json!({
+                "action": "takeReturned",
+                "scope": scope,
+                "messages": [],
+            }));
+        }
+        let mut taken = Vec::new();
+        let mut remaining = Vec::new();
+        for msg in all_messages {
+            let sid = msg.get("sessionId").and_then(Value::as_str);
+            let matches = match scope {
+                "all" => true,
+                "draft" => sid.is_none(),
+                "session" => sid == target_session.as_deref(),
+                _ => false,
+            };
+            if matches {
+                taken.push(msg.clone());
+            } else {
+                remaining.push(msg.clone());
             }
+        }
+        if !taken.is_empty() {
+            raw["messages"] = Value::Array(remaining);
+            let bytes = serde_json::to_vec(&raw).map_err(|_| FAILED)?;
+            let dir = profile.join("state");
+            let mut tmp = tempfile::NamedTempFile::new_in(&dir).map_err(|_| FAILED)?;
+            tmp.write_all(&bytes)
+                .and_then(|_| tmp.as_file().sync_all())
+                .map_err(|_| FAILED)?;
+            tmp.persist(dir.join("returned.json")).map_err(|_| FAILED)?;
         }
 
         Ok(json!({
             "action": "takeReturned",
             "scope": scope,
-            "messages": [],
+            "messages": taken,
         }))
     }
 
@@ -1318,12 +1378,12 @@ impl Management {
         let (key, handle) = self.resolve_active_control_handle(&data["handle"], sessions)?;
         check_host_pending_state(profile)?;
 
-        let store = Index::sessions(profile)?;
+        let mut store = Index::sessions(profile)?;
         let records = parse_sessions_file(&store.value)?;
         let by_id: HashMap<&str, &SessionRecord> =
             records.iter().map(|s| (s.id.as_str(), s)).collect();
         if by_id.len() != records.len() {
-            return Err(HOST);
+            return Err(FAILED);
         }
         let &record = by_id.get(key).ok_or("not_found")?;
         if is_archived_session(record, &by_id)
@@ -1336,14 +1396,6 @@ impl Management {
             return Err(RESTRICTED);
         }
 
-        let raw_by_id: HashMap<&str, &Value> = store.value["sessions"]
-            .as_array()
-            .ok_or(HOST)?
-            .iter()
-            .filter_map(|r| Some((r["id"].as_str()?, r)))
-            .collect();
-        let raw = raw_by_id.get(key).ok_or("not_found")?;
-
         if action == "dismissRestartHint" {
             return Ok(json!({
                 "action": "dismissRestartHint",
@@ -1351,12 +1403,24 @@ impl Management {
             }));
         }
         if action == "cancelContinue" {
-            if raw
-                .get("lastTurn")
-                .and_then(|lt| lt.get("continuesAt"))
-                .is_some_and(|v| !v.is_null())
+            let row = store.value["sessions"]
+                .as_array_mut()
+                .ok_or(FAILED)?
+                .iter_mut()
+                .find(|r| r["id"] == key)
+                .ok_or("not_found")?;
+            let mut changed = false;
+            if let Some(lt) = row.get_mut("lastTurn").and_then(Value::as_object_mut)
+                && lt.remove("continuesAt").is_some()
             {
-                return Err(HOST);
+                changed = true;
+            }
+            if row.get("continueAt").is_some() {
+                forget(row, "continueAt");
+                changed = true;
+            }
+            if changed {
+                store.save()?;
             }
             return Ok(json!({
                 "action": "cancelContinue",
@@ -1364,46 +1428,57 @@ impl Management {
             }));
         }
 
+        let raw_by_id: HashMap<&str, &Value> = store.value["sessions"]
+            .as_array()
+            .ok_or(FAILED)?
+            .iter()
+            .filter_map(|r| Some((r["id"].as_str()?, r)))
+            .collect();
+
         let waiting = load_waiting_suggestions(profile)?;
         let mut to_check: Vec<&SessionRecord> = vec![record];
         if action == "closeSession" {
             to_check.extend(delete::collect_descendants(&records, key));
         }
+        let mut waiting_total: usize = 0;
+        let mut busy_turn = false;
         for item in to_check {
-            if waiting.get(&item.id).copied().unwrap_or(0) > 0
-                || !item.waiting_decisions.is_empty()
-                || item.has_pending_carry
+            let w = waiting.get(&item.id).copied().unwrap_or(0) + item.waiting_decisions.len();
+            waiting_total = waiting_total.saturating_add(w);
+            let item_raw = raw_by_id.get(item.id.as_str()).ok_or(FAILED)?;
+            let has_busy = w > 0
                 || has_folder_question(profile, &item.id)?
-            {
-                return Err(HOST);
-            }
-            let item_raw = raw_by_id.get(item.id.as_str()).ok_or(HOST)?;
-            if !item_raw["interrupted"].is_null()
+                || !item_raw["interrupted"].is_null()
                 || (!item_raw["queue"].is_null()
                     && !item_raw["queue"].as_array().is_some_and(Vec::is_empty))
                 || (!item_raw["pendingInterSession"].is_null()
                     && !item_raw["pendingInterSession"]
                         .as_array()
-                        .is_some_and(Vec::is_empty))
-            {
-                return Err(HOST);
+                        .is_some_and(Vec::is_empty));
+            if has_busy {
+                busy_turn = true;
             }
         }
 
         match action {
-            "closeSession" => Ok(json!({
-                "action": "closeSession",
-                "handle": handle,
-            })),
+            "closeSession" => {
+                if busy_turn {
+                    return Err("session_busy");
+                }
+                Ok(json!({
+                    "action": "closeSession",
+                    "handle": handle,
+                }))
+            }
             "inspectClose" | "inspectRestart" => Ok(json!({
                 "action": action,
                 "handle": handle,
-                "turn": false,
-                "waiting": 0,
+                "turn": busy_turn,
+                "waiting": waiting_total,
                 "tasks": 0,
                 "unverified": false,
             })),
-            _ => Err(HOST),
+            _ => Err(UNSUPPORTED),
         }
     }
 }
@@ -1600,18 +1675,29 @@ fn collect_archivable_subsessions<'a, 'b>(
         }
 
         // Verify local archive safety across the entire subtree BEFORE any write.
+        let mut blocked_reason: Option<&str> = None;
         for item in std::iter::once(rec).chain(active_descendants.iter().copied()) {
             if !matches!(item.origin, SessionOrigin::User | SessionOrigin::Subagent) {
-                return Err(HOST);
+                blocked_reason = Some("restricted");
+                break;
             }
-            let raw = raw_by_id.get(item.id.as_str()).ok_or(HOST)?;
-            check_lifecycle(profile, raw)?;
-            if has_folder_question(profile, &item.id)?
+            let raw = raw_by_id.get(item.id.as_str()).ok_or(FAILED)?;
+            if check_lifecycle(profile, raw).is_err()
+                || has_folder_question(profile, &item.id)?
                 || !raw["draftedOn"].is_null()
                 || crate::desktop::drafts::has_session_draft(profile, &item.id)?
             {
-                return Err(HOST);
+                blocked_reason = Some("still active or has unsent draft");
+                break;
             }
+        }
+        if let Some(reason) = blocked_reason {
+            skipped.push(json!({
+                "id": sanitize_control_text(&rec.id, 128),
+                "title": sanitize_control_text(&title, 200),
+                "reason": sanitize_control_text(reason, 120),
+            }));
+            continue;
         }
         for desc in &active_descendants {
             visited.insert(desc.id.as_str());

@@ -1,27 +1,12 @@
-//! Local pure-Rust takeover for desktop `"drafts"` service requests
+//! Local pure-Rust implementation for desktop `"drafts"` service requests
 //! (`load`, `save`, and `clearDraft`) backed by `<profile>/composer-drafts.json`,
-//! including non-empty host-held `WireDraftAttachment` (`WireHostAttachment`)
-//! persistence, TTL renewal, safe unreferenced attachment cleanup on session
-//! purge, and stateful returned-draft recovery (`ReturnedDrafts`).
+//! covering plain text, stash, quotes, quoted stash, host-held attachments,
+//! computer mention bindings, TTL renewal, safe unreferenced attachment cleanup
+//! on session purge, and stateful returned-draft recovery (`ReturnedDrafts`).
 //!
 //! Mirrors `native/desktop/preview/live-drafts.ts`,
 //! `native/desktop/preview/live-recovery-drafts.ts`, and the wire contract in
-//! `native/desktop/src/drafts_live.rs`:
-//! - Validates wire request shapes, allowed keys, control characters, and bounds.
-//! - Verifies the bound real session against `<profile>/state/sessions.json`
-//!   (active, non-archived, non-child, non-fake-agent, eligible origin `user` or
-//!   `bot_main`, listed non-side session, no pending carry/unreadable/running state).
-//! - Enforces `settings.general.restoreLastSession` from the projected public
-//!   settings snapshot (never reading or writing `composer-drafts.json` when off).
-//! - Supports host-held `attachments` (`WireDraftAttachment` / `WireHostAttachment`)
-//!   with exact TS caps (`MAX_DRAFT_ATTACHMENTS = 20`, 16 KiB thumb storage cap,
-//!   128 KiB session byte cap with thumbnail-drop fallback, sensitive name
-//!   filtering, and duplicate-ID deduplication) while never unlinking in-use
-//!   attachments owned by recovery, sent, or other drafts.
-//! - Fails closed with `Err("needs_host")` before any write for remaining
-//!   host-owned rich cases: quotes, quoted stash, computer bindings,
-//!   potential sensitive draft/stash content, symlinks/reparse points,
-//!   hardlinks, directory obstacles, and corrupt or unrecognized store files.
+//! `native/desktop/src/drafts_live.rs`.
 
 mod recovery;
 mod sensitive;
@@ -32,9 +17,9 @@ mod storage;
 mod tests;
 
 pub use recovery::{MAX_RETURNED_DRAFTS, MAX_RETURNED_TEXT_UNITS, ReturnedDrafts};
-pub use storage::WireDraftAttachment;
+pub use storage::{ComputerBindings, WireDraftAttachment, WireDraftQuote, WireQuotedStashItem};
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -46,7 +31,6 @@ use crate::desktop::attachments::{
 
 pub const DRAFTS_FILE_NAME: &str = "composer-drafts.json";
 
-const NEEDS_HOST: &str = "needs_host";
 const INVALID_REQUEST: &str = "invalid_request";
 const UNEXPECTED_FIELD: &str = "unexpected_field";
 const UNSUPPORTED_OP: &str = "unsupported_op";
@@ -59,14 +43,20 @@ const REQUEST_FAILED: &str = "request_failed";
 pub(crate) const MAX_ITEM_BYTES: usize = 32 * 1024;
 pub(crate) const MAX_STASH_ITEMS: usize = 50;
 pub(crate) const MAX_SESSION_BYTES: usize = 128 * 1024;
+pub(crate) const MAX_DRAFT_QUOTES: usize = 64;
 pub(crate) const MAX_STORE_SESSIONS: usize = 64;
 pub(crate) const MAX_STORE_FILE_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const HOST_MENTION_LIMIT: usize = 8;
 const MAX_WIRE_STASH_INPUT: usize = 256;
 const MAX_WIRE_QUOTES_INPUT: usize = 128;
 pub(crate) const MAX_DRAFT_ATTACHMENTS: usize = 20;
 const MAX_STORED_ATTACHMENT_THUMB_CHARS: usize = 16 * 1024;
 const MAX_ATTACHMENT_NAME_U16: usize = 255;
 const MAX_ATTACHMENT_MIME_U16: usize = 128;
+const MAX_QUOTE_ID_LEN: usize = 64;
+const MAX_QUOTE_ENTRY_ID_U16: usize = 128;
+const MAX_HOST_MARKER_CHARS: usize = 144;
+const MAX_HOST_LABEL_U16: usize = 128;
 const MAX_WIRE_TEXT_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_SESSION_ID_UTF16: usize = 512;
 pub(crate) const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
@@ -104,13 +94,41 @@ fn pick_skip_reason(current: Option<SkipReason>, next: SkipReason) -> Option<Ski
     }
 }
 
+fn classify_persistable_text(text: &str) -> Result<(), SkipReason> {
+    if sensitive::is_sensitive_text(text) {
+        return Err(SkipReason::Sensitive);
+    }
+    if is_slash_command(text) {
+        return Err(SkipReason::Command);
+    }
+    if text.len() > MAX_ITEM_BYTES {
+        return Err(SkipReason::TooLarge);
+    }
+    Ok(())
+}
+
+/// Quotes may legitimately begin with `/` (paths, commands), so only check
+/// sensitivity and byte size.
+fn classify_persistable_quote_text(text: &str) -> Result<(), SkipReason> {
+    if sensitive::is_sensitive_text(text) {
+        return Err(SkipReason::Sensitive);
+    }
+    if text.len() > MAX_ITEM_BYTES {
+        return Err(SkipReason::TooLarge);
+    }
+    Ok(())
+}
+
 enum ParsedRequest {
     Load,
     ClearDraft,
     Save {
         draft: String,
         stash: Vec<String>,
+        quotes: Vec<WireDraftQuote>,
         attachments: Vec<WireDraftAttachment>,
+        quoted_stash: Vec<WireQuotedStashItem>,
+        computer_bindings: Option<ComputerBindings>,
     },
 }
 
@@ -132,7 +150,7 @@ pub fn service(
     let restore_enabled = settings
         .pointer("/general/restoreLastSession")
         .and_then(Value::as_bool)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(REQUEST_FAILED)?;
 
     let session_id = session::resolve_eligible_session(profile, session)?;
 
@@ -162,60 +180,127 @@ pub fn service(
         ParsedRequest::Save {
             draft,
             stash,
+            quotes,
             attachments,
-        } => handle_save(profile, session_id, draft, stash, attachments),
+            quoted_stash,
+            computer_bindings,
+        } => handle_save(
+            profile,
+            session_id,
+            draft,
+            stash,
+            quotes,
+            attachments,
+            quoted_stash,
+            computer_bindings,
+        ),
     }
 }
 
-/// Only the live host issues per-port handles to recover undelivered messages.
-/// A verified empty queue requires no handles and is safe to read locally.
+/// Stateless returned-draft preview over `<profile>/state/returned.json`.
+///
+/// Callers supporting both `returnedPreview` and `returnedDismiss` should host
+/// a stateful `ReturnedDrafts` controller per desktop broker connection.
 pub fn returned_preview(
     profile: &Path,
     session: Option<&str>,
     data: &Value,
     revision: &mut u64,
 ) -> Result<Value, &'static str> {
-    if data["action"] != "returnedPreview" {
-        return Err(NEEDS_HOST);
+    let obj = data.as_object().ok_or(INVALID_REQUEST)?;
+    let action = obj
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or(INVALID_REQUEST)?;
+    if action == "returnedDismiss" {
+        assert_allowed_keys(
+            obj,
+            &["action", "scope", "handle", "at", "revision", "confirmed"],
+        )?;
+        return Err("conflict");
     }
-    if data
-        .as_object()
-        .is_some_and(|o| o.keys().any(|k| !matches!(k.as_str(), "action" | "scope")))
-    {
-        return Err(UNEXPECTED_FIELD);
+    if action != "returnedPreview" {
+        return Err(INVALID_REQUEST);
     }
-    match data["scope"].as_str() {
-        Some("draft") if session.is_some() => return Err("conflict"),
-        Some("draft") => (),
-        Some("session") => {
-            session::resolve_eligible_session(profile, session)?;
+    assert_allowed_keys(obj, &["action", "scope"])?;
+    storage::validate_profile_path(profile)?;
+
+    let (scope_str, target_session): (&str, Option<String>) =
+        match obj.get("scope").and_then(Value::as_str) {
+            Some("draft") if session.is_some() => return Err("conflict"),
+            Some("draft") => ("draft", None),
+            Some("session") => {
+                let sid = session::resolve_eligible_session(profile, session)?;
+                ("session", Some(sid.to_owned()))
+            }
+            _ => return Err(INVALID_REQUEST),
+        };
+
+    let messages = recovery::read_returned_messages(profile)?;
+    let mut drafts = Vec::new();
+    let mut more = false;
+    let mut next_handle: u64 = 0;
+
+    for msg in &messages {
+        if msg.session_id != target_session {
+            continue;
         }
-        _ => return Err(INVALID_REQUEST),
-    }
-    if let Some(queue) =
-        storage::read_safe_json_rel(profile, &["state", "returned.json"], MAX_STORE_FILE_BYTES)?
-    {
-        if queue["version"] != 1 || !queue["messages"].as_array().is_some_and(Vec::is_empty) {
-            return Err(NEEDS_HOST);
+        if drafts.len() >= MAX_RETURNED_DRAFTS {
+            more = true;
+            break;
+        }
+        next_handle = next_handle.checked_add(1).ok_or(REQUEST_FAILED)?;
+        let handle = format!("rd_{next_handle}");
+        let content_slice = msg
+            .raw
+            .get("content")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        match recovery::restorable_returned_text(content_slice) {
+            None => drafts.push(json!({
+                "handle": handle,
+                "at": msg.at,
+                "kind": "unsupported",
+                "text": Value::Null,
+            })),
+            Some(text) if recovery::is_sensitive_returned_text(text) => drafts.push(json!({
+                "handle": handle,
+                "at": msg.at,
+                "kind": "sensitive",
+                "text": Value::Null,
+            })),
+            Some(text) => drafts.push(json!({
+                "handle": handle,
+                "at": msg.at,
+                "kind": "text",
+                "text": text,
+            })),
         }
     }
-    *revision = revision.checked_add(1).ok_or(NEEDS_HOST)?;
-    Ok(
-        json!({"action":"returnedPreview","scope":data["scope"],"revision":*revision,
-        "supported":true,"drafts":[],"more":false}),
-    )
+
+    *revision = revision.checked_add(1).ok_or(REQUEST_FAILED)?;
+    Ok(json!({
+        "action": "returnedPreview",
+        "scope": scope_str,
+        "revision": *revision,
+        "supported": true,
+        "drafts": drafts,
+        "more": more,
+    }))
 }
 
 /// Reports whether `<profile>/composer-drafts.json` currently holds a persisted
 /// entry for `session_id` without mutating disk.
 ///
 /// Returns `Ok(false)` when the store file does not exist or has no entry for
-/// `session_id`, and `Err("needs_host")` if the store is corrupt, unsafe, or
-/// contains rich entries that must be handled by the Node host.
+/// `session_id`, `Err("invalid_request")` for an invalid session ID, and
+/// `Err("request_failed")` if the store is corrupt or unsafe.
 pub fn has_session_draft(profile: &Path, session_id: &str) -> Result<bool, &'static str> {
     storage::validate_profile_path(profile)?;
     if !is_valid_store_session_id(session_id) {
-        return Err(NEEDS_HOST);
+        return Err(INVALID_REQUEST);
     }
     let store = storage::read_store(profile)?;
     Ok(store.sessions.contains_key(session_id))
@@ -227,13 +312,12 @@ pub fn has_session_draft(profile: &Path, session_id: &str) -> Result<bool, &'sta
 /// recovery drafts (`state/returned.json`), and session state.
 ///
 /// Returns `Ok(true)` when an entry was removed, `Ok(false)` when no entry
-/// existed, `Err("needs_host")` before any write when the store cannot be safely
-/// updated locally, or `Err("request_failed")` if the post-validation disk
-/// commit fails.
+/// existed, `Err("invalid_request")` for an invalid session ID, or
+/// `Err("request_failed")` when the store cannot be safely read or updated.
 pub fn purge_session(profile: &Path, session_id: &str) -> Result<bool, &'static str> {
     storage::validate_profile_path(profile)?;
     if !is_valid_store_session_id(session_id) {
-        return Err(NEEDS_HOST);
+        return Err(INVALID_REQUEST);
     }
     let mut store = storage::read_store(profile)?;
     if !store.sessions.contains_key(session_id) {
@@ -260,32 +344,45 @@ pub fn purge_drafts_store(profile: &Path) -> Result<(), &'static str> {
 
 fn handle_load(profile: &Path, session_id: &str) -> Result<Value, &'static str> {
     let store = storage::read_store(profile)?;
-    let (draft, stash, attachments) = match store.sessions.get(session_id) {
-        Some(entry) => (
-            entry.draft.clone(),
-            entry.stash.clone(),
-            entry.attachments.clone(),
-        ),
-        None => (None, Vec::new(), Vec::new()),
+    let Some(entry) = store.sessions.get(session_id) else {
+        return Ok(json!({
+            "action": "load",
+            "enabled": true,
+            "draft": null,
+            "stash": [],
+        }));
     };
+
     let mut out = json!({
         "action": "load",
         "enabled": true,
-        "draft": draft,
-        "stash": stash,
+        "draft": entry.draft,
+        "stash": entry.stash,
     });
-    if !attachments.is_empty() {
-        out["attachments"] = serde_json::to_value(&attachments).map_err(|_| REQUEST_FAILED)?;
+    if !entry.quotes.is_empty() {
+        out["quotes"] = serde_json::to_value(&entry.quotes).map_err(|_| REQUEST_FAILED)?;
+    }
+    if !entry.attachments.is_empty() {
+        out["attachments"] =
+            serde_json::to_value(&entry.attachments).map_err(|_| REQUEST_FAILED)?;
+    }
+    if !entry.quoted_stash.is_empty() {
+        out["quotedStash"] =
+            serde_json::to_value(&entry.quoted_stash).map_err(|_| REQUEST_FAILED)?;
+    }
+    if let Some(bindings) = &entry.computer_bindings
+        && !bindings.is_empty()
+    {
+        out["computerBindings"] = serde_json::to_value(bindings).map_err(|_| REQUEST_FAILED)?;
     }
     Ok(out)
 }
 
 fn handle_clear_draft(profile: &Path, session_id: &str) -> Result<Value, &'static str> {
     let mut store = storage::read_store(profile)?;
-    let has_active_draft = store
-        .sessions
-        .get(session_id)
-        .is_some_and(|entry| entry.draft.is_some() || !entry.attachments.is_empty());
+    let has_active_draft = store.sessions.get(session_id).is_some_and(|entry| {
+        entry.draft.is_some() || !entry.quotes.is_empty() || !entry.attachments.is_empty()
+    });
     if !has_active_draft {
         return Ok(json!({
             "action": "clearDraft",
@@ -298,12 +395,19 @@ fn handle_clear_draft(profile: &Path, session_id: &str) -> Result<Value, &'stati
     let stash_empty = store
         .sessions
         .get(session_id)
-        .is_some_and(|entry| entry.stash.is_empty());
+        .is_some_and(|entry| entry.stash.is_empty() && entry.quoted_stash.is_empty());
     if stash_empty {
         store.sessions.remove(session_id);
     } else if let Some(entry) = store.sessions.get_mut(session_id) {
         entry.draft = None;
+        entry.quotes.clear();
         entry.attachments.clear();
+        entry.computer_bindings = filter_computer_bindings(
+            entry.computer_bindings.as_ref(),
+            None,
+            &entry.stash,
+            &entry.quoted_stash,
+        );
         entry.updated_at = now_ms();
     }
 
@@ -316,43 +420,55 @@ fn handle_clear_draft(profile: &Path, session_id: &str) -> Result<Value, &'stati
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_save(
     profile: &Path,
     session_id: &str,
     draft: String,
     stash: Vec<String>,
+    quotes: Vec<WireDraftQuote>,
     attachments: Vec<WireDraftAttachment>,
+    quoted_stash: Vec<WireQuotedStashItem>,
+    computer_bindings: Option<ComputerBindings>,
 ) -> Result<Value, &'static str> {
-    // Screen every non-empty draft/stash input with the conservative sensitivity
-    // detector BEFORE reading or modifying disk. Any potential match delegates to
-    // Node so TS applies exact `redactLogText` + anti-resurrection semantics.
-    if !trim_js(&draft).is_empty() && sensitive::may_be_sensitive(&draft) {
-        return Err(NEEDS_HOST);
-    }
-    for item in &stash {
-        if !trim_js(item).is_empty() && sensitive::may_be_sensitive(item) {
-            return Err(NEEDS_HOST);
-        }
-    }
-    for item in &attachments {
-        if sensitive::may_be_sensitive(&item.name) && !sensitive::is_exact_sensitive(&item.name) {
-            return Err(NEEDS_HOST);
-        }
-    }
-
     let mut skipped: Option<SkipReason> = None;
     let mut session_bytes: usize = 0;
     let mut next_draft: Option<String> = None;
 
     if !trim_js(&draft).is_empty() {
-        if is_slash_command(&draft) {
-            skipped = pick_skip_reason(skipped, SkipReason::Command);
-        } else if draft.len() > MAX_ITEM_BYTES {
-            skipped = pick_skip_reason(skipped, SkipReason::TooLarge);
-        } else {
-            session_bytes += draft.len();
-            next_draft = Some(draft);
+        match classify_persistable_text(&draft) {
+            Ok(()) => {
+                session_bytes += draft.len();
+                next_draft = Some(draft);
+            }
+            Err(reason) => {
+                skipped = pick_skip_reason(skipped, reason);
+            }
         }
+    }
+
+    let mut next_quotes: Vec<WireDraftQuote> = Vec::new();
+    let mut seen_quote_ids: HashSet<String> = HashSet::new();
+    for quote in quotes {
+        if trim_js(&quote.text).is_empty() || seen_quote_ids.contains(&quote.id) {
+            continue;
+        }
+        if next_quotes.len() >= MAX_DRAFT_QUOTES {
+            skipped = pick_skip_reason(skipped, SkipReason::TooLarge);
+            break;
+        }
+        if let Err(reason) = classify_persistable_quote_text(&quote.text) {
+            skipped = pick_skip_reason(skipped, reason);
+            continue;
+        }
+        let bytes = storage::quote_byte_size(&quote);
+        if session_bytes.saturating_add(bytes) > MAX_SESSION_BYTES {
+            skipped = pick_skip_reason(skipped, SkipReason::TooLarge);
+            continue;
+        }
+        seen_quote_ids.insert(quote.id.clone());
+        session_bytes += bytes;
+        next_quotes.push(quote);
     }
 
     let mut next_attachments: Vec<WireDraftAttachment> = Vec::new();
@@ -365,7 +481,7 @@ fn handle_save(
             skipped = pick_skip_reason(skipped, SkipReason::TooLarge);
             break;
         }
-        if sensitive::is_exact_sensitive(&item.name) {
+        if sensitive::is_sensitive_text(&item.name) {
             skipped = pick_skip_reason(skipped, SkipReason::Sensitive);
             continue;
         }
@@ -393,12 +509,8 @@ fn handle_save(
             skipped = pick_skip_reason(skipped, SkipReason::TooLarge);
             break;
         }
-        if is_slash_command(&item) {
-            skipped = pick_skip_reason(skipped, SkipReason::Command);
-            continue;
-        }
-        if item.len() > MAX_ITEM_BYTES {
-            skipped = pick_skip_reason(skipped, SkipReason::TooLarge);
+        if let Err(reason) = classify_persistable_text(&item) {
+            skipped = pick_skip_reason(skipped, reason);
             continue;
         }
         if session_bytes.saturating_add(item.len()) > MAX_SESSION_BYTES {
@@ -409,19 +521,85 @@ fn handle_save(
         next_stash.push(item);
     }
 
+    let mut next_quoted_stash: Vec<WireQuotedStashItem> = Vec::new();
+    for entry in quoted_stash {
+        if entry.quotes.is_empty() {
+            continue;
+        }
+        if next_stash.len().saturating_add(next_quoted_stash.len()) >= MAX_STASH_ITEMS {
+            skipped = pick_skip_reason(skipped, SkipReason::TooLarge);
+            break;
+        }
+        let mut entry_skip: Option<SkipReason> = None;
+        if !trim_js(&entry.text).is_empty()
+            && let Err(reason) = classify_persistable_text(&entry.text)
+        {
+            entry_skip = pick_skip_reason(entry_skip, reason);
+        }
+        let mut clean_entry_quotes: Vec<WireDraftQuote> = Vec::new();
+        let mut entry_seen: HashSet<String> = HashSet::new();
+        let mut entry_bytes = entry.text.len();
+        for q in entry.quotes {
+            if trim_js(&q.text).is_empty() || entry_seen.contains(&q.id) {
+                continue;
+            }
+            if clean_entry_quotes.len() >= MAX_DRAFT_QUOTES {
+                entry_skip = pick_skip_reason(entry_skip, SkipReason::TooLarge);
+                break;
+            }
+            if let Err(reason) = classify_persistable_quote_text(&q.text) {
+                entry_skip = pick_skip_reason(entry_skip, reason);
+                continue;
+            }
+            entry_seen.insert(q.id.clone());
+            entry_bytes = entry_bytes.saturating_add(storage::quote_byte_size(&q));
+            clean_entry_quotes.push(q);
+        }
+        if let Some(reason) = entry_skip {
+            skipped = pick_skip_reason(skipped, reason);
+            continue;
+        }
+        if clean_entry_quotes.is_empty() {
+            continue;
+        }
+        if session_bytes.saturating_add(entry_bytes) > MAX_SESSION_BYTES {
+            skipped = pick_skip_reason(skipped, SkipReason::TooLarge);
+            continue;
+        }
+        session_bytes += entry_bytes;
+        next_quoted_stash.push(WireQuotedStashItem {
+            text: entry.text,
+            quotes: clean_entry_quotes,
+        });
+    }
+
     let mut store = storage::read_store(profile)?;
     storage::assert_writable_store_paths(profile)?;
 
     let held_ids: Vec<String> = next_attachments.iter().map(|a| a.id.clone()).collect();
-    if next_draft.is_none() && next_attachments.is_empty() && next_stash.is_empty() {
+    if next_draft.is_none()
+        && next_quotes.is_empty()
+        && next_attachments.is_empty()
+        && next_stash.is_empty()
+        && next_quoted_stash.is_empty()
+    {
         store.sessions.remove(session_id);
     } else {
+        let next_bindings = filter_computer_bindings(
+            computer_bindings.as_ref(),
+            next_draft.as_deref(),
+            &next_stash,
+            &next_quoted_stash,
+        );
         store.sessions.insert(
             session_id.to_owned(),
             storage::StoredSessionDraft {
                 draft: next_draft,
                 stash: next_stash,
+                quotes: next_quotes,
                 attachments: next_attachments,
+                quoted_stash: next_quoted_stash,
+                computer_bindings: next_bindings,
                 updated_at: now_ms(),
             },
         );
@@ -504,27 +682,251 @@ fn parse_request(data: &Value) -> Result<ParsedRequest, &'static str> {
                 stash.push(text.to_owned());
             }
 
-            // Remaining rich draft features (quotes, quoted stash, computer
-            // bindings) delegate to the Node host before any write so TS owns full
-            // validation and host-binding pruning.
-            check_empty_array_or_delegate(obj.get("quotes"), MAX_WIRE_QUOTES_INPUT)?;
+            let quotes = parse_wire_quotes(obj.get("quotes"))?;
             let attachments = parse_wire_attachments(obj.get("attachments"))?;
-            check_empty_array_or_delegate(obj.get("quotedStash"), MAX_WIRE_STASH_INPUT)?;
-            if let Some(bindings) = obj.get("computerBindings") {
-                let map = bindings.as_object().ok_or(INVALID_REQUEST)?;
-                if !map.is_empty() {
-                    return Err(NEEDS_HOST);
-                }
-            }
+            let quoted_stash = parse_wire_quoted_stash(obj.get("quotedStash"))?;
+            let computer_bindings = computer_bindings_for_value(
+                obj.get("computerBindings"),
+                Some(draft),
+                &stash,
+                &quoted_stash,
+                INVALID_REQUEST,
+            )?;
 
             Ok(ParsedRequest::Save {
                 draft: draft.to_owned(),
                 stash,
+                quotes,
                 attachments,
+                quoted_stash,
+                computer_bindings,
             })
         }
         _ => Err(UNSUPPORTED_OP),
     }
+}
+
+fn parse_wire_quotes(value: Option<&Value>) -> Result<Vec<WireDraftQuote>, &'static str> {
+    let Some(val) = value else {
+        return Ok(Vec::new());
+    };
+    let arr = val.as_array().ok_or(INVALID_REQUEST)?;
+    if arr.len() > MAX_WIRE_QUOTES_INPUT {
+        return Err(TEXT_TOO_LONG);
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        out.push(parse_wire_quote(item)?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn parse_wire_quote(raw: &Value) -> Result<WireDraftQuote, &'static str> {
+    let obj = raw.as_object().ok_or(INVALID_REQUEST)?;
+    assert_allowed_keys(
+        obj,
+        &["id", "text", "entryId", "start", "end", "turnNumber"],
+    )?;
+
+    let id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= MAX_QUOTE_ID_LEN
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
+        .ok_or(INVALID_REQUEST)?;
+
+    let text = obj
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or(INVALID_REQUEST)?;
+    if has_forbidden_control(text) {
+        return Err(INVALID_REQUEST);
+    }
+    if text.len() > MAX_WIRE_TEXT_BYTES {
+        return Err(TEXT_TOO_LONG);
+    }
+
+    let entry_id = match obj.get("entryId") {
+        None => None,
+        Some(v) => {
+            let s = v.as_str().ok_or(INVALID_REQUEST)?;
+            if s.is_empty()
+                || s.encode_utf16().count() > MAX_QUOTE_ENTRY_ID_U16
+                || has_forbidden_control(s)
+            {
+                return Err(INVALID_REQUEST);
+            }
+            Some(s.to_owned())
+        }
+    };
+
+    let start = match obj.get("start") {
+        None => None,
+        Some(v) => Some(storage::json_safe_nonneg_u64(v).ok_or(INVALID_REQUEST)?),
+    };
+
+    let end = match obj.get("end") {
+        None => None,
+        Some(v) => Some(storage::json_safe_nonneg_u64(v).ok_or(INVALID_REQUEST)?),
+    };
+
+    let turn_number = match obj.get("turnNumber") {
+        None => None,
+        Some(v) => Some(
+            storage::json_safe_nonneg_u64(v)
+                .filter(|&n| n >= 1)
+                .ok_or(INVALID_REQUEST)?,
+        ),
+    };
+
+    Ok(WireDraftQuote {
+        id: id.to_owned(),
+        text: text.to_owned(),
+        entry_id,
+        start,
+        end,
+        turn_number,
+    })
+}
+
+fn parse_wire_quoted_stash(
+    value: Option<&Value>,
+) -> Result<Vec<WireQuotedStashItem>, &'static str> {
+    let Some(val) = value else {
+        return Ok(Vec::new());
+    };
+    let arr = val.as_array().ok_or(INVALID_REQUEST)?;
+    if arr.len() > MAX_WIRE_STASH_INPUT {
+        return Err(TEXT_TOO_LONG);
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        out.push(parse_wire_quoted_stash_item(item)?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn parse_wire_quoted_stash_item(
+    raw: &Value,
+) -> Result<WireQuotedStashItem, &'static str> {
+    let obj = raw.as_object().ok_or(INVALID_REQUEST)?;
+    assert_allowed_keys(obj, &["text", "quotes"])?;
+
+    let text = obj
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or(INVALID_REQUEST)?;
+    if has_forbidden_control(text) {
+        return Err(INVALID_REQUEST);
+    }
+    if text.len() > MAX_WIRE_TEXT_BYTES {
+        return Err(TEXT_TOO_LONG);
+    }
+
+    let raw_quotes = obj
+        .get("quotes")
+        .and_then(Value::as_array)
+        .ok_or(INVALID_REQUEST)?;
+    if raw_quotes.len() > MAX_WIRE_QUOTES_INPUT {
+        return Err(INVALID_REQUEST);
+    }
+
+    let mut quotes = Vec::with_capacity(raw_quotes.len());
+    for q in raw_quotes {
+        quotes.push(parse_wire_quote(q)?);
+    }
+
+    Ok(WireQuotedStashItem {
+        text: text.to_owned(),
+        quotes,
+    })
+}
+
+fn valid_host_label(value: &str) -> bool {
+    !trim_js(value).is_empty()
+        && value.encode_utf16().count() <= MAX_HOST_LABEL_U16
+        && !value.chars().any(char::is_control)
+}
+
+fn valid_host_binding(marker: &str, host_id: Option<&str>) -> bool {
+    let Some(inner) = marker.strip_prefix("[@").and_then(|s| s.strip_suffix(']')) else {
+        return false;
+    };
+    let count = inner.chars().count();
+    if count == 0
+        || count > MAX_HOST_MARKER_CHARS
+        || inner
+            .chars()
+            .any(|c| matches!(c, '[' | ']') || c.is_control())
+    {
+        return false;
+    }
+    match host_id {
+        None => true,
+        Some(id) => valid_host_label(id) && !id.contains('`') && !sensitive::is_sensitive_text(id),
+    }
+}
+
+pub(crate) fn computer_bindings_for_value(
+    value: Option<&Value>,
+    draft: Option<&str>,
+    stash: &[String],
+    quoted_stash: &[WireQuotedStashItem],
+    error: &'static str,
+) -> Result<Option<ComputerBindings>, &'static str> {
+    let Some(val) = value else {
+        return Ok(None);
+    };
+    let obj = val.as_object().ok_or(error)?;
+    if obj.len() > (MAX_STASH_ITEMS + 1) * HOST_MENTION_LIMIT {
+        return Err(error);
+    }
+    let mut out = BTreeMap::new();
+    for (marker, raw_host_id) in obj {
+        let host_id = match raw_host_id {
+            Value::Null => None,
+            Value::String(s) => Some(s.as_str()),
+            _ => return Err(error),
+        };
+        if !valid_host_binding(marker, host_id) {
+            return Err(error);
+        }
+        if marker_present_in_texts(marker, draft, stash, quoted_stash) {
+            out.insert(marker.clone(), host_id.map(str::to_owned));
+        }
+    }
+    Ok((!out.is_empty()).then_some(out))
+}
+
+fn filter_computer_bindings(
+    bindings: Option<&ComputerBindings>,
+    draft: Option<&str>,
+    stash: &[String],
+    quoted_stash: &[WireQuotedStashItem],
+) -> Option<ComputerBindings> {
+    let map = bindings?;
+    let mut out = BTreeMap::new();
+    for (marker, host_id) in map {
+        if marker_present_in_texts(marker, draft, stash, quoted_stash) {
+            out.insert(marker.clone(), host_id.clone());
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn marker_present_in_texts(
+    marker: &str,
+    draft: Option<&str>,
+    stash: &[String],
+    quoted_stash: &[WireQuotedStashItem],
+) -> bool {
+    draft.is_some_and(|text| text.contains(marker))
+        || stash.iter().any(|text| text.contains(marker))
+        || quoted_stash.iter().any(|item| item.text.contains(marker))
 }
 
 fn parse_wire_attachments(value: Option<&Value>) -> Result<Vec<WireDraftAttachment>, &'static str> {
@@ -626,23 +1028,6 @@ pub(crate) fn parse_wire_attachment(raw: &Value) -> Result<WireDraftAttachment, 
         thumb,
         animated,
     })
-}
-
-fn check_empty_array_or_delegate(
-    value: Option<&Value>,
-    max_len: usize,
-) -> Result<(), &'static str> {
-    let Some(val) = value else {
-        return Ok(());
-    };
-    let arr = val.as_array().ok_or(INVALID_REQUEST)?;
-    if arr.len() > max_len {
-        return Err(TEXT_TOO_LONG);
-    }
-    if !arr.is_empty() {
-        return Err(NEEDS_HOST);
-    }
-    Ok(())
 }
 
 pub(crate) fn assert_allowed_keys(

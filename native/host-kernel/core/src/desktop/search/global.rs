@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use crate::desktop::profile::ProfileLock;
 
 use super::archives::ArchiveSearchState;
-use super::fallback::{ScanBudget, scan_thread_global};
+use super::fallback::scan_thread_global;
 use super::fold::query_words;
 use super::index::{reconcile_with_open_threads, recover_with_open_threads};
 use super::redact::{
@@ -19,23 +19,14 @@ use super::redact::{
     safe_line_with_home,
 };
 use super::state::{
-    ERR_CANCELLED, ERR_NEEDS_HOST, ProfileCatalog, SearchCandidate, SearchIndexDb,
-    SearchIndexProbe, SearchSnippet, check_cancelled, inspect_threads_schema, listed_set,
-    open_threads_db, read_thread_states, validate_profile_root,
+    ERR_CANCELLED, ERR_CONFLICT, ERR_FAILED, ERR_RESTRICTED, ProfileCatalog, SearchCandidate,
+    SearchIndexDb, SearchIndexProbe, SearchSnippet, check_cancelled, inspect_threads_schema,
+    listed_set, open_threads_db, read_thread_states, validate_profile_root,
 };
 
 const HOST_HITS: usize = 100;
 const MAX_HITS: usize = 50;
 const SNIPPET_UNITS: usize = 200;
-
-#[inline]
-fn map_post_mutation_err(err: &'static str, mutated: bool) -> &'static str {
-    if mutated && err == ERR_NEEDS_HOST {
-        "request_failed"
-    } else {
-        err
-    }
-}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_global_search(
@@ -49,7 +40,7 @@ pub(super) fn handle_global_search(
     cancel: Option<&AtomicBool>,
 ) -> Result<Value, &'static str> {
     if include_archived && archive_state.is_none() {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_RESTRICTED);
     }
     check_cancelled(cancel)?;
 
@@ -97,18 +88,18 @@ pub(super) fn handle_global_search(
 
     let catalog = ProfileCatalog::load(profile)?;
     if !catalog.sessions_present {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_FAILED);
     }
 
     let listed = listed_set(sessions);
     for session_id in thread_states.keys() {
         if listed.contains(session_id.as_str()) && !catalog.sessions.contains_key(session_id) {
-            return Err(ERR_NEEDS_HOST);
+            return Err(ERR_CONFLICT);
         }
     }
     if owned.is_some() {
-        // Pre-validate all bot_work visibility before any index write so we never return
-        // `needs_host` after side effects.
+        // Pre-validate all bot_work visibility before any index write so invalid metadata fails
+        // cleanly without modifying search-5.db.
         catalog.validate_bot_work_visibility()?;
     }
 
@@ -175,7 +166,7 @@ pub(super) fn handle_global_search(
                 )?
             };
             mutated = true;
-            SearchIndexDb::open(profile).map_err(|e| map_post_mutation_err(e, mutated))?
+            SearchIndexDb::open(profile)?
         } else {
             ready
         }
@@ -183,14 +174,12 @@ pub(super) fn handle_global_search(
         match probed {
             SearchIndexProbe::Missing => None,
             SearchIndexProbe::Ready(index) => Some(index),
-            SearchIndexProbe::Damaged => return Err(ERR_NEEDS_HOST),
+            SearchIndexProbe::Damaged => return Err(ERR_FAILED),
         }
     };
 
     let index_marks = match index_opt.as_ref() {
-        Some(index) => index
-            .marks()
-            .map_err(|e| map_post_mutation_err(e, mutated))?,
+        Some(index) => index.marks()?,
         None => HashMap::new(),
     };
 
@@ -198,10 +187,7 @@ pub(super) fn handle_global_search(
     let mut stale_ids: HashSet<&str> = HashSet::new();
 
     for (session_id, state) in &thread_states {
-        if !catalog
-            .is_searchable(session_id, include_archived)
-            .map_err(|e| map_post_mutation_err(e, mutated))?
-        {
+        if !catalog.is_searchable(session_id, include_archived)? {
             continue;
         }
         if index_marks.get(session_id).copied() != Some(state.updated_at) {
@@ -233,19 +219,13 @@ pub(super) fn handle_global_search(
                     mutated = true;
                     stale_sessions.clear();
                     stale_ids.clear();
-                    index_opt = SearchIndexDb::open(profile)
-                        .map_err(|e| map_post_mutation_err(e, mutated))?;
+                    index_opt = SearchIndexDb::open(profile)?;
                     let rebuilt_marks = match index_opt.as_ref() {
-                        Some(rebuilt) => rebuilt
-                            .marks()
-                            .map_err(|e| map_post_mutation_err(e, mutated))?,
+                        Some(rebuilt) => rebuilt.marks()?,
                         None => HashMap::new(),
                     };
                     for (session_id, state) in &thread_states {
-                        if !catalog
-                            .is_searchable(session_id, include_archived)
-                            .map_err(|e| map_post_mutation_err(e, mutated))?
-                        {
+                        if !catalog.is_searchable(session_id, include_archived)? {
                             continue;
                         }
                         if rebuilt_marks.get(session_id).copied() != Some(state.updated_at) {
@@ -254,13 +234,11 @@ pub(super) fn handle_global_search(
                         }
                     }
                     match index_opt.as_ref() {
-                        Some(rebuilt) => rebuilt
-                            .find(&words, cancel)
-                            .map_err(|e| map_post_mutation_err(e, mutated))?,
+                        Some(rebuilt) => rebuilt.find(&words, cancel)?,
                         None => Vec::new(),
                     }
                 } else {
-                    return Err(map_post_mutation_err(err, mutated));
+                    return Err(err);
                 }
             }
         };
@@ -270,10 +248,7 @@ pub(super) fn handle_global_search(
             {
                 continue;
             }
-            if catalog
-                .is_searchable(&candidate.session_id, include_archived)
-                .map_err(|e| map_post_mutation_err(e, mutated))?
-            {
+            if catalog.is_searchable(&candidate.session_id, include_archived)? {
                 fresh_candidates.push(candidate);
             }
         }
@@ -282,15 +257,10 @@ pub(super) fn handle_global_search(
     let mut fallback_candidates: Vec<SearchCandidate> = Vec::new();
     let mut snippets: HashMap<String, SearchSnippet> = HashMap::new();
     if !stale_sessions.is_empty() {
-        let conn = threads_conn
-            .as_ref()
-            .ok_or_else(|| map_post_mutation_err(ERR_NEEDS_HOST, mutated))?;
-        let schema = threads_schema
-            .as_ref()
-            .ok_or_else(|| map_post_mutation_err(ERR_NEEDS_HOST, mutated))?;
+        let conn = threads_conn.as_ref().ok_or(ERR_FAILED)?;
+        let schema = threads_schema.as_ref().ok_or(ERR_FAILED)?;
         // Scan newest differing sessions first so we can stop once top `HOST_HITS` cannot change.
         stale_sessions.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-        let mut budget = ScanBudget::for_global();
         for (session_id, updated_at) in stale_sessions {
             check_cancelled(cancel)?;
             let strictly_newer = fresh_candidates
@@ -304,16 +274,8 @@ pub(super) fn handle_global_search(
             if strictly_newer >= HOST_HITS {
                 break;
             }
-            if let Some(found) = scan_thread_global(
-                conn,
-                schema,
-                session_id,
-                updated_at,
-                &words,
-                &mut budget,
-                cancel,
-            )
-            .map_err(|e| map_post_mutation_err(e, mutated))?
+            if let Some(found) =
+                scan_thread_global(conn, schema, session_id, updated_at, &words, cancel)?
             {
                 snippets.insert(found.candidate.session_id.clone(), found.snippet);
                 fallback_candidates.push(found.candidate);
@@ -358,20 +320,13 @@ pub(super) fn handle_global_search(
                     &thread_states,
                     cancel,
                 )?;
-                mutated = true;
-                index_opt =
-                    SearchIndexDb::open(profile).map_err(|e| map_post_mutation_err(e, mutated))?;
+                index_opt = SearchIndexDb::open(profile)?;
                 merged.clear();
                 snippets.clear();
                 if let Some(rebuilt) = index_opt.as_ref() {
-                    for candidate in rebuilt
-                        .find(&words, cancel)
-                        .map_err(|e| map_post_mutation_err(e, mutated))?
-                    {
+                    for candidate in rebuilt.find(&words, cancel)? {
                         if thread_states.contains_key(&candidate.session_id)
-                            && catalog
-                                .is_searchable(&candidate.session_id, include_archived)
-                                .map_err(|e| map_post_mutation_err(e, mutated))?
+                            && catalog.is_searchable(&candidate.session_id, include_archived)?
                         {
                             merged.push(candidate);
                         }
@@ -379,14 +334,10 @@ pub(super) fn handle_global_search(
                     merged.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
                     merged.truncate(HOST_HITS);
                     let rebuilt_picks: Vec<&SearchCandidate> = merged.iter().collect();
-                    snippets.extend(
-                        rebuilt
-                            .snippets(&words[0], &rebuilt_picks, cancel)
-                            .map_err(|e| map_post_mutation_err(e, mutated))?,
-                    );
+                    snippets.extend(rebuilt.snippets(&words[0], &rebuilt_picks, cancel)?);
                 }
             } else {
-                return Err(map_post_mutation_err(err, mutated));
+                return Err(err);
             }
         }
     }
@@ -463,10 +414,9 @@ pub(super) fn handle_global_search(
     response.insert("limited".to_owned(), Value::Bool(limited));
     if include_archived {
         check_cancelled(cancel)?;
-        let state = archive_state.ok_or_else(|| map_post_mutation_err(ERR_NEEDS_HOST, mutated))?;
-        let archives = state
-            .build_archive_hits(Some(&catalog), &words, &archived_picks, &snippets, now_ms)
-            .map_err(|e| map_post_mutation_err(e, mutated))?;
+        let state = archive_state.ok_or(ERR_RESTRICTED)?;
+        let archives =
+            state.build_archive_hits(Some(&catalog), &words, &archived_picks, &snippets, now_ms)?;
         response.insert("archives".to_owned(), archives);
     }
 
@@ -489,7 +439,7 @@ fn empty_search_response(
             "limited": false,
         }));
     }
-    let state = archive_state.ok_or(ERR_NEEDS_HOST)?;
+    let state = archive_state.ok_or(ERR_RESTRICTED)?;
     let empty_snippets = HashMap::new();
     let archives = state.build_archive_hits(catalog, words, &[], &empty_snippets, now_ms)?;
     Ok(json!({

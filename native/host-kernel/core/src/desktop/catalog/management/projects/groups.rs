@@ -7,17 +7,17 @@ pub(super) fn load(store: &Value) -> ResultOf<Vec<Value>> {
     let mut rows = items
         .as_array()
         .filter(|a| a.len() <= 100)
-        .ok_or(HOST)?
+        .ok_or(FAILED)?
         .clone();
     let mut seen = HashSet::new();
     for row in &rows {
-        let id = text(&row["id"], 128).map_err(|_| HOST)?;
+        let id = text(&row["id"], 128).map_err(|_| FAILED)?;
         if id.contains(char::is_whitespace)
             || !seen.insert(id)
             || !row["order"].is_u64()
             || text(&row["name"], 100).is_err()
         {
-            return Err(HOST);
+            return Err(FAILED);
         }
     }
     rows.sort_by_key(|row| row["order"].as_u64());
@@ -40,7 +40,7 @@ pub(super) fn pin_entry(store: &mut Value, path: &str, pinned: bool) -> ResultOf
     let Some(existing) = store.get_mut("pinnedProjectOrder") else {
         return Ok(());
     };
-    let order = existing.as_array_mut().ok_or(HOST)?;
+    let order = existing.as_array_mut().ok_or(FAILED)?;
     if order.is_empty() {
         return Ok(());
     }
@@ -208,7 +208,7 @@ pub(super) fn apply(
             groups.push(json!({"id":id,"name":group_name(&data["name"])?,"order":groups.len()}));
             if let Some(handle) = data.get("handle") {
                 let index = authorize_project(handles, records, handle)?;
-                let rows = store["projects"].as_array_mut().ok_or(HOST)?;
+                let rows = store["projects"].as_array_mut().ok_or(FAILED)?;
                 rows[index]["groupId"] = json!(id);
                 move_project(rows, index, None)?;
             }
@@ -238,7 +238,7 @@ pub(super) fn apply(
                 _ => {
                     fields(data, &["id"])?;
                     groups.remove(position);
-                    for row in store["projects"].as_array_mut().ok_or(HOST)? {
+                    for row in store["projects"].as_array_mut().ok_or(FAILED)? {
                         if row["groupId"] == id {
                             forget(row, "groupId");
                         }
@@ -273,7 +273,7 @@ pub(super) fn apply(
                     .unwrap_or(usize::MAX)
             });
         }
-        _ => return Err(HOST),
+        _ => return Err(UNSUPPORTED),
     }
     for (i, group) in groups.iter_mut().enumerate() {
         group["order"] = json!(i);

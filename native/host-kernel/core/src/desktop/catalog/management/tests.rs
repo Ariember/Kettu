@@ -235,22 +235,25 @@ fn session_edits_project_real_flags_but_keep_private_fields_on_disk() {
 }
 
 #[test]
-fn local_lifecycle_preserves_handles_and_defers_upstream_changes_before_writing() {
+fn local_lifecycle_preserves_handles_and_handles_codex_natively() {
     let mut p = Profile::new();
-    let original = Index::sessions(p.dir.path()).unwrap().original;
-    assert_eq!(
-        p.session(json!({"action":"rename","handle":"b","title":"new"})),
-        Err(HOST)
-    );
-    assert_eq!(
-        p.session(json!({"action":"archive","handle":"b"})),
-        Err(HOST)
-    );
+    let renamed = p
+        .session(json!({"action":"rename","handle":"b","title":"new"}))
+        .unwrap();
+    assert_eq!(renamed["session"]["title"], "new");
+    let archived_b = p.session(json!({"action":"archive","handle":"b"})).unwrap();
+    assert_eq!(archived_b["session"]["archivedAt"], 200);
+    let restored_b = p.session(json!({"action":"restore","handle":"b"})).unwrap();
+    assert_eq!(restored_b["session"]["archivedAt"], Value::Null);
+    let before_invalid = Index::sessions(p.dir.path()).unwrap().original;
     assert_eq!(
         p.session(json!({"action":"markUnread","handle":"bogus","unread":true})),
         Err("not_found")
     );
-    assert_eq!(Index::sessions(p.dir.path()).unwrap().original, original);
+    assert_eq!(
+        Index::sessions(p.dir.path()).unwrap().original,
+        before_invalid
+    );
     assert_eq!(p.session(json!({"action":"list","page":1})), Err(INVALID));
     let archived = p.session(json!({"action":"archive","handle":"a"})).unwrap();
     assert_eq!(archived["session"]["archivedAt"], 200);
@@ -392,7 +395,7 @@ fn folder_change_reads_empty_and_completed_result_and_defers_pending_or_unredact
         })
     );
 
-    // Non-empty error requires TS redactor (`redactBrowseText`).
+    // Non-empty error strings are redacted natively before projection.
     fs::write(
         state.join("project-move-result.json"),
         json!({
@@ -401,31 +404,34 @@ fn folder_change_reads_empty_and_completed_result_and_defers_pending_or_unredact
             "to": to,
             "at": 1_700_000_000_001u64,
             "ok": false,
-            "error": "Could not move C:\\Users\\secret\\file",
+            "error": "Failed with Bearer secret_token_12345678",
         })
         .to_string(),
     )
     .unwrap();
-    assert_eq!(p.project(json!({"action":"folderChange"})), Err(HOST));
+    let redacted = p.project(json!({"action":"folderChange"})).unwrap();
+    assert_eq!(redacted["change"]["last"]["ok"], false);
+    let redacted_msg = redacted["change"]["last"]["error"].as_str().unwrap();
+    assert!(!redacted_msg.contains("secret_token_12345678"));
 
-    // Malformed / unknown-field / relative-path result must fail closed to `needs_host`.
+    // Malformed / unknown-field / relative-path result must fail closed with request_failed.
     for bad in [
         json!({"id":"mv-3","from":"relative/path","to":to,"at":1,"ok":true}),
         json!({"id":"mv-3","from":from,"to":to,"at":1,"ok":true,"unknown":1}),
         json!({"id":"   ","from":from,"to":to,"at":1,"ok":true}),
     ] {
         fs::write(state.join("project-move-result.json"), bad.to_string()).unwrap();
-        assert_eq!(p.project(json!({"action":"folderChange"})), Err(HOST));
+        assert_eq!(p.project(json!({"action":"folderChange"})), Err(FAILED));
     }
     fs::remove_file(state.join("project-move-result.json")).unwrap();
 
-    // Pending move request or journal directory defers to Node.
+    // Pending move request or journal directory returns conflict.
     fs::write(state.join("project-move-request.json"), "{}").unwrap();
-    assert_eq!(p.project(json!({"action":"folderChange"})), Err(HOST));
+    assert_eq!(p.project(json!({"action":"folderChange"})), Err("conflict"));
     fs::remove_file(state.join("project-move-request.json")).unwrap();
 
     fs::create_dir(state.join("project-move")).unwrap();
-    assert_eq!(p.project(json!({"action":"folderChange"})), Err(HOST));
+    assert_eq!(p.project(json!({"action":"folderChange"})), Err("conflict"));
     fs::remove_dir(state.join("project-move")).unwrap();
 
     assert_eq!(
@@ -629,7 +635,7 @@ fn read_control_state_defers_on_limits_skipped_config_and_busy_or_corrupt_storag
             .is_ok()
     );
 
-    // Active reached limit in state/agents.json must delegate to Node.
+    // Active reached limit in state/agents.json projects limitNotice natively.
     fs::write(
         state.join("agents.json"),
         json!({
@@ -650,10 +656,18 @@ fn read_control_state_defers_on_limits_skipped_config_and_busy_or_corrupt_storag
         .to_string(),
     )
     .unwrap();
+    let limited = p
+        .session(json!({"action":"readControlState","handle":"a"}))
+        .unwrap();
+    // The agent limit state "reached" maps to a stopped notice in the desktop wire contract.
+    assert_eq!(limited["state"]["limitNotice"]["kind"], "stopped");
+    assert_eq!(limited["state"]["limitNotice"]["agentId"], "antigravity");
     assert_eq!(
-        p.session(json!({"action":"readControlState","handle":"a"})),
-        Err(HOST)
+        limited["state"]["limitNotice"]["resetsAt"].as_i64(),
+        Some(999)
     );
+    assert_eq!(limited["state"]["limitNotice"]["canSwitch"], false);
+    assert_eq!(limited["state"]["limitNotice"]["window"], "five_hour");
 
     // When officialDisabled is true in agent-providers.json, official limits are ignored.
     fs::write(
@@ -670,14 +684,14 @@ fn read_control_state_defers_on_limits_skipped_config_and_busy_or_corrupt_storag
         .to_string(),
     )
     .unwrap();
-    assert!(
-        p.session(json!({"action":"readControlState","handle":"a"}))
-            .is_ok()
-    );
+    let unlimited = p
+        .session(json!({"action":"readControlState","handle":"a"}))
+        .unwrap();
+    assert_eq!(unlimited["state"]["limitNotice"], Value::Null);
     fs::remove_file(state.join("agent-providers.json")).unwrap();
     fs::remove_file(state.join("agents.json")).unwrap();
 
-    // Skipped project MCP config for this folder defers to Node; unrelated folder does not.
+    // Skipped project MCP config for this folder projects mcpCount natively; unrelated folder stays null.
     let other_folder = p.dir.path().join("unrelated");
     fs::write(
         state.join("project-mcp.json"),
@@ -692,10 +706,10 @@ fn read_control_state_defers_on_limits_skipped_config_and_busy_or_corrupt_storag
         .to_string(),
     )
     .unwrap();
-    assert!(
-        p.session(json!({"action":"readControlState","handle":"a"}))
-            .is_ok()
-    );
+    let unrelated = p
+        .session(json!({"action":"readControlState","handle":"a"}))
+        .unwrap();
+    assert_eq!(unrelated["state"]["projectConfigSkipped"], Value::Null);
 
     fs::write(
         state.join("project-mcp.json"),
@@ -710,13 +724,16 @@ fn read_control_state_defers_on_limits_skipped_config_and_busy_or_corrupt_storag
         .to_string(),
     )
     .unwrap();
+    let skipped_mcp = p
+        .session(json!({"action":"readControlState","handle":"a"}))
+        .unwrap();
     assert_eq!(
-        p.session(json!({"action":"readControlState","handle":"a"})),
-        Err(HOST)
+        skipped_mcp["state"]["projectConfigSkipped"],
+        json!({"settings": false, "mcpCount": 1, "instructions": false})
     );
     fs::remove_file(state.join("project-mcp.json")).unwrap();
 
-    // Skipped project hooks for this folder defers to Node.
+    // Skipped project hooks for this folder projects settings: true natively.
     fs::write(
         state.join("project-hooks.json"),
         json!({
@@ -730,13 +747,16 @@ fn read_control_state_defers_on_limits_skipped_config_and_busy_or_corrupt_storag
         .to_string(),
     )
     .unwrap();
+    let skipped_hooks = p
+        .session(json!({"action":"readControlState","handle":"a"}))
+        .unwrap();
     assert_eq!(
-        p.session(json!({"action":"readControlState","handle":"a"})),
-        Err(HOST)
+        skipped_hooks["state"]["projectConfigSkipped"],
+        json!({"settings": true, "mcpCount": 0, "instructions": false})
     );
     fs::remove_file(state.join("project-hooks.json")).unwrap();
 
-    // Non-empty running-sessions.json defers to Node.
+    // Non-empty running-sessions.json returns session_busy.
     fs::write(
         state.join("running-sessions.json"),
         json!({"version": 1, "sessions": [{"id": "antigravity"}]}).to_string(),
@@ -744,21 +764,21 @@ fn read_control_state_defers_on_limits_skipped_config_and_busy_or_corrupt_storag
     .unwrap();
     assert_eq!(
         p.session(json!({"action":"readControlState","handle":"a"})),
-        Err(HOST)
+        Err("session_busy")
     );
     fs::remove_file(state.join("running-sessions.json")).unwrap();
 
-    // Quota-limit lastTurn without custom provider defers to Node.
+    // Quota-limit lastTurn without custom provider projects limitNotice natively.
     let mut sessions_index = Index::sessions(p.dir.path()).unwrap();
     sessions_index.value["sessions"][0]["lastTurn"] =
         json!({"reason": "failed", "failureReason": "usage_limit", "endedAt": 50});
     sessions_index.save().unwrap();
-    assert_eq!(
-        p.session(json!({"action":"readControlState","handle":"a"})),
-        Err(HOST)
-    );
+    let quota_ctrl = p
+        .session(json!({"action":"readControlState","handle":"a"}))
+        .unwrap();
+    assert_eq!(quota_ctrl["state"]["limitNotice"]["kind"], "stopped");
 
-    // Unsupported threads.db schema version defers to Node.
+    // Older compatible threads.db schema version (19) reads cleanly; newer (21) fails closed.
     let mut sessions_index = Index::sessions(p.dir.path()).unwrap();
     sessions_index.value["sessions"][0]
         .as_object_mut()
@@ -766,9 +786,15 @@ fn read_control_state_defers_on_limits_skipped_config_and_busy_or_corrupt_storag
         .remove("lastTurn");
     sessions_index.save().unwrap();
     create_threads_db(p.dir.path(), 19, &[], &[]);
+    assert!(
+        p.session(json!({"action":"readControlState","handle":"a"}))
+            .is_ok()
+    );
+    fs::remove_file(state.join("threads.db")).unwrap();
+    create_threads_db(p.dir.path(), 21, &[], &[]);
     assert_eq!(
         p.session(json!({"action":"readControlState","handle":"a"})),
-        Err(HOST)
+        Err(FAILED)
     );
 }
 
@@ -974,32 +1000,25 @@ fn multi_root_project_and_session_indices_protect_activity_archiving_and_restore
     let listed = p.project(json!({"action":"list"})).unwrap();
     assert_eq!(listed["projects"][0]["lastActivityAt"], 750);
 
-    // 2. archiveCheck / archive detects active session in extra folder (even case-varied on Windows)
-    //    and defers to Node instead of archiving a busy multi-root project.
-    assert_eq!(
-        p.project(json!({"action":"archiveCheck","handle":"p"})),
-        Err(HOST)
-    );
-    assert_eq!(
-        p.project(json!({"action":"archive","handle":"p"})),
-        Err(HOST)
-    );
+    // 2. archiveCheck reports active extra-folder session (even case-varied on Windows).
+    let check = p
+        .project(json!({"action":"archiveCheck","handle":"p"}))
+        .unwrap();
+    assert_eq!(check["activeSessions"], 1);
+    assert_eq!(check["needsConfirm"], true);
 
-    // 3. Restoring an archived multi-root extra-folder session defers to Node without writing sessions.json.
+    // 3. Restoring an archived multi-root extra-folder session succeeds natively and resolves primary project.
     let archived_page = p.session(json!({"action":"list","page":0})).unwrap();
     let multi_handle = archived_page["sessions"][0]["handle"]
         .as_str()
         .unwrap()
         .to_owned();
-    let before_sessions = Index::sessions(p.dir.path()).unwrap().original;
-    assert_eq!(
-        p.session(json!({"action":"restore","handle":multi_handle})),
-        Err(HOST)
-    );
-    assert_eq!(
-        Index::sessions(p.dir.path()).unwrap().original,
-        before_sessions
-    );
+    let restored = p
+        .session(json!({"action":"restore","handle":multi_handle}))
+        .unwrap();
+    assert_eq!(restored["project"]["handle"], "p");
+    assert_eq!(restored["projectFailed"], false);
+    assert_eq!(restored["session"]["archivedAt"], Value::Null);
 
     // 4. Removing the extra folder via projects.update prunes its absolute rememberedRepository
     //    while keeping relative ones intact.
@@ -1011,15 +1030,19 @@ fn multi_root_project_and_session_indices_protect_activity_archiving_and_restore
         saved["projects"][0]["rememberedRepositories"],
         json!(["local-sub"])
     );
+
+    // 5. projects.archive cascades archiving active owned sessions natively.
+    let archived = p.project(json!({"action":"archive","handle":"p"})).unwrap();
+    assert_eq!(archived["archivedPath"], json!(primary));
 }
 
 #[test]
-fn read_control_state_defers_on_unsettled_or_malformed_project_hooks_and_any_head_worktree() {
+fn read_control_state_projects_project_hooks_and_any_head_worktree_and_rejects_corrupt_state() {
     let mut p = Profile::new();
     let state = p.dir.path().join("state");
     let folder = p.dir.path().join("project");
 
-    // 1. Unsettled project_hooks (`decision: null`) in plain JSON must return `needs_host`.
+    // 1. Unsettled project_hooks (`decision: null`) in plain JSON projects pendingHooks natively.
     let unsettled_hook = json!({
         "id": "h-pending",
         "kind": "project_hooks",
@@ -1033,12 +1056,15 @@ fn read_control_state_defers_on_unsettled_or_malformed_project_hooks_and_any_hea
         &[("antigravity", "antigravity", "upstream", 1)],
         &[("antigravity", 0, 0, "project_hooks", &unsettled_hook, None)],
     );
+    let plain_hooks = p
+        .session(json!({"action":"readControlState","handle":"a"}))
+        .unwrap();
     assert_eq!(
-        p.session(json!({"action":"readControlState","handle":"a"})),
-        Err(HOST)
+        plain_hooks["state"]["pendingHooks"],
+        json!([{"entryId": "h-pending", "harness": "claude-code"}])
     );
 
-    // 2. Unsettled project_hooks stored in zstd column must also return `needs_host`.
+    // 2. Unsettled project_hooks stored in zstd column also projects pendingHooks natively.
     let unsettled_zstd = zstd::stream::encode_all(unsettled_hook.as_bytes(), 1).unwrap();
     fs::remove_file(state.join("threads.db")).unwrap();
     create_threads_db(
@@ -1054,12 +1080,15 @@ fn read_control_state_defers_on_unsettled_or_malformed_project_hooks_and_any_hea
             Some(&unsettled_zstd),
         )],
     );
+    let zstd_hooks = p
+        .session(json!({"action":"readControlState","handle":"a"}))
+        .unwrap();
     assert_eq!(
-        p.session(json!({"action":"readControlState","handle":"a"})),
-        Err(HOST)
+        zstd_hooks["state"]["pendingHooks"],
+        json!([{"entryId": "h-pending", "harness": "claude-code"}])
     );
 
-    // 3. Unrecognized project_hooks decision fails closed to `needs_host`.
+    // 3. Unrecognized project_hooks decision fails closed with request_failed.
     let bad_hook = json!({
         "id": "h-bad",
         "kind": "project_hooks",
@@ -1076,7 +1105,7 @@ fn read_control_state_defers_on_unsettled_or_malformed_project_hooks_and_any_hea
     );
     assert_eq!(
         p.session(json!({"action":"readControlState","handle":"a"})),
-        Err(HOST)
+        Err(FAILED)
     );
 
     // 4. Settled project_hooks (`decision: "use"`) succeeds locally with `pendingHooks: []`.
@@ -1099,15 +1128,15 @@ fn read_control_state_defers_on_unsettled_or_malformed_project_hooks_and_any_hea
         .unwrap();
     assert_eq!(ok["state"]["pendingHooks"], json!([]));
 
-    // 5. Corrupt state/folder-questions.json fails closed to `needs_host`.
+    // 5. Corrupt state/folder-questions.json fails closed with request_failed.
     fs::write(state.join("folder-questions.json"), "{bad").unwrap();
     assert_eq!(
         p.session(json!({"action":"readControlState","handle":"a"})),
-        Err(HOST)
+        Err(FAILED)
     );
     fs::remove_file(state.join("folder-questions.json")).unwrap();
 
-    // 6. Removed-branch worktree with mismatched thread head defers to `needs_host` (`anyHead`).
+    // 6. Removed-branch worktree with mismatched thread head reads entries via anyHead fallback.
     fs::remove_file(state.join("threads.db")).unwrap();
     create_threads_db(
         p.dir.path(),
@@ -1123,9 +1152,12 @@ fn read_control_state_defers_on_unsettled_or_malformed_project_hooks_and_any_hea
         "removed": "branch"
     });
     sessions_index.save().unwrap();
+    let any_head = p
+        .session(json!({"action":"readControlState","handle":"a"}))
+        .unwrap();
     assert_eq!(
-        p.session(json!({"action":"readControlState","handle":"a"})),
-        Err(HOST)
+        any_head["state"]["pendingHooks"],
+        json!([{"entryId": "h-pending", "harness": "claude-code"}])
     );
 
     // 7. Subagent under an unlisted routine parent is restricted.
@@ -1175,13 +1207,25 @@ fn read_control_state_defers_on_unsettled_or_malformed_project_hooks_and_any_hea
 }
 
 #[test]
-fn archive_defers_before_writing_when_session_or_project_has_drafts_or_pending_state() {
+fn archive_purges_drafts_and_rejects_corrupt_or_pending_state_before_writing() {
     let mut p = Profile::new();
     let state = p.dir.path().join("state");
     let drafts_path = p.dir.path().join("composer-drafts.json");
     let original_sessions = Index::sessions(p.dir.path()).unwrap().original;
 
-    // 1. Plain-text draft for the target session defers `sessions.archive` before writing.
+    // 1. Corrupt draft store fails closed before writing sessions.json.
+    fs::write(&drafts_path, "{corrupt").unwrap();
+    assert_eq!(
+        p.session(json!({"action":"archive","handle":"a"})),
+        Err(FAILED)
+    );
+    assert_eq!(
+        Index::sessions(p.dir.path()).unwrap().original,
+        original_sessions
+    );
+    assert!(p.manager.archived_session("a").is_none());
+
+    // 2. Valid drafts store with entries for both sessions.
     fs::write(
         &drafts_path,
         json!({
@@ -1191,54 +1235,7 @@ fn archive_defers_before_writing_when_session_or_project_has_drafts_or_pending_s
                     "draft": "unsent prompt",
                     "stash": [],
                     "updatedAt": 150
-                }
-            }
-        })
-        .to_string(),
-    )
-    .unwrap();
-    assert_eq!(
-        p.session(json!({"action":"archive","handle":"a"})),
-        Err(HOST)
-    );
-    assert_eq!(
-        Index::sessions(p.dir.path()).unwrap().original,
-        original_sessions
-    );
-    assert!(p.manager.archived_session("a").is_none());
-
-    // 2. Rich draft store (e.g. attachments) or corrupt draft store defers before writing.
-    fs::write(
-        &drafts_path,
-        json!({
-            "version": 1,
-            "sessions": {
-                "other-session": {
-                    "draft": "hello",
-                    "stash": [],
-                    "attachments": [{"id": "att-1"}],
-                    "updatedAt": 150
-                }
-            }
-        })
-        .to_string(),
-    )
-    .unwrap();
-    assert_eq!(
-        p.session(json!({"action":"archive","handle":"a"})),
-        Err(HOST)
-    );
-    assert_eq!(
-        Index::sessions(p.dir.path()).unwrap().original,
-        original_sessions
-    );
-
-    // 3. Plain-text draft belonging only to a different session does not block `antigravity`.
-    fs::write(
-        &drafts_path,
-        json!({
-            "version": 1,
-            "sessions": {
+                },
                 "codex": {
                     "draft": "other draft",
                     "stash": [],
@@ -1250,7 +1247,7 @@ fn archive_defers_before_writing_when_session_or_project_has_drafts_or_pending_s
     )
     .unwrap();
 
-    // 4. Pending folder question for this session blocks archive before writing.
+    // 3. Pending folder question for this session blocks archive with session_busy before writing.
     fs::write(
         state.join("folder-questions.json"),
         json!({
@@ -1270,7 +1267,7 @@ fn archive_defers_before_writing_when_session_or_project_has_drafts_or_pending_s
     .unwrap();
     assert_eq!(
         p.session(json!({"action":"archive","handle":"a"})),
-        Err(HOST)
+        Err("session_busy")
     );
     assert_eq!(
         Index::sessions(p.dir.path()).unwrap().original,
@@ -1278,61 +1275,63 @@ fn archive_defers_before_writing_when_session_or_project_has_drafts_or_pending_s
     );
     fs::remove_file(state.join("folder-questions.json")).unwrap();
 
-    // 5. `draftedOn` on the session record also defers before writing.
-    let mut with_drafted_on = Index::sessions(p.dir.path()).unwrap();
-    with_drafted_on.value["sessions"][0]["draftedOn"] = json!(["local"]);
-    with_drafted_on.save().unwrap();
-    let before_drafted = Index::sessions(p.dir.path()).unwrap().original;
-    assert_eq!(
-        p.session(json!({"action":"archive","handle":"a"})),
-        Err(HOST)
-    );
-    assert_eq!(
-        Index::sessions(p.dir.path()).unwrap().original,
-        before_drafted
-    );
-    let mut cleaned = Index::sessions(p.dir.path()).unwrap();
-    cleaned.value["sessions"][0]
-        .as_object_mut()
-        .unwrap()
-        .remove("draftedOn");
-    cleaned.save().unwrap();
-
-    // 6. Pending `project-move-request.json` defers session and project writes.
+    // 4. Pending `project-move-request.json` rejects session and project writes with conflict.
     fs::write(state.join("project-move-request.json"), "{}").unwrap();
     assert_eq!(
         p.session(json!({"action":"archive","handle":"a"})),
-        Err(HOST)
+        Err("conflict")
     );
     assert_eq!(
         p.project(json!({"action":"archiveCheck","handle":"p"})),
-        Err(HOST)
+        Err("conflict")
     );
     fs::remove_file(state.join("project-move-request.json")).unwrap();
 
-    // 7. Archiving `antigravity` now succeeds locally (draft belongs only to `codex`).
+    // 5. Archiving `antigravity` with `draftedOn` and a draft succeeds locally, clears draftedOn,
+    //    and purges its draft while preserving `codex`'s draft.
+    let mut with_drafted_on = Index::sessions(p.dir.path()).unwrap();
+    with_drafted_on.value["sessions"][0]["draftedOn"] = json!(["local"]);
+    with_drafted_on.save().unwrap();
     assert!(p.session(json!({"action":"archive","handle":"a"})).is_ok());
+    assert!(Index::sessions(p.dir.path()).unwrap().value["sessions"][0]["draftedOn"].is_null());
+    assert!(!crate::desktop::drafts::has_session_draft(p.dir.path(), "antigravity").unwrap());
+    assert!(crate::desktop::drafts::has_session_draft(p.dir.path(), "codex").unwrap());
 
-    // 8. `projects.archive` defers before writing when an archived session of the project
-    //    still has a persisted draft (`codex` has a draft in `composer-drafts.json`).
+    // 6. `projects.archive` fails closed on corrupt drafts before writing projects.json.
     let mut all_archived = Index::sessions(p.dir.path()).unwrap();
     for row in all_archived.value["sessions"].as_array_mut().unwrap() {
         row["archivedAt"] = json!(200);
     }
     all_archived.save().unwrap();
     let projects_before = Index::projects(p.dir.path()).unwrap().original;
+    fs::write(&drafts_path, "{corrupt").unwrap();
     assert_eq!(
         p.project(json!({"action":"archive","handle":"p"})),
-        Err(HOST)
+        Err(FAILED)
     );
     assert_eq!(
         Index::projects(p.dir.path()).unwrap().original,
         projects_before
     );
 
-    // Removing the draft lets `projects.archive` commit cleanly in Rust.
-    fs::remove_file(&drafts_path).unwrap();
+    // 7. Restoring a valid drafts store lets `projects.archive` commit and purge `codex`'s draft.
+    fs::write(
+        &drafts_path,
+        json!({
+            "version": 1,
+            "sessions": {
+                "codex": {
+                    "draft": "other draft",
+                    "stash": [],
+                    "updatedAt": 150
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
     assert!(p.project(json!({"action":"archive","handle":"p"})).is_ok());
+    assert!(!crate::desktop::drafts::has_session_draft(p.dir.path(), "codex").unwrap());
 }
 
 #[test]
@@ -1429,17 +1428,17 @@ fn authorization_and_privacy_boundaries_for_links_parents_inspect_and_extra_fold
     let extra = p.dir.path().join("extra");
     fs::create_dir(&extra).unwrap();
 
-    // 1. Opening an existing active project's extra folder without `asNew` defers to Node.
+    // 1. Opening an existing active project's extra folder without `asNew` resolves the owning project.
     p.project(json!({"action":"update","handle":"p","folders":[extra]}))
         .unwrap();
-    assert_eq!(
-        p.project(json!({"action":"checkOpen","path":extra})),
-        Err(HOST)
-    );
-    assert_eq!(
-        p.project(json!({"action":"addProject","path":extra})),
-        Err(HOST)
-    );
+    let check_open = p
+        .project(json!({"action":"checkOpen","path":extra}))
+        .unwrap();
+    assert_eq!(check_open["lost"], Value::Null);
+    let added_extra = p
+        .project(json!({"action":"addProject","path":extra}))
+        .unwrap();
+    assert_eq!(added_extra["project"]["handle"], "p");
 
     // 2. Parent/child, subagent openLinked, archived child restore, and inspectArchive boundaries.
     fs::write(
@@ -1556,28 +1555,44 @@ fn authorization_and_privacy_boundaries_for_links_parents_inspect_and_extra_fold
         .unwrap();
     assert!(child_row.get("parentId").is_none());
 
-    // `openLinked` on an active linkable subagent defers to `needs_host` instead of `operation_restricted`.
-    assert_eq!(
-        p.session(json!({"action":"openLinked","sessionId":"sub-active"})),
-        Err(HOST)
-    );
+    // `openLinked` on an active linkable subagent succeeds natively.
+    let linked = p
+        .session(json!({"action":"openLinked","sessionId":"sub-active"}))
+        .unwrap();
+    assert_eq!(linked["action"], "openLinked");
+    assert_eq!(linked["session"]["id"], "sub-active");
+    assert_eq!(linked["session"]["handle"], "hs");
 
-    // `inspectArchive` defers to `needs_host` for a subagent handle or a session with queued work.
+    // `inspectArchive` rejects a subagent handle and reports queued work natively.
     assert_eq!(
         p.session(json!({"action":"inspectArchive","handles":["hs"]})),
-        Err(HOST)
+        Err(RESTRICTED)
     );
+    let inspected_q = p
+        .session(json!({"action":"inspectArchive","handles":["hq"]}))
+        .unwrap();
     assert_eq!(
-        p.session(json!({"action":"inspectArchive","handles":["hq"]})),
-        Err(HOST)
+        inspected_q["runningWork"]["items"],
+        json!([{"handle":"hq"}])
     );
 
-    // `restore` for an archived child under an archived parent defers to `needs_host` (ancestor restore).
+    // `restore` for an archived child under an archived parent restores the ancestor chain natively
+    // even when threads.db is absent.
     let mut seeded: Value = serde_json::to_value(&p.manager).unwrap();
     seeded["archivedSessions"]["nested-archived"] = json!([130, "h-nested"]);
     p.manager = serde_json::from_value(seeded).unwrap();
-    assert_eq!(
-        p.session(json!({"action":"restore","handle":"h-nested"})),
-        Err(HOST)
-    );
+    let restored_nested = p
+        .session(json!({"action":"restore","handle":"h-nested"}))
+        .unwrap();
+    assert_eq!(restored_nested["session"]["id"], "nested-archived");
+    assert_eq!(restored_nested["session"]["archivedAt"], Value::Null);
+    assert_eq!(restored_nested["session"]["parentId"], "parent-archived");
+    let after_restore = Index::sessions(p.dir.path()).unwrap().value;
+    let parent_row = after_restore["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "parent-archived")
+        .unwrap();
+    assert!(parent_row.get("archivedAt").is_none());
 }

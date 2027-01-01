@@ -19,7 +19,9 @@ use crate::count_match_byte_spans;
 use super::fold::build_snippet;
 use super::session::title_without_ahead;
 
-pub(super) const ERR_NEEDS_HOST: &str = "needs_host";
+pub(super) const ERR_FAILED: &str = "request_failed";
+pub(super) const ERR_RESTRICTED: &str = "operation_restricted";
+pub(super) const ERR_CONFLICT: &str = "conflict";
 pub(super) const ERR_CANCELLED: &str = "cancelled";
 pub(super) const SEARCH_INDEX_FILE: &str = "search-5.db";
 pub(super) const INDEX_FORMAT: &str = "5";
@@ -28,7 +30,7 @@ pub(super) const MAX_MATCH_SPANS: usize = 2_000;
 const MAX_PROJECT_FOLDERS: usize = 64;
 const TRIGRAM_MIN_CHARS: usize = 3;
 const MAX_JSON_BYTES: usize = 32 * 1024 * 1024;
-const MAX_SMALL_JSON_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const MAX_SMALL_JSON_BYTES: usize = 4 * 1024 * 1024;
 const SQLITE_BUSY_TIMEOUT_MS: u64 = 250;
 const THREAD_DB_SCHEMA_VERSION: i64 = 20;
 const BOT_CONFIG_MAX_VERSION: u64 = 1;
@@ -61,25 +63,25 @@ pub(super) fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
 
 pub(super) fn validate_profile_root(profile: &Path) -> Result<bool, &'static str> {
     if profile.as_os_str().is_empty() {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_RESTRICTED);
     }
     if profile.to_str().is_some_and(|s| s.contains('\0')) {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_RESTRICTED);
     }
     for comp in profile.components() {
         if matches!(comp, Component::ParentDir) {
-            return Err(ERR_NEEDS_HOST);
+            return Err(ERR_RESTRICTED);
         }
     }
     match fs::symlink_metadata(profile) {
         Ok(meta) => {
             if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-                return Err(ERR_NEEDS_HOST);
+                return Err(ERR_RESTRICTED);
             }
             Ok(true)
         }
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(ERR_NEEDS_HOST),
+        Err(_) => Err(ERR_FAILED),
     }
 }
 
@@ -88,7 +90,7 @@ pub(super) fn probe_rel_entry(
     segments: &[&str],
 ) -> Result<Option<(PathBuf, fs::Metadata)>, &'static str> {
     if segments.is_empty() {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_RESTRICTED);
     }
     let mut current = profile.to_path_buf();
     for (idx, seg) in segments.iter().enumerate() {
@@ -99,24 +101,24 @@ pub(super) fn probe_rel_entry(
             || seg.contains('\\')
             || seg.contains('\0')
         {
-            return Err(ERR_NEEDS_HOST);
+            return Err(ERR_RESTRICTED);
         }
         current.push(seg);
         let is_last = idx + 1 == segments.len();
         match fs::symlink_metadata(&current) {
             Ok(meta) => {
                 if is_symlink_or_reparse(&meta) {
-                    return Err(ERR_NEEDS_HOST);
+                    return Err(ERR_RESTRICTED);
                 }
                 if is_last {
                     return Ok(Some((current, meta)));
                 }
                 if !meta.is_dir() {
-                    return Err(ERR_NEEDS_HOST);
+                    return Err(ERR_RESTRICTED);
                 }
             }
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(ERR_NEEDS_HOST),
+            Err(_) => return Err(ERR_FAILED),
         }
     }
     Ok(None)
@@ -124,7 +126,7 @@ pub(super) fn probe_rel_entry(
 
 fn open_safe_regular_file(path: &Path, lstat_meta: &fs::Metadata) -> Result<File, &'static str> {
     if is_symlink_or_reparse(lstat_meta) || !lstat_meta.is_file() {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_RESTRICTED);
     }
     let mut opts = OpenOptions::new();
     opts.read(true);
@@ -134,16 +136,16 @@ fn open_safe_regular_file(path: &Path, lstat_meta: &fs::Metadata) -> Result<File
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let file = opts.open(path).map_err(|_| ERR_NEEDS_HOST)?;
-    let opened_meta = file.metadata().map_err(|_| ERR_NEEDS_HOST)?;
+    let file = opts.open(path).map_err(|_| ERR_FAILED)?;
+    let opened_meta = file.metadata().map_err(|_| ERR_FAILED)?;
     if is_symlink_or_reparse(&opened_meta) || !opened_meta.is_file() {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_RESTRICTED);
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if opened_meta.dev() != lstat_meta.dev() || opened_meta.ino() != lstat_meta.ino() {
-            return Err(ERR_NEEDS_HOST);
+            return Err(ERR_RESTRICTED);
         }
     }
     Ok(file)
@@ -157,18 +159,21 @@ pub(super) fn read_safe_json(
     let Some((path, meta)) = probe_rel_entry(profile, segments)? else {
         return Ok(None);
     };
-    if !meta.is_file() || meta.len() > max_bytes as u64 {
-        return Err(ERR_NEEDS_HOST);
+    if !meta.is_file() {
+        return Err(ERR_RESTRICTED);
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(ERR_FAILED);
     }
     let file = open_safe_regular_file(&path, &meta)?;
     let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
     file.take((max_bytes as u64) + 1)
         .read_to_end(&mut buf)
-        .map_err(|_| ERR_NEEDS_HOST)?;
+        .map_err(|_| ERR_FAILED)?;
     if buf.len() > max_bytes {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_FAILED);
     }
-    let value: Value = serde_json::from_slice(&buf).map_err(|_| ERR_NEEDS_HOST)?;
+    let value: Value = serde_json::from_slice(&buf).map_err(|_| ERR_FAILED)?;
     Ok(Some(value))
 }
 
@@ -180,14 +185,30 @@ pub(super) fn open_readonly_db(
         return Ok(None);
     };
     if !meta.is_file() {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_RESTRICTED);
     }
-    // Verify the file handle is not a reparse point / symlink swap before handing to SQLite.
+    // Verify the file handle and SQLite sidecars are not symlinks or reparse points.
     let guard = open_safe_regular_file(&path, &meta)?;
     drop(guard);
-    let conn = super::super::read_database(&path)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut side = path.as_os_str().to_owned();
+        side.push(suffix);
+        match fs::symlink_metadata(&side) {
+            Ok(side_meta) => {
+                if is_symlink_or_reparse(&side_meta) || !side_meta.is_file() {
+                    return Err(ERR_RESTRICTED);
+                }
+                if suffix == "-journal" && side_meta.len() > 0 {
+                    return Err(ERR_FAILED);
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(_) => return Err(ERR_FAILED),
+        }
+    }
+    let conn = super::super::read_database(&path).map_err(|_| ERR_FAILED)?;
     conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))
-        .map_err(|_| ERR_NEEDS_HOST)?;
+        .map_err(|_| ERR_FAILED)?;
     Ok(Some(conn))
 }
 
@@ -353,25 +374,25 @@ fn is_safe_bot_segment(bot_id: &str) -> bool {
 
 fn load_bot_show_work_in_projects(profile: &Path, bot_id: &str) -> Result<bool, &'static str> {
     if !is_safe_bot_segment(bot_id) {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_RESTRICTED);
     }
     let Some(raw) = read_safe_json(profile, &["bots", bot_id, "bot.json"], MAX_SMALL_JSON_BYTES)?
     else {
         return Ok(false);
     };
-    let obj = raw.as_object().ok_or(ERR_NEEDS_HOST)?;
+    let obj = raw.as_object().ok_or(ERR_FAILED)?;
     if obj.get("id").and_then(Value::as_str) != Some(bot_id) {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_FAILED);
     }
     if let Some(ver) = obj.get("version")
         && json_safe_nonneg_u64(ver).is_none_or(|v| v > BOT_CONFIG_MAX_VERSION)
     {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_FAILED);
     }
     match obj.get("showWorkInProjects") {
         None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(false),
         Some(Value::Bool(true)) => Ok(true),
-        Some(_) => Err(ERR_NEEDS_HOST),
+        Some(_) => Err(ERR_FAILED),
     }
 }
 
@@ -508,11 +529,11 @@ impl ProfileCatalog {
         if let Some(raw_settings) =
             read_safe_json(profile, &["settings.json"], MAX_SMALL_JSON_BYTES)?
         {
-            let obj = raw_settings.as_object().ok_or(ERR_NEEDS_HOST)?;
+            let obj = raw_settings.as_object().ok_or(ERR_FAILED)?;
             if let Some(v) = obj.get("version")
                 && json_safe_nonneg_u64(v).is_none_or(|ver| ver > 1)
             {
-                return Err(ERR_NEEDS_HOST);
+                return Err(ERR_FAILED);
             }
             if let Some(general) = obj.get("general").and_then(Value::as_object)
                 && let Some(root) = general.get("scratchRoot").and_then(Value::as_str)
@@ -546,20 +567,20 @@ impl ProfileCatalog {
         if let Some(raw_projects) =
             read_safe_json(profile, &["state", "projects.json"], MAX_JSON_BYTES)?
         {
-            let obj = raw_projects.as_object().ok_or(ERR_NEEDS_HOST)?;
+            let obj = raw_projects.as_object().ok_or(ERR_FAILED)?;
             if obj.get("version").and_then(json_safe_nonneg_u64) != Some(1) {
-                return Err(ERR_NEEDS_HOST);
+                return Err(ERR_FAILED);
             }
             let list = obj
                 .get("projects")
                 .and_then(Value::as_array)
-                .ok_or(ERR_NEEDS_HOST)?;
+                .ok_or(ERR_FAILED)?;
             for item in list {
                 let Some(rec) = item.as_object() else {
-                    return Err(ERR_NEEDS_HOST);
+                    return Err(ERR_FAILED);
                 };
                 let Some(p) = rec.get("path").and_then(Value::as_str) else {
-                    return Err(ERR_NEEDS_HOST);
+                    return Err(ERR_FAILED);
                 };
                 let name = rec
                     .get("name")
@@ -608,27 +629,27 @@ impl ProfileCatalog {
             read_safe_json(profile, &["state", "sessions.json"], MAX_JSON_BYTES)?
         {
             sessions_present = true;
-            let obj = raw_sessions.as_object().ok_or(ERR_NEEDS_HOST)?;
+            let obj = raw_sessions.as_object().ok_or(ERR_FAILED)?;
             if obj.get("version").and_then(json_safe_nonneg_u64) != Some(1) {
-                return Err(ERR_NEEDS_HOST);
+                return Err(ERR_FAILED);
             }
             let list = obj
                 .get("sessions")
                 .and_then(Value::as_array)
-                .ok_or(ERR_NEEDS_HOST)?;
+                .ok_or(ERR_FAILED)?;
             for item in list {
                 let Some(rec) = item.as_object() else {
-                    return Err(ERR_NEEDS_HOST);
+                    return Err(ERR_FAILED);
                 };
                 let id = rec
                     .get("id")
                     .and_then(Value::as_str)
-                    .ok_or(ERR_NEEDS_HOST)?
+                    .ok_or(ERR_FAILED)?
                     .to_owned();
                 let agent_id = rec
                     .get("agentId")
                     .and_then(Value::as_str)
-                    .ok_or(ERR_NEEDS_HOST)?
+                    .ok_or(ERR_FAILED)?
                     .to_owned();
                 let acp_session_id = rec
                     .get("acpSessionId")
@@ -653,7 +674,7 @@ impl ProfileCatalog {
                 let raw_origin = rec
                     .get("origin")
                     .and_then(Value::as_str)
-                    .ok_or(ERR_NEEDS_HOST)?;
+                    .ok_or(ERR_FAILED)?;
                 let has_task = rec
                     .get("task")
                     .and_then(Value::as_object)
@@ -689,7 +710,7 @@ impl ProfileCatalog {
                     .unwrap_or(0);
                 let archived_at = match rec.get("archivedAt") {
                     None | Some(Value::Null) => None,
-                    Some(v) => Some(json_safe_nonneg_u64(v).ok_or(ERR_NEEDS_HOST)?),
+                    Some(v) => Some(json_safe_nonneg_u64(v).ok_or(ERR_FAILED)?),
                 };
                 let has_side = rec.get("side").is_some_and(|v| !v.is_null());
                 let bot = rec.get("bot").and_then(Value::as_object);
@@ -766,7 +787,7 @@ impl ProfileCatalog {
                     import_replica,
                 };
                 if sessions.insert(id, meta).is_some() {
-                    return Err(ERR_NEEDS_HOST);
+                    return Err(ERR_FAILED);
                 }
             }
         }
@@ -913,9 +934,9 @@ impl ProfileCatalog {
                     .bot_show_work_in_projects
                     .get(bot_id)
                     .copied()
-                    .ok_or(ERR_NEEDS_HOST),
+                    .ok_or(ERR_FAILED),
             },
-            Some(_) => Err(ERR_NEEDS_HOST),
+            Some(_) => Err(ERR_FAILED),
         }
     }
 
@@ -970,8 +991,8 @@ impl ProfileCatalog {
     }
 
     /// Evaluates whether a session is eligible for global search, matching
-    /// `ThreadPages::searchable(sessionId, includeArchived)`. Returns `Err("needs_host")` if a
-    /// `bot_work` session lacks an explicit visibility field and requires checking bot defaults.
+    /// `ThreadPages::searchable(sessionId, includeArchived)`. Returns `Err("request_failed")` if
+    /// a `bot_work` session holds an invalid visibility marker or missing bot visibility state.
     pub(super) fn is_searchable(
         &self,
         session_id: &str,
@@ -1048,9 +1069,9 @@ pub(super) fn open_threads_db(profile: &Path) -> Result<Option<Connection>, &'st
     };
     let user_version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .map_err(|_| ERR_NEEDS_HOST)?;
+        .map_err(|_| ERR_FAILED)?;
     if user_version < 0 || user_version > THREAD_DB_SCHEMA_VERSION {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_FAILED);
     }
     Ok(Some(conn))
 }
@@ -1063,10 +1084,10 @@ pub(super) fn inspect_threads_schema(conn: &Connection) -> Result<ThreadsSchema,
     {
         let mut stmt = conn
             .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-            .map_err(|_| ERR_NEEDS_HOST)?;
-        let mut rows = stmt.query([]).map_err(|_| ERR_NEEDS_HOST)?;
-        while let Some(row) = rows.next().map_err(|_| ERR_NEEDS_HOST)? {
-            let name: String = row.get(0).map_err(|_| ERR_NEEDS_HOST)?;
+            .map_err(|_| ERR_FAILED)?;
+        let mut rows = stmt.query([]).map_err(|_| ERR_FAILED)?;
+        while let Some(row) = rows.next().map_err(|_| ERR_FAILED)? {
+            let name: String = row.get(0).map_err(|_| ERR_FAILED)?;
             match name.as_str() {
                 "threads" => has_threads = true,
                 "entries" => has_entries = true,
@@ -1077,16 +1098,16 @@ pub(super) fn inspect_threads_schema(conn: &Connection) -> Result<ThreadsSchema,
         }
     }
     if !has_threads || !has_entries {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_FAILED);
     }
     let mut has_json_zstd = false;
     {
         let mut stmt = conn
             .prepare("PRAGMA table_info(entries)")
-            .map_err(|_| ERR_NEEDS_HOST)?;
-        let mut rows = stmt.query([]).map_err(|_| ERR_NEEDS_HOST)?;
-        while let Some(row) = rows.next().map_err(|_| ERR_NEEDS_HOST)? {
-            let col_name: String = row.get(1).map_err(|_| ERR_NEEDS_HOST)?;
+            .map_err(|_| ERR_FAILED)?;
+        let mut rows = stmt.query([]).map_err(|_| ERR_FAILED)?;
+        while let Some(row) = rows.next().map_err(|_| ERR_FAILED)? {
+            let col_name: String = row.get(1).map_err(|_| ERR_FAILED)?;
             if col_name == "json_zstd" {
                 has_json_zstd = true;
             }
@@ -1108,12 +1129,12 @@ pub(super) fn read_thread_states(
 ) -> Result<HashMap<String, ThreadState>, &'static str> {
     let mut stmt = conn
         .prepare("SELECT session_id, updated_at FROM threads")
-        .map_err(|_| ERR_NEEDS_HOST)?;
-    let mut rows = stmt.query([]).map_err(|_| ERR_NEEDS_HOST)?;
+        .map_err(|_| ERR_FAILED)?;
+    let mut rows = stmt.query([]).map_err(|_| ERR_FAILED)?;
     let mut out = HashMap::new();
-    while let Some(row) = rows.next().map_err(|_| ERR_NEEDS_HOST)? {
-        let session_id: String = row.get(0).map_err(|_| ERR_NEEDS_HOST)?;
-        let updated_at: i64 = row.get(1).map_err(|_| ERR_NEEDS_HOST)?;
+    while let Some(row) = rows.next().map_err(|_| ERR_FAILED)? {
+        let session_id: String = row.get(0).map_err(|_| ERR_FAILED)?;
+        let updated_at: i64 = row.get(1).map_err(|_| ERR_FAILED)?;
         out.insert(session_id, ThreadState { updated_at });
     }
     Ok(out)
@@ -1133,7 +1154,7 @@ pub(super) fn read_thread_state(
         },
     )
     .optional()
-    .map_err(|_| ERR_NEEDS_HOST)
+    .map_err(|_| ERR_FAILED)
 }
 
 pub(super) fn read_thread_header(
@@ -1154,10 +1175,16 @@ pub(super) fn read_thread_header(
         },
     )
     .optional()
-    .map_err(|_| ERR_NEEDS_HOST)
+    .map_err(|_| ERR_FAILED)
 }
 
-pub(super) use super::super::entries::read_column;
+pub(super) fn read_column(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+    has_zstd: bool,
+) -> Result<String, &'static str> {
+    super::super::entries::read_column(row, column, has_zstd).map_err(|_| ERR_FAILED)
+}
 
 // ---------------------------------------------------------------------------
 // Read-only `search-5.db` queries
@@ -1220,7 +1247,7 @@ fn bind_sql_values(stmt: &mut Statement<'_>, params: &[SqlValue]) -> Result<(), 
     stmt.clear_bindings();
     for (idx, value) in params.iter().enumerate() {
         stmt.raw_bind_parameter(idx + 1, value)
-            .map_err(|_| ERR_NEEDS_HOST)?;
+            .map_err(|_| ERR_FAILED)?;
     }
     Ok(())
 }
@@ -1230,7 +1257,7 @@ fn probe_search_db_sidecars(profile: &Path) -> Result<bool, &'static str> {
     for suffix in ["search-5.db-wal", "search-5.db-shm", "search-5.db-journal"] {
         if let Some((_, meta)) = probe_rel_entry(profile, &["state", suffix])? {
             if !meta.is_file() {
-                return Err(ERR_NEEDS_HOST);
+                return Err(ERR_RESTRICTED);
             }
             if meta.len() > 0 {
                 has_any = true;
@@ -1252,7 +1279,7 @@ impl SearchIndexDb {
             };
         };
         if !meta.is_file() {
-            return Err(ERR_NEEDS_HOST);
+            return Err(ERR_RESTRICTED);
         }
         // Reject symlink / reparse point swaps before handing the path to SQLite.
         let guard = open_safe_regular_file(&path, &meta)?;
@@ -1264,14 +1291,14 @@ impl SearchIndexDb {
             match fs::symlink_metadata(&side) {
                 Ok(side_meta) => {
                     if is_symlink_or_reparse(&side_meta) || !side_meta.is_file() {
-                        return Err(ERR_NEEDS_HOST);
+                        return Err(ERR_RESTRICTED);
                     }
                     if suffix == "-journal" && side_meta.len() > 0 {
                         return Ok(SearchIndexProbe::Damaged);
                     }
                 }
                 Err(err) if err.kind() == ErrorKind::NotFound => {}
-                Err(_) => return Err(ERR_NEEDS_HOST),
+                Err(_) => return Err(ERR_FAILED),
             }
         }
 
@@ -1282,7 +1309,7 @@ impl SearchIndexDb {
             .busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))
             .is_err()
         {
-            return Err(ERR_NEEDS_HOST);
+            return Err(ERR_FAILED);
         }
         let mut format_ok = false;
         let mut fts_meta = false;
@@ -1352,7 +1379,7 @@ impl SearchIndexDb {
         match Self::probe(profile)? {
             SearchIndexProbe::Missing => Ok(None),
             SearchIndexProbe::Ready(db) => Ok(Some(db)),
-            SearchIndexProbe::Damaged => Err(ERR_NEEDS_HOST),
+            SearchIndexProbe::Damaged => Err(ERR_FAILED),
         }
     }
 
@@ -1360,21 +1387,21 @@ impl SearchIndexDb {
         let mut stmt = self
             .conn
             .prepare("SELECT key, value FROM meta WHERE key IN ('build_done', 'build_total')")
-            .map_err(|_| ERR_NEEDS_HOST)?;
-        let mut rows = stmt.query([]).map_err(|_| ERR_NEEDS_HOST)?;
+            .map_err(|_| ERR_FAILED)?;
+        let mut rows = stmt.query([]).map_err(|_| ERR_FAILED)?;
         let mut done: Option<i64> = None;
         let mut total: Option<i64> = None;
-        while let Some(row) = rows.next().map_err(|_| ERR_NEEDS_HOST)? {
+        while let Some(row) = rows.next().map_err(|_| ERR_FAILED)? {
             let key = row
                 .get_ref(0)
-                .map_err(|_| ERR_NEEDS_HOST)?
+                .map_err(|_| ERR_FAILED)?
                 .as_str()
-                .map_err(|_| ERR_NEEDS_HOST)?;
+                .map_err(|_| ERR_FAILED)?;
             let val = row
                 .get_ref(1)
-                .map_err(|_| ERR_NEEDS_HOST)?
+                .map_err(|_| ERR_FAILED)?
                 .as_str()
-                .map_err(|_| ERR_NEEDS_HOST)?;
+                .map_err(|_| ERR_FAILED)?;
             if let Ok(parsed) = val.parse::<i64>() {
                 match key {
                     "build_done" => done = Some(parsed),
@@ -1393,12 +1420,12 @@ impl SearchIndexDb {
         let mut stmt = self
             .conn
             .prepare("SELECT session_id, updated_at FROM source")
-            .map_err(|_| ERR_NEEDS_HOST)?;
-        let mut rows = stmt.query([]).map_err(|_| ERR_NEEDS_HOST)?;
+            .map_err(|_| ERR_FAILED)?;
+        let mut rows = stmt.query([]).map_err(|_| ERR_FAILED)?;
         let mut out = HashMap::new();
-        while let Some(row) = rows.next().map_err(|_| ERR_NEEDS_HOST)? {
-            let session_id: String = row.get(0).map_err(|_| ERR_NEEDS_HOST)?;
-            let updated_at: i64 = row.get(1).map_err(|_| ERR_NEEDS_HOST)?;
+        while let Some(row) = rows.next().map_err(|_| ERR_FAILED)? {
+            let session_id: String = row.get(0).map_err(|_| ERR_FAILED)?;
+            let updated_at: i64 = row.get(1).map_err(|_| ERR_FAILED)?;
             out.insert(session_id, updated_at);
         }
         Ok(out)
@@ -1412,7 +1439,7 @@ impl SearchIndexDb {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(|_| ERR_NEEDS_HOST)
+            .map_err(|_| ERR_FAILED)
     }
 
     pub(super) fn find(
@@ -1459,21 +1486,21 @@ impl SearchIndexDb {
              ORDER BY source.updated_at DESC",
             conditions.join(" AND ")
         );
-        let mut stmt = self.conn.prepare(&sql).map_err(|_| ERR_NEEDS_HOST)?;
+        let mut stmt = self.conn.prepare(&sql).map_err(|_| ERR_FAILED)?;
         bind_sql_values(&mut stmt, &params)?;
         let mut rows = stmt.raw_query();
         let mut out = Vec::new();
         let mut seen_rows = 0usize;
-        while let Some(row) = rows.next().map_err(|_| ERR_NEEDS_HOST)? {
+        while let Some(row) = rows.next().map_err(|_| ERR_FAILED)? {
             if seen_rows & 63 == 0 {
                 check_cancelled(cancel)?;
             }
             seen_rows += 1;
             out.push(SearchCandidate {
-                session_id: row.get(0).map_err(|_| ERR_NEEDS_HOST)?,
-                pos: row.get(1).map_err(|_| ERR_NEEDS_HOST)?,
-                matches: row.get(2).map_err(|_| ERR_NEEDS_HOST)?,
-                updated_at: row.get(3).map_err(|_| ERR_NEEDS_HOST)?,
+                session_id: row.get(0).map_err(|_| ERR_FAILED)?,
+                pos: row.get(1).map_err(|_| ERR_FAILED)?,
+                matches: row.get(2).map_err(|_| ERR_FAILED)?,
+                updated_at: row.get(3).map_err(|_| ERR_FAILED)?,
             });
         }
         Ok(out)
@@ -1494,22 +1521,22 @@ impl SearchIndexDb {
             .prepare(
                 "SELECT entry_id, role, text, folded FROM message WHERE session_id = ?1 AND pos = ?2",
             )
-            .map_err(|_| ERR_NEEDS_HOST)?;
+            .map_err(|_| ERR_FAILED)?;
         let mut out = HashMap::with_capacity(picks.len());
         for pick in picks {
             check_cancelled(cancel)?;
             let mut rows = stmt
                 .query(rusqlite::params![pick.session_id.as_str(), pick.pos])
-                .map_err(|_| ERR_NEEDS_HOST)?;
-            let Some(row) = rows.next().map_err(|_| ERR_NEEDS_HOST)? else {
+                .map_err(|_| ERR_FAILED)?;
+            let Some(row) = rows.next().map_err(|_| ERR_FAILED)? else {
                 continue;
             };
-            let entry_id: String = row.get(0).map_err(|_| ERR_NEEDS_HOST)?;
+            let entry_id: String = row.get(0).map_err(|_| ERR_FAILED)?;
             let role_raw = row
                 .get_ref(1)
-                .map_err(|_| ERR_NEEDS_HOST)?
+                .map_err(|_| ERR_FAILED)?
                 .as_str()
-                .map_err(|_| ERR_NEEDS_HOST)?;
+                .map_err(|_| ERR_FAILED)?;
             let role = if role_raw == "user" {
                 "user".to_owned()
             } else {
@@ -1517,14 +1544,14 @@ impl SearchIndexDb {
             };
             let text_raw = row
                 .get_ref(2)
-                .map_err(|_| ERR_NEEDS_HOST)?
+                .map_err(|_| ERR_FAILED)?
                 .as_str()
-                .map_err(|_| ERR_NEEDS_HOST)?;
+                .map_err(|_| ERR_FAILED)?;
             let folded = row
                 .get_ref(3)
-                .map_err(|_| ERR_NEEDS_HOST)?
+                .map_err(|_| ERR_FAILED)?
                 .as_str()
-                .map_err(|_| ERR_NEEDS_HOST)?;
+                .map_err(|_| ERR_FAILED)?;
             let text = if text_raw.is_empty() {
                 folded
             } else {
@@ -1572,13 +1599,13 @@ impl SearchIndexDb {
         }
         params.push(SqlValue::Integer((limit as i64).saturating_add(1)));
 
-        let mut stmt = self.conn.prepare(&sql).map_err(|_| ERR_NEEDS_HOST)?;
+        let mut stmt = self.conn.prepare(&sql).map_err(|_| ERR_FAILED)?;
         bind_sql_values(&mut stmt, &params)?;
         let mut rows = stmt.raw_query();
         let mut matches = Vec::with_capacity(limit.min(64));
         let mut capped = false;
         let mut seen_rows = 0usize;
-        while let Some(row) = rows.next().map_err(|_| ERR_NEEDS_HOST)? {
+        while let Some(row) = rows.next().map_err(|_| ERR_FAILED)? {
             if seen_rows & 63 == 0 {
                 check_cancelled(cancel)?;
             }
@@ -1587,12 +1614,12 @@ impl SearchIndexDb {
                 capped = true;
                 break;
             }
-            let entry_id: String = row.get(0).map_err(|_| ERR_NEEDS_HOST)?;
+            let entry_id: String = row.get(0).map_err(|_| ERR_FAILED)?;
             let role_raw = row
                 .get_ref(1)
-                .map_err(|_| ERR_NEEDS_HOST)?
+                .map_err(|_| ERR_FAILED)?
                 .as_str()
-                .map_err(|_| ERR_NEEDS_HOST)?;
+                .map_err(|_| ERR_FAILED)?;
             let role = if role_raw == "user" {
                 "user".to_owned()
             } else {
@@ -1600,9 +1627,9 @@ impl SearchIndexDb {
             };
             let folded = row
                 .get_ref(2)
-                .map_err(|_| ERR_NEEDS_HOST)?
+                .map_err(|_| ERR_FAILED)?
                 .as_str()
-                .map_err(|_| ERR_NEEDS_HOST)?;
+                .map_err(|_| ERR_FAILED)?;
             let occurrences =
                 count_match_byte_spans(folded, &hit_words, MAX_MATCH_SPANS).max(1) as u32;
             matches.push(SessionFindHit {

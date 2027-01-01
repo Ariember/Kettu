@@ -1,10 +1,9 @@
-//! Symlink/reparse-point/hardlink-safe reading, schema validation, pruning, and
-//! atomic persistence for `<profile>/composer-drafts.json`.
+//! Symlink/reparse-point/hardlink-safe reading, full schema validation, pruning,
+//! and atomic persistence for `<profile>/composer-drafts.json`.
 //!
-//! Pre-write validation failures (reparse points, symlinks, hardlinks, directory
-//! obstacles, corrupt JSON, rich/unknown fields) always return `Err("needs_host")`
-//! before touching disk. Once commit begins, I/O errors return `Err("request_failed")`
-//! so a committed or attempted write is never silently replayed by Node.
+//! Safety and corruption failures (reparse points, symlinks, hardlinks,
+//! directory obstacles, corrupt JSON, invalid schema, sensitive text on disk)
+//! fail closed with `Err("request_failed")` before touching disk.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, Metadata, OpenOptions};
@@ -19,12 +18,13 @@ use serde_json::{Value, json};
 
 use crate::desktop::attachments::AttachmentType;
 
-use super::sensitive::may_be_sensitive;
+use super::sensitive::is_sensitive_text;
 use super::{
-    DRAFTS_FILE_NAME, MAX_DRAFT_ATTACHMENTS, MAX_ITEM_BYTES, MAX_SAFE_INT, MAX_SESSION_BYTES,
-    MAX_STASH_ITEMS, MAX_STORE_FILE_BYTES, MAX_STORE_SESSIONS, NEEDS_HOST, OPERATION_RESTRICTED,
-    REQUEST_FAILED, TEXT_TOO_LONG, has_forbidden_control, is_slash_command,
-    is_valid_store_session_id, parse_wire_attachment, trim_js,
+    DRAFTS_FILE_NAME, MAX_DRAFT_ATTACHMENTS, MAX_DRAFT_QUOTES, MAX_ITEM_BYTES, MAX_SAFE_INT,
+    MAX_SESSION_BYTES, MAX_STASH_ITEMS, MAX_STORE_FILE_BYTES, MAX_STORE_SESSIONS,
+    OPERATION_RESTRICTED, REQUEST_FAILED, TEXT_TOO_LONG, computer_bindings_for_value,
+    has_forbidden_control, is_slash_command, is_valid_store_session_id, parse_wire_attachment,
+    parse_wire_quote, parse_wire_quoted_stash_item, trim_js,
 };
 
 const RENAME_RETRIES: u32 = 5;
@@ -32,6 +32,23 @@ const RENAME_RETRY_BASE: Duration = Duration::from_millis(20);
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+/// Persisted quote selection matching `WireDraftQuote` in
+/// `native/desktop/preview/live-drafts.ts`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireDraftQuote {
+    pub id: String,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entry_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_number: Option<u64>,
 }
 
 /// Persisted host-held attachment metadata matching `WireDraftAttachment` in
@@ -54,11 +71,27 @@ pub struct WireDraftAttachment {
     pub animated: bool,
 }
 
+/// Persisted stashed prompt with attached quotes matching `WireQuotedStashItem`
+/// in `native/desktop/preview/live-drafts.ts`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireQuotedStashItem {
+    pub text: String,
+    pub quotes: Vec<WireDraftQuote>,
+}
+
+/// Persisted inline computer mention bindings (`marker -> hostId | null`).
+pub type ComputerBindings = BTreeMap<String, Option<String>>;
+
 pub(crate) fn attachment_byte_size(item: &WireDraftAttachment) -> usize {
     item.id.len()
         + item.name.len()
         + item.mime_type.as_deref().map_or(0, str::len)
         + item.thumb.as_deref().map_or(0, str::len)
+}
+
+pub(crate) fn quote_byte_size(quote: &WireDraftQuote) -> usize {
+    quote.id.len() + quote.text.len() + quote.entry_id.as_deref().map_or(0, str::len)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -67,7 +100,13 @@ pub(crate) struct StoredSessionDraft {
     pub(crate) draft: Option<String>,
     pub(crate) stash: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) quotes: Vec<WireDraftQuote>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) attachments: Vec<WireDraftAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) quoted_stash: Vec<WireQuotedStashItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) computer_bindings: Option<ComputerBindings>,
     pub(crate) updated_at: u64,
 }
 
@@ -92,12 +131,12 @@ pub(crate) fn probe_profile_dir(profile: &Path) -> Result<Option<Metadata>, &'st
     match fs::symlink_metadata(profile) {
         Ok(meta) => {
             if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-                return Err(NEEDS_HOST);
+                return Err(REQUEST_FAILED);
             }
             Ok(Some(meta))
         }
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(NEEDS_HOST),
+        Err(_) => Err(REQUEST_FAILED),
     }
 }
 
@@ -106,7 +145,7 @@ pub(crate) fn probe_rel_entry(
     segments: &[&str],
 ) -> Result<Option<(PathBuf, Metadata)>, &'static str> {
     if segments.is_empty() {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
     let mut current = profile.to_path_buf();
     for (idx, seg) in segments.iter().enumerate() {
@@ -117,24 +156,24 @@ pub(crate) fn probe_rel_entry(
             || seg.contains('\\')
             || seg.contains('\0')
         {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         }
         current.push(seg);
         let is_last = idx + 1 == segments.len();
         match fs::symlink_metadata(&current) {
             Ok(meta) => {
                 if is_symlink_or_reparse(&meta) {
-                    return Err(NEEDS_HOST);
+                    return Err(REQUEST_FAILED);
                 }
                 if !is_last && !meta.is_dir() {
-                    return Err(NEEDS_HOST);
+                    return Err(REQUEST_FAILED);
                 }
                 if is_last {
                     return Ok(Some((current, meta)));
                 }
             }
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(NEEDS_HOST),
+            Err(_) => return Err(REQUEST_FAILED),
         }
     }
     Ok(None)
@@ -149,7 +188,7 @@ pub(crate) fn read_safe_json_rel(
         return Ok(None);
     };
     let bytes = read_safe_regular_file(&path, &meta, max_bytes, false)?;
-    let value: Value = serde_json::from_slice(&bytes).map_err(|_| NEEDS_HOST)?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| REQUEST_FAILED)?;
     Ok(Some(value))
 }
 
@@ -157,12 +196,11 @@ pub(crate) fn read_safe_json_rel(
 ///
 /// Missing file returns an empty store (`existed: false`). Any symlink,
 /// reparse point, hardlink (`nlink != 1`), non-regular file, size overflow,
-/// corrupt JSON, unknown key, rich entry (`quotes`, `attachments`, `quotedStash`,
-/// `computerBindings`), or potentially sensitive stored text returns
-/// `Err("needs_host")`.
+/// corrupt JSON, invalid entry, or sensitive stored text returns
+/// `Err("request_failed")`.
 pub(crate) fn read_store(profile: &Path) -> Result<DraftsStore, &'static str> {
     if probe_profile_dir(profile)?.is_none() {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
 
     let file_path = profile.join(DRAFTS_FILE_NAME);
@@ -174,11 +212,11 @@ pub(crate) fn read_store(profile: &Path) -> Result<DraftsStore, &'static str> {
                 existed: false,
             });
         }
-        Err(_) => return Err(NEEDS_HOST),
+        Err(_) => return Err(REQUEST_FAILED),
     };
 
     let bytes = read_safe_regular_file(&file_path, &lmeta, MAX_STORE_FILE_BYTES, true)?;
-    let raw: Value = serde_json::from_slice(&bytes).map_err(|_| NEEDS_HOST)?;
+    let raw: Value = serde_json::from_slice(&bytes).map_err(|_| REQUEST_FAILED)?;
     let sessions = parse_store_value(&raw)?;
     Ok(DraftsStore {
         sessions,
@@ -190,7 +228,7 @@ pub(crate) fn read_store(profile: &Path) -> Result<DraftsStore, &'static str> {
 /// are safe regular single-link files (or missing) BEFORE any disk mutation.
 pub(crate) fn assert_writable_store_paths(profile: &Path) -> Result<(), &'static str> {
     if probe_profile_dir(profile)?.is_none() {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
     let file_path = profile.join(DRAFTS_FILE_NAME);
     let tmp_path = legacy_temp_path(&file_path);
@@ -222,8 +260,7 @@ pub(crate) fn prune_store(store: &mut DraftsStore, keep_session_id: Option<&str>
 /// the file when `store.sessions` is empty.
 ///
 /// Pre-commit size overflow returns `Err("text_too_long")` without touching disk.
-/// Once disk commit begins, failures return `Err("request_failed")` (never
-/// `Err("needs_host")`).
+/// Once disk commit begins, failures return `Err("request_failed")`.
 pub(crate) fn write_or_remove_store(
     profile: &Path,
     store: &DraftsStore,
@@ -259,16 +296,13 @@ pub(crate) fn write_or_remove_store(
 /// `<profile>/state/attachments.json` or any attachment blobs.
 pub(crate) fn purge_store_files(profile: &Path) -> Result<(), &'static str> {
     validate_profile_path(profile)?;
-    if probe_profile_dir(profile)
-        .map_err(|_| REQUEST_FAILED)?
-        .is_none()
-    {
+    if probe_profile_dir(profile)?.is_none() {
         return Err(REQUEST_FAILED);
     }
     let file_path = profile.join(DRAFTS_FILE_NAME);
     let tmp_path = legacy_temp_path(&file_path);
     for candidate in [&file_path, &tmp_path] {
-        assert_safe_regular_or_missing(candidate).map_err(|_| REQUEST_FAILED)?;
+        assert_safe_regular_or_missing(candidate)?;
         match fs::remove_file(candidate) {
             Ok(()) => {}
             Err(err) if err.kind() == ErrorKind::NotFound => {}
@@ -279,27 +313,27 @@ pub(crate) fn purge_store_files(profile: &Path) -> Result<(), &'static str> {
 }
 
 fn parse_store_value(raw: &Value) -> Result<BTreeMap<String, StoredSessionDraft>, &'static str> {
-    let obj = raw.as_object().ok_or(NEEDS_HOST)?;
+    let obj = raw.as_object().ok_or(REQUEST_FAILED)?;
     for key in obj.keys() {
         if key != "version" && key != "sessions" {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         }
     }
     if obj.get("version").and_then(Value::as_u64) != Some(1) {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
     let sessions_obj = obj
         .get("sessions")
         .and_then(Value::as_object)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(REQUEST_FAILED)?;
     if sessions_obj.len() > MAX_STORE_SESSIONS {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
 
     let mut out = BTreeMap::new();
     for (session_id, value) in sessions_obj {
         if !is_valid_store_session_id(session_id) {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         }
         let entry = validate_stored_entry(value)?;
         out.insert(session_id.clone(), entry);
@@ -307,24 +341,38 @@ fn parse_store_value(raw: &Value) -> Result<BTreeMap<String, StoredSessionDraft>
     Ok(out)
 }
 
+fn validate_stored_quote(raw: &Value) -> Result<WireDraftQuote, &'static str> {
+    let quote = parse_wire_quote(raw).map_err(|_| REQUEST_FAILED)?;
+    if trim_js(&quote.text).is_empty()
+        || quote.text.len() > MAX_ITEM_BYTES
+        || is_sensitive_text(&quote.text)
+    {
+        return Err(REQUEST_FAILED);
+    }
+    Ok(quote)
+}
+
 fn validate_stored_entry(raw: &Value) -> Result<StoredSessionDraft, &'static str> {
-    let obj = raw.as_object().ok_or(NEEDS_HOST)?;
-    // Delegate any entry carrying quotes, quotedStash, computerBindings, or
-    // unknown fields so cold Rust never diverges from TS or drops rich fields
-    // on rewrite.
+    let obj = raw.as_object().ok_or(REQUEST_FAILED)?;
     for key in obj.keys() {
         if !matches!(
             key.as_str(),
-            "draft" | "stash" | "attachments" | "updatedAt"
+            "draft"
+                | "stash"
+                | "quotes"
+                | "attachments"
+                | "quotedStash"
+                | "computerBindings"
+                | "updatedAt"
         ) {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         }
     }
 
     let updated_at = obj
         .get("updatedAt")
         .and_then(json_safe_nonneg_u64)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(REQUEST_FAILED)?;
 
     let mut session_bytes: usize = 0;
     let clean_draft = match obj.get("draft") {
@@ -333,66 +381,142 @@ fn validate_stored_entry(raw: &Value) -> Result<StoredSessionDraft, &'static str
             if has_forbidden_control(text)
                 || is_slash_command(text)
                 || text.len() > MAX_ITEM_BYTES
-                || may_be_sensitive(text)
+                || is_sensitive_text(text)
             {
-                return Err(NEEDS_HOST);
+                return Err(REQUEST_FAILED);
             }
             session_bytes += text.len();
             Some(text.clone())
         }
-        _ => return Err(NEEDS_HOST),
+        _ => return Err(REQUEST_FAILED),
     };
 
     let raw_stash = obj
         .get("stash")
         .and_then(Value::as_array)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(REQUEST_FAILED)?;
     if raw_stash.len() > MAX_STASH_ITEMS {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
 
     let mut clean_stash = Vec::with_capacity(raw_stash.len());
     for item in raw_stash {
-        let text = item.as_str().ok_or(NEEDS_HOST)?;
+        let text = item.as_str().ok_or(REQUEST_FAILED)?;
         if trim_js(text).is_empty()
             || has_forbidden_control(text)
             || is_slash_command(text)
             || text.len() > MAX_ITEM_BYTES
-            || may_be_sensitive(text)
+            || is_sensitive_text(text)
         {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         }
         session_bytes = session_bytes.saturating_add(text.len());
         if session_bytes > MAX_SESSION_BYTES {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         }
         clean_stash.push(text.to_owned());
     }
 
+    let mut clean_quotes = Vec::new();
+    if let Some(raw_quotes) = obj.get("quotes") {
+        let arr = raw_quotes.as_array().ok_or(REQUEST_FAILED)?;
+        if arr.len() > MAX_DRAFT_QUOTES {
+            return Err(REQUEST_FAILED);
+        }
+        let mut seen = HashSet::with_capacity(arr.len());
+        for raw_quote in arr {
+            let q = validate_stored_quote(raw_quote)?;
+            if !seen.insert(q.id.clone()) {
+                return Err(REQUEST_FAILED);
+            }
+            session_bytes = session_bytes.saturating_add(quote_byte_size(&q));
+            if session_bytes > MAX_SESSION_BYTES {
+                return Err(REQUEST_FAILED);
+            }
+            clean_quotes.push(q);
+        }
+    }
+
     let mut clean_attachments = Vec::new();
     if let Some(raw_attachments) = obj.get("attachments") {
-        let arr = raw_attachments.as_array().ok_or(NEEDS_HOST)?;
+        let arr = raw_attachments.as_array().ok_or(REQUEST_FAILED)?;
         if arr.len() > MAX_DRAFT_ATTACHMENTS {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         }
         let mut seen = HashSet::with_capacity(arr.len());
         for raw_att in arr {
-            let att = parse_wire_attachment(raw_att).map_err(|_| NEEDS_HOST)?;
-            if may_be_sensitive(&att.name) || !seen.insert(att.id.clone()) {
-                return Err(NEEDS_HOST);
+            let att = parse_wire_attachment(raw_att).map_err(|_| REQUEST_FAILED)?;
+            if is_sensitive_text(&att.name) || !seen.insert(att.id.clone()) {
+                return Err(REQUEST_FAILED);
             }
             session_bytes = session_bytes.saturating_add(attachment_byte_size(&att));
             if session_bytes > MAX_SESSION_BYTES {
-                return Err(NEEDS_HOST);
+                return Err(REQUEST_FAILED);
             }
             clean_attachments.push(att);
         }
     }
 
+    let mut clean_quoted_stash = Vec::new();
+    if let Some(raw_quoted_stash) = obj.get("quotedStash") {
+        let arr = raw_quoted_stash.as_array().ok_or(REQUEST_FAILED)?;
+        if clean_stash.len().saturating_add(arr.len()) > MAX_STASH_ITEMS {
+            return Err(REQUEST_FAILED);
+        }
+        for raw_item in arr {
+            let parsed = parse_wire_quoted_stash_item(raw_item).map_err(|_| REQUEST_FAILED)?;
+            if parsed.quotes.is_empty() || parsed.quotes.len() > MAX_DRAFT_QUOTES {
+                return Err(REQUEST_FAILED);
+            }
+            if !trim_js(&parsed.text).is_empty()
+                && (is_slash_command(&parsed.text)
+                    || parsed.text.len() > MAX_ITEM_BYTES
+                    || is_sensitive_text(&parsed.text))
+            {
+                return Err(REQUEST_FAILED);
+            }
+            session_bytes = session_bytes.saturating_add(parsed.text.len());
+            if session_bytes > MAX_SESSION_BYTES {
+                return Err(REQUEST_FAILED);
+            }
+            let mut seen = HashSet::with_capacity(parsed.quotes.len());
+            let mut validated_quotes = Vec::with_capacity(parsed.quotes.len());
+            for q in parsed.quotes {
+                if trim_js(&q.text).is_empty()
+                    || q.text.len() > MAX_ITEM_BYTES
+                    || is_sensitive_text(&q.text)
+                    || !seen.insert(q.id.clone())
+                {
+                    return Err(REQUEST_FAILED);
+                }
+                session_bytes = session_bytes.saturating_add(quote_byte_size(&q));
+                if session_bytes > MAX_SESSION_BYTES {
+                    return Err(REQUEST_FAILED);
+                }
+                validated_quotes.push(q);
+            }
+            clean_quoted_stash.push(WireQuotedStashItem {
+                text: parsed.text,
+                quotes: validated_quotes,
+            });
+        }
+    }
+
+    let computer_bindings = computer_bindings_for_value(
+        obj.get("computerBindings"),
+        clean_draft.as_deref(),
+        &clean_stash,
+        &clean_quoted_stash,
+        REQUEST_FAILED,
+    )?;
+
     Ok(StoredSessionDraft {
         draft: clean_draft,
         stash: clean_stash,
+        quotes: clean_quotes,
         attachments: clean_attachments,
+        quoted_stash: clean_quoted_stash,
+        computer_bindings,
         updated_at,
     })
 }
@@ -490,16 +614,16 @@ pub(crate) fn assert_safe_regular_or_missing(path: &Path) -> Result<(), &'static
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if !is_regular_single_link_meta(&meta, true) {
-                return Err(NEEDS_HOST);
+                return Err(REQUEST_FAILED);
             }
             #[cfg(windows)]
             if windows_path_nlink(path) != Some(1) {
-                return Err(NEEDS_HOST);
+                return Err(REQUEST_FAILED);
             }
             Ok(())
         }
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(_) => Err(NEEDS_HOST),
+        Err(_) => Err(REQUEST_FAILED),
     }
 }
 
@@ -510,7 +634,7 @@ fn read_safe_regular_file(
     require_single_link: bool,
 ) -> Result<Vec<u8>, &'static str> {
     if !is_regular_single_link_meta(lmeta, require_single_link) || lmeta.len() > max_bytes as u64 {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
 
     let mut opts = OpenOptions::new();
@@ -527,33 +651,33 @@ fn read_safe_regular_file(
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
 
-    let file = opts.open(path).map_err(|_| NEEDS_HOST)?;
-    let opened = file.metadata().map_err(|_| NEEDS_HOST)?;
+    let file = opts.open(path).map_err(|_| REQUEST_FAILED)?;
+    let opened = file.metadata().map_err(|_| REQUEST_FAILED)?;
     if !is_regular_single_link_meta(&opened, require_single_link) || opened.len() > max_bytes as u64
     {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if opened.dev() != lmeta.dev() || opened.ino() != lmeta.ino() {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         }
     }
     #[cfg(windows)]
     if require_single_link {
         use std::os::windows::io::AsRawHandle;
         if windows_handle_nlink(file.as_raw_handle()) != Some(1) {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         }
     }
 
     let mut buf = Vec::with_capacity((opened.len() as usize).min(max_bytes));
     file.take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut buf)
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| REQUEST_FAILED)?;
     if buf.len() > max_bytes {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
     Ok(buf)
 }

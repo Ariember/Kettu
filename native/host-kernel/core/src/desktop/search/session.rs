@@ -22,9 +22,9 @@ use super::redact::{
     clip_line, message_anchor, parse_entry_id, process_home_dir, sanitize_line_with_home,
 };
 use super::state::{
-    ERR_CANCELLED, ERR_NEEDS_HOST, ProfileCatalog, SearchIndexDb, SearchIndexProbe, SessionMeta,
-    check_cancelled, inspect_threads_schema, is_fake_agent_id, is_listed, json_safe_nonneg_u64,
-    open_threads_db, read_column, read_thread_header, validate_profile_root,
+    ERR_CANCELLED, ERR_CONFLICT, ERR_FAILED, ProfileCatalog, SearchIndexDb, SearchIndexProbe,
+    SessionMeta, check_cancelled, inspect_threads_schema, is_fake_agent_id, is_listed,
+    json_safe_nonneg_u64, open_threads_db, read_column, read_thread_header, validate_profile_root,
 };
 
 pub(super) const MAX_SESSION_FIND_MATCHES: usize = 500;
@@ -47,7 +47,7 @@ fn resolve_bound_session<'a>(
         return Err("session_closed");
     }
     let Some(record) = catalog.sessions.get(session_id) else {
-        return Err(ERR_NEEDS_HOST);
+        return Err("session_closed");
     };
     if record.has_side || catalog.is_archived(record) || catalog.is_project_archived(record) {
         return Err("session_closed");
@@ -74,7 +74,7 @@ pub(super) fn handle_session_find(
         return Err("session_closed");
     }
     if !validate_profile_root(profile)? {
-        return Err(ERR_NEEDS_HOST);
+        return Err("session_closed");
     }
 
     let catalog = ProfileCatalog::load(profile)?;
@@ -102,7 +102,7 @@ pub(super) fn handle_session_find(
         }));
     };
     if header.agent_id != record.agent_id || header.acp_session_id != record.acp_session_id {
-        return Err(ERR_NEEDS_HOST);
+        return Err(ERR_CONFLICT);
     }
 
     check_cancelled(cancel)?;
@@ -133,24 +133,8 @@ pub(super) fn handle_session_find(
                                 &record.id,
                                 cancel,
                             )?;
-                            let rebuilt = SearchIndexDb::open(profile)
-                                .map_err(|e| {
-                                    if e == ERR_NEEDS_HOST {
-                                        "request_failed"
-                                    } else {
-                                        e
-                                    }
-                                })?
-                                .ok_or("request_failed")?;
-                            rebuilt
-                                .find_in(&record.id, &words, MAX_SESSION_FIND_MATCHES, cancel)
-                                .map_err(|e| {
-                                    if e == ERR_NEEDS_HOST {
-                                        "request_failed"
-                                    } else {
-                                        e
-                                    }
-                                })?
+                            let rebuilt = SearchIndexDb::open(profile)?.ok_or(ERR_FAILED)?;
+                            rebuilt.find_in(&record.id, &words, MAX_SESSION_FIND_MATCHES, cancel)?
                         }
                     }
                 }
@@ -166,24 +150,8 @@ pub(super) fn handle_session_find(
                         &record.id,
                         cancel,
                     )?;
-                    let reopened = SearchIndexDb::open(profile)
-                        .map_err(|e| {
-                            if e == ERR_NEEDS_HOST {
-                                "request_failed"
-                            } else {
-                                e
-                            }
-                        })?
-                        .ok_or("request_failed")?;
-                    reopened
-                        .find_in(&record.id, &words, MAX_SESSION_FIND_MATCHES, cancel)
-                        .map_err(|e| {
-                            if e == ERR_NEEDS_HOST {
-                                "request_failed"
-                            } else {
-                                e
-                            }
-                        })?
+                    let reopened = SearchIndexDb::open(profile)?.ok_or(ERR_FAILED)?;
+                    reopened.find_in(&record.id, &words, MAX_SESSION_FIND_MATCHES, cancel)?
                 }
                 Err(_) => {
                     drop(index);
@@ -195,24 +163,8 @@ pub(super) fn handle_session_find(
                         &record.id,
                         cancel,
                     )?;
-                    let rebuilt = SearchIndexDb::open(profile)
-                        .map_err(|e| {
-                            if e == ERR_NEEDS_HOST {
-                                "request_failed"
-                            } else {
-                                e
-                            }
-                        })?
-                        .ok_or("request_failed")?;
-                    rebuilt
-                        .find_in(&record.id, &words, MAX_SESSION_FIND_MATCHES, cancel)
-                        .map_err(|e| {
-                            if e == ERR_NEEDS_HOST {
-                                "request_failed"
-                            } else {
-                                e
-                            }
-                        })?
+                    let rebuilt = SearchIndexDb::open(profile)?.ok_or(ERR_FAILED)?;
+                    rebuilt.find_in(&record.id, &words, MAX_SESSION_FIND_MATCHES, cancel)?
                 }
             },
             SearchIndexProbe::Missing | SearchIndexProbe::Damaged => {
@@ -226,29 +178,13 @@ pub(super) fn handle_session_find(
                     &record.id,
                     cancel,
                 )?;
-                let index = SearchIndexDb::open(profile)
-                    .map_err(|e| {
-                        if e == ERR_NEEDS_HOST {
-                            "request_failed"
-                        } else {
-                            e
-                        }
-                    })?
-                    .ok_or("request_failed")?;
-                index
-                    .find_in(&record.id, &words, MAX_SESSION_FIND_MATCHES, cancel)
-                    .map_err(|e| {
-                        if e == ERR_NEEDS_HOST {
-                            "request_failed"
-                        } else {
-                            e
-                        }
-                    })?
+                let index = SearchIndexDb::open(profile)?.ok_or(ERR_FAILED)?;
+                index.find_in(&record.id, &words, MAX_SESSION_FIND_MATCHES, cancel)?
             }
         }
     } else {
         // Read-only path: use `search-5.db` when it exists, is valid, and matches this session's
-        // `threads.db` mark; corrupt/invalid `search-5.db` files fail closed with `needs_host`.
+        // `threads.db` mark; corrupt/invalid `search-5.db` files fail closed with `request_failed`.
         let index_opt = SearchIndexDb::open(profile)?;
         match index_opt.as_ref() {
             Some(index) if index.mark(&record.id)? == Some(header.updated_at) => {
@@ -314,7 +250,7 @@ pub(super) fn handle_session_outline(
         return Err("session_closed");
     }
     if !validate_profile_root(profile)? {
-        return Err(ERR_NEEDS_HOST);
+        return Err("session_closed");
     }
 
     let catalog = ProfileCatalog::load(profile)?;
@@ -370,10 +306,8 @@ pub(super) fn handle_session_outline(
         }
     };
 
-    let mut stmt = threads_conn.prepare(sql).map_err(|_| ERR_NEEDS_HOST)?;
-    let mut rows = stmt
-        .query([record.id.as_str()])
-        .map_err(|_| ERR_NEEDS_HOST)?;
+    let mut stmt = threads_conn.prepare(sql).map_err(|_| ERR_FAILED)?;
+    let mut rows = stmt.query([record.id.as_str()]).map_err(|_| ERR_FAILED)?;
 
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
@@ -382,27 +316,26 @@ pub(super) fn handle_session_outline(
     let home_ref = home.as_deref();
     let mut seen_rows = 0usize;
 
-    while let Some(row) = rows.next().map_err(|_| ERR_NEEDS_HOST)? {
+    while let Some(row) = rows.next().map_err(|_| ERR_FAILED)? {
         if seen_rows & 63 == 0 {
             check_cancelled(cancel)?;
         }
         seen_rows += 1;
-        let raw_entry_id: String = row.get(0).map_err(|_| ERR_NEEDS_HOST)?;
-        let raw_title = match row.get_ref(3).map_err(|_| ERR_NEEDS_HOST)? {
+        let raw_entry_id: String = row.get(0).map_err(|_| ERR_FAILED)?;
+        let raw_title = match row.get_ref(3).map_err(|_| ERR_FAILED)? {
             ValueRef::Text(bytes) => Some(
                 std::str::from_utf8(bytes)
-                    .map_err(|_| ERR_NEEDS_HOST)?
+                    .map_err(|_| ERR_FAILED)?
                     .to_owned(),
             ),
             ValueRef::Null => None,
-            _ => return Err(ERR_NEEDS_HOST),
+            _ => return Err(ERR_FAILED),
         };
 
         let decoded = read_column(row, 1, true)?;
-        let Value::Object(obj) =
-            serde_json::from_str::<Value>(&decoded).map_err(|_| ERR_NEEDS_HOST)?
+        let Value::Object(obj) = serde_json::from_str::<Value>(&decoded).map_err(|_| ERR_FAILED)?
         else {
-            return Err(ERR_NEEDS_HOST);
+            return Err(ERR_FAILED);
         };
         if obj.get("from").is_some_and(|v| !v.is_null())
             || obj.get("approval").is_some_and(|v| !v.is_null())

@@ -5,7 +5,7 @@ fn sort_mode(raw: &Value, pinned: bool) -> ResultOf<&str> {
         _ if raw.is_null() => Ok(if pinned { "pin" } else { "activity" }),
         Some("pin") if pinned => Ok("pin"),
         Some(mode @ ("name" | "activity" | "created" | "custom")) => Ok(mode),
-        _ => Err(HOST),
+        _ => Err(FAILED),
     }
 }
 
@@ -46,11 +46,11 @@ fn project_meta(
     order(&mut row, "sessionOrder", &raw["sessionOrder"]);
     let icon = &raw["icon"];
     if !icon.is_null() {
-        let kind = icon["kind"].as_str().ok_or(HOST)?;
+        let kind = icon["kind"].as_str().ok_or(FAILED)?;
         if !matches!(kind, "icon" | "emoji" | "image" | "preset") {
-            return Err(HOST);
+            return Err(FAILED);
         }
-        let value = text(&icon["value"], 128).map_err(|_| HOST)?;
+        let value = text(&icon["value"], 128).map_err(|_| FAILED)?;
         let mut wire = json!({"kind":kind,"value":value});
         if let Some(color) = icon["color"].as_str().filter(|c| utf16_len(c) <= 32) {
             wire["color"] = json!(color);
@@ -64,7 +64,7 @@ fn project_meta(
     }
     if !record.folders.is_empty() {
         if record.folders.iter().any(|p| !Path::new(p).is_absolute()) {
-            return Err(HOST);
+            return Err(FAILED);
         }
         let folders: Vec<_> = std::iter::once(&record.path)
             .chain(&record.folders)
@@ -166,7 +166,7 @@ impl Management {
         sessions_override: Option<&Value>,
         result: &mut Value,
     ) -> ResultOf<HashMap<String, (u64, String)>> {
-        let raw = store["projects"].as_array().ok_or(HOST)?;
+        let raw = store["projects"].as_array().ok_or(FAILED)?;
         let mut activity = HashMap::<String, u64>::new();
         let loaded_sessions;
         let sessions_value = match sessions_override {
@@ -180,9 +180,9 @@ impl Management {
         let by_id: HashMap<&str, &SessionRecord> =
             sessions.iter().map(|s| (s.id.as_str(), s)).collect();
         if by_id.len() != sessions.len() {
-            return Err(HOST);
+            return Err(FAILED);
         }
-        let raw_sessions = sessions_value["sessions"].as_array().ok_or(HOST)?;
+        let raw_sessions = sessions_value["sessions"].as_array().ok_or(FAILED)?;
         let scratch = ScratchContext::build(
             profile,
             &load_scratch_settings(profile)?,
@@ -239,7 +239,7 @@ impl Management {
             let record = &records[i];
             let path = &record.path;
             if record.archived_at.is_some() {
-                let at = raw[i]["archivedAt"].as_u64().ok_or(HOST)?;
+                let at = raw[i]["archivedAt"].as_u64().ok_or(FAILED)?;
                 let handle = if let Some((saved_at, saved_handle)) =
                     self.archived_projects.get(path)
                     && *saved_at == at
@@ -271,7 +271,7 @@ impl Management {
         let archived: Vec<Value> = archived_rows.into_iter().map(|(_, _, row)| row).collect();
         let pinned = &store["noProjectPinnedAt"];
         if !pinned.is_null() && !pinned.is_u64() {
-            return Err(HOST);
+            return Err(FAILED);
         }
         let mut empty = json!({"pinnedAt":pinned, "sessionSort":sort_mode(&store["noProjectSessionSort"],false)?,
             "pinnedSessionSort":sort_mode(&store["pinnedSessionSort"],true)?});

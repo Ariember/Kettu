@@ -100,17 +100,17 @@ pub(super) fn validate_settings_agent_enabled(
     };
     let obj = require_object(raw)?;
     if let Some(v) = obj.get("version") {
-        let ver = json_safe_nonneg_u64(v).ok_or(HOST)?;
+        let ver = json_safe_nonneg_u64(v).ok_or("invalid_settings")?;
         if ver > SETTINGS_VERSION {
-            return Err(HOST);
+            return Err("unsupported_settings_version");
         }
     }
     if let Some(disabled) = obj.get("disabledAgents")
         && !disabled.is_null()
     {
-        let arr = disabled.as_array().ok_or(HOST)?;
+        let arr = disabled.as_array().ok_or("invalid_settings")?;
         for item in arr {
-            let id = item.as_str().ok_or(HOST)?;
+            let id = item.as_str().ok_or("invalid_settings")?;
             if id == agent_id {
                 return Err("agent_unavailable");
             }
@@ -119,12 +119,12 @@ pub(super) fn validate_settings_agent_enabled(
     if let Some(agents) = obj.get("agents")
         && !agents.is_null()
     {
-        let map = agents.as_object().ok_or(HOST)?;
+        let map = agents.as_object().ok_or("invalid_settings")?;
         for key in [agent_id, harness_of(agent_id)] {
             if let Some(entry) = map.get(key)
                 && !entry.is_null()
             {
-                let eo = entry.as_object().ok_or(HOST)?;
+                let eo = entry.as_object().ok_or("invalid_settings")?;
                 if eo.get("enabled") == Some(&Value::Bool(false))
                     || eo.get("uninstalled") == Some(&Value::Bool(true))
                 {
@@ -136,15 +136,33 @@ pub(super) fn validate_settings_agent_enabled(
     Ok(())
 }
 
+pub(super) fn check_turn_state(state: &Value) -> ResultOf<()> {
+    if !state.is_object() || (!state["sideChat"].is_null() && !state["sideChat"].is_object()) {
+        return Err("invalid_thread");
+    }
+    if !state["swarm"].is_null() {
+        return Err("operation_restricted");
+    }
+    for key in ["queue", "pendingInterSession"] {
+        if !state[key].is_null() && !state[key].as_array().is_some_and(Vec::is_empty) {
+            return Err("session_busy");
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn validate_stored_session(value: &Value) -> ResultOf<()> {
-    let obj = value.as_object().ok_or(HOST)?;
+    let obj = value.as_object().ok_or("invalid_thread")?;
     match obj.get("title") {
         Some(Value::Null | Value::String(_)) => {}
-        _ => return Err(HOST),
+        _ => return Err("invalid_thread"),
     }
-    let config = obj.get("config").and_then(Value::as_array).ok_or(HOST)?;
+    let config = obj
+        .get("config")
+        .and_then(Value::as_array)
+        .ok_or("invalid_session_config")?;
     for item in config {
-        let co = item.as_object().ok_or(HOST)?;
+        let co = item.as_object().ok_or("invalid_session_config")?;
         let ok_type = matches!(
             co.get("type").and_then(Value::as_str),
             Some("select" | "boolean")
@@ -155,12 +173,15 @@ pub(super) fn validate_stored_session(value: &Value) -> ResultOf<()> {
             || !ok_type
             || !ok_val
         {
-            return Err(HOST);
+            return Err("invalid_session_config");
         }
     }
-    let commands = obj.get("commands").and_then(Value::as_array).ok_or(HOST)?;
+    let commands = obj
+        .get("commands")
+        .and_then(Value::as_array)
+        .ok_or("invalid_commands")?;
     for item in commands {
-        let co = item.as_object().ok_or(HOST)?;
+        let co = item.as_object().ok_or("invalid_commands")?;
         let ok_kind = match co.get("kind") {
             None => true,
             Some(Value::String(s)) => matches!(s.as_str(), "command" | "skill"),
@@ -170,16 +191,16 @@ pub(super) fn validate_stored_session(value: &Value) -> ResultOf<()> {
             || co.get("description").and_then(Value::as_str).is_none()
             || !ok_kind
         {
-            return Err(HOST);
+            return Err("invalid_commands");
         }
     }
     match obj.get("usage") {
         Some(Value::Null | Value::Object(_)) => {}
-        _ => return Err(HOST),
+        _ => return Err("invalid_thread"),
     }
     match obj.get("subagent") {
         Some(Value::Null | Value::Object(_)) => {}
-        _ => return Err(HOST),
+        _ => return Err("invalid_thread"),
     }
     Ok(())
 }

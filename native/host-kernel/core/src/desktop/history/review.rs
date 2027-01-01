@@ -13,7 +13,8 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{
-    ERR_NEEDS_HOST, hex_lower, is_js_whitespace, json_safe_nonneg_i64, trim_js, utf16_len,
+    ERR_INVALID_DATA, ERR_SNAPSHOT_FAILED, ERR_UNSUPPORTED, hex_lower, is_js_whitespace,
+    json_safe_nonneg_i64, trim_js, utf16_len,
 };
 
 const MAX_TITLE_CHARS: usize = 160;
@@ -1072,73 +1073,229 @@ fn clip_chars(text: &str, max_chars: usize) -> String {
     format!("{}\u{2026}", prefix.trim_end_matches(is_js_whitespace))
 }
 
-fn contains_secret_like(text: &str) -> bool {
-    // Match the patterns masked by `SECRET_RE` and `URL_CREDS_RE` in review-entries.ts;
-    // fail closed to Node if masking would alter text so we never diverge on edge regexes.
-    let lower = text.to_ascii_lowercase();
-    if lower.contains("bearer ")
-        || lower.contains("sk-")
-        || lower.contains("pk-")
-        || lower.contains("ghp-")
-        || lower.contains("gho-")
-        || lower.contains("ghu-")
-        || lower.contains("ghs-")
-        || lower.contains("ghr-")
-        || lower.contains("glpat-")
-        || lower.contains("xoxb-")
-        || lower.contains("xoxp-")
-        || lower.contains("xoxa-")
-        || lower.contains("xoxr-")
-        || lower.contains("xoxs-")
-        || lower.contains("--api-key")
-        || lower.contains("--api_key")
-        || lower.contains("--apikey")
-        || lower.contains("--token ")
-        || lower.contains("--secret ")
-        || lower.contains("--password ")
-        || lower.contains("--passwd ")
-        || lower.contains("--auth ")
-    {
-        return true;
-    }
-    for kw in [
-        "api_key",
-        "api-key",
-        "apikey",
-        "token",
-        "secret",
-        "password",
-        "passwd",
-        "auth",
-        "credential",
-    ] {
-        if let Some(idx) = lower.find(kw) {
-            let after = lower[idx + kw.len()..].trim_start();
-            if after.starts_with(':') || after.starts_with('=') {
-                return true;
-            }
-        }
-    }
-    if let Some(pos) = lower.find("http://").or_else(|| lower.find("https://")) {
-        let after = &text[pos + 7..];
-        let after = after.strip_prefix('/').unwrap_or(after);
-        let auth_end = after
-            .find(|c: char| c == '/' || c.is_whitespace())
-            .unwrap_or(after.len());
-        if after[..auth_end].contains('@') {
-            return true;
-        }
-    }
-    false
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn sanitize_line(value: Option<&str>, max_chars: usize) -> Result<String, &'static str> {
-    let Some(raw) = value else {
-        return Ok(String::new());
-    };
-    if contains_secret_like(raw) {
-        return Err(ERR_NEEDS_HOST);
+fn is_bearer_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
+}
+
+fn is_prefixed_secret_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+fn starts_with_ascii_ci(haystack: &str, needle: &str) -> bool {
+    haystack
+        .get(..needle.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(needle))
+}
+
+fn mask_url_creds(text: &str) -> String {
+    if !text.contains('@') || !text.contains("://") {
+        return text.to_owned();
     }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < text.len() {
+        let rest = &text[i..];
+        let at_word_boundary = i == 0 || !is_word_byte(bytes[i - 1]);
+        let scheme_len = if at_word_boundary && starts_with_ascii_ci(rest, "https://") {
+            Some(8)
+        } else if at_word_boundary && starts_with_ascii_ci(rest, "http://") {
+            Some(7)
+        } else {
+            None
+        };
+        if let Some(slen) = scheme_len {
+            let mut at_pos = None;
+            for (rel, ch) in text[i + slen..].char_indices() {
+                if ch == '@' {
+                    if rel > 0 {
+                        at_pos = Some(i + slen + rel);
+                    }
+                    break;
+                }
+                if ch == '/' || is_js_whitespace(ch) {
+                    break;
+                }
+            }
+            if let Some(at_idx) = at_pos {
+                out.push_str(&text[i..i + slen]);
+                out.push_str("[redacted]@");
+                i = at_idx + 1;
+                continue;
+            }
+        }
+        let ch = rest.chars().next().expect("non-empty rest");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn consume_js_ws(s: &str) -> usize {
+    let mut n = 0usize;
+    for ch in s.chars() {
+        if is_js_whitespace(ch) {
+            n += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    n
+}
+
+fn consume_non_js_ws(s: &str) -> usize {
+    let mut n = 0usize;
+    for ch in s.chars() {
+        if is_js_whitespace(ch) {
+            break;
+        }
+        n += ch.len_utf8();
+    }
+    n
+}
+
+fn mask_secrets(text: &str) -> String {
+    let url_masked = mask_url_creds(text);
+    let src = url_masked.as_str();
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+
+    while i < src.len() {
+        let rest = &src[i..];
+
+        // 1. Bearer <token>
+        if starts_with_ascii_ci(rest, "bearer") {
+            let ws = consume_js_ws(&rest[6..]);
+            if ws > 0 {
+                let tok_start = 6 + ws;
+                let tok_len = rest[tok_start..]
+                    .bytes()
+                    .take_while(|&b| is_bearer_token_byte(b))
+                    .count();
+                if tok_len >= 8 {
+                    out.push_str("[redacted]");
+                    i += tok_start + tok_len;
+                    continue;
+                }
+            }
+        }
+
+        // 2. Prefixed provider tokens: sk-/pk-/ghp-/.../glpat-/xox[baprs]-
+        const PREFIXES: &[&str] = &[
+            "sk-", "pk-", "ghp-", "gho-", "ghu-", "ghs-", "ghr-", "glpat-", "xoxb-", "xoxa-",
+            "xoxp-", "xoxr-", "xoxs-",
+        ];
+        if let Some(plen) = PREFIXES
+            .iter()
+            .find(|p| starts_with_ascii_ci(rest, p))
+            .map(|p| p.len())
+        {
+            let tok_len = rest[plen..]
+                .bytes()
+                .take_while(|&b| is_prefixed_secret_byte(b))
+                .count();
+            if tok_len >= 8 {
+                out.push_str("[redacted]");
+                i += plen + tok_len;
+                continue;
+            }
+        }
+
+        // 3. CLI flag secrets: --(api[-_]?key|token|secret|password|passwd|auth) <value>
+        if rest.starts_with("--") {
+            const FLAGS: &[&str] = &[
+                "--api-key",
+                "--api_key",
+                "--apikey",
+                "--password",
+                "--passwd",
+                "--secret",
+                "--token",
+                "--auth",
+            ];
+            if let Some(flen) = FLAGS
+                .iter()
+                .find(|f| starts_with_ascii_ci(rest, f))
+                .map(|f| f.len())
+            {
+                let ws = consume_js_ws(&rest[flen..]);
+                if ws > 0 {
+                    let val_len = consume_non_js_ws(&rest[flen + ws..]);
+                    if val_len > 0 {
+                        out.push_str(&rest[..flen]);
+                        out.push_str(" [redacted]");
+                        i += flen + ws + val_len;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // 4. Key-value secrets: \b(api[_-]?key|token|secret|password|passwd|auth|credential)\s*[:=]\s*(value)
+        if i == 0 || !is_word_byte(bytes[i - 1]) {
+            const KEYS: &[&str] = &[
+                "credential",
+                "password",
+                "api_key",
+                "api-key",
+                "apikey",
+                "passwd",
+                "secret",
+                "token",
+                "auth",
+            ];
+            if let Some(klen) = KEYS
+                .iter()
+                .find(|k| starts_with_ascii_ci(rest, k))
+                .map(|k| k.len())
+            {
+                let ws1 = consume_js_ws(&rest[klen..]);
+                let after_ws1 = &rest[klen + ws1..];
+                if after_ws1.starts_with(':') || after_ws1.starts_with('=') {
+                    let sep_end = klen + ws1 + 1;
+                    let ws2 = consume_js_ws(&rest[sep_end..]);
+                    let val_start = sep_end + ws2;
+                    let val_rest = &rest[val_start..];
+                    let val_len = if let Some(inner) = val_rest.strip_prefix('"') {
+                        inner
+                            .find('"')
+                            .map(|end| end + 2)
+                            .unwrap_or_else(|| consume_non_js_ws(val_rest))
+                    } else if let Some(inner) = val_rest.strip_prefix('\'') {
+                        inner
+                            .find('\'')
+                            .map(|end| end + 2)
+                            .unwrap_or_else(|| consume_non_js_ws(val_rest))
+                    } else {
+                        consume_non_js_ws(val_rest)
+                    };
+                    if val_len > 0 {
+                        out.push_str(&rest[..sep_end]);
+                        out.push_str("[redacted]");
+                        i += val_start + val_len;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let ch = rest.chars().next().expect("non-empty rest");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn sanitize_line(value: Option<&str>, max_chars: usize) -> String {
+    let Some(raw) = value else {
+        return String::new();
+    };
     let mut collapsed = String::with_capacity(raw.len());
     let mut in_space = false;
     for ch in raw.chars() {
@@ -1155,52 +1312,48 @@ fn sanitize_line(value: Option<&str>, max_chars: usize) -> Result<String, &'stat
     while collapsed.ends_with(' ') {
         collapsed.pop();
     }
-    if collapsed.is_empty() {
-        Ok(String::new())
+    let masked = mask_secrets(&collapsed);
+    if masked.is_empty() {
+        String::new()
     } else {
-        Ok(clip_chars(&collapsed, max_chars))
+        clip_chars(&masked, max_chars)
     }
 }
 
-fn sanitize_multiline(
-    value: Option<&str>,
-    max_chars: usize,
-) -> Result<(String, bool), &'static str> {
+fn sanitize_multiline(value: Option<&str>, max_chars: usize) -> (String, bool) {
     let Some(raw) = value else {
-        return Ok((String::new(), false));
+        return (String::new(), false);
     };
-    if contains_secret_like(raw) {
-        return Err(ERR_NEEDS_HOST);
-    }
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
     let filtered: String = normalized
         .chars()
         .filter(|&ch| !ch.is_control() || ch == '\n' || ch == '\t')
         .collect();
     let trimmed = trim_js(&filtered);
-    if trimmed.is_empty() {
-        return Ok((String::new(), false));
+    let masked = mask_secrets(trimmed);
+    if masked.is_empty() {
+        return (String::new(), false);
     }
-    let chars: Vec<char> = trimmed.chars().collect();
+    let chars: Vec<char> = masked.chars().collect();
     if chars.len() <= max_chars {
-        Ok((trimmed.to_owned(), false))
+        (masked, false)
     } else {
         let prefix: String = chars[..max_chars].iter().collect();
-        Ok((
+        (
             format!("{}\u{2026}", prefix.trim_end_matches(is_js_whitespace)),
             true,
-        ))
+        )
     }
 }
 
-fn safe_path_basename(raw: Option<&str>) -> Result<String, &'static str> {
+fn safe_path_basename(raw: Option<&str>) -> String {
     let Some(value) = raw else {
-        return Ok(String::new());
+        return String::new();
     };
     let filtered: String = value.chars().filter(|c| !c.is_control()).collect();
     let trimmed = trim_js(&filtered).trim_end_matches(['/', '\\']);
     if trimmed.is_empty() {
-        return Ok(String::new());
+        return String::new();
     }
     let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
     sanitize_line(
@@ -1209,14 +1362,14 @@ fn safe_path_basename(raw: Option<&str>) -> Result<String, &'static str> {
     )
 }
 
-fn safe_relative_file(raw: Option<&str>) -> Result<String, &'static str> {
+fn safe_relative_file(raw: Option<&str>) -> String {
     let Some(value) = raw else {
-        return Ok(String::new());
+        return String::new();
     };
     let filtered: String = value.chars().filter(|c| !c.is_control()).collect();
     let clean = trim_js(&filtered).replace('\\', "/");
     if clean.is_empty() {
-        return Ok(String::new());
+        return String::new();
     }
     let has_drive = clean.len() >= 2
         && clean.as_bytes()[0].is_ascii_alphabetic()
@@ -1231,16 +1384,13 @@ fn safe_relative_file(raw: Option<&str>) -> Result<String, &'static str> {
     sanitize_line(Some(&clean), MAX_VALUE_CHARS)
 }
 
-fn sanitize_url(raw: Option<&str>) -> Result<String, &'static str> {
+fn sanitize_url(raw: Option<&str>) -> String {
     let Some(value) = raw else {
-        return Ok(String::new());
+        return String::new();
     };
     let trimmed = trim_js(value);
     if trimmed.is_empty() {
-        return Ok(String::new());
-    }
-    if contains_secret_like(trimmed) {
-        return Err(ERR_NEEDS_HOST);
+        return String::new();
     }
     let lower = trimmed.to_ascii_lowercase();
     if let Some(scheme_len) = if lower.starts_with("https://") {
@@ -1258,42 +1408,105 @@ fn sanitize_url(raw: Option<&str>) -> Result<String, &'static str> {
             Some(slash) => (&host_and_path[..slash], &host_and_path[slash..]),
             None => (host_and_path, ""),
         };
-        if !host.is_empty() && !host.contains('@') && !host.chars().any(char::is_whitespace) {
+        let host_no_creds = host.rsplit('@').next().unwrap_or(host);
+        if !host_no_creds.is_empty() && !host_no_creds.chars().any(char::is_whitespace) {
             let clean_path = if path == "/" { "" } else { path };
-            let formatted = format!("{scheme}{}{clean_path}", host.to_ascii_lowercase());
+            let formatted = format!("{scheme}{}{clean_path}", host_no_creds.to_ascii_lowercase());
             return sanitize_line(Some(&formatted), MAX_VALUE_CHARS);
         }
     }
     sanitize_line(Some(trimmed), MAX_VALUE_CHARS)
 }
 
-fn sanitize_command_or_target(raw: Option<&str>) -> Result<String, &'static str> {
+fn mask_abs_paths_in_command(trimmed: &str) -> String {
+    const UNIX_PREFIXES: &[&str] = &[
+        "/Users/", "/home/", "/root/", "/var/", "/tmp/", "/etc/", "/opt/", "/mnt/",
+    ];
+    let mut out = String::with_capacity(trimmed.len());
+    let mut i = 0usize;
+    while i < trimmed.len() {
+        let rest = &trimmed[i..];
+        let prefix_len = if rest.len() >= 3
+            && rest.as_bytes()[0].is_ascii_alphabetic()
+            && rest.as_bytes()[1] == b':'
+            && rest.as_bytes()[2] == b'\\'
+        {
+            Some(3)
+        } else {
+            UNIX_PREFIXES
+                .iter()
+                .find(|p| rest.starts_with(*p))
+                .map(|p| p.len())
+        };
+        if let Some(plen) = prefix_len {
+            let mut seg_len = plen;
+            for ch in rest[plen..].chars() {
+                if is_js_whitespace(ch) || matches!(ch, '"' | '\'' | '`') {
+                    break;
+                }
+                seg_len += ch.len_utf8();
+            }
+            if seg_len > plen {
+                let base = safe_path_basename(Some(&rest[..seg_len]));
+                if base.is_empty() {
+                    out.push_str("<path>");
+                } else {
+                    out.push_str("<path>/");
+                    out.push_str(&base);
+                }
+                i += seg_len;
+                continue;
+            }
+        }
+        let ch = rest.chars().next().expect("non-empty rest");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn sanitize_command_or_target(raw: Option<&str>) -> String {
     let Some(value) = raw else {
-        return Ok(String::new());
+        return String::new();
     };
     let trimmed = trim_js(value);
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
         return sanitize_url(Some(trimmed));
     }
-    // Fail closed if the command contains obvious absolute paths that regex masking would rewrite.
-    if trimmed.contains(":\\")
-        || trimmed.contains("/Users/")
-        || trimmed.contains("/home/")
-        || trimmed.contains("/root/")
-        || trimmed.contains("/var/")
-        || trimmed.contains("/tmp/")
-        || trimmed.contains("/etc/")
-        || trimmed.contains("/opt/")
-        || trimmed.contains("/mnt/")
-    {
-        return Err(ERR_NEEDS_HOST);
+    let without_abs = mask_abs_paths_in_command(trimmed);
+    sanitize_line(Some(&without_abs), MAX_VALUE_CHARS)
+}
+
+fn safe_external_http_url(raw: Option<&str>) -> Option<&str> {
+    let trimmed = trim_js(raw?);
+    if trimmed.is_empty() || utf16_len(trimmed) > 2048 || trimmed.chars().any(char::is_control) {
+        return None;
     }
-    sanitize_line(Some(trimmed), MAX_VALUE_CHARS)
+    let scheme_len = if starts_with_ascii_ci(trimmed, "https://") {
+        8
+    } else if starts_with_ascii_ci(trimmed, "http://") {
+        7
+    } else {
+        return None;
+    };
+    let after = &trimmed[scheme_len..];
+    let auth_end = after
+        .find(|c| matches!(c, '/' | '?' | '#'))
+        .unwrap_or(after.len());
+    let authority = &after[..auth_end];
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('\\')
+        || authority.chars().any(is_js_whitespace)
+    {
+        return None;
+    }
+    Some(trimmed)
 }
 
 fn compute_digest<T: Serialize>(payload: &T) -> Result<String, &'static str> {
-    let json = serde_json::to_string(payload).map_err(|_| ERR_NEEDS_HOST)?;
+    let json = serde_json::to_string(payload).map_err(|_| ERR_SNAPSHOT_FAILED)?;
     let digest = Sha256::digest(json.as_bytes());
     Ok(hex_lower(&digest[..]))
 }
@@ -1335,26 +1548,18 @@ fn push_row(
     before: Option<&str>,
     warning: Option<&str>,
     mono: bool,
-) -> Result<(), &'static str> {
-    let clean_label = sanitize_line(Some(label), MAX_LABEL_CHARS)?;
-    let clean_value = sanitize_line(Some(value), MAX_VALUE_CHARS)?;
+) {
+    let clean_label = sanitize_line(Some(label), MAX_LABEL_CHARS);
+    let clean_value = sanitize_line(Some(value), MAX_VALUE_CHARS);
     if clean_label.is_empty() || clean_value.is_empty() {
-        return Ok(());
+        return;
     }
-    let clean_before = match before {
-        Some(b) => {
-            let s = sanitize_line(Some(b), MAX_VALUE_CHARS)?;
-            (!s.is_empty()).then_some(s)
-        }
-        None => None,
-    };
-    let clean_warning = match warning {
-        Some(w) => {
-            let s = sanitize_line(Some(w), MAX_WARNING_CHARS)?;
-            (!s.is_empty()).then_some(s)
-        }
-        None => None,
-    };
+    let clean_before = before
+        .map(|b| sanitize_line(Some(b), MAX_VALUE_CHARS))
+        .filter(|s| !s.is_empty());
+    let clean_warning = warning
+        .map(|w| sanitize_line(Some(w), MAX_WARNING_CHARS))
+        .filter(|s| !s.is_empty());
     rows.push(Row {
         label: clean_label,
         value: clean_value,
@@ -1363,7 +1568,6 @@ fn push_row(
         warning: clean_warning,
         mono,
     });
-    Ok(())
 }
 
 fn build_body(summary: Option<&str>, rows: &[Row], warning: Option<&str>) -> String {
@@ -1413,7 +1617,7 @@ pub(crate) fn project_review_entry(
     let kind = entry
         .get("kind")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     match kind {
         "artifact" => project_artifact(entry).map(Some),
         "memory" => project_memory(entry).map(Some),
@@ -1431,7 +1635,7 @@ pub(crate) fn project_review_entry(
         "bot_event" => project_bot_event(entry).map(Some),
         "bot_notice" => project_bot_notice(entry).map(Some),
         "bot_receipt" => project_bot_receipt(entry),
-        _ => Err(ERR_NEEDS_HOST),
+        _ => Err(ERR_UNSUPPORTED),
     }
 }
 
@@ -1454,15 +1658,15 @@ pub(super) fn project_bot_handoff_result(
 
     let raw_name = handoff.get("name").and_then(Value::as_str);
     let bot_name = {
-        let s = sanitize_line(raw_name, 80)?;
+        let s = sanitize_line(raw_name, 80);
         if s.is_empty() { "Bot".to_owned() } else { s }
     };
     let raw_title = handoff
         .get("title")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let title = {
-        let s = sanitize_line(Some(raw_title), MAX_TITLE_CHARS)?;
+        let s = sanitize_line(Some(raw_title), MAX_TITLE_CHARS);
         if s.is_empty() {
             "Handoff result".to_owned()
         } else {
@@ -1472,7 +1676,7 @@ pub(super) fn project_bot_handoff_result(
     let status = handoff
         .get("status")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let failed = status == "failed";
     let took_ms = handoff
         .get("tookMs")
@@ -1483,7 +1687,7 @@ pub(super) fn project_bot_handoff_result(
     let (result_text, result_truncated) = sanitize_multiline(
         handoff.get("result").and_then(Value::as_str),
         MAX_CHANNEL_PREVIEW_CHARS,
-    )?;
+    );
 
     let raw_files = handoff
         .get("files")
@@ -1493,9 +1697,9 @@ pub(super) fn project_bot_handoff_result(
     let mut wire_files = Vec::new();
     let mut digest_files = Vec::new();
     for (index, file) in raw_files.iter().take(FROM_HANDOFF_MAX_FILES).enumerate() {
-        let fo = file.as_object().ok_or(ERR_NEEDS_HOST)?;
+        let fo = file.as_object().ok_or(ERR_INVALID_DATA)?;
         let fname = {
-            let s = safe_path_basename(fo.get("name").and_then(Value::as_str))?;
+            let s = safe_path_basename(fo.get("name").and_then(Value::as_str));
             if s.is_empty() {
                 format!("file-{}", index + 1)
             } else {
@@ -1533,8 +1737,8 @@ pub(super) fn project_bot_handoff_result(
     let digest = compute_digest(&Digest {
         kind: "bot_handoff_result",
         entry_id,
-        id: handoff.get("id").ok_or(ERR_NEEDS_HOST)?,
-        bot_id: handoff.get("botId").ok_or(ERR_NEEDS_HOST)?,
+        id: handoff.get("id").ok_or(ERR_INVALID_DATA)?,
+        bot_id: handoff.get("botId").ok_or(ERR_INVALID_DATA)?,
         status,
         title: raw_title,
         took_ms,
@@ -1544,7 +1748,7 @@ pub(super) fn project_bot_handoff_result(
     let summary = sanitize_line(
         Some(&format!("{bot_name} \u{00b7} {title}")),
         MAX_SUMMARY_CHARS,
-    )?;
+    );
     let mut bhr = Map::new();
     bhr.insert("botName".to_owned(), Value::String(bot_name.clone()));
     bhr.insert("title".to_owned(), Value::String(title.clone()));
@@ -1581,7 +1785,7 @@ pub(super) fn project_bot_handoff_result(
     let card_title = sanitize_line(
         Some(&format!("{bot_name} \u{00b7} {title}")),
         MAX_TITLE_CHARS,
-    )?;
+    );
     let body = build_body(Some(&summary), &[], None);
     Ok(wrap_review_message(card_title, body, review))
 }
@@ -1602,14 +1806,14 @@ fn project_artifact(entry: &Map<String, Value>) -> Result<Value, &'static str> {
     let id = entry
         .get("id")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let action = entry
         .get("action")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let raw_title = entry.get("title").unwrap_or(&Value::Null);
     let title = {
-        let s = sanitize_line(raw_title.as_str(), MAX_TITLE_CHARS)?;
+        let s = sanitize_line(raw_title.as_str(), MAX_TITLE_CHARS);
         if s.is_empty() {
             "Artifact".to_owned()
         } else {
@@ -1620,13 +1824,13 @@ fn project_artifact(entry: &Map<String, Value>) -> Result<Value, &'static str> {
     let artifact_id_str = artifact_id_val.as_str().unwrap_or("");
     let version_val = entry.get("version").unwrap_or(&Value::Null);
     let version_num = version_val.as_u64();
-    let writes_val = entry.get("writes").ok_or(ERR_NEEDS_HOST)?;
-    let writes = writes_val.as_u64().ok_or(ERR_NEEDS_HOST)?;
+    let writes_val = entry.get("writes").ok_or(ERR_INVALID_DATA)?;
+    let writes = writes_val.as_u64().ok_or(ERR_INVALID_DATA)?;
 
     let mut rows = Vec::new();
-    push_row(&mut rows, "Action", action, None, None, false)?;
+    push_row(&mut rows, "Action", action, None, None, false);
     if let Some(v) = version_num {
-        push_row(&mut rows, "Version", &format!("v{v}"), None, None, false)?;
+        push_row(&mut rows, "Version", &format!("v{v}"), None, None, false);
     }
     if writes > 1 {
         push_row(
@@ -1636,7 +1840,7 @@ fn project_artifact(entry: &Map<String, Value>) -> Result<Value, &'static str> {
             None,
             None,
             false,
-        )?;
+        );
     }
 
     let can_open = action != "delete" && !trim_js(artifact_id_str).is_empty();
@@ -1686,7 +1890,7 @@ fn project_memory(entry: &Map<String, Value>) -> Result<Value, &'static str> {
     let raw_status = entry
         .get("status")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let pending = raw_status == "proposed";
 
     #[derive(Serialize)]
@@ -1715,22 +1919,22 @@ fn project_memory(entry: &Map<String, Value>) -> Result<Value, &'static str> {
     let id = entry
         .get("id")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let layer = entry
         .get("layer")
         .and_then(Value::as_str)
         .filter(|l| matches!(*l, "global" | "project" | "bot"))
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let action = entry
         .get("action")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let status = match raw_status {
         "proposed" => "pending",
         "written" | "accepted" => "applied",
         "undone" => "undone",
         "declined" => "declined",
-        _ => return Err(ERR_NEEDS_HOST),
+        _ => return Err(ERR_INVALID_DATA),
     };
     let layer_label = match layer {
         "global" => "Global",
@@ -1744,26 +1948,26 @@ fn project_memory(entry: &Map<String, Value>) -> Result<Value, &'static str> {
         .and_then(|d| d.get("title"))
         .and_then(Value::as_str)
         .or_else(|| raw_entry_title.as_str());
-    let item_title = sanitize_line(item_title_raw, MAX_VALUE_CHARS)?;
+    let item_title = sanitize_line(item_title_raw, MAX_VALUE_CHARS);
     let desc = sanitize_line(
         draft
             .and_then(|d| d.get("description"))
             .and_then(Value::as_str),
         MAX_VALUE_CHARS,
-    )?;
+    );
     let (body_preview, truncated) = sanitize_multiline(
         draft.and_then(|d| d.get("body")).and_then(Value::as_str),
         MAX_MEMORY_PREVIEW_CHARS,
-    )?;
+    );
 
     let mut rows = Vec::new();
-    push_row(&mut rows, "Layer", layer_label, None, None, false)?;
-    push_row(&mut rows, "Action", action, None, None, false)?;
+    push_row(&mut rows, "Layer", layer_label, None, None, false);
+    push_row(&mut rows, "Action", action, None, None, false);
     if !item_title.is_empty() {
-        push_row(&mut rows, "Entry", &item_title, None, None, false)?;
+        push_row(&mut rows, "Entry", &item_title, None, None, false);
     }
     if !desc.is_empty() {
-        push_row(&mut rows, "When it matters", &desc, None, None, false)?;
+        push_row(&mut rows, "When it matters", &desc, None, None, false);
     }
 
     let has_undo = entry.get("undo").is_some_and(|v| !v.is_null());
@@ -1869,7 +2073,7 @@ fn project_memory(entry: &Map<String, Value>) -> Result<Value, &'static str> {
     let title = sanitize_line(
         Some(&format!("Memory \u{00b7} {display_subject}")),
         MAX_TITLE_CHARS,
-    )?;
+    );
     let body = build_body(Some(&summary), &rows, None);
     Ok(wrap_review_message(title, body, Value::Object(review)))
 }
@@ -1885,11 +2089,11 @@ fn project_git(entry: &Map<String, Value>) -> Result<Value, &'static str> {
     let id = entry
         .get("id")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let event = entry
         .get("event")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
 
     let mut rows = Vec::new();
     let title: String;
@@ -1901,11 +2105,11 @@ fn project_git(entry: &Map<String, Value>) -> Result<Value, &'static str> {
             let commits = entry
                 .get("commits")
                 .and_then(Value::as_array)
-                .ok_or(ERR_NEEDS_HOST)?;
+                .ok_or(ERR_INVALID_DATA)?;
             let more = entry
                 .get("more")
                 .and_then(json_safe_nonneg_i64)
-                .ok_or(ERR_NEEDS_HOST)? as usize;
+                .ok_or(ERR_INVALID_DATA)? as usize;
             let count = commits.len() + more;
             git_commit_count = Some(count);
             title = format!(
@@ -1913,23 +2117,23 @@ fn project_git(entry: &Map<String, Value>) -> Result<Value, &'static str> {
                 if count == 1 { "" } else { "s" }
             );
             for c in commits.iter().take(6) {
-                let co = c.as_object().ok_or(ERR_NEEDS_HOST)?;
+                let co = c.as_object().ok_or(ERR_INVALID_DATA)?;
                 let oid = co
                     .get("oid")
                     .and_then(Value::as_str)
-                    .ok_or(ERR_NEEDS_HOST)?;
+                    .ok_or(ERR_INVALID_DATA)?;
                 let subject = co
                     .get("subject")
                     .and_then(Value::as_str)
-                    .ok_or(ERR_NEEDS_HOST)?;
+                    .ok_or(ERR_INVALID_DATA)?;
                 let short = oid.chars().take(7).collect::<String>();
-                let label = sanitize_line(Some(&short), 7)?;
+                let label = sanitize_line(Some(&short), 7);
                 if label.is_empty() {
                     continue;
                 }
                 rows.push(Row {
                     label,
-                    value: sanitize_line(Some(subject), MAX_VALUE_CHARS)?,
+                    value: sanitize_line(Some(subject), MAX_VALUE_CHARS),
                     oid: is_hex_oid(oid).then(|| oid.to_owned()),
                     before: None,
                     warning: None,
@@ -1945,33 +2149,33 @@ fn project_git(entry: &Map<String, Value>) -> Result<Value, &'static str> {
             let count = entry
                 .get("count")
                 .and_then(json_safe_nonneg_i64)
-                .ok_or(ERR_NEEDS_HOST)? as usize;
+                .ok_or(ERR_INVALID_DATA)? as usize;
             let upstream = entry
                 .get("upstream")
                 .and_then(Value::as_str)
-                .ok_or(ERR_NEEDS_HOST)?;
+                .ok_or(ERR_INVALID_DATA)?;
             git_commit_count = Some(count);
             title = format!("Git \u{00b7} Pushed {count}");
-            push_row(&mut rows, "Upstream", upstream, None, None, true)?;
+            push_row(&mut rows, "Upstream", upstream, None, None, true);
         }
         "branch" => {
             let branch = entry
                 .get("branch")
                 .and_then(Value::as_str)
-                .ok_or(ERR_NEEDS_HOST)?;
-            title = format!("Git \u{00b7} Branch {}", sanitize_line(Some(branch), 60)?);
-            push_row(&mut rows, "Branch", branch, None, None, true)?;
+                .ok_or(ERR_INVALID_DATA)?;
+            title = format!("Git \u{00b7} Branch {}", sanitize_line(Some(branch), 60));
+            push_row(&mut rows, "Branch", branch, None, None, true);
         }
         "pull_request" => {
             let url = entry
                 .get("url")
                 .and_then(Value::as_str)
-                .ok_or(ERR_NEEDS_HOST)?;
+                .ok_or(ERR_INVALID_DATA)?;
             title = "Git \u{00b7} Pull request".to_owned();
-            let clean_url = sanitize_url(Some(url))?;
-            push_row(&mut rows, "URL", &clean_url, None, None, true)?;
+            let clean_url = sanitize_url(Some(url));
+            push_row(&mut rows, "URL", &clean_url, None, None, true);
         }
-        _ => return Err(ERR_NEEDS_HOST),
+        _ => return Err(ERR_INVALID_DATA),
     }
 
     let digest = compute_digest(&Digest {
@@ -1997,7 +2201,7 @@ fn project_git(entry: &Map<String, Value>) -> Result<Value, &'static str> {
     );
     review.insert("actions".to_owned(), Value::Array(Vec::new()));
 
-    let clean_title = sanitize_line(Some(&title), MAX_TITLE_CHARS)?;
+    let clean_title = sanitize_line(Some(&title), MAX_TITLE_CHARS);
     let body = build_body(
         (!summary.is_empty()).then_some(summary.as_str()),
         &rows,
@@ -2022,15 +2226,15 @@ fn project_takeover(entry: &Map<String, Value>) -> Result<Value, &'static str> {
     let id = entry
         .get("id")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let agent_id = entry
         .get("agentId")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let turns = entry
         .get("turns")
         .and_then(json_safe_nonneg_i64)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let omitted = entry
         .get("omitted")
         .and_then(json_safe_nonneg_i64)
@@ -2042,7 +2246,7 @@ fn project_takeover(entry: &Map<String, Value>) -> Result<Value, &'static str> {
         let from_name = sanitize_line(
             lim.get("fromAgentName").and_then(Value::as_str),
             MAX_LABEL_CHARS,
-        )?;
+        );
         let from_agent_id = lim.get("fromAgentId").and_then(Value::as_str).unwrap_or("");
         let from_label = if from_name.is_empty() {
             from_agent_id
@@ -2054,7 +2258,7 @@ fn project_takeover(entry: &Map<String, Value>) -> Result<Value, &'static str> {
             Some("revoked") => "Sign-in expired",
             _ => "Quota reached",
         };
-        push_row(&mut rows, reason, agent_id, Some(from_label), None, false)?;
+        push_row(&mut rows, reason, agent_id, Some(from_label), None, false);
         let before_model = lim
             .get("fromModelName")
             .and_then(Value::as_str)
@@ -2065,14 +2269,14 @@ fn project_takeover(entry: &Map<String, Value>) -> Result<Value, &'static str> {
             .or_else(|| lim.get("toModel").and_then(Value::as_str));
         if let Some(m) = to_model {
             let b = before_model.filter(|&bm| bm != m);
-            push_row(&mut rows, "Model", m, b, None, false)?;
+            push_row(&mut rows, "Model", m, b, None, false);
         }
         if let Some(eff) = lim.get("toEffort").and_then(Value::as_str) {
             let b = lim
                 .get("fromEffort")
                 .and_then(Value::as_str)
                 .filter(|&be| be != eff);
-            push_row(&mut rows, "Effort", eff, b, None, false)?;
+            push_row(&mut rows, "Effort", eff, b, None, false);
         }
         if let Some(dropped) = lim.get("droppedSubagents").and_then(json_safe_nonneg_i64) {
             if dropped > 0 {
@@ -2083,12 +2287,12 @@ fn project_takeover(entry: &Map<String, Value>) -> Result<Value, &'static str> {
                     None,
                     None,
                     false,
-                )?;
+                );
             }
         }
         format!("{from_name} \u{2192} {agent_id}")
     } else {
-        push_row(&mut rows, "Agent", agent_id, None, None, false)?;
+        push_row(&mut rows, "Agent", agent_id, None, None, false);
         format!("Handed over to {agent_id}")
     };
 
@@ -2099,7 +2303,7 @@ fn project_takeover(entry: &Map<String, Value>) -> Result<Value, &'static str> {
         None,
         None,
         false,
-    )?;
+    );
     if omitted > 0 {
         push_row(
             &mut rows,
@@ -2108,21 +2312,21 @@ fn project_takeover(entry: &Map<String, Value>) -> Result<Value, &'static str> {
             None,
             None,
             false,
-        )?;
+        );
     }
     if let Some(rt) = entry
         .get("roleTitle")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {
-        push_row(&mut rows, "Role", rt, None, None, false)?;
+        push_row(&mut rows, "Role", rt, None, None, false);
     }
     if let Some(crt) = entry
         .get("clearedRoleTitle")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {
-        push_row(&mut rows, "Cleared role", crt, None, None, false)?;
+        push_row(&mut rows, "Cleared role", crt, None, None, false);
     }
 
     let digest = compute_digest(&Digest {
@@ -2142,7 +2346,7 @@ fn project_takeover(entry: &Map<String, Value>) -> Result<Value, &'static str> {
     let title = sanitize_line(
         Some(&format!("Handover \u{00b7} {agent_id}")),
         MAX_TITLE_CHARS,
-    )?;
+    );
     let body = build_body(Some(&summary), &rows, None);
     Ok(wrap_review_message(title, body, review))
 }
@@ -2174,18 +2378,6 @@ fn format_task_delivery_duration(ms: f64) -> Option<String> {
 }
 
 fn project_task_delivery(entry: &Map<String, Value>) -> Result<Value, &'static str> {
-    // Task delivery digest embeds `deliverables` and `written` objects verbatim, where
-    // serde_json's BTreeMap key order could differ from JS insertion order if non-empty.
-    // Delegate when deliverables or written are present; project simple deliveries cleanly.
-    let deliverables = entry
-        .get("deliverables")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    if !deliverables.is_empty() || entry.get("written").is_some_and(|v| !v.is_null()) {
-        return Err(ERR_NEEDS_HOST);
-    }
-
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Digest<'a> {
@@ -2194,50 +2386,65 @@ fn project_task_delivery(entry: &Map<String, Value>) -> Result<Value, &'static s
         task_id: &'a str,
         status: &'a str,
         deliverables: &'a [Value],
-        written: Option<()>,
+        written: &'a Value,
         publish_asked: &'a Value,
     }
 
     let id = entry
         .get("id")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let task_id = entry
         .get("taskId")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let status = entry
         .get("status")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let steps = entry
         .get("steps")
         .and_then(json_safe_nonneg_i64)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let raw_title = entry
         .get("title")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
+    let deliverables = entry
+        .get("deliverables")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
 
     let mut rows = Vec::new();
-    push_row(&mut rows, "Status", status, None, None, false)?;
-    push_row(&mut rows, "Steps", &steps.to_string(), None, None, false)?;
+    push_row(&mut rows, "Status", status, None, None, false);
+    push_row(&mut rows, "Steps", &steps.to_string(), None, None, false);
     if let Some(dur) = entry
         .get("durationMs")
         .and_then(Value::as_f64)
         .and_then(format_task_delivery_duration)
     {
-        push_row(&mut rows, "Duration", &dur, None, None, false)?;
+        push_row(&mut rows, "Duration", &dur, None, None, false);
+    }
+    if !deliverables.is_empty() {
+        push_row(
+            &mut rows,
+            "Deliverables",
+            &deliverables.len().to_string(),
+            None,
+            None,
+            false,
+        );
     }
 
     let mut bot_links = Vec::new();
     if !trim_js(task_id).is_empty() {
         let label = {
-            let t = sanitize_line(Some(raw_title), MAX_LABEL_CHARS)?;
+            let t = sanitize_line(Some(raw_title), MAX_LABEL_CHARS);
             if !t.is_empty() {
                 t
             } else {
-                let tid = sanitize_line(Some(task_id), 64)?;
+                let tid = sanitize_line(Some(task_id), 64);
                 if !tid.is_empty() {
                     tid
                 } else {
@@ -2253,16 +2460,169 @@ fn project_task_delivery(entry: &Map<String, Value>) -> Result<Value, &'static s
         }));
     }
 
+    let capped_deliverables = &deliverables[..deliverables.len().min(MAX_SCOPE_ITEMS)];
+    for (idx, item) in capped_deliverables.iter().enumerate() {
+        let Some(io) = item.as_object() else {
+            continue;
+        };
+        match io.get("kind").and_then(Value::as_str) {
+            Some("pull_request") => {
+                let raw_url = io.get("url").and_then(Value::as_str);
+                let safe = safe_external_http_url(raw_url);
+                let label = {
+                    let s = sanitize_line(raw_url, MAX_LABEL_CHARS);
+                    if s.is_empty() {
+                        "Pull request".to_owned()
+                    } else {
+                        s
+                    }
+                };
+                bot_links.push(json!({
+                    "key": format!("deliverable:{idx}"),
+                    "label": label,
+                    "meta": "Pull request",
+                    "kind": "external_url",
+                    "clickable": safe.is_some(),
+                }));
+            }
+            Some("document") => {
+                let raw_art = io.get("artifactId").and_then(Value::as_str);
+                let valid_artifact = raw_art
+                    .is_some_and(|a| !trim_js(a).is_empty() && !a.chars().any(char::is_control));
+                let ver = io
+                    .get("version")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .map(|v| format!("v{}", v.trunc() as u64));
+                let label = {
+                    let t = sanitize_line(io.get("title").and_then(Value::as_str), MAX_LABEL_CHARS);
+                    if !t.is_empty() {
+                        t
+                    } else {
+                        let a = sanitize_line(raw_art, 64);
+                        if !a.is_empty() {
+                            a
+                        } else {
+                            "Document".to_owned()
+                        }
+                    }
+                };
+                let mut link = Map::new();
+                link.insert(
+                    "key".to_owned(),
+                    Value::String(format!("deliverable:{idx}")),
+                );
+                link.insert("label".to_owned(), Value::String(label));
+                if let Some(v) = ver {
+                    link.insert("meta".to_owned(), Value::String(v));
+                }
+                link.insert("kind".to_owned(), Value::String("artifact".to_owned()));
+                link.insert("clickable".to_owned(), Value::Bool(valid_artifact));
+                bot_links.push(Value::Object(link));
+            }
+            Some("link") => {
+                let raw_url = io.get("url").and_then(Value::as_str);
+                let safe = safe_external_http_url(raw_url);
+                let detail =
+                    sanitize_line(io.get("detail").and_then(Value::as_str), MAX_LABEL_CHARS);
+                let label = {
+                    let t = sanitize_line(io.get("title").and_then(Value::as_str), MAX_LABEL_CHARS);
+                    if !t.is_empty() {
+                        t
+                    } else {
+                        sanitize_line(raw_url, MAX_LABEL_CHARS)
+                    }
+                };
+                let mut link = Map::new();
+                link.insert(
+                    "key".to_owned(),
+                    Value::String(format!("deliverable:{idx}")),
+                );
+                link.insert("label".to_owned(), Value::String(label));
+                if !detail.is_empty() {
+                    link.insert("meta".to_owned(), Value::String(detail));
+                }
+                link.insert("kind".to_owned(), Value::String("external_url".to_owned()));
+                link.insert("clickable".to_owned(), Value::Bool(safe.is_some()));
+                bot_links.push(Value::Object(link));
+            }
+            Some("file") => {
+                let detail =
+                    sanitize_line(io.get("detail").and_then(Value::as_str), MAX_LABEL_CHARS);
+                let label = {
+                    let t = sanitize_line(io.get("title").and_then(Value::as_str), MAX_LABEL_CHARS);
+                    if !t.is_empty() { t } else { "File".to_owned() }
+                };
+                let mut link = Map::new();
+                link.insert(
+                    "key".to_owned(),
+                    Value::String(format!("deliverable:{idx}")),
+                );
+                link.insert("label".to_owned(), Value::String(label));
+                if !detail.is_empty() {
+                    link.insert("meta".to_owned(), Value::String(detail));
+                }
+                link.insert(
+                    "kind".to_owned(),
+                    Value::String("file_deliverable".to_owned()),
+                );
+                link.insert("clickable".to_owned(), Value::Bool(false));
+                bot_links.push(Value::Object(link));
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(writer_id) = entry
+        .get("written")
+        .and_then(Value::as_object)
+        .and_then(|w| w.get("agentId"))
+        .and_then(Value::as_str)
+    {
+        let writer = sanitize_line(Some(writer_id), 60);
+        let mut save_link = Map::new();
+        save_link.insert("key".to_owned(), Value::String("save_workflow".to_owned()));
+        save_link.insert(
+            "label".to_owned(),
+            Value::String("Save as my workflow".to_owned()),
+        );
+        if !writer.is_empty() {
+            save_link.insert("meta".to_owned(), Value::String(writer));
+        }
+        save_link.insert("kind".to_owned(), Value::String("save_workflow".to_owned()));
+        save_link.insert("clickable".to_owned(), Value::Bool(true));
+        bot_links.push(Value::Object(save_link));
+
+        let mut pub_link = Map::new();
+        pub_link.insert(
+            "key".to_owned(),
+            Value::String("publish_workflow".to_owned()),
+        );
+        pub_link.insert(
+            "label".to_owned(),
+            Value::String("Publish to Marketplace".to_owned()),
+        );
+        if entry.get("publishAsked").is_some_and(|v| !v.is_null()) {
+            pub_link.insert("status".to_owned(), Value::String("Requested".to_owned()));
+        }
+        pub_link.insert(
+            "kind".to_owned(),
+            Value::String("publish_workflow".to_owned()),
+        );
+        pub_link.insert("clickable".to_owned(), Value::Bool(true));
+        bot_links.push(Value::Object(pub_link));
+    }
+
     let digest = compute_digest(&Digest {
         kind: "task_delivery",
         id,
         task_id,
         status,
-        deliverables: &[],
-        written: None,
+        deliverables: capped_deliverables,
+        written: entry.get("written").unwrap_or(&Value::Null),
         publish_asked: entry.get("publishAsked").unwrap_or(&Value::Null),
     })?;
-    let summary = sanitize_line(Some(raw_title), MAX_SUMMARY_CHARS)?;
+    let summary = sanitize_line(Some(raw_title), MAX_SUMMARY_CHARS);
     let mut review = Map::new();
     review.insert("kind".to_owned(), Value::String("task_delivery".to_owned()));
     review.insert(
@@ -2282,7 +2642,7 @@ fn project_task_delivery(entry: &Map<String, Value>) -> Result<Value, &'static s
         review.insert("botLinks".to_owned(), Value::Array(bot_links));
     }
 
-    let title = sanitize_line(Some(&format!("Task \u{00b7} {raw_title}")), MAX_TITLE_CHARS)?;
+    let title = sanitize_line(Some(&format!("Task \u{00b7} {raw_title}")), MAX_TITLE_CHARS);
     let body = build_body(Some(&summary), &rows, None);
     Ok(wrap_review_message(title, body, Value::Object(review)))
 }
@@ -2299,45 +2659,45 @@ fn project_remote_delegation(entry: &Map<String, Value>) -> Result<Value, &'stat
     let id = entry
         .get("id")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let phase = entry
         .get("phase")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let host_name = entry
         .get("targetHostName")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let agent_name = entry
         .get("targetAgentName")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let target_title = entry
         .get("targetTitle")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let outcome_val = entry.get("outcome").unwrap_or(&Value::Null);
     let outcome = outcome_val.as_str();
 
     let mut rows = Vec::new();
-    push_row(&mut rows, "Computer", host_name, None, None, false)?;
+    push_row(&mut rows, "Computer", host_name, None, None, false);
     if let Some(proj) = entry
         .get("targetProjectName")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {
-        push_row(&mut rows, "Project", proj, None, None, false)?;
+        push_row(&mut rows, "Project", proj, None, None, false);
     }
-    push_row(&mut rows, "Agent", agent_name, None, None, false)?;
+    push_row(&mut rows, "Agent", agent_name, None, None, false);
     if let Some(out) = outcome.filter(|s| !s.is_empty()) {
-        push_row(&mut rows, "Outcome", out, None, None, false)?;
+        push_row(&mut rows, "Outcome", out, None, None, false);
     }
     if let Some(sum) = entry
         .get("summary")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {
-        push_row(&mut rows, "Summary", sum, None, None, false)?;
+        push_row(&mut rows, "Summary", sum, None, None, false);
     }
 
     let digest = compute_digest(&Digest {
@@ -2351,7 +2711,7 @@ fn project_remote_delegation(entry: &Map<String, Value>) -> Result<Value, &'stat
         Some("completed") => "applied",
         _ => "info",
     };
-    let summary = sanitize_line(Some(target_title), MAX_SUMMARY_CHARS)?;
+    let summary = sanitize_line(Some(target_title), MAX_SUMMARY_CHARS);
     let review = json!({
         "kind": "remote_delegation",
         "status": status,
@@ -2365,7 +2725,7 @@ fn project_remote_delegation(entry: &Map<String, Value>) -> Result<Value, &'stat
     let title = sanitize_line(
         Some(&format!("Remote \u{00b7} {host_name}")),
         MAX_TITLE_CHARS,
-    )?;
+    );
     let body = build_body(Some(&summary), &rows, None);
     Ok(wrap_review_message(title, body, review))
 }
@@ -2381,11 +2741,11 @@ fn project_project_hooks(entry: &Map<String, Value>) -> Result<Value, &'static s
     let id = entry
         .get("id")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let hooks = entry
         .get("hooks")
         .and_then(Value::as_array)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     // `settled()` turns null decision into "timeout".
     let decision = entry
         .get("decision")
@@ -2397,7 +2757,7 @@ fn project_project_hooks(entry: &Map<String, Value>) -> Result<Value, &'static s
     let mut seen = HashSet::new();
     for h in hooks {
         if let Some(ev) = h.get("event").and_then(Value::as_str) {
-            let clean = sanitize_line(Some(ev), MAX_LABEL_CHARS)?;
+            let clean = sanitize_line(Some(ev), MAX_LABEL_CHARS);
             if !clean.is_empty() && seen.insert(clean.clone()) {
                 events.push(clean);
             }
@@ -2414,7 +2774,7 @@ fn project_project_hooks(entry: &Map<String, Value>) -> Result<Value, &'static s
         None,
         None,
         false,
-    )?;
+    );
     if !events.is_empty() {
         let joined = events
             .iter()
@@ -2422,7 +2782,7 @@ fn project_project_hooks(entry: &Map<String, Value>) -> Result<Value, &'static s
             .cloned()
             .collect::<Vec<_>>()
             .join(", ");
-        push_row(&mut rows, "Events", &joined, None, None, true)?;
+        push_row(&mut rows, "Events", &joined, None, None, true);
     }
 
     let status = match decision {
@@ -2480,36 +2840,28 @@ fn project_project_mcp(entry: &Map<String, Value>) -> Result<Value, &'static str
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    // Digest embeds raw `servers` and `items` objects; only project when settled and
-    // raw server/item objects have simple deterministic keys or empty arrays.
     let mut server_digests = Vec::with_capacity(servers.len());
     for s in servers {
-        let so = s.as_object().ok_or(ERR_NEEDS_HOST)?;
-        if so.len() != 2 || !so.contains_key("name") || !so.contains_key("target") {
-            return Err(ERR_NEEDS_HOST);
-        }
+        let so = s.as_object().ok_or(ERR_INVALID_DATA)?;
         server_digests.push((
             so.get("name")
                 .and_then(Value::as_str)
-                .ok_or(ERR_NEEDS_HOST)?,
+                .ok_or(ERR_INVALID_DATA)?,
             so.get("target")
                 .and_then(Value::as_str)
-                .ok_or(ERR_NEEDS_HOST)?,
+                .ok_or(ERR_INVALID_DATA)?,
         ));
     }
     let mut item_digests = Vec::with_capacity(items.len());
     for it in items {
-        let io = it.as_object().ok_or(ERR_NEEDS_HOST)?;
-        if io.len() != 2 || !io.contains_key("kind") || !io.contains_key("target") {
-            return Err(ERR_NEEDS_HOST);
-        }
+        let io = it.as_object().ok_or(ERR_INVALID_DATA)?;
         item_digests.push((
             io.get("kind")
                 .and_then(Value::as_str)
-                .ok_or(ERR_NEEDS_HOST)?,
+                .ok_or(ERR_INVALID_DATA)?,
             io.get("target")
                 .and_then(Value::as_str)
-                .ok_or(ERR_NEEDS_HOST)?,
+                .ok_or(ERR_INVALID_DATA)?,
         ));
     }
 
@@ -2542,7 +2894,7 @@ fn project_project_mcp(entry: &Map<String, Value>) -> Result<Value, &'static str
     let id = entry
         .get("id")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let files = entry
         .get("files")
         .and_then(Value::as_array)
@@ -2551,7 +2903,7 @@ fn project_project_mcp(entry: &Map<String, Value>) -> Result<Value, &'static str
     let mut rows = Vec::new();
     let mut sanitized_files = Vec::new();
     for f in files.iter().take(MAX_PROJECT_FILES) {
-        let clean = safe_relative_file(f.as_str())?;
+        let clean = safe_relative_file(f.as_str());
         if !clean.is_empty() {
             sanitized_files.push(clean);
         }
@@ -2564,13 +2916,13 @@ fn project_project_mcp(entry: &Map<String, Value>) -> Result<Value, &'static str
             None,
             None,
             true,
-        )?;
+        );
     }
 
     let mut structured_items = Vec::new();
     for &(name_raw, target_raw) in server_digests.iter().take(MAX_PROJECT_MCP_ITEMS) {
-        let name = sanitize_line(Some(name_raw), MAX_LABEL_CHARS)?;
-        let target = sanitize_command_or_target(Some(target_raw))?;
+        let name = sanitize_line(Some(name_raw), MAX_LABEL_CHARS);
+        let target = sanitize_command_or_target(Some(target_raw));
         if name.is_empty() {
             continue;
         }
@@ -2581,7 +2933,7 @@ fn project_project_mcp(entry: &Map<String, Value>) -> Result<Value, &'static str
             None,
             None,
             true,
-        )?;
+        );
         let mut si = Map::new();
         si.insert("kind".to_owned(), Value::String("server".to_owned()));
         si.insert("name".to_owned(), Value::String(name));
@@ -2594,21 +2946,21 @@ fn project_project_mcp(entry: &Map<String, Value>) -> Result<Value, &'static str
     let remaining = MAX_PROJECT_MCP_ITEMS.saturating_sub(servers.len());
     for &(kind_raw, target_raw) in item_digests.iter().take(remaining) {
         let target = if kind_raw == "env" {
-            sanitize_line(Some(target_raw), MAX_VALUE_CHARS)?
+            sanitize_line(Some(target_raw), MAX_VALUE_CHARS)
         } else {
-            sanitize_command_or_target(Some(target_raw))?
+            sanitize_command_or_target(Some(target_raw))
         };
         if target.is_empty() {
             continue;
         }
-        push_row(&mut rows, kind_raw, &target, None, None, true)?;
+        push_row(&mut rows, kind_raw, &target, None, None, true);
         structured_items.push(json!({ "kind": kind_raw, "name": target }));
     }
 
     let mut sanitized_self_run = Vec::new();
     if let Some(arr) = entry.get("selfRun").and_then(Value::as_array) {
         for s in arr {
-            let clean = sanitize_line(s.as_str(), 60)?;
+            let clean = sanitize_line(s.as_str(), 60);
             if !clean.is_empty() {
                 sanitized_self_run.push(clean);
             }
@@ -2622,7 +2974,7 @@ fn project_project_mcp(entry: &Map<String, Value>) -> Result<Value, &'static str
             None,
             None,
             false,
-        )?;
+        );
     }
 
     let device_name = sanitize_line(
@@ -2632,7 +2984,7 @@ fn project_project_mcp(entry: &Map<String, Value>) -> Result<Value, &'static str
             .and_then(|d| d.get("name"))
             .and_then(Value::as_str),
         80,
-    )?;
+    );
 
     let status = if notice {
         "info"
@@ -2641,7 +2993,7 @@ fn project_project_mcp(entry: &Map<String, Value>) -> Result<Value, &'static str
             Some("use" | "all") => "applied",
             Some("skip") => "declined",
             Some("timeout") => "expired",
-            _ => return Err(ERR_NEEDS_HOST),
+            _ => return Err(ERR_INVALID_DATA),
         }
     };
     let whole = entry.get("files").is_some_and(|v| !v.is_null());
@@ -2728,24 +3080,19 @@ fn project_project_mcp(entry: &Map<String, Value>) -> Result<Value, &'static str
 }
 
 fn project_settings_change(entry: &Map<String, Value>) -> Result<Value, &'static str> {
-    // Only project settled settings_change entries whose outcome is terminal without undo
-    // (or where outcome was null and `settled()` turns it into `{ kind: "ended" }`).
+    // `settled()` resolves null outcome into `{ kind: "ended" }`.
     let settled_outcome = match entry.get("outcome") {
         None | Some(Value::Null) => json!({ "kind": "ended" }),
         Some(v) => v.clone(),
     };
-    let out_obj = settled_outcome.as_object().ok_or(ERR_NEEDS_HOST)?;
+    let out_obj = settled_outcome.as_object().ok_or(ERR_INVALID_DATA)?;
     let out_kind = out_obj
         .get("kind")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
-    // Changed entries with active undo or complex outcome payloads delegate so digest matches JS key order.
-    if out_kind == "changed"
+        .ok_or(ERR_INVALID_DATA)?;
+    let can_undo = out_kind == "changed"
         && out_obj.get("undone") != Some(&Value::Bool(true))
-        && out_obj.get("stale") != Some(&Value::Bool(true))
-    {
-        return Err(ERR_NEEDS_HOST);
-    }
+        && out_obj.get("stale") != Some(&Value::Bool(true));
 
     #[derive(Serialize)]
     struct ItemDigest<'a> {
@@ -2769,7 +3116,7 @@ fn project_settings_change(entry: &Map<String, Value>) -> Result<Value, &'static
     let id = entry
         .get("id")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let items = entry
         .get("items")
         .and_then(Value::as_array)
@@ -2780,7 +3127,7 @@ fn project_settings_change(entry: &Map<String, Value>) -> Result<Value, &'static
     let mut digest_items = Vec::with_capacity(items.len());
 
     for (idx, item) in items.iter().enumerate() {
-        let io = item.as_object().ok_or(ERR_NEEDS_HOST)?;
+        let io = item.as_object().ok_or(ERR_INVALID_DATA)?;
         let from_obj = io.get("from").and_then(Value::as_object);
         let to_obj = io.get("to").and_then(Value::as_object);
         digest_items.push(ItemDigest {
@@ -2792,8 +3139,8 @@ fn project_settings_change(entry: &Map<String, Value>) -> Result<Value, &'static
         if idx >= MAX_SCOPE_ITEMS {
             continue;
         }
-        let place = sanitize_line(io.get("place").and_then(Value::as_str), 60)?;
-        let name = sanitize_line(io.get("name").and_then(Value::as_str), 60)?;
+        let place = sanitize_line(io.get("place").and_then(Value::as_str), 60);
+        let name = sanitize_line(io.get("name").and_then(Value::as_str), 60);
         let raw_from = from_obj
             .and_then(|f| f.get("text"))
             .and_then(Value::as_str)
@@ -2804,8 +3151,8 @@ fn project_settings_change(entry: &Map<String, Value>) -> Result<Value, &'static
             .and_then(Value::as_str)
             .map(trim_js)
             .unwrap_or("");
-        let from_text = sanitize_line(Some(raw_from), MAX_VALUE_CHARS)?;
-        let to_text = sanitize_line(Some(raw_to), MAX_VALUE_CHARS)?;
+        let from_text = sanitize_line(Some(raw_from), MAX_VALUE_CHARS);
+        let to_text = sanitize_line(Some(raw_to), MAX_VALUE_CHARS);
         if name.is_empty()
             || from_text.is_empty()
             || to_text.is_empty()
@@ -2816,7 +3163,7 @@ fn project_settings_change(entry: &Map<String, Value>) -> Result<Value, &'static
         }
         let warn = match io.get("warning").and_then(Value::as_str) {
             Some(w) => {
-                let s = sanitize_line(Some(w), MAX_WARNING_CHARS)?;
+                let s = sanitize_line(Some(w), MAX_WARNING_CHARS);
                 if !s.is_empty() {
                     has_warning = true;
                     Some(s)
@@ -2838,7 +3185,7 @@ fn project_settings_change(entry: &Map<String, Value>) -> Result<Value, &'static
             Some(&from_text),
             warn.as_deref(),
             false,
-        )?;
+        );
     }
 
     let status = match out_kind {
@@ -2853,13 +3200,13 @@ fn project_settings_change(entry: &Map<String, Value>) -> Result<Value, &'static
         "expired" => "expired",
         "ended" => "ended",
         "failed" => "failed",
-        _ => return Err(ERR_NEEDS_HOST),
+        _ => return Err(ERR_INVALID_DATA),
     };
     let summary = if out_kind == "failed" {
         sanitize_line(
             out_obj.get("message").and_then(Value::as_str),
             MAX_SUMMARY_CHARS,
-        )?
+        )
     } else {
         format!(
             "{} setting{}",
@@ -2877,6 +3224,14 @@ fn project_settings_change(entry: &Map<String, Value>) -> Result<Value, &'static
 
     let warning = has_warning
         .then_some("Includes sensitive setting changes that always ask before taking effect.");
+    let actions = if can_undo
+        && rows.len() == items.len()
+        && crate::desktop::management::turn::edits::setting_patches(items).is_ok()
+    {
+        vec![json!({ "id": "undo", "style": "secondary" })]
+    } else {
+        Vec::new()
+    };
     let mut review = Map::new();
     review.insert(
         "kind".to_owned(),
@@ -2897,14 +3252,14 @@ fn project_settings_change(entry: &Map<String, Value>) -> Result<Value, &'static
     if let Some(w) = warning {
         review.insert("warning".to_owned(), Value::String(w.to_owned()));
     }
-    review.insert("actions".to_owned(), Value::Array(Vec::new()));
+    review.insert("actions".to_owned(), Value::Array(actions));
 
     let title = if items.len() == 1 && !rows.is_empty() {
         format!("Settings \u{00b7} {}", rows[0].label)
     } else {
         format!("Settings change ({})", items.len())
     };
-    let clean_title = sanitize_line(Some(&title), MAX_TITLE_CHARS)?;
+    let clean_title = sanitize_line(Some(&title), MAX_TITLE_CHARS);
     let body = build_body(Some(&summary), &rows, warning);
     Ok(wrap_review_message(
         clean_title,
@@ -2928,15 +3283,15 @@ fn project_control_ask(entry: &Map<String, Value>) -> Result<Value, &'static str
     let id = entry
         .get("id")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let surface = entry
         .get("surface")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let step = entry
         .get("step")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     // `settled()` resolves null outcome to "ended".
     let outcome = entry
         .get("outcome")
@@ -2944,8 +3299,8 @@ fn project_control_ask(entry: &Map<String, Value>) -> Result<Value, &'static str
         .unwrap_or("ended");
 
     let mut rows = Vec::new();
-    push_row(&mut rows, "Surface", surface, None, None, false)?;
-    push_row(&mut rows, "Step", step, None, None, false)?;
+    push_row(&mut rows, "Surface", surface, None, None, false);
+    push_row(&mut rows, "Step", step, None, None, false);
     if let Some(target) = entry
         .get("target")
         .and_then(Value::as_str)
@@ -2953,18 +3308,18 @@ fn project_control_ask(entry: &Map<String, Value>) -> Result<Value, &'static str
     {
         let lower = trim_js(target).to_ascii_lowercase();
         let val = if lower.starts_with("http://") || lower.starts_with("https://") {
-            sanitize_url(Some(target))?
+            sanitize_url(Some(target))
         } else {
-            sanitize_line(Some(target), MAX_VALUE_CHARS)?
+            sanitize_line(Some(target), MAX_VALUE_CHARS)
         };
-        push_row(&mut rows, "Target", &val, None, None, false)?;
+        push_row(&mut rows, "Target", &val, None, None, false);
     }
     if let Some(reason) = entry
         .get("reason")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {
-        push_row(&mut rows, "Reason", reason, None, None, false)?;
+        push_row(&mut rows, "Reason", reason, None, None, false);
     }
 
     let status = match outcome {
@@ -2995,7 +3350,7 @@ fn project_control_ask(entry: &Map<String, Value>) -> Result<Value, &'static str
     let title = sanitize_line(
         Some(&format!("Control handoff \u{00b7} {surface}")),
         MAX_TITLE_CHARS,
-    )?;
+    );
     let body = build_body(Some(&summary), &rows, None);
     Ok(wrap_review_message(title, body, review))
 }
@@ -3031,11 +3386,11 @@ fn project_surface_access(entry: &Map<String, Value>) -> Result<Value, &'static 
     let id = entry
         .get("id")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let surface = entry
         .get("surface")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     // `settled()` resolves null decision to "timeout".
     let decision = entry
         .get("decision")
@@ -3044,13 +3399,13 @@ fn project_surface_access(entry: &Map<String, Value>) -> Result<Value, &'static 
     let revoked = entry.get("revoked") == Some(&Value::Bool(true));
 
     let mut rows = Vec::new();
-    push_row(&mut rows, "Surface", surface, None, None, false)?;
+    push_row(&mut rows, "Surface", surface, None, None, false);
     let target_name = entry
         .get("targetName")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or(surface);
-    push_row(&mut rows, "Target", target_name, None, None, false)?;
+    push_row(&mut rows, "Target", target_name, None, None, false);
 
     let read_only = entry.get("readOnly") == Some(&Value::Bool(true));
     let passwords = entry.get("passwords") == Some(&Value::Bool(true));
@@ -3068,7 +3423,7 @@ fn project_surface_access(entry: &Map<String, Value>) -> Result<Value, &'static 
         flags.push("password typing enabled".to_owned());
     }
     if let Some(rn) = rename {
-        flags.push(format!("rename to {}", sanitize_line(Some(rn), 40)?));
+        flags.push(format!("rename to {}", sanitize_line(Some(rn), 40)));
     }
     if browser_target {
         flags.push("cross-profile browser switch".to_owned());
@@ -3081,20 +3436,20 @@ fn project_surface_access(entry: &Map<String, Value>) -> Result<Value, &'static 
             None,
             None,
             false,
-        )?;
+        );
     }
 
     let upload_digest = if let Some(up) = entry.get("browserUpload").and_then(Value::as_object) {
-        let up_url = sanitize_url(up.get("url").and_then(Value::as_str))?;
-        push_row(&mut rows, "Upload destination", &up_url, None, None, true)?;
+        let up_url = sanitize_url(up.get("url").and_then(Value::as_str));
+        push_row(&mut rows, "Upload destination", &up_url, None, None, true);
         let files = up
             .get("files")
             .and_then(Value::as_array)
-            .ok_or(ERR_NEEDS_HOST)?;
+            .ok_or(ERR_INVALID_DATA)?;
         let mut names = Vec::new();
         let mut f_digests = Vec::with_capacity(files.len());
         for (idx, f) in files.iter().enumerate() {
-            let fo = f.as_object().ok_or(ERR_NEEDS_HOST)?;
+            let fo = f.as_object().ok_or(ERR_INVALID_DATA)?;
             f_digests.push(UploadFileDigest {
                 name: fo.get("name").unwrap_or(&Value::Null),
                 size: fo.get("size").unwrap_or(&Value::Null),
@@ -3105,7 +3460,7 @@ fn project_surface_access(entry: &Map<String, Value>) -> Result<Value, &'static 
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                     .or_else(|| fo.get("path").and_then(Value::as_str));
-                let bn = safe_path_basename(raw)?;
+                let bn = safe_path_basename(raw);
                 if !bn.is_empty() {
                     names.push(bn);
                 }
@@ -3127,7 +3482,7 @@ fn project_surface_access(entry: &Map<String, Value>) -> Result<Value, &'static 
             None,
             None,
             false,
-        )?;
+        );
         Some(UploadDigest {
             url: up.get("url").unwrap_or(&Value::Null),
             files: f_digests,
@@ -3175,7 +3530,7 @@ fn project_surface_access(entry: &Map<String, Value>) -> Result<Value, &'static 
     let title = sanitize_line(
         Some(&format!("Surface access \u{00b7} {surface}")),
         MAX_TITLE_CHARS,
-    )?;
+    );
     let body = build_body(Some(&summary), &rows, None);
     Ok(wrap_review_message(title, body, review))
 }
@@ -3195,7 +3550,7 @@ fn project_device_access(entry: &Map<String, Value>) -> Result<Value, &'static s
     let id = entry
         .get("id")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let decision = entry
         .get("decision")
         .and_then(Value::as_str)
@@ -3214,7 +3569,7 @@ fn project_device_access(entry: &Map<String, Value>) -> Result<Value, &'static s
         None,
         None,
         false,
-    )?;
+    );
 
     let status = match decision {
         "deny" => "declined",
@@ -3254,7 +3609,7 @@ fn project_device_access(entry: &Map<String, Value>) -> Result<Value, &'static s
             device_name.unwrap_or("Device")
         )),
         MAX_TITLE_CHARS,
-    )?;
+    );
     let body = build_body(Some(&summary), &rows, None);
     Ok(wrap_review_message(title, body, review))
 }
@@ -3273,19 +3628,19 @@ fn project_browser_origin(entry: &Map<String, Value>) -> Result<Value, &'static 
     let id = entry
         .get("id")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let origin = entry
         .get("origin")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let decision = entry
         .get("decision")
         .and_then(Value::as_str)
         .unwrap_or("timeout");
 
     let mut rows = Vec::new();
-    let clean_origin = sanitize_url(Some(origin))?;
-    push_row(&mut rows, "Site", &clean_origin, None, None, true)?;
+    let clean_origin = sanitize_url(Some(origin));
+    push_row(&mut rows, "Site", &clean_origin, None, None, true);
 
     let status = match decision {
         "deny" => "declined",
@@ -3321,15 +3676,15 @@ fn format_bot_job_link(job: &Map<String, Value>, index: usize) -> Result<Value, 
     let place = if job.get("workspace") == Some(&Value::Bool(true)) {
         "Bot workspace".to_owned()
     } else {
-        sanitize_line(job.get("projectName").and_then(Value::as_str), 60)?
+        sanitize_line(job.get("projectName").and_then(Value::as_str), 60)
     };
-    let host = sanitize_line(job.get("targetHostName").and_then(Value::as_str), 40)?;
+    let host = sanitize_line(job.get("targetHostName").and_then(Value::as_str), 40);
     let extra = if let Some(b) = job
         .get("branch")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {
-        sanitize_line(Some(b), 40)?
+        sanitize_line(Some(b), 40)
     } else {
         job.get("level")
             .and_then(Value::as_str)
@@ -3349,7 +3704,7 @@ fn format_bot_job_link(job: &Map<String, Value>, index: usize) -> Result<Value, 
     let status = job
         .get("status")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     if status == "queued"
         && job
             .get("waitsFor")
@@ -3358,7 +3713,7 @@ fn format_bot_job_link(job: &Map<String, Value>, index: usize) -> Result<Value, 
         meta_parts.push("Waiting for previous job".to_owned());
     }
     let label = {
-        let t = sanitize_line(job.get("title").and_then(Value::as_str), MAX_LABEL_CHARS)?;
+        let t = sanitize_line(job.get("title").and_then(Value::as_str), MAX_LABEL_CHARS);
         if t.is_empty() {
             format!("Job {}", index + 1)
         } else {
@@ -3400,22 +3755,22 @@ fn project_bot_event(entry: &Map<String, Value>) -> Result<Value, &'static str> 
     let id = entry
         .get("id")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let event = entry
         .get("event")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let bot_name = entry
         .get("botName")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
 
     let digest = compute_digest(&Digest {
         kind: "bot_event",
         id,
         event,
     })?;
-    let summary = sanitize_line(Some(&format!("{bot_name} {event}")), MAX_SUMMARY_CHARS)?;
+    let summary = sanitize_line(Some(&format!("{bot_name} {event}")), MAX_SUMMARY_CHARS);
     let review = json!({
         "kind": "bot_event",
         "status": "info",
@@ -3429,7 +3784,7 @@ fn project_bot_event(entry: &Map<String, Value>) -> Result<Value, &'static str> 
     let title = sanitize_line(
         Some(&format!("Bot \u{00b7} {bot_name} {event}")),
         MAX_TITLE_CHARS,
-    )?;
+    );
     let body = build_body(Some(&summary), &[], None);
     Ok(wrap_review_message(title, body, review))
 }
@@ -3457,19 +3812,19 @@ fn project_bot_notice(entry: &Map<String, Value>) -> Result<Value, &'static str>
     let id = entry
         .get("id")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let source_kind = entry
         .get("sourceKind")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let source_label = entry
         .get("sourceLabel")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let job = entry
         .get("job")
         .and_then(Value::as_object)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
 
     let source_type = match source_kind {
         "webhook" => "Webhook",
@@ -3485,27 +3840,27 @@ fn project_bot_notice(entry: &Map<String, Value>) -> Result<Value, &'static str>
         None,
         None,
         false,
-    )?;
+    );
     if let Some(sender) = entry
         .get("senderLabel")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {
-        push_row(&mut rows, "From", sender, None, None, false)?;
+        push_row(&mut rows, "From", sender, None, None, false);
     }
     if let Some(asked) = entry
         .get("asked")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {
-        push_row(&mut rows, "Request", asked, None, None, false)?;
+        push_row(&mut rows, "Request", asked, None, None, false);
     }
     if let Some(level) = job
         .get("level")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {
-        push_row(&mut rows, "Level", level, None, None, false)?;
+        push_row(&mut rows, "Level", level, None, None, false);
     }
     if matches!(source_kind, "channel" | "webhook") {
         push_row(
@@ -3515,7 +3870,7 @@ fn project_bot_notice(entry: &Map<String, Value>) -> Result<Value, &'static str>
             None,
             None,
             false,
-        )?;
+        );
     }
 
     let bot_links = vec![format_bot_job_link(job, 0)?];
@@ -3535,7 +3890,7 @@ fn project_bot_notice(entry: &Map<String, Value>) -> Result<Value, &'static str>
     let summary = sanitize_line(
         Some(&format!("{source_type} \u{00b7} {source_label}")),
         MAX_SUMMARY_CHARS,
-    )?;
+    );
     let review = json!({
         "kind": "bot_notice",
         "status": "info",
@@ -3550,7 +3905,7 @@ fn project_bot_notice(entry: &Map<String, Value>) -> Result<Value, &'static str>
     let title = sanitize_line(
         Some(&format!("Bot trigger \u{00b7} {source_label}")),
         MAX_TITLE_CHARS,
-    )?;
+    );
     let body = build_body(Some(&summary), &rows, None);
     Ok(wrap_review_message(title, body, review))
 }
@@ -3575,7 +3930,7 @@ fn project_bot_receipt(entry: &Map<String, Value>) -> Result<Option<Value>, &'st
     let id = entry
         .get("id")
         .and_then(Value::as_str)
-        .ok_or(ERR_NEEDS_HOST)?;
+        .ok_or(ERR_INVALID_DATA)?;
     let jobs = entry
         .get("jobs")
         .and_then(Value::as_array)
@@ -3587,7 +3942,7 @@ fn project_bot_receipt(entry: &Map<String, Value>) -> Result<Option<Value>, &'st
     let mut bot_links = Vec::new();
     let mut job_digests = Vec::with_capacity(jobs.len());
     for (idx, j) in jobs.iter().enumerate() {
-        let jo = j.as_object().ok_or(ERR_NEEDS_HOST)?;
+        let jo = j.as_object().ok_or(ERR_INVALID_DATA)?;
         if idx < MAX_SCOPE_ITEMS {
             bot_links.push(format_bot_job_link(jo, idx)?);
         }
@@ -3606,7 +3961,7 @@ fn project_bot_receipt(entry: &Map<String, Value>) -> Result<Option<Value>, &'st
             None,
             None,
             false,
-        )?;
+        );
     }
 
     let digest = compute_digest(&Digest {
@@ -3633,7 +3988,7 @@ fn project_bot_receipt(entry: &Map<String, Value>) -> Result<Option<Value>, &'st
     let title = sanitize_line(
         Some(&format!("Bot jobs \u{00b7} {}", jobs.len())),
         MAX_TITLE_CHARS,
-    )?;
+    );
     let body = build_body(Some(&summary), &rows, None);
     Ok(Some(wrap_review_message(title, body, review)))
 }

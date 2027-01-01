@@ -278,7 +278,7 @@ fn request_validation_matches_preview_error_codes() {
         Err("text_too_long")
     );
 
-    // includeArchived: true delegates to Node for stateful archive grants.
+    // Stateless includeArchived: true is restricted because stateful archive grants are required.
     assert_eq!(
         service(
             profile,
@@ -286,7 +286,7 @@ fn request_validation_matches_preview_error_codes() {
             None,
             &[]
         ),
-        Err("needs_host")
+        Err("operation_restricted")
     );
 }
 
@@ -994,7 +994,7 @@ fn session_outline_decodes_ktgz_filters_preambles_redacts_and_truncates() {
     )
     .unwrap();
 
-    // Session with corrupt/truncated zstd-compressed row must fail closed with needs_host.
+    // Session with corrupt/truncated zstd-compressed row must fail closed with request_failed.
     tdb.execute(
         "INSERT INTO threads (session_id, agent_id, acp_session_id, session_json, next_pos, updated_at) \
          VALUES ('sess-zstd', 'claude-code', 'acp-sess-zstd', '{\"id\":\"sess-zstd\"}', 1, 5000)",
@@ -1056,7 +1056,7 @@ fn session_outline_decodes_ktgz_filters_preambles_redacts_and_truncates() {
             Some("sess-zstd"),
             &sessions_list
         ),
-        Err("needs_host")
+        Err("request_failed")
     );
 
     // > 1000 entries truncates cleanly with truncated: true.
@@ -1252,8 +1252,8 @@ fn resources_projects_tasks_and_handles_empty_vs_present_workflows() {
     assert!(only_tasks.get("workflows").is_none());
     assert_eq!(only_tasks["tasks"]["items"].as_array().unwrap().len(), 2);
 
-    // Non-workflow helper files inside `workflows/` do not wake Node; a real workflow YAML
-    // file delegates to Node while tasks-only requests continue working locally.
+    // Non-workflow helper files inside `workflows/` are ignored; real workflow YAML files are
+    // parsed and projected natively alongside tasks.
     fs::create_dir_all(profile.join("workflows")).unwrap();
     fs::write(profile.join("workflows/README.md"), "# Workflows\n").unwrap();
     fs::write(profile.join("workflows/_draft.yaml"), "format: 2\n").unwrap();
@@ -1275,24 +1275,43 @@ fn resources_projects_tasks_and_handles_empty_vs_present_workflows() {
         "format: 2\nname: Deploy\n",
     )
     .unwrap();
+    let wf_only = service(
+        profile,
+        &json!({"action": "resources", "kinds": ["workflows"]}),
+        None,
+        &[],
+    )
+    .unwrap();
     assert_eq!(
-        service(
-            profile,
-            &json!({"action": "resources", "kinds": ["workflows"]}),
-            None,
-            &[]
-        ),
-        Err("needs_host")
+        wf_only,
+        json!({
+            "action": "resources",
+            "workflows": {
+                "items": [{
+                    "id": "deploy",
+                    "name": "deploy",
+                    "description": null,
+                    "stepCount": 0,
+                    "approval": "pending",
+                    "enabled": true,
+                    "usable": false,
+                    "addedAt": 0,
+                }],
+                "truncated": false,
+                "error": null,
+            },
+        })
     );
-    assert_eq!(
-        service(
-            profile,
-            &json!({"action": "resources", "kinds": ["tasks", "workflows"]}),
-            None,
-            &[]
-        ),
-        Err("needs_host")
-    );
+    let both = service(
+        profile,
+        &json!({"action": "resources", "kinds": ["tasks", "workflows"]}),
+        None,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(both["tasks"]["items"].as_array().unwrap().len(), 2);
+    assert_eq!(both["workflows"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(both["workflows"]["items"][0]["id"], "deploy");
     assert!(
         service(
             profile,
@@ -1356,7 +1375,7 @@ fn resources_tasks_caps_at_200_and_invalid_profile_fails_closed() {
             None,
             &[]
         ),
-        Err("needs_host")
+        Err("operation_restricted")
     );
 
     // Nonexistent profile directory returns empty search/resources cleanly.
@@ -3357,7 +3376,7 @@ fn fallback_fails_closed_on_corrupt_dbs_corrupt_zstd_and_huge_scan_bounds() {
                 None,
                 &sessions_list,
             ),
-            Err("needs_host")
+            Err("request_failed")
         );
         assert_eq!(
             service(
@@ -3366,7 +3385,7 @@ fn fallback_fails_closed_on_corrupt_dbs_corrupt_zstd_and_huge_scan_bounds() {
                 Some("s1"),
                 &sessions_list,
             ),
-            Err("needs_host")
+            Err("request_failed")
         );
 
         // Wrong format in meta fails closed.
@@ -3383,7 +3402,7 @@ fn fallback_fails_closed_on_corrupt_dbs_corrupt_zstd_and_huge_scan_bounds() {
                 None,
                 &sessions_list,
             ),
-            Err("needs_host")
+            Err("request_failed")
         );
 
         // Missing `message` table fails closed.
@@ -3400,7 +3419,7 @@ fn fallback_fails_closed_on_corrupt_dbs_corrupt_zstd_and_huge_scan_bounds() {
                 Some("s1"),
                 &sessions_list,
             ),
-            Err("needs_host")
+            Err("request_failed")
         );
     }
 
@@ -3422,7 +3441,7 @@ fn fallback_fails_closed_on_corrupt_dbs_corrupt_zstd_and_huge_scan_bounds() {
                 None,
                 &listed(&["s1"]),
             ),
-            Err("needs_host")
+            Err("request_failed")
         );
 
         fs::remove_file(profile.join("state/threads.db")).unwrap();
@@ -3446,7 +3465,7 @@ fn fallback_fails_closed_on_corrupt_dbs_corrupt_zstd_and_huge_scan_bounds() {
                 None,
                 &listed(&["s1"]),
             ),
-            Err("needs_host")
+            Err("request_failed")
         );
     }
 
@@ -3490,7 +3509,7 @@ fn fallback_fails_closed_on_corrupt_dbs_corrupt_zstd_and_huge_scan_bounds() {
                 None,
                 &sessions_list,
             ),
-            Err("needs_host"),
+            Err("request_failed"),
             "global search must fail closed on {label}"
         );
         assert_eq!(
@@ -3500,12 +3519,12 @@ fn fallback_fails_closed_on_corrupt_dbs_corrupt_zstd_and_huge_scan_bounds() {
                 Some("s1"),
                 &sessions_list,
             ),
-            Err("needs_host"),
+            Err("request_failed"),
             "sessionFind must fail closed on {label}"
         );
     }
 
-    // 4. Huge unindexed profile (> MAX_GLOBAL_FALLBACK_SESSIONS) fails closed.
+    // 4. Large unindexed profile (> 256 sessions) scans all sessions without silent row loss.
     {
         let tmp = TempDir::new().unwrap();
         let profile = tmp.path();
@@ -3518,11 +3537,18 @@ fn fallback_fails_closed_on_corrupt_dbs_corrupt_zstd_and_huge_scan_bounds() {
             active_listed.push((sid.clone(), format!("h-{i}")));
             tdb.execute(
                 "INSERT INTO threads (session_id, agent_id, acp_session_id, session_json, next_pos, updated_at) \
-                 VALUES (?1, 'codex', ?2, ?3, 0, ?4)",
+                 VALUES (?1, 'codex', ?2, ?3, 1, ?4)",
                 params![sid, format!("acp-{sid}"), json!({"id": sid}).to_string(), i + 1],
             )
             .unwrap();
         }
+        // Place the sole hit in the oldest session (260th scanned) to prove nothing is dropped.
+        tdb.execute(
+            "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json) \
+             VALUES ('huge-000', 0, 0, 'e-old', 'agent', ?1)",
+            [valid_agent_entry("e-old", "deep-unindexed-needle").to_string()],
+        )
+        .unwrap();
         write_json(
             profile,
             &["state", "sessions.json"],
@@ -3530,18 +3556,27 @@ fn fallback_fails_closed_on_corrupt_dbs_corrupt_zstd_and_huge_scan_bounds() {
         );
         drop(tdb);
 
-        assert_eq!(
-            service(
-                profile,
-                &json!({"action": "search", "query": "nonexistent"}),
-                None,
-                &active_listed,
-            ),
-            Err("needs_host")
-        );
+        let found = service(
+            profile,
+            &json!({"action": "search", "query": "deep-unindexed-needle"}),
+            None,
+            &active_listed,
+        )
+        .unwrap();
+        assert_eq!(found["hits"].as_array().unwrap().len(), 1);
+        assert_eq!(found["hits"][0]["sessionId"], "huge-000");
+
+        let none = service(
+            profile,
+            &json!({"action": "search", "query": "nonexistent"}),
+            None,
+            &active_listed,
+        )
+        .unwrap();
+        assert_eq!(none["hits"], json!([]));
     }
 
-    // 5. Huge cumulative zstd decompression (> 16 MB across valid rows) fails closed.
+    // 5. Large cumulative zstd payloads (> 16 MB across valid rows) stream in O(1) memory without dropping rows.
     {
         let tmp = TempDir::new().unwrap();
         let profile = tmp.path();
@@ -3557,39 +3592,59 @@ fn fallback_fails_closed_on_corrupt_dbs_corrupt_zstd_and_huge_scan_bounds() {
             [],
         )
         .unwrap();
-        // Each row is ~3.5 MB uncompressed (well under 16 MB single-row cap, compresses tiny),
-        // 5 rows = ~17.5 MB cumulative > 16 MB decompressed budget!
+        // Each row is ~3.5 MB uncompressed (under the 16 MB single-row cap), 5 rows = ~17.5 MB total.
         let big_payload = "a".repeat(3_500_000);
         let compressed = zstd_encode(&valid_agent_entry("big-e", &big_payload).to_string());
+        let needle_compressed = zstd_encode(
+            &valid_agent_entry("big-0", &format!("{big_payload} deep-zstd-needle")).to_string(),
+        );
         for pos in 0..5i64 {
+            let blob = if pos == 0 {
+                &needle_compressed
+            } else {
+                &compressed
+            };
             tdb.execute(
                 "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json, json_zstd) \
                  VALUES ('big-zstd', ?1, ?1, ?2, 'agent', '', ?3)",
-                params![pos, format!("big-{pos}"), &compressed],
+                params![pos, format!("big-{pos}"), blob],
             )
             .unwrap();
         }
         drop(tdb);
 
         let sessions_list = listed(&["big-zstd"]);
+        let found_in_session = service(
+            profile,
+            &json!({"action": "sessionFind", "query": "deep-zstd-needle"}),
+            Some("big-zstd"),
+            &sessions_list,
+        )
+        .unwrap();
+        assert_eq!(found_in_session["matches"].as_array().unwrap().len(), 1);
         assert_eq!(
-            service(
-                profile,
-                &json!({"action": "sessionFind", "query": "missing-needle"}),
-                Some("big-zstd"),
-                &sessions_list,
-            ),
-            Err("needs_host")
+            found_in_session["matches"][0]["anchor"],
+            message_anchor("big-zstd", "big-0")
         );
-        assert_eq!(
-            service(
-                profile,
-                &json!({"action": "search", "query": "missing-needle"}),
-                None,
-                &sessions_list,
-            ),
-            Err("needs_host")
-        );
+
+        let found_global = service(
+            profile,
+            &json!({"action": "search", "query": "deep-zstd-needle"}),
+            None,
+            &sessions_list,
+        )
+        .unwrap();
+        assert_eq!(found_global["hits"].as_array().unwrap().len(), 1);
+        assert_eq!(found_global["hits"][0]["sessionId"], "big-zstd");
+
+        let miss = service(
+            profile,
+            &json!({"action": "sessionFind", "query": "missing-needle"}),
+            Some("big-zstd"),
+            &sessions_list,
+        )
+        .unwrap();
+        assert_eq!(miss["matches"], json!([]));
     }
 }
 
@@ -3944,7 +3999,7 @@ fn expired_archive_read_clears_transcript_and_validates_project_path() {
             &json!({"action": "archives", "request": "read", "revision": rev, "key": key_a, "older": true}),
             now + 6 * 60_000,
         ),
-        Err("needs_host")
+        Err("operation_restricted")
     );
 
     // Re-search, then tamper projectPath in threads.db session_json -> read must fail with conflict.
@@ -4691,7 +4746,7 @@ fn owned_recovers_corrupt_wrong_format_missing_triggers_and_latent_fts_corruptio
     let now = 1_700_000_000_000u64;
     let mut search = Search::new();
 
-    // 1. Corrupt non-SQLite bytes in search-5.db: read-only fails closed (`needs_host`)
+    // 1. Corrupt non-SQLite bytes in search-5.db: read-only fails closed (`request_failed`)
     // without touching disk; `service_owned` recovers and returns real FTS5 hits.
     fs::write(
         state_dir.join("search-5.db"),
@@ -4706,7 +4761,7 @@ fn owned_recovers_corrupt_wrong_format_missing_triggers_and_latent_fts_corruptio
             &list,
             now,
         ),
-        Err("needs_host")
+        Err("request_failed")
     );
     assert_eq!(
         fs::read(state_dir.join("search-5.db")).unwrap(),
@@ -4749,7 +4804,7 @@ fn owned_recovers_corrupt_wrong_format_missing_triggers_and_latent_fts_corruptio
             &list,
             now,
         ),
-        Err("needs_host")
+        Err("request_failed")
     );
     let orphan_res = search
         .service_owned(
@@ -4769,11 +4824,12 @@ fn owned_recovers_corrupt_wrong_format_missing_triggers_and_latent_fts_corruptio
         let sdb = Connection::open(state_dir.join("search-5.db")).unwrap();
         // The first two FTS5 records hold statistics and structure. Corrupt
         // the actual segment data read by MATCH, even without ranking.
-        let changed = sdb.execute(
-            "UPDATE message_fts_data SET block = X'deadbeef00010203' WHERE id > 10",
-            [],
-        )
-        .unwrap();
+        let changed = sdb
+            .execute(
+                "UPDATE message_fts_data SET block = X'deadbeef00010203' WHERE id > 10",
+                [],
+            )
+            .unwrap();
         assert!(changed > 0);
     }
     assert_eq!(
@@ -4784,7 +4840,7 @@ fn owned_recovers_corrupt_wrong_format_missing_triggers_and_latent_fts_corruptio
             &list,
             now,
         ),
-        Err("needs_host")
+        Err("request_failed")
     );
     let latent_res = search
         .service_owned(
@@ -4905,15 +4961,21 @@ fn owned_cancellation_preserves_consistency_and_read_only_never_writes() {
     );
     assert!(!profile.join("state/search-5.db").exists());
 
-    // 3. Unsupported future threads.db schema version delegates (`needs_host`) BEFORE any mutation.
+    // 3. Unsupported future threads.db schema version fails closed (`request_failed`) BEFORE any mutation.
     search.reconcile_index(&owned.lock, None).unwrap();
     let before_bytes = fs::read(profile.join("state/search-5.db")).unwrap();
     {
         let tdb = Connection::open(profile.join("state/threads.db")).unwrap();
         tdb.execute_batch("PRAGMA user_version = 99;").unwrap();
     }
-    assert_eq!(search.rebuild_index(&owned.lock, None), Err("needs_host"));
-    assert_eq!(search.reconcile_index(&owned.lock, None), Err("needs_host"));
+    assert_eq!(
+        search.rebuild_index(&owned.lock, None),
+        Err("request_failed")
+    );
+    assert_eq!(
+        search.reconcile_index(&owned.lock, None),
+        Err("request_failed")
+    );
     assert_eq!(
         search.service_owned(
             &owned.lock,
@@ -4923,11 +4985,278 @@ fn owned_cancellation_preserves_consistency_and_read_only_never_writes() {
             now,
             None,
         ),
-        Err("needs_host")
+        Err("request_failed")
     );
-    // Existing search-5.db was NOT deleted or altered before delegation.
+    // Existing search-5.db was NOT deleted or altered before failing.
     assert_eq!(
         fs::read(profile.join("state/search-5.db")).unwrap(),
         before_bytes
     );
+}
+
+#[test]
+fn resources_workflows_projects_approved_pending_redacted_errors_and_caps_at_200() {
+    use sha2::{Digest, Sha256};
+
+    let tmp = TempDir::new().unwrap();
+    let profile = tmp.path();
+
+    let wf_yaml = "\
+format: 2
+name: Ship Release
+description: Deploy with token=sk-secret1234567890abcdef
+steps:
+  - id: plan
+    name: Plan
+    mode: auto
+    prompt: Plan the release
+    next: done
+";
+    let disabled_yaml = "\
+format: 2
+name: Disabled Flow
+description: Off for now
+steps:
+  - id: run
+    name: Run
+    mode: auto
+    prompt: Run check
+    next: done
+";
+    let wf_hash = format!("{:x}", Sha256::digest(wf_yaml.as_bytes()));
+    let disabled_hash = format!("{:x}", Sha256::digest(disabled_yaml.as_bytes()));
+
+    fs::create_dir_all(profile.join("workflows")).unwrap();
+    fs::write(profile.join("workflows/ship.yaml"), wf_yaml).unwrap();
+    fs::write(profile.join("workflows/disabled.yaml"), disabled_yaml).unwrap();
+    fs::write(
+        profile.join("workflows/pending.yaml"),
+        "format: 2\nname: Draft\n",
+    )
+    .unwrap();
+    write_json(
+        profile,
+        &["state", "workflows.json"],
+        &json!({
+            "version": 2,
+            "entries": {
+                "ship": {
+                    "source": "user",
+                    "origin": null,
+                    "addedAt": 1700000000100u64,
+                    "approved": wf_hash,
+                    "approvedAt": 1700000000200u64,
+                },
+                "disabled": {
+                    "source": "file",
+                    "origin": null,
+                    "addedAt": 1700000000300u64,
+                    "approved": disabled_hash,
+                    "approvedAt": 1700000000400u64,
+                    "disabled": true,
+                }
+            }
+        }),
+    );
+
+    let res = service(
+        profile,
+        &json!({"action": "resources", "kinds": ["workflows"]}),
+        None,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(res["workflows"]["error"], Value::Null);
+    assert_eq!(res["workflows"]["truncated"], json!(false));
+    let items = res["workflows"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+
+    let ship = items.iter().find(|i| i["id"] == "ship").unwrap();
+    assert_eq!(ship["name"], "Ship Release");
+    assert_eq!(ship["description"], "Deploy with token=<redacted>");
+    assert_eq!(ship["stepCount"], json!(1));
+    assert_eq!(ship["approval"], "approved");
+    assert_eq!(ship["enabled"], json!(true));
+    assert_eq!(ship["usable"], json!(true));
+    assert_eq!(ship["addedAt"], json!(1700000000100u64));
+
+    let disabled = items.iter().find(|i| i["id"] == "disabled").unwrap();
+    assert_eq!(disabled["approval"], "approved");
+    assert_eq!(disabled["enabled"], json!(false));
+    assert_eq!(disabled["usable"], json!(false));
+
+    let pending = items.iter().find(|i| i["id"] == "pending").unwrap();
+    assert_eq!(pending["approval"], "pending");
+    assert_eq!(pending["usable"], json!(false));
+    assert_eq!(pending["addedAt"], json!(0));
+
+    // > 200 workflow YAML files set truncated: true and cap at 200 items.
+    for i in 0..202usize {
+        fs::write(profile.join(format!("workflows/wf-{i:03}.yaml")), wf_yaml).unwrap();
+    }
+    let capped = service(
+        profile,
+        &json!({"action": "resources", "kinds": ["workflows"]}),
+        None,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(capped["workflows"]["error"], Value::Null);
+    assert_eq!(capped["workflows"]["truncated"], json!(true));
+    assert_eq!(capped["workflows"]["items"].as_array().unwrap().len(), 200);
+
+    // A non-directory `workflows` path surfaces `operation_restricted` in the workflows bucket
+    // without breaking tasks in the same request.
+    let bad_tmp = TempDir::new().unwrap();
+    let bad_profile = bad_tmp.path();
+    fs::write(bad_profile.join("workflows"), b"not-a-dir").unwrap();
+    let mixed = service(
+        bad_profile,
+        &json!({"action": "resources", "kinds": ["tasks", "workflows"]}),
+        None,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(mixed["tasks"]["error"], Value::Null);
+    assert_eq!(mixed["workflows"]["items"], json!([]));
+    assert_eq!(mixed["workflows"]["error"], json!("operation_restricted"));
+}
+
+#[test]
+fn archive_owns_request_multi_window_pagination_and_stale_handles() {
+    let tmp = TempDir::new().unwrap();
+    let profile = tmp.path();
+
+    write_json(
+        profile,
+        &["state", "sessions.json"],
+        &json!({
+            "version": 1,
+            "sessions": [
+                session_json_record("arch-long", "codex", json!({
+                    "title": "Long Archive",
+                    "archivedAt": 5000,
+                })),
+            ]
+        }),
+    );
+
+    let tdb = create_threads_db(profile, false);
+    tdb.execute(
+        "INSERT INTO threads (session_id, agent_id, acp_session_id, session_json, next_pos, updated_at) \
+         VALUES ('arch-long', 'codex', 'acp-arch-long', ?1, 250, 900)",
+        [json!({"id": "arch-long", "agentId": "codex", "projectPath": "/workspace/demo"}).to_string()],
+    )
+    .unwrap();
+    for pos in 0..250i64 {
+        tdb.execute(
+            "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json) \
+             VALUES ('arch-long', ?1, ?1, ?2, 'user', ?3)",
+            params![
+                pos,
+                format!("u-{pos}"),
+                valid_user_entry(&format!("u-{pos}"), &format!("LongArchiveToken msg {pos}"))
+                    .to_string(),
+            ],
+        )
+        .unwrap();
+    }
+    drop(tdb);
+
+    let mut search = Search::new();
+    let now = 1_700_000_000_000u64;
+
+    // Before any search, archive requests fail closed with conflict/invalid_request.
+    assert!(!search.owns_archive_request(
+        &json!({"action": "archives", "request": "read", "revision": 1, "key": 1, "older": false}),
+    ));
+    assert_eq!(
+        search.archive_request(
+            profile,
+            &json!({"action": "archives", "request": "read", "revision": 1, "key": 1, "older": false}),
+            now,
+        ),
+        Err("conflict")
+    );
+    assert_eq!(
+        search.archive_request(profile, &json!({"action": "other"}), now),
+        Err("invalid_request")
+    );
+
+    let found = search
+        .service(
+            profile,
+            &json!({"action": "search", "query": "LongArchiveToken", "includeArchived": true}),
+            None,
+            &[],
+            now,
+        )
+        .unwrap();
+    let rev = found["archives"]["revision"].as_u64().unwrap();
+    let key = found["archives"]["items"][0]["key"].as_u64().unwrap() as usize;
+
+    assert!(search.owns_archive_request(
+        &json!({"action": "archives", "request": "read", "revision": rev, "key": key, "older": false}),
+    ));
+    assert!(search.owns_archive_request(
+        &json!({"action": "archives", "request": "cancel", "revision": rev}),
+    ));
+    assert!(search.owns_archive_request(
+        &json!({"action": "archives", "request": "restore", "revision": rev, "keys": [key]}),
+    ));
+    assert!(!search.owns_archive_request(
+        &json!({"action": "archives", "request": "list", "revision": 0}),
+    ));
+
+    // Paginate through all 250 entries across multiple 200-row DB windows and 60-entry wire pages.
+    let mut collected: Vec<String> = Vec::new();
+    let mut older = false;
+    loop {
+        let page = search
+            .archive_request(
+                profile,
+                &json!({"action": "archives", "request": "read", "revision": rev, "key": key, "older": older}),
+                now,
+            )
+            .unwrap();
+        let entries = page["entries"].as_array().unwrap();
+        assert!(entries.len() <= 60);
+        let mut page_texts: Vec<String> = entries
+            .iter()
+            .map(|e| e["text"].as_str().unwrap().to_owned())
+            .collect();
+        page_texts.extend(collected);
+        collected = page_texts;
+        if page["more"] == json!(false) {
+            break;
+        }
+        older = true;
+    }
+    assert_eq!(collected.len(), 250);
+    assert_eq!(collected[0], "LongArchiveToken msg 0");
+    assert_eq!(collected[249], "LongArchiveToken msg 249");
+
+    // Exhausted older read fails cleanly with operation_restricted.
+    assert_eq!(
+        search.archive_request(
+            profile,
+            &json!({"action": "archives", "request": "read", "revision": rev, "key": key, "older": true}),
+            now,
+        ),
+        Err("operation_restricted")
+    );
+
+    // Direct Settings-only archive action on Search invalidates grants and returns unsupported_op.
+    assert_eq!(
+        search.archive_request(
+            profile,
+            &json!({"action": "archives", "request": "list", "revision": 0}),
+            now,
+        ),
+        Err("unsupported_op")
+    );
+    assert!(!search.has_archive_grants());
+    assert!(!search.owns_archive_request(
+        &json!({"action": "archives", "request": "read", "revision": rev, "key": key, "older": false}),
+    ));
 }

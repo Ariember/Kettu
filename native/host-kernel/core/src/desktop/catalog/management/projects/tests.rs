@@ -380,11 +380,11 @@ fn remove_cleans_durable_state_preserves_routines_and_shared_owners_and_fails_cl
 }
 
 #[test]
-fn remove_defers_before_mutation_for_host_owned_state_and_allows_missing_folder() {
+fn remove_rejects_busy_or_restricted_state_before_mutation_and_allows_missing_folder() {
     let mut f = Fixture::new();
     let before_projects = fs::read(f.state_dir().join("projects.json")).unwrap();
 
-    // 1. Non-idle autofix watch defers before any mutation.
+    // 1. Non-idle autofix watch returns session_busy before any mutation.
     seed_threads_db(&f.profile);
     {
         let conn = Connection::open(f.state_dir().join("threads.db")).unwrap();
@@ -396,7 +396,7 @@ fn remove_defers_before_mutation_for_host_owned_state_and_allows_missing_folder(
     }
     assert_eq!(
         f.call(json!({"action": "remove", "handle": "h-alpha"})),
-        Err(HOST)
+        Err("session_busy")
     );
     assert_eq!(
         fs::read(f.state_dir().join("projects.json")).unwrap(),
@@ -404,7 +404,7 @@ fn remove_defers_before_mutation_for_host_owned_state_and_allows_missing_folder(
     );
     fs::remove_file(f.state_dir().join("threads.db")).unwrap();
 
-    // 2. Sent attachment reference in threads.db defers before mutation.
+    // 2. Sent attachment reference in threads.db returns operation_restricted before mutation.
     fs::write(
         f.state_dir().join("sessions.json"),
         json!({
@@ -445,7 +445,7 @@ fn remove_defers_before_mutation_for_host_owned_state_and_allows_missing_folder(
     }
     assert_eq!(
         f.call(json!({"action": "remove", "handle": "h-alpha"})),
-        Err(HOST)
+        Err(RESTRICTED)
     );
     assert_eq!(
         fs::read(f.state_dir().join("projects.json")).unwrap(),
@@ -453,7 +453,7 @@ fn remove_defers_before_mutation_for_host_owned_state_and_allows_missing_folder(
     );
     fs::remove_file(f.state_dir().join("threads.db")).unwrap();
 
-    // 3. Session with promptPrefixRef defers before mutation.
+    // 3. Session with promptPrefixRef returns operation_restricted before mutation.
     fs::write(
         f.state_dir().join("sessions.json"),
         json!({
@@ -479,7 +479,7 @@ fn remove_defers_before_mutation_for_host_owned_state_and_allows_missing_folder(
     .unwrap();
     assert_eq!(
         f.call(json!({"action": "remove", "handle": "h-alpha"})),
-        Err(HOST)
+        Err(RESTRICTED)
     );
     assert_eq!(
         fs::read(f.state_dir().join("projects.json")).unwrap(),
@@ -898,7 +898,7 @@ fn add_repository_icons_workspace_suggestions_and_archive_fail_closed() {
             "handle": "h-alpha",
             "icon": {"kind": "image", "value": "", "dataUrl": "data:image/png;base64,AAAA"}
         })),
-        Err(HOST)
+        Err(UNSUPPORTED)
     );
 
     // 5. `setPinnedBotOrder` persists deduplicated order.
@@ -964,7 +964,7 @@ fn change_folder_handles_missing_source_and_defers_colliding_memory_before_mutat
     .unwrap();
     assert_eq!(
         f.call(json!({"action": "changeFolder", "handle": "h-alpha", "to": dest})),
-        Err(HOST)
+        Err("conflict")
     );
     assert_eq!(
         fs::read(f.state_dir().join("projects.json")).unwrap(),

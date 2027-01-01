@@ -1,7 +1,7 @@
 //! Focused unit tests for read-only desktop history replay.
 
 use super::*;
-use crate::desktop::entries::{ENTRY_GZIP_PREFIX, decode_entry_row};
+use crate::desktop::entries::ENTRY_GZIP_PREFIX;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -650,10 +650,10 @@ fn opens_truly_empty_unstarted_local_session_without_booting_agent() {
     assert_eq!(thread["queue"], json!([]));
     assert_eq!(thread["paused"], false);
 
-    // Paging an unstarted local session fails closed.
+    // Paging an unstarted local session rejects invalid cursor pagination.
     assert_eq!(
         page(tmp.path(), 2, 5, "local-empty", 1),
-        Err(ERR_NEEDS_HOST)
+        Err(ERR_INVALID_REQUEST)
     );
 
     // Works when threads.db exists with a matching empty header row.
@@ -667,7 +667,7 @@ fn opens_truly_empty_unstarted_local_session_without_booting_agent() {
     drop(conn);
     assert!(open(tmp.path(), 2, 6, "local-empty").is_ok());
 
-    // Never invent empty if real entries exist in threads.db.
+    // Never invent empty if real entries exist in threads.db while next_pos is 0.
     let conn = Connection::open(tmp.state_dir().join("threads.db")).unwrap();
     conn.execute(
         "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json, json_zstd)
@@ -676,11 +676,11 @@ fn opens_truly_empty_unstarted_local_session_without_booting_agent() {
     )
     .unwrap();
     drop(conn);
-    assert_eq!(open(tmp.path(), 2, 7, "local-empty"), Err(ERR_NEEDS_HOST));
+    assert_eq!(open(tmp.path(), 2, 7, "local-empty"), Err(ERR_INVALID_DATA));
 }
 
 #[test]
-fn replays_real_empty_stored_codex_session_and_delegates_recoverable_codex_title() {
+fn replays_real_empty_stored_codex_session_and_recovers_codex_fallback_title() {
     let tmp = TempProfile::new("empty-stored");
     tmp.write_sessions(json!([
         {
@@ -748,11 +748,9 @@ fn replays_real_empty_stored_codex_session_and_delegates_recoverable_codex_title
     assert_eq!(empty_frames[0]["messages"], json!([]));
     assert_eq!(empty_frames[0]["info"]["title"], Value::Null);
 
-    // Codex session with cleared title and a real user prompt delegates so Node can persist fallback title.
-    assert_eq!(
-        open(tmp.path(), 0, 2, "codex-needs-title"),
-        Err(ERR_NEEDS_HOST)
-    );
+    // Codex session with cleared title and a real user prompt recovers fallback title natively.
+    let recovered = open(tmp.path(), 0, 2, "codex-needs-title").expect("codex fallback title");
+    assert_eq!(recovered[0]["info"]["title"], "Fix login timeout");
 }
 
 #[test]
@@ -871,12 +869,12 @@ fn replays_interrupted_session_with_paused_queue_and_pending_inter_session() {
     assert_eq!(msgs[0]["info"]["status"], "cancelled");
     assert_eq!(msgs[1]["text"], "Partial reply before restart");
 
-    // Non-empty running-sessions.json requires Node startup reconciliation -> fail closed.
+    // Non-empty running-sessions.json signals stale state requiring reconciliation.
     tmp.write_state_json(
         "running-sessions.json",
         json!({ "version": 1, "sessions": [{ "id": "sess-int" }] }),
     );
-    assert_eq!(open(tmp.path(), 4, 2, "sess-int"), Err(ERR_NEEDS_HOST));
+    assert_eq!(open(tmp.path(), 4, 2, "sess-int"), Err(ERR_STALE_STATE));
 }
 
 #[test]
@@ -1351,11 +1349,11 @@ fn preserves_restriction_and_fail_closed_checks() {
     // Child of archived parent must fail closed even when unstarted.
     assert_eq!(
         open(tmp.path(), 0, 1, "child-of-archived"),
-        Err(ERR_NEEDS_HOST)
+        Err(ERR_OPERATION_RESTRICTED)
     );
 
-    // A truncated zstd row must fail closed.
-    assert_eq!(open(tmp.path(), 0, 1, "sess-z"), Err(ERR_NEEDS_HOST));
+    // A truncated zstd row must fail closed as invalid data.
+    assert_eq!(open(tmp.path(), 0, 1, "sess-z"), Err(ERR_INVALID_DATA));
     let entry = json!({"kind":"agent", "id":"e:0", "markdown":"Compressed replay"});
     let bytes = zstd::stream::encode_all(entry.to_string().as_bytes(), 1).unwrap();
     let conn = Connection::open(tmp.path().join("state/threads.db")).unwrap();
@@ -1372,20 +1370,20 @@ fn preserves_restriction_and_fail_closed_checks() {
             .contains("Compressed replay")
     );
 
-    // Active folder question for this session must fail closed.
+    // Active folder question for this session must fail closed as stale state.
     tmp.write_state_json(
         "folder-questions.json",
         json!({ "version": 1, "sessions": { "sess-z": "e:q" } }),
     );
-    assert_eq!(open(tmp.path(), 0, 1, "sess-z"), Err(ERR_NEEDS_HOST));
+    assert_eq!(open(tmp.path(), 0, 1, "sess-z"), Err(ERR_STALE_STATE));
     let _ = fs::remove_file(tmp.state_dir().join("folder-questions.json"));
 
-    // Pending update-resume.json must fail closed.
+    // Pending update-resume.json must fail closed as stale state.
     fs::write(tmp.path().join("update-resume.json"), b"{}").unwrap();
-    assert_eq!(open(tmp.path(), 0, 1, "sess-z"), Err(ERR_NEEDS_HOST));
+    assert_eq!(open(tmp.path(), 0, 1, "sess-z"), Err(ERR_STALE_STATE));
     let _ = fs::remove_file(tmp.path().join("update-resume.json"));
 
-    // Archived owning project must fail closed.
+    // Archived owning project must fail closed as restricted.
     tmp.write_state_json(
         "projects.json",
         json!({
@@ -1393,22 +1391,32 @@ fn preserves_restriction_and_fail_closed_checks() {
             "projects": [{ "path": "C:/repo", "archivedAt": 1_700_000_050_000i64 }]
         }),
     );
-    assert_eq!(open(tmp.path(), 0, 1, "sess-z"), Err(ERR_NEEDS_HOST));
+    assert_eq!(
+        open(tmp.path(), 0, 1, "sess-z"),
+        Err(ERR_OPERATION_RESTRICTED)
+    );
     let _ = fs::remove_file(tmp.state_dir().join("projects.json"));
 
-    // Invalid epoch 0 or > u32::MAX must fail closed.
-    assert_eq!(open(tmp.path(), 0, 0, "sess-z"), Err(ERR_NEEDS_HOST));
+    // Invalid epoch 0 or > u32::MAX must fail closed as invalid request.
+    assert_eq!(open(tmp.path(), 0, 0, "sess-z"), Err(ERR_INVALID_REQUEST));
     assert_eq!(
         open(tmp.path(), 0, u64::from(u32::MAX) + 1, "sess-z"),
-        Err(ERR_NEEDS_HOST)
+        Err(ERR_INVALID_REQUEST)
     );
-    // Invalid before cursor must fail closed.
-    assert_eq!(page(tmp.path(), 0, 1, "sess-z", 0), Err(ERR_NEEDS_HOST));
-    // Corrupt KTGZ must fail closed.
+    // Invalid before cursor must fail closed as invalid request.
     assert_eq!(
-        decode_entry_row("KTGZ:!!!bad!!!", None),
-        Err(ERR_NEEDS_HOST)
+        page(tmp.path(), 0, 1, "sess-z", 0),
+        Err(ERR_INVALID_REQUEST)
     );
+    // Corrupt KTGZ row in threads.db must fail closed as invalid data.
+    let conn = Connection::open(tmp.path().join("state/threads.db")).unwrap();
+    conn.execute(
+        "UPDATE entries SET json='KTGZ:!!!bad!!!', json_zstd=NULL WHERE session_id='sess-z'",
+        params![],
+    )
+    .unwrap();
+    drop(conn);
+    assert_eq!(open(tmp.path(), 0, 1, "sess-z"), Err(ERR_INVALID_DATA));
 
     // Unsupported/interactive review entry kind (`decision`) must fail closed rather than dropping a card.
     let tmp2 = TempProfile::new("review-entry");
@@ -1434,7 +1442,510 @@ fn preserves_restriction_and_fail_closed_checks() {
         )
         .unwrap();
     drop(conn2);
-    assert_eq!(open(tmp2.path(), 0, 1, "sess-r"), Err(ERR_NEEDS_HOST));
+    assert_eq!(open(tmp2.path(), 0, 1, "sess-r"), Err(ERR_UNSUPPORTED));
+}
+
+#[test]
+fn opens_idle_unstarted_and_rewound_histories_with_side_chat_queue_and_options() {
+    let tmp = TempProfile::new("idle-rich-local");
+    let unstarted = json!({
+        "id": "local-rich",
+        "agentId": "claude-code",
+        "acpSessionId": "",
+        "projectPath": "C:/repo",
+        "title": "Draft work",
+        "titleSource": "given",
+        "createdAt": 1_700_000_000_000i64,
+        "updatedAt": 1_700_000_050_000i64,
+        "lastViewedAt": null,
+        "parentId": null,
+        "origin": "user",
+        "queue": [{
+            "id": "q-local-1",
+            "at": 1_700_000_040_000i64,
+            "content": [{ "type": "text", "text": "Queued local prompt" }]
+        }],
+        "pendingInterSession": [{
+            "id": "pis-local-1",
+            "at": 1_700_000_045_000i64,
+            "from": { "title": "Peer" },
+            "content": [{ "type": "text", "text": "Check status" }]
+        }]
+    });
+    let mut legacy_rewound = base_session_record("rewound-legacy", "claude-code");
+    legacy_rewound["rewound"] = json!({
+        "entryId": "e:1",
+        "turns": 1,
+        "draft": [{ "type": "text", "text": "Retry" }],
+        "used": 1200,
+        "point": { "ref": null, "text": "First prompt", "occurrence": 1 }
+    });
+    let native_rewound_local = json!({
+        "id": "rewound-local",
+        "agentId": "codex",
+        "acpSessionId": "",
+        "projectPath": "C:/repo",
+        "title": "Rewound local",
+        "createdAt": 1_700_000_000_000i64,
+        "updatedAt": 1_700_000_060_000i64,
+        "parentId": null,
+        "origin": "user",
+        "rewound": { "native": true, "turns": 1 }
+    });
+    let mut bad_rewound = base_session_record("rewound-bad", "claude-code");
+    bad_rewound["rewound"] = json!({ "turns": 0 });
+
+    tmp.write_sessions(json!([
+        unstarted,
+        legacy_rewound,
+        native_rewound_local,
+        bad_rewound
+    ]));
+
+    let mut stored_local = base_stored_session();
+    stored_local["sideChat"] = json!({
+        "answerAgent": "codex",
+        "entries": [{
+            "id": "sc-url-1",
+            "question": "Check https://example.com/docs and Bearer abcdefgh12345678",
+            "quote": null,
+            "agentId": "codex",
+            "route": "codex",
+            "status": "answered",
+            "answer": "See https://example.com/docs",
+            "steps": [],
+            "error": null,
+            "askedAt": 1_700_000_010_000i64,
+            "answeredAt": 1_700_000_011_000i64
+        }]
+    });
+
+    let conn = tmp.open_threads_rw(true);
+    conn.execute(
+        "INSERT INTO threads (session_id, agent_id, acp_session_id, session_json, next_pos, updated_at)
+         VALUES ('local-rich', 'claude-code', '', ?1, 0, 1700000050000)",
+        params![serde_json::to_string(&stored_local).unwrap()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO threads (session_id, agent_id, acp_session_id, session_json, next_pos, updated_at)
+         VALUES ('rewound-legacy', 'claude-code', 'acp-1', ?1, 1, 1700000123000)",
+        params![serde_json::to_string(&base_stored_session()).unwrap()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json, json_zstd)
+         VALUES ('rewound-legacy', 0, 0, 'e:0', 'user', '{\"kind\":\"user\",\"id\":\"e:0\",\"content\":[{\"type\":\"text\",\"text\":\"Kept\"}]}', NULL)",
+        params![],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO threads (session_id, agent_id, acp_session_id, session_json, next_pos, updated_at)
+         VALUES ('rewound-local', 'codex', '', ?1, 2, 1700000060000)",
+        params![serde_json::to_string(&empty_stored_session()).unwrap()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO set_aside (session_id, pos, entry_id, json)
+         VALUES ('rewound-local', 1, 'e:1', '{\"kind\":\"agent\",\"id\":\"e:1\",\"markdown\":\"set aside\"}')",
+        params![],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Unstarted local session with config options, queue, pending inter-session, and side chat opens cleanly.
+    let local_frames = open(tmp.path(), 0, 1, "local-rich").expect("open rich unstarted local");
+    assert_eq!(local_frames.len(), 2);
+    assert_eq!(local_frames[0]["info"]["model"], "Sonnet 4.6");
+    assert_eq!(local_frames[0]["paused"], true);
+    assert_eq!(local_frames[0]["queue"][0]["text"], "Queued local prompt");
+    assert_eq!(
+        local_frames[0]["pendingInterSession"][0]["sourceLabel"],
+        "Peer"
+    );
+    assert_eq!(local_frames[1]["op"], "side");
+    assert_eq!(local_frames[1]["chat"]["answerAgent"], "codex");
+    assert_eq!(
+        local_frames[1]["chat"]["entries"][0]["question"],
+        "Check https://example.com/docs and Bearer <redacted>"
+    );
+
+    // Legacy Node-rewound idle session opens cleanly.
+    let rewound_frames = open(tmp.path(), 1, 1, "rewound-legacy").expect("open legacy rewound");
+    assert_eq!(rewound_frames[0]["messages"][0]["text"], "Kept");
+
+    // Native-rewound local session with all rows moved to set_aside opens cleanly.
+    let local_rewound_frames =
+        open(tmp.path(), 2, 1, "rewound-local").expect("open rewound local with set_aside");
+    assert_eq!(local_rewound_frames[0]["messages"], json!([]));
+
+    // Malformed rewound record fails closed as invalid data.
+    assert_eq!(open(tmp.path(), 3, 1, "rewound-bad"), Err(ERR_INVALID_DATA));
+}
+
+#[test]
+fn resolves_routine_task_subagent_titles_and_review_extensions_natively() {
+    let tmp = TempProfile::new("native-titles-reviews");
+    tmp.write_state_json(
+        "routines.json",
+        json!({
+            "version": 1,
+            "routines": [{ "id": "rt-1", "name": "Nightly Audit" }]
+        }),
+    );
+
+    let routine_rec = json!({
+        "id": "sess-routine",
+        "agentId": "claude-code",
+        "acpSessionId": "acp-rt",
+        "projectPath": "C:/repo",
+        "title": "<kettu-bot-routine bot=\"b1\">Run audit</kettu-bot-routine>",
+        "createdAt": 1_700_000_000_000i64,
+        "updatedAt": 1_700_000_010_000i64,
+        "parentId": null,
+        "origin": "routine",
+        "routine": { "routineId": "rt-1" }
+    });
+    let task_rec = json!({
+        "id": "sess-task",
+        "agentId": "claude-code",
+        "acpSessionId": "acp-tk",
+        "projectPath": "C:/repo",
+        "title": "You are doing one step of a task that Oinas runs through...",
+        "createdAt": 1_700_000_000_000i64,
+        "updatedAt": 1_700_000_010_000i64,
+        "parentId": null,
+        "origin": "task",
+        "task": {
+            "taskId": "tk-1",
+            "taskTitle": "Release",
+            "stepPrefix": "02 Build",
+            "titleLocked": false
+        }
+    });
+    let subagent_rec = json!({
+        "id": "sess-sub",
+        "agentId": "claude-code",
+        "acpSessionId": "acp-sub",
+        "projectPath": "C:/repo",
+        "title": "Helper",
+        "createdAt": 1_700_000_000_000i64,
+        "updatedAt": 1_700_000_010_000i64,
+        "parentId": null,
+        "origin": "subagent"
+    });
+    let mut review_rec = base_session_record("sess-rev-ext", "claude-code");
+    review_rec["pendingInterSession"] = json!([
+        {
+            "id": "pis-legacy-report",
+            "at": 1_700_000_001_000i64,
+            "kettu": true,
+            "content": [{ "type": "text", "text": "[Bot work report \u{2014} Done]\n- [a] \"x\" on p (completed)" }]
+        },
+        {
+            "id": "pis-kettu-task",
+            "at": 1_700_000_002_000i64,
+            "kettu": true,
+            "content": [{ "type": "text", "text": "Normal kettu prompt" }]
+        }
+    ]);
+
+    tmp.write_sessions(json!([routine_rec, task_rec, subagent_rec, review_rec]));
+
+    let mut sub_stored = empty_stored_session();
+    sub_stored["subagent"] = json!({ "model": "claude-sonnet-4-6" });
+
+    let conn = tmp.open_threads_rw(true);
+    for (sid, acp, sjson, next_pos) in [
+        (
+            "sess-routine",
+            "acp-rt",
+            serde_json::to_string(&empty_stored_session()).unwrap(),
+            1i64,
+        ),
+        (
+            "sess-task",
+            "acp-tk",
+            serde_json::to_string(&empty_stored_session()).unwrap(),
+            1,
+        ),
+        (
+            "sess-sub",
+            "acp-sub",
+            serde_json::to_string(&sub_stored).unwrap(),
+            1,
+        ),
+        (
+            "sess-rev-ext",
+            "acp-1",
+            serde_json::to_string(&base_stored_session()).unwrap(),
+            4,
+        ),
+    ] {
+        conn.execute(
+            "INSERT INTO threads (session_id, agent_id, acp_session_id, session_json, next_pos, updated_at)
+             VALUES (?1, 'claude-code', ?2, ?3, ?4, 1700000010000)",
+            params![sid, acp, sjson, next_pos],
+        )
+        .unwrap();
+    }
+    for sid in ["sess-routine", "sess-task", "sess-sub"] {
+        conn.execute(
+            "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json, json_zstd)
+             VALUES (?1, 0, 0, 'e:0', 'agent', '{\"kind\":\"agent\",\"id\":\"e:0\",\"markdown\":\"ok\"}', NULL)",
+            params![sid],
+        )
+        .unwrap();
+    }
+
+    let rev_entries = [
+        (
+            0i64,
+            "e:0",
+            "user",
+            json!({
+                "kind": "user",
+                "id": "e:0",
+                "kettu": true,
+                "device": { "name": "Bearer secret_token_12345" },
+                "content": [{ "type": "text", "text": "Automated step" }]
+            }),
+        ),
+        (
+            1,
+            "e:1",
+            "task_delivery",
+            json!({
+                "kind": "task_delivery",
+                "id": "e:1",
+                "taskId": "tk-1",
+                "status": "done",
+                "steps": 2,
+                "title": "Ship release",
+                "deliverables": [
+                    { "kind": "pull_request", "url": "https://github.com/org/repo/pull/42" },
+                    { "kind": "document", "artifactId": "art-9", "title": "Notes", "version": 2 }
+                ],
+                "written": { "agentId": "claude-code" }
+            }),
+        ),
+        (
+            2,
+            "e:2",
+            "settings_change",
+            json!({
+                "kind": "settings_change",
+                "id": "e:2",
+                "asked": true,
+                "outcome": { "kind": "changed", "undone": false, "stale": false },
+                "items": [{
+                    "id": "appearance.color-mode",
+                    "place": "App",
+                    "name": "Theme",
+                    "from": { "value": "light", "text": "Light" },
+                    "to": { "value": "dark", "text": "Dark" }
+                }]
+            }),
+        ),
+        (
+            3,
+            "e:3",
+            "project_mcp",
+            json!({
+                "kind": "project_mcp",
+                "id": "e:3",
+                "decision": "use",
+                "servers": [{
+                    "name": "srv",
+                    "target": "C:\\Users\\alice\\bin\\tool.exe --token supersecret999",
+                    "extraField": true
+                }],
+                "items": []
+            }),
+        ),
+    ];
+    for (pos, eid, kind, entry) in rev_entries {
+        conn.execute(
+            "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json, json_zstd)
+             VALUES ('sess-rev-ext', ?1, 0, ?2, ?3, ?4, NULL)",
+            params![pos, eid, kind, entry.to_string()],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    assert_eq!(
+        open(tmp.path(), 0, 1, "sess-routine").unwrap()[0]["info"]["title"],
+        "Nightly Audit"
+    );
+    assert_eq!(
+        open(tmp.path(), 0, 2, "sess-task").unwrap()[0]["info"]["title"],
+        "Release \u{00b7} Build"
+    );
+    assert_eq!(
+        open(tmp.path(), 0, 3, "sess-sub").unwrap()[0]["info"]["title"],
+        "Helper"
+    );
+
+    let ext = open(tmp.path(), 0, 4, "sess-rev-ext").expect("open extended review entries");
+    // Legacy bot work report excluded; regular kettu item preserved.
+    assert_eq!(ext[0]["pendingInterSession"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        ext[0]["pendingInterSession"][0]["summary"],
+        "Normal kettu prompt"
+    );
+    let msgs = ext[0]["messages"].as_array().unwrap();
+    // User entry with kettu:true renders with noEdit and drops redacted device name safely.
+    assert_eq!(msgs[0]["kind"], "user");
+    assert_eq!(msgs[0]["noEdit"], true);
+    assert!(msgs[0].get("deviceName").is_none());
+    // Task delivery with deliverables and written workflow links.
+    assert_eq!(msgs[1]["info"]["review"]["kind"], "task_delivery");
+    let links = msgs[1]["info"]["review"]["botLinks"].as_array().unwrap();
+    assert_eq!(links.len(), 5);
+    assert_eq!(links[1]["kind"], "external_url");
+    assert_eq!(links[1]["clickable"], true);
+    assert_eq!(links[2]["kind"], "artifact");
+    assert_eq!(links[3]["key"], "save_workflow");
+    // Settings change with active undo emits undo action.
+    assert_eq!(msgs[2]["info"]["review"]["kind"], "settings_change");
+    assert_eq!(msgs[2]["info"]["review"]["actions"][0]["id"], "undo");
+    // Project MCP masks absolute path and CLI secret token natively.
+    assert_eq!(
+        msgs[3]["info"]["review"]["projectMcp"]["items"][0]["target"],
+        "<path>/tool.exe --token [redacted]"
+    );
+}
+
+#[test]
+fn distinguishes_distinct_error_categories_for_safety_and_validation() {
+    let tmp = TempProfile::new("distinct-errors");
+    let mut prepared = base_session_record("sess-prepared", "claude-code");
+    prepared["prepared"] = json!(true);
+    let mut fake = base_session_record("sess-fake", "fake-agent");
+    fake["acpSessionId"] = json!("acp-fake");
+    let mut with_carry = base_session_record("sess-carry", "claude-code");
+    with_carry["carry"] = json!({ "entryId": "e:0", "fromTurn": 1 });
+    let mut mismatch = base_session_record("sess-mismatch", "claude-code");
+    mismatch["acpSessionId"] = json!("acp-new");
+    let unstarted_sub = json!({
+        "id": "sess-unstarted-sub",
+        "agentId": "claude-code",
+        "acpSessionId": "",
+        "projectPath": "C:/repo",
+        "title": "Sub",
+        "createdAt": 1_700_000_000_000i64,
+        "updatedAt": 1_700_000_000_000i64,
+        "parentId": null,
+        "origin": "subagent"
+    });
+    let form_elic = base_session_record("sess-form-elic", "claude-code");
+    tmp.write_sessions(json!([
+        prepared,
+        fake,
+        with_carry,
+        mismatch,
+        unstarted_sub,
+        form_elic
+    ]));
+
+    let conn = tmp.open_threads_rw(true);
+    conn.execute(
+        "INSERT INTO threads (session_id, agent_id, acp_session_id, session_json, next_pos, updated_at)
+         VALUES ('sess-mismatch', 'claude-code', 'acp-old', ?1, 1, 1700000000000)",
+        params![serde_json::to_string(&base_stored_session()).unwrap()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO threads (session_id, agent_id, acp_session_id, session_json, next_pos, updated_at)
+         VALUES ('sess-form-elic', 'claude-code', 'acp-1', ?1, 1, 1700000000000)",
+        params![serde_json::to_string(&base_stored_session()).unwrap()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json, json_zstd)
+         VALUES ('sess-form-elic', 0, 0, 'e:0', 'tool', ?1, NULL)",
+        params![
+            json!({
+                "kind": "tool",
+                "id": "e:0",
+                "toolKind": "other",
+                "title": "Form ask",
+                "status": "completed",
+                "locations": [],
+                "content": [],
+                "elicitation": { "kind": "form", "server": "mcp", "message": "Fill fields" },
+                "permission": null,
+                "permissionResult": { "kind": "allow_once", "name": "Submit" }
+            })
+            .to_string()
+        ],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Invalid arguments.
+    assert_eq!(
+        open(tmp.path(), MAX_SESSION_INDEX + 1, 1, "sess-mismatch"),
+        Err(ERR_INVALID_REQUEST)
+    );
+    assert_eq!(open(tmp.path(), 0, 1, "   "), Err(ERR_INVALID_REQUEST));
+    assert_eq!(
+        open(Path::new(""), 0, 1, "sess-mismatch"),
+        Err(ERR_INVALID_REQUEST)
+    );
+
+    // Restricted path traversal.
+    let traversal = tmp.path().join("..").join("escape");
+    assert_eq!(
+        open(&traversal, 0, 1, "sess-mismatch"),
+        Err(ERR_RESTRICTED_PATH)
+    );
+
+    // Missing profile and missing session.
+    let missing_dir = tmp.path().join("does-not-exist");
+    assert_eq!(
+        open(&missing_dir, 0, 1, "sess-mismatch"),
+        Err(ERR_NOT_FOUND)
+    );
+    assert_eq!(
+        open(tmp.path(), 0, 1, "no-such-session"),
+        Err(ERR_NOT_FOUND)
+    );
+
+    // Operation restricted (prepared / fake-agent).
+    assert_eq!(
+        open(tmp.path(), 0, 1, "sess-prepared"),
+        Err(ERR_OPERATION_RESTRICTED)
+    );
+    assert_eq!(
+        open(tmp.path(), 0, 1, "sess-fake"),
+        Err(ERR_OPERATION_RESTRICTED)
+    );
+
+    // Stale state (pending carry / head mismatch / hot SQLite journal).
+    assert_eq!(open(tmp.path(), 0, 1, "sess-carry"), Err(ERR_STALE_STATE));
+    assert_eq!(
+        open(tmp.path(), 0, 1, "sess-mismatch"),
+        Err(ERR_STALE_STATE)
+    );
+    let journal = tmp.state_dir().join("threads.db-journal");
+    fs::write(&journal, b"hot-journal").unwrap();
+    assert_eq!(
+        open(tmp.path(), 0, 1, "sess-form-elic"),
+        Err(ERR_STALE_STATE)
+    );
+    let _ = fs::remove_file(&journal);
+
+    // Unsupported history (unstarted non-user session / non-URL elicitation form).
+    assert_eq!(
+        open(tmp.path(), 0, 1, "sess-unstarted-sub"),
+        Err(ERR_UNSUPPORTED)
+    );
+    assert_eq!(
+        open(tmp.path(), 0, 1, "sess-form-elic"),
+        Err(ERR_UNSUPPORTED)
+    );
 }
 
 #[test]

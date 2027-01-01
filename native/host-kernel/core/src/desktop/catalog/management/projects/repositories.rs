@@ -150,7 +150,7 @@ fn extract_single_emoji(raw: &str) -> Option<&str> {
 
 /// Validates a project `icon` update value.
 /// Returns `Ok(None)` for `null`, `Ok(Some(value))` for safe built-in `"icon"` or `"emoji"`,
-/// `Err(HOST)` for `"image"` uploads/cache references, and `Err(INVALID)` for malformed values.
+/// `Err(UNSUPPORTED)` for `"image"` uploads/cache references, and `Err(INVALID)` for malformed values.
 pub(super) fn validate_icon_input(raw: &Value) -> ResultOf<Option<Value>> {
     if raw.is_null() {
         return Ok(None);
@@ -186,7 +186,7 @@ pub(super) fn validate_icon_input(raw: &Value) -> ResultOf<Option<Value>> {
             if !obj.get("value").is_some_and(Value::is_string) {
                 return Err(INVALID);
             }
-            Err(HOST)
+            Err(UNSUPPORTED)
         }
         _ => Err(INVALID),
     }
@@ -362,7 +362,7 @@ pub(super) fn add_repository(
         return Err(INVALID);
     }
     if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
-        return Err(HOST);
+        return Err(RESTRICTED);
     }
     let canonical_repo = canonicalize_existing_dir(trimmed).ok_or(INVALID)?;
     let record = &records[index];

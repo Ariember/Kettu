@@ -41,13 +41,33 @@ fn read(root: &Path, relative: &str) -> ResultOf<Option<String>> {
     if !meta.is_file() {
         return Err("directory_in_way");
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            return Err("symlink_not_allowed");
+        }
+    }
     if meta.len() > MAX_BYTES as u64 {
         return Err("too_large");
     }
+    let file = open_safe_regular_file(&path, &meta).map_err(|_| "binary_or_unreadable")?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        // SAFETY: The file owns its handle and info is writable Win32 output.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
+            || info.nNumberOfLinks != 1
+        {
+            return Err("symlink_not_allowed");
+        }
+    }
     let mut content = String::new();
-    open_safe_regular_file(&path, &meta)
-        .map_err(|_| "binary_or_unreadable")?
-        .take(MAX_BYTES as u64 + 1)
+    file.take(MAX_BYTES as u64 + 1)
         .read_to_string(&mut content)
         .map_err(|_| "binary_or_unreadable")?;
     if content.contains('\0') || content.len() > MAX_BYTES {
@@ -103,6 +123,14 @@ fn reverse_hunk(text: &mut String, h: &Value) -> ResultOf<()> {
         .as_str()
         .ok_or("missing_before_snapshot")?
         .replace("\r\n", "\n");
+    for (field, value) in [("oldCount", &old), ("newCount", &new)] {
+        if let Some(raw) = h.get(field) {
+            let count = raw.as_u64().ok_or("missing_before_snapshot")?;
+            if !(count == 0 && value.is_empty()) && count != value.split('\n').count() as u64 {
+                return Err("content_mismatch");
+            }
+        }
+    }
     if new.is_empty() {
         return Err("ambiguous_match");
     }
@@ -135,15 +163,21 @@ fn reverse(current: Option<String>, diff: &Value, delete: bool) -> ResultOf<Opti
         if current.is_some() {
             return Err("file_already_exists");
         }
-        return old
-            .as_str()
-            .map(|s| Some(s.to_owned()))
-            .ok_or("missing_before_snapshot");
+        let before = old.as_str().ok_or("missing_before_snapshot")?;
+        if before.len() > MAX_BYTES {
+            return Err("too_large");
+        }
+        if before.contains('\0') || !new.is_empty() {
+            return Err("unsupported_operation");
+        }
+        return Ok(Some(before.to_owned()));
     }
     let actual = current.ok_or("file_missing")?;
     let crlf = actual.contains("\r\n");
     let mut text = actual.replace("\r\n", "\n");
-    if crlf && text.contains('\r') {
+    if text.contains('\r')
+        || (crlf && actual.matches('\n').count() != actual.matches("\r\n").count())
+    {
         return Err("unsupported_operation");
     }
     if old.is_null() {
@@ -152,9 +186,23 @@ fn reverse(current: Option<String>, diff: &Value, delete: bool) -> ResultOf<Opti
         }
         return Ok(None);
     }
-    if let Some(hunks) = diff["hunks"].as_array().filter(|h| !h.is_empty()) {
+    if let Some(raw) = diff.get("hunks") {
+        let hunks = raw
+            .as_array()
+            .filter(|h| !h.is_empty() && h.len() <= 500)
+            .ok_or("missing_before_snapshot")?;
+        let mut previous = u64::MAX;
         for h in hunks.iter().rev() {
+            let start = h["newStart"].as_u64().ok_or("missing_before_snapshot")?;
+            let count = h["newCount"].as_u64().unwrap_or(1);
+            if start >= previous || start.saturating_add(count) > previous {
+                return Err("content_mismatch");
+            }
+            previous = start;
             reverse_hunk(&mut text, h)?;
+            if text.len() > MAX_BYTES {
+                return Err("too_large");
+            }
         }
     } else if diff.get("newStart").is_some() {
         reverse_hunk(&mut text, diff)?;
@@ -170,11 +218,15 @@ fn reverse(current: Option<String>, diff: &Value, delete: bool) -> ResultOf<Opti
     if text.len() > MAX_BYTES || text.contains('\0') {
         return Err("too_large");
     }
-    Ok(Some(if crlf {
+    let restored = if crlf {
         text.replace('\n', "\r\n")
     } else {
         text
-    }))
+    };
+    if restored.len() > MAX_BYTES {
+        return Err("too_large");
+    }
+    Ok(Some(restored))
 }
 
 fn tools<'a>(
@@ -198,12 +250,12 @@ fn tools<'a>(
     }
     let from = entries[..index]
         .iter()
-        .rposition(|e| e.kind == "user")
+        .rposition(|e| e.kind == "user" && e.value["steered"] != true)
         .ok_or("not_found")?
         + 1;
     let end = entries[index + 1..]
         .iter()
-        .position(|e| e.kind == "user")
+        .position(|e| (e.kind == "user" && e.value["steered"] != true) || e.kind == "takeover")
         .map_or(entries.len(), |n| index + 1 + n);
     if entries[index + 1..end].iter().any(|e| {
         e.kind == "agent"
@@ -215,6 +267,9 @@ fn tools<'a>(
     }
     let mut tools = Vec::new();
     for entry in &entries[from..end] {
+        if entry.kind == "takeover" {
+            return Err(RESTRICTED);
+        }
         if entry.kind != "tool" || entry.value["status"] != "completed" {
             continue;
         }
@@ -307,9 +362,40 @@ impl Previews {
             .filter(|s| history::is_valid_sha256_hex(s))
             .ok_or(INVALID)?;
         self.0.retain(|p| p.row != row || p.anchor != anchor);
-        let writer = Writer::open(profile, session)?;
-        let root = &writer.cwd;
-        if !validate_profile_root(root)? || profile.starts_with(root) || root == profile {
+        // An explicitly confirmed local file reversal never needs a model,
+        // provider, or permission-mode change. Scope it to the bound workspace.
+        check_host_pending_state(profile)?;
+        if has_folder_question(profile, session)? {
+            return Err("session_busy");
+        }
+        let mut index = SessionIndex::open(profile, session)?;
+        let root = index.workspace.take().ok_or("project_unavailable")?;
+        let root = root.as_path();
+        let record = index.row();
+        if !record["remoteStartedBy"].is_null()
+            || !record["startedBy"].is_null()
+            || !record["parentId"].is_null()
+        {
+            return Err(RESTRICTED);
+        }
+        if !record["stillRunning"].is_null()
+            || record["waitingBackground"] == true
+            || ["waitingDecisions", "pendingInterSession"]
+                .iter()
+                .any(|key| {
+                    !record[*key].is_null() && !record[*key].as_array().is_some_and(Vec::is_empty)
+                })
+        {
+            return Err("session_busy");
+        }
+        if !root.is_absolute()
+            || root.parent().is_none()
+            || root.components().any(|p| matches!(p, Component::ParentDir))
+            || !validate_profile_root(root)?
+            || fs::canonicalize(profile)
+                .map_err(|_| RESTRICTED)?
+                .starts_with(fs::canonicalize(root).map_err(|_| RESTRICTED)?)
+        {
             return Err(RESTRICTED);
         }
         let mut conn = if stored.is_some() {
@@ -319,10 +405,14 @@ impl Previews {
         }
         .ok_or("not_found")?;
         let thread = db::read_stored_thread(&conn, session)?.ok_or("not_found")?;
+        check_edit_thread(record, &thread)?;
         let tools = tools(&thread, session, anchor)?;
         let undone = tools.iter().any(|e| e.value["undone"] == true);
         let mut signature = Sha256::new();
         signature.update(root.to_string_lossy().as_bytes());
+        signature.update(thread.agent_id.as_bytes());
+        signature.update(thread.acp_session_id.as_bytes());
+        signature.update(thread.next_pos.to_le_bytes());
         let mut grouped: BTreeMap<String, Vec<(&Value, bool)>> = BTreeMap::new();
         let mut names = HashSet::new();
         for tool in &tools {
@@ -453,7 +543,7 @@ impl Previews {
                 }
             }
             if can_apply && stale.is_empty() {
-                apply(&mut conn, root, session, &tools, &changes)?;
+                apply(&mut conn, root, session, &thread, &tools, &changes, now)?;
                 self.0.retain(|p| p.session != session);
                 return Ok(
                     json!({"kind":"applied","anchor":anchor,"revertedCount":counts["revert"],
@@ -495,13 +585,22 @@ fn apply(
     conn: &mut Connection,
     root: &Path,
     session: &str,
+    thread: &db::StoredThreadData,
     tools: &[&db::StoredEntryRow],
     changes: &[Change],
+    now: u64,
 ) -> ResultOf<()> {
     let compressed = db::entries_has_json_zstd(conn)?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| FAILED)?;
+    let changed = tx.execute(
+        "UPDATE threads SET updated_at=?1 WHERE session_id=?2 AND updated_at=?3 AND next_pos=?4",
+        params![(now as i64).max(thread.updated_at.saturating_add(1)), session, thread.updated_at, thread.next_pos],
+    ).map_err(|_| FAILED)?;
+    if changed != 1 {
+        return Err("conflict");
+    }
     let sql = if compressed {
         "UPDATE entries SET json=?1,json_zstd=NULL WHERE session_id=?2 AND entry_id=?3 AND pos=?4"
     } else {
@@ -536,7 +635,7 @@ fn apply(
                 failed = true
             }
         }
-        return Err(if failed { FAILED } else { error });
+        return Err(if failed { "rollback_failed" } else { error });
     }
     Ok(())
 }
@@ -544,6 +643,33 @@ fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undo_does_not_modify_hardlinked_files_or_normalize_mixed_line_endings() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.txt");
+        fs::write(&source, "new").unwrap();
+        fs::hard_link(&source, root.path().join("alias.txt")).unwrap();
+        let change = Change {
+            path: "alias.txt".to_owned(),
+            before: Some("new".to_owned()),
+            after: Some("old".to_owned()),
+        };
+        assert_eq!(
+            publish(root.path(), &change, false),
+            Err("symlink_not_allowed")
+        );
+        assert_eq!(fs::read_to_string(source).unwrap(), "new");
+        assert_eq!(
+            reverse(
+                Some("one\r\nnew\n".into()),
+                &json!({"oldStart":2,"newStart":2,"oldText":"old","newText":"new"}),
+                false
+            ),
+            Err("unsupported_operation")
+        );
+    }
+
     #[test]
     fn reverse_respects_exact_lines_and_windows_endings() {
         let h = json!({"oldStart":2,"newStart":2,"oldText":"old","newText":"new"});

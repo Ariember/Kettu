@@ -864,7 +864,7 @@ impl Projection {
             .map(i64::try_from)
             .transpose()
             .map_err(|_| ERR_INVALID)?;
-        if before.is_some_and(|n| n <= 0 || n > live_start) {
+        if live_start < 0 || before.is_some_and(|n| n <= 0 || n > live_start) {
             return Err(ERR_INVALID);
         }
         let mut page = super::replay_impl(

@@ -1,6 +1,6 @@
 //! Typed, allowlist-bounded roundtrip for local prepared session identity and
-//! options across a Rust broker <-> Node sidecar park cycle (pure in-memory).
-//! Unknown fields or auth/secret-like payloads return `Err("needs_host")`.
+//! options (pure in-memory).
+//! Unknown fields or auth/secret-like payloads return `Err("operation_restricted")`.
 
 use super::*;
 use regex::Regex;
@@ -137,11 +137,11 @@ impl PreparedResume {
             }
             super::local::parse_provider_param(&v)?;
             if looks_like_auth_key(&p.provider_id) || looks_like_secret_value(&p.model) {
-                return Err(HOST);
+                return Err(RESTRICTED);
             }
         }
         if self.options.len() > MAX_OPTIONS || self.option_overrides.len() > MAX_OPTIONS {
-            return Err(HOST);
+            return Err(RESTRICTED);
         }
         let mut seen = HashSet::with_capacity(self.options.len());
         let cats = "mode model model_config thought_level other";
@@ -155,7 +155,7 @@ impl PreparedResume {
                 || looks_like_auth_key(&o.name)
                 || looks_like_secret_value(&o.name);
             if o.category.as_deref().is_some_and(|s| !in_list(cats, s)) || bad_name {
-                return Err(HOST);
+                return Err(RESTRICTED);
             }
         }
         for (k, v) in &self.option_overrides {
@@ -198,9 +198,9 @@ pub fn export_resume(
         allow_keys(p, "providerId model protocol")?;
     }
     if let Some(opts) = held.get("options") {
-        let arr = opts.as_array().ok_or(HOST)?;
+        let arr = opts.as_array().ok_or(RESTRICTED)?;
         if arr.len() > MAX_OPTIONS {
-            return Err(HOST);
+            return Err(RESTRICTED);
         }
         for item in arr {
             allow_keys(item, OPT_KEYS)?;
@@ -208,7 +208,7 @@ pub fn export_resume(
     }
     let ov_bad = |v: &Value| v.as_object().is_none_or(|m| m.len() > MAX_OPTIONS);
     if held.get("optionOverrides").is_some_and(ov_bad) {
-        return Err(HOST);
+        return Err(RESTRICTED);
     }
     let parsed: PreparedResume = serde_json::from_value(raw.clone()).map_err(|_| INVALID)?;
     parsed.validate(r).map(Some)
@@ -231,11 +231,11 @@ fn in_list(list: &str, item: &str) -> bool {
 }
 
 fn allow_keys<'a>(v: &'a Value, allowed: &str) -> Result<&'a Map<String, Value>, &'static str> {
-    let m = v.as_object().ok_or(HOST)?;
+    let m = v.as_object().ok_or(RESTRICTED)?;
     m.keys()
         .all(|k| in_list(allowed, k))
         .then_some(m)
-        .ok_or(HOST)
+        .ok_or(RESTRICTED)
 }
 
 fn is_uuid_v4(s: &str) -> bool {
@@ -256,16 +256,16 @@ fn validate_agent(id: &str, settings: Option<&Value>) -> Result<(), &'static str
         return Err("agent_unavailable");
     }
     let Some(raw) = settings else { return Ok(()) };
-    let obj = raw.as_object().ok_or(HOST)?;
+    let obj = raw.as_object().ok_or(FAILED)?;
     if let Some(v) = obj.get("version")
         && json_safe_nonneg_u64(v).is_none_or(|n| n > SETTINGS_VERSION)
     {
-        return Err(HOST);
+        return Err(FAILED);
     }
     let h = harness_of(id);
     if let Some(list) = obj.get("disabledAgents").filter(|v| !v.is_null()) {
-        for item in list.as_array().ok_or(HOST)? {
-            let s = item.as_str().ok_or(HOST)?;
+        for item in list.as_array().ok_or(FAILED)? {
+            let s = item.as_str().ok_or(FAILED)?;
             if s == id || s == h {
                 return Err("agent_unavailable");
             }
@@ -273,10 +273,10 @@ fn validate_agent(id: &str, settings: Option<&Value>) -> Result<(), &'static str
     }
     for sec in ["agents", "agentOverrides"] {
         if let Some(mv) = obj.get(sec).filter(|v| !v.is_null()) {
-            let map = mv.as_object().ok_or(HOST)?;
+            let map = mv.as_object().ok_or(FAILED)?;
             for k in [id, h] {
                 if let Some(e) = map.get(k).filter(|v| !v.is_null()) {
-                    let eo = e.as_object().ok_or(HOST)?;
+                    let eo = e.as_object().ok_or(FAILED)?;
                     let fl = |f, b| eo.get(f) == Some(&Value::Bool(b));
                     if fl("enabled", false)
                         || fl("disabled", true)
@@ -305,7 +305,7 @@ fn check_opt_kv(id: &str, value: &OptionValue) -> Result<(), &'static str> {
             utf16_len(s) <= 256 && !has_control_char(s) && !looks_like_secret_value(s)
         }
     };
-    (id_ok && val_ok).then_some(()).ok_or(HOST)
+    (id_ok && val_ok).then_some(()).ok_or(RESTRICTED)
 }
 
 fn looks_like_auth_key(input: &str) -> bool {
@@ -510,7 +510,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_fields_and_auth_or_secret_payloads_with_needs_host_preflight() {
+    fn rejects_unknown_fields_and_auth_or_secret_payloads_with_restricted_preflight() {
         let project = sample_project();
         let projects = vec![(project.clone(), PROJ_H.to_owned())];
         let restrictions = Restrictions {
@@ -525,7 +525,7 @@ mod tests {
                 &json!({"prepared": null, "auth": {"token": "x"}}),
                 &restrictions
             ),
-            Err(HOST)
+            Err(RESTRICTED)
         );
 
         for bad_field in [
@@ -535,7 +535,7 @@ mod tests {
             s["prepared"][bad_field] = json!("x");
             assert_eq!(
                 export_resume(&s, &restrictions),
-                Err(HOST),
+                Err(RESTRICTED),
                 "field {bad_field}"
             );
         }
@@ -546,7 +546,7 @@ mod tests {
             "model": "gpt-5",
             "apiKey": "sk-proj-1234567890"
         });
-        assert_eq!(export_resume(&bad_prov, &restrictions), Err(HOST));
+        assert_eq!(export_resume(&bad_prov, &restrictions), Err(RESTRICTED));
 
         for bad_key in [
             "api_key",
@@ -564,12 +564,16 @@ mod tests {
         ] {
             let mut s = base_held(Some(&project));
             s["prepared"]["optionOverrides"] = json!({ bad_key: "safe" });
-            assert_eq!(export_resume(&s, &restrictions), Err(HOST), "key {bad_key}");
+            assert_eq!(
+                export_resume(&s, &restrictions),
+                Err(RESTRICTED),
+                "key {bad_key}"
+            );
         }
 
         let mut bad_name = base_held(Some(&project));
         bad_name["prepared"]["options"][0]["name"] = json!("User API Key");
-        assert_eq!(export_resume(&bad_name, &restrictions), Err(HOST));
+        assert_eq!(export_resume(&bad_name, &restrictions), Err(RESTRICTED));
 
         for bad_val in [
             "Bearer abcdef123456",
@@ -586,16 +590,20 @@ mod tests {
         ] {
             let mut s = base_held(Some(&project));
             s["prepared"]["optionOverrides"] = json!({ "model": bad_val });
-            assert_eq!(export_resume(&s, &restrictions), Err(HOST), "val {bad_val}");
+            assert_eq!(
+                export_resume(&s, &restrictions),
+                Err(RESTRICTED),
+                "val {bad_val}"
+            );
         }
 
         let mut oversized = base_held(Some(&project));
         oversized["prepared"]["optionOverrides"] = json!({ "model": "a".repeat(300) });
-        assert_eq!(export_resume(&oversized, &restrictions), Err(HOST));
+        assert_eq!(export_resume(&oversized, &restrictions), Err(RESTRICTED));
 
         let mut bad_cat = base_held(Some(&project));
         bad_cat["prepared"]["options"][0]["category"] = json!("auth");
-        assert_eq!(export_resume(&bad_cat, &restrictions), Err(HOST));
+        assert_eq!(export_resume(&bad_cat, &restrictions), Err(RESTRICTED));
 
         let raw_resume = json!({
             "preparedHandle": PREP_H,

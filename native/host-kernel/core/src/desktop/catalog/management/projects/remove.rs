@@ -26,7 +26,7 @@ fn sqlite_table_exists(conn: &Connection, table: &str) -> ResultOf<bool> {
         |row| row.get::<_, i64>(0),
     )
     .map(|v| v != 0)
-    .map_err(|_| HOST)
+    .map_err(|_| FAILED)
 }
 
 fn text_has_sent_attachment_ref(text: &str) -> bool {
@@ -51,22 +51,22 @@ fn open_threads_db_rw(profile: &Path) -> ResultOf<Option<Connection>> {
         if let Some((_, meta)) = sidecar
             && !meta.is_file()
         {
-            return Err(HOST);
+            return Err("host_start_failed");
         }
     }
     if let Some((_, meta)) = &journal_entry
         && meta.len() > 0
     {
-        return Err(HOST);
+        return Err("host_start_failed");
     }
     let Some((db_path, db_meta)) = db_entry else {
         if wal_entry.is_some() || shm_entry.is_some() || journal_entry.is_some() {
-            return Err(HOST);
+            return Err("host_start_failed");
         }
         return Ok(None);
     };
     if !db_meta.is_file() {
-        return Err(HOST);
+        return Err("host_start_failed");
     }
     let _guard = open_safe_regular_file(&db_path, &db_meta)?;
     drop(_guard);
@@ -74,16 +74,19 @@ fn open_threads_db_rw(profile: &Path) -> ResultOf<Option<Connection>> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let conn = Connection::open_with_flags(&db_path, flags).map_err(|_| HOST)?;
+    let conn = Connection::open_with_flags(&db_path, flags).map_err(|_| FAILED)?;
     conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))
-        .map_err(|_| HOST)?;
+        .map_err(|_| FAILED)?;
     conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF;")
-        .map_err(|_| HOST)?;
+        .map_err(|_| FAILED)?;
     let ver: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .map_err(|_| HOST)?;
-    if ver != THREAD_DB_SCHEMA_VERSION {
-        return Err(HOST);
+        .map_err(|_| FAILED)?;
+    if !(0..=THREAD_DB_SCHEMA_VERSION).contains(&ver) {
+        return Err(FAILED);
+    }
+    if ver == 0 && sqlite_table_exists(&conn, "threads")? {
+        return Err(FAILED);
     }
     Ok(Some(conn))
 }
@@ -97,30 +100,30 @@ fn check_threads_cleanup_plan(
         if sqlite_table_exists(conn, "session_blob_refs")? {
             let mut stmt = conn
                 .prepare("SELECT 1 FROM session_blob_refs WHERE session_id = ?1 LIMIT 1")
-                .map_err(|_| HOST)?;
+                .map_err(|_| FAILED)?;
             for id in removed_ids {
                 let has_blob = stmt
                     .query_row(params![id], |_| Ok(()))
                     .map(|()| true)
                     .or_else(|e| match e {
                         rusqlite::Error::QueryReturnedNoRows => Ok(false),
-                        _ => Err(HOST),
+                        _ => Err(FAILED),
                     })?;
                 if has_blob {
-                    return Err(HOST);
+                    return Err(RESTRICTED);
                 }
             }
         }
         if sqlite_table_exists(conn, "threads")? {
             let mut stmt = conn
                 .prepare("SELECT session_json FROM threads WHERE session_id = ?1")
-                .map_err(|_| HOST)?;
+                .map_err(|_| FAILED)?;
             for id in removed_ids {
-                let mut rows = stmt.query(params![id]).map_err(|_| HOST)?;
-                while let Some(row) = rows.next().map_err(|_| HOST)? {
-                    let json_text: String = row.get(0).map_err(|_| HOST)?;
+                let mut rows = stmt.query(params![id]).map_err(|_| FAILED)?;
+                while let Some(row) = rows.next().map_err(|_| FAILED)? {
+                    let json_text: String = row.get(0).map_err(|_| FAILED)?;
                     if text_has_sent_attachment_ref(&json_text) {
-                        return Err(HOST);
+                        return Err(RESTRICTED);
                     }
                 }
             }
@@ -130,24 +133,24 @@ fn check_threads_cleanup_plan(
                 .prepare(
                     "SELECT json, json_zstd FROM entries WHERE session_id = ?1 AND kind = 'user'",
                 )
-                .map_err(|_| HOST)?;
+                .map_err(|_| FAILED)?;
             for id in removed_ids {
-                let mut rows = stmt.query(params![id]).map_err(|_| HOST)?;
-                while let Some(row) = rows.next().map_err(|_| HOST)? {
-                    let plain: String = row.get(0).map_err(|_| HOST)?;
+                let mut rows = stmt.query(params![id]).map_err(|_| FAILED)?;
+                while let Some(row) = rows.next().map_err(|_| FAILED)? {
+                    let plain: String = row.get(0).map_err(|_| FAILED)?;
                     if !plain.is_empty() {
                         if text_has_sent_attachment_ref(&plain) {
-                            return Err(HOST);
+                            return Err(RESTRICTED);
                         }
                         continue;
                     }
-                    let compressed: Option<Vec<u8>> = row.get(1).map_err(|_| HOST)?;
+                    let compressed: Option<Vec<u8>> = row.get(1).map_err(|_| FAILED)?;
                     if let Some(blob) = compressed {
                         let decoded =
-                            zstd::stream::decode_all(blob.as_slice()).map_err(|_| HOST)?;
-                        let text = std::str::from_utf8(&decoded).map_err(|_| HOST)?;
+                            zstd::stream::decode_all(blob.as_slice()).map_err(|_| FAILED)?;
+                        let text = std::str::from_utf8(&decoded).map_err(|_| FAILED)?;
                         if text_has_sent_attachment_ref(text) {
-                            return Err(HOST);
+                            return Err(RESTRICTED);
                         }
                     }
                 }
@@ -156,13 +159,13 @@ fn check_threads_cleanup_plan(
         if sqlite_table_exists(conn, "set_aside")? {
             let mut stmt = conn
                 .prepare("SELECT json FROM set_aside WHERE session_id = ?1")
-                .map_err(|_| HOST)?;
+                .map_err(|_| FAILED)?;
             for id in removed_ids {
-                let mut rows = stmt.query(params![id]).map_err(|_| HOST)?;
-                while let Some(row) = rows.next().map_err(|_| HOST)? {
-                    let json_text: String = row.get(0).map_err(|_| HOST)?;
+                let mut rows = stmt.query(params![id]).map_err(|_| FAILED)?;
+                while let Some(row) = rows.next().map_err(|_| FAILED)? {
+                    let json_text: String = row.get(0).map_err(|_| FAILED)?;
                     if text_has_sent_attachment_ref(&json_text) {
-                        return Err(HOST);
+                        return Err(RESTRICTED);
                     }
                 }
             }
@@ -173,15 +176,15 @@ fn check_threads_cleanup_plan(
     if sqlite_table_exists(conn, "autofix_watches")? {
         let mut stmt = conn
             .prepare("SELECT pr_url, project_path, phase FROM autofix_watches")
-            .map_err(|_| HOST)?;
-        let mut rows = stmt.query([]).map_err(|_| HOST)?;
-        while let Some(row) = rows.next().map_err(|_| HOST)? {
-            let pr_url: String = row.get(0).map_err(|_| HOST)?;
-            let project_path: String = row.get(1).map_err(|_| HOST)?;
-            let phase: String = row.get(2).map_err(|_| HOST)?;
+            .map_err(|_| FAILED)?;
+        let mut rows = stmt.query([]).map_err(|_| FAILED)?;
+        while let Some(row) = rows.next().map_err(|_| FAILED)? {
+            let pr_url: String = row.get(0).map_err(|_| FAILED)?;
+            let project_path: String = row.get(1).map_err(|_| FAILED)?;
+            let phase: String = row.get(2).map_err(|_| FAILED)?;
             if owned_autofix_keys.contains(&key(&project_path)) {
                 if phase != "idle" {
-                    return Err(HOST);
+                    return Err("session_busy");
                 }
                 autofix_urls.push(pr_url);
             }
@@ -228,9 +231,9 @@ pub(super) fn execute(
     let by_id: HashMap<&str, &SessionRecord> =
         sessions.iter().map(|s| (s.id.as_str(), s)).collect();
     if by_id.len() != sessions.len() {
-        return Err(HOST);
+        return Err(FAILED);
     }
-    let raw_sessions = sessions_store.value["sessions"].as_array().ok_or(HOST)?;
+    let raw_sessions = sessions_store.value["sessions"].as_array().ok_or(FAILED)?;
     let scratch = ScratchContext::build(
         profile,
         &load_scratch_settings(profile)?,
@@ -266,32 +269,31 @@ pub(super) fn execute(
             continue;
         }
         let raw_row = raw_sessions.get(idx);
-        let has_host_only_session_state = raw_row.is_some_and(|r| {
-            [
-                "draftedOn",
-                "promptPrefixRef",
-                "promptPrefixSnapshot",
-                "interrupted",
-                "pendingInterSession",
-            ]
-            .iter()
-            .any(|field| r.get(*field).is_some_and(|v| !v.is_null()))
+        let has_busy_state = raw_row.is_some_and(|r| {
+            ["interrupted", "pendingInterSession"]
+                .iter()
+                .any(|field| r.get(*field).is_some_and(|v| !v.is_null()))
                 || r.get("queue")
                     .and_then(Value::as_array)
                     .is_some_and(|items| !items.is_empty())
         });
-        if !session.waiting_decisions.is_empty()
-            || session.has_pending_carry
-            || has_host_only_session_state
-        {
-            return Err(HOST);
+        if !session.waiting_decisions.is_empty() || session.has_pending_carry || has_busy_state {
+            return Err("session_busy");
+        }
+        let has_restricted_state = raw_row.is_some_and(|r| {
+            ["draftedOn", "promptPrefixRef", "promptPrefixSnapshot"]
+                .iter()
+                .any(|field| r.get(*field).is_some_and(|v| !v.is_null()))
+        });
+        if has_restricted_state {
+            return Err(RESTRICTED);
         }
         if removed_set.insert(session.id.clone()) {
             removed_ids.push(session.id.clone());
         }
     }
 
-    // Check drafts store before any mutation; defer rich/corrupt stores to Node.
+    // Validate drafts store before any mutation.
     let mut draft_ids_to_purge = Vec::new();
     for sid in &removed_ids {
         if crate::desktop::drafts::has_session_draft(profile, sid)? {
@@ -299,17 +301,17 @@ pub(super) fn execute(
         }
     }
 
-    // Drawings directory cleanup belongs to Node when drawings exist for removed sessions.
+    // Fail closed when stored drawings exist for removed sessions.
     if !removed_ids.is_empty()
         && let Some((drawings_path, drawings_meta)) =
             probe_rel_entry(profile, &["state", "drawings"])?
     {
         if !drawings_meta.is_dir() {
-            return Err(HOST);
+            return Err("host_start_failed");
         }
-        let mut entries = fs::read_dir(&drawings_path).map_err(|_| HOST)?;
+        let mut entries = fs::read_dir(&drawings_path).map_err(|_| FAILED)?;
         if entries.next().is_some() {
-            return Err(HOST);
+            return Err(RESTRICTED);
         }
     }
 
@@ -320,7 +322,7 @@ pub(super) fn execute(
     {
         let obj = require_object(&raw_inbox)?;
         require_version(obj, AGENT_INBOX_VERSION)?;
-        let items = obj.get("items").and_then(Value::as_array).ok_or(HOST)?;
+        let items = obj.get("items").and_then(Value::as_array).ok_or(FAILED)?;
         let before_len = items.len();
         let kept: Vec<Value> = items
             .iter()
@@ -350,7 +352,10 @@ pub(super) fn execute(
         )? {
         let obj = require_object(&raw_fq)?;
         require_version(obj, FOLDER_QUESTIONS_VERSION)?;
-        let sessions_map = obj.get("sessions").and_then(Value::as_object).ok_or(HOST)?;
+        let sessions_map = obj
+            .get("sessions")
+            .and_then(Value::as_object)
+            .ok_or(FAILED)?;
         if removed_ids.iter().any(|sid| sessions_map.contains_key(sid)) {
             if let Some(map) = raw_fq["sessions"].as_object_mut() {
                 for sid in &removed_ids {
@@ -391,7 +396,7 @@ pub(super) fn execute(
         .map(str::to_owned);
 
     // Prepare post-removal projects.json and sessions.json in memory.
-    let rows = store.value["projects"].as_array_mut().ok_or(HOST)?;
+    let rows = store.value["projects"].as_array_mut().ok_or(FAILED)?;
     rows.remove(index);
     groups::pin_entry(&mut store.value, &owner_path, false)?;
     let next_records = parse_projects_file(&store.value, HOST_IS_WINDOWS)?.projects;
@@ -399,7 +404,7 @@ pub(super) fn execute(
     if !removed_ids.is_empty() {
         let session_rows = sessions_store.value["sessions"]
             .as_array_mut()
-            .ok_or(HOST)?;
+            .ok_or(FAILED)?;
         session_rows.retain(|row| {
             row.get("id")
                 .and_then(Value::as_str)
@@ -438,7 +443,7 @@ pub(super) fn execute(
     }
 
     // Commit point: projects.json save verifies optimistic concurrency and renames atomically.
-    // After this succeeds, NEVER return Err(HOST) — all errors are terminal Err(FAILED).
+    // After this succeeds, all errors are terminal Err(FAILED).
     store.save()?;
 
     if !removed_ids.is_empty() {

@@ -80,7 +80,10 @@ pub(super) fn live_project(
     handles: &Handles,
     path: &str,
 ) -> ResultOf<Value> {
-    let (_, handle) = handles.iter().find(|(base, _)| base == path).ok_or(HOST)?;
+    let (_, handle) = handles
+        .iter()
+        .find(|(base, _)| base == path)
+        .ok_or("project_unavailable")?;
     let record = &records[active(records, path)?];
     let missing = !is_existing_dir(path);
     Ok(
@@ -95,17 +98,17 @@ fn canonical(profile: &Path, value: &Value) -> ResultOf<String> {
         return Err(INVALID);
     }
     if raw.starts_with(r"\\") || raw.starts_with("//") {
-        return Err(HOST);
+        return Err(RESTRICTED);
     }
     let real = fs::canonicalize(raw).map_err(|_| "project_unavailable")?;
     if !real.is_dir() {
         return Err("project_unavailable");
     }
-    let path = real.to_str().ok_or(HOST)?;
+    let path = real.to_str().ok_or(INVALID)?;
     #[cfg(windows)]
     let path = path.strip_prefix(r"\\?\").unwrap_or(path);
     if !Path::new(path).is_absolute() || has_control_char(path) {
-        return Err(HOST);
+        return Err(INVALID);
     }
     let settings = load_scratch_settings(profile)?;
     if !settings.session_subdirs
@@ -113,13 +116,13 @@ fn canonical(profile: &Path, value: &Value) -> ResultOf<String> {
             resolve_root_variants(Path::new(&root), HOST_IS_WINDOWS).contains(&key(path))
         })
     {
-        return Err(HOST);
+        return Err(RESTRICTED);
     }
     if resolve_root_variants(&profile.join("bots"), HOST_IS_WINDOWS)
         .iter()
         .any(|root| is_in_bots_root(path, root, HOST_IS_WINDOWS))
     {
-        return Err(HOST);
+        return Err(RESTRICTED);
     }
     Ok(path.to_owned())
 }
@@ -199,19 +202,29 @@ fn open_project(
     }
     let path = canonical(profile, &data["path"])?;
     let target = key(&path);
-    // Opening an extra folder of an existing project (or a missing owner's folder)
-    // requires the host's project-open and adoption flow.
+    // When opening an extra folder of an existing project without `asNew`,
+    // open the owning project directly when its primary folder still exists.
     if data["asNew"] != true
-        && records
+        && let Some((owner_idx, owner)) = records
             .iter()
-            .any(|r| r.folders.iter().any(|f| key(f) == target))
+            .enumerate()
+            .find(|(_, r)| r.folders.iter().any(|f| key(f) == target))
     {
-        return Err(HOST);
+        if data["action"] == "checkOpen" {
+            return Ok(owner.path.clone());
+        }
+        if !is_existing_dir(&owner.path) {
+            return Err("project_unavailable");
+        }
+        let rows = store["projects"].as_array_mut().ok_or(FAILED)?;
+        rows[owner_idx]["lastOpenedAt"] = json!(now);
+        forget(&mut rows[owner_idx], "archivedAt");
+        return Ok(owner.path.clone());
     }
     if data["action"] == "checkOpen" {
         return Ok(path);
     }
-    let rows = store["projects"].as_array_mut().ok_or(HOST)?;
+    let rows = store["projects"].as_array_mut().ok_or(FAILED)?;
     if let Some(i) = records.iter().position(|r| key(&r.path) == target) {
         rows[i]["lastOpenedAt"] = json!(now);
         forget(&mut rows[i], "archivedAt");
@@ -219,7 +232,7 @@ fn open_project(
     }
     let mut row = json!({"path":path,"name":name(&path),"addedAt":now,"lastOpenedAt":now});
     if let Some(last) = records.iter().filter_map(|r| r.order).max() {
-        row["order"] = json!(last.checked_add(1).ok_or(HOST)?);
+        row["order"] = json!(last.checked_add(1).ok_or(FAILED)?);
     }
     rows.push(row);
     Ok(path)
@@ -245,7 +258,7 @@ fn update_project(
     if data.as_object().ok_or(INVALID)?.len() <= 2 {
         return Err(INVALID);
     }
-    let path = row["path"].as_str().ok_or(HOST)?.to_owned();
+    let path = row["path"].as_str().ok_or(FAILED)?.to_owned();
     let validated_icon = match data.get("icon") {
         Some(icon) => Some(repositories::validate_icon_input(icon)?),
         None => None,
@@ -497,7 +510,7 @@ impl Management {
                 let before = (!data["beforeHandle"].is_null())
                     .then(|| authorized("beforeHandle"))
                     .transpose()?;
-                let rows = store.value["projects"].as_array_mut().ok_or(HOST)?;
+                let rows = store.value["projects"].as_array_mut().ok_or(FAILED)?;
                 if let Some(group) = data.get("groupId") {
                     set_group(&mut rows[index], group, &groups)?;
                 }
@@ -517,12 +530,18 @@ impl Management {
                     return Err(INVALID);
                 }
                 let owner = &records[index];
-                let sessions = parse_sessions_file(&Index::sessions(profile)?.value)?;
+                let mut sessions_store = Index::sessions(profile)?;
+                let sessions = parse_sessions_file(&sessions_store.value)?;
                 let by_id: HashMap<&str, &SessionRecord> =
                     sessions.iter().map(|s| (s.id.as_str(), s)).collect();
                 if by_id.len() != sessions.len() {
-                    return Err(HOST);
+                    return Err(FAILED);
                 }
+                let raw_sessions = sessions_store.value["sessions"].as_array().ok_or(FAILED)?;
+                let raw_by_id: HashMap<&str, &Value> = raw_sessions
+                    .iter()
+                    .filter_map(|r| Some((r["id"].as_str()?, r)))
+                    .collect();
                 let scratch = ScratchContext::build(
                     profile,
                     &load_scratch_settings(profile)?,
@@ -546,26 +565,83 @@ impl Management {
                             .as_deref()
                             .is_some_and(|o| key(o) == owner_key)
                 };
-                // Session teardown can touch agent-owned work, inbox and Git.
-                if sessions.iter().any(|s| {
-                    !is_archived_session(s, &by_id)
-                        && (belongs_to_owner(s)
-                            || belongs_to_owner(metadata::resolve_root(s, &by_id)))
-                }) {
-                    return Err(HOST);
-                }
+                let active_owned: Vec<&SessionRecord> = sessions
+                    .iter()
+                    .filter(|s| {
+                        !is_archived_session(s, &by_id)
+                            && (belongs_to_owner(s)
+                                || belongs_to_owner(metadata::resolve_root(s, &by_id)))
+                    })
+                    .collect();
+                let running_owned = active_owned
+                    .iter()
+                    .filter(|s| {
+                        !s.waiting_decisions.is_empty()
+                            || raw_by_id.get(s.id.as_str()).is_some_and(|r| {
+                                !r["interrupted"].is_null()
+                                    || (!r["queue"].is_null()
+                                        && !r["queue"].as_array().is_some_and(Vec::is_empty))
+                                    || (!r["pendingInterSession"].is_null()
+                                        && !r["pendingInterSession"]
+                                            .as_array()
+                                            .is_some_and(Vec::is_empty))
+                            })
+                    })
+                    .count();
                 if action == "archiveCheck" {
                     return Ok((
-                        json!({"action":action,"path":owner.path,"activeSessions":0,"runningSessions":0,"runningWorkCount":0,"needsConfirm":false}),
+                        json!({
+                            "action": action,
+                            "path": owner.path,
+                            "activeSessions": active_owned.iter()
+                                .map(|s| metadata::resolve_root(s, &by_id).id.as_str())
+                                .collect::<HashSet<_>>().len(),
+                            "runningSessions": running_owned,
+                            "runningWorkCount": running_owned,
+                            "needsConfirm": !active_owned.is_empty(),
+                        }),
                         Vec::new(),
                     ));
                 }
-                for s in &sessions {
-                    if (belongs_to_owner(s) || belongs_to_owner(metadata::resolve_root(s, &by_id)))
-                        && crate::desktop::drafts::has_session_draft(profile, &s.id)?
-                    {
-                        return Err(HOST);
+                if running_owned > 0 {
+                    return Err("session_busy");
+                }
+                let archive_session_ids: HashSet<String> =
+                    active_owned.iter().map(|s| s.id.clone()).collect();
+                let owned_ids: Vec<&str> = sessions
+                    .iter()
+                    .filter(|s| {
+                        belongs_to_owner(s) || belongs_to_owner(metadata::resolve_root(s, &by_id))
+                    })
+                    .map(|s| s.id.as_str())
+                    .collect();
+                for sid in &owned_ids {
+                    let _ = crate::desktop::drafts::has_session_draft(profile, sid)?;
+                }
+                if !archive_session_ids.is_empty() {
+                    if let Some(arr) = sessions_store.value["sessions"].as_array_mut() {
+                        for row in arr.iter_mut() {
+                            if row["id"]
+                                .as_str()
+                                .is_some_and(|id| archive_session_ids.contains(id))
+                            {
+                                for k in [
+                                    "pinnedAt",
+                                    "pinScope",
+                                    "autoArchived",
+                                    "leftSubSessions",
+                                    "draftedOn",
+                                ] {
+                                    forget(row, k);
+                                }
+                                row["archivedAt"] = json!(now);
+                            }
+                        }
                     }
+                    sessions_store.save()?;
+                }
+                for sid in &owned_ids {
+                    let _ = crate::desktop::drafts::purge_session(profile, sid);
                 }
                 let row = &mut store.value["projects"][index];
                 row["archivedAt"] = json!(now);

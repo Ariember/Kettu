@@ -75,7 +75,7 @@ pub(super) fn settings(row: &mut Value, data: &Value) -> ResultOf<Value> {
         },
     )?;
     let mut stored = row.get("worktree").cloned().unwrap_or_else(|| json!({}));
-    let entries = stored.as_object_mut().ok_or(HOST)?;
+    let entries = stored.as_object_mut().ok_or(FAILED)?;
     let defaults = json!({"branchTemplate":git::DEFAULT_TEMPLATE,"copy":[],"setup":null,"waitForSetup":true,"defaultWorkspace":"inherit"});
     if write {
         let changes = data["changes"]
@@ -98,7 +98,7 @@ pub(super) fn settings(row: &mut Value, data: &Value) -> ResultOf<Value> {
         if key == "setupMinutes" {
             continue;
         }
-        settings[key] = normalize(key, value).map_err(|_| HOST)?;
+        settings[key] = normalize(key, value).map_err(|_| FAILED)?;
     }
     if write {
         let keep = !entries.is_empty();

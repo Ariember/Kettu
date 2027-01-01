@@ -114,9 +114,9 @@ fn check_fork_settings_and_locale(profile: &Path, agent_id: &str) -> ResultOf<bo
     };
     let obj = require_object(&raw)?;
     if let Some(v) = obj.get("version") {
-        let ver = json_safe_nonneg_u64(v).ok_or(HOST)?;
+        let ver = json_safe_nonneg_u64(v).ok_or(FAILED)?;
         if ver > SETTINGS_VERSION {
-            return Err(HOST);
+            return Err(FAILED);
         }
     }
     if obj
@@ -124,7 +124,7 @@ fn check_fork_settings_and_locale(profile: &Path, agent_id: &str) -> ResultOf<bo
         .and_then(Value::as_array)
         .is_some_and(|list| list.iter().any(|v| v.as_str() == Some(agent_id)))
     {
-        return Err(HOST);
+        return Err("agent_unavailable");
     }
     if let Some(agent_cfg) = obj
         .get("agents")
@@ -134,7 +134,7 @@ fn check_fork_settings_and_locale(profile: &Path, agent_id: &str) -> ResultOf<bo
         && (agent_cfg.get("hidden").and_then(Value::as_bool) == Some(true)
             || agent_cfg.get("enabled").and_then(Value::as_bool) == Some(false))
     {
-        return Err(HOST);
+        return Err("agent_unavailable");
     }
     Ok(obj
         .get("general")
@@ -197,7 +197,7 @@ fn read_agent_options_config(profile: &Path, agent_id: &str) -> ResultOf<Value> 
         return Ok(json!([]));
     };
     if !config.is_array() {
-        return Err(HOST);
+        return Err(FAILED);
     }
     Ok(config.clone())
 }
@@ -438,7 +438,7 @@ fn carried_boundary_index(entries: &[db::StoredEntryRow], raw: &Value) -> Result
             .and_then(|o| o.get("entryId"))
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .ok_or(HOST)?;
+            .ok_or(FAILED)?;
         if eid == RECOVERED_CARRY_ID {
             boundary = boundary.max(entries.len() as isize);
         } else {
@@ -450,19 +450,19 @@ fn carried_boundary_index(entries: &[db::StoredEntryRow], raw: &Value) -> Result
     }
 
     if let Some(carried_val) = raw.get("carried").filter(|v| !v.is_null()) {
-        let obj = carried_val.as_object().ok_or(HOST)?;
+        let obj = carried_val.as_object().ok_or(FAILED)?;
         let entry_id = obj
             .get("entryId")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .ok_or(HOST)?;
+            .ok_or(FAILED)?;
         let carry_eid = obj
             .get("carry")
             .and_then(Value::as_object)
             .and_then(|c| c.get("entryId"))
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .ok_or(HOST)?;
+            .ok_or(FAILED)?;
         if carry_eid == RECOVERED_CARRY_ID {
             note_index(&mut boundary, entry_id);
         } else if let Some(fork_notice) = carry_eid.strip_prefix(FORK_CARRY_PREFIX) {
@@ -493,8 +493,8 @@ fn first_agent_of<'a>(record: &'a SessionRecord, raw: &'a Value) -> ResultOf<&'a
             .get("agentId")
             .and_then(Value::as_str)
             .filter(|s| is_agent_id(s))
-            .ok_or(HOST),
-        Some(_) => Err(HOST),
+            .ok_or(FAILED),
+        Some(_) => Err(FAILED),
     }
 }
 
@@ -507,7 +507,7 @@ fn writer_of(entries: &[db::StoredEntryRow], at_idx: usize, first_agent: &str) -
                 .get("agentId")
                 .and_then(Value::as_str)
                 .filter(|s| is_agent_id(s))
-                .ok_or(HOST)?;
+                .ok_or(FAILED)?;
             agent = next.to_owned();
         }
     }
@@ -683,7 +683,7 @@ fn has_set_aside_rows(conn: &rusqlite::Connection, session_id: &str) -> ResultOf
     )
     .optional()
     .map(|row| row.is_some())
-    .map_err(|_| HOST)
+    .map_err(|_| FAILED)
 }
 
 pub(super) fn fork_session(
@@ -754,7 +754,7 @@ pub(super) fn fork_session_with_worktrees(
         return Err(RESTRICTED);
     }
     if record.origin != SessionOrigin::User {
-        return Err(HOST);
+        return Err(RESTRICTED);
     }
     if !linkable_session(record) || !is_listed_session(record, &directory.records) {
         return Err(RESTRICTED);
@@ -766,7 +766,7 @@ pub(super) fn fork_session_with_worktrees(
 
     let raw = store.value["sessions"]
         .as_array()
-        .ok_or(HOST)?
+        .ok_or(FAILED)?
         .iter()
         .find(|r| r["id"] == key)
         .ok_or("not_found")?
@@ -782,22 +782,27 @@ pub(super) fn fork_session_with_worktrees(
     {
         return Err("session_busy");
     }
-    if !raw["rewound"].is_null()
-        || !raw["interrupted"].is_null()
-        || !raw["movedChat"].is_null()
+    if !raw["interrupted"].is_null()
+        || !raw["continueAt"].is_null()
+        || has_folder_question(profile, &key)?
+    {
+        return Err("session_busy");
+    }
+    if !raw["rewound"].is_null() {
+        return Err("conflict");
+    }
+    if !raw["movedChat"].is_null()
         || !raw["imported"].is_null()
         || !raw["outside"].is_null()
         || !raw["outsideTail"].is_null()
         || !raw["agentWorktree"].is_null()
-        || !raw["continueAt"].is_null()
         || !raw["lastRequestReport"].is_null()
         || !raw["side"].is_null()
         || !raw["bot"].is_null()
         || !raw["routine"].is_null()
         || !raw["task"].is_null()
-        || has_folder_question(profile, &key)?
     {
-        return Err(HOST);
+        return Err(RESTRICTED);
     }
 
     let keep_started_outside = !raw["remoteStartedBy"].is_null();
@@ -805,10 +810,10 @@ pub(super) fn fork_session_with_worktrees(
         && raw["startedOutside"] != Value::Bool(true)
         && !keep_started_outside
     {
-        return Err(HOST);
+        return Err(RESTRICTED);
     }
 
-    let acp_session_id = raw["acpSessionId"].as_str().ok_or(HOST)?.to_owned();
+    let acp_session_id = raw["acpSessionId"].as_str().ok_or(FAILED)?.to_owned();
     let carry_entry_id = match raw.get("carry") {
         None | Some(Value::Null) => None,
         Some(v) => Some(
@@ -816,7 +821,7 @@ pub(super) fn fork_session_with_worktrees(
                 .and_then(|o| o.get("entryId"))
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .ok_or(HOST)?
+                .ok_or(FAILED)?
                 .to_owned(),
         ),
     };
@@ -834,19 +839,19 @@ pub(super) fn fork_session_with_worktrees(
     let mut worktree_plan =
         plan_fork_worktree(record, &raw, worktree_choice, source_title.as_deref())?;
 
-    // Open threads.db RW before any filesystem mutation so schema/sidecar/lock failures delegate cleanly.
+    // Open threads.db RW before any filesystem mutation so schema/sidecar/lock failures abort cleanly.
     let mut threads_conn = db::open_threads_write(profile)?;
     let stored = match threads_conn.as_ref() {
         Some(conn) => {
             db::check_thread_row_idle(conn, &key)?;
             if has_set_aside_rows(conn, &key)? {
-                return Err(HOST);
+                return Err("conflict");
             }
             let data = db::read_stored_thread(conn, &key)?;
             if let Some(ref s) = data
                 && (s.agent_id != record.agent_id || s.acp_session_id != acp_session_id)
             {
-                return Err(HOST);
+                return Err("conflict");
             }
             data
         }
@@ -866,10 +871,6 @@ pub(super) fn fork_session_with_worktrees(
             req.text = title.clone();
         }
         source_title = Some(title);
-    }
-
-    if stored.is_none() && !acp_session_id.is_empty() {
-        return Err(HOST);
     }
 
     let entries = stored.as_ref().map_or(&[][..], |s| s.entries.as_slice());
@@ -894,6 +895,10 @@ pub(super) fn fork_session_with_worktrees(
         None => (None, record.agent_id.clone(), false, false),
     };
 
+    if stored.is_none() && !acp_session_id.is_empty() {
+        return Err("conflict");
+    }
+
     let (mode, selected_slice): (ForkMode, &[db::StoredEntryRow]) = if let Some(sliced) = cut
         && (writer != record.agent_id || (before_boundary && !is_agy))
     {
@@ -913,10 +918,15 @@ pub(super) fn fork_session_with_worktrees(
         } else if is_agy {
             (ForkMode::AntigravityCarried, entries)
         } else {
-            return Err(HOST);
+            (
+                ForkMode::ToEarlier {
+                    writer: record.agent_id.clone(),
+                },
+                entries,
+            )
         }
     } else {
-        return Err(HOST);
+        return Err("agent_unavailable");
     };
 
     let target_agent_id = match &mode {
@@ -924,7 +934,7 @@ pub(super) fn fork_session_with_worktrees(
         ForkMode::EmptyLocal | ForkMode::AntigravityCarried => record.agent_id.as_str(),
     };
     if !valid_live_agent_id(target_agent_id) {
-        return Err(HOST);
+        return Err("agent_unavailable");
     }
     let is_zh = check_fork_settings_and_locale(profile, target_agent_id)?;
     match &mode {
@@ -932,20 +942,20 @@ pub(super) fn fork_session_with_worktrees(
         ForkMode::EmptyLocal => {
             let caps = read_agent_fork_caps(profile, target_agent_id)?;
             if caps.fork_session == Some(false) {
-                return Err(HOST);
+                return Err("agent_unavailable");
             }
         }
         ForkMode::AntigravityCarried => {
             let caps = read_agent_fork_caps(profile, target_agent_id)?;
             if !acp_session_id.is_empty() {
                 if caps.fork_session != Some(true) {
-                    return Err(HOST);
+                    return Err("agent_unavailable");
                 }
                 if !before_boundary && target_has_msg_id && caps.fork_at_message != Some(false) {
-                    return Err(HOST);
+                    return Err("agent_unavailable");
                 }
             } else if caps.fork_session == Some(false) {
-                return Err(HOST);
+                return Err("agent_unavailable");
             }
         }
     }
@@ -967,7 +977,7 @@ pub(super) fn fork_session_with_worktrees(
         }
     }
     if has_generated_image_drawing(profile, &kept) {
-        return Err(HOST);
+        return Err(RESTRICTED);
     }
 
     let kept_original_ids: HashSet<String> = kept
@@ -1070,14 +1080,13 @@ pub(super) fn fork_session_with_worktrees(
         .map(|t| fork_title(fork_base(t), &taken_titles, is_zh));
 
     if !store.value["sessions"].is_array() {
-        return Err(HOST);
+        return Err(FAILED);
     }
     let fork_id = random_uuid_v4()?;
     let fork_handle = mint_exclusive_handle(active_sessions, &management.archived_sessions)?;
 
     // Side-effect boundary: create linked worktree checkout only after all pre-checks pass.
-    // Once created, `checkout_guard` rolls it back automatically on any subsequent failure,
-    // and all post-creation errors are mapped away from `needs_host`.
+    // Once created, `checkout_guard` rolls it back automatically on any subsequent failure.
     let checkout_guard = match worktree_plan {
         WorktreePlan::CreateNew(ref request) => Some(CheckoutRollbackGuard::create(
             worktrees,
@@ -1148,10 +1157,7 @@ pub(super) fn fork_session_with_worktrees(
     }
 
     // Validate the forked record & wire projection BEFORE persisting to threads.db or sessions.json.
-    let parsed_fork = parse_sessions_file(&json!({"version": 1, "sessions": [&fork_row]}))
-        .map_err(post_side_effect_err)?
-        .pop()
-        .ok_or(FAILED)?;
+    let parsed_fork = parse_single_session_strict(&fork_row).map_err(post_side_effect_err)?;
     let mut projected = directory
         .project(&parsed_fork, &fork_handle)
         .map_err(post_side_effect_err)?;

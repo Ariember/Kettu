@@ -15,10 +15,10 @@ use super::redact::{
     process_home_dir, redact_log_text_with_home,
 };
 use super::state::{
-    ERR_NEEDS_HOST, MAX_SAFE_INT, ProfileCatalog, SearchCandidate, SearchSnippet, SessionMeta,
-    check_cancelled, harness_of, inspect_threads_schema, is_fake_agent_id, is_valid_agent_id,
-    is_valid_archive_wire_harness, json_safe_nonneg_u64, open_threads_db, read_column,
-    read_thread_header, validate_profile_root,
+    ERR_CONFLICT, ERR_FAILED, ERR_RESTRICTED, MAX_SAFE_INT, ProfileCatalog, SearchCandidate,
+    SearchSnippet, SessionMeta, check_cancelled, harness_of, inspect_threads_schema,
+    is_fake_agent_id, is_valid_agent_id, is_valid_archive_wire_harness, json_safe_nonneg_u64,
+    open_threads_db, read_column, read_thread_header, validate_profile_root,
 };
 
 const TITLE_PAGE_SIZE: usize = 50;
@@ -98,6 +98,55 @@ impl ArchiveSearchState {
 
     pub(super) fn has_active_grants(&self) -> bool {
         !self.search_rows.is_empty() || self.transcript.is_some()
+    }
+
+    /// Returns whether `data` targets an active search-issued archive grant or revision,
+    /// matching `ArchivedLibrary::owns_request` for broker-level routing between Cmd+K archive
+    /// search grants and the Settings archived manager.
+    pub(super) fn owns_request(&self, data: &Value) -> bool {
+        if !self.has_active_grants() {
+            return false;
+        }
+        let Some(obj) = data.as_object() else {
+            return false;
+        };
+        if obj.get("action").and_then(Value::as_str) != Some("archives") {
+            return false;
+        }
+        match obj.get("request").and_then(Value::as_str) {
+            Some("read") => {
+                let matches_rev = self.revision > 0
+                    && obj.get("revision").and_then(json_safe_nonneg_u64) == Some(self.revision);
+                let matches_key = obj
+                    .get("key")
+                    .and_then(json_safe_nonneg_u64)
+                    .and_then(|k| usize::try_from(k).ok())
+                    .is_some_and(|k| {
+                        self.search_rows.contains_key(&k)
+                            || self.transcript.as_ref().is_some_and(|t| t.key == k)
+                    });
+                matches_rev || matches_key
+            }
+            Some("cancel") => {
+                self.revision > 0
+                    && obj.get("revision").and_then(json_safe_nonneg_u64) == Some(self.revision)
+            }
+            Some("restore" | "review" | "delete") => {
+                let references_search_key =
+                    obj.get("keys")
+                        .and_then(Value::as_array)
+                        .is_some_and(|keys| {
+                            keys.iter()
+                                .filter_map(json_safe_nonneg_u64)
+                                .filter_map(|k| usize::try_from(k).ok())
+                                .any(|k| self.search_rows.contains_key(&k))
+                        });
+                let matches_rev = self.revision > 0
+                    && obj.get("revision").and_then(json_safe_nonneg_u64) == Some(self.revision);
+                references_search_key || matches_rev
+            }
+            _ => false,
+        }
     }
 
     /// Exports bounded read-only archive search grants and optional pagination cursor for a
@@ -199,11 +248,14 @@ impl ArchiveSearchState {
     fn mint_key(&mut self) -> Result<usize, &'static str> {
         if self.next_key == 0 {
             let mut bytes = [0u8; 4];
-            getrandom::fill(&mut bytes).map_err(|_| ERR_NEEDS_HOST)?;
+            getrandom::fill(&mut bytes).map_err(|_| ERR_FAILED)?;
             let rand = u32::from_le_bytes(bytes);
             self.next_key = (KEY_RANGE_MIN + (rand % KEY_RANGE_SPAN)) as usize;
         }
-        self.next_key = self.next_key.checked_add(1).ok_or(ERR_NEEDS_HOST)?;
+        self.next_key = self.next_key.checked_add(1).ok_or(ERR_FAILED)?;
+        if u64::try_from(self.next_key).is_ok_and(|k| k > MAX_EXPORT_KEY) {
+            return Err(ERR_FAILED);
+        }
         Ok(self.next_key)
     }
 
@@ -376,12 +428,12 @@ impl ArchiveSearchState {
         }))
     }
 
-    /// Handles `service: "sessions", data: { action: "archives", ... }` requests that target
+    /// Handles `service: "sessions", data: { action: "archives", ... }` requests targeting
     /// read-only archive grants minted by `includeArchived: true` search.
     ///
-    /// Returns `Err("needs_host")` when no search archive grant session is active or when the
-    /// user opens the full Settings > Archived manager (`list`, `group`, `project`, `listTasks`,
-    /// etc.), invalidating any leftover search grants first.
+    /// Callers combining search grants with Settings > Archived should gate dispatch with
+    /// [`ArchiveSearchState::owns_request`] so Settings-owned requests route directly to the
+    /// native archived library.
     pub(super) fn handle_archive_request(
         &mut self,
         profile: &Path,
@@ -394,10 +446,7 @@ impl ArchiveSearchState {
             return Err("invalid_request");
         };
         if obj.get("action").and_then(Value::as_str) != Some("archives") {
-            return Err(ERR_NEEDS_HOST);
-        }
-        if !self.has_active_grants() {
-            return Err(ERR_NEEDS_HOST);
+            return Err("invalid_request");
         }
 
         match obj.get("request").and_then(Value::as_str) {
@@ -414,20 +463,25 @@ impl ArchiveSearchState {
                                 .filter_map(|k| usize::try_from(k).ok())
                                 .any(|k| self.search_rows.contains_key(&k))
                         });
-                let matches_rev = obj
-                    .get("revision")
-                    .and_then(json_safe_nonneg_u64)
-                    .is_some_and(|rev| rev == self.revision);
+                let matches_rev = self.revision > 0
+                    && obj
+                        .get("revision")
+                        .and_then(json_safe_nonneg_u64)
+                        .is_some_and(|rev| rev == self.revision);
                 if references_search_key || matches_rev {
-                    return Err("operation_restricted");
+                    return Err(ERR_RESTRICTED);
                 }
                 self.invalidate();
-                Err(ERR_NEEDS_HOST)
+                Err(ERR_CONFLICT)
             }
-            _ => {
+            Some(
+                "list" | "listTasks" | "restoreTask" | "group" | "project" | "reviewProject"
+                | "removeProject",
+            ) => {
                 self.invalidate();
-                Err(ERR_NEEDS_HOST)
+                Err("unsupported_op")
             }
+            _ => Err("invalid_request"),
         }
     }
 
@@ -441,8 +495,8 @@ impl ArchiveSearchState {
         let Some(revision) = obj.get("revision").and_then(json_safe_nonneg_u64) else {
             return Err("invalid_request");
         };
-        if revision != self.revision {
-            return Err("conflict");
+        if self.revision == 0 || revision != self.revision {
+            return Err(ERR_CONFLICT);
         }
         self.invalidate();
         Ok(json!({
@@ -480,8 +534,8 @@ impl ArchiveSearchState {
         let Some(older) = obj.get("older").and_then(Value::as_bool) else {
             return Err("invalid_request");
         };
-        if revision != self.revision {
-            return Err("conflict");
+        if self.revision == 0 || revision != self.revision {
+            return Err(ERR_CONFLICT);
         }
 
         let continuing_open_transcript =
@@ -807,10 +861,10 @@ fn read_transcript_window(
                      WHERE session_id = ?1 AND {ARCHIVE_DISPLAY_KINDS_SQL} \
                      ORDER BY pos DESC LIMIT ?2"
                 );
-                let mut stmt = conn.prepare(&sql).map_err(|_| ERR_NEEDS_HOST)?;
+                let mut stmt = conn.prepare(&sql).map_err(|_| ERR_FAILED)?;
                 let mut rows = stmt
                     .query(params![grant.session_id.as_str(), limit])
-                    .map_err(|_| ERR_NEEDS_HOST)?;
+                    .map_err(|_| ERR_FAILED)?;
                 collect_entry_rows(&mut rows, true, &mut raw_rows)?
             }
             (true, Some(bound)) => {
@@ -819,10 +873,10 @@ fn read_transcript_window(
                      WHERE session_id = ?1 AND pos < ?2 AND {ARCHIVE_DISPLAY_KINDS_SQL} \
                      ORDER BY pos DESC LIMIT ?3"
                 );
-                let mut stmt = conn.prepare(&sql).map_err(|_| ERR_NEEDS_HOST)?;
+                let mut stmt = conn.prepare(&sql).map_err(|_| ERR_FAILED)?;
                 let mut rows = stmt
                     .query(params![grant.session_id.as_str(), bound, limit])
-                    .map_err(|_| ERR_NEEDS_HOST)?;
+                    .map_err(|_| ERR_FAILED)?;
                 collect_entry_rows(&mut rows, true, &mut raw_rows)?
             }
             (false, None) => {
@@ -831,10 +885,10 @@ fn read_transcript_window(
                      WHERE session_id = ?1 AND {ARCHIVE_DISPLAY_KINDS_SQL} \
                      ORDER BY pos DESC LIMIT ?2"
                 );
-                let mut stmt = conn.prepare(&sql).map_err(|_| ERR_NEEDS_HOST)?;
+                let mut stmt = conn.prepare(&sql).map_err(|_| ERR_FAILED)?;
                 let mut rows = stmt
                     .query(params![grant.session_id.as_str(), limit])
-                    .map_err(|_| ERR_NEEDS_HOST)?;
+                    .map_err(|_| ERR_FAILED)?;
                 collect_entry_rows(&mut rows, false, &mut raw_rows)?
             }
             (false, Some(bound)) => {
@@ -843,10 +897,10 @@ fn read_transcript_window(
                      WHERE session_id = ?1 AND pos < ?2 AND {ARCHIVE_DISPLAY_KINDS_SQL} \
                      ORDER BY pos DESC LIMIT ?3"
                 );
-                let mut stmt = conn.prepare(&sql).map_err(|_| ERR_NEEDS_HOST)?;
+                let mut stmt = conn.prepare(&sql).map_err(|_| ERR_FAILED)?;
                 let mut rows = stmt
                     .query(params![grant.session_id.as_str(), bound, limit])
-                    .map_err(|_| ERR_NEEDS_HOST)?;
+                    .map_err(|_| ERR_FAILED)?;
                 collect_entry_rows(&mut rows, false, &mut raw_rows)?
             }
         };
@@ -883,12 +937,12 @@ fn collect_entry_rows(
     out: &mut Vec<(i64, String)>,
 ) -> Result<bool, &'static str> {
     let mut has_more = false;
-    while let Some(row) = rows.next().map_err(|_| ERR_NEEDS_HOST)? {
+    while let Some(row) = rows.next().map_err(|_| ERR_FAILED)? {
         if out.len() >= SNAPSHOT_WINDOW_ROWS as usize {
             has_more = true;
             break;
         }
-        let pos: i64 = row.get(0).map_err(|_| ERR_NEEDS_HOST)?;
+        let pos: i64 = row.get(0).map_err(|_| ERR_FAILED)?;
         let decoded = read_column(row, 1, has_zstd_col)?;
         out.push((pos, decoded));
     }

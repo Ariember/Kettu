@@ -23,10 +23,12 @@ pub mod linkpreview;
 pub mod market;
 pub mod memory;
 pub mod migration;
+pub mod move_recovery;
 pub use catalog::management;
 pub mod profile;
 pub mod providers;
 pub mod publishing;
+pub mod recovery;
 pub mod runtime;
 pub mod schedules;
 pub mod search;
@@ -39,6 +41,7 @@ pub mod ssh;
 pub mod terminal;
 mod terminal_metadata;
 mod terminal_view;
+pub mod thread_media;
 mod threads;
 pub mod usage;
 pub mod workflows;
@@ -63,21 +66,21 @@ fn read_database(path: &Path) -> Result<Connection, &'static str> {
                 {
                     use std::os::windows::fs::MetadataExt;
                     if meta.file_attributes() & 0x400 != 0 {
-                        return Err("needs_host");
+                        return Err("operation_restricted");
                     }
                 }
                 if !meta.is_file() {
-                    return Err("needs_host");
+                    return Err("operation_restricted");
                 }
                 if suffix == "-journal" && meta.len() > 0 {
-                    return Err("needs_host");
+                    return Err("recovery_required");
                 }
                 if suffix == "-wal" && meta.len() > 0 {
                     wal = true;
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Err("needs_host"),
+            Err(_) => return Err("storage_unavailable"),
         }
     }
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -88,7 +91,7 @@ fn read_database(path: &Path) -> Result<Connection, &'static str> {
     } else {
         let escaped = path
             .to_str()
-            .ok_or("needs_host")?
+            .ok_or("invalid_path")?
             .replace('%', "%25")
             .replace('?', "%3f")
             .replace('#', "%23");
@@ -97,9 +100,9 @@ fn read_database(path: &Path) -> Result<Connection, &'static str> {
         let uri = format!("file:{escaped}?immutable=1");
         Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)
     }
-    .map_err(|_| "needs_host")?;
+    .map_err(|_| "storage_unavailable")?;
     conn.execute_batch("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;")
-        .map_err(|_| "needs_host")?;
+        .map_err(|_| "storage_unavailable")?;
     Ok(conn)
 }
 

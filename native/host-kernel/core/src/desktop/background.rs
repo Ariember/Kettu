@@ -1,10 +1,5 @@
-//! Read-only profile inspection to decide whether the desktop app is truly idle
-//! or needs the live Node host service now or at a scheduled future epoch ms.
-//!
-//! Runs on a dedicated non-UI thread (synchronous, no async). Treats every input
-//! and on-disk file as untrusted, never writes to the profile, never exposes
-//! credentials or paths in errors, and fails closed with `Err("needs_host")`
-//! whenever exact fidelity or safety cannot be guaranteed locally.
+//! Read-only background work inspection. Native scheduling owns routine,
+//! reminder and quota-reset deadlines independently of compatibility listeners.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -21,8 +16,6 @@ use super::schedules::time_calc::{
     MINUTE_MS, TzResolver, evaluate_routine_schedule, parse_once_civil, parse_stored_schedule,
     resolve_local_wall_time,
 };
-
-const NEEDS_HOST: &str = "needs_host";
 
 const MAX_JSON_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_SMALL_JSON_BYTES: u64 = 4 * 1024 * 1024;
@@ -44,11 +37,12 @@ const FILE_ACCESS_REOPEN_MAX_AGE_MS: i64 = 30 * MINUTE_MS;
 const FILE_ACCESS_REOPEN_FUTURE_SKEW_MS: i64 = MINUTE_MS;
 const SQLITE_BUSY_TIMEOUT_MS: u64 = 200;
 
-/// A live listener takes priority over simultaneous local reminders.
-/// The live host must see the original pending rows to deliver its notifications.
+/// Standalone callers own their timers. Other callers may also request a
+/// wake-up for a listener or a startup recovery operation.
 #[derive(Default)]
 pub struct Deadlines {
     host: Option<i64>,
+    continuations: HashMap<String, i64>,
     reminders: Option<i64>,
     routines: Option<i64>,
     pub recover_routines: bool,
@@ -72,9 +66,35 @@ impl Deadlines {
     pub fn next(&self) -> Option<i64> {
         self.host
             .into_iter()
+            .chain(self.continuations.values().copied().min())
             .chain(self.reminders)
             .chain(self.routines)
             .min()
+    }
+
+    /// A launch failure must not re-arm the same reset on each clock tick.
+    /// A changed reset, or removing and adding the request, permits a new attempt.
+    pub fn exclude_attempted(&mut self, attempted: &mut HashMap<String, i64>) {
+        attempted.retain(|id, at| self.continuations.get(id) == Some(at));
+        self.continuations
+            .retain(|id, _| !attempted.contains_key(id));
+    }
+
+    // An in-flight side question has not consumed the reset. Bound retries to
+    // the broker's wall clock refresh interval while preserving other timers.
+    pub fn defer_busy(&mut self, now: i64, busy: impl Fn(&str) -> bool) {
+        for (id, deadline) in &mut self.continuations {
+            if *deadline <= now && busy(id) {
+                *deadline = now.saturating_add(30_000);
+            }
+        }
+    }
+
+    pub fn due_continuations(&self, now: i64) -> impl Iterator<Item = (&str, i64)> {
+        self.continuations
+            .iter()
+            .filter(move |(_, when)| **when <= now)
+            .map(|(id, at)| (id.as_str(), *at))
     }
 
     pub fn routines_due(&self, now: i64) -> bool {
@@ -164,13 +184,16 @@ pub struct Loopback {
 impl Loopback {
     pub fn from_profile(raw: &Value) -> Result<Self, &'static str> {
         let cli = opt_bool(raw.pointer("/cli/agents/enabled"), false)?;
-        let Some(endpoint) = raw.pointer("/desktopPreferences/builtin/external") else {
+        let Some(endpoint) = raw
+            .pointer("/mcp/kettu/external")
+            .or_else(|| raw.pointer("/desktopPreferences/builtin/external"))
+        else {
             return Ok(Self {
                 cli,
                 ..Self::default()
             });
         };
-        let endpoint = endpoint.as_object().ok_or(NEEDS_HOST)?;
+        let endpoint = endpoint.as_object().ok_or("invalid_settings")?;
         let external = opt_bool(endpoint.get("enabled"), false)?;
         let http = opt_bool(endpoint.get("httpEnabled"), true)?;
         let port = match endpoint.get("port") {
@@ -179,7 +202,7 @@ impl Loopback {
                 .as_u64()
                 .and_then(|port| u16::try_from(port).ok())
                 .filter(|port| *port == 0 || *port >= 1024)
-                .ok_or(NEEDS_HOST)?,
+                .ok_or("invalid_settings")?,
         };
         Ok(Self {
             cli,
@@ -194,8 +217,7 @@ impl Loopback {
 /// - `Ok(None)`: no current or scheduled work.
 /// - `Ok(Some(now_ms))`: active background service or a task due now.
 /// - `Ok(Some(epoch_ms))`: next scheduled due event (`epoch_ms > now_ms`).
-/// - `Err("needs_host")`: fail-closed delegation when fidelity or safety
-///   requires starting the full host.
+/// - An error if the profile cannot be inspected safely.
 pub fn background(profile: &Path, raw: &Value, now_ms: i64) -> Result<Option<i64>, &'static str> {
     background_with_tz(profile, raw, now_ms, &TzResolver::local())
 }
@@ -250,13 +272,16 @@ fn inspect(
         return Ok(Deadlines::default());
     }
 
-    // Immediate startup recovery markers and live local listeners on disk.
-    if check_project_move(profile)?
-        || check_update_resume(profile, now_ms)?
-        || check_file_access_reopen(profile, now_ms)?
-        || check_browser_connector(profile)?
-        || check_running_sessions(profile)?
-        || check_agent_processes(profile)?
+    // The broker reconciles process and update markers under the profile
+    // lock before loading a catalog. Re-reading them at each deadline would
+    // also mistake an in-flight native session for a crashed one.
+    if !standalone
+        && (check_project_move(profile)?
+            || check_update_resume(profile, now_ms)?
+            || check_file_access_reopen(profile, now_ms)?
+            || check_browser_connector(profile)?
+            || check_running_sessions(profile)?
+            || check_agent_processes(profile)?)
     {
         return Ok(Deadlines::host_now(now_ms));
     }
@@ -276,7 +301,7 @@ fn inspect(
 
     // Sessions index: needed for at-limit continuations and reminder filtering.
     let sessions_info = load_sessions_and_check_continues(profile, &settings, now_ms)?;
-    if let Some(due) = sessions_info.next_continue_at {
+    if !standalone && let Some(due) = sessions_info.next_continue_at {
         if due <= now_ms {
             return Ok(Deadlines::host_now(now_ms));
         }
@@ -302,14 +327,13 @@ fn inspect(
     // tasks, active autofix PR watches).
     let mut recover_routines = false;
     let mut recover_workflows = false;
-    if check_threads_db(
+    let pending = check_threads_db(
         profile,
         &mut recover_routines,
         active_workflows,
         &mut recover_workflows,
-    )? || (!broker && recover_workflows)
-        || (!broker && recover_routines)
-    {
+    )?;
+    if (pending && !standalone) || (!broker && recover_workflows) || (!broker && recover_routines) {
         return Ok(Deadlines::host_now(now_ms));
     }
     recover_routines &= !active_routines;
@@ -330,10 +354,12 @@ fn inspect(
         broker && has_webhook_route && super::bots::inbound::native_supported(profile, raw);
     let native_hooks = match check_bots(profile, has_webhook_route, native_hooks, active_webhook) {
         Ok(false) => native_hooks,
-        Ok(true) | Err(NEEDS_HOST) if standalone => {
-            eprintln!(
-                "Bot integrations paused pending recovery of unsupported account or delivery state."
-            );
+        Ok(true) if standalone => {
+            eprintln!("Bot integrations paused pending recovery of account or delivery state.");
+            false
+        }
+        Err(error) if standalone => {
+            eprintln!("Bot background state is unavailable ({error}).");
             false
         }
         Ok(true) => return Ok(Deadlines::host_now(now_ms)),
@@ -342,6 +368,11 @@ fn inspect(
 
     Ok(Deadlines {
         host: earliest,
+        continuations: if standalone {
+            sessions_info.continuations
+        } else {
+            HashMap::new()
+        },
         native_hooks,
         reminders,
         routines,
@@ -391,16 +422,16 @@ fn parse_settings(raw: &Value) -> Result<ParsedSettings, &'static str> {
                 at_limit_modes: HashMap::new(),
             });
         }
-        _ => return Err(NEEDS_HOST),
+        _ => return Err("invalid_settings"),
     };
 
     if matches!(map.get("unread"), Some(Value::Bool(true))) {
-        return Err(NEEDS_HOST);
+        return Err("invalid_settings");
     }
     if let Some(version) = map.get("version")
         && version.as_i64() != Some(1)
     {
-        return Err(NEEDS_HOST);
+        return Err("invalid_settings");
     }
 
     // onboarding + cloud -> effectiveDesktopCloudEnabled
@@ -410,21 +441,21 @@ fn parse_settings(raw: &Value) -> Result<ParsedSettings, &'static str> {
             let done = match obj.get("done") {
                 None | Some(Value::Null) => false,
                 Some(Value::Bool(b)) => *b,
-                _ => return Err(NEEDS_HOST),
+                _ => return Err("invalid_settings"),
             };
             let step = match obj.get("step") {
                 None | Some(Value::Null) => "",
                 Some(Value::String(s)) => s.as_str(),
-                _ => return Err(NEEDS_HOST),
+                _ => return Err("invalid_settings"),
             };
             done || step == "sign-in" || step == "agents"
         }
-        _ => return Err(NEEDS_HOST),
+        _ => return Err("invalid_settings"),
     };
     let cloud_enabled = match map.get("cloud") {
         None | Some(Value::Null) => true,
         Some(Value::Object(obj)) => opt_bool(obj.get("enabled"), true)?,
-        _ => return Err(NEEDS_HOST),
+        _ => return Err("invalid_settings"),
     };
     let cloud_effective = onboarding_selected && cloud_enabled;
 
@@ -437,7 +468,7 @@ fn parse_settings(raw: &Value) -> Result<ParsedSettings, &'static str> {
                 let own_relays = has_enabled_own_relay(obj)?;
                 (enabled, own_relays)
             }
-            _ => return Err(NEEDS_HOST),
+            _ => return Err("invalid_settings"),
         };
 
     // mcp.kettu.external.enabled
@@ -448,20 +479,20 @@ fn parse_settings(raw: &Value) -> Result<ParsedSettings, &'static str> {
             Some(Value::Object(kettu)) => match kettu.get("external") {
                 None | Some(Value::Null) => false,
                 Some(Value::Object(ext)) => opt_bool(ext.get("enabled"), false)?,
-                _ => return Err(NEEDS_HOST),
+                _ => return Err("invalid_settings"),
             },
-            _ => return Err(NEEDS_HOST),
+            _ => return Err("invalid_settings"),
         },
-        _ => return Err(NEEDS_HOST),
+        _ => return Err("invalid_settings"),
     };
 
     if let Some(cli) = map.get("cli").filter(|v| !v.is_null()) {
-        let cli = cli.as_object().ok_or(NEEDS_HOST)?;
+        let cli = cli.as_object().ok_or("invalid_settings")?;
         if cli
             .get("agents")
             .is_some_and(|v| !v.is_null() && !v.is_object())
         {
-            return Err(NEEDS_HOST);
+            return Err("invalid_settings");
         }
     }
 
@@ -469,7 +500,7 @@ fn parse_settings(raw: &Value) -> Result<ParsedSettings, &'static str> {
     let continue_after_limit = match map.get("general") {
         None | Some(Value::Null) => true,
         Some(Value::Object(general)) => opt_bool(general.get("continueAfterLimit"), true)?,
-        _ => return Err(NEEDS_HOST),
+        _ => return Err("invalid_settings"),
     };
 
     // atLimit per-agent rules
@@ -479,20 +510,20 @@ fn parse_settings(raw: &Value) -> Result<ParsedSettings, &'static str> {
         Some(Value::Object(obj)) => {
             for (agent_id, rule_val) in obj {
                 let Some(rule) = rule_val.as_object() else {
-                    return Err(NEEDS_HOST);
+                    return Err("invalid_settings");
                 };
                 if let Some(mode_str) = rule.get("mode").and_then(Value::as_str) {
                     let mode = match mode_str {
                         "wait" => AtLimitMode::Wait,
                         "swap" => AtLimitMode::Swap,
                         "stop" => AtLimitMode::Stop,
-                        _ => return Err(NEEDS_HOST),
+                        _ => return Err("invalid_settings"),
                     };
                     at_limit_modes.insert(agent_id.clone(), mode);
                 }
             }
         }
-        _ => return Err(NEEDS_HOST),
+        _ => return Err("invalid_settings"),
     }
 
     Ok(ParsedSettings {
@@ -513,7 +544,7 @@ fn has_enabled_own_relay(remote: &serde_json::Map<String, Value>) -> Result<bool
                 if !arr.is_empty() {
                     for entry in arr {
                         let Some(obj) = entry.as_object() else {
-                            return Err(NEEDS_HOST);
+                            return Err("invalid_settings");
                         };
                         if opt_bool(obj.get("enabled"), false)?
                             && obj
@@ -527,7 +558,7 @@ fn has_enabled_own_relay(remote: &serde_json::Map<String, Value>) -> Result<bool
                     return Ok(false);
                 }
             }
-            _ => return Err(NEEDS_HOST),
+            _ => return Err("invalid_settings"),
         }
     }
     let legacy_enabled = opt_bool(remote.get("ownRelayEnabled"), false)?;
@@ -547,7 +578,7 @@ fn opt_bool(val: Option<&Value>, default: bool) -> Result<bool, &'static str> {
     match val {
         None | Some(Value::Null) => Ok(default),
         Some(Value::Bool(b)) => Ok(*b),
-        _ => Err(NEEDS_HOST),
+        _ => Err("invalid_settings"),
     }
 }
 
@@ -557,17 +588,17 @@ fn opt_bool(val: Option<&Value>, default: bool) -> Result<bool, &'static str> {
 
 fn validate_profile_dir(profile: &Path) -> Result<bool, &'static str> {
     if profile.as_os_str().is_empty() {
-        return Err(NEEDS_HOST);
+        return Err("operation_restricted");
     }
     match fs::symlink_metadata(profile) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(NEEDS_HOST);
+                return Err("operation_restricted");
             }
             Ok(true)
         }
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(NEEDS_HOST),
+        Err(_) => Err("storage_unavailable"),
     }
 }
 
@@ -588,33 +619,33 @@ fn resolve_safe_path(
     expect_dir: bool,
 ) -> Result<Option<PathBuf>, &'static str> {
     if parts.is_empty() {
-        return Err(NEEDS_HOST);
+        return Err("operation_restricted");
     }
     let mut cur = profile.to_path_buf();
     for (idx, part) in parts.iter().enumerate() {
         if !is_safe_segment(part) {
-            return Err(NEEDS_HOST);
+            return Err("operation_restricted");
         }
         cur.push(part);
         let is_last = idx + 1 == parts.len();
         match fs::symlink_metadata(&cur) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
-                    return Err(NEEDS_HOST);
+                    return Err("operation_restricted");
                 }
                 if is_last {
                     if expect_dir && !meta.is_dir() {
-                        return Err(NEEDS_HOST);
+                        return Err("operation_restricted");
                     }
                     if !expect_dir && !meta.is_file() {
-                        return Err(NEEDS_HOST);
+                        return Err("operation_restricted");
                     }
                 } else if !meta.is_dir() {
-                    return Err(NEEDS_HOST);
+                    return Err("operation_restricted");
                 }
             }
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(NEEDS_HOST),
+            Err(_) => return Err("storage_unavailable"),
         }
     }
     Ok(Some(cur))
@@ -628,18 +659,20 @@ fn read_safe_json(
     let Some(path) = resolve_safe_path(profile, parts, false)? else {
         return Ok(None);
     };
-    let meta = fs::symlink_metadata(&path).map_err(|_| NEEDS_HOST)?;
+    let meta = fs::symlink_metadata(&path).map_err(|_| "storage_unavailable")?;
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes {
-        return Err(NEEDS_HOST);
+        return Err("operation_restricted");
     }
-    let file = fs::File::open(&path).map_err(|_| NEEDS_HOST)?;
+    let file = fs::File::open(&path).map_err(|_| "storage_unavailable")?;
     let mut buf = Vec::with_capacity(meta.len().min(65_536) as usize);
     let mut limited = file.take(max_bytes.saturating_add(1));
-    limited.read_to_end(&mut buf).map_err(|_| NEEDS_HOST)?;
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|_| "storage_unavailable")?;
     if buf.len() as u64 > max_bytes {
-        return Err(NEEDS_HOST);
+        return Err("payload_too_large");
     }
-    let parsed: Value = serde_json::from_slice(&buf).map_err(|_| NEEDS_HOST)?;
+    let parsed: Value = serde_json::from_slice(&buf).map_err(|_| "invalid_stored_data")?;
     Ok(Some(parsed))
 }
 
@@ -650,10 +683,10 @@ fn read_safe_dir_names(
     let Some(dir) = resolve_safe_path(profile, parts, true)? else {
         return Ok(None);
     };
-    let entries = fs::read_dir(&dir).map_err(|_| NEEDS_HOST)?;
+    let entries = fs::read_dir(&dir).map_err(|_| "storage_unavailable")?;
     let mut names = Vec::new();
     for entry in entries {
-        let entry = entry.map_err(|_| NEEDS_HOST)?;
+        let entry = entry.map_err(|_| "storage_unavailable")?;
         let name = entry.file_name();
         if let Some(s) = name.to_str()
             && is_safe_segment(s)
@@ -674,12 +707,12 @@ fn open_readonly_sqlite(
     };
     let conn = super::read_database(&path)?;
     conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "storage_unavailable")?;
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "storage_unavailable")?;
     if version < 0 || version > max_user_version {
-        return Err(NEEDS_HOST);
+        return Err("unsupported_version");
     }
     Ok(Some(conn))
 }
@@ -692,7 +725,7 @@ fn sqlite_table_exists(conn: &Connection, table: &str) -> Result<bool, &'static 
             |row| row.get(0),
         )
         .optional()
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "storage_unavailable")?;
     Ok(found.is_some())
 }
 
@@ -840,19 +873,19 @@ fn check_running_sessions(profile: &Path) -> Result<bool, &'static str> {
         return Ok(false);
     };
     let Some(obj) = val.as_object() else {
-        return Err(NEEDS_HOST);
+        return Err("invalid_recovery_state");
     };
     let version = obj
         .get("version")
         .and_then(Value::as_i64)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or("invalid_recovery_state")?;
     if version < 1 || version > MAX_RUNNING_SESSIONS_VERSION {
-        return Err(NEEDS_HOST);
+        return Err("invalid_recovery_state");
     }
     let sessions = obj
         .get("sessions")
         .and_then(Value::as_array)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or("invalid_recovery_state")?;
     Ok(!sessions.is_empty())
 }
 
@@ -866,19 +899,19 @@ fn check_agent_processes(profile: &Path) -> Result<bool, &'static str> {
         return Ok(false);
     };
     let Some(obj) = val.as_object() else {
-        return Err(NEEDS_HOST);
+        return Err("invalid_recovery_state");
     };
     let version = obj
         .get("version")
         .and_then(Value::as_i64)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or("invalid_recovery_state")?;
     if version < 1 || version > MAX_AGENT_PROCESSES_VERSION {
-        return Err(NEEDS_HOST);
+        return Err("invalid_recovery_state");
     }
     let processes = obj
         .get("processes")
         .and_then(Value::as_array)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or("invalid_recovery_state")?;
     Ok(!processes.is_empty())
 }
 
@@ -940,8 +973,8 @@ fn read_signed_in_account_id(profile: &Path) -> Result<Option<String>, &'static 
 
 /// Checks whether encrypted config-sync preferences exist that `AccountService::resumeSync()`
 /// would resume. Because `desktop-preferences.json` and `backend-*.json` are sealed with
-/// the platform credential cipher (DPAPI/Keychain), we fail closed with `Err("needs_host")`
-/// whenever a relevant preferences grant file exists.
+/// the platform credential cipher (DPAPI/Keychain), the read-only probe refuses to decrypt
+/// grants. Only the account service may use a matching account's grant.
 fn check_sync_state(
     profile: &Path,
     cloud_effective: bool,
@@ -964,7 +997,7 @@ fn check_sync_state(
         )?
         .is_some()
         {
-            return Err(NEEDS_HOST);
+            return Err("sync_grant_unavailable");
         }
     }
 
@@ -981,7 +1014,7 @@ fn check_sync_state(
             )?
             .is_some()
             {
-                return Err(NEEDS_HOST);
+                return Err("sync_grant_unavailable");
             }
         }
     }
@@ -998,6 +1031,7 @@ struct SessionsInfo {
     active_ids: HashSet<String>,
     /// Earliest scheduled `lastTurn.continuesAt + CONTINUE_AFTER_RESET_MS`, if any.
     next_continue_at: Option<i64>,
+    continuations: HashMap<String, i64>,
 }
 
 fn load_sessions_and_check_continues(
@@ -1006,28 +1040,29 @@ fn load_sessions_and_check_continues(
     now_ms: i64,
 ) -> Result<SessionsInfo, &'static str> {
     if resolve_safe_path(profile, &["state", "sessions-unreadable.json"], false)?.is_some() {
-        return Err(NEEDS_HOST);
+        return Err("recovery_required");
     }
     let Some(val) = read_safe_json(profile, &["state", "sessions.json"], MAX_JSON_BYTES)? else {
         return Ok(SessionsInfo {
             active_ids: HashSet::new(),
             next_continue_at: None,
+            continuations: HashMap::new(),
         });
     };
     let Some(obj) = val.as_object() else {
-        return Err(NEEDS_HOST);
+        return Err("invalid_session_data");
     };
     let version = obj
         .get("version")
         .and_then(Value::as_i64)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or("invalid_session_data")?;
     if version < 1 || version > MAX_SESSIONS_VERSION {
-        return Err(NEEDS_HOST);
+        return Err("invalid_session_data");
     }
     let sessions = obj
         .get("sessions")
         .and_then(Value::as_array)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or("invalid_session_data")?;
 
     // Build parent/archived lookup so descendant sessions inherit archived state.
     let mut parent_of: HashMap<&str, Option<&str>> = HashMap::with_capacity(sessions.len());
@@ -1055,7 +1090,7 @@ fn load_sessions_and_check_continues(
             }
             hops += 1;
             if hops > 128 {
-                break;
+                return true;
             }
             cur = parent_of.get(sid).copied().flatten();
         }
@@ -1064,6 +1099,7 @@ fn load_sessions_and_check_continues(
 
     let mut active_ids = HashSet::with_capacity(sessions.len());
     let mut next_continue_at: Option<i64> = None;
+    let mut continuations = HashMap::new();
 
     for item in sessions {
         let Some(rec) = item.as_object() else {
@@ -1116,6 +1152,9 @@ fn load_sessions_and_check_continues(
         }
 
         let due = continues_at.saturating_add(CONTINUE_AFTER_RESET_MS);
+        if origin == "user" && !id.is_empty() && continues_at > 0 {
+            continuations.insert(id.to_owned(), due);
+        }
         let clamped = if due <= now_ms { now_ms } else { due };
         update_earliest(&mut next_continue_at, clamped);
     }
@@ -1123,6 +1162,7 @@ fn load_sessions_and_check_continues(
     Ok(SessionsInfo {
         active_ids,
         next_continue_at,
+        continuations,
     })
 }
 
@@ -1151,19 +1191,19 @@ fn check_reminders(
         return Ok(None);
     };
     let Some(obj) = val.as_object() else {
-        return Err(NEEDS_HOST);
+        return Err("invalid_reminder");
     };
     let version = obj
         .get("version")
         .and_then(Value::as_i64)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or("invalid_reminder")?;
     if version < 1 || version > MAX_REMINDERS_VERSION {
-        return Err(NEEDS_HOST);
+        return Err("invalid_reminder");
     }
     let reminders = obj
         .get("reminders")
         .and_then(Value::as_array)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or("invalid_reminder")?;
 
     let mut earliest: Option<i64> = None;
     for raw_item in reminders {
@@ -1231,47 +1271,48 @@ fn check_routines(
         return Ok(None);
     };
     let Some(obj) = val.as_object() else {
-        return Err(NEEDS_HOST);
+        return Err("invalid_schedule");
     };
     let version = obj
         .get("version")
         .and_then(Value::as_i64)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or("invalid_schedule")?;
     if version < 1 || version > MAX_ROUTINES_VERSION {
-        return Err(NEEDS_HOST);
+        return Err("invalid_schedule");
     }
     let routines = obj
         .get("routines")
         .and_then(Value::as_array)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or("invalid_schedule")?;
 
     let mut earliest: Option<i64> = None;
     for item in routines {
         let Some(rec) = item.as_object() else {
-            return Err(NEEDS_HOST);
+            return Err("invalid_schedule");
         };
         let enabled = rec
             .get("enabled")
             .and_then(Value::as_bool)
-            .ok_or(NEEDS_HOST)?;
+            .ok_or("invalid_schedule")?;
         if !enabled {
             continue;
         }
 
-        let checked_through = json_finite_i64(rec.get("checkedThrough")).ok_or(NEEDS_HOST)?;
+        let checked_through =
+            json_finite_i64(rec.get("checkedThrough")).ok_or("invalid_schedule")?;
         if checked_through < 0 {
-            return Err(NEEDS_HOST);
+            return Err("invalid_schedule");
         }
 
         let trigger = rec
             .get("trigger")
             .and_then(Value::as_object)
-            .ok_or(NEEDS_HOST)?;
+            .ok_or("invalid_schedule")?;
         if trigger.get("kind").and_then(Value::as_str) != Some("schedule") {
-            return Err(NEEDS_HOST);
+            return Err("invalid_schedule");
         }
-        let schedule_val = trigger.get("schedule").ok_or(NEEDS_HOST)?;
-        let parsed = parse_stored_schedule(schedule_val)?;
+        let schedule_val = trigger.get("schedule").ok_or("invalid_schedule")?;
+        let parsed = parse_stored_schedule(schedule_val).map_err(|_| "invalid_schedule")?;
 
         // One-time routine with a persisted waiting run must be reviewed on boot.
         if matches!(
@@ -1323,30 +1364,31 @@ fn check_threads_db(
                 "SELECT 1 FROM routine_runs \
                  WHERE status IN ('queued', 'starting', 'running', 'waiting') LIMIT 1",
             )
-            .map_err(|_| NEEDS_HOST)?;
-        *recover_routines = stmt.exists([]).map_err(|_| NEEDS_HOST)?;
+            .map_err(|_| "storage_unavailable")?;
+        *recover_routines = stmt.exists([]).map_err(|_| "storage_unavailable")?;
     }
 
     // 2. Running workflow tasks, or ended/cancelled tasks with pending remote stops.
     if sqlite_table_exists(&conn, "workflow_tasks")? {
         let mut running_stmt = conn
             .prepare("SELECT 1 FROM workflow_tasks WHERE status = 'running' LIMIT 1")
-            .map_err(|_| NEEDS_HOST)?;
+            .map_err(|_| "storage_unavailable")?;
         *recover_workflows =
-            !active_workflows && running_stmt.exists([]).map_err(|_| NEEDS_HOST)?;
+            !active_workflows && running_stmt.exists([]).map_err(|_| "storage_unavailable")?;
 
         let mut stops_stmt = conn
             .prepare(
                 "SELECT json FROM workflow_tasks \
                  WHERE status != 'running' AND json LIKE '%pendingRemoteStops%'",
             )
-            .map_err(|_| NEEDS_HOST)?;
+            .map_err(|_| "storage_unavailable")?;
         let rows = stops_stmt
             .query_map([], |row| row.get::<_, String>(0))
-            .map_err(|_| NEEDS_HOST)?;
+            .map_err(|_| "storage_unavailable")?;
         for row in rows {
-            let json_text = row.map_err(|_| NEEDS_HOST)?;
-            let parsed: Value = serde_json::from_str(&json_text).map_err(|_| NEEDS_HOST)?;
+            let json_text = row.map_err(|_| "storage_unavailable")?;
+            let parsed: Value =
+                serde_json::from_str(&json_text).map_err(|_| "invalid_task_data")?;
             if parsed
                 .get("pendingRemoteStops")
                 .and_then(Value::as_array)
@@ -1364,8 +1406,8 @@ fn check_threads_db(
                 "SELECT 1 FROM autofix_watches \
                  WHERE phase IN ('watching', 'fixing', 'pushed') LIMIT 1",
             )
-            .map_err(|_| NEEDS_HOST)?;
-        if stmt.exists([]).map_err(|_| NEEDS_HOST)? {
+            .map_err(|_| "invalid_dispatch")?;
+        if stmt.exists([]).map_err(|_| "invalid_dispatch")? {
             return Ok(true);
         }
     }
@@ -1383,12 +1425,12 @@ fn check_dispatches(profile: &Path) -> Result<bool, &'static str> {
         return Ok(false);
     };
     let Some(obj) = val.as_object() else {
-        return Err(NEEDS_HOST);
+        return Err("invalid_dispatch");
     };
     if let Some(version) = obj.get("version").and_then(Value::as_i64)
         && version > 1
     {
-        return Err(NEEDS_HOST);
+        return Err("invalid_dispatch");
     }
     let Some(dispatches) = obj.get("dispatches").and_then(Value::as_array) else {
         return Ok(false);
@@ -1537,17 +1579,17 @@ fn check_external_bot_accounts(profile: &Path, bots: &[LoadedBot]) -> Result<boo
         return Ok(false);
     };
     let Some(obj) = val.as_object() else {
-        return Err(NEEDS_HOST);
+        return Err("invalid_bot_state");
     };
     if let Some(version) = obj.get("version").and_then(Value::as_i64)
         && version > MAX_EXTERNAL_ACCOUNTS_VERSION
     {
-        return Err(NEEDS_HOST);
+        return Err("invalid_bot_state");
     }
     let accounts = obj
         .get("accounts")
         .and_then(Value::as_array)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or("invalid_bot_state")?;
     for item in accounts {
         let Some(rec) = item.as_object() else {
             continue;
@@ -1568,12 +1610,12 @@ fn check_external_bot_accounts(profile: &Path, bots: &[LoadedBot]) -> Result<boo
 
 fn is_bot_request_active(req: &Value) -> Result<bool, &'static str> {
     let Some(obj) = req.as_object() else {
-        return Err(NEEDS_HOST);
+        return Err("invalid_bot_state");
     };
     let status = obj
         .get("status")
         .and_then(Value::as_str)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or("invalid_bot_state")?;
     // Non-terminal statuses (`received`, `queued`, `running`, `waiting_user`, etc.)
     // represent active/pending work that requires BotManager recovery/draining.
     if !matches!(status, "delivered" | "failed" | "cancelled" | "expired") {
@@ -1614,18 +1656,18 @@ fn check_bots_db(
     }
     let mut stmt = conn
         .prepare("SELECT json FROM requests WHERE open = 1")
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "storage_unavailable")?;
     let rows = stmt
         .query_map([], |row| row.get::<_, String>(0))
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "storage_unavailable")?;
     for row in rows {
-        let json_text = row.map_err(|_| NEEDS_HOST)?;
+        let json_text = row.map_err(|_| "invalid_bot_state")?;
         // The broker already owns this exact turn. A restart or a changed
         // row still needs the manager's normal recovery path.
         if active_webhook.is_some_and(|work| work.owns(&json_text)) {
             continue;
         }
-        let parsed: Value = serde_json::from_str(&json_text).map_err(|_| NEEDS_HOST)?;
+        let parsed: Value = serde_json::from_str(&json_text).map_err(|_| "invalid_bot_state")?;
         if is_bot_request_active(&parsed)? {
             return Ok(true);
         }
@@ -1639,12 +1681,12 @@ fn check_bots_requests_file(profile: &Path) -> Result<bool, &'static str> {
         return Ok(false);
     };
     let Some(obj) = val.as_object() else {
-        return Err(NEEDS_HOST);
+        return Err("invalid_bot_state");
     };
     let requests = obj
         .get("requests")
         .and_then(Value::as_array)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or("invalid_bot_state")?;
     for item in requests {
         if is_bot_request_active(item)? {
             return Ok(true);
@@ -1663,7 +1705,7 @@ fn check_bots_handoffs(profile: &Path) -> Result<bool, &'static str> {
         return Ok(false);
     };
     let Some(obj) = val.as_object() else {
-        return Err(NEEDS_HOST);
+        return Err("invalid_bot_state");
     };
     let has_active = obj
         .get("handoffs")
@@ -1682,12 +1724,12 @@ fn check_bots_remote_handoffs(profile: &Path) -> Result<bool, &'static str> {
         return Ok(false);
     };
     let Some(obj) = val.as_object() else {
-        return Err(NEEDS_HOST);
+        return Err("invalid_bot_state");
     };
     if let Some(version) = obj.get("version").and_then(Value::as_i64)
         && version > 1
     {
-        return Err(NEEDS_HOST);
+        return Err("invalid_bot_state");
     }
     let has_outbound = obj
         .get("outbound")
@@ -1706,7 +1748,7 @@ fn check_bots_runtime(profile: &Path, native_hooks: bool) -> Result<bool, &'stat
         return Ok(false);
     };
     let Some(obj) = val.as_object() else {
-        return Err(NEEDS_HOST);
+        return Err("invalid_bot_state");
     };
 
     let map_has_non_empty_array = |key: &str| -> bool {
@@ -2037,6 +2079,51 @@ mod tests {
             background_with_tz(p.path(), &settings, NOW, &utc_tz()),
             Ok(Some(NOW + 90_000))
         );
+    }
+
+    #[test]
+    fn native_quota_reset_coexists_with_reminders_and_never_replays_an_attempt() {
+        let p = TempProfile::new("native-limit");
+        let set_sessions = |reset| {
+            p.write_json("state/sessions.json", &json!({
+            "version":1, "sessions":[
+                {"id":"active","agentId":"codex","origin":"user","manualContinue":true,
+                 "lastTurn":{"reason":"failed","failureReason":"usage_limit","continuesAt":reset}},
+                {"id":"stopped","agentId":"codex","lastTurn":{"reason":"limit","continuesAt":1}},
+                {"id":"archived","archivedAt":1},
+                {"id":"child","parentId":"archived","lastTurn":{"reason":"limit","continuesAt":1}},
+                {"id":"background","origin":"routine","lastTurn":{"reason":"limit","continuesAt":1}}
+            ]
+        }))
+        };
+        set_sessions(NOW);
+        p.write_json("state/reminders.json", &json!({"version":1,"reminders":[
+            {"id":"r-1","sessionId":"active","status":"pending","at":NOW+60_000,"setAt":NOW-1000}
+        ]}));
+        let raw = json!({"atLimit":{"codex":{"mode":"stop","to":[]}}});
+        let inspect = |now| standalone_deadlines(p.path(), &raw, now, false, false, None).unwrap();
+        let mut wake = inspect(NOW);
+        assert!(!wake.host_due(NOW + 30_000));
+        assert_eq!(wake.next(), Some(NOW + 30_000));
+        assert_eq!(wake.due_continuations(NOW + 29_999).count(), 0);
+        let mut busy = inspect(NOW + 30_000);
+        busy.defer_busy(NOW + 30_000, |id| id == "active");
+        assert_eq!(busy.next(), Some(NOW + 60_000));
+        assert_eq!(busy.due_continuations(NOW + 59_999).count(), 0);
+        let mut attempted = HashMap::new();
+        for (id, at) in wake.due_continuations(NOW + 30_000) {
+            assert_eq!(id, "active");
+            attempted.insert(id.to_owned(), at);
+        }
+        wake.exclude_attempted(&mut attempted);
+        assert_eq!(wake.next(), Some(NOW + 60_000));
+        wake = inspect(NOW + 32_000);
+        wake.exclude_attempted(&mut attempted);
+        assert_eq!(wake.next(), Some(NOW + 60_000));
+        set_sessions(NOW + 15_000);
+        wake = inspect(NOW + 32_000);
+        wake.exclude_attempted(&mut attempted);
+        assert_eq!(wake.next(), Some(NOW + 45_000));
     }
 
     #[test]
@@ -2453,13 +2540,30 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_and_invalid_stored_timezones_delegate_to_host() {
+    fn fixed_offsets_are_native_and_invalid_timezones_are_rejected() {
         let p = TempProfile::new("tz-delegate");
 
+        let schedule = |zone: &str| {
+            json!({
+                "version":1, "routines":[{
+                    "id":"r-000000000040", "enabled":true, "checkedThrough":NOW,
+                    "trigger":{"kind":"schedule","schedule":{
+                        "kind":"weekly", "days":[1], "time":"09:00", "timeZone":zone
+                    }}
+                }]
+            })
+        };
+        p.write_json("state/routines.json", &schedule("Asia/Shanghai"));
+        let expected = background_with_tz(p.path(), &json!({}), NOW, &utc_tz())
+            .unwrap()
+            .unwrap();
+        p.write_json("state/routines.json", &schedule("+08:00"));
+        assert_eq!(
+            background_with_tz(p.path(), &json!({}), NOW, &utc_tz()),
+            Ok(Some(expected))
+        );
+
         for bad_schedule in [
-            // ECMA-402 numeric offset accepted by Node Intl -> real fallback to Node.
-            json!({ "kind": "weekly", "days": [1], "time": "09:00", "timeZone": "+08:00" }),
-            // Invalid timezone strings on disk -> fail closed so Node handles corrupt-file recovery.
             json!({ "kind": "weekly", "days": [1], "time": "09:00", "timeZone": "local" }),
             json!({ "kind": "weekly", "days": [1], "time": "09:00", "timeZone": "Mars/Olympus" }),
             json!({ "kind": "weekly", "days": [1], "time": "09:00", "timeZone": "Etc/Unknown" }),
@@ -2484,12 +2588,12 @@ mod tests {
             );
             assert_eq!(
                 background_with_tz(p.path(), &json!({}), NOW, &utc_tz()),
-                Err(NEEDS_HOST),
-                "expected needs_host for {bad_schedule}"
+                Err("invalid_schedule"),
+                "invalid stored schedule: {bad_schedule}"
             );
         }
 
-        // sessions-unreadable.json also fails closed to Node.
+        // Do not schedule continuations while the session index is quarantined.
         p.write_json(
             "state/routines.json",
             &json!({ "version": 1, "routines": [] }),
@@ -2497,7 +2601,7 @@ mod tests {
         p.write("state/sessions-unreadable.json", "{}");
         assert_eq!(
             background_with_tz(p.path(), &json!({}), NOW, &utc_tz()),
-            Err(NEEDS_HOST)
+            Err("recovery_required")
         );
     }
 
@@ -2715,7 +2819,7 @@ mod tests {
         let p = TempProfile::new("fail-closed");
         assert_eq!(
             background_with_tz(p.path(), &json!([1, 2, 3]), NOW, &utc_tz()),
-            Err(NEEDS_HOST)
+            Err("invalid_settings")
         );
         assert_eq!(
             background_with_tz(
@@ -2724,10 +2828,10 @@ mod tests {
                 NOW,
                 &utc_tz()
             ),
-            Err(NEEDS_HOST)
+            Err("invalid_settings")
         );
 
-        // Signed-in account with sealed desktop-preferences.json -> Err("needs_host").
+        // Only the account service can open a sealed sync grant.
         p.write_json(
             "remote/account.json",
             &json!({
@@ -2746,7 +2850,7 @@ mod tests {
         );
         assert_eq!(
             background_with_tz(p.path(), &json!({ "version": 1 }), NOW, &utc_tz()),
-            Err(NEEDS_HOST)
+            Err("sync_grant_unavailable")
         );
 
         // With cloud disabled (and no backend-*.json), official sync grant does not wake.

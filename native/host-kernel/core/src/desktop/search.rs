@@ -197,6 +197,12 @@ impl Search {
         self.archives.has_active_grants()
     }
 
+    /// Returns whether `data` targets an active search-issued archive grant or revision rather
+    /// than the Settings archived library.
+    pub fn owns_archive_request(&self, data: &Value) -> bool {
+        self.archives.owns_request(data)
+    }
+
     /// Exports bounded, read-only archive search grants and active pagination cursor for a
     /// Rust -> Node sidecar handoff (`Resume.searchArchives`).
     ///
@@ -251,8 +257,7 @@ impl Search {
     /// - `action: "sessionFind"` prioritizes indexing only the bound session first so in-session
     ///   find answers immediately without blocking on unrelated sessions.
     /// - `action: "search"` creates/recovers and reconciles `state/search-5.db` (with FTS5
-    ///   trigram indexing and triggers) before querying, never returning `Err("needs_host")`
-    ///   after any disk mutation.
+    ///   trigram indexing and triggers) before querying.
     /// - Already-current indexes, `sessionOutline`, and `resources` remain strictly read-only
     ///   with zero sidecars written.
     pub fn service_owned(
@@ -385,7 +390,7 @@ impl Search {
 ///
 /// Requests with `includeArchived: true` require stateful read-only archive grants so clicked
 /// archive hits can be opened safely without exposing raw session IDs; stateless calls fail
-/// closed with `Err("needs_host")` on `includeArchived: true`.
+/// closed with `Err("operation_restricted")` on `includeArchived: true`.
 pub fn service(
     profile: &Path,
     data: &Value,

@@ -12,12 +12,23 @@ fn local_browser_consent_requires_an_explicit_bound_choice() {
             {"id":"decline","name":"Decline","kind":"reject_once"}
         ]}
     });
-    let project = |entry: &Value| map_pending_permission_tool(
-        "session", "entry", "anchor", entry.as_object().unwrap(), "other",
-        "Open link from provider", &[], &[]
-    );
+    let project = |entry: &Value| {
+        map_pending_permission_tool(
+            "session",
+            "entry",
+            "anchor",
+            entry.as_object().unwrap(),
+            "other",
+            "Open link from provider",
+            &[],
+            &[],
+        )
+    };
     let card = project(&entry).unwrap();
-    assert_eq!(card["authorization"], json!({"server":"provider","origin":"https://example.test","canOpen":true}));
+    assert_eq!(
+        card["authorization"],
+        json!({"server":"provider","origin":"https://example.test","canOpen":true})
+    );
     assert!(card.get("quickActions").is_none());
     assert_eq!(card["binding"].as_str().unwrap().len(), 64);
     entry["description"] = json!("https://example.test/?secret");
@@ -794,7 +805,7 @@ fn cancellation_before_reply_and_failure_notices_set_expected_wire_state() {
 }
 
 #[test]
-fn validation_failures_never_return_needs_host_or_corrupt_state() {
+fn validation_failures_reject_atomically_without_corrupting_state() {
     let mut bad_epoch = Projection::new("sess-1", 0, 0, 0, false);
     assert_eq!(bad_epoch.apply(vec![], true), Err("invalid_request"));
 
@@ -852,4 +863,145 @@ fn validation_failures_never_return_needs_host_or_corrupt_state() {
         .unwrap();
     assert_eq!(next["append"]["baseBytes"], 2);
     assert_eq!(next["append"]["text"], "!");
+}
+
+#[test]
+fn reattach_preserves_pending_approval_and_reports_distinct_errors_atomically() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let state = root.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+
+    std::fs::write(
+        state.join("sessions.json"),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "sessions": [{
+                "id": "sess-live-reattach",
+                "agentId": "claude-code",
+                "acpSessionId": "acp-live",
+                "projectPath": "C:/repo",
+                "title": "Live session",
+                "createdAt": 1_700_000_000_000i64,
+                "updatedAt": 1_700_000_010_000i64,
+                "parentId": null,
+                "origin": "user"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let conn = rusqlite::Connection::open(state.join("threads.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE threads (
+            session_id TEXT PRIMARY KEY,
+            agent_id TEXT NOT NULL,
+            acp_session_id TEXT NOT NULL,
+            session_json TEXT NOT NULL,
+            next_pos INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        ) STRICT;
+        CREATE TABLE entries (
+            session_id TEXT NOT NULL,
+            pos INTEGER NOT NULL,
+            turn INTEGER NOT NULL,
+            entry_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            json TEXT NOT NULL,
+            PRIMARY KEY (session_id, pos)
+        ) STRICT, WITHOUT ROWID;",
+    )
+    .unwrap();
+    let stored = json!({
+        "title": null,
+        "config": [],
+        "commands": [],
+        "usage": null,
+        "subagent": null,
+        "context": null,
+        "sideChat": null,
+        "speed": null,
+        "lastRequest": null,
+        "turnCache": null
+    });
+    conn.execute(
+        "INSERT INTO threads (session_id, agent_id, acp_session_id, session_json, next_pos, updated_at)
+         VALUES ('sess-live-reattach', 'claude-code', 'acp-live', ?1, 1, 1700000010000)",
+        rusqlite::params![stored.to_string()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO entries (session_id, pos, turn, entry_id, kind, json)
+         VALUES ('sess-live-reattach', 0, 0, 'e:0', 'user', ?1)",
+        rusqlite::params![
+            json!({
+                "kind": "user",
+                "id": "e:0",
+                "content": [{ "type": "text", "text": "Settled prefix" }]
+            })
+            .to_string()
+        ],
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut proj = Projection::new("sess-live-reattach", 2, 3, 1, false);
+    let perm_frame = proj
+        .apply(
+            vec![json!({
+                "kind": "tool",
+                "id": "e:live-perm",
+                "title": "Run command",
+                "toolKind": "execute",
+                "status": "pending",
+                "content": [],
+                "locations": [],
+                "permission": {
+                    "requestId": "req-live-1",
+                    "options": [
+                        { "id": "allow", "name": "Allow once", "kind": "allow_once" },
+                        { "id": "deny", "name": "Deny", "kind": "reject_once" }
+                    ]
+                },
+                "permissionResult": null,
+            })],
+            true,
+        )
+        .unwrap()
+        .unwrap();
+    let binding = perm_frame["messages"][0]["binding"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(proj.permits("e:live-perm", "req-live-1", &binding, "allow"));
+
+    // Distinct errors on invalid args, restricted paths, and stale state leave projection intact.
+    assert_eq!(proj.reattach(&root, 4, 5, -1, None), Err("invalid_request"));
+    assert_eq!(
+        proj.reattach(&root, 4, 5, 1, Some(2)),
+        Err("invalid_request")
+    );
+    assert_eq!(
+        proj.reattach(&root.join("..").join("escape"), 4, 5, 1, None),
+        Err("restricted_path")
+    );
+    std::fs::write(root.join("update-resume.json"), b"{}").unwrap();
+    assert_eq!(proj.reattach(&root, 4, 5, 1, None), Err("stale_state"));
+    let _ = std::fs::remove_file(root.join("update-resume.json"));
+    assert!(proj.permits("e:live-perm", "req-live-1", &binding, "allow"));
+
+    // Valid reattach merges settled prefix and live pending approval with awaiting_permission.
+    let reattached = proj.reattach(&root, 4, 5, 1, None).expect("reattach ok");
+    let frame = &reattached.frames[0];
+    assert_eq!(frame["id"], 4);
+    assert_eq!(frame["epoch"], 5);
+    assert_eq!(frame["running"], true);
+    assert_eq!(frame["info"]["status"], "awaiting_permission");
+    let msgs = frame["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0]["text"], "Settled prefix");
+    assert_eq!(msgs[1]["kind"], "permission");
+    assert_eq!(msgs[1]["binding"], binding);
+    assert!(proj.permits("e:live-perm", "req-live-1", &binding, "allow"));
 }

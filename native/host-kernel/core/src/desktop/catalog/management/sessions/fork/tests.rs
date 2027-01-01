@@ -637,7 +637,7 @@ fn fork_rollback_guard_cleans_multi_repo_checkout_on_save_conflict_and_protects_
         &wt_svc,
         4_000,
     );
-    // Must return terminal `conflict` (never `needs_host`), with full worktree + thread rollback.
+    // Must return terminal `conflict`, with full worktree + thread rollback.
     assert_eq!(res, Err("conflict"));
     assert_eq!(
         run_git(&repo_a, &["worktree", "list", "--porcelain"]),
@@ -755,13 +755,13 @@ fn fork_preserves_provider_semantics_and_refuses_unrelated_or_unsafe_sessions() 
 
     let wt_list_before = run_git(&repo, &["worktree", "list", "--porcelain"]);
 
-    // Upstream session with acpSessionId defers to Node without creating any worktree.
+    // Upstream session with missing thread row fails closed without creating any worktree.
     assert_eq!(
         fx.fork(
             json!({"action": "fork", "handle": "h-src-up", "worktree": "new"}),
             5_001,
         ),
-        Err(HOST)
+        Err("conflict")
     );
     assert_eq!(
         run_git(&repo, &["worktree", "list", "--porcelain"]),
@@ -775,7 +775,7 @@ fn fork_preserves_provider_semantics_and_refuses_unrelated_or_unsafe_sessions() 
     );
     assert_eq!(
         fx.fork(json!({"action": "fork", "handle": "h-src-bot"}), 5_003),
-        Err(HOST)
+        Err(RESTRICTED)
     );
     assert_eq!(
         fx.fork(
@@ -792,7 +792,7 @@ fn fork_preserves_provider_semantics_and_refuses_unrelated_or_unsafe_sessions() 
         Err(RESTRICTED)
     );
 
-    // Non-Antigravity session with non-empty stored history and empty acpSessionId defers to Node.
+    // Non-Antigravity session with non-empty stored history and empty acpSessionId forks via carried takeover.
     let conn = rusqlite::Connection::open(fx.profile.join("state/threads.db")).unwrap();
     conn.execute(
         "INSERT INTO threads (session_id, agent_id, acp_session_id, session_json, next_pos, updated_at) \
@@ -807,12 +807,16 @@ fn fork_preserves_provider_semantics_and_refuses_unrelated_or_unsafe_sessions() 
     )
     .unwrap();
     drop(conn);
-    assert_eq!(
-        fx.fork(json!({"action": "fork", "handle": "h-src-plain"}), 5_006),
-        Err(HOST)
-    );
+    let forked_plain = fx
+        .fork(json!({"action": "fork", "handle": "h-src-plain"}), 5_006)
+        .expect("non-empty local codex session forks via carried takeover");
+    let plain_fork_id = forked_plain["session"]["id"].as_str().unwrap();
+    let plain_stored = fx.read_json("state/sessions.json");
+    let plain_row = find_persisted_session(&plain_stored, plain_fork_id);
+    assert_eq!(plain_row["acpSessionId"], "");
+    assert!(plain_row["carry"]["entryId"].is_string());
 
-    // Disabled agent in settings.json or forkSession: false in agents.json defers cleanly.
+    // Disabled agent in settings.json or forkSession: false in agents.json returns agent_unavailable.
     fx.write_json(
         "settings.json",
         &json!({"version": 1, "disabledAgents": ["codex"]}),
@@ -822,7 +826,7 @@ fn fork_preserves_provider_semantics_and_refuses_unrelated_or_unsafe_sessions() 
             json!({"action": "fork", "handle": "h-src-prov", "worktree": "new"}),
             5_007,
         ),
-        Err(HOST)
+        Err("agent_unavailable")
     );
     assert_eq!(
         run_git(&repo, &["worktree", "list", "--porcelain"]),
@@ -842,11 +846,11 @@ fn fork_preserves_provider_semantics_and_refuses_unrelated_or_unsafe_sessions() 
             json!({"action": "fork", "handle": "h-src-prov", "worktree": "new"}),
             5_008,
         ),
-        Err(HOST)
+        Err("agent_unavailable")
     );
     fs::remove_file(fx.profile.join("state/agents.json")).unwrap();
 
-    // Orphan threads.db-wal without threads.db delegates before creating DB or worktree.
+    // Orphan threads.db-wal without threads.db fails before creating DB or worktree.
     fs::remove_file(fx.profile.join("state/threads.db")).unwrap();
     fs::write(fx.profile.join("state/threads.db-wal"), b"orphan").unwrap();
     assert_eq!(
@@ -854,7 +858,7 @@ fn fork_preserves_provider_semantics_and_refuses_unrelated_or_unsafe_sessions() 
             json!({"action": "fork", "handle": "h-src-prov", "worktree": "new"}),
             5_009,
         ),
-        Err(HOST)
+        Err("host_start_failed")
     );
     assert!(!fx.profile.join("state/threads.db").exists());
     assert_eq!(
@@ -863,7 +867,7 @@ fn fork_preserves_provider_semantics_and_refuses_unrelated_or_unsafe_sessions() 
     );
     fs::remove_file(fx.profile.join("state/threads.db-wal")).unwrap();
 
-    // Unsafe Git repository (`include.path`) delegates with `needs_host` before any side effect,
+    // Unsafe Git repository (`include.path`) fails with operation_restricted before any side effect,
     // even when threads.db does not exist yet.
     run_git(
         &repo,
@@ -874,11 +878,11 @@ fn fork_preserves_provider_semantics_and_refuses_unrelated_or_unsafe_sessions() 
             json!({"action": "fork", "handle": "h-src-prov", "worktree": "new"}),
             5_010,
         ),
-        Err(HOST)
+        Err(RESTRICTED)
     );
     assert!(
         !fx.profile.join("state/threads.db").exists(),
-        "must not create threads.db before delegating unsafe repo"
+        "must not create threads.db before rejecting unsafe repo"
     );
     assert_eq!(
         run_git(&repo, &["worktree", "list", "--porcelain"]),
@@ -1174,22 +1178,21 @@ fn fork_to_earlier_multi_agent_populated_session_with_new_and_same_worktree() {
         path_key(&src_wt.to_string_lossy(), HOST_IS_WINDOWS)
     );
 
-    // 3. Post-takeover replies (`m:codex-1`, `m:codex-2`) and whole-session fork must defer to Node
-    // without creating any worktree or dropping Codex linkage.
+    // 3. Post-takeover replies (`m:codex-1`, `m:codex-2`) and whole-session fork require a live agent.
     let wt_list_before = run_git(&repo, &["worktree", "list", "--porcelain"]);
     for req in [
         json!({"action": "fork", "handle": "h-src-ma", "anchor": message_anchor("src-ma", "m:codex-1")}),
         json!({"action": "fork", "handle": "h-src-ma", "anchor": message_anchor("src-ma", "m:codex-2")}),
         json!({"action": "fork", "handle": "h-src-ma"}),
     ] {
-        assert_eq!(fx.fork(req, 6_002), Err(HOST));
+        assert_eq!(fx.fork(req, 6_002), Err("agent_unavailable"));
     }
     assert_eq!(
         run_git(&repo, &["worktree", "list", "--porcelain"]),
         wt_list_before
     );
 
-    // 4. Disabled target writer in settings.json defers cleanly before creating any worktree.
+    // 4. Disabled target writer in settings.json fails before creating any worktree.
     fx.write_json(
         "settings.json",
         &json!({"version": 1, "disabledAgents": ["claude-code"]}),
@@ -1199,7 +1202,7 @@ fn fork_to_earlier_multi_agent_populated_session_with_new_and_same_worktree() {
             json!({"action": "fork", "handle": "h-src-ma", "anchor": anchor_a1}),
             6_003,
         ),
-        Err(HOST)
+        Err("agent_unavailable")
     );
     assert_eq!(
         run_git(&repo, &["worktree", "list", "--porcelain"]),
@@ -1337,17 +1340,17 @@ fn fork_to_earlier_same_agent_before_takeover_and_recovered_carry_filters_earlie
         json!([{"agentId": "claude-code", "acpSessionId": "", "endedAt": "e:3"}])
     );
 
-    // 3. Post-boundary latest reply (`e:8`) defers to Node.
+    // 3. Post-boundary latest reply (`e:8`) requires live agent fork.
     assert_eq!(
         fx.fork(
             json!({"action": "fork", "handle": "h-src-rt", "anchor": message_anchor("src-rt", "e:8")}),
             7_002,
         ),
-        Err(HOST)
+        Err("agent_unavailable")
     );
 
     // 4. Session with `__recovered__` carry forks at its latest reply via `forkToEarlier`,
-    // while whole-session fork without anchor still defers.
+    // while whole-session fork without anchor requires a live agent.
     let frec = fx
         .fork(
             json!({"action": "fork", "handle": "h-src-rec", "anchor": message_anchor("src-rec", "e:2")}),
@@ -1357,7 +1360,7 @@ fn fork_to_earlier_same_agent_before_takeover_and_recovered_carry_filters_earlie
     assert_eq!(frec["session"]["agentId"], "codex");
     assert_eq!(
         fx.fork(json!({"action": "fork", "handle": "h-src-rec"}), 7_004),
-        Err(HOST)
+        Err("agent_unavailable")
     );
 }
 
@@ -1466,13 +1469,13 @@ fn fork_antigravity_populated_carried_routes_worktree_branch_recovery_and_native
 
     let wt_list_before = run_git(&repo, &["worktree", "list", "--porcelain"]);
 
-    // 1. Without `agents.json` confirming `forkSession: true`, upstream Antigravity defers.
+    // 1. Without `agents.json` confirming `forkSession: true`, upstream Antigravity returns agent_unavailable.
     assert_eq!(
         fx.fork(
             json!({"action": "fork", "handle": "h-src-agy", "anchor": message_anchor("src-agy", "e:2")}),
             8_000,
         ),
-        Err(HOST)
+        Err("agent_unavailable")
     );
     assert_eq!(
         run_git(&repo, &["worktree", "list", "--porcelain"]),
@@ -1480,8 +1483,8 @@ fn fork_antigravity_populated_carried_routes_worktree_branch_recovery_and_native
     );
 
     // 2. With `forkSession: true, forkAtMessage: true`:
-    //    - `m:agy-2` (has messageId) defers for native `session/fork` with ForkPoint.
-    //    - `m:agy-4` (latest reply) defers for native whole-session `session/fork`.
+    //    - `m:agy-2` (has messageId) requires live `session/fork` with ForkPoint.
+    //    - `m:agy-4` (latest reply) requires live whole-session `session/fork`.
     //    - `worktree: "same"` on `removed: "worktree"` returns `operation_restricted`.
     //    - `e:2` (no messageId) forks locally via carried context and cuts a fresh worktree
     //      from the kept branch `refs/heads/kettu/agy-src`.
@@ -1501,14 +1504,14 @@ fn fork_antigravity_populated_carried_routes_worktree_branch_recovery_and_native
             json!({"action": "fork", "handle": "h-src-agy", "anchor": message_anchor("src-agy", "m:agy-2")}),
             8_001,
         ),
-        Err(HOST)
+        Err("agent_unavailable")
     );
     assert_eq!(
         fx.fork(
             json!({"action": "fork", "handle": "h-src-agy", "anchor": message_anchor("src-agy", "m:agy-4")}),
             8_002,
         ),
-        Err(HOST)
+        Err("agent_unavailable")
     );
     assert_eq!(
         fx.fork(
@@ -1517,13 +1520,13 @@ fn fork_antigravity_populated_carried_routes_worktree_branch_recovery_and_native
         ),
         Err(RESTRICTED)
     );
-    // Drawing referencing `generated-images` defers before creating any worktree.
+    // Drawing referencing `generated-images` fails with operation_restricted before creating any worktree.
     assert_eq!(
         fx.fork(
             json!({"action": "fork", "handle": "h-src-agy", "anchor": message_anchor("src-agy", "e:6")}),
             8_004,
         ),
-        Err(HOST)
+        Err(RESTRICTED)
     );
     assert_eq!(
         run_git(&repo, &["worktree", "list", "--porcelain"]),
@@ -1581,13 +1584,13 @@ fn fork_antigravity_populated_carried_routes_worktree_branch_recovery_and_native
     assert_eq!(f_m2["session"]["title"], "Agy Chat（副本）");
     let f_m2_id = f_m2["session"]["id"].as_str().unwrap().to_owned();
 
-    // Latest reply still defers to native whole-session fork even when forkAtMessage is false.
+    // Latest reply still requires live whole-session fork even when forkAtMessage is false.
     assert_eq!(
         fx.fork(
             json!({"action": "fork", "handle": "h-src-agy", "anchor": message_anchor("src-agy", "m:agy-4")}),
             8_007,
         ),
-        Err(HOST)
+        Err("agent_unavailable")
     );
 
     // Re-fork the pending carried fork without anchor (using `same` after clearing pending).
@@ -1624,5 +1627,44 @@ fn fork_antigravity_populated_carried_routes_worktree_branch_recovery_and_native
     assert_eq!(
         refork_thread.session_json["config"][0]["value"],
         "gemini-4-hydrogen"
+    );
+}
+
+#[test]
+fn fork_handles_missing_threads_data_cleanly() {
+    let mut fx = ForkFixture::new();
+    let (repo, _) = fx.init_repo("missing-threads-repo");
+    fx.write_projects(json!([make_project(&repo, "MissingThreadsRepo")]));
+
+    let local_empty = make_session("src-empty", "antigravity", &repo, "Empty Local", None);
+    let mut upstream_missing = make_session("src-up", "antigravity", &repo, "Upstream", None);
+    upstream_missing["acpSessionId"] = json!("acp-missing-thread");
+    fx.write_sessions(json!([local_empty, upstream_missing]));
+
+    assert!(!fx.profile.join("state/threads.db").exists());
+
+    // 1. Forking an empty local session without threads.db succeeds cleanly.
+    let forked = fx
+        .fork(json!({"action": "fork", "handle": "h-src-empty"}), 9_000)
+        .expect("empty local fork without threads.db");
+    assert_eq!(forked["session"]["title"], "Empty Local (fork)");
+
+    // 2. Requesting an anchor when thread entries are missing returns invalid_entry.
+    assert_eq!(
+        fx.fork(
+            json!({
+                "action": "fork",
+                "handle": "h-src-empty",
+                "anchor": message_anchor("src-empty", "e:1"),
+            }),
+            9_001,
+        ),
+        Err("invalid_entry")
+    );
+
+    // 3. Forking an upstream session with missing thread row returns conflict.
+    assert_eq!(
+        fx.fork(json!({"action": "fork", "handle": "h-src-up"}), 9_002),
+        Err("conflict")
     );
 }

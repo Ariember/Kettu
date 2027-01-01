@@ -1,27 +1,26 @@
 //! Native cold desktop catalog reader for `v: 1, op: "catalog"` frames.
 //!
-//! Reads authoritative persisted host state on a dedicated non-UI thread without
-//! starting Node.js, matching `LiveClient.start()`, `ProjectDirectory.catalog()`,
-//! `SessionDirectory.catalog()`, `Projects.list()`, and `SessionManager.list({ excludeArchived: true })`.
+//! Reads authoritative persisted host state on a dedicated non-UI thread matching
+//! `LiveClient.start()`, `ProjectDirectory.catalog()`, `SessionDirectory.catalog()`,
+//! `Projects.list()`, and `SessionManager.list({ excludeArchived: true })`.
 //!
 //! Expected files under `profile` (all untrusted; symlinks/junctions are refused):
-//! - `<profile>/update-resume.json` (delegates to Node if present)
+//! - `<profile>/update-resume.json` (optional; validated read-only if present)
 //! - `<profile>/settings.json` (optional; `general.scratchRoot`, `general.scratchSessionSubdirs`)
-//! - `<profile>/state/project-move` (delegates to Node if present)
-//! - `<profile>/state/project-move-request.json` (delegates to Node if present)
-//! - `<profile>/state/projects.json` (optional; schema `version: 1`)
-//! - `<profile>/state/sessions.json` (optional; schema `version: 1`)
-//! - `<profile>/state/sessions-unreadable.json` (delegates to Node if present)
-//! - `<profile>/state/running-sessions.json` (optional; `version: 1`, delegates if non-empty)
+//! - `<profile>/state/project-move` (returns `conflict` while a move is in flight)
+//! - `<profile>/state/project-move-request.json` (returns `conflict` while a move is in flight)
+//! - `<profile>/state/projects.json` (optional; schema `version: 1`, duplicate paths normalized)
+//! - `<profile>/state/sessions.json` (optional; schema `version: 1`, corrupt rows quarantined)
+//! - `<profile>/state/sessions-unreadable.json` (optional; `version: 1` quarantine sidecar)
+//! - `<profile>/state/running-sessions.json` (optional; `version: 1`)
 //! - `<profile>/state/folder-questions.json` (optional; `version: 1`)
 //! - `<profile>/state/workflow-suggestions.json` (optional; `version: 1`)
 //! - `<profile>/state/agent-inbox.json` (optional; `version: 1`, muted senders)
 //! - `<profile>/state/threads.db` and `-wal`/`-shm`/`-journal` sidecars (optional; SQLite
-//!   read-only, bounded, never created, `PRAGMA user_version == 20`, checked against `sessions.json`)
+//!   read-only, bounded, never created, `PRAGMA user_version` in `1..=20`, checked against `sessions.json`)
 //!
-//! Any unsupported schema, pending migration, interrupted/unsettled state, corrupt data,
-//! or cross-file inconsistency returns `Err("needs_host")` or `Err("host_start_failed")`
-//! so the supervisor delegates to the full Node host rather than fabricating catalog state.
+//! Structural or symlink safety failures return `Err("host_start_failed")`, active project-move
+//! conflicts return `Err("conflict")`, and corrupt or newer-schema state returns `Err("request_failed")`.
 
 pub mod management;
 
@@ -52,7 +51,11 @@ const FOLDER_QUESTIONS_VERSION: u64 = 1;
 const WORKFLOW_SUGGESTIONS_VERSION: u64 = 1;
 const AGENT_INBOX_VERSION: u64 = 1;
 const SETTINGS_VERSION: u64 = 1;
+const UNREADABLE_VERSION: u64 = 1;
+const PROJECT_MCP_CURRENT_VERSION: u64 = 3;
+const PROJECT_HOOKS_CURRENT_VERSION: u64 = 2;
 const THREAD_DB_SCHEMA_VERSION: i64 = 20;
+const BOT_WORKSPACE_ADDED_FOR_MS: f64 = 60_000.0;
 
 const MAX_SAFE_INT: u64 = 9_007_199_254_740_991; // 2^53 - 1
 const MAX_PROJECTS: usize = 4_096;
@@ -80,9 +83,7 @@ const HOUR_MS: u64 = 60 * MINUTE_MS;
 /// Builds a cold `v: 1, op: "catalog"` frame directly from validated persisted profile files.
 ///
 /// Returns an empty catalog for genuine empty profiles (even when `state/` or `threads.db` is
-/// absent). Returns `Err("needs_host")` when migration, recovery, interrupted-session
-/// reconciliation, or unknown schemas require the full Node host, and `Err("host_start_failed")`
-/// when the profile path or internal state entries fail structural or symlink safety checks.
+/// absent). Corrupt individual session rows are quarantined rather than accepted or erased.
 pub fn catalog(profile: &Path) -> Result<Value, &'static str> {
     catalog_for_platform(profile, HOST_IS_WINDOWS)
 }
@@ -93,9 +94,11 @@ fn catalog_for_platform(profile: &Path, is_windows: bool) -> Result<Value, &'sta
         return Ok(empty_catalog_frame());
     }
 
-    // Pending update-resume requires atomic Node consumption and interrupted reconciliation.
-    if probe_rel_entry(profile, &["update-resume.json"])?.is_some() {
-        return Err("needs_host");
+    // Refuse symlinked or non-regular update-resume sidecars without deleting them on read.
+    if let Some((_, meta)) = probe_rel_entry(profile, &["update-resume.json"])?
+        && !meta.is_file()
+    {
+        return Err("host_start_failed");
     }
 
     let scratch_settings = load_scratch_settings(profile)?;
@@ -108,18 +111,18 @@ fn catalog_for_platform(profile: &Path, is_windows: bool) -> Result<Value, &'sta
         return Err("host_start_failed");
     }
 
-    // Pending project folder move or unreadable-entries sidecar must be settled by Node.
+    // An active or interrupted project folder move must settle before reading moved indices.
     if probe_rel_entry(profile, &["state", "project-move"])?.is_some()
         || probe_rel_entry(profile, &["state", "project-move-request.json"])?.is_some()
-        || probe_rel_entry(profile, &["state", "sessions-unreadable.json"])?.is_some()
     {
-        return Err("needs_host");
+        return Err("conflict");
     }
 
-    check_running_sessions_file(profile)?;
+    check_running_sessions_valid(profile)?;
     check_folder_questions_file(profile)?;
     let waiting_suggestions = load_waiting_suggestions(profile)?;
     let muted_senders = load_muted_senders(profile)?;
+    let quarantined = load_unreadable_sessions(profile)?;
 
     let projects_file = match read_safe_json(
         profile,
@@ -130,49 +133,43 @@ fn catalog_for_platform(profile: &Path, is_windows: bool) -> Result<Value, &'sta
         None => ParsedProjectsFile::default(),
     };
 
-    // Delegate if bot workspace auto-cleanup has not run yet and bots/ exists with matching entries.
-    if !projects_file.bot_workspaces_sorted && !projects_file.projects.is_empty() {
-        if let Some((bots_path, bots_meta)) = probe_rel_entry(profile, &["bots"])? {
-            if bots_meta.is_dir() {
-                let bots_roots = resolve_root_variants(&bots_path, is_windows);
-                if projects_file.projects.iter().any(|p| {
-                    bots_roots
-                        .iter()
-                        .any(|root| is_in_bots_root(&p.path, root, is_windows))
-                }) {
-                    return Err("needs_host");
-                }
-            }
-        }
-    }
-
-    let (sessions_present, sessions_list) = match read_safe_json(
+    let (sessions_present, parsed_sessions) = match read_safe_json(
         profile,
         &["state", "sessions.json"],
         MAX_SESSIONS_JSON_BYTES,
     )? {
-        Some(raw) => (true, parse_sessions_file(&raw)?),
-        None => (false, Vec::new()),
+        Some(raw) => (
+            true,
+            parse_sessions_with_quarantine(&raw, &quarantined.entries)?,
+        ),
+        None => (false, ParsedSessions::default()),
     };
+    let sessions_list = parsed_sessions.records;
 
     let mut sessions_by_id: HashMap<&str, &SessionRecord> =
         HashMap::with_capacity(sessions_list.len());
     for record in &sessions_list {
-        if sessions_by_id.insert(record.id.as_str(), record).is_some() {
-            return Err("needs_host");
-        }
+        sessions_by_id.entry(record.id.as_str()).or_insert(record);
     }
 
     validate_threads_db(profile, sessions_present, &sessions_by_id)?;
 
+    // Mirror dropAddedWorkspaces: omit unused bot workspace projects auto-added for bot work.
+    let visible_projects = filter_auto_added_bot_workspaces(
+        profile,
+        &projects_file,
+        &sessions_list,
+        &sessions_by_id,
+        is_windows,
+    )?;
+
     let mut handles = HandleMint::new();
-    let projected_projects =
-        build_projects_catalog(&projects_file.projects, is_windows, &mut handles)?;
+    let projected_projects = build_projects_catalog(&visible_projects, is_windows, &mut handles)?;
 
     let scratch_ctx = ScratchContext::build(
         profile,
         &scratch_settings,
-        &projects_file.projects,
+        &visible_projects,
         &sessions_list,
         is_windows,
     );
@@ -193,6 +190,59 @@ fn catalog_for_platform(profile: &Path, is_windows: bool) -> Result<Value, &'sta
     frame.insert("projects".to_owned(), Value::Array(projected_projects));
     frame.insert("sessions".to_owned(), Value::Array(projected_sessions));
     Ok(Value::Object(frame))
+}
+
+fn filter_auto_added_bot_workspaces(
+    profile: &Path,
+    projects_file: &ParsedProjectsFile,
+    sessions: &[SessionRecord],
+    by_id: &HashMap<&str, &SessionRecord>,
+    is_windows: bool,
+) -> Result<Vec<ProjectRecord>, &'static str> {
+    if projects_file.bot_workspaces_sorted || projects_file.projects.is_empty() {
+        return Ok(projects_file.projects.clone());
+    }
+    let Some((bots_path, bots_meta)) = probe_rel_entry(profile, &["bots"])? else {
+        return Ok(projects_file.projects.clone());
+    };
+    if !bots_meta.is_dir() {
+        return Ok(projects_file.projects.clone());
+    }
+    let bots_roots = resolve_root_variants(&bots_path, is_windows);
+    let by_bot = |record: &SessionRecord| {
+        record
+            .started_by
+            .as_deref()
+            .and_then(|id| by_id.get(id))
+            .is_some_and(|starter| starter.bot_id.is_some())
+    };
+    let mut kept = Vec::with_capacity(projects_file.projects.len());
+    for project in &projects_file.projects {
+        let is_bot_ws = bots_roots
+            .iter()
+            .any(|root| is_exact_bot_workspace(&project.path, root, is_windows));
+        if is_bot_ws && !project.is_used {
+            let pkey = path_key(&project.path, is_windows);
+            let here: Vec<&SessionRecord> = sessions
+                .iter()
+                .filter(|r| path_key(&r.project_path, is_windows) == pkey)
+                .collect();
+            let theirs = here
+                .iter()
+                .any(|r| r.bot_id.is_none() && r.parent_id.is_none() && r.started_by.is_none());
+            let added_for = here.iter().any(|r| {
+                let after = (r.created_at as f64) - project.added_at;
+                by_bot(r)
+                    && r.bot_id.is_none()
+                    && (0.0..=BOT_WORKSPACE_ADDED_FOR_MS).contains(&after)
+            });
+            if added_for && !theirs {
+                continue;
+            }
+        }
+        kept.push(project.clone());
+    }
+    Ok(kept)
 }
 
 fn empty_catalog_frame() -> Value {
@@ -293,8 +343,8 @@ fn open_safe_regular_file(path: &Path, lstat_meta: &fs::Metadata) -> Result<File
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let file = opts.open(path).map_err(|_| "needs_host")?;
-    let opened_meta = file.metadata().map_err(|_| "needs_host")?;
+    let file = opts.open(path).map_err(|_| "request_failed")?;
+    let opened_meta = file.metadata().map_err(|_| "request_failed")?;
     if is_symlink_or_reparse(&opened_meta) || !opened_meta.is_file() {
         return Err("host_start_failed");
     }
@@ -320,18 +370,22 @@ fn read_safe_json(
         return Err("host_start_failed");
     }
     if meta.len() > max_bytes as u64 {
-        return Err("needs_host");
+        return Err("request_failed");
     }
     let file = open_safe_regular_file(&path, &meta)?;
     let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
     file.take((max_bytes as u64) + 1)
         .read_to_end(&mut buf)
-        .map_err(|_| "needs_host")?;
+        .map_err(|_| "request_failed")?;
     if buf.len() > max_bytes {
-        return Err("needs_host");
+        return Err("request_failed");
     }
-    let value: Value = serde_json::from_slice(&buf).map_err(|_| "needs_host")?;
+    let value: Value = serde_json::from_slice(&buf).map_err(|_| "request_failed")?;
     Ok(Some(value))
+}
+
+fn open_db_readonly(db_path: &Path) -> Result<rusqlite::Connection, &'static str> {
+    super::read_database(db_path).map_err(|_| "request_failed")
 }
 
 // -----------------------------------------------------------------------------
@@ -358,7 +412,7 @@ fn validate_threads_db(
 
     let Some((db_path, db_meta)) = db_entry else {
         if wal_entry.is_some() || shm_entry.is_some() || journal_entry.is_some() {
-            return Err("needs_host");
+            return Err("host_start_failed");
         }
         return Ok(());
     };
@@ -370,21 +424,34 @@ fn validate_threads_db(
     let _guard_file = open_safe_regular_file(&db_path, &db_meta)?;
     drop(_guard_file);
 
-    let conn = super::read_database(&db_path)?;
+    let conn = open_db_readonly(&db_path)?;
     conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))
-        .map_err(|_| "needs_host")?;
+        .map_err(|_| "request_failed")?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DQS_DDL, false)
-        .map_err(|_| "needs_host")?;
+        .map_err(|_| "request_failed")?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DQS_DML, false)
-        .map_err(|_| "needs_host")?;
+        .map_err(|_| "request_failed")?;
     conn.execute_batch("PRAGMA query_only = ON;")
-        .map_err(|_| "needs_host")?;
+        .map_err(|_| "request_failed")?;
 
     let user_version: i64 = conn
         .query_row("PRAGMA user_version", params![], |row| row.get(0))
-        .map_err(|_| "needs_host")?;
-    if user_version != THREAD_DB_SCHEMA_VERSION {
-        return Err("needs_host");
+        .map_err(|_| "request_failed")?;
+    if user_version < 0 || user_version > THREAD_DB_SCHEMA_VERSION {
+        return Err("request_failed");
+    }
+    if user_version == 0 {
+        let has_threads: i64 = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'threads')",
+                params![],
+                |row| row.get(0),
+            )
+            .map_err(|_| "request_failed")?;
+        if has_threads == 0 {
+            return Ok(());
+        }
+        return Err("request_failed");
     }
 
     let mut stmt = conn
@@ -392,21 +459,23 @@ fn validate_threads_db(
             "SELECT session_id, agent_id, acp_session_id, next_pos, updated_at \
              FROM threads LIMIT ?1",
         )
-        .map_err(|_| "needs_host")?;
+        .map_err(|_| "request_failed")?;
     let limit_i64 = (MAX_SESSIONS as i64).saturating_add(1);
-    let mut rows = stmt.query(params![limit_i64]).map_err(|_| "needs_host")?;
+    let mut rows = stmt
+        .query(params![limit_i64])
+        .map_err(|_| "request_failed")?;
 
     let mut count: usize = 0;
-    while let Some(row) = rows.next().map_err(|_| "needs_host")? {
+    while let Some(row) = rows.next().map_err(|_| "request_failed")? {
         count += 1;
         if count > MAX_SESSIONS {
-            return Err("needs_host");
+            return Err("request_failed");
         }
-        let session_id: String = row.get(0).map_err(|_| "needs_host")?;
-        let agent_id: String = row.get(1).map_err(|_| "needs_host")?;
-        let _acp_session_id: String = row.get(2).map_err(|_| "needs_host")?;
-        let next_pos: i64 = row.get(3).map_err(|_| "needs_host")?;
-        let updated_at: i64 = row.get(4).map_err(|_| "needs_host")?;
+        let session_id: String = row.get(0).map_err(|_| "request_failed")?;
+        let agent_id: String = row.get(1).map_err(|_| "request_failed")?;
+        let _acp_session_id: String = row.get(2).map_err(|_| "request_failed")?;
+        let next_pos: i64 = row.get(3).map_err(|_| "request_failed")?;
+        let updated_at: i64 = row.get(4).map_err(|_| "request_failed")?;
 
         if session_id.is_empty()
             || !is_agent_id(&agent_id)
@@ -414,11 +483,11 @@ fn validate_threads_db(
             || updated_at < 0
             || (updated_at as u64) > MAX_SAFE_INT
         {
-            return Err("needs_host");
+            return Err("request_failed");
         }
 
         if !sessions_present {
-            return Err("needs_host");
+            return Err("request_failed");
         }
 
         if let Some(record) = sessions_by_id.get(session_id.as_str()) {
@@ -426,7 +495,7 @@ fn validate_threads_db(
                 let takeover_matches = record.has_pending_carry
                     && record.earlier_agents.iter().any(|prev| prev == &agent_id);
                 if !takeover_matches {
-                    return Err("needs_host");
+                    return Err("request_failed");
                 }
             }
         }
@@ -492,7 +561,7 @@ pub(super) fn random_uuid_v4() -> Result<String, &'static str> {
 // -----------------------------------------------------------------------------
 
 fn require_object(value: &Value) -> Result<&Map<String, Value>, &'static str> {
-    value.as_object().ok_or("needs_host")
+    value.as_object().ok_or("request_failed")
 }
 
 fn require_version(obj: &Map<String, Value>, expected: u64) -> Result<(), &'static str> {
@@ -500,7 +569,7 @@ fn require_version(obj: &Map<String, Value>, expected: u64) -> Result<(), &'stat
     if version == Some(expected) {
         Ok(())
     } else {
-        Err("needs_host")
+        Err("request_failed")
     }
 }
 
@@ -565,10 +634,10 @@ fn load_scratch_settings(profile: &Path) -> Result<ScratchSettings, &'static str
     let obj = require_object(&raw)?;
     if let Some(v) = obj.get("version") {
         let Some(ver) = json_safe_nonneg_u64(v) else {
-            return Err("needs_host");
+            return Err("request_failed");
         };
         if ver > SETTINGS_VERSION {
-            return Err("needs_host");
+            return Err("request_failed");
         }
     }
     let general = obj.get("general").and_then(Value::as_object);
@@ -587,7 +656,24 @@ fn load_scratch_settings(profile: &Path) -> Result<ScratchSettings, &'static str
     })
 }
 
-fn check_running_sessions_file(profile: &Path) -> Result<(), &'static str> {
+fn check_running_sessions_valid(profile: &Path) -> Result<(), &'static str> {
+    let Some(raw) = read_safe_json(
+        profile,
+        &["state", "running-sessions.json"],
+        MAX_AUX_JSON_BYTES,
+    )?
+    else {
+        return Ok(());
+    };
+    let obj = require_object(&raw)?;
+    require_version(obj, RUNNING_SESSIONS_VERSION)?;
+    if !obj.get("sessions").is_some_and(Value::is_array) {
+        return Err("request_failed");
+    }
+    Ok(())
+}
+
+fn check_running_sessions_idle(profile: &Path) -> Result<(), &'static str> {
     let Some(raw) = read_safe_json(
         profile,
         &["state", "running-sessions.json"],
@@ -601,12 +687,242 @@ fn check_running_sessions_file(profile: &Path) -> Result<(), &'static str> {
     let sessions = obj
         .get("sessions")
         .and_then(Value::as_array)
-        .ok_or("needs_host")?;
+        .ok_or("request_failed")?;
     if !sessions.is_empty() {
-        // Active sessions from a prior launch require Node interrupted reconciliation.
-        return Err("needs_host");
+        return Err("session_busy");
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct QuarantinedSessions {
+    entries: Vec<Value>,
+    any: bool,
+    newer: bool,
+}
+
+fn load_unreadable_sessions(profile: &Path) -> Result<QuarantinedSessions, &'static str> {
+    let Some((path, meta)) = probe_rel_entry(profile, &["state", "sessions-unreadable.json"])?
+    else {
+        return Ok(QuarantinedSessions::default());
+    };
+    if !meta.is_file() {
+        return Err("host_start_failed");
+    }
+    if meta.len() > MAX_AUX_JSON_BYTES as u64 {
+        return Ok(QuarantinedSessions {
+            entries: Vec::new(),
+            any: true,
+            newer: false,
+        });
+    }
+    let file = open_safe_regular_file(&path, &meta)?;
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    if file
+        .take(MAX_AUX_JSON_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+        || buf.len() > MAX_AUX_JSON_BYTES
+    {
+        return Ok(QuarantinedSessions {
+            entries: Vec::new(),
+            any: true,
+            newer: false,
+        });
+    }
+    let Ok(raw) = serde_json::from_slice::<Value>(&buf) else {
+        return Ok(QuarantinedSessions {
+            entries: Vec::new(),
+            any: true,
+            newer: false,
+        });
+    };
+    let Some(obj) = raw.as_object() else {
+        return Ok(QuarantinedSessions {
+            entries: Vec::new(),
+            any: true,
+            newer: false,
+        });
+    };
+    if let Some(ver) = obj.get("version").and_then(json_safe_nonneg_u64)
+        && ver > UNREADABLE_VERSION
+    {
+        return Ok(QuarantinedSessions {
+            entries: Vec::new(),
+            any: true,
+            newer: true,
+        });
+    }
+    let (Some(copies), Some(raw_entries)) = (
+        obj.get("copies").and_then(Value::as_array),
+        obj.get("entries").and_then(Value::as_array),
+    ) else {
+        return Ok(QuarantinedSessions {
+            entries: Vec::new(),
+            any: true,
+            newer: false,
+        });
+    };
+    let state_dir = profile.join("state");
+    let lost = copies.iter().any(|copy| {
+        let Some(c) = copy.as_object() else {
+            return false;
+        };
+        let Some(name) = c.get("name").and_then(Value::as_str) else {
+            return false;
+        };
+        if name.is_empty() || name.contains(['/', '\\', '\0']) || name == "." || name == ".." {
+            return false;
+        }
+        let kind_matches = c.get("kind").and_then(Value::as_str) == Some("sessions");
+        let whole_lost = c.get("entries").is_some_and(Value::is_null);
+        kind_matches && whole_lost && fs::symlink_metadata(state_dir.join(name)).is_ok()
+    });
+    let mut entries = Vec::new();
+    for item in raw_entries {
+        let Some(rec) = item.as_object() else {
+            continue;
+        };
+        if rec.get("list").and_then(Value::as_str) == Some("sessions")
+            && let Some(val) = rec.get("value")
+        {
+            entries.push(val.clone());
+        }
+    }
+    let any = lost || !entries.is_empty();
+    Ok(QuarantinedSessions {
+        entries,
+        any,
+        newer: false,
+    })
+}
+
+fn has_quarantined_sessions(profile: &Path, raw_sessions: &Value) -> Result<bool, &'static str> {
+    let sidecar = load_unreadable_sessions(profile)?;
+    if sidecar.any || sidecar.newer {
+        return Ok(true);
+    }
+    let parsed = parse_sessions_with_quarantine(raw_sessions, &[])?;
+    Ok(!parsed.unreadable.is_empty())
+}
+
+// Mirrors PROJECT_MCP_MIGRATIONS in src/agent-host/storage.ts (v1 -> v2 -> v3).
+fn migrate_project_mcp(raw: &Value) -> Result<Value, &'static str> {
+    let obj = require_object(raw)?;
+    let ver = obj
+        .get("version")
+        .and_then(json_safe_nonneg_u64)
+        .filter(|&v| v >= 1)
+        .ok_or("request_failed")?;
+    if ver > PROJECT_MCP_CURRENT_VERSION {
+        return Err("request_failed");
+    }
+    let mut data = raw.clone();
+    for v in ver..PROJECT_MCP_CURRENT_VERSION {
+        let folders_in = data
+            .get("folders")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut folders_out = Map::new();
+        match v {
+            1 => {
+                for (folder, value) in folders_in {
+                    let Some(rec) = value.as_object() else {
+                        continue;
+                    };
+                    let strings = |field: &str| -> Vec<Value> {
+                        rec.get(field)
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter(|item| item.is_string())
+                                    .cloned()
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    let use_list = strings("use");
+                    let skip_list = strings("skip");
+                    let mut next = Map::new();
+                    if rec.get("all") == Some(&Value::Bool(true)) {
+                        next.insert("all".to_owned(), Value::Bool(true));
+                    }
+                    next.insert("servers".to_owned(), Value::Object(Map::new()));
+                    if !use_list.is_empty() || !skip_list.is_empty() {
+                        let mut named = Map::new();
+                        named.insert("use".to_owned(), Value::Array(use_list));
+                        named.insert("skip".to_owned(), Value::Array(skip_list));
+                        next.insert("named".to_owned(), Value::Object(named));
+                    }
+                    folders_out.insert(folder, Value::Object(next));
+                }
+            }
+            2 => {
+                for (folder, value) in folders_in {
+                    let Some(rec) = value.as_object() else {
+                        continue;
+                    };
+                    let mut next = rec.clone();
+                    let prev_servers = next.remove("servers");
+                    next.insert("servers".to_owned(), Value::Object(Map::new()));
+                    if let Some(Value::Object(map)) = prev_servers
+                        && !map.is_empty()
+                    {
+                        next.insert("earlier".to_owned(), Value::Object(map));
+                    }
+                    folders_out.insert(folder, Value::Object(next));
+                }
+            }
+            _ => return Err("request_failed"),
+        }
+        let mut root = Map::new();
+        root.insert("version".to_owned(), Value::Number(Number::from(v + 1)));
+        root.insert("folders".to_owned(), Value::Object(folders_out));
+        data = Value::Object(root);
+    }
+    if !data.get("folders").is_some_and(Value::is_object) {
+        return Err("request_failed");
+    }
+    Ok(data)
+}
+
+// Mirrors PROJECT_HOOKS_MIGRATIONS in src/agent-host/storage.ts (v1 -> v2).
+fn migrate_project_hooks(raw: &Value) -> Result<Value, &'static str> {
+    let obj = require_object(raw)?;
+    let ver = obj
+        .get("version")
+        .and_then(json_safe_nonneg_u64)
+        .filter(|&v| v >= 1)
+        .ok_or("request_failed")?;
+    if ver > PROJECT_HOOKS_CURRENT_VERSION {
+        return Err("request_failed");
+    }
+    let mut data = raw.clone();
+    if ver == 1 {
+        let folders_in = data
+            .get("folders")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut folders_out = Map::new();
+        for (folder, value) in folders_in {
+            let mut wrapped = Map::new();
+            wrapped.insert("claude-code".to_owned(), value);
+            folders_out.insert(folder, Value::Object(wrapped));
+        }
+        let mut root = Map::new();
+        root.insert(
+            "version".to_owned(),
+            Value::Number(Number::from(PROJECT_HOOKS_CURRENT_VERSION)),
+        );
+        root.insert("folders".to_owned(), Value::Object(folders_out));
+        data = Value::Object(root);
+    }
+    if !data.get("folders").is_some_and(Value::is_object) {
+        return Err("request_failed");
+    }
+    Ok(data)
 }
 
 fn check_folder_questions_file(profile: &Path) -> Result<(), &'static str> {
@@ -621,7 +937,7 @@ fn check_folder_questions_file(profile: &Path) -> Result<(), &'static str> {
     let obj = require_object(&raw)?;
     require_version(obj, FOLDER_QUESTIONS_VERSION)?;
     if !obj.get("sessions").is_some_and(Value::is_object) {
-        return Err("needs_host");
+        return Err("request_failed");
     }
     Ok(())
 }
@@ -640,7 +956,7 @@ fn load_waiting_suggestions(profile: &Path) -> Result<HashMap<String, usize>, &'
     let suggestions = obj
         .get("suggestions")
         .and_then(Value::as_object)
-        .ok_or("needs_host")?;
+        .ok_or("request_failed")?;
 
     let mut counts: HashMap<String, usize> = HashMap::new();
     for value in suggestions.values() {
@@ -675,7 +991,7 @@ fn load_muted_senders(profile: &Path) -> Result<HashSet<String>, &'static str> {
     let obj = require_object(&raw)?;
     require_version(obj, AGENT_INBOX_VERSION)?;
     if !obj.get("items").is_some_and(Value::is_array) {
-        return Err("needs_host");
+        return Err("request_failed");
     }
     let mut muted = HashSet::new();
     if let Some(list) = obj.get("muted").and_then(Value::as_array) {
@@ -703,7 +1019,7 @@ fn load_muted_senders(profile: &Path) -> Result<HashSet<String>, &'static str> {
 }
 
 // -----------------------------------------------------------------------------
-// Projects parsing, ordering, git/missing probing, and projection
+// Projects parsing, duplicate merging, ordering, git/missing probing, projection
 // -----------------------------------------------------------------------------
 
 #[derive(Default)]
@@ -712,9 +1028,12 @@ struct ParsedProjectsFile {
     bot_workspaces_sorted: bool,
 }
 
+#[derive(Clone)]
 struct ProjectRecord {
     path: String,
     name: String,
+    custom_name: bool,
+    is_used: bool,
     folders: Vec<String>,
     ignore_repositories: Vec<String>,
     remembered_repositories: Vec<String>,
@@ -725,62 +1044,199 @@ struct ProjectRecord {
     order: Option<u64>,
 }
 
-fn parse_projects_file(raw: &Value, is_windows: bool) -> Result<ParsedProjectsFile, &'static str> {
-    let obj = require_object(raw)?;
+fn merge_duplicate_project_json_group(same: &[&Map<String, Value>]) -> Value {
+    let first = same[0];
+    let mut merged = Map::new();
+    for rec in same.iter().rev() {
+        for (k, v) in *rec {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    let named = same
+        .iter()
+        .copied()
+        .find(|rec| rec.get("customName") == Some(&Value::Bool(true)))
+        .unwrap_or(first);
+    if let Some(name) = named.get("name") {
+        merged.insert("name".to_owned(), name.clone());
+    }
+    if named.get("customName") == Some(&Value::Bool(true)) {
+        merged.insert("customName".to_owned(), Value::Bool(true));
+    }
+    if let Some(min_added) = same
+        .iter()
+        .filter_map(|r| r.get("addedAt").and_then(json_time_f64))
+        .min_by(f64::total_cmp)
+    {
+        if let Some(num) = Number::from_f64(min_added) {
+            merged.insert(
+                "addedAt".to_owned(),
+                if min_added.fract() == 0.0 && min_added <= MAX_SAFE_INT as f64 {
+                    Value::Number(Number::from(min_added as u64))
+                } else {
+                    Value::Number(num)
+                },
+            );
+        }
+    }
+    if let Some(max_opened) = same
+        .iter()
+        .filter_map(|r| r.get("lastOpenedAt").and_then(json_time_f64))
+        .max_by(f64::total_cmp)
+    {
+        if let Some(num) = Number::from_f64(max_opened) {
+            merged.insert(
+                "lastOpenedAt".to_owned(),
+                if max_opened.fract() == 0.0 && max_opened <= MAX_SAFE_INT as f64 {
+                    Value::Number(Number::from(max_opened as u64))
+                } else {
+                    Value::Number(num)
+                },
+            );
+        }
+    }
+    if same
+        .iter()
+        .any(|r| r.get("archivedAt").is_none_or(Value::is_null))
+    {
+        merged.remove("archivedAt");
+    }
+    let mut worktree = Map::new();
+    for rec in same.iter().rev() {
+        if let Some(wt) = rec.get("worktree").and_then(Value::as_object) {
+            for (k, v) in wt {
+                worktree.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    if !worktree.is_empty() {
+        merged.insert("worktree".to_owned(), Value::Object(worktree));
+    }
+    for list_key in ["folders", "ignoreRepositories", "rememberedRepositories"] {
+        let mut combined = Vec::new();
+        for rec in same {
+            if let Some(arr) = rec.get(list_key).and_then(Value::as_array) {
+                combined.extend(arr.iter().cloned());
+            }
+        }
+        if !combined.is_empty() {
+            merged.insert(list_key.to_owned(), Value::Array(combined));
+        }
+    }
+    Value::Object(merged)
+}
+
+/// Normalizes duplicate project path keys in a raw `projects.json` document in place,
+/// matching `mergeDuplicateProjects` in `src/agent-host/project-duplicates.ts`.
+fn normalize_projects_json_duplicates(
+    raw: &mut Value,
+    is_windows: bool,
+) -> Result<bool, &'static str> {
+    let obj = raw.as_object_mut().ok_or("request_failed")?;
     require_version(obj, PROJECTS_VERSION)?;
     let list = obj
         .get("projects")
         .and_then(Value::as_array)
-        .ok_or("needs_host")?;
+        .ok_or("request_failed")?;
     if list.len() > MAX_PROJECTS {
-        return Err("needs_host");
+        return Err("request_failed");
+    }
+    let mut key_order: Vec<String> = Vec::with_capacity(list.len());
+    let mut groups: HashMap<String, Vec<usize>> = HashMap::with_capacity(list.len());
+    for (idx, item) in list.iter().enumerate() {
+        let rec = item.as_object().ok_or("request_failed")?;
+        let path_str = rec
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or("request_failed")?;
+        if path_str.is_empty()
+            || utf16_len(path_str) > MAX_PATH_UTF16
+            || has_control_char(path_str)
+            || !is_absolute_path(path_str, is_windows)
+        {
+            return Err("request_failed");
+        }
+        let k = path_key(path_str, is_windows);
+        if !groups.contains_key(&k) {
+            key_order.push(k.clone());
+        }
+        groups.entry(k).or_default().push(idx);
+    }
+    if key_order.len() == list.len() {
+        return Ok(false);
+    }
+    let merged: Vec<Value> = key_order
+        .into_iter()
+        .map(|k| {
+            let indices = &groups[&k];
+            if indices.len() == 1 {
+                list[indices[0]].clone()
+            } else {
+                let objs: Vec<&Map<String, Value>> = indices
+                    .iter()
+                    .filter_map(|&i| list[i].as_object())
+                    .collect();
+                merge_duplicate_project_json_group(&objs)
+            }
+        })
+        .collect();
+    obj.insert("projects".to_owned(), Value::Array(merged));
+    Ok(true)
+}
+
+fn parse_projects_file(raw: &Value, is_windows: bool) -> Result<ParsedProjectsFile, &'static str> {
+    let mut normalized = raw.clone();
+    let _ = normalize_projects_json_duplicates(&mut normalized, is_windows)?;
+    let obj = require_object(&normalized)?;
+    require_version(obj, PROJECTS_VERSION)?;
+    let list = obj
+        .get("projects")
+        .and_then(Value::as_array)
+        .ok_or("request_failed")?;
+    if list.len() > MAX_PROJECTS {
+        return Err("request_failed");
     }
 
-    let mut seen_keys: HashSet<String> = HashSet::with_capacity(list.len());
     let mut projects = Vec::with_capacity(list.len());
     for item in list {
         let rec = require_object(item)?;
         let path_str = rec
             .get("path")
             .and_then(Value::as_str)
-            .ok_or("needs_host")?;
+            .ok_or("request_failed")?;
         let name = rec
             .get("name")
             .and_then(Value::as_str)
-            .ok_or("needs_host")?;
+            .ok_or("request_failed")?;
         let added_at = rec
             .get("addedAt")
             .and_then(json_time_f64)
-            .ok_or("needs_host")?;
+            .ok_or("request_failed")?;
         let last_opened_at = rec
             .get("lastOpenedAt")
             .and_then(json_time_f64)
-            .ok_or("needs_host")?;
+            .ok_or("request_failed")?;
 
         if path_str.is_empty()
             || utf16_len(path_str) > MAX_PATH_UTF16
             || has_control_char(path_str)
             || !is_absolute_path(path_str, is_windows)
         {
-            return Err("needs_host");
+            return Err("request_failed");
         }
 
         let key = path_key(path_str, is_windows);
-        if !seen_keys.insert(key.clone()) {
-            // Duplicate project entries require Node's merge + backup copy workflow.
-            return Err("needs_host");
-        }
-
         let pinned_at = match rec.get("pinnedAt") {
             None | Some(Value::Null) => None,
-            Some(v) => Some(json_safe_nonneg_u64(v).ok_or("needs_host")?),
+            Some(v) => Some(json_safe_nonneg_u64(v).ok_or("request_failed")?),
         };
 
         let archived_at = match rec.get("archivedAt") {
             None | Some(Value::Null) => None,
-            Some(v) => Some(json_time_f64(v).ok_or("needs_host")?),
+            Some(v) => Some(json_time_f64(v).ok_or("request_failed")?),
         };
         let order = rec.get("order").and_then(json_safe_nonneg_u64);
+        let custom_name = rec.get("customName") == Some(&Value::Bool(true));
 
         let mut seen_folders: HashSet<String> = HashSet::new();
         seen_folders.insert(key);
@@ -857,9 +1313,32 @@ fn parse_projects_file(raw: &Value, is_windows: bool) -> Result<ParsedProjectsFi
             }
         }
 
+        let is_used = custom_name
+            || pinned_at.is_some()
+            || rec.get("icon").is_some_and(|v| !v.is_null())
+            || rec.get("groupId").is_some_and(|v| !v.is_null())
+            || rec.get("sessionSort").is_some_and(|v| !v.is_null())
+            || !folders.is_empty()
+            || !ignore_repositories.is_empty()
+            || !remembered_repositories.is_empty()
+            || rec
+                .get("scripts")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+            || rec
+                .get("sessionOrder")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+            || rec
+                .get("worktree")
+                .and_then(Value::as_object)
+                .is_some_and(|m| !m.is_empty());
+
         projects.push(ProjectRecord {
             path: path_str.to_owned(),
             name: name.to_owned(),
+            custom_name,
+            is_used,
             folders,
             ignore_repositories,
             remembered_repositories,
@@ -1149,6 +1628,7 @@ struct SessionRecord {
     routine_id: Option<String>,
     task_id: Option<String>,
     bot_id: Option<String>,
+    started_by: Option<String>,
     has_side: bool,
     description: Option<String>,
     cache: Option<StoredCache>,
@@ -1165,213 +1645,251 @@ struct SessionRecord {
     waiting_decisions: Vec<String>,
 }
 
-fn parse_sessions_file(raw: &Value) -> Result<Vec<SessionRecord>, &'static str> {
+#[derive(Default)]
+struct ParsedSessions {
+    records: Vec<SessionRecord>,
+    unreadable: Vec<Value>,
+}
+
+fn parse_session_row(item: &Value) -> Option<SessionRecord> {
+    let rec = item.as_object()?;
+    let id = rec.get("id").and_then(Value::as_str)?;
+    let agent_id = rec
+        .get("agentId")
+        .and_then(Value::as_str)
+        .filter(|s| is_agent_id(s))?;
+    let _acp_session_id = rec.get("acpSessionId").and_then(Value::as_str)?;
+    let project_path = rec.get("projectPath").and_then(Value::as_str)?;
+    let title = match rec.get("title") {
+        Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        _ => return None,
+    };
+    let created_at = rec.get("createdAt").and_then(json_safe_nonneg_u64)?;
+    let updated_at = rec.get("updatedAt").and_then(json_safe_nonneg_u64)?;
+    let last_viewed_at = match rec.get("lastViewedAt") {
+        Some(Value::Null) => None,
+        Some(v) => Some(json_safe_nonneg_u64(v)?),
+        None => return None,
+    };
+    let parent_id = match rec.get("parentId") {
+        Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        _ => return None,
+    };
+    let raw_origin = match rec.get("origin").and_then(Value::as_str) {
+        Some("user") => SessionOrigin::User,
+        Some("subagent") => SessionOrigin::Subagent,
+        Some("routine") => SessionOrigin::Routine,
+        Some("task") => SessionOrigin::Task,
+        Some("bot_main") => SessionOrigin::BotMain,
+        Some("bot_work") => SessionOrigin::BotWork,
+        _ => return None,
+    };
+    let description = match rec.get("description") {
+        Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        _ => return None,
+    };
+    match rec.get("branch") {
+        Some(Value::Null) | Some(Value::String(_)) => {}
+        _ => return None,
+    }
+
+    let task_id = parse_task_ref_id(rec.get("task"));
+    // Mirror parseSessionsFile: persisted workflow task metadata forces origin to `task`.
+    let origin = if raw_origin == SessionOrigin::User && task_id.is_some() {
+        SessionOrigin::Task
+    } else {
+        raw_origin
+    };
+
+    let routine_id = rec.get("routine").and_then(Value::as_object).and_then(|r| {
+        let rid = r.get("routineId").and_then(Value::as_str)?;
+        let run_id = r.get("runId").and_then(Value::as_str)?;
+        if !rid.is_empty() && !run_id.is_empty() {
+            Some(rid.to_owned())
+        } else {
+            None
+        }
+    });
+
+    let bot_id = rec.get("bot").and_then(Value::as_object).and_then(|b| {
+        let bid = b.get("botId").and_then(Value::as_str)?;
+        let role = b.get("role").and_then(Value::as_str)?;
+        if role == "main" || role == "work" {
+            Some(bid.to_owned())
+        } else {
+            None
+        }
+    });
+
+    let started_by = rec
+        .get("startedBy")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let has_side = rec
+        .get("side")
+        .and_then(Value::as_object)
+        .and_then(|s| s.get("of"))
+        .and_then(Value::as_str)
+        .is_some_and(|of| !of.is_empty());
+
+    let project_owner = rec
+        .get("projectOwner")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let scratch = rec.get("scratch").and_then(Value::as_bool) == Some(true);
+    let custom_title = rec
+        .get("customTitle")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let title_source = rec
+        .get("titleSource")
+        .and_then(Value::as_str)
+        .filter(|s| matches!(*s, "agent" | "written" | "given"))
+        .map(str::to_owned);
+    let manual_unread = rec.get("manualUnread").and_then(Value::as_bool) == Some(true);
+
+    let cache = parse_stored_cache(rec.get("cache"));
+    let model = rec.get("model").and_then(Value::as_str).map(str::to_owned);
+
+    let pinned_at = rec.get("pinnedAt").and_then(json_safe_nonneg_u64);
+    let pin_scope = if pinned_at.is_some() {
+        match rec.get("pinScope").and_then(Value::as_str) {
+            Some("project") if origin == SessionOrigin::User => Some(PinScope::Project),
+            Some("sidebar") => Some(PinScope::Sidebar),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let archived_at = rec.get("archivedAt").and_then(json_safe_nonneg_u64);
+
+    let pull_requests = parse_pull_requests(rec.get("pullRequests"));
+    let dismissed_references = parse_dismissed_references(rec.get("dismissedReferences"));
+    let earlier_agents = parse_earlier_agents(rec.get("earlier"));
+    let has_pending_carry = rec
+        .get("carry")
+        .and_then(Value::as_object)
+        .is_some_and(|c| {
+            c.get("entryId")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+        });
+    let worktree = parse_worktree(rec.get("worktree"));
+    let last_turn = parse_last_turn(rec.get("lastTurn"));
+    let waiting_decisions = parse_waiting_decisions(rec.get("waitingDecisions"));
+
+    // Mirror SessionManager.load() repair for Codex reserved `/root` title.
+    let repaired_title = if harness_of(agent_id) == "codex"
+        && origin != SessionOrigin::Subagent
+        && custom_title.is_none()
+        && title_source.as_deref() != Some("given")
+        && title.as_deref().is_some_and(is_reserved_codex_title)
+    {
+        None
+    } else {
+        title
+    };
+
+    Some(SessionRecord {
+        id: id.to_owned(),
+        agent_id: agent_id.to_owned(),
+        project_path: project_path.to_owned(),
+        project_owner,
+        scratch,
+        title: repaired_title,
+        custom_title,
+        created_at,
+        updated_at,
+        last_viewed_at,
+        manual_unread,
+        parent_id,
+        origin,
+        routine_id,
+        task_id,
+        bot_id,
+        started_by,
+        has_side,
+        description,
+        cache,
+        model,
+        pinned_at,
+        pin_scope,
+        archived_at,
+        pull_requests,
+        dismissed_references,
+        earlier_agents,
+        has_pending_carry,
+        worktree,
+        last_turn,
+        waiting_decisions,
+    })
+}
+
+fn parse_sessions_with_quarantine(
+    raw: &Value,
+    extra_entries: &[Value],
+) -> Result<ParsedSessions, &'static str> {
     let obj = require_object(raw)?;
     require_version(obj, SESSIONS_VERSION)?;
     let list = obj
         .get("sessions")
         .and_then(Value::as_array)
-        .ok_or("needs_host")?;
-    if list.len() > MAX_SESSIONS {
-        return Err("needs_host");
+        .ok_or("request_failed")?;
+    if list.len().saturating_add(extra_entries.len()) > MAX_SESSIONS {
+        return Err("request_failed");
     }
 
-    let mut sessions = Vec::with_capacity(list.len());
+    let mut primary_ids: HashSet<&str> = HashSet::with_capacity(list.len());
     for item in list {
-        // Any unreadable entry triggers Node's UnreadableEntries quarantine flow.
-        let rec = require_object(item)?;
-        let id = rec.get("id").and_then(Value::as_str).ok_or("needs_host")?;
-        let agent_id = rec
-            .get("agentId")
-            .and_then(Value::as_str)
-            .filter(|s| is_agent_id(s))
-            .ok_or("needs_host")?;
-        let _acp_session_id = rec
-            .get("acpSessionId")
-            .and_then(Value::as_str)
-            .ok_or("needs_host")?;
-        let project_path = rec
-            .get("projectPath")
-            .and_then(Value::as_str)
-            .ok_or("needs_host")?;
-        let title = match rec.get("title") {
-            Some(Value::Null) => None,
-            Some(Value::String(s)) => Some(s.clone()),
-            _ => return Err("needs_host"),
-        };
-        let created_at = rec
-            .get("createdAt")
-            .and_then(json_safe_nonneg_u64)
-            .ok_or("needs_host")?;
-        let updated_at = rec
-            .get("updatedAt")
-            .and_then(json_safe_nonneg_u64)
-            .ok_or("needs_host")?;
-        let last_viewed_at = match rec.get("lastViewedAt") {
-            Some(Value::Null) => None,
-            Some(v) => Some(json_safe_nonneg_u64(v).ok_or("needs_host")?),
-            None => return Err("needs_host"),
-        };
-        let parent_id = match rec.get("parentId") {
-            Some(Value::Null) => None,
-            Some(Value::String(s)) => Some(s.clone()),
-            _ => return Err("needs_host"),
-        };
-        let raw_origin = match rec.get("origin").and_then(Value::as_str) {
-            Some("user") => SessionOrigin::User,
-            Some("subagent") => SessionOrigin::Subagent,
-            Some("routine") => SessionOrigin::Routine,
-            Some("task") => SessionOrigin::Task,
-            Some("bot_main") => SessionOrigin::BotMain,
-            Some("bot_work") => SessionOrigin::BotWork,
-            _ => return Err("needs_host"),
-        };
-        let description = match rec.get("description") {
-            Some(Value::Null) => None,
-            Some(Value::String(s)) => Some(s.clone()),
-            _ => return Err("needs_host"),
-        };
-        match rec.get("branch") {
-            Some(Value::Null) | Some(Value::String(_)) => {}
-            _ => return Err("needs_host"),
-        }
-
-        let task_id = parse_task_ref_id(rec.get("task"));
-        // Mirror parseSessionsFile: persisted workflow task metadata forces origin to `task`.
-        let origin = if raw_origin == SessionOrigin::User && task_id.is_some() {
-            SessionOrigin::Task
-        } else {
-            raw_origin
-        };
-
-        let routine_id = rec.get("routine").and_then(Value::as_object).and_then(|r| {
-            let rid = r.get("routineId").and_then(Value::as_str)?;
-            let run_id = r.get("runId").and_then(Value::as_str)?;
-            if !rid.is_empty() && !run_id.is_empty() {
-                Some(rid.to_owned())
-            } else {
-                None
-            }
-        });
-
-        let bot_id = rec.get("bot").and_then(Value::as_object).and_then(|b| {
-            let bid = b.get("botId").and_then(Value::as_str)?;
-            let role = b.get("role").and_then(Value::as_str)?;
-            if role == "main" || role == "work" {
-                Some(bid.to_owned())
-            } else {
-                None
-            }
-        });
-
-        let has_side = rec
-            .get("side")
-            .and_then(Value::as_object)
-            .and_then(|s| s.get("of"))
-            .and_then(Value::as_str)
-            .is_some_and(|of| !of.is_empty());
-
-        let project_owner = rec
-            .get("projectOwner")
+        if let Some(id) = item
+            .as_object()
+            .and_then(|o| o.get("id"))
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let scratch = rec.get("scratch").and_then(Value::as_bool) == Some(true);
-        let custom_title = rec
-            .get("customTitle")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let title_source = rec
-            .get("titleSource")
-            .and_then(Value::as_str)
-            .filter(|s| matches!(*s, "agent" | "written" | "given"))
-            .map(str::to_owned);
-        let manual_unread = rec.get("manualUnread").and_then(Value::as_bool) == Some(true);
-
-        let cache = parse_stored_cache(rec.get("cache"));
-        let model = rec.get("model").and_then(Value::as_str).map(str::to_owned);
-
-        let pinned_at = match rec.get("pinnedAt") {
-            None | Some(Value::Null) => None,
-            Some(v) => Some(json_safe_nonneg_u64(v).ok_or("needs_host")?),
-        };
-        let pin_scope = if pinned_at.is_some() {
-            match rec.get("pinScope").and_then(Value::as_str) {
-                Some("project") if origin == SessionOrigin::User => Some(PinScope::Project),
-                Some("sidebar") => Some(PinScope::Sidebar),
-                _ => None,
-            }
-        } else {
-            None
-        };
-
-        let archived_at = match rec.get("archivedAt") {
-            None | Some(Value::Null) => None,
-            Some(v) => Some(json_safe_nonneg_u64(v).ok_or("needs_host")?),
-        };
-
-        let pull_requests = parse_pull_requests(rec.get("pullRequests"));
-        let dismissed_references = parse_dismissed_references(rec.get("dismissedReferences"));
-        let earlier_agents = parse_earlier_agents(rec.get("earlier"));
-        let has_pending_carry = rec
-            .get("carry")
-            .and_then(Value::as_object)
-            .is_some_and(|c| {
-                c.get("entryId")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty())
-            });
-        let worktree = parse_worktree(rec.get("worktree"));
-        let last_turn = parse_last_turn(rec.get("lastTurn"));
-        let waiting_decisions = parse_waiting_decisions(rec.get("waitingDecisions"));
-
-        // Mirror SessionManager.load() repair for Codex reserved `/root` title.
-        let repaired_title = if harness_of(agent_id) == "codex"
-            && origin != SessionOrigin::Subagent
-            && custom_title.is_none()
-            && title_source.as_deref() != Some("given")
-            && title.as_deref().is_some_and(is_reserved_codex_title)
         {
-            None
-        } else {
-            title
-        };
-
-        sessions.push(SessionRecord {
-            id: id.to_owned(),
-            agent_id: agent_id.to_owned(),
-            project_path: project_path.to_owned(),
-            project_owner,
-            scratch,
-            title: repaired_title,
-            custom_title,
-            created_at,
-            updated_at,
-            last_viewed_at,
-            manual_unread,
-            parent_id,
-            origin,
-            routine_id,
-            task_id,
-            bot_id,
-            has_side,
-            description,
-            cache,
-            model,
-            pinned_at,
-            pin_scope,
-            archived_at,
-            pull_requests,
-            dismissed_references,
-            earlier_agents,
-            has_pending_carry,
-            worktree,
-            last_turn,
-            waiting_decisions,
-        });
+            primary_ids.insert(id);
+        }
     }
 
-    Ok(sessions)
+    let mut records = Vec::with_capacity(list.len());
+    let mut unreadable = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::with_capacity(list.len());
+
+    let joined = list.iter().chain(extra_entries.iter().filter(|entry| {
+        let id = entry
+            .as_object()
+            .and_then(|o| o.get("id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        id.is_none_or(|id| !primary_ids.contains(id))
+    }));
+
+    for item in joined {
+        match parse_session_row(item) {
+            Some(record) if seen_ids.insert(record.id.clone()) => records.push(record),
+            _ => unreadable.push(item.clone()),
+        }
+    }
+
+    Ok(ParsedSessions {
+        records,
+        unreadable,
+    })
+}
+
+fn parse_sessions_file(raw: &Value) -> Result<Vec<SessionRecord>, &'static str> {
+    Ok(parse_sessions_with_quarantine(raw, &[])?.records)
+}
+
+fn parse_single_session_strict(row: &Value) -> Result<SessionRecord, &'static str> {
+    parse_session_row(row).ok_or("request_failed")
 }
 
 fn parse_task_ref_id(value: Option<&Value>) -> Option<String> {
@@ -1936,7 +2454,7 @@ fn build_sessions_catalog(
         if rec.origin == SessionOrigin::User {
             let scratch = scratch_ctx.is_scratch_record(rec, by_id, is_windows);
             if !scratch && rec.project_path.is_empty() {
-                return Err("needs_host");
+                continue;
             }
             let raw_parent = valid_parent_id(&rec.id, rec.parent_id.as_deref()).map(str::to_owned);
             entries.insert(
@@ -1997,7 +2515,7 @@ fn build_sessions_catalog(
             }
             let child_scratch = scratch_ctx.is_scratch_record(child, by_id, is_windows);
             if !child_scratch && child.project_path.is_empty() {
-                return Err("needs_host");
+                continue;
             }
             if !can_link_parent(
                 &child.id,
@@ -3043,6 +3561,26 @@ fn is_in_bots_root(folder: &str, bots_root_key: &str, is_windows: bool) -> bool 
     second == "workspace"
 }
 
+fn is_exact_bot_workspace(folder: &str, bots_root_key: &str, is_windows: bool) -> bool {
+    if folder.is_empty() || bots_root_key.is_empty() {
+        return false;
+    }
+    let sep = if is_windows { '\\' } else { '/' };
+    let key = path_key(folder, is_windows);
+    let prefix = key_prefix(bots_root_key, sep);
+    let Some(rest) = key.strip_prefix(&prefix) else {
+        return false;
+    };
+    let mut parts = rest.split(sep);
+    let Some(bot) = parts.next() else {
+        return false;
+    };
+    if bot.is_empty() {
+        return false;
+    }
+    parts.next() == Some("workspace") && parts.next().is_none()
+}
+
 // -----------------------------------------------------------------------------
 // Focused unit tests (isolated temp directories, no real profile or network)
 // -----------------------------------------------------------------------------
@@ -3485,19 +4023,19 @@ mod tests {
     }
 
     #[test]
-    fn delegates_on_migrations_interrupted_pending_or_inconsistent_db() {
-        let dir = TestDir::new("delegate");
-        let work = TestDir::new("delegate-work");
+    fn enforces_schema_versions_conflicts_and_db_consistency_natively() {
+        let dir = TestDir::new("validate");
+        let work = TestDir::new("validate-work");
         let proj_str = work.path().to_string_lossy().into_owned();
 
-        // Unknown projects.json version -> needs_host
+        // Unknown newer projects.json version -> request_failed (never erased or silently accepted)
         dir.write_json(
             &["state", "projects.json"],
             &json!({"version": 2, "projects": []}),
         );
-        assert_eq!(catalog(dir.path()), Err("needs_host"));
+        assert_eq!(catalog(dir.path()), Err("request_failed"));
 
-        // Valid projects.json, non-empty running-sessions.json -> needs_host
+        // Valid projects.json, valid non-empty running-sessions.json -> catalog still reads cleanly
         dir.write_json(
             &["state", "projects.json"],
             &json!({"version": 1, "projects": []}),
@@ -3506,51 +4044,51 @@ mod tests {
             &["state", "running-sessions.json"],
             &json!({"version": 1, "updatedAt": 1000, "gracefulShutdown": false, "sessions": [{"sessionId": "s1", "startedAt": 1000, "waitingForUser": false}]}),
         );
-        assert_eq!(catalog(dir.path()), Err("needs_host"));
+        assert!(catalog(dir.path()).is_ok());
+        assert_eq!(check_running_sessions_idle(dir.path()), Err("session_busy"));
 
-        // Empty running-sessions.json -> ok
+        // Empty running-sessions.json -> idle
         dir.write_json(
             &["state", "running-sessions.json"],
             &json!({"version": 1, "updatedAt": 1000, "gracefulShutdown": true, "sessions": []}),
         );
         assert!(catalog(dir.path()).is_ok());
+        assert!(check_running_sessions_idle(dir.path()).is_ok());
 
-        // update-resume.json present -> needs_host
+        // update-resume.json present -> cold catalog still reads without erasing it
         dir.write_json(
             &["update-resume.json"],
             &json!({"version": 1, "createdAt": 1, "sessions": []}),
         );
-        assert_eq!(catalog(dir.path()), Err("needs_host"));
+        assert!(catalog(dir.path()).is_ok());
+        assert!(dir.path().join("update-resume.json").exists());
         fs::remove_file(dir.path().join("update-resume.json")).unwrap();
 
-        // project-move-request.json present -> needs_host
+        // project-move-request.json present -> conflict while move is in flight
         dir.write_json(&["state", "project-move-request.json"], &json!({}));
-        assert_eq!(catalog(dir.path()), Err("needs_host"));
+        assert_eq!(catalog(dir.path()), Err("conflict"));
         fs::remove_file(dir.path().join("state").join("project-move-request.json")).unwrap();
 
-        // sessions-unreadable.json present -> needs_host
-        dir.write_json(
-            &["state", "sessions-unreadable.json"],
-            &json!({"version": 1, "copies": [], "entries": []}),
-        );
-        assert_eq!(catalog(dir.path()), Err("needs_host"));
-        fs::remove_file(dir.path().join("state").join("sessions-unreadable.json")).unwrap();
-
-        // threads.db old schema version -> needs_host
+        // Older threads.db schema version 19 is readable without fallback
         dir.create_threads_db(19, &[]);
-        assert_eq!(catalog(dir.path()), Err("needs_host"));
+        assert!(catalog(dir.path()).is_ok());
 
-        // threads.db schema 20 with rows while sessions.json missing -> needs_host
+        // Newer threads.db schema version 21 fails closed with request_failed
+        fs::remove_file(dir.path().join("state").join("threads.db")).unwrap();
+        dir.create_threads_db(21, &[]);
+        assert_eq!(catalog(dir.path()), Err("request_failed"));
+
+        // threads.db schema 20 with rows while sessions.json missing -> request_failed
         fs::remove_file(dir.path().join("state").join("threads.db")).unwrap();
         dir.create_threads_db(20, &[("s1", "claude-code", "acp-1", 1, 1000)]);
-        assert_eq!(catalog(dir.path()), Err("needs_host"));
+        assert_eq!(catalog(dir.path()), Err("request_failed"));
 
-        // threads.db agent mismatch without pending carry -> needs_host
+        // threads.db agent mismatch without pending carry -> request_failed
         dir.write_json(
             &["state", "sessions.json"],
             &json!({"version": 1, "sessions": [base_session("s1", "codex", &proj_str, 1000)]}),
         );
-        assert_eq!(catalog(dir.path()), Err("needs_host"));
+        assert_eq!(catalog(dir.path()), Err("request_failed"));
 
         // With matching carry + earlier agent, takeover consistency is accepted.
         let mut takeover = base_session("s1", "codex", &proj_str, 1000);
@@ -3575,7 +4113,7 @@ mod tests {
         fs::write(state_as_file.path().join("state"), b"x").unwrap();
         assert_eq!(catalog(state_as_file.path()), Err("host_start_failed"));
 
-        // Orphan WAL without threads.db -> needs_host
+        // Orphan WAL without threads.db -> host_start_failed (never replayed or deleted)
         let orphan_wal = TestDir::new("orphan-wal");
         fs::create_dir_all(orphan_wal.path().join("state")).unwrap();
         fs::write(
@@ -3583,7 +4121,14 @@ mod tests {
             b"wal",
         )
         .unwrap();
-        assert_eq!(catalog(orphan_wal.path()), Err("needs_host"));
+        assert_eq!(catalog(orphan_wal.path()), Err("host_start_failed"));
+        assert!(
+            orphan_wal
+                .path()
+                .join("state")
+                .join("threads.db-wal")
+                .exists()
+        );
 
         // Symlink protection test (runs when OS permissions allow creating symlinks).
         let sym_profile = TestDir::new("symlink");
@@ -3629,7 +4174,7 @@ mod tests {
     }
 
     #[test]
-    fn recognizes_custom_scratch_root_and_rejects_duplicate_project_keys() {
+    fn recognizes_custom_scratch_root_and_normalizes_duplicate_project_keys() {
         let dir = TestDir::new("custom-scratch");
         let scratch_root = TestDir::new("scratch-root");
         let direct_str = scratch_root.path().to_string_lossy().into_owned();
@@ -3657,7 +4202,7 @@ mod tests {
         assert_eq!(row["projectPath"], "");
         assert_eq!(row["scratch"], true);
 
-        // Duplicate project paths (same normalized path key) must delegate to Node merge.
+        // Duplicate project paths normalize into one entry matching mergeDuplicateProjects.
         let dup_a = scratch_root.path().join("alpha");
         let dup_b = dup_a.to_string_lossy().into_owned() + if HOST_IS_WINDOWS { "\\" } else { "/" };
         let dup_a_str = dup_a.to_string_lossy().into_owned();
@@ -3666,11 +4211,92 @@ mod tests {
             &json!({
                 "version": 1,
                 "projects": [
-                    {"path": dup_a_str, "name": "Alpha", "addedAt": 1, "lastOpenedAt": 2},
-                    {"path": dup_b, "name": "Alpha2", "addedAt": 3, "lastOpenedAt": 4}
+                    {"path": dup_a_str, "name": "Alpha", "addedAt": 100, "lastOpenedAt": 200, "archivedAt": 300},
+                    {"path": dup_b, "name": "Alpha Custom", "customName": true, "addedAt": 50, "lastOpenedAt": 400, "pinnedAt": 250}
                 ]
             }),
         );
-        assert_eq!(catalog(dir.path()), Err("needs_host"));
+        let merged = catalog(dir.path()).expect("duplicate projects merge cleanly");
+        let projects = merged["projects"].as_array().unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0]["name"], "Alpha Custom");
+        assert_eq!(projects[0]["pinnedAt"], 250);
+    }
+
+    #[test]
+    fn quarantines_corrupt_session_rows_and_joins_recoverable_unreadable_entries() {
+        let dir = TestDir::new("quarantine");
+        let work = TestDir::new("quarantine-work");
+        let proj = work.path().to_string_lossy().into_owned();
+
+        let valid = base_session("s-valid", "claude-code", &proj, 2000);
+        let corrupt = json!({"id": "s-corrupt", "agentId": "unknown-agent-!!!"});
+        let sessions_payload = json!({
+            "version": 1,
+            "sessions": [valid, corrupt]
+        });
+        dir.write_json(&["state", "sessions.json"], &sessions_payload);
+        let raw_before = fs::read(dir.path().join("state/sessions.json")).unwrap();
+
+        let recoverable = base_session("s-recovered", "codex", &proj, 3000);
+        let still_bad = json!({"id": "s-still-bad", "origin": "future_origin"});
+        dir.write_json(
+            &["state", "sessions-unreadable.json"],
+            &json!({
+                "version": 1,
+                "copies": [],
+                "entries": [
+                    {"list": "sessions", "value": recoverable},
+                    {"list": "sessions", "value": still_bad}
+                ]
+            }),
+        );
+
+        let frame = catalog(dir.path()).expect("catalog isolates corrupt rows");
+        let ids: Vec<&str> = frame["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].as_str().unwrap())
+            .collect();
+        // Recoverable entry is projected, valid entry is projected, corrupt rows are never accepted.
+        assert_eq!(ids, vec!["s-recovered", "s-valid"]);
+        // Original sessions.json on disk is never erased or rewritten during cold read.
+        assert_eq!(
+            fs::read(dir.path().join("state/sessions.json")).unwrap(),
+            raw_before
+        );
+        assert!(has_quarantined_sessions(dir.path(), &sessions_payload).unwrap());
+    }
+
+    #[test]
+    fn filters_unused_auto_added_bot_workspace_when_unsorted() {
+        let dir = TestDir::new("bot-ws");
+        let bot_ws = dir.path().join("bots").join("bot-alpha").join("workspace");
+        fs::create_dir_all(&bot_ws).unwrap();
+        let ws_str = bot_ws.to_string_lossy().into_owned();
+
+        dir.write_json(
+            &["state", "projects.json"],
+            &json!({
+                "version": 1,
+                "projects": [
+                    {"path": ws_str, "name": "workspace", "addedAt": 1000, "lastOpenedAt": 1000}
+                ]
+            }),
+        );
+        let mut bot_main = base_session("b-main", "claude-code", &ws_str, 1000);
+        bot_main["origin"] = json!("bot_main");
+        bot_main["bot"] = json!({"botId": "bot-alpha", "role": "main"});
+        let mut spawned = base_session("u-from-bot", "claude-code", &ws_str, 1500);
+        spawned["createdAt"] = json!(1500);
+        spawned["startedBy"] = json!("b-main");
+        dir.write_json(
+            &["state", "sessions.json"],
+            &json!({"version": 1, "sessions": [bot_main, spawned]}),
+        );
+
+        let frame = catalog(dir.path()).expect("bot workspace filtered natively");
+        assert!(frame["projects"].as_array().unwrap().is_empty());
     }
 }

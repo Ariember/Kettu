@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::sensitive::may_be_sensitive_with_home;
+use super::sensitive::is_sensitive_text_with_home;
 use super::{
     DRAFTS_FILE_NAME, MAX_ITEM_BYTES, MAX_STASH_ITEMS, MAX_STORE_SESSIONS, ReturnedDrafts,
     has_session_draft, purge_drafts_store, purge_session, service,
@@ -545,7 +545,7 @@ fn session_authorization_and_request_validation() {
         Err("operation_restricted")
     );
 
-    // Missing restoreLastSession in settings snapshot delegates fail-closed.
+    // Missing restoreLastSession in settings snapshot fails closed.
     assert_eq!(
         service(
             dir.path(),
@@ -553,45 +553,17 @@ fn session_authorization_and_request_validation() {
             Some("sess-alpha"),
             &json!({ "action": "load" })
         ),
-        Err("needs_host")
+        Err("request_failed")
     );
 }
 
 #[test]
-fn complex_rich_requests_and_stored_entries_delegate_before_write() {
+fn rich_drafts_persist_quotes_quoted_stash_and_computer_bindings() {
     let dir = standard_profile();
     let cfg = settings_snapshot(true);
     let store_path = dir.path().join(DRAFTS_FILE_NAME);
 
-    // Non-empty quotes / quotedStash / computerBindings delegate without touching disk.
-    for payload in [
-        json!({
-            "action": "save",
-            "draft": "hello",
-            "stash": [],
-            "quotes": [{ "id": "q1", "text": "quoted" }]
-        }),
-        json!({
-            "action": "save",
-            "draft": "",
-            "stash": [],
-            "quotedStash": [{ "text": "", "quotes": [{ "id": "q1", "text": "x" }] }]
-        }),
-        json!({
-            "action": "save",
-            "draft": "Use [@Local]",
-            "stash": [],
-            "computerBindings": { "[@Local]": null }
-        }),
-    ] {
-        assert_eq!(
-            service(dir.path(), &cfg, Some("sess-alpha"), &payload),
-            Err("needs_host")
-        );
-    }
-    assert!(!store_path.exists());
-
-    // Empty optional rich containers are equivalent to omitted and succeed locally.
+    // Full rich payload with quotes (including leading slash), quotedStash, and computerBindings.
     assert_eq!(
         service(
             dir.path(),
@@ -599,77 +571,195 @@ fn complex_rich_requests_and_stored_entries_delegate_before_write() {
             Some("sess-alpha"),
             &json!({
                 "action": "save",
-                "draft": "plain text",
+                "draft": "Use [@Local] for checks",
+                "stash": ["Keep [@Server]"],
+                "quotes": [
+                    {
+                        "id": "q1",
+                        "text": "/usr/local/bin/tool --check",
+                        "entryId": "entry-42",
+                        "start": 0,
+                        "end": 27,
+                        "turnNumber": 3
+                    },
+                    {
+                        "id": "q1",
+                        "text": "duplicate id ignored"
+                    }
+                ],
+                "quotedStash": [
+                    {
+                        "text": "Compare on [@Worker]",
+                        "quotes": [{ "id": "qs1", "text": "quoted snippet" }]
+                    }
+                ],
+                "computerBindings": {
+                    "[@Local]": null,
+                    "[@Server]": "host-1",
+                    "[@Worker]": "host-2",
+                    "[@Unused]": "host-3"
+                }
+            }),
+        )
+        .unwrap(),
+        json!({ "action": "save", "saved": true })
+    );
+    assert!(store_path.is_file());
+    assert!(has_session_draft(dir.path(), "sess-alpha").unwrap());
+
+    let loaded = service(
+        dir.path(),
+        &cfg,
+        Some("sess-alpha"),
+        &json!({ "action": "load" }),
+    )
+    .unwrap();
+    assert_eq!(
+        loaded,
+        json!({
+            "action": "load",
+            "enabled": true,
+            "draft": "Use [@Local] for checks",
+            "stash": ["Keep [@Server]"],
+            "quotes": [{
+                "id": "q1",
+                "text": "/usr/local/bin/tool --check",
+                "entryId": "entry-42",
+                "start": 0,
+                "end": 27,
+                "turnNumber": 3
+            }],
+            "quotedStash": [{
+                "text": "Compare on [@Worker]",
+                "quotes": [{ "id": "qs1", "text": "quoted snippet" }]
+            }],
+            "computerBindings": {
+                "[@Local]": null,
+                "[@Server]": "host-1",
+                "[@Worker]": "host-2"
+            }
+        })
+    );
+
+    // clearDraft clears draft + quotes, preserves stash + quotedStash, and prunes bindings.
+    assert_eq!(
+        service(
+            dir.path(),
+            &cfg,
+            Some("sess-alpha"),
+            &json!({ "action": "clearDraft" })
+        )
+        .unwrap(),
+        json!({ "action": "clearDraft", "cleared": true })
+    );
+    let after_clear = service(
+        dir.path(),
+        &cfg,
+        Some("sess-alpha"),
+        &json!({ "action": "load" }),
+    )
+    .unwrap();
+    assert_eq!(
+        after_clear,
+        json!({
+            "action": "load",
+            "enabled": true,
+            "draft": null,
+            "stash": ["Keep [@Server]"],
+            "quotedStash": [{
+                "text": "Compare on [@Worker]",
+                "quotes": [{ "id": "qs1", "text": "quoted snippet" }]
+            }],
+            "computerBindings": {
+                "[@Server]": "host-1",
+                "[@Worker]": "host-2"
+            }
+        })
+    );
+
+    // Quote-only draft is active and cleared cleanly by clearDraft.
+    assert_eq!(
+        service(
+            dir.path(),
+            &cfg,
+            Some("sess-beta"),
+            &json!({
+                "action": "save",
+                "draft": "",
                 "stash": [],
-                "quotes": [],
-                "attachments": [],
-                "quotedStash": [],
-                "computerBindings": {}
+                "quotes": [{ "id": "q-beta", "text": "keep me" }]
             })
         )
         .unwrap(),
         json!({ "action": "save", "saved": true })
     );
-
-    // Existing store containing rich fields delegates on load, save, and clearDraft without corrupting disk.
-    let rich_store = serde_json::to_string_pretty(&json!({
-        "version": 1,
-        "sessions": {
-            "sess-beta": {
-                "draft": null,
-                "stash": [],
-                "quotes": [{ "id": "q1", "text": "keep me" }],
-                "updatedAt": 1
-            }
-        }
-    }))
-    .unwrap();
-    fs::write(&store_path, &rich_store).unwrap();
-
-    assert_eq!(
-        service(
-            dir.path(),
-            &cfg,
-            Some("sess-alpha"),
-            &json!({ "action": "load" })
-        ),
-        Err("needs_host")
-    );
-    assert_eq!(
-        service(
-            dir.path(),
-            &cfg,
-            Some("sess-alpha"),
-            &json!({ "action": "save", "draft": "new", "stash": [] })
-        ),
-        Err("needs_host")
-    );
+    assert!(has_session_draft(dir.path(), "sess-beta").unwrap());
     assert_eq!(
         service(
             dir.path(),
             &cfg,
             Some("sess-beta"),
             &json!({ "action": "clearDraft" })
-        ),
-        Err("needs_host")
+        )
+        .unwrap(),
+        json!({ "action": "clearDraft", "cleared": true })
     );
-    assert_eq!(fs::read_to_string(&store_path).unwrap(), rich_store);
+    assert!(!has_session_draft(dir.path(), "sess-beta").unwrap());
+
+    // Invalid quote / computerBindings shapes are rejected with invalid_request.
+    assert_eq!(
+        service(
+            dir.path(),
+            &cfg,
+            Some("sess-beta"),
+            &json!({
+                "action": "save",
+                "draft": "hello",
+                "stash": [],
+                "quotes": [{ "id": "bad id!", "text": "quoted" }]
+            })
+        ),
+        Err("invalid_request")
+    );
+    assert_eq!(
+        service(
+            dir.path(),
+            &cfg,
+            Some("sess-beta"),
+            &json!({
+                "action": "save",
+                "draft": "Use [@Local]",
+                "stash": [],
+                "computerBindings": { "not-a-marker": null }
+            })
+        ),
+        Err("invalid_request")
+    );
+    assert_eq!(
+        service(
+            dir.path(),
+            &cfg,
+            Some("sess-beta"),
+            &json!({
+                "action": "save",
+                "draft": "Use [@Local]",
+                "stash": [],
+                "computerBindings": { "[@Local]": "sk-proj-canarySecretToken998877665544332211" }
+            })
+        ),
+        Err("invalid_request")
+    );
+
+    // purge_session removes rich entries cleanly.
+    assert!(purge_session(dir.path(), "sess-alpha").unwrap());
+    assert!(!store_path.exists());
 }
 
 #[test]
-fn sensitive_content_delegates_before_write_and_never_leaks() {
+fn sensitive_content_is_skipped_without_resurrection_and_never_leaks() {
     let dir = standard_profile();
     let cfg = settings_snapshot(true);
     let store_path = dir.path().join(DRAFTS_FILE_NAME);
-
-    service(
-        dir.path(),
-        &cfg,
-        Some("sess-alpha"),
-        &json!({ "action": "save", "draft": "Existing safe draft", "stash": [] }),
-    )
-    .unwrap();
-    let before = fs::read_to_string(&store_path).unwrap();
 
     let secret_sk = "Use sk-proj-canarySecretToken998877665544332211 now";
     let secret_pem = "-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----";
@@ -686,56 +776,103 @@ fn sensitive_content_delegates_before_write_and_never_leaks() {
         secret_url,
         secret_jwt,
     ] {
+        // Seed a prior safe draft to verify anti-resurrection when replaced by a sensitive draft.
+        service(
+            dir.path(),
+            &cfg,
+            Some("sess-alpha"),
+            &json!({ "action": "save", "draft": "Old safe draft", "stash": [] }),
+        )
+        .unwrap();
+
         assert_eq!(
             service(
                 dir.path(),
                 &cfg,
                 Some("sess-alpha"),
-                &json!({ "action": "save", "draft": secret, "stash": [] })
-            ),
-            Err("needs_host"),
-            "secret draft must delegate: {secret}"
+                &json!({
+                    "action": "save",
+                    "draft": secret,
+                    "stash": ["Safe kept stash", secret],
+                    "computerBindings": { "[@Local]": null }
+                })
+            )
+            .unwrap(),
+            json!({ "action": "save", "saved": false, "skipped": "sensitive" }),
+            "secret draft/stash must skip with sensitive: {secret}"
         );
+
+        let disk = fs::read_to_string(&store_path).unwrap();
+        assert!(
+            !disk.contains("Old safe draft"),
+            "old draft must not resurrect"
+        );
+        assert!(
+            !disk.contains(secret),
+            "secret must never be written to disk"
+        );
+        let loaded = service(
+            dir.path(),
+            &cfg,
+            Some("sess-alpha"),
+            &json!({ "action": "load" }),
+        )
+        .unwrap();
         assert_eq!(
-            service(
-                dir.path(),
-                &cfg,
-                Some("sess-alpha"),
-                &json!({ "action": "save", "draft": "safe", "stash": [secret] })
-            ),
-            Err("needs_host"),
-            "secret stash must delegate: {secret}"
+            loaded,
+            json!({
+                "action": "load",
+                "enabled": true,
+                "draft": null,
+                "stash": ["Safe kept stash"],
+            })
         );
     }
 
-    // Store on disk must remain completely untouched and never contain any secret.
-    let after = fs::read_to_string(&store_path).unwrap();
-    assert_eq!(after, before);
-    assert!(!after.contains("canarySecretToken"));
+    // Sensitive quote in quotedStash drops the whole entry without leaking.
+    assert_eq!(
+        service(
+            dir.path(),
+            &cfg,
+            Some("sess-alpha"),
+            &json!({
+                "action": "save",
+                "draft": "",
+                "stash": [],
+                "quotedStash": [{
+                    "text": "safe note",
+                    "quotes": [{ "id": "q1", "text": secret_sk }]
+                }]
+            })
+        )
+        .unwrap(),
+        json!({ "action": "save", "saved": false, "skipped": "sensitive" })
+    );
+    assert!(!store_path.exists());
 
     // Home-directory path detection (plain, escaped, forward-slash, percent-encoded).
-    assert!(may_be_sensitive_with_home(
+    assert!(is_sensitive_text_with_home(
         r"Look at C:\Users\Alice\notes.txt",
         Some(r"C:\Users\Alice"),
         true
     ));
-    assert!(may_be_sensitive_with_home(
+    assert!(is_sensitive_text_with_home(
         "Look at c:/users/alice/notes.txt",
         Some(r"C:\Users\Alice"),
         true
     ));
-    assert!(may_be_sensitive_with_home(
+    assert!(is_sensitive_text_with_home(
         "C%3a%5cUsers%5cAlice%5cfile",
         Some(r"C:\Users\Alice"),
         true
     ));
-    assert!(may_be_sensitive_with_home(
+    assert!(is_sensitive_text_with_home(
         "Check /Users/alice/project",
         Some("/Users/alice"),
         false
     ));
     // Ordinary prose stays fast and local.
-    assert!(!may_be_sensitive_with_home(
+    assert!(!is_sensitive_text_with_home(
         "TODO: fix the sidebar auth flow and session tabs",
         Some(r"C:\Users\Alice"),
         true
@@ -743,12 +880,12 @@ fn sensitive_content_delegates_before_write_and_never_leaks() {
 }
 
 #[test]
-fn corrupt_store_obstacles_and_hardlinks_fail_closed_with_needs_host() {
+fn corrupt_store_obstacles_and_hardlinks_fail_closed_with_request_failed() {
     let dir = standard_profile();
     let cfg = settings_snapshot(true);
     let store_path = dir.path().join(DRAFTS_FILE_NAME);
 
-    // Corrupt JSON delegates without overwriting.
+    // Corrupt JSON fails closed without overwriting.
     fs::write(&store_path, "{corrupt json").unwrap();
     assert_eq!(
         service(
@@ -757,7 +894,7 @@ fn corrupt_store_obstacles_and_hardlinks_fail_closed_with_needs_host() {
             Some("sess-alpha"),
             &json!({ "action": "load" })
         ),
-        Err("needs_host")
+        Err("request_failed")
     );
     assert_eq!(
         service(
@@ -766,12 +903,12 @@ fn corrupt_store_obstacles_and_hardlinks_fail_closed_with_needs_host() {
             Some("sess-alpha"),
             &json!({ "action": "save", "draft": "hi", "stash": [] })
         ),
-        Err("needs_host")
+        Err("request_failed")
     );
     assert_eq!(fs::read_to_string(&store_path).unwrap(), "{corrupt json");
     fs::remove_file(&store_path).unwrap();
 
-    // Directory obstacle at composer-drafts.json delegates.
+    // Directory obstacle at composer-drafts.json fails closed.
     fs::create_dir(&store_path).unwrap();
     assert_eq!(
         service(
@@ -780,11 +917,11 @@ fn corrupt_store_obstacles_and_hardlinks_fail_closed_with_needs_host() {
             Some("sess-alpha"),
             &json!({ "action": "load" })
         ),
-        Err("needs_host")
+        Err("request_failed")
     );
     fs::remove_dir(&store_path).unwrap();
 
-    // Hardlink at composer-drafts.json delegates on both Windows and Unix.
+    // Hardlink at composer-drafts.json fails closed on both Windows and Unix.
     let linked_target = dir.path().join("linked-target.json");
     let valid_body = serde_json::to_string_pretty(&json!({
         "version": 1,
@@ -802,7 +939,7 @@ fn corrupt_store_obstacles_and_hardlinks_fail_closed_with_needs_host() {
             Some("sess-alpha"),
             &json!({ "action": "load" })
         ),
-        Err("needs_host")
+        Err("request_failed")
     );
     assert_eq!(
         service(
@@ -811,12 +948,12 @@ fn corrupt_store_obstacles_and_hardlinks_fail_closed_with_needs_host() {
             Some("sess-alpha"),
             &json!({ "action": "save", "draft": "new", "stash": [] })
         ),
-        Err("needs_host")
+        Err("request_failed")
     );
     fs::remove_file(&store_path).unwrap();
     fs::remove_file(&linked_target).unwrap();
 
-    // Directory obstacle at composer-drafts.json.tmp delegates before writing.
+    // Directory obstacle at composer-drafts.json.tmp fails closed before writing.
     let tmp_obstacle = PathBuf::from(format!("{}.tmp", store_path.display()));
     fs::create_dir(&tmp_obstacle).unwrap();
     assert_eq!(
@@ -826,7 +963,7 @@ fn corrupt_store_obstacles_and_hardlinks_fail_closed_with_needs_host() {
             Some("sess-alpha"),
             &json!({ "action": "save", "draft": "hi", "stash": [] })
         ),
-        Err("needs_host")
+        Err("request_failed")
     );
     assert!(!store_path.exists());
 }
@@ -966,13 +1103,14 @@ fn runtime_sidecars_carry_and_agent_id_variants() {
             &cfg,
             Some("sess-carry"),
             &json!({ "action": "load" })
-        ),
-        Err("needs_host")
+        )
+        .unwrap(),
+        json!({ "action": "load", "enabled": true, "draft": null, "stash": [] })
     );
 
-    // Empty running-sessions.json stays local; non-empty delegates.
+    // Auxiliary runtime files do not block draft access for eligible sessions.
     let running_path = dir.path().join("state").join("running-sessions.json");
-    fs::write(&running_path, r#"{"version":1,"sessions":[]}"#).unwrap();
+    fs::write(&running_path, r#"{"version":1,"sessions":["sess-added"]}"#).unwrap();
     assert!(
         service(
             dir.path(),
@@ -982,21 +1120,22 @@ fn runtime_sidecars_carry_and_agent_id_variants() {
         )
         .is_ok()
     );
-    fs::write(&running_path, r#"{"version":1,"sessions":["sess-added"]}"#).unwrap();
-    assert_eq!(
-        service(
-            dir.path(),
-            &cfg,
-            Some("sess-added"),
-            &json!({ "action": "load" })
-        ),
-        Err("needs_host")
-    );
     fs::remove_file(&running_path).unwrap();
 
-    // sessions-unreadable.json delegates.
     let unreadable_path = dir.path().join("state").join("sessions-unreadable.json");
     fs::write(&unreadable_path, r#"{"version":1,"entries":[]}"#).unwrap();
+    assert!(
+        service(
+            dir.path(),
+            &cfg,
+            Some("sess-added"),
+            &json!({ "action": "load" })
+        )
+        .is_ok()
+    );
+
+    // Corrupt sessions.json fails closed with request_failed.
+    fs::write(dir.path().join("state").join("sessions.json"), "{broken").unwrap();
     assert_eq!(
         service(
             dir.path(),
@@ -1004,7 +1143,7 @@ fn runtime_sidecars_carry_and_agent_id_variants() {
             Some("sess-added"),
             &json!({ "action": "load" })
         ),
-        Err("needs_host")
+        Err("request_failed")
     );
 }
 
@@ -1054,13 +1193,13 @@ fn disk_format_matches_ts_schema_and_utf8_byte_limits() {
 
 #[cfg(windows)]
 #[test]
-fn windows_junction_reparse_point_fails_closed_with_needs_host() {
+fn windows_junction_reparse_point_fails_closed_with_request_failed() {
     use std::process::Command;
 
     let real_profile = standard_profile();
     let cfg = settings_snapshot(true);
 
-    // 1. Junction as profile root delegates without touching real profile.
+    // 1. Junction as profile root fails closed without touching real profile.
     let parent = TempDir::new().unwrap();
     let junction_profile = parent.path().join("profile-junction");
     let status = Command::new("cmd")
@@ -1082,7 +1221,7 @@ fn windows_junction_reparse_point_fails_closed_with_needs_host() {
             Some("sess-alpha"),
             &json!({ "action": "load" }),
         ),
-        Err("needs_host")
+        Err("request_failed")
     );
     assert_eq!(
         service(
@@ -1091,12 +1230,12 @@ fn windows_junction_reparse_point_fails_closed_with_needs_host() {
             Some("sess-alpha"),
             &json!({ "action": "save", "draft": "should not write", "stash": [] }),
         ),
-        Err("needs_host")
+        Err("request_failed")
     );
     assert!(!real_profile.path().join(DRAFTS_FILE_NAME).exists());
     let _ = fs::remove_dir(&junction_profile);
 
-    // 2. Junction at composer-drafts.json delegates before any write.
+    // 2. Junction at composer-drafts.json fails closed before any write.
     let target_dir = TempDir::new().unwrap();
     let drafts_junction = real_profile.path().join(DRAFTS_FILE_NAME);
     let status = Command::new("cmd")
@@ -1118,7 +1257,7 @@ fn windows_junction_reparse_point_fails_closed_with_needs_host() {
             Some("sess-alpha"),
             &json!({ "action": "load" }),
         ),
-        Err("needs_host")
+        Err("request_failed")
     );
     assert_eq!(
         service(
@@ -1127,13 +1266,13 @@ fn windows_junction_reparse_point_fails_closed_with_needs_host() {
             Some("sess-alpha"),
             &json!({ "action": "save", "draft": "should not write", "stash": [] }),
         ),
-        Err("needs_host")
+        Err("request_failed")
     );
     let _ = fs::remove_dir(&drafts_junction);
 }
 
 #[test]
-fn returned_messages_require_the_live_port_even_when_the_body_is_plain_text() {
+fn returned_preview_reads_returned_queue_and_rejects_corrupt_files() {
     let root = TempDir::new().unwrap();
     let dir = root.path();
     let state = dir.join("state");
@@ -1154,6 +1293,36 @@ fn returned_messages_require_the_live_port_even_when_the_body_is_plain_text() {
         super::returned_preview(dir, None, &q, &mut revision).unwrap()["revision"],
         2
     );
+
+    // Non-empty returned.json previews text, unsupported, and sensitive entries natively.
+    fs::write(
+        &path,
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "messages": [
+                {
+                    "sessionId": null,
+                    "at": 500,
+                    "content": [{ "type": "text", "text": "Recover me" }]
+                },
+                {
+                    "sessionId": null,
+                    "at": 501,
+                    "content": [{ "type": "text", "text": "Authorization: Bearer supersecret1234" }]
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let res = super::returned_preview(dir, None, &q, &mut revision).unwrap();
+    assert_eq!(res["revision"], 3);
+    assert_eq!(res["drafts"][0]["kind"], "text");
+    assert_eq!(res["drafts"][0]["text"], "Recover me");
+    assert_eq!(res["drafts"][1]["kind"], "sensitive");
+    assert_eq!(res["drafts"][1]["text"], Value::Null);
+
+    // Corrupt or unrecognized returned.json fails closed with request_failed.
     for body in [
         r#"{"version":1,"messages":[{"sessionId":null,"content":"hello"}]}"#,
         r#"{"version":2,"messages":[]}"#,
@@ -1162,10 +1331,10 @@ fn returned_messages_require_the_live_port_even_when_the_body_is_plain_text() {
         fs::write(&path, body).unwrap();
         assert_eq!(
             super::returned_preview(dir, None, &q, &mut revision),
-            Err("needs_host")
+            Err("request_failed")
         );
     }
-    assert_eq!(revision, 2);
+    assert_eq!(revision, 3);
 }
 
 #[test]

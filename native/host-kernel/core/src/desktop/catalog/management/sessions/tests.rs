@@ -196,7 +196,7 @@ fn prepare_create_local_and_open_local_thread_without_node() {
             json!({"action": "prepare", "agentId": "antigravity", "projectPath": project_path}),
             1_000,
         ),
-        Err(HOST)
+        Err(FAILED)
     );
 
     let prepared = h
@@ -490,11 +490,11 @@ fn fork_slices_at_anchor_copies_blobs_remaps_ids_and_defers_upstream() {
     .unwrap();
     drop(conn);
 
-    // Upstream session with acpSessionId != "" delegates to Node without mutating disk.
+    // Upstream session with missing thread row returns conflict without mutating disk.
     let before_bytes = Index::sessions(h.dir.path()).unwrap().original;
     assert_eq!(
         h.call(json!({"action": "fork", "handle": "h-up"}), 300),
-        Err(HOST)
+        Err("conflict")
     );
     assert_eq!(
         Index::sessions(h.dir.path()).unwrap().original,
@@ -648,13 +648,13 @@ fn inspect_delete_and_delete_cascade_clean_threads_blobs_drafts_and_refs() {
     assert_eq!(inspected["canDeleteAtOnce"], false);
     assert_eq!(inspected["canArchive"], true);
 
-    // Upstream codex session must delegate to Node BEFORE any mutation.
-    let before = Index::sessions(h.dir.path()).unwrap().original;
-    assert_eq!(
-        h.call(json!({"action": "delete", "handle": "h-codex"}), 301),
-        Err(HOST)
-    );
-    assert_eq!(Index::sessions(h.dir.path()).unwrap().original, before);
+    // Codex session deletes cleanly in Rust.
+    let codex_del = h
+        .call(json!({"action": "delete", "handle": "h-codex"}), 301)
+        .unwrap();
+    assert_eq!(codex_del["action"], "delete");
+    assert_eq!(codex_del["key"], "codex-up");
+    assert_eq!(codex_del["deleted"], json!(["codex-up"]));
 
     // Subagent cannot be deleted directly.
     assert_eq!(
@@ -683,7 +683,7 @@ fn inspect_delete_and_delete_cascade_clean_threads_blobs_drafts_and_refs() {
         .iter()
         .map(|r| r["id"].as_str().unwrap())
         .collect();
-    assert_eq!(remaining_ids, vec!["keeper", "codex-up"]);
+    assert_eq!(remaining_ids, vec!["keeper"]);
     assert_eq!(saved["sessions"][0]["leftSubSessions"], json!(["other"]));
 
     let conn = rusqlite::Connection::open(h.dir.path().join("state").join("threads.db")).unwrap();
