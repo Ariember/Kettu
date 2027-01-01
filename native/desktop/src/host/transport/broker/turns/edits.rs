@@ -147,6 +147,155 @@ impl Turns {
 }
 
 impl Local {
+    pub(super) fn retry_turn(
+        &mut self,
+        path: &Path,
+        resume: &Resume,
+        id: usize,
+        epoch: u32,
+        responses: &Sender<Event>,
+    ) -> ResultOf<()> {
+        let session = resume.bound(id).ok_or("retry_failed")?;
+        if epoch == 0
+            || resume.rows[&id.to_string()]["epoch"] != epoch
+            || self.turns.owns(session)
+            || self.sidechat.owns(session)
+        {
+            return Err("retry_failed");
+        }
+        let base = *self.lengths.get(&id).ok_or("retry_failed")?;
+        let (writer, prepared) = Writer::open_retry(path, session)?;
+        self.start_prepared(
+            path, resume, id, epoch, session, base, writer, prepared, responses,
+        )?;
+        self.refresh_retried(path, session, id, epoch, responses)
+    }
+
+    // The dismissed notice belongs to the settled prefix, not the live
+    // suffix. Rebase its offsets before streaming the first assistant delta.
+    fn refresh_retried(
+        &mut self,
+        path: &Path,
+        session: &str,
+        id: usize,
+        epoch: u32,
+        responses: &Sender<Event>,
+    ) -> ResultOf<()> {
+        let active = self.turns.editable(session, id)?;
+        let page = active
+            .projection
+            .reattach(path, id, epoch, active.live_start, None)?;
+        let frames = self.replay(id, page).ok_or("snapshot_failed")?;
+        self.turns.editable(session, id)?.length =
+            *self.lengths.get(&id).ok_or("snapshot_failed")?;
+        for frame in frames {
+            emit(responses, frame)?;
+        }
+        Ok(())
+    }
+
+    pub(in super::super) fn retry_after_limit(
+        &mut self,
+        path: &Path,
+        resume: &Resume,
+        session: &str,
+        responses: &Sender<Event>,
+    ) -> ResultOf<()> {
+        if self.turns.owns(session) || self.sidechat.owns(session) {
+            return Err("session_busy");
+        }
+        let (id, epoch, base) = if let Some((key, row)) = resume
+            .rows
+            .iter()
+            .find(|(_, row)| row["op"] == "open" && row["session"] == session)
+        {
+            let id = key.parse().map_err(|_| "invalid_session_id")?;
+            let epoch = row["epoch"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0)
+                .ok_or("invalid_session_id")?;
+            if resume.bound(id) != Some(session) {
+                return Err("session_closed");
+            }
+            (
+                id,
+                epoch,
+                *self.lengths.get(&id).ok_or("session_not_started")?,
+            )
+        } else {
+            (0, 1, 0)
+        };
+        let now = now_ms() as u64;
+        let (writer, prepared, sent) = Writer::open_after_limit(path, session, now)?;
+        if writer.continuation_due_at() != self.attempted_resets.get(session).copied() {
+            return Err("conflict");
+        }
+        self.start_prepared(
+            path, resume, id, epoch, session, base, writer, prepared, responses,
+        )?;
+        if resume.bound(id) == Some(session) {
+            self.refresh_retried(path, session, id, epoch, responses)?;
+        }
+        if let Some(item) = sent {
+            media_queue::release(path, &item, now)?;
+            if resume.bound(id) == Some(session) {
+                let (_, queue) = read_queue(path, session)?;
+                self.turns.publish_queue(session, id, &queue, responses)?;
+            }
+        }
+        self.search.invalidate();
+        Ok(())
+    }
+
+    fn start_prepared(
+        &mut self,
+        path: &Path,
+        resume: &Resume,
+        id: usize,
+        epoch: u32,
+        session: &str,
+        base: usize,
+        writer: Writer,
+        prepared: media_queue::Prepared,
+        responses: &Sender<Event>,
+    ) -> ResultOf<()> {
+        let mut media = runtime::attachments::Attachments::default();
+        media.files = prepared.files;
+        media.images = prepared.images;
+        // Use the existing binding, never the user's new-session provider.
+        // No MCP servers are granted to a timer-driven continuation.
+        let unattended = writer.is_limit_continuation().then(|| Job {
+            session: Some(session),
+            ..Job::default()
+        });
+        let plan = self.plan_ready(
+            path,
+            &writer.agent,
+            writer.cwd.clone(),
+            writer.resume.clone(),
+            writer.model.clone(),
+            writer.mode.clone(),
+            writer.effort.clone(),
+            &prepared.text,
+            Some(prepared.content),
+            media,
+            unattended.as_ref(),
+        )?;
+        self.turns.start(
+            writer,
+            plan,
+            id,
+            epoch,
+            session,
+            base,
+            self.older.contains_key(&id),
+            None,
+            resume,
+            responses,
+        )
+    }
+
     pub(in super::super) fn resume_queued(
         &mut self,
         path: &Path,
@@ -174,42 +323,15 @@ impl Local {
         let entry = item["id"].as_str().ok_or("invalid_entry")?;
         let writer = Writer::open_queued(path, session, entry)?;
         let prepared = media_queue::prepare(path, &writer.cwd, &item, now_ms() as u64)?;
-        let mut media = runtime::attachments::Attachments::default();
-        media.files = prepared.files;
-        media.images = prepared.images;
-        let plan = self.plan_ready(
-            path,
-            &writer.agent,
-            writer.cwd.clone(),
-            writer.resume.clone(),
-            writer.model.clone(),
-            writer.mode.clone(),
-            writer.effort.clone(),
-            &prepared.text,
-            Some(prepared.content),
-            media,
-            None,
-        )?;
         let epoch = resume.rows[&id.to_string()]["epoch"]
             .as_u64()
             .and_then(|n| u32::try_from(n).ok())
             .ok_or("invalid_session_id")?;
         let base = *self.lengths.get(&id).ok_or("session_not_started")?;
-        self.turns.start(
-            writer,
-            plan,
-            id,
-            epoch,
-            session,
-            base,
-            self.older.contains_key(&id),
-            None,
-            resume,
-            responses,
+        self.start_prepared(
+            path, resume, id, epoch, session, base, writer, prepared, responses,
         )?;
-        if !queue.is_empty() {
-            self.turns.publish_queue(session, id, &queue, responses)?;
-        }
+        self.turns.publish_queue(session, id, &queue, responses)?;
         media_queue::release(path, &item, now_ms() as u64)?;
         Ok(())
     }
@@ -226,5 +348,34 @@ impl Local {
             emit(responses,serde_json::from_value(json!({"v":VERSION,"op":"failure","action":"resume","id":id,"error":committed(error)})).map_err(|_|"snapshot_failed")?)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_rejects_an_expired_binding_before_accessing_the_session() {
+        let root = tempfile::tempdir().unwrap();
+        let path = resolve_profile(Some(root.path()), false).unwrap();
+        let _lock = ProfileLock::acquire(&path).unwrap();
+        let mut local = Local::load(Target::Live { zh: false }, &path).unwrap();
+        let mut resume = Resume::new(None);
+        resume.sessions.push(("s1".to_owned(), "handle".to_owned()));
+        resume.rows.insert(
+            "1".to_owned(),
+            json!({"op":"open","session":"s1","epoch":5}),
+        );
+        local.lengths.insert(1, 1);
+        let (responses, events) = async_channel::unbounded();
+        for epoch in [0, 4, 6] {
+            assert_eq!(
+                local.retry_turn(&path, &resume, 1, epoch, &responses),
+                Err("retry_failed")
+            );
+        }
+        assert!(events.is_empty());
+        assert!(!local.turns.owns("s1"));
     }
 }

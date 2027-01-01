@@ -338,8 +338,11 @@ pub(super) fn bind(
     let Some(tools) = declarations(path, raw, agent, dispatch)? else {
         return Ok(None);
     };
-    if tools.is_empty() || servers.iter().any(|s| s["name"] == "kettu") {
-        return Err("needs_host");
+    if tools.is_empty() {
+        return Ok(None);
+    }
+    if servers.iter().any(|s| s["name"] == "kettu") {
+        return Err("conflict");
     }
     listen(tools, agent, generation, wake, servers).map(Some)
 }

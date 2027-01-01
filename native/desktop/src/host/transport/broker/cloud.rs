@@ -1,7 +1,7 @@
 //! Single-flight account work. Only the broker commits settings and publishes
 //! revisions. A worker performs bounded HTTPS off the broker and UI threads.
 use super::*;
-use account::cloud::{self, Completed, Session, Task};
+use account::cloud::{self, Completed, Session, SignIn, Task};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc,
@@ -81,16 +81,30 @@ struct Running {
     sync: bool,
 }
 
+struct SignInRunning {
+    cancel: Arc<AtomicBool>,
+    init: mpsc::Receiver<ResultOf<Value>>,
+    done: mpsc::Receiver<ResultOf<Value>>,
+    join: std::thread::JoinHandle<()>,
+    request: Option<(usize, u32)>,
+}
+
 #[derive(Default)]
 pub(super) struct Cloud {
     schedule: Option<Schedule>,
     running: Option<Running>,
+    sign_in: Option<SignInRunning>,
     session: Session,
     error: Option<&'static str>,
 }
 
 impl Cloud {
     pub(super) fn settings_changed(&mut self, before: &Value, after: &Value) {
+        if before["cloud"] != after["cloud"]
+            && let Some(sign_in) = &self.sign_in
+        {
+            sign_in.cancel.store(true, Ordering::Release);
+        }
         if [
             "cloud",
             "onboarding",
@@ -112,7 +126,7 @@ impl Cloud {
     }
 
     pub(super) fn busy(&self) -> bool {
-        self.running.is_some()
+        self.running.is_some() || self.sign_in.is_some()
     }
 
     pub(super) fn deadline(&self) -> Option<i64> {
@@ -124,6 +138,10 @@ impl Cloud {
     }
 
     pub(super) fn close(&mut self) -> ResultOf<()> {
+        if let Some(sign_in) = self.sign_in.take() {
+            sign_in.cancel.store(true, Ordering::Release);
+            sign_in.join.join().map_err(|_| "request_failed")?;
+        }
         if let Some(worker) = self.running.take() {
             worker.cancel.store(true, Ordering::Release);
             worker.join.join().map_err(|_| "request_failed")?;
@@ -137,18 +155,80 @@ impl Cloud {
         if let Some(reason) = self.error.take() {
             return Err(reason);
         }
-        if self.busy()
-            && !matches!(
-                data["action"].as_str(),
-                Some("status" | "profile" | "syncStatus" | "cancel")
-            )
+        let action = data["action"].as_str();
+        if action == Some("cancel")
+            && let Some(sign_in) = &self.sign_in
         {
+            sign_in.cancel.store(true, Ordering::Release);
+            SignIn::cancel(path);
+        }
+        if action == Some("sign-out")
+            && let Some(sign_in) = &self.sign_in
+        {
+            sign_in.cancel.store(true, Ordering::Release);
+            return cloud::service(path, raw, data);
+        }
+        if self.busy() && !matches!(action, Some("status" | "profile" | "syncStatus" | "cancel")) {
             return Err("session_busy");
         }
-        match cloud::service(path, raw, data) {
-            Err("needs_host") if !cfg!(feature = "compat-host") => Err("unsupported_op"),
-            result => result,
-        }
+        cloud::service(path, raw, data)
+    }
+
+    fn start_sign_in(
+        &mut self,
+        sign_in: SignIn,
+        request: (usize, u32),
+        wake: Sender<Next>,
+    ) -> ResultOf<()> {
+        let (init_tx, init) = mpsc::channel();
+        let (done_tx, done) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancelled = cancel.clone();
+        let join = std::thread::Builder::new()
+            .name("desktop-account-signin".into())
+            .spawn(move || {
+                let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    sign_in.open_browser()
+                }));
+                let ok = match opened {
+                    Ok(Ok(snap)) => {
+                        let _ = init_tx.send(Ok(snap));
+                        true
+                    }
+                    Ok(Err(err)) => {
+                        let _ = init_tx.send(Err(err));
+                        false
+                    }
+                    Err(_) => {
+                        drop(init_tx);
+                        false
+                    }
+                };
+                let _ = wake.try_send(Next::Tick);
+                if ok {
+                    let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        sign_in.wait_and_finish(cancelled)
+                    }));
+                    match finished {
+                        Ok(result) => {
+                            let _ = done_tx.send(result);
+                        }
+                        Err(_) => drop(done_tx),
+                    }
+                    let _ = wake.try_send(Next::Tick);
+                } else {
+                    drop(done_tx);
+                }
+            })
+            .map_err(|_| "request_failed")?;
+        self.sign_in = Some(SignInRunning {
+            cancel,
+            init,
+            done,
+            join,
+            request: Some(request),
+        });
+        Ok(())
     }
 
     fn start(
@@ -198,6 +278,14 @@ impl Drop for Cloud {
 }
 
 impl Local {
+    fn cloud_locale_zh(&self) -> bool {
+        match self.settings["general"]["language"].as_str() {
+            Some("zh-CN") => true,
+            Some("en") => false,
+            _ => self.launch_zh.unwrap_or(self.system_zh),
+        }
+    }
+
     pub(super) fn start_cloud_request(
         &mut self,
         path: &Path,
@@ -205,33 +293,61 @@ impl Local {
         token: u32,
         data: &Value,
     ) -> bool {
+        let Some(action) = data["action"].as_str() else {
+            return false;
+        };
+        if action == "sign-in" {
+            if self.cloud.busy() {
+                return false;
+            }
+            let result =
+                SignIn::prepare(path, &self.raw, self.cloud_locale_zh()).and_then(|sign_in| {
+                    self.cloud
+                        .start_sign_in(sign_in, (id, token), self.turns.wake.clone())
+                });
+            return match result {
+                Ok(()) => true,
+                Err(reason) => {
+                    self.cloud.error = Some(reason);
+                    false
+                }
+            };
+        }
+        if action == "sign-out" && self.cloud.sign_in.is_some() {
+            return false;
+        }
         if !matches!(
-            data["action"].as_str(),
-            Some(
-                "syncNow"
-                    | "refresh"
-                    | "syncConfigure"
-                    | "syncCreate"
-                    | "syncEnableFresh"
-                    | "syncRestore"
-                    | "syncCopy"
-                    | "syncRollback"
-            )
+            action,
+            "sign-out"
+                | "manage"
+                | "devices"
+                | "points"
+                | "refresh"
+                | "syncNow"
+                | "syncConfigure"
+                | "syncCreate"
+                | "syncEnableFresh"
+                | "syncRestore"
+                | "syncCopy"
+                | "syncRollback"
+                | "syncResetReview"
+                | "syncResetVault"
         ) || self.cloud.busy()
         {
             return false;
         }
-        let result = Task::prepare(path, &self.raw, &self.settings, Some(data)).and_then(|task| {
-            self.cloud.start(
-                task,
-                Some((id, token)),
-                data["action"] != "refresh" && data["action"] != "syncCopy",
-                self.turns.wake.clone(),
-            )
-        });
+        let zh = self.cloud_locale_zh();
+        let is_sync = !matches!(
+            action,
+            "refresh" | "syncCopy" | "sign-out" | "manage" | "devices" | "points"
+        );
+        let result = Task::prepare_with_locale(path, &self.raw, &self.settings, Some(data), zh)
+            .and_then(|task| {
+                self.cloud
+                    .start(task, Some((id, token)), is_sync, self.turns.wake.clone())
+            });
         match result {
             Ok(()) => true,
-            Err("needs_host") => false,
             Err(reason) => {
                 self.cloud.error = Some(reason);
                 false
@@ -256,6 +372,65 @@ impl Local {
         if handoff {
             schedule.enabled = false;
         }
+        let sign_in_done = if let Some(sign_in) = self.cloud.sign_in.as_mut() {
+            if handoff {
+                sign_in.cancel.store(true, Ordering::Release);
+            }
+            if let Some((id, token)) = sign_in.request {
+                match sign_in.init.try_recv() {
+                    Ok(init_result) => {
+                        sign_in.request = None;
+                        let frame =
+                            crate::host::services::Frame::local(id, "account", token, || {
+                                init_result
+                            })
+                            .ok_or("request_failed")?;
+                        emit(
+                            responses,
+                            Response {
+                                v: VERSION,
+                                update: Update::Service(frame),
+                            },
+                        )?;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        sign_in.request = None;
+                        let frame =
+                            crate::host::services::Frame::local(id, "account", token, || {
+                                Err("request_failed")
+                            })
+                            .ok_or("request_failed")?;
+                        emit(
+                            responses,
+                            Response {
+                                v: VERSION,
+                                update: Update::Service(frame),
+                            },
+                        )?;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+            }
+            let cancelled = sign_in.cancel.load(Ordering::Acquire);
+            match sign_in.done.try_recv() {
+                Ok(final_result) => Some((cancelled, Some(final_result))),
+                Err(mpsc::TryRecvError::Disconnected) => Some((cancelled, None)),
+                Err(mpsc::TryRecvError::Empty) => return Ok(true),
+            }
+        } else {
+            None
+        };
+        if let Some((cancelled, final_result)) = sign_in_done {
+            let finished = self.cloud.sign_in.take().ok_or("request_failed")?;
+            let _ = finished.join.join();
+            if !cancelled && !handoff {
+                self.cloud.schedule = None;
+                self.publishing_account_changed(path, responses)?;
+                if let Some(Ok(snapshot)) = final_result {
+                    services::notify(responses, "account", vec![snapshot])?;
+                }
+            }
+        }
         if let Some(worker) = &self.cloud.running {
             if handoff && worker.request.is_none() {
                 worker.cancel.store(true, Ordering::Release);
@@ -279,27 +454,35 @@ impl Local {
             if worker.join.join().is_err() {
                 result = Err("request_failed");
             }
-            let mut keep = true;
             let mut changed = false;
+            let mut signed_out = false;
+            if let Ok(outcome) = &result {
+                signed_out = outcome.signed_out;
+            }
             if worker.sync && !cancelled {
                 match &result {
                     Ok(outcome) => {
-                        keep = !outcome.handoff || !cfg!(feature = "compat-host");
                         changed = outcome.settings_changed;
-                        schedule.enabled = !handoff && keep && cloud::active(path, &self.raw);
-                        schedule.ended(now, outcome.retry, outcome.blocked);
-                        if changed {
-                            schedule.revision = self.settings["revision"].as_u64();
-                            if outcome.response["rolledBack"] == true {
-                                schedule.changed = Some(now + SETTLE);
+                        if let Some(schedule) = self.cloud.schedule.as_mut() {
+                            schedule.enabled = !handoff && cloud::active(path, &self.raw);
+                            schedule.ended(now, outcome.retry, outcome.blocked);
+                            if changed {
+                                schedule.revision = self.settings["revision"].as_u64();
+                                if outcome.response["rolledBack"] == true {
+                                    schedule.changed = Some(now + SETTLE);
+                                }
                             }
                         }
                     }
                     Err(reason) => {
-                        schedule.failed(now, reason);
-                        keep = !cfg!(feature = "compat-host");
+                        if let Some(schedule) = self.cloud.schedule.as_mut() {
+                            schedule.failed(now, reason);
+                        }
                     }
                 }
+            }
+            if signed_out {
+                self.cloud.schedule = None;
             }
             if result.is_ok() && !cancelled {
                 self.publishing_account_changed(path, responses)?;
@@ -316,13 +499,7 @@ impl Local {
             }
             if let Some((id, token)) = worker.request {
                 let frame = crate::host::services::Frame::local(id, "account", token, || {
-                    result.map(|o| o.response).map_err(|e| {
-                        if e == "needs_host" {
-                            "unsupported_op"
-                        } else {
-                            e
-                        }
-                    })
+                    result.map(|o| o.response)
                 })
                 .ok_or("request_failed")?;
                 emit(
@@ -338,19 +515,17 @@ impl Local {
                     Err(reason) => report_sync_failure(path, &self.raw, reason, responses)?,
                 }
             }
-            return Ok(keep);
+            return Ok(true);
         }
         if self
             .cloud
             .deadline()
             .is_some_and(|deadline| deadline <= now)
         {
-            let started = Task::prepare(path, &self.raw, &self.settings, None)
+            let zh = self.cloud_locale_zh();
+            let started = Task::prepare_with_locale(path, &self.raw, &self.settings, None, zh)
                 .and_then(|task| self.cloud.start(task, None, true, self.turns.wake.clone()));
             if let Err(reason) = started {
-                if cfg!(feature = "compat-host") {
-                    return Ok(false);
-                }
                 if let Some(schedule) = &mut self.cloud.schedule {
                     schedule.failed(now, reason);
                 }
@@ -417,13 +592,37 @@ mod tests {
             .schedule
             .as_mut()
             .unwrap()
-            .failed(60_100, "needs_host");
+            .failed(60_100, "operation_restricted");
         assert_eq!(cloud.deadline(), None);
         let profile = tempfile::tempdir().unwrap();
         let response = cloud
             .service(profile.path(), &json!({}), &json!({"action":"syncStatus"}))
             .unwrap();
         assert_eq!(response["state"], "signed-out");
+    }
+
+    #[test]
+    fn cancelling_or_disabling_cloud_cancels_in_flight_sign_in() {
+        let mut cloud = Cloud::default();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (_init_tx, init) = mpsc::channel();
+        let (_done_tx, done) = mpsc::channel();
+        cloud.sign_in = Some(SignInRunning {
+            cancel: cancel.clone(),
+            init,
+            done,
+            join: std::thread::spawn(|| {}),
+            request: None,
+        });
+        assert!(cloud.busy());
+        assert_eq!(cloud.deadline(), None);
+        cloud.settings_changed(
+            &json!({"cloud":{"enabled":true}}),
+            &json!({"cloud":{"enabled":false}}),
+        );
+        assert!(cancel.load(Ordering::Acquire));
+        cloud.close().unwrap();
+        assert!(!cloud.busy());
     }
 
     #[test]

@@ -19,11 +19,20 @@ fn updates(
     }
 }
 
+const HOME_SIGN_IN_WORKSPACE: &str = "__kettu_home_sign_in__";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScopeMode {
+    Workspace,
+    MainProject,
+    Terminal,
+}
+
 #[derive(Default)]
 pub(super) struct Directory {
-    catalog_loaded: bool,
     projects: std::collections::HashSet<String>,
     sessions: HashMap<String, (String, String)>,
+    bot_main_sessions: HashMap<String, String>,
     archived_sessions: std::collections::HashSet<String>,
     unavailable_sessions: std::collections::HashSet<String>,
     bound: HashMap<usize, String>,
@@ -32,11 +41,20 @@ pub(super) struct Directory {
 fn safe_path(path: &str) -> bool {
     !path.starts_with(r"\\")
         && !path.starts_with("//")
+        && !path.starts_with(r"\??\")
         && !path.contains(char::is_control)
         && Path::new(path).is_absolute()
         && !Path::new(path)
             .components()
             .any(|p| matches!(p, std::path::Component::ParentDir))
+}
+
+fn with_project(data: &Value, project: &str) -> Value {
+    let mut copy = data.clone();
+    if let Some(obj) = copy.as_object_mut() {
+        obj.insert("project".to_owned(), Value::String(project.to_owned()));
+    }
+    copy
 }
 
 fn normalize_workspace_key(path: &str) -> String {
@@ -83,6 +101,13 @@ fn safe_worktree_path(path: &str) -> bool {
 }
 
 impl Directory {
+    fn find_project(&self, project: &str) -> Option<&str> {
+        self.projects
+            .iter()
+            .find(|registered| same_workspace_path(registered, project))
+            .map(String::as_str)
+    }
+
     pub(super) fn tool_scope(&self, session: &str, resume: &Resume) -> ResultOf<Scope> {
         let (_, project) = self.sessions.get(session).ok_or("project_unavailable")?;
         let (id, _) = self
@@ -90,15 +115,12 @@ impl Directory {
             .iter()
             .find(|(id, key)| key.as_str() == session && resume.bound(**id) == Some(session))
             .ok_or("session_closed")?;
-        self.scope(*id, project, false)
-            .ok_or("operation_restricted")
+        self.resolve_scope(*id, project, ScopeMode::Workspace)
+            .map_err(|_| "operation_restricted")
     }
 
     pub(super) fn from_catalog(catalog: &Value, resume: &Resume) -> Self {
-        let mut dir = Self {
-            catalog_loaded: true,
-            ..Self::default()
-        };
+        let mut dir = Self::default();
         for row in catalog["projects"].as_array().into_iter().flatten() {
             if row["missing"] == false
                 && let Some(path) = row["path"].as_str().filter(|p| safe_path(p))
@@ -114,10 +136,25 @@ impl Directory {
                 dir.archived_sessions.insert(key.to_owned());
                 continue;
             }
-            if row["scratch"] == true || !dir.projects.contains(base) {
+            if row["scratch"] == true {
                 dir.unavailable_sessions.insert(key.to_owned());
                 continue;
             }
+            let is_bot_main =
+                row["origin"] == "bot_main" && row.get("worktree").is_none_or(Value::is_null);
+            let Some(registered_base) = dir.find_project(base).map(str::to_owned) else {
+                if is_bot_main
+                    && row["botId"]
+                        .as_str()
+                        .is_some_and(|b| !b.trim().is_empty() && !b.chars().any(char::is_control))
+                    && safe_worktree_path(base)
+                {
+                    dir.bot_main_sessions
+                        .insert(key.to_owned(), base.to_owned());
+                }
+                dir.unavailable_sessions.insert(key.to_owned());
+                continue;
+            };
             let project = if let Some(tree) = row.get("worktree").filter(|v| !v.is_null()) {
                 let Some(path) = tree["path"].as_str().filter(|p| safe_worktree_path(p)) else {
                     dir.unavailable_sessions.insert(key.to_owned());
@@ -156,10 +193,12 @@ impl Directory {
                 }
                 cwd
             } else {
-                base
+                registered_base.as_str()
             };
-            dir.sessions
-                .insert(key.to_owned(), (base.to_owned(), project.to_owned()));
+            dir.sessions.insert(
+                key.to_owned(),
+                (registered_base.clone(), project.to_owned()),
+            );
         }
         for (id, row) in &resume.rows {
             if row["op"] == "open"
@@ -175,31 +214,115 @@ impl Directory {
         resume
             .projects
             .iter()
-            .filter(|(path, _)| self.projects.contains(path))
+            .filter(|(path, _)| self.find_project(path).is_some())
             .cloned()
             .collect()
     }
 
-    fn scope(&self, id: usize, project: &str, main: bool) -> Option<Scope> {
-        if !main && let Some(key) = self.bound.get(&id) {
-            let (base, workspace) = self.sessions.get(key)?;
-            if workspace != project {
-                return None;
-            }
-            return Some(Scope {
+    fn resolve_scope(&self, id: usize, project: &str, mode: ScopeMode) -> ResultOf<Scope> {
+        // Remote workspaces are isolated behind `service: "remote"` and never cross local I/O.
+        if project.starts_with("kettu-host:") {
+            return Err("operation_restricted");
+        }
+        if project.is_empty() || project.len() > 32_768 || !safe_path(project) {
+            return Err("invalid_path");
+        }
+        if mode == ScopeMode::MainProject {
+            let found = self.find_project(project).ok_or("project_unavailable")?;
+            return Ok(Scope {
                 id,
-                project: workspace.clone(),
-                base: base.clone(),
-                session: Some(key.clone()),
+                project: found.to_owned(),
+                base: found.to_owned(),
+                session: None,
             });
         }
-        self.projects.get(project)?;
-        Some(Scope {
+        if let Some(key) = self.bound.get(&id) {
+            if let Some((base, workspace)) = self.sessions.get(key) {
+                if !same_workspace_path(workspace, project) {
+                    return Err("project_unavailable");
+                }
+                return Ok(Scope {
+                    id,
+                    project: workspace.clone(),
+                    base: base.clone(),
+                    session: Some(key.clone()),
+                });
+            }
+            if mode == ScopeMode::Terminal
+                && let Some(bot_path) = self.bot_main_sessions.get(key)
+            {
+                if !same_workspace_path(bot_path, project) {
+                    return Err("project_unavailable");
+                }
+                return Ok(Scope {
+                    id,
+                    project: bot_path.clone(),
+                    base: bot_path.clone(),
+                    session: Some(key.clone()),
+                });
+            }
+            if self.archived_sessions.contains(key) {
+                return Err("session_closed");
+            }
+            if self.unavailable_sessions.contains(key) {
+                return Err("project_unavailable");
+            }
+            return Err("session_closed");
+        }
+        let found = self.find_project(project).ok_or("project_unavailable")?;
+        Ok(Scope {
             id,
-            project: project.into(),
-            base: project.into(),
+            project: found.to_owned(),
+            base: found.to_owned(),
             session: None,
         })
+    }
+
+    fn git_scope(&self, id: usize, project: &str, action: &str) -> ResultOf<Scope> {
+        if matches!(
+            action,
+            "workspace" | "workspaceBranches" | "workspaceSwitch" | "workspaceTemplate"
+        ) {
+            return self.resolve_scope(id, project, ScopeMode::MainProject);
+        }
+        if matches!(action, "avatarUrl" | "searchReferences") {
+            return self
+                .resolve_scope(id, project, ScopeMode::Workspace)
+                .or_else(|_| self.resolve_scope(id, project, ScopeMode::MainProject));
+        }
+        self.resolve_scope(id, project, ScopeMode::Workspace)
+    }
+
+    fn terminal_scope(&self, id: usize, project: &str, action: &str) -> ResultOf<Scope> {
+        if project == HOME_SIGN_IN_WORKSPACE {
+            match action {
+                "signIn" | "closeAll" | "input" | "resize" | "scroll" | "search" | "rename"
+                | "clear" | "kill" => {
+                    if let Some(key) = self.bound.get(&id)
+                        && (self.archived_sessions.contains(key)
+                            || (!self.sessions.contains_key(key)
+                                && !self.bot_main_sessions.contains_key(key)
+                                && !self.unavailable_sessions.contains(key)))
+                    {
+                        return Err("session_closed");
+                    }
+                    return Ok(Scope {
+                        id,
+                        project: HOME_SIGN_IN_WORKSPACE.to_owned(),
+                        base: HOME_SIGN_IN_WORKSPACE.to_owned(),
+                        session: self.bound.get(&id).cloned(),
+                    });
+                }
+                "restart" | "takeOver" | "handBack" | "revokeAccess" => {
+                    return Err("operation_restricted");
+                }
+                _ => return Err("invalid_path"),
+            }
+        }
+        if action == "signIn" {
+            return Err("invalid_request");
+        }
+        self.resolve_scope(id, project, ScopeMode::Terminal)
     }
 
     fn terminal_input(
@@ -217,74 +340,37 @@ impl Directory {
         else {
             return None;
         };
+        let action = data["action"].as_str()?;
         if *token == 0
             || !matches!(
-                data["action"].as_str(),
-                Some("input" | "resize" | "scroll" | "clear" | "search" | "rename")
+                action,
+                "input" | "resize" | "scroll" | "clear" | "search" | "rename"
             )
             || !data["terminal"].as_str()?.starts_with("native-")
         {
             return None;
         }
-        let scope = self.scope(cmd.id, data["project"].as_str()?, false)?;
+        let project = data["project"].as_str()?;
+        let scope = self.terminal_scope(cmd.id, project, action).ok()?;
+        let normalized;
+        let request = if project == scope.project {
+            data
+        } else {
+            normalized = with_project(data, &scope.project);
+            &normalized
+        };
         let mut frame = json!({
             "op":"service","v":VERSION,"id":cmd.id,"service":"terminal","token":token
         });
         match terminals
             .lock()
             .ok()?
-            .handle(profile, settings, &scope, data)
+            .handle(profile, settings, &scope, request)
         {
             Ok(value) => frame["data"] = value,
             Err(reason) => frame["error"] = json!(reason),
         }
         serde_json::from_value(frame).ok()
-    }
-
-    fn files_scope(&self, id: usize, project: &str) -> ResultOf<Scope> {
-        if project.starts_with("kettu-host:") {
-            return Err("needs_host");
-        }
-        if project.is_empty() || project.len() > 32_768 || !safe_path(project) {
-            return Err("invalid_path");
-        }
-        if let Some(key) = self.bound.get(&id) {
-            if let Some((base, workspace)) = self.sessions.get(key) {
-                if !same_workspace_path(workspace, project) {
-                    return Err("project_unavailable");
-                }
-                return Ok(Scope {
-                    id,
-                    project: workspace.clone(),
-                    base: base.clone(),
-                    session: Some(key.clone()),
-                });
-            }
-            if self.archived_sessions.contains(key) {
-                return Err("session_closed");
-            }
-            if self.unavailable_sessions.contains(key) {
-                return Err("project_unavailable");
-            }
-            return Err("needs_host");
-        }
-        if let Some(found) = self
-            .projects
-            .iter()
-            .find(|registered| same_workspace_path(registered, project))
-        {
-            return Ok(Scope {
-                id,
-                project: found.clone(),
-                base: found.clone(),
-                session: None,
-            });
-        }
-        if self.catalog_loaded {
-            Err("project_unavailable")
-        } else {
-            Err("needs_host")
-        }
     }
 }
 
@@ -345,71 +431,65 @@ impl Workspace {
         data: &Value,
         inbox: &mut Inbox,
     ) -> ResultOf<Value> {
-        if service == "files" {
-            if !data.is_object() {
-                return Err("invalid_request");
-            }
-            let Some(project) = data.get("project").and_then(Value::as_str) else {
-                return Err("invalid_request");
-            };
-            let scope = self.directory.files_scope(id, project)?;
-            let mut handle = || {
-                self.files.handle_scoped_with_session(
-                    profile,
-                    Path::new(&scope.base),
-                    Path::new(&scope.project),
-                    id,
-                    scope.session.as_deref(),
-                    data,
-                )
-            };
-            if !self.terminals.lock().is_ok_and(|tabs| tabs.has_tabs()) {
-                return handle();
-            }
-            return inbox.during_workspace_io(handle, |cmd| {
-                self.directory
-                    .terminal_input(&self.terminals, profile, settings, cmd)
-            });
+        if !matches!(service, "files" | "git" | "terminal") {
+            return Err("unsupported_op");
         }
-        let project = data["project"].as_str().ok_or("needs_host")?;
-        let main = service == "git"
-            && matches!(
-                data["action"].as_str(),
-                Some("workspace" | "workspaceBranches" | "workspaceSwitch" | "workspaceTemplate")
-            );
-        let scope = self
-            .directory
-            .scope(id, project, main)
-            .or_else(|| {
-                if service == "git"
-                    && matches!(
-                        data["action"].as_str(),
-                        Some("avatarUrl" | "searchReferences")
-                    )
-                {
-                    self.directory.scope(id, project, true)
-                } else {
-                    None
-                }
-            })
-            .ok_or("needs_host")?;
+        if !data.is_object() {
+            return Err("invalid_request");
+        }
+        let action = data
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or("invalid_request")?;
+        let project = data
+            .get("project")
+            .and_then(Value::as_str)
+            .ok_or("invalid_request")?;
+
         match service {
+            "files" => {
+                let scope = self
+                    .directory
+                    .resolve_scope(id, project, ScopeMode::Workspace)?;
+                let mut handle = || {
+                    self.files.handle_scoped_with_session(
+                        profile,
+                        Path::new(&scope.base),
+                        Path::new(&scope.project),
+                        id,
+                        scope.session.as_deref(),
+                        data,
+                    )
+                };
+                if !self.terminals.lock().is_ok_and(|tabs| tabs.has_tabs()) {
+                    return handle();
+                }
+                inbox.during_workspace_io(handle, |cmd| {
+                    self.directory
+                        .terminal_input(&self.terminals, profile, settings, cmd)
+                })
+            }
             "git" => {
+                let scope = self.directory.git_scope(id, project, action)?;
+                let normalized;
+                let request = if project == scope.project {
+                    data
+                } else {
+                    normalized = with_project(data, &scope.project);
+                    &normalized
+                };
                 let git = &mut self.git;
                 let mut handle = || {
                     git.handle_scoped(
                         profile,
                         Path::new(&scope.base),
-                        Path::new(project),
+                        Path::new(&scope.project),
                         id,
                         token,
-                        data,
+                        request,
                     )
                 };
-                let cancellable = matches!(
-                    data["action"].as_str(),
-                    Some("graph" | "deepScanRepositories")
-                );
+                let cancellable = matches!(action, "graph" | "deepScanRepositories");
                 if !cancellable && !self.terminals.lock().is_ok_and(|tabs| tabs.has_tabs()) {
                     return handle();
                 }
@@ -419,7 +499,7 @@ impl Workspace {
                 inbox.during_workspace_io(
                     || {
                         if cancellable {
-                            cancellation.run(data, handle)
+                            cancellation.run(request, handle)
                         } else {
                             handle()
                         }
@@ -437,7 +517,7 @@ impl Workspace {
                             && *token != 0
                             && cmd.id == id
                             && cancellable
-                            && Cancellation::matches(data, other)
+                            && Cancellation::matches(request, other)
                         {
                             let cancelled = cancellation.cancel();
                             return serde_json::from_value(json!({
@@ -450,12 +530,21 @@ impl Workspace {
                     },
                 )
             }
-            "terminal" => self
-                .terminals
-                .lock()
-                .map_err(|_| "session_closed")?
-                .handle(profile, settings, &scope, data),
-            _ => Err("needs_host"),
+            "terminal" => {
+                let scope = self.directory.terminal_scope(id, project, action)?;
+                let normalized;
+                let request = if project == scope.project {
+                    data
+                } else {
+                    normalized = with_project(data, &scope.project);
+                    &normalized
+                };
+                self.terminals
+                    .lock()
+                    .map_err(|_| "session_closed")?
+                    .handle(profile, settings, &scope, request)
+            }
+            _ => unreachable!(),
         }
     }
 
@@ -584,14 +673,7 @@ impl Bridge {
             _ => unreachable!(),
         };
         if let Err(reason) = result {
-            *error = Some(
-                if reason == "needs_host" {
-                    "operation_restricted"
-                } else {
-                    reason
-                }
-                .to_owned(),
-            );
+            *error = Some(reason.to_owned());
             *data = Value::Null;
         }
         Ok(())
@@ -709,7 +791,7 @@ mod tests {
             "updated\n"
         );
 
-        // Stale version returns terminal `conflict`, never `needs_host`.
+        // Stale version returns terminal `conflict`.
         assert_eq!(
             ws.service(
                 &profile,
@@ -731,7 +813,7 @@ mod tests {
             Err("conflict")
         );
 
-        // Unlisted root and path traversal return terminal errors, never `needs_host`.
+        // Unlisted root and path traversal return terminal domain errors.
         assert_eq!(
             ws.service(
                 &profile,
@@ -903,7 +985,7 @@ mod tests {
             Err("project_unavailable")
         );
 
-        // Archived and non-ready worktree rows are refused without waking Node.
+        // Archived and non-ready worktree rows are refused with terminal domain errors.
         assert_eq!(
             ws.service(
                 &profile,
@@ -928,5 +1010,275 @@ mod tests {
             ),
             Err("project_unavailable")
         );
+    }
+
+    #[test]
+    fn workspace_services_enforce_remote_isolation_invalid_grants_and_terminal_scopes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile");
+        let main_proj = tmp.path().join("main");
+        let unregistered = tmp.path().join("unregistered");
+        let wt_root = tmp.path().join("wt-root");
+        let bot_dir = tmp.path().join("bot-main");
+        fs::create_dir_all(profile.join("state")).unwrap();
+        fs::create_dir_all(&main_proj).unwrap();
+        fs::create_dir_all(&unregistered).unwrap();
+        fs::create_dir_all(&wt_root).unwrap();
+        fs::create_dir_all(&bot_dir).unwrap();
+
+        let catalog = json!({
+            "projects": [{"path": main_proj, "name": "Main", "missing": false}],
+            "sessions": [
+                {
+                    "id": "s-wt",
+                    "projectPath": main_proj,
+                    "archivedAt": null,
+                    "worktree": {
+                        "path": wt_root,
+                        "branch": "feat/wt",
+                        "state": "ready"
+                    }
+                },
+                {
+                    "id": "s-bot",
+                    "origin": "bot_main",
+                    "botId": "bot-1",
+                    "projectPath": bot_dir,
+                    "archivedAt": null
+                },
+                {
+                    "id": "s-archived",
+                    "projectPath": main_proj,
+                    "archivedAt": 999
+                }
+            ]
+        });
+        let resume = Resume::new(Some(&catalog));
+        let (mut ws, _events) = make_workspace(catalog, &resume);
+        ws.bind(1, Some("s-wt"));
+        ws.bind(2, Some("s-bot"));
+        ws.bind(3, Some("s-missing"));
+        ws.bind(4, Some("s-archived"));
+
+        let (_cmd_tx, cmd_rx) = bounded(4);
+        let (resp_tx, _resp_rx) = bounded(4);
+        let mut inbox = Inbox {
+            requests: &cmd_rx,
+            responses: &resp_tx,
+            queued: VecDeque::new(),
+        };
+
+        // Unknown service and malformed envelopes return precise domain errors.
+        assert_eq!(
+            ws.service(
+                &profile,
+                &json!({}),
+                0,
+                "unknown",
+                1,
+                &json!({}),
+                &mut inbox
+            ),
+            Err("unsupported_op")
+        );
+        assert_eq!(
+            ws.service(&profile, &json!({}), 0, "git", 1, &json!("bad"), &mut inbox),
+            Err("invalid_request")
+        );
+        assert_eq!(
+            ws.service(
+                &profile,
+                &json!({}),
+                0,
+                "git",
+                1,
+                &json!({"action": "status"}),
+                &mut inbox
+            ),
+            Err("invalid_request")
+        );
+        assert_eq!(
+            ws.service(
+                &profile,
+                &json!({}),
+                0,
+                "terminal",
+                1,
+                &json!({"project": main_proj}),
+                &mut inbox
+            ),
+            Err("invalid_request")
+        );
+
+        // Remote kettu-host paths are isolated from all local workspace services.
+        let remote = "kettu-host:0123456789abcdef0123456789abcdef:/srv/repo";
+        for (service, data) in [
+            ("files", json!({"action": "list", "project": remote})),
+            ("git", json!({"action": "status", "project": remote})),
+            ("git", json!({"action": "workspace", "project": remote})),
+            ("terminal", json!({"action": "list", "project": remote})),
+        ] {
+            assert_eq!(
+                ws.service(&profile, &json!({}), 0, service, 2, &data, &mut inbox),
+                Err("operation_restricted"),
+                "{service} must reject remote workspace path"
+            );
+        }
+
+        // Unregistered and traversal paths fail closed on unbound rows and empty directories.
+        for (service, action) in [("files", "stat"), ("git", "status"), ("terminal", "list")] {
+            assert_eq!(
+                ws.service(
+                    &profile,
+                    &json!({}),
+                    0,
+                    service,
+                    3,
+                    &json!({"action": action, "project": unregistered}),
+                    &mut inbox,
+                ),
+                Err("project_unavailable")
+            );
+            assert_eq!(
+                ws.service(
+                    &profile,
+                    &json!({}),
+                    0,
+                    service,
+                    4,
+                    &json!({"action": action, "project": "../escape"}),
+                    &mut inbox,
+                ),
+                Err("invalid_path")
+            );
+        }
+
+        let (tx_empty, _rx_empty) = bounded(4);
+        let mut empty_ws = Workspace::new(&tx_empty, Workspace::terminals(&tx_empty));
+        assert_eq!(
+            empty_ws.service(
+                &profile,
+                &json!({}),
+                0,
+                "files",
+                5,
+                &json!({"action": "list", "project": main_proj}),
+                &mut inbox,
+            ),
+            Err("project_unavailable")
+        );
+
+        // Bound missing/removed session returns session_closed across workspace services.
+        for (service, action) in [("files", "list"), ("git", "status"), ("terminal", "list")] {
+            assert_eq!(
+                ws.service(
+                    &profile,
+                    &json!({}),
+                    3,
+                    service,
+                    6,
+                    &json!({"action": action, "project": main_proj}),
+                    &mut inbox,
+                ),
+                Err("session_closed")
+            );
+        }
+
+        // Git main-project actions resolve main project even when bound to a worktree,
+        // while worktree-scoped status rejects the main project.
+        let main_str = main_proj.to_string_lossy();
+        let wt_str = wt_root.to_string_lossy();
+        let bot_str = bot_dir.to_string_lossy();
+        assert_eq!(
+            ws.directory.git_scope(1, &main_str, "status").err(),
+            Some("project_unavailable")
+        );
+        assert_eq!(
+            ws.directory
+                .git_scope(1, &wt_str, "status")
+                .unwrap()
+                .project,
+            wt_str
+        );
+        assert_eq!(
+            ws.directory
+                .git_scope(1, &main_str, "workspace")
+                .unwrap()
+                .project,
+            main_str
+        );
+        assert_eq!(
+            ws.directory
+                .git_scope(1, &main_str, "searchReferences")
+                .unwrap()
+                .project,
+            main_str
+        );
+
+        // bot_main folder is allowed for bound terminal only, never for files or git.
+        assert_eq!(
+            ws.directory
+                .resolve_scope(2, &bot_str, ScopeMode::Workspace)
+                .err(),
+            Some("project_unavailable")
+        );
+        assert_eq!(
+            ws.directory.git_scope(2, &bot_str, "status").err(),
+            Some("project_unavailable")
+        );
+        assert_eq!(
+            ws.directory
+                .terminal_scope(2, &bot_str, "list")
+                .unwrap()
+                .project,
+            bot_str
+        );
+        assert_eq!(
+            ws.directory.terminal_scope(0, &bot_str, "list").err(),
+            Some("project_unavailable")
+        );
+
+        // Home sign-in terminal workspace permits bounded actions and rejects restricted ones.
+        assert_eq!(
+            ws.directory
+                .terminal_scope(0, HOME_SIGN_IN_WORKSPACE, "signIn")
+                .unwrap()
+                .project,
+            HOME_SIGN_IN_WORKSPACE
+        );
+        assert_eq!(
+            ws.directory
+                .terminal_scope(0, HOME_SIGN_IN_WORKSPACE, "restart")
+                .err(),
+            Some("operation_restricted")
+        );
+        assert_eq!(
+            ws.directory
+                .terminal_scope(0, HOME_SIGN_IN_WORKSPACE, "list")
+                .err(),
+            Some("invalid_path")
+        );
+        assert_eq!(
+            ws.directory.terminal_scope(0, &main_str, "signIn").err(),
+            Some("invalid_request")
+        );
+        assert_eq!(
+            ws.directory
+                .terminal_scope(4, HOME_SIGN_IN_WORKSPACE, "signIn")
+                .err(),
+            Some("session_closed")
+        );
+        let closed = ws
+            .service(
+                &profile,
+                &json!({}),
+                0,
+                "terminal",
+                7,
+                &json!({"action": "closeAll", "project": HOME_SIGN_IN_WORKSPACE}),
+                &mut inbox,
+            )
+            .unwrap();
+        assert_eq!(closed["closed"], json!([]));
     }
 }

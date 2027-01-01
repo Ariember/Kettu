@@ -148,11 +148,9 @@ impl Local {
             "archives" => {
                 // Preserve Cmd+K read-only search grants when the request targets a grant
                 // owned by `self.search` rather than the Settings archived library.
-                if !self.admin.owns_archive_request(data) && self.search.has_archive_grants() {
-                    match self.search.archive_request(path, data, now) {
-                        Err("needs_host") => {}
-                        other => return other,
-                    }
+                if !self.admin.owns_archive_request(data) && self.search.owns_archive_request(data)
+                {
+                    return self.search.archive_request(path, data, now);
                 }
                 let archived_projects = archived_projects_map(&resume.archives);
                 let locale = self.locale();
@@ -241,7 +239,7 @@ mod tests {
         let terminals = Workspace::terminals(&tx);
         let mut workspace = Workspace::new(&tx, terminals);
 
-        // Unknown action and unexpected fields are rejected cleanly (never needs_host).
+        // Unknown action and unexpected fields are rejected cleanly.
         assert_eq!(
             local.admin_service(
                 &profile,
@@ -427,5 +425,188 @@ mod tests {
         assert_eq!(restored["restored"].as_array().unwrap().len(), 1);
         assert_eq!(restored["restored"][0]["id"], "s-1");
         assert!(resume.has_session("s-1"));
+    }
+
+    #[test]
+    fn admin_service_hands_off_search_archive_grants_and_invalidates_on_settings_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("Oinas");
+        let state_dir = profile.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(profile.join("gpui-lock.sqlite"), b"").unwrap();
+        let proj_dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let proj_path = proj_dir.to_string_lossy().to_string();
+
+        std::fs::write(
+            state_dir.join("projects.json"),
+            json!({"version":1,"projects":[{"path":proj_path,"name":"Repo","addedAt":500,"lastOpenedAt":2000}]}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            state_dir.join("sessions.json"),
+            json!({
+                "version": 1,
+                "sessions": [{
+                    "id": "s-arch-1",
+                    "origin": "user",
+                    "agentId": "codex",
+                    "acpSessionId": "acp-arch-1",
+                    "parentId": null,
+                    "lastViewedAt": 2000,
+                    "description": null,
+                    "branch": null,
+                    "projectPath": proj_path,
+                    "title": "Archived needle chat",
+                    "status": "closed",
+                    "createdAt": 1000,
+                    "updatedAt": 2000,
+                    "archivedAt": 3000
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut local = test_local(&profile);
+        let mut resume = Resume::new(None);
+        resume.projects.push((proj_path, "proj-h1".to_owned()));
+        let (tx, _rx) = bounded(16);
+        let terminals = Workspace::terminals(&tx);
+        let mut workspace = Workspace::new(&tx, terminals);
+        let now = now_ms() as u64;
+
+        let found = local
+            .search
+            .service(
+                &profile,
+                &json!({"action": "search", "query": "Archived needle", "includeArchived": true}),
+                None,
+                &resume.sessions,
+                now,
+            )
+            .unwrap();
+        let rev = found["archives"]["revision"].as_u64().unwrap();
+        let key = found["archives"]["items"][0]["key"].as_u64().unwrap();
+        assert!(local.search.has_archive_grants());
+        assert!(local.search.owns_archive_request(
+            &json!({"action": "archives", "request": "read", "revision": rev, "key": key, "older": false}),
+        ));
+
+        // Read routes to the native search archive grant handler; exhausted older read fails closed.
+        let page = local
+            .admin_service(
+                &profile,
+                &mut resume,
+                0,
+                &json!({"action": "archives", "request": "read", "revision": rev, "key": key, "older": false}),
+                &mut workspace,
+                &tx,
+            )
+            .unwrap();
+        assert_eq!(page["action"], "archives");
+        assert_eq!(page["request"], "read");
+        assert_eq!(page["key"], json!(key));
+        assert_eq!(page["revision"], json!(rev));
+        assert_eq!(page["more"], json!(false));
+
+        assert_eq!(
+            local.admin_service(
+                &profile,
+                &mut resume,
+                0,
+                &json!({"action": "archives", "request": "read", "revision": rev, "key": key, "older": true}),
+                &mut workspace,
+                &tx,
+            ),
+            Err("operation_restricted")
+        );
+
+        // Mutating requests against a search-issued grant are denied.
+        assert_eq!(
+            local.admin_service(
+                &profile,
+                &mut resume,
+                0,
+                &json!({"action": "archives", "request": "restore", "revision": rev, "keys": [key], "confirmed": true}),
+                &mut workspace,
+                &tx,
+            ),
+            Err("operation_restricted")
+        );
+
+        // Cancel routes to search grants and invalidates stale handles.
+        let cancelled = local
+            .admin_service(
+                &profile,
+                &mut resume,
+                0,
+                &json!({"action": "archives", "request": "cancel", "revision": rev}),
+                &mut workspace,
+                &tx,
+            )
+            .unwrap();
+        assert_eq!(cancelled["request"], "cancel");
+        assert!(!local.search.has_archive_grants());
+        assert_eq!(
+            local.admin_service(
+                &profile,
+                &mut resume,
+                0,
+                &json!({"action": "archives", "request": "read", "revision": rev, "key": key, "older": false}),
+                &mut workspace,
+                &tx,
+            ),
+            Err("conflict")
+        );
+
+        // Re-mint search grant, then open Settings > Archived: hands off to core_admin and invalidates search grants.
+        let found2 = local
+            .search
+            .service(
+                &profile,
+                &json!({"action": "search", "query": "Archived needle", "includeArchived": true}),
+                None,
+                &resume.sessions,
+                now,
+            )
+            .unwrap();
+        let rev2 = found2["archives"]["revision"].as_u64().unwrap();
+        let key2 = found2["archives"]["items"][0]["key"].as_u64().unwrap();
+        assert!(local.search.has_archive_grants());
+
+        let listed = local
+            .admin_service(
+                &profile,
+                &mut resume,
+                0,
+                &json!({
+                    "action": "archives",
+                    "request": "list",
+                    "query": "",
+                    "project": 0,
+                    "agent": 0,
+                    "more": false,
+                    "revision": 0
+                }),
+                &mut workspace,
+                &tx,
+            )
+            .unwrap();
+        assert_eq!(listed["request"], "list");
+        assert!(!local.search.has_archive_grants());
+
+        // Stale search handle cannot be read after Settings archived manager takes over.
+        let stale_err = local
+            .admin_service(
+                &profile,
+                &mut resume,
+                0,
+                &json!({"action": "archives", "request": "read", "revision": rev2, "key": key2, "older": false}),
+                &mut workspace,
+                &tx,
+            )
+            .unwrap_err();
+        assert!(matches!(stale_err, "operation_restricted" | "conflict"));
     }
 }

@@ -22,7 +22,11 @@ impl publishing::diagrams::DiagramRasterizer for DiagramRenderer {
             tiny_skia::{Pixmap, Transform},
             usvg,
         };
-        if width.checked_mul(height)? > 16_777_216 || width.max(height) > 8192 {
+        if width == 0
+            || height == 0
+            || width.checked_mul(height)? > 16_777_216
+            || width.max(height) > 8192
+        {
             return None;
         }
         let mut options = usvg::Options {
@@ -41,23 +45,42 @@ impl publishing::diagrams::DiagramRasterizer for DiagramRenderer {
             let fonts_dir = std::path::PathBuf::from(root).join("Fonts");
             for name in ["msyh.ttc", "seguisym.ttf"] {
                 let file = fonts_dir.join(name);
-                if file.is_file() && fonts.load_font_file(file).is_err() {
-                    return None;
+                if file.is_file() {
+                    let _ = fonts.load_font_file(file);
                 }
             }
         }
         let tree = usvg::Tree::from_str(svg, &options).ok()?;
+        let tree_w = tree.size().width();
+        let tree_h = tree.size().height();
+        if !tree_w.is_finite() || !tree_h.is_finite() || tree_w <= 0.0 || tree_h <= 0.0 {
+            return None;
+        }
         let mut pixmap = Pixmap::new(width, height)?;
-        let transform = Transform::from_scale(
-            width as f32 / tree.size().width(),
-            height as f32 / tree.size().height(),
-        );
+        let transform = Transform::from_scale(width as f32 / tree_w, height as f32 / tree_h);
         resvg::render(&tree, transform, &mut pixmap.as_mut());
         let image = image::RgbaImage::from_raw(width, height, pixmap.take_demultiplied())?;
         let mut bytes = std::io::Cursor::new(Vec::new());
         image.write_to(&mut bytes, image::ImageFormat::Png).ok()?;
         Some(bytes.into_inner())
     }
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 fn publishing_hooks(locale: &str) -> publishing::PublishingHooks {
@@ -67,7 +90,9 @@ fn publishing_hooks(locale: &str) -> publishing::PublishingHooks {
             .ok()
             .and_then(|exe| Some(exe.parent()?.join("runtime/viewers")))
     } else {
-        Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/viewers"))
+        Some(normalize_lexical(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/viewers"),
+        ))
     };
     publishing::PublishingHooks {
         viewer_assets: root
@@ -98,6 +123,7 @@ struct Running {
 #[derive(Default)]
 pub(super) struct State {
     engine: Engine,
+    hooks_locale: Option<&'static str>,
     running: Option<Running>,
     queued: VecDeque<(usize, u32, Value)>,
     deferred_error: Option<&'static str>,
@@ -126,7 +152,20 @@ impl State {
             .and_then(|ms| i64::try_from(ms).ok())
     }
 
+    pub(super) fn ensure_hooks(&mut self, locale: &'static str) {
+        if self.running.is_none() && self.hooks_locale != Some(locale) {
+            self.engine.set_hooks(publishing_hooks(locale));
+            self.hooks_locale = Some(locale);
+        }
+    }
+
     pub(super) fn settings_changed(&mut self, before: &Value, after: &Value) {
+        if ["general", "language", "appearance"]
+            .iter()
+            .any(|key| before[*key] != after[*key])
+        {
+            self.hooks_locale = None;
+        }
         if ["cloud", "onboarding", "proxy", "networkProxy"]
             .iter()
             .any(|key| before[*key] != after[*key])
@@ -152,6 +191,7 @@ impl State {
 
     pub(super) fn close(&mut self) -> ResultOf<()> {
         self.closing = true;
+        self.hooks_locale = None;
         self.queued.clear();
         self.deferred_error = None;
         self.artifacts_dirty = false;
@@ -253,6 +293,7 @@ impl Local {
         if self.publishing.busy() {
             return Err("session_busy");
         }
+        self.publishing.ensure_hooks(self.locale());
         let cancel = AtomicBool::new(false);
         let outcome = self
             .publishing
@@ -293,6 +334,7 @@ impl Local {
             self.publishing.queued.push_back((id, token, data.clone()));
             return true;
         }
+        self.publishing.ensure_hooks(self.locale());
         match self.publishing.spawn(
             path,
             &self.raw,
@@ -320,9 +362,7 @@ impl Local {
         if self.publishing.closing || self.publishing.running.is_some() {
             return Ok(());
         }
-        self.publishing
-            .engine
-            .set_hooks(publishing_hooks(self.locale()));
+        self.publishing.ensure_hooks(self.locale());
         match self.publishing.engine.resume(path, &self.raw) {
             ResumeOutcome::Untouched => Ok(()),
             ResumeOutcome::Loaded { auto_enabled } => {
@@ -475,6 +515,7 @@ impl Local {
         }
 
         if let Some((id, token, data)) = self.publishing.queued.pop_front() {
+            self.publishing.ensure_hooks(self.locale());
             if let Err(reason) = self.publishing.spawn(
                 path,
                 &self.raw,
@@ -493,6 +534,7 @@ impl Local {
                 .deadline()
                 .is_some_and(|due| due <= now_ms())
         {
+            self.publishing.ensure_hooks(self.locale());
             self.publishing.engine.clear_auto_deadline();
             let _ = self.publishing.spawn(
                 path,
@@ -519,6 +561,66 @@ mod tests {
         assert_eq!(image.dimensions(), (20, 40));
         assert_eq!(image.get_pixel(10, 20).0, [255, 0, 0, 255]);
         assert!(DiagramRenderer.rasterize(svg, 8192, 8192).is_none());
+        assert!(DiagramRenderer.rasterize(svg, 0, 40).is_none());
+        assert!(DiagramRenderer.rasterize(svg, 20, 0).is_none());
+        assert!(DiagramRenderer.rasterize("<not-svg>", 20, 40).is_none());
+    }
+
+    #[test]
+    fn hooks_are_initialized_on_direct_service_and_refresh_on_language_change() {
+        use publishing::viewers::PublishLocale;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        std::fs::write(
+            path.join("settings.json"),
+            r#"{"version":1,"general":{"language":"en"},"onboarding":{"done":true,"step":"agents"},"cloud":{"enabled":false}}"#,
+        )
+        .unwrap();
+        let mut local = Local::load(Target::Live { zh: false }, path).unwrap();
+        let mut resume = Resume::new(None);
+        let (tx, _rx) = bounded(8);
+        let terminals = Workspace::terminals(&tx);
+        let mut workspace = Workspace::new(&tx, terminals);
+
+        assert!(local.publishing.engine.hooks().viewer_assets.is_none());
+        assert!(local.publishing.engine.hooks().rasterize_diagram.is_none());
+
+        let _ = local
+            .publishing_service(
+                path,
+                &mut resume,
+                0,
+                &json!({ "action": "artifactSharing" }),
+                &mut workspace,
+                &tx,
+            )
+            .unwrap();
+        assert!(local.publishing.engine.hooks().viewer_assets.is_some());
+        assert!(local.publishing.engine.hooks().rasterize_diagram.is_some());
+        assert_eq!(
+            local.publishing.engine.hooks().locale_override,
+            Some(PublishLocale::En)
+        );
+
+        let before = local.raw.clone();
+        local.raw["general"]["language"] = json!("zh-CN");
+        let after = local.raw.clone();
+        local.publishing_settings_changed(&before, &after);
+        let _ = local
+            .publishing_service(
+                path,
+                &mut resume,
+                0,
+                &json!({ "action": "artifactSharing" }),
+                &mut workspace,
+                &tx,
+            )
+            .unwrap();
+        assert_eq!(
+            local.publishing.engine.hooks().locale_override,
+            Some(PublishLocale::ZhCn)
+        );
     }
 
     #[test]

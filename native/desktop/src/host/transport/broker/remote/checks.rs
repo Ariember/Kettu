@@ -20,7 +20,7 @@ impl Drop for Check {
 }
 
 fn reply(id: usize, token: u32, result: ResultOf<Value>) -> Response {
-    let frame = crate::host::services::Frame::local(id, "ssh", token, || result.map_err(committed))
+    let frame = crate::host::services::Frame::local(id, "ssh", token, || result)
         .expect("known SSH service");
     Response {
         v: VERSION,

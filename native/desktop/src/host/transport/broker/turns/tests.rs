@@ -406,6 +406,7 @@ fn full_access_turns_accept_a_live_native_tool_endpoint() {
             text: "Check the plan".into(),
             files: vec![],
             images: vec![],
+            environment: Default::default(),
             provider: None,
             mcp_servers: servers,
         };

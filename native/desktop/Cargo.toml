@@ -104,6 +104,9 @@ windows-sys = { version = "0.61", features = [
   "Win32_UI_WindowsAndMessaging",
 ] }
 
+[dev-dependencies]
+rusqlite = "0.43"
+
 [build-dependencies]
 embed-resource = "3"
 serde_json = "1"

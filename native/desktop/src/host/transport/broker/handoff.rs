@@ -179,21 +179,24 @@ impl Local {
         if target.is_some() {
             writer.preflight_pi_branch()?;
         }
-        let (program, args) = agents::launch_local(
+        let launch = agents::launch_turn(
             path,
             &self.registered_agents(),
             "pi",
+            writer.model.as_deref(),
             writer.mode.as_deref(),
             Some(upstream),
+            false,
         )?;
         let turn = Turn {
             agent: "pi".to_owned(),
-            provider: None,
-            program,
-            args,
+            environment: launch.environment,
+            provider: launch.provider,
+            program: launch.program,
+            args: launch.args,
             cwd: writer.cwd.clone(),
             resume: writer.resume.clone(),
-            model: None,
+            model: launch.model,
             mode: writer.mode.clone(),
             effort: None,
             text: "get_entries".to_owned(),
@@ -274,7 +277,8 @@ impl Local {
                     continue;
                 };
                 let ready = matches!(a["state"].as_str(), Some("unchecked" | "available"))
-                    && agents::launch_local(path, &settings, agent, Some(mode), None).is_ok();
+                    && agents::launch_turn(path, &settings, agent, None, Some(mode), None, true)
+                        .is_ok();
                 if ready {
                     targets.insert(agent.to_owned(), mode.to_owned());
                 }
@@ -378,13 +382,7 @@ impl Local {
             if target["isCurrent"] == true {
                 return Err("conflict");
             }
-            let branches = self.pi_branches(path, &info, Some(branch)).map_err(|e| {
-                if e == "needs_host" {
-                    "request_failed"
-                } else {
-                    e
-                }
-            })?;
+            let branches = self.pi_branches(path, &info, Some(branch))?;
             self.search.invalidate();
             self.handoff.version = self.handoff.version.wrapping_add(1).max(1);
             let version = self.handoff.version;

@@ -89,16 +89,8 @@ fn service_reply(
     result: ResultOf<Value>,
     responses: &Sender<Event>,
 ) -> ResultOf<()> {
-    let frame = crate::host::services::Frame::local(id, "sideagents", token, || {
-        result.map_err(|err| {
-            if err == "needs_host" {
-                "request_failed"
-            } else {
-                err
-            }
-        })
-    })
-    .ok_or("invalid_request")?;
+    let frame = crate::host::services::Frame::local(id, "sideagents", token, || result)
+        .ok_or("invalid_request")?;
     emit(
         responses,
         Response {

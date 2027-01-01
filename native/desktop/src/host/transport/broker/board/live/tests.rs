@@ -209,7 +209,7 @@ fn agy_live_observation_integrates_with_board_list_output_and_safe_stop_boundari
     assert!(!text.contains('\x1b'));
 
     // Observed ACP agy command is NOT a broker-owned OS handle: request_stop returns None
-    // and board_service refuses arbitrary process killing (returns needs_host).
+    // and board_service refuses arbitrary process killing (returns operation_restricted).
     assert!(
         fx.live
             .request_stop(&mut fx.local.board, "sess-agy", "call-bg", 1_300)
@@ -217,7 +217,7 @@ fn agy_live_observation_integrates_with_board_list_output_and_safe_stop_boundari
     );
     assert_eq!(
         fx.call_board(0, json!({"action": "stop", "taskId": "call-bg"})),
-        Err("needs_host")
+        Err("operation_restricted")
     );
 
     // ACP session_message completion settles task cleanly via update_task_status.
@@ -317,7 +317,7 @@ fn rejects_unconfined_raw_log_paths_and_persisted_pids() {
     );
     assert_eq!(
         fx.call_board(0, json!({"action": "stop", "taskId": "call-evil"})),
-        Err("needs_host")
+        Err("operation_restricted")
     );
 }
 
@@ -466,6 +466,186 @@ fn sweep_all_expires_timers_and_turn_end_cleans_up_non_daemon_tasks() {
 }
 
 #[test]
+fn board_service_stops_local_live_owned_process_and_reconciles_exits() {
+    let mut fx = LiveBoardFixture::new(json!([{
+        "id": "sess-direct",
+        "projectPath": "",
+        "origin": "user",
+        "parentId": null,
+        "archivedAt": null,
+        "agentId": "codex",
+        "acpSessionId": ""
+    }]));
+    fx.bind_row(0, "sess-direct");
+
+    fx.local
+        .board_live
+        .spawn_owned_process(
+            &mut fx.local.board,
+            "sess-direct",
+            "direct-1".to_owned(),
+            "Direct worker".to_owned(),
+            "shell",
+            "preview-helper".to_owned(),
+            true,
+            None,
+            spec_for_broker_helper("helper_broker_stream_and_sleep"),
+            4_000,
+            None,
+        )
+        .expect("spawn direct owned task");
+
+    let stop_reply = fx
+        .call_board(0, json!({"action": "stop", "taskId": "direct-1"}))
+        .unwrap();
+    assert_eq!(stop_reply["action"], "stop");
+    assert_eq!(stop_reply["taskId"], "direct-1");
+    assert_eq!(stop_reply["capability"], "process_tree");
+    assert_eq!(stop_reply["requested"], true);
+
+    // board_service used board_live.request_stop so status settled immediately.
+    let list = fx.call_board(0, json!({"action": "list"})).unwrap();
+    assert_eq!(list["tasks"][0]["status"], "stopped");
+    assert_eq!(list["tasks"][0]["stopCapability"], "none");
+    assert_eq!(
+        fx.call_board(0, json!({"action": "stop", "taskId": "direct-1"})),
+        Err("conflict")
+    );
+
+    // Naturally exited owned task returns conflict instead of faking stop.
+    fx.local
+        .board_live
+        .spawn_owned_process(
+            &mut fx.local.board,
+            "sess-direct",
+            "direct-done".to_owned(),
+            "Short worker".to_owned(),
+            "shell",
+            "exit-helper".to_owned(),
+            false,
+            None,
+            spec_for_broker_helper("helper_broker_exit_ok"),
+            4_500,
+            None,
+        )
+        .expect("spawn short owned task");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(entry) = fx.local.board_live.sessions.get("sess-direct")
+            && let Some(managed) = entry.owned.get("direct-done")
+            && !managed.process.is_running()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for short helper exit"
+        );
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(
+        fx.call_board(0, json!({"action": "stop", "taskId": "direct-done"})),
+        Err("conflict")
+    );
+    fx.local.board_live.shutdown(&mut fx.local.board);
+}
+
+#[test]
+fn agy_output_returns_empty_slice_before_log_exists_and_stop_reconciles_transcript_exit() {
+    let home = tempfile::tempdir().unwrap();
+    let acp_sid = "acp-empty-1";
+    let mut fx = LiveBoardFixture::new(json!([{
+        "id": "sess-agy-empty",
+        "projectPath": "",
+        "origin": "user",
+        "parentId": null,
+        "archivedAt": null,
+        "agentId": "antigravity",
+        "acpSessionId": acp_sid
+    }]));
+    fx.local
+        .board_live
+        .set_home_override(home.path().to_path_buf());
+    fx.bind_row(0, "sess-agy-empty");
+
+    fx.local.board_live.on_turn_started(
+        &mut fx.local.board,
+        "sess-agy-empty",
+        "antigravity",
+        Some(acp_sid),
+        1_000,
+    );
+    let _ = fx.local.board_live.observe_runtime_event(
+        &mut fx.local.board,
+        "sess-agy-empty",
+        "antigravity",
+        &RuntimeEvent::Tool {
+            id: "call-silent".to_owned(),
+            title: "Run command".to_owned(),
+            body: json!({
+                "CommandLine": "sleep 60",
+                "toolSummary": "Silent daemon",
+                "IsDaemon": true
+            })
+            .to_string(),
+            status: "in_progress".to_owned(),
+        },
+        1_100,
+    );
+
+    // Before task-*.log exists and with no stdout yet, output returns an empty slice.
+    let out = fx
+        .call_board(0, json!({"action": "output", "taskId": "call-silent"}))
+        .unwrap();
+    assert_eq!(out["output"], "");
+    assert_eq!(out["startOffset"], 0);
+    assert_eq!(out["totalBytes"], 0);
+    assert_eq!(out["hasEarlier"], false);
+
+    // When transcript.jsonl records completion, stop reconciles immediately and returns conflict.
+    let transcript = home
+        .path()
+        .join(".gemini/antigravity-cli/brain")
+        .join(acp_sid)
+        .join(".system_generated/logs/transcript.jsonl");
+    fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    let safe_log = board::agy_task_log_file_from_task_id(
+        "acp-empty-1/task-33",
+        acp_sid,
+        home.path(),
+        "antigravity-cli",
+    )
+    .unwrap();
+    let log_url = format!(
+        "file:///{}",
+        safe_log
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+    );
+    fs::write(
+        &transcript,
+        format!(
+            "{}\n{}\n",
+            json!({
+                "content": format!("Task Description: sleep 60\ntask id: acp-empty-1/task-33\nTask logs are available at: {log_url}")
+            }),
+            json!({
+                "content": "Task id \"acp-empty-1/task-33\" finished with result:\nCommand exited with code 0.\n"
+            }),
+        ),
+    )
+    .unwrap();
+
+    assert_eq!(
+        fx.call_board(0, json!({"action": "stop", "taskId": "call-silent"})),
+        Err("conflict")
+    );
+    let list = fx.call_board(0, json!({"action": "list"})).unwrap();
+    assert_eq!(list["tasks"][0]["status"], "completed");
+}
+
+#[test]
 #[ignore]
 fn helper_broker_stream_and_sleep() {
     let mut out = io::stdout().lock();
@@ -473,3 +653,7 @@ fn helper_broker_stream_and_sleep() {
     let _ = out.flush();
     thread::sleep(Duration::from_secs(30));
 }
+
+#[test]
+#[ignore]
+fn helper_broker_exit_ok() {}

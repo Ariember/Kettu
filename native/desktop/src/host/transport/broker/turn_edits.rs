@@ -63,26 +63,6 @@ impl Local {
         id: usize,
         service: &str,
         data: &Value,
-        workspace: &mut Workspace,
-        responses: &Sender<Event>,
-    ) -> ResultOf<Value> {
-        let result = self.edit_request(path, resume, id, service, data, workspace, responses);
-        result.map_err(|e| {
-            if e == "needs_host" {
-                "request_failed"
-            } else {
-                e
-            }
-        })
-    }
-
-    fn edit_request(
-        &mut self,
-        path: &Path,
-        resume: &Resume,
-        id: usize,
-        service: &str,
-        data: &Value,
         _workspace: &mut Workspace,
         responses: &Sender<Event>,
     ) -> ResultOf<Value> {
@@ -90,7 +70,7 @@ impl Local {
             return self.options(path, resume, id, data, responses);
         }
         let session = resume.bound(id).ok_or("invalid_session_id")?;
-        let running = self.turns.owns(session);
+        let running = self.turns.owns(session) || self.sidechat.owns(session);
         match service {
             "queueundo" => self.queue_service(path, resume, id, session, data, responses),
             "rewind" => {

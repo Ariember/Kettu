@@ -233,16 +233,24 @@ impl Default for Turns {
 }
 
 fn committed(error: &'static str) -> &'static str {
-    if error == "needs_host" {
-        "request_failed"
-    } else {
+    // Committed operations must report a stable code to the initiating client.
+    // Filesystem or child-process diagnostics are not part of the wire format.
+    if !error.is_empty()
+        && error.len() <= 64
+        && error
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
         error
+    } else {
+        "request_failed"
     }
 }
 
 fn failure(command: &CommandLine, reason: &'static str) -> ResultOf<Response> {
     let (action, epoch, entry) = match &command.request {
         Request::Create { epoch, .. } => ("create", Some(*epoch), None),
+        Request::Retry { epoch } => ("retry", Some(*epoch), None),
         Request::Cancel => ("cancel", None, None),
         Request::Choose { entry, .. } => ("choose", None, Some(entry)),
         Request::Resume => ("resume", None, None),
@@ -452,8 +460,9 @@ impl Local {
         let result = self.dispatch_turn(path, resume, command, workspace, inbox);
         match result {
             Ok(()) => Some(Vec::new()),
-            Err("needs_host") => None,
-            Err(error) => Some(vec![failure(command, error).expect("typed failure frame")]),
+            Err(error) => Some(vec![
+                failure(command, committed(error)).expect("typed failure frame"),
+            ]),
         }
     }
 
@@ -465,6 +474,9 @@ impl Local {
         workspace: &mut Workspace,
         inbox: &mut Inbox,
     ) -> ResultOf<()> {
+        if let Request::Retry { epoch } = &command.request {
+            return self.retry_turn(path, resume, command.id, *epoch, inbox.responses);
+        }
         if matches!(
             command.request,
             Request::Queue { .. }
@@ -515,7 +527,9 @@ impl Local {
         match &command.request {
             Request::Create { .. } => self.create(path, resume, command, workspace, inbox),
             Request::Prompt { .. } => self.prompt(path, resume, command, inbox.responses),
-            _ => Err("needs_host"),
+            Request::Choose { .. } => Err("conflict"),
+            Request::Cancel => Err("session_closed"),
+            _ => Err("unsupported_op"),
         }
     }
 
@@ -609,6 +623,19 @@ impl Local {
                 return active.finish_steer(path, resume, responses, accepted);
             }
             Ok(Change::Event(event)) => {
+                if matches!(&event, runtime::Event::Permission { .. })
+                    && active.writer.is_limit_continuation()
+                    && !active.bound(resume)
+                {
+                    return self.settle_turn(
+                        generation,
+                        Err("permission_denied"),
+                        path,
+                        resume,
+                        workspace,
+                        responses,
+                    );
+                }
                 if matches!(&event, runtime::Event::Permission { request, .. } if request.trim().starts_with(approvals::PREFIX))
                 {
                     return self.settle_turn(
@@ -740,6 +767,9 @@ impl Local {
                 linked.stop();
             }
         }
+        // An agent can exit after consuming a steer but before acknowledging it.
+        // Preserve the queued copy for the user without dispatching it twice.
+        let unacknowledged = active.steering.is_some();
         active.finish_steer(path, resume, responses, false)?;
         let changed_controls = active.writer.has_pending_controls();
         active.finish(outcome, resume, responses)?;
@@ -751,7 +781,10 @@ impl Local {
             if changed_controls && active.job.is_none() {
                 self.refresh_edit(path, resume, active.id, responses)?;
             }
-            if active.job.is_none() && (completed || active.send_now.is_some()) {
+            // A timer is authorized for one continuation. It must not launch
+            // a second turn with the interactive set of MCP tools.
+            let advance = completed && !active.writer.is_limit_continuation();
+            if active.job.is_none() && !unacknowledged && (advance || active.send_now.is_some()) {
                 self.advance_queue(
                     path,
                     resume,

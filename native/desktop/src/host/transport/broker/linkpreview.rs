@@ -30,9 +30,6 @@ pub(super) struct Completion {
 fn fetch(service: &core::Service, url: &str, raw: &Value) -> ResultOf<Value> {
     let reply = match service.preview(url, raw, now_ms(), is_public_psl_domain) {
         Ok(reply) => reply,
-        Err(core::FetchError::UnsupportedProxy) if cfg!(feature = "compat-host") => {
-            return Err("needs_host");
-        }
         Err(_) => core::PreviewReply::Unavailable,
     };
     Ok(reply.to_wire_json())
@@ -86,6 +83,9 @@ impl Local {
             .get("url")
             .and_then(Value::as_str)
             .ok_or("invalid_request")?;
+        if obj.len() != 2 {
+            return Err("invalid_request");
+        }
         let canonical_url =
             core::parse_safe_preview_url(raw_url, is_public_psl_domain).ok_or("invalid_request")?;
 
@@ -165,7 +165,7 @@ impl Local {
         resume: &Resume,
         responses: &Sender<Event>,
     ) -> ResultOf<()> {
-        self.linkpreview.pending -= 1;
+        self.linkpreview.pending = self.linkpreview.pending.saturating_sub(1);
         let Completion {
             id,
             token,
@@ -178,10 +178,7 @@ impl Local {
             if resume.rows.get(&id.to_string()) != Some(&binding) {
                 return Err("session_not_started");
             }
-            match result {
-                Err("needs_host") => Ok(core::PreviewReply::Unavailable.to_wire_json()),
-                other => other,
-            }
+            result
         })
         .ok_or("request_failed")?;
         emit(
@@ -250,7 +247,7 @@ mod tests {
         resume: Resume,
         workspace: Workspace,
         responses: Sender<Event>,
-        _events: Receiver<Event>,
+        events: Receiver<Event>,
         path: PathBuf,
         session_id: String,
         transport: Arc<CountingMockTransport>,
@@ -335,7 +332,7 @@ mod tests {
                 resume,
                 workspace,
                 responses,
-                _events: events,
+                events,
                 path,
                 session_id,
                 transport,
@@ -435,6 +432,17 @@ mod tests {
             ),
             Err("invalid_request")
         );
+        assert_eq!(
+            h.call(
+                1,
+                json!({
+                    "action": "preview",
+                    "url": "https://docs.rust-lang.org/book/ch01.html",
+                    "extra": true
+                })
+            ),
+            Err("invalid_request")
+        );
         assert_eq!(h.transport.calls(), 1);
 
         // 3. Unpaged older history is excluded when `older` cursor is above pos 0.
@@ -481,17 +489,19 @@ mod tests {
         assert_eq!(h.transport.calls(), 2);
         h.local.settings["thread"]["webLinkPreviews"] = json!(true);
 
-        // 6. Sealed proxy never bypasses proxy directly.
+        // 6. Sealed and SOCKS proxies never bypass the configured proxy.
         h.local.raw["networkProxy"] = json!({ "sealedUrl": "vault-cipher" });
         let sealed = h.call(
             1,
             json!({ "action": "preview", "url": "https://example.org/docs/subpage" }),
         );
-        if cfg!(feature = "compat-host") {
-            assert_eq!(sealed, Err("needs_host"));
-        } else {
-            assert_eq!(sealed, Ok(json!({ "status": "unavailable" })));
-        }
+        assert_eq!(sealed, Ok(json!({ "status": "unavailable" })));
+        h.local.raw["networkProxy"] = json!({ "url": "socks5://127.0.0.1:1080", "noProxy": "" });
+        let socks = h.call(
+            1,
+            json!({ "action": "preview", "url": "https://example.org/docs/subpage" }),
+        );
+        assert_eq!(socks, Ok(json!({ "status": "unavailable" })));
         assert_eq!(h.transport.calls(), 2);
 
         // 7. Duplicate row binding to the same session fails closed with session_not_started.
@@ -505,6 +515,83 @@ mod tests {
                 json!({ "action": "preview", "url": "https://docs.rust-lang.org/book/ch01.html" })
             ),
             Err("session_not_started")
+        );
+    }
+
+    #[test]
+    fn async_preview_enforces_concurrency_and_rechecks_grants_on_completion() {
+        let mut h = Harness::new(r#"<html><head><title>Async Rust Guide</title></head></html>"#);
+        let req = json!({
+            "action": "preview",
+            "url": "https://docs.rust-lang.org/book/ch01.html"
+        });
+
+        // Happy async round trip emits a plain-text preview frame.
+        h.local
+            .start_preview(&h.path, &h.resume, 1, 51, &req)
+            .unwrap();
+        assert_eq!(h.local.linkpreview.pending, 1);
+        let Next::Preview(done) = h.local.turns.pending.recv_blocking().unwrap() else {
+            panic!("expected preview completion");
+        };
+        h.local
+            .finish_preview(done, &h.resume, &h.responses)
+            .unwrap();
+        assert_eq!(h.local.linkpreview.pending, 0);
+        let Update::Service(frame) = h.events.try_recv().unwrap().unwrap().update else {
+            panic!("expected service frame");
+        };
+        let (token, reply) = frame.service_reply();
+        assert_eq!(token, 51);
+        assert_eq!(reply.unwrap()["status"], "ok");
+
+        // Disabling webLinkPreviews mid-flight fails closed on completion.
+        h.local
+            .start_preview(&h.path, &h.resume, 1, 52, &req)
+            .unwrap();
+        let Next::Preview(done) = h.local.turns.pending.recv_blocking().unwrap() else {
+            panic!("expected preview completion");
+        };
+        h.local.settings["thread"]["webLinkPreviews"] = json!(false);
+        h.local
+            .finish_preview(done, &h.resume, &h.responses)
+            .unwrap();
+        let Update::Service(frame) = h.events.try_recv().unwrap().unwrap().update else {
+            panic!("expected service frame");
+        };
+        assert_eq!(
+            frame.service_reply(),
+            (52, Err("operation_restricted".to_owned()))
+        );
+        h.local.settings["thread"]["webLinkPreviews"] = json!(true);
+
+        // Changing row epoch mid-flight rejects completion with session_not_started.
+        h.local
+            .start_preview(&h.path, &h.resume, 1, 53, &req)
+            .unwrap();
+        let Next::Preview(done) = h.local.turns.pending.recv_blocking().unwrap() else {
+            panic!("expected preview completion");
+        };
+        h.resume.rows.insert(
+            "1".to_owned(),
+            json!({ "op": "open", "id": 1, "epoch": 2, "session": h.session_id }),
+        );
+        h.local
+            .finish_preview(done, &h.resume, &h.responses)
+            .unwrap();
+        let Update::Service(frame) = h.events.try_recv().unwrap().unwrap().update else {
+            panic!("expected service frame");
+        };
+        assert_eq!(
+            frame.service_reply(),
+            (53, Err("session_not_started".to_owned()))
+        );
+
+        // Concurrency cap refuses additional requests with session_busy.
+        h.local.linkpreview.pending = core::WEB_PREVIEW_MAX_CONCURRENT;
+        assert_eq!(
+            h.local.start_preview(&h.path, &h.resume, 1, 54, &req),
+            Err("session_busy")
         );
     }
 }

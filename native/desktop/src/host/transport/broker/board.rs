@@ -303,32 +303,104 @@ fn emit_board_event(responses: &Sender<Event>, row_id: usize, data: Value) -> Re
     emit(responses, frame)
 }
 
-fn resolve_local_agy_log_file(task: &Value, session: &board::SessionInfo) -> Option<PathBuf> {
-    if session.acp_session_id.is_empty() {
+fn resolve_local_agy_log_file(
+    task: &Value,
+    session: &board::SessionInfo,
+    home: &Path,
+) -> Option<PathBuf> {
+    if session.acp_session_id.is_empty() || !home.is_absolute() {
         return None;
     }
-    let home = std::env::home_dir()?;
     let app_data_dirs = ["antigravity-cli", "antigravity"];
     if let Some(raw_log) = task.get("logPath").and_then(Value::as_str) {
         for dir in app_data_dirs {
             if let Some(safe) = board::resolve_safe_agy_task_log_file(
                 Path::new(raw_log),
                 &session.acp_session_id,
-                &home,
+                home,
                 dir,
-            ) && safe.is_file()
+            ) && std::fs::symlink_metadata(&safe).is_ok()
             {
                 return Some(safe);
             }
         }
     }
-    let task_id = task.get("id").and_then(Value::as_str)?;
-    for dir in app_data_dirs {
-        if let Some(safe) =
-            board::agy_task_log_file_from_task_id(task_id, &session.acp_session_id, &home, dir)
-            && safe.is_file()
-        {
-            return Some(safe);
+    if let Some(raw_tid) = task.get("taskId").and_then(Value::as_str) {
+        for dir in app_data_dirs {
+            if let Some(safe) =
+                board::agy_task_log_file_from_task_id(raw_tid, &session.acp_session_id, home, dir)
+                && std::fs::symlink_metadata(&safe).is_ok()
+            {
+                return Some(safe);
+            }
+        }
+    }
+    if let Some(task_id) = task.get("id").and_then(Value::as_str) {
+        for dir in app_data_dirs {
+            if let Some(safe) =
+                board::agy_task_log_file_from_task_id(task_id, &session.acp_session_id, home, dir)
+                && std::fs::symlink_metadata(&safe).is_ok()
+            {
+                return Some(safe);
+            }
+        }
+    }
+    if board::live::is_acp_agy_agent(&session.agent_id)
+        && let Some(command) = task
+            .get("command")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+    {
+        let started_at = task.get("startedAt").and_then(Value::as_u64).unwrap_or(0);
+        for dir in app_data_dirs {
+            if let Some(safe) = board::live::find_agy_task_log_from_transcript(
+                &session.acp_session_id,
+                command,
+                started_at,
+                home,
+                dir,
+            ) && std::fs::symlink_metadata(&safe).is_ok()
+            {
+                return Some(safe);
+            }
+        }
+    }
+    None
+}
+
+fn find_persisted_agy_completion(
+    task: &Value,
+    session: &board::SessionInfo,
+    home: &Path,
+) -> Option<board::live::AgyTaskCompletion> {
+    if !board::live::is_acp_agy_agent(&session.agent_id)
+        || session.acp_session_id.is_empty()
+        || !home.is_absolute()
+    {
+        return None;
+    }
+    let explicit_task_id = task.get("taskId").and_then(Value::as_str).or_else(|| {
+        task.get("id").and_then(Value::as_str).filter(|id| {
+            id.rsplit('/')
+                .next()
+                .is_some_and(|s| s.starts_with("task-"))
+        })
+    });
+    let resolved_log = resolve_local_agy_log_file(task, session, home);
+    let log_path = task
+        .get("logPath")
+        .and_then(Value::as_str)
+        .map(Path::new)
+        .or(resolved_log.as_deref());
+    for dir in ["antigravity-cli", "antigravity"] {
+        if let Some(done) = board::live::find_agy_task_completion_from_transcript(
+            &session.acp_session_id,
+            explicit_task_id,
+            log_path,
+            home,
+            dir,
+        ) {
+            return Some(done);
         }
     }
     None
@@ -440,35 +512,59 @@ impl Local {
                 if url.kind != GitHubRefKind::Pull {
                     return Err("invalid_request");
                 }
-                let pr = match self.board.cached_pr(&url.url).cloned() {
-                    Some(pr) => pr,
-                    None => {
-                        let fetched = board::github::fetch_pull_request(&url)?;
-                        self.board
-                            .cache_pr(url.url.clone(), fetched.clone(), now_ms());
-                        fetched
-                    }
-                };
-                if enabled {
-                    if !board::is_auto_fix_eligible(&pr) {
+                let watch = if !enabled {
+                    let existing = board::autofix::get_watch(path, &url.url)?;
+                    let registered = project_registered(resume, workspace, &project_path);
+                    let matches_existing = existing.as_ref().is_some_and(|w| {
+                        workspace::same_workspace_path(&w.project_path, &project_path)
+                    });
+                    if (!registered && !matches_existing)
+                        || (existing.is_some() && !matches_existing)
+                    {
                         return Err("operation_restricted");
                     }
+                    if let Some(disabled) =
+                        board::autofix::disable_existing_watch(path, &url.url, now_ms())?
+                    {
+                        disabled
+                    } else {
+                        let pr = match self.board.cached_pr(&url.url).cloned() {
+                            Some(pr) => pr,
+                            None => {
+                                let fetched = board::github::fetch_pull_request(&url)?;
+                                self.board
+                                    .cache_pr(url.url.clone(), fetched.clone(), now_ms());
+                                fetched
+                            }
+                        };
+                        board::autofix::toggle_watch(path, &project_path, &pr, false, now_ms())?
+                    }
+                } else {
                     if !project_registered(resume, workspace, &project_path) {
                         return Err("operation_restricted");
                     }
                     if !board::github::verify_origin_matches_github_repo(
                         Path::new(&project_path),
-                        &pr.owner,
-                        &pr.repo,
+                        &url.owner,
+                        &url.repo,
                     )? {
                         return Err("invalid_request");
                     }
-                }
-                let watch =
-                    board::autofix::toggle_watch(path, &project_path, &pr, enabled, now_ms())?;
-                if enabled {
-                    self.reschedule(path);
-                }
+                    let pr = match self.board.cached_pr(&url.url).cloned() {
+                        Some(pr) => pr,
+                        None => {
+                            let fetched = board::github::fetch_pull_request(&url)?;
+                            self.board
+                                .cache_pr(url.url.clone(), fetched.clone(), now_ms());
+                            fetched
+                        }
+                    };
+                    if !board::is_auto_fix_eligible(&pr) {
+                        return Err("operation_restricted");
+                    }
+                    board::autofix::toggle_watch(path, &project_path, &pr, true, now_ms())?
+                };
+                self.reschedule(path);
                 let projected = board::project_autofix_watch(&watch);
                 self.board.broadcast_autofix_update(
                     resume,
@@ -489,17 +585,18 @@ impl Local {
                 if read_only_bot_work {
                     return Err("operation_restricted");
                 }
+                if url.kind != GitHubRefKind::Pull {
+                    return Err("invalid_request");
+                }
                 let existing = board::autofix::get_watch(path, &url.url)?.ok_or("not_found")?;
                 if !project_registered(resume, workspace, &existing.project_path) {
                     return Err("operation_restricted");
                 }
-                if url.kind == GitHubRefKind::Pull
-                    && !board::github::verify_origin_matches_github_repo(
-                        Path::new(&existing.project_path),
-                        &url.owner,
-                        &url.repo,
-                    )?
-                {
+                if !board::github::verify_origin_matches_github_repo(
+                    Path::new(&existing.project_path),
+                    &url.owner,
+                    &url.repo,
+                )? {
                     return Err("invalid_request");
                 }
                 let watch = board::autofix::retry_watch(path, &url.url, now_ms())?;
@@ -522,13 +619,34 @@ impl Local {
                 before_offset,
                 max_bytes,
             } => {
-                let merged = self.board.merged_tasks(&session_id, stored_view.as_ref());
-                let task = merged
+                let mut merged = self.board.merged_tasks(&session_id, stored_view.as_ref());
+                let mut task = merged
                     .iter()
                     .find(|item| item.get("id").and_then(Value::as_str) == Some(task_id.as_str()))
+                    .cloned()
                     .ok_or("not_found")?;
-                if !board::is_output_allowed(task) {
+                if !board::is_output_allowed(&task) {
                     return Err("operation_restricted");
+                }
+                if self
+                    .board
+                    .owned_task(&session_id, &task_id)
+                    .is_some_and(|t| t.log.is_none())
+                    && self
+                        .board_live
+                        .is_tracked_agy_command(&session_id, &task_id)
+                    && self.board_live.reconcile_transcript_now(
+                        &mut self.board,
+                        &session_id,
+                        now_ms() as u64,
+                    )
+                {
+                    merged = self.board.merged_tasks(&session_id, stored_view.as_ref());
+                    if let Some(updated) = merged.iter().find(|item| {
+                        item.get("id").and_then(Value::as_str) == Some(task_id.as_str())
+                    }) {
+                        task = updated.clone();
+                    }
                 }
                 let slice = match self
                     .board
@@ -542,10 +660,27 @@ impl Local {
                         board::read_file_log_slice(log_path, before_offset, max_bytes)?
                     }
                     None => {
-                        let Some(log_file) = resolve_local_agy_log_file(task, &session) else {
-                            return Err("needs_host");
-                        };
-                        board::read_file_log_slice(&log_file, before_offset, max_bytes)?
+                        let home = self.board_live.resolve_home();
+                        if let Some(log_file) = home
+                            .as_deref()
+                            .and_then(|h| resolve_local_agy_log_file(&task, &session, h))
+                        {
+                            board::read_file_log_slice(&log_file, before_offset, max_bytes)?
+                        } else if self
+                            .board_live
+                            .is_tracked_agy_command(&session_id, &task_id)
+                            || board::live::is_acp_agy_agent(&session.agent_id)
+                        {
+                            board::TaskLogSlice {
+                                output: String::new(),
+                                start_offset: 0,
+                                end_offset: 0,
+                                total_bytes: 0,
+                                has_earlier: false,
+                            }
+                        } else {
+                            return Err("operation_restricted");
+                        }
                     }
                 };
                 board::validate_task_log_slice(&slice, before_offset)?;
@@ -571,10 +706,21 @@ impl Local {
             }
 
             BoardRequest::Stop { task_id } => {
+                if self
+                    .board_live
+                    .is_tracked_agy_command(&session_id, &task_id)
+                {
+                    self.board_live.reconcile_transcript_now(
+                        &mut self.board,
+                        &session_id,
+                        now_ms() as u64,
+                    );
+                }
                 let merged = self.board.merged_tasks(&session_id, stored_view.as_ref());
                 let task = merged
                     .iter()
                     .find(|item| item.get("id").and_then(Value::as_str) == Some(task_id.as_str()))
+                    .cloned()
                     .ok_or("not_found")?;
                 if session.archived {
                     return Err("session_closed");
@@ -585,7 +731,19 @@ impl Local {
                 if task.get("status").and_then(Value::as_str) != Some("running") {
                     return Err("conflict");
                 }
-                let capability = board::background_task_stop_capability(task);
+                if !self
+                    .board_live
+                    .is_tracked_agy_command(&session_id, &task_id)
+                    && self
+                        .board_live
+                        .resolve_home()
+                        .as_deref()
+                        .and_then(|home| find_persisted_agy_completion(&task, &session, home))
+                        .is_some()
+                {
+                    return Err("conflict");
+                }
+                let capability = board::background_task_stop_capability(&task);
                 if capability == "none" {
                     return Err("operation_restricted");
                 }
@@ -593,16 +751,50 @@ impl Local {
                 if !self.board.stopping.insert(stop_key.clone()) {
                     return Err("session_busy");
                 }
-                let control = self
+                let result = if let Some(res) = self.board_live.request_stop(
+                    &mut self.board,
+                    &session_id,
+                    &task_id,
+                    now_ms() as u64,
+                ) {
+                    res
+                } else if let Some(TaskStopControl::CancelFlag(flag)) = self
                     .board
                     .owned_task(&session_id, &task_id)
-                    .and_then(|t| t.stop.clone());
-                let result = match control {
-                    Some(TaskStopControl::CancelFlag(flag)) => {
-                        flag.store(true, Ordering::Release);
-                        Ok(())
+                    .and_then(|t| t.stop.clone())
+                {
+                    flag.store(true, Ordering::Release);
+                    Ok(())
+                } else if capability == "ask_agent" {
+                    if self.turns.owns(&session_id) {
+                        Err("session_busy")
+                    } else {
+                        let prompt_text = self
+                            .board_live
+                            .cancel_prompt(&session_id, &task_id)
+                            .unwrap_or_else(|| board::default_cancel_task_prompt(&task));
+                        let command = CommandLine {
+                            v: VERSION,
+                            id,
+                            request: Request::Prompt {
+                                text: crate::composer::Submission::plain(prompt_text),
+                            },
+                        };
+                        let (_tx, rx) = bounded(1);
+                        let mut inbox = Inbox {
+                            requests: &rx,
+                            responses,
+                            queued: VecDeque::new(),
+                        };
+                        match self.turn_command(path, resume, &command, workspace, &mut inbox) {
+                            Some(replies) if replies.is_empty() => Ok(()),
+                            _ => Err("prompt_failed"),
+                        }
                     }
-                    None => Err("needs_host"),
+                } else {
+                    // Never kill arbitrary PIDs from logs or persisted metadata without
+                    // an owned task handle.
+                    Err("operation_restricted")
                 };
                 self.board.stopping.remove(&stop_key);
                 result?;
@@ -621,7 +813,7 @@ impl Local {
             return self.turns.cancel_session(target_id);
         }
         if board::is_session_running_in_profile(path, target_id)? {
-            return Err("needs_host");
+            return Err("cancel_failed");
         }
         // Target is a verified existing descendant that is not running; matches
         // `SessionManager.cancel` no-op semantics for idle sessions.
@@ -1166,6 +1358,254 @@ mod tests {
         assert_eq!(retried["watch"]["phase"], "watching");
         assert!(broker.events.try_recv().is_ok());
 
+        let disabled = broker
+            .call(
+                0,
+                json!({"action": "autofixToggle", "url": pr_url, "enabled": false}),
+            )
+            .unwrap();
+        assert_eq!(disabled["watch"]["phase"], "idle");
+    }
+
+    #[test]
+    fn output_stop_cancel_subagent_and_autofix_return_domain_errors_without_fallback() {
+        let mut broker = BoardBroker::new(json!([]));
+        let proj = broker.project.to_string_lossy().into_owned();
+        let other_proj = broker._parent.path().join("other-repo");
+        fs::create_dir_all(other_proj.join(".git")).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let acp_sid = "acp-persisted";
+        let sessions = json!([
+            {
+                "id": "codex-1",
+                "projectPath": proj,
+                "origin": "user",
+                "parentId": null,
+                "archivedAt": null,
+                "agentId": "codex",
+                "acpSessionId": ""
+            },
+            {
+                "id": "child-running",
+                "projectPath": proj,
+                "origin": "subagent",
+                "parentId": "codex-1",
+                "archivedAt": null,
+                "agentId": "codex",
+                "acpSessionId": ""
+            },
+            {
+                "id": "agy-persisted",
+                "projectPath": other_proj.to_string_lossy(),
+                "origin": "user",
+                "parentId": null,
+                "archivedAt": null,
+                "agentId": "antigravity",
+                "acpSessionId": acp_sid
+            }
+        ]);
+        fs::write(
+            broker.path.join("state/sessions.json"),
+            serde_json::to_vec(&json!({"version": 1, "sessions": sessions})).unwrap(),
+        )
+        .unwrap();
+        for sid in ["codex-1", "child-running", "agy-persisted"] {
+            broker
+                .resume
+                .sessions
+                .push((sid.into(), format!("h-{sid}")));
+        }
+        broker
+            .local
+            .board_live
+            .set_home_override(home.path().to_path_buf());
+        broker.bind_row(0, "codex-1");
+        broker.bind_row(1, "agy-persisted");
+
+        // Non-agy task without an owned log or stop handle returns operation_restricted.
+        broker.local.board.register_task(
+            "codex-1",
+            OwnedTask {
+                view: json!({
+                    "id": "bg-unowned",
+                    "kind": "shell",
+                    "title": "External task",
+                    "status": "running",
+                    "startedAt": 1000,
+                    "endedAt": null,
+                    "summary": null,
+                    "stopCapability": "native",
+                    "outputReadable": true
+                }),
+                log: None,
+                stop: None,
+            },
+        );
+        assert_eq!(
+            broker.call(0, json!({"action": "output", "taskId": "bg-unowned"})),
+            Err("operation_restricted")
+        );
+        assert_eq!(
+            broker.call(0, json!({"action": "stop", "taskId": "bg-unowned"})),
+            Err("operation_restricted")
+        );
+
+        // ask_agent stop with no live thread/agent returns prompt_failed (never fakes success).
+        broker.local.board.register_task(
+            "codex-1",
+            OwnedTask {
+                view: json!({
+                    "id": "bg-cron",
+                    "kind": "other",
+                    "title": "Nightly check",
+                    "status": "running",
+                    "startedAt": 1000,
+                    "endedAt": null,
+                    "summary": null,
+                    "stopCapability": "ask_agent",
+                    "outputReadable": false,
+                    "schedule": { "mode": "cron", "cron": "0 * * * *" }
+                }),
+                log: None,
+                stop: None,
+            },
+        );
+        assert_eq!(
+            broker.call(0, json!({"action": "stop", "taskId": "bg-cron"})),
+            Err("prompt_failed")
+        );
+
+        // Persisted agy task resolves its safe log from transcript.jsonl and reconciles completion.
+        let safe_log = board::agy_task_log_file_from_task_id(
+            "acp-persisted/task-99",
+            acp_sid,
+            home.path(),
+            "antigravity-cli",
+        )
+        .unwrap();
+        fs::create_dir_all(safe_log.parent().unwrap()).unwrap();
+        fs::write(&safe_log, "persisted ok\n").unwrap();
+        let transcript = home
+            .path()
+            .join(".gemini/antigravity-cli/brain")
+            .join(acp_sid)
+            .join(".system_generated/logs/transcript.jsonl");
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        let log_url = format!(
+            "file:///{}",
+            safe_log
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
+        fs::write(
+            &transcript,
+            format!(
+                "{}\n{}\n",
+                json!({
+                    "content": format!("Task Description: cargo watch\ntask id: acp-persisted/task-99\nTask logs are available at: {log_url}")
+                }),
+                json!({
+                    "content": "Task id \"acp-persisted/task-99\" finished with result:\nCommand exited with code 0.\n"
+                }),
+            ),
+        )
+        .unwrap();
+        broker.local.board.register_task(
+            "agy-persisted",
+            OwnedTask {
+                view: json!({
+                    "id": "call-persisted",
+                    "kind": "shell",
+                    "title": "Watch",
+                    "command": "cargo watch",
+                    "status": "running",
+                    "startedAt": 1000,
+                    "endedAt": null,
+                    "summary": null,
+                    "stopCapability": "process_tree",
+                    "outputReadable": true
+                }),
+                log: None,
+                stop: None,
+            },
+        );
+        let agy_out = broker
+            .call(1, json!({"action": "output", "taskId": "call-persisted"}))
+            .unwrap();
+        assert_eq!(agy_out["output"], "persisted ok\n");
+        assert_eq!(
+            broker.call(1, json!({"action": "stop", "taskId": "call-persisted"})),
+            Err("conflict")
+        );
+
+        // Unowned running subagent recorded in running-sessions.json returns cancel_failed.
+        fs::write(
+            broker.path.join("state/running-sessions.json"),
+            serde_json::to_vec(&json!({"version": 1, "sessions": ["child-running"]})).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            broker.call(
+                0,
+                json!({"action": "cancelSubagent", "sessionId": "child-running"})
+            ),
+            Err("cancel_failed")
+        );
+
+        // AutoFix disable works offline from threads.db even with empty PR cache,
+        // while cross-project disable and non-PR retry are rejected.
+        let pr_url = "https://github.com/Fox/Kettu/pull/77".to_owned();
+        let pr = PullRequestInfo {
+            url: pr_url.clone(),
+            owner: "Fox".into(),
+            repo: "Kettu".into(),
+            number: 77,
+            title: "Offline autofix".into(),
+            state: "open".into(),
+            cross_repository: false,
+            head: "feat/af".into(),
+            base: "main".into(),
+            head_oid: Some("112233".into()),
+            checks_state: "failing".into(),
+            checks_passed: 0,
+            checks_failed: 1,
+            checks_pending: 0,
+            checks_runs_count: 1,
+            review: None,
+            mergeable: "clean".into(),
+            additions: 1,
+            deletions: 1,
+            updated_at: 9000,
+        };
+        broker.local.board.cache_pr(pr_url.clone(), pr, now_ms());
+        let enabled = broker
+            .call(
+                0,
+                json!({"action": "autofixToggle", "url": pr_url, "enabled": true}),
+            )
+            .unwrap();
+        assert_eq!(enabled["watch"]["phase"], "watching");
+
+        assert_eq!(
+            broker.call(
+                0,
+                json!({"action": "autofixRetry", "url": "https://github.com/Fox/Kettu/issues/77"})
+            ),
+            Err("invalid_request")
+        );
+
+        // Different unregistered project cannot disable another project's watch.
+        assert_eq!(
+            broker.call(
+                1,
+                json!({"action": "autofixToggle", "url": pr_url, "enabled": false})
+            ),
+            Err("operation_restricted")
+        );
+
+        // Clearing PR cache still allows disabling the existing watch offline.
+        broker.local.board.pr_cache.clear();
         let disabled = broker
             .call(
                 0,

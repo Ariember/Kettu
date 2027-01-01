@@ -123,12 +123,16 @@ impl Local {
         )
     }
 
-    fn provider_agents_changed(&mut self, path: &Path, responses: &Sender<Event>) -> ResultOf<()> {
+    pub(super) fn provider_agents_changed(
+        &mut self,
+        path: &Path,
+        responses: &Sender<Event>,
+    ) -> ResultOf<()> {
         let refreshed = agents::agents(path, &self.registered_agents());
         let next = match refreshed {
             Ok(v) => v,
             Err(reason) => {
-                eprintln!("Could not refresh agent choices after a provider edit ({reason})");
+                eprintln!("Could not refresh agent choices after a configuration edit ({reason})");
                 self.agents = None;
                 return Ok(());
             }

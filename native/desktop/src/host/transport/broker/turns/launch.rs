@@ -11,15 +11,17 @@ fn choice(selection: &Value, field: &str, requested: Option<&str>) -> ResultOf<O
         .as_array()
         .is_some_and(|list| list.iter().any(|option| option["id"] == value));
     if !listed {
-        return Err("needs_host");
+        return Err(if field == "mode" {
+            "invalid_mode"
+        } else {
+            "invalid_model"
+        });
     }
     Ok(Some(value.to_owned()))
 }
 
 fn checked_prompt(submission: &Submission) -> ResultOf<&str> {
-    if submission.reply_card.is_some() || submission.text.trim_start().starts_with('/') {
-        return Err("needs_host");
-    }
+    // reply_card is a local presentation handle. Each driver validates its own slash commands.
     let text = &submission.text;
     if (submission.is_plain() && text.trim().is_empty())
         || text.contains('\0')
@@ -71,40 +73,25 @@ impl Local {
         mut media: runtime::attachments::Attachments,
         background: Option<&Job<'_>>,
     ) -> ResultOf<PlannedTurn> {
-        if agent != "codex"
-            && (media.images.len() > 16 || media.files.iter().any(|path| path.is_dir()))
-        {
-            return Err("needs_host");
+        let harness = agent.split('~').next().unwrap_or(agent);
+        if harness != "codex" && media.files.iter().any(|path| path.is_dir()) {
+            return Err("unsupported_folder_attachment");
         }
-        let provider =
-            kettu_host_core::desktop::providers::resolve_launch(profile, agent, model.as_deref())?;
-        if background.is_some() && provider.is_some() {
-            return Err("operation_restricted");
-        }
-        let settings = self.registered_agents();
-        let (program, args) = if provider.is_some() {
-            agents::launch(&settings, agent, mode.as_deref(), upstream.as_deref())?
-        } else if background.is_none() {
-            agents::launch_official(
-                profile,
-                &settings,
-                agent,
-                mode.as_deref(),
-                upstream.as_deref(),
-            )?
-        } else {
-            agents::launch_local(
-                profile,
-                &settings,
-                agent,
-                mode.as_deref(),
-                upstream.as_deref(),
-            )?
-        };
-        let model = provider
-            .as_ref()
-            .and_then(|p| p.selection["model"].as_str().map(str::to_owned))
-            .or(model);
+        let agents::TurnLaunch {
+            program,
+            args,
+            environment,
+            provider,
+            model,
+        } = agents::launch_turn(
+            profile,
+            &self.registered_agents(),
+            agent,
+            model.as_deref(),
+            mode.as_deref(),
+            upstream.as_deref(),
+            background.is_some_and(|job| job.session.is_none()),
+        )?;
         let mut mcp_servers = match background {
             Some(job) => {
                 // A CLI sandbox alone cannot police operations performed by a
@@ -131,6 +118,7 @@ impl Local {
             )?
         };
         let turn = Turn {
+            environment,
             provider,
             agent: agent.to_owned(),
             program,
@@ -145,9 +133,7 @@ impl Local {
             images: std::mem::take(&mut media.images),
             mcp_servers,
         };
-        if !turn.supports() {
-            return Err("needs_host");
-        }
+        turn.validate()?;
         Ok(PlannedTurn {
             turn,
             skill_context: None,
@@ -169,7 +155,7 @@ impl Local {
             return Err("invalid_request");
         };
         let id = command.id;
-        let session = resume.bound(id).ok_or("needs_host")?;
+        let session = resume.bound(id).ok_or("session_not_started")?;
         let epoch = resume.rows[&id.to_string()]["epoch"]
             .as_u64()
             .and_then(|n| u32::try_from(n).ok())
@@ -190,7 +176,7 @@ impl Local {
             count
         } else {
             let page = history::open_with_cursor(profile, id, u64::from(epoch), session)?;
-            for response in self.replay(id, page).ok_or("needs_host")? {
+            for response in self.replay(id, page).ok_or("snapshot_failed")? {
                 emit(responses, response)?;
             }
             *self.lengths.get(&id).ok_or("snapshot_failed")?
@@ -243,11 +229,11 @@ impl Local {
         if *epoch == 0 {
             return Err("invalid_session_id");
         }
-        let row = resume.rows.get(&key).ok_or("needs_host")?;
+        let row = resume.rows.get(&key).ok_or("invalid_session_id")?;
         if row["op"] != "checkagent" || row["agent"] != *agent || row["project"] != *project {
             return Err("agent_unavailable");
         }
-        let selection = self.draft_agents.get(&id).ok_or("needs_host")?;
+        let selection = self.draft_agents.get(&id).ok_or("agent_unavailable")?;
         if !project.is_empty()
             && !workspace
                 .directory
@@ -257,13 +243,38 @@ impl Local {
         {
             return Err("project_unavailable");
         }
-        let model = choice(selection, "model", model.as_deref())?;
+        let mut model = choice(selection, "model", model.as_deref())?;
+        let prepared = &self.prepared["prepared"];
+        let applies = prepared["agentId"] == *agent
+            && prepared["projectPath"].as_str().unwrap_or_default() == project;
+        if applies && prepared["provider"].is_object() && model.is_none() {
+            let selected = &prepared["provider"];
+            let id = selected["providerId"].as_str().ok_or("invalid_model")?;
+            let name = selected["model"].as_str().ok_or("invalid_model")?;
+            model = Some(format!("kettu-provider:{id}/{name}"));
+        }
         let mode = choice(selection, "mode", mode.as_deref())?;
         let effort = selection["draftEffort"]
             .as_str()
             .filter(|_| selection["draftModel"] == json!(model))
             .map(str::to_owned);
-        let base = if project.is_empty() {
+        let existing = match worktree {
+            Some(CreateWorktree::Existing { path }) => {
+                if project.is_empty() {
+                    return Err("project_unavailable");
+                }
+                if self.worktrees.setup_running(path) {
+                    return Err("worktree_not_ready");
+                }
+                Some(path)
+            }
+            _ => None,
+        };
+        let base = if let Some(path) = existing {
+            resume
+                .archives
+                .existing_worktree_cwd(profile, project, path)?
+        } else if project.is_empty() {
             profile.to_owned()
         } else {
             PathBuf::from(project)
@@ -287,12 +298,11 @@ impl Local {
         });
         if let Some(provider) = &turn.provider {
             data["provider"] = provider.selection.clone();
-        } else if self.prepared["prepared"]["provider"].is_object() {
-            return Err("needs_host");
+        } else if applies && prepared["provider"].is_object() {
+            return Err("provider_mismatch");
         }
         let checkout = match worktree {
-            None => None,
-            Some(CreateWorktree::Existing { .. }) => return Err("needs_host"),
+            None | Some(CreateWorktree::Existing { .. }) => None,
             Some(CreateWorktree::New {
                 base,
                 branch,
@@ -316,7 +326,17 @@ impl Local {
             }
         };
         let now = now_ms() as u64;
-        let mut reply = if let Some(owned) = &checkout {
+        let mut reply = if let Some(path) = existing {
+            resume.archives.create_in_existing_worktree(
+                profile,
+                &data,
+                &resume.projects,
+                &resume.sessions,
+                path,
+                &turn.cwd,
+                now,
+            )?
+        } else if let Some(owned) = &checkout {
             match resume.archives.create_in_worktree(
                 profile,
                 &data,
@@ -392,9 +412,7 @@ impl Local {
         let writer = Writer::open(profile, &session).map_err(committed)?;
         turn.cwd = writer.cwd.clone();
         turn.effort = writer.effort.clone();
-        if !turn.supports() {
-            return Err("agent_unavailable");
-        }
+        turn.validate().map_err(committed)?;
         let waiting = if let Some(owned) = checkout {
             let ready = self
                 .worktrees

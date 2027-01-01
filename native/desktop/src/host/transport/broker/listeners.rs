@@ -1,6 +1,7 @@
 //! The desktop owns the opt-in loopback ports even while there is no JS worker.
 //! A connection crosses the private pipe as a one-shot rendezvous. Only after
 //! the worker proves possession of the nonce do we pass the original bytes.
+pub(super) mod cli;
 pub(super) mod direct;
 mod external;
 mod http;
@@ -51,6 +52,7 @@ pub(super) struct Listeners {
     config: Loopback,
     native_only: bool,
     ports: Ports,
+    cli: Option<Arc<std::sync::Mutex<Sender<Next>>>>,
     pending: Receiver<Invitation>,
     first: Option<Invitation>,
     active: Arc<AtomicUsize>,
@@ -76,15 +78,112 @@ impl Drop for Listeners {
 }
 
 impl Listeners {
+    pub(super) fn market_request(
+        current: &mut Option<Self>,
+        path: &Path,
+        local: &mut Local,
+        data: &Value,
+    ) -> ResultOf<Value> {
+        use kettu_host_core::desktop::market;
+        let action = data["action"].as_str().ok_or("invalid_request")?;
+        let read = || {
+            market::service_with_context(
+                path,
+                &local.raw,
+                &json!({"action":"externalMcpStatus"}),
+                || current.as_ref().map(Self::market_status),
+            )
+        };
+        let (status, _) = read()?;
+        if action != "retryBuiltinMcp"
+            && status[if action == "updateCliAgents" {
+                "canEditCli"
+            } else {
+                "canEdit"
+            }] != true
+        {
+            return Err("operation_restricted");
+        }
+        if matches!(action, "updateExternalMcp" | "updateCliAgents") {
+            market::service_with_context(path, &local.raw, data, || {
+                current.as_ref().map(Self::market_status)
+            })?;
+            let (raw, settings) = settings::load_settings(path, local.system_zh, local.launch_zh)?;
+            local.raw = raw;
+            local.settings = settings;
+            local.reschedule(path);
+        } else {
+            if data.as_object().is_none_or(|o| o.len() != 1) {
+                return Err("unexpected_field");
+            }
+            match action {
+                "rotateExternalToken" => {
+                    secrets::rotate_external_token(path)?;
+                    *current = None;
+                }
+                "retryBuiltinMcp" => {
+                    if current.as_ref().is_some_and(|l| {
+                        l.market_status().external_http_error.is_some()
+                            || !l.market_status().builtin_running
+                    }) {
+                        *current = None;
+                    }
+                }
+                _ => return Err("invalid_request"),
+            }
+        }
+        let config = Loopback::from_profile(&local.raw)?;
+        Self::reconcile_with_dispatch(
+            current,
+            path,
+            config,
+            !cfg!(feature = "compat-host"),
+            Some(local.turns.wake.clone()),
+        )?;
+        local.listener_status = current.as_ref().map(Self::market_status);
+        let (mut reply, _) = market::service_with_context(
+            path,
+            &local.raw,
+            &json!({"action":"externalMcpStatus"}),
+            || local.listener_status.clone(),
+        )?;
+        reply["action"] = json!(action);
+        Ok(reply)
+    }
+
+    #[cfg(test)]
     pub(super) fn reconcile(
         current: &mut Option<Self>,
         path: &Path,
         config: Loopback,
         native_only: bool,
     ) -> ResultOf<()> {
+        Self::reconcile_with_dispatch(current, path, config, native_only, None)
+    }
+
+    pub(super) fn reconcile_with_dispatch(
+        current: &mut Option<Self>,
+        path: &Path,
+        config: Loopback,
+        native_only: bool,
+        cli: Option<Sender<Next>>,
+    ) -> ResultOf<()> {
         if current.as_ref().is_some_and(|l| {
-            l.config == config && l.native_only == native_only && !l.pending.is_closed()
+            l.config == config
+                && l.native_only == native_only
+                && !l.pending.is_closed()
+                && l.cli.is_some() == cli.is_some()
         }) {
+            // A compatibility worker can return ownership to a new broker
+            // loop. Preserve the port and credentials but replace its sender.
+            if let (Some(dispatch), Some(wake)) =
+                (current.as_ref().and_then(|l| l.cli.as_ref()), cli)
+            {
+                let mut previous = dispatch.lock().map_err(|_| "listener_start_failed")?;
+                if previous.is_closed() {
+                    *previous = wake;
+                }
+            }
             return Ok(());
         }
         *current = None;
@@ -115,8 +214,10 @@ impl Listeners {
         let hot = Arc::new(AtomicBool::new(false));
         let native_external =
             (native_only && config.external).then(|| Arc::new(external::Gateway::default()));
+        let cli = cli.map(|wake| Arc::new(std::sync::Mutex::new(wake)));
         let endpoint = Arc::new(Endpoint {
             profile: path.to_owned(),
+            cli: cli.clone(),
             native_only,
             config,
             ports: ports.clone(),
@@ -162,6 +263,7 @@ impl Listeners {
             config,
             native_only,
             ports,
+            cli,
             pending,
             first: None,
             active,
@@ -242,6 +344,7 @@ fn port(listener: &TcpListener) -> ResultOf<u16> {
 
 struct Endpoint {
     profile: PathBuf,
+    cli: Option<Arc<std::sync::Mutex<Sender<Next>>>>,
     native_only: bool,
     config: Loopback,
     ports: Ports,
@@ -301,7 +404,22 @@ async fn serve(
                 let request =
                     timeout(HANDSHAKE, http::read(&mut stream, external, &endpoint)).await;
                 let bytes = match request {
-                    Ok(Some(bytes)) => bytes,
+                    Ok(Some(http::Incoming::Forward(bytes))) => bytes,
+                    Ok(Some(http::Incoming::Cli(data))) => {
+                        let Some(wake) = endpoint
+                            .cli
+                            .as_ref()
+                            .and_then(|slot| slot.lock().ok().map(|s| s.clone()))
+                        else {
+                            let _ = http::refuse(&mut stream, 503).await;
+                            return;
+                        };
+                        // Long CLI waits are not part of the handshake deadline.
+                        let _active = Count::new(&endpoint.active);
+                        let (status, response) = cli::request(&wake, data).await;
+                        let _ = http::reply(&mut stream, status, &response).await;
+                        return;
+                    }
                     Ok(None) => return,
                     Err(error) => {
                         if error.kind() == io::ErrorKind::TimedOut {

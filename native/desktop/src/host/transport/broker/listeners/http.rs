@@ -4,7 +4,31 @@ use super::*;
 use httparse::{Request, Status};
 
 const HEAD_LIMIT: usize = 16 * 1024;
-const STATUS_LIMIT: usize = 1024;
+const CLI_BODY_LIMIT: usize = 16 * 1024 * 1024;
+
+pub(super) enum Incoming {
+    Forward(Vec<u8>),
+    Cli(Value),
+}
+
+pub(super) async fn reply(stream: &mut TcpStream, status: u16, data: &Value) -> io::Result<()> {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        409 => "Conflict",
+        503 => "Service Unavailable",
+        _ => "Internal Server Error",
+    };
+    let body = data.to_string();
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body.as_bytes()).await
+}
 
 pub(super) async fn refuse(stream: &mut TcpStream, code: u16) -> io::Result<()> {
     let reason = match code {
@@ -13,11 +37,16 @@ pub(super) async fn refuse(stream: &mut TcpStream, code: u16) -> io::Result<()> 
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
+        413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
         503 => "Service Unavailable",
         _ => "Bad Request",
     };
-    let extra = if code == 401 { "WWW-Authenticate: Bearer\r\n" } else { "" };
+    let extra = if code == 401 {
+        "WWW-Authenticate: Bearer\r\n"
+    } else {
+        ""
+    };
     let text = format!(
         "HTTP/1.1 {code} {reason}\r\n{extra}Connection: close\r\nContent-Length: 0\r\n\r\n"
     );
@@ -61,9 +90,16 @@ pub(super) fn stdio_offset(bytes: &[u8]) -> Result<usize, u16> {
         return Err(404);
     }
     let one = |name: &str| {
-        let mut fields = head.headers.iter().filter(|h| h.name.eq_ignore_ascii_case(name));
+        let mut fields = head
+            .headers
+            .iter()
+            .filter(|h| h.name.eq_ignore_ascii_case(name));
         let value = fields.next().map(|h| h.value);
-        if fields.next().is_some() { Err(400u16) } else { Ok(value) }
+        if fields.next().is_some() {
+            Err(400u16)
+        } else {
+            Ok(value)
+        }
     };
     if one("kettu-session")?.is_some() || one("mcp-session-id")?.is_some() {
         return Err(403);
@@ -82,46 +118,62 @@ pub(super) fn stdio_offset(bytes: &[u8]) -> Result<usize, u16> {
     Ok(offset)
 }
 
-fn authorize(
-    head: &Request<'_, '_>,
-    port: u16,
-    token: &str,
-    external: bool,
-) -> Result<Route, u16> {
+fn authorize(head: &Request<'_, '_>, port: u16, token: &str, external: bool) -> Result<Route, u16> {
     let header = |name: &str| {
-        let mut matches = head.headers.iter().filter(|h| h.name.eq_ignore_ascii_case(name));
+        let mut matches = head
+            .headers
+            .iter()
+            .filter(|h| h.name.eq_ignore_ascii_case(name));
         let value = matches.next().map(|h| h.value);
-        if matches.next().is_some() { Err(400u16) } else { Ok(value) }
+        if matches.next().is_some() {
+            Err(400u16)
+        } else {
+            Ok(value)
+        }
     };
     if header("origin")?.is_some() {
         return Err(403);
     }
     let host = header("host")?.ok_or(403u16)?;
     if host != format!("127.0.0.1:{port}").as_bytes()
-        && !(external && host == format!("localhost:{port}").as_bytes()) {
+        && !(external && host == format!("localhost:{port}").as_bytes())
+    {
         return Err(403);
     }
     let auth = header("authorization")?
-        .and_then(|value| value.strip_prefix(b"Bearer ")).ok_or(401u16)?;
+        .and_then(|value| value.strip_prefix(b"Bearer "))
+        .ok_or(401u16)?;
     if !secrets::matches(auth, token) {
         return Err(401);
     }
-    let length = header("content-length")?.map(|raw| {
-        let digits = std::str::from_utf8(raw).map_err(|_| 400u16)?;
-        if !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(400u16);
-        }
-        digits.parse::<usize>().map_err(|_| 400u16)
-    }).transpose()?;
+    let length = header("content-length")?
+        .map(|raw| {
+            let digits = std::str::from_utf8(raw).map_err(|_| 400u16)?;
+            if !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(400u16);
+            }
+            digits.parse::<usize>().map_err(|_| 400u16)
+        })
+        .transpose()?;
     let transfer = header("transfer-encoding")?.is_some();
     if length.is_some() && transfer {
         return Err(400);
     }
-    let path = head.path.unwrap_or_default().split('?').next().unwrap_or_default();
+    let path = head
+        .path
+        .unwrap_or_default()
+        .split('?')
+        .next()
+        .unwrap_or_default();
     if external {
-        return if path == "/mcp" && header("upgrade")?.is_none() { Ok(Route::Forward) } else { Err(404) };
+        return if path == "/mcp" && header("upgrade")?.is_none() {
+            Ok(Route::Forward)
+        } else {
+            Err(404)
+        };
     }
-    if path.starts_with("/bridge/") && head.method == Some("GET")
+    if path.starts_with("/bridge/")
+        && head.method == Some("GET")
         && header("upgrade")?.is_some_and(|s| s.eq_ignore_ascii_case(b"kettu-mcp"))
     {
         return Ok(Route::Forward);
@@ -132,21 +184,29 @@ fn authorize(
     if head.method != Some("POST") {
         return Err(405);
     }
-    let json = header("content-type")?.and_then(|s| std::str::from_utf8(s).ok())
-        .and_then(|v| v.split(';').next()).is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"));
-    if json && header("expect")?.is_none() && header("upgrade")?.is_none()
-        && let Some(n) = length.filter(|n| *n <= STATUS_LIMIT)
+    let json = header("content-type")?
+        .and_then(|s| std::str::from_utf8(s).ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"));
+    if json
+        && header("expect")?.is_none()
+        && header("upgrade")?.is_none()
+        && let Some(n) = length
     {
-        return Ok(Route::Cli(n));
+        return if n > CLI_BODY_LIMIT {
+            Err(413)
+        } else {
+            Ok(Route::Cli(n))
+        };
     }
-    Ok(Route::Forward)
+    Err(400)
 }
 
 pub(super) async fn read(
     stream: &mut TcpStream,
     external: bool,
     endpoint: &Endpoint,
-) -> io::Result<Option<Vec<u8>>> {
+) -> io::Result<Option<Incoming>> {
     let mut bytes = Vec::with_capacity(1024);
     let mut chunk = [0; 2048];
     let (offset, route) = loop {
@@ -192,10 +252,15 @@ pub(super) async fn read(
             Ok(None)
         }
         Ok(Route::Cli(size)) if !endpoint.hot.load(Ordering::Acquire) => {
-            if bytes.len() < offset + size {
-                let start = bytes.len();
-                bytes.resize(offset + size, 0);
-                stream.read_exact(&mut bytes[start..]).await?;
+            // Grow with the data received, never with the advertised size.
+            while bytes.len() < offset + size {
+                let mut chunk = [0u8; 8192];
+                let count = (offset + size - bytes.len()).min(chunk.len());
+                let n = stream.read(&mut chunk[..count]).await?;
+                if n == 0 {
+                    return Ok(None);
+                }
+                bytes.extend_from_slice(&chunk[..n]);
             }
             if bytes.len() == offset + size
                 && let Ok(data) = serde_json::from_slice::<Value>(&bytes[offset..])
@@ -204,6 +269,7 @@ pub(super) async fn read(
                 let response = if data["action"] == "status" {
                     json!({"ok":true,"data":{"enabled":endpoint.config.cli}})
                 } else if endpoint.native_only
+                    && endpoint.cli.is_none()
                     && endpoint.config.cli
                     && data["action"] == "list"
                     && data.as_object().is_some_and(|o| {
@@ -237,19 +303,22 @@ pub(super) async fn read(
                             json!({"ok":false,"error":{"code":"request_failed","message":"Could not list agents."}})
                         }
                     }
+                } else if endpoint.cli.is_some() {
+                    if !endpoint.config.cli {
+                        let failure = json!({"ok":false,"error":{"code":"disabled","message":"Agent CLI access is disabled."}});
+                        reply(stream, 403, &failure).await?;
+                        return Ok(None);
+                    }
+                    return Ok(Some(Incoming::Cli(data)));
                 } else {
-                    return Ok(Some(bytes));
+                    return Ok(Some(Incoming::Forward(bytes)));
                 };
-                let body = response.to_string();
-                let reply = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(reply.as_bytes()).await?;
+                reply(stream, 200, &response).await?;
                 return Ok(None);
             }
-            Ok(Some(bytes))
+            refuse(stream, 400).await?;
+            Ok(None)
         }
-        Ok(_) => Ok(Some(bytes)),
+        Ok(_) => Ok(Some(Incoming::Forward(bytes))),
     }
 }

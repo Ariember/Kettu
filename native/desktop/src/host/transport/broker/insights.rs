@@ -159,14 +159,7 @@ fn emit_insight_reply(
     token: u32,
     result: ResultOf<Value>,
 ) -> ResultOf<()> {
-    let sanitized = result.map_err(|err| {
-        if err == "needs_host" {
-            "agent_unavailable"
-        } else {
-            err
-        }
-    });
-    let frame = crate::host::services::Frame::local(id, "insights", token, || sanitized)
+    let frame = crate::host::services::Frame::local(id, "insights", token, || result)
         .ok_or("request_failed")?;
     emit(
         responses,
@@ -1250,5 +1243,112 @@ mod tests {
             &|_| false,
         );
         assert!(!matches!(check, Ok(PreparedSlowInsight::Immediate(_))));
+    }
+
+    #[test]
+    fn broker_insights_surfaces_explicit_domain_errors_without_fallback_sentinel() {
+        let mut fx = WorkerFixture::new();
+        fx.resume.rows.insert(
+            "0".to_owned(),
+            json!({ "op": "open", "id": 0, "epoch": 1, "session": fx.session_id }),
+        );
+        // Disable default harnesses so no local agent can run regardless of host PATH.
+        fx.local.raw["disabledAgents"] = json!(["codex", "antigravity"]);
+
+        assert!(!fx.local.start_insight(
+            &fx.path,
+            &fx.resume,
+            0,
+            51,
+            &json!({
+                "action": "translateThought",
+                "entryId": "th-1",
+                "text": "Checking worker lifecycle carefully",
+                "language": "zh-CN"
+            })
+        ));
+        assert_eq!(
+            fx.local.insights_service(
+                &fx.path,
+                &mut fx.resume,
+                0,
+                &json!({
+                    "action": "translateThought",
+                    "entryId": "th-1",
+                    "text": "Checking worker lifecycle carefully",
+                    "language": "zh-CN"
+                }),
+                &mut fx.workspace,
+                &fx.tx,
+            ),
+            Err("agent_unavailable")
+        );
+
+        // Outline titles with no available agent returns immediate empty titles with cooldown.
+        assert!(!fx.local.start_insight(
+            &fx.path,
+            &fx.resume,
+            0,
+            52,
+            &json!({ "action": "outlineTitles" })
+        ));
+        let titles = fx
+            .local
+            .insights_service(
+                &fx.path,
+                &mut fx.resume,
+                0,
+                &json!({ "action": "outlineTitles" }),
+                &mut fx.workspace,
+                &fx.tx,
+            )
+            .unwrap();
+        assert_eq!(titles["action"], "outlineTitles");
+        assert_eq!(titles["titles"], json!([]));
+
+        // Explicit domain errors propagate verbatim through emit_insight_reply.
+        for (token, code) in [
+            (53u32, "agent_unavailable"),
+            (54u32, "auth_required"),
+            (55u32, "request_failed"),
+        ] {
+            emit_insight_reply(&fx.tx, 0, token, Err(code)).unwrap();
+            assert_eq!(recv_service_reply(&fx.rx), (token, Err(code.to_owned())));
+        }
+
+        // Corrupt provider assignment store fails closed with request_failed.
+        std::fs::write(
+            fx.path.join("state").join("agent-providers.json"),
+            b"{corrupt",
+        )
+        .unwrap();
+        assert!(!fx.local.start_insight(
+            &fx.path,
+            &fx.resume,
+            0,
+            56,
+            &json!({
+                "action": "translateThought",
+                "entryId": "th-1",
+                "text": "Checking worker lifecycle carefully",
+                "language": "zh-CN"
+            })
+        ));
+        assert_eq!(
+            fx.local.insights_service(
+                &fx.path,
+                &mut fx.resume,
+                0,
+                &json!({
+                    "action": "translateThought",
+                    "entryId": "th-1",
+                    "text": "Checking worker lifecycle carefully",
+                    "language": "zh-CN"
+                }),
+                &mut fx.workspace,
+                &fx.tx,
+            ),
+            Err("request_failed")
+        );
     }
 }

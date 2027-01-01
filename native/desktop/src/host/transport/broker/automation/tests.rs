@@ -33,10 +33,18 @@ impl Broker {
         local.raw["version"] = json!(1);
         local.raw["agentBinaries"] = json!({"codex":exe});
         let agents = local.registered_agents();
-        let (program, _) =
-            agents::launch_local(&path, &agents, "codex", Some("read-only"), None).unwrap();
+        let launch = agents::launch_turn(
+            &path,
+            &agents,
+            "codex",
+            None,
+            Some("read-only"),
+            None,
+            false,
+        )
+        .unwrap();
         assert_eq!(
-            fs::canonicalize(program).unwrap(),
+            fs::canonicalize(launch.program).unwrap(),
             fs::canonicalize(exe).unwrap()
         );
         let catalog = catalog::catalog(&path).unwrap();
@@ -127,7 +135,11 @@ fn due_runs_bind_once_and_fail_without_worker_replay() {
             .poll_deadlines(&b.path, &mut b.resume, &mut b.workspace, &b.responses)
             .unwrap()
     );
-    assert!(b.local.routine_runs.is_empty());
+    assert!(
+        schedules::dispatch::queued_claims(&b.path)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(b.local.automation.runs.len(), 1);
     let session = b.local.automation.runs.keys().next().unwrap().clone();
     let run = schedules::active_run_for_session(&b.path, &session)
@@ -155,7 +167,11 @@ fn due_runs_bind_once_and_fail_without_worker_replay() {
             .poll_deadlines(&b.path, &mut b.resume, &mut b.workspace, &b.responses)
             .unwrap()
     );
-    assert!(b.local.routine_runs.is_empty());
+    assert!(
+        schedules::dispatch::queued_claims(&b.path)
+            .unwrap()
+            .is_empty()
+    );
     let history = b
         .ask("routines", json!({"action":"runs","routineId":routine}))
         .unwrap();

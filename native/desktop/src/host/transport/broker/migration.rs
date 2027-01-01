@@ -106,13 +106,7 @@ impl Local {
             if scan.cancel.load(Ordering::Acquire) {
                 return Err("cancelled");
             }
-            result.map_err(|e| {
-                if e == "needs_host" {
-                    "operation_restricted"
-                } else {
-                    e
-                }
-            })
+            result
         })
         .ok_or("request_failed")?;
         emit(
@@ -234,6 +228,22 @@ mod tests {
                 &tx,
             ),
             Err("invalid_request")
+        );
+        assert_eq!(
+            local.migration_service(
+                dir.path(),
+                &mut resume,
+                0,
+                &json!({
+                    "action": "migration.importSession",
+                    "harnessId": "codex",
+                    "acpSessionId": "missing-session",
+                    "projectPath": dir.path().to_string_lossy(),
+                }),
+                &mut workspace,
+                &tx,
+            ),
+            Err("not_found")
         );
     }
 

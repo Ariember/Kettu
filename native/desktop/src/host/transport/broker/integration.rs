@@ -4,6 +4,64 @@ use super::{
 };
 use std::fs;
 
+pub(super) fn compat_fixture(parent: &Path) -> Connection {
+    if cfg!(feature = "compat-host") {
+        let profile = resolve_profile(Some(parent), false).unwrap();
+        let lock = ProfileLock::acquire(&profile).unwrap();
+        let file = profile.join("settings.json");
+        let mut raw: Value = if file.exists() {
+            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap()
+        } else {
+            json!({"version":1})
+        };
+        raw["desktopPreferences"]["builtin"]["external"]["enabled"] = json!(true);
+        fs::write(file, raw.to_string()).unwrap();
+        lock.release().unwrap();
+    }
+    cold(parent)
+}
+
+pub(super) fn request_compatibility_worker(parent: &Path) -> std::net::TcpStream {
+    use std::io::Write;
+    let profile = resolve_profile(Some(parent), false).unwrap();
+    let address = fs::read_to_string(profile.join("mcp-bridge.txt")).unwrap();
+    let port: u16 = address
+        .lines()
+        .find_map(|line| line.strip_prefix("url=http://127.0.0.1:"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let key = address
+        .lines()
+        .find_map(|line| line.strip_prefix("key="))
+        .unwrap();
+    let mut client = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
+    write!(client, "GET /bridge/kettu HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: Upgrade\r\nUpgrade: kettu-mcp\r\nAuthorization: Bearer {key}\r\nKettu-Cwd: %2Frepo\r\n\r\n").unwrap();
+    client
+}
+
+fn discover_sources(connection: &Connection, parent: &Path, token: u32) {
+    let choices = ask(
+        connection,
+        "settings",
+        token,
+        json!({"action":"agentAddSources"}),
+        false,
+    )
+    .unwrap();
+    assert!(choices.is_array());
+    if cfg!(feature = "compat-host") {
+        let _client = request_compatibility_worker(parent);
+        loop {
+            match receive(connection, 120) {
+                Update::Catalog { .. } => break,
+                Update::Error { error, .. } => panic!("sidecar startup: {error}"),
+                _ => {}
+            }
+        }
+    }
+}
+
 pub(super) fn ask(
     connection: &Connection,
     service: &'static str,
@@ -172,7 +230,7 @@ fn git_and_pty_stay_native_until_an_explicit_wake() {
     let folder = tmp.path().join("project with spaces");
     let parent = tmp.path().join("desktop");
     fixture(&parent, &folder);
-    let connection = cold(&parent);
+    let connection = compat_fixture(&parent);
     let request = |service, token, mut data: Value, awake| {
         data["project"] = json!(folder);
         ask(&connection, service, token, data, awake)
@@ -322,14 +380,7 @@ fn git_and_pty_stay_native_until_an_explicit_wake() {
     )
     .unwrap();
     assert_eq!(start["end"], 512 * 1024);
-    ask(
-        &connection,
-        "settings",
-        16,
-        json!({"action":"agentAddSources"}),
-        true,
-    )
-    .unwrap();
+    discover_sources(&connection, &parent, 16);
     let end = request("files", 105, json!({"action":"viewerPart","path":"transfer.pdf","offset":start["end"],"stream":start["stream"]}), true).unwrap();
     assert_eq!(end["end"], pdf.len());
     assert_eq!(end["stream"], start["stream"]);
@@ -771,7 +822,7 @@ fn history_and_subrepo_diffs_survive_the_handoff_to_node() {
     let parent = tmp.path().join("profile");
     fixture(&parent, &root);
     fixture(&tmp.path().join("unused"), &root.join("nested"));
-    let connection = cold(&parent);
+    let connection = compat_fixture(&parent);
     let request = |token, mut data: Value, awake| {
         data["project"] = json!(root);
         ask(&connection, "git", token, data, awake)
@@ -801,14 +852,7 @@ fn history_and_subrepo_diffs_survive_the_handoff_to_node() {
         request(7, child_revision, false).unwrap()["subject"],
         "start"
     );
-    ask(
-        &connection,
-        "settings",
-        8,
-        json!({"action":"agentAddSources"}),
-        true,
-    )
-    .unwrap();
+    discover_sources(&connection, &parent, 8);
 
     for (token, action, handle, revision, expected) in [
         (9, "diff", None, Some(oid), "one"),
@@ -911,7 +955,7 @@ fn worktree_version_and_scope_survive_the_handoff() {
     .unwrap();
     seed_threads(&path, &["worktree-example"]);
     lock.release().unwrap();
-    let connection = cold(&parent);
+    let connection = compat_fixture(&parent);
     connection
         .commands
         .send_blocking(CommandLine {
@@ -950,14 +994,7 @@ fn worktree_version_and_scope_survive_the_handoff() {
     );
     let log = json!({"action":"setupLog","version":view});
     let local = ask(&connection, "worktrees", 5, log.clone(), false).unwrap();
-    ask(
-        &connection,
-        "settings",
-        6,
-        json!({"action":"agentAddSources"}),
-        true,
-    )
-    .unwrap();
+    discover_sources(&connection, &parent, 6);
     let remote = ask(&connection, "worktrees", 7, log, true).unwrap();
     assert_eq!(&remote["version"], view);
     assert_eq!(local["log"], remote["log"]);
@@ -1030,7 +1067,7 @@ fn archive_search_preserves_only_read_access_after_waking_node() {
     .unwrap();
     seed_archive(&path, &folder, false);
     lock.release().unwrap();
-    let connection = cold(&parent);
+    let connection = compat_fixture(&parent);
     let search = ask(
         &connection,
         "search",
@@ -1044,14 +1081,7 @@ fn archive_search_preserves_only_read_access_after_waking_node() {
     let results = &search["archives"];
     let row = &results["items"][0];
     assert_eq!(row["title"], "Handoff document");
-    ask(
-        &connection,
-        "settings",
-        4,
-        json!({"action":"agentAddSources"}),
-        true,
-    )
-    .unwrap();
+    discover_sources(&connection, &parent, 4);
     let read = ask(&connection, "sessions", 5, json!({
         "action":"archives","request":"read","key":row["key"],"revision":results["revision"],"older":false
     }), true).unwrap();
@@ -1129,17 +1159,32 @@ fn native_services_reject_invalid_requests_before_side_effects() {
             json!({"action":"preview","url":"http://127.0.0.1/"}),
         ),
     ];
+    let mut unexpected = Vec::new();
     for (i, (service, data)) in requests.into_iter().enumerate() {
         let error = ask(&connection, service, i as u32 + 3, data, false).unwrap_err();
-        assert!(
-            !matches!(
-                error.as_str(),
-                "unsupported_op" | "needs_host" | "request_failed"
-            ),
-            "{service}: {error}"
-        );
+        if !matches!(
+            error.as_str(),
+            "invalid_request"
+                | "invalid_session_id"
+                | "session_not_started"
+                | "operation_restricted"
+                | "unexpected_field"
+                | "not_found"
+                | "conflict"
+                | "invalid_url"
+                | "invalid_project"
+                | "invalid_argument"
+                | "missing_field"
+                | "consent_required"
+        ) {
+            unexpected.push((service, error));
+        }
     }
     finish(connection);
+    assert!(
+        unexpected.is_empty(),
+        "unexpected service errors {unexpected:?}"
+    );
 }
 
 #[test]
@@ -1323,24 +1368,16 @@ fn an_overdue_reminder_is_delivered_once_without_starting_a_sidecar() {
     let (responses, events) = bounded(4);
     let mut local = Local::load(Target::Live { zh: false }, &path).unwrap();
     assert!(local.wake.next().is_some_and(|at| at <= now_ms()));
-    // A listener that starts at the same time must receive the pending row.
-    let original = fs::read(state.join("reminders.json")).unwrap();
+    // Enabling the remote listener must not divert native reminder delivery.
     local.raw["remote"] = json!({"enabled":true});
     local.reschedule(&path);
-    assert!(local.wake.host_due(now_ms()));
+    assert!(!local.wake.host_due(now_ms()));
+    assert!(local.wake.next().is_some_and(|at| at <= now_ms()));
     let mut resume = Resume::new(None);
     let mut workspace = Workspace::new(&responses, Workspace::terminals(&responses));
     assert!(
-        !local
-            .poll_deadlines(&path, &mut resume, &mut workspace, &responses)
-            .unwrap()
-    );
-    assert!(events.is_empty());
-    assert_eq!(fs::read(state.join("reminders.json")).unwrap(), original);
-    let mut local = Local::load(Target::Live { zh: false }, &path).unwrap();
-    assert!(
         local
-            .dispatch_due(&path, &mut resume, &mut workspace, &responses)
+            .poll_deadlines(&path, &mut resume, &mut workspace, &responses)
             .unwrap()
     );
     let Update::Service(frame) = events.try_recv().unwrap().unwrap().update else {
@@ -1365,7 +1402,7 @@ fn an_overdue_reminder_is_delivered_once_without_starting_a_sidecar() {
 #[cfg(feature = "visual-tests")]
 impl crate::host::Host {
     /// Drive the real local dispatcher with requests issued by the workbench.
-    /// Fail on the first request that would have started a sidecar.
+    /// Fail on the first request that the native dispatcher cannot settle.
     pub(crate) fn native_fixture(
         zh: bool,
         with_history: bool,
@@ -1404,7 +1441,6 @@ impl crate::host::Host {
         (host, requests.clone(), move |app, window, cx| {
             let _profile = (&lock, &root);
             let mut sent = Vec::new();
-            let mut delegated = Vec::new();
             let mut inbox = Inbox {
                 requests: &requests,
                 responses: &responses,
@@ -1431,12 +1467,9 @@ impl crate::host::Host {
                         .to_owned(),
                 };
                 assert!(sent.len() < 100, "repeated request: {action}");
-                let Some(replies) =
-                    local.answer(&lock, &mut resume, &command, &mut workspace, &mut inbox)
-                else {
-                    delegated.push(action);
-                    continue;
-                };
+                let replies = local
+                    .answer(&lock, &mut resume, &command, &mut workspace, &mut inbox)
+                    .unwrap_or_else(|reason| panic!("{action}: {reason}"));
                 for reply in replies {
                     if let Update::Service(frame) = &reply.update {
                         assert_eq!(frame.local_error(), None, "{action}");
@@ -1445,10 +1478,6 @@ impl crate::host::Host {
                 }
                 sent.push(action);
             }
-            assert!(
-                delegated.is_empty(),
-                "unexpected sidecar for {delegated:?} after {sent:?}"
-            );
             sent
         })
     }

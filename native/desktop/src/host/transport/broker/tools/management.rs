@@ -44,57 +44,7 @@ pub(super) fn schema(name: &str) -> Option<Value> {
     )
 }
 
-const FIELDS: &[(&str, &str, &str)] = &[
-    ("general", "language", "language"),
-    ("general", "send-key", "sendKey"),
-    ("general", "running-send", "runningSend"),
-    ("general", "restore", "restoreLastSession"),
-    ("general", "prompt-suggestions", "promptSuggestions"),
-    ("general", "confirm-quit", "confirmQuitWhileRunning"),
-    (
-        "general",
-        "auto-resume-after-update",
-        "autoResumeAfterUpdate",
-    ),
-    ("general", "session-titles", "sessionTitles"),
-    ("general", "reply-cards", "replyCards"),
-    ("appearance", "color-mode", "theme"),
-    ("appearance", "code-ligatures", "codeLigatures"),
-    ("appearance", "code-block-wrap", "codeBlockWrap"),
-    ("appearance", "code-block-expand", "codeBlockExpand"),
-    ("appearance", "conversation-width", "conversationWidth"),
-    ("appearance", "ui-size", "uiSize"),
-    ("appearance", "text-size", "textSize"),
-    ("appearance", "code-size", "codeSize"),
-    ("appearance", "zoom", "zoom"),
-    ("appearance", "reduce-motion", "reduceMotion"),
-    ("appearance", "sidebar-style", "sidebarStyle"),
-    ("appearance", "sidebar-hover", "sidebarHover"),
-    ("appearance", "sidebar-auto-follow", "sidebarAutoFollow"),
-    ("appearance", "sidebar-activity-time", "sidebarActivityTime"),
-    ("appearance", "background-motion", "backgroundMotion"),
-    ("appearance", "power-saving", "powerSaving"),
-    ("appearance", "effort-glow", "effortGlow"),
-    ("appearance", "effort-style", "effortStyle"),
-    ("appearance", "new-session-glow", "newSessionGlow"),
-    ("notifications", "permission", "permission"),
-    ("notifications", "turn-ended", "turnEnded"),
-    ("notifications", "routines", "routines"),
-    ("notifications", "error", "error"),
-    ("notifications", "sub-sessions", "subSessions"),
-    ("notifications", "bot-work", "botWork"),
-    ("notifications", "updates", "updates"),
-    ("notifications", "plan-limits", "planLimits"),
-    ("notifications", "sound", "sound"),
-    ("notifications", "badge", "badge"),
-    ("terminal", "font-size", "fontSize"),
-    ("terminal", "ctrl-copy-paste", "ctrlCopyPaste"),
-    ("browser", "isolate-tabs", "isolateTabs"),
-    ("browser", "auto-close-tabs", "autoCloseTabs"),
-    ("browser", "idle-detach", "idleDetach"),
-    ("git", "fetch", "backgroundFetch"),
-    ("git", "new-session-workspace", "newSessionWorkspace"),
-];
+use kettu_host_core::desktop::management::turn::edits::SETTING_FIELDS as FIELDS;
 
 fn choices(field: &str) -> Value {
     match field {

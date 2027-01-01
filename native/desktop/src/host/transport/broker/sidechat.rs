@@ -84,9 +84,34 @@ struct SessionSideState {
     own_agent_id: String,
     route: String,
     stored: StoredSideChat,
+    saved: StoredSideChat,
     queue: VecDeque<SideQueuedItem>,
     cleared: Option<Vec<SideEntry>>,
     active: Option<ActiveSideRun>,
+}
+
+impl SessionSideState {
+    fn save(
+        &mut self,
+        path: &Path,
+        session: &str,
+        replacement: Option<&StoredSideChat>,
+        blobs: &[PendingBlob],
+        now: i64,
+    ) -> ResultOf<()> {
+        let next = replacement.unwrap_or(&self.stored);
+        sidechat::persist_side_chat_cas(
+            path,
+            session,
+            &self.own_agent_id,
+            &self.saved,
+            next,
+            blobs,
+            now,
+        )?;
+        self.saved.clone_from(next);
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -97,6 +122,12 @@ pub(super) struct State {
 impl State {
     pub(super) fn busy(&self) -> bool {
         self.sessions.values().any(|s| s.active.is_some())
+    }
+
+    pub(super) fn owns(&self, session: &str) -> bool {
+        self.sessions
+            .get(session)
+            .is_some_and(|s| s.active.is_some() || !s.queue.is_empty())
     }
 
     #[cfg(test)]
@@ -550,6 +581,7 @@ impl Local {
                 own_agent_id: meta.bound.own_agent_id.clone(),
                 route: route.clone(),
                 stored: meta.stored.clone(),
+                saved: meta.saved.clone(),
                 queue: VecDeque::new(),
                 cleared: None,
                 active: None,
@@ -557,6 +589,45 @@ impl Local {
         state.own_agent_id = meta.bound.own_agent_id.clone();
         state.route = route;
         state
+    }
+
+    fn side_launch(
+        &self,
+        path: &Path,
+        meta: &SessionSideMeta,
+        answering: &str,
+        model: Option<&str>,
+    ) -> ResultOf<agents::TurnLaunch> {
+        let own = answering == meta.bound.own_agent_id;
+        let recorded = own.then_some(meta.config_model.as_deref()).flatten();
+        let requested = model.or(recorded);
+        let selected = if own && meta.has_provider {
+            let account = recorded
+                .and_then(|s| s.strip_prefix("kettu-provider:"))
+                .and_then(|s| s.split_once('/'))
+                .map(|(provider, _)| provider)
+                .ok_or("provider_mismatch")?;
+            let model = requested.ok_or("invalid_model")?;
+            if let Some(encoded) = model.strip_prefix("kettu-provider:") {
+                if encoded.split_once('/').is_none_or(|(id, _)| id != account) {
+                    return Err("provider_mismatch");
+                }
+                Some(model.to_owned())
+            } else {
+                Some(format!("kettu-provider:{account}/{model}"))
+            }
+        } else {
+            requested.map(str::to_owned)
+        };
+        agents::launch_turn(
+            path,
+            &self.registered_agents(),
+            answering,
+            selected.as_deref(),
+            side_mode_for(answering),
+            None,
+            !own,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -575,8 +646,7 @@ impl Local {
         effort: Option<&str>,
     ) -> ResultOf<SidePlan> {
         let mode = side_mode_for(answering);
-        let (program, args) =
-            agents::launch_local(path, &self.registered_agents(), answering, mode, None)?;
+        let launch = self.side_launch(path, meta, answering, model)?;
 
         let is_own = answering == meta.bound.own_agent_id;
         let entry_route = if is_own && own_route != "none" {
@@ -588,39 +658,38 @@ impl Local {
         let carried = sidechat::load_carried_context(path, &meta.bound.session_id)?;
         let history = sidechat::side_history(earlier);
         let q_text = sidechat::question_text(question, quote);
-        let (cwd, prompt_text, saw) = if entry_route == "codex" && meta.cwd.is_dir() {
-            (
-                meta.cwd.clone(),
-                sidechat::codex_side_prompt(carried.text.as_deref(), &q_text, &history),
-                Some(sidechat::copy_saw(&carried, None)),
-            )
-        } else {
-            let dir = sidechat::hidden_work_dir(path)?;
-            (
-                dir,
-                sidechat::hidden_prompt(carried.text.as_deref(), &q_text, &history),
-                Some(sidechat::copy_saw(&carried, None)),
-            )
-        };
+        let (cwd, prompt_text, saw) =
+            if entry_route == "codex" && meta.cwd.is_absolute() && meta.cwd.is_dir() {
+                (
+                    meta.cwd.clone(),
+                    sidechat::codex_side_prompt(carried.text.as_deref(), &q_text, &history),
+                    Some(sidechat::copy_saw(&carried, None)),
+                )
+            } else {
+                let dir = sidechat::hidden_work_dir(path)?;
+                (
+                    dir,
+                    sidechat::hidden_prompt(carried.text.as_deref(), &q_text, &history),
+                    Some(sidechat::copy_saw(&carried, None)),
+                )
+            };
 
         let (image_paths, temp_images) =
             sidechat::materialize_side_images(path, &meta.bound.session_id, images, pending_blobs)?;
 
-        let resolved_model = model
-            .map(str::to_owned)
-            .or_else(|| is_own.then(|| meta.config_model.clone()).flatten());
         let resolved_effort = effort
             .map(str::to_owned)
             .or_else(|| is_own.then(|| meta.config_effort.clone()).flatten());
 
         let turn = Turn {
             agent: answering.to_owned(),
-            provider: None,
-            program,
-            args,
+            environment: launch.environment,
+            provider: launch.provider,
+            program: launch.program,
+            args: launch.args,
             cwd,
             resume: None,
-            model: resolved_model,
+            model: launch.model,
             mode: mode.map(str::to_owned),
             effort: resolved_effort,
             text: prompt_text,
@@ -628,9 +697,7 @@ impl Local {
             files: Vec::new(),
             mcp_servers: Vec::new(),
         };
-        if !turn.supports() {
-            return Err("needs_host");
-        }
+        turn.validate()?;
 
         Ok(SidePlan {
             turn,
@@ -700,17 +767,40 @@ impl Local {
             answered_at: None,
         };
 
-        let (controls, events, worker) = spawn_side_worker(plan.turn, self.turns.wake.clone())?;
-
+        // Persist the question and its attachments before granting the worker
+        // access to them. A rejected write must not send a question.
+        let previous = self.ensure_session_side(path, meta).stored.clone();
+        let mut stored = previous.clone();
+        stored.answer_agent = new_answer_agent;
+        stored.entries.push(entry);
+        if stored.entries.len() > SIDE_ENTRIES {
+            let drop_count = stored.entries.len() - SIDE_ENTRIES;
+            stored.entries.drain(0..drop_count);
+        }
+        self.ensure_session_side(path, meta).save(
+            path,
+            &meta.bound.session_id,
+            Some(&stored),
+            pending_blobs,
+            now,
+        )?;
+        let (controls, events, worker) = match spawn_side_worker(plan.turn, self.turns.wake.clone())
+        {
+            Ok(run) => run,
+            Err(error) => {
+                self.ensure_session_side(path, meta).save(
+                    path,
+                    &meta.bound.session_id,
+                    Some(&previous),
+                    &[],
+                    now,
+                )?;
+                return Err(error);
+            }
+        };
         let state = self.ensure_session_side(path, meta);
         state.cleared = None;
-        state.stored.answer_agent = new_answer_agent;
-        state.stored.entries.push(entry);
-        if state.stored.entries.len() > SIDE_ENTRIES {
-            let drop_count = state.stored.entries.len() - SIDE_ENTRIES;
-            state.stored.entries.drain(0..drop_count);
-        }
-        let stored_snapshot = state.stored.clone();
+        state.stored = stored;
         state.active = Some(ActiveSideRun {
             entry_id,
             agent_id: answering.to_owned(),
@@ -729,14 +819,6 @@ impl Local {
             dirty_text: false,
         });
 
-        let _ = sidechat::persist_side_chat(
-            path,
-            &meta.bound.session_id,
-            &meta.bound.own_agent_id,
-            &stored_snapshot,
-            pending_blobs,
-            now,
-        );
         Ok(())
     }
 
@@ -764,7 +846,7 @@ impl Local {
         outcome: ResultOf<Outcome>,
         responses: &Sender<Event>,
     ) -> ResultOf<()> {
-        let (stopped, own_agent_id, stored_snapshot, should_drain) = {
+        let (persisted, should_drain) = {
             let Some(state) = self.sidechat.sessions.get_mut(session_id) else {
                 return Ok(());
             };
@@ -820,25 +902,31 @@ impl Local {
             // Keep the item visible until an explicit user action.
             let should_drain = !stopped && !unresolved && !state.queue.is_empty();
             (
-                stopped,
-                state.own_agent_id.clone(),
-                state.stored.clone(),
+                state.save(path, session_id, None, &[], now_ms()),
                 should_drain,
             )
         };
 
-        let _ = sidechat::persist_side_chat(
-            path,
-            session_id,
-            &own_agent_id,
-            &stored_snapshot,
-            &[],
-            now_ms(),
-        );
+        if let Err(error) = persisted {
+            if let Some(entry) = self
+                .sidechat
+                .sessions
+                .get_mut(session_id)
+                .and_then(|state| state.stored.entries.last_mut())
+            {
+                entry.status = "failed".to_owned();
+                entry.error = Some(error.into());
+            }
+            self.sideagents
+                .complete_steer(session_id, Err(error), responses)?;
+            return self.emit_side_if_bound(resume, session_id, responses);
+        }
         self.emit_side_if_bound(resume, session_id, responses)?;
 
-        if should_drain && !stopped {
-            self.drain_side_queue(path, resume, session_id, responses)?;
+        if should_drain {
+            if let Some(reason) = self.drain_side_queue(path, resume, session_id, responses)? {
+                eprintln!("Side question remains queued: {reason}");
+            }
         }
         Ok(())
     }
@@ -849,18 +937,18 @@ impl Local {
         resume: &Resume,
         session_id: &str,
         responses: &Sender<Event>,
-    ) -> ResultOf<()> {
+    ) -> ResultOf<Option<&'static str>> {
         let next = {
-            let Some(state) = self.sidechat.sessions.get_mut(session_id) else {
-                return Ok(());
+            let Some(state) = self.sidechat.sessions.get(session_id) else {
+                return Ok(None);
             };
             if state.active.is_some() {
-                return Ok(());
+                return Ok(None);
             }
-            state.queue.pop_front()
+            state.queue.front().cloned()
         };
         let Some(next) = next else {
-            return Ok(());
+            return Ok(None);
         };
 
         let started = (|| -> ResultOf<()> {
@@ -925,12 +1013,13 @@ impl Local {
             )
         })();
 
-        if started.is_err()
+        if started.is_ok()
             && let Some(state) = self.sidechat.sessions.get_mut(session_id)
         {
-            state.queue.clear();
+            state.queue.pop_front();
         }
-        self.emit_side_if_bound(resume, session_id, responses)
+        self.emit_side_if_bound(resume, session_id, responses)?;
+        Ok(started.err())
     }
 
     /// Handles `Request::SideAsk`, `Request::SideStop`, `Request::SideClear`,
@@ -962,11 +1051,8 @@ impl Local {
 
         let meta = match sidechat::load_session_side_meta(path, &session_id) {
             Ok(meta) => meta,
-            Err("needs_host") => {
-                if self.sidechat.sessions.contains_key(&session_id) {
-                    return Some(vec![side_ack(id, epoch, token, false)]);
-                }
-                return None;
+            Err("request_failed" | "invalid_thread") => {
+                return side_failure(op_name, id, token, "request_failed").map(|f| vec![f]);
             }
             Err(_) => return Some(vec![side_ack(id, epoch, token, false)]),
         };
@@ -1091,28 +1177,12 @@ impl Local {
             return Some(vec![side_ack(id, epoch, token, false)]);
         }
 
-        let has_native_session = self
-            .sidechat
-            .sessions
-            .get(session_id)
-            .is_some_and(|s| s.active.is_some() || !s.queue.is_empty());
-
-        if meta.rewound && !has_native_session {
-            return None;
+        if meta.rewound {
+            return side_failure("sideask", id, token, "session_busy").map(|f| vec![f]);
         }
 
-        // Preflight native launchability before mutating state so unsupported agents
-        // (e.g. claude-code SDK or custom-provider sessions) delegate cleanly.
-        match agents::launch_local(
-            path,
-            &self.registered_agents(),
-            &answering,
-            side_mode_for(&answering),
-            None,
-        ) {
-            Ok(_) => {}
-            Err("needs_host") if !has_native_session => return None,
-            Err(_) => return Some(vec![side_ack(id, epoch, token, false)]),
+        if self.side_launch(path, meta, &answering, model).is_err() {
+            return Some(vec![side_ack(id, epoch, token, false)]);
         }
 
         let Ok((resolved_images, pending_blobs)) =
@@ -1185,15 +1255,9 @@ impl Local {
                 return Some(vec![side_ack(id, epoch, token, false)]);
             }
             if !pending_blobs.is_empty()
-                && sidechat::persist_side_chat(
-                    path,
-                    session_id,
-                    own_agent_id,
-                    &state.stored,
-                    &pending_blobs,
-                    now_ms(),
-                )
-                .is_err()
+                && state
+                    .save(path, session_id, None, &pending_blobs, now_ms())
+                    .is_err()
             {
                 return Some(vec![side_ack(id, epoch, token, false)]);
             }
@@ -1245,8 +1309,7 @@ impl Local {
                 out.push(side_ack(id, epoch, token, true));
                 Some(out)
             }
-            Err("needs_host") => None,
-            Err(_) => Some(vec![side_ack(id, epoch, token, false)]),
+            Err(reason) => side_failure("sideask", id, token, reason).map(|f| vec![f]),
         }
     }
 
@@ -1263,27 +1326,27 @@ impl Local {
         if state.queue.is_empty() && state.active.is_none() && !has_answering {
             return vec![side_ack(id, epoch, token, false)];
         }
-        state.queue.clear();
         if let Some(active) = state.active.as_mut() {
             active.pending_steer = None;
             active.stop();
         } else if has_answering {
             let now = now_ms();
-            for entry in &mut state.stored.entries {
+            let mut stopped = state.stored.clone();
+            for entry in &mut stopped.entries {
                 if entry.status == "answering" {
                     entry.status = "stopped".to_owned();
                     entry.answered_at = Some(now);
                 }
             }
-            let _ = sidechat::persist_side_chat(
-                path,
-                &meta.bound.session_id,
-                &meta.bound.own_agent_id,
-                &state.stored,
-                &[],
-                now,
-            );
+            if state
+                .save(path, &meta.bound.session_id, Some(&stopped), &[], now)
+                .is_err()
+            {
+                return vec![side_ack(id, epoch, token, false)];
+            }
+            state.stored = stopped;
         }
+        state.queue.clear();
         let mut out = Vec::with_capacity(2);
         if let Ok(frame) = build_side_response(id, epoch, state) {
             out.push(frame);
@@ -1303,24 +1366,23 @@ impl Local {
     ) -> Vec<Response> {
         let state = self.ensure_session_side(path, meta);
         if undo {
-            let Some(cleared) = state.cleared.take() else {
+            let Some(cleared) = state.cleared.as_ref() else {
                 return vec![side_ack(id, epoch, token, false)];
             };
-            let mut restored = cleared;
-            restored.append(&mut state.stored.entries);
-            if restored.len() > SIDE_ENTRIES {
-                let drop_count = restored.len() - SIDE_ENTRIES;
-                restored.drain(0..drop_count);
+            let mut restored = state.stored.clone();
+            restored.entries.splice(0..0, cleared.iter().cloned());
+            if restored.entries.len() > SIDE_ENTRIES {
+                let drop_count = restored.entries.len() - SIDE_ENTRIES;
+                restored.entries.drain(0..drop_count);
             }
-            state.stored.entries = restored;
-            let _ = sidechat::persist_side_chat(
-                path,
-                &meta.bound.session_id,
-                &meta.bound.own_agent_id,
-                &state.stored,
-                &[],
-                now_ms(),
-            );
+            if state
+                .save(path, &meta.bound.session_id, Some(&restored), &[], now_ms())
+                .is_err()
+            {
+                return vec![side_ack(id, epoch, token, false)];
+            }
+            state.cleared = None;
+            state.stored = restored;
             let mut out = Vec::with_capacity(2);
             if let Ok(frame) = build_side_response(id, epoch, state) {
                 out.push(frame);
@@ -1333,13 +1395,18 @@ impl Local {
             return vec![side_ack(id, epoch, token, false)];
         }
 
-        state.queue.clear();
-        if let Some(active) = state.active.as_mut() {
-            active.pending_steer = None;
-            active.stop();
-        }
         if !state.stored.entries.is_empty() {
             let now = now_ms();
+            let cleared = StoredSideChat {
+                answer_agent: state.stored.answer_agent.clone(),
+                entries: Vec::new(),
+            };
+            if state
+                .save(path, &meta.bound.session_id, Some(&cleared), &[], now)
+                .is_err()
+            {
+                return vec![side_ack(id, epoch, token, false)];
+            }
             let snapshot: Vec<SideEntry> = state
                 .stored
                 .entries
@@ -1353,14 +1420,11 @@ impl Local {
                 })
                 .collect();
             state.cleared = Some(snapshot);
-            let _ = sidechat::persist_side_chat(
-                path,
-                &meta.bound.session_id,
-                &meta.bound.own_agent_id,
-                &state.stored,
-                &[],
-                now,
-            );
+        }
+        state.queue.clear();
+        if let Some(active) = state.active.as_mut() {
+            active.pending_steer = None;
+            active.stop();
         }
 
         let mut out = Vec::with_capacity(2);
@@ -1494,15 +1558,17 @@ impl Local {
             if let Some(outcome) = finished {
                 self.settle_side_run(path, resume, &session_id, outcome, responses)?;
             } else {
-                if persist && let Some(state) = self.sidechat.sessions.get(&session_id) {
-                    let _ = sidechat::persist_side_chat(
-                        path,
-                        &session_id,
-                        &state.own_agent_id,
-                        &state.stored,
-                        &[],
-                        now_ms(),
-                    );
+                if persist
+                    && let Some(state) = self.sidechat.sessions.get_mut(&session_id)
+                    && let Err(reason) = state.save(path, &session_id, None, &[], now_ms())
+                {
+                    if let Some(active) = state.active.as_ref() {
+                        let _ = active.controls.send(runtime::Input::Cancel);
+                    }
+                    self.sideagents
+                        .complete_steer(&session_id, Err(reason), responses)?;
+                    self.settle_side_run(path, resume, &session_id, Err(reason), responses)?;
+                    continue;
                 }
                 if emit_side {
                     self.emit_side_if_bound(resume, &session_id, responses)?;
@@ -1618,8 +1684,10 @@ impl Local {
             state.active.is_none()
         };
         self.emit_side_if_bound(resume, session_id, responses)?;
-        if is_idle {
-            self.drain_side_queue(path, resume, session_id, responses)?;
+        if is_idle
+            && let Some(reason) = self.drain_side_queue(path, resume, session_id, responses)?
+        {
+            return Err(reason);
         }
         Ok(Some("queued"))
     }
@@ -1748,6 +1816,7 @@ mod tests {
                     own_agent_id: agent_id.to_owned(),
                     route: route.clone(),
                     stored: StoredSideChat::default(),
+                    saved: StoredSideChat::default(),
                     queue: VecDeque::new(),
                     cleared: None,
                     active: None,

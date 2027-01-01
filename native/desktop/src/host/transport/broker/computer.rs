@@ -104,6 +104,7 @@ struct RuntimeInner {
     epoch: u64,
     stopped_sessions: HashMap<String, Instant>,
     active_cancel: Option<Box<dyn Fn() + Send>>,
+    remote_control: bool,
     responses: Option<Sender<Event>>,
 }
 
@@ -121,6 +122,16 @@ impl Default for Runtime {
     }
 }
 
+pub(super) struct RemoteControl(Arc<Runtime>);
+
+impl Drop for RemoteControl {
+    fn drop(&mut self) {
+        let mut inner = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.remote_control = false;
+        self.0.wake.notify_all();
+    }
+}
+
 pub(super) struct ExecutionGuard {
     runtime: Arc<Runtime>,
     epoch: u64,
@@ -135,6 +146,10 @@ impl ExecutionGuard {
 impl Drop for ExecutionGuard {
     fn drop(&mut self) {
         let mut inner = self.runtime.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // A cancelled execution may unwind after a new owner has started.
+        if inner.epoch != self.epoch {
+            return;
+        }
         inner.active_cancel = None;
         if let Some(hold) = inner.hold.as_mut() {
             hold.in_flight = false;
@@ -158,6 +173,26 @@ impl Owner {
 }
 
 impl Runtime {
+    pub(super) fn remote_control(self: &Arc<Self>) -> ResultOf<RemoteControl> {
+        let responses = {
+            let mut inner = self.inner.lock().map_err(|_| "request_failed")?;
+            if inner.remote_control {
+                return Err("conflict");
+            }
+            // Block new calls before revoking the current execution. Cancellation
+            // must run outside the mutex because the driver can wake a waiter.
+            inner.remote_control = true;
+            inner.responses.clone()
+        };
+        let lease = RemoteControl(Arc::clone(self));
+        if self.stop_any()
+            && let Some(tx) = responses
+        {
+            try_notify_computer(&tx, project_hold_event(None));
+        }
+        Ok(lease)
+    }
+
     fn set_responses(&self, responses: &Sender<Event>) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.responses = Some(responses.clone());
@@ -187,6 +222,12 @@ impl Runtime {
         }
         let deadline = Instant::now() + Duration::from_millis(CONTROL_WAIT_MS);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.remote_control {
+            return Err("operation_restricted");
+        }
+        if inner.active_cancel.is_some() {
+            return Err("session_busy");
+        }
         let start_epoch = inner.epoch;
         inner.active_cancel = Some(cancel_hook);
         if let Some(hold) = inner.hold.as_mut() {
@@ -199,7 +240,10 @@ impl Runtime {
                 .as_ref()
                 .is_some_and(|hold| hold.control == Control::You)
             {
-                if is_cancelled() || inner.epoch != start_epoch {
+                if inner.epoch != start_epoch {
+                    return Err("cancelled");
+                }
+                if is_cancelled() {
                     inner.active_cancel = None;
                     if let Some(hold) = inner.hold.as_mut() {
                         hold.in_flight = false;
@@ -223,7 +267,10 @@ impl Runtime {
                 inner = guard;
             }
         }
-        if is_cancelled() || inner.epoch != start_epoch {
+        if inner.epoch != start_epoch {
+            return Err("cancelled");
+        }
+        if is_cancelled() {
             inner.active_cancel = None;
             if let Some(hold) = inner.hold.as_mut() {
                 hold.in_flight = false;
@@ -439,7 +486,8 @@ impl State {
         responses: &Sender<Event>,
     ) -> ResultOf<Owner> {
         let mut inner = self.runtime.inner.lock().map_err(|_| "request_failed")?;
-        if inner.stopped_sessions.contains_key(session)
+        if inner.remote_control
+            || inner.stopped_sessions.contains_key(session)
             || inner
                 .hold
                 .as_ref()
@@ -490,7 +538,6 @@ impl State {
         self.runtime.wake.notify_all();
     }
 
-    #[cfg(test)]
     pub(super) fn runtime(&self) -> Arc<Runtime> {
         Arc::clone(&self.runtime)
     }
@@ -884,10 +931,7 @@ fn classify_hub_error(err: &HubError) -> &'static str {
     {
         return "conflict";
     }
-    match err.code() {
-        "needs_host" => "request_failed",
-        code => code,
-    }
+    err.code()
 }
 
 fn resolve_target_session(
@@ -1931,6 +1975,33 @@ mod tests {
             ),
             Err("invalid_session_id")
         );
+    }
+
+    #[test]
+    fn remote_control_revokes_inflight_input_and_blocks_reacquisition_until_drop() {
+        let state = State::isolated();
+        let runtime = state.runtime();
+        let cancelled = CancelToken::default();
+        let execution = runtime.begin_execution(&cancelled, false).unwrap();
+        let lease = runtime.remote_control().unwrap();
+        assert!(cancelled.is_cancelled());
+        assert!(matches!(runtime.remote_control(), Err("conflict")));
+        let next = CancelToken::default();
+        assert!(matches!(
+            runtime.begin_execution(&next, false),
+            Err("operation_restricted")
+        ));
+        let (tx, _rx) = bounded(2);
+        assert!(matches!(
+            state.owner("s", "codex", &tx),
+            Err("operation_restricted")
+        ));
+        drop(lease);
+        let next_execution = runtime.begin_execution(&next, false).unwrap();
+        drop(execution);
+        runtime.stop_any();
+        assert!(next.is_cancelled());
+        drop(next_execution);
     }
 
     #[test]

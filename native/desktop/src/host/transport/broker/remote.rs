@@ -78,7 +78,7 @@ impl Link {
 
     fn start(&mut self, wake: &Sender<Message>) -> ResultOf<()> {
         if self.events.is_some() {
-            return self.hub.reconnect().map_err(|e| committed(e.code()));
+            return self.hub.reconnect().map_err(|e| e.code());
         }
         let events = self.hub.subscribe();
         let wake = wake.clone();
@@ -111,7 +111,7 @@ impl Link {
                 })
                 .map_err(|_| "request_failed")?,
         );
-        self.hub.start_background().map_err(|e| committed(e.code()))
+        self.hub.start_background().map_err(|e| e.code())
     }
 
     fn close(&mut self) -> ResultOf<()> {
@@ -148,14 +148,6 @@ pub(super) struct Hosts {
     last: Option<Value>,
 }
 
-fn committed(error: &'static str) -> &'static str {
-    if error == "needs_host" {
-        "request_failed"
-    } else {
-        error
-    }
-}
-
 pub(super) struct Destination {
     pub ledger: Arc<workspace::dispatch::Ledger>,
     pub device: String,
@@ -172,7 +164,7 @@ impl Hosts {
             .take(128)
             .map(|link| {
                 let snapshot = link.hub.snapshot();
-                let row = link.row.project(&snapshot).map_err(committed)?;
+                let row = link.row.project(&snapshot)?;
                 let online =
                     row["online"] == true && !self.state.disconnected.contains(&link.row.id);
                 Ok(json!({
@@ -213,7 +205,7 @@ impl Hosts {
             {
                 continue;
             }
-            let row = link.row.project(&snapshot).map_err(committed)?;
+            let row = link.row.project(&snapshot)?;
             targets.push(
                 json!({"hostId":row["id"],"name":row["name"],"platform":row["platform"],
                 "availability":"online","selectable":true}),
@@ -238,7 +230,7 @@ impl Hosts {
                     && !self.state.disconnected.contains(&link.row.id)
             })
             .map(|link| {
-                let row = link.row.project(&link.hub.snapshot()).map_err(committed)?;
+                let row = link.row.project(&link.hub.snapshot())?;
                 Ok(
                     json!({"host_id":link.row.id, "self":false, "name":row["name"],
                     "platform":row["platform"],"online":row["online"]}),
@@ -256,10 +248,7 @@ impl Hosts {
         let via = if link.row.is_ssh { "ssh" } else { "wsl" };
         let caps = WorkspaceCapabilities::from_hub_snapshot(&snapshot, Some(via))?;
         let platform = workspace::resolve_trusted_host_platform(&caps.raw_platform)?;
-        let channel = link
-            .hub
-            .request_channel()
-            .map_err(|err| committed(err.code()))?;
+        let channel = link.hub.request_channel().map_err(|err| err.code())?;
         if channel.generation() != snapshot.generation || channel.host_id() != host {
             return Err("conflict");
         }
@@ -275,19 +264,12 @@ impl Hosts {
 
     pub fn open(
         path: &Path,
-        raw: &Value,
+        _raw: &Value,
         resume: &mut Option<State>,
         ports: &Ports,
     ) -> ResultOf<Self> {
-        let key = identity::load_existing_readonly(path).map_err(|_| "needs_host")?;
+        let key = identity::load_existing_readonly(path)?;
         let rows = binding::connections(path, key.as_ref())?;
-        if rows.iter().any(|(r, _)| r.is_ssh)
-            && raw["remote"]["autoUpdateSshDaemons"]
-                .as_bool()
-                .unwrap_or(false)
-        {
-            return Err("needs_host");
-        }
         let floor = resume.as_ref().map_or(0, |s| s.generation);
         if floor >= MAX_SAFE || resume.as_ref().is_some_and(|s| s.revision >= MAX_SAFE) {
             return Err("conflict");
@@ -298,11 +280,11 @@ impl Hosts {
             Some(key) => key,
             None if rows.is_empty() => {
                 if !cfg!(windows) {
-                    return Err("needs_host");
+                    return Err("unsupported_platform");
                 }
-                identity::load_or_create(path).map_err(committed)?
+                identity::load_or_create(path)?
             }
-            _ => return Err("needs_host"),
+            _ => return Err("auth_required"),
         };
         let ledger = Arc::new(workspace::dispatch::Ledger::open(
             path,
@@ -356,16 +338,14 @@ impl Hosts {
                 snapshot.last_error = None;
                 snapshot.welcome = None;
             }
-            rows.push(link.row.project(&snapshot).map_err(committed)?);
+            rows.push(link.row.project(&snapshot)?);
         }
         let mut body = json!({
             "selfDeviceId":self.device, "hosts":rows, "pairing":null,
             "identity":{"plainTextKey":false,"keyFailed":false,"degraded":false},
             "relay":{"enabled":false,"state":"off","candidates":[]}
         });
-        if self.links.iter().any(|link| link.row.is_ssh) {
-            body["autoUpdateSshDaemons"] = json!(false);
-        }
+        // Only advertise the auto-update switch when a daemon updater owns it.
         if !force && self.last.as_ref() == Some(&body) {
             return Ok(None);
         }
@@ -432,7 +412,7 @@ impl Hosts {
     pub fn handoff(mut self) -> ResultOf<State> {
         self.events.close();
         self.files.close();
-        self.workspaces.close_all().map_err(committed)?;
+        self.workspaces.close_all()?;
         for link in &mut self.links {
             link.close()?;
             self.state.generation = self.state.generation.max(link.hub.snapshot().generation);
@@ -443,23 +423,19 @@ impl Hosts {
     fn workspace(&mut self, data: &Value) -> ResultOf<Value> {
         match data["action"].as_str().ok_or("invalid_request")? {
             "open" => {
-                if let Err(code) = self.workspaces.handle_cold(data)
-                    && code != "needs_host"
-                {
-                    return Err(code);
-                }
-                let host = data["hostId"].as_str().ok_or("invalid_request")?;
+                let (host, generation) = self.workspaces.validate_open_request(data)?;
+                let host = host.as_str();
                 if self.state.disconnected.contains(host) {
                     return Err("not_found");
                 }
                 let link = self.link(host)?;
                 let snapshot = link.hub.snapshot();
+                if snapshot.generation != generation {
+                    return Err("conflict");
+                }
                 let via = if link.row.is_ssh { "ssh" } else { "wsl" };
                 let capabilities = WorkspaceCapabilities::from_hub_snapshot(&snapshot, Some(via))?;
-                let channel = link
-                    .hub
-                    .request_channel()
-                    .map_err(|err| committed(err.code()))?;
+                let channel = link.hub.request_channel().map_err(|err| err.code())?;
                 if channel.generation() != snapshot.generation || channel.host_id() != host {
                     return Err("conflict");
                 }
@@ -560,8 +536,7 @@ impl Local {
             {
                 return Err("conflict");
             }
-            let key = identity::load_existing_readonly(path)
-                .map_err(committed)?
+            let key = identity::load_existing_readonly(path)?
                 .filter(|key| key.device_id() == hosts.device)
                 .ok_or("conflict")?;
             let floor = hosts.state.generation;
@@ -570,10 +545,8 @@ impl Local {
             if floor >= MAX_SAFE || !link.row.is_ssh {
                 return Err("operation_restricted");
             }
-            let (row, config) =
-                binding::bind_server(path, &link.row, server, key).map_err(committed)?;
-            let replacement =
-                Link::new(row, config, floor, &self.remote_ports).map_err(committed)?;
+            let (row, config) = binding::bind_server(path, &link.row, server, key)?;
+            let replacement = Link::new(row, config, floor, &self.remote_ports)?;
             link.tunnels.close();
             link.hub.close();
             // The relay may be sending its last event to our bounded queue. Do
@@ -703,7 +676,7 @@ impl Hosts {
             if action == "bindSshServer" {
                 return Err("operation_restricted");
             }
-            self.request(command.id, service, data).map_err(committed)
+            self.request(command.id, service, data)
         })
         .ok_or("Invalid remote service reply")?;
         emit(
@@ -719,7 +692,7 @@ impl Hosts {
 
     fn request(&mut self, id: usize, service: &str, data: &Value) -> ResultOf<Value> {
         if service == "remote" {
-            return self.workspace(data).map_err(committed);
+            return self.workspace(data);
         }
         let action = data["action"].as_str().ok_or("invalid_request")?;
         let host = data["hostId"].as_str().unwrap_or_default();
@@ -732,17 +705,13 @@ impl Hosts {
                 return Err("session_closed");
             }
             let hub = hosts.link(host)?.hub.clone();
-            return hosts.files.handle(hub, data).map_err(committed);
+            return hosts.files.handle(hub, data);
         }
         if service == "tunnels" {
             if hosts.state.disconnected.contains(host) {
                 return Err("session_closed");
             }
-            return hosts
-                .link(host)?
-                .tunnels
-                .handle(id, data)
-                .map_err(committed);
+            return hosts.link(host)?.tunnels.handle(id, data);
         }
         if action == "disconnect" {
             if data["expectedRevision"].as_u64() != Some(hosts.state.revision) {
@@ -1057,7 +1026,7 @@ mod tests {
                 "hosts",
                 &json!({"action":"list"})
             ),
-            Err("needs_host")
+            Err("unsupported_op")
         );
         assert!(!identity::device_key_path(dir.path()).exists());
         assert!(local.hosts.is_none());

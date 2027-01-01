@@ -71,16 +71,19 @@ impl Local {
             .as_ref()
             .and_then(|a| a["agents"].as_array())
             .and_then(|agents| agents.iter().find(|a| a["id"] == *agent))
-            .ok_or("needs_host")?;
+            .ok_or("agent_unavailable")?;
         let mut request = serde_json::to_value(command).map_err(|_| "invalid_request")?;
         let selection = if let Some(accepted) = accept {
-            let Some(choice) = self.preview.as_ref() else {
-                // A preview made by a prior worker must be revalidated there.
-                return if resume.preview.is_some() {
-                    Err("needs_host")
-                } else {
-                    Err("agent_unavailable")
+            let restored;
+            let choice = if let Some(choice) = self.preview.as_ref() {
+                choice
+            } else {
+                let original = resume.preview.as_ref().ok_or("agent_unavailable")?;
+                restored = Preview {
+                    request: original.clone(),
+                    agent: cached.clone(),
                 };
+                &restored
             };
             if !choice.accepts(id, *accepted, project, agent) {
                 return Err("agent_unavailable");
@@ -90,7 +93,10 @@ impl Local {
             object.remove("accept");
             object.remove("model");
             chosen
-        } else if *preview && matches!(agent.as_str(), "codex" | "antigravity") {
+        } else if *preview
+            && (matches!(agent.split('~').next(), Some("codex" | "antigravity"))
+                || cached["models"].as_array().is_none_or(Vec::is_empty))
+        {
             agents::refresh(
                 path,
                 &self.registered_agents(),
@@ -98,16 +104,9 @@ impl Local {
                 (!project.is_empty()).then(|| Path::new(project)),
             )?
         } else if cached["state"] == "available" || cached["state"] == "unchecked" {
-            if *preview
-                && !cached["models"]
-                    .as_array()
-                    .is_some_and(|choices| !choices.is_empty())
-            {
-                return Err("needs_host");
-            }
             cached.clone()
         } else {
-            return Err("needs_host");
+            return Err("agent_unavailable");
         };
 
         if *preview {

@@ -3,14 +3,18 @@ use flow::{AgentDispatch, ExecutionAction, ExecutionOutcome};
 use kettu_host_core::desktop::{artifacts, jobs};
 
 impl Automation {
-    fn reference(&self, step: &AgentDispatch) -> ResultOf<Value> {
+    fn reference(&self, path: &Path, step: &AgentDispatch) -> ResultOf<Value> {
         if let Some(session) = &step.resume_session_id {
-            let binding = self.references.get(session).ok_or("needs_host")?;
-            if binding.source["taskId"] != step.task_id || binding.source["stepId"] != step.step_id
-            {
-                return Err("operation_restricted");
+            if let Some(binding) = self.references.get(session) {
+                if binding.source["taskId"] != step.task_id
+                    || binding.source["stepId"] != step.step_id
+                {
+                    return Err("operation_restricted");
+                }
+                return Ok(binding.source.clone());
             }
-            return Ok(binding.source.clone());
+            return flow::session_source(path, &step.task_id, &step.step_id, session)?
+                .ok_or("conflict");
         }
         Ok(json!({
             "taskId":step.task_id, "stepId":step.step_id, "roundId":step.round_id,
@@ -23,8 +27,18 @@ fn job<'a>(step: &'a AgentDispatch, reference: &'a Value) -> ResultOf<Job<'a>> {
     // Never inherit a CLI's unrestricted default for unattended work.
     let mode = match step.mode.as_deref() {
         Some(mode) if !step.read_only || mode == "read-only" => mode,
-        None if step.agent_id == "codex" && step.permission_level.is_none() => "read-only",
-        _ => return Err("needs_host"),
+        None if !step.read_only && step.permission_level.is_none() => {
+            flow::default_safe_step_mode(&step.agent_id).ok_or("operation_restricted")?
+        }
+        None if step.read_only
+            && matches!(
+                flow::default_safe_step_mode(&step.agent_id),
+                Some("read-only")
+            ) =>
+        {
+            "read-only"
+        }
+        _ => return Err("operation_restricted"),
     };
     Ok(Job {
         agent: &step.agent_id,
@@ -152,11 +166,12 @@ impl Local {
         }
         let now = now_ms();
         let raw = self.registered_agents();
-        let preview = flow::preview_execute(path, &raw, service, data, now)?.ok_or("needs_host")?;
+        let preview =
+            flow::preview_execute(path, &raw, service, data, now)?.ok_or("unsupported_op")?;
         for action in &preview.actions {
             match action {
                 ExecutionAction::DispatchAgent(step) => {
-                    let source = self.automation.reference(step)?;
+                    let source = self.automation.reference(path, step)?;
                     self.preflight_job(path, &job(step, &source)?)?;
                 }
                 ExecutionAction::SendMessage {
@@ -169,7 +184,7 @@ impl Local {
                         .automation
                         .references
                         .get(session_id)
-                        .ok_or("needs_host")?;
+                        .ok_or("conflict")?;
                     if source.round != *round_id {
                         return Err("conflict");
                     }
@@ -185,17 +200,39 @@ impl Local {
                         return Err("operation_restricted");
                     }
                 }
-                ExecutionAction::PersistDocument { .. } => return Err("needs_host"),
+                ExecutionAction::PersistDocument {
+                    task_id,
+                    round_id,
+                    session_id,
+                    project_path,
+                    title,
+                    content,
+                    ..
+                } => {
+                    let source = self
+                        .automation
+                        .references
+                        .get(session_id)
+                        .ok_or("conflict")?;
+                    if source.source["taskId"] != *task_id || source.round != *round_id {
+                        return Err("operation_restricted");
+                    }
+                    let project = project_path.to_str().ok_or("project_unavailable")?;
+                    flow::verify_project_authorized(path, &resume.projects, project)?;
+                    if title.trim().is_empty() || content.trim().is_empty() {
+                        return Err("invalid_request");
+                    }
+                }
             }
         }
 
-        let outcome = flow::try_execute(path, &raw, service, data, now)?.ok_or("needs_host")?;
+        let outcome = flow::try_execute(path, &raw, service, data, now)?.ok_or("unsupported_op")?;
         let start = outcome.reply.clone();
         let mut view = self
             .apply_workflow(path, resume, workspace, responses, outcome)
             .map_err(committed)?;
         self.reschedule(path);
-        if service == "workflows" {
+        if service == "workflows" || data["action"] == "overviewStep" {
             return Ok(start);
         }
         view["action"] = data["action"].clone();
@@ -217,7 +254,7 @@ impl Local {
             .automation
             .references
             .get(&session)
-            .ok_or("needs_host")?
+            .ok_or("not_found")?
             .clone();
         if binding.source["taskId"] != task || !self.automation.tasks.contains(&task) {
             return Err("operation_restricted");
@@ -318,7 +355,7 @@ impl Local {
                     continue;
                 }
                 ExecutionAction::DispatchAgent(step) => {
-                    let launched = self.automation.reference(&step).and_then(|source| {
+                    let launched = self.automation.reference(path, &step).and_then(|source| {
                         let job = job(&step, &source)?;
                         let session = self.start_job(path, resume, workspace, responses, &job)?;
                         Ok((session, source))
@@ -488,5 +525,105 @@ impl Local {
             },
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_dispatch(agent_id: &str, mode: Option<&str>, read_only: bool) -> AgentDispatch {
+        AgentDispatch {
+            task_id: "t-1".into(),
+            round_id: "r-1".into(),
+            step_id: "plan".into(),
+            step_name: "Plan".into(),
+            round_n: 1,
+            agent_id: agent_id.into(),
+            model: None,
+            effort: None,
+            mode: mode.map(str::to_owned),
+            permission_level: None,
+            full_access: false,
+            read_only,
+            cwd: PathBuf::from("/workspace"),
+            resume_session_id: None,
+            is_followup: false,
+            prompt: "Run step".into(),
+            role: None,
+            required_mcp: vec![],
+            required_skills: vec![],
+            structured_report: true,
+            interactive: false,
+        }
+    }
+
+    #[test]
+    fn job_mode_resolution_enforces_safe_defaults_and_read_only() {
+        let reference = json!({ "taskId": "t-1", "stepId": "plan" });
+
+        let codex = sample_dispatch("codex", None, false);
+        assert_eq!(job(&codex, &reference).unwrap().mode, Some("read-only"));
+
+        let claude = sample_dispatch("claude-code", None, false);
+        assert_eq!(job(&claude, &reference).unwrap().mode, Some("default"));
+
+        let droid = sample_dispatch("droid", None, false);
+        assert_eq!(job(&droid, &reference).unwrap().mode, Some("normal"));
+
+        let claude_ro = sample_dispatch("claude-code", None, true);
+        assert_eq!(
+            job(&claude_ro, &reference).err().expect("forbidden job"),
+            "operation_restricted"
+        );
+
+        let codex_ro_bad = sample_dispatch("codex", Some("workspace-write"), true);
+        assert_eq!(
+            job(&codex_ro_bad, &reference).err().expect("forbidden job"),
+            "operation_restricted"
+        );
+
+        let unknown = sample_dispatch("fake-agent", None, false);
+        assert_eq!(
+            job(&unknown, &reference).err().expect("forbidden job"),
+            "operation_restricted"
+        );
+    }
+
+    #[test]
+    fn automation_reference_uses_persisted_session_source_and_enforces_ownership() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(
+            state_dir.join("sessions.json"),
+            serde_json::to_string(&json!({
+                "version": 1,
+                "sessions": [{
+                    "id": "s-saved",
+                    "origin": "task",
+                    "archivedAt": Value::Null,
+                    "task": { "taskId": "t-1", "stepId": "plan", "roundId": "r-1" }
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let auto = Automation::default();
+        let mut step = sample_dispatch("codex", Some("read-only"), false);
+        step.resume_session_id = Some("s-saved".into());
+        let resolved = auto.reference(dir.path(), &step).unwrap();
+        assert_eq!(resolved["taskId"], json!("t-1"));
+
+        step.task_id = "t-other".into();
+        assert_eq!(
+            auto.reference(dir.path(), &step).unwrap_err(),
+            "operation_restricted"
+        );
+
+        step.task_id = "t-1".into();
+        step.resume_session_id = Some("s-missing".into());
+        assert_eq!(auto.reference(dir.path(), &step).unwrap_err(), "conflict");
     }
 }

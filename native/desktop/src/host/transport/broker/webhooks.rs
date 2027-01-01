@@ -4,7 +4,7 @@ use super::*;
 use kettu_host_core::desktop::bots::inbound::{
     self, Admission, InboundPreflight, InboundRequest,
     connector::{ConnectorError, WebhookConnector},
-    route::{RouteDecision, RouteState},
+    route::RouteState,
     state::work::{self, Work},
     target::Grant,
 };
@@ -88,9 +88,6 @@ impl Hooks {
     }
 
     fn defer(&mut self, reason: &'static str, now: i64) -> ResultOf<bool> {
-        if cfg!(feature = "compat-host") {
-            return Ok(false);
-        }
         // A failed relay must never tear down unrelated sessions. Drop the
         // old grant and re-read both the route and the credentials on retry.
         self.disconnect();
@@ -208,7 +205,7 @@ impl Hooks {
         if access.is_expired_at(now_ms()) {
             return Err("webhook_access_expired");
         }
-        let route = self.route.as_ref().ok_or("needs_host")?;
+        let route = self.route.as_ref().ok_or("webhook_state_unavailable")?;
         let entries = route
             .enabled_entry_ids()
             .into_iter()
@@ -324,8 +321,17 @@ impl Local {
         }
         if self.webhooks.route.is_none() && !self.webhooks.busy() {
             self.webhooks.retry_at = None;
-            let Ok(InboundPreflight::Ready(gate)) = inbound::preflight(path, &self.raw) else {
-                return self.webhooks.defer("webhook_preflight_failed", now);
+            let gate = match inbound::preflight(path, &self.raw) {
+                Ok(InboundPreflight::Ready(gate)) => gate,
+                Ok(
+                    InboundPreflight::DormantNoWebhooks(_)
+                    | InboundPreflight::DormantDisabled(_)
+                    | InboundPreflight::DormantNoRoute(_),
+                ) => return Ok(true),
+                Ok(InboundPreflight::Unsupported(reason)) => {
+                    return self.webhooks.defer(reason, now);
+                }
+                Err(reason) => return self.webhooks.defer(reason, now),
             };
             let Ok(route) = RouteState::open_native(path, gate, now) else {
                 return self.webhooks.defer("webhook_state_unavailable", now);
@@ -363,9 +369,6 @@ impl Local {
             Err(error) => return self.webhooks.defer(error, now),
         };
         if let Err(reason) = self.preflight_job(path, &job(&work)) {
-            if cfg!(feature = "compat-host") {
-                return Ok(false);
-            }
             work.claim(path, now_ms())?;
             self.webhooks
                 .settle(path, work, Err(reason), self.turns.wake.clone())?;
@@ -445,26 +448,22 @@ impl Local {
                 let decision = match route.route(path, &req, now_ms()) {
                     Ok(decision) => decision,
                     Err(err) => {
-                        // An ambiguous commit must never be replayed through
-                        // another owner. Leave the connector and other jobs up.
+                        // Leave the connector and other jobs up on admission or
+                        // storage failures; never emit an accepted ack.
                         eprintln!("Webhook admission failed ({})", err.code());
+                        let reason = if err.is_ambiguous_storage() {
+                            "The webhook receipt could not be confirmed."
+                        } else {
+                            "The webhook is unavailable. Retry later."
+                        };
                         let denied = Admission::Rejected {
                             cause: None,
-                            reason: "The webhook receipt could not be confirmed.".into(),
+                            reason: reason.into(),
                         };
                         let _ = reply.try_send(denied.ack_frame(req.delivery_id()));
                         return Ok(true);
                     }
                 };
-                if let RouteDecision::NeedsHost(handoff) = decision {
-                    route.cancel_handoff(handoff, now_ms());
-                    let denied = Admission::Rejected {
-                        cause: None,
-                        reason: "The webhook is unavailable. Retry later.".into(),
-                    };
-                    let _ = reply.try_send(denied.ack_frame(req.delivery_id()));
-                    return Ok(!cfg!(feature = "compat-host"));
-                }
                 hooks.pending |= decision.is_committed();
                 if let Some(ack) = decision
                     .acks()
@@ -514,7 +513,6 @@ impl Local {
 mod tests {
     use super::*;
 
-    #[cfg(not(feature = "compat-host"))]
     #[test]
     fn relay_failure_retries_independently_and_preserves_active_deadlines() {
         let mut hooks = Hooks::default();

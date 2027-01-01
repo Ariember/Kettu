@@ -21,7 +21,10 @@ use super::super::ResultOf;
 use super::{OwnedTask, State, TaskLogSource, TaskStopControl};
 use kettu_host_core::desktop::board::{
     self,
-    live::{AgyTaskRecord, LiveSessionTracker, OwnedCommandSpec, OwnedProcess, OwnedProcessState},
+    live::{
+        AgyEntryKind, AgyTaskRecord, LiveSessionTracker, OwnedCommandSpec, OwnedProcess,
+        OwnedProcessState,
+    },
 };
 use kettu_host_core::desktop::runtime::Event as RuntimeEvent;
 use serde_json::{Value, json};
@@ -125,8 +128,49 @@ impl LiveRegistry {
         self.home_override = Some(home);
     }
 
-    fn resolve_home(&self) -> Option<PathBuf> {
+    pub(super) fn resolve_home(&self) -> Option<PathBuf> {
         self.home_override.clone().or_else(std::env::home_dir)
+    }
+
+    pub(super) fn is_tracked_agy_command(&self, session_id: &str, task_id: &str) -> bool {
+        self.sessions
+            .get(session_id)
+            .and_then(|entry| entry.tracker.inspect(task_id))
+            .is_some_and(|rec| rec.entry_kind == AgyEntryKind::Command)
+    }
+
+    pub(super) fn reconcile_transcript_now(
+        &mut self,
+        state: &mut State,
+        session_id: &str,
+        now_ms: u64,
+    ) -> bool {
+        let Some(home_dir) = self.resolve_home() else {
+            return false;
+        };
+        let Some(entry) = self.sessions.get_mut(session_id) else {
+            return false;
+        };
+        entry.last_transcript_reconcile_ms = now_ms;
+        let delta = entry
+            .tracker
+            .reconcile_transcript_completions(&home_dir, now_ms);
+        if delta.board_changed || !delta.settled.is_empty() {
+            sync_agy_into_state(state, session_id, entry, Some(&home_dir));
+            for (task_id, status, summary) in &delta.settled {
+                if entry.registered_agy_ids.contains(task_id) {
+                    state.update_task_status(
+                        session_id,
+                        task_id,
+                        status,
+                        Some(now_ms),
+                        summary.as_deref(),
+                    );
+                }
+            }
+            return true;
+        }
+        false
     }
 
     /// Hook called when a native turn starts (or resumes) for `session_id`.
@@ -369,6 +413,18 @@ impl LiveRegistry {
         if managed.settled {
             return Some(Err("conflict"));
         }
+        if let OwnedProcessState::Exited { exit, ended_at } = managed.process.state() {
+            let status = exit.status_str();
+            let summary = exit.summary();
+            managed.settled = true;
+            managed.last_synced_bytes = managed.process.total_output_bytes();
+            state.register_task(
+                session_id,
+                managed.to_owned_task(status, Some(ended_at), Some(&summary)),
+            );
+            state.update_task_status(session_id, task_id, status, Some(ended_at), Some(&summary));
+            return Some(Err("conflict"));
+        }
         let final_state = managed.process.stop_and_wait(STOP_WAIT_BUDGET);
         let (status, ended_at, summary) = match final_state {
             OwnedProcessState::Exited { exit, ended_at } => {
@@ -421,7 +477,7 @@ impl LiveRegistry {
     }
 
     /// Stops and reaps all broker-owned processes across all sessions on
-    /// broker shutdown or sidecar handoff.
+    /// broker shutdown.
     pub(in super::super) fn shutdown(&mut self, state: &mut State) {
         let session_ids: Vec<String> = self.sessions.keys().cloned().collect();
         for sid in session_ids {

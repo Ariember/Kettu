@@ -17,7 +17,6 @@ use turns::Job;
 #[derive(Default)]
 pub(super) struct Automation {
     pub(super) tasks: HashSet<String>,
-    pub(super) handoff: bool,
     runs: HashMap<String, Run>,
     steps: HashMap<String, Step>,
     references: HashMap<String, Binding>,
@@ -53,13 +52,10 @@ impl Automation {
     }
 }
 
-// A durable transition, or a turn that may already have started, cannot be
-// replayed by the next profile owner.
+// Durable transitions and already-started turns surface their domain error
+// directly without replaying through another owner.
 fn committed(error: &'static str) -> &'static str {
-    match error {
-        "needs_host" => "request_failed",
-        other => other,
-    }
+    error
 }
 
 impl Local {

@@ -25,12 +25,29 @@ impl Local {
         let text = data["text"].as_str().ok_or("missing_text")?;
         let delegate = data["action"] == "delegate";
         let mut writer = Writer::open(profile, &parent)?;
+        let model = if target == writer.agent {
+            writer.model.clone()
+        } else {
+            agents::launch_turn(
+                profile,
+                &self.registered_agents(),
+                target,
+                None,
+                Some(mode),
+                None,
+                true,
+            )?
+            .provider
+            .as_ref()
+            .map(|p| p.encoded_model())
+            .transpose()?
+        };
         let mut plan = self.plan_turn(
             profile,
             target,
             writer.cwd.clone(),
             None,
-            None,
+            model.clone(),
             Some(mode.to_owned()),
             None,
             &text.into(),
@@ -62,10 +79,17 @@ impl Local {
                 .chars()
                 .take(80)
                 .collect::<String>();
+            let mut request = json!({"action":"createLocal","agentId":target,
+                "options":{"mode":mode},"title":title,"parentHandle":handle});
+            if let Some(provider) = &plan.turn.provider {
+                request["provider"] = provider.selection.clone();
+            }
+            if let Some(model) = &plan.turn.model {
+                request["options"]["model"] = json!(model);
+            }
             let created = resume.archives.sessions(
                 profile,
-                &json!({"action":"createLocal","agentId":target,
-                    "options":{"mode":mode},"title":title,"parentHandle":handle}),
+                &request,
                 &resume.projects,
                 &resume.sessions,
                 now_ms() as u64,
@@ -87,6 +111,7 @@ impl Local {
             (child.to_owned(), 0, 1, 0)
         } else {
             writer.prepare_handoff(target, mode, &context, data["summarize"] == true)?;
+            writer.model = model;
             if !self.lengths.contains_key(&id) {
                 let page = history::open_with_cursor(profile, id, u64::from(epoch), &parent)?;
                 for frame in self.replay(id, page).ok_or("snapshot_failed")? {

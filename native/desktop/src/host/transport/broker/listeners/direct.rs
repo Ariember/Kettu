@@ -1,69 +1,26 @@
-//! Public TCP traffic only crosses the private bootstrap pipe as an
-//! authenticated invitation. The live listener performs its normal Noise or
-//! web handshake with the original peer identity and the exact bytes read.
+//! The broker owns direct TCP and same-origin WebSocket listeners. Only the
+//! local authenticated responder can dispatch a desktop stream.
 use super::*;
-use kettu_host_core::desktop::hosting::direct::{self, BindFailure, BindReason, Interface, Plan};
+use kettu_host_core::desktop::hosting::{
+    Hosting,
+    direct::{self, BindFailure, BindReason, Interface, Plan, Server},
+};
 use socket2::{Domain, Protocol, Socket, Type};
-use std::net::{IpAddr, SocketAddr};
-use std::sync::Mutex;
+use std::net::{SocketAddr, TcpListener as Bound};
 
 pub(in super::super) struct Direct {
+    profile: PathBuf,
     plan: Plan,
-    web: Option<Arc<WebRoot>>,
+    web: Option<PathBuf>,
     interfaces: Vec<Interface>,
     pub(in super::super) status: Option<Value>,
-    sharing: Option<SharingResume>,
-    accepted: Vec<Accepted>,
-    running: Option<Running>,
-}
-
-struct WebRoot {
-    path: PathBuf,
-    reads: smol::lock::Semaphore,
-}
-
-struct Running {
-    pending: Receiver<Accepted>,
-    stop: Sender<()>,
-    worker: Option<thread::JoinHandle<()>>,
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        self.stop.close();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-    }
-}
-
-struct Accepted {
-    stream: TcpStream,
-    peer: IpAddr,
-    local: IpAddr,
-    bytes: Vec<u8>,
+    running: Option<Server>,
 }
 
 #[derive(Serialize)]
 pub(in super::super) struct Handoff {
     port: u16,
-    connections: Vec<ConnectionInfo>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    sharing: Option<SharingResume>,
-}
-
-#[derive(Serialize)]
-struct SharingResume {
-    revision: u64,
-    sha256: String,
-}
-
-#[derive(Serialize)]
-struct ConnectionInfo {
-    port: u16,
-    nonce: String,
-    peer: IpAddr,
-    local: IpAddr,
+    connections: Vec<Value>,
 }
 
 pub(in super::super) fn interfaces() -> ResultOf<Vec<Interface>> {
@@ -79,24 +36,34 @@ pub(in super::super) fn interfaces() -> ResultOf<Vec<Interface>> {
         .collect())
 }
 
-fn bind_addr(addr: SocketAddr) -> io::Result<TcpListener> {
+fn bind_addr(addr: SocketAddr) -> io::Result<Bound> {
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     if addr.is_ipv6() {
         socket.set_only_v6(true)?;
     }
     #[cfg(unix)]
     socket.set_reuse_address(true)?;
-    socket.set_nonblocking(true)?;
     socket.bind(&addr.into())?;
     socket.listen(128)?;
-    TcpListener::try_from(std::net::TcpListener::from(socket))
+    Ok(socket.into())
 }
 
 impl Direct {
-    pub(in super::super) fn enabled(raw: &Value) -> bool {
+    fn enabled(raw: &Value) -> bool {
         raw.get("hosting")
             .or_else(|| raw.get("remote"))
             .is_some_and(|v| v.get("enabled").is_some_and(|b| b != false))
+    }
+
+    fn new(profile: &Path, plan: Plan, interfaces: Vec<Interface>) -> Self {
+        Self {
+            profile: profile.to_owned(),
+            plan,
+            interfaces,
+            web: None,
+            status: None,
+            running: None,
+        }
     }
 
     pub(in super::super) fn plan(profile: &Path, raw: &Value) -> ResultOf<Option<Self>> {
@@ -104,48 +71,30 @@ impl Direct {
             return Ok(None);
         }
         let interfaces = interfaces()?;
-        Ok(direct::plan(profile, raw, &interfaces)?.map(|plan| Self {
-            plan,
-            interfaces,
-            web: None,
-            status: None,
-            sharing: None,
-            accepted: Vec::new(),
-            running: None,
-        }))
+        Ok(direct::plan(profile, raw, &interfaces)?
+            .map(|plan| Self::new(profile, plan, interfaces)))
     }
 
     pub(in super::super) fn set_web_root(&mut self, root: Option<PathBuf>) {
-        self.web = root.filter(|_| self.plan.web).map(|path| {
-            Arc::new(WebRoot {
-                path,
-                reads: smol::lock::Semaphore::new(4),
-            })
-        });
+        self.web = root.filter(|_| self.plan.web);
     }
 
     pub(in super::super) fn bound_port(&self) -> u16 {
-        self.plan.port
-    }
-
-    pub(in super::super) fn sharing_revision(
-        &mut self,
-        revision: u64,
-        verified_start: Option<&str>,
-    ) {
-        if let Some(sha256) = verified_start {
-            self.sharing = Some(SharingResume {
-                revision,
-                sha256: sha256.into(),
-            });
-        } else if let Some(transfer) = &mut self.sharing {
-            // A later stop or status can overtake a pending transfer. Invalidate
-            // the old confirmation even if a worker has not started yet.
-            transfer.revision = revision;
+        if self.server().is_some() {
+            self.plan.port
+        } else {
+            0
         }
     }
 
-    pub(in super::super) fn start(&mut self, wake: Sender<Next>) -> ResultOf<()> {
+    pub(in super::super) fn server(&self) -> Option<&Server> {
+        self.running.as_ref().filter(|s| s.listening())
+    }
+
+    pub(in super::super) fn start(&mut self, _wake: Sender<Next>) -> ResultOf<()> {
+        if self.running.is_some() {
+            return Err("conflict");
+        }
         let mut sockets = Vec::new();
         let mut bound = Vec::new();
         let mut failures = Vec::new();
@@ -161,223 +110,174 @@ impl Direct {
                 }),
             }
         }
-        self.status = Some(self.plan.status(&bound, &failures, &self.interfaces)?);
+        let status = self.plan.status(&bound, &failures, &self.interfaces)?;
         if sockets.is_empty() {
-            return if failures.is_empty() {
-                Ok(())
+            return Err(if self.plan.direct_enabled {
+                "listener_bind_failed"
             } else {
-                Err("listener_bind_failed")
-            };
+                "relay_unavailable"
+            });
         }
-        let (stop, stopped) = bounded(1);
-        let (incoming, pending) = bounded(MAX_CONNECTIONS);
-        let web = self.web.clone();
-        let worker = thread::Builder::new()
-            .name("desktop-direct".into())
-            .spawn(move || {
-                let executor = Arc::new(Executor::new());
-                let clients = Arc::new(Mutex::new(HashMap::new()));
-                for socket in sockets {
-                    let wake = wake.clone();
-                    let task = listen(
-                        Arc::downgrade(&executor),
-                        socket,
-                        incoming.clone(),
-                        clients.clone(),
-                        web.clone(),
-                        wake.clone(),
-                    );
-                    executor
-                        .spawn(async move {
-                            if task.await.is_err() {
-                                let _ = wake.try_send(Next::Activate);
-                            }
-                        })
-                        .detach();
-                }
-                smol::block_on(executor.run(stopped.recv())).ok();
-            })
-            .map_err(|_| "listener_start_failed")?;
-        self.running = Some(Running {
-            pending,
-            stop,
-            worker: Some(worker),
-        });
+        let web = self
+            .web
+            .clone()
+            .map(|root| (root, web_response as direct::WebResponder));
+        self.running = Some(Server::start(
+            &self.profile,
+            self.plan.computer_name.clone(),
+            status["addresses"].clone(),
+            sockets,
+            web,
+        )?);
+        self.status = Some(status);
         Ok(())
     }
 
     pub(in super::super) fn persist_port(&self, profile: &Path, raw: &Value) -> ResultOf<bool> {
-        if self.running.is_none() {
+        if self.server().is_none() {
             return Ok(false);
         }
         self.plan.persist_bound_port(profile, raw)
     }
 
-    pub(in super::super) fn handoff(
-        mut self,
-        relays: &mut Vec<smol::Task<()>>,
-    ) -> ResultOf<Handoff> {
-        if let Some(running) = self.running.take() {
-            let pending = running.pending.clone();
-            drop(running);
-            while let Ok(accepted) = pending.try_recv() {
-                self.accepted.push(accepted);
-            }
-        }
-        let mut connections = Vec::new();
-        for accepted in self.accepted {
-            let listener = bind(0)?;
-            let nonce = secrets::random()?;
-            connections.push(ConnectionInfo {
-                port: port(&listener)?,
-                nonce: nonce.clone(),
-                peer: accepted.peer,
-                local: accepted.local,
-            });
-            relays.push(smol::spawn(async move {
-                if let Ok(worker) = timeout(STARTUP, authenticate(listener, &nonce)).await {
-                    let _ = relay(accepted.stream, worker, accepted.bytes).await;
-                }
-            }));
-        }
+    pub(in super::super) fn handoff(self, _relays: &mut Vec<smol::Task<()>>) -> ResultOf<Handoff> {
+        // Only the bound port survives a debug-host restart. Sessions must
+        // authenticate again. No sockets, viewer grants or invites cross it.
         Ok(Handoff {
             port: self.plan.port,
-            connections,
-            sharing: self.sharing,
+            connections: Vec::new(),
         })
     }
 }
 
-type Sources = Arc<Mutex<HashMap<IpAddr, usize>>>;
-
-async fn listen(
-    executor: std::sync::Weak<Executor<'static>>,
-    listener: TcpListener,
-    pending: Sender<Accepted>,
-    sources: Sources,
-    web: Option<Arc<WebRoot>>,
-    wake: Sender<Next>,
-) -> io::Result<()> {
-    loop {
-        let (mut stream, addr) = match listener.accept().await {
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
-                ) =>
-            {
-                continue;
-            }
-            result => result?,
-        };
-        let peer = addr.ip();
-        let Ok(local) = stream.local_addr() else {
-            continue;
-        };
-        {
-            let mut counts = sources.lock().map_err(|_| io::ErrorKind::BrokenPipe)?;
-            if counts.values().sum::<usize>() >= MAX_CONNECTIONS
-                || counts.get(&peer).copied().unwrap_or(0) >= 8
-            {
-                continue;
-            }
-            *counts.entry(peer).or_default() += 1;
+impl Local {
+    fn hosting_snapshot(&mut self, path: &Path, data: &Value) -> ResultOf<Value> {
+        let server = self.direct.as_ref().and_then(Direct::server);
+        let status = self.direct.as_ref().and_then(|d| d.status.as_ref());
+        if status.is_some_and(|s| s["state"] == "listening") && server.is_none() {
+            return Err("host_start_failed");
         }
-        let (clients, pending, wake) = (sources.clone(), pending.clone(), wake.clone());
-        let web = web.clone();
-        let Some(executor) = executor.upgrade() else {
+        let mut reply = self
+            .hosting
+            .service_live(path, &self.raw, data, status, server)?;
+        if server.is_none() && reply["state"] == "failed" {
+            reply["enabled"] = json!(false);
+        }
+        Ok(reply)
+    }
+
+    fn stop_listener(&mut self, responses: &Sender<Event>) -> ResultOf<()> {
+        self.direct.take();
+        self.sync_sharing_listener(responses)
+    }
+
+    pub(in super::super) fn poll_hosting(
+        &mut self,
+        path: &Path,
+        responses: &Sender<Event>,
+    ) -> ResultOf<()> {
+        let Some(direct) = self.direct.as_mut() else {
             return Ok(());
         };
-        executor
-            .spawn(async move {
-                let read = timeout(HANDSHAKE, preface(&mut stream, web)).await;
-                if let Ok(mut counts) = clients.lock()
-                    && let Some(n) = counts.get_mut(&peer)
-                {
-                    *n -= 1;
-                    if *n == 0 {
-                        counts.remove(&peer);
+        let changed = if direct.running.is_some() && direct.server().is_none() {
+            direct.running.take();
+            direct.status =
+                Some(json!({"state":"failed","port":direct.plan.port,"reason":"other"}));
+            true
+        } else {
+            direct.server().is_some_and(Server::changed)
+        };
+        if changed && self.hosting.revision() != 0 {
+            match self.hosting_snapshot(path, &json!({"action":"status"})) {
+                Ok(status) => services::notify(responses, "hosting", vec![status])?,
+                Err(code) => eprintln!("Could not refresh direct hosting ({code})"),
+            }
+        }
+        Ok(())
+    }
+
+    pub(in super::super) fn hosting_service(
+        &mut self,
+        path: &Path,
+        resume: &mut Resume,
+        id: usize,
+        data: &Value,
+        responses: &Sender<Event>,
+    ) -> ResultOf<Value> {
+        if id != 0 {
+            return Err("invalid_session_id");
+        }
+        let action = data["action"].as_str().ok_or("invalid_request")?;
+        match action {
+            "listenChoices" => {
+                if data.as_object().is_none_or(|body| body.len() != 1) {
+                    return Err("unexpected_field");
+                }
+                return Ok(direct::listen_choices(&interfaces()?));
+            }
+            "start" => {
+                let addresses = interfaces()?;
+                let activation = self
+                    .hosting
+                    .prepare_start(path, &self.raw, data, &addresses)?;
+                if self.direct.as_ref().and_then(Direct::server).is_some() {
+                    if data.get("port").is_some()
+                        && self
+                            .direct
+                            .as_ref()
+                            .is_some_and(|d| d.bound_port() != activation.plan.port)
+                    {
+                        return Err("conflict");
                     }
+                    return self.hosting_snapshot(path, &json!({"action":"status"}));
                 }
-                if let Ok(Some(bytes)) = read
-                    && pending
-                        .try_send(Accepted {
-                            stream,
-                            peer,
-                            local: local.ip(),
-                            bytes,
-                        })
-                        .is_ok()
+                let mut listener = Direct::new(path, activation.plan.clone(), addresses);
+                listener.set_web_root(self.hosting.web_root());
+                listener.start(self.turns.wake.clone())?;
+                if listener.server().is_none() {
+                    return Err("host_start_failed");
+                }
+                activation.commit(path, &self.raw)?;
+                self.direct = Some(listener);
+                self.reload_settings(path);
+                self.sync_sharing_listener(responses)?;
+                return self.hosting_snapshot(path, &json!({"action":"status"}));
+            }
+            "stop" => {
+                Hosting::validate_stop(data)?;
+                self.stop_listener(responses)?;
+                let reply = self.hosting_snapshot(path, data)?;
+                self.reload_settings(path);
+                return Ok(reply);
+            }
+            _ => {}
+        }
+        let result = self.hosting_snapshot(path, data)?;
+        if let Some(present) = self.hosting.present() {
+            resume.present = Some(present);
+        }
+        if matches!(action, "configure" | "directWeb") {
+            self.reload_settings(path);
+            if self.direct.is_some() {
+                let next = Direct::plan(path, &self.raw);
+                if !matches!((&self.direct, &next), (Some(old), Ok(Some(new))) if old.plan == new.plan)
                 {
-                    let _ = wake.try_send(Next::Activate);
+                    self.stop_listener(responses)?;
+                    if let Some(mut listener) = next? {
+                        listener.set_web_root(self.hosting.web_root());
+                        listener.start(self.turns.wake.clone())?;
+                        if listener.persist_port(path, &self.raw)? {
+                            self.reload_settings(path);
+                        }
+                        self.direct = Some(listener);
+                        self.sync_sharing_listener(responses)?;
+                    }
+                    return self.hosting_snapshot(path, &json!({"action":"status"}));
                 }
-            })
-            .detach();
+            }
+        }
+        Ok(result)
     }
-}
-
-async fn preface(stream: &mut TcpStream, web: Option<Arc<WebRoot>>) -> io::Result<Option<Vec<u8>>> {
-    let mut prefix = [0; 2];
-    stream.read_exact(&mut prefix).await?;
-    if prefix[0].is_ascii_uppercase() {
-        let root = web.ok_or(io::ErrorKind::PermissionDenied)?;
-        return web_request(stream, root, prefix).await;
-    }
-    // A Noise IK message carries an ephemeral public key, the encrypted
-    // static public key and the authenticated payload. Ignore incomplete
-    // frames without reserving a live handshake slot or waking the worker.
-    let length = u16::from_be_bytes(prefix) as usize;
-    if length < 96 {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    let mut bytes = vec![0; length + 2];
-    bytes[..2].copy_from_slice(&prefix);
-    stream.read_exact(&mut bytes[2..]).await?;
-    Ok(Some(bytes))
-}
-
-async fn web_request(
-    stream: &mut TcpStream,
-    web: Arc<WebRoot>,
-    prefix: [u8; 2],
-) -> io::Result<Option<Vec<u8>>> {
-    let mut bytes = prefix.to_vec();
-    let mut chunk = [0; 2048];
-    loop {
-        let n = stream.read(&mut chunk).await?;
-        if n == 0 {
-            return Ok(None);
-        }
-        let start = bytes.len().saturating_sub(3);
-        bytes.extend_from_slice(&chunk[..n]);
-        if bytes.len() > 16 * 1024 {
-            stream.write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await?;
-            return Ok(None);
-        }
-        if bytes[start..].windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
-        }
-    }
-    let _slot = web.reads.acquire().await;
-    let path = web.path.clone();
-    let (bytes, result) = smol::unblock(move || {
-        let response = web_response(&path, &bytes);
-        (bytes, response)
-    })
-    .await;
-    let reply = match result {
-        Ok(None) => return Ok(Some(bytes)),
-        Ok(Some(reply)) => reply,
-        Err("invalid_request") => {
-            b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_vec()
-        }
-        Err(_) => {
-            b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
-                .to_vec()
-        }
-    };
-    stream.write_all(&reply).await?;
-    Ok(None)
 }
 
 fn web_response(root: &Path, bytes: &[u8]) -> ResultOf<Option<Vec<u8>>> {
@@ -430,7 +330,21 @@ mod tests {
     }
 
     #[test]
-    fn direct_handoff_preserves_preface_and_requires_the_nonce() {
+    fn failed_bind_never_creates_an_identity_or_reports_a_live_host() {
+        let (temp, port, raw) = profile();
+        let blocker = Bound::bind((LOOPBACK, port)).unwrap();
+        let mut direct = Direct::plan(temp.path(), &raw).unwrap().unwrap();
+        let (wake, _) = bounded(1);
+        assert_eq!(direct.start(wake), Err("listener_bind_failed"));
+        assert!(direct.server().is_none());
+        assert!(direct.status.is_none());
+        assert_eq!(direct.bound_port(), 0);
+        assert!(!temp.path().join("remote/identity.json").exists());
+        drop(blocker);
+    }
+
+    #[test]
+    fn direct_rejects_untrusted_prefaces_without_forwarding_them() {
         let (temp, port, raw) = profile();
         let mut direct = Direct::plan(temp.path(), &raw).unwrap().unwrap();
         let (wake, changed) = bounded(3);
@@ -442,43 +356,28 @@ mod tests {
             .unwrap();
         invalid.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
         let mut response = [0; 16];
-        assert!(!matches!(invalid.read(&mut response),Ok(n) if n != 0));
+        let closed = |r: io::Result<usize>| match r {
+            Ok(n) => n == 0,
+            Err(e) => matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+            ),
+        };
+        assert!(closed(invalid.read(&mut response)));
         assert!(changed.is_empty());
         let mut peer = Client::connect((LOOPBACK, port)).unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut frame = vec![0; 98];
         frame[1] = 96;
         peer.write_all(&frame).unwrap();
-        assert!(matches!(
-            smol::block_on(timeout(Duration::from_secs(5), async {
-                changed.recv().await.map_err(io::Error::other)
-            })),
-            Ok(Next::Activate)
-        ));
+        assert!(closed(peer.read(&mut response)));
+        assert!(changed.is_empty());
         let mut relays = Vec::new();
         let grant = direct.handoff(&mut relays).unwrap();
         assert_eq!(grant.port, port);
-        assert_eq!(grant.connections.len(), 1);
-        let invite = &grant.connections[0];
-        assert_eq!(invite.peer, LOOPBACK);
-        assert_eq!(invite.local, LOOPBACK);
-        let mut untrusted = Client::connect((LOOPBACK, invite.port)).unwrap();
-        untrusted
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        untrusted.write_all(&[b'x'; 43]).unwrap();
-        assert!(!matches!(untrusted.read(&mut response), Ok(n) if n>0));
-        let mut worker = Client::connect((LOOPBACK, invite.port)).unwrap();
-        worker
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        worker.write_all(invite.nonce.as_bytes()).unwrap();
-        let mut prefix = vec![0; 98];
-        worker.read_exact(&mut prefix).unwrap();
-        assert_eq!(prefix, frame);
-        worker.write_all(b"ack").unwrap();
-        peer.read_exact(&mut response[..3]).unwrap();
-        assert_eq!(&response[..3], b"ack");
+        assert!(grant.connections.is_empty());
+        assert!(relays.is_empty());
+        assert!(Client::connect((LOOPBACK, port)).is_err());
     }
 
     #[test]
@@ -525,32 +424,23 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "hands an actual LAN WebSocket upgrade to the development host"]
-    fn web_channel_keeps_the_first_upgrade_across_the_worker_handoff() {
-        use crate::host::transport::broker::tests::{cold, finish, receive};
+    fn web_channel_upgrades_natively_without_activating_a_worker() {
         let (temp, port, mut raw) = profile();
         raw["hosting"]["direct"]["web"] = json!(true);
-        let path = resolve_profile(Some(temp.path()), false).unwrap();
-        let lock = ProfileLock::acquire(&path).unwrap();
-        std::fs::write(path.join("settings.json"), raw.to_string()).unwrap();
-        lock.release().unwrap();
-        let connection = cold(temp.path());
+        let (wake, changes) = bounded(4);
+        let mut direct = Direct::plan(temp.path(), &raw).unwrap().unwrap();
+        direct.set_web_root(Some(temp.path().to_owned()));
+        direct.start(wake).unwrap();
         let mut socket = Client::connect((LOOPBACK, port)).unwrap();
         socket
-            .set_read_timeout(Some(Duration::from_secs(120)))
+            .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         write!(socket, "GET /channel HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").unwrap();
-        loop {
-            match receive(&connection, 120) {
-                Update::Catalog { .. } => break,
-                Update::Error { error, .. } => panic!("Worker failed: {error}"),
-                _ => {}
-            }
-        }
         let mut response = [0u8; 12];
         let received = socket.read_exact(&mut response);
         drop(socket);
-        finish(connection);
+        assert!(changes.is_empty());
+        drop(direct);
         received.unwrap();
         assert_eq!(&response, b"HTTP/1.1 101");
         assert!(Client::connect((LOOPBACK, port)).is_err());

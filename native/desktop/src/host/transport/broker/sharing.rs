@@ -3,16 +3,18 @@
 //! Delegates request validation, cryptographic manifest/binary verification, safe
 //! official installation, and helper lifecycle to `kettu_host_core::desktop::sharing`.
 use super::*;
-use kettu_host_core::desktop::sharing::{Dispatch, Installed, Sharing};
+use kettu_host_core::desktop::sharing::{Dispatch, Installed, Sharing, Started};
 use std::sync::mpsc;
 
 enum InstallUpdate {
     Progress(u8),
-    Done(Option<Installed>),
+    Installed(Installed),
+    Started(Started),
 }
 
 struct Download {
     token: u32,
+    starting: bool,
     generation: u64,
     updates: mpsc::Receiver<InstallUpdate>,
     thread: thread::JoinHandle<()>,
@@ -22,13 +24,13 @@ struct Download {
 pub(super) struct State {
     core: Sharing,
     download: Option<Download>,
-    pending: Option<(usize, u32, ResultOf<Value>)>,
+    pending: Vec<(usize, u32, ResultOf<Value>)>,
     pushes: Vec<Value>,
 }
 
 impl State {
     pub(super) fn busy(&self) -> bool {
-        self.download.is_some() || self.pending.is_some()
+        self.download.is_some() || !self.pending.is_empty() || self.core.active()
     }
 
     pub(super) fn close(&mut self) {
@@ -47,14 +49,38 @@ impl Drop for State {
 
 impl Local {
     fn sharing_listening(&self) -> bool {
-        // The cold listener has no authenticated peers or Data Lane router.
-        // Only a compatible worker can take it over and attach that router.
-        cfg!(feature = "compat-host")
-            && self
-                .direct
-                .as_ref()
-                .and_then(|direct| direct.status.as_ref())
-                .is_some_and(|status| status["state"] == "listening")
+        self.direct.as_ref().and_then(Direct::server).is_some()
+    }
+
+    fn connect_sharing_listener(&mut self, updates: &mut Vec<Value>) {
+        let listener = self.direct.as_ref().and_then(Direct::server);
+        if let Some(server) = listener {
+            let computer = self.computer.runtime();
+            let auto_lock =
+                self.raw.pointer("/remoteDesktop/autoLockOnDisconnect") == Some(&Value::Bool(true));
+            server.set_policy(auto_lock, move || {
+                computer
+                    .remote_control()
+                    .map(|guard| Box::new(guard) as Box<dyn Send>)
+            });
+        }
+        self.sharing
+            .core
+            .attach_listener(listener, &mut |event| updates.push(event));
+    }
+
+    pub(super) fn sync_sharing_listener(&mut self, responses: &Sender<Event>) -> ResultOf<()> {
+        let mut updates = Vec::new();
+        let watched = self.sharing.core.revision() != 0;
+        self.connect_sharing_listener(&mut updates);
+        let sharing = &mut self.sharing.core;
+        if sharing.active() {
+            sharing.handle_runtime_update(&mut |event| updates.push(event));
+        }
+        if watched && !updates.is_empty() {
+            services::notify(responses, "sharing", updates)?;
+        }
+        Ok(())
     }
 
     pub(super) fn start_sharing_install(
@@ -64,13 +90,16 @@ impl Local {
         token: u32,
         data: &Value,
     ) -> bool {
-        if data["action"] != "install" {
+        if !matches!(data["action"].as_str(), Some("install" | "start")) {
             return false;
         }
+        let mut pushes = Vec::new();
+        self.connect_sharing_listener(&mut pushes);
         let listening = self.sharing_listening();
         let state = &mut self.sharing;
-        if state.busy() {
-            state.pending = Some((id, token, Err("session_busy")));
+        state.pushes.extend(pushes);
+        if state.download.is_some() {
+            state.pending.push((id, token, Err("session_busy")));
             return true;
         }
         let result = state
@@ -78,53 +107,73 @@ impl Local {
             .dispatch(path, &self.raw, id, listening, data, &mut |v| {
                 state.pushes.push(v)
             });
-        let task = match result {
-            Ok(Dispatch::Install(task)) => task,
+        let (task, generation, starting) = match result {
+            Ok(Dispatch::Install(task)) => {
+                let generation = task.generation();
+                (Dispatch::Install(task), generation, false)
+            }
+            Ok(Dispatch::Start(task)) => {
+                let generation = task.generation();
+                (Dispatch::Start(task), generation, true)
+            }
             Ok(Dispatch::Reply(reply)) => {
-                state.pending = Some((id, token, Ok(reply)));
+                state.pending.push((id, token, Ok(reply)));
                 return true;
             }
             Err(error) => {
-                state.pending = Some((id, token, Err(error)));
+                state.pending.push((id, token, Err(error)));
                 return true;
             }
         };
-        let generation = task.generation();
         let wake = self.turns.wake.clone();
         let (sender, updates) = mpsc::channel();
         let thread = thread::Builder::new()
-            .name("desktop-sharing-install".into())
+            .name("desktop-sharing-worker".into())
             .spawn(move || {
-                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    task.run(&mut |pct| {
+                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match task {
+                    Dispatch::Install(task) => InstallUpdate::Installed(task.run(&mut |pct| {
                         let _ = sender.send(InstallUpdate::Progress(pct));
                         let _ = wake.try_send(Next::Tick);
-                    })
-                }))
-                .ok();
-                let _ = sender.send(InstallUpdate::Done(done));
+                    })),
+                    Dispatch::Start(task) => InstallUpdate::Started(task.run()),
+                    Dispatch::Reply(_) => {
+                        unreachable!("immediate reply is delivered by the broker")
+                    }
+                }));
+                if let Ok(done) = done {
+                    let _ = sender.send(done);
+                }
+                drop(sender);
                 let _ = wake.try_send(Next::Tick);
             });
         match thread {
             Ok(thread) => {
                 state.download = Some(Download {
                     token,
+                    starting,
                     generation,
                     updates,
                     thread,
                 })
             }
             Err(_) => {
-                state.pending = Some((id, token, state.core.finish_install(generation, None)))
+                let failure = if starting {
+                    state.core.finish_start(generation, None)
+                } else {
+                    state.core.finish_install(generation, None)
+                };
+                state.pending.push((id, token, failure));
             }
         }
         true
     }
 
-    pub(super) fn poll_sharing(&mut self, _path: &Path, responses: &Sender<Event>) -> ResultOf<()> {
+    pub(super) fn poll_sharing(&mut self, path: &Path, responses: &Sender<Event>) -> ResultOf<()> {
+        self.poll_hosting(path, responses)?;
+        self.sync_sharing_listener(responses)?;
         let state = &mut self.sharing;
         services::notify(responses, "sharing", std::mem::take(&mut state.pushes))?;
-        if let Some((id, token, result)) = state.pending.take() {
+        for (id, token, result) in state.pending.drain(..) {
             sharing_reply(responses, id, token, result)?;
         }
         let Some(download) = state.download.as_ref() else {
@@ -138,14 +187,23 @@ impl Local {
                         .install_progress(download.generation, pct, &mut |v| state.pushes.push(v));
                     services::notify(responses, "sharing", std::mem::take(&mut state.pushes))?;
                 }
-                Ok(InstallUpdate::Done(done)) => break done,
+                Ok(done) => break Some(done),
                 Err(mpsc::TryRecvError::Disconnected) => break None,
                 Err(mpsc::TryRecvError::Empty) => return Ok(()),
             }
         };
         let download = state.download.take().ok_or("request_failed")?;
         let result = download.thread.join().ok().and(result);
-        let reply = state.core.finish_install(download.generation, result);
+        let reply = match result {
+            Some(InstallUpdate::Installed(done)) => {
+                state.core.finish_install(download.generation, Some(done))
+            }
+            Some(InstallUpdate::Started(done)) => {
+                state.core.finish_start(download.generation, Some(done))
+            }
+            _ if download.starting => state.core.finish_start(download.generation, None),
+            _ => state.core.finish_install(download.generation, None),
+        };
         sharing_reply(responses, 0, download.token, reply)
     }
 
@@ -158,6 +216,7 @@ impl Local {
         _workspace: &mut Workspace,
         responses: &Sender<Event>,
     ) -> ResultOf<Value> {
+        self.sync_sharing_listener(responses)?;
         let listening = self.sharing_listening();
         let mut emit_error: Option<&'static str> = None;
         let result =
@@ -170,20 +229,6 @@ impl Local {
                         emit_error = Some(err);
                     }
                 });
-        if let Some(direct) = self.direct.as_mut() {
-            let validated_start =
-                if matches!(result, Err("needs_host")) && data["action"] == "start" {
-                    Some(
-                        self.sharing
-                            .core
-                            .verified_sha256()
-                            .ok_or("operation_restricted")?,
-                    )
-                } else {
-                    None
-                };
-            direct.sharing_revision(self.sharing.core.revision(), validated_start);
-        }
         if let Some(err) = emit_error {
             return Err(err);
         }

@@ -58,7 +58,10 @@ fn read(file: &Path) -> ResultOf<Option<String>> {
     let source = options.open(file).map_err(|_| INVALID)?;
     check(&source.metadata().map_err(|_| INVALID)?)?;
     let mut text = String::new();
-    source.take(257).read_to_string(&mut text).map_err(|_| INVALID)?;
+    source
+        .take(257)
+        .read_to_string(&mut text)
+        .map_err(|_| INVALID)?;
     if text.len() > 256 {
         return Err(INVALID);
     }
@@ -68,12 +71,14 @@ fn read(file: &Path) -> ResultOf<Option<String>> {
 fn publish(file: &Path, text: &str, create: bool) -> ResultOf<()> {
     let mut temp = tempfile::NamedTempFile::new_in(file.parent().ok_or(INVALID)?)
         .map_err(|_| "listener_write_failed")?;
-    temp.write_all(text.as_bytes()).map_err(|_| "listener_write_failed")?;
+    temp.write_all(text.as_bytes())
+        .map_err(|_| "listener_write_failed")?;
     if create {
         temp.persist_noclobber(file)
     } else {
         temp.persist(file)
-    }.map_err(|_| "listener_write_failed")?;
+    }
+    .map_err(|_| "listener_write_failed")?;
     Ok(())
 }
 
@@ -84,15 +89,31 @@ pub(super) fn external_token(profile: &Path) -> ResultOf<Option<String>> {
     let token = text.trim();
     let value = token.strip_prefix("kettu_mcp_").ok_or(INVALID)?;
     if !(32..=128).contains(&value.len())
-        || !value.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')) {
+        || !value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    {
         return Err(INVALID);
     }
     Ok(Some(token.to_owned()))
 }
 
+pub(super) fn rotate_external_token(profile: &Path) -> ResultOf<()> {
+    let create = external_token(profile)?.is_none();
+    publish(
+        &profile.join(EXTERNAL),
+        &format!("kettu_mcp_{}\n", random()?),
+        create,
+    )
+}
+
 pub(super) fn ensure_external_token(profile: &Path) -> ResultOf<()> {
     if external_token(profile)?.is_none() {
-        publish(&profile.join(EXTERNAL), &format!("kettu_mcp_{}\n", random()?), true)?;
+        publish(
+            &profile.join(EXTERNAL),
+            &format!("kettu_mcp_{}\n", random()?),
+            true,
+        )?;
     }
     Ok(())
 }
@@ -104,7 +125,10 @@ pub(super) struct BridgeFile {
 
 impl BridgeFile {
     fn content(ports: &Ports) -> String {
-        format!("kettu-mcp-bridge 1\nurl=http://127.0.0.1:{}\nkey={}\n", ports.port, ports.key)
+        format!(
+            "kettu-mcp-bridge 1\nurl=http://127.0.0.1:{}\nkey={}\n",
+            ports.port, ports.key
+        )
     }
 
     pub(super) fn owned(profile: &Path, ports: &Ports) -> bool {

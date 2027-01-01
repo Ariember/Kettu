@@ -1,5 +1,4 @@
-//! Routes that operate on a locked local profile. Only an explicit
-//! needs_host result may transfer a request to the sidecar.
+//! Native service dispatch while the desktop owns the profile lock.
 use super::*;
 use kettu_host_core::desktop::{artifacts, bots, commands, drafts, jobs, market, workflows};
 
@@ -112,6 +111,8 @@ pub(super) fn notify(responses: &Sender<Event>, service: &str, events: Vec<Value
 
 impl Local {
     pub(super) fn detach_services(&mut self, id: usize) {
+        self.panels.remove(id);
+        self.returned_drafts.detach(id);
         self.insights.detach_row(id);
         self.attachments.detach_row(id);
         self.board.detach_row(id);
@@ -169,7 +170,10 @@ impl Local {
                 self.settings = settings;
                 self.reschedule(path);
             }
-            Err(_) => self.wake = background::Deadlines::host_now(now_ms()),
+            Err(error) => {
+                eprintln!("Unable to reload desktop settings ({error}).");
+                self.wake = background::Deadlines::default();
+            }
         }
     }
 
@@ -186,9 +190,12 @@ impl Local {
         workspace.files.clear();
         self.search.invalidate();
         self.reschedule(path);
-        let Ok(catalog) = catalog::catalog(path) else {
-            self.wake = background::Deadlines::host_now(now_ms());
-            return Value::Null;
+        let catalog = match catalog::catalog(path) {
+            Ok(catalog) => catalog,
+            Err(reason) => {
+                eprintln!("Unable to rebuild the session directory ({reason}).");
+                return Value::Null;
+            }
         };
         if revoke {
             let current: std::collections::HashSet<&str> = catalog["sessions"]
@@ -257,25 +264,11 @@ impl Local {
 
     pub(super) fn reschedule(&mut self, path: &Path) {
         let now = now_ms();
-        // A settings mutation can enable hosting after the initial bind.
-        // Let the incoming owner see undelivered notifications until the
-        // listener matches those settings.
-        if Direct::enabled(&self.raw) != self.direct.is_some() {
-            self.wake = background::Deadlines::host_now(now);
-            return;
-        }
-        // A changed profile may now need recovery or a live listener. Wake
-        // separately, after delivering the result of the completed mutation.
         self.schedule_at(path, now);
     }
 
     fn schedule_at(&mut self, path: &Path, now: i64) {
-        let deadlines = if cfg!(feature = "compat-host") {
-            background::broker_deadlines_active
-        } else {
-            background::standalone_deadlines
-        };
-        self.wake = deadlines(
+        self.wake = background::standalone_deadlines(
             path,
             &self.raw,
             now,
@@ -283,7 +276,14 @@ impl Local {
             !self.automation.tasks.is_empty(),
             self.webhooks.active(),
         )
-        .unwrap_or_else(|_| background::Deadlines::host_now(now));
+        .unwrap_or_else(|reason| {
+            eprintln!("Unable to read desktop background work ({reason}).");
+            background::Deadlines::default()
+        });
+        self.wake.exclude_attempted(&mut self.attempted_resets);
+        self.wake.defer_busy(now, |session| {
+            self.turns.owns(session) || self.sidechat.owns(session)
+        });
     }
 
     pub(super) fn poll_deadlines(
@@ -293,15 +293,8 @@ impl Local {
         workspace: &mut Workspace,
         responses: &Sender<Event>,
     ) -> ResultOf<bool> {
-        if !self.routine_runs.is_empty() || self.automation.handoff {
-            return Ok(false);
-        }
         if self.wake.recover_workflows {
-            match self.recover_workflows(path, resume, workspace, responses) {
-                Ok(()) => {}
-                Err("needs_host") => return Ok(false),
-                Err(code) => return Err(code),
-            }
+            self.recover_workflows(path, resume, workspace, responses)?;
         }
         let Some(at) = self.wake.next() else {
             return Ok(true);
@@ -330,37 +323,39 @@ impl Local {
         responses: &Sender<Event>,
     ) -> ResultOf<bool> {
         let now = now_ms();
-        if self.wake.host_due(now) {
-            return Ok(false);
+        if self.wake.due_continuations(now).next().is_some() {
+            // Reload consent and session state before launching anything. Never
+            // treat a late timer for a previous limit as a new permission.
+            self.schedule_at(path, now);
+            let due: Vec<_> = self
+                .wake
+                .due_continuations(now)
+                .map(|(session, at)| (session.to_owned(), at))
+                .collect();
+            for (session, at) in due {
+                let result = if resume.has_session(&session) {
+                    self.retry_after_limit(path, resume, &session, responses)
+                } else {
+                    Err("invalid_session_id")
+                };
+                self.attempted_resets.insert(session, at);
+                if let Err(reason) = result {
+                    eprintln!("Quota continuation could not start ({reason}).");
+                }
+            }
         }
         if self.wake.recover_routines {
-            let recovered = match schedules::reconcile_startup(path, now) {
-                Ok(recovered) => recovered,
-                Err("needs_host") => return Ok(false),
-                Err(error) => return Err(error),
-            };
+            let recovered = schedules::reconcile_startup(path, now)?;
             notify(responses, "routines", recovered.notifications)?;
         }
         if self.wake.routines_due(now) {
-            let tick = match schedules::dispatch_broker_routines(path, now) {
-                Ok(tick) => tick,
-                Err("needs_host") => return Ok(false),
-                Err(error) => return Err(error),
-            };
+            let tick = schedules::dispatch_broker_routines(path, now)?;
             notify(responses, "routines", tick.notifications)?;
             self.routine_commands(path, resume, workspace, responses, tick.host_commands)?;
-            if !self.routine_runs.is_empty() || self.automation.handoff {
-                return Ok(false);
-            }
         }
-        let events = match schedules::due(path, now) {
-            Ok(events) => events,
-            Err("needs_host") => return Ok(false),
-            Err(error) => return Err(error),
-        };
+        let events = schedules::due(path, now)?;
         notify(responses, "reminders", events)?;
-        // Use the same clock sample for both sides. A listener or an overdue
-        // routine is reported as "now", even if the disk read took a while.
+        // Compare against the same clock sample even after slow disk reads.
         self.schedule_at(path, now);
         Ok(self.wake.next().is_none_or(|at| at > now))
     }
@@ -492,28 +487,7 @@ impl Local {
             {
                 self.review_memory(path, resume, id, data, responses)
             }
-            "hosting" => {
-                if id != 0 {
-                    return Err("invalid_session_id");
-                }
-                if action == "listenChoices" {
-                    if data.as_object().is_none_or(|body| body.len() != 1) {
-                        return Err("unexpected_field");
-                    }
-                    return Ok(kettu_host_core::desktop::hosting::direct::listen_choices(
-                        &listeners::direct::interfaces()?,
-                    ));
-                }
-                let status = self.direct.as_ref().and_then(|l| l.status.as_ref());
-                let result = self.hosting.service(path, &self.raw, data, status)?;
-                if let Some(present) = self.hosting.present() {
-                    resume.present = Some(present);
-                }
-                if matches!(action, "configure" | "directWeb") {
-                    self.reload_settings(path);
-                }
-                Ok(result)
-            }
+            "hosting" => self.hosting_service(path, resume, id, data, responses),
             "settings" if action == "stopComputer" => {
                 if data.as_object().is_none_or(|o| o.len() != 1) {
                     return Err("operation_restricted");
@@ -581,7 +555,7 @@ impl Local {
                         "get" => return Ok(self.settings.clone()),
                         "agentsOverview" => {
                             return agents::overview(path, &self.registered_agents())
-                                .ok_or("needs_host");
+                                .ok_or("agent_unavailable");
                         }
                         _ => {}
                     }
@@ -617,6 +591,24 @@ impl Local {
                     if action == "patch" {
                         self.reschedule(path);
                     }
+                }
+                if matches!(
+                    action,
+                    "agentAdd"
+                        | "agentSetSharedConfig"
+                        | "agentToggle"
+                        | "agentStartMode"
+                        | "agentRename"
+                        | "agentSetColor"
+                        | "agentSetPinnedModels"
+                        | "agentCheck"
+                        | "agentReloadEnvironment"
+                        | "agentRetry"
+                        | "agentSetProxy"
+                        | "agentRefreshAccount"
+                        | "agentRefreshLimits"
+                ) {
+                    self.provider_agents_changed(path, responses)?;
                 }
                 Ok(result)
             }
@@ -694,7 +686,7 @@ impl Local {
                 {
                     return Err("session_closed");
                 }
-                drafts::returned_preview(path, bound, data, &mut self.recovery_revision)
+                self.returned_drafts.handle(path, id, bound, data)
             }
             "usage" => usage::service(path, &self.raw, data),
             "sessions" if action == "archives" => {
@@ -807,11 +799,7 @@ impl Local {
                             Ok(false) => {}
                             Err(reason) => {
                                 self.refresh_directory(path, resume, workspace, false);
-                                return Err(if reason == "needs_host" {
-                                    "request_failed"
-                                } else {
-                                    reason
-                                });
+                                return Err(reason);
                             }
                         }
                     }
@@ -830,22 +818,8 @@ impl Local {
                 }
                 Ok(reply)
             }
-            "routines"
-                if matches!(action, "runNow" | "delete")
-                    || (self.automation.has_runs()
-                        && matches!(
-                            action,
-                            "list"
-                                | "runs"
-                                | "readRunSession"
-                                | "cancelRun"
-                                | "markSeen"
-                                | "markAllSeen"
-                        )) =>
-            {
-                self.routine_action(path, resume, workspace, responses, data)
-            }
-            "reminders" | "routines" => {
+            "routines" => self.routine_action(path, resume, workspace, responses, data),
+            "reminders" => {
                 let (result, events) =
                     schedules::service(path, service, data, &resume.sessions, now_ms())?;
                 if !events.is_empty() || !matches!(action, "list" | "lastReply") {
@@ -870,7 +844,7 @@ impl Local {
                 Ok(result)
             }
             "ssh" | "remote" | "tunnels" | "hosts" => self.remote(path, resume, id, service, data),
-            _ => Err("needs_host"),
+            _ => Err("unsupported_op"),
         }
     }
 }

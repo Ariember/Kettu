@@ -1,4 +1,4 @@
-//! One desktop connection survives any number of local sidecar lifetimes.
+//! Local desktop requests are settled exactly once by the profile owner.
 //! Only the host thread touches the profile, SQLite, or the child pipes.
 mod access;
 mod admin;
@@ -15,6 +15,7 @@ mod insights;
 mod linkpreview;
 mod listeners;
 mod migration;
+mod panels;
 mod providers;
 mod publishing;
 mod rd;
@@ -25,6 +26,7 @@ mod services;
 mod sharing;
 mod sideagents;
 mod sidechat;
+mod thread_media;
 mod tools;
 mod turn_edits;
 mod turns;
@@ -57,12 +59,6 @@ const OUTPUT_CLOSED: &str = "Desktop event channel closed";
 
 #[derive(Deserialize, Serialize)]
 struct Resume {
-    #[serde(
-        skip_deserializing,
-        rename = "routineRuns",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    routine_runs: Vec<schedules::RoutineClaim>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     account: Option<account::DesktopResume>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -142,7 +138,6 @@ impl Resume {
         Self {
             account: None,
             prepared: None,
-            routine_runs: Vec::new(),
             projects: handles("projects", "path"),
             sessions: handles("sessions", "id"),
             archives: Management::default(),
@@ -205,12 +200,12 @@ struct Local {
     raw: Value,
     settings: Value,
     wake: background::Deadlines,
-    routine_runs: Vec<schedules::RoutineClaim>,
     last_zone_check: Instant,
     agents: Option<Value>,
     preview: Option<selection::Preview>,
     draft_agents: HashMap<usize, Value>,
     lengths: HashMap<usize, usize>,
+    cli: listeners::cli::State,
     turns: turns::Turns,
     access: access::State,
     admin: admin::State,
@@ -225,6 +220,7 @@ struct Local {
     insights: insights::State,
     linkpreview: linkpreview::State,
     migration: migration::State,
+    panels: panels::State,
     providers: providers::State,
     publishing: publishing::State,
     rd: rd::State,
@@ -238,7 +234,8 @@ struct Local {
     cloud: cloud::Cloud,
     webhooks: webhooks::Hooks,
     star: settings::star::Star,
-    recovery_revision: u64,
+    returned_drafts: kettu_host_core::desktop::drafts::ReturnedDrafts,
+    attempted_resets: HashMap<String, i64>,
     older: HashMap<usize, u64>,
     system_zh: bool,
     launch_zh: Option<bool>,
@@ -266,8 +263,13 @@ impl Local {
         };
         let (raw, settings) = settings::load_settings(path, system, launch)?;
         serde_json::from_value::<crate::settings_live::Snapshot>(settings.clone())
-            .map_err(|_| "needs_host")?;
-        let mut direct = Direct::plan(path, &raw)?;
+            .map_err(|_| "snapshot_failed")?;
+        let mut direct = Direct::plan(path, &raw).unwrap_or_else(|reason| {
+            // Failure to start the optional inbound listener must not prevent
+            // access to the settings that repair it.
+            eprintln!("Direct hosting configuration is unavailable ({reason}).");
+            None
+        });
         let mut hosting = kettu_host_core::desktop::hosting::Hosting::default();
         let web_root = if cfg!(feature = "bundled-host") {
             std::env::current_exe()
@@ -287,14 +289,7 @@ impl Local {
         }
         hosting.set_web_root(web_root);
         let now = now_ms();
-        let wake = if cfg!(feature = "compat-host") {
-            background::broker_deadlines(path, &raw, now)?
-        } else {
-            background::standalone_deadlines(path, &raw, now, false, false, None)?
-        };
-        if wake.host_due(now) {
-            return Err("needs_host");
-        }
+        let wake = background::standalone_deadlines(path, &raw, now, false, false, None)?;
         Ok(Self {
             raw,
             settings,
@@ -304,6 +299,7 @@ impl Local {
             preview: None,
             draft_agents: HashMap::new(),
             lengths: HashMap::new(),
+            cli: Default::default(),
             turns: turns::Turns::default(),
             access: Default::default(),
             admin: Default::default(),
@@ -318,6 +314,7 @@ impl Local {
             insights: Default::default(),
             linkpreview: Default::default(),
             migration: Default::default(),
+            panels: Default::default(),
             providers: Default::default(),
             publishing: Default::default(),
             rd: Default::default(),
@@ -331,7 +328,8 @@ impl Local {
             cloud: Default::default(),
             webhooks: Default::default(),
             star: settings::star::Star::default(),
-            recovery_revision: 0,
+            returned_drafts: kettu_host_core::desktop::drafts::ReturnedDrafts::new(),
+            attempted_resets: HashMap::new(),
             older: HashMap::new(),
             system_zh: system,
             launch_zh: launch,
@@ -345,7 +343,6 @@ impl Local {
             hosts: None,
             remote_ports: remote::Ports::default(),
             prepared: json!({}),
-            routine_runs: Vec::new(),
         })
     }
 
@@ -384,14 +381,14 @@ impl Local {
         command: &CommandLine,
         workspace: &mut Workspace,
         inbox: &mut Inbox,
-    ) -> Option<Vec<Response>> {
+    ) -> ResultOf<Vec<Response>> {
         let path = lock.profile_dir();
         let id = command.id;
         let key = id.to_string();
         let response = match &command.request {
             Request::Visibility { visible } => {
                 resume.visible = *visible;
-                return Some(vec![]);
+                return Ok(vec![]);
             }
             Request::Service {
                 service,
@@ -401,39 +398,39 @@ impl Local {
                 if *service == "ssh"
                     && let Some(replies) = self.ssh_command(path, resume, id, *token, data)
                 {
-                    return Some(replies);
+                    return Ok(replies);
                 }
                 if *service == "settings" && data["action"] == "builtinReply" {
                     self.tool_state.browser_reply(id, data, inbox.responses);
-                    return Some(vec![]);
+                    return Ok(vec![]);
                 }
                 if *service == "account" && self.start_cloud_request(path, id, *token, data) {
-                    return Some(vec![]);
+                    return Ok(vec![]);
                 }
                 if *service == "board" && self.start_board_sync(path, resume, id, *token, data) {
-                    return Some(vec![]);
+                    return Ok(vec![]);
                 }
                 if *service == "insights" && self.start_insight(path, resume, id, *token, data) {
-                    return Some(vec![]);
+                    return Ok(vec![]);
                 }
                 if *service == "sharing" && self.start_sharing_install(path, id, *token, data) {
-                    return Some(vec![]);
+                    return Ok(vec![]);
                 }
                 if *service == "providers" && self.start_provider_request(path, id, *token, data) {
-                    return Some(vec![]);
+                    return Ok(vec![]);
                 }
                 if *service == "settings" && self.start_publishing_request(path, id, *token, data) {
-                    return Some(vec![]);
+                    return Ok(vec![]);
                 }
                 if *service == "sideagents"
                     && self.start_side_steer(path, resume, id, *token, data, inbox.responses)
                 {
-                    return Some(vec![]);
+                    return Ok(vec![]);
                 }
                 if *service == "queueundo"
                     && self.start_steer(path, resume, id, *token, data, inbox.responses)
                 {
-                    return Some(vec![]);
+                    return Ok(vec![]);
                 }
                 let started = match *service {
                     "migration" if data["action"] == "migration.scan" => {
@@ -444,11 +441,12 @@ impl Local {
                 };
                 if let Some(started) = started {
                     let Err(error) = started else {
-                        return Some(vec![]);
+                        return Ok(vec![]);
                     };
                     let frame =
-                        crate::host::services::Frame::local(id, service, *token, || Err(error))?;
-                    return Some(vec![Response {
+                        crate::host::services::Frame::local(id, service, *token, || Err(error))
+                            .ok_or("invalid_request")?;
+                    return Ok(vec![Response {
                         v: VERSION,
                         update: Update::Service(frame),
                     }]);
@@ -475,8 +473,9 @@ impl Local {
                             workspace,
                             inbox.responses,
                         ),
-                    })?;
-                return Some(vec![Response {
+                    })
+                    .ok_or("invalid_request")?;
+                return Ok(vec![Response {
                     v: VERSION,
                     update: Update::Service(frame),
                 }]);
@@ -493,7 +492,6 @@ impl Local {
                     inbox.responses,
                 );
                 let update = match result {
-                    Err("needs_host") => return None,
                     Err(reason) => {
                         Update::Failure(crate::host::live::Failure::add_project(id, reason))
                     }
@@ -505,7 +503,7 @@ impl Local {
                         )),
                     },
                 };
-                return Some(vec![Response { v: VERSION, update }]);
+                return Ok(vec![Response { v: VERSION, update }]);
             }
             Request::Detach { epoch } => {
                 self.draft_agents.remove(&id);
@@ -526,46 +524,86 @@ impl Local {
                     self.older.remove(&id);
                     self.lengths.remove(&id);
                 }
-                return Some(vec![]);
+                return Ok(vec![]);
             }
-            Request::Open { session, epoch } if resume.has_session(session) => {
-                if self.turns.owns(session) {
-                    return self.turn_command(path, resume, command, workspace, inbox);
+            Request::Open { session, epoch } => {
+                if !resume.has_session(session) {
+                    return Err("invalid_session_id");
                 }
-                let page = history::open_with_cursor(path, id, u64::from(*epoch), session).ok()?;
-                let replies = self.replay(id, page)?;
+                if self.turns.owns(session) {
+                    return self
+                        .turn_command(path, resume, command, workspace, inbox)
+                        .ok_or("snapshot_failed");
+                }
+                let page = if let Some(live) = self.cli.transcript(session) {
+                    live.attach(path, session, resume, id, *epoch, None)?
+                } else {
+                    history::open_with_cursor(path, id, u64::from(*epoch), session)?
+                };
+                let binding = serde_json::to_value(command).map_err(|_| "invalid_request")?;
+                let replies = self.replay(id, page).ok_or("snapshot_failed")?;
                 self.draft_agents.remove(&id);
                 self.worktrees.detach(id);
                 workspace.bind(id, Some(session));
-                resume.rows.insert(key, serde_json::to_value(command).ok()?);
-                return Some(replies);
+                resume.rows.insert(key, binding);
+                return Ok(replies);
             }
             Request::Page => {
-                if resume
-                    .bound(id)
-                    .is_some_and(|session| self.turns.owns(session))
-                {
-                    return self.turn_command(path, resume, command, workspace, inbox);
+                let session = resume.bound(id).ok_or("invalid_session_id")?;
+                if self.turns.owns(session) {
+                    return self
+                        .turn_command(path, resume, command, workspace, inbox)
+                        .ok_or("snapshot_failed");
                 }
-                let row = resume.rows.get(&key)?;
-                let before = *self.older.get(&id)?;
-                let page = history::page_with_cursor(
-                    path,
-                    id,
-                    row["epoch"].as_u64()?,
-                    row["session"].as_str()?,
-                    before,
-                )
-                .ok()?;
-                return self.replay(id, page);
+                let row = resume.rows.get(&key).ok_or("invalid_session_id")?;
+                let before = *self.older.get(&id).ok_or("not_found")?;
+                let epoch = row["epoch"].as_u64().ok_or("session_not_started")?;
+                let page = if let Some(live) = self.cli.transcript(session) {
+                    live.attach(
+                        path,
+                        session,
+                        resume,
+                        id,
+                        u32::try_from(epoch).map_err(|_| "invalid_session_id")?,
+                        Some(before),
+                    )?
+                } else {
+                    history::page_with_cursor(path, id, epoch, session, before)?
+                };
+                return self.replay(id, page).ok_or("snapshot_failed");
+            }
+            // The ACP fixture uses these operations. Live rows subscribe via
+            // Open, request summaries via Requests, and compare via Git.
+            Request::Watch | Request::Records { .. } | Request::WorkingDiff { .. } => {
+                return Err("unsupported_op");
+            }
+            Request::ThreadMedia { .. } => return self.thread_media(path, resume, command),
+            Request::Requests { .. } | Request::Context => {
+                return self.panel_request(path, resume, command, inbox.responses);
             }
             Request::SideAsk { .. }
             | Request::SideStop { .. }
             | Request::SideClear { .. }
             | Request::SideUnqueue { .. } => {
-                return self.side_command(path, resume, command, inbox.responses);
+                return self
+                    .side_command(path, resume, command, inbox.responses)
+                    .ok_or("request_failed");
+            }
+            Request::Cancel | Request::Choose { .. }
+                if resume
+                    .bound(id)
+                    .is_some_and(|session| self.cli.transcript(session).is_some()) =>
+            {
+                self.cli.control(
+                    resume.bound(id).ok_or("session_closed")?,
+                    command,
+                    resume,
+                    inbox.responses,
+                )?;
+                return Ok(vec![]);
             }
             Request::Create { .. }
+            | Request::Retry { .. }
             | Request::Prompt { .. }
             | Request::Queue { .. }
             | Request::Unqueue { .. }
@@ -573,20 +611,23 @@ impl Local {
             | Request::Resume
             | Request::Cancel
             | Request::Choose { .. } => {
-                return self.turn_command(path, resume, command, workspace, inbox);
+                return self
+                    .turn_command(path, resume, command, workspace, inbox)
+                    .ok_or("request_failed");
             }
             Request::CheckAgent { token, .. } => {
                 match self.select_agent(path, resume, workspace, command) {
                     Ok(agent) => agent,
-                    Err("needs_host") => return None,
                     Err(error) => {
                         json!({"v":VERSION,"op":"failure","action":"checkagent","id":id,"token":token,"error":error})
                     }
                 }
             }
-            _ => return None,
+            Request::Service { .. } => return Err("invalid_request"),
         };
-        Some(vec![serde_json::from_value(response).ok()?])
+        Ok(vec![
+            serde_json::from_value(response).map_err(|_| "snapshot_failed")?,
+        ])
     }
 }
 
@@ -604,6 +645,7 @@ enum Next {
     Preview(linkpreview::Completion),
     Scan(usize, u32, ResultOf<Value>),
     Tool(tools::Call),
+    Cli(listeners::cli::Call),
     Webhook(webhooks::Call),
     Tick,
     Activate,
@@ -701,11 +743,11 @@ pub(super) fn run(
 
 // A request outside the native contract must settle its own UI state. Never
 // close a live session or retry a mutation through another runtime.
-fn unsupported(command: &CommandLine) -> ResultOf<Response> {
+fn command_error(command: &CommandLine, reason: &'static str) -> ResultOf<Response> {
     let id = command.id;
     let update = match &command.request {
         Request::Service { service, token, .. } => Update::Service(
-            crate::host::services::Frame::local(id, service, *token, || Err("unsupported_op"))
+            crate::host::services::Frame::local(id, service, *token, || Err(reason))
                 .ok_or("invalid_request")?,
         ),
         Request::Records { token, .. } => Update::Records {
@@ -723,7 +765,7 @@ fn unsupported(command: &CommandLine) -> ResultOf<Response> {
             let request = serde_json::to_value(command).map_err(|_| "invalid_request")?;
             return serde_json::from_value(json!({
                 "v":VERSION,"op":"failure","id":id,"action":request["op"],
-                "token":request["token"],"epoch":request["epoch"],"entry":request["entry"],"error":"unsupported_op"
+                "token":request["token"],"epoch":request["epoch"],"entry":request["entry"],"error":reason
             })).map_err(|_|"invalid_request");
         }
     };
@@ -753,45 +795,35 @@ fn serve_profile(
         let mut workspace = Workspace::new(responses, terminals.clone());
         let mut direct_relays = Vec::new();
         let compatible = cfg!(feature = "compat-host");
-        let mut local = match Local::load(target, path) {
-            Ok(local) => Some(local),
-            Err(_) if compatible => None,
-            Err("needs_host") => return Err("unsupported_op"),
-            Err(reason) => return Err(reason),
+        // The debug runner explicitly requests the compatibility worker. A
+        // failed load or request must never unlock the profile for a retry.
+        let debug = compatible && initial && std::env::args_os().any(|arg| arg == "--debug-run");
+        let local = if debug {
+            None
+        } else {
+            if initial {
+                // A move journal can restore the session index. Settle it
+                // before consuming the interrupted-turn recovery markers.
+                kettu_host_core::desktop::move_recovery::recover(path, now_ms())?;
+                kettu_host_core::desktop::recovery::recover(path, now_ms())?;
+            }
+            Some(Local::load(target, path)?)
         };
-        let mut raw = local
-            .as_ref()
-            .map(|l| l.raw.clone())
-            .unwrap_or_else(|| json!({}));
-        if compatible && initial && std::env::args_os().any(|arg| arg == "--debug-run") {
-            local = None;
-        }
-        if initial && local.is_some() {
-            let initial_data = catalog::catalog(path).ok().and_then(|data| {
-                let resume = Resume::new(Some(&data));
-                workspace.directory = Directory::from_catalog(&data, &resume);
-                let response = serde_json::from_value::<Response>(data).ok()?;
-                Some((resume, response))
-            });
-            if let Some((seed, catalog)) = initial_data {
-                resume = seed;
-                native(responses)?;
-                emit(responses, catalog)?;
-            } else {
-                local = None;
-            }
-        } else if local.is_some() {
-            if let Ok(data) = catalog::catalog(path) {
-                workspace.directory = Directory::from_catalog(&data, &resume);
-                native(responses)?;
-                if let Some(seed) = resume.git.take() {
-                    Workspace::invalidate(responses, seed)
-                }
-            } else {
-                local = None
-            }
-        }
+        let mut raw = json!({});
         if let Some(mut services) = local {
+            let data = catalog::catalog(path)?;
+            if initial {
+                resume = Resume::new(Some(&data));
+            }
+            workspace.directory = Directory::from_catalog(&data, &resume);
+            native(responses)?;
+            if initial {
+                let response =
+                    serde_json::from_value::<Response>(data).map_err(|_| "snapshot_failed")?;
+                emit(responses, response)?;
+            } else if let Some(seed) = resume.git.take() {
+                Workspace::invalidate(responses, seed);
+            }
             services.remote_ports = ports.clone();
             if let Some(hosts) = resident.take() {
                 services.hosts = Some(hosts);
@@ -816,22 +848,20 @@ fn serve_profile(
             if let Some(state) = resume.worktrees.take() {
                 services.worktrees.restore(state)?;
             }
-            services.agents = agents::agents(path, &services.registered_agents()).ok();
+            services.agents = Some(agents::agents(path, &services.registered_agents())?);
             let mut publish_agents = initial;
             let mut handoff = false;
             if let Some(direct) = &mut services.direct {
-                match direct.start(services.turns.wake.clone()) {
-                    Ok(()) => {
-                        if direct.persist_port(path, &services.raw)? {
-                            services.reload_settings(path);
-                        }
-                    }
-                    Err("listener_bind_failed" | "needs_host") if compatible => handoff = true,
-                    Err("listener_bind_failed" | "needs_host") => {
-                        eprintln!("Direct hosting could not bind its configured listener.");
+                match direct
+                    .start(services.turns.wake.clone())
+                    .and_then(|()| direct.persist_port(path, &services.raw))
+                {
+                    Ok(true) => services.reload_settings(path),
+                    Ok(false) => {}
+                    Err(reason) => {
                         services.direct = None;
+                        eprintln!("Direct hosting could not start ({reason}).");
                     }
-                    Err(error) => return Err(error),
                 }
             }
             let mut deferred = VecDeque::new();
@@ -839,11 +869,14 @@ fn serve_profile(
             while !requests.is_closed() {
                 let config = background::Loopback::from_profile(&services.raw)?;
                 if !handoff {
-                    match Listeners::reconcile(&mut listeners, path, config, !compatible) {
+                    match Listeners::reconcile_with_dispatch(
+                        &mut listeners,
+                        path,
+                        config,
+                        !compatible,
+                        Some(services.turns.wake.clone()),
+                    ) {
                         Ok(()) => {}
-                        // Let the service report a port conflict and perform its
-                        // bounded bind retries. No request has been dispatched.
-                        Err("listener_bind_failed") if compatible => handoff = true,
                         Err("listener_bind_failed") => {
                             eprintln!("The local CLI or MCP port is unavailable.")
                         }
@@ -874,14 +907,11 @@ fn serve_profile(
                     .chain(services.turns.tool_ports()),
                 );
                 if publish_agents {
-                    let Some(response) = services
-                        .agents
-                        .clone()
-                        .and_then(|v| serde_json::from_value(v).ok())
-                    else {
-                        break;
-                    };
-                    emit(responses, response)?;
+                    let response = services.agents.clone().ok_or("agent_unavailable")?;
+                    emit(
+                        responses,
+                        serde_json::from_value(response).map_err(|_| "snapshot_failed")?,
+                    )?;
                     publish_agents = false;
                 }
                 services.poll_providers(path, responses)?;
@@ -901,23 +931,15 @@ fn serve_profile(
                 services.poll_publishing(path, responses, handoff)?;
                 services.poll_side(path, &resume, responses)?;
                 services.computer.settle(&services.turns, responses)?;
-                if !services.poll_cloud(path, responses, handoff)?
-                    || (!handoff
-                        && !services.poll_webhooks(path, &mut resume, &mut workspace, responses)?)
-                    || (!handoff
-                        && !services.poll_deadlines(
-                            path,
-                            &mut resume,
-                            &mut workspace,
-                            responses,
-                        )?)
-                {
-                    if compatible {
-                        handoff = true;
-                    } else {
-                        eprintln!(
-                            "A background operation needs an unavailable service. Pausing automatic dispatch."
-                        );
+                if !services.poll_cloud(path, responses, handoff)? {
+                    eprintln!("Cloud sync paused after a local service error.");
+                }
+                if !handoff {
+                    if !services.poll_webhooks(path, &mut resume, &mut workspace, responses)? {
+                        eprintln!("Webhook delivery is unavailable.");
+                    }
+                    if !services.poll_deadlines(path, &mut resume, &mut workspace, responses)? {
+                        eprintln!("Automatic dispatch is paused until its state changes.");
                         services.wake = background::Deadlines::default();
                     }
                 }
@@ -925,6 +947,7 @@ fn serve_profile(
                     services.stop_webhooks(path)?;
                     if !services.worktrees.has_active_setup()
                         && !services.turns.busy()
+                        && !services.cli.busy()
                         && services.ssh_check.is_none()
                         && !services.hosts.as_ref().is_some_and(|hosts| hosts.checking)
                         && !services.cloud.busy()
@@ -960,6 +983,12 @@ fn serve_profile(
                         .chain(services.publishing.deadline().filter(|_| !handoff))
                         .chain(services.webhooks.deadline())
                         .chain(services.board_live.next_deadline_ms())
+                        .chain(
+                            services
+                                .direct
+                                .as_ref()
+                                .map(|_| now_ms().saturating_add(500)),
+                        )
                         .chain(report_deadline)
                         .min();
                     let ports = if handoff { None } else { listeners.as_mut() };
@@ -990,6 +1019,16 @@ fn serve_profile(
                             }
                             continue;
                         }
+                        Next::Cli(call) => {
+                            call.dispatch(
+                                &mut services,
+                                path,
+                                &mut resume,
+                                &mut workspace,
+                                responses,
+                            );
+                            continue;
+                        }
                         Next::Tool(call) => {
                             call.dispatch(
                                 &mut services,
@@ -1008,7 +1047,7 @@ fn serve_profile(
                                 responses,
                                 call,
                             )? {
-                                handoff = true;
+                                eprintln!("The local webhook request could not be delivered.");
                             }
                             continue;
                         }
@@ -1045,6 +1084,11 @@ fn serve_profile(
                             continue;
                         }
                         Next::Activate => {
+                            // Only an authenticated compatibility listener explicitly
+                            // requesting a worker can transfer an idle profile.
+                            if !compatible {
+                                return Err("listener_bind_failed");
+                            }
                             handoff = true;
                             continue;
                         }
@@ -1079,9 +1123,39 @@ fn serve_profile(
                     deferred.push_back(command);
                     continue;
                 }
+                if let Request::Service {
+                    service: "market",
+                    token,
+                    data,
+                } = &command.request
+                    && *token != 0
+                    && matches!(
+                        data["action"].as_str(),
+                        Some(
+                            "rotateExternalToken"
+                                | "retryBuiltinMcp"
+                                | "updateExternalMcp"
+                                | "updateCliAgents"
+                        )
+                    )
+                {
+                    let frame =
+                        crate::host::services::Frame::local(command.id, "market", *token, || {
+                            Listeners::market_request(&mut listeners, path, &mut services, data)
+                        })
+                        .ok_or("invalid_request")?;
+                    emit(
+                        responses,
+                        Response {
+                            v: VERSION,
+                            update: Update::Service(frame),
+                        },
+                    )?;
+                    continue;
+                }
                 let previous = resume.bound(command.id).map(str::to_owned);
                 match services.answer(&lock, &mut resume, &command, &mut workspace, &mut inbox) {
-                    Some(replies) => {
+                    Ok(replies) => {
                         if previous.as_deref() != resume.bound(command.id) {
                             services.detach_services(command.id);
                             services.sync_device_rows(path, &resume, responses);
@@ -1093,12 +1167,8 @@ fn serve_profile(
                             hosts.flush(responses)?;
                         }
                     }
-                    None if !compatible => {
-                        emit(responses, unsupported(&command)?)?;
-                    }
-                    None => {
-                        deferred.push_back(command);
-                        handoff = true;
+                    Err(reason) => {
+                        emit(responses, command_error(&command, reason)?)?;
                     }
                 }
             }
@@ -1106,6 +1176,7 @@ fn serve_profile(
             services.publishing.close()?;
             services.webhooks.shutdown(path)?;
             services.star.close();
+            services.cli.shutdown();
             services.turns.shutdown()?;
             services.board_live.shutdown(&mut services.board);
             resume.validate_browser_focus();
@@ -1142,8 +1213,6 @@ fn serve_profile(
                 resume.direct = Some(direct.handoff(&mut direct_relays)?);
             }
             resume.account = account::take_resume(path);
-            services.include_queued_runs(path)?;
-            resume.routine_runs = services.routine_runs;
             schedules::clear_runtime_state(path);
             kettu_host_core::desktop::jobs::clear_profile_state(path);
             resume.search_archives = services.search.export_archives(now_ms() as u64);
@@ -1510,7 +1579,6 @@ mod tests {
         connection.exited.recv_blocking().unwrap().unwrap();
     }
 
-    #[cfg(not(feature = "compat-host"))]
     #[test]
     fn native_profile_rejects_unhandled_requests_without_losing_ownership() {
         let parent = tempfile::tempdir().unwrap();
@@ -1521,7 +1589,7 @@ mod tests {
         };
         let (token, reply) = rejection.service_reply();
         assert_eq!(token, 3);
-        assert!(reply.is_err());
+        assert_eq!(reply.unwrap_err(), "unsupported_op");
         service(&connection, "get", 4);
         let Update::Service(settings) = receive(&connection, 5) else {
             panic!("broker was replaced")
@@ -1597,12 +1665,33 @@ mod tests {
     }
 
     #[test]
+    fn discovery_does_not_transfer_the_profile_or_restart_the_worker() {
+        let root = tempfile::tempdir().unwrap();
+        let connection = cold(root.path());
+        for token in [3, 4] {
+            let choices = integration::ask(
+                &connection,
+                "settings",
+                token,
+                json!({"action":"agentAddSources"}),
+                false,
+            )
+            .unwrap();
+            assert!(choices.is_array());
+            let path = resolve_profile(Some(root.path()), false).unwrap();
+            assert!(matches!(ProfileLock::acquire(&path), Err("profile_busy")));
+        }
+        finish(connection);
+    }
+
+    #[cfg(feature = "compat-host")]
+    #[test]
     #[ignore = "runs the real development host and waits for its idle timeout"]
     fn local_service_wakes_parks_and_wakes_again() {
         let root = tempfile::tempdir().unwrap();
-        let connection = cold(root.path());
+        let connection = integration::compat_fixture(root.path());
         for cycle in 0..2 {
-            service(&connection, "agentAddSources", cycle + 3);
+            let _client = integration::request_compatibility_worker(root.path());
             loop {
                 match receive(&connection, 150) {
                     Update::Catalog { .. } => break,

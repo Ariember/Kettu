@@ -84,8 +84,8 @@ pub(super) struct BinaryFrame {
 }
 
 impl Frame {
-    // Resolve the service name before running a mutation. A completed operation
-    // must never be handed to the sidecar for a second attempt.
+    // Validate the wire name before invoking a mutation. Once invoked, both
+    // success and failure belong to this request and its original token.
     pub(super) fn local(
         id: usize,
         service: &str,
@@ -95,7 +95,6 @@ impl Frame {
         let service = serde_json::from_value(Value::String(service.to_owned())).ok()?;
         let (data, error) = match run() {
             Ok(data) => (data, None),
-            Err("needs_host") => return None,
             Err(reason) => (Value::Null, Some(reason.to_owned())),
         };
         Some(Self {
@@ -338,6 +337,28 @@ mod tests {
     use super::*;
     use crate::host::{CommandLine, Response, Update, VERSION};
     use serde_json::json;
+
+    #[test]
+    fn a_local_error_keeps_its_request_identity_and_is_never_replayed() {
+        let mut calls = 0;
+        assert!(
+            Frame::local(23, "invalid", 83, || {
+                calls += 1;
+                Ok(Value::Null)
+            })
+            .is_none()
+        );
+        assert_eq!(calls, 0);
+        let frame = Frame::local(23, "settings", 84, || {
+            calls += 1;
+            Err("unavailable")
+        })
+        .expect("a handler failure must produce a reply");
+        assert_eq!(calls, 1);
+        assert_eq!(frame.id, 23);
+        assert!(frame.data.is_null());
+        assert_eq!(frame.service_reply(), (84, Err("unavailable".into())));
+    }
 
     #[test]
     fn service_pipe_keeps_request_identity_separate_from_push_events() {

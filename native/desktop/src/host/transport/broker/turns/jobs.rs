@@ -80,6 +80,11 @@ impl Local {
                 return Err("session_busy");
             }
             let writer = Writer::open_job(path, session, origin)?;
+            if job.model.is_some_and(|model| {
+                model.starts_with("kettu-provider:") && writer.model.as_deref() != Some(model)
+            }) {
+                return Err("provider_mismatch");
+            }
             if (!job.agent.is_empty() && writer.agent != job.agent)
                 || job.project.is_some_and(|p| Path::new(p) != writer.cwd)
                 || job
@@ -115,7 +120,7 @@ impl Local {
         if job.bot.is_some()
             && (job.project.is_none()
                 || !matches!(
-                    (agent, mode.as_deref()),
+                    (agent.split('~').next().unwrap_or(agent), mode.as_deref()),
                     ("codex", Some("read-only" | "agent-full-access"))
                         | ("opencode", Some("build"))
                         | ("pi", Some("full-access"))
@@ -123,7 +128,7 @@ impl Local {
                         | ("gemini", Some("yolo"))
                 ))
         {
-            return Err("needs_host");
+            return Err("operation_restricted");
         }
         let mut plan = self.plan_turn(
             path,
@@ -151,9 +156,7 @@ impl Local {
                 self.turns.wake.clone(),
                 &mut plan.turn.mcp_servers,
             )?);
-            if !plan.turn.supports() {
-                return Err("needs_host");
-            }
+            plan.turn.validate()?;
         }
         if job.routine.is_some_and(|r| r["allowSubsessions"] == true) {
             let generation = self.turns.next.checked_add(1).ok_or("request_failed")?;
@@ -164,9 +167,7 @@ impl Local {
                 self.turns.wake.clone(),
                 &mut plan.turn.mcp_servers,
             )?);
-            if !plan.turn.supports() {
-                return Err("needs_host");
-            }
+            plan.turn.validate()?;
         }
         plan.job = Some(Progress {
             routine: job.routine.cloned(),
@@ -194,7 +195,7 @@ impl Local {
         } else {
             let mut options = json!({});
             for (key, value) in [
-                ("model", job.model),
+                ("model", plan.turn.model.as_deref()),
                 ("mode", job.mode),
                 ("thought_level", job.effort),
             ] {
@@ -203,14 +204,25 @@ impl Local {
                 }
             }
             let origin = job.origin()?;
-            let session = resume.archives.create_job(path,
-                &json!({"action":"createLocal","agentId":job.agent,"projectPath":job.project,"options":options,"title":job.task.and_then(|v|v["stepName"].as_str()).filter(|s|!s.trim().is_empty())}),
-                &resume.projects, &resume.sessions, origin, now_ms() as u64)?;
+            let mut request = json!({
+                "action":"createLocal", "agentId":job.agent, "projectPath":job.project,
+                "options":options,
+                "title":job.task.and_then(|v|v["stepName"].as_str()).filter(|s|!s.trim().is_empty())
+            });
+            if let Some(provider) = &plan.turn.provider {
+                request["provider"] = provider.selection.clone();
+            }
+            let session = resume.archives.create_job(
+                path,
+                &request,
+                &resume.projects,
+                &resume.sessions,
+                origin,
+                now_ms() as u64,
+            )?;
             let writer = Writer::open_job(path, &session, origin).map_err(committed)?;
             plan.turn.cwd = writer.cwd.clone();
-            if !plan.turn.supports() {
-                return Err("agent_unavailable");
-            }
+            plan.turn.validate().map_err(committed)?;
             (session, writer)
         };
         // No desktop row belongs to the job until a user attaches to its transcript.
