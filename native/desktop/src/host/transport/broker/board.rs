@@ -64,7 +64,6 @@ pub(super) struct State {
     sync: Option<github::Worker>,
 }
 
-#[allow(dead_code)]
 impl State {
     pub(super) fn detach_row(&mut self, row_id: usize) {
         self.watched_by_row.remove(&row_id);
@@ -208,32 +207,6 @@ impl State {
             }
         }
         out
-    }
-
-    pub(super) fn receive_github_reference(
-        &mut self,
-        resume: &Resume,
-        responses: &Sender<Event>,
-        url: &str,
-        found: ReferenceLookup,
-    ) -> ResultOf<()> {
-        let now = now_ms();
-        if let ReferenceLookup::Pull(pr) = &found {
-            self.cache_pr(url.to_owned(), pr.clone(), now);
-        }
-        let projected = board::project_reference_lookup(url, &found);
-        self.cache_ref(url.to_owned(), found, now);
-        self.broadcast_github_update(resume, responses, None, url, &projected)
-    }
-
-    pub(super) fn receive_autofix_changed(
-        &self,
-        resume: &Resume,
-        responses: &Sender<Event>,
-        watch: &board::AutoFixWatch,
-    ) -> ResultOf<()> {
-        let projected = board::project_autofix_watch(watch);
-        self.broadcast_autofix_update(resume, responses, &watch.pr_url, &projected)
     }
 
     fn broadcast_github_update(

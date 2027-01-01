@@ -9,7 +9,6 @@ import {
   isValidStashRef,
   MAX_STASH_MESSAGE_LENGTH,
 } from '@shared/git'
-import { resolveCommitListSummary, resolveStashUntracked } from '@shared/git-counts'
 import { createExec, type Exec } from './exec'
 import { createGitService } from './service'
 import { checkStashMessage, checkStashOid, checkStashRef, parseStashList } from './stash'
@@ -445,17 +444,15 @@ describe('GitService stash operations against real git repositories', () => {
     expect(files).toHaveLength(3)
     expect(status.changes.untracked).toBe(3)
     expect(status.changes.untrackedExact).toBe(true)
-    expect(resolveStashUntracked(status.changes, files, null)).toEqual({
-      hasUntracked: true,
-      exactCount: 3,
-    })
+    expect(files.every((file) => file.status === 'untracked')).toBe(true)
+    expect(files.map((file) => file.path).sort()).toEqual(['new/a.txt', 'new/b.txt', 'new/c.txt'])
 
     const stashed = await service.stashPush(fixture.repo, { includeUntracked: true })
     expect(stashed.status.changes.untracked).toBe(0)
     expect(stashed.status.changes.untrackedExact).toBe(true)
   })
 
-  it('reports consistent ahead commit count (25 vs 15) across push summary when ahead > 20 (#7095)', async () => {
+  it('keeps the full ahead count and push target when recent commits are capped (#7095)', async () => {
     const fixture = await createRepoFixture()
     cleanups.push(() => fixture.cleanup())
 
@@ -476,11 +473,13 @@ describe('GitService stash operations against real git repositories', () => {
     const status15 = await service.status(fixture.repo)
     expect(status15.upstream).toEqual({ name: 'origin/main', ahead: 15, behind: 0 })
     expect(status15.commits).toHaveLength(15)
-    const summary15 = resolveCommitListSummary(status15)
-    expect(summary15.unpushedCount).toBe(15)
-    expect(summary15.pushCount).toBe(15)
-    expect(summary15.hiddenLocalCount).toBe(0)
-    expect(summary15.recentLimitReached).toBe(false)
+    expect(status15.push).toMatchObject({
+      kind: 'remote',
+      remote: 'origin',
+      branch: 'main',
+      setUpstream: false,
+    })
+    expect(status15.commits.every((commit) => !commit.pushed)).toBe(true)
 
     for (let i = 16; i <= 25; i++) {
       await writeFile(path.join(fixture.repo, 'README.md'), `commit ${i}\n`)
@@ -491,11 +490,9 @@ describe('GitService stash operations against real git repositories', () => {
     const status25 = await service.status(fixture.repo)
     expect(status25.upstream).toEqual({ name: 'origin/main', ahead: 25, behind: 0 })
     expect(status25.commits).toHaveLength(GIT_STATUS_COMMIT_LIMIT)
-    const summary25 = resolveCommitListSummary(status25)
-    expect(summary25.unpushedCount).toBe(25)
-    expect(summary25.pushCount).toBe(25)
-    expect(summary25.hiddenLocalCount).toBe(5)
-    expect(summary25.recentLimitReached).toBe(true)
+    expect(status25.push).toEqual(status15.push)
+    expect(status25.commits.every((commit) => !commit.pushed)).toBe(true)
+    expect(status25.upstream!.ahead - status25.commits.length).toBe(5)
   }, 20_000)
 
   it('stashes only the selected file paths while leaving other tracked and untracked changes untouched', async () => {

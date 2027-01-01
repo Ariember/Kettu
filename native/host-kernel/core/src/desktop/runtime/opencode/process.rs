@@ -267,24 +267,6 @@ pub(super) struct ServerProcess {
 
 impl ServerProcess {
     /// Spawns `opencode serve --stdio` directly and waits for its loopback URL JSON line.
-    #[cfg(test)]
-    pub(super) fn spawn(
-        program: &Path,
-        args: &[String],
-        cwd: &Path,
-        timeout: Duration,
-        is_cancelled: &mut dyn FnMut() -> bool,
-    ) -> DriverResult<StartupOutcome> {
-        Self::spawn_with_env(
-            program,
-            args,
-            cwd,
-            &Default::default(),
-            timeout,
-            is_cancelled,
-        )
-    }
-
     pub(super) fn spawn_with_env(
         program: &Path,
         args: &[String],

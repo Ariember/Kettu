@@ -5,6 +5,7 @@ import {
   isEditablePrompt,
   isForkRewindBlockedAt,
   steeredTurnStart,
+  turnsFrom,
   userEditPlacement,
 } from './rewind'
 import type { AgentId, StopReason, ThreadEntry } from './thread'
@@ -203,6 +204,23 @@ describe('Antigravity subagent edit guard (#6243)', () => {
     ])
     expect(canEditAt(afterTakeover, 3, 2, true)).toBe(true)
     expect(canEditAt(afterTakeover, 6, 2, true)).toBe(false)
+  })
+})
+
+describe('turnsFrom', () => {
+  it('excludes steered messages from the number of turns removed by an edit', () => {
+    const entries: ThreadEntry[] = [
+      userEntry('u:0'),
+      { kind: 'user', id: 'u:1', content: [], steered: true },
+      turnEnd('end_turn', 'e:2'),
+      userEntry('u:3'),
+    ]
+    const thread = {
+      order: entries.map((entry) => entry.id),
+      byId: Object.fromEntries(entries.map((entry) => [entry.id, entry])),
+    }
+    expect(turnsFrom(thread, 0)).toBe(2)
+    expect(turnsFrom(thread, 1)).toBe(1)
   })
 })
 

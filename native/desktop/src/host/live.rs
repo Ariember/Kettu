@@ -417,7 +417,7 @@ impl Slot {
         self.is_launching() && self.launching_worktree
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "visual-tests"))]
     pub(crate) fn set_test_launching(&mut self, epoch: u32, worktree: bool) {
         self.begin_creation(epoch);
         self.set_launching_worktree(worktree);

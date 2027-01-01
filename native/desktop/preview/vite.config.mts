@@ -6,7 +6,6 @@ import process from 'node:process'
 import { fileURLToPath, URL } from 'node:url'
 import { defineConfig, type Plugin } from 'vite'
 import { testKernelDefines } from '../../host-kernel/build.mjs'
-import { csstreeInlineData } from '../../../tools/build/csstree-inline-data'
 import { pageRuntime } from '../../../tools/build/page-runtime'
 import { ssh2PureJs } from '../../../tools/build/ssh2-pure-js'
 
@@ -63,7 +62,6 @@ export default defineConfig({
     noElectron(),
     vitestStub(),
     ssh2PureJs(),
-    csstreeInlineData(),
     pageRuntime(resolve(root, 'src/shared/artifact-runtime/runtime.ts')),
   ],
   build: {

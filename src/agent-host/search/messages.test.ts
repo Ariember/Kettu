@@ -15,7 +15,6 @@ import {
   type NativeMessageDiffKernel,
 } from './native-diff'
 import { resolveNativeSearchKernel, type NativeSearchKernel } from './native-search'
-import { snippetOf } from './snippet'
 
 function makeTool(content: ToolContent[], overrides: Partial<ToolEntry> = {}): ToolEntry {
   return {
@@ -232,15 +231,16 @@ describe('search message diff extraction', () => {
 
     const kernel = resolveNativeSearchKernel()
     expect(kernel.foldSearchText('Fix CAFÉ ΣΟΦΟΣ ≠', true)).toBe('fix cafe σοφοσ =')
+    expect(kernel.foldSearchText('τέλος', true)).toBe(kernel.foldSearchText('ΤΕΛΟΣ', true))
     expect(kernel.foldSearchText('I İ Ì', false)).toBe('ı ı ı')
     expect(kernel.matchSearchSpansUtf16('🦊foobar 🦊foo', ['foo', 'foobar'], 10)).toEqual([
       { start: 2, end: 8 },
       { start: 11, end: 14 },
     ])
     const accented = `${'intro '.repeat(12)}Cafe\u0301 target item`
-    expect(snippetOf(accented, kernel.foldSearchText(accented, true), 'cafe')).toContain(
-      'Cafe\u0301 target',
-    )
+    expect(
+      kernel.buildSearchSnippet(accented, kernel.foldSearchText(accented, true), 'cafe', true),
+    ).toContain('Cafe\u0301 target')
   })
 
   it('ignores entries with missing, null, or empty entry IDs', () => {

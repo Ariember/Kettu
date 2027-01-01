@@ -11,7 +11,6 @@ import type { WorktreeRecord } from '../storage'
 import { createWorktreeGit } from './git'
 import { worktreeHeld, worktreeUnsettled } from './held-work'
 import { oldGit } from './old-git-fixture'
-import { upstreamRef } from './upstream'
 
 const ENV = {
   ...process.env,
@@ -53,6 +52,22 @@ afterEach(async () => {
 
 const newGit = (exec: Exec): Exec => exec
 const real = createExec(() => ENV).exec
+
+function worktrees(exec: Exec = real) {
+  return createWorktreeGit({
+    exec,
+    platform: process.platform as Platform,
+    homeDir: path.join(dir, 'home'),
+  })
+}
+
+const request = (base = 'main') => ({
+  projectPath: project,
+  text: 'work',
+  root: null,
+  base,
+  template: '{slug}',
+})
 
 /** Puts the worktree in a state. */
 type Setup = (record: WorktreeRecord) => Promise<void>
@@ -151,22 +166,9 @@ describe.each([
   ['git that ends with 1', newGit],
   ['git that ends with 128', oldGit],
 ])('what a worktree holds, %s', { timeout: 60_000 }, (_git, wrap) => {
-  const worktrees = () =>
-    createWorktreeGit({
-      exec: wrap(real),
-      platform: process.platform as Platform,
-      homeDir: path.join(dir, 'home'),
-    })
-
   async function check(base: string, setup: Setup, held: Held, unsettled: Held): Promise<void> {
-    const at = worktrees()
-    const record = await at.create({
-      projectPath: project,
-      text: 'work',
-      root: null,
-      base,
-      template: '{slug}',
-    })
+    const at = worktrees(wrap(real))
+    const record = await at.create(request(base))
     await setup(record)
     const state = await at.inspect(project, record)
     expect([worktreeHeld(state), worktreeUnsettled(state)]).toEqual([held, unsettled])
@@ -225,27 +227,15 @@ describe.each([
       git(at, 'push', '-q', 'origin', 'HEAD:next')
       git(at, 'checkout', '-q', 'work')
     }
-    const at = worktrees()
-    const record = await at.create({
-      projectPath: project,
-      text: 'work',
-      root: null,
-      base: 'main',
-      template: '{slug}',
-    })
+    const at = worktrees(wrap(real))
+    const record = await at.create(request())
     await setup(record)
     expect(worktreeUnsettled(await at.inspect(project, record))).toBeNull()
   })
 
   it('reports a broken repository, and removes nothing', async () => {
-    const at = worktrees()
-    const record = await at.create({
-      projectPath: project,
-      text: 'work',
-      root: null,
-      base: 'main',
-      template: '{slug}',
-    })
+    const at = worktrees(wrap(real))
+    const record = await at.create(request())
     const expected = await at.inspect(project, record)
     await writeFile(path.join(project, '.git', 'config'), '[broken\n')
     await expect(at.inspect(project, record)).rejects.toThrow()
@@ -257,26 +247,24 @@ describe.each([
 })
 
 describe('the upstream of a base', { timeout: 60_000 }, () => {
-  const upstream = (base: string, exec: Exec = real) =>
-    upstreamRef(
-      (args) => exec('git', args, { cwd: project, timeoutMs: 30_000 }),
-      base,
-      (label) => new Error(label),
-    )
-
-  it('is that of the very branch, however it is named', async () => {
+  it('counts work as merged only for a base tracking the exact branch', async () => {
+    const at = worktrees()
+    const record = await at.create(request())
     git(project, 'push', '-q', 'origin', 'main')
+    await commit(record.path, 'work.txt')
+    git(record.path, 'push', '-q', 'origin', 'HEAD:tracked')
+    const merged = async (base: string) => (await at.inspect(project, { ...record, base })).merged
     const track = (branch: string): void => {
       git(project, 'update-ref', `refs/heads/${branch}`, 'main')
       git(project, 'config', `branch.${branch}.remote`, 'origin')
-      git(project, 'config', `branch.${branch}.merge`, 'refs/heads/main')
+      git(project, 'config', `branch.${branch}.merge`, 'refs/heads/tracked')
     }
     for (const branch of ['release/next', '-dash', 'a]b', 'x{y}', 'at@home']) {
       track(branch)
-      expect(await upstream(branch)).toBe('refs/remotes/origin/main')
+      expect(await merged(branch), branch).toBe(true)
     }
     for (const base of ['release', 'release/', 'release/*', 'release/nex[t]', 'dash', '[a]', '*']) {
-      expect(await upstream(base)).toBeNull()
+      expect(await merged(base), base).toBe(false)
     }
     git(project, 'tag', 'plain')
     for (const base of [
@@ -286,21 +274,24 @@ describe('the upstream of a base', { timeout: 60_000 }, () => {
       'nowhere',
       git(project, 'rev-parse', '@'),
     ]) {
-      expect(await upstream(base)).toBeNull()
+      expect(await merged(base), base).toBe(false)
     }
     git(project, 'checkout', '-q', 'release/next')
-    expect(await upstream('HEAD')).toBe('refs/remotes/origin/main')
+    expect(await merged('HEAD')).toBe(true)
     git(project, 'checkout', '-q', '--detach')
-    expect(await upstream('HEAD')).toBeNull()
+    expect(await merged('HEAD')).toBe(false)
   })
 
   it('is an error when git fails', async () => {
-    const broken: Exec = async (file, args, options) => ({
-      ...(await real(file, args, options)),
-      code: 128,
-      stdout: '',
-    })
-    await expect(upstream('main', broken)).rejects.toThrow('git for-each-ref')
-    await expect(upstream('HEAD', broken)).rejects.toThrow('git symbolic-ref')
+    const record = await worktrees().create(request())
+    const broken: Exec = async (file, args, options) => {
+      if (args[0] !== 'for-each-ref' && args[0] !== 'symbolic-ref') return real(file, args, options)
+      return { code: 128, stdout: '', stderr: 'fatal: broken ref', failure: null, message: '' }
+    }
+    const at = worktrees(broken)
+    await expect(at.inspect(project, record)).rejects.toThrow('git for-each-ref')
+    await expect(at.inspect(project, { ...record, base: 'HEAD' })).rejects.toThrow(
+      'git symbolic-ref',
+    )
   })
 })

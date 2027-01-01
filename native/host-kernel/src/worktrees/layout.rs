@@ -110,8 +110,7 @@ pub(crate) fn base_ref_problem(name: &str) -> Option<&'static str> {
     None
 }
 
-/// Matches `nameWithSuffix` in `src/agent-host/worktrees/names.ts`:
-/// `name-suffix`, trimming the end of `name` when adding `-{suffix}` would exceed `MAX_BRANCH_LENGTH`.
+/// Trim the name to keep the suffixed branch within the UTF-16 length limit.
 pub(crate) fn name_with_suffix(name: &str, suffix: &str) -> String {
     let max_kept = MAX_BRANCH_LENGTH.saturating_sub(utf16_len(suffix) + 1);
     let mut kept_end = 0usize;
@@ -128,8 +127,6 @@ pub(crate) fn name_with_suffix(name: &str, suffix: &str) -> String {
     format!("{kept}-{suffix}")
 }
 
-/// Matches `BRANCH_MADE_MEANWHILE_RE` in `src/agent-host/worktrees/git.ts`:
-/// `/a branch named .* already exists|cannot lock ref .*(?:File exists|reference already exists)/i`.
 pub(crate) fn is_branch_made_meanwhile(stderr: &str) -> bool {
     for raw_line in stderr.split('\n') {
         let lower = raw_line
@@ -151,8 +148,6 @@ pub(crate) fn is_branch_made_meanwhile(stderr: &str) -> bool {
     false
 }
 
-/// Matches `UNREADABLE_RECORD_RE` in `src/agent-host/worktrees/git.ts`:
-/// `/failed to read '?(?:[^\r\n]*[\\/])?worktrees[\\/]([^\\/\r\n]+)[\\/]commondir/i`.
 pub(crate) fn extract_unreadable_worktree_id(stderr: &str) -> Option<String> {
     for raw_line in stderr.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
@@ -221,7 +216,7 @@ fn sanitize_prefix(value: &str, max_len: usize, is_windows: bool) -> String {
     cut.trim_matches(['.', '-']).to_owned()
 }
 
-/// Matches `folderNameFor` in `src/agent-host/worktrees/names.ts`.
+/// The hash keeps branches with the same sanitized prefix in separate folders.
 pub(crate) fn folder_name_for(branch: &str, is_windows: bool) -> String {
     let hash = sha256_hex_prefix8(branch);
     let prefix = sanitize_prefix(branch, MAX_FOLDER_PREFIX, is_windows);
@@ -232,7 +227,6 @@ pub(crate) fn folder_name_for(branch: &str, is_windows: bool) -> String {
     }
 }
 
-/// Matches `taskFolderNameFor` in `src/agent-host/worktrees/task-folder.ts`.
 pub(crate) fn task_folder_name_for(project_name: &str, branch: &str, is_windows: bool) -> String {
     let branch_part = folder_name_for(branch, is_windows);
     let project_part = sanitize_prefix(project_name, MAX_PROJECT_PREFIX, is_windows);
@@ -243,7 +237,7 @@ pub(crate) fn task_folder_name_for(project_name: &str, branch: &str, is_windows:
     }
 }
 
-/// Matches `fold` for refs and unique flat names (`darwin` and `win32` fold to lowercase).
+/// Fold refs and flat folder names on Windows and macOS.
 pub(crate) fn fold_ref(value: &str, platform: PlatformKind) -> String {
     if platform.is_case_insensitive_fs() {
         value.to_lowercase()
@@ -1051,6 +1045,27 @@ mod tests {
     }
 
     #[test]
+    fn common_ancestor_preserves_spelling_and_respects_drive_boundaries() {
+        assert_eq!(
+            lowest_common_ancestor(
+                &["/work/ws/a".into(), "/work/ws/b".into(), "/work/ws".into()],
+                false
+            )
+            .as_deref(),
+            Some("/work/ws")
+        );
+        assert_eq!(
+            lowest_common_ancestor(&[r"C:\Work\App".into(), r"c:\work\Sibling".into()], true)
+                .as_deref(),
+            Some(r"C:\Work")
+        );
+        assert_eq!(
+            lowest_common_ancestor(&[r"C:\Work\App".into(), r"D:\Extra\Lib".into()], true),
+            None
+        );
+    }
+
+    #[test]
     fn computes_relative_and_cross_drive_flat_layouts() {
         let posix = compute_task_folder_layout(
             "/wt/ws-feat",
@@ -1064,6 +1079,19 @@ mod tests {
         assert_eq!(posix.cwd, "/wt/ws-feat");
         assert_eq!(posix.repositories[0].path, "/wt/ws-feat/a");
         assert_eq!(posix.repositories[1].path, "/wt/ws-feat/packages/b");
+
+        let siblings = compute_task_folder_layout(
+            "/wt/app-feat",
+            "/work/app",
+            "/work/app",
+            &["/work/app".into(), "/work/sibling".into()],
+            PlatformKind::Linux,
+        )
+        .unwrap();
+        assert_eq!(siblings.project_root, "/wt/app-feat/app");
+        assert_eq!(siblings.cwd, siblings.project_root);
+        assert_eq!(siblings.repositories[0].path, siblings.project_root);
+        assert_eq!(siblings.repositories[1].path, "/wt/app-feat/sibling");
 
         let flat = compute_task_folder_layout(
             "C:\\wt\\ws-feat",
@@ -1079,6 +1107,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(flat.project_root, "C:\\wt\\ws-feat\\app");
+        assert_eq!(flat.cwd, flat.project_root);
         assert_eq!(flat.repositories[0].path, "C:\\wt\\ws-feat\\app");
         assert_eq!(flat.repositories[1].path, "C:\\wt\\ws-feat\\app\\nested");
         assert_eq!(flat.repositories[2].path, "C:\\wt\\ws-feat\\app-2");
@@ -1101,6 +1130,44 @@ mod tests {
         assert_eq!(deepest[0], "/wt/super/libs/sub-b");
         assert_eq!(deepest[1], "/wt/super/sub-a");
         assert_eq!(deepest[2], "/wt/super");
+    }
+
+    #[test]
+    fn explicit_and_configured_selections_override_the_eight_repository_limit() {
+        let repos: Vec<_> = (1..=9).map(|i| format!("/ws/r{i}")).collect();
+        let select = |available: &[String],
+                      requested: Option<&[String]>,
+                      setting: Option<&DefaultRepositoriesSetting>| {
+            select_worktree_repositories(
+                available,
+                requested,
+                setting,
+                false,
+                WORKTREE_DEFAULT_REPO_LIMIT,
+            )
+        };
+        assert_eq!(
+            select(&repos[..8], None, None),
+            SelectRepositoriesResult::Ok(repos[..8].to_vec())
+        );
+        assert_eq!(
+            select(&repos, None, None),
+            SelectRepositoriesResult::TooMany
+        );
+        let all = DefaultRepositoriesSetting::All("all".into());
+        assert_eq!(
+            select(&repos, None, Some(&all)),
+            SelectRepositoriesResult::Ok(repos.clone())
+        );
+        let picks = ["/ws/r2".into(), "/ws/r5".into()];
+        assert_eq!(
+            select(&repos, Some(&picks), Some(&all)),
+            SelectRepositoriesResult::Ok(picks.to_vec())
+        );
+        assert_eq!(
+            select(&repos, Some(&["/ws/unknown".into()]), None),
+            SelectRepositoriesResult::Invalid("/ws/unknown".into())
+        );
     }
 
     #[test]
@@ -1141,14 +1208,28 @@ mod tests {
         assert_eq!(
             resolve_requested_repositories(
                 &available,
-                &["kettu".into(), "api".into()],
+                &[
+                    "kettu".into(),
+                    "api".into(),
+                    "/work/Projects/packages/web".into()
+                ],
                 "/work/Projects",
                 false
             ),
             ResolveRequestedResult::Ok(vec![
                 "/work/Projects/kettu".into(),
                 "/work/Projects/services/api".into(),
+                "/work/Projects/packages/web".into(),
             ])
+        );
+        assert_eq!(
+            resolve_requested_repositories(
+                &available,
+                &["missing".into()],
+                "/work/Projects",
+                false
+            ),
+            ResolveRequestedResult::Invalid("missing".into())
         );
         assert_eq!(
             resolve_requested_repositories(&available, &["web".into()], "/work/Projects", false),

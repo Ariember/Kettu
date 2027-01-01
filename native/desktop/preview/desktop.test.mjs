@@ -71,6 +71,11 @@ test(
         assert.ok(!staticChunks(entry).has(shared), entry.fileName)
       }
       const loaded = [...startup].flatMap((chunk) => Object.keys(chunk.modules))
+      assert.ok(
+        ![...chunks.values()].some((chunk) =>
+          Object.keys(chunk.modules).some((id) => id.endsWith('/preview/live-rd.ts')),
+        ),
+      )
       const deferred = [
         'artifacts',
         'bots',
@@ -82,7 +87,6 @@ test(
         'market',
         'options',
         'providers',
-        'rd',
         'remote-runtime',
         'remote-terminal',
         'remote-workspace',

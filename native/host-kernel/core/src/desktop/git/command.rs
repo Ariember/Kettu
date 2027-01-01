@@ -1787,7 +1787,8 @@ mod tests {
         let preview = super::super::diff::diff(&repo, &status["files"][0]).expect("desktop diff");
         assert_eq!(preview["kind"], "text");
         assert_eq!(preview["rows"][1][2], "hello from the desktop");
-        let branch = super::super::workspace::branches(&repo).expect("desktop branches");
+        let branch =
+            super::super::workspace::branches_for_profile(&repo, None).expect("desktop branches");
         assert_eq!(branch["branches"][0]["name"], "main");
         fs::write(repo.join("hello.txt"), "hello world\n").unwrap();
         let marker = tmp.0.join("pwned.txt");

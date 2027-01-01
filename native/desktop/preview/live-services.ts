@@ -146,7 +146,6 @@ export interface ServiceContext extends Bindings {
   cloud(): boolean
   marketplaceCatalog?(): boolean
   emit(id: number, data: unknown): void
-  emitBinary?(id: 0, data: unknown, payload: Uint8Array): void
 }
 
 export interface Service {
@@ -998,7 +997,7 @@ export class LiveServices {
     // state. OAuth cancellation must be able to pass an outstanding login,
     // remote child-window start/cancel must stay independent, long-running host
     // reconnects use their own lane so pairing and control stay responsive
-    // while hosts/rd state transitions remain ordered, and agent install/update
+    // while host state transitions remain ordered, and agent install/update
     // tasks use their own serial lane on settings.
     const ownAction =
       data !== null &&

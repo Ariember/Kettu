@@ -21,7 +21,6 @@ import {
   ReleaseNotesCache,
   type CachedReleaseNotesEntry,
 } from '../../../src/host-services/release-notes-cache'
-import { GitHubRateLimit } from '../../../src/host-services/release-notes-range'
 import { checkStore } from './live-account'
 import type { LiveSettings } from './live-settings'
 import { PreviewError } from './protocol'
@@ -29,6 +28,19 @@ import { PreviewError } from './protocol'
 const FRESH_MS = 15 * 60 * 1_000
 const MAX_RESPONSE = 2 * 1024 * 1024
 const MAX_CACHE = 24 * 1024 * 1024
+const RATE_LIMIT_DEFAULT_MS = 60_000
+const RATE_LIMIT_MAX_MS = 60 * 60 * 1000
+
+function rateLimitUntil(response: Response): number {
+  const now = Date.now()
+  const retryAfter = Number(response.headers.get('retry-after') ?? Number.NaN) * 1000
+  const reset =
+    response.headers.get('x-ratelimit-remaining') === '0'
+      ? Number(response.headers.get('x-ratelimit-reset') ?? Number.NaN) * 1000 - now
+      : Number.NaN
+  const wait = [retryAfter, reset].find((ms) => Number.isFinite(ms) && ms > 0)
+  return now + Math.min(wait ?? RATE_LIMIT_DEFAULT_MS, RATE_LIMIT_MAX_MS)
+}
 
 function display(value: string | null) {
   if (!value) return null
@@ -124,7 +136,7 @@ export class InstalledReleaseNotes {
   private readonly file: string
   private readonly cache: ReleaseNotesCache
   private readonly fetch: Fetch
-  private readonly rateLimit = new GitHubRateLimit(() => Date.now())
+  private rateLimitedUntil = 0
   private controller?: AbortController
   private closed = false
 
@@ -188,7 +200,7 @@ export class InstalledReleaseNotes {
       if (cached?.etag && !data.refresh) headers.set('If-None-Match', cached.etag)
       let entry: CachedReleaseNotesEntry
       try {
-        if (this.rateLimit.active() !== null) {
+        if (Date.now() < this.rateLimitedUntil) {
           throw new PreviewError('request_failed')
         }
         const response = await this.fetch(releaseApiUrl(version), {
@@ -204,7 +216,7 @@ export class InstalledReleaseNotes {
             (response.headers.get('x-ratelimit-remaining') === '0' ||
               response.headers.has('retry-after')))
         ) {
-          this.rateLimit.note(response)
+          this.rateLimitedUntil = rateLimitUntil(response)
         }
         if (response.status === 304 && cached && headers.has('If-None-Match'))
           entry = { ...cached, updatedAt: Date.now() }

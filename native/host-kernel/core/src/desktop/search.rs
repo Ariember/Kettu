@@ -24,7 +24,6 @@
 mod archives;
 mod extract;
 mod fallback;
-mod fold;
 mod global;
 mod index;
 pub(super) use index::rebuild_owned_profile;
@@ -46,6 +45,7 @@ use std::sync::atomic::AtomicBool;
 use serde_json::{Map, Value};
 
 use crate::desktop::profile::ProfileLock;
+use crate::search::fold;
 
 pub use archives::ArchiveGrant;
 use archives::ArchiveSearchState;

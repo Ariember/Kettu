@@ -23,15 +23,10 @@ import type { WorktreeGit } from './api'
 import { createWorktreeGit } from './git'
 import { WorktreeManager } from './manager'
 import {
-  computeTaskFolderLayout,
   countContainerExtraFiles,
   formatTooManyReposMessage,
   isLightweightAgentConfigDir,
-  lowestCommonAncestor,
   removeContainerSafely,
-  resolveAddedRepositoryPath,
-  resolveRequestedRepositories,
-  selectWorktreeRepositories,
   sharePlainProjectEntries,
   validateTargetWorktreeRepositories,
 } from './task-folder'
@@ -70,136 +65,6 @@ async function exists(target: string): Promise<boolean> {
     () => false,
   )
 }
-
-describe('task-folder layout helpers', () => {
-  it('computes lowest common ancestor on POSIX and Windows, returning null across drives', () => {
-    expect(lowestCommonAncestor(['/work/ws/a', '/work/ws/b', '/work/ws'], 'darwin')).toBe(
-      '/work/ws',
-    )
-    expect(lowestCommonAncestor(['/work/app', '/work/sibling'], 'linux')).toBe('/work')
-    expect(lowestCommonAncestor(['C:\\Work\\App', 'c:\\work\\Sibling'], 'win32')).toBe('C:\\Work')
-    expect(lowestCommonAncestor(['C:\\Work\\App', 'D:\\Extra\\Lib'], 'win32')).toBeNull()
-  })
-
-  it('mirrors relative directory layout when a common root exists', () => {
-    const plainLayout = computeTaskFolderLayout({
-      containerRoot: '/wt/ws-feat',
-      projectRoot: '/work/ws',
-      sessionCwd: '/work/ws',
-      repositories: ['/work/ws/a', '/work/ws/packages/b'],
-      platform: 'darwin',
-    })
-    expect(plainLayout).toEqual({
-      mode: 'relative',
-      commonRoot: '/work/ws',
-      containerRoot: '/wt/ws-feat',
-      projectRoot: '/wt/ws-feat',
-      cwd: '/wt/ws-feat',
-      repositories: [
-        { repo: '/work/ws/a', path: '/wt/ws-feat/a' },
-        { repo: '/work/ws/packages/b', path: '/wt/ws-feat/packages/b' },
-      ],
-    })
-
-    const siblingLayout = computeTaskFolderLayout({
-      containerRoot: '/wt/app-feat',
-      projectRoot: '/work/app',
-      sessionCwd: '/work/app',
-      repositories: ['/work/app', '/work/sibling'],
-      platform: 'linux',
-    })
-    expect(siblingLayout).toEqual({
-      mode: 'relative',
-      commonRoot: '/work',
-      containerRoot: '/wt/app-feat',
-      projectRoot: '/wt/app-feat/app',
-      cwd: '/wt/app-feat/app',
-      repositories: [
-        { repo: '/work/app', path: '/wt/app-feat/app' },
-        { repo: '/work/sibling', path: '/wt/app-feat/sibling' },
-      ],
-    })
-  })
-
-  it('falls back to deduplicated flat basenames across Windows drives while keeping nested sub-repos', () => {
-    const layout = computeTaskFolderLayout({
-      containerRoot: 'C:\\wt\\ws-feat',
-      projectRoot: 'C:\\work\\app',
-      sessionCwd: 'C:\\work\\app',
-      repositories: ['C:\\work\\app', 'C:\\work\\app\\nested', 'D:\\other\\app', 'E:\\more\\APP'],
-      platform: 'win32',
-    })
-    expect(layout.mode).toBe('flat')
-    expect(layout.commonRoot).toBeNull()
-    expect(layout.projectRoot).toBe('C:\\wt\\ws-feat\\app')
-    expect(layout.cwd).toBe('C:\\wt\\ws-feat\\app')
-    expect(layout.repositories).toEqual([
-      { repo: 'C:\\work\\app', path: 'C:\\wt\\ws-feat\\app' },
-      { repo: 'C:\\work\\app\\nested', path: 'C:\\wt\\ws-feat\\app\\nested' },
-      { repo: 'D:\\other\\app', path: 'C:\\wt\\ws-feat\\app-2' },
-      { repo: 'E:\\more\\APP', path: 'C:\\wt\\ws-feat\\APP-3' },
-    ])
-  })
-
-  it('resolves runtime-added repository paths inside the container', () => {
-    expect(
-      resolveAddedRepositoryPath({
-        containerRoot: '/wt/ws-feat',
-        projectRoot: '/work/ws',
-        sessionCwd: '/work/ws',
-        existingCwd: '/wt/ws-feat',
-        existingRepos: [{ repo: '/work/ws/a', path: '/wt/ws-feat/a' }],
-        newRepo: '/work/ws/packages/c',
-        platform: 'darwin',
-      }),
-    ).toBe('/wt/ws-feat/packages/c')
-
-    expect(
-      resolveAddedRepositoryPath({
-        containerRoot: '/wt/ws-feat',
-        projectRoot: '/work/ws',
-        sessionCwd: '/work/ws',
-        existingCwd: '/wt/ws-feat',
-        existingRepos: [{ repo: '/work/ws/a', path: '/wt/ws-feat/a' }],
-        newRepo: '/external/a',
-        platform: 'darwin',
-      }),
-    ).toBe('/wt/ws-feat/a-2')
-  })
-
-  it('enforces the <= 8 default selection rule and respects settings and explicit picks', () => {
-    const eight = Array.from({ length: 8 }, (_, i) => `/ws/r${i + 1}`)
-    const nine = [...eight, '/ws/r9']
-    expect(selectWorktreeRepositories({ available: eight, platform: 'darwin' })).toEqual({
-      ok: true,
-      selected: eight,
-    })
-    expect(selectWorktreeRepositories({ available: nine, platform: 'darwin' })).toEqual({
-      ok: false,
-      reason: 'too_many',
-    })
-    expect(
-      selectWorktreeRepositories({ available: nine, setting: 'all', platform: 'darwin' }),
-    ).toEqual({
-      ok: true,
-      selected: nine,
-    })
-    expect(
-      selectWorktreeRepositories({
-        available: nine,
-        requested: ['/ws/r2', '/ws/r5'],
-        platform: 'darwin',
-      }),
-    ).toEqual({ ok: true, selected: ['/ws/r2', '/ws/r5'] })
-    expect(
-      selectWorktreeRepositories({
-        available: eight,
-        requested: ['/ws/unknown'],
-        platform: 'darwin',
-      }),
-    ).toEqual({ ok: false, reason: 'invalid', invalidPath: '/ws/unknown' })
-  })
-})
 
 describe('multi-repository task-folder worktrees', () => {
   const runner = createExec(() => ({ ...process.env, ...ENV }))
@@ -918,59 +783,6 @@ describe('multi-repository task-folder worktrees', () => {
     ).rejects.toMatchObject({ code: 'EBUSY' })
     expect(exhausted).toBe(3)
     await rm(root, { recursive: true, force: true })
-  })
-
-  it('resolveRequestedRepositories 支持绝对路径、相对路径与唯一目录名，并拦截重名歧义 (#4476)', () => {
-    const projectRoot = '/work/Projects'
-    const available = [
-      '/work/Projects/kettu',
-      '/work/Projects/services/api',
-      '/work/Projects/packages/web',
-      '/work/Projects/legacy/web',
-    ]
-
-    expect(
-      resolveRequestedRepositories({
-        available,
-        requested: ['kettu', 'api', '/work/Projects/packages/web'],
-        projectRoot,
-        platform: 'darwin',
-      }),
-    ).toEqual({
-      ok: true,
-      resolved: [
-        '/work/Projects/kettu',
-        '/work/Projects/services/api',
-        '/work/Projects/packages/web',
-      ],
-    })
-
-    expect(
-      resolveRequestedRepositories({
-        available,
-        requested: ['web'],
-        projectRoot,
-        platform: 'darwin',
-      }),
-    ).toEqual({
-      ok: false,
-      reason: 'ambiguous',
-      input: 'web',
-      candidates: ['legacy/web', 'packages/web'],
-    })
-
-    expect(
-      resolveRequestedRepositories({
-        available,
-        requested: ['missing'],
-        projectRoot,
-        platform: 'darwin',
-      }),
-    ).toEqual({
-      ok: false,
-      reason: 'invalid',
-      input: 'missing',
-    })
   })
 
   it('WorktreeManager.createDefault 在 >8 个子仓库时前置短路并给出可选列表与指引，传 repositories 时直达目标子仓库 (#4476)', async () => {

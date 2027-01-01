@@ -1519,7 +1519,6 @@ fn kimi_minimax_goose_and_hermes_scan_incrementally_and_reimport() {
         let cursors = load_cursors(profile.path());
         let (_, _, state) = &cursors[hermes_db.to_str().unwrap()];
         let cursor = super::super::db::FileCursor {
-            id: hermes_db.to_string_lossy().into_owned(),
             agent_id: "hermes".to_owned(),
             size: 0,
             mtime_ns: 0,

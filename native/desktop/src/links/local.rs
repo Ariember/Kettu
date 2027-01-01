@@ -23,7 +23,6 @@ pub(crate) struct ResolvedWorkspaceFile {
     pub(crate) line: Option<u32>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ResolvedAgentFile {
     pub(crate) absolute_path: String,
@@ -31,36 +30,18 @@ pub(crate) struct ResolvedAgentFile {
     pub(crate) line: Option<u32>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OutsideTarget {
     pub(crate) path: String,
     pub(crate) line: Option<u32>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum LinkResolution {
     InWorkspace(ResolvedWorkspaceFile),
     InAgentFolder(ResolvedAgentFile),
     OutsideCandidate(OutsideTarget),
     Rejected(RejectReason),
-}
-
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LinkClickTarget {
-    FilesPane,
-    DefaultApp,
-}
-
-#[allow(dead_code)]
-pub(crate) fn file_link_click_target(local_available: bool, mod_key: bool) -> LinkClickTarget {
-    if local_available && mod_key {
-        LinkClickTarget::DefaultApp
-    } else {
-        LinkClickTarget::FilesPane
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -465,14 +446,6 @@ pub(crate) fn is_explicit_code_file_path(raw: &str) -> bool {
     parse_explicit_code_file(raw).is_some()
 }
 
-#[allow(dead_code)]
-pub(crate) fn resolve_in_workspace(
-    target: &LocalTarget,
-    workspace_root: &str,
-) -> Result<ResolvedWorkspaceFile, RejectReason> {
-    resolve_in_workspace_for(target, workspace_root, cfg!(windows))
-}
-
 fn resolve_in_workspace_for(
     target: &LocalTarget,
     workspace_root: &str,
@@ -523,15 +496,6 @@ fn resolve_in_workspace_for(
 
 /// Resolves an absolute or `file://` target inside a session agent's own read-only folder
 /// (for example `~/.gemini/antigravity-cli/brain/<sessionId>`). Never traverses out of it.
-#[allow(dead_code)]
-pub(crate) fn resolve_agent_file(
-    target: &LocalTarget,
-    agent_folder: &str,
-) -> Option<ResolvedAgentFile> {
-    resolve_agent_file_for(target, agent_folder, cfg!(windows))
-}
-
-#[allow(dead_code)]
 fn resolve_agent_file_for(
     target: &LocalTarget,
     agent_folder: &str,
@@ -574,7 +538,6 @@ fn resolve_agent_file_for(
 
 /// Extracts an outside-project path candidate (`/...`, `C:/...`, `~/...`, `file:///...`)
 /// suitable for host `files.statOutside` probing, while rejecting UNC/device/traversal/control paths.
-#[allow(dead_code)]
 pub(crate) fn parse_outside_target(raw: &str) -> Option<OutsideTarget> {
     if has_unsafe_chars(raw) {
         return None;
@@ -653,7 +616,6 @@ pub(crate) fn parse_outside_target(raw: &str) -> Option<OutsideTarget> {
 
 /// Classifies a local reference against the workspace root, the optional session agent folder,
 /// and validated outside-project candidates.
-#[allow(dead_code)]
 pub(crate) fn resolve_link_scope(
     raw: &str,
     workspace_root: &str,
@@ -662,7 +624,6 @@ pub(crate) fn resolve_link_scope(
     resolve_link_scope_for(raw, workspace_root, agent_folder, cfg!(windows))
 }
 
-#[allow(dead_code)]
 fn resolve_link_scope_for(
     raw: &str,
     workspace_root: &str,
@@ -884,6 +845,13 @@ mod tests {
 
     #[test]
     fn resolves_agent_folder_and_outside_candidates_safely() {
+        assert_eq!(
+            resolve_link_scope("src/main.rs:8", "/work/repo", None),
+            LinkResolution::InWorkspace(ResolvedWorkspaceFile {
+                relative_path: "src/main.rs".into(),
+                line: Some(8),
+            })
+        );
         let brain_posix = "/Users/dev/.gemini/antigravity-cli/brain/sess-1";
         assert_eq!(
             resolve_link_scope_for(
@@ -954,17 +922,5 @@ mod tests {
                 );
             }
         }
-        assert_eq!(
-            file_link_click_target(true, false),
-            LinkClickTarget::FilesPane
-        );
-        assert_eq!(
-            file_link_click_target(true, true),
-            LinkClickTarget::DefaultApp
-        );
-        assert_eq!(
-            file_link_click_target(false, true),
-            LinkClickTarget::FilesPane
-        );
     }
 }

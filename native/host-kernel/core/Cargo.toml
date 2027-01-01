@@ -22,7 +22,7 @@ desktop = [
     "dep:tokio-tungstenite", "dep:rustls", "dep:webpki-roots",
     "remote", "dep:notify", "dep:encoding_rs", "dep:getrandom", "dep:jiff",
     "dep:ring", "dep:quick-xml", "dep:reqwest", "dep:rusqlite", "dep:russh", "dep:regex", "dep:tempfile",
-    "dep:snow", "dep:time", "dep:toml", "dep:unicode-normalization", "dep:zip", "dep:zstd",
+    "dep:snow", "dep:time", "dep:toml", "dep:zip", "dep:zstd",
 ]
 
 [dependencies]
@@ -47,7 +47,7 @@ notify = { version = "9", optional = true }
 regex = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-unicode-normalization = { version = "0.1.25", optional = true }
+unicode-normalization = "0.1.25"
 unicode-segmentation = "1"
 unicode-width = "0.2"
 sha2 = { version = "0.10", optional = true }

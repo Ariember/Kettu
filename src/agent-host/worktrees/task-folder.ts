@@ -1,13 +1,11 @@
-// Multi-repository task-folder layout, repository selection, non-repo entry sharing,
-// and safe container cleanup for worktree sessions.
+// Worktree repository requirements, shared project entries and safe container cleanup.
 
 import path from 'node:path'
 import { WORKTREE_DEFAULT_REPO_LIMIT } from '@shared/git'
 import type { HostTargetProject } from '@shared/host-dispatch'
 import type { Platform } from '@shared/platform'
-import { folderName, isInside, pathKey, samePath } from '../paths'
-import { AGENT_DIR_MAX_BYTES, AGENT_DIR_MAX_FILES, type AgentDirCopy } from './agent-copies'
-import { insideRoot } from './names'
+import { folderName, isInside, samePath } from '../paths'
+import type { AgentDirCopy } from './agent-copies'
 import {
   nativeCountContainerExtraFiles,
   nativeErrnoError,
@@ -24,318 +22,7 @@ function foldSegment(segment: string, platform: Platform): string {
   return platform === 'win32' ? segment.toLowerCase() : segment
 }
 
-function splitPath(value: string, platform: Platform): { root: string; segments: string[] } {
-  const p = api(platform)
-  const resolved = p.resolve(value)
-  const parsed = p.parse(resolved)
-  const rest = resolved.slice(parsed.root.length)
-  const sep = platform === 'win32' ? /[\\/]+/ : /\/+/
-  const segments = rest.split(sep).filter(Boolean)
-  return { root: parsed.root, segments }
-}
-
-/**
- * Finds the lowest common ancestor directory of `paths`, or `null` when paths have no common root
- * (for example, different drive letters or UNC shares on Windows).
- */
-export function lowestCommonAncestor(paths: readonly string[], platform: Platform): string | null {
-  if (paths.length === 0) return null
-  const p = api(platform)
-  const split = paths.map((value) => splitPath(value, platform))
-  const first = split[0]!
-  const firstRootKey = foldSegment(first.root, platform)
-  if (!first.root) return null
-  for (let i = 1; i < split.length; i++) {
-    if (foldSegment(split[i]!.root, platform) !== firstRootKey) return null
-  }
-  const common: string[] = []
-  const minLen = Math.min(...split.map((item) => item.segments.length))
-  for (let idx = 0; idx < minLen; idx++) {
-    const candidate = first.segments[idx]!
-    const key = foldSegment(candidate, platform)
-    if (split.every((item) => foldSegment(item.segments[idx]!, platform) === key)) {
-      common.push(candidate)
-    } else {
-      break
-    }
-  }
-  return common.length === 0 ? first.root : p.join(first.root, ...common)
-}
-
-export interface TaskFolderLayoutInput {
-  containerRoot: string
-  projectRoot: string
-  sessionCwd: string
-  repositories: readonly string[]
-  platform: Platform
-}
-
-export interface TaskFolderLayout {
-  mode: 'relative' | 'flat'
-  commonRoot: string | null
-  containerRoot: string
-  projectRoot: string
-  cwd: string
-  repositories: { repo: string; path: string }[]
-}
-
-function uniqueFlatName(desired: string, used: Set<string>, platform: Platform): string {
-  const base = desired.replace(/[\\/]+/g, '-').trim() || 'repo'
-  const fold = (value: string): string =>
-    platform === 'win32' || platform === 'darwin' ? value.toLowerCase() : value
-  for (let n = 1; ; n++) {
-    const candidate = n === 1 ? base : `${base}-${n}`
-    const key = fold(candidate)
-    if (!used.has(key)) {
-      used.add(key)
-      return candidate
-    }
-  }
-}
-
-/**
- * Computes where the project root, session cwd, and each selected repository live inside
- * `containerRoot`. Mirrors the relative directory layout under the lowest common ancestor when a
- * common root exists; falls back to unique basename folders on cross-root layouts (such as Windows
- * drives), while preserving nested paths inside `projectRoot`.
- */
-export function computeTaskFolderLayout(input: TaskFolderLayoutInput): TaskFolderLayout {
-  const { platform } = input
-  const p = api(platform)
-  const containerRoot = p.resolve(input.containerRoot)
-  const projectRoot = p.resolve(input.projectRoot)
-  const sessionCwd = p.resolve(input.sessionCwd)
-  const repos = input.repositories.map((repo) => p.resolve(repo))
-
-  const allPaths = [projectRoot, sessionCwd, ...repos]
-  const commonRoot = lowestCommonAncestor(allPaths, platform)
-
-  if (commonRoot !== null) {
-    const mapRelative = (source: string): string => {
-      const rel = p.relative(commonRoot, source)
-      if (rel === '') return containerRoot
-      const target = p.join(containerRoot, rel)
-      if (!insideRoot(containerRoot, target, platform)) {
-        throw new Error(`Mapped task folder path escapes container: ${target}`)
-      }
-      return target
-    }
-    return {
-      mode: 'relative',
-      commonRoot,
-      containerRoot,
-      projectRoot: mapRelative(projectRoot),
-      cwd: mapRelative(sessionCwd),
-      repositories: repos.map((repo) => ({ repo, path: mapRelative(repo) })),
-    }
-  }
-
-  // Cross-root fallback (e.g. C:\workspace and D:\extra): flatten top-level roots with unique
-  // basenames while preserving relative nesting for paths inside `projectRoot`.
-  const used = new Set<string>()
-  const assigned = new Map<string, string>()
-
-  const projectBase = uniqueFlatName(folderName(projectRoot, platform), used, platform)
-  const mappedProjectRoot = p.join(containerRoot, projectBase)
-  assigned.set(pathKey(projectRoot, platform), mappedProjectRoot)
-
-  const mapFlat = (source: string): string => {
-    const key = pathKey(source, platform)
-    const existing = assigned.get(key)
-    if (existing) return existing
-    if (isInside(source, projectRoot, platform)) {
-      const rel = p.relative(projectRoot, source)
-      const target = p.join(mappedProjectRoot, rel)
-      assigned.set(key, target)
-      return target
-    }
-    const name = uniqueFlatName(folderName(source, platform), used, platform)
-    const target = p.join(containerRoot, name)
-    assigned.set(key, target)
-    return target
-  }
-
-  const mappedCwd = mapFlat(sessionCwd)
-  const mappedRepos = repos.map((repo) => ({ repo, path: mapFlat(repo) }))
-  return {
-    mode: 'flat',
-    commonRoot: null,
-    containerRoot,
-    projectRoot: mappedProjectRoot,
-    cwd: mappedCwd,
-    repositories: mappedRepos,
-  }
-}
-
-export interface AddRepositoryPathInput {
-  containerRoot: string
-  projectRoot: string
-  sessionCwd: string
-  existingCwd: string
-  existingRepos: readonly { repo: string; path: string }[]
-  newRepo: string
-  platform: Platform
-}
-
-/**
- * Resolves the target worktree path inside an existing task folder when adding a repository at
- * runtime. Restores the original relative layout when the added repository shares the inferred
- * ancestor of the task folder, otherwise allocates a unique basename folder inside `containerRoot`.
- */
-export function resolveAddedRepositoryPath(input: AddRepositoryPathInput): string {
-  const { platform } = input
-  const p = api(platform)
-  const containerRoot = p.resolve(input.containerRoot)
-  const newRepo = p.resolve(input.newRepo)
-
-  // Try to infer the original common ancestor from existing mappings inside the container.
-  const anchors: { source: string; target: string }[] = [
-    { source: p.resolve(input.sessionCwd), target: p.resolve(input.existingCwd) },
-    ...input.existingRepos.map((entry) => ({
-      source: p.resolve(entry.repo),
-      target: p.resolve(entry.path),
-    })),
-  ]
-
-  const occupiedKeys = new Set<string>(
-    input.existingRepos.map((entry) => pathKey(entry.path, platform)),
-  )
-
-  for (const anchor of anchors) {
-    const inferred = inferCommonRoot(anchor.source, anchor.target, containerRoot, platform)
-    if (inferred === null) continue
-    if (samePath(newRepo, inferred, platform) || !isInside(newRepo, inferred, platform)) continue
-    const rel = p.relative(inferred, newRepo)
-    if (!rel || rel.startsWith('..') || p.isAbsolute(rel)) continue
-    const candidate = p.join(containerRoot, rel)
-    if (!insideRoot(containerRoot, candidate, platform)) continue
-    if (!occupiedKeys.has(pathKey(candidate, platform))) return candidate
-  }
-
-  // Fallback: allocate a unique top-level folder under `containerRoot`.
-  const usedNames = new Set<string>()
-  const fold = (value: string): string =>
-    platform === 'win32' || platform === 'darwin' ? value.toLowerCase() : value
-  for (const target of [input.existingCwd, ...input.existingRepos.map((r) => r.path)]) {
-    if (!insideRoot(containerRoot, target, platform)) continue
-    const rel = p.relative(containerRoot, target)
-    const firstSegment = rel.split(/[\\/]/)[0]
-    if (firstSegment) usedNames.add(fold(firstSegment))
-  }
-  const name = uniqueFlatName(folderName(newRepo, platform), usedNames, platform)
-  return p.join(containerRoot, name)
-}
-
-function inferCommonRoot(
-  source: string,
-  target: string,
-  containerRoot: string,
-  platform: Platform,
-): string | null {
-  const p = api(platform)
-  if (samePath(target, containerRoot, platform)) return source
-  if (!insideRoot(containerRoot, target, platform)) return null
-  const rel = p.relative(containerRoot, target)
-  const relParts = rel.split(/[\\/]/).filter(Boolean)
-  const srcSplit = splitPath(source, platform)
-  if (relParts.length === 0 || relParts.length > srcSplit.segments.length) return null
-  const offset = srcSplit.segments.length - relParts.length
-  for (let i = 0; i < relParts.length; i++) {
-    if (
-      foldSegment(srcSplit.segments[offset + i]!, platform) !== foldSegment(relParts[i]!, platform)
-    ) {
-      return null
-    }
-  }
-  const prefix = srcSplit.segments.slice(0, offset)
-  return prefix.length === 0 ? srcSplit.root : p.join(srcSplit.root, ...prefix)
-}
-
-export interface SelectRepositoriesInput {
-  /** Valid Git repository roots (existing, with at least one commit). */
-  available: readonly string[]
-  /** Explicit selection supplied by the caller, if any. */
-  requested?: readonly string[]
-  /** Project-level default selection setting, if any. */
-  setting?: 'all' | readonly string[]
-  platform: Platform
-  /** Threshold at or below which all repositories are selected by default (8). */
-  limit?: number
-}
-
-export type SelectRepositoriesResult =
-  | { ok: true; selected: string[] }
-  | { ok: false; reason: 'empty' | 'too_many' | 'invalid'; invalidPath?: string }
-
-/**
- * Resolves which project repositories should be included in a multi-repo worktree:
- * - Explicit `requested`: validates every entry is in `available`.
- * - Otherwise follows `setting` (`'all'` or explicit list).
- * - Otherwise selects all when `available.length <= 8`, and none when `> 8`.
- */
-export function selectWorktreeRepositories(
-  input: SelectRepositoriesInput,
-): SelectRepositoriesResult {
-  const { available, requested, setting, platform } = input
-  const limit = input.limit ?? WORKTREE_DEFAULT_REPO_LIMIT
-  const availableByKey = new Map<string, string>()
-  for (const repo of available) {
-    const key = pathKey(repo, platform)
-    if (!availableByKey.has(key)) availableByKey.set(key, repo)
-  }
-
-  if (requested !== undefined) {
-    if (requested.length === 0) return { ok: false, reason: 'empty' }
-    const seen = new Set<string>()
-    const selected: string[] = []
-    for (const raw of requested) {
-      const key = pathKey(raw, platform)
-      const matched = availableByKey.get(key)
-      if (!matched) return { ok: false, reason: 'invalid', invalidPath: raw }
-      if (seen.has(key)) continue
-      seen.add(key)
-      selected.push(matched)
-    }
-    return { ok: true, selected }
-  }
-
-  if (available.length === 0) return { ok: false, reason: 'empty' }
-
-  if (setting === 'all') {
-    return { ok: true, selected: [...availableByKey.values()] }
-  }
-
-  if (Array.isArray(setting)) {
-    const seen = new Set<string>()
-    const selected: string[] = []
-    for (const raw of setting) {
-      const key = pathKey(raw, platform)
-      const matched = availableByKey.get(key)
-      if (!matched || seen.has(key)) continue
-      seen.add(key)
-      selected.push(matched)
-    }
-    return selected.length > 0 ? { ok: true, selected } : { ok: false, reason: 'empty' }
-  }
-
-  if (availableByKey.size <= limit) {
-    return { ok: true, selected: [...availableByKey.values()] }
-  }
-  return { ok: false, reason: 'too_many' }
-}
-
-export type ResolveRequestedRepositoriesResult =
-  | { ok: true; resolved: string[] }
-  | { ok: false; reason: 'empty' }
-  | { ok: false; reason: 'invalid'; input: string }
-  | { ok: false; reason: 'ambiguous'; input: string; candidates: string[] }
-
-/** 将子仓库路径格式化为相对于 `projectRoot` 的可读展示路径（位于项目外时保留原路径）。 */
-export function formatRepositoryLabel(
-  repoPath: string,
-  projectRoot: string,
-  platform: Platform,
-): string {
+function formatRepositoryLabel(repoPath: string, projectRoot: string, platform: Platform): string {
   const p = api(platform)
   const resolvedRoot = p.resolve(projectRoot)
   const resolvedRepo = p.resolve(repoPath)
@@ -345,76 +32,6 @@ export function formatRepositoryLabel(
     return platform === 'win32' ? rel.replace(/\\/g, '/') : rel
   }
   return repoPath
-}
-
-/**
- * 将调用方传入的 `repositories`（支持绝对路径、相对 `projectRoot` 路径或唯一子仓库目录名）
- * 解析为 `available` 中的规范仓库路径；若存在重名歧义或未命中则返回结构化错误。
- */
-export function resolveRequestedRepositories(input: {
-  available: readonly string[]
-  requested: readonly string[]
-  projectRoot: string
-  platform: Platform
-}): ResolveRequestedRepositoriesResult {
-  const { available, requested, projectRoot, platform } = input
-  if (requested.length === 0) return { ok: false, reason: 'empty' }
-  const p = api(platform)
-  const resolvedRoot = p.resolve(projectRoot)
-  const availableByKey = new Map<string, string>()
-  const byBasename = new Map<string, string[]>()
-  for (const repo of available) {
-    const key = pathKey(repo, platform)
-    if (availableByKey.has(key)) continue
-    availableByKey.set(key, repo)
-    const baseKey = foldSegment(folderName(repo, platform), platform)
-    const bucket = byBasename.get(baseKey)
-    if (bucket) bucket.push(repo)
-    else byBasename.set(baseKey, [repo])
-  }
-
-  const seen = new Set<string>()
-  const resolved: string[] = []
-  for (const entry of requested) {
-    const trimmed = entry.trim()
-    if (trimmed === '') return { ok: false, reason: 'invalid', input: entry }
-
-    let matched: string | undefined
-    if (p.isAbsolute(trimmed)) {
-      matched = availableByKey.get(pathKey(trimmed, platform))
-    } else {
-      const normalizedRel = trimmed.replace(/[\\/]+$/, '')
-      const joined =
-        normalizedRel === '' || normalizedRel === '.'
-          ? resolvedRoot
-          : p.resolve(resolvedRoot, normalizedRel)
-      matched = availableByKey.get(pathKey(joined, platform))
-      // 相对路径未直接命中且不带目录分隔符时，尝试按唯一子仓库目录名匹配。
-      if (!matched && !/[\\/]/.test(normalizedRel)) {
-        const candidates = byBasename.get(foldSegment(normalizedRel, platform)) ?? []
-        if (candidates.length === 1) {
-          matched = candidates[0]
-        } else if (candidates.length > 1) {
-          return {
-            ok: false,
-            reason: 'ambiguous',
-            input: entry,
-            candidates: candidates
-              .map((repo) => formatRepositoryLabel(repo, resolvedRoot, platform))
-              .sort((a, b) => a.localeCompare(b)),
-          }
-        }
-      }
-    }
-
-    if (!matched) return { ok: false, reason: 'invalid', input: entry }
-    const key = pathKey(matched, platform)
-    if (seen.has(key)) continue
-    seen.add(key)
-    resolved.push(matched)
-  }
-
-  return resolved.length > 0 ? { ok: true, resolved } : { ok: false, reason: 'empty' }
 }
 
 const DEFAULT_TOO_MANY_REPOS_SHOWN = 25
@@ -453,7 +70,7 @@ export function formatTooManyReposMessage(input: {
 
 const MAX_TARGET_WORKTREE_REPOSITORIES = 64
 
-export type ValidateTargetWorktreeRepositoriesResult = { ok: true } | { ok: false; message: string }
+type ValidateTargetWorktreeRepositoriesResult = { ok: true } | { ok: false; message: string }
 
 /**
  * Validates worktree `repositories` requirements upfront against a target project's discovered
@@ -570,7 +187,7 @@ export function validateTargetWorktreeRepositories(input: {
   }
 }
 
-export interface ShareEntriesResult {
+interface ShareEntriesResult {
   linked: string[]
   copied: string[]
   failed: string[]
@@ -582,7 +199,7 @@ export interface ShareEntriesResult {
  * 在 Windows 多仓工作树装配中，这些目录优先做带上限护栏的实体复制而非 NTFS Junction，
  * 避免 Antigravity 等 CLI 的目录扫描器跳过 Junction 导致项目级 Skills 漏扫。
  */
-export const LIGHTWEIGHT_AGENT_CONFIG_DIRS: ReadonlySet<string> = new Set([
+const LIGHTWEIGHT_AGENT_CONFIG_DIRS: ReadonlySet<string> = new Set([
   '.agents',
   '.agent',
   '.claude',
@@ -608,7 +225,7 @@ export function isLightweightAgentConfigDir(name: string): boolean {
   return LIGHTWEIGHT_AGENT_CONFIG_DIRS.has(name.toLowerCase())
 }
 
-export interface AgentDirCopyLimits {
+interface AgentDirCopyLimits {
   /** 单个代理配置目录允许实体复制的最大总字节数（默认 10 MiB）。 */
   maxBytes?: number
   /** 单个代理配置目录允许实体复制的最大文件数（默认 500）。 */
@@ -616,10 +233,6 @@ export interface AgentDirCopyLimits {
   /** 实体复制允许递归的最大目录深度（默认 16）。 */
   maxDepth?: number
 }
-
-export const DEFAULT_AGENT_DIR_MAX_BYTES = AGENT_DIR_MAX_BYTES
-export const DEFAULT_AGENT_DIR_MAX_FILES = AGENT_DIR_MAX_FILES
-export const DEFAULT_AGENT_DIR_MAX_DEPTH = 16
 
 /**
  * Shares non-repository top-level files and folders from a plain project directory into its
@@ -666,7 +279,7 @@ export async function sharePlainProjectEntries(input: {
 const RETRYABLE_RM_CODES = new Set(['EBUSY', 'EPERM', 'ENOTEMPTY', 'EACCES'])
 const DEFAULT_RM_RETRY_DELAYS_MS = [100, 200, 400, 800] as const
 
-export interface RemoveContainerOptions {
+interface RemoveContainerOptions {
   /** 遇到 EBUSY/EPERM/ENOTEMPTY 等短暂句柄占用时的退避间隔列表（毫秒）。 */
   retryDelaysMs?: readonly number[]
   /** 可选注入的删除实现，便于单元测试精确模拟 Windows EBUSY 重试。 */

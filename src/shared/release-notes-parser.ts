@@ -8,7 +8,6 @@ import type { Locale } from './locale'
 import { releaseIssueUrl } from './updates'
 
 export type ReleaseChangeCategory = 'added' | 'improved' | 'fixed'
-export type ReleaseNotesFilter = 'all' | ReleaseChangeCategory
 
 export type ReleaseAreaId =
   | 'model-api'
@@ -93,21 +92,12 @@ export interface ParsedReleaseNotes {
   bilingual: boolean
 }
 
-export interface ReleaseCategoryCounts {
-  all: number
-  added: number
-  improved: number
-  fixed: number
-}
-
 export type InlineToken =
   | { kind: 'text'; text: string }
   | { kind: 'code'; text: string }
   | { kind: 'strong'; text: string }
   | { kind: 'em'; text: string }
   | { kind: 'link'; text: string; url: string }
-
-export const DEFAULT_EXPANDED_RELEASE_COUNT = 2
 
 const MAX_SUMMARY_ZH = 68
 const MAX_SUMMARY_EN = 128
@@ -1327,51 +1317,6 @@ export function parseReleaseNotes(rawMarkdown: string, locale: Locale): ParsedRe
   }
 }
 
-export function parseFallbackHighlights(
-  highlights: readonly string[],
-  locale: Locale,
-): ReleaseItem[] {
-  const added: ReleaseItem[] = []
-  const improved: ReleaseItem[] = []
-  const fixed: ReleaseItem[] = []
-  for (let i = 0; i < highlights.length; i++) {
-    const raw = highlights[i]?.trim()
-    if (!raw) continue
-    for (const item of parseBulletItems(raw, `fallback-${i}`, 'auto', locale)) {
-      if (item.category === 'added') added.push({ ...item, id: `fallback-added-${added.length}` })
-      else if (item.category === 'improved') {
-        improved.push({ ...item, id: `fallback-improved-${improved.length}` })
-      } else {
-        fixed.push({ ...item, id: `fallback-fixed-${fixed.length}` })
-      }
-    }
-  }
-  return [...added, ...improved, ...fixed]
-}
-
-export function activeReleaseLocale(language: string): Locale {
-  return language.startsWith('zh') ? 'zh-CN' : 'en'
-}
-
-export function formatReleasePublishedDate(
-  publishedAt: string | null,
-  locale: Locale,
-  short = false,
-): string | null {
-  if (!publishedAt) return null
-  const date = new Date(publishedAt)
-  if (Number.isNaN(date.getTime())) return null
-  try {
-    return new Intl.DateTimeFormat(locale === 'zh-CN' ? 'zh-CN' : 'en-US', {
-      year: 'numeric',
-      month: short ? 'short' : 'long',
-      day: 'numeric',
-    }).format(date)
-  } catch {
-    return date.toISOString().slice(0, 10)
-  }
-}
-
 /** Compact release date for the dialog eyebrow (`12月12日` / `Dec 12`, with year if not current year). */
 export function formatReleaseEyebrowDate(
   publishedAt: string | null,
@@ -1390,51 +1335,6 @@ export function formatReleaseEyebrowDate(
     }).format(date)
   } catch {
     return date.toISOString().slice(0, 10)
-  }
-}
-
-export function defaultExpandedVersions(
-  versions: readonly string[],
-  defaultCount = DEFAULT_EXPANDED_RELEASE_COUNT,
-): Set<string> {
-  const limit = Math.max(1, defaultCount)
-  return new Set(versions.slice(0, limit))
-}
-
-export function countReleaseCategories(
-  parsedList: readonly ParsedReleaseNotes[],
-): ReleaseCategoryCounts {
-  let added = 0
-  let improved = 0
-  let fixed = 0
-  for (const parsed of parsedList) {
-    if (parsed.mode !== 'structured') continue
-    added += parsed.added.length
-    improved += parsed.improved.length
-    fixed += parsed.fixed.length
-  }
-  return {
-    all: added + improved + fixed,
-    added,
-    improved,
-    fixed,
-  }
-}
-
-export function filterParsedItems(
-  parsed: ParsedReleaseNotes,
-  filter: ReleaseNotesFilter,
-): ReleaseItem[] {
-  if (parsed.mode !== 'structured') return []
-  switch (filter) {
-    case 'added':
-      return parsed.added
-    case 'improved':
-      return parsed.improved
-    case 'fixed':
-      return parsed.fixed
-    default:
-      return parsed.items
   }
 }
 

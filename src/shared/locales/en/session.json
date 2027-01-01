@@ -2035,11 +2035,6 @@
     "cancel": "Cancel auto-continue",
     "cancelFailed": "Couldn't cancel auto-continue"
   },
-  "remoteCompat": {
-    "hostTooOld": "That computer needs Oinas {{version}} or newer for this action. Update Oinas there and try again.",
-    "hostTooOldNamed": "Update Oinas on “{{host}}” to {{version}} or newer to use this action.",
-    "hostTooOldNamedVersion": "“{{host}}” is running Oinas {{currentVersion}}, which does not support this action yet. Update Oinas on “{{host}}” to {{version}} or newer."
-  },
   "continueTurn": {
     "continue": "Continue",
     "nowPlanned": "Continue now · continues automatically at {{time}}",

@@ -4,7 +4,6 @@
 
 import { sha256 } from '@noble/hashes/sha2.js'
 import { bytesToHex } from '@noble/hashes/utils.js'
-import type { SplitDiffInput } from './split-diff'
 
 /**
  * Identifies one contiguous change block in a two-sided diff by its 0-based line spans and a
@@ -130,6 +129,39 @@ export function hashDiffChange(oldLines: readonly string[], newLines: readonly s
     parts.push(`${line.length}:`, line, '\0')
   }
   return bytesToHex(sha256(UTF8_ENCODER.encode(parts.join(''))))
+}
+
+interface SplitDiffInputContext {
+  type: 'context'
+  lines: number
+  deletionLineIndex: number
+  additionLineIndex: number
+}
+
+interface SplitDiffInputChange {
+  type: 'change'
+  deletions: number
+  deletionLineIndex: number
+  additions: number
+  additionLineIndex: number
+}
+
+interface SplitDiffInputHunk {
+  collapsedBefore: number
+  deletionStart: number
+  deletionCount: number
+  deletionLineIndex: number
+  additionStart: number
+  additionCount: number
+  additionLineIndex: number
+  hunkContent: readonly (SplitDiffInputContext | SplitDiffInputChange)[]
+}
+
+export interface SplitDiffInput {
+  oldLines: readonly string[]
+  newLines: readonly string[]
+  hunks: readonly SplitDiffInputHunk[]
+  isPartial: boolean
 }
 
 /**

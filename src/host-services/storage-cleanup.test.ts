@@ -250,6 +250,8 @@ describe('storage-cleanup', () => {
     writeSized(rotatedPath, 'R'.repeat(4096))
     const cacheFile = path.join(userDataPath, 'Cache', 'Cache_Data', 'blob')
     writeSized(cacheFile, 'C'.repeat(4096))
+    const legacyHighlight = path.join(userDataPath, 'release-notes-highlights', 'v1-dark.webp')
+    writeSized(legacyHighlight, 'cached image')
     const cookiesFile = path.join(userDataPath, 'Partitions', 'kettu-browser', 'Cookies')
     writeSized(cookiesFile, 'cookies-must-survive')
     const staleWinInstaller = path.join(updaterCache, 'installer.exe')
@@ -284,6 +286,7 @@ describe('storage-cleanup', () => {
     // Cleanable artifacts were removed
     expect(existsSync(rotatedPath)).toBe(false)
     expect(existsSync(cacheFile)).toBe(false)
+    expect(existsSync(legacyHighlight)).toBe(false)
     expect(existsSync(staleWinInstaller)).toBe(false)
     expect(existsSync(staleDmg)).toBe(false)
     expect(existsSync(obsoleteSearchPath)).toBe(false)

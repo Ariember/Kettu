@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import console from 'node:console'
 import path from 'node:path'
 import process from 'node:process'
-import { PassThrough } from 'node:stream'
+import { PassThrough, Writable } from 'node:stream'
 import vm from 'node:vm'
 
 const WEB_ID = 'art_01J9Z3K4V5W6X7Y8Z9A0B1C2D6'
@@ -377,6 +377,66 @@ function inlineBrowserFixture() {
   return { sourceText, driver }
 }
 
+async function verifyPipe(LivePipeWriter) {
+  function blockedOutput() {
+    const chunks = []
+    let release
+    const stream = new Writable({
+      highWaterMark: 1,
+      write(chunk, _, done) {
+        chunks.push(chunk.toString())
+        if (chunks.length === 1) release = done
+        else done()
+      },
+    })
+    return { stream, chunks, drain: () => release() }
+  }
+
+  const frame = (token) => ({
+    v: 1,
+    op: 'service',
+    service: 'artifacts',
+    id: 0,
+    token,
+    data: 'private',
+  })
+  const output = blockedOutput()
+  const writer = new LivePipeWriter(output.stream, {
+    redact: (value) => (value === 'private' ? 'hidden' : value),
+    onOverflow: assert.fail,
+    onError: assert.fail,
+  })
+  for (const token of [1, 2, 3]) assert.ok(writer.write(frame(token)))
+  const finished = writer.finish()
+  assert.equal(writer.write(frame(4)), false)
+  assert.equal(output.chunks.length, 1)
+  output.drain()
+  await finished
+  assert.equal(
+    output.chunks.join(''),
+    [1, 2, 3].map((token) => JSON.stringify({ ...frame(token), data: 'hidden' }) + '\n').join(''),
+  )
+
+  const bytes = encoder.encode(JSON.stringify(frame(1)) + '\n').byteLength
+  for (const limit of [{ maxQueuedJsonFrames: 1 }, { maxQueuedJsonBytes: bytes }]) {
+    const blocked = blockedOutput()
+    let overflow = 0
+    const capped = new LivePipeWriter(blocked.stream, {
+      ...limit,
+      onOverflow: () => overflow++,
+      onError: assert.fail,
+    })
+    assert.ok(capped.write(frame(1)))
+    assert.ok(capped.write(frame(2)))
+    assert.equal(capped.write(frame(3)), false)
+    assert.equal(capped.write(frame(4)), false)
+    assert.equal(overflow, 1)
+    blocked.drain()
+    await capped.finish()
+    assert.equal(blocked.chunks.length, 1)
+  }
+}
+
 async function run(server) {
   const load = (name) => server.ssrLoadModule(path.join(import.meta.dirname, name))
   const frameMod = await load('live-artifact-frame.ts')
@@ -386,7 +446,6 @@ async function run(server) {
     const output = new PassThrough()
     const writer = new LivePipeWriter(output, {
       onOverflow: assert.fail,
-      onInvalidBinary: assert.fail,
       onError: assert.fail,
     })
     const frame = { v: 1, op: 'service', service: 'artifacts', id: 0, token: 1, data, ...overrides }
@@ -405,7 +464,10 @@ async function run(server) {
     '<!-- </script><script>window.__xss=1</script> -->',
     '</body></html>',
   ].join('\n')
-  if (!fixture) await verifyBuilder(frameMod, webHtml)
+  if (!fixture) {
+    await verifyPipe(LivePipeWriter)
+    await verifyBuilder(frameMod, webHtml)
+  }
   await verifyService(ArtifactsService, wire, fixture?.sourceText ?? webHtml, fixture)
 }
 

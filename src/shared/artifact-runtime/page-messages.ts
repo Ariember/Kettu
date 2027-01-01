@@ -10,7 +10,6 @@ import {
   type RuntimeAnswer,
 } from '../artifact-capabilities'
 import { artifactPathProblem, isHtmlPath } from '../artifact-files'
-import { MAX_ARTIFACT_SCROLL_PX } from '../artifact-scroll'
 import { parseDeckReport, type DeckDrive, type DeckReport } from './deck-sheet'
 import { parseDocReport, type DocDrive, type DocReport } from './document-sheet'
 import { parseBookReport, type BookDrive, type BookReport } from './workbook-sheet'
@@ -23,6 +22,8 @@ export const MESSAGE_BYTES = 64 * 1024
 /** The most a message with the cells a user copied may be, which are longer than any report. */
 export const COPY_MESSAGE_BYTES = RUNTIME_MESSAGE_BYTES
 
+/** Maximum scroll offset a page can report in CSS pixels. */
+export const MAX_ARTIFACT_SCROLL_PX = 10_000_000
 export const SNIPPET_CHARS = 120
 /** The most elements a single marquee selection may report. */
 export const MAX_MULTI_SELECT = 24

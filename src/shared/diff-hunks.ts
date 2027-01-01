@@ -85,56 +85,6 @@ export function encodeOldEol(raw: string): string | undefined {
   return runs.join('')
 }
 
-/**
- * Restores stored `oldEol` line endings onto LF-normalized text.
- * Returns `null` when a mixed RLE map does not match the newline count of `lfText`.
- */
-export function applyOldEol(lfText: string, oldEol: string | undefined): string | null {
-  if (!oldEol) return lfText
-  if (oldEol === 'crlf') return lfText.replace(/\n/g, '\r\n')
-
-  const runs: { count: number; kind: 'c' | 'l' }[] = []
-  let expectedNewlines = 0
-  let num = 0
-  for (let i = 0; i < oldEol.length; i++) {
-    const ch = oldEol.charCodeAt(i)
-    if (ch >= 48 && ch <= 57) {
-      num = num * 10 + (ch - 48)
-    } else if ((ch === 99 || ch === 108) && num > 0) {
-      runs.push({ count: num, kind: ch === 99 ? 'c' : 'l' })
-      expectedNewlines += num
-      num = 0
-    } else {
-      return null
-    }
-  }
-  if (num !== 0 || runs.length === 0) return null
-
-  let actualNewlines = 0
-  for (let i = 0; i < lfText.length; i++) {
-    if (lfText.charCodeAt(i) === 10) actualNewlines++
-  }
-  if (actualNewlines !== expectedNewlines) return null
-
-  let out = ''
-  let last = 0
-  let runIdx = 0
-  let remaining = runs[0]!.count
-  for (let i = 0; i < lfText.length; i++) {
-    if (lfText.charCodeAt(i) !== 10) continue
-    out += lfText.slice(last, i)
-    out += runs[runIdx]!.kind === 'c' ? '\r\n' : '\n'
-    last = i + 1
-    remaining--
-    if (remaining === 0 && runIdx + 1 < runs.length) {
-      runIdx++
-      remaining = runs[runIdx]!.count
-    }
-  }
-  out += lfText.slice(last)
-  return out
-}
-
 // 路径含空白、双引号、反斜杠或 ASCII 控制字符时采用标准 Git C-quoting，防止被误判为 rename 或截断路径。
 // eslint-disable-next-line no-control-regex
 const NEEDS_GIT_QUOTE_RE = /[\s"\\\x00-\x1f\x7f]/

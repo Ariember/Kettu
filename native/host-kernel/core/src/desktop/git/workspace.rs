@@ -56,11 +56,6 @@ pub fn workspace(root: &Path, profile: &Path) -> Result<Value, &'static str> {
 /// Returns the wire `DATA` for the `workspaceBranches` action.
 ///
 /// Supports normal, detached-HEAD, unborn, and linked-worktree Git repositories.
-#[allow(dead_code)]
-pub fn branches(root: &Path) -> Result<Value, &'static str> {
-    branches_for_profile(root, None)
-}
-
 pub(super) fn branches_for_profile(
     root: &Path,
     profile: Option<&Path>,

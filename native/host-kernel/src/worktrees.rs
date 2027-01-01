@@ -91,8 +91,7 @@ pub(crate) fn same_path(a: &str, b: &str, is_windows: bool) -> bool {
     path_key(a, is_windows) == path_key(b, is_windows)
 }
 
-/// Matches `insideRoot(root, target, platform)` in `src/agent-host/worktrees/names.ts`:
-/// strictly inside `root` for canonical paths.
+/// Whether the canonical target is strictly inside `root`.
 pub(crate) fn inside_root(root: &str, target: &str, is_windows: bool) -> bool {
     let base = path_key(root, is_windows);
     let key = path_key(target, is_windows);

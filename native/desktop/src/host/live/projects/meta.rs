@@ -1002,16 +1002,6 @@ impl Workbench {
         cx.notify();
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn set_live_session_sort(
-        &mut self,
-        target: SortTarget,
-        sort: LiveSessionSort,
-        cx: &mut Context<Self>,
-    ) {
-        self.set_live_session_sort_with_order(target, sort, None, cx);
-    }
-
     pub(crate) fn set_live_session_sort_with_order(
         &mut self,
         target: SortTarget,

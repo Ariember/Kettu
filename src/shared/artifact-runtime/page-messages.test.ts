@@ -15,11 +15,11 @@ import {
   sameBookCell,
   type BookReport,
 } from './workbook-sheet'
-import { MAX_ARTIFACT_SCROLL_PX } from '../artifact-scroll'
 import {
   COPY_MESSAGE_BYTES,
   pageMessageLimit,
   MESSAGE_BYTES,
+  MAX_ARTIFACT_SCROLL_PX,
   MAX_MULTI_SELECT,
   SNIPPET_CHARS,
   parseSelectMessage,

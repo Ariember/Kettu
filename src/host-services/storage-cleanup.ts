@@ -23,13 +23,13 @@ import {
 import type { AdminStorage } from './host-admin'
 import type { Logger } from './log'
 import { RELEASE_NOTES_CACHE_FILE } from './release-notes-cache'
-import { RELEASE_HIGHLIGHT_CACHE_DIR } from './release-notes-highlight'
 import { compareReleaseVersions as compareVersions } from '@shared/updates'
 
 /** Must match INDEX_FORMAT in src/agent-host/search/index.ts. */
 export const SEARCH_INDEX_FORMAT = 5
 
 const THREADS_DB_FILES = ['threads.db', 'threads.db-wal', 'threads.db-shm'] as const
+const RELEASE_HIGHLIGHT_CACHE_DIR = 'release-notes-highlights'
 
 const CHROMIUM_CACHE_DIRS = [
   'Cache',

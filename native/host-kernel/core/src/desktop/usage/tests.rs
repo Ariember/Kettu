@@ -2580,9 +2580,9 @@ fn usage_store_v11_dedup_buckets_hidden_mirror_and_preflight_delegation() {
         agent_id: "claude-code".to_owned(),
         size: 128,
         mtime_ns: 1_000_000,
-        offset: 128,
+        offset: 96,
         tail: Some(0x1234_5678),
-        state: None,
+        state: Some(r#"{"line":3}"#.to_owned()),
     };
     assert_eq!(
         store
@@ -2590,6 +2590,13 @@ fn usage_store_v11_dedup_buckets_hidden_mirror_and_preflight_delegation() {
             .unwrap(),
         1
     );
+    let saved = store.cursor(&cursor1.id).unwrap().expect("saved cursor");
+    assert_eq!(saved.agent_id, cursor1.agent_id);
+    assert_eq!(saved.size, cursor1.size);
+    assert_eq!(saved.mtime_ns, cursor1.mtime_ns);
+    assert_eq!(saved.offset, cursor1.offset);
+    assert_eq!(saved.tail, cursor1.tail);
+    assert_eq!(saved.state, cursor1.state);
 
     // Stale duplicate with lower output must be ignored by `keeps_newer`.
     let mut stale = row1.clone();

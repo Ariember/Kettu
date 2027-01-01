@@ -24,10 +24,6 @@ use crate::{
     ui::{Theme, col, icon, row},
 };
 
-/// Custom clipboard MIME identifier matching upstream `CLIPBOARD_QUOTES_MIME`.
-#[allow(dead_code)]
-pub(crate) const CLIPBOARD_QUOTES_MIME: &str = "application/x-kettu-quotes";
-
 /// Maximum quotes retained per composer draft (matching upstream `MAX_STORED_QUOTES`).
 pub(crate) const MAX_STORED_QUOTES: usize = 64;
 
@@ -75,13 +71,10 @@ impl DraftQuoteInput {
 }
 
 /// Resolved inline `[[quote:<id>]]` token inside draft text.
-#[allow(dead_code)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct MatchedQuoteToken {
-    pub(crate) from: usize,
-    pub(crate) to: usize,
-    pub(crate) quote: DraftQuote,
-    pub(crate) label: String,
+struct MatchedQuoteToken<'a> {
+    from: usize,
+    to: usize,
+    text: &'a str,
 }
 
 /// Serialized payload for Kettu composer clipboard round-trip.
@@ -174,7 +167,7 @@ fn scan_quote_token_spans(text: &str) -> Vec<(usize, usize, &str)> {
 }
 
 /// Finds every resolved inline quote token in `text`, in document order.
-pub(crate) fn find_quote_tokens(text: &str, quotes: &[DraftQuote]) -> Vec<MatchedQuoteToken> {
+fn find_quote_tokens<'a>(text: &str, quotes: &'a [DraftQuote]) -> Vec<MatchedQuoteToken<'a>> {
     if quotes.is_empty() || !text.contains(TOKEN_PREFIX) {
         return Vec::new();
     }
@@ -185,8 +178,7 @@ pub(crate) fn find_quote_tokens(text: &str, quotes: &[DraftQuote]) -> Vec<Matche
             matches.push(MatchedQuoteToken {
                 from,
                 to,
-                quote: quote.clone(),
-                label: quote_summary(&quote.text),
+                text: &quote.text,
             });
         }
     }
@@ -241,7 +233,7 @@ pub(crate) fn serialize_composer_quotes(text: &str, quotes: &[DraftQuote]) -> St
 
     for (idx, token) in tokens.iter().enumerate() {
         push_text(&mut parts, &text[cursor..token.from], idx > 0, true);
-        if let Some(block) = format_quote_block(&token.quote.text) {
+        if let Some(block) = format_quote_block(token.text) {
             parts.push(block);
         }
         cursor = token.to;
@@ -811,79 +803,6 @@ impl QuoteClipboard {
     }
 }
 
-/// Standalone session-indexed quote store backed by `QuoteClipboard`.
-#[allow(dead_code)]
-#[derive(Default)]
-pub(crate) struct QuoteStore {
-    by_session: HashMap<usize, SessionQuotes>,
-    clipboard: QuoteClipboard,
-}
-
-#[allow(dead_code)]
-impl QuoteStore {
-    pub(crate) fn session(&self, id: usize) -> Option<&SessionQuotes> {
-        self.by_session.get(&id).filter(|s| !s.is_empty())
-    }
-
-    pub(crate) fn session_mut(&mut self, id: usize) -> &mut SessionQuotes {
-        self.by_session.entry(id).or_default()
-    }
-
-    pub(crate) fn has_quotes(&self, id: usize) -> bool {
-        self.by_session.get(&id).is_some_and(|s| !s.is_empty())
-    }
-
-    pub(crate) fn clear_session(&mut self, id: usize) {
-        self.by_session.remove(&id);
-    }
-
-    /// Reindexes session keys after removing a session at `removed_idx` from `Workbench.sessions`.
-    pub(crate) fn reindex_after_remove(&mut self, removed_idx: usize) {
-        let old = std::mem::take(&mut self.by_session);
-        for (idx, quotes) in old {
-            if idx == removed_idx {
-                continue;
-            }
-            let next_idx = if idx > removed_idx { idx - 1 } else { idx };
-            self.by_session.insert(next_idx, quotes);
-        }
-    }
-
-    pub(crate) fn copy_quote(&mut self, quote: &DraftQuote) -> Option<String> {
-        self.clipboard.copy_quote(quote)
-    }
-
-    pub(crate) fn copy_selection(
-        &mut self,
-        session_id: usize,
-        raw_selection: &str,
-    ) -> Option<String> {
-        let quotes = self.by_session.get(&session_id)?.items();
-        self.clipboard.copy_selection(quotes, raw_selection)
-    }
-
-    pub(crate) fn copy_all_quotes(
-        &mut self,
-        session_id: usize,
-        extra_text: &str,
-    ) -> Option<String> {
-        let quotes = self.by_session.get(&session_id)?.items().to_vec();
-        self.clipboard.copy_all_quotes(&quotes, extra_text)
-    }
-
-    pub(crate) fn paste_from_clipboard(
-        &mut self,
-        session_id: usize,
-        current_text: &str,
-        clipboard_text: &str,
-        max_utf16_units: Option<usize>,
-    ) -> PasteQuotesResult {
-        let session = self.by_session.entry(session_id).or_default();
-        self.clipboard
-            .paste_into(session, current_text, clipboard_text, max_utf16_units)
-    }
-}
-
 /// Callbacks wired by `composer.rs` for interactive quote chip operations.
 #[derive(Clone)]
 pub(crate) struct QuoteChipActions<FToggle, FRemove, FCopy, FExpand, FClear> {
@@ -1357,8 +1276,9 @@ mod tests {
 
     #[test]
     fn clipboard_round_trip_preserves_quotes_remaps_collisions_and_leaves_plain_paste_alone() {
-        let mut store = QuoteStore::default();
-        let AddQuoteOutcome::Added(q1) = store.session_mut(0).add(
+        let mut clipboard = QuoteClipboard::default();
+        let mut source = SessionQuotes::default();
+        let AddQuoteOutcome::Added(q1) = source.add(
             "",
             DraftQuoteInput {
                 text: "Line 1\r\n\r\nLine 2 🦊".into(),
@@ -1373,21 +1293,18 @@ mod tests {
         };
 
         // Copy produces standard Markdown blockquote for external apps + caches metadata.
-        let plain = store.copy_quote(&q1).expect("copied markdown");
+        let plain = clipboard.copy_quote(&q1).expect("copied markdown");
         assert_eq!(plain, "> Line 1\n>\n> Line 2 🦊");
 
-        // Pre-populate session 1 with a different quote that has the same id (`q1`).
+        let mut destination = SessionQuotes::default();
         let AddQuoteOutcome::Added(other) =
-            store
-                .session_mut(1)
-                .add("", DraftQuoteInput::from_text("Different quote"), None)
+            destination.add("", DraftQuoteInput::from_text("Different quote"), None)
         else {
             panic!("expected other");
         };
         assert_eq!(other.id, q1.id);
 
-        // Pasting into session 1 restores the quote chip with a remapped non-colliding id!
-        let pasted = store.paste_from_clipboard(1, "existing draft", &plain, None);
+        let pasted = clipboard.paste_into(&mut destination, "existing draft", &plain, None);
         match pasted {
             PasteQuotesResult::Inserted {
                 remaining_text,
@@ -1402,13 +1319,14 @@ mod tests {
             }
             other_res => panic!("unexpected paste result: {other_res:?}"),
         }
-        assert_eq!(store.session(1).unwrap().len(), 2);
+        assert_eq!(destination.len(), 2);
 
         // Copying all quotes + accompanying multi-paragraph text round-trips both cleanly.
-        let all_plain = store
-            .copy_all_quotes(0, "Paragraph A\n\nParagraph B")
+        let all_plain = clipboard
+            .copy_all_quotes(source.items(), "Paragraph A\n\nParagraph B")
             .expect("copied all");
-        let pasted_multi = store.paste_from_clipboard(2, "", &all_plain, None);
+        let mut fresh = SessionQuotes::default();
+        let pasted_multi = clipboard.paste_into(&mut fresh, "", &all_plain, None);
         match pasted_multi {
             PasteQuotesResult::Inserted {
                 remaining_text,
@@ -1423,7 +1341,12 @@ mod tests {
 
         // Normal multi-paragraph text paste is NOT intercepted.
         assert_eq!(
-            store.paste_from_clipboard(2, "", "Normal paragraph 1\n\nNormal paragraph 2", None),
+            clipboard.paste_into(
+                &mut fresh,
+                "",
+                "Normal paragraph 1\n\nNormal paragraph 2",
+                None
+            ),
             PasteQuotesResult::NotQuote
         );
 

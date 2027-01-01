@@ -6,7 +6,6 @@ import {
   detectStoredEntryFormat,
   encodeLegacyEntryJson,
   encodeStoredEntry,
-  entryMentionsText,
   ENTRY_GZIP_PREFIX,
   hasStoredBlobRef,
   isCompressibleEntry,
@@ -145,48 +144,5 @@ describe('entry-codec', () => {
     expect(detectStoredEntryFormat('', new Uint8Array(0))).toBeNull()
     expect(decodeStoredEntryRow(`${ENTRY_GZIP_PREFIX}not-valid-gzip`)).toBeNull()
     expect(decodeStoredEntryJson(123)).toBeNull()
-  })
-
-  it('matches user, agent, and tool text/location/diff mentions consistently in JS', () => {
-    const userEntry = {
-      kind: 'user',
-      id: 'u-1',
-      content: [{ type: 'text', text: 'Inspect C:\\shots\\"preview".png please' }],
-    }
-    const agentEntry = {
-      kind: 'agent',
-      id: 'a-1',
-      markdown: 'Opened /tmp/report.png',
-    }
-    const toolLocEntry = {
-      kind: 'tool',
-      id: 't-1',
-      toolKind: 'read',
-      locations: [{ path: '/repo/src/a.ts' }],
-      content: [],
-    }
-    const toolDiffEntry = {
-      kind: 'tool',
-      id: 't-2',
-      toolKind: 'edit',
-      locations: [],
-      content: [{ type: 'diff', path: '/repo/src/b.ts', oldText: 'a', newText: 'b' }],
-    }
-    const toolImageEntry = {
-      kind: 'tool',
-      id: 't-3',
-      toolKind: 'read',
-      locations: [{ path: '/repo/src/blocked.png' }],
-      content: [
-        { type: 'ref', ref: { kind: 'image', mimeType: 'image/png', blob: 'c'.repeat(64) } },
-      ],
-    }
-
-    expect(entryMentionsText(userEntry, 'C:\\shots\\"preview".png')).toBe(true)
-    expect(entryMentionsText(userEntry, 'absent')).toBe(false)
-    expect(entryMentionsText(agentEntry, '/tmp/report.png')).toBe(true)
-    expect(entryMentionsText(toolLocEntry, '/repo/src/a.ts')).toBe(true)
-    expect(entryMentionsText(toolDiffEntry, '/repo/src/b.ts')).toBe(true)
-    expect(entryMentionsText(toolImageEntry, '/repo/src/blocked.png')).toBe(false)
   })
 })

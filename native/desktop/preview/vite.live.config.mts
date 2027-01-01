@@ -3,7 +3,6 @@ import { resolve } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 import { defineConfig, normalizePath, runnerImport } from 'vite'
-import { csstreeInlineData } from '../../../tools/build/csstree-inline-data.ts'
 import { pageRuntime } from '../../../tools/build/page-runtime.ts'
 import { ssh2PureJs } from '../../../tools/build/ssh2-pure-js.ts'
 import {
@@ -76,7 +75,6 @@ export default defineConfig(({ mode }) => {
         },
       },
       ssh2PureJs(),
-      csstreeInlineData(),
       pageRuntime(resolve(root, 'src/shared/artifact-runtime/runtime.ts')),
       packaged &&
         standaloneThirdPartyNotices(

@@ -4,7 +4,6 @@
 import { fileURLToPath } from 'node:url'
 import { defineConfig, type Plugin } from 'vite'
 import { buildHostKernel } from './native/host-kernel/build.mjs'
-import { csstreeInlineData } from './tools/build/csstree-inline-data'
 import { pageRuntime } from './tools/build/page-runtime'
 import { ssh2PureJs } from './tools/build/ssh2-pure-js'
 import { standaloneThirdPartyNotices } from './tools/build/third-party-notices'
@@ -40,7 +39,6 @@ export default defineConfig({
       },
     },
     ssh2PureJs(),
-    csstreeInlineData(),
     standaloneThirdPartyNotices(root, ['node-datachannel']),
     pageRuntime(source('src/shared/artifact-runtime/runtime.ts')),
   ],

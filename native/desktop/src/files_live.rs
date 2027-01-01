@@ -260,27 +260,16 @@ pub(crate) struct Workspace {
     pub refresh: bool,
     pub wide: Option<bool>,
     pub visible: Option<Visible>,
-    #[allow(dead_code)]
     pub ext_pending: HashMap<u32, PendingExtended>,
-    #[allow(dead_code)]
     pub changes: ChangesIndex,
-    #[allow(dead_code)]
     pub changes_loaded: bool,
-    #[allow(dead_code)]
     pub diffs: HashMap<String, DiffDoc>,
-    #[allow(dead_code)]
     pub upload: UploadQueue,
-    #[allow(dead_code)]
     pub operations: OperationsState,
-    #[allow(dead_code)]
     pub conflicts: HashMap<String, ConflictState>,
-    #[allow(dead_code)]
     pub html_large_dismissed: BTreeSet<String>,
-    #[allow(dead_code)]
     pub svg_source: bool,
-    #[allow(dead_code)]
     pub collapsed_search_files: BTreeSet<String>,
-    #[allow(dead_code)]
     pub image_viewports: HashMap<String, ImageViewport>,
     pub stage_menu_open: bool,
     pub stage_menu: StageMenu,
@@ -291,19 +280,12 @@ pub(crate) struct Workspace {
     pub context_menu: Option<FilesContextMenu>,
     pub rail_scope: RailScope,
     pub closing_after_save: BTreeSet<String>,
-    #[allow(dead_code)]
     pub external_notice_open: bool,
-    #[allow(dead_code)]
     pub last_cut_clipboard: Option<BatchClipboard>,
-    #[allow(dead_code)]
     pub agent_folder: Option<Option<String>>,
-    #[allow(dead_code)]
     pub agent_tabs: BTreeSet<String>,
-    #[allow(dead_code)]
     pub outside_focus: Option<OutsidePathStat>,
-    #[allow(dead_code)]
     pub attachment_inspector: Option<crate::composer::attachments::AttachmentInspector>,
-    #[allow(dead_code)]
     pub last_held_attachments: Option<Vec<String>>,
     pub multi_root: MultiRootState,
     pub reviews: FileReviewState,
@@ -434,13 +416,11 @@ pub(crate) struct Copied {
     pub paths: Vec<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Deserialize)]
 pub(crate) struct Moved {
     pub paths: Vec<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum DirectDeleteStatus {
@@ -448,7 +428,6 @@ pub(crate) enum DirectDeleteStatus {
     NoTrash,
 }
 
-#[allow(dead_code)]
 #[derive(Deserialize)]
 pub(crate) struct DirectDeleted {
     pub status: DirectDeleteStatus,
@@ -470,14 +449,6 @@ pub(crate) struct Uploaded {
     pub size: u64,
 }
 
-#[allow(dead_code)]
-#[derive(Deserialize)]
-pub(crate) struct StatResult {
-    pub kind: StatKind,
-    pub path: String,
-}
-
-#[allow(dead_code)]
 #[derive(Deserialize)]
 pub(crate) struct HtmlPreviewUrl {
     pub url: String,
@@ -774,7 +745,6 @@ impl Workspace {
         }
     }
 
-    #[allow(dead_code)]
     pub fn claim_ext(&mut self, id: usize, project: &str, token: u32) -> Option<ExtendedAction> {
         let pending = self.ext_pending.get(&token)?;
         if pending.id != id || pending.project != project {
@@ -783,7 +753,6 @@ impl Workspace {
         self.ext_pending.remove(&token).map(|p| p.action)
     }
 
-    #[allow(dead_code)]
     pub fn busy_any(&self) -> bool {
         self.busy()
             || self.ext_pending.values().any(|p| {
@@ -994,9 +963,7 @@ pub(crate) enum Note {
 pub(crate) struct Tree {
     pub children: HashMap<String, Vec<Entry>>,
     pub lazy: BTreeSet<String>,
-    #[allow(dead_code)]
     pub partial_folders: BTreeSet<String>,
-    #[allow(dead_code)]
     pub external_symlinks: Vec<String>,
     #[allow(dead_code)]
     pub digest: Option<String>,
@@ -1118,7 +1085,6 @@ impl Tree {
     }
 
     /// Returns `Ok(None)` when the host confirmed the previously cached `digest` is unchanged.
-    #[allow(dead_code)]
     pub fn parse_if_changed(value: Value) -> Result<Option<Self>, Failure> {
         if value.get("unchanged").and_then(Value::as_bool) == Some(true) {
             return Ok(None);
@@ -1140,7 +1106,6 @@ impl Tree {
         self.names.extend(other.names);
     }
 
-    #[allow(dead_code)]
     pub fn has_entry(&self, path: &str) -> bool {
         self.kind(path).is_some()
             || self.partial_folders.contains(path)
@@ -1148,7 +1113,6 @@ impl Tree {
             || self.children.contains_key(path)
     }
 
-    #[allow(dead_code)]
     pub fn visible_external_symlinks(&self, show_ignored: bool) -> Vec<String> {
         let mut out: Vec<String> = self
             .external_symlinks
@@ -1161,7 +1125,6 @@ impl Tree {
         out
     }
 
-    #[allow(dead_code)]
     pub fn format_external_symlink_preview(
         paths: &[String],
         max_items: usize,

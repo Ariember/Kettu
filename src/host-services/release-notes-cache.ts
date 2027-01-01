@@ -1,10 +1,4 @@
-import {
-  compareReleaseVersions,
-  isPrereleaseVersion,
-  normalizeReleaseVersion,
-  releaseUrl,
-  type ReleaseNotes,
-} from '@shared/updates'
+import { normalizeReleaseVersion, releaseUrl, type ReleaseNotes } from '@shared/updates'
 import { readJsonFile, writeFileAtomic } from './json-file'
 import { createLogger, describeError, type Logger } from './log'
 import { isUnread, noteUnread } from './unread-files'
@@ -42,7 +36,7 @@ export interface ReleaseNotesCacheOptions {
 
 const defaultLog = createLogger('release-notes-cache')
 
-export function safeReleaseHtmlUrl(value: unknown, version: string): string {
+function safeReleaseHtmlUrl(value: unknown, version: string): string {
   if (typeof value !== 'string') return releaseUrl(version)
   const parsed = URL.parse(value)
   if (
@@ -77,15 +71,6 @@ export function normalizePublishedAt(value: unknown): string | null {
     return value.toISOString()
   }
   return null
-}
-
-export function toReleaseNotes(entry: CachedReleaseNotesEntry): ReleaseNotes {
-  return {
-    version: entry.version,
-    publishedAt: entry.publishedAt,
-    body: entry.body,
-    htmlUrl: entry.htmlUrl,
-  }
 }
 
 function parseCachedEntry(raw: unknown, maxBodyBytes: number): CachedReleaseNotesEntry | null {
@@ -141,41 +126,15 @@ export class ReleaseNotesCache {
   }
 
   /** Loads persisted entries from disk once, merging cleanly behind any in-memory writes. */
-  load(): Promise<void> {
+  private load(): Promise<void> {
     this.loadPromise ??= this.readFromDisk()
     return this.loadPromise
-  }
-
-  /** Synchronously reads the current in-memory view of a version (without awaiting disk load). */
-  getSync(version: string): CachedReleaseNotesEntry | undefined {
-    return this.entries.get(version)
   }
 
   /** Reads an entry after ensuring the persisted cache has been loaded from disk. */
   async get(version: string): Promise<CachedReleaseNotesEntry | undefined> {
     await this.load()
     return this.entries.get(version)
-  }
-
-  /**
-   * 读取区间 `(fromVersion, toVersion]` 内所有已缓存的发布日志，按版本号倒序排列。
-   * 当 `toVersion` 不是预发布版时，自动过滤掉缓存中的 prerelease 条目。
-   */
-  async listInRange(
-    fromVersion: string | null,
-    toVersion: string,
-  ): Promise<CachedReleaseNotesEntry[]> {
-    await this.load()
-    const includePrerelease = isPrereleaseVersion(toVersion)
-    const matched: CachedReleaseNotesEntry[] = []
-    for (const entry of this.entries.values()) {
-      if (!includePrerelease && isPrereleaseVersion(entry.version)) continue
-      if (compareReleaseVersions(entry.version, toVersion) > 0) continue
-      if (fromVersion && compareReleaseVersions(entry.version, fromVersion) <= 0) continue
-      matched.push(entry)
-    }
-    matched.sort((a, b) => compareReleaseVersions(b.version, a.version))
-    return matched
   }
 
   /**
@@ -199,30 +158,6 @@ export class ReleaseNotesCache {
     this.writtenVersions.add(version)
     this.putLru(entry)
     return this.schedulePersist()
-  }
-
-  /** Updates revalidation metadata (such as timestamp or ETag after HTTP 304) and persists it. */
-  async touch(
-    version: string,
-    updates: { etag?: string | null; updatedAt?: number } = {},
-  ): Promise<CachedReleaseNotesEntry | undefined> {
-    await this.load()
-    const existing = this.entries.get(version)
-    if (!existing) return undefined
-    const next: CachedReleaseNotesEntry = {
-      ...existing,
-      etag: updates.etag !== undefined ? normalizeEtag(updates.etag) : existing.etag,
-      updatedAt: updates.updatedAt ?? this.now(),
-    }
-    this.writtenVersions.add(version)
-    this.putLru(next)
-    await this.schedulePersist()
-    return next
-  }
-
-  /** Resolves once any pending atomic write has completed. */
-  async flush(): Promise<void> {
-    if (this.persistLoop) await this.persistLoop
   }
 
   private putLru(entry: CachedReleaseNotesEntry): void {

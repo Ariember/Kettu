@@ -42,11 +42,10 @@ use self::apply::{
 };
 use self::contract::{
     BotGrantOverride, BotImportOverride, MAX_DISCOVER_LIMIT, MAX_IMPORT_BATCH_CONCURRENCY,
-    MAX_IMPORT_BATCH_ITEMS, MigratedBot, MigrationApplyOptions, MigrationCacheStatus,
-    MigrationPlanV1, MigrationPreviewSummary, MigratorBadge, SkippedItem, check_only_fields,
-    is_absolute_path_str, is_bot_only_migration_plan, is_migration_source_id,
-    is_session_import_tier, path_basename, path_key, propose_standalone_bot_identity, random_hex,
-    random_uuid_v4, source_label,
+    MAX_IMPORT_BATCH_ITEMS, MigratedBot, MigrationApplyOptions, MigrationPlanV1,
+    MigrationPreviewSummary, MigratorBadge, SkippedItem, check_only_fields, is_absolute_path_str,
+    is_bot_only_migration_plan, is_migration_source_id, is_session_import_tier, path_basename,
+    path_key, propose_standalone_bot_identity, random_hex, random_uuid_v4, source_label,
 };
 use self::detect::{DetectEnv, detect_external_workbenches};
 use self::offline::{OfflineBotSource, inspect_offline_target};
@@ -1753,6 +1752,3 @@ fn parse_scan_id(val: Option<&Value>, now_ms: u64) -> Result<String, &'static st
         }
     }
 }
-
-#[allow(dead_code)]
-fn _keep_cache_status_used(_: MigrationCacheStatus) {}

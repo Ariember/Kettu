@@ -88,7 +88,6 @@ export const ISOLATED_UNIT_TESTS = [
   'src/host-services/host-bridge.test.ts',
   'src/host-services/island-host-protocol.test.ts',
   'src/host-services/native-plugins/host.test.ts',
-  'src/host-services/system-model.test.ts',
   'src/remote-host/client-relay-preference.test.ts',
   'src/remote-host/relay-regions-rules.test.ts',
   'src/remote-host/start.test.ts',

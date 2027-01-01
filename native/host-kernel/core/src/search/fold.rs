@@ -1,7 +1,6 @@
-//! Unicode search folding, UTF-16 text utilities, and snippet building
-//! matching `@shared/search-fold` and `native/host-kernel/src/search/unicode_fold.rs`.
+//! Unicode folding, UTF-16 offsets and snippets shared by desktop and Node search.
 
-use crate::is_fast_foldable;
+use super::is_fast_foldable;
 use unicode_normalization::char::{decompose_canonical, is_combining_mark};
 
 const CONVERSATION_QUERY_MIN: usize = 2;
@@ -11,20 +10,22 @@ const FINAL_SIGMA: char = '\u{03C2}';
 const MEDIAL_SIGMA: char = '\u{03C3}';
 
 #[inline]
-pub(super) fn is_js_whitespace(ch: char) -> bool {
+pub fn is_js_whitespace(ch: char) -> bool {
+    // ECMAScript includes BOM but excludes the Unicode Next Line character.
     ch == '\u{FEFF}' || (ch != '\u{0085}' && ch.is_whitespace())
 }
 
 #[inline]
-pub(super) fn trim_js(text: &str) -> &str {
+pub fn trim_js(text: &str) -> &str {
     text.trim_matches(is_js_whitespace)
 }
 
 #[inline]
-pub(super) fn utf16_len(text: &str) -> usize {
+pub fn utf16_len(text: &str) -> usize {
     if text.is_ascii() {
         return text.len();
     }
+    // Each UTF-8 leading byte contributes one unit, plus one for a surrogate pair.
     text.bytes()
         .map(|b| usize::from(b & 0xc0 != 0x80) + usize::from(b >= 0xf0))
         .sum()
@@ -32,7 +33,7 @@ pub(super) fn utf16_len(text: &str) -> usize {
 
 /// Returns the longest UTF-8 prefix of `s` whose UTF-16 code-unit length is at most `max_units`,
 /// never splitting a surrogate pair.
-pub(super) fn slice_utf16(s: &str, max_units: usize) -> &str {
+pub fn slice_utf16(s: &str, max_units: usize) -> &str {
     if max_units == 0 {
         return "";
     }
@@ -99,7 +100,7 @@ fn fold_char_into(ch: char, ascii_simple_lower: bool, out: &mut String) {
 
 /// Folds `text` by removing case and combining marks while keeping Hangul syllables composed,
 /// matching `@shared/search-fold` `foldBulk`.
-pub(super) fn fold_bulk(text: &str, ascii_simple_lower: bool) -> String {
+pub fn fold_bulk(text: &str, ascii_simple_lower: bool) -> String {
     if text.is_empty() {
         return String::new();
     }
@@ -136,7 +137,7 @@ pub(super) fn fold_bulk(text: &str, ascii_simple_lower: bool) -> String {
 /// Folds `text` and builds the exact UTF-16 index mapping `from`, where `from[i]` is the UTF-16
 /// code-unit offset in `text` that produced folded UTF-16 unit `i`, plus a trailing sentinel
 /// `utf16_len(text)`.
-pub(super) fn fold_with_map(text: &str, ascii_simple_lower: bool) -> (String, Vec<usize>) {
+pub fn fold_with_map(text: &str, ascii_simple_lower: bool) -> (String, Vec<usize>) {
     if text.is_empty() {
         return (String::new(), vec![0]);
     }
@@ -166,7 +167,7 @@ pub(super) fn fold_with_map(text: &str, ascii_simple_lower: bool) -> (String, Ve
 }
 
 /// Splits a query into folded whitespace-separated words, matching `@shared/search-fold` `queryWords`.
-pub(super) fn query_words(query: &str) -> Vec<String> {
+pub fn query_words(query: &str) -> Vec<String> {
     fold_bulk(query, true)
         .split(is_js_whitespace)
         .filter(|w| !w.is_empty())
@@ -176,7 +177,7 @@ pub(super) fn query_words(query: &str) -> Vec<String> {
 
 /// Returns whether the folded words have at least 2 Unicode scalar values in total,
 /// matching `@shared/search-fold` `longEnough`.
-pub(super) fn long_enough(words: &[String]) -> bool {
+pub fn long_enough(words: &[String]) -> bool {
     let mut total = 0usize;
     for w in words {
         total += w.chars().count();
@@ -189,12 +190,7 @@ pub(super) fn long_enough(words: &[String]) -> bool {
 
 /// Builds a one-line snippet around the first occurrence of `word` in `folded`, mapping back to
 /// exact UTF-16 offsets in `text` without splitting surrogate pairs.
-pub(super) fn build_snippet(
-    text: &str,
-    folded: &str,
-    word: &str,
-    ascii_simple_lower: bool,
-) -> String {
+pub fn build_snippet(text: &str, folded: &str, word: &str, ascii_simple_lower: bool) -> String {
     let text_u16_len = utf16_len(text);
 
     let at_u16 = if is_fast_foldable(text) {

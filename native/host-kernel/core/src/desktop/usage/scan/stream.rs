@@ -149,20 +149,6 @@ pub(crate) fn file_mtime_ns(meta: &Metadata) -> i128 {
     }
 }
 
-#[allow(dead_code)]
-pub(crate) fn file_ino(meta: &Metadata) -> u64 {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        meta.ino()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = meta;
-        0
-    }
-}
-
 pub(crate) fn parse_rfc3339_ns(raw: &str) -> Option<i128> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {

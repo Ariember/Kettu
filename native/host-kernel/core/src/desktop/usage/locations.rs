@@ -40,13 +40,6 @@ pub(super) struct ReaderLocationEntry {
     pub(super) locations: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default)]
-pub(super) struct DedupeResult {
-    pub(super) shared_with: HashMap<String, String>,
-    #[allow(dead_code)]
-    pub(super) canonical_keys: HashMap<String, Vec<String>>,
-}
-
 /// Captures non-secret environment variables used for resolving external agent log locations.
 #[derive(Debug, Clone, Default)]
 pub(super) struct ScanEnv {
@@ -271,9 +264,8 @@ pub(super) fn deduplicate_reader_locations(
     entries: &[ReaderLocationEntry],
     home: &str,
     is_windows: bool,
-) -> DedupeResult {
+) -> HashMap<String, String> {
     let mut shared_with: HashMap<String, String> = HashMap::new();
-    let mut canonical_keys: HashMap<String, Vec<String>> = HashMap::new();
     let mut claimed_by_harness: HashMap<&str, HashMap<String, String>> = HashMap::new();
 
     for entry in entries {
@@ -282,7 +274,6 @@ pub(super) fn deduplicate_reader_locations(
             .iter()
             .map(|loc| canonical_location_key(loc, home, is_windows))
             .collect();
-        canonical_keys.insert(entry.agent_id.clone(), keys.clone());
         if keys.is_empty() {
             continue;
         }
@@ -309,10 +300,7 @@ pub(super) fn deduplicate_reader_locations(
         }
     }
 
-    DedupeResult {
-        shared_with,
-        canonical_keys,
-    }
+    shared_with
 }
 
 fn push_unique_path(out: &mut Vec<String>, seen: &mut HashSet<String>, path: String, is_win: bool) {

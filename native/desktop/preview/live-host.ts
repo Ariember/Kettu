@@ -1,6 +1,5 @@
 // Local development and packaged desktop host entry.
-// The stdio pipe is private to this GPUI process and carries NDJSON plus
-// length-delimited binary frames for high-rate Remote Desktop JPEG video.
+// The stdio pipe is private to this GPUI process and carries NDJSON.
 import process from 'node:process'
 import type { AgentStatus } from '@shared/agent-host'
 import { writeLog } from '@shared/log/process-log'
@@ -47,9 +46,6 @@ export async function startLiveHost(): Promise<void> {
       failed = true
       writeLog('error', 'live-host', 'pipe_queue_overflow')
       stop()
-    },
-    onInvalidBinary() {
-      writeLog('warn', 'live-host', 'invalid_binary_frame')
     },
     onError() {
       failed = true

@@ -1,5 +1,7 @@
 //! Pure-Rust search helpers shared between the host kernel and GPUI desktop.
 
+pub mod fold;
+
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::ops::Range;

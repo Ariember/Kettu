@@ -611,7 +611,6 @@ fn sanitize_folder_prefix(value: &str, max_len: usize, is_windows: bool) -> Stri
     cut.trim_matches(['.', '-']).to_owned()
 }
 
-/// Matches `folderNameFor` in `src/agent-host/worktrees/names.ts`.
 pub(super) fn folder_name_for(branch: &str, is_windows: bool) -> String {
     let hash = sha256_hex_prefix8(branch);
     let prefix = sanitize_folder_prefix(branch, MAX_FOLDER_PREFIX, is_windows);
@@ -622,7 +621,6 @@ pub(super) fn folder_name_for(branch: &str, is_windows: bool) -> String {
     }
 }
 
-/// Matches `taskFolderNameFor` in `src/agent-host/worktrees/task-folder.ts`.
 pub(super) fn task_folder_name_for(project_name: &str, branch: &str, is_windows: bool) -> String {
     let branch_part = folder_name_for(branch, is_windows);
     let project_part = sanitize_folder_prefix(project_name, MAX_PROJECT_PREFIX, is_windows);

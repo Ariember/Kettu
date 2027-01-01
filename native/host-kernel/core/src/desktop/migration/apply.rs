@@ -25,8 +25,8 @@ use super::contract::{
     BotImportOverride, MigratedBot, MigratedSession, MigrationApplyOptions, MigrationPlanV1,
     MigrationPreviewSummary, MigrationWarning, SkippedItem, canonical_config_dir_key,
     canonicalize_existing_ancestor, normalize_migration_path, normalize_self_contained_avatar,
-    opens_in_any_folder, path_basename, path_key, random_hex, resolve_harness_id, slice_chars,
-    slugify_bot_handle, source_label, validate_migration_plan_v1,
+    opens_in_any_folder, path_key, random_hex, resolve_harness_id, slice_chars, slugify_bot_handle,
+    source_label, validate_migration_plan_v1,
 };
 use super::detect::DetectEnv;
 use super::offline::{WorkspaceMoveFile, extract_bot_workspace_files};
@@ -1506,9 +1506,4 @@ pub fn apply_plan(
         },
         offline_restored,
     ))
-}
-
-#[allow(dead_code)]
-fn _keep_path_basename_used(s: &str) -> String {
-    path_basename(s)
 }

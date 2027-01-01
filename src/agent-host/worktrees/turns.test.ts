@@ -10,7 +10,6 @@ import { createExec, type Exec, type ExecResult } from '../git/exec'
 import type { WorktreeGit } from './api'
 import { createWorktreeGit } from './git'
 import { WorktreeManager } from './manager'
-import { worktreeTurns } from './turns'
 
 const PLATFORM = process.platform as Platform
 const ENV = {
@@ -163,6 +162,42 @@ describe('changes to the worktrees of one repository', () => {
       expect(most()).toBe(1)
       expect(records[2]!.repositories).toHaveLength(1)
       expect(git(repoA, 'worktree', 'list').trim().split('\n')).toHaveLength(7)
+    },
+    LONG,
+  )
+
+  it(
+    'serializes task folder removals that request the same repositories in opposite orders',
+    async () => {
+      const plain = service((_args, _cwd, run) => run())
+      const folder = (text: string, repositories: string[]) =>
+        plain.create({
+          ...request(repoA, text),
+          projectRepositories: [repoA, repoB],
+          repositories,
+        })
+      const first = await folder('first', [repoA, repoB])
+      const second = await folder('second', [repoB, repoA])
+      expect(first.repositories?.map(({ repo }) => repo)).toEqual([repoA, repoB])
+      expect(second.repositories?.map(({ repo }) => repo)).toEqual([repoB, repoA])
+      const snapshots = await Promise.all(
+        [first, second].map(async (record) => ({
+          record,
+          expected: await plain.inspect(repoA, record),
+        })),
+      )
+      const { worktrees, most } = counted()
+      const removals = snapshots.map(({ record, expected }) =>
+        worktrees.remove(repoA, record, { branch: 'delete', expected }),
+      )
+      expect(await Promise.all(removals)).toEqual([
+        { branchDeleted: true },
+        { branchDeleted: true },
+      ])
+      expect(most()).toBe(1)
+      for (const repo of [repoA, repoB]) {
+        expect(git(repo, 'worktree', 'list').trim().split('\n')).toHaveLength(1)
+      }
     },
     LONG,
   )
@@ -410,25 +445,5 @@ describe('changes to the worktrees of one repository', () => {
       },
       LONG,
     )
-  })
-})
-
-describe('worktreeTurns', () => {
-  it('runs a change within a turn that holds its repository, and never deadlocks', async () => {
-    const inTurn = worktreeTurns(async (repo) => `turns-test:${repo}`)
-    const order: string[] = []
-    const both = (name: string, repos: string[]) =>
-      inTurn(repos, async () => {
-        order.push(`${name} starts`)
-        await inTurn([repos[1]!], async () => {
-          await new Promise((resolve) => setTimeout(resolve, 5))
-        })
-        order.push(`${name} ends`)
-      })
-    await Promise.all([both('first', ['a', 'b']), both('second', ['b', 'a'])])
-    expect(order).toEqual(['first starts', 'first ends', 'second starts', 'second ends'])
-
-    await expect(inTurn(['a'], () => inTurn(['b'], async () => {}))).rejects.toThrow()
-    expect(await inTurn(['a', 'b'], async () => 'free')).toBe('free')
   })
 })

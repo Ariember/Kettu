@@ -184,8 +184,7 @@ fn build_deduped_locations(
             locations,
         });
     }
-    let dedupe = deduplicate_reader_locations(&entries, &env.home, env.is_windows);
-    let mut shared_with = dedupe.shared_with;
+    let mut shared_with = deduplicate_reader_locations(&entries, &env.home, env.is_windows);
     for slot in &parsed.readers {
         if let Some(ref owner) = slot.shared_with {
             shared_with

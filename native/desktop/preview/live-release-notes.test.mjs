@@ -4,6 +4,7 @@ import console from 'node:console'
 import { mkdtemp, rm, writeFile, link } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { mock } from 'node:test'
 import { runnerImport } from './host-import.mjs'
 
 const {
@@ -96,6 +97,37 @@ try {
   const saved = await offline.handle(refresh, 'en')
   assert.equal(saved.stale, true)
   assert(!JSON.stringify(saved).includes('private-canary'))
+
+  const start = 1_800_000_000_000
+  for (const [status, headers, wait] of [
+    [429, { 'retry-after': '5' }, 5_000],
+    [429, {}, 60_000],
+    [429, { 'retry-after': '7200' }, 3_600_000],
+    [403, { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(start / 1000 + 3) }, 3_000],
+    [403, {}, 0],
+  ]) {
+    let now = start
+    let attempts = 0
+    const clock = mock.method(Date, 'now', () => now)
+    const limited = new InstalledReleaseNotes(profile, {}, '1.0.2', async () => {
+      attempts++
+      return new Response(null, { status, headers })
+    })
+    try {
+      await assert.rejects(limited.handle(refresh, 'en'), { code: 'request_failed' })
+      if (wait > 0) {
+        now = start + wait - 1
+        await assert.rejects(limited.handle(refresh, 'en'), { code: 'request_failed' })
+        assert.equal(attempts, 1)
+      }
+      now = start + wait
+      await assert.rejects(limited.handle(refresh, 'en'), { code: 'request_failed' })
+      assert.equal(attempts, 2)
+    } finally {
+      clock.mock.restore()
+      limited.close()
+    }
+  }
 
   for (const response of [
     () => reply(), // a different version

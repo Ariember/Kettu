@@ -184,8 +184,6 @@ pub(super) struct FileCursorInput {
 
 #[derive(Debug, Clone)]
 pub(super) struct FileCursor {
-    #[allow(dead_code)]
-    pub(super) id: String,
     pub(super) agent_id: String,
     pub(super) size: u64,
     pub(super) mtime_ns: i128,
@@ -594,28 +592,27 @@ impl UsageStore {
         let mut stmt = self
             .conn
             .prepare_cached(
-                "SELECT id, agent_id, size, mtime_ns, offset, tail, state FROM cursors WHERE id = ?1",
+                "SELECT agent_id, size, mtime_ns, offset, tail, state FROM cursors WHERE id = ?1",
             )
             .map_err(|_| "request_failed")?;
         let mut rows = stmt.query(params![id]).map_err(|_| "request_failed")?;
         let Some(row) = rows.next().map_err(|_| "request_failed")? else {
             return Ok(None);
         };
-        let size = row.get::<_, i64>(2).unwrap_or(0).max(0) as u64;
-        let mtime_ns = i128::from(row.get::<_, i64>(3).unwrap_or(0));
-        let offset = row.get::<_, i64>(4).unwrap_or(0).max(0) as u64;
-        let tail = match row.get_ref(5).map_err(|_| "request_failed")? {
+        let size = row.get::<_, i64>(1).unwrap_or(0).max(0) as u64;
+        let mtime_ns = i128::from(row.get::<_, i64>(2).unwrap_or(0));
+        let offset = row.get::<_, i64>(3).unwrap_or(0).max(0) as u64;
+        let tail = match row.get_ref(4).map_err(|_| "request_failed")? {
             ValueRef::Integer(i) => Some(i as u32),
             _ => None,
         };
         Ok(Some(FileCursor {
-            id: read_str(row, 0),
-            agent_id: read_str(row, 1),
+            agent_id: read_str(row, 0),
             size,
             mtime_ns,
             offset,
             tail,
-            state: read_opt_str(row, 6),
+            state: read_opt_str(row, 5),
         }))
     }
 

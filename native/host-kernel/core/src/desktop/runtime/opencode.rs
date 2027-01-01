@@ -233,7 +233,7 @@ struct SessionSnapshot {
 }
 
 /// Executes the full OpenCode HTTP/SSE turn protocol against an already-running
-/// loopback server endpoint. Separated from `ServerProcess::spawn` so unit tests
+/// loopback server endpoint. Separated from `ServerProcess::spawn_with_env` so unit tests
 /// can exercise every protocol path against isolated local mock HTTP/SSE servers.
 fn drive_connected(
     http: &OpenCodeHttp,

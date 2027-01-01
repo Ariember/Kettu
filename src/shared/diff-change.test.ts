@@ -11,10 +11,10 @@ import {
   selectIncludedChanges,
   shiftExcludedKeysAfterRemoval,
   shiftExcludedKeysAfterRestore,
+  type SplitDiffInput,
   splitLinesKeepEol,
   validateChangesAgainstLines,
 } from './diff-change'
-import type { SplitDiffInput } from './split-diff'
 
 describe('splitLinesKeepEol', () => {
   it('keeps LF, CRLF, and missing final line ends intact', () => {
