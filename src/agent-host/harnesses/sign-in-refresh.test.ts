@@ -4,7 +4,6 @@ import { mkdir, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import type { AgentAccount, ModelProvider } from '@shared/agent-host'
-import { agentForReport } from '@shared/log/report-bundle'
 import { collectAccountPlaces, type PlanAccountHostList } from '@shared/plan-accounts'
 import type { Platform } from '@shared/platform'
 import { DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
@@ -840,12 +839,6 @@ describe('Cross-harness sign-in callback and refresh flows', () => {
     expect(groups(host('old', { ...older, email: null }), host(null, unnamed))).toEqual([[null]])
     // An email two accounts share goes with neither.
     expect(groups(host('old', older), host(null, named), host('b', enterprise))).toHaveLength(3)
-
-    const report = JSON.stringify(
-      agentForReport({ status: { name: 'Codebuddy', account: named } } as never),
-    )
-    expect(report).toContain('Codebuddy Pro')
-    expect(report).not.toContain(named.id)
   })
 
   it('refreshes Grok account and plan limits immediately after browser authenticate()', async () => {

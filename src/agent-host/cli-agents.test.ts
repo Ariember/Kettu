@@ -97,7 +97,6 @@ async function createCliHarness() {
     appVersion: '0.1.86',
     log: () => {},
     plan: { set: () => true },
-    report: { add: () => 'added' },
     terminal: {
       key: () => terminalKey,
       caller: () => null,

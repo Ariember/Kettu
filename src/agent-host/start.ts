@@ -229,15 +229,6 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
           withCreatedHost((h) => h.settingsResult(message.callId, message.answer))
         }
         break
-      case 'theme-result':
-        if (
-          Number.isSafeInteger(message.callId) &&
-          typeof message.answer === 'object' &&
-          message.answer !== null
-        ) {
-          withCreatedHost((h) => h.themeResult(message.callId, message.answer))
-        }
-        break
       case 'mcp-backup-key-result':
         if (
           Number.isSafeInteger(message.callId) &&
@@ -431,9 +422,6 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
         ) {
           withHost((h) => void h.applyConfigSyncChanges(message.requestId, message.request))
         }
-        break
-      case 'host:report-request':
-        if (Number.isSafeInteger(message.requestId)) withHost((h) => void h.report(message))
         break
       case 'host:grant':
         if (Array.isArray(message.grants)) {

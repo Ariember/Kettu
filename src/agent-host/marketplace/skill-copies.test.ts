@@ -4,10 +4,12 @@ import path from 'node:path'
 import JSZip from 'jszip'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { MarketSkill } from '@shared/marketplace'
-import { THEME_PACKAGE_MAX_BYTES, THEME_PACKAGE_MAX_FILES } from '@shared/themes'
 import { inspectLocalPath } from './inspect'
 import { SkillCopies } from './skill-copies'
 import { MarketSkillsService, skillsCatalogFile } from './skills'
+
+const ARCHIVE_MAX_BYTES = 25 * 1024 * 1024
+const ARCHIVE_MAX_FILES = 256
 
 const md = (name: string, body = 'Body') =>
   `---\nname: ${name}\ndescription: A skill for the tests.\n---\n\n${body}\n`
@@ -172,11 +174,11 @@ describe('skills in a .zip', () => {
   it('refuses what the check refuses, and leaves nothing behind', async () => {
     const big = path.join(root, 'big.zip')
     await writeFile(big, '')
-    await truncate(big, THEME_PACKAGE_MAX_BYTES + 1)
+    await truncate(big, ARCHIVE_MAX_BYTES + 1)
     const unpacksBig = await zip('unpacks-big.zip', { 'SKILL.md': md('a') })
     const inflated = new JSZip()
     inflated.file('SKILL.md', md('a'))
-    inflated.file('zeros.bin', Buffer.alloc(THEME_PACKAGE_MAX_BYTES + 1))
+    inflated.file('zeros.bin', Buffer.alloc(ARCHIVE_MAX_BYTES + 1))
     await writeFile(
       unpacksBig,
       await inflated.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }),
@@ -184,7 +186,7 @@ describe('skills in a .zip', () => {
     const many = await zip('many.zip', {
       'SKILL.md': md('a'),
       ...Object.fromEntries(
-        Array.from({ length: THEME_PACKAGE_MAX_FILES }, (_, i) => [`f/${i}`, 'x']),
+        Array.from({ length: ARCHIVE_MAX_FILES }, (_, i) => [`f/${i}`, 'x']),
       ),
     })
     const outside = await zip('outside.zip', { 'SKILL.md': md('a'), 'xx/escape.txt': 'boom' })
@@ -196,7 +198,7 @@ describe('skills in a .zip', () => {
     for (const [archive, reason] of [
       [big, /Archive exceeds/],
       [unpacksBig, /Unpacked archive exceeds/],
-      [many, /more than 500 files/],
+      [many, /more than 256 files/],
       [outside, /unsafe path/],
       [linked, /symlink/],
       [clash, /same path/],

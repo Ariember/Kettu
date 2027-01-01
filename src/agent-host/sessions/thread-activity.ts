@@ -26,7 +26,6 @@ const TURN_STREAM_ACTIVITY_ENTRY_KINDS = new Set<ThreadEntry['kind']>([
   'artifact',
   'genui',
   'decision',
-  'problem_report',
   'bot_handoff',
 ])
 
@@ -42,7 +41,6 @@ export const INTERACTIVE_MCP_ACTIVITY_ENTRY_KINDS = new Set<ThreadEntry['kind']>
   'computer_app',
   'computer_setup',
   'file_access',
-  'problem_report',
   'market_publish',
   'settings_change',
   'routine_change',

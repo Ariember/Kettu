@@ -4,7 +4,7 @@
 // written into the workflow library to wait for the user's approval.
 
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type {
   AvatarPackState,
@@ -234,32 +234,6 @@ export interface CommunityDeps {
   /** A Bot avatar pack sample asset (PNG, WebP, or sanitized SVG) as a checked data URL. */
   avatarAsset?(asset: MarketAvatarPackAsset | null | undefined): Promise<string | null>
   now?: () => number
-}
-
-async function readThemeMarketplaceIds(userDataPath: string): Promise<string[]> {
-  try {
-    const raw = JSON.parse(
-      await readFile(path.join(userDataPath, 'theme-sources.json'), 'utf8'),
-    ) as { marketplace?: unknown } | null
-    if (
-      !raw ||
-      typeof raw !== 'object' ||
-      !raw.marketplace ||
-      typeof raw.marketplace !== 'object'
-    ) {
-      return []
-    }
-    const ids: string[] = []
-    for (const entry of Object.values(raw.marketplace as Record<string, unknown>)) {
-      if (entry && typeof entry === 'object') {
-        const listingId = (entry as { listingId?: unknown }).listingId
-        if (typeof listingId === 'string' && LISTING_ID.test(listingId)) ids.push(listingId)
-      }
-    }
-    return ids
-  } catch {
-    return []
-  }
 }
 
 /** A workflow listing's step names and those that wait for the user, when its version lists them. */
@@ -1126,8 +1100,7 @@ export class MarketCommunityService {
   async installed(refresh = false): Promise<CommunityInstalled> {
     const standings: Record<string, CommunityStanding> = {}
     if (!this.isCatalogEnabled()) return { standings }
-    const themeIds = await readThemeMarketplaceIds(this.deps.userDataPath)
-    const ids = [...new Set([...this.deps.kept(), ...themeIds])]
+    const ids = [...new Set(this.deps.kept())]
     if (ids.length === 0) return { standings }
     const pending: string[] = []
     for (const id of ids) {

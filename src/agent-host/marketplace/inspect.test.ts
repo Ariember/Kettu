@@ -5,12 +5,10 @@ import path from 'node:path'
 import { gzipSync } from 'node:zlib'
 import JSZip from 'jszip'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { THEME_PACKAGE_MAX_BYTES } from '@shared/themes'
 import { combineMcpConfigTexts } from '@shared/market-inspect'
 import { HostError } from '../errors'
 import { COMMIT, tarball } from '../testing/tarball'
 import {
-  extractGithubThemeFiles,
   inspectGithubRepo,
   inspectGithubToAdd,
   inspectLocalPath,
@@ -23,6 +21,7 @@ import { parseMcpPaste } from './mcp-paste'
 import { SERVER_JSON_MAX_BYTES } from './server-json'
 
 const APP = '0.3.0'
+const ARCHIVE_MAX_BYTES = 25 * 1024 * 1024
 
 const VALID_THEME_JSON = JSON.stringify({
   kettuTheme: 2,
@@ -171,21 +170,15 @@ describe('parseGithubInput', () => {
         code: 'invalid_params',
         message: 'Enter a valid GitHub repository URL or owner/repo.',
       })
-      await expect(extractGithubThemeFiles(bad, noopFetch)).rejects.toMatchObject({
-        code: 'invalid_params',
-        message: 'Enter a valid GitHub repository URL or owner/repo.',
-      })
     }
   })
 })
 
 describe('inspectGithubRepo', () => {
-  it('discovers multi-package repositories for themes, skills, and workflows', async () => {
+  it('discovers multi-package repositories for skills and workflows', async () => {
     const gz = gzipSync(
       tarball([
         { name: 'repo-main/README.md', data: '# Extensions\n' },
-        { name: 'repo-main/themes/nordic/theme.json', data: VALID_THEME_JSON },
-        { name: 'repo-main/themes/nordic/README.md', data: '# Nordic\n' },
         { name: 'repo-main/skills/pr-security-review/SKILL.md', data: VALID_SKILL_MD },
         { name: 'repo-main/workflows/release-checklist.yaml', data: VALID_WORKFLOW_YAML },
         // Unrelated CI YAML must be ignored.
@@ -202,15 +195,8 @@ describe('inspectGithubRepo', () => {
     expect(result.commit).toBe(COMMIT)
     expect(result.items.map((item) => [item.kind, item.subpath, item.valid])).toEqual([
       ['skill', 'skills/pr-security-review', true],
-      ['theme', 'themes/nordic', true],
       ['workflow', 'workflows/release-checklist.yaml', true],
     ])
-    const theme = result.items.find((item) => item.kind === 'theme')!
-    expect(theme.summary?.format).toBe(2)
-    expect(theme.summary?.options).toBe(1)
-    expect(theme.githubUrl).toBe(
-      'https://github.com/acme-dev/kettu-extensions/tree/HEAD/themes/nordic',
-    )
     const wf = result.items.find((item) => item.kind === 'workflow')!
     expect(wf.summary).toMatchObject({ steps: 2, waits: 1 })
     expect(wf.githubUrl).toBe(
@@ -226,7 +212,7 @@ describe('inspectGithubRepo', () => {
 
     const symlinkGz = gzipSync(
       tarball([
-        { name: 'repo-main/theme.json', data: VALID_THEME_JSON },
+        { name: 'repo-main/SKILL.md', data: VALID_SKILL_MD },
         { name: 'repo-main/assets/escape.png', type: '2', link: '/etc/passwd' },
       ]),
     )
@@ -237,62 +223,9 @@ describe('inspectGithubRepo', () => {
   })
 })
 
-describe('extractGithubThemeFiles', () => {
-  it('extracts a validated Format 2 theme package and records GitHub metadata', async () => {
-    const gz = gzipSync(
-      tarball([
-        { name: 'repo-main/README.md', data: '# Theme repo\n' },
-        { name: 'repo-main/theme.json', data: VALID_THEME_JSON },
-        { name: 'repo-main/theme.css', data: '.k-thread { letter-spacing: 0.01em; }\n' },
-      ]),
-    )
-    const extracted = await extractGithubThemeFiles(
-      'https://github.com/acme-dev/nordic-mist/tree/v2.0.0',
-      fakeGithubFetch(gz),
-    )
-    expect(extracted.files.map((file) => file.path)).toEqual([
-      'README.md',
-      'theme.css',
-      'theme.json',
-    ])
-    expect(extracted.github).toEqual({
-      url: 'https://github.com/acme-dev/nordic-mist/tree/v2.0.0',
-      repo: 'acme-dev/nordic-mist',
-      ref: 'v2.0.0',
-      commit: COMMIT,
-    })
-  })
-
-  it('rejects GitHub themes with symlinks or unsafe external CSS URLs', async () => {
-    const symlinkGz = gzipSync(
-      tarball([
-        { name: 'repo-main/theme.json', data: VALID_THEME_JSON },
-        { name: 'repo-main/assets/bg.png', type: '2', link: '/etc/hosts' },
-      ]),
-    )
-    await expect(
-      extractGithubThemeFiles('acme-dev/bad-link', fakeGithubFetch(symlinkGz)),
-    ).rejects.toThrow()
-
-    const badCssGz = gzipSync(
-      tarball([
-        { name: 'repo-main/theme.json', data: VALID_THEME_JSON },
-        {
-          name: 'repo-main/theme.css',
-          data: 'body { background: url(https://evil.example/tracker.png); }\n',
-        },
-      ]),
-    )
-    await expect(
-      extractGithubThemeFiles('acme-dev/bad-css', fakeGithubFetch(badCssGz)),
-    ).rejects.toThrow(/Theme validation failed/)
-  })
-})
-
 describe('inspectLocalPath & readSafeZipFiles', () => {
-  it('auto-detects local multi-package directories and single files', async () => {
+  it('auto-detects local multi-package directories', async () => {
     await put({
-      'themes/nordic/theme.json': VALID_THEME_JSON,
       'skills/audit/SKILL.md': VALID_SKILL_MD,
       'workflows/release.yaml': VALID_WORKFLOW_YAML,
     })
@@ -300,16 +233,8 @@ describe('inspectLocalPath & readSafeZipFiles', () => {
     expect(multi.isFile).toBe(false)
     expect(multi.items.map((item) => [item.kind, item.subpath, item.valid])).toEqual([
       ['skill', 'skills/audit', true],
-      ['theme', 'themes/nordic', true],
       ['workflow', 'workflows/release.yaml', true],
     ])
-
-    const singleThemeFile = path.join(root, 'solo.json')
-    await writeFile(singleThemeFile, VALID_THEME_JSON)
-    const single = await inspectLocalPath(singleThemeFile, APP)
-    expect(single.isFile).toBe(true)
-    expect(single.items).toHaveLength(1)
-    expect(single.items[0]).toMatchObject({ kind: 'theme', name: 'Nordic Mist', valid: true })
   })
 
   it('rejects symlink roots and zip path traversal / symlink entries', async () => {
@@ -444,7 +369,7 @@ describe('inspectLocalPath & readSafeZipFiles', () => {
   it('rejects oversized local .zip files before reading them into memory', async () => {
     const bigZip = path.join(root, 'oversized.zip')
     await writeFile(bigZip, Buffer.alloc(0))
-    await truncate(bigZip, THEME_PACKAGE_MAX_BYTES + 1)
+    await truncate(bigZip, ARCHIVE_MAX_BYTES + 1)
     if (process.platform !== 'win32') await chmod(bigZip, 0o000)
     try {
       await expect(inspectLocalPath(bigZip, APP)).rejects.toThrow(/Archive exceeds/)
@@ -453,28 +378,18 @@ describe('inspectLocalPath & readSafeZipFiles', () => {
     }
   })
 
-  it('reports readable problems for invalid or unrecognized local .json files', async () => {
-    const brokenJson = path.join(root, 'broken.json')
-    await writeFile(brokenJson, 'not json{{{', 'utf8')
-    const brokenRes = await inspectLocalPath(brokenJson, APP)
-    expect(brokenRes.items).toEqual([])
-    expect(brokenRes.problem).toMatch(/JSON/i)
-    expect(brokenRes.problem).not.toBe('not-json')
-
+  it('reports readable problems for unrecognized local .json files', async () => {
     const unrecognizedJson = path.join(root, 'other.json')
     await writeFile(unrecognizedJson, '{"name":123}', 'utf8')
     const unrecognizedRes = await inspectLocalPath(unrecognizedJson, APP)
     expect(unrecognizedRes.items).toEqual([])
-    expect(unrecognizedRes.problem).toMatch(/theme\.json|server\.json|plugin\.json/i)
-    expect(unrecognizedRes.problem).not.toBe('not-theme')
+    expect(unrecognizedRes.problem).toBeTruthy()
 
     const invalidTheme = path.join(root, 'bad-theme.json')
     await writeFile(invalidTheme, JSON.stringify({ kettuTheme: 2, name: 123 }), 'utf8')
     const invalidThemeRes = await inspectLocalPath(invalidTheme, APP)
-    expect(invalidThemeRes.items).toHaveLength(1)
-    expect(invalidThemeRes.items[0]?.valid).toBe(false)
-    expect(invalidThemeRes.items[0]?.problem).toMatch(/name/i)
-    expect(invalidThemeRes.items[0]?.problem).not.toMatch(/^invalid-field\b/)
+    expect(invalidThemeRes.items).toEqual([])
+    expect(invalidThemeRes.problem).toBeTruthy()
   })
 
   it('parses server.json consistently across local folder, single file, zip, and GitHub, and reports problems when unrunnable', async () => {

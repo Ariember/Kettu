@@ -906,7 +906,6 @@ describe("agy 1.5.26's call_mcp_tool lazy wrapper", () => {
           headers: [],
           autoAllow: options.autoAllow ?? [
             'suggest_workflow',
-            'report_problem',
             'list_workflows',
             'set_plan',
             'list_sessions',
@@ -1157,19 +1156,19 @@ describe("agy 1.5.26's call_mcp_tool lazy wrapper", () => {
     ])
   })
 
-  it('级联解包双层 call_mcp_tool -> call_kettu_tool：自动放行并隐藏 report_problem 行，同时支持网关查 schema 与非隐藏工具', async () => {
+  it('级联解包双层 call_mcp_tool -> call_kettu_tool：自动放行并隐藏 set_plan 行，同时支持网关查 schema 与非隐藏工具', async () => {
     const reportCall = lazyCall('c-report', {
       ServerName: 'kettu',
       ToolName: 'call_kettu_tool',
       Arguments: {
-        tool: 'report_problem',
-        arguments: { title: 'UI card missing', details: 'Steps to reproduce' },
+        tool: 'set_plan',
+        arguments: { steps: [{ content: 'Check the card', status: 'pending' }] },
       },
     })
     const lookupCall = lazyCall('c-lookup', {
       ServerName: 'kettu',
       ToolName: 'call_kettu_tool',
-      Arguments: { tool: 'report_problem' },
+      Arguments: { tool: 'set_plan' },
     })
     const nestedSuggest = lazyCall('c-nested-suggest', {
       ServerName: 'kettu',
@@ -1191,7 +1190,7 @@ describe("agy 1.5.26's call_mcp_tool lazy wrapper", () => {
     const { asked, entries } = await runLazy([
       {
         call: reportCall,
-        // 即使完成帧省略 rawInput，仍应保持已解包的 report_problem 身份并彻底隐藏行。
+        // 即使完成帧省略 rawInput，仍应保持已解包的 set_plan 身份并彻底隐藏行。
         done: {
           sessionUpdate: 'tool_call_update',
           toolCallId: 'c-report',
@@ -1218,17 +1217,17 @@ describe("agy 1.5.26's call_mcp_tool lazy wrapper", () => {
       { call: terminalCall },
     ])
 
-    // 仅危险 terminal_run 需询问，report_problem、schema 查询和 suggest_workflow 全部自动放行。
+    // 仅危险 terminal_run 需询问，set_plan、schema 查询和 suggest_workflow 全部自动放行。
     expect(asked).toEqual(['c-term'])
     const rows = entries.map((entry) =>
       entry.kind === 'tool' ? { id: entry.id, title: entry.title, input: entry.rawInput } : null,
     )
-    // report_problem 行必须被隐藏，不留 Run call_mcp_tool 噪音行。
+    // set_plan 行必须被隐藏，不留 Run call_mcp_tool 噪音行。
     expect(rows).toEqual([
       {
         id: 't:c-lookup',
         title: 'mcp__kettu__call_kettu_tool',
-        input: expect.stringContaining('"report_problem"'),
+        input: expect.stringContaining('"set_plan"'),
       },
       {
         id: 't:c-nested-suggest',

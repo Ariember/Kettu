@@ -18,7 +18,6 @@ import { SKILL_TOOLS } from '../marketplace/skill-tools'
 import { MEMORY_TOOLS } from '../memory/tools'
 import { SUGGEST_TOOLS } from '../next-message'
 import { PLAN_TOOLS } from '../plan-tool'
-import { REPORT_TOOLS } from '../report-tool'
 import { ROUTINE_TOOLS } from '../routines/tools'
 import { CARD_TOOLS } from '../reply-cards/tools'
 import { SESSION_TOOLS } from '../session-tools/schema'
@@ -48,7 +47,6 @@ const GROUPS: readonly (readonly [readonly Pick<Tool, 'name'>[], McpToolGroup])[
   [DEVICE_TOOLS, 'devices'],
   [TERMINAL_TOOLS, 'terminal'],
   [MEMORY_TOOLS, 'memory'],
-  [REPORT_TOOLS, 'reports'],
   [WORKFLOW_TOOLS, 'workflows'],
   [SETTINGS_TOOLS, 'settings'],
   [ROUTINE_TOOLS, 'routines'],

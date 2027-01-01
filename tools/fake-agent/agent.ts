@@ -34,7 +34,6 @@ import {
   type ScenarioName,
 } from './options.ts'
 import { SCENARIO_RUNNERS, compact, syntheticAttachments, syntheticHistory } from './scenarios.ts'
-import { isReportDraftPrompt, reportDraft } from './report-draft.ts'
 import { isSideQuestionPrompt, sideQuestion } from './side-question.ts'
 import { isTitlesPrompt, titles } from './titles.ts'
 import type { FakeSessionState, Turn } from './turn.ts'
@@ -1091,13 +1090,11 @@ export function createFakeAgent(options: FakeAgentOptions = {}): AgentApp {
         }
         const run = isTitlesPrompt(text)
           ? titles
-          : isReportDraftPrompt(text)
-            ? reportDraft
-            : isSideQuestionPrompt(text)
-              ? sideQuestion
-              : choice.scenario === 'compact'
-                ? compact
-                : SCENARIO_RUNNERS[choice.scenario]
+          : isSideQuestionPrompt(text)
+            ? sideQuestion
+            : choice.scenario === 'compact'
+              ? compact
+              : SCENARIO_RUNNERS[choice.scenario]
         let stopReason: StopReason = 'end_turn'
         try {
           stopReason = await run(turn)

@@ -3,7 +3,7 @@
 // driver, so its file paths, desktop scope, sessions, clipboard and scripts stay out of reach.
 
 import type { Tool } from '@modelcontextprotocol/sdk/types.js'
-import { COMPUTER_SCREEN_ACTIONS } from '@shared/computer-screen'
+import { COMPUTER_SCREEN_ACTIONS, COMPUTER_SCREEN_MAX_DISPLAY_INDEX } from '@shared/computer-screen'
 import type {
   ComputerScreenToolName,
   ComputerToolErrorCode,
@@ -13,7 +13,6 @@ import type {
 import { isComputerScreenToolName, isComputerToolName } from '@shared/computer-use'
 import { CONTROL_STEPS } from '@shared/control'
 import type { Platform } from '@shared/platform'
-import { REMOTE_DESKTOP_MAX_DISPLAY_INDEX } from '@shared/remote-desktop'
 
 const MAX_TEXT_CHARS = 20_000
 const MAX_KEYS = 6
@@ -79,7 +78,7 @@ const UNIT_COORD: Schema = {
 const DISPLAY_INDEX: Schema = {
   type: 'integer',
   minimum: 0,
-  maximum: REMOTE_DESKTOP_MAX_DISPLAY_INDEX,
+  maximum: COMPUTER_SCREEN_MAX_DISPLAY_INDEX,
   description: 'Optional display index (0 for primary display).',
 }
 

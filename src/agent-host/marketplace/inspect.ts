@@ -1,8 +1,7 @@
 // Smart inspection for GitHub repositories and local folders/files: discovers single or multiple
-// installable/publishable Kettu assets (themes, skills, workflows, MCP servers, avatar packs,
+// installable/publishable Kettu assets (skills, workflows, MCP servers, avatar packs,
 // cards) while enforcing tarball/zip size bounds, safe paths, and symlink rejection.
 
-import { COMPONENTS_DIR } from '@shared/theme-components/files'
 import { lstat, readdir, readFile } from 'node:fs/promises'
 import path from 'node:path'
 import {
@@ -20,29 +19,18 @@ import {
   validateAvatarPackFiles,
 } from '@shared/avatar-packs'
 import { CARD_LIMITS, CARD_MANIFEST } from '@shared/market-cards'
-import type { HostThemeInstallFile } from '@shared/host-control'
 import {
   isProgramFile,
   type MarketInspectGithubResult,
   type MarketInspectItem,
   type MarketInspectLocalResult,
-  type MarketInspectSummary,
   type PublishCandidate,
 } from '@shared/market-inspect'
-import { isReadmeFile, LISTING_FILE } from '@shared/listing-manifest'
 import { PUBLISH_LIMITS, toHandle, type PublishableKind } from '@shared/market-publish'
-import { validateThemePackage } from '@shared/theme-package'
-import {
-  THEME_PACKAGE_MAX_BYTES,
-  THEME_PACKAGE_MAX_FILES,
-  type ThemeFileError,
-  type ThemeGithubSource,
-  type ThemeMode,
-} from '@shared/themes'
 import { WORKFLOW_FILE_BYTES } from '@shared/workflow'
 import { hostFetch } from '../network'
 import { HostError } from '../errors'
-import { t, tSettings } from '../i18n'
+import { t } from '../i18n'
 import { parseWorkflow, problemText } from '../workflow/format'
 import { frontmatter } from './frontmatter'
 import { safePackagePath, type PackageFile } from './package-path'
@@ -56,7 +44,6 @@ import {
   DEFAULT_GITHUB_REF,
   archiveTooLarge,
   downloadTarball,
-  folderFiles,
   githubOriginUrl,
   githubSource,
   readTarball,
@@ -77,7 +64,6 @@ export const INSPECT_TAR_LIMITS: TarLimits = {
 const MAX_DISCOVER_DEPTH = 4
 const MAX_LOCAL_DEPTH = 3
 const MAX_DISCOVER_ITEMS = 50
-const MANIFEST_SNIFF_BYTES = 1024 * 1024
 
 const IGNORED_DIRS = new Set([
   '.git',
@@ -101,22 +87,8 @@ const IGNORED_DIRS = new Set([
   '__MACOSX',
 ])
 
-const NON_THEME_JSON = new Set([
-  'package.json',
-  'package-lock.json',
-  'tsconfig.json',
-  'jsconfig.json',
-  'manifest.json',
-  'plugin.json',
-  'server.json',
-  'composer.json',
-  'biome.json',
-  'turbo.json',
-  '.eslintrc.json',
-  '.prettierrc.json',
-  'deno.json',
-  'jsr.json',
-])
+const MAX_ARCHIVE_BYTES = 25 * 1024 * 1024
+const MAX_ARCHIVE_FILES = 256
 
 const SHORTHAND_REPO = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?$/
 
@@ -239,24 +211,6 @@ function utf8(data: Buffer): string | null {
   }
 }
 
-function swatchOf(theme: {
-  light?: { colors: Record<string, string | undefined> }
-  dark?: { colors: Record<string, string | undefined> }
-}): { bg?: string; fg?: string } | undefined {
-  const variant = theme.dark ?? theme.light
-  if (!variant) return undefined
-  const bg = variant.colors['bg-app'] ?? variant.colors['bg-surface']
-  const fg = variant.colors['text-primary'] ?? variant.colors['primary-from']
-  return bg || fg ? { ...(bg ? { bg } : {}), ...(fg ? { fg } : {}) } : undefined
-}
-
-function modesOf(theme: { light?: unknown; dark?: unknown }): ThemeMode[] {
-  const modes: ThemeMode[] = []
-  if (theme.light) modes.push('light')
-  if (theme.dark) modes.push('dark')
-  return modes
-}
-
 function itemKey(kind: PublishableKind, subpath: string): string {
   return `${kind}:${subpath || '.'}`
 }
@@ -266,117 +220,11 @@ function dirHasTarballLink(tarball: Tarball, folder: string): string | null {
   return tarball.links.find((link) => link === folder || link.startsWith(prefix)) ?? null
 }
 
-function filterThemePackageFiles<T extends { path: string }>(files: readonly T[]): T[] {
-  return files.filter(
-    (file) =>
-      file.path === 'theme.json' ||
-      file.path === 'theme.css' ||
-      file.path.startsWith('assets/') ||
-      file.path.startsWith(COMPONENTS_DIR) ||
-      file.path === LISTING_FILE ||
-      isReadmeFile(file.path),
-  )
-}
-
 function filesUnderDir(tarball: Tarball, folder: string): TarFile[] {
   const prefix = folder === '' ? '' : `${folder}/`
   return tarball.files
     .filter((file) => file.path.startsWith(prefix))
     .map((file) => ({ ...file, path: file.path.slice(prefix.length) }))
-}
-
-function formatThemeFileError(error: ThemeFileError): string {
-  let message: string
-  switch (error.code) {
-    case 'invalid-field':
-    case 'invalid-color':
-      message = tSettings(`appearance.theme.errors.${error.code}`, { path: error.path })
-      break
-    case 'missing-variant':
-      message = tSettings('appearance.theme.errors.missing-variant', { variant: error.variant })
-      break
-    case 'newer-kettu':
-      message = tSettings('appearance.theme.errors.newer-kettu', { version: error.version })
-      break
-    case 'missing-asset':
-      message = tSettings('appearance.theme.errors.missing-asset', { asset: error.asset })
-      break
-    case 'css-at-rule':
-      message = tSettings('appearance.theme.errors.css-at-rule', { rule: error.rule })
-      break
-    default:
-      message = tSettings(`appearance.theme.errors.${error.code}`)
-      break
-  }
-  const readable = message.replace(/^it\b/, 'It')
-  if ('file' in error && error.file) {
-    const loc = error.line ? `${error.file}:${error.line}` : error.file
-    return `${readable} (${loc})`
-  }
-  return readable
-}
-
-function inspectThemeFiles(
-  files: readonly { path: string; data: Buffer }[],
-  subpath: string,
-  fallbackName: string,
-  linkFound: string | null,
-  isFile = false,
-): MarketInspectItem {
-  const bytes = files.reduce((sum, file) => sum + file.data.length, 0)
-  if (linkFound !== null) {
-    return {
-      key: itemKey('theme', subpath),
-      kind: 'theme',
-      name: fallbackName,
-      version: null,
-      description: null,
-      subpath,
-      isFile,
-      summary: { fileCount: files.length, bytes },
-      valid: false,
-      problem: `Symlinks are not allowed (${linkFound})`,
-    }
-  }
-  const checked = validateThemePackage(files)
-  if (!checked.ok) {
-    return {
-      key: itemKey('theme', subpath),
-      kind: 'theme',
-      name: fallbackName,
-      version: null,
-      description: null,
-      subpath,
-      isFile,
-      summary: { fileCount: files.length, bytes },
-      valid: false,
-      problem: formatThemeFileError(checked.error),
-    }
-  }
-  const { theme, format, cssText, assets } = checked.pkg
-  const hasFonts = [...assets.values()].some((kind) => kind === 'font')
-  const summary: MarketInspectSummary = {
-    format,
-    modes: modesOf(theme),
-    options: theme.options?.length ?? 0,
-    hasFonts,
-    hasCss: cssText !== null,
-    swatch: swatchOf(theme),
-    fileCount: files.length,
-    bytes,
-  }
-  return {
-    key: itemKey('theme', subpath),
-    kind: 'theme',
-    name: theme.name,
-    slug: toHandle(theme.name),
-    version: theme.version ?? null,
-    description: theme.description ?? null,
-    subpath,
-    isFile,
-    summary,
-    valid: true,
-  }
 }
 
 /** A Bot avatar pack: a folder with `avatars.json` and its images, checked as installing checks it. */
@@ -687,17 +535,6 @@ export function discoverTarballItems(
         item.githubUrl = githubBlobUrl(source, commit, blob.path)
         return [item]
       }
-      if (lower.endsWith('.json') && base !== 'theme.json' && base !== 'server.json') {
-        const item = inspectThemeFiles(
-          [{ path: 'theme.json', data: blob.data }],
-          blob.path,
-          base.replace(/\.json$/i, ''),
-          tarball.links.includes(blob.path) ? blob.path : null,
-          true,
-        )
-        item.githubUrl = githubBlobUrl(source, commit, blob.path)
-        return [item]
-      }
       // Otherwise fall through to inspect `folder` (which `parseGithubInput` already set as `source.path`).
       void fallback
     }
@@ -746,13 +583,6 @@ export function discoverTarballItems(
     const fallbackName = dir.split('/').pop() || source.repo
     const linkFound = dirHasTarballLink(tarball, dir)
 
-    if (byBase.has('theme.json')) {
-      const files = filterThemePackageFiles(filesUnderDir(tarball, dir))
-      const item = inspectThemeFiles(files, dir, fallbackName, linkFound, false)
-      item.githubUrl = githubOriginUrl(source, dir)
-      items.push(item)
-      continue
-    }
     if (byBase.has(SKILL_FILE)) {
       const files = filesUnderDir(tarball, dir)
       const item = named(inspectSkillFiles(files, dir, fallbackName, linkFound))
@@ -801,22 +631,6 @@ export function discoverTarballItems(
           true,
         )
         // Only surface standalone YAML files that genuinely parse as a Kettu workflow.
-        if (candidate.valid) {
-          candidate.githubUrl = githubBlobUrl(source, commit, file.path)
-          items.push(candidate)
-        }
-      } else if (
-        lower.endsWith('.json') &&
-        !NON_THEME_JSON.has(lower) &&
-        file.data.length <= MANIFEST_SNIFF_BYTES
-      ) {
-        const candidate = inspectThemeFiles(
-          [{ path: 'theme.json', data: file.data }],
-          file.path,
-          base.replace(/\.json$/i, ''),
-          tarball.links.includes(file.path) ? file.path : null,
-          true,
-        )
         if (candidate.valid) {
           candidate.githubUrl = githubBlobUrl(source, commit, file.path)
           items.push(candidate)
@@ -1017,116 +831,6 @@ async function treeSkillItems(
 const within = (folder: string, file: string): boolean =>
   folder === '' || file.startsWith(`${folder}/`)
 
-/**
- * Fetches and validates a theme package (folder with `theme.json` + optional `theme.css`/`assets/`)
- * or single-file `.json` theme from a GitHub URL, rejecting symlinks, unsafe paths, and oversized
- * payloads before returning files for `ThemeStore.installGithub`.
- */
-export async function extractGithubThemeFiles(
-  url: string,
-  fetcher: typeof fetch = hostFetch,
-): Promise<{ files: HostThemeInstallFile[]; github: ThemeGithubSource }> {
-  const source = parseGithubInput(url)
-  if (!source) {
-    throw new HostError('invalid_params', 'Enter a valid GitHub repository URL or owner/repo.')
-  }
-  const gz = await downloadTarball(archiveUrl(source), INSPECT_TAR_LIMITS, fetcher)
-  const tarball = await readTarball(gz, INSPECT_TAR_LIMITS)
-
-  let rawFiles: { path: string; data: Buffer }[]
-  let resolvedSubpath: string
-  let resolvedUrl: string
-
-  const isSingleJsonBlob =
-    source.blobFile !== null &&
-    source.blobFile.toLowerCase().endsWith('.json') &&
-    path.posix.basename(source.blobFile) !== 'theme.json'
-
-  if (isSingleJsonBlob && source.blobFile) {
-    if (tarball.links.includes(source.blobFile)) {
-      throw new HostError('invalid_params', `Symlinks are not allowed (${source.blobFile}).`)
-    }
-    const found = tarball.files.find((file) => file.path === source.blobFile)
-    if (!found) {
-      throw new HostError('not_found', `Theme file not found in repository: ${source.blobFile}`)
-    }
-    if (found.data.length > THEME_PACKAGE_MAX_BYTES) {
-      throw new HostError('invalid_params', 'Theme package exceeds the 25 MB limit.')
-    }
-    rawFiles = [{ path: 'theme.json', data: found.data }]
-    resolvedSubpath = source.blobFile
-    resolvedUrl = githubBlobUrl(source, tarball.commit, source.blobFile)
-  } else {
-    let targetFolder = source.path
-    const prefix = targetFolder === '' ? '' : `${targetFolder}/`
-    const hasDirectManifest = tarball.files.some((file) => file.path === `${prefix}theme.json`)
-    if (!hasDirectManifest) {
-      const discovered = discoverTarballItems(tarball, source, '0.0.0').filter(
-        (item) => item.kind === 'theme' && item.valid,
-      )
-      if (discovered.length === 1) {
-        const only = discovered[0]!
-        if (only.isFile) {
-          const found = tarball.files.find((file) => file.path === only.subpath)
-          if (!found) throw new HostError('not_found', 'No theme.json found in this repository.')
-          rawFiles = [{ path: 'theme.json', data: found.data }]
-          resolvedSubpath = only.subpath
-          resolvedUrl = githubBlobUrl(source, tarball.commit, only.subpath)
-        } else {
-          targetFolder = only.subpath
-          rawFiles = folderFiles(tarball, targetFolder, {
-            files: THEME_PACKAGE_MAX_FILES,
-            bytes: THEME_PACKAGE_MAX_BYTES,
-          }).map((file) => ({ path: file.path, data: file.data }))
-          resolvedSubpath = targetFolder
-          resolvedUrl = githubOriginUrl(source, targetFolder)
-        }
-      } else if (discovered.length > 1) {
-        throw new HostError(
-          'invalid_params',
-          `This repository contains ${discovered.length} themes. Select one theme folder.`,
-        )
-      } else {
-        throw new HostError('not_found', 'No valid theme.json found at this GitHub address.')
-      }
-    } else {
-      rawFiles = folderFiles(tarball, targetFolder, {
-        files: THEME_PACKAGE_MAX_FILES,
-        bytes: THEME_PACKAGE_MAX_BYTES,
-      }).map((file) => ({ path: file.path, data: file.data }))
-      resolvedSubpath = targetFolder
-      resolvedUrl = githubOriginUrl(source, targetFolder)
-    }
-  }
-
-  // Filter out unrelated repository files (e.g., LICENSE) that `validateThemePackage` rejects, while
-  // keeping the theme's own files and its listing text intact for strict validation.
-  const themeRelevant = filterThemePackageFiles(rawFiles)
-  const checked = validateThemePackage(themeRelevant)
-  if (!checked.ok) {
-    throw new HostError(
-      'invalid_params',
-      `Theme validation failed: ${formatThemeFileError(checked.error)}`,
-    )
-  }
-
-  const github: ThemeGithubSource = {
-    url: resolvedUrl,
-    repo: `${source.owner}/${source.repo}`,
-    ...(source.ref ? { ref: source.ref } : {}),
-    ...(resolvedSubpath ? { subpath: resolvedSubpath } : {}),
-    ...(tarball.commit ? { commit: tarball.commit } : {}),
-  }
-
-  return {
-    files: checked.pkg.files.map((file) => ({
-      path: file.path,
-      dataBase64: Buffer.from(file.data).toString('base64'),
-    })),
-    github,
-  }
-}
-
 const ZIP_TYPE_BITS = 0o170000
 const ZIP_REGULAR = 0o100000
 const ZIP_DIRECTORY = 0o040000
@@ -1135,8 +839,8 @@ const ZIP_DIRECTORY = 0o040000
 export async function readSafeZipFiles(
   data: Buffer,
   limits: { maxBytes: number; maxFiles: number; stripMcpbSignature?: boolean } = {
-    maxBytes: THEME_PACKAGE_MAX_BYTES,
-    maxFiles: THEME_PACKAGE_MAX_FILES,
+    maxBytes: MAX_ARCHIVE_BYTES,
+    maxFiles: MAX_ARCHIVE_FILES,
   },
 ): Promise<UnpackedFile[]> {
   if (data.byteLength > limits.maxBytes) {
@@ -1312,8 +1016,7 @@ async function inspectSingleLocalPackageDir(
   subpath: string,
 ): Promise<MarketInspectItem | null> {
   const at = (name: string) => path.join(dir, name)
-  const [hasTheme, hasSkill, hasServer, hasWorkflow, hasAvatarPack, hasCard] = await Promise.all([
-    fileExists(at('theme.json')),
+  const [hasSkill, hasServer, hasWorkflow, hasAvatarPack, hasCard] = await Promise.all([
     fileExists(at(SKILL_FILE)),
     fileExists(at('server.json')),
     fileExists(at('workflow.yaml')),
@@ -1322,15 +1025,6 @@ async function inspectSingleLocalPackageDir(
   ])
   const fallbackName = path.basename(dir)
 
-  if (hasTheme) {
-    const { files, linkFound } = await readLocalDirFiles(dir, {
-      maxFiles: THEME_PACKAGE_MAX_FILES,
-      maxBytes: THEME_PACKAGE_MAX_BYTES,
-    })
-    const item = inspectThemeFiles(files, subpath, fallbackName, linkFound, false)
-    item.localPath = dir
-    return item
-  }
   if (hasSkill) {
     const { files, linkFound } = await readLocalDirFiles(dir, {
       maxFiles: PUBLISH_LIMITS.files,
@@ -1518,71 +1212,46 @@ async function inspectLocalFile(
   }
 
   if (lower.endsWith('.json')) {
-    if (stat.size > THEME_PACKAGE_MAX_BYTES) {
-      return {
-        items: [
-          {
-            key: itemKey('theme', ''),
-            kind: 'theme',
-            name: base,
-            version: null,
-            description: null,
-            subpath: '',
-            localPath: targetPath,
-            isFile: true,
-            valid: false,
-            problem: 'File exceeds size limit.',
-          },
-        ],
-      }
-    }
-    const data = await readFile(targetPath)
     if (lower === 'server.json') {
+      if (stat.size > SERVER_JSON_MAX_BYTES) {
+        return {
+          items: [
+            {
+              key: itemKey('mcp-server', ''),
+              kind: 'mcp-server',
+              name: base,
+              version: null,
+              description: null,
+              subpath: '',
+              localPath: targetPath,
+              isFile: true,
+              valid: false,
+              problem: 'server.json exceeds size limit.',
+            },
+          ],
+        }
+      }
+      const data = await readFile(targetPath)
       const serverItem = inspectServerFile({ path: 'server.json', data }, '', 'server', null, true)
       serverItem.localPath = targetPath
       return { items: [serverItem] }
     }
-    const checked = validateThemePackage([{ path: 'theme.json', data }])
-    if (!checked.ok) {
-      if (checked.error.code === 'not-json') {
-        return {
-          items: [],
-          problem: t('plugins.jsonInvalid', { file: base, line: checked.error.line ?? 1 }),
-        }
-      }
-      if (checked.error.code === 'not-theme') {
-        return { items: [], problem: t('plugins.jsonUnrecognized', { file: base }) }
-      }
-    }
-    const themeItem = inspectThemeFiles(
-      [{ path: 'theme.json', data }],
-      '',
-      base.replace(/\.json$/i, ''),
-      null,
-      true,
-    )
-    themeItem.localPath = targetPath
-    return { items: [themeItem] }
+    return { items: [], problem: t('plugins.jsonUnrecognized', { file: base }) }
   }
 
   if (lower.endsWith('.zip')) {
-    if (stat.size > THEME_PACKAGE_MAX_BYTES) {
+    if (stat.size > MAX_ARCHIVE_BYTES) {
       throw new HostError(
         'invalid_params',
-        `Archive exceeds the ${Math.round(THEME_PACKAGE_MAX_BYTES / (1024 * 1024))} MB limit.`,
+        `Archive exceeds the ${Math.round(MAX_ARCHIVE_BYTES / (1024 * 1024))} MB limit.`,
       )
     }
     const data = await readFile(targetPath)
     const files = await readSafeZipFiles(data, {
-      maxBytes: THEME_PACKAGE_MAX_BYTES,
-      maxFiles: THEME_PACKAGE_MAX_FILES,
+      maxBytes: MAX_ARCHIVE_BYTES,
+      maxFiles: MAX_ARCHIVE_FILES,
     })
     const fallback = base.replace(/\.zip$/i, '')
-    if (files.some((file) => file.path === 'theme.json')) {
-      const item = inspectThemeFiles(files, '', fallback, null, true)
-      item.localPath = targetPath
-      return { items: [item] }
-    }
     if (files.some((file) => file.path === SKILL_FILE)) {
       const item = inspectSkillFiles(files, '', fallback, null)
       item.isFile = true
@@ -1688,21 +1357,6 @@ export async function inspectLocalPath(
             if (candidate.valid) {
               candidate.localPath = full
               candidate.workflowText = wfBytes.toString('utf8')
-              items.push(candidate)
-            }
-          }
-        } else if (lower.endsWith('.json') && !NON_THEME_JSON.has(lower)) {
-          const stat = await lstat(full).catch(() => null)
-          if (stat && stat.size <= MANIFEST_SNIFF_BYTES) {
-            const candidate = inspectThemeFiles(
-              [{ path: 'theme.json', data: await readFile(full) }],
-              childRel,
-              entry.name.replace(/\.json$/i, ''),
-              null,
-              true,
-            )
-            if (candidate.valid) {
-              candidate.localPath = full
               items.push(candidate)
             }
           }

@@ -1160,16 +1160,6 @@ describe('createValidators', () => {
     rejects(() => posix['market.inspectGithub']({ url: 'acme/repo\0x' }))
     expect(posix['market.inspectLocal']({ path: '/home/me/ext' })).toEqual({ path: '/home/me/ext' })
     rejects(() => posix['market.inspectLocal']({ path: 'relative/ext' }))
-    expect(posix['market.installGithubTheme']({ url: 'acme/theme', use: false })).toEqual({
-      url: 'acme/theme',
-      use: false,
-    })
-    rejects(() => posix['market.installGithubTheme']({ url: 'acme/theme', use: 'yes' }))
-    expect(posix['market.installLocalTheme']({ path: '/home/me/theme.json', use: true })).toEqual({
-      path: '/home/me/theme.json',
-      use: true,
-    })
-    expect(posix['market.localThemes'](undefined)).toBeUndefined()
     expect(
       posix['market.checkGithubPublish']({ url: 'acme/repo', subpath: 'themes/nordic' }),
     ).toEqual({
@@ -4240,28 +4230,6 @@ describe('computer use requests', () => {
         stashMessage: 'bad\0msg',
       }),
     )
-  })
-
-  it('takes what became of a drafted problem report', () => {
-    const sent = { kind: 'sent', reportId: 'R-7K2F' }
-    expect(
-      posix['sessions.answerReport']({ sessionId: 's', entryId: 'e:1', outcome: sent }),
-    ).toEqual({ sessionId: 's', entryId: 'e:1', outcome: sent })
-    for (const kind of ['saved', 'skipped']) {
-      expect(
-        posix['sessions.answerReport']({ sessionId: 's', entryId: 'e:1', outcome: { kind } }),
-      ).toEqual({ sessionId: 's', entryId: 'e:1', outcome: { kind } })
-    }
-    rejects(() =>
-      posix['sessions.answerReport']({ sessionId: 's', entryId: 'e:1', outcome: { kind: 'sent' } }),
-    )
-    rejects(() =>
-      posix['sessions.answerReport']({ sessionId: 's', entryId: 'e:1', outcome: 'skipped' }),
-    )
-    rejects(() =>
-      posix['sessions.answerReport']({ sessionId: 's', entryId: 'e:1', outcome: { kind: 'lost' } }),
-    )
-    rejects(() => posix['sessions.answerReport']({ entryId: 'e:1', outcome: { kind: 'saved' } }))
   })
 
   it('reads issues only from github.com issue addresses', () => {

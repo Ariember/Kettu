@@ -1070,12 +1070,6 @@ export class MarketTools {
           `Needs Oinas ${check.minKettuVersion} or later (sets limits.parallel); older versions cannot read this workflow.`,
         )
       }
-      if (check.theme?.hints) {
-        lines.push(
-          'Advice, which does not stop the publish:',
-          ...check.theme.hints.map(problemLine),
-        )
-      }
       if (!listing && check.listing && check.listing.missingLanguages.length > 0) {
         lines.push(
           `Its name and one line are written in ${check.language ?? 'an unknown language'}` +
@@ -1114,7 +1108,6 @@ export class MarketTools {
         limits: { files: limits.files, bytes: limits.bytes },
         adds: check.adds,
         runs: check.runs,
-        ...(check.theme?.hints ? { hints: forAgent(check.theme.hints) } : {}),
         ...(check.listing
           ? {
               language: check.language,
@@ -1329,7 +1322,6 @@ export class MarketTools {
     return {
       ...(check.kind === 'workflow' ? await this.workflowOf(check, from) : {}),
       ...(check.minKettuVersion ? { minKettuVersion: check.minKettuVersion } : {}),
-      ...(check.theme ? { theme: check.theme } : {}),
       action: 'publish',
       item: {
         name: check.name,

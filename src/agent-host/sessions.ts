@@ -328,8 +328,6 @@ import {
   type PendingSessionProvider,
   type PermissionOption,
   type PlanEntry,
-  type ProblemReportEntry,
-  type ProblemReportOutcome,
   type PlanItem,
   type QuestionAnswer,
   type SessionInterrupted,
@@ -591,7 +589,6 @@ import type {
 } from '@shared/project-config-consent'
 import type { ProjectMcpOverview } from '@shared/project-mcp-view'
 import type { FolderServer } from './project-settings'
-import { REPORTS_PER_DAY, type ReportDraft } from './report-tool'
 import {
   createAgyAutoCompactState,
   effectiveAgyContextUsage,
@@ -4896,61 +4893,6 @@ export class SessionManager {
     live.scope.planId = id
     this.emit(live, [{ op: 'entry.add', entry: { kind: 'plan', id, items } }])
     return true
-  }
-
-  /**
-   * A problem report the agent drafted waits in its thread for the user to send. It does not mark
-   * the session as waiting: the agent carries on, and nothing is sent until the user answers.
-   */
-  reportDrafted(sessionId: string, draft: ReportDraft): 'added' | 'none' | 'open' | 'daily' {
-    const live = this.live.get(sessionId)
-    if (!live) return 'none'
-    const now = Date.now()
-    const midnight = new Date(now).setHours(0, 0, 0, 0)
-    let today = 0
-    for (const id of live.thread.order) {
-      const entry = live.thread.byId[id]
-      if (entry?.kind !== 'problem_report') continue
-      if (entry.outcome === null) return 'open'
-      if (entry.at >= midnight) today++
-    }
-    if (today >= REPORTS_PER_DAY) return 'daily'
-    const entry: ProblemReportEntry = {
-      kind: 'problem_report',
-      id: this.nextId(live),
-      ...draft,
-      at: now,
-      outcome: null,
-      after: agentEntryBefore(live.thread),
-    }
-    this.emit(live, [{ op: 'entry.add', entry }])
-    // 待发送的草稿卡纳入会话保活并立刻落盘，防止切去总览/启动工作流期间被释放丢卡。
-    this.refreshRelease(live)
-    if (!this.stopped && !live.closing) this.checkpoint(live)
-    return 'added'
-  }
-
-  /** What became of a drafted problem report, from the window or device that answered it first. */
-  async answerReport(
-    sessionId: string,
-    entryId: string,
-    outcome: ProblemReportOutcome,
-    device?: FromDevice,
-  ): Promise<void> {
-    this.recordOf(sessionId)
-    const live = await this.revive(sessionId)
-    const entry = live.thread.byId[entryId]
-    if (entry?.kind !== 'problem_report') throw notFound(t('session.waiting.report.gone'))
-    if (entry.outcome !== null) {
-      throw new HostError('not_found', t('session.waiting.report.answered'), {
-        reason: ALREADY_ANSWERED,
-        device: entry.device ?? null,
-      })
-    }
-    const changes = { outcome, ...(device ? { device } : {}) }
-    this.emit(live, [{ op: 'entry.update', id: entryId, changes }])
-    this.refreshRelease(live)
-    if (!this.stopped && !live.closing) this.checkpoint(live)
   }
 
   /** A write to the artifacts service by the session, or by a subagent of it, goes in its thread. */
@@ -22470,15 +22412,6 @@ export class SessionManager {
    * Once the agent listed its background work, that list alone says whether subagents run, so a
    * subagent whose end never came does not keep the agent; one waiting for the user still does.
    */
-  /** 会话内是否仍存在尚未发送/处理的 report_problem 草稿卡。 */
-  private hasOpenProblemReport(live: Live): boolean {
-    for (const id of live.thread.order) {
-      const entry = live.thread.byId[id]
-      if (entry?.kind === 'problem_report' && entry.outcome === null) return true
-    }
-    return false
-  }
-
   private holdReason(
     live: Live,
     options?: { ignorePromptSubmitHold?: boolean; ignoreScheduledHold?: boolean },
@@ -22509,8 +22442,6 @@ export class SessionManager {
     if (!options?.ignoreScheduledHold && live.scheduled > 0) return 'scheduled'
     // Non-blocking decision cards survive idle release; only blocking or other waits hold the agent.
     if (this.nonDecisionWaitingCount(live) > 0) return 'waiting'
-    // 未发送的 problem_report 草稿卡同样保活会话，避免用户切走后丢失草稿。
-    if (this.hasOpenProblemReport(live)) return 'problem report'
     if (this.contextRuns.has(live.id)) return 'context'
     if (live.proactiveCompact) return 'compact'
     if (this.sideRuns.has(live.id) || this.sideQueues.has(live.id)) return 'side question'

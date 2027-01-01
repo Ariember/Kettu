@@ -6,7 +6,7 @@
 import { lstat, readdir, readFile } from 'node:fs/promises'
 import path from 'node:path'
 import { displayTitle, specRuns } from '@shared/marketplace'
-import type { PublishCandidate, PublishThemeCheckSummary } from '@shared/market-inspect'
+import type { PublishCandidate } from '@shared/market-inspect'
 import {
   AVATAR_PACK_MANIFEST,
   AVATAR_PACK_MAX_BYTES,
@@ -41,16 +41,6 @@ import {
   type ListingFacts,
   type ListingManifest,
 } from '@shared/listing-manifest'
-import type { ThemeComponentNote } from '@shared/theme-components/files'
-import { validateThemePackage } from '@shared/theme-package'
-import {
-  contrastIssues,
-  resolveThemeBackgrounds,
-  resolveThemeWindow,
-  THEME_PACKAGE_MAX_BYTES,
-  THEME_PACKAGE_MAX_FILES,
-  type ThemeMode,
-} from '@shared/themes'
 import type { HostKey } from '../i18n'
 import { hostKernel } from '../native-kernel'
 import {
@@ -101,8 +91,6 @@ export interface FolderCheck {
   server: Record<string, unknown> | null
   adds: PublishAdds[]
   runs: string[]
-  /** For a Kettu theme: rich pre-flight summary for Publish Wizard Step 2. */
-  theme: PublishThemeCheckSummary | null
   /** Optional Marketplace category extracted from the package manifest. */
   category: string | null
   /** Keyword tags extracted from the package manifest. */
@@ -134,7 +122,6 @@ const BUNDLE = '.mcpb'
 const SKILL_FILE = 'SKILL.md'
 const SERVER_FILE = 'server.json'
 export const WORKFLOW_FILE = 'workflow.yaml'
-const THEME_FILE = 'theme.json'
 const README = 'README.md'
 
 /**
@@ -258,11 +245,8 @@ export interface PublishLimits {
   readonly bytes: number
 }
 
-/** Package size and file-count caps by listing kind; themes match `theme-package.ts`. */
+/** Package size and file-count caps by listing kind. */
 export function publishLimitsFor(kind: PublishableKind | null): PublishLimits {
-  if (kind === 'theme') {
-    return { files: THEME_PACKAGE_MAX_FILES, bytes: THEME_PACKAGE_MAX_BYTES }
-  }
   if (kind === 'avatar-pack') {
     return { files: AVATAR_PACK_MAX_FILES, bytes: AVATAR_PACK_MAX_BYTES }
   }
@@ -603,114 +587,6 @@ async function readBundle(check: FolderCheck, file: CheckedFile): Promise<void> 
   }
 }
 
-const NOTE_KEYS = {
-  'each-attribute': 'marketPublish.check.themeEach',
-  'css-url': 'marketPublish.check.themeFilter',
-  'keyframes-keyword': 'marketPublish.check.themeKeyframes',
-} as const satisfies Record<ThemeComponentNote['code'], string>
-
-/** A Kettu theme package: checked by the theme validator, so it publishes as it installs. */
-function readTheme(check: FolderCheck): void {
-  const checked = validateThemePackage(
-    check.files.map((file) => ({ path: file.path, data: file.data })),
-  )
-  if (!checked.ok) {
-    if (checked.error.code === 'missing-asset') {
-      check.problems.push(
-        problem(checked.error.file ?? THEME_FILE, 'marketPublish.check.themeAssetMissing', {
-          file: checked.error.asset,
-        }),
-      )
-      return
-    }
-    if (checked.error.code === 'file-too-large' && checked.error.file) {
-      check.problems.push(
-        problem(checked.error.file, 'marketPublish.check.themeAssetTooLarge', {
-          file: checked.error.file,
-        }),
-      )
-      return
-    }
-    const file = checked.error.file ?? THEME_FILE
-    const reason =
-      'path' in checked.error
-        ? `${checked.error.code} (${checked.error.path})`
-        : 'asset' in checked.error
-          ? `${checked.error.code} (${checked.error.asset})`
-          : checked.error.code
-    check.problems.push(problem(file, 'marketPublish.check.pluginRead', { reason }))
-    return
-  }
-  const { theme, format, cssText, assets, componentProblems, componentNotes } = checked.pkg
-  for (const { file, line, code, detail } of componentProblems) {
-    const reason = `${[code, detail].filter(Boolean).join(' ')}, line ${line}`
-    check.problems.push(problem(file, 'marketPublish.check.pluginRead', { reason }))
-  }
-  const hints: MarketProblem[] = []
-  for (const { file, line, code, detail, hint } of componentNotes) {
-    const found = problem(file, NOTE_KEYS[code], { line, name: detail })
-    ;(hint ? hints : check.problems).push(found)
-  }
-  check.slug = toHandle(theme.name)
-  check.name = theme.name
-  const modes: ThemeMode[] = [
-    ...(theme.light ? (['light'] as const) : []),
-    ...(theme.dark ? (['dark'] as const) : []),
-  ]
-  const fontCount = [...assets.values()].filter((kind) => kind === 'font').length
-  const imageCount = [...assets.values()].filter(
-    (kind) => kind === 'image' || kind === 'svg' || kind === 'video',
-  ).length
-  const modeColors = {
-    light: Object.fromEntries(
-      Object.entries(theme.light?.colors ?? {}).filter(
-        (entry): entry is [string, string] => typeof entry[1] === 'string',
-      ),
-    ),
-    dark: Object.fromEntries(
-      Object.entries(theme.dark?.colors ?? {}).filter(
-        (entry): entry is [string, string] => typeof entry[1] === 'string',
-      ),
-    ),
-  }
-  const issues = contrastIssues(modeColors, {
-    backgrounds: {
-      light: resolveThemeBackgrounds(theme, 'light'),
-      dark: resolveThemeBackgrounds(theme, 'dark'),
-    },
-    window: {
-      light: resolveThemeWindow(theme, 'light'),
-      dark: resolveThemeWindow(theme, 'dark'),
-    },
-  })
-  const swatchVariant = theme.dark ?? theme.light
-  const bg = swatchVariant?.colors['bg-app'] ?? swatchVariant?.colors['bg-surface']
-  const fg = swatchVariant?.colors['text-primary'] ?? swatchVariant?.colors['primary-from']
-  check.theme = {
-    format,
-    optionsCount: theme.options?.length ?? 0,
-    fontCount,
-    imageCount,
-    hasCss: cssText !== null,
-    contrastIssues: issues.length,
-    ...(hints.length > 0 ? { hints } : {}),
-    modes,
-    ...(bg || fg ? { swatch: { ...(bg ? { bg } : {}), ...(fg ? { fg } : {}) } } : {}),
-  }
-  if (theme.locales) check.locales = theme.locales
-  if (theme.description) Object.assign(check, describe(theme.description))
-  else check.problems.push(missing(THEME_FILE, 'description'))
-  if (theme.version) {
-    if (!VERSION.test(theme.version)) {
-      check.problems.push(
-        problem(THEME_FILE, 'marketPublish.check.badVersion', { version: theme.version }),
-      )
-    } else {
-      check.version = theme.version
-    }
-  }
-}
-
 async function exists(file: string): Promise<boolean> {
   try {
     return (await lstat(file)).isFile()
@@ -754,7 +630,6 @@ export async function checkFolder(target: string, appVersion: string): Promise<F
     server: null,
     adds: [],
     runs: [],
-    theme: null,
     category: null,
     tags: [],
     locales: null,
@@ -777,21 +652,6 @@ export async function checkFolder(target: string, appVersion: string): Promise<F
     return check
   }
   if (info.isFile()) {
-    if (target.toLowerCase().endsWith('.json')) {
-      const limits = publishLimitsFor('theme')
-      if (info.size > limits.bytes) {
-        check.problems.push(
-          problem(undefined, 'marketPublish.check.folderTooLarge', {
-            mb: limits.bytes / (1024 * 1024),
-          }),
-        )
-        return check
-      }
-      const file = await checked(THEME_FILE, await readFile(target))
-      Object.assign(check, { kind: 'theme', manifest: THEME_FILE, files: [file], bytes: file.size })
-      readTheme(check)
-      return finish(check)
-    }
     if (!target.endsWith(BUNDLE)) {
       check.problems.push(problem(undefined, 'marketPublish.check.folderOrBundle'))
       return check
@@ -815,9 +675,9 @@ export async function checkFolder(target: string, appVersion: string): Promise<F
     return check
   }
   const at = (file: string) => path.join(target, ...file.split('/'))
-  const [skill, server, workflow, theme, avatarPack, card] = await Promise.all(
-    [SKILL_FILE, SERVER_FILE, WORKFLOW_FILE, THEME_FILE, AVATAR_PACK_MANIFEST, CARD_MANIFEST].map(
-      (file) => exists(at(file)),
+  const [skill, server, workflow, avatarPack, card] = await Promise.all(
+    [SKILL_FILE, SERVER_FILE, WORKFLOW_FILE, AVATAR_PACK_MANIFEST, CARD_MANIFEST].map((file) =>
+      exists(at(file)),
     ),
   )
   if (skill) {
@@ -870,15 +730,6 @@ export async function checkFolder(target: string, appVersion: string): Promise<F
     check.manifest = WORKFLOW_FILE
     const file = check.files.find((item) => item.path === WORKFLOW_FILE)
     if (file) readWorkflow(check, file)
-    return finish(check)
-  }
-  if (theme) {
-    check.files = await walk(target, check.problems, publishLimitsFor('theme'))
-    check.bytes = check.files.reduce((sum, file) => sum + file.size, 0)
-    check.kind = 'theme'
-    check.manifest = THEME_FILE
-    // Past the limits the walk stopped before reaching it; that problem is said already.
-    if (check.files.some((item) => item.path === THEME_FILE)) readTheme(check)
     return finish(check)
   }
   if (avatarPack) {

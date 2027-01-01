@@ -25,7 +25,6 @@ type OwnKindEntry = Extract<
       | 'file_access'
       | 'project_mcp'
       | 'project_hooks'
-      | 'problem_report'
       | 'memory'
       | 'market_publish'
       | 'settings_change'
@@ -187,7 +186,6 @@ function isOwn(entry: ThreadEntry): entry is OwnEntry {
     case 'file_access':
     case 'project_mcp':
     case 'project_hooks':
-    case 'problem_report':
     case 'memory':
     case 'market_publish':
     case 'settings_change':

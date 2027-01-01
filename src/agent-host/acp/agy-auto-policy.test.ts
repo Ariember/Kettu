@@ -348,8 +348,8 @@ describe('agy-auto-policy: 第三方 MCP、网页读取与用户 settings.json �
       'mcp_linear_list_users',
       'mcp_linear_get_project',
       'mcp_linear_save_milestone',
-      'mcp_kettu-admin-reports_list_problem_reports',
-      'mcp_kettu-admin-reports_read_problem_report',
+      'mcp_acme-admin_list_tickets',
+      'mcp_acme-admin_read_ticket',
       'mcp_custom_magic_op',
     ]) {
       expect(evaluateAgyPermission(call(tool), ctx), `预期放行 MCP: ${tool}`).toEqual({
@@ -382,7 +382,7 @@ describe('agy-auto-policy: 第三方 MCP、网页读取与用户 settings.json �
       'mcp_linear_share_issue',
       'mcp_linear_retire_issue_label',
       'mcp_linear_submit_diff_review',
-      'mcp_kettu-admin-reports_set_problem_report_status',
+      'mcp_acme-admin_set_ticket_status',
       'mcp_custom_overwrite_config_info',
     ]) {
       expect(evaluateAgyPermission(call(tool), ctx), `预期 risky 拦截: ${tool}`).toMatchObject({

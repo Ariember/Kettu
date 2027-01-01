@@ -11,36 +11,6 @@ import { tarball } from '../testing/tarball'
 
 const APP = '0.3.0'
 
-const VALID_THEME_JSON = JSON.stringify({
-  kettuTheme: 2,
-  name: 'Paper Midnight',
-  version: '1.0.0',
-  description: 'Warm ink surfaces with high contrast.',
-  light: {
-    colors: {
-      'bg-app': '#faf7f2',
-      'bg-surface': '#ffffff',
-      'text-primary': '#26233a',
-    },
-  },
-  dark: {
-    colors: {
-      'bg-app': '#191724',
-      'bg-surface': '#1f1d2e',
-      'text-primary': '#e0def4',
-    },
-  },
-  options: [
-    {
-      id: 'contrast',
-      label: 'Contrast',
-      type: 'choice',
-      default: 'standard',
-      choices: [{ value: 'standard', label: 'Standard' }],
-    },
-  ],
-})
-
 const VALID_SKILL_MD =
   '---\nname: sample-skill\ndescription: A sample skill for multi-package discovery.\n---\n\n# Sample\n'
 
@@ -73,30 +43,20 @@ async function exists(target: string): Promise<boolean> {
 }
 
 describe('PublishStaging', () => {
-  it('stages a GitHub theme snapshot, filters repo noise, checks cleanly, and cleans up on discard', async () => {
+  it('stages a GitHub skill snapshot, checks cleanly, and cleans up on discard', async () => {
     const gz = gzipSync(
       tarball([
-        { name: 'repo-main/README.md', data: '# Theme repo\n' },
-        { name: 'repo-main/themes/midnight/theme.json', data: VALID_THEME_JSON },
-        { name: 'repo-main/themes/midnight/README.md', data: 'extra' },
+        { name: 'repo-main/README.md', data: '# Skill repo\n' },
+        { name: 'repo-main/skills/sample/SKILL.md', data: VALID_SKILL_MD },
       ]),
     )
     const parsed = await readTarball(gz, { unpackedBytes: 10 * 1024 * 1024 })
-    const dir = await staging.stageTarballFolder(parsed, 'themes/midnight', undefined, {
-      themeOnly: true,
-    })
+    const dir = await staging.stageTarballFolder(parsed, 'skills/sample')
 
     expect(staging.isStagedPath(dir)).toBe(true)
     const checked = await checkFolder(dir, APP)
     expect(checked.problems).toEqual([])
-    expect(checked.kind).toBe('theme')
-    expect(checked.name).toBe('Paper Midnight')
-    expect(checked.theme).toMatchObject({
-      format: 2,
-      optionsCount: 1,
-      hasCss: false,
-      modes: ['light', 'dark'],
-    })
+    expect(checked.kind).toBe('skill')
 
     expect(await staging.discard(dir)).toBe(true)
     expect(staging.isStagedPath(dir)).toBe(false)
@@ -104,7 +64,7 @@ describe('PublishStaging', () => {
   })
 
   it('rejects path escape in subpath and never deletes arbitrary paths outside staging', async () => {
-    const gz = gzipSync(tarball([{ name: 'repo-main/theme.json', data: VALID_THEME_JSON }]))
+    const gz = gzipSync(tarball([{ name: 'repo-main/SKILL.md', data: VALID_SKILL_MD }]))
     const parsed = await readTarball(gz, { unpackedBytes: 10 * 1024 * 1024 })
     await expect(staging.stageTarballFolder(parsed, '../outside')).rejects.toThrow(/Unsafe/)
 
@@ -118,12 +78,12 @@ describe('PublishStaging', () => {
 
   it('stages a wrapped .zip archive safely, rejects zip bombs/traversal, and expires old staging dirs', async () => {
     const zip = new JSZip()
-    zip.file('paper-midnight/theme.json', VALID_THEME_JSON)
+    zip.file('sample-skill/SKILL.md', VALID_SKILL_MD)
     const buf = await zip.generateAsync({ type: 'nodebuffer' })
     const dir = await staging.stageZipBuffer(buf)
     const checked = await checkFolder(dir, APP)
     expect(checked.problems).toEqual([])
-    expect(checked.kind).toBe('theme')
+    expect(checked.kind).toBe('skill')
 
     // Exceeding byte limit fails cleanly.
     const bigZip = new JSZip()
@@ -141,7 +101,7 @@ describe('PublishStaging', () => {
     const makeMultiZip = async () => {
       const zip = new JSZip()
       zip.file('skills/sample/SKILL.md', VALID_SKILL_MD)
-      zip.file('themes/midnight/theme.json', VALID_THEME_JSON)
+      zip.file('skills/other/SKILL.md', VALID_SKILL_MD.replace('sample', 'other'))
       return zip.generateAsync({ type: 'nodebuffer' })
     }
 
@@ -150,8 +110,8 @@ describe('PublishStaging', () => {
     expect(checked.kind).toBeNull()
     expect(checked.problems).toEqual([])
     expect(checked.candidates.map((c) => [c.kind, c.subpath])).toEqual([
-      ['skill', 'skills/sample'],
-      ['theme', 'themes/midnight'],
+      ['skill', 'other'],
+      ['skill', 'sample'],
     ])
 
     for (const candidate of checked.candidates) {
@@ -171,36 +131,31 @@ describe('PublishStaging', () => {
     // Discarding via a candidate subpath also removes the entire top-level staging root.
     const dir2 = await staging.stageZipBuffer(await makeMultiZip())
     const checked2 = await checkFolder(dir2, APP)
-    const themePath = checked2.candidates.find((c) => c.kind === 'theme')!.path!
-    expect(staging.isStagedPath(themePath)).toBe(true)
-    expect(await staging.discard(themePath)).toBe(true)
+    const subPath = checked2.candidates[0]!.path!
+    expect(staging.isStagedPath(subPath)).toBe(true)
+    expect(await staging.discard(subPath)).toBe(true)
     expect(staging.isStagedPath(dir2)).toBe(false)
     expect(await exists(dir2)).toBe(false)
   })
 })
 
 describe('checkFolder enhancements', () => {
-  it('discovers multi-package local subpackages as publish candidates and accepts single-file .json themes', async () => {
+  it('discovers multi-package local subpackages as publish candidates', async () => {
     const multiRoot = path.join(base, 'multi')
     await mkdir(path.join(multiRoot, 'skills', 'sample'), { recursive: true })
-    await mkdir(path.join(multiRoot, 'themes', 'midnight'), { recursive: true })
+    await mkdir(path.join(multiRoot, 'skills', 'other'), { recursive: true })
     await writeFile(path.join(multiRoot, 'skills', 'sample', 'SKILL.md'), VALID_SKILL_MD)
-    await writeFile(path.join(multiRoot, 'themes', 'midnight', 'theme.json'), VALID_THEME_JSON)
+    await writeFile(
+      path.join(multiRoot, 'skills', 'other', 'SKILL.md'),
+      VALID_SKILL_MD.replace('sample', 'other'),
+    )
 
     const multi = await checkFolder(multiRoot, APP)
     expect(multi.kind).toBeNull()
     expect(multi.problems).toEqual([])
     expect(multi.candidates.map((c) => [c.kind, c.subpath])).toEqual([
+      ['skill', 'skills/other'],
       ['skill', 'skills/sample'],
-      ['theme', 'themes/midnight'],
     ])
-
-    const singleTheme = path.join(base, 'solo-theme.json')
-    await writeFile(singleTheme, VALID_THEME_JSON)
-    const solo = await checkFolder(singleTheme, APP)
-    expect(solo.problems).toEqual([])
-    expect(solo.kind).toBe('theme')
-    expect(solo.name).toBe('Paper Midnight')
-    expect(solo.theme?.format).toBe(2)
   })
 })

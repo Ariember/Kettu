@@ -10,11 +10,11 @@ import {
   inspectLightAgent,
   lightTarget,
   PULL_REQUEST_DRAFT_ERROR_KEYS,
-  REPORT_DRAFT_ERROR_KEYS,
   resolveHiddenLightTargets,
   runHiddenLightTask,
   SESSION_TITLE_ERROR_KEYS,
   THOUGHT_TRANSLATION_ERROR_KEYS,
+  WORKFLOW_PLAN_ERROR_KEYS,
   type LightAgentCandidateInfo,
   type LightAgentInspector,
 } from './light-model'
@@ -466,9 +466,9 @@ describe('formatHiddenLightTargetError', () => {
   const keySets = [
     COMMIT_MESSAGE_ERROR_KEYS,
     PULL_REQUEST_DRAFT_ERROR_KEYS,
-    REPORT_DRAFT_ERROR_KEYS,
     THOUGHT_TRANSLATION_ERROR_KEYS,
     SESSION_TITLE_ERROR_KEYS,
+    WORKFLOW_PLAN_ERROR_KEYS,
   ]
 
   it('points explicitly to Settings > General > Model for lightweight tasks in en and zh-CN', () => {

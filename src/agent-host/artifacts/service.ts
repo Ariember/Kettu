@@ -138,7 +138,6 @@ import type { Platform } from '@shared/platform'
 import type { ReplyCardMode } from '@shared/settings'
 import { replyCardsPrompt } from '../guide/reply-cards'
 import { CARD_TOOLS, isCardToolName, type CardTools } from '../reply-cards/tools'
-import { isReportToolName, REPORT_TOOL, ReportTools, type ReportToolsDeps } from '../report-tool'
 import { COMPUTER_TOOLS } from '../computer/tools'
 import {
   ENTRY_MEMORY_TOOLS,
@@ -257,8 +256,6 @@ export interface ArtifactServiceDeps extends ArtifactToolsDeps {
   data?: ArtifactData
   /** Where the plan tool writes. */
   plan: PlanToolsDeps
-  /** Where the problem report tool adds its drafts. */
-  report: ReportToolsDeps
   /**
    * Where the next-message tool keeps a turn's suggestion, which only the sessions that suggest by
    * it are listed; without it none is.
@@ -527,7 +524,6 @@ export class ArtifactService {
   private readonly sessionTools: SessionTools
   private readonly cliAgents: CliAgentsService
   private readonly planTools: PlanTools
-  private readonly reportTools: ReportTools
   private readonly suggestTools: SuggestTools | null
   private readonly memoryTools: MemoryTools | null
   private readonly browserTools: BrowserTools
@@ -591,7 +587,6 @@ export class ArtifactService {
         : {}),
     })
     this.planTools = new PlanTools(deps.plan)
-    this.reportTools = new ReportTools(deps.report)
     this.suggestTools = deps.suggest ? new SuggestTools(deps.suggest) : null
     this.memoryTools = deps.memory ? new MemoryTools(deps.memory) : null
     this.workflowTools = deps.workflow ? new WorkflowTools(deps.workflow) : null
@@ -2992,17 +2987,6 @@ export class ArtifactService {
     }
     if (this.suggestTools && isSuggestToolName(name)) {
       return this.suggestTools.call(caller, name, input)
-    }
-    if (isReportToolName(name)) {
-      try {
-        return this.reportTools.call(caller, name, input)
-      } catch (error) {
-        this.deps.log('error', `${REPORT_TOOL} failed: ${(error as Error).message}`)
-        throw new McpError(
-          ErrorCode.InternalError,
-          `${REPORT_TOOL} failed: ${(error as Error).message}`,
-        )
-      }
     }
     if (this.memoryTools && isMemoryToolName(name)) {
       // While memory is off they are not listed, and a call answers that it is off.

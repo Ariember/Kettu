@@ -13,14 +13,6 @@ import path from 'node:path'
 import JSZip from 'jszip'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { MarketServer } from '@shared/marketplace'
-import { emptyThemeTweak } from '@shared/theme-tweaks'
-import { BUILTIN_THEME_ID } from '@shared/themes'
-import {
-  readThemeFolder,
-  readThemeSources,
-  readThemeTweaksFolder,
-  ThemeStore,
-} from '../host-services/themes'
 import { AvatarPackStore } from './bots/avatar-packs'
 import { bundlesFile, MarketBundlesService } from './marketplace/bundles'
 import { recoverFolders, removeFolder, replacedPath, replaceFolder } from './replace-folder'
@@ -219,37 +211,5 @@ describe('what replaces its folders this way', () => {
     await install('two')
     expect(await readFile(program, 'utf8')).toBe('two')
     expect(await readdir(path.dirname(target))).toEqual(['1.0.0'])
-  })
-
-  it('keeps the changes to a theme when a sync of them fails, and finds them later', async () => {
-    const dir = path.join(root, 'themes')
-    const tweaksDir = path.join(root, 'theme-tweaks')
-    const sourcesFile = path.join(root, 'theme-sources.json')
-    const store = new ThemeStore(
-      await readThemeFolder(dir),
-      await readThemeSources(sourcesFile),
-      BUILTIN_THEME_ID,
-      { dir, tweaksDir, sourcesFile, select: () => {}, changed: () => {} },
-    )
-    const themeId = BUILTIN_THEME_ID
-    const apply = (cssText: string) =>
-      store.applySyncedThemeTweak({ kind: 'tweak', themeId, tweak: emptyThemeTweak(), cssText })
-    const css = async () => (await readThemeTweaksFolder(tweaksDir)).get(themeId)?.cssText
-    expect(await apply('.a { color: red; }')).toEqual({ applied: true })
-    const first = await css()
-    expect(first).toContain('red')
-
-    refuse.when = onlyNew(path.join(tweaksDir, themeId))
-    await expect(apply('.a { color: blue; }')).rejects.toThrow('EPERM')
-    expect(await css()).toBe(first)
-    refuse.when = (_, to) => to === path.join(tweaksDir, themeId)
-    await expect(apply('.a { color: blue; }')).rejects.toThrow('kept at')
-    refuse.when = () => false
-    expect(await css()).toBe(first)
-    expect(await readdir(tweaksDir)).toEqual([themeId])
-
-    await folder(replacedPath(path.join(dir, 'made-up')), 'theme')
-    await readThemeFolder(dir)
-    expect(await readdir(dir)).toEqual(['made-up'])
   })
 })

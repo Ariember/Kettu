@@ -39,12 +39,11 @@ import {
   type HostEvent,
   type HostParams,
   type HostResult,
-  type LocalThemePublishCandidate,
   type McpStatus,
 } from '@shared/agent-host'
 import { OWNER } from '@shared/artifact-comments'
 import { carriesTool } from '@shared/bot-tools'
-import { flushLog, logFolder, logSecrets, redactLogText, writeLog } from '@shared/log/process-log'
+import { logSecrets, redactLogText, writeLog } from '@shared/log/process-log'
 import {
   servedInProject,
   toolInfos,
@@ -55,8 +54,6 @@ import {
   type SessionMcpServer,
 } from '@shared/mcp-insight'
 import { createRedactor } from '@shared/log/redact'
-import { writeReport } from '@shared/log/report-bundle'
-import { parseReportRequest } from '@shared/report'
 import {
   harnessOf,
   takesOptionalPermissionModes,
@@ -107,17 +104,11 @@ import type {
   ArtifactExportResult,
   ArtifactListResult,
   ComputerControlAction,
-  HostThemeSummary,
   HostToMain,
-  MainToHost,
-  ReportBuildResult,
   SettingFacts,
   SettingsCall,
   SettingsCallAnswer,
   SettingsSnapshot,
-  ThemeCall,
-  ThemeCallAnswer,
-  ThemeCallResult,
 } from '@shared/host-control'
 import { effectiveIdleArchiveDays } from '@shared/idle-archive'
 import { CONTENT_ENTRIES, CURRENT_FORMATS, type ArtifactExportFormat } from '@shared/artifact-types'
@@ -271,15 +262,14 @@ import {
   inspectLightAgent,
   LISTING_TRANSLATION_ERROR_KEYS,
   PULL_REQUEST_DRAFT_ERROR_KEYS,
-  REPORT_DRAFT_ERROR_KEYS,
   runHiddenLightTask,
   supportsHiddenCandidate,
   THOUGHT_TRANSLATION_ERROR_KEYS,
+  WORKFLOW_PLAN_ERROR_KEYS,
   type HiddenLightErrorKeys,
   type LightAgentCandidateInfo,
   type LightTarget,
 } from './light-model'
-import { reportDraftPrompt, writeReportDraft } from './report-draft'
 import {
   listingTranslationPrompt,
   runThoughtTranslationWithFallback,
@@ -326,7 +316,6 @@ import { CommandsService } from './commands/service'
 import { RolesService } from './roles/service'
 import { PublishDrafts } from './marketplace/publish-drafts'
 import {
-  extractGithubThemeFiles,
   inspectGithubToAdd,
   inspectLocalPath,
 } from './marketplace/inspect'
@@ -998,9 +987,6 @@ export class AgentHost {
   /** Settings calls awaiting main's or the daemon's answer. */
   private readonly settingsCalls = new Map<number, (answer: SettingsCallAnswer) => void>()
   private nextSettingsCall = 1
-  /** Theme calls awaiting main's or the daemon's answer. */
-  private readonly themeCalls = new Map<number, (answer: ThemeCallAnswer) => void>()
-  private nextThemeCall = 1
   /** The settings tools of Kettu's MCP service. */
   private readonly settingsTools: SettingsTools
   private readonly routineTools: RoutineTools
@@ -1600,29 +1586,6 @@ export class AgentHost {
         await this.settingsCall({
           kind: 'change',
           patch: { marketplace: { disabledBuiltinSkills: names } },
-        })
-      },
-      listThemes: async () => {
-        const res = await this.themeCall({ kind: 'list' })
-        if (res.kind !== 'list') throw new Error('Unexpected theme list response.')
-        return { chosen: res.chosen, themes: res.themes }
-      },
-      installMarketplaceTheme: async (listingId, use) => {
-        const res = await this.themeCall({ kind: 'installMarketplace', listingId, use })
-        if (res.kind !== 'installMarketplace') {
-          throw new Error('Unexpected theme install response.')
-        }
-        return { result: res.result, chosen: res.chosen }
-      },
-      removeTheme: async (id) => {
-        const res = await this.themeCall({ kind: 'remove', id })
-        if (res.kind !== 'remove') throw new Error('Unexpected theme remove response.')
-        return res.removed
-      },
-      setActiveTheme: async (id) => {
-        await this.settingsCall({
-          kind: 'change',
-          patch: { appearance: { colorTheme: id } },
         })
       },
       agents: () => this.agents.statuses(),
@@ -2352,7 +2315,6 @@ export class AgentHost {
       subagentCall: (process, id) => this.sessions.isSubagentCall(process, id),
       plan: { set: (sessionId, items) => this.sessions.planSet(sessionId, items) },
       suggest: { note: (sessionId, message) => this.sessions.noteSuggestion(sessionId, message) },
-      report: { add: (sessionId, draft) => this.sessions.reportDrafted(sessionId, draft) },
       memory: {
         service: this.memory,
         projectOf: (caller) =>
@@ -6408,26 +6370,6 @@ export class AgentHost {
     resolve(answer)
   }
 
-  /** Lists, installs, or undoes themes via main's or the daemon's ThemeStore. */
-  private themeCall(call: ThemeCall): Promise<ThemeCallResult> {
-    const callId = this.nextThemeCall++
-    return new Promise<ThemeCallAnswer>((resolve) => {
-      this.themeCalls.set(callId, resolve)
-      this.options.send({ type: 'host:theme-call', callId, call })
-    }).then((answer) => {
-      if ('error' in answer) throw new Error(answer.error)
-      return answer.result
-    })
-  }
-
-  /** `theme-result`: main's or the daemon's answer to a theme call. */
-  themeResult(callId: number, answer: ThemeCallAnswer): void {
-    const resolve = this.themeCalls.get(callId)
-    if (!resolve) return
-    this.themeCalls.delete(callId)
-    resolve(answer)
-  }
-
   /** What the settings tools read of the host itself: its agents and harnesses, and their facts. */
   private async settingsLocal(): Promise<LocalFacts> {
     const statuses = this.agents
@@ -7543,7 +7485,7 @@ export class AgentHost {
     this.mcpRouter.setSessionOff(sessionId, serverId, action === 'off')
   }
 
-  /** Every MCP server instance's stderr for a problem report, with keys masked. */
+  /** Every MCP server instance's stderr, with keys masked. */
   private mcpLogs(): NonNullable<DiagnosticsBundle['mcpLogs']> {
     const servers = this.routedServers()
     return this.mcpRouter.logsOf().map((log) => {
@@ -7937,7 +7879,6 @@ export class AgentHost {
       this.proxyCalls.size > 0 ||
       this.protocolBridgeCalls.size > 0 ||
       this.settingsCalls.size > 0 ||
-      this.themeCalls.size > 0 ||
       this.agents.hasActiveInstallOrDownload() ||
       this.protocolBridgeInstall !== null ||
       this.protocolBridgeStatus.state === 'downloading' ||
@@ -8068,40 +8009,6 @@ export class AgentHost {
       this.diagnostics.log('info', `Computer use could not find its window: ${String(error)}`)
       answer(null)
     })
-  }
-
-  /**
-   * `host:report-request`: a problem report's bundle, written into the data folder's `reports`,
-   * which the parent removes once the user saved or dropped it.
-   */
-  async report(message: Extract<MainToHost, { type: 'host:report-request' }>): Promise<void> {
-    let result: ReportBuildResult
-    try {
-      const request = parseReportRequest(message.request)
-      await flushLog()
-      result = await writeReport(
-        {
-          request,
-          now: Date.now(),
-          parent:
-            typeof message.parent === 'object' && message.parent !== null ? message.parent : {},
-          settings: message.settings ?? null,
-          host: await this.collectDiagnostics(),
-          logDir: logFolder(),
-          crashDir: typeof message.crashDir === 'string' ? message.crashDir : null,
-          screenshot:
-            typeof message.screenshot === 'string'
-              ? new Uint8Array(Buffer.from(message.screenshot, 'base64'))
-              : null,
-          redact: redactLogText,
-        },
-        path.join(this.options.userDataPath, 'reports'),
-      )
-    } catch (error) {
-      result = { ok: false, reason: 'failed', message: (error as Error).message }
-    }
-    if (!result.ok) this.diagnostics.log('warn', `No problem report: ${result.message}`)
-    this.options.send({ type: 'host:report', requestId: message.requestId, result })
   }
 
   /** 统一受理权限响应：`bot_work` 先经 BotManager 走幂等锁、并发槽位与主对话双向消卡链路，其余交由会话层处理。 */
@@ -8441,7 +8348,7 @@ export class AgentHost {
       if (error instanceof HiddenLightTargetError) {
         throw new HostError(
           'agent_error',
-          formatHiddenLightTargetError(error, REPORT_DRAFT_ERROR_KEYS, (id) =>
+          formatHiddenLightTargetError(error, WORKFLOW_PLAN_ERROR_KEYS, (id) =>
             this.agents.name(id),
           ),
         )
@@ -8530,94 +8437,6 @@ export class AgentHost {
       const reason = cause instanceof Error ? cause.message : String(cause)
       this.diagnostics.log('warn', `${agent}: could not write a pull request: ${logText(cause)}`)
       throw new HostError('agent_error', t('git.draftFailed', { agent, reason }))
-    }
-  }
-
-  /**
-   * Drafts a problem report description, preferring the report's related agent and automatically
-   * falling back when a pinned or preferred lightweight target is unavailable or fails to start.
-   */
-  private async draftReport(
-    params: HostParams<'agents.draftReport'>,
-  ): Promise<{ draft: string | null; agent: string | null; fallbackFrom?: string }> {
-    const session =
-      params.sessionId !== null && this.sessions.has(params.sessionId)
-        ? this.sessions.summary(params.sessionId)
-        : null
-    const about = session?.agentId ?? params.agentId
-    const known = about !== null && this.agents.has(about)
-    const prompt = reportDraftPrompt(
-      {
-        origin: params.origin,
-        language: params.language,
-        agent: known ? this.agents.name(about) : null,
-        error: params.error,
-        log: this.diagnostics.logEntries(),
-        events: known ? this.diagnostics.agentEvents(about) : [],
-        now: Date.now(),
-      },
-      redactLogText,
-    )
-    if (prompt === null) return { draft: null, agent: null }
-    const reportProject = session && !session.scratch ? session.projectPath : null
-    const preferred = this.preferredAgent(reportProject)
-    const agentId = known && !this.agents.isDisabled(about) ? about : preferred
-    // Keep the session's model only when the final target matches the session's own agent.
-    const model = session && session.agentId === agentId ? session.model : null
-    const preferredProvider =
-      session && session.agentId === agentId ? (session.provider ?? null) : null
-    const dir = path.join(this.options.userDataPath, 'agent-reports')
-    try {
-      const {
-        target,
-        value: draft,
-        fallback,
-      } = await runHiddenLightTask({
-        setting: this.settings.lightModel,
-        preferredAgentId: agentId,
-        preferredModel: model,
-        candidates: this.lightCandidates(reportProject, [preferred]),
-        inspect: (id) => this.inspectLightAgent(id),
-        ensureReady: (id) => this.agents.ensureReady(id),
-        agentName: (id) => this.agents.name(id),
-        log: (line) => this.diagnostics.log('info', line),
-        run: async (runtime, chosen) => {
-          await mkdir(dir, { recursive: true })
-          return this.runLightWithProvider(chosen, agentId, preferredProvider, (providerLaunch) =>
-            writeReportDraft(runtime, {
-              dir,
-              prompt,
-              model: chosen.model,
-              log: (line) => this.diagnostics.log('warn', line),
-              ...(providerLaunch ? { providerLaunch } : {}),
-            }),
-          )
-        },
-      })
-      const agentName = (id: AgentId): string => this.agents.name(id)
-      return {
-        draft,
-        agent: agentName(target.agentId),
-        ...(fallback
-          ? { fallbackFrom: formatLightFallbackFrom(fallback, target.agentId, agentName) }
-          : {}),
-      }
-    } catch (error) {
-      if (error instanceof HiddenLightTargetError) {
-        throw new HostError(
-          'agent_error',
-          formatHiddenLightTargetError(error, REPORT_DRAFT_ERROR_KEYS, (id) =>
-            this.agents.name(id),
-          ),
-        )
-      }
-      const failedId = error instanceof HiddenLightExecutionError ? error.agentId : null
-      const cause = error instanceof HiddenLightExecutionError ? error.cause : error
-      const agent = failedId ? this.agents.name(failedId) : ''
-      const reason = cause instanceof Error ? cause.message : String(cause)
-      // Log at info level so a report-draft failure is not sampled as a new fault in later reports.
-      this.diagnostics.log('info', `${agent}: could not draft a problem report: ${logText(cause)}`)
-      throw new HostError('agent_error', t('report.draftFailed', { agent, reason }))
     }
   }
 
@@ -10098,7 +9917,6 @@ export class AgentHost {
           ? this.agentOptions.reorderPinned(agentId, models)
           : this.agentOptions.setPinned(agentId, models),
       'agents.lightAgents': () => ({ agents: this.sessions.lightAgents() }),
-      'agents.draftReport': (params) => this.draftReport(params),
       'mcp.status': () => this.mcpStatus(),
       'market.catalog': ({ refresh, cached }) =>
         this.marketCatalog.catalog(refresh === true, cached === true),
@@ -10349,55 +10167,6 @@ export class AgentHost {
       'market.inspectGithub': ({ url }) => inspectGithubToAdd(url, this.options.appVersion),
       'market.inspectLocal': ({ path: target }) => this.marketSkills.inspectLocal(target),
       'market.releaseLocal': ({ path: folder }) => this.marketSkills.releaseLocal(folder),
-      'market.installGithubTheme': async ({ url, use }) => {
-        const { files, github } = await extractGithubThemeFiles(url)
-        const res = await this.themeCall({
-          kind: 'installGithub',
-          files,
-          github,
-          use: use !== false,
-        })
-        if (res.kind !== 'installGithub') {
-          throw new HostError('unavailable', 'Unexpected theme install response.')
-        }
-        return res.result
-      },
-      'market.installLocalTheme': async ({ path: targetPath, use }) => {
-        const res = await this.themeCall({
-          kind: 'installLocal',
-          path: targetPath,
-          use: use !== false,
-        })
-        if (res.kind !== 'installLocal') {
-          throw new HostError('unavailable', 'Unexpected theme install response.')
-        }
-        return res.result
-      },
-      'market.localThemes': async () => {
-        const res = await this.themeCall({ kind: 'list' })
-        if (res.kind !== 'list') {
-          throw new HostError('unavailable', 'Unexpected theme list response.')
-        }
-        const themes: LocalThemePublishCandidate[] = res.themes
-          .filter(
-            (item): item is HostThemeSummary & { path: string } =>
-              (item.source === 'file' || item.source === 'github') &&
-              typeof item.path === 'string' &&
-              item.path.length > 0,
-          )
-          .map((item) => ({
-            id: item.id,
-            name: item.name,
-            version: item.version ?? null,
-            format: item.format === 1 ? 1 : 2,
-            optionsCount: item.optionsCount ?? 0,
-            hasCss: item.hasCss === true,
-            path: item.path,
-            ...(item.github ? { github: item.github } : {}),
-            ...(item.swatch ? { swatch: item.swatch } : {}),
-          }))
-        return { themes }
-      },
       'market.checkGithubPublish': async (request) => {
         await this.publishDrafts.ready
         return this.githubPublish.plan(request)
@@ -12002,8 +11771,6 @@ export class AgentHost {
       'projectConfig.reset': ({ folder }) => {
         sessions.resetProjectConfigFolder(folder)
       },
-      'sessions.answerReport': ({ sessionId, entryId, outcome }, { device }) =>
-        sessions.answerReport(sessionId, entryId, outcome, fromDevice(device)),
       'sessions.answerMemory': async ({ sessionId, entryId, decision }, { device }) => {
         await memoryCall(() =>
           sessions.answerMemory(sessionId, entryId, decision, fromDevice(device)),

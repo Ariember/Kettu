@@ -27,7 +27,6 @@ import { BRIDGE_ENV, libraryServers } from '../marketplace/servers'
 import { BRIDGE_UPGRADE } from '../mcp-router/router'
 import type { PlanToolsDeps } from '../plan-tool'
 import type { Projects } from '../projects'
-import type { ReportToolsDeps } from '../report-tool'
 import { ScratchFolders } from '../scratch'
 import type { SessionToolsDeps } from '../session-tools/types'
 import { SessionManager } from '../sessions'
@@ -114,9 +113,6 @@ async function startArtifactService(platform: Platform): Promise<ArtifactService
       set: () => {},
       forget: () => {},
     } as unknown as PlanToolsDeps,
-    report: {
-      draft: async () => ({ id: 'r1' }),
-    } as unknown as ReportToolsDeps,
   })
   await service.start()
   services.push(service)

@@ -1,5 +1,5 @@
 // Which agent and model the requests Kettu makes itself go to: session titles, branch names,
-// outline titles, commit messages, problem report drafts and thinking summary translations, as
+// outline titles, commit messages, workflow plans and thinking summary translations, as
 // the user's setting says.
 
 import type { LightModel } from '@shared/settings'
@@ -523,14 +523,14 @@ export const PULL_REQUEST_DRAFT_ERROR_KEYS: HiddenLightErrorKeys = {
   pinnedUnavailableReason: 'git.draftPinnedUnavailableReason',
 }
 
-/** Localized error keys for problem report drafting. */
-export const REPORT_DRAFT_ERROR_KEYS: HiddenLightErrorKeys = {
-  noAgent: 'report.draftNoAgent',
-  singleNoHidden: 'report.draftSingleNoHidden',
-  noHiddenAgent: 'report.draftNoHiddenAgent',
-  pinnedNoHidden: 'report.draftPinnedNoHidden',
-  pinnedUnavailable: 'report.draftPinnedUnavailable',
-  pinnedUnavailableReason: 'report.draftPinnedUnavailableReason',
+/** Localized error keys for workflow planning. */
+export const WORKFLOW_PLAN_ERROR_KEYS: HiddenLightErrorKeys = {
+  noAgent: 'workflowPlan.noAgent',
+  singleNoHidden: 'workflowPlan.singleNoHidden',
+  noHiddenAgent: 'workflowPlan.noHiddenAgent',
+  pinnedNoHidden: 'workflowPlan.pinnedNoHidden',
+  pinnedUnavailable: 'workflowPlan.pinnedUnavailable',
+  pinnedUnavailableReason: 'workflowPlan.pinnedUnavailableReason',
 }
 
 /** Localized error keys for thinking summary translation. */

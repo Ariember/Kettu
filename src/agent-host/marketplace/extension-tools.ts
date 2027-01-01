@@ -1,11 +1,10 @@
 // Kettu's built-in Marketplace extension tools: read-only discovery & inventory plus tiered
-// install and toggle for Skills and Themes, with inline Undo and confirmation cards.
+// install and toggle for Skills, with inline Undo and confirmation cards.
 
 import type { CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js'
 import type { AgentStatus } from '@shared/agent-host'
 import type { AgentId } from '@shared/agents'
 import { CONTROL_WAIT_MS } from '@shared/control'
-import type { HostThemeSummary } from '@shared/host-control'
 import type { CommunityDirectory, CommunityItem, CommunityListing } from '@shared/market-community'
 import { kettuId, listingIdOf } from '@shared/market-community'
 import { LISTING_ID, type PublishableKind } from '@shared/market-publish'
@@ -21,7 +20,6 @@ import {
   type SkillSource,
 } from '@shared/marketplace'
 import { asksBeforeGetting, skillTrust } from '@shared/marketplace-get'
-import type { ThemeMarketplaceInstallResult } from '@shared/themes'
 import type {
   ExtensionChangeEntry,
   ExtensionChangeOutcome,
@@ -83,7 +81,7 @@ export const EXTENSION_TOOLS: Tool[] = [
     name: SEARCH_MARKETPLACE,
     title: 'Search the Kettu Marketplace',
     description:
-      'Searches Kettu Marketplace listings (skills, themes, and MCP servers) and the ' +
+      'Searches Kettu Marketplace listings (skills and MCP servers) and the ' +
       'built-in Skill repositories. Read-only; never asks. Returns item ids, publishers, trust ' +
       'badges, installed state, and risk summaries, `unknown` where a listing does not say what it ' +
       'runs. Falls back to built-in/cached catalogs when ' +
@@ -99,7 +97,7 @@ export const EXTENSION_TOOLS: Tool[] = [
         },
         kind: {
           type: 'string',
-          enum: ['skill', 'theme', 'mcp'],
+          enum: ['skill', 'mcp'],
           description: 'Filter to one extension kind; omit to search across all kinds.',
         },
         source: {
@@ -122,15 +120,15 @@ export const EXTENSION_TOOLS: Tool[] = [
     name: LIST_EXTENSIONS,
     title: 'List installed extensions',
     description:
-      'Lists Skills (including built-in kettu-* skills) and Themes installed on this host, with ' +
+      'Lists Skills (including built-in kettu-* skills) installed on this host, with ' +
       'enabled state and source. Read-only; never asks.',
     inputSchema: {
       type: 'object',
       properties: {
         kind: {
           type: 'string',
-          enum: ['skill', 'theme'],
-          description: 'Filter to one kind; omit to return skills and themes together.',
+          enum: ['skill'],
+          description: 'Filter to one kind; omit to return installed skills.',
         },
       },
       additionalProperties: false,
@@ -141,9 +139,9 @@ export const EXTENSION_TOOLS: Tool[] = [
     name: INSTALL_EXTENSION,
     title: 'Install a Marketplace extension',
     description:
-      'Installs one Skill or Theme per call. ' +
+      'Installs one Skill per call. ' +
       `${PROMPT_INJECTION_GUARD} ` +
-      'Low-risk Marketplace items (themes and skills from a trusted source without allowed-tools) ' +
+      'Low-risk Marketplace skills from a trusted source without allowed-tools ' +
       'install directly with inline Undo in interactive sessions when Strict permissions is off. ' +
       'Skills with allowed-tools or from the community, external GitHub/local sources, or calls under ' +
       'Strict permissions / read-only / plan / delegated sessions always wait for a confirmation ' +
@@ -153,7 +151,7 @@ export const EXTENSION_TOOLS: Tool[] = [
       properties: {
         kind: {
           type: 'string',
-          enum: ['skill', 'theme'],
+          enum: ['skill'],
           description: 'Kind of extension to install.',
         },
         id: {
@@ -171,10 +169,6 @@ export const EXTENSION_TOOLS: Tool[] = [
           description:
             'External GitHub URL or local folder path on this host (skill only; always ' +
             'requires user confirmation). Mutually exclusive with id.',
-        },
-        activate: {
-          type: 'boolean',
-          description: 'Theme only: whether to switch to the theme immediately (default true).',
         },
         agents: {
           type: 'array',
@@ -195,8 +189,8 @@ export const EXTENSION_TOOLS: Tool[] = [
     name: SWITCH_EXTENSION,
     title: 'Switch or configure installed extensions',
     description:
-      'Atomically turns installed skills on/off, changes their target agents, or ' +
-      'switches the active Oinas color theme (1 to 20 changes per call). ' +
+      'Atomically turns installed skills on/off or changes their target agents ' +
+      '(1 to 20 changes per call). ' +
       `${PROMPT_INJECTION_GUARD} ` +
       'Applies directly with inline Undo in interactive sessions when Strict permissions is off; ' +
       `otherwise waits for a confirmation card. Does not uninstall extensions. ${WAITS}`,
@@ -212,7 +206,7 @@ export const EXTENSION_TOOLS: Tool[] = [
             properties: {
               kind: {
                 type: 'string',
-                enum: ['skill', 'theme'],
+                enum: ['skill'],
                 description: 'Extension kind.',
               },
               id: {
@@ -235,11 +229,6 @@ export const EXTENSION_TOOLS: Tool[] = [
                   },
                 ],
                 description: 'Managed skill only: "all" or list of agent ids.',
-              },
-              use: {
-                type: 'boolean',
-                enum: [true],
-                description: 'Theme only: pass true to activate this installed theme.',
               },
             },
             required: ['kind', 'id'],
@@ -298,18 +287,6 @@ export interface ExtensionToolsDeps {
   removeSkills(ids: string[]): Promise<void>
   /** Updates the list of disabled built-in `kettu-*` skills in settings. */
   setDisabledBuiltinSkills(names: string[]): Promise<void>
-
-  /** Lists installed themes and the currently active theme id. */
-  listThemes(): Promise<{ chosen: string; themes: HostThemeSummary[] }>
-  /** Installs a Marketplace theme (optionally activating it). */
-  installMarketplaceTheme(
-    listingId: string,
-    use: boolean,
-  ): Promise<{ result: ThemeMarketplaceInstallResult; chosen: string }>
-  /** Removes an installed theme (used only by Undo of a newly installed theme). */
-  removeTheme(id: string): Promise<boolean>
-  /** Switches the active color theme via settings. */
-  setActiveTheme(id: string): Promise<void>
 
   /** Available agents on this host. */
   agents(): readonly AgentStatus[]
@@ -458,25 +435,6 @@ function agentsEqual(a: 'all' | readonly AgentId[], b: 'all' | readonly AgentId[
   return sortedA.every((id, idx) => id === sortedB[idx])
 }
 
-function formatThemeInstallError(code: string): string {
-  switch (code) {
-    case 'cloud-off':
-      return 'Kettu’s Marketplace catalog is turned off in Local mode, so Marketplace themes cannot be downloaded.'
-    case 'signed-out':
-      return 'Sign in to a Kettu account to install this Marketplace theme.'
-    case 'not-found':
-      return 'Theme listing was not found on the Kettu Marketplace.'
-    case 'taken-down':
-      return 'This theme listing has been taken down from the Kettu Marketplace.'
-    case 'unreachable':
-      return 'Could not reach the Kettu Marketplace to download this theme.'
-    case 'mismatch':
-      return 'Downloaded theme files failed integrity verification.'
-    default:
-      return `Theme package could not be installed (${code}).`
-  }
-}
-
 export class ExtensionTools {
   private readonly jobs = new Map<string, CardJob[]>()
 
@@ -568,10 +526,6 @@ export class ExtensionTools {
     if (restore.length === 0) return
 
     // Phase 1: verify every restore item still stands before mutating anything.
-    const needsThemes = restore.some(
-      (r) => r.kind === 'uninstall_theme' || r.kind === 'theme_active',
-    )
-    const themeState = needsThemes ? await this.deps.listThemes() : null
     const skills = this.deps.listSkills()
     const disabledBuiltin = new Set(this.deps.disabledBuiltinSkills())
 
@@ -585,18 +539,6 @@ export class ExtensionTools {
           if (!skill.on || !agentsEqual(skill.agents, item.agents)) {
             throw new ExtensionStaleUndo(
               `${skill.name} was changed since it was installed, so nothing was undone.`,
-            )
-          }
-          break
-        }
-        case 'uninstall_theme': {
-          const theme = themeState?.themes.find((t) => t.id === item.themeId)
-          if (!theme) {
-            throw new ExtensionStaleUndo('The installed theme is no longer present.')
-          }
-          if (item.previousThemeId !== null && themeState?.chosen !== item.themeId) {
-            throw new ExtensionStaleUndo(
-              `${theme.name} is no longer the active theme, so nothing was undone.`,
             )
           }
           break
@@ -634,19 +576,9 @@ export class ExtensionTools {
           }
           break
         }
-        case 'theme_active': {
-          if (themeState?.chosen !== item.to) {
-            throw new ExtensionStaleUndo(
-              'The active theme was changed again since, so nothing was undone.',
-            )
-          }
-          if (!themeState.themes.some((t) => t.id === item.from)) {
-            throw new ExtensionStaleUndo(
-              'The previous theme is no longer installed, so nothing was undone.',
-            )
-          }
-          break
-        }
+        case 'uninstall_theme':
+        case 'theme_active':
+          throw new ExtensionStaleUndo('Custom theme management is no longer available.')
       }
     }
 
@@ -661,21 +593,12 @@ export class ExtensionTools {
         case 'uninstall_skill':
           skillsToRemove.push(item.skillId)
           break
-        case 'uninstall_theme':
-          if (item.previousThemeId !== null) {
-            await this.deps.setActiveTheme(item.previousThemeId)
-          }
-          await this.deps.removeTheme(item.themeId)
-          break
         case 'skill_enabled':
         case 'skill_agents':
           skillRestores.push(item)
           break
         case 'builtin_skill_enabled':
           builtinRestores.push(item)
-          break
-        case 'theme_active':
-          await this.deps.setActiveTheme(item.from)
           break
       }
     }
@@ -763,8 +686,8 @@ export class ExtensionTools {
     const o = fields(input, ['query', 'kind', 'source', 'limit'])
     const query = optionalText(o, 'query', QUERY_CHARS)
     const kind = o.kind as SearchResultItem['kind'] | undefined
-    if (kind !== undefined && kind !== 'skill' && kind !== 'theme' && kind !== 'mcp') {
-      throw new Refusal('kind must be one of skill, theme, or mcp.')
+    if (kind !== undefined && kind !== 'skill' && kind !== 'mcp') {
+      throw new Refusal('kind must be one of skill or mcp.')
     }
     const source = o.source as 'official' | 'community' | 'mine' | undefined
     if (
@@ -788,17 +711,11 @@ export class ExtensionTools {
       limit = o.limit
     }
 
-    const themeState = await this.deps
-      .listThemes()
-      .catch(() => ({ chosen: 'kettu', themes: [] as HostThemeSummary[] }))
     const installedSkillIds = new Set(
       this.deps
         .listSkills()
         .filter((s) => s.source !== 'plugin')
         .map((s) => s.id),
-    )
-    const installedThemeListings = new Set(
-      themeState.themes.map((t) => t.listingId).filter((id): id is string => Boolean(id)),
     )
     const installedMcpIds = new Set(
       this.deps
@@ -844,7 +761,7 @@ export class ExtensionTools {
       const pool: CommunityItem[] = source === 'mine' ? dir.yours : [...dir.yours, ...dir.items]
       for (const entry of pool) {
         const mappedKind = communityKindToSearch(entry.kind)
-        if (!mappedKind) continue
+        if (!mappedKind || mappedKind === 'theme') continue
         if (kind !== undefined && mappedKind !== kind) continue
         const trust = communityTrust(entry)
         if (source === 'official' && trust !== 'official') continue
@@ -854,9 +771,7 @@ export class ExtensionTools {
         const installed =
           mappedKind === 'skill'
             ? installedSkillIds.has(kettuId(entry.id))
-            : mappedKind === 'theme'
-              ? installedThemeListings.has(entry.id)
-              : installedMcpIds.has(kettuId(entry.id))
+            : installedMcpIds.has(kettuId(entry.id))
         const riskSummary = communityRiskSummary(entry)
         push({
           id: entry.id,
@@ -985,132 +900,67 @@ export class ExtensionTools {
 
   private async list(input: unknown): Promise<CallToolResult> {
     const o = fields(input, ['kind'])
-    const kind = o.kind as Exclude<ExtensionKind, 'plugin'> | undefined
-    if (kind !== undefined && kind !== 'skill' && kind !== 'theme') {
-      throw new Refusal('kind must be one of skill or theme.')
+    const kind = o.kind as Exclude<ExtensionKind, 'plugin' | 'theme'> | undefined
+    if (kind !== undefined && kind !== 'skill') {
+      throw new Refusal('kind must be skill.')
     }
 
-    const wantSkills = kind === undefined || kind === 'skill'
-    const wantThemes = kind === undefined || kind === 'theme'
-
-    const themeState = wantThemes
-      ? await this.deps
-          .listThemes()
-          .catch(() => ({ chosen: 'kettu', themes: [] as HostThemeSummary[] }))
-      : { chosen: 'kettu', themes: [] as HostThemeSummary[] }
-
-    const managedSkills = wantSkills
-      ? this.deps
-          .listSkills()
-          .filter((s) => s.source !== 'plugin')
-          .map((s) => ({
-            id: s.id,
-            name: s.name,
-            description: s.description,
-            enabled: s.on,
-            builtin: false,
-            source: s.source,
-            origin: s.origin,
-            agents: s.agents,
-          }))
-      : []
-    const builtinSkills = wantSkills
-      ? this.deps.builtinSkills().map((b) => ({
-          id: b.name,
-          name: b.name,
-          description: b.description,
-          enabled: b.enabled,
-          builtin: true,
-          source: 'builtin' as const,
-          origin: 'kettu',
-          agents: 'all' as const,
-          ...(b.disabledByGroup ? { disabledByGroup: true } : {}),
-        }))
-      : []
+    const managedSkills = this.deps
+      .listSkills()
+      .filter((s) => s.source !== 'plugin')
+      .map((s) => ({
+        id: s.id,
+        name: s.name,
+        description: s.description,
+        enabled: s.on,
+        builtin: false,
+        source: s.source,
+        origin: s.origin,
+        agents: s.agents,
+      }))
+    const builtinSkills = this.deps.builtinSkills().map((b) => ({
+      id: b.name,
+      name: b.name,
+      description: b.description,
+      enabled: b.enabled,
+      builtin: true,
+      source: 'builtin' as const,
+      origin: 'kettu',
+      agents: 'all' as const,
+      ...(b.disabledByGroup ? { disabledByGroup: true } : {}),
+    }))
     const skills = [...managedSkills, ...builtinSkills]
 
-    const themes = wantThemes
-      ? themeState.themes.map((t) => ({
-          id: t.id,
-          name: t.name,
-          active: t.active,
-          source: t.source,
-          ...(t.listingId ? { listingId: t.listingId } : {}),
-        }))
-      : []
+    const text =
+      skills.length === 0
+        ? 'Skills: none.'
+        : `Skills (${managedSkills.length} installed, ${builtinSkills.length} built-in):\n` +
+          skills
+            .map(
+              (s) =>
+                `- ${s.id} "${s.name}": ${s.enabled ? 'on' : 'off'}; ${s.builtin ? 'built-in' : s.source}; for ${this.formatAgents(s.agents)}`,
+            )
+            .join('\n')
 
-    const sections: string[] = []
-
-    if (wantSkills) {
-      if (skills.length === 0) {
-        sections.push('Skills: none.')
-      } else {
-        sections.push(
-          `Skills (${managedSkills.length} installed, ${builtinSkills.length} built-in):\n` +
-            skills
-              .map(
-                (s) =>
-                  `- ${s.id} "${s.name}": ${s.enabled ? 'on' : 'off'}; ${s.builtin ? 'built-in' : s.source}; for ${this.formatAgents(s.agents)}`,
-              )
-              .join('\n'),
-        )
-      }
-    }
-
-    if (wantThemes) {
-      if (themes.length === 0) {
-        sections.push('Themes: none.')
-      } else {
-        sections.push(
-          `Themes (${themes.length}, active: ${themeState.chosen}):\n` +
-            themes
-              .map(
-                (t) => `- ${t.id} "${t.name}": ${t.active ? 'active' : 'installed'}; ${t.source}`,
-              )
-              .join('\n'),
-        )
-      }
-    }
-
-    const data: Record<string, unknown> = {}
-    if (wantSkills) data.skills = skills
-    if (wantThemes) data.themes = themes
-    return reply(sections.join('\n\n'), data)
+    return reply(text, { skills })
   }
 
   private async planInstall(
     sessionId: string,
     input: unknown,
   ): Promise<Plan | { result: CallToolResult }> {
-    const o = fields(input, ['kind', 'id', 'source', 'activate', 'agents', 'everyone'])
+    const o = fields(input, ['kind', 'id', 'source', 'agents', 'everyone'])
     const kind = o.kind
-    if (kind !== 'skill' && kind !== 'theme') {
-      throw new Refusal('kind must be one of skill or theme.')
+    if (kind !== 'skill') {
+      throw new Refusal('kind must be skill.')
     }
     const id = optionalText(o, 'id', ID_CHARS)
     const source = optionalText(o, 'source', SOURCE_CHARS)
     if ((id !== undefined) === (source !== undefined)) {
       throw new Refusal('Give either id or source, not both.')
     }
-    if (o.activate !== undefined && kind !== 'theme') {
-      throw new Refusal('activate is only valid when kind is theme.')
-    }
-    if (o.activate !== undefined && typeof o.activate !== 'boolean') {
-      throw new Refusal('activate must be true or false.')
-    }
-    if (o.agents !== undefined && kind !== 'skill') {
-      throw new Refusal('agents is only valid when kind is skill.')
-    }
 
-    if (kind === 'skill') {
-      return await this.planInstallSkill(sessionId, id, source, o.agents, o.everyone === true)
-    }
-    return await this.planInstallTheme(
-      sessionId,
-      id,
-      source,
-      o.activate === undefined ? true : o.activate,
-    )
+    return await this.planInstallSkill(sessionId, id, source, o.agents, o.everyone === true)
   }
 
   private async planInstallSkill(
@@ -1403,111 +1253,6 @@ export class ExtensionTools {
     }
   }
 
-  private async planInstallTheme(
-    sessionId: string,
-    id: string | undefined,
-    source: string | undefined,
-    activate: boolean,
-  ): Promise<Plan> {
-    if (source !== undefined) {
-      throw new Refusal(
-        'Themes can only be installed from the Kettu Marketplace by listing id (use id, not source).',
-      )
-    }
-    const listingId = extractListingId(id!)
-    if (!listingId) {
-      throw new Refusal(
-        `Not a Kettu Marketplace theme listing id: ${id}. Use ${SEARCH_MARKETPLACE} with kind "theme".`,
-      )
-    }
-    const themeState = await this.deps.listThemes()
-    const existing = themeState.themes.find((t) => t.listingId === listingId)
-    if (existing) {
-      throw new Refusal(
-        `Nothing was done: theme "${existing.name}" is already installed (id ${existing.id}). ` +
-          `Use ${SWITCH_EXTENSION} with { kind: "theme", id: "${existing.id}", use: true } to activate it.`,
-      )
-    }
-
-    const found = await this.deps.getListing(listingId)
-    if (found.state !== 'listed') {
-      throw new Refusal(
-        found.state === 'taken-down'
-          ? `Theme listing ${listingId} has been taken down.`
-          : `Theme listing ${listingId} was not found on the Kettu Marketplace.`,
-      )
-    }
-    if (found.listing.kind !== 'theme') {
-      throw new Refusal(
-        `Listing ${listingId} is a ${found.listing.kind}, not a theme. Match kind to the listing.`,
-      )
-    }
-
-    const preview: ExtensionInstallPreview = {
-      kind: 'theme',
-      installedId: null,
-      listingId,
-      name: found.listing.slug,
-      title: found.listing.name,
-      publisher: `@${found.listing.handle}`,
-      trust:
-        found.listing.visibility === 'private'
-          ? 'private'
-          : found.listing.official
-            ? 'official'
-            : 'community',
-      sourceKind: 'kettu',
-      sourceLabel: `@${found.listing.handle}/${found.listing.slug}`,
-      risk: 'low',
-      activate,
-    }
-    const canDirect = this.passes(sessionId) || this.deps.directAccess(sessionId)
-
-    return {
-      ask: { action: 'install', install: preview, items: [] },
-      what: `install theme "${found.listing.name}"`,
-      canDirect,
-      apply: async (asked) => {
-        const before = (await this.deps.listThemes()).chosen
-        const installed = await this.deps.installMarketplaceTheme(listingId, activate)
-        if (installed.result.status === 'conflict') {
-          throw new Error(
-            `Another theme named "${installed.result.installedName}" is already installed.`,
-          )
-        }
-        if (installed.result.status === 'failed') {
-          throw new Error(formatThemeInstallError(installed.result.error.code))
-        }
-        const themeId = installed.result.id
-        const settledPreview: ExtensionInstallPreview = {
-          ...preview,
-          installedId: themeId,
-        }
-        const text = asked
-          ? `Installed theme "${found.listing.name}" (id ${themeId})${activate ? ' and activated it' : ''}.`
-          : `Installed theme "${found.listing.name}" (id ${themeId})${activate ? ' and activated it' : ''}; the user can undo this from the thread.`
-        return {
-          text,
-          data: {
-            kind: 'theme',
-            id: themeId,
-            title: found.listing.name,
-            active: activate,
-          },
-          outcome: { kind: 'done' },
-          restore: [
-            {
-              kind: 'uninstall_theme',
-              themeId,
-              previousThemeId: activate && before !== themeId ? before : null,
-            },
-          ],
-          install: settledPreview,
-        }
-      },
-    }
-  }
-
   private async planSwitch(
     sessionId: string,
     input: unknown,
@@ -1517,9 +1262,6 @@ export class ExtensionTools {
       throw new Refusal(`changes must be a list of 1 to ${MAX_SWITCHES} items.`)
     }
 
-    const themeState = await this.deps
-      .listThemes()
-      .catch(() => ({ chosen: 'kettu', themes: [] as HostThemeSummary[] }))
     const managedSkills = this.deps.listSkills().filter((s) => s.source !== 'plugin')
     const builtinList = this.deps.builtinSkills()
     const disabledBuiltin = new Set(this.deps.disabledBuiltinSkills())
@@ -1528,146 +1270,101 @@ export class ExtensionTools {
       | { kind: 'skill_enabled'; skill: MarketSkill; to: boolean }
       | { kind: 'skill_agents'; skill: MarketSkill; to: 'all' | AgentId[] }
       | { kind: 'builtin_skill_enabled'; skill: BuiltinSkillInfo; to: boolean }
-      | {
-          kind: 'theme_active'
-          from: HostThemeSummary | null
-          fromId: string
-          to: HostThemeSummary
-        }
 
     const ops: Op[] = []
     const items: ExtensionSwitchItem[] = []
     const seen = new Set<string>()
-    let hasThemeSwitch = false
 
     for (const raw of o.changes) {
-      const change = fields(raw, ['kind', 'id', 'enabled', 'agents', 'use'])
+      const change = fields(raw, ['kind', 'id', 'enabled', 'agents'])
       const kind = change.kind
-      if (kind !== 'skill' && kind !== 'theme') {
-        throw new Refusal('Each change kind must be skill or theme.')
+      if (kind !== 'skill') {
+        throw new Refusal('Each change kind must be skill.')
       }
       const id = requiredText(change, 'id', ID_CHARS)
 
-      if (kind === 'skill') {
-        if (change.use !== undefined) {
-          throw new Refusal('use is only valid when kind is theme.')
-        }
-        if (change.enabled === undefined && change.agents === undefined) {
-          throw new Refusal(`Skill change for "${id}" must specify enabled and/or agents.`)
-        }
-        if (change.enabled !== undefined && typeof change.enabled !== 'boolean') {
-          throw new Refusal('enabled must be true or false.')
-        }
-        const listingId = extractListingId(id)
-        const managed =
-          managedSkills.find((s) => s.id === id) ??
-          (listingId ? managedSkills.find((s) => s.id === kettuId(listingId)) : undefined) ??
-          managedSkills.find((s) => s.name === id)
+      if (change.enabled === undefined && change.agents === undefined) {
+        throw new Refusal(`Skill change for "${id}" must specify enabled and/or agents.`)
+      }
+      if (change.enabled !== undefined && typeof change.enabled !== 'boolean') {
+        throw new Refusal('enabled must be true or false.')
+      }
+      const listingId = extractListingId(id)
+      const managed =
+        managedSkills.find((s) => s.id === id) ??
+        (listingId ? managedSkills.find((s) => s.id === kettuId(listingId)) : undefined) ??
+        managedSkills.find((s) => s.name === id)
 
-        if (managed) {
-          if (change.enabled !== undefined) {
-            const dedup = `skill:${managed.id}:enabled`
-            if (seen.has(dedup)) throw new Refusal(`Duplicate enabled change for skill "${id}".`)
-            seen.add(dedup)
-            if (managed.on !== change.enabled) {
-              ops.push({ kind: 'skill_enabled', skill: managed, to: change.enabled })
-              items.push({
-                kind: 'skill',
-                id: managed.id,
-                title: managed.name,
-                field: 'enabled',
-                from: managed.on,
-                to: change.enabled,
-              })
-            }
-          }
-          if (change.agents !== undefined) {
-            const dedup = `skill:${managed.id}:agents`
-            if (seen.has(dedup)) throw new Refusal(`Duplicate agents change for skill "${id}".`)
-            seen.add(dedup)
-            const targetAgents = this.agentsArg(change.agents, true)
-            if (!agentsEqual(managed.agents, targetAgents)) {
-              ops.push({ kind: 'skill_agents', skill: managed, to: targetAgents })
-              items.push({
-                kind: 'skill',
-                id: managed.id,
-                title: managed.name,
-                field: 'agents',
-                from: this.formatAgents(managed.agents),
-                to: this.formatAgents(targetAgents),
-              })
-            }
-          }
-          continue
-        }
-
-        const builtin = builtinList.find((b) => b.name === id)
-        if (builtin) {
-          if (change.agents !== undefined) {
-            throw new Refusal(
-              `Built-in skill "${builtin.name}" applies to all agents; only enabled can be changed.`,
-            )
-          }
-          if (builtin.disabledByGroup) {
-            throw new Refusal(
-              `Built-in skill "${builtin.name}" is disabled because its Oinas built-in MCP group is turned off.`,
-            )
-          }
-          const dedup = `builtin_skill:${builtin.name}:enabled`
+      if (managed) {
+        if (change.enabled !== undefined) {
+          const dedup = `skill:${managed.id}:enabled`
           if (seen.has(dedup)) throw new Refusal(`Duplicate enabled change for skill "${id}".`)
           seen.add(dedup)
-          const currentEnabled = !disabledBuiltin.has(builtin.name)
-          if (currentEnabled !== change.enabled!) {
-            ops.push({ kind: 'builtin_skill_enabled', skill: builtin, to: change.enabled! })
+          if (managed.on !== change.enabled) {
+            ops.push({ kind: 'skill_enabled', skill: managed, to: change.enabled })
             items.push({
               kind: 'skill',
-              id: builtin.name,
-              title: builtin.name,
+              id: managed.id,
+              title: managed.name,
               field: 'enabled',
-              from: currentEnabled,
-              to: change.enabled!,
+              from: managed.on,
+              to: change.enabled,
             })
           }
-          continue
         }
-
-        throw new Refusal(
-          `There is no installed skill "${id}". Call ${LIST_EXTENSIONS} for installed ids.`,
-        )
+        if (change.agents !== undefined) {
+          const dedup = `skill:${managed.id}:agents`
+          if (seen.has(dedup)) throw new Refusal(`Duplicate agents change for skill "${id}".`)
+          seen.add(dedup)
+          const targetAgents = this.agentsArg(change.agents, true)
+          if (!agentsEqual(managed.agents, targetAgents)) {
+            ops.push({ kind: 'skill_agents', skill: managed, to: targetAgents })
+            items.push({
+              kind: 'skill',
+              id: managed.id,
+              title: managed.name,
+              field: 'agents',
+              from: this.formatAgents(managed.agents),
+              to: this.formatAgents(targetAgents),
+            })
+          }
+        }
+        continue
       }
 
-      // kind === 'theme'
-      if (change.enabled !== undefined || change.agents !== undefined) {
-        throw new Refusal('Theme switches only accept { kind: "theme", id, use: true }.')
+      const builtin = builtinList.find((b) => b.name === id)
+      if (builtin) {
+        if (change.agents !== undefined) {
+          throw new Refusal(
+            `Built-in skill "${builtin.name}" applies to all agents; only enabled can be changed.`,
+          )
+        }
+        if (builtin.disabledByGroup) {
+          throw new Refusal(
+            `Built-in skill "${builtin.name}" is disabled because its Oinas built-in MCP group is turned off.`,
+          )
+        }
+        const dedup = `builtin_skill:${builtin.name}:enabled`
+        if (seen.has(dedup)) throw new Refusal(`Duplicate enabled change for skill "${id}".`)
+        seen.add(dedup)
+        const currentEnabled = !disabledBuiltin.has(builtin.name)
+        if (currentEnabled !== change.enabled!) {
+          ops.push({ kind: 'builtin_skill_enabled', skill: builtin, to: change.enabled! })
+          items.push({
+            kind: 'skill',
+            id: builtin.name,
+            title: builtin.name,
+            field: 'enabled',
+            from: currentEnabled,
+            to: change.enabled!,
+          })
+        }
+        continue
       }
-      if (change.use !== true) {
-        throw new Refusal('Theme switches require use: true.')
-      }
-      if (hasThemeSwitch) {
-        throw new Refusal('Only one theme switch is allowed per call.')
-      }
-      hasThemeSwitch = true
-      const listingId = extractListingId(id)
-      const target =
-        themeState.themes.find((t) => t.id === id) ??
-        (listingId ? themeState.themes.find((t) => t.listingId === listingId) : undefined)
-      if (!target) {
-        throw new Refusal(
-          `There is no installed theme "${id}". Call ${LIST_EXTENSIONS} for installed themes.`,
-        )
-      }
-      if (themeState.chosen !== target.id) {
-        const current = themeState.themes.find((t) => t.id === themeState.chosen) ?? null
-        ops.push({ kind: 'theme_active', from: current, fromId: themeState.chosen, to: target })
-        items.push({
-          kind: 'theme',
-          id: target.id,
-          title: target.name,
-          field: 'theme',
-          from: current?.name ?? themeState.chosen,
-          to: target.name,
-        })
-      }
+
+      throw new Refusal(
+        `There is no installed skill "${id}". Call ${LIST_EXTENSIONS} for installed ids.`,
+      )
     }
 
     if (ops.length === 0) {
@@ -1690,21 +1387,15 @@ export class ExtensionTools {
         const hasSkillOp = ops.some(
           (op) => op.kind === 'skill_enabled' || op.kind === 'skill_agents',
         )
-        const hasThemeOp = ops.some((op) => op.kind === 'theme_active')
 
         const liveSkills = hasSkillOp
           ? new Map(this.deps.listSkills().map((s) => [s.id, s]))
           : new Map<string, MarketSkill>()
-        const liveThemes = hasThemeOp ? await this.deps.listThemes() : null
 
         for (const op of ops) {
           if (op.kind === 'skill_enabled' || op.kind === 'skill_agents') {
             if (!liveSkills.has(op.skill.id)) {
               throw new Error(`Skill "${op.skill.name}" is no longer installed.`)
-            }
-          } else if (op.kind === 'theme_active') {
-            if (!liveThemes!.themes.some((t) => t.id === op.to.id)) {
-              throw new Error(`Theme "${op.to.name}" is no longer installed.`)
             }
           }
         }
@@ -1731,35 +1422,6 @@ export class ExtensionTools {
               case 'builtin_skill_enabled':
                 builtinOps.push(op)
                 break
-              case 'theme_active': {
-                const prev = liveThemes!.chosen
-                if (prev === op.to.id) break
-                const prevTheme = liveThemes!.themes.find((t) => t.id === prev) ?? null
-                const targetTheme = liveThemes!.themes.find((t) => t.id === op.to.id) ?? op.to
-                await this.deps.setActiveTheme(targetTheme.id)
-                const entry: ExtensionRestore = {
-                  kind: 'theme_active',
-                  from: prev,
-                  to: targetTheme.id,
-                }
-                restore.push(entry)
-                appliedItems.push({
-                  kind: 'theme',
-                  id: targetTheme.id,
-                  title: targetTheme.name,
-                  field: 'theme',
-                  from: prevTheme?.name ?? prev,
-                  to: targetTheme.name,
-                })
-                applied.push({
-                  restores: [entry],
-                  summary: `switched theme to "${targetTheme.name}"`,
-                  undo: async () => {
-                    await this.deps.setActiveTheme(prev)
-                  },
-                })
-                break
-              }
             }
           }
 

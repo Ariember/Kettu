@@ -1382,7 +1382,7 @@ describe('archiving a session without its sub-sessions', () => {
   })
 })
 
-describe('answering a problem report', () => {
+describe('the stored thread of a released session', () => {
   const record: SessionRecord = {
     id: 's1',
     agentId: 'claude-code',
@@ -1410,39 +1410,9 @@ describe('answering a problem report', () => {
       speed: null,
       lastRequest: null,
     },
-    entries: [
-      {
-        pos: 0,
-        entry: {
-          kind: 'problem_report',
-          id: 'e:1',
-          title: 'Crash',
-          details: 'It crashed',
-          error: null,
-          at: 1,
-          outcome: null,
-          after: null,
-        },
-      },
-    ],
+    entries: [],
     setAside: [],
   }
-
-  it('revives a session that was released, so its card still takes the answer', async () => {
-    const store = sessionsFile(dir, log)
-    store.save({ version: 1, sessions: [record] })
-    await store.flush()
-    const { sessions } = manager(
-      {},
-      { threads: { load: async () => stored, write: async () => undefined } },
-    )
-    await sessions.load()
-    await sessions.answerReport('s1', 'e:1', { kind: 'skipped' })
-    const snapshot = await sessions.snapshot('s1')
-    expect(snapshot.entries.find((entry) => entry.id === 'e:1')).toMatchObject({
-      outcome: { kind: 'skipped' },
-    })
-  })
 
   it('reads a stopped session history from its stored thread without reviving it', async () => {
     const store = sessionsFile(dir, log)
@@ -1467,51 +1437,6 @@ describe('answering a problem report', () => {
     expect(turns).toMatchObject([{ number: 1, user: 'Fix it', reply: 'Fixed' }])
     expect(sessions.summary('s1').status).not.toBe('starting')
     expect((sessions as unknown as { live: Map<string, unknown> }).live.has('s1')).toBe(false)
-  })
-
-  it('writes what a live session holds before it finds in the stored messages', async () => {
-    const store = sessionsFile(dir, log)
-    store.save({ version: 1, sessions: [record] })
-    await store.flush()
-    const report = stored.entries[0]!.entry
-    const thread: StoredThread = {
-      ...stored,
-      entries: [
-        { pos: 0, entry: report },
-        { pos: 1, entry: { ...report, id: 'e:2' } },
-      ],
-    }
-    let release = (): void => {}
-    const held = new Promise<void>((resolve) => {
-      release = resolve
-    })
-    let writes = 0
-    const written: string[] = []
-    const seen: string[][] = []
-    const { sessions } = manager(
-      {},
-      {
-        threads: {
-          load: async () => thread,
-          write: async (_id, change) => {
-            if (++writes === 1) await held
-            written.push(...change.entries.map((item) => item.entry.id))
-          },
-          find: async () => {
-            seen.push([...written])
-            return { matches: [], capped: false, indexing: null }
-          },
-        },
-      },
-    )
-    await sessions.load()
-    await sessions.answerReport('s1', 'e:1', { kind: 'skipped' })
-    const first = sessions.find('s1', 'crash report')
-    await sessions.answerReport('s1', 'e:2', { kind: 'skipped' })
-    const second = sessions.find('s1', 'crash report')
-    release()
-    await Promise.all([first, second])
-    expect(seen.at(-1)).toEqual(['e:1', 'e:2'])
   })
 
   it('excludes archived sessions and archived-project sessions from search by default and includes them on demand', async () => {
@@ -30735,8 +30660,8 @@ describe('frozen system prompt prefix snapshot & non-claude cache TTL release (#
   })
 })
 
-describe('workflowToolCalled backfill and reportDrafted replay anchor (#4614)', () => {
-  it('按 FIFO 回填 ACP 省略输出的工作流卡片工具结果，并确保 reportDrafted 在隐藏工具行与回放后仍保留卡片', async () => {
+describe('workflowToolCalled backfill across replays (#4614)', () => {
+  it('按 FIFO 回填 ACP 省略输出的工作流卡片工具结果，并在回放后仍保留卡片', async () => {
     const workspace = await mkdtemp(path.join(tmpdir(), 'kettu-wf-backfill-'))
     let registeredTarget: SessionTarget | null = null
     const runtime = {
@@ -30750,7 +30675,7 @@ describe('workflowToolCalled backfill and reportDrafted replay anchor (#4614)', 
         ownInstructions: false,
         newSession: vi.fn(async () => ({ sessionId: 'acp-agy-1', config: [] })),
         loadSession: vi.fn(async () => {
-          // 模拟 agy session/load 回放：工作流工具条目再次省略 content/rawOutput，且不包含已隐藏的 report_problem 工具行。
+          // 模拟 agy session/load 回放：工作流工具条目再次省略 content/rawOutput。
           registeredTarget?.apply({
             patches: [
               {
@@ -30928,20 +30853,9 @@ describe('workflowToolCalled backfill and reportDrafted replay anchor (#4614)', 
         })
       }
 
-      // 2. 模拟 report_problem：因 call_mcp_tool -> call_kettu_tool -> report_problem 已在 kettu-calls 层隐藏行，
-      //    reportDrafted 写入的 ProblemReportEntry 应锚定在已有真实条目后并立即可见。
-      expect(
-        sessions.reportDrafted(created.id, {
-          title: 'Workflow card test',
-          details: 'Details',
-          error: null,
-        }),
-      ).toBe('added')
-
       const liveSnap = await sessions.snapshot(created.id)
       const wf1 = liveSnap.entries.find((e) => e.id === 't:wf-1')
       const wf2 = liveSnap.entries.find((e) => e.id === 't:wf-2')
-      const report = liveSnap.entries.find((e) => e.kind === 'problem_report')
 
       expect(wf1).toMatchObject({
         kind: 'tool',
@@ -30955,15 +30869,9 @@ describe('workflowToolCalled backfill and reportDrafted replay anchor (#4614)', 
         structured: { suggestion: { id: 'wfs-4klzhq2lfky7' } },
         content: [{ type: 'markdown', markdown: expect.stringContaining('wfs-4klzhq2lfky7') }],
       })
-      expect(report).toMatchObject({
-        kind: 'problem_report',
-        title: 'Workflow card test',
-        outcome: null,
-        after: 't:wf-2',
-      })
 
       // 3. 等待首轮完成后模拟 Agent 退出落盘，再重新打开并发送下一轮以触发 revive -> reconnect -> session/load 全量重放，
-      //    验证工作流卡片工具输出与 ProblemReportEntry 均完整保留且锚点有效。
+      //    验证工作流卡片工具输出完整保留。
       await vi.waitFor(async () => {
         const snap = await sessions.snapshot(created.id)
         expect(snap.session.status).toBe('ready')
@@ -30971,16 +30879,12 @@ describe('workflowToolCalled backfill and reportDrafted replay anchor (#4614)', 
       agents.hooks!.agentExited('antigravity', { code: 0, signal: null })
       await vi.waitFor(() => {
         const stored = storedById.get(created.id)
-        expect(stored?.entries.some((item) => item.entry.kind === 'problem_report')).toBe(true)
+        expect(stored?.entries.some((item) => item.entry.id === 't:wf-1')).toBe(true)
         expect((sessions as unknown as { live: Map<string, unknown> }).live.has(created.id)).toBe(
           false,
         )
       })
-      const storedSnap = await sessions.open(created.id)
-      expect(storedSnap.entries.find((e) => e.kind === 'problem_report')).toMatchObject({
-        kind: 'problem_report',
-        title: 'Workflow card test',
-      })
+      await sessions.open(created.id)
 
       await sessions.prompt(created.id, [{ type: 'text', text: 'Continue' }])
       await vi.waitFor(() => expect(runtime.connection.loadSession).toHaveBeenCalledTimes(1))
@@ -30994,15 +30898,9 @@ describe('workflowToolCalled backfill and reportDrafted replay anchor (#4614)', 
         status: 'completed',
         structured: { suggestion: { id: 'wfs-qj3hwdco2h54' } },
       })
-      expect(resumedSnap.entries.find((e) => e.kind === 'problem_report')).toMatchObject({
-        kind: 'problem_report',
-        title: 'Workflow card test',
-        outcome: null,
-        after: 't:wf-2',
-      })
 
       // 4. 再验证完整的 thread.reset 全量重放路径（prepareReplay -> loadSession -> finishReplay）：
-      //    即使重放再次省略 wf-1/wf-2 的输出且不含隐藏的 report_problem 行，卡片与报告仍精准保留。
+      //    即使重放再次省略 wf-1/wf-2 的输出，卡片仍精准保留。
       const liveForReplay = (
         sessions as unknown as {
           live: Map<string, unknown>
@@ -31029,16 +30927,6 @@ describe('workflowToolCalled backfill and reportDrafted replay anchor (#4614)', 
         structured: { suggestion: { id: 'wfs-4klzhq2lfky7' } },
         content: [{ type: 'markdown', markdown: expect.stringContaining('wfs-4klzhq2lfky7') }],
       })
-      expect(replayedSnap.entries.find((e) => e.kind === 'problem_report')).toMatchObject({
-        kind: 'problem_report',
-        title: 'Workflow card test',
-        outcome: null,
-        after: 't:wf-2',
-      })
-      const wf2Index = replayedSnap.entries.findIndex((e) => e.id === 't:wf-2')
-      const reportIndex = replayedSnap.entries.findIndex((e) => e.kind === 'problem_report')
-      expect(wf2Index).toBeGreaterThanOrEqual(0)
-      expect(reportIndex).toBe(wf2Index + 1)
     } finally {
       await rm(workspace, RM_TEMP_OPTIONS)
     }
@@ -32149,201 +32037,6 @@ describe('Routine readRoots and full-access outside reads (#3821)', () => {
       expect(await userTurnEditPending).toEqual({ optionId: 'allow-once' })
     } finally {
       await rm(base, RM_TEMP_OPTIONS)
-    }
-  })
-})
-
-describe('report_problem 草稿卡保活与释放落盘保护 (#4621)', () => {
-  it('未发送的 problem_report 草稿卡阻止空闲释放，且在强制释放时等待 checkpoint 写盘完成后再清理内存态', async () => {
-    const workspace = await mkdtemp(path.join(tmpdir(), 'kettu-report-hold-'))
-    let registeredTarget: SessionTarget | null = null
-    const storedById = new Map<string, StoredThread>()
-    const pendingWrites: Array<() => void> = []
-    let deferWrites = false
-
-    const runtime = {
-      kettu: true,
-      init: {
-        version: '1.5.26',
-        capabilities: { mcpHttp: true, loadSession: true },
-        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.26' },
-      },
-      connection: {
-        ownInstructions: false,
-        newSession: vi.fn(async () => ({ sessionId: 'acp-report-hold-1', config: [] })),
-        loadSession: vi.fn(async () => ({ config: [] })),
-        prompt: vi.fn(async () => ({ stopReason: 'end_turn' as const })),
-        register: (_sid: string, target: SessionTarget) => {
-          registeredTarget = target
-        },
-        unregister: (_sid: string, target: SessionTarget) => {
-          if (registeredTarget === target) registeredTarget = null
-        },
-        reopen: () => {},
-        isClosed: false,
-      },
-      harnessVersion: '1.5.26',
-    }
-
-    const { sessions } = manager(
-      {},
-      {
-        timings: {
-          releaseHiddenMs: 40,
-          releaseShownMs: 60_000,
-          releaseUnusedMs: 40,
-          checkpointMs: 60_000,
-        },
-        threads: {
-          load: async (id) => storedById.get(id) ?? null,
-          origins: async () => [],
-          page: async (id) => {
-            const stored = storedById.get(id)
-            if (!stored) return null
-            return {
-              head: stored.head,
-              session: stored.session,
-              entries: stored.entries.map((item) => item.entry),
-              from: stored.entries[0]?.pos ?? 0,
-              older: null,
-              plan: null,
-            }
-          },
-          write: async (id, change) => {
-            if (deferWrites) {
-              await new Promise<void>((resolve) => {
-                pendingWrites.push(resolve)
-              })
-            }
-            const prev = storedById.get(id)
-            const map = new Map<string, { pos: number; entry: ThreadEntry }>()
-            if (!change.replace && prev) {
-              for (const item of prev.entries) map.set(item.entry.id, item)
-            }
-            for (const item of change.entries) map.set(item.entry.id, item)
-            storedById.set(id, {
-              head: change.head,
-              session: change.session ??
-                prev?.session ?? {
-                  title: null,
-                  config: [],
-                  commands: [],
-                  usage: null,
-                  subagent: null,
-                  context: null,
-                  sideChat: null,
-                  speed: null,
-                  lastRequest: null,
-                },
-              entries: [...map.values()].sort((a, b) => a.pos - b.pos),
-              setAside: change.setAside ?? prev?.setAside ?? [],
-            })
-          },
-        },
-        agents: {
-          name: () => 'Google Antigravity',
-          signedIn: () => {},
-          ensureReady: async () => runtime,
-          runtime: () => runtime,
-          status: () => ({ capabilities: runtime.init.capabilities, limits: [] }),
-        },
-      },
-    )
-
-    try {
-      await sessions.load()
-      const created = await sessions.create({
-        agentId: 'antigravity',
-        projectPath: workspace,
-        prompt: [{ type: 'text', text: 'Check report draft persistence' }],
-      })
-      sessions.show([created.id], 'win:1')
-      await vi.waitFor(() => expect(registeredTarget).not.toBeNull())
-      await vi.waitFor(async () => {
-        const snap = await sessions.snapshot(created.id)
-        expect(snap.session.status).toBe('ready')
-      })
-
-      // 1. 生成未发送的 problem_report 草稿卡：会话应立即纳入保活（不被空闲超时释放），且立即落盘。
-      expect(
-        sessions.reportDrafted(created.id, {
-          title: 'Web draft should stay',
-          details: 'Switching to overview must not lose this card',
-          error: null,
-        }),
-      ).toBe('added')
-
-      const internal = sessions as unknown as {
-        live: Map<string, unknown>
-        release(live: unknown, why: string): void
-        releasing: Map<string, Promise<void>>
-      }
-      await vi.waitFor(() => {
-        const stored = storedById.get(created.id)
-        expect(stored?.entries.some((item) => item.entry.kind === 'problem_report')).toBe(true)
-      })
-
-      // 模拟切去总览（从当前视图移出）并等待远超 releaseHiddenMs（40ms），草稿卡保活应阻止释放。
-      sessions.show([], 'win:1')
-      await new Promise((resolve) => setTimeout(resolve, 120))
-      expect(internal.live.has(created.id)).toBe(true)
-
-      // 2. 用户回答第一张草稿卡后解除保活，再模拟第二张草稿卡异步写盘尚未落盘时遭遇强制释放：
-      //    closeOne 必须 await live.lastWrite 写盘完成后再 dropLive，避免随即 revive 丢卡。
-      const firstSnap = await sessions.snapshot(created.id)
-      const firstDraft = firstSnap.entries.find((e) => e.kind === 'problem_report')!
-      sessions.show([created.id], 'win:1')
-      await sessions.answerReport(created.id, firstDraft.id, { kind: 'skipped' })
-
-      const liveBeforeRelease = internal.live.get(created.id)!
-      deferWrites = true
-      expect(
-        sessions.reportDrafted(created.id, {
-          title: 'Second draft in-flight write',
-          details: 'Must finish checkpoint write before live is dropped',
-          error: null,
-        }),
-      ).toBe('added')
-      await vi.waitFor(() => expect(pendingWrites.length).toBeGreaterThan(0))
-
-      internal.release(liveBeforeRelease, 'test slow write')
-      await new Promise((resolve) => setTimeout(resolve, 30))
-      // 落盘未完成前，live 尚未被清掉。
-      expect(internal.live.has(created.id)).toBe(true)
-
-      deferWrites = false
-      while (pendingWrites.length > 0) pendingWrites.shift()!()
-      await internal.releasing.get(created.id)
-
-      // 落盘完成后释放内存态，随即重新打开会话（revive）仍完整保留未发送的第二张草稿卡。
-      expect(internal.live.has(created.id)).toBe(false)
-      sessions.show([], 'win:1')
-      const reopened = await sessions.open(created.id)
-      const draft = reopened.entries.find(
-        (e) => e.kind === 'problem_report' && e.title === 'Second draft in-flight write',
-      )
-      expect(draft).toMatchObject({
-        kind: 'problem_report',
-        title: 'Second draft in-flight write',
-        outcome: null,
-      })
-
-      // 3. 用户回答第二张草稿卡后解除保活，会话可正常走空闲释放。
-      await sessions.answerReport(created.id, draft!.id, { kind: 'saved' })
-      await vi.waitFor(
-        () => {
-          expect(internal.live.has(created.id)).toBe(false)
-        },
-        { timeout: 10_000 },
-      )
-      expect(
-        storedById.get(created.id)?.entries.find((item) => item.entry.id === draft!.id)?.entry,
-      ).toMatchObject({
-        kind: 'problem_report',
-        outcome: { kind: 'saved' },
-      })
-    } finally {
-      await rm(workspace, RM_TEMP_OPTIONS)
     }
   })
 })

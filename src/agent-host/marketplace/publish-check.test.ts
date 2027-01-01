@@ -5,7 +5,6 @@ import path from 'node:path'
 import JSZip from 'jszip'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { LISTING_LINE_CHARS, PUBLISH_LIMITS } from '@shared/market-publish'
-import { THEME_PACKAGE_MAX_BYTES, THEME_PACKAGE_MAX_FILES } from '@shared/themes'
 import { hostKernel } from '../native-kernel'
 import { NativeZipError } from '../native-zip'
 import {
@@ -13,7 +12,6 @@ import {
   describe as describeText,
   findSecrets,
   listingIssueProblems,
-  publishLimitsFor,
 } from './publish-check'
 import { mcpbSignatureBlock, rawZip, spyZipBufferReader } from '../zip-fixtures'
 
@@ -444,140 +442,6 @@ steps:
     )
   })
 
-  describe('a theme', () => {
-    const THEME_JSON = JSON.stringify({
-      kettuTheme: 2,
-      name: 'Cinema Theme',
-      description: 'A theme with a video wallpaper.',
-      version: '1.0.0',
-      light: { colors: { 'bg-app': '#ffffff' } },
-      dark: { colors: { 'bg-app': '#111111' } },
-    })
-    const SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"/>'
-    const mp4 = (bytes: number): Buffer => {
-      const buf = Buffer.alloc(bytes)
-      buf.writeUInt32BE(24, 0)
-      buf.write('ftypisom', 4, 'ascii')
-      return buf
-    }
-
-    it(
-      'uses theme package limits (25 MiB / 500 files) instead of PUBLISH_LIMITS',
-      { timeout: 60_000 },
-      async () => {
-        expect(publishLimitsFor('theme')).toEqual({
-          files: THEME_PACKAGE_MAX_FILES,
-          bytes: THEME_PACKAGE_MAX_BYTES,
-        })
-        expect(publishLimitsFor('skill')).toEqual(PUBLISH_LIMITS)
-
-        // Exceeds 10 MiB PUBLISH_LIMITS.bytes but stays under 25 MiB THEME_PACKAGE_MAX_BYTES.
-        const withVideo = path.join(root, 'theme-video')
-        await put(
-          {
-            'theme.json': THEME_JSON,
-            'assets/wallpaper.mp4': mp4(11 * 1024 * 1024),
-          },
-          withVideo,
-        )
-        const videoCheck = await checkFolder(withVideo, APP)
-        expect(videoCheck.kind).toBe('theme')
-        expect(videoCheck.problems).toEqual([])
-        expect(videoCheck.bytes).toBeGreaterThan(PUBLISH_LIMITS.bytes)
-
-        // Exceeds 400 PUBLISH_LIMITS.files but stays under 500 THEME_PACKAGE_MAX_FILES.
-        const manyAssets = path.join(root, 'theme-many')
-        await put({ 'theme.json': THEME_JSON }, manyAssets)
-        await Promise.all(
-          Array.from({ length: PUBLISH_LIMITS.files + 5 }, (_, i) =>
-            put({ [`assets/i${i}.svg`]: SVG }, manyAssets),
-          ),
-        )
-        const manyCheck = await checkFolder(manyAssets, APP)
-        expect(manyCheck.kind).toBe('theme')
-        expect(manyCheck.problems).toEqual([])
-        expect(manyCheck.files.length).toBe(PUBLISH_LIMITS.files + 6)
-      },
-    )
-
-    it('stops a theme that exceeds 25 MiB or 500 files', { timeout: 60_000 }, async () => {
-      const tooBig = path.join(root, 'theme-too-big')
-      await put(
-        {
-          'theme.json': THEME_JSON,
-          'assets/a.mp4': mp4(13 * 1024 * 1024),
-          'assets/b.mp4': mp4(13 * 1024 * 1024),
-        },
-        tooBig,
-      )
-      const bigCheck = await checkFolder(tooBig, APP)
-      expect(bigCheck.kind).toBe('theme')
-      expect(bigCheck.problems.map((p) => p.message)).toEqual([
-        expect.stringMatching(/larger than 25 MB/),
-      ])
-
-      const tooMany = path.join(root, 'theme-too-many')
-      await put({ 'theme.json': THEME_JSON }, tooMany)
-      await Promise.all(
-        Array.from({ length: THEME_PACKAGE_MAX_FILES }, (_, i) =>
-          put({ [`assets/i${i}.svg`]: SVG }, tooMany),
-        ),
-      )
-      const filesCheck = await checkFolder(tooMany, APP)
-      expect(filesCheck.kind).toBe('theme')
-      expect(filesCheck.problems.map((p) => p.message)).toEqual([
-        expect.stringMatching(/more than 500 files/),
-      ])
-    })
-
-    it('names the preview image a theme is missing', async () => {
-      const folder = path.join(root, 'theme-previews')
-      await put(
-        {
-          'theme.json': JSON.stringify({
-            ...JSON.parse(THEME_JSON),
-            previews: { light: 'assets/light.svg', dark: 'assets/dark.svg' },
-          }),
-          'assets/light.svg': SVG,
-        },
-        folder,
-      )
-      const check = await checkFolder(folder, APP)
-      expect(check.kind).toBe('theme')
-      expect(check.problems.map((p) => p.message)).toEqual([
-        expect.stringContaining('assets/dark.svg'),
-      ])
-
-      await put({ 'assets/dark.svg': SVG }, folder)
-      expect((await checkFolder(folder, APP)).problems).toEqual([])
-    })
-
-    it('stops a theme on what its components get wrong, but not on advice', async () => {
-      const html = 'components/composer.foot.html'
-      const css = 'components/composer.foot.css'
-      await put({
-        'theme.json': THEME_JSON,
-        'assets/a.svg': SVG,
-        [html]: '\n<k-each of="limits" class="row">{item.label}</k-each>',
-        [css]: '@keyframes ease {}\nb { filter: url("assets/a.svg#gone") }',
-      })
-      const check = await checkFolder(root, APP)
-      expect(check.problems.map((p) => [p.path, p.message])).toEqual([
-        [html, expect.stringMatching(/“class”.*line 2/)],
-        [css, expect.stringMatching(/SVG filter.*line 2/)],
-      ])
-      await put({
-        [html]: '<k-each of="limits"><b class="row">{item.label}</b></k-each>',
-        [css]: '@keyframes ease {}',
-      })
-      const advised = await checkFolder(root, APP)
-      expect(advised.problems).toEqual([])
-      expect(advised.theme?.hints).toEqual([
-        expect.objectContaining({ path: css, message: expect.stringMatching(/“ease”.*line 1/) }),
-      ])
-    })
-  })
-
   it('refuses a folder holding a secret, without saying the secret', async () => {
     const token = `ghp_${'aB3'.repeat(12)}`
     await put({ 'SKILL.md': SKILL, 'scripts/run.sh': `echo hi\nexport GH=${token}\n` })
@@ -798,29 +662,6 @@ steps:
       category: 'dev',
       tags: ['release', 'notes'],
       locales: { 'zh-CN': { name: '发布说明', description: '起草发布说明。' } },
-    })
-    expect(check.listing?.readmes.byLanguage).toEqual({ 'zh-CN': 'README.zh-CN.md' })
-  })
-
-  it('reads a theme’s locales and lets its package carry READMEs and listing.json', async () => {
-    await put({
-      'theme.json': JSON.stringify({
-        kettuTheme: 2,
-        name: 'Paper',
-        description: 'A light paper theme.',
-        version: '1.0.0',
-        locales: { 'zh-CN': { name: '纸张', description: '浅色纸张主题。' } },
-        light: { colors: { 'bg-app': '#ffffff' } },
-      }),
-      '.kettu/listing.json': JSON.stringify({ category: 'appearance' }),
-      ...README,
-    })
-    const check = await checkFolder(root, APP)
-    expect(check.problems).toEqual([])
-    expect(check).toMatchObject({
-      kind: 'theme',
-      category: 'appearance',
-      locales: { 'zh-CN': { name: '纸张', description: '浅色纸张主题。' } },
     })
     expect(check.listing?.readmes.byLanguage).toEqual({ 'zh-CN': 'README.zh-CN.md' })
   })

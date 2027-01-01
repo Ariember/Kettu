@@ -1,7 +1,6 @@
 import { gateFor, type AccessTier } from '../permission-gates'
 import { describe, expect, it, vi } from 'vitest'
 import type { AgentStatus } from '@shared/agent-host'
-import type { HostThemeSummary } from '@shared/host-control'
 import type { CommunityDirectory, CommunityListing } from '@shared/market-community'
 import type { MarketListing } from '@shared/market-publish'
 import type { BuiltinSkillInfo, CatalogSkill, MarketSkill } from '@shared/marketplace'
@@ -62,8 +61,6 @@ function createHarness(
     skills?: MarketSkill[]
     builtinSkills?: BuiltinSkillInfo[]
     disabledBuiltin?: string[]
-    themes?: HostThemeSummary[]
-    chosenTheme?: string
     listings?: Record<string, CommunityListing>
     directory?: CommunityDirectory
     skillCatalog?: CatalogSkill[]
@@ -74,10 +71,6 @@ function createHarness(
 ) {
   let skills = [...(options.skills ?? [])]
   let disabledBuiltin = [...(options.disabledBuiltin ?? [])]
-  let themes: HostThemeSummary[] = [
-    ...(options.themes ?? [{ id: 'kettu', name: 'Kettu', active: true, source: 'builtin' }]),
-  ]
-  let chosenTheme = options.chosenTheme ?? 'kettu'
 
   const recorded: {
     ask: ExtensionAsk
@@ -196,35 +189,6 @@ function createHarness(
     setDisabledBuiltinSkills: async (names) => {
       disabledBuiltin = [...names]
     },
-    listThemes: async () => ({
-      chosen: chosenTheme,
-      themes: themes.map((t) => ({ ...t, active: t.id === chosenTheme })),
-    }),
-    installMarketplaceTheme: async (listingId, use) => {
-      const id = 'midnight-fox'
-      themes = [
-        ...themes.filter((t) => t.id !== id),
-        {
-          id,
-          name: 'Midnight Fox',
-          active: use,
-          source: 'marketplace',
-          listingId,
-          handle: 'kettu-labs',
-          official: true,
-        },
-      ]
-      if (use) chosenTheme = id
-      return { result: { status: 'installed', id, ignored: [] }, chosen: chosenTheme }
-    },
-    removeTheme: async (id) => {
-      const before = themes.length
-      themes = themes.filter((t) => t.id !== id)
-      return themes.length < before
-    },
-    setActiveTheme: async (id) => {
-      chosenTheme = id
-    },
     agents: () =>
       options.agents ?? [makeAgent('claude-code', 'Claude Code'), makeAgent('codex', 'Codex')],
     directAccess: () => options.directAccess ?? true,
@@ -258,7 +222,6 @@ function createHarness(
     asked,
     getSkills: () => skills,
     getDisabledBuiltin: () => disabledBuiltin,
-    getThemes: () => ({ chosen: chosenTheme, themes }),
   }
 }
 
@@ -371,7 +334,7 @@ describe('ExtensionTools: search_marketplace & list_extensions', () => {
     expect(mcp?.note).toContain('add_mcp_server')
   })
 
-  it('lists installed skills and themes and filters legacy plugin-owned skills', async () => {
+  it('lists installed skills and filters legacy plugin-owned skills', async () => {
     const h = createHarness({
       skills: [
         {
@@ -410,47 +373,13 @@ describe('ExtensionTools: search_marketplace & list_extensions', () => {
     expect(res.isError).toBeUndefined()
     const sc = res.structuredContent as {
       skills: Array<Record<string, unknown>>
-      themes: Array<Record<string, unknown>>
     }
     expect(sc.skills.map((s) => s.id)).toEqual(['anthropics/skills:pdf', 'kettu-marketplace'])
-    expect(sc.themes).toHaveLength(1)
   })
 })
 
 describe('ExtensionTools: install_extension security matrix', () => {
   const SKILL_ID = 'bcdefghj24'
-  const THEME_ID = 'cdefghjk25'
-
-  it('installs Marketplace theme directly + Undo when directAccess is true, and restores on Undo', async () => {
-    const h = createHarness({
-      directAccess: true,
-      listings: {
-        [THEME_ID]: {
-          state: 'listed',
-          listing: makeListing({
-            id: THEME_ID,
-            kind: 'theme',
-            slug: 'midnight-fox',
-            name: 'Midnight Fox',
-          }),
-          server: null,
-          bundle: null,
-          icon: null,
-        },
-      },
-    })
-
-    const res = await h.tools.call(CALLER, INSTALL_EXTENSION, { kind: 'theme', id: THEME_ID })
-    expect(res.isError).toBeUndefined()
-    expect(h.asked).toHaveLength(0)
-    expect(h.recorded).toHaveLength(1)
-    expect(h.getThemes().chosen).toBe('midnight-fox')
-
-    // Undo restores previous theme and removes newly installed theme
-    await h.tools.undo(h.recorded[0]!.restore)
-    expect(h.getThemes().chosen).toBe('kettu')
-    expect(h.getThemes().themes.some((t) => t.id === 'midnight-fox')).toBe(false)
-  })
 
   it('installs trusted built-in catalog skill and Marketplace skill directly + Undo', async () => {
     const h = createHarness({
@@ -638,13 +567,13 @@ describe('ExtensionTools: install_extension security matrix', () => {
       directAccess: false,
       decision: 'confirm',
       listings: {
-        [THEME_ID]: {
+        [SKILL_ID]: {
           state: 'listed',
           listing: makeListing({
-            id: THEME_ID,
-            kind: 'theme',
-            slug: 'midnight-fox',
-            name: 'Midnight Fox',
+            id: SKILL_ID,
+            kind: 'skill',
+            slug: 'market-skill',
+            name: 'Market Skill',
           }),
           server: null,
           bundle: null,
@@ -652,7 +581,7 @@ describe('ExtensionTools: install_extension security matrix', () => {
         },
       },
     })
-    const res = await h.tools.call(CALLER, INSTALL_EXTENSION, { kind: 'theme', id: THEME_ID })
+    const res = await h.tools.call(CALLER, INSTALL_EXTENSION, { kind: 'skill', id: SKILL_ID })
     expect(res.isError).toBeUndefined()
     expect(h.asked).toHaveLength(1)
     expect(h.recorded).toHaveLength(0)
@@ -661,12 +590,12 @@ describe('ExtensionTools: install_extension security matrix', () => {
 
   it('refuses install_extension and switch_extension from bot_work sessions', async () => {
     const h = createHarness({ directAccess: false, isBotWork: true })
-    const r1 = await h.tools.call(CALLER, INSTALL_EXTENSION, { kind: 'theme', id: THEME_ID })
+    const r1 = await h.tools.call(CALLER, INSTALL_EXTENSION, { kind: 'skill', id: SKILL_ID })
     expect(r1.isError).toBe(true)
     expect(h.asked).toHaveLength(0)
 
     const r2 = await h.tools.call(CALLER, SWITCH_EXTENSION, {
-      changes: [{ kind: 'theme', id: 'kettu', use: true }],
+      changes: [{ kind: 'skill', id: 'pdf', enabled: false }],
     })
     expect(r2.isError).toBe(true)
     expect(h.asked).toHaveLength(0)
@@ -689,27 +618,31 @@ describe('ExtensionTools: switch_extension & Undo staleness', () => {
           on: true,
         },
       ],
-      themes: [
-        { id: 'kettu', name: 'Kettu', active: true, source: 'builtin' },
-        { id: 'nord', name: 'Nord', active: false, source: 'marketplace', listingId: 'defghjkm26' },
+      builtinSkills: [
+        {
+          name: 'kettu-marketplace',
+          description: 'Marketplace skill',
+          enabled: true,
+          skillMd: '',
+          files: [],
+        },
       ],
-      chosenTheme: 'kettu',
     })
 
     const res = await h.tools.call(CALLER, SWITCH_EXTENSION, {
       changes: [
         { kind: 'skill', id: 'pdf', enabled: false, agents: ['claude-code'] },
-        { kind: 'theme', id: 'nord', use: true },
+        { kind: 'skill', id: 'kettu-marketplace', enabled: false },
       ],
     })
     expect(res.isError).toBeUndefined()
     expect(h.recorded).toHaveLength(1)
     expect(h.getSkills()[0]).toMatchObject({ on: false, agents: ['claude-code'] })
-    expect(h.getThemes().chosen).toBe('nord')
+    expect(h.getDisabledBuiltin()).toEqual(['kettu-marketplace'])
 
     // Repeating same state is a clean no-op
     const noop = await h.tools.call(CALLER, SWITCH_EXTENSION, {
-      changes: [{ kind: 'theme', id: 'nord', use: true }],
+      changes: [{ kind: 'skill', id: 'kettu-marketplace', enabled: false }],
     })
     expect(noop.isError).toBeUndefined()
     expect((noop.structuredContent as { changed: boolean }).changed).toBe(false)
@@ -718,29 +651,35 @@ describe('ExtensionTools: switch_extension & Undo staleness', () => {
     // Undo reverts all changes cleanly
     await h.tools.undo(h.recorded[0]!.restore)
     expect(h.getSkills()[0]).toMatchObject({ on: true, agents: 'all' })
-    expect(h.getThemes().chosen).toBe('kettu')
+    expect(h.getDisabledBuiltin()).toEqual([])
   })
 
   it('rejects Undo with ExtensionStaleUndo if modified externally since', async () => {
     const h = createHarness({
       directAccess: true,
-      themes: [
-        { id: 'kettu', name: 'Kettu', active: true, source: 'builtin' },
-        { id: 'nord', name: 'Nord', active: false, source: 'file' },
-        { id: 'solar', name: 'Solar', active: false, source: 'file' },
+      skills: [
+        {
+          id: 'anthropics/skills:pdf',
+          name: 'pdf',
+          description: 'PDF',
+          source: 'catalog',
+          origin: 'https://github.com/anthropics/skills',
+          version: 'abc',
+          agents: 'all',
+          on: true,
+        },
       ],
-      chosenTheme: 'kettu',
     })
     await h.tools.call(CALLER, SWITCH_EXTENSION, {
-      changes: [{ kind: 'theme', id: 'nord', use: true }],
+      changes: [{ kind: 'skill', id: 'pdf', enabled: false }],
     })
     const restore = h.recorded[0]!.restore
-    // Simulate external change to another theme
+    // Simulate external change toggling the skill back on
     await h.tools.call(CALLER, SWITCH_EXTENSION, {
-      changes: [{ kind: 'theme', id: 'solar', use: true }],
+      changes: [{ kind: 'skill', id: 'pdf', enabled: true }],
     })
     await expect(h.tools.undo(restore)).rejects.toBeInstanceOf(ExtensionStaleUndo)
-    expect(h.getThemes().chosen).toBe('solar')
+    expect(h.getSkills()[0]?.on).toBe(true)
   })
 
   it('asks in confirmation card when directAccess is false', async () => {
@@ -748,20 +687,27 @@ describe('ExtensionTools: switch_extension & Undo staleness', () => {
     const h = createHarness({
       directAccess: false,
       decision: 'confirm',
-      themes: [
-        { id: 'kettu', name: 'Kettu', active: true, source: 'builtin' },
-        { id: 'nord', name: 'Nord', active: false, source: 'file' },
+      skills: [
+        {
+          id: 'anthropics/skills:pdf',
+          name: 'pdf',
+          description: 'PDF',
+          source: 'catalog',
+          origin: 'https://github.com/anthropics/skills',
+          version: 'abc',
+          agents: 'all',
+          on: true,
+        },
       ],
-      chosenTheme: 'kettu',
     })
     const res = await h.tools.call(CALLER, SWITCH_EXTENSION, {
-      changes: [{ kind: 'theme', id: 'nord', use: true }],
+      changes: [{ kind: 'skill', id: 'pdf', enabled: false }],
     })
     spy(res)
     expect(res.isError).toBeUndefined()
     expect(h.asked).toHaveLength(1)
     expect(h.recorded).toHaveLength(0)
-    expect(h.getThemes().chosen).toBe('nord')
+    expect(h.getSkills()[0]?.on).toBe(false)
   })
 
   it('prevents partial mutation when a confirmed batch target disappears before confirmation', async () => {
@@ -836,34 +782,38 @@ describe('ExtensionTools: switch_extension & Undo staleness', () => {
     const h = createHarness({
       directAccess: true,
       skills: [s1],
-      themes: [
-        { id: 'kettu', name: 'Kettu', active: true, source: 'builtin' },
-        { id: 'nord', name: 'Nord', active: false, source: 'file' },
+      builtinSkills: [
+        {
+          name: 'kettu-marketplace',
+          description: 'Marketplace skill',
+          enabled: true,
+          skillMd: '',
+          files: [],
+        },
       ],
-      chosenTheme: 'kettu',
     })
     const deps = (h.tools as unknown as { deps: ExtensionToolsDeps }).deps
     const calls: string[] = []
-    const realSetActiveTheme = deps.setActiveTheme
-    deps.setActiveTheme = async (id) => {
-      calls.push(`theme:${id}`)
-      return realSetActiveTheme(id)
+    const realPutSkills = deps.putSkills
+    deps.putSkills = async (put) => {
+      calls.push(`skill:${put[0]?.on}`)
+      return realPutSkills(put)
     }
-    deps.putSkills = async () => {
-      calls.push('skills:fail')
-      throw new Error('skills.writeFailed')
+    deps.setDisabledBuiltinSkills = async () => {
+      calls.push('builtin:fail')
+      throw new Error('builtin.writeFailed')
     }
 
     const res = await h.tools.call(CALLER, SWITCH_EXTENSION, {
       changes: [
-        { kind: 'theme', id: 'nord', use: true },
         { kind: 'skill', id: s1.id, enabled: false },
+        { kind: 'skill', id: 'kettu-marketplace', enabled: false },
       ],
     })
     expect(res.isError).toBe(true)
-    expect((res.content[0] as { text: string }).text).toBe('Nothing was done: skills.writeFailed')
-    expect(h.getThemes().chosen).toBe('kettu')
-    expect(calls).toEqual(['theme:nord', 'skills:fail', 'theme:kettu'])
+    expect((res.content[0] as { text: string }).text).toBe('Nothing was done: builtin.writeFailed')
+    expect(h.getSkills()[0]?.on).toBe(true)
+    expect(calls).toEqual(['skill:false', 'builtin:fail', 'skill:true'])
     expect(h.recorded).toHaveLength(0)
   })
 
@@ -883,37 +833,43 @@ describe('ExtensionTools: switch_extension & Undo staleness', () => {
         directAccess,
         decision: 'confirm',
         skills: [s1],
-        themes: [
-          { id: 'kettu', name: 'Kettu', active: true, source: 'builtin' },
-          { id: 'nord', name: 'Nord', active: false, source: 'file' },
+        builtinSkills: [
+          {
+            name: 'kettu-marketplace',
+            description: 'Marketplace skill',
+            enabled: true,
+            skillMd: '',
+            files: [],
+          },
         ],
-        chosenTheme: 'kettu',
       })
       const deps = (h.tools as unknown as { deps: ExtensionToolsDeps }).deps
-      const realSetActiveTheme = deps.setActiveTheme
-      deps.setActiveTheme = async (id) => {
-        if (id === 'kettu') throw new Error('rollback EIO')
-        return realSetActiveTheme(id)
+      const realPutSkills = deps.putSkills
+      let putCount = 0
+      deps.putSkills = async (put) => {
+        putCount += 1
+        if (putCount > 1) throw new Error('rollback EIO')
+        return realPutSkills(put)
       }
-      deps.putSkills = async () => {
-        throw new Error('skills.writeFailed')
+      deps.setDisabledBuiltinSkills = async () => {
+        throw new Error('builtin.writeFailed')
       }
 
       const res = await h.tools.call(CALLER, SWITCH_EXTENSION, {
         changes: [
-          { kind: 'theme', id: 'nord', use: true },
           { kind: 'skill', id: s1.id, enabled: false },
+          { kind: 'skill', id: 'kettu-marketplace', enabled: false },
         ],
       })
       const text = (res.content[0] as { text: string }).text
       expect(res.isError).toBe(true)
       expect(text).not.toContain('Nothing was done')
       expect(text).toContain('Partially applied')
-      expect(text).toContain('skills.writeFailed')
+      expect(text).toContain('builtin.writeFailed')
       expect(text).toContain('rollback EIO')
-      expect(h.getThemes().chosen).toBe('nord')
+      expect(h.getSkills()[0]?.on).toBe(false)
 
-      const expectedRestore = [{ kind: 'theme_active', from: 'kettu', to: 'nord' }]
+      const expectedRestore = [{ kind: 'skill_enabled', skillId: s1.id, from: true, to: false }]
       if (directAccess) {
         expect(h.recorded).toHaveLength(1)
         expect(h.recorded[0]!.outcome).toEqual({ kind: 'failed', message: text })
@@ -1182,38 +1138,6 @@ describe('ExtensionTools: switch_extension & Undo staleness', () => {
       ])
     }
 
-    // Batch with theme + skill preserves a skill edit that lands while the theme switch awaits.
-    {
-      const h = createHarness({
-        directAccess: true,
-        agents: allAgents,
-        themes: [
-          { id: 'kettu', name: 'Kettu', active: true, source: 'builtin' },
-          { id: 'nord', name: 'Nord', active: false, source: 'file' },
-        ],
-        chosenTheme: 'kettu',
-        skills: [{ ...baseSkill, agents: ['codex'] }],
-      })
-      const deps = (h.tools as unknown as { deps: ExtensionToolsDeps }).deps
-      const realSetActiveTheme = deps.setActiveTheme
-      deps.setActiveTheme = async (id) => {
-        await realSetActiveTheme(id)
-        await deps.putSkills([{ ...h.getSkills()[0]!, agents: ['pi'], description: 'mid-batch' }])
-      }
-
-      const res = await h.tools.call(CALLER, SWITCH_EXTENSION, {
-        changes: [
-          { kind: 'theme', id: 'nord', use: true },
-          { kind: 'skill', id: baseSkill.id, enabled: false },
-        ],
-      })
-      expect(res.isError).toBeUndefined()
-      expect(h.getSkills()[0]).toMatchObject({
-        on: false,
-        agents: ['pi'],
-        description: 'mid-batch',
-      })
-    }
   })
 
   it.each(['full', 'auto'] as const)(

@@ -10,14 +10,11 @@ import {
   optionalFlag,
   TEXT_CHARS,
   flag,
-  languageTag,
-  sessionId,
   PATH_CHARS,
 } from '../fields'
 import { invalidParams } from '../../errors'
 import { modelValues } from '../git'
 import { validateGatewayUpdate } from '../../agent-gateway/validate'
-import { REPORT_ORIGINS, REPORT_ERROR_MAX, type ReportOrigin } from '@shared/report'
 import { optionalUsageFilterValue } from '../sessions'
 import { dayStarts, range, clock } from '../usage'
 import {
@@ -280,23 +277,6 @@ export function agentsValidators(
       }
     },
     'agents.lightAgents': none,
-    'agents.draftReport': (params) => {
-      const o = fields(params)
-      const absent = (key: string): boolean => o[key] === null || o[key] === undefined
-      if (!absent('origin') && !(REPORT_ORIGINS as readonly unknown[]).includes(o.origin))
-        throw invalidParams('origin is not a place reports open from')
-      const error = o.error
-      if (!absent('error') && (typeof error !== 'string' || error.length > REPORT_ERROR_MAX))
-        throw invalidParams(`error must be text of at most ${REPORT_ERROR_MAX} characters`)
-      const language = languageTag(o)
-      return {
-        origin: absent('origin') ? null : (o.origin as ReportOrigin),
-        sessionId: absent('sessionId') ? null : sessionId(o),
-        agentId: absent('agentId') ? null : agentId(o),
-        error: absent('error') ? null : (error as string),
-        language,
-      }
-    },
     'agents.listSessions': (params) => {
       const o = fields(params)
       const cursor = optionalString(o, 'cursor', TEXT_CHARS)

@@ -89,7 +89,6 @@ describe('the servers a session attaches with', () => {
       'device_screenshot',
       'device_logs',
       'computer_list_apps',
-      'report_problem',
       'list_memories',
       'read_memory',
       'remember',
@@ -1180,13 +1179,13 @@ describe('an agent that drops tools past a budget of its own', () => {
 
 describe('stateful MCP sessions and tool list notifications', () => {
   it('pushes notifications/tools/list_changed to live MCP sessions and isolates sessions per grant', async () => {
-    let reportDisabled = true
+    let planDisabled = true
     const deps = {
       log: () => {},
       appVersion: '0.1.36',
       plan: {},
       sessions: {},
-      builtinFilter: () => (reportDisabled ? { disabledGroups: ['reports'] } : {}),
+      builtinFilter: () => (planDisabled ? { disabledGroups: ['plan'] } : {}),
     } as unknown as ArtifactServiceDeps
     const service = new ArtifactService(deps)
     services.push(service)
@@ -1213,7 +1212,7 @@ describe('stateful MCP sessions and tool list notifications', () => {
     try {
       expect(client.getServerCapabilities()?.tools).toMatchObject({ listChanged: true })
       const before = await client.listTools()
-      expect(before.tools.map((entry) => entry.name)).not.toContain('report_problem')
+      expect(before.tools.map((entry) => entry.name)).not.toContain('set_plan')
 
       // Session 2 initializes without opening a GET SSE stream: notifyToolsChanged must still
       // succeed without throwing or disrupting session 1.
@@ -1243,8 +1242,8 @@ describe('stateful MCP sessions and tool list notifications', () => {
       })
       expect(crossGrant.status).toBe(404)
 
-      // Enable the reports group and notify live sessions.
-      reportDisabled = false
+      // Enable the plan group and notify live sessions.
+      planDisabled = false
       await service.notifyToolsChanged()
       await new Promise<void>((resolve, reject) => {
         const deadline = Date.now() + 10_000
@@ -1256,7 +1255,7 @@ describe('stateful MCP sessions and tool list notifications', () => {
         check()
       })
       const after = await client.listTools()
-      expect(after.tools.map((entry) => entry.name)).toContain('report_problem')
+      expect(after.tools.map((entry) => entry.name)).toContain('set_plan')
 
       // Revoking session 2 tears down its stateful MCP session.
       service.revoke('s2')
@@ -1593,7 +1592,6 @@ describe('MCP tool exposure by session role', () => {
       sessionOf: () => null,
       subagentCall: () => false,
       plan: { set: async () => {} },
-      report: { add: async () => ({ id: 'r1' }) },
       sessions: {
         info: (id: string) => {
           const role = infoById[id]
@@ -1799,7 +1797,6 @@ describe('MCP tool exposure by session role', () => {
       sessionOf: () => null,
       subagentCall: () => false,
       plan: { set: async () => {} },
-      report: { add: async () => ({ id: 'r1' }) },
       sessions: {
         info: (id: string) => {
           const role = infoById[id]
@@ -1977,7 +1974,6 @@ describe('workflow report_step MCP deadline, AbortSignal propagation, and sessio
       sessionOf: () => null,
       subagentCall: () => false,
       plan: { set: async () => {} },
-      report: { add: async () => ({ id: 'r1' }) },
       sessions: {},
       reportStepTimeoutMs: 60,
       workflow: {

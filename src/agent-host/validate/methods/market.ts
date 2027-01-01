@@ -65,7 +65,6 @@ import { THOUGHT_TRANSLATE_MAX_CHARS } from '@shared/agent-host'
 import { t } from '../../i18n'
 import { bundleToken } from '../../marketplace/bundles'
 import { sentBytes } from '@shared/attachments'
-import { THEME_PACKAGE_MAX_BYTES } from '@shared/themes'
 import { CARD_LIMITS, isCardRef } from '@shared/market-cards'
 import {
   isValidAvatarPackId,
@@ -666,26 +665,6 @@ export function marketValidators(
     },
     'market.inspectLocal': (params) => ({ path: absolutePath(fields(params), 'path', platform) }),
     'market.releaseLocal': (params) => ({ path: absolutePath(fields(params), 'path', platform) }),
-    'market.installGithubTheme': (params) => {
-      const o = fields(params)
-      const url = string(o, 'url', URL_CHARS)
-      if (url.includes('\0')) throw invalidParams('url contains a NUL character')
-      if (o.use !== undefined && typeof o.use !== 'boolean') {
-        throw invalidParams('use must be a boolean')
-      }
-      return { url, ...(o.use !== undefined ? { use: o.use } : {}) }
-    },
-    'market.installLocalTheme': (params) => {
-      const o = fields(params)
-      if (o.use !== undefined && typeof o.use !== 'boolean') {
-        throw invalidParams('use must be a boolean')
-      }
-      return {
-        path: absolutePath(o, 'path', platform),
-        ...(o.use !== undefined ? { use: o.use } : {}),
-      }
-    },
-    'market.localThemes': none,
     'market.checkGithubPublish': (params) => {
       const o = fields(params)
       const url = string(o, 'url', URL_CHARS)
@@ -742,7 +721,7 @@ export function marketValidators(
       if (fileName.includes('\0') || fileName.includes('/') || fileName.includes('\\')) {
         throw invalidParams('fileName must be a plain file name')
       }
-      const dataBase64 = string(o, 'dataBase64', sentBytes(THEME_PACKAGE_MAX_BYTES))
+      const dataBase64 = string(o, 'dataBase64', sentBytes(25 * 1024 * 1024))
       return { fileName, dataBase64 }
     },
     'market.discardPublishStaging': (params) => ({

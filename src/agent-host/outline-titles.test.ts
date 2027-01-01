@@ -199,7 +199,7 @@ describe('askSmallModelWithModel', () => {
           dir: '/tmp/empty',
           model: { small: true, model: null },
           prompt: 'Summarize',
-          name: 'the problem report draft',
+          name: 'the pull request draft',
           log: () => {},
           providerLaunch: {
             env: {},

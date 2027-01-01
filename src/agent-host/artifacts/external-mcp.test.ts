@@ -30,7 +30,6 @@ async function createService(
     appVersion: '0.1.56',
     log: () => {},
     plan: { set: () => true },
-    report: { add: () => 'added' },
     sessions: {
       info: () => null,
       list: () => [],

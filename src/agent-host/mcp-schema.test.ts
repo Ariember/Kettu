@@ -23,7 +23,6 @@ import {
 import { MEMORY_TOOLS, memoryToolsFor } from './memory/tools'
 import { SUGGEST_TOOLS } from './next-message'
 import { PLAN_TOOLS } from './plan-tool'
-import { REPORT_TOOLS } from './report-tool'
 import { ROUTINE_TOOLS } from './routines/tools'
 import { SESSION_TOOLS, sessionToolsForRole } from './session-tools/schema'
 import { SETTINGS_TOOLS } from './settings/tools'
@@ -161,7 +160,6 @@ function fullCatalog(): Tool[] {
     ...GENUI_TOOLS,
     ...FILE_ACCESS_TOOLS,
     ...PLAN_TOOLS,
-    ...REPORT_TOOLS,
     ...SUGGEST_TOOLS,
     GATEWAY,
     GATEWAY_WITH_SERVERS,

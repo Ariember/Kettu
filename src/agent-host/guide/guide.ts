@@ -10,7 +10,6 @@ import {
   type KettuBuiltinGroup,
 } from '@shared/kettu-builtin'
 import { PLAN_TOOL } from '../plan-tool'
-import { REPORT_TOOL } from '../report-tool'
 import { SERVICE_NAME } from '../service-name'
 import { LIST_SKILLS } from '../marketplace/skill-tools'
 import { GATEWAY_TOOL, type ToolListing } from '../tool-gateway'
@@ -390,7 +389,7 @@ export interface InstructionsFor {
  * The instructions of Kettu's MCP server: the rules that always hold first, since a harness may
  * keep only the start, then a line for each group of tools saying when to use it and what to read.
  * An agent that loads Kettu's skills gets the rules alone, with the line on artifacts, whose skill
- * does not say to make one unasked, and the one on problem reports, which has no skill.
+ * does not say to make one unasked.
  */
 export function serviceInstructions(
   flags: GuideFlags,
@@ -403,7 +402,6 @@ export function serviceInstructions(
   const computerOn = isGuideGroupEnabled('computer', flags)
   const artifactsOn = isGuideGroupEnabled('artifacts', flags)
   const sessionsOn = isGuideGroupEnabled('sessions', flags)
-  const reportsOn = isGuideGroupEnabled('reports', flags)
   const planOn = plan && isGuideGroupEnabled('plan', flags)
   const disabledTools = flags.disabledTools?.length ? new Set(flags.disabledTools) : null
   const hasTool = (name: string): boolean => !disabledTools?.has(name)
@@ -441,10 +439,6 @@ export function serviceInstructions(
     ? 'Artifacts: show reports, option comparisons, design drafts, prototypes, documents or slide ' +
       'decks with create_artifact rather than a long reply, without being asked; never for project files.'
     : 'Artifacts: inspect or update existing Oinas artifacts with the available artifact tools.'
-  const problems =
-    `Problems: ${REPORT_TOOL} drafts a report for the Kettu team, only for problems with Oinas ` +
-    "itself, never for bugs in the user's project, your model provider's limits or your own " +
-    'mistakes; the user sends it.'
   const fileAccess =
     flags.fileAccess !== false
       ? [
@@ -466,7 +460,6 @@ export function serviceInstructions(
       ...(onDemandParts ? [`Use the tools for ${onDemandParts} only when the user asks.`] : []),
       ...(sessionsOn && sessionScopeNote ? [sessionScopeNote] : []),
       ...reach,
-      ...(reportsOn ? [problems] : []),
     ].join('\n')
   }
   const hasGuideTopics = guideTopics(flags).length > 0
@@ -633,7 +626,6 @@ export function serviceInstructions(
             `127.0.0.1 preview tunnels; prefer them over raw host ssh.${topicSuffix('ssh')}`,
         ]
       : []),
-    ...(reportsOn ? [problems] : []),
   ]
   return lines.join('\n')
 }

@@ -6,7 +6,6 @@ import { mkdir, mkdtemp, realpath, rename, rm, writeFile } from 'node:fs/promise
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { watchThemeFolder } from '../host-services/theme-watch'
 import { AutoSync } from '../host-services/sync/auto-sync'
 import { FilesWatches } from './files-watch'
 import { McpDiscoveryService } from './marketplace/mcp-discovery'
@@ -398,32 +397,6 @@ describe('watchUntilGone', () => {
   )
 
   it.skipIf(process.platform === 'win32')(
-    'recovers watchThemeFolder after Linux-style delete and recreate (#11964)',
-    async () => {
-      const dir = path.join(root, 'themes-recreate')
-      const read = vi.fn(async () => {})
-      const stop = watchThemeFolder(dir, read)
-      await vi.waitFor(() => expect(open(dir)).toHaveLength(1))
-      const first = open(dir)[0]!
-
-      await rm(dir, { recursive: true })
-      first.listener('rename', '')
-      await vi.waitFor(() => expect(first.closed).toBe(true))
-      await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1))
-
-      await mkdir(dir)
-      await vi.waitFor(() => expect(open(dir)).toHaveLength(1))
-      const second = open(dir)[0]!
-      expect(second).not.toBe(first)
-      await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2))
-
-      second.listener('change', 'custom.json')
-      await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(3))
-      stop()
-    },
-  )
-
-  it.skipIf(process.platform === 'win32')(
     're-watches synced folders in AutoSync after delete and recreate (#11964)',
     async () => {
       const dir = path.join(root, 'sync-folder')
@@ -618,21 +591,6 @@ describe('a watched folder that is deleted and created again', () => {
     open(root)[0]!.listener('rename', 'agent')
     await vi.waitFor(() => expect(open(dir)).toHaveLength(1))
     service.stop()
-  })
-
-  it('is followed again for themes', async () => {
-    const dir = path.join(root, 'themes')
-    const read = vi.fn(async () => {})
-    const stop = watchThemeFolder(dir, read)
-    await vi.waitFor(() => expect(open(dir)).toHaveLength(1))
-    await ended(await remove(dir))
-    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1))
-
-    await mkdir(dir)
-    await vi.waitFor(() => expect(open(dir)).toHaveLength(1))
-    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2))
-    stop()
-    expect(open(dir)).toHaveLength(0)
   })
 
   it('is watched for usage again with the next scan', async () => {

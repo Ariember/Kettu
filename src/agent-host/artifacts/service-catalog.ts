@@ -38,7 +38,6 @@ import { MEMORY_TOOL_NAMES } from '../memory/tools'
 import { SUGGEST_TOOL } from '../next-message'
 import { PLAN_TOOL, PLAN_TOOLS } from '../plan-tool'
 import { CARD_TOOL_NAMES } from '../reply-cards/tools'
-import { REPORT_TOOL, REPORT_TOOLS } from '../report-tool'
 import { ROUTINE_ASKING_TOOLS, ROUTINE_TOOL_NAMES } from '../routines/tools'
 import { SESSION_TOOLS } from '../session-tools/schema'
 import { CHANGE_SETTINGS, SETTINGS_TOOL_NAMES } from '../settings/tools'
@@ -75,7 +74,6 @@ export const SERVICE_TOOLS: Tool[] = [
   ...DATA_TOOLS,
   ...SESSION_TOOLS,
   ...PLAN_TOOLS,
-  ...REPORT_TOOLS,
   ...BROWSER_TOOLS,
   ...DEVICE_TOOLS,
   ...TERMINAL_TOOLS,
@@ -146,7 +144,6 @@ export const EXTERNAL_EXCLUDED_TOOLS: ReadonlySet<string> = new Set([
   ...ASKING_TOOLS,
   PLAN_TOOL,
   SUGGEST_TOOL,
-  REPORT_TOOL,
   ...GENUI_TOOL_NAMES,
   ...CARD_TOOL_NAMES,
   ...DECISION_TOOL_NAMES,
@@ -246,7 +243,6 @@ export function serviceEntry(
     ...BROWSER_ASKING_TOOLS,
     ...DEVICE_READ_TOOLS,
     ...COMPUTER_READ_TOOLS,
-    REPORT_TOOL,
     GUIDE_TOOL,
     FIND_TOOL,
     ...SKILL_TOOL_NAMES,

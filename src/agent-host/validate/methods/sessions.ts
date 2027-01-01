@@ -78,7 +78,6 @@ import {
   isAgentId,
   isQueuedComments,
   QUEUED_COMMENTS_TEXT,
-  type ProblemReportOutcome,
 } from '@shared/thread'
 import type { RemoteStarterRef } from '@shared/host-dispatch'
 import { IDLE_ARCHIVE_DAYS, isIdleArchiveDays } from '@shared/idle-archive'
@@ -1701,23 +1700,6 @@ export function sessionsValidators(
         throw invalidParams(`value must be 1 to ${TEXT_CHARS} characters`)
       }
       return { sessionId: id, optionId: string(o, 'optionId', ID_CHARS), value }
-    },
-    'sessions.answerReport': (params) => {
-      const o = fields(params)
-      const outcome = fields(o.outcome)
-      let parsed: ProblemReportOutcome
-      if (outcome.kind === 'sent') {
-        parsed = { kind: 'sent', reportId: string(outcome, 'reportId', ID_CHARS) }
-      } else if (outcome.kind === 'saved' || outcome.kind === 'skipped') {
-        parsed = { kind: outcome.kind }
-      } else {
-        throw invalidParams('outcome.kind must be sent, saved or skipped')
-      }
-      return {
-        sessionId: sessionId(o),
-        entryId: string(o, 'entryId', ID_CHARS),
-        outcome: parsed,
-      }
     },
     'sessions.answerMemory': (params) => {
       const o = fields(params)

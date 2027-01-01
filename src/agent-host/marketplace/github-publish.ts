@@ -215,9 +215,7 @@ export class GithubPublish {
     const { staging } = this.deps
     const file = subpath === '' ? undefined : tarball.files.find((each) => each.path === subpath)
     if (!file) {
-      const prefix = subpath === '' ? '' : `${subpath}/`
-      const themeOnly = tarball.files.some((each) => each.path === `${prefix}theme.json`)
-      const dir = await staging.stageTarballFolder(tarball, subpath, undefined, { themeOnly })
+      const dir = await staging.stageTarballFolder(tarball, subpath)
       return { dir, target: dir }
     }
     const lower = file.path.toLowerCase()
@@ -226,11 +224,7 @@ export class GithubPublish {
       const dir = await staging.stageSingleFile(name, file.data)
       return { dir, target: path.join(dir, name) }
     }
-    const name = /\.ya?ml$/.test(lower)
-      ? 'workflow.yaml'
-      : lower.endsWith('.json')
-        ? 'theme.json'
-        : null
+    const name = /\.ya?ml$/.test(lower) ? 'workflow.yaml' : null
     if (!name) {
       throw new HostError('invalid_params', `Unsupported file in repository: ${subpath}`)
     }

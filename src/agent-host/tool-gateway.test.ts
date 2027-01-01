@@ -44,7 +44,7 @@ describe('carryOf', () => {
 
 describe('findTools', () => {
   const catalog: Findable[] = [
-    { server: null, tool: makeTool('report_problem', 'Draft a bug report for Kettu itself.') },
+    { server: null, tool: makeTool('report_usage', 'Summarize token usage for this session.') },
     { server: null, tool: makeTool('set_plan', 'Set a step-by-step plan for the task.') },
     {
       server: 'linear',
@@ -95,7 +95,7 @@ describe('findTools', () => {
     const text = resultText('report_step')
     expect(text).toContain('No tool has report step.')
     expect(text).toContain('Available MCP servers: linear, github, postgres-prod.')
-    expect(text).not.toContain('report_problem')
+    expect(text).not.toContain('report_usage')
   })
 
   it('rejects punctuation-only queries without matching every tool', () => {

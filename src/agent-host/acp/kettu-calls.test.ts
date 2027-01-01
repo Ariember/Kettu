@@ -183,13 +183,12 @@ function textOf(entry: ThreadEntry): string {
 }
 
 describe("Kettu's calls named as Claude Code names them", () => {
-  it('hide the plan and the report, and memory writes unless they fail', async () => {
+  it('hide the plan, and memory writes unless they fail', async () => {
     const entries = await rows({ name: 'fake-agent', version: '0.1.0' }, [
       ...call('c1', 'remember'),
       ...call('c2', 'update_memory', 'failed'),
       ...call('c3', 'read_memory'),
       ...call('c4', 'set_plan'),
-      ...call('c5', 'report_problem'),
       ...call('c6', 'set_plan', 'failed'),
     ])
     expect(entries.map((e) => [e.id, e.kind === 'tool' ? e.status : null])).toEqual([

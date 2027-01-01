@@ -26,7 +26,6 @@ import { setLocale } from '../i18n'
 import { BRIDGE_ENV } from '../marketplace/servers'
 import type { PlanToolsDeps } from '../plan-tool'
 import type { Projects } from '../projects'
-import type { ReportToolsDeps } from '../report-tool'
 import { ScratchFolders } from '../scratch'
 import type { SessionToolsDeps } from '../session-tools/types'
 import { SessionManager } from '../sessions'
@@ -380,7 +379,6 @@ describe('workflow step MCP connection failure and fresh-session stdio retry (#1
       } as unknown as SessionToolsDeps,
       sessionOf: () => null,
       plan: { set: () => {}, forget: () => {} } as unknown as PlanToolsDeps,
-      report: { draft: async () => ({ id: 'r1' }) } as unknown as ReportToolsDeps,
     })
     await service.start()
     services.push(service)

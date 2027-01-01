@@ -6,9 +6,6 @@ import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { isReadmeFile, LISTING_FILE } from '@shared/listing-manifest'
-import { COMPONENTS_DIR } from '@shared/theme-components/files'
-import { THEME_PACKAGE_MAX_BYTES, THEME_PACKAGE_MAX_FILES } from '@shared/themes'
 import { HostError } from '../errors'
 import { safePackagePath } from './package-path'
 import type { GithubItem } from './github-fields'
@@ -16,9 +13,11 @@ import { readSafeZipFiles } from './inspect'
 import { folderFiles, type FolderLimits, type Tarball } from './tarball'
 
 const DEFAULT_TTL_MS = 30 * 60 * 1000
+const MAX_STAGING_BYTES = 25 * 1024 * 1024
+const MAX_STAGING_FILES = 256
 const DEFAULT_LIMITS: FolderLimits = {
-  files: THEME_PACKAGE_MAX_FILES,
-  bytes: THEME_PACKAGE_MAX_BYTES,
+  files: MAX_STAGING_FILES,
+  bytes: MAX_STAGING_BYTES,
 }
 
 interface StagedEntry {
@@ -132,33 +131,21 @@ export class PublishStaging {
     tarball: Tarball,
     subpath: string,
     limits: FolderLimits = DEFAULT_LIMITS,
-    options?: { themeOnly?: boolean },
   ): Promise<string> {
     const normalized = subpath.replace(/^\/+|\/+$/g, '')
     if (normalized !== '' && !safePackagePath(normalized)) {
       throw new HostError('invalid_params', `Unsafe repository subpath: ${subpath}`)
     }
     const extracted = folderFiles(tarball, normalized, limits)
-    const filtered = options?.themeOnly
-      ? extracted.filter(
-          (file) =>
-            file.path === 'theme.json' ||
-            file.path === 'theme.css' ||
-            file.path.startsWith('assets/') ||
-            file.path.startsWith(COMPONENTS_DIR) ||
-            file.path === LISTING_FILE ||
-            isReadmeFile(file.path),
-        )
-      : extracted
-    return this.writeFiles(filtered.map((file) => ({ path: file.path, data: file.data })))
+    return this.writeFiles(extracted.map((file) => ({ path: file.path, data: file.data })))
   }
 
-  /** Stages a single file (e.g. a standalone GitHub workflow YAML or single-file JSON theme). */
+  /** Stages a single file (e.g. a standalone GitHub workflow YAML). */
   async stageSingleFile(fileName: string, data: Buffer): Promise<string> {
     if (!safePackagePath(fileName) || fileName.includes('/')) {
       throw new HostError('invalid_params', `Unsafe staged file name: ${fileName}`)
     }
-    if (data.byteLength > THEME_PACKAGE_MAX_BYTES) {
+    if (data.byteLength > MAX_STAGING_BYTES) {
       throw new HostError('invalid_params', 'File exceeds the 25 MB limit.')
     }
     return this.writeFiles([{ path: fileName, data }])
@@ -170,8 +157,8 @@ export class PublishStaging {
     limits: { maxBytes?: number; maxFiles?: number } = {},
   ): Promise<string> {
     const files = await readSafeZipFiles(data, {
-      maxBytes: limits.maxBytes ?? THEME_PACKAGE_MAX_BYTES,
-      maxFiles: limits.maxFiles ?? THEME_PACKAGE_MAX_FILES,
+      maxBytes: limits.maxBytes ?? MAX_STAGING_BYTES,
+      maxFiles: limits.maxFiles ?? MAX_STAGING_FILES,
     })
     return this.writeFiles(files)
   }
@@ -190,7 +177,7 @@ export class PublishStaging {
     if (info.isSymbolicLink() || !info.isFile()) {
       throw new HostError('invalid_params', 'Select a regular .zip archive file.')
     }
-    const maxBytes = limits.maxBytes ?? THEME_PACKAGE_MAX_BYTES
+    const maxBytes = limits.maxBytes ?? MAX_STAGING_BYTES
     if (info.size > maxBytes) {
       throw new HostError(
         'invalid_params',
