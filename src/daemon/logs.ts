@@ -1,5 +1,5 @@
 // `kettu logs`: the records of the daemon's log folder, filtered and in time order, and with
-// `--follow` the ones written after. The detailed records stay out; a problem report carries them.
+// `--follow` the ones written after. The detailed records stay out of them.
 
 import { createReadStream, promises as fs } from 'node:fs'
 import path from 'node:path'

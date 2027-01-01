@@ -101,7 +101,6 @@ async function startProxyControl(
     'relay.mode': stub,
     'relay.set': stub,
     'ssh.setup': stub,
-    'report.build': stub,
     'verbose.set': stub,
     'account.reload': stub,
     'hosts.list': stub,

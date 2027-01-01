@@ -39,12 +39,6 @@ import {
 } from '@shared/remote/hosts'
 import { isPairingAttempt, parsePairingLink, type PairingState } from '@shared/remote/pairing'
 import { isRelayHostId, isRelayRoutingMode, type RelayRoutingMode } from '@shared/remote/relay'
-import {
-  parseReportRequest,
-  ReportRequestError,
-  type ReportBuildResult,
-  type ReportRequest,
-} from '@shared/report'
 import { checkListen, type DirectListen } from '@shared/remote/listen'
 import type { DirectAddress } from '@shared/remote/protocol'
 import type { RelayReport } from '@shared/remote/status'
@@ -237,8 +231,6 @@ export interface ControlCalls {
    * came over the login, as a device of the owner's.
    */
   'ssh.setup': { params: { device: NewDevice | null }; result: SshSetup }
-  /** A problem report's bundle, written into the data folder for the CLI to move. */
-  'report.build': { params: { request: ReportRequest }; result: ReportBuildResult }
   /** Turns the detailed records on for 24 hours, or off; when they end, or null. */
   'verbose.set': { params: { on: boolean }; result: { until: number | null } }
   /** Reads the account file again, as after `kettu login` or `kettu logout` changed it. */
@@ -621,16 +613,6 @@ const validators: { [M in ControlMethod]: (raw: unknown) => Params<M> } = {
   'ssh.setup': (raw) => {
     const { device } = record(raw)
     return { device: device === undefined || device === null ? null : newDevice(device) }
-  },
-  'report.build': (raw) => {
-    try {
-      return { request: parseReportRequest(record(raw).request) }
-    } catch (error) {
-      if (error instanceof ReportRequestError) {
-        throw new ControlError('invalid_params', error.message)
-      }
-      throw error
-    }
   },
   'verbose.set': (raw) => {
     const { on } = record(raw)

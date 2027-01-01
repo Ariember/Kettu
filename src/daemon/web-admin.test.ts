@@ -58,7 +58,6 @@ async function startControl(overrides: Partial<ControlHandlers>): Promise<string
     'relay.mode': stub,
     'relay.set': stub,
     'ssh.setup': stub,
-    'report.build': stub,
     'verbose.set': stub,
     'account.reload': stub,
     'hosts.list': stub,

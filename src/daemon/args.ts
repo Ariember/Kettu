@@ -25,7 +25,6 @@ import { normalizeShortPairingCode, parsePairingLink } from '@shared/remote/pair
 import { parseListenWords, type DirectListen } from '@shared/remote/listen'
 import type { DirectAddress } from '@shared/remote/protocol'
 import { isRelayHostId, isRelayRoutingMode, type RelayRoutingMode } from '@shared/remote/relay'
-import type { ReportExtra, ReportRangeName } from '@shared/report'
 import { normalizeCustomProxyUrl, type ProxySettings } from '@shared/settings'
 import type { UpdateChannel } from '@shared/updates'
 import { ADDRESS_PROBLEM, LISTEN_PROBLEM, PORT_PROBLEM } from './control'
@@ -97,18 +96,6 @@ export type Command =
   | { kind: 'ssh-setup'; request: string | null }
   /** `port`: loopback port on 127.0.0.1 bridged to stdio for Windows local WSL 2 connections. */
   | { kind: 'bridge'; port: number }
-  /**
-   * `description`: null to ask for it; `output`: null for a file in the current folder; `submit`:
-   * submit it too without asking.
-   */
-  | {
-      kind: 'report'
-      description: string | null
-      range: ReportRangeName
-      extras: ReportExtra[]
-      output: string | null
-      submit: boolean
-    }
   /** The times as given, a span ago or a date, read against the clock when the logs are. */
   | {
       kind: 'logs'
@@ -204,8 +191,6 @@ Commands:
                                Update to the latest release, and restart the service with it
   login [--no-qr]              Sign in to a Kettu account, confirmed in a browser on any device
   logout                       Sign out of the Kettu account
-  report                       Save a problem report: the logs and settings, in a zip, and
-                               submit it to Kettu when signed in, for an id to put in an issue
   logs                         Show the logs, filtered by the options below
   verbose on                   Turn on detailed records for 24 hours; they hold prompts and code
   verbose off                  Turn detailed records off
@@ -251,14 +236,6 @@ Options:
   --reverse                    kettu hosts pair: also let the remote host connect back here
   -p, --port <port>            kettu hosts ssh: SSH server port
   -i, --identity <file>        kettu hosts ssh: absolute path to an SSH private key file
-  -m, --message <text>         kettu report: what happened; asked for when left out
-  --range <range>              kettu report: the time the logs cover: hour (the default),
-                               today or 2d
-  --with <items>               kettu report: also add any of titles, messages, verbose and
-                               dumps, comma-separated; messages, verbose and dumps may hold
-                               prompts, code and keys
-  -o, --output <file>          kettu report: where to save the zip
-  --submit                     kettu report: submit it to Kettu too, without asking
   --process <name>             kettu logs: one process's records, such as daemon or agent-host
   --level <level>              kettu logs: this level and above: debug, info, warn or error
   --op <id>                    kettu logs: one action's records
@@ -288,9 +265,9 @@ Environment:
 Write an IPv6 address in brackets, as [fd00::1]:4567.
 kettu status and the devices, hosts, requests, pair, direct, web-admin, terminal, relay and verbose commands exit
 with 3 when the daemon is not running. kettu direct exits with 1 when direct connections cannot
-listen. kettu report without a running daemon saves the logs and settings alone. On Linux,
-kettu.service keeps KillMode=mixed to prevent orphan leaks, so restarting terminates active built-in
-terminals and any background processes left in its cgroup (including nohup/setsid jobs).
+listen. On Linux, kettu.service keeps KillMode=mixed to prevent orphan leaks, so restarting
+terminates active built-in terminals and any background processes left in its cgroup (including
+nohup/setsid jobs).
 `
 
 export const PROXY_HELP = `Usage: kettu proxy <subcommand> [options]
@@ -335,11 +312,6 @@ const OPTIONS = {
   port: { type: 'string', short: 'p' },
   identity: { type: 'string', short: 'i' },
   debug: { type: 'boolean' },
-  message: { type: 'string', short: 'm' },
-  range: { type: 'string' },
-  with: { type: 'string' },
-  output: { type: 'string', short: 'o' },
-  submit: { type: 'boolean' },
   process: { type: 'string' },
   level: { type: 'string' },
   op: { type: 'string' },
@@ -364,11 +336,6 @@ const OPTION_COMMAND: Partial<Record<OptionName, Command['kind']>> = {
   reverse: 'hosts-pair',
   port: 'hosts-ssh',
   identity: 'hosts-ssh',
-  message: 'report',
-  range: 'report',
-  with: 'report',
-  output: 'report',
-  submit: 'report',
   process: 'logs',
   level: 'logs',
   op: 'logs',
@@ -380,9 +347,6 @@ const OPTION_COMMAND: Partial<Record<OptionName, Command['kind']>> = {
   name: 'relay-add',
   'accept-reset': 'sync-now',
 }
-
-const RANGES: Record<string, ReportRangeName> = { hour: 'hour', today: 'today', '2d': 'twoDays' }
-const CLI_EXTRAS: readonly ReportExtra[] = ['titles', 'messages', 'verbose', 'dumps']
 
 type Given = Map<OptionName, { raw: string; value: string | undefined }>
 
@@ -490,7 +454,6 @@ export function parseCommand(argv: readonly string[]): Command {
   if (command.kind === 'requests') return { ...command, watch: given.has('watch') }
   if (command.kind === 'hosts-pair') return { ...command, reverse: given.has('reverse') }
   if (command.kind === 'hosts-ssh') return hostsSshCommand(command.address, given)
-  if (command.kind === 'report') return reportCommand(given)
   if (command.kind === 'logs') return logsCommand(given)
   if (command.kind === 'proxy-set') return proxySetCommand(words[2] ?? null, given)
   if (command.kind === 'relay-add') {
@@ -546,37 +509,6 @@ function hostsSshCommand(base: SshAddress, given: Given): Command {
       ...(sshPort !== undefined ? { sshPort } : {}),
       ...(identityFile !== undefined ? { identityFile } : {}),
     },
-  }
-}
-
-function reportCommand(given: Given): Command {
-  const value = (name: OptionName): string | null => given.get(name)?.value ?? null
-  const range = value('range') ?? 'hour'
-  if (!Object.hasOwn(RANGES, range)) {
-    return { kind: 'usage', message: `The range is hour, today or 2d, not ${quote(range)}` }
-  }
-  const extras: ReportExtra[] = []
-  for (const item of (value('with') ?? '').split(',').map((part) => part.trim())) {
-    if (item === '') continue
-    if (!CLI_EXTRAS.includes(item as ReportExtra)) {
-      return {
-        kind: 'usage',
-        message: `--with takes titles, messages, verbose and dumps, not ${quote(item)}`,
-      }
-    }
-    if (!extras.includes(item as ReportExtra)) extras.push(item as ReportExtra)
-  }
-  const description = value('message')
-  if (description !== null && description.trim() === '') {
-    return { kind: 'usage', message: 'Say what happened in --message' }
-  }
-  return {
-    kind: 'report',
-    description,
-    range: RANGES[range]!,
-    extras,
-    output: value('output'),
-    submit: given.has('submit'),
   }
 }
 
@@ -642,17 +574,6 @@ function parseWords(words: string[], yes: boolean): Command {
       return { kind: 'bridge', port }
     }
     // Their options are read once the command is known.
-    case 'report':
-      return (
-        extra(0) ?? {
-          kind: 'report',
-          description: null,
-          range: 'hour',
-          extras: [],
-          output: null,
-          submit: false,
-        }
-      )
     case 'logs':
       return (
         extra(0) ?? {

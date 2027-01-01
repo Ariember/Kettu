@@ -37,7 +37,6 @@ const SETTINGS_CONTROL_METHODS = [
   'relay.set',
   'proxy.get',
   'proxy.set',
-  'report.build',
   'verbose.set',
   'mcp.external.set',
   'agents.cli.get',

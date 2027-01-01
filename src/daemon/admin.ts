@@ -8,7 +8,6 @@ import { MAX_PINNED_MODELS } from '@shared/agent-host'
 import { logFolder } from '@shared/log/process-log'
 import { ARTIFACT_RECORDS, type HostUpdatesUnavailableReason } from '@shared/remote/host-admin'
 import { AGENTS_FOLDER, KETTU_HOME_FOLDER } from '@shared/storage'
-import { BUILTIN_THEME_ID } from '@shared/themes'
 import { AgentFolders } from '../host-services/agent-folders'
 import { Avatars } from '../host-services/avatars'
 import {
@@ -21,12 +20,6 @@ import {
 import { t } from '../host-services/i18n'
 import type { SettingsListener, SettingsStore } from '../host-services/settings'
 import { nodeSystemNameForRun } from '../host-services/system-name'
-import {
-  readThemeFolder,
-  readThemeSources,
-  readThemeTweaksFolder,
-  ThemeStore,
-} from '../host-services/themes'
 import { ControlError } from './control'
 import type { Hosts } from './hosts'
 import { safeHome } from './paths'
@@ -72,10 +65,6 @@ export interface DaemonAdminOptions {
   env: NodeJS.ProcessEnv
   /** The home folder Kettu keeps its agent folders under; the system's unless a test picks one. */
   home?: string
-  /** A problem report's bundle for the owner's device. */
-  report?: HostAdminDeps['report']
-  /** Submits a bundle `report` gave, with the daemon's sign-in. */
-  submitReport?: HostAdminDeps['submitReport']
   /** 为未登录的 daemon 挂载代签发账号凭证。 */
   attachAccount?: HostAdminDeps['attachAccount']
   /** Daemon diagnostics state and verbose record cleanup (no desktop recording or restart). */
@@ -94,8 +83,6 @@ export interface DaemonAdminOptions {
   marketKeys: HostAdminDeps['marketKeys']
   sshVault?: HostAdminDeps['sshVault']
   sshAudit?: HostAdminDeps['sshAudit']
-  /** 可选：与本 daemon 共享的主题存储实例（供云同步复用并实时通知主题变更）。 */
-  themes?: ThemeStore
   /** 可选：本 daemon 托管的 E2EE 配置云同步服务，供已配对客户端远程管理。 */
   sync?: HostAdminDeps['sync']
   /** Optional callback invoked once the daemon's `AgentFolders` instance is initialized. */
@@ -135,8 +122,6 @@ export async function startDaemonAdmin({
   hosts,
   env,
   home = safeHome(env),
-  report,
-  submitReport,
   attachAccount,
   diagnostics,
   onAgentFolders,
@@ -147,7 +132,6 @@ export async function startDaemonAdmin({
   marketKeys,
   sshVault = null,
   sshAudit = null,
-  themes: sharedThemes,
   sync = null,
   useOwnRelay,
   addOwnRelay,
@@ -160,38 +144,12 @@ export async function startDaemonAdmin({
   const updatesUnavailableReason: HostUpdatesUnavailableReason | undefined = canUpdate
     ? undefined
     : (updates?.unavailableReason ?? undefined)
-  const themesDir = path.join(dataPath, 'themes')
-  const themeTweaksDir = path.join(dataPath, 'theme-tweaks')
-  const sourcesFile = path.join(dataPath, 'theme-sources.json')
-  let admin: HostAdmin | null = null
   const avatarFetch = proxiedFetch(
     () => settings.get().proxy,
     env,
     () => ownRelayBypassUrls(settings.get()),
   )
   const avatars = new Avatars(avatarFetch)
-  const themes =
-    sharedThemes ??
-    (await (async () => {
-      const [themeFolder, themeSources] = await Promise.all([
-        readThemeFolder(themesDir),
-        readThemeSources(sourcesFile),
-      ])
-      const initialTweaks = await readThemeTweaksFolder(
-        themeTweaksDir,
-        (id) => themeFolder.installed.find((item) => item.id === id) ?? null,
-        (id) => themeFolder.packageRoots?.get(id) ?? null,
-      )
-      return new ThemeStore(themeFolder, themeSources, BUILTIN_THEME_ID, {
-        dir: themesDir,
-        tweaksDir: themeTweaksDir,
-        initialTweaks,
-        sourcesFile,
-        // The daemon has no window to show a theme in; each device shows the one it chose.
-        select: () => {},
-        changed: () => admin?.themesChanged(themes.hostThemes()),
-      })
-    })())
   const removed = path.join(dataPath, 'removed-agent-config')
   const agentFolders = new AgentFolders(
     settings,
@@ -207,7 +165,7 @@ export async function startDaemonAdmin({
   )
   onAgentFolders?.(agentFolders)
   await agentFolders.moveCreatedAgents(path.join(dataPath, 'agent-config'))
-  admin = new HostAdmin({
+  const admin = new HostAdmin({
     settings,
     agentFolders,
     platform: process.platform,
@@ -286,7 +244,6 @@ export async function startDaemonAdmin({
         folderAttachments: true,
         fileAttachments: true,
         computerUse: false,
-        remoteDesktop: false,
         diagnostics: Boolean(diagnostics),
         artifactRecords: [...ARTIFACT_RECORDS],
         sshVault: Boolean(sshVault),
@@ -301,10 +258,8 @@ export async function startDaemonAdmin({
     updates: canUpdate ? updates : null,
     runningWork,
     computerStatus: null,
-    remoteDesktopSupported: false,
     diagnostics: diagnostics ?? null,
     storage,
-    themes,
     marketKeys,
     sshVault,
     sshAudit,
@@ -324,8 +279,6 @@ export async function startDaemonAdmin({
     remotePair: true,
     allowWebRemoteAdmin: true,
     cloudAlwaysOn: true,
-    report,
-    submitReport,
     attachAccount,
     send: (event, deviceId, except) => hosts.adminEvent(event, deviceId, except),
   })

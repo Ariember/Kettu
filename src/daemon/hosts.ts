@@ -51,7 +51,6 @@ import type {
   RemoteSyncPeerNotificationWire,
   SettingsCallAnswer,
   TerminalHostToMain,
-  ThemeCallAnswer,
 } from '@shared/host-control'
 import { pushedAttention } from '@shared/attention'
 import { mcpBridgeFile } from '@shared/mcp-bridge'
@@ -87,7 +86,6 @@ import type { RelayReport, RemoteStatus } from '@shared/remote/status'
 import { withSessions } from '@shared/remote/sessions'
 import { accessKeyEnd, relayComboInit } from '@shared/remote/own-relay'
 import type { MarketCallAnswer } from '@shared/market-publish'
-import { reportBuildResult, type ReportBuildResult } from '@shared/report'
 import type { HostInboxStatus, InboxRecentItem } from '@shared/remote/inbox'
 import type {
   ActiveUserForwardTunnel,
@@ -147,7 +145,6 @@ import { daemonUserAgent } from './update'
 export type { HostsOptions } from './hosts-support'
 
 type Attention = Extract<HostToMain, { type: 'host:attention' }>
-type ReportParams = Omit<Extract<MainToHost, { type: 'host:report-request' }>, 'type' | 'requestId'>
 
 const log = createLogger('daemon')
 // What each host logs carries its own name, as in the app's log.
@@ -167,8 +164,6 @@ const DISCOVER_TIMEOUT_MS = 15_000
 /** How long probing latency to every official relay region may take. */
 const MEASURE_TIMEOUT_MS = 20_000
 const MAX_ACTIVITY = 500
-/** How long the agent host may take to build a problem report, as in main. */
-const REPORT_TIMEOUT_MS = 120_000
 const MAX_PENDING_ENDED_DEVICE_SESSIONS = 2_000
 const DEVICE_LEASE_RECONCILE_TIMEOUT_MS = 5_000
 
@@ -239,8 +234,6 @@ export class Hosts {
     null
   private readonly askers = new Map<number, (pairing: PairingState) => void>()
   private nextCode = 1
-  private readonly reportRequests = new Map<number, (result: ReportBuildResult) => void>()
-  private nextReport = 1
   private readonly agentBusyRequests = new Map<
     number,
     (result: { sessions: BusySession[]; covered: boolean }) => void
@@ -1347,32 +1340,6 @@ export class Hosts {
     })
   }
 
-  /** A problem report's bundle, which the agent host writes into the data folder. */
-  report(params: ReportParams): Promise<ReportBuildResult> {
-    const down: ReportBuildResult = {
-      ok: false,
-      reason: 'failed',
-      message: t('agentHost.down'),
-    }
-    if (this.agent.state !== 'ready') return Promise.resolve(down)
-    const requestId = this.nextReport++
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => answer(late), REPORT_TIMEOUT_MS)
-      const late: ReportBuildResult = {
-        ok: false,
-        reason: 'failed',
-        message: t('agentHost.silent'),
-      }
-      const answer = (result: ReportBuildResult): void => {
-        clearTimeout(timer)
-        this.reportRequests.delete(requestId)
-        resolve(result)
-      }
-      this.reportRequests.set(requestId, answer)
-      if (!this.agent.post({ type: 'host:report-request', requestId, ...params })) answer(down)
-    })
-  }
-
   /** Starts the agent or terminal host again once it failed; false in any other state. */
   restart(name: HostName): boolean {
     return (name === 'agent' ? this.agent : this.terminal).restart()
@@ -2303,12 +2270,6 @@ export class Hosts {
       case 'remote-host:open-device-port':
         if (Number.isSafeInteger(message.requestId)) void this.openDevices(message.requestId)
         break
-      case 'remote-host:open-remote-desktop-port':
-      case 'remote-host:open-remote-desktop-lane-port':
-        if (Number.isSafeInteger(message.requestId)) {
-          this.remote.post({ type: 'remote-host:port', requestId: message.requestId })
-        }
-        break
       case 'remote-host:hosts': {
         const parsed = Array.isArray(message.hosts)
           ? message.hosts.flatMap((entry) => {
@@ -2554,24 +2515,6 @@ export class Hosts {
             )
         }
         break
-      case 'host:theme-call':
-        if (Number.isSafeInteger(message.callId)) {
-          const run = this.options.themeCall
-          void (
-            run
-              ? run(message.call)
-              : Promise.resolve<ThemeCallAnswer>({
-                  error: 'The daemon keeps no themes for agents.',
-                })
-          ).then((answer) =>
-            this.agent.post({
-              type: 'theme-result',
-              callId: message.callId,
-              answer,
-            }),
-          )
-        }
-        break
       case 'host:resolve-proxy': {
         const { callId, url } = message
         if (!Number.isSafeInteger(callId)) break
@@ -2747,9 +2690,6 @@ export class Hosts {
         if (typeof message.sessionId === 'string') {
           this.remote.post({ type: 'remote-host:seen', sessionId: message.sessionId })
         }
-        break
-      case 'host:report':
-        this.reportRequests.get(message.requestId)?.(reportBuildResult(message.result))
         break
       case 'host:busy': {
         this.agentBusyRequests.get(message.requestId)?.({
@@ -2936,9 +2876,6 @@ export class Hosts {
     // No turn of the agent host runs now, so none uses a device or a terminal.
     this.deviceHost.post({ type: 'device-host:turn-ended', sessionId: null })
     this.terminal.post({ type: 'terminal-host:turn-ended', sessionId: null })
-    for (const answer of [...this.reportRequests.values()]) {
-      answer({ ok: false, reason: 'failed', message: t('agentHost.exited') })
-    }
     for (const answer of [...this.agentBusyRequests.values()]) {
       answer({ sessions: [], covered: false })
     }

@@ -17,13 +17,6 @@ import {
   type ShortPairingFetch,
 } from '@shared/remote/short-pairing'
 import type { RelayReport } from '@shared/remote/status'
-import {
-  parseReportRequest,
-  reportIssueUrl,
-  type ReportBuildResult,
-  type ReportRequest,
-  type ReportSubmitFailure,
-} from '@shared/report'
 import type { ProxySettings } from '@shared/settings'
 import { version } from '../../package.json'
 import { applyProxy } from '../agent-host/shell-env'
@@ -74,18 +67,9 @@ import { runExternalMcpCommand, type ExternalMcpCommand } from './mcp-cli'
 import { noRecordsText, parseTime, readLogs, startLogFollow, type LogFilter } from './logs'
 import { pairDevice, pairSshForward } from './pair'
 import { downloadVerifiedPackage, RESUME_CACHE_DIR_NAME } from './package-download'
-import {
-  daemonPart,
-  inspectReportSettings,
-  logsOnlyReport,
-  reportsFolder,
-  submitCliBundle,
-  type InspectedReportSettings,
-} from './problem-report'
-import { ReportOutputError, checkReportOutput, isDiskRefusal, saveReport } from './report-output'
+import { isDiskRefusal } from './disk-refusal'
 import { escapeControlChars } from './terminal-text'
 import { runRequestCommand, watchRequests } from './requests'
-import { DaemonSignIn } from './sign-in'
 import { ownRelayBypassUrls, proxiedFetch, type OwnRelayBypassInput } from './proxy'
 import { runProxyCommand, type ProxyCliCommand } from './proxy-cli'
 import {
@@ -729,185 +713,6 @@ async function readSettings(data: string) {
   return parseSettingsFile(read.kind === 'ok' ? read.value : { version: 1 }).settings
 }
 
-function sizeText(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
-}
-
-function stamp(date: Date): string {
-  const pad = (value: number): string => String(value).padStart(2, '0')
-  return (
-    `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-` +
-    `${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`
-  )
-}
-
-/** What `kettu report` says when a report was saved but not submitted. */
-const NOT_SUBMITTED: Record<ReportSubmitFailure, string> = {
-  too_large:
-    'The report is too large to submit; attach the saved file to an issue, or choose a shorter range or fewer extras',
-  rate_limited:
-    'Too many reports were submitted today; attach the saved file to an issue, or submit it tomorrow',
-  unauthorized: 'The sign-in has ended; run kettu login, then kettu report again',
-  signed_out: 'Not signed in; run kettu login, then kettu report again',
-  network: 'Could not reach Kettu; check the connection and run kettu report --submit again',
-  failed: 'The report could not be submitted',
-}
-
-/**
- * `kettu report`: the running daemon builds the bundle with its agents and sessions; without one,
- * it is the logs and settings alone. Either way the zip moves to where the owner said, and its
- * files are listed to look through before it is shared, then it is submitted with the daemon's
- * sign-in when the owner asks.
- */
-async function report(
-  socket: string,
-  data: string,
-  logs: string,
-  command: Extract<Command, { kind: 'report' }>,
-): Promise<number> {
-  const questions =
-    process.stdin.isTTY === true ? terminalQuestions(process.stdin, process.stdout) : null
-  let built: ReportBuildResult | null = null
-  let scratch: string | null = null
-  try {
-    const output = path.resolve(command.output ?? `kettu-report-${stamp(new Date())}.zip`)
-    await checkReportOutput(output)
-    let description = command.description
-    if (description === null) {
-      if (!questions) throw new Failure('Say what happened with --message', 2)
-      description = (await questions.ask('What happened? '))?.trim() || null
-      if (description === null) throw new Failure('Say what happened to save a report', 2)
-    }
-    let request: ReportRequest
-    try {
-      request = parseReportRequest({
-        description,
-        range: { kind: command.range },
-        extras: command.extras,
-        context: null,
-      })
-    } catch (error) {
-      throw new Failure((error as Error).message, 2)
-    }
-    let from: string
-    let inspectedSettings: InspectedReportSettings | null = null
-    try {
-      // A bundle with recent messages or crash dumps takes a while to pack.
-      built = await callControl(socket, 'report.build', { request }, 180_000)
-      from = reportsFolder(data)
-    } catch (error) {
-      if (error instanceof ControlError) throw new Failure(error.message)
-      if (!(error instanceof NotRunning)) throw error
-      process.stderr.write(
-        'kettu: the daemon is not running, so the report holds the logs and settings alone\n',
-      )
-      inspectedSettings = await inspectReportSettings(data)
-      if (inspectedSettings.warning) {
-        process.stderr.write(`kettu: warning: ${inspectedSettings.warning}\n`)
-      }
-      scratch = await mkdtemp(path.join(os.tmpdir(), 'kettu-report-'))
-      from = scratch
-      built = await logsOnlyReport(
-        request,
-        daemonPart(version, null, inspectedSettings.status),
-        inspectedSettings.settings,
-        logs,
-        scratch,
-      )
-    }
-    if (!built.ok) {
-      throw new Failure(
-        built.reason === 'too_large'
-          ? 'The report is too large; choose a shorter range or fewer extras'
-          : `No report: ${built.message}`,
-      )
-    }
-    // Only a bundle where the daemon writes them is moved.
-    if (path.dirname(path.resolve(built.file)) !== path.resolve(from)) {
-      throw new Failure('The daemon put the report somewhere else')
-    }
-    await saveReport(built.file, output)
-    const width = Math.max(...built.files.map((file) => file.path.length))
-    out(
-      `Saved the report to ${output} (${sizeText(built.size)}). It holds:\n` +
-        built.files
-          .map((file) => `  ${file.path.padEnd(width)}  ${sizeText(file.size)}\n`)
-          .join('') +
-        'Look through it before you share it: anyone can download a file attached to a public issue.\n',
-    )
-
-    const liveInspected = inspectedSettings ?? (await inspectReportSettings(data))
-    if (
-      inspectedSettings === null &&
-      liveInspected.status?.status === 'unreadable' &&
-      liveInspected.warning
-    ) {
-      process.stderr.write(`kettu: warning: ${liveInspected.warning}\n`)
-    }
-    const reportSettings = liveInspected.settings
-    const signIn = daemonSignIn(data, reportSettings.proxy, ownRelayBypassUrls(reportSettings))
-    let submit = command.submit
-    if (!submit && questions) {
-      if (!(await signIn.signedIn())) {
-        out('To submit reports to Kettu and get an id for an issue, sign in with kettu login.\n')
-        return 0
-      }
-      const answer = await questions.ask(
-        'Submit it to Kettu too, for an id to put in an issue? [y/N] ',
-      )
-      submit = /^y(es)?$/i.test(answer?.trim() ?? '')
-    }
-    if (!submit) return 0
-    const submitted = await submitCliBundle({
-      file: built.file,
-      description: request.description,
-      version,
-      signIn,
-      notifyDaemon: () => callControl(socket, 'account.reload', undefined, 5000),
-      warn: (message) => void process.stderr.write(`kettu: ${message}\n`),
-    })
-    if (!submitted.ok) throw new Failure(NOT_SUBMITTED[submitted.reason])
-    out(
-      `Submitted as ${submitted.id}. To tell us what happened, open an issue with it:\n` +
-        `  ${reportIssueUrl(submitted)}\n`,
-    )
-    return 0
-  } finally {
-    questions?.close()
-    if (built?.ok) await rm(built.file, { force: true }).catch(() => {})
-    if (scratch) await rm(scratch, { recursive: true, force: true }).catch(() => {})
-  }
-}
-
-/** The sign-in `kettu login` keeps, for the CLI's own requests. */
-function daemonSignIn(
-  data: string,
-  proxy: ProxySettings,
-  ownRelayUrls: OwnRelayBypassInput = null,
-): DaemonSignIn {
-  let base: string
-  try {
-    base = accountBaseUrl(process.env)
-  } catch (error) {
-    throw new Failure((error as Error).message)
-  }
-  return new DaemonSignIn(
-    new AccountApi(
-      base,
-      proxiedFetch(
-        () => proxy,
-        process.env,
-        () => ownRelayUrls,
-      ),
-    ),
-    accountFile(data),
-    NO_SYSTEM_ENCRYPTION,
-    (message) => void process.stderr.write(`kettu: ${message}\n`),
-  )
-}
-
 /** The lines `kettu logs` writes at once. */
 const LOG_LINES = 1000
 
@@ -1401,9 +1206,6 @@ async function run(
     case 'proxy-off':
       return proxyCli(socket, data, command)
 
-    case 'report':
-      return report(socket, data, logDir, command)
-
     case 'logs':
       return logs(logDir, command)
 
@@ -1652,7 +1454,6 @@ async function main(argv: string[]): Promise<number> {
     const known =
       error instanceof Failure ||
       error instanceof HomeDirectoryError ||
-      error instanceof ReportOutputError ||
       error instanceof AlreadyRunning ||
       error instanceof DataFolderError ||
       error instanceof ServiceError ||

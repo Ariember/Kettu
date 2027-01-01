@@ -5,9 +5,7 @@
 import { resolveCliAgentsSettings } from '@shared/cli-agents'
 import { resolveExternalMcpSettings } from '@shared/external-mcp'
 import { isOwnRelaySyncBackendId, parseOwnRelaySyncBackendId } from '@shared/config-sync'
-import { bundleForDevice, ReportShelf } from '@shared/log/report-bundle'
-import { watch, type FSWatcher } from 'node:fs'
-import { chmod, mkdir, readdir, rm } from 'node:fs/promises'
+import { chmod, readdir, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { DEBUG_OFF, DEBUG_PORTS_FILE, type DebugStatus } from '@shared/debug'
@@ -56,8 +54,6 @@ import {
   orderedEnabledOwnRelays,
   type OwnRelayConfig,
 } from '@shared/settings'
-import { themeChoice } from '@shared/theme-mix'
-import { BUILTIN_THEME_ID } from '@shared/themes'
 import {
   addOwnRelay,
   removeOwnRelay,
@@ -78,7 +74,7 @@ import { accountFile, loadAccountDeviceId } from '../host-services/account/store
 import { MarketUnauthorized, runMarketCall } from '../host-services/market-api'
 import { EXIT_FLUSH_OPTIONS, flushBeforeExit } from '../host-services/json-file'
 import { locale as currentLocale, setLocale, t } from '../host-services/i18n'
-import { createLogger, describeError } from '../host-services/log'
+import { createLogger } from '../host-services/log'
 import { MarketKeys, marketKeysFile } from '../host-services/market-keys'
 import {
   ensureProtocolBridge,
@@ -95,13 +91,6 @@ import { KettuCloudSyncBackend } from '../host-services/sync/cloud-backend'
 import { DesktopLocalSyncAdapter } from '../host-services/sync/local-adapter'
 import { hasNetwork } from '../host-services/sync/auto-sync'
 import { ConfigSyncService, resolveOwnRelaySyncConfigs } from '../host-services/sync/service'
-import {
-  readThemeFolder,
-  setThemeAppVersion,
-  readThemeSources,
-  readThemeTweaksFolder,
-  ThemeStore,
-} from '../host-services/themes'
 import { installDiscoveredMcp } from '../host-services/mcp-install'
 import { watchClockJump, type ClockJumpWatcher } from '../host-services/clock-jump'
 import { RelayFeatures, RelayToken, readRelayFeatures } from '../host-services/relay-token'
@@ -109,7 +98,6 @@ import { nodeSystemNameForRun, nodeSystemReleaseForRun } from '../host-services/
 import type { RemoteIdentity } from '../host-services/remote-identity'
 import { SettingsStore } from '../host-services/settings'
 import { answerSettingsCall } from '../host-services/settings-call'
-import { answerThemeCall } from '../host-services/theme-call'
 import {
   assertSafeScratchSettingsOnDisk,
   mergeSettings,
@@ -183,7 +171,6 @@ import {
   type DaemonShutdownTimeouts,
 } from './run-signals'
 import { clearRuntimeDaemonRecord, writeRuntimeDaemonRecord } from './runtime'
-import { clearReports, daemonReport, reportsFolder, submitBundle } from './problem-report'
 import { RESUME_CACHE_DIR_NAME } from './package-download'
 import { DaemonUpdater, runsFromDockerImage } from './remote-updater'
 import { startDaemonRelayEnv } from './relay-env'
@@ -196,7 +183,6 @@ import {
 } from '../host-services/storage-cleanup'
 
 const log = createLogger('daemon')
-const THEME_WATCH_SETTLE_MS = 200
 
 /** Set in the service's environment, so the daemon can say it runs as one. */
 export const SERVICE_ENV = 'KETTU_DAEMON_SERVICE'
@@ -208,34 +194,6 @@ export {
   parseWebAdminEnv,
   WEB_REMOTE_ADMIN_ENV,
 } from './env-settings'
-
-/** Watches the themes folder until `../host-services/theme-watch` is wired in. */
-function watchThemeFolder(dir: string, read: () => Promise<unknown>): () => void {
-  let watcher: FSWatcher | null = null
-  let timer: NodeJS.Timeout | null = null
-  let stopped = false
-  const warn = (error: unknown): void =>
-    log.warn(`Could not follow the themes folder: ${describeError(error)}`)
-  const stop = (): void => {
-    stopped = true
-    if (timer) clearTimeout(timer)
-    watcher?.close()
-  }
-  mkdir(dir, { recursive: true })
-    .then(() => {
-      if (stopped) return
-      watcher = watch(dir, { recursive: true, persistent: false }, () => {
-        if (timer) clearTimeout(timer)
-        timer = setTimeout(() => void read().catch(warn), THEME_WATCH_SETTLE_MS)
-      })
-      watcher.on('error', (error) => {
-        warn(error)
-        stop()
-      })
-    })
-    .catch(warn)
-  return stop
-}
 
 /** How long `kettu verbose on` keeps the detailed records on, as the app's switch. */
 const VERBOSE_MS = 24 * 60 * 60 * 1000
@@ -790,12 +748,6 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       syncProcessProxy()
       return proxyReport()
     },
-    'report.build': async ({ request }) =>
-      daemonReport(
-        starting(),
-        { version: options.version, dataPath: options.dataPath, settings: settings.get() },
-        request,
-      ),
     'verbose.set': async ({ on }) => {
       starting()
       await saveSettingsChange({
@@ -1000,7 +952,6 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     // The daemon always serves devices; the first run picks the direct connections' port, which
     // hold on while the relay is not in use.
     if (!settings.get().remote.enabled) settings.update({ remote: { enabled: true } })
-    await clearReports(options.dataPath)
     // The text main's modules write follows the daemon's language, as its hosts' does.
     const systemLocale = matchLocale([Intl.DateTimeFormat().resolvedOptions().locale])
     setLocale(resolveLocale(settings.get().general.language, systemLocale))
@@ -1134,9 +1085,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     const daemonDiagnosticsStatus = (
       debug: DebugStatus = debugPorts?.status() ?? DEBUG_OFF,
     ): DiagnosticsStatus => ({
-      recording: null,
       debug,
-      canRecord: false,
       canClearVerbose: logFolder() !== null,
       canRestartNormally: false,
     })
@@ -1158,7 +1107,6 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     delete hostEnv[SERVICE_ENV]
     if (debug) hostEnv[INSPECT_ENV] = '1'
     else delete hostEnv[INSPECT_ENV]
-    const reportShelf = new ReportShelf(reportsFolder(options.dataPath))
     // The data folder is the user's alone, which is all that guards the keys without encryption.
     const marketKeys = await MarketKeys.load({
       file: marketKeysFile(options.dataPath),
@@ -1270,7 +1218,6 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         allowAnonymous: daemonMarketCatalogOn,
       })
     }
-    let themesRef: ThemeStore | null = null
     let daemonAgentFolders: AgentFolders | null = null
     const running = new Hosts({
       bundleDir: options.bundleDir,
@@ -1362,19 +1309,6 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
           },
         })
       },
-      themeCall: (call) =>
-        themesRef
-          ? answerThemeCall(call, {
-              themes: themesRef,
-              chosenId: () => settings.get().appearance.colorTheme,
-              selectTheme: (id) => {
-                const { colorTheme, themeComponents } = settings.get().appearance
-                const installed = themesRef?.state().installed ?? []
-                settings.update({ appearance: themeChoice(id, installed, themeComponents) })
-                if (settings.get().appearance.colorTheme !== colorTheme) themesRef?.choose(id)
-              },
-            })
-          : Promise.resolve({ error: 'The daemon themes store is still starting.' }),
       marketCall: daemonMarketCall,
       hostName: os.hostname(),
       env: hostEnv,
@@ -1481,42 +1415,6 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       options.env,
       () => ownRelayBypassUrls(settings.get()),
     )
-    const themesDir = path.join(options.dataPath, 'themes')
-    const themeTweaksDir = path.join(options.dataPath, 'theme-tweaks')
-    const sourcesFile = path.join(options.dataPath, 'theme-sources.json')
-    setThemeAppVersion(options.version)
-    const [daemonThemeFolder, daemonThemeSources] = await Promise.all([
-      readThemeFolder(themesDir),
-      readThemeSources(sourcesFile),
-    ])
-    const daemonThemeTweaks = await readThemeTweaksFolder(
-      themeTweaksDir,
-      (id) => daemonThemeFolder.installed.find((item) => item.id === id) ?? null,
-      (id) => daemonThemeFolder.packageRoots?.get(id) ?? null,
-    )
-    const themes = new ThemeStore(
-      daemonThemeFolder,
-      daemonThemeSources,
-      settings.get().appearance.colorTheme || BUILTIN_THEME_ID,
-      {
-        dir: themesDir,
-        tweaksDir: themeTweaksDir,
-        initialTweaks: daemonThemeTweaks,
-        sourcesFile,
-        market: {
-          call: daemonMarketCall,
-          cloudEnabled: daemonMarketCatalogOn,
-          signedIn: () => daemonCloudOn() && account?.status().state === 'signed-in',
-        },
-        // The daemon has no window to show a theme in; each device shows the one it chose.
-        select: () => {},
-        changed: () => {
-          admin?.themesChanged(themes.hostThemes())
-          configSync?.localChanged()
-        },
-      },
-    )
-    themesRef = themes
     const sharingStore = await SharingStore.load(options.dataPath, {
       encrypt: async (text) => text,
       decrypt: async (encoded) => encoded,
@@ -1577,7 +1475,6 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       adapter: new DesktopLocalSyncAdapter({
         userDataPath: options.dataPath,
         settings,
-        themes,
         sshVault,
         marketKeys,
         sshSecrets,
@@ -1802,7 +1699,6 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       marketKeys,
       sshVault,
       sshAudit,
-      themes,
       sync: configSync,
       onAgentFolders: (folders) => {
         daemonAgentFolders = folders
@@ -1824,26 +1720,6 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       },
       updates: updater,
       runningWork: () => collectBusyWork(2_000),
-      report: async (request) =>
-        bundleForDevice(
-          await daemonReport(
-            running,
-            { version: options.version, dataPath: options.dataPath, settings: settings.get() },
-            request,
-          ),
-          request,
-          reportShelf,
-        ),
-      submitReport: async (ref) => {
-        const shelved = reportShelf.get(ref)
-        if (accountProblem !== null) {
-          log.warn(`Could not submit a report: the account cannot be used: ${accountProblem}`)
-        }
-        if (!shelved?.request || !account) return { ok: false, reason: 'failed' }
-        // Reuse the daemon's single Account instance so report submission shares its single-flight
-        // refresh lock and never races with relay/market token rotations.
-        return submitBundle(shelved.file, shelved.request.description, options.version, account)
-      },
       attachAccount: createDaemonAccountAttacher({
         file: accountFile(options.dataPath),
         cipher: NO_SYSTEM_ENCRYPTION,
@@ -1919,7 +1795,6 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     )
 
     throwIfStartupAborted(options.signal)
-    const stopWatchingThemes = watchThemeFolder(themesDir, () => themes.refresh({ rescan: true }))
     started = true
     let stopped: Promise<void> | null = null
     return {
@@ -1945,7 +1820,6 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
           }
           clockJump.stop()
           updater.stop()
-          stopWatchingThemes()
           await runBoundedDaemonStop(
             {
               flushConfigSync: configSync ? () => configSync!.flushAutomatic() : undefined,

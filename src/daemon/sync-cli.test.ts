@@ -39,7 +39,6 @@ function makeState(overrides: Partial<ConfigSyncState> = {}): ConfigSyncState {
     ],
     coreDomains: {
       settings: true,
-      themes: true,
       skills: true,
       mcp: true,
       workflows: true,

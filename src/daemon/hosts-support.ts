@@ -7,7 +7,6 @@ import type {
   RemoteSyncHandoffConfirmPrompt,
   RemoteSyncPeerNotificationWire,
   SettingsCallAnswer,
-  ThemeCallAnswer,
 } from '@shared/host-control'
 import type { Locale } from '@shared/locale'
 import type { MarketAccount, MarketCall, MarketCallAnswer } from '@shared/market-publish'
@@ -191,8 +190,6 @@ export interface HostsOptions {
   projectMoves?(moves: ProjectFolderMove[]): void
   /** An agent's settings tool reads or changes the daemon's settings. */
   settingsCall?(call: unknown): SettingsCallAnswer | Promise<SettingsCallAnswer>
-  /** An agent's extension tools list, install, or undo themes via the daemon's ThemeStore. */
-  themeCall?(call: unknown): Promise<ThemeCallAnswer>
   /** The installed protocol converter's binary, downloaded first when missing. */
   ensureProtocolBridge?(onProgress: (percent: number) => void): Promise<string>
   /** Imports discovered MCP servers into the daemon's settings and key store. */
