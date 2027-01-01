@@ -78,7 +78,6 @@ const USAGE: &[&str] = &[
     "usage.limits",
 ];
 const TERMINAL: &[&str] = &["terminal.fontSize"];
-const THEMES: &[&str] = &["appearance.colorTheme", "appearance.themeMix"];
 const SPLIT: &str = "general.runningSend.choice";
 const ICON: &str = "appearance.appIcon.choice";
 const CACHE: &str = "usage.indicators.cacheHit";
@@ -97,19 +96,12 @@ fn selected(prefs: &SyncPreferences, key: &str) -> bool {
             || key == SPLIT
             || (prefs.layout && (LAYOUT.contains(&key) || key == ICON))
             || (prefs.usage && (USAGE.contains(&key) || key == CACHE))
-            || (prefs.terminal && TERMINAL.contains(&key))
-            || (prefs.collections.contains_key("themes") && THEMES.contains(&key)))
+            || (prefs.terminal && TERMINAL.contains(&key)))
 }
 
 pub(super) fn portable(source: &Value, prefs: &SyncPreferences) -> ResultOf<Value> {
     let mut out = json!({});
-    for &key in FIELDS
-        .iter()
-        .chain(LAYOUT)
-        .chain(USAGE)
-        .chain(TERMINAL)
-        .chain(THEMES)
-    {
+    for &key in FIELDS.iter().chain(LAYOUT).chain(USAGE).chain(TERMINAL) {
         if !selected(prefs, key) && !client::selected(prefs, key) {
             continue;
         }
@@ -147,23 +139,9 @@ pub(super) fn portable(source: &Value, prefs: &SyncPreferences) -> ResultOf<Valu
             );
             continue;
         }
-        if !supported_theme(key, value) {
-            return Err("sync");
-        }
         out[key] = value.clone();
     }
     Ok(out)
-}
-
-pub(super) fn supported_theme(key: &str, value: &Value) -> bool {
-    match key {
-        "appearance.colorTheme" => value == "kettu" || value.as_str().is_some_and(themes::valid_id),
-        "appearance.themeMix" => value.as_object().is_some_and(|map| {
-            map.values()
-                .all(|v| v.is_boolean() || v == "builtin" || v == "theme")
-        }),
-        _ => true,
-    }
 }
 
 pub(super) fn patch(local: &Value, updated: &Value) -> ResultOf<Value> {
@@ -185,10 +163,9 @@ pub(super) fn patch(local: &Value, updated: &Value) -> ResultOf<Value> {
             CACHE => "usage.indicators",
             _ => key,
         };
-        if !supported_theme(path, value)
-            || (path == "general.defaultAgent"
-                && !value.is_null()
-                && !value.as_str().is_some_and(|s| HARNESS_IDS.contains(&s)))
+        if path == "general.defaultAgent"
+            && !value.is_null()
+            && !value.as_str().is_some_and(|s| HARNESS_IDS.contains(&s))
         {
             return Err("sync");
         }
@@ -223,7 +200,6 @@ fn validate_fields(group: &str, fields: &Value) -> ResultOf<()> {
                 || LAYOUT.contains(&key.as_str())
                 || USAGE.contains(&key.as_str())
                 || TERMINAL.contains(&key.as_str())
-                || THEMES.contains(&key.as_str())
                 || matches!(key.as_str(), SPLIT | ICON | CACHE))
             || record.get("value").is_none()
             || (key == CACHE && !record["value"].is_boolean())
@@ -257,13 +233,9 @@ pub(super) fn validate_state(state: &Value) -> ResultOf<()> {
         return Err("storage");
     }
     if !state["conflicts"].as_array().is_some_and(Vec::is_empty)
-        || !state["items"].as_object().is_some_and(|items| {
-            items.keys().all(|k| {
-                k == client::INDEX
-                    || k.strip_prefix(themes::PREFIX)
-                        .is_some_and(themes::valid_item)
-            })
-        })
+        || !state["items"]
+            .as_object()
+            .is_some_and(|items| items.keys().all(|k| k == client::INDEX))
         || !state["stagedExecutables"]
             .as_object()
             .is_some_and(Map::is_empty)
@@ -335,8 +307,7 @@ pub(super) fn exchange(
     // Reset the listing cursor when grants change. A previously unselected domain
     // must be read before the first conditional update of its objects.
     let scope = json!({"settings":prefs.settings,"layout":prefs.layout,"terminal":prefs.terminal,
-        "usage":prefs.usage,"clientPrefs":prefs.client_prefs,"collections":prefs.collections,
-        "themeFiles":binding.themes.is_some()});
+        "usage":prefs.usage,"clientPrefs":prefs.client_prefs,"collections":prefs.collections});
     if state.get("desktopScope").is_some_and(|v| v != &scope)
         || (state.get("desktopScope").is_none()
             && (prefs.client_prefs
@@ -365,19 +336,12 @@ pub(super) fn exchange(
     let mut pulled = 0;
     let mut seen = HashSet::new();
     let mut client_meta = None;
-    let mut theme_meta = BTreeMap::new();
     for item in list["items"].as_array().ok_or("sync")? {
         let domain = item["domain"].as_str().ok_or("sync")?;
         let name = item["itemId"].as_str().ok_or("sync")?;
         validate_target(domain, name)?;
         if !seen.insert((domain, name)) {
             return Err("sync");
-        }
-        if domain == "themes" && binding.themes.is_some() {
-            if item["deleted"] != false || item["schemaVersion"] != 1 || theme_meta.len() >= 32 {
-                return Err("sync");
-            }
-            theme_meta.insert(themes::logical(name)?, Version::from_item(item)?);
         }
         if domain == client::DOMAIN && prefs.client_prefs {
             if name != client::WIRE || item["deleted"] != false || item["schemaVersion"] != 1 {
@@ -497,21 +461,6 @@ pub(super) fn exchange(
         }
         pulled += result.pulled;
         pushed += result.pushed;
-    }
-    let (theme_pulls, theme_pushes) =
-        themes::exchange(binding, backend, &mut state, theme_meta, &mut clock, &alive)?;
-    pulled += theme_pulls;
-    pushed += theme_pushes;
-    if let Some(id) = patch
-        .pointer("/appearance/colorTheme")
-        .and_then(Value::as_str)
-        && id != "kettu"
-        && (binding.themes.is_none()
-            || state["items"]
-                .get(format!("{}{id}", themes::PREFIX))
-                .is_none())
-    {
-        return Err("conflict");
     }
     for (name, fields, bytes) in uploads {
         if !alive() {

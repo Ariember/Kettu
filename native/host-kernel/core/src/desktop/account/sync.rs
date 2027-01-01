@@ -48,7 +48,6 @@ const MAX_COMPARE_ENTRIES: usize = 32;
 const MAX_SSH_VAULT_CHECK_BYTES: u64 = 16 * 1024 * 1024;
 
 const COLLECTIONS: &[&str] = &[
-    "themes",
     "skills",
     "mcp",
     "workflows",
@@ -65,7 +64,6 @@ const COLLECTIONS: &[&str] = &[
 
 const CONFIG_SYNC_DOMAINS: &[&str] = &[
     "settings",
-    "themes",
     "skills",
     "mcp",
     "workflows",
@@ -339,7 +337,7 @@ fn parse_collections(raw: &Value) -> Result<BTreeMap<String, bool>, &'static str
 
 fn validate_starter(raw: &Value) -> Result<(), &'static str> {
     let obj = raw.as_object().ok_or(INVALID_REQUEST)?;
-    if obj.len() != 3 {
+    if obj.len() != 2 {
         return Err(INVALID_REQUEST);
     }
     let settings = obj
@@ -350,11 +348,7 @@ fn validate_starter(raw: &Value) -> Result<(), &'static str> {
         .get("clientPrefs")
         .and_then(Value::as_bool)
         .ok_or(INVALID_REQUEST)?;
-    let themes = obj
-        .get("themes")
-        .and_then(Value::as_bool)
-        .ok_or(INVALID_REQUEST)?;
-    if !settings && !client_prefs && !themes {
+    if !settings && !client_prefs {
         return Err(INVALID_REQUEST);
     }
     Ok(())
@@ -1528,7 +1522,7 @@ fn issue_sync_snapshot(
     meta: Option<&LocalMeta>,
     preferences: Option<&SyncPreferences>,
     supported: Option<&[&'static str]>,
-    fresh_themes: bool,
+    _fresh_themes: bool,
 ) -> Value {
     let revision = with_profile_state(profile, |st| {
         st.sync_revision += 1;
@@ -1567,13 +1561,6 @@ fn issue_sync_snapshot(
         if let Some(quota) = m.quota_bytes {
             out.insert("quotaBytes".to_owned(), json!(quota));
         }
-    }
-
-    if !has_key && state == "no-key" && fresh_themes {
-        out.insert(
-            "freshThemes".to_owned(),
-            Value::Bool(cloud::offers_themes(profile)),
-        );
     }
 
     if has_key {

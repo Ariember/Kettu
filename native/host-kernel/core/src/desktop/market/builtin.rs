@@ -519,18 +519,6 @@ const BUILTIN_TOOL_SPECS: &[BuiltinToolSpec] = &[
         always_load: false,
         bytes: 620,
     },
-    // Reports
-    BuiltinToolSpec {
-        name: "report_problem",
-        group: "reports",
-        description: "Drafts a bug report for Oinas itself for the user to send.",
-        asks: false,
-        read_only: false,
-        locked: false,
-        core: false,
-        always_load: false,
-        bytes: 540,
-    },
     // Browser
     BuiltinToolSpec {
         name: "browser_targets",
@@ -2182,7 +2170,6 @@ const PRESET_CODING_GROUPS: &[&str] = &[
     "marketplace",
     "settings",
     "mcp",
-    "reports",
     "genui",
     "sessions",
     "workflows",
@@ -2203,7 +2190,6 @@ const PRESET_MINIMAL_GROUPS: &[&str] = &[
     "marketplace",
     "computer",
     "ssh",
-    "reports",
 ];
 
 /// Applies `editBuiltin` for `"group"`, `"tool"`, and `"preset"` atomically to

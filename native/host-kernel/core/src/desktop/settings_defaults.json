@@ -72,10 +72,6 @@
   },
   "appearance": {
     "theme": "system",
-    "colorTheme": "kettu",
-    "themeMix": {},
-    "themeComponents": {},
-    "trustInKettuLook": false,
     "macSyncAppBundleIcon": false,
     "trayWidgets": [
       { "kind": "new-session", "size": "4x1" },
@@ -106,7 +102,7 @@
     "projectSort": "manual",
     "thisComputerName": "thisComputer",
     "backgroundMotion": false,
-    "sidebarOrder": ["overview", "artifacts", "routines", "marketplace", "usage", "remoteDesktop"],
+    "sidebarOrder": ["overview", "artifacts", "routines", "marketplace", "usage"],
     "sidebarHidden": [],
     "toolbarLeft": ["pin"],
     "toolbarRight": [
@@ -212,12 +208,6 @@
     "agents": {
       "enabled": false
     }
-  },
-  "remoteDesktop": {
-    "defaultQuality": "auto",
-    "autoLockOnDisconnect": false,
-    "smartModifierMap": true,
-    "shareClipboard": true
   },
   "onboarding": {
     "done": false,

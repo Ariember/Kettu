@@ -1,16 +1,12 @@
 //! Local `settings.diagnostics` handler matching
 //! `native/desktop/preview/live-diagnostics.ts`.
 //!
-//! Handles `status`, `details`, `start`, `stop`, `delete`, `prepareDebug`, and
-//! `drop` natively inside `<profile>/logs`. Report bundling and submission
-//! (`prepare`, `submit`, `preview`, `archive`) validate parameters and return
-//! `Err("unsupported_op")` when live report sources are unavailable.
+//! Handles `status`, `details`, `delete` and `prepareDebug` natively inside
+//! `<profile>/logs`.
 
-use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
@@ -19,24 +15,12 @@ use super::persist::{REQUEST_FAILED, write_file_atomic};
 use super::{is_regular_single_link_file, is_symlink_or_reparse};
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
-const RECORDING_MAX_MS: u64 = 5 * 60 * 1000;
 const DEBUG_WINDOW_MS: u64 = 60 * 1000;
 const MAX_MARKER_BYTES: u64 = 64;
 const MAX_PORTS_BYTES: u64 = 4096;
 const DETAILED_UNTIL_FILE: &str = "detailed-until.json";
 const NEXT_DEBUG_FILE: &str = "debug-once.json";
 const DEBUG_PORTS_FILE: &str = "debug-ports.json";
-
-#[derive(Default)]
-struct DiagSession {
-    recording: Option<(u64, u64)>,
-    recorded: Option<(u64, u64)>,
-}
-
-fn sessions() -> &'static Mutex<HashMap<PathBuf, DiagSession>> {
-    static SESSIONS: OnceLock<Mutex<HashMap<PathBuf, DiagSession>>> = OnceLock::new();
-    SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 fn check_only_keys(data: &Map<String, Value>, extra: &[&str]) -> Result<(), &'static str> {
     if data
@@ -58,7 +42,7 @@ pub(super) fn handle_diagnostics(
         .ok_or("invalid_request")?;
 
     match command {
-        "status" | "start" | "stop" | "delete" | "prepareDebug" | "drop" => {
+        "status" | "delete" | "prepareDebug" => {
             check_only_keys(data, &[])?;
         }
         "details" => {
@@ -66,33 +50,6 @@ pub(super) fn handle_diagnostics(
             if !data.get("enabled").is_some_and(Value::is_boolean) {
                 return Err("invalid_request");
             }
-        }
-        "prepare" => {
-            check_only_keys(
-                data,
-                &[
-                    "range",
-                    "verbose",
-                    "description",
-                    "titles",
-                    "messages",
-                    "screenshot",
-                    "confirmed",
-                ],
-            )?;
-            return Err("unsupported_op");
-        }
-        "submit" => {
-            check_only_keys(data, &["id", "confirmed"])?;
-            return Err("unsupported_op");
-        }
-        "preview" => {
-            check_only_keys(data, &["id", "name"])?;
-            return Err("unsupported_op");
-        }
-        "archive" => {
-            check_only_keys(data, &["id", "confirmed"])?;
-            return Err("unsupported_op");
         }
         _ => return Err("invalid_request"),
     }
@@ -117,32 +74,8 @@ pub(super) fn handle_diagnostics(
     let marker_path = folder.join(DETAILED_UNTIL_FILE);
     let inspector_port = read_inspector_port(&folder.join(DEBUG_PORTS_FILE))?;
 
-    let mut guard = sessions().lock().unwrap_or_else(|e| e.into_inner());
-    let session = guard.entry(profile.to_path_buf()).or_default();
-    if let Some((from, to)) = session.recording
-        && now_ms >= to
-    {
-        session.recorded = Some((from, to));
-        session.recording = None;
-    }
-
     let verbose_until = match command {
-        "status" | "drop" => read_verbose_until(&marker_path, now_ms)?,
-        "start" => {
-            if session.recording.is_some() {
-                return Err("invalid_request");
-            }
-            session.recording = Some((now_ms, now_ms.saturating_add(RECORDING_MAX_MS)));
-            session.recorded = None;
-            read_verbose_until(&marker_path, now_ms)?
-        }
-        "stop" => {
-            let Some((from, _)) = session.recording.take() else {
-                return Err("invalid_request");
-            };
-            session.recorded = Some((from, now_ms));
-            read_verbose_until(&marker_path, now_ms)?
-        }
+        "status" => read_verbose_until(&marker_path, now_ms)?,
         "details" => {
             let enabled = data
                 .get("enabled")
@@ -163,15 +96,11 @@ pub(super) fn handle_diagnostics(
             }
         }
         "delete" => {
-            if session.recording.is_some() {
-                return Err("operation_restricted");
-            }
             delete_journal_logs(&folder)?;
-            session.recorded = None;
             read_verbose_until(&marker_path, now_ms)?
         }
         "prepareDebug" => {
-            if inspector_port.is_some() || session.recording.is_some() {
+            if inspector_port.is_some() {
                 return Err("operation_restricted");
             }
             let next_debug = folder.join(NEXT_DEBUG_FILE);
@@ -183,16 +112,11 @@ pub(super) fn handle_diagnostics(
         _ => return Err("invalid_request"),
     };
 
-    let recording_until = session.recording.map_or(0, |(_, to)| to);
-    let recorded = session.recorded.is_some();
-
     Ok((
         json!({
             "failed": false,
             "folder": folder_str,
             "verboseUntil": verbose_until,
-            "recordingUntil": recording_until,
-            "recorded": recorded,
             "inspectorPort": inspector_port,
             "debugFailed": false,
         }),

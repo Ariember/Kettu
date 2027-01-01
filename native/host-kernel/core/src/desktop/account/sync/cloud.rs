@@ -6,7 +6,6 @@ mod client;
 mod envelope;
 mod merge;
 mod settings;
-mod themes;
 mod transport;
 
 #[cfg(test)]
@@ -56,22 +55,14 @@ fn current(profile: &Path, raw: &Value) -> ResultOf<(AccountSettings, AccountLoa
 }
 
 pub(super) fn eligible_for_sync(prefs: &SyncPreferences) -> bool {
-    if prefs.collections.is_empty() {
-        return prefs.settings || prefs.client_prefs;
-    }
-    prefs.collections.len() == 1 && prefs.collections.contains_key("themes")
+    prefs.collections.is_empty() && (prefs.settings || prefs.client_prefs)
 }
 
 fn eligible(_profile: &Path, prefs: &SyncPreferences) -> bool {
     eligible_for_sync(prefs)
 }
 
-pub(super) fn offers_themes(profile: &Path) -> bool {
-    themes::scan(profile).is_ok()
-}
-
 struct Binding {
-    themes: Option<themes::Files>,
     id: String,
     prefs: SyncPreferences,
     device: String,
@@ -551,9 +542,6 @@ impl Task {
                 selected.enabled = true;
                 selected.settings = starter["settings"] == true;
                 selected.client_prefs = starter["clientPrefs"] == true;
-                if starter["themes"] == true {
-                    selected.collections.insert("themes".into(), true);
-                }
                 task.grant = Some(selected.clone());
                 Action::Fresh
             }
@@ -579,9 +567,6 @@ impl Task {
                     return Err(OPERATION_RESTRICTED);
                 }
                 if has("clientLocal") || has("clientRemote") {
-                    if original.collections.contains_key("themes") {
-                        selected.collections.insert("themes".into(), true);
-                    }
                     let expected = with_profile_state(profile, |st| st.client_review.clone())
                         .ok_or(CONFLICT)?;
                     decision = Some((expected, has("clientLocal")));
@@ -661,16 +646,7 @@ impl Task {
             task.local = settings::portable(settings, &selected)?;
         }
         task.original = Some(original);
-        let include_themes = exchanges
-            && selected.collections.contains_key("themes")
-            && !matches!(task.action, Action::Rollback(_))
-            && (request.is_none()
-                || task.grant.is_some()
-                || data["extras"]
-                    .as_array()
-                    .is_some_and(|a| a.iter().any(|v| v == "collections")));
         task.sync = Some(Binding {
-            themes: include_themes.then(themes::Files::new),
             id,
             prefs: selected,
             key,
@@ -878,15 +854,6 @@ impl Task {
             fs::remove_file(&key_path).map_err(|_| "storage")?;
             return Ok(None);
         }
-        if let Some(files) = binding.themes.as_mut() {
-            *files = themes::scan(profile)?;
-            if let Some(theme) = self.local["appearance.colorTheme"].as_str()
-                && theme != "kettu"
-                && !files.contains_key(theme)
-            {
-                return Err("conflict");
-            }
-        }
         match &self.action {
             Action::Copy => {
                 bootstrap::copy(&binding.key)?;
@@ -972,10 +939,6 @@ impl Task {
         settings::exchange(binding, &self.local, &mut backend, now(), || {
             valid(expected)
                 && eligible(profile, &binding.prefs)
-                && binding
-                    .themes
-                    .as_ref()
-                    .is_none_or(|files| themes::scan(profile).as_ref().ok() == Some(files))
                 && vault::sync_key(profile, id, &SystemCredentialCipher)
                     .is_ok_and(|key| key.as_bytes() == binding.key.as_bytes())
         })
@@ -1200,10 +1163,6 @@ impl Completed {
             if (!binding.device.is_empty()
                 && store::read_device_id(profile).ok().flatten().as_ref() != Some(&binding.device))
                 || read_state(profile, &task.id)? != binding.state
-                || binding
-                    .themes
-                    .as_ref()
-                    .is_some_and(|files| themes::scan(profile).as_ref().ok() != Some(files))
                 || task.local != settings::portable(settings, &binding.prefs)?
             {
                 return Err("conflict");
@@ -1218,12 +1177,6 @@ impl Completed {
             }
             ensure_private_dir(profile, &sync_account_data_dir(profile, &task.id))
                 .map_err(|_| "storage")?;
-            themes::install(profile, &binding, &changes.state, || {
-                preferences(profile, raw).is_ok_and(|(owner, p)| owner == task.id && p == prefs)
-                    && read_state(profile, &task.id).is_ok_and(|state| state == binding.state)
-                    && vault::sync_key(profile, &task.id, &SystemCredentialCipher)
-                        .is_ok_and(|key| key.as_bytes() == binding.key.as_bytes())
-            })?;
             if !changes.patch.is_null() {
                 backup::backup(
                     profile,

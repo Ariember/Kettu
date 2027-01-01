@@ -27,7 +27,7 @@ use super::storage::{
 };
 use super::text::{
     DYNAMIC_ISLAND_PLUGIN_ID, MAX_PATH_CHARS, MAX_SERVERS_QUERY_CHARS, MAX_URL_CHARS,
-    REMOTE_DESKTOP_PLUGIN_ID, has_forbidden_chars, home_short, is_hex_prefixed_handle,
+    has_forbidden_chars, home_short, is_hex_prefixed_handle,
     is_kettu_builtin_group, is_real_agent, is_safe_mcp_id, is_valid_listing_id,
     is_valid_native_plugin_id, is_valid_skill_name, safe_folder_label, safe_token_label,
     sanitize_plain_text, strict_tool_name,
@@ -1418,28 +1418,6 @@ pub(crate) fn guard_nativeext_action(
                     Some("auto" | "notch" | "pill")
                 )
             {
-                return Err("invalid_request");
-            }
-            Err("unsupported_op")
-        }
-        "nativeext.probePermissions" => {
-            exact_keys(data, &["action", "pluginId"])?;
-            let pid = parse_native_plugin_id(data.get("pluginId"))?;
-            if pid != REMOTE_DESKTOP_PLUGIN_ID {
-                return Err("operation_restricted");
-            }
-            Err("unsupported_op")
-        }
-        "nativeext.requestPermission" => {
-            exact_keys(data, &["action", "pluginId", "permission"])?;
-            let pid = parse_native_plugin_id(data.get("pluginId"))?;
-            if pid != REMOTE_DESKTOP_PLUGIN_ID {
-                return Err("operation_restricted");
-            }
-            if !matches!(
-                data.get("permission").and_then(Value::as_str),
-                Some("screenRecording" | "accessibility")
-            ) {
                 return Err("invalid_request");
             }
             Err("unsupported_op")

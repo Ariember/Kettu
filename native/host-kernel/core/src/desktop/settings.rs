@@ -25,7 +25,6 @@ mod site_visits;
 mod sites;
 pub mod star;
 mod system_name;
-mod themes;
 mod workspaces;
 
 #[cfg(test)]
@@ -33,8 +32,6 @@ mod service_tests;
 
 pub(crate) use patch::check_sync_patch;
 pub use service::service;
-pub use themes::installed_themes;
-pub(crate) use themes::sync_theme_manifest;
 
 use crate::desktop::agents::catalog::{
     HARNESS_ORDER as HARNESS_IDS, RETIRED_HARNESSES as RETIRED_HARNESS_IDS, harness_of,
@@ -88,7 +85,6 @@ const SIDEBAR_PAGES: &[&str] = &[
     "routines",
     "marketplace",
     "usage",
-    "remoteDesktop",
 ];
 
 const TOOLBAR_ITEMS: &[&str] = &[
@@ -209,7 +205,6 @@ const DESKTOP_SECTIONS: &[&str] = &[
     "usage",
     "cloud",
     "cli",
-    "remoteDesktop",
     "onboarding",
 ];
 
@@ -628,16 +623,6 @@ fn json_i64_opt(value: Option<&Value>) -> Option<i64> {
 fn can_run_workflow_steps(agent_id: &str) -> bool {
     let harness = harness_of(agent_id);
     harness != "external" && is_harness_id(harness)
-}
-
-fn is_theme_id(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= 64
-        && matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9')
-        && bytes[1..]
-            .iter()
-            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
 }
 
 fn is_font_family_name(s: &str) -> bool {
@@ -1413,7 +1398,6 @@ fn apply_desktop_section(
         "usage" => apply_usage(projected, raw),
         "cloud" => apply_cloud(projected, raw),
         "cli" => apply_cli(projected, raw),
-        "remoteDesktop" => apply_remote_desktop(projected, raw),
         "onboarding" => apply_onboarding(projected, raw),
         _ => Err(HOST_START_FAILED),
     }
@@ -2127,44 +2111,6 @@ fn read_model_line(val: &Value) -> Result<Value, &'static str> {
     }))
 }
 
-fn check_theme_mix(val: &Value) -> Result<Value, &'static str> {
-    let obj = val.as_object().ok_or(HOST_START_FAILED)?;
-    let mut out = Map::new();
-    for (part, choice) in obj {
-        if matches!(part.as_str(), "appIcon" | "trayIcon") {
-            let b = choice.as_bool().ok_or(HOST_START_FAILED)?;
-            out.insert(part.clone(), Value::Bool(b));
-            continue;
-        }
-        if !matches!(
-            part.as_str(),
-            "backgrounds" | "fileIcons" | "sounds" | "code"
-        ) {
-            return Err(HOST_START_FAILED);
-        }
-        let s = choice.as_str().ok_or(HOST_START_FAILED)?;
-        if s == "theme" || s == "builtin" || is_theme_id(s) {
-            out.insert(part.clone(), Value::String(s.to_owned()));
-        } else {
-            return Err(HOST_START_FAILED);
-        }
-    }
-    Ok(Value::Object(out))
-}
-
-fn check_theme_components(val: &Value) -> Result<Value, &'static str> {
-    let obj = val.as_object().ok_or(HOST_START_FAILED)?;
-    let mut out = Map::new();
-    for (part, choice) in obj {
-        let s = choice.as_str().ok_or(HOST_START_FAILED)?;
-        if !is_theme_id(s) {
-            return Err(HOST_START_FAILED);
-        }
-        out.insert(part.clone(), Value::String(s.to_owned()));
-    }
-    Ok(Value::Object(out))
-}
-
 fn check_user_fonts(val: &Value) -> Result<Value, &'static str> {
     let obj = val.as_object().ok_or(HOST_START_FAILED)?;
     let mut out = Map::new();
@@ -2194,17 +2140,7 @@ fn apply_appearance(
     for (key, val) in raw {
         let next = match key.as_str() {
             "theme" => check_str_one_of(val, &["system", "light", "dark"])?,
-            "colorTheme" => {
-                let s = val.as_str().ok_or(HOST_START_FAILED)?;
-                if !is_theme_id(s) {
-                    return Err(HOST_START_FAILED);
-                }
-                Value::String(s.to_owned())
-            }
-            "themeMix" => check_theme_mix(val)?,
-            "themeComponents" => check_theme_components(val)?,
-            "trustInKettuLook"
-            | "macSyncAppBundleIcon"
+            "macSyncAppBundleIcon"
             | "alwaysOnTop"
             | "codeLigatures"
             | "codeBlockWrap"
@@ -2820,27 +2756,6 @@ fn apply_cli(
         .unwrap_or(false);
     target.insert("agents".into(), json!({ "enabled": enabled }));
     Ok(true)
-}
-
-fn apply_remote_desktop(
-    projected: &mut Map<String, Value>,
-    raw: &Map<String, Value>,
-) -> Result<bool, &'static str> {
-    let target = projected
-        .get_mut("remoteDesktop")
-        .and_then(Value::as_object_mut)
-        .ok_or(HOST_START_FAILED)?;
-    let mut changed = false;
-    for (key, val) in raw {
-        let next = match key.as_str() {
-            "defaultQuality" => check_str_one_of(val, &["auto", "smooth", "crisp", "native"])?,
-            "autoLockOnDisconnect" | "smartModifierMap" | "shareClipboard" => check_bool(val)?,
-            _ => continue,
-        };
-        target.insert(key.clone(), next);
-        changed = true;
-    }
-    Ok(changed)
 }
 
 fn apply_onboarding(
@@ -3581,9 +3496,7 @@ mod tests {
         assert!(defaults.get("memory").is_none());
         assert_eq!(defaults["workflow"]["enabled"], json!(true));
         assert_eq!(defaults["cli"]["agents"]["enabled"], json!(false));
-        assert_eq!(defaults["appearance"]["themeComponents"], json!({}));
         assert_eq!(defaults["cloud"]["marketplaceCatalog"], json!(false));
-        assert_eq!(defaults["remoteDesktop"]["defaultQuality"], json!("auto"));
 
         let dir = TempProfile::new("legacy-plugin-and-private");
         let private_secret = "private-unknown-canary-777";
@@ -3628,7 +3541,6 @@ mod tests {
             },
             "appearance": {
                 "theme": "dark",
-                "themeComponents": { "sidebar.row": "kettu" },
                 "pluginSlots": { "p0123456789ab/custom-slot": true },
                 "sidebarOrder": ["overview", plugin_slot, "artifacts"],
                 "sidebarHidden": [plugin_slot, "usage"],
@@ -3687,8 +3599,7 @@ mod tests {
                 "artifacts",
                 "routines",
                 "marketplace",
-                "usage",
-                "remoteDesktop"
+                "usage"
             ])
         );
         assert_eq!(projected["appearance"]["sidebarHidden"], json!(["usage"]));
@@ -3699,10 +3610,6 @@ mod tests {
         );
 
         // Non-plugin settings remain intact.
-        assert_eq!(
-            projected["appearance"]["themeComponents"],
-            json!({ "sidebar.row": "kettu" })
-        );
         assert_eq!(projected["notifications"]["permission"], json!(false));
         assert_eq!(projected["workflow"]["enabled"], json!(false));
         assert_eq!(projected["workflow"]["maxWorkingSteps"], json!(4));

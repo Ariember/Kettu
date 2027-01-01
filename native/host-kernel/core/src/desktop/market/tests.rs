@@ -608,7 +608,7 @@ fn servers_calls_and_uninstall_and_avatars_state() {
 }
 
 #[test]
-fn nativeext_guards_preserve_remote_desktop_and_dynamic_island_rules() {
+fn nativeext_guards_preserve_dynamic_island_rules() {
     let tmp = TempDir::new().unwrap();
     let raw = sample_settings();
 
@@ -618,7 +618,7 @@ fn nativeext_guards_preserve_remote_desktop_and_dynamic_island_rules() {
             &raw,
             &json!({
                 "action": "nativeext.install",
-                "pluginId": "sh.kettu.remote-desktop",
+                "pluginId": "sh.kettu.dynamic-island",
                 "confirmed": false
             })
         ),
@@ -629,30 +629,8 @@ fn nativeext_guards_preserve_remote_desktop_and_dynamic_island_rules() {
             tmp.path(),
             &raw,
             &json!({
-                "action": "nativeext.probePermissions",
-                "pluginId": "sh.kettu.dynamic-island"
-            })
-        ),
-        Err("operation_restricted")
-    );
-    assert_eq!(
-        service(
-            tmp.path(),
-            &raw,
-            &json!({
-                "action": "nativeext.probePermissions",
-                "pluginId": "sh.kettu.remote-desktop"
-            })
-        ),
-        Err("unsupported_op")
-    );
-    assert_eq!(
-        service(
-            tmp.path(),
-            &raw,
-            &json!({
                 "action": "nativeext.updateSettings",
-                "pluginId": "sh.kettu.remote-desktop",
+                "pluginId": "sh.kettu.protocol-bridge",
                 "islandStyle": "pill"
             })
         ),

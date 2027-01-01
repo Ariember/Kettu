@@ -23,11 +23,11 @@ use super::{
     NOTIFICATION_SOUND_SCENARIOS, SIDEBAR_PAGES, TOOLBAR_ITEMS, TRAY_ICON_STYLES, USAGE_INDICATORS,
     check_always_open_in, check_bool, check_desktop_global_shortcut, check_int_one_of,
     check_int_or_null_one_of, check_int_or_null_range, check_light_model,
-    check_stop_session_shortcut, check_str_one_of, check_theme_components, check_theme_mix,
+    check_stop_session_shortcut, check_str_one_of,
     check_thinking_translation_model, check_user_fonts, check_workflow_custom_model_tiers,
     check_workflow_custom_models, check_workflow_default_step_agent, has_ascii_control,
     has_control_or_line_sep, is_agent_id, is_font_family_name, is_regular_single_link_file,
-    is_sidebar_page, is_theme_id, is_toolbar_hideable_item, is_toolbar_item, json_i64,
+    is_sidebar_page, is_toolbar_hideable_item, is_toolbar_item, json_i64,
     normalize_app_icon, normalize_text_size, normalize_tray_icon_color, normalize_zoom,
     tray_widget_sizes, utf16_len, validate_custom_shortcut,
 };
@@ -101,10 +101,6 @@ const WORKFLOW_FIELDS: &[&str] = &[
 
 const APPEARANCE_FIELDS: &[&str] = &[
     "theme",
-    "colorTheme",
-    "themeMix",
-    "themeComponents",
-    "trustInKettuLook",
     "macSyncAppBundleIcon",
     "trayWidgets",
     "appIcon",
@@ -215,12 +211,6 @@ const USAGE_FIELDS: &[&str] = &[
 
 const CLOUD_FIELDS: &[&str] = &["enabled", "marketplaceCatalog"];
 const CLI_FIELDS: &[&str] = &["agents"];
-const REMOTE_DESKTOP_FIELDS: &[&str] = &[
-    "defaultQuality",
-    "autoLockOnDisconnect",
-    "smartModifierMap",
-    "shareClipboard",
-];
 const ONBOARDING_FIELDS: &[&str] = &["done", "step"];
 
 fn allowed_section_fields(section: &str) -> Option<&'static [&'static str]> {
@@ -241,7 +231,6 @@ fn allowed_section_fields(section: &str) -> Option<&'static [&'static str]> {
         "usage" => Some(USAGE_FIELDS),
         "cloud" => Some(CLOUD_FIELDS),
         "cli" => Some(CLI_FIELDS),
-        "remoteDesktop" => Some(REMOTE_DESKTOP_FIELDS),
         "onboarding" => Some(ONBOARDING_FIELDS),
         _ => None,
     }
@@ -490,7 +479,6 @@ fn validate_section(
         "usage" => validate_usage(raw),
         "cloud" => validate_cloud(raw),
         "cli" => validate_cli(raw),
-        "remoteDesktop" => validate_remote_desktop(raw),
         "onboarding" => validate_onboarding(raw),
         _ => Err(UNEXPECTED_FIELD),
     }
@@ -806,17 +794,7 @@ fn validate_appearance(raw: &Map<String, Value>) -> Result<Map<String, Value>, &
     for (key, val) in raw {
         let next = match key.as_str() {
             "theme" => map_invalid(check_str_one_of(val, &["system", "light", "dark"]))?,
-            "colorTheme" => {
-                let s = val.as_str().ok_or(INVALID_REQUEST)?;
-                if !is_theme_id(s) {
-                    return Err(INVALID_REQUEST);
-                }
-                Value::String(s.to_owned())
-            }
-            "themeMix" => map_invalid(check_theme_mix(val))?,
-            "themeComponents" => map_invalid(check_theme_components(val))?,
-            "trustInKettuLook"
-            | "macSyncAppBundleIcon"
+            "macSyncAppBundleIcon"
             | "alwaysOnTop"
             | "codeLigatures"
             | "codeBlockWrap"
@@ -1126,24 +1104,6 @@ fn validate_cli(raw: &Map<String, Value>) -> Result<Map<String, Value>, &'static
         .ok_or(INVALID_REQUEST)?;
     let mut out = Map::new();
     out.insert("agents".into(), json!({ "enabled": enabled }));
-    Ok(out)
-}
-
-fn validate_remote_desktop(raw: &Map<String, Value>) -> Result<Map<String, Value>, &'static str> {
-    let mut out = Map::with_capacity(raw.len());
-    for (key, val) in raw {
-        let next = match key.as_str() {
-            "defaultQuality" => map_invalid(check_str_one_of(
-                val,
-                &["auto", "smooth", "crisp", "native"],
-            ))?,
-            "autoLockOnDisconnect" | "smartModifierMap" | "shareClipboard" => {
-                map_invalid(check_bool(val))?
-            }
-            _ => return Err(UNEXPECTED_FIELD),
-        };
-        out.insert(key.clone(), next);
-    }
     Ok(out)
 }
 

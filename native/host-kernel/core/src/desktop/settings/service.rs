@@ -20,7 +20,6 @@ use super::proxy::{handle_proxy_read, handle_proxy_write};
 use super::site_visits::handle_site_visits;
 use super::sites::{handle_brought_sites, handle_browser_sites};
 use super::system_name::handle_system_name;
-use super::themes::{handle_theme_action, is_theme_action};
 use super::workspaces::{handle_workspace_action, is_workspace_action};
 use super::{
     MAX_LAST_SESSION_CHARS, is_regular_single_link_file, is_symlink_or_reparse, json_i64_opt,
@@ -47,8 +46,8 @@ pub fn service(
     raw: &Value,
     snapshot: &Value,
     data: &Value,
-    system_zh: bool,
-    launch_zh: Option<bool>,
+    _system_zh: bool,
+    _launch_zh: Option<bool>,
 ) -> Result<(Value, Option<(Value, Value)>), &'static str> {
     let obj = data.as_object().ok_or("invalid_request")?;
     let action = obj
@@ -74,10 +73,6 @@ pub fn service(
 
     if is_workspace_action(action) {
         return handle_workspace_action(profile, raw, snapshot, action, obj);
-    }
-
-    if is_theme_action(action) {
-        return handle_theme_action(profile, raw, snapshot, action, obj, system_zh, launch_zh);
     }
 
     match action {

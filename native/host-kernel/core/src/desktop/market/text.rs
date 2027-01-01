@@ -43,7 +43,6 @@ pub(crate) const DETAIL_CHUNK_MD_BYTES: usize = 64 * 1024;
 pub(crate) const DETAIL_INLINE_FILES: usize = 200;
 pub(crate) const DETAIL_CHUNK_FILES_MAX: usize = 250;
 
-pub(crate) const REMOTE_DESKTOP_PLUGIN_ID: &str = "sh.kettu.remote-desktop";
 pub(crate) const DYNAMIC_ISLAND_PLUGIN_ID: &str = "sh.kettu.dynamic-island";
 
 /// Built-in Kettu MCP capability groups from `src/shared/kettu-builtin.ts`.
@@ -64,7 +63,6 @@ pub(crate) const KETTU_BUILTIN_GROUPS: &[&str] = &[
     "marketplace",
     "computer",
     "ssh",
-    "reports",
 ];
 
 /// Mapping from built-in `kettu-*` skill name to its built-in MCP capability group.

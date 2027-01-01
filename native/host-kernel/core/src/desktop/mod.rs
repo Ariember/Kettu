@@ -33,7 +33,6 @@ pub mod runtime;
 pub mod schedules;
 pub mod search;
 pub mod settings;
-pub mod sharing;
 mod shell;
 pub mod sideagents;
 pub mod sidechat;

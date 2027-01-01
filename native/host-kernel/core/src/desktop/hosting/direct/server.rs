@@ -4,7 +4,6 @@ use super::super::pair::{Pairing, Peer};
 #[cfg(all(test, windows))]
 mod tests;
 use super::wire::Wire;
-use crate::desktop::sharing::{ControlLock, InboundLane, LaneHub};
 use crate::transport::channel::{ChannelMessage, FramedChannel};
 use crate::transport::session::{
     DATA_LANE_FEATURE, DATA_LANE_IDLE_MS, HelloRole, KEEPALIVE_VERSION, KeepaliveAction,
@@ -52,7 +51,6 @@ struct Host {
     name: String,
     addresses: Value,
     pair: Pairing,
-    lane: LaneHub,
     clients: Mutex<Clients>,
     web: Option<Web>,
     listeners: AtomicUsize,
@@ -126,7 +124,7 @@ impl Drop for Connection {
     }
 }
 
-/// Owns all accepted sessions and the listener's revocable sharing registration.
+/// Owns all accepted sessions on the direct listener.
 pub struct Server {
     host: Arc<Host>,
     stop: Option<oneshot::Sender<()>>,
@@ -164,7 +162,6 @@ impl Server {
             name,
             addresses,
             pair: Pairing::new(profile)?,
-            lane: LaneHub::default(),
             clients: Mutex::new(Clients::default()),
             web: web.map(|(root, serve)| Web {
                 root,
@@ -207,19 +204,6 @@ impl Server {
             && self.worker.as_ref().is_some_and(|w| !w.is_finished())
     }
 
-    pub fn set_policy(
-        &self,
-        auto_lock: bool,
-        acquire: impl Fn() -> Result<Box<dyn Send>, &'static str> + Send + Sync + 'static,
-    ) {
-        let acquire: ControlLock = Arc::new(acquire);
-        self.host.lane.policy(auto_lock, acquire);
-    }
-
-    pub(crate) fn lane(&self) -> Option<LaneHub> {
-        self.listening().then(|| self.host.lane.clone())
-    }
-
     pub(crate) fn pair(&self) -> &Pairing {
         &self.host.pair
     }
@@ -256,7 +240,6 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.host.stopped.store(true, Ordering::Release);
-        self.host.lane.stop();
         self.host.pair.stop();
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
@@ -405,14 +388,6 @@ async fn session(conn: Connection, socket: TcpStream) -> io::Result<()> {
     });
     wire.send(&mut channel, ChannelMessage::Json(welcome))
         .await?;
-    let mut lane = data.then(|| {
-        InboundLane::new(
-            host.lane.clone(),
-            peer.id.clone(),
-            peer.name.clone(),
-            conn.active.clone(),
-        )
-    });
     let started = Instant::now();
     let mut checked = started;
     let mut keep = KeepaliveState::new(KeepaliveTimings::HOST, 0);
@@ -424,8 +399,7 @@ async fn session(conn: Connection, socket: TcpStream) -> io::Result<()> {
             }
             checked = Instant::now();
         }
-        let streaming = lane.as_ref().is_some_and(InboundLane::attached);
-        if data && !streaming && now >= DATA_LANE_IDLE_MS {
+        if data && now >= DATA_LANE_IDLE_MS {
             break;
         }
         if version >= KEEPALIVE_VERSION {
@@ -438,41 +412,9 @@ async fn session(conn: Connection, socket: TcpStream) -> io::Result<()> {
                 _ => {}
             }
         }
-        let mut sent = 0;
-        if streaming && let Some(mut active) = lane.take() {
-            // Polling can request a key frame or release pressed keys, both
-            // subject to helper credits. Keep this off the listener reactor.
-            let (active, messages) = tokio::task::spawn_blocking(move || {
-                let mut batch = Vec::new();
-                for _ in 0..8 {
-                    let Some(message) = active.poll().map_err(io::Error::other)? else {
-                        break;
-                    };
-                    batch.push(message);
-                }
-                Ok::<_, io::Error>((active, batch))
-            })
-            .await
-            .map_err(io::Error::other)??;
-            for message in messages {
-                if !conn.current() || !active.current() {
-                    return Ok(());
-                }
-                wire.send(&mut channel, message).await?;
-                sent += 1;
-            }
-            lane = Some(active);
-        }
-        let wait = if sent == 8 {
-            0
-        } else if streaming {
-            3
-        } else {
-            250
-        };
         let size = tokio::select! {
             n = wire.read(&mut buffer) => n?,
-            _ = sleep(Duration::from_millis(wait)) => continue,
+            _ = sleep(Duration::from_millis(250)) => continue,
         };
         if size == 0 {
             break;
@@ -494,26 +436,27 @@ async fn session(conn: Connection, socket: TcpStream) -> io::Result<()> {
                     _ => {}
                 }
             }
-            let reply = if let Some(mut active) = lane.take() {
-                if matches!(&msg, ChannelMessage::Json(v) if v["type"] == "lane.open")
-                    && !still_authorized(host, &peer).await?
+            let reply = if data {
+                if let ChannelMessage::Json(value) = &msg
+                    && value["type"] == "lane.open"
                 {
-                    return Err(io::ErrorKind::PermissionDenied.into());
+                    if !still_authorized(host, &peer).await? {
+                        return Err(io::ErrorKind::PermissionDenied.into());
+                    }
+                    Some(ChannelMessage::Json(json!({
+                        "type": "lane.ack",
+                        "stream": value["stream"],
+                        "ok": false,
+                        "error": { "code": "restricted", "message": "Data lane unavailable" }
+                    })))
+                } else {
+                    None
                 }
-                // Helper IPC and stream setup must not block other connections.
-                let (next, result) = tokio::task::spawn_blocking(move || {
-                    let result = active.receive(msg);
-                    (active, result)
-                })
-                .await
-                .map_err(io::Error::other)?;
-                lane = Some(next);
-                result.map_err(io::Error::other)?
             } else {
-                control_reply(msg, &host.lane)?
+                control_reply(msg)?
             };
             if let Some(reply) = reply {
-                if !conn.current() || lane.as_ref().is_some_and(|l| !l.current()) {
+                if !conn.current() {
                     return Ok(());
                 }
                 wire.send(&mut channel, reply).await?;
@@ -531,7 +474,7 @@ async fn still_authorized(host: &Host, peer: &Peer) -> io::Result<bool> {
         .map_err(io::Error::other)
 }
 
-fn control_reply(msg: ChannelMessage, lane: &LaneHub) -> io::Result<Option<ChannelMessage>> {
+fn control_reply(msg: ChannelMessage) -> io::Result<Option<ChannelMessage>> {
     let ChannelMessage::Json(request) = msg else {
         return Err(io::ErrorKind::InvalidData.into());
     };
@@ -545,13 +488,6 @@ fn control_reply(msg: ChannelMessage, lane: &LaneHub) -> io::Result<Option<Chann
         .as_u64()
         .filter(|n| *n < 1 << 53)
         .ok_or(io::ErrorKind::InvalidData)?;
-    // The listener provides desktop streams only. It grants neither an agent
-    // workspace nor local-only administration over the control connection.
-    let reply = if request["method"] == "remoteDesktop.status" {
-        let status = lane.status().map_err(io::Error::other)?;
-        json!({"type":"response","id":id,"result":status})
-    } else {
-        json!({"type":"error","id":id,"error":{"code":"restricted","message":"Desktop streams only"}})
-    };
+    let reply = json!({"type":"error","id":id,"error":{"code":"restricted","message":"Unsupported request"}});
     Ok(Some(ChannelMessage::Json(reply)))
 }

@@ -508,7 +508,6 @@ fn sync_status_and_offline_configure_lifecycle() {
     .unwrap();
     assert_eq!(s4["state"], json!("no-key"));
     assert_eq!(s4["hasKey"], json!(false));
-    assert_eq!(s4["freshThemes"], json!(true));
     assert_eq!(s4["backupCount"], json!(0));
 
     // Add sealed key + state.json + backups/index.json -> ready.

@@ -7,7 +7,6 @@ fn entries(key: &str) -> bool {
         "appearance.sidebarHidden"
             | "notifications.sounds"
             | "usage.indicators"
-            | "appearance.themeMix"
     )
 }
 

@@ -5,7 +5,6 @@ fn binding() -> Binding {
     let mut prefs = SyncPreferences::desktop_default(false);
     prefs.enabled = true;
     Binding {
-        themes: None,
         id: "acct-a".into(),
         expected_generation: None,
         decision: None,
@@ -346,125 +345,6 @@ fn private_first_use_writes_never_replace_key_or_device() {
     assert_eq!(store::read_device_id(profile).unwrap(), Some(device));
 }
 
-#[test]
-fn color_themes_sync_only_when_granted_and_never_replace_an_existing_file() {
-    let a = tempfile::tempdir().unwrap();
-    let b = tempfile::tempdir().unwrap();
-    let file = json!({"kettuTheme":1,"name":"Meadow","light":{"colors":{}},"dark":{"colors":{}}});
-    fs::create_dir(a.path().join("themes")).unwrap();
-    fs::write(a.path().join("themes/meadow.json"), file.to_string()).unwrap();
-    let mut remote = Vault {
-        generation: 1,
-        ..Default::default()
-    };
-    let mut sender = binding();
-    sender.state = read_state(a.path(), &sender.id).unwrap();
-    let local = json!({});
-    let skipped = settings::exchange(&sender, &local, &mut remote, 100, || true).unwrap();
-    assert_eq!(skipped.pushed, 0);
-    sender.prefs.collections.insert("themes".into(), true);
-    sender.themes = Some(themes::scan(a.path()).unwrap());
-    let sent = settings::exchange(&sender, &local, &mut remote, 101, || true).unwrap();
-    assert_eq!(sent.pushed, 1);
-    assert!(
-        remote
-            .items
-            .contains_key(&("themes".into(), "meadow".into()))
-    );
-    let mut peer = binding();
-    peer.prefs.collections.insert("themes".into(), true);
-    peer.state = read_state(b.path(), &peer.id).unwrap();
-    peer.themes = Some(themes::scan(b.path()).unwrap());
-    let got = settings::exchange(&peer, &local, &mut remote, 102, || true).unwrap();
-    assert_eq!(got.pulled, 1);
-    settings::validate_state(&got.state).unwrap();
-    assert_eq!(
-        themes::install(b.path(), &peer, &got.state, || false),
-        Err("conflict")
-    );
-    assert!(!b.path().join("themes").exists());
-    themes::install(b.path(), &peer, &got.state, || true).unwrap();
-    assert_eq!(
-        themes::scan(b.path()).unwrap(),
-        *sender.themes.as_ref().unwrap()
-    );
-    assert_eq!(
-        themes::install(b.path(), &peer, &got.state, || true),
-        Err("conflict")
-    );
-    let mut changed = file.clone();
-    changed["name"] = json!("Another");
-    fs::write(b.path().join("themes/meadow.json"), changed.to_string()).unwrap();
-    peer.themes = Some(themes::scan(b.path()).unwrap());
-    assert!(matches!(
-        settings::exchange(&peer, &local, &mut remote, 103, || true),
-        Err("conflict")
-    ));
-    assert_eq!(
-        fs::read_to_string(b.path().join("themes/meadow.json")).unwrap(),
-        changed.to_string()
-    );
-    changed["unknown"] = json!("do not upload");
-    fs::write(b.path().join("themes/meadow.json"), changed.to_string()).unwrap();
-    assert!(themes::scan(b.path()).is_err());
-    assert!(!themes::valid_id("con"));
-    assert!(!themes::valid_id("../meadow"));
-}
-
-#[test]
-fn color_packages_and_tweaks_round_trip_with_the_original_wire_ids() {
-    let a = tempfile::tempdir().unwrap();
-    let b = tempfile::tempdir().unwrap();
-    let dir = a.path().join("themes/fern");
-    let tweak = a.path().join("theme-tweaks/kettu");
-    fs::create_dir_all(&dir).unwrap();
-    fs::create_dir_all(&tweak).unwrap();
-    let file = json!({"kettuTheme":2,"name":"Fern","dark":{"colors":{"bg-app":"#10141c"}}});
-    let patch = json!({"version":1,"light":{"colors":{"text-primary":"#141820"}}});
-    fs::write(dir.join("theme.json"), file.to_string()).unwrap();
-    fs::write(tweak.join("tweak.json"), patch.to_string()).unwrap();
-    let mut sender = binding();
-    sender.state = read_state(a.path(), &sender.id).unwrap();
-    sender.prefs.collections.insert("themes".into(), true);
-    sender.themes = Some(themes::scan(a.path()).unwrap());
-    let mut remote = Vault {
-        generation: 3,
-        ..Default::default()
-    };
-    let local = json!({});
-    let sent = settings::exchange(&sender, &local, &mut remote, 100, || true).unwrap();
-    assert_eq!(sent.pushed, 2);
-    assert!(
-        remote
-            .items
-            .contains_key(&("themes".into(), "_e1_tweak_3akettu".into()))
-    );
-    assert_eq!(
-        sent.state["items"]["themes\0tweak:kettu"]["record"]["value"],
-        json!({"kind":"tweak","themeId":"kettu","tweak":patch})
-    );
-    settings::validate_state(&sent.state).unwrap();
-    let mut peer = binding();
-    peer.prefs.collections.insert("themes".into(), true);
-    peer.themes = Some(themes::scan(b.path()).unwrap());
-    peer.state = read_state(b.path(), &peer.id).unwrap();
-    let got = settings::exchange(&peer, &local, &mut remote, 102, || true).unwrap();
-    assert_eq!(got.pulled, 2);
-    themes::install(b.path(), &peer, &got.state, || true).unwrap();
-    assert_eq!(
-        themes::scan(b.path()).unwrap(),
-        *sender.themes.as_ref().unwrap()
-    );
-    assert!(b.path().join("themes/fern.json").is_file());
-    assert!(b.path().join("theme-tweaks/kettu/tweak.json").is_file());
-    assert!(themes::logical("_e1_tweak_3a../secret").is_err());
-    assert!(themes::logical("_e1_tweak_3acon").is_err());
-    fs::write(a.path().join("themes/fern.json"), file.to_string()).unwrap();
-    assert_eq!(themes::scan(a.path()), Err("conflict"));
-    fs::write(b.path().join("theme-tweaks/kettu/custom.css"), "x").unwrap();
-    assert!(!offers_themes(b.path()));
-}
-
 #[cfg(windows)]
 #[test]
 fn fresh_dialog_prepares_exactly_the_available_default_domains() {
@@ -483,14 +363,12 @@ fn fresh_dialog_prepares_exactly_the_available_default_domains() {
     }).to_string()).unwrap();
     let request = |status: &Value| {
         json!({"action":"syncEnableFresh","confirmed":true,
-        "revision":status["revision"], "starter":{"settings":true,"clientPrefs":true,"themes":status["freshThemes"]}})
+        "revision":status["revision"], "starter":{"settings":true,"clientPrefs":true}})
     };
     let status = service(profile, &raw, &json!({"action":"syncStatus"})).unwrap();
-    assert_eq!(status["freshThemes"], true);
     let mut task = Task::prepare(profile, &raw, &settings, Some(&request(&status))).unwrap();
     let binding = task.sync.as_mut().unwrap();
     assert!(binding.prefs.settings && binding.prefs.client_prefs);
-    assert!(binding.themes.is_some());
     binding.device = "device".into();
     let mut vault = Vault {
         generation: 1,
@@ -499,27 +377,6 @@ fn fresh_dialog_prepares_exactly_the_available_default_domains() {
     let first = settings::exchange(binding, &task.local, &mut vault, 100, || true).unwrap();
     assert_eq!(first.pushed, 5);
     assert!(first.review.is_none());
-    let dir = profile.join("themes/fern");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("custom.css"), "x").unwrap();
-    let mut session = Session::default();
-    assert!(matches!(
-        task.execute(&mut session, &AtomicBool::new(false)),
-        Err("sync")
-    ));
-    assert!(session.0.is_none());
-    assert!(
-        inspect_sync_key_readonly(profile, "acct-a", &SystemCredentialCipher)
-            == SyncKeyInspection::Missing
-    );
-    let status = service(profile, &raw, &json!({"action":"syncStatus"})).unwrap();
-    assert_eq!(status["freshThemes"], false);
-    let task = Task::prepare(profile, &raw, &settings, Some(&request(&status))).unwrap();
-    let binding = task.sync.unwrap();
-    assert!(binding.prefs.settings && binding.prefs.client_prefs);
-    assert!(binding.themes.is_none());
-    assert!(binding.prefs.collections.is_empty());
-    assert!(task.local.get("appearance.colorTheme").is_none());
 }
 
 #[test]
@@ -529,7 +386,6 @@ fn default_starter_and_optional_settings_round_trip_with_conditional_versions() 
     let mut b = binding();
     b.state = read_state(root.path(), &b.id).unwrap();
     b.prefs.client_prefs = true;
-    b.prefs.collections.insert("themes".into(), true);
     assert!(eligible(root.path(), &b.prefs));
     let local = settings::portable(&settings, &b.prefs).unwrap();
     let mut remote = Vault {

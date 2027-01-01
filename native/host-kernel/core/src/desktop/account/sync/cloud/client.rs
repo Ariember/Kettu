@@ -11,8 +11,6 @@ const FIELDS: &[&str] = &[
     "general.defaultAgent",
     "general.sendKey",
     "appearance.theme",
-    "appearance.colorTheme",
-    "appearance.themeMix",
     "appearance.effortStyle",
     "appearance.effortGlow",
     "appearance.textSize",
@@ -30,8 +28,6 @@ pub(super) fn selected(prefs: &SyncPreferences, key: &str) -> bool {
         && FIELDS.contains(&key)
         && key != "appearance.sidebarActivityTime"
         && (!key.starts_with("usage.") || prefs.usage)
-        && (!matches!(key, "appearance.themeMix" | "appearance.colorTheme")
-            || prefs.collections.contains_key("themes"))
 }
 
 #[derive(Default)]
@@ -148,7 +144,7 @@ pub(super) fn exchange(
         };
         let before = base["fields"].get(field);
         let cloud = remote.get(field);
-        if cloud == Some(value) || cloud.is_some_and(|v| !settings::supported_theme(field, v)) {
+        if cloud == Some(value) {
             continue;
         }
         if cloud == before {
