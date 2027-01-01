@@ -1035,6 +1035,81 @@ fn next_option_request(
 }
 
 #[test]
+fn native_startup_shows_draft_effort_before_opening_the_model_picker() {
+    use super::host::{Host, Request};
+    use serde_json::json;
+
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(zh, dark, width, height, vec![]);
+        let (fixture, requests, mut dispatch) = Host::native_fixture(zh, false);
+        h.update(|app, window, cx| {
+            let theme = app.theme;
+            app.demo = false;
+            app.host = Some(fixture);
+            app.live = Some(Default::default());
+            app.page = crate::Page::Chat;
+            app.begin_startup(window, cx);
+            dispatch(app, window, cx);
+            assert!(app.native_host());
+            app.theme = theme;
+            app.theme.install(&app.settings, cx);
+            app.settings.default_agent_id = Some("codex".into());
+            let agent = json!({
+                "id":"codex","name":"Codex","state":"unchecked","modes":[],
+                "model":"m","models":[{"id":"m","name":"Model"}]
+            });
+            app.fixture_update(json!({"op":"agents","agents":[agent]}), window, cx);
+            let token = app.sessions[app.active]
+                .live
+                .checking
+                .expect("default agent");
+            app.fixture_update(
+                json!({"op":"agent","id":app.active,"token":token,"agent":agent}),
+                window,
+                cx,
+            );
+        });
+        h.draw();
+        assert!(bounds("composer-model-effort").is_err());
+        let (token, data) = next_option_request(&requests);
+        assert_eq!(data, json!({"action":"draft","model":"m"}));
+        h.update(|app, window, cx| {
+            app.receive_options(
+                app.active,
+                token,
+                Ok(json!({"revision":"draft","groups":[
+                    {"kind":"effort","disabled":false,"choices":[
+                        {"name":"Low","selected":false,"pending":false},
+                        {"name":"High","selected":true,"pending":false}
+                    ]}
+                ]})),
+                window,
+                cx,
+            );
+        });
+        h.draw();
+        h.read(|app, _| {
+            assert!(app.composer.open_menu.is_none());
+            assert_eq!(app.sessions[app.active].draft_effort(), Some("High"));
+        });
+        let effort = bounds("composer-model-effort").unwrap();
+        h.window.simulate_mouse_move(effort.center());
+        h.window.simulate_click(effort.center(), MouseButton::Left);
+        h.draw();
+        assert!(bounds("live-effort-row").is_ok());
+        assert!(
+            !std::iter::from_fn(|| requests.try_recv().ok()).any(|line| matches!(
+                line.request,
+                Request::Service {
+                    service: "options",
+                    ..
+                }
+            ))
+        );
+    }
+}
+
+#[test]
 fn running_model_picker_sends_the_clicked_effort_for_the_open_session() {
     use serde_json::json;
 

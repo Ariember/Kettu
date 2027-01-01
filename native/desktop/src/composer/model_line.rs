@@ -106,7 +106,7 @@ impl Trigger<'_> {
                     })
                     .group_hover("composer-model-btn", |s| s.text_color(t.c("composer-ink")))
                     .child(text),
-                Part::Effort => item
+                Part::Effort => crate::ui::test_target(item, "composer-model-effort")
                     .max_w(px(width * 0.18))
                     .font_weight(FontWeight::NORMAL)
                     .text_color(if self.intense {
